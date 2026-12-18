@@ -197,3 +197,36 @@ def test_no_redundant_experts_row_chunks_bitwise():
     o2 = dict(o, w2=o["w2"][:, ::-1])
     other = _run_direct(o2, t, valid, groups=base.LOCAL, moves=None, row_chunk=None)
     assert base._rel(other[0][:valid], one[0][:valid]) > base.REL_L2
+
+
+@pytest.mark.parametrize("t,valid", [(64, 61), (128, 128)])
+def test_spec_prefetch_bitwise(t, valid):
+    """WP#4 (2) / (3): knob e (slot 0's first chunks at the routed region's entry, W0 early list) and knob s (at
+    Kernel A's entry, into the ring ep_layer._parent opens around Kernel A) are prefetches: the same bits as off, with
+    the old layout and with the scope knobs (p yields to them), plain and qkvn."""
+    o = base._operands(t, seed=t + 5)
+    nx = _qkvn_ops()
+    for sc in ("", ALL):
+        for q in (None, nx):
+            off = _run(o, t, valid, sc, ("a", "b2", "d"), qkvn=q)
+            for kn in ("e", "s"):
+                on = _run(o, t, valid, sc, ("a", "b2", "d", kn), qkvn=q)
+                assert all(np.array_equal(a, b) for a, b in zip(on, off)), (sc, kn, q is None)
+
+
+def test_spec_prefetch_miss_and_empty_bitwise():
+    """The speculation's other outcomes: slot 0 never routed on any rank (bias -inf on every rank's slot 0 expert:
+    entry 0 is another slot, the stream drains the copies and issues its own), and no route at all (every row
+    padding: no chunk streams, the copies are only waited for). Same bits as off; no-knob (masked) path too."""
+    t = 96
+    o = base._operands(t, seed=9)
+    bias = np.asarray(o["bias"]).copy()
+    bias[::base.LOCAL] = -1e9  # logical expert r * 16 = rank r's native slot 0
+    om = dict(o, bias=jnp.asarray(bias, F32))
+    for ovl in (("a", "b2", "d"), ()):
+        for sc in ("", ALL):
+            for valid, oo in ((90, om), (0, o)):
+                off = _run(oo, t, valid, sc, ovl)
+                for kn in ("e", "s"):
+                    on = _run(oo, t, valid, sc, tuple(ovl) + (kn,))
+                    assert all(np.array_equal(a, b) for a, b in zip(on, off)), (ovl, sc, valid, kn)

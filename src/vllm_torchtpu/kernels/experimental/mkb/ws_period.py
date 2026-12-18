@@ -511,57 +511,72 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
+            def ka_block(kern):
+                vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
+                if ka_pre:
+                    for (i, _), v in zip(KA_PRE, pre_v):
+                        vm[i] = v
+                    for c in pre_cp:
+                        c.wait()
+                R = lambda k: P.row(k, lay)  # noqa: E731
+                hb = [None, None, e["nw"].at[R("nw")], e["bias"].at[R("bias")], None, e["s1"].at[R("s1")],
+                      e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")], None,
+                      None, nx_h["nw2"].at[R("nw2")], nx_h["wq"].at[R("wq")], nx_h["sq"].at[R("sq")]]  # HBM stack rows
+                ops = []
+                for i, (v, h) in enumerate(zip(vm, hb)):
+                    if v is not None:
+                        assert not hbm_kind[i], f"Kernel A operand {i}: wants HBM, the parent holds it in VMEM"
+                        ops.append(v)
+                    elif h is not None:
+                        ops.append(h if hbm_kind[i] else stage.ToVmem(h))
+                    else:
+                        ops.append(None)
+                if skip:
+                    mk.BARRIER_SKIP[0] = True  # the program entry round covers the first layer and the cross-call case
+                try:
+                    with barrier(mk, bar.at[3]):
+                        stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], ka_scr, lead=(None, tab_s),
+                                  scope="mk_s20_ka_copyin")
+                finally:
+                    mk.BARRIER_SKIP[0] = False
+                jitter(lay, 3)
+                if negctl:
+                    cnt = (_bitsum(gat_v) != snap_v[0]).astype(I32)
+                    rn = res_c[1 - j % 2]
+                    row = rn[pl.ds(0, 1), :]
+                    rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)
+                if borrow:  # the o_w buffer held v5's x_all until here
+                    next_ow()
+                for k, row in enumerate(aux_rows):  # the served aux hidden state after this layer (qkvn: the residual)
+                    @pl.when(lay == row)
+                    def _(k=k):
+                        c = pltpu.make_async_copy(res_c[1 - j % 2], aux_out.at[k], asem.at[0])
+                        c.start()
+                        c.wait()
+
             e = ep_h
             if tp:
                 rhook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
                                           x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
+                ka_block(functools.partial(parts.kern, routed=rhook))
             else:
                 er = P.row("w13", lay)
-                rhook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
-                                            e["s2e"].at[er], e["moves"].at[er], ovl=ovl,
-                                            x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
-            kern = functools.partial(parts.kern, routed=rhook)
-            vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
-            if ka_pre:
-                for (i, _), v in zip(KA_PRE, pre_v):
-                    vm[i] = v
-                for c in pre_cp:
-                    c.wait()
-            R = lambda k: P.row(k, lay)  # noqa: E731
-            hb = [None, None, e["nw"].at[R("nw")], e["bias"].at[R("bias")], None, e["s1"].at[R("s1")],
-                  e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")], None,
-                  None, nx_h["nw2"].at[R("nw2")], nx_h["wq"].at[R("wq")], nx_h["sq"].at[R("sq")]]  # HBM stack rows
-            ops = []
-            for i, (v, h) in enumerate(zip(vm, hb)):
-                if v is not None:
-                    assert not hbm_kind[i], f"Kernel A operand {i}: wants HBM, the parent holds it in VMEM"
-                    ops.append(v)
-                elif h is not None:
-                    ops.append(h if hbm_kind[i] else stage.ToVmem(h))
+
+                def ep_block(ring=None):
+                    rhook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
+                                                e["s2e"].at[er], e["moves"].at[er], ovl=ovl, ring=ring,
+                                                x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
+                    ka_block(functools.partial(parts.kern, routed=rhook))
+                if "s" in ovl and epr.spec_chunks(ep.geom):
+                    # knob s: the stream's weight ring opens once the attention stages closed; slot 0's first chunks
+                    # go out under Kernel A's entry / AR1 / norm / router (ep_routed.spec_start, a prefetch)
+                    def with_ring(w, s_, sem):
+                        k = epr.spec_start(ep.geom, e["w13"].at[er], e["s13"].at[er], w, s_, sem)
+                        ep_block((w, s_, sem, k))
+                    pl.run_scoped(with_ring, *ep_layer.ring_shapes(ep))
                 else:
-                    ops.append(None)
-            if skip:
-                mk.BARRIER_SKIP[0] = True  # the program entry round covers the first layer and the cross-call case
-            try:
-                with barrier(mk, bar.at[3]):
-                    stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], ka_scr, lead=(None, tab_s),
-                              scope="mk_s20_ka_copyin")
-            finally:
-                mk.BARRIER_SKIP[0] = False
-            jitter(lay, 3)
-            if negctl:
-                cnt = (_bitsum(gat_v) != snap_v[0]).astype(I32)
-                rn = res_c[1 - j % 2]
-                row = rn[pl.ds(0, 1), :]
-                rn[pl.ds(0, 1), :] = jnp.where(cnt > 0, row + jnp.asarray(1, row.dtype), row)
-            if borrow:  # the o_w buffer held v5's x_all until here
-                next_ow()
-            for k, row in enumerate(aux_rows):  # the served aux hidden state after this layer (qkvn: the residual)
-                @pl.when(lay == row)
-                def _(k=k):
-                    c = pltpu.make_async_copy(res_c[1 - j % 2], aux_out.at[k], asem.at[0])
-                    c.start()
-                    c.wait()
+                    ep_block()
+
             sc.close()
 
         def period_body(p, carry):

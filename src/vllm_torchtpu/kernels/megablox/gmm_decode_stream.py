@@ -188,6 +188,14 @@ class _Fold(NamedTuple):
     combine_cols: int = 0
 
 
+def first_chunk_copies(w1_hbm, s1_hbm, w_ref, s_ref, wsem, i, chunk, group=0):
+    """The weight + scale copies of chunk i (gate_up rows [i * chunk, (i + 1) * chunk)) of local group `group` into
+    ring slot i: _stream's chunk_copies(i) when entry 0 is that group (a parent prefetch, _stream spec)."""
+    kbc = chunk // (w1_hbm.shape[1] // s1_hbm.shape[1])
+    return (pltpu.make_async_copy(w1_hbm.at[group, pl.ds(i * chunk, chunk)], w_ref.at[i], wsem.at[i, 0]),
+            pltpu.make_async_copy(s1_hbm.at[group, pl.ds(i * kbc, kbc), 0], s_ref.at[i], wsem.at[i, 1]))
+
+
 def _stream(
     # Scalar prefetch
     gs_ref,  # int32[size_lhs_group]
@@ -227,10 +235,17 @@ def _stream(
     pre=None,
     under=(),
     acc_share: bool = False,
+    spec: int = 0,
+    spec_group: int = 0,
 ):
     """acc_share (plain stream, parent kernels only): one f32 accumulator [1, MCAP, N] for gate_up and down (the
     gate_up sums are dead once act has read them, before the entry's first down chunk zeroes it; the next entry's
     gate_up zeroes it after the out rows left it): the same bits, MCAP * N * 4 bytes less VMEM.
+    spec / spec_group (plain stream, parent kernels): the parent already started the weight / scale copies of the
+    first `spec` chunks (gate_up rows) of local group spec_group into ring slots 0..spec-1 (first_chunk_copies, the
+    same descriptors / semaphores as start_chunk). When entry 0 is that group the stream does not issue them again
+    (a prefetch: the same bytes land in the same slots, so the same bits); otherwise it waits for them and issues its
+    own; with no chunk at all it only waits. spec <= slots - 1.
     pre / under: parent hooks (mkb ep_routed overlap knobs; default none = the served body). pre() runs once the
     first slots - 1 weight-chunk DMAs are in flight and before entry 0's lhs copy starts (so it may still write the
     lhs rows); it is skipped when no chunk streams. under[i]() runs in step i, after that step's weight DMA issue
@@ -247,6 +262,7 @@ def _stream(
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
     assert not acc_share or fold is None, "acc_share: plain stream only"
+    assert not spec or (fold is None and spec <= slots - 1 and spec <= k1 // chunk), (spec, slots, fold is None)
     a_out = 0 if acc_share else 1  # the down accumulator
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
@@ -497,11 +513,19 @@ def _stream(
             # The first hidden-state block goes out ahead of the weights.
             for cp in _fold_hidden_copies(fold, x_ref.at[h_slot], xsem.at[0], chunk, 0):
                 cp.start()
+        hit = ent_ref[0, 0] == spec_group if spec else None
         for i in range(slots - 1):
 
             @pl.when(i < num_chunks)
             def _():
-                start_chunk(i)
+                if i < spec:  # started by the parent for group spec_group: keep on a hit, else drain + restart
+                    @pl.when(jnp.logical_not(hit))
+                    def _():
+                        for cp in first_chunk_copies(w1_hbm, s1_hbm, w_ref, s_ref, wsem, i, chunk, spec_group):
+                            cp.wait()
+                        start_chunk(i)
+                else:
+                    start_chunk(i)
 
         if pre is not None:
             assert fold is None, "pre: plain stream only"
@@ -552,6 +576,14 @@ def _stream(
 
     for i, fn in enumerate(under):
         pl.when(num_chunks <= i)(fn)
+
+    if spec:  # no chunk streams: the parent's speculative copies still land, wait for them
+
+        @pl.when(num_chunks == 0)
+        def _():
+            for i in range(spec):
+                for cp in first_chunk_copies(w1_hbm, s1_hbm, w_ref, s_ref, wsem, i, chunk, spec_group):
+                    cp.wait()
 
     for b in range(tail_slabs):
 

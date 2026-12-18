@@ -172,6 +172,12 @@ def overlap_knobs(spec=None, t=None):
       d   no row-mask pass before the combine: the stream out buffer is zeroed in the stream prologue (under the
           weight DMAs, needs a; else ahead of the stream) so rows past the prefix are 0 as the mask would make them;
           the combine adds into the shared part directly (bf16(shared + bf16(comb @ out)), no routed buffer pass).
+      e   (W0 early list) the first 2 gate_up chunks of local slot 0 (the stream's entry 0 whenever slot 0 has a
+          route) start at the routed region's entry, before replica moves / route prep / the entry scan; the stream
+          keeps them on a hit, else waits for them and issues its own (gmm_decode_stream spec): a prefetch, same bits.
+          Not with scope p (the ring must exist at the region entry).
+      s   the same copies at Kernel A's entry (under its barrier / AR1 / norm / router), into a weight ring the parent
+          opens around Kernel A (ep_layer._parent, ws_period): needs the parent's support; implies e's behaviour.
     Per bucket: "<T>=<knobs>;<T>=<knobs>;*=<knobs>" (knobs "+"-joined; "*" = the other buckets; t = this call's T),
     e.g. "8=a+d;*=a+b2+d".
     """
@@ -184,13 +190,33 @@ def overlap_knobs(spec=None, t=None):
         assert not bad_t, f"MKB_EP_OVERLAP={raw!r}"
         raw = table.get(str(t), table.get("*", "")) if t is not None else table.get("*", "")
     knobs = frozenset(k.strip() for k in raw.replace("+", ",").split(",") if k.strip())
-    bad = knobs - {"a", "b", "b2", "d"}
+    bad = knobs - {"a", "b", "b2", "d", "e", "s"}
     assert not bad and not {"b", "b2"} <= knobs, f"MKB_EP_OVERLAP={raw!r}"
     return knobs
 
 
+def spec_chunks(g: EpGeom):
+    """How many first-entry chunks the speculative prefetch (knobs e / s) issues: 2, within the ring's slots - 1."""
+    return max(0, min(2, g.slots - 1, g.h // g.chunk))
+
+
+def spec_start(g: EpGeom, w1, s1, w_ref, s_ref, wsem):
+    """Start the speculative copies of the first spec_chunks(g) gate_up chunks of local slot 0 (entry 0 of the stream
+    whenever slot 0 has a route: P = 1 - exp(-4T/E) per native slot, 0.86 at T64, 0.98 at T128) into ring slots
+    0.. (gmm_decode_stream.first_chunk_copies). Returns the count (the stream's spec=)."""
+    k = spec_chunks(g)
+    for i in range(k):
+        for cp in gds.first_chunk_copies(w1, s1, w_ref, s_ref, wsem, i, g.chunk, 0):
+            cp.start()
+    return k
+
+
+# ring entries of the stream's scratch (gmm_decode_stream_mlp parts: x, acc, out, cs, w, s, ent, cnt, wsem, xsem, osem)
+RING_AT = (4, 5, 8)
+
+
 def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, g: EpGeom, skern,
-           ovl=frozenset(), pre=None, under=(), add_to=None, sshapes=None):
+           ovl=frozenset(), pre=None, under=(), add_to=None, sshapes=None, spec=0):
     """ids_v VMEM [rows, 1] i32 logical ids (token-major, -1 = none); w_v VMEM [rows, 1] f32 (bf16 values);
     h_v VMEM [T, H] bf16; mv_s SMEM [2 * num_moves] i32; start_s SMEM [1] i32 (rank * groups); w1 / s1 / w2 / s2
     this layer's expert weights (HBM refs, e.g. stack.at[l]); out_v VMEM [T, H] bf16 <- routed rows.
@@ -201,6 +227,10 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
     VMEM [T, H] bf16 ref that gets bf16(add_to + routed) instead of out_v <- routed."""
     (hit_v, hit_s, load_v, load_s, ld_s, phys_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc, x_v, o_v, mask_v,
      sem), refine_scr = scr[:17], tuple(scr[17:])
+    if {"e", "s"} & ovl and not spec and sscr is not None:
+        # knob e (W0 early list): slot 0's first chunks go out now, so moves / route prep / the entry scan run under
+        # them (the ring is region scratch here; scope p's stream scope opens too late for it)
+        spec = spec_start(g, w1, s1, *(sscr[i] for i in RING_AT))
     if g.skip_padded:  # served moe_redundant: torch.where(topk_weights != 0, topk_ids, -1)
         ids_v[...] = jnp.where(w_v[...] != 0, ids_v[...], -1)
     if g.num_moves == 0:  # no redundant experts (RE=0): the logical ids are the physical slots (served: no moves)
@@ -209,7 +239,7 @@ def routed(ids_v, w_v, h_v, mv_s, start_s, w1, s1, w2, s2, out_v, scr, sscr, *, 
         _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g)
     _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
                  x_v, o_v, mask_v, sem, sscr, g=g, skern=skern, ovl=ovl, pre=pre, under=under, add_to=add_to,
-                 sshapes=sshapes)
+                 sshapes=sshapes, spec=spec)
 
 
 def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_scr, g):
@@ -233,7 +263,7 @@ def _moves(ids_v, phys_v, hit_v, hit_s, load_v, load_s, ld_s, mv_s, sem, refine_
 
 
 def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_v, sz_v, sz_s, go_s, key_sc, wsc,
-                 x_v, o_v, mask_v, sem, sscr, *, g, skern, ovl, pre, under, add_to, sshapes):
+                 x_v, o_v, mask_v, sem, sscr, *, g, skern, ovl, pre, under, add_to, sshapes, spec=0):
     rows = g.rows
     # 3. route prep (served body).
     mrp._kernel(start_s, phys_v, w_v, perm_v, comb_v, sz_v, key_sc, wsc, topk=g.topk, groups=g.groups)
@@ -289,6 +319,7 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
         stream_pre = None
     # 5. expert MLP (served body): gs, go, lhs, w1, s1, w2, s2, out, mask, *scratch.
     if probe_ns:  # localization only: out = the gathered rows
+        assert not spec, "MKB_EP_PROBE=no_stream: no speculative prefetch (knobs e / s)"
         o_v[...] = x_v[...]
         mask_v[...] = jnp.ones(mask_v.shape, I32)
         for fn in under:
@@ -299,6 +330,8 @@ def _after_moves(start_s, phys_v, w_v, h_v, w1, s1, w2, s2, out_v, perm_v, comb_
             hooks["pre"] = stream_pre
         if under:
             hooks["under"] = tuple(under)
+        if spec:
+            hooks["spec"] = spec
         def stream(*ss):
             skern(sz_s.at[0], go_s, x_v, w1, s1, w2, s2, o_v, mask_v, *ss, **hooks)
         if sscr is None:  # scope p: the stream's buffers in their own scope (not next to route prep's temporaries)

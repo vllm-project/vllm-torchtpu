@@ -108,26 +108,49 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
                  hier=hier, nchunk=t // tc)
 
 
-def hook_scratch_shapes(ep: EpMoe, ovl=None):
+def _pscope(ep: EpMoe, ovl):
+    """Scope p in effect: the stream's buffers in routed()'s own scope (not with the speculative prefetch e / s, whose
+    copies need the ring before that scope would open)."""
+    return "p" in ep.geom.scope and not ({"e", "s"} & set(ovl or ()))
+
+
+def _ring_standins(ep: EpMoe):
+    """The stream scratch with its weight ring (ep_routed.RING_AT) as small stand-ins (the parent's ring is used)."""
+    sh = list(ep.sparts["scratch"])
+    for i in epr.RING_AT:
+        x = sh[i]
+        sh[i] = pltpu.SemaphoreType.DMA((1, 2)) if i == 8 else pltpu.VMEM((1, 8, 128), x.dtype)
+    return sh
+
+
+def ring_shapes(ep: EpMoe):
+    """The stream's weight ring (w slots, scale slots, DMA semaphores) a parent opens around Kernel A for knob s."""
+    return [ep.sparts["scratch"][i] for i in epr.RING_AT]
+
+
+def hook_scratch_shapes(ep: EpMoe, ovl=None, ring=False):
     """The routed hook region's buffers (routed_hook(scratch=...) takes them from the parent instead of
-    pl.run_scoped). ovl: the region's overlap knobs (scope r + knob d: the routed-out buffer is a stand-in)."""
+    pl.run_scoped). ovl: the region's overlap knobs (scope r + knob d: the routed-out buffer is a stand-in).
+    ring: the parent holds the stream's weight ring (knob s): stand-ins in its place."""
     g = ep.geom
     no_rout = "r" in g.scope and ovl is not None and "d" in ovl
     return [pltpu.VMEM((g.rows, 1), I32), pltpu.VMEM((g.rows, 1), F32), pltpu.SMEM((1,), I32),
             pltpu.SMEM((max(2 * g.num_moves, 2),), I32), pltpu.SemaphoreType.DMA((1,)),
             pltpu.VMEM((16, 128) if no_rout else (g.t, g.h), BF16), *epr.scratch_shapes(g, ep.sparts),
-            *(() if "p" in g.scope else ep.sparts["scratch"])]
+            *(() if _pscope(ep, ovl) else _ring_standins(ep) if ring else ep.sparts["scratch"])]
 
 
 # index of the routed experts' gathered-rows buffer (stream lhs, ep_routed.scratch_shapes[13]) in the hook region
 _X_AT = 6 + 13
 
 
-def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, ovl=None):
+def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, ovl=None, ring=None):
     """The routed= callable for Kernel A's step 5, on this layer's EP weights (HBM refs, e.g. stack.at[l]) and its
     replica-moves table (HBM / ANY ref [2 * num_moves] i32, copied to SMEM). x_buf: a parent VMEM ref (bf16
     [rows16, H]) dead by then, used as the gathered-rows buffer instead of a scoped one (c32 Tier B at T96: the
-    attention's o_proj weight buffer). ovl: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP)."""
+    attention's o_proj weight buffer). ovl: ep_routed.overlap_knobs spec (None = MKB_EP_OVERLAP). ring: (w, s, sem,
+    k) = the stream's weight ring held by the parent (ring_shapes) whose first k chunks of slot 0 the parent already
+    started (ep_routed.spec_start, knob s)."""
     g = ep.geom
     t = g.t
     own = epr.scratch_shapes(g, ep.sparts)
@@ -157,7 +180,11 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
             start_s[0] = lax.axis_index(ep.rank_axis) * g.groups
             if g.num_moves:
                 c.wait()
-            sscope = "p" in g.scope and scratch is None  # scope p: routed() opens the stream's scope
+            sscope = _pscope(ep, ovl) and scratch is None  # scope p: routed() opens the stream's scope
+            sscr = None if sscope else list(scr[n_own:])
+            if ring is not None:  # knob s: the parent's ring in place of the stand-ins
+                for i, r in zip(epr.RING_AT, ring[:3]):
+                    sscr[i] = r
             for k in range(ep.nchunk):  # row chunks (one = the old block)
                 ids_v[...] = ids_col[k * g.rows:(k + 1) * g.rows]
                 w_v[...] = w_col[k * g.rows:(k + 1) * g.rows]
@@ -165,20 +192,21 @@ def routed_hook(ep: EpMoe, w13, s13, w2, s2, mv_hbm, scratch=None, x_buf=None, o
                 # served: shared_output + routed, one bf16 add (vLLM moe_runner); knob d adds in the combine itself
                 add_to = part.at[rows_k] if "d" in ovl else None
                 epr.routed(ids_v, w_v, xn_v.at[rows_k], mv_s, start_s, w13, s13, w2, s2, rout_v, scr[:n_own],
-                           None if sscope else scr[n_own:], g=g, skern=ep.sparts["kern"], ovl=ovl,
+                           sscr, g=g, skern=ep.sparts["kern"], ovl=ovl if k == 0 else ovl - {"e", "s"},
                            pre=pre if k == 0 else None, under=under if k == 0 else (), add_to=add_to,
-                           sshapes=ep.sparts["scratch"] if sscope else None)
+                           sshapes=ep.sparts["scratch"] if sscope else None,
+                           spec=ring[3] if ring is not None and k == 0 else 0)
                 if add_to is None:
                     part[rows_k, :] = (part[rows_k, :].astype(F32) + rout_v[...].astype(F32)).astype(BF16)
         if scratch is not None:  # the parent's (persistent) buffers (hook_scratch_shapes without scope p)
             region(*scratch)
         elif x_buf is not None:
-            shapes = hook_scratch_shapes(ep, ovl)
+            shapes = hook_scratch_shapes(ep, ovl, ring is not None)
             want = shapes.pop(_X_AT)
             assert tuple(x_buf.shape) == tuple(want.shape) and x_buf.dtype == want.dtype, (x_buf.shape, want.shape)
             pl.run_scoped(lambda *r: region(*r[:_X_AT], x_buf, *r[_X_AT:]), *shapes)
         else:
-            pl.run_scoped(region, *hook_scratch_shapes(ep, ovl))
+            pl.run_scoped(region, *hook_scratch_shapes(ep, ovl, ring is not None))
     hook.takes_shared = bool(ovl & {"a", "b", "b2"})
     return hook
 
@@ -192,11 +220,23 @@ def _parent(l0_s, *refs, ep, qkvn, ovl=frozenset()):
     parts = ep.ka_parts
     hbm_kind = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in parts.in_specs]
     l0 = l0_s[0]
-    hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0], ovl=ovl)
-    kern = functools.partial(parts.kern, routed=hook)
-    ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None, *nxt]
-    ops = [o if (o is None or hbm_kind[i]) else stage.ToVmem(o) for i, o in enumerate(ops)]
-    stage.run(kern, ops, [stage.ToVmem(out), stage.ToVmem(resout)], parts.scratch, lead=(None, tab_s))
+
+    def ka(ring=None):
+        hook = routed_hook(ep, w13.at[l0], s13.at[l0], w2.at[l0], s2e.at[l0], mv.at[l0], ovl=ovl, ring=ring)
+        kern = functools.partial(parts.kern, routed=hook)
+        ops = [xa, res0, nw, bias, mask, s1, s2, gw, w1s, w2s, None, None, *nxt]
+        ops = [o if (o is None or hbm_kind[i]) else stage.ToVmem(o) for i, o in enumerate(ops)]
+        stage.run(kern, ops, [stage.ToVmem(out), stage.ToVmem(resout)], parts.scratch, lead=(None, tab_s))
+
+    if "s" in ovl and epr.spec_chunks(ep.geom):
+        # knob s: the stream's weight ring opens before Kernel A; slot 0's first chunks go out now, under Kernel A's
+        # entry (copy-ins, barrier, AR1, norm, router) and the routed region's moves / route prep
+        def with_ring(w, s, sem):
+            k = epr.spec_start(ep.geom, w13.at[l0], s13.at[l0], w, s, sem)
+            ka((w, s, sem, k))
+        pl.run_scoped(with_ring, *ring_shapes(ep))
+    else:
+        ka()
 
 
 def ep_moe(xa, residual, norm_w, gate_w, bias, sh_w1, sh_s1, sh_w2, sh_s2, w13, s13, w2, s2, moves, layer, *,
