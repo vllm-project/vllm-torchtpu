@@ -458,11 +458,13 @@ def check_kernel_threshold(ep: int, tp: int, lowtok_cap: int = 0) -> None:
     if lowtok_cap <= 0:
         return
     cap = int(lowtok_cap)
-    gate = _step_min_tokens()
+    # The layout `tp` was read from (see `_current_parallel_config`).
+    parallel_config = _current_parallel_config()
+    gate = step_min_tokens(parallel_config)
     if tp > 1:
         from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
-        start = _sp.min_rows()
+        start = _sp.min_rows(parallel_config)
         # Under tensor parallelism the fused kernel takes only the
         # sequence-parallel steps. A step below `start` rows keeps its rows
         # replicated and is served by the few-token kernel up to `cap` rows and
@@ -510,7 +512,7 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
     is forbidden inside a compiled forward: mapping EP ranks to TPU device ids
     is an `all_gather_object`, and a `Mesh` cannot survive Dynamo's tracing.
     """
-    global _EP_SIZE, _OP_CONTRACT
+    global _OP_CONTRACT, _TP_SIZE, _EP_SIZE, _RANK_BUFFER, _EXPERT_ORDER
     layer._tpu_fused_ep_eligible = False
     if not envs.USE_MOE_FUSED_EP_KERNEL:
         return
@@ -536,12 +538,13 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
+    # Read here, under the loader's config context, and kept with the op for
+    # the traced forward (`_TP_SIZE`): the warm-up traces run outside any
+    # config context, where this lookup reads 1. The row gates below are read
+    # for the same layout, not off the TP group, which a draft's weight load
+    # collapses to width 1.
     tp = _tensor_parallel_size()
-    # Read here, under the loader's config context, and kept for the traced
-    # forward: the warm-up traces run outside any config context, where the
-    # lookup below silently reads 1.
-    global _TP_SIZE
-    _TP_SIZE = tp
+    parallel_config = _current_parallel_config()
     from vllm_torchtpu.layers.adapter import sequence_parallel as _sp
 
     if tp > 1 and not (_sp.enabled() and layer.moe_config.is_sequence_parallel):
@@ -564,8 +567,18 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
             "parallelism: each rank's own rows, steps of at least %d rows "
             "per rank.",
             tp,
-            _step_min_tokens(),
+            step_min_tokens(parallel_config),
         )
+
+    # The experts have to be expert-parallel, and this is checked before the
+    # mesh: vLLM builds an EP group for every MoE model whether or not expert
+    # parallelism is on, and `build_ep_mesh` gathers device ids over it.
+    if not layer.moe_config.moe_parallel_config.use_ep:
+        logger.warning_once(
+            "Fused EP MoE not engaged: the experts are replicated, not "
+            "expert-parallel; the kernel addresses experts by shard."
+        )
+        return
 
     mesh = build_ep_mesh()
     if mesh is None:
@@ -575,8 +588,6 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
     ep = mesh.shape[EP_AXIS_NAME]
-    _EP_SIZE = ep
-    check_kernel_threshold(ep, tp)
 
     w1, w2 = layer.w13_weight, layer.w2_weight
     w1_scale = layer.w13_weight_scale_inv
@@ -634,7 +645,8 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         )
         return
 
-    global _RANK_BUFFER, _EXPERT_ORDER
+    # The parallel widths are part of the contract: the op and the state kept
+    # with it (`_TP_SIZE`, `_EP_SIZE`) are for one layout.
     contract = (
         topk,
         bool(renormalize),
@@ -643,7 +655,21 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
         inter,
         local_experts,
         bool(envs.TPU_MOE_SKIP_PADDED_TOKENS),
+        ep,
+        tp,
     )
+    if _OP is not None and contract != _OP_CONTRACT:
+        logger.warning_once(
+            "Fused EP MoE not engaged for a layer whose shape, routing or "
+            "parallel widths %s differ from the operation's %s; that layer "
+            "takes the grouped-matmul path.",
+            contract,
+            _OP_CONTRACT,
+        )
+        return
+    # Only for a layer the kernel takes: a refused layer keeps the
+    # grouped-matmul path, whatever the few-token kernel's cap.
+    check_kernel_threshold(ep, tp)
     if _OP is None:  # built once, from the first eligible layer
         _build_op(
             mesh,
@@ -655,23 +681,17 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
             inter=inter,
             local_experts=local_experts,
         )
+        # The process-wide state the op's calls read is set with the op and
+        # never by a later layer, refused or admitted. The kernel's index is
+        # this rank's position in the mesh, which is ordered by device id,
+        # not its EP rank.
         _OP_CONTRACT = contract
-    elif contract != _OP_CONTRACT:
-        logger.warning_once(
-            "Fused EP MoE not engaged for a layer whose shape or routing %s "
-            "differs from the operation's %s; that layer takes the "
-            "grouped-matmul path.",
-            contract,
-            _OP_CONTRACT,
+        _TP_SIZE = tp
+        _EP_SIZE = ep
+        _RANK_BUFFER = torch.tensor(
+            [[idx]], dtype=torch.int32, device=layer.w13_weight.device
         )
-        return
-    # The kernel's index is this rank's position in the mesh, which is ordered
-    # by device id, not its EP rank. Populate only after contract admission so
-    # a rejected layer cannot clobber the active op's rank or expert buffers.
-    _RANK_BUFFER = torch.tensor(
-        [[idx]], dtype=torch.int32, device=layer.w13_weight.device
-    )
-    _EXPERT_ORDER = _expert_block_permutation(ep, layer.w13_weight.device)
+        _EXPERT_ORDER = _expert_block_permutation(ep, layer.w13_weight.device)
     layer._tpu_fused_ep_eligible = True
     logger.info_once(
         "Fused EP MoE armed | kernel=%s hidden=%d inter=%d local_experts=%d "
@@ -689,12 +709,8 @@ def prebuild_fused_moe_ep(layer, topk: int, renormalize: bool, activation: str) 
 
 def _unsupported_layer_reason(layer, local_experts: int, ep: int) -> str | None:
     """Why this layer's parallel layout or biases cannot go through the
-    kernel, or None."""
-    if not layer.moe_config.moe_parallel_config.use_ep:
-        return (
-            "the experts are replicated, not expert-parallel; the kernel "
-            "addresses experts by shard"
-        )
+    kernel, or None. Whether the experts are expert-parallel at all is
+    checked before the mesh is built (`prebuild_fused_moe_ep`)."""
     if layer.global_num_experts != local_experts * ep:
         return (
             f"{layer.global_num_experts} experts do not split evenly "
@@ -866,11 +882,24 @@ def _tensor_parallel_size() -> int:
     Read off the config, not off `get_tp_group()`: the group coordinator is a
     mutable singleton that a draft model's weight load rewrites to width 1.
     """
+    parallel_config = _current_parallel_config()
+    if parallel_config is None:
+        return 1
+    return int(parallel_config.tensor_parallel_size)
+
+
+def _current_parallel_config() -> Any:
+    """The parallel config of the vLLM config in context, or None outside one.
+
+    Weight load reads the layout here rather than off the model-parallel
+    groups (`sequence_parallel.parallel_layout(None)`), for the reason
+    `_tensor_parallel_size` gives.
+    """
     from vllm.config import get_current_vllm_config
 
     try:
-        return int(get_current_vllm_config().parallel_config.tensor_parallel_size)
+        return get_current_vllm_config().parallel_config
     except AssertionError:
         # vLLM raises this when no config is set: outside a
         # set_current_vllm_config() context, as in the warm-up traces.
-        return 1
+        return None
