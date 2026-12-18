@@ -23,9 +23,10 @@ properties that only hold when the transfer ran.
 Every check is built on the JSON events the connector already emits, so none of
 them depend on a log message's prose:
 
-  raiden_stage3_dsv4_request_blocks_registered  the send plan was built
-  raiden_stage3_sender_complete                 the bytes actually moved
-  "Stage-3 skipping the send"                   the producer gave up
+  raiden_stage3_grouped_request_blocks_registered  the send plan was built
+  raiden_stage3_dsv4_request_blocks_registered     legacy DSv4 event name
+  raiden_stage3_sender_complete                    the bytes actually moved
+  "Stage-3 skipping the send"                      the producer gave up
 
 The interesting one is the window trim. Group dsv4.swa.g1 pages at 128 tokens
 under a 128-token window, so an untrimmed block table for an N-token request
@@ -58,6 +59,7 @@ MIN_PAGE_TOKENS = 128
 MIN_TRIM_TOKENS = 512
 
 REGISTERED_EVENTS = (
+    "raiden_stage3_grouped_request_blocks_registered",
     "raiden_stage3_dsv4_request_blocks_registered",
     # The non-DSv4 producer path emits this name. Accepted so the check still
     # reports something useful if a DSv4 run is ever routed through it, rather

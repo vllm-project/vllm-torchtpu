@@ -2155,11 +2155,6 @@ class TPURaidenConnectorScheduler:
             # the published uuid.
             del self._stage3_finished_sends[request.request_id]
             existing = None
-        if existing is not None and existing[4] != group_ids:
-            raise ValueError(
-                "Conflicting group pages for an in-flight Stage-3 request: "
-                f"req_id={request.request_id}"
-            )
         if (
             existing is not None
             and existing[0] == self._stage3_early_sends.get(request.request_id)
@@ -2171,8 +2166,12 @@ class TPURaidenConnectorScheduler:
             del self._stage3_finished_sends[request.request_id]
             existing = None
         if existing is not None:
-            uuid, old_ids, old_num_tokens, params, _ = existing
-            if old_ids != normalized_ids or old_num_tokens != num_tokens:
+            uuid, old_ids, old_num_tokens, params, old_group_ids = existing
+            if (
+                old_ids != normalized_ids
+                or old_num_tokens != num_tokens
+                or old_group_ids != group_ids
+            ):
                 logger.error(
                     "Conflicting duplicate Stage-3 request finish for "
                     "req_id=%s; keeping the first registration uuid=%d",
