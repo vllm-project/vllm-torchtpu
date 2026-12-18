@@ -635,7 +635,7 @@ class TestStagedMetadataCopy:
                 assert (x is None) == (y is None), (name, f)
                 if x is not None:
                     assert torch.equal(x, y), (name, f)
-            assert a.sequence_layout_kind == b.sequence_layout_kind
+            assert a.use_pcp_streaming == b.use_pcp_streaming
         if unified:
             assert len(c_fast.unified_mamba_state_indices) == 2
             for x, y in zip(

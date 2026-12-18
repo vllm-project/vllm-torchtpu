@@ -61,6 +61,7 @@ from vllm_torchtpu.platforms.pcp_validation import (
     effective_step_token_budget,
     interleaved_max_local_tokens,
     is_interleaved_pcp_enabled,
+    pcp_max_local_tokens,
     pcp_rank0_token_count,
     pcp_streaming_local_token_multiple,
 )
@@ -1216,6 +1217,11 @@ class TpuPlatform(Platform):
                 "and pass --additional-config "
                 "'{\"tpu_moe_topk_weights_float32\": true}' instead."
             )
+        if "USE_TPU_PCP_MANAGER" in os.environ:
+            raise ValueError(
+                "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
+                "used when --prefill-context-parallel-size > 1. Unset it."
+            )
         if envs.TPU_USE_ROUTING_MOE and envs.USE_MOE_FUSED_EP_KERNEL:
             raise ValueError(
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
@@ -2269,6 +2275,30 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
                 f"add a {min_compile_size} bucket to "
                 "--compilation-config compile_sizes."
             )
+    elif (
+        pcp > 1
+        and vllm_config.model_config is not None
+        and vllm_config.model_config.use_mla
+    ):
+        max_num_seqs = int(sc.max_num_seqs)
+        min_compile_size = pcp_max_local_tokens(budget, max_num_seqs, pcp)
+        largest = max(compile_sizes)
+        if largest >= min_compile_size:
+            return
+        limit = max(0, (largest - 3 * max_num_seqs) * pcp)
+        fix = (
+            f"Set {budget_flag} to at most {limit}, "
+            f"or add a compile size of at least {min_compile_size}."
+            if limit > 0
+            else "Lower --max-num-seqs, "
+            f"or add a compile size of at least {min_compile_size}."
+        )
+        raise ValueError(
+            f"{budget_flag} ({budget}) exceeds the largest step that fits "
+            f"compile_sizes (largest entry {largest}, {pcp} prefill context "
+            f"parallel ranks, max_num_seqs {max_num_seqs}: {limit} tokens), so "
+            f"a step could have no compiled size to pad to. {fix}"
+        )
     else:
         min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)
     cycle = pcp * interleave

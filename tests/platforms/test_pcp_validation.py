@@ -36,6 +36,7 @@ def _vllm_config(
     async_scheduling=False,
     speculative_method=None,
     num_speculative_tokens=0,
+    lora_config=None,
     kv_role=None,
     is_moe_model=None,
     enable_expert_parallel=False,
@@ -82,7 +83,7 @@ def _vllm_config(
                 num_speculative_tokens=num_speculative_tokens,
             )
         ),
-        lora_config=None,
+        lora_config=lora_config,
         kv_transfer_config=(
             None
             if kv_role is None
@@ -101,9 +102,7 @@ def test_from_vllm_config_without_speculation():
 
     assert config.enabled
     assert config.pcp_size == 4
-    assert config.interleave_size == 16
     assert config.speculative_method is None
-    assert config.num_speculative_tokens == 0
 
 
 @pytest.mark.parametrize(
@@ -149,6 +148,16 @@ def test_from_vllm_config_without_speculation():
             _vllm_config(is_moe_model=True),
             NotImplementedError,
             "requires --enable-expert-parallel",
+        ),
+        (
+            _vllm_config(lora_config=object()),
+            NotImplementedError,
+            "LoRA",
+        ),
+        (
+            _vllm_config(architecture=None, lora_config=object()),
+            NotImplementedError,
+            "LoRA",
         ),
     ],
 )
@@ -219,8 +228,8 @@ def test_static_validator_accepts_moe_pcp_with_expert_parallel():
         kv_cache_layout="NHD",
     )
 
-    assert config.is_moe is True
-    assert config.expert_parallel is True
+    assert config.enabled is True
+    assert config.pcp_size == 4
 
 
 def test_static_validator_ignores_expert_parallel_without_pcp():
@@ -239,7 +248,7 @@ def test_static_validator_accepts_pcp_when_model_is_not_moe(is_moe_model):
         kv_cache_layout="NHD",
     )
 
-    assert config.is_moe is False
+    assert config.enabled is True
 
 
 @pytest.mark.parametrize("nnodes", [2, 4])
@@ -292,16 +301,6 @@ def test_hnd_without_pcp_remains_valid():
     assert not config.enabled
 
 
-@pytest.mark.parametrize("value", ["0", "1"])
-def test_removed_use_tpu_pcp_manager_env_raises(monkeypatch, value):
-    monkeypatch.setenv("USE_TPU_PCP_MANAGER", value)
-    with pytest.raises(ValueError, match="USE_TPU_PCP_MANAGER has been removed"):
-        PcpStaticSupportValidator.validate_platform_config(
-            _vllm_config(pcp_size=1),
-            kv_cache_layout="NHD",
-        )
-
-
 @pytest.mark.parametrize("architecture", [None, "LlamaForCausalLM"])
 @pytest.mark.parametrize("async_scheduling", [False, True])
 @pytest.mark.parametrize("kv_role", [None, "kv_producer", "kv_consumer", "kv_both"])
@@ -320,9 +319,7 @@ def test_static_validator_accepts_pcp_mtp_k1_for_any_kv_role(
     )
 
     assert config.enabled is True
-    assert config.speculative_enabled is True
     assert config.speculative_method == "mtp"
-    assert config.num_speculative_tokens == 1
     assert config.async_scheduling is async_scheduling
 
 
@@ -370,7 +367,7 @@ def test_pooled_qwen_gdn_pcp_accepts_aligned_interleave(monkeypatch, interleave_
     )
 
     assert config.enabled is True
-    assert config.interleave_size == interleave_size
+    assert config.pcp_size == 4
 
 
 def test_qwen_gdn_sub16_interleave_allowed_without_pcp_or_unified_pool(monkeypatch):

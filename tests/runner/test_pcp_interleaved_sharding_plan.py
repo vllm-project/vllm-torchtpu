@@ -1225,3 +1225,115 @@ def test_chunk_local_padded_num_tokens_rejects_non_1d_and_negative(scheduled, ma
             start_index=0,
             num_scheduled_tokens_per_req=scheduled,
         )
+
+
+def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
+    from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
+        ONLINE_STATE_PADDED_LANES,
+    )
+    from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+    from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
+    from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
+        VllmGatedDeltaNetAttention,
+    )
+    from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+        pcp_streaming_hbm_reserve_bytes,
+    )
+
+    cfg = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
+        model_config=SimpleNamespace(
+            dtype=torch.bfloat16,
+            architecture="Qwen3_5MoeForConditionalGeneration",
+        ),
+        cache_config=SimpleNamespace(enable_prefix_caching=False),
+        compilation_config=SimpleNamespace(static_forward_context={}),
+    )
+
+    # Disabled / non-streaming / empty buckets return 0.
+    for pcp_manager, paddings in (
+        (None, [512]),
+        (SimpleNamespace(uses_pcp_streaming=False), [512]),
+        (SimpleNamespace(uses_pcp_streaming=True), []),
+    ):
+        runner = SimpleNamespace(
+            pcp_manager=pcp_manager,
+            num_tokens_paddings=paddings,
+            vllm_config=cfg,
+            max_num_reqs=8,
+        )
+        assert TPUModelRunner.pcp_streaming_hbm_reserve_bytes(runner) == 0
+
+    assert pcp_streaming_hbm_reserve_bytes(cfg, 0, 8) == 0
+    cfg_pcp1 = SimpleNamespace(
+        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
+        model_config=cfg.model_config,
+    )
+    assert pcp_streaming_hbm_reserve_bytes(cfg_pcp1, 512, 8) == 0
+
+    # Attention-only layer (FP8 KV).
+    impl = object.__new__(PallasAttentionBackendImpl)
+    impl.num_heads = 16
+    impl.num_kv_heads = 1
+    impl.head_size = 256
+    impl.kv_cache_quantized_dtype = torch.float8_e4m3fn
+    attn_layer = SimpleNamespace(impl=impl)
+
+    monkeypatch.setattr(
+        "vllm.config.get_layers_from_vllm_config",
+        lambda _cfg, cls: {"attn": attn_layer}
+        if cls is not VllmGatedDeltaNetAttention
+        else {},
+    )
+    expected_rpa = (
+        2 * 16 * 512 * ONLINE_STATE_PADDED_LANES * 4
+        + 16 * 512 * 256 * 4
+        + 512 * 4 * 2 * 1 * 256 * 1
+    )
+    runner = SimpleNamespace(
+        pcp_manager=SimpleNamespace(uses_pcp_streaming=True),
+        num_tokens_paddings=[512],
+        vllm_config=cfg,
+        max_num_reqs=8,
+    )
+    assert TPUModelRunner.pcp_streaming_hbm_reserve_bytes(runner) == expected_rpa
+
+    # Add a pooled GDN layer that dominates attention scratch, with/without checkpoints.
+    gdn_layer = SimpleNamespace(
+        tp_head_geometry=derive_gdn_head_geometry(16, 64, 2),
+        head_k_dim=128,
+        head_v_dim=128,
+        conv_kernel_size=4,
+        get_state_dtype=lambda: (torch.float32, torch.bfloat16),
+    )
+
+    monkeypatch.setattr(
+        "vllm.config.get_layers_from_vllm_config",
+        lambda _cfg, cls: {"gdn": gdn_layer}
+        if cls is VllmGatedDeltaNetAttention
+        else {"attn": attn_layer},
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.gdn_pool_layout.unified_kv_layout_enabled_for_architecture",
+        lambda _arch: True,
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
+        lambda _cfg: False,
+    )
+    tp_dim = 2 * 8 * 128 + 32 * 128
+    tp_v_dim = 32 * 128
+    pcp_dim = tp_dim // 4
+    state_per_seq = 8 * 128 * 128 * 2 + 3 * pcp_dim * 4
+    base_gdn = 512 * (tp_dim + 3 * tp_v_dim) * 2
+    assert pcp_streaming_hbm_reserve_bytes(cfg, 512, 256) == max(
+        expected_rpa, base_gdn + 256 * state_per_seq
+    )
+
+    monkeypatch.setattr(
+        "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
+        lambda _cfg: True,
+    )
+    assert pcp_streaming_hbm_reserve_bytes(cfg, 512, 256) == max(
+        expected_rpa, base_gdn + 2 * 256 * state_per_seq
+    )
