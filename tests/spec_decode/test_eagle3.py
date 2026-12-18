@@ -4053,18 +4053,20 @@ def test_loop_programs_trace_once_outside_the_warmup_with_one_row_form(
     assert active == [False, False]
 
 
+@pytest.mark.parametrize("rows", [8, 15, 16])
 @pytest.mark.parametrize("compiled", [True, False])
 @pytest.mark.parametrize("program", ["fused_loop", "loop_step"])
 def test_loop_programs_record_the_row_form_their_model_takes(
-    monkeypatch, program, compiled
+    monkeypatch, program, compiled, rows
 ):
     """The row form a loop program records must be the one its model's row
     gating takes, or the MoE combine all-reduces sliced rows. Loop buckets 8
-    to 16, min_rows 16, a chunk at 16 rows. Compiled, the program's one trace
-    reads the recorded form (replicated: the smallest bucket's). Uncompiled
-    (vLLM's compile wrapper sets do_not_compile under enforce_eager), nothing
-    is traced, so the gating slices by the row count: 16 rows are sliced, and
-    the recorded form must say so. No warning about replicated rows then."""
+    to 16, min_rows 16, a chunk at 8, 15 or 16 rows. Compiled, the program's
+    one trace reads the recorded form (replicated: the smallest bucket's) at
+    any row count. Uncompiled (vLLM's compile wrapper sets do_not_compile
+    under enforce_eager), nothing is traced, so the gating slices by the row
+    count: 16 rows are sliced and 8 or 15 rows are replicated, and the
+    recorded form must say so. No warning about replicated rows then."""
     import vllm_torchtpu.spec_decode.eagle3 as e3
     from vllm_torchtpu.models.vllm.qwen3_next_patch import (
         _rows_are_sequence_parallel,
@@ -4108,8 +4110,8 @@ def test_loop_programs_record_the_row_form_their_model_takes(
         def run():
             proposer._run_mtp_fused_loop(
                 chunk=SimpleNamespace(num_reqs=9),
-                positions=torch.zeros(16, dtype=torch.int32),
-                hidden_states=torch.zeros((16, 4)),
+                positions=torch.zeros(rows, dtype=torch.int32),
+                hidden_states=torch.zeros((rows, 4)),
                 num_rejected_np=None,
                 num_rejected_dev=None,
                 loop_query_start_loc=torch.zeros(17, dtype=torch.int32),
@@ -4133,9 +4135,9 @@ def test_loop_programs_record_the_row_form_their_model_takes(
         def run():
             proposer._forward_draft(
                 chunk=SimpleNamespace(num_reqs=9),
-                input_ids=torch.zeros(16, dtype=torch.int32),
-                positions=torch.zeros(16, dtype=torch.int32),
-                target_hidden_states=torch.zeros((16, 2)),
+                input_ids=torch.zeros(rows, dtype=torch.int32),
+                positions=torch.zeros(rows, dtype=torch.int32),
+                target_hidden_states=torch.zeros((rows, 2)),
                 step_idx=1,
                 seq_lens_delta=1,
                 num_rejected_np=None,
@@ -4149,7 +4151,8 @@ def test_loop_programs_record_the_row_form_their_model_takes(
         assert seen == [(False, False)] * 3
         assert len(warned) == 1
     else:
-        assert seen == [(True, True)] * 3
+        sliced = rows >= 16
+        assert seen == [(sliced, sliced)] * 3
         assert warned == []
 
 
