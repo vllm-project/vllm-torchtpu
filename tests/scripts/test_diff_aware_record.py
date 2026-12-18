@@ -628,7 +628,8 @@ class MultihostRecordingTest(unittest.TestCase):
             pathlib.Path(seen_file.read_text(encoding="utf-8").strip()).resolve(),
             expected_out,
         )
-        self.assertNotIn("stop", ray_log.read_text(encoding="utf-8").splitlines())
+        ray_calls = ray_log.read_text(encoding="utf-8").splitlines()
+        self.assertFalse(any(c.startswith("stop") for c in ray_calls), ray_calls)
         self.assertIn(
             "artifact upload diff_aware_recordings/**/*",
             uploads_log.read_text(encoding="utf-8"),
