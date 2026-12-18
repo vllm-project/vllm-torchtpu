@@ -20,7 +20,9 @@ import pytest
 from vllm_torchtpu.distributed.kv_transfer import connector_options
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
     CONNECTOR_OPTIONS,
+    RaidenOffloadingOptions,
     RaidenTransferOptions,
+    option_names,
     read_options,
 )
 
@@ -36,6 +38,14 @@ def test_set_options_are_read():
         RaidenTransferOptions,
         {"async_complete": True, "async_register": True, "late_poll": True},
     ) == RaidenTransferOptions(async_complete=True, async_register=True, late_poll=True)
+    assert read_options(
+        RaidenOffloadingOptions,
+        {"host_tier_recency": True, "max_async_loads": 16, "cpu_bytes_to_use": 1},
+    ) == RaidenOffloadingOptions(host_tier_recency=True, max_async_loads=16)
+    # 0 is a valid non-negative integer (no cap), not a refused value.
+    assert read_options(
+        RaidenOffloadingOptions, {"max_async_loads": 0}
+    ) == RaidenOffloadingOptions(max_async_loads=0)
 
 
 @pytest.mark.parametrize("option", ["async_complete", "async_register", "late_poll"])
@@ -43,6 +53,29 @@ def test_set_options_are_read():
 def test_a_bool_option_must_be_true_or_false(option, value):
     with pytest.raises(ValueError, match=rf"'{option}'\] must be true or false"):
         read_options(RaidenTransferOptions, {option: value})
+
+
+@pytest.mark.parametrize("value", ["16", True, -1, 1.5, None])
+def test_an_int_option_must_be_a_non_negative_integer(value):
+    with pytest.raises(ValueError, match="must be a non-negative integer"):
+        read_options(RaidenOffloadingOptions, {"max_async_loads": value})
+
+
+@pytest.mark.parametrize(
+    ("options_cls", "key", "owner"),
+    [
+        (RaidenOffloadingOptions, "late_poll", "TPURaidenConnector"),
+        (RaidenTransferOptions, "host_tier_recency", "TPURaidenOffloadingConnector"),
+    ],
+)
+def test_another_connectors_option_is_refused(options_cls, key, owner):
+    with pytest.raises(ValueError, match=f"options of {owner}"):
+        read_options(options_cls, {key: True})
+
+
+def test_no_option_name_belongs_to_two_connectors():
+    names = [name for cls in CONNECTOR_OPTIONS.values() for name in option_names(cls)]
+    assert len(names) == len(set(names))
 
 
 @pytest.fixture

@@ -54,9 +54,27 @@ class RaidenTransferOptions:
     late_poll: bool = False
 
 
+@dataclasses.dataclass(frozen=True)
+class RaidenOffloadingOptions:
+    """``TPURaidenOffloadingConnector``'s options.
+
+    Attributes:
+        host_tier_recency: The scheduler refreshes a request's host-tier keys
+            on every lookup and store, offers FullAttention chunks for
+            storing from chunk 0 again, and launches fence-acknowledged
+            stores largest first.
+        max_async_loads: Host-tier loads in flight before a request with a
+            host-tier hit is deferred to a later step; 0 is no cap.
+    """
+
+    host_tier_recency: bool = False
+    max_async_loads: int = 0
+
+
 # The options of each connector, by the class name --kv-transfer-config gives.
 CONNECTOR_OPTIONS: dict[str, type] = {
     "TPURaidenConnector": RaidenTransferOptions,
+    "TPURaidenOffloadingConnector": RaidenOffloadingOptions,
 }
 
 

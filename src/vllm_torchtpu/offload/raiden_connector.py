@@ -51,7 +51,7 @@ from __future__ import annotations
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import torch
 from vllm.config import VllmConfig
@@ -67,6 +67,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
     OffloadingConnectorMetadata,
     OffloadingWorkerMetadata,
+    TransferJob,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
     OffloadingConnectorScheduler,
@@ -87,8 +88,13 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
 )
 from vllm.v1.outputs import KVConnectorOutput
+from vllm.v1.request import Request
 
 from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.distributed.kv_transfer.connector_options import (
+    RaidenOffloadingOptions,
+    read_options,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.raiden_store import (
     AdmissionOp,
@@ -202,12 +208,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     via RaidenOffloadingManager.
     """
 
+    # Option host_tier_recency (RaidenOffloadingOptions); off unless configured.
+    _host_tier_recency: bool = False
+
     def __init__(
         self,
         spec: TPURaidenStoreOffloadingSpec,
         vllm_config: VllmConfig,
         kv_cache_config: KVCacheConfig,
     ):
+        # Before super().__init__, whose spec.get_manager() builds the store
+        # and blocks until every worker registers: a bad option fails first.
+        options = read_options(RaidenOffloadingOptions, spec.extra_config)
         super().__init__(spec, vllm_config, kv_cache_config)
         if self.config.sync_load_budget_bytes:
             raise ValueError(
@@ -217,6 +229,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._max_async_loads = options.max_async_loads
+        self._host_tier_recency = options.host_tier_recency
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -308,9 +322,177 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    def get_num_new_matched_tokens(
+        self,
+        request: Request,
+        num_computed_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> tuple[int | None, bool]:
+        max_loads = self._max_async_loads
+        # A request that skips the prefix cache loads nothing, and vLLM
+        # admits it with no external tokens whatever this hook answers: the
+        # cap leaves it to upstream's hook, which answers 0 and resets its
+        # lookup state.
+        if max_loads > 0 and not request.skip_reading_prefix_cache:
+            active_loads = sum(1 for js in self._jobs.values() if not js.is_store)
+            if active_loads >= max_loads:
+                # vLLM's add_request registered the request (on_new_request),
+                # as upstream's hook below relies on.
+                req_status = self._req_status[request.request_id]
+                if not req_status.transfer_jobs:
+                    req_status.update_offload_keys()
+                    self._acquire_step()
+                    probe_hit = self._quiet_lookup(
+                        req_status, num_computed_tokens, max_num_new_tokens
+                    )
+                    if probe_hit is None or probe_hit > 0:
+                        return None, False
+        num_hit_tokens, load_async = super().get_num_new_matched_tokens(
+            request, num_computed_tokens, max_num_new_tokens
+        )
+        if not self._host_tier_recency:
+            return num_hit_tokens, load_async
+        req_status = self._req_status.get(request.request_id)
+        if req_status is not None and not req_status.transfer_jobs:
+            if not num_hit_tokens:
+                # Nothing loads, so _touch must not refresh the partial tail
+                # an earlier lookup found. Upstream's _lookup clears it, but a
+                # lookup the hook skips (skip_reading_prefix_cache, or main's
+                # fine-prefix wrapper on a local hit inside a chunk) does not.
+                req_status.partial_tail_boundary = None
+            # Upstream leaves cache recency to the manager, and the Raiden
+            # store learns it only through touch: refresh this request's keys
+            # on every lookup that ran (one deferred for in-flight transfers
+            # did not).
+            self._touch(req_status)
+        return num_hit_tokens, load_async
+
+    def update_state_after_alloc(
+        self, request: Request, blocks: Any, num_external_tokens: int
+    ) -> None:
+        super().update_state_after_alloc(request, blocks, num_external_tokens)
+        if not self._host_tier_recency:
+            return
+        req_status = self._req_status.get(request.request_id)
+        if req_status is not None:
+            if num_external_tokens == 0:
+                # The request loads nothing, so _touch must not keep
+                # refreshing a partial tail its lookup found; upstream clears
+                # it only in _lookup and after a load.
+                req_status.partial_tail_boundary = None
+            for group_config, group_state in zip(
+                self.config.kv_group_configs, req_status.group_states
+            ):
+                if group_config.sliding_window_size_in_chunks is None:
+                    # Keep next_stored_chunk_idx = 0 for FullAttention so
+                    # _build_store_jobs lets prepare_store probe 0..num_chunks
+                    # (skipping resident HOST/HOST_AND_HBM blocks in memory and
+                    # re-storing any HBM-resident prefix chunks displaced from
+                    # the host LRU).
+                    group_state.next_stored_chunk_idx = 0
+
+    def _build_store_jobs(
+        self, scheduler_output: SchedulerOutput
+    ) -> dict[int, TransferJob]:
+        store_jobs = super()._build_store_jobs(scheduler_output)
+        if not self._host_tier_recency:
+            return store_jobs
+        # Every request that offloads this step refreshes its keys, as each
+        # lookup does in get_num_new_matched_tokens.
+        for req_id in dict.fromkeys(job.req_id for job in store_jobs.values()):
+            req_status = self._req_status.get(req_id)
+            if req_status is not None:
+                self._touch(req_status)
+        return store_jobs
+
+    def _touch(self, req_status: Any) -> None:
+        """Refreshes the Raiden host LRU for one request's offloaded keys.
+
+        Keys touched later end nearer the MRU end, so the order below decides
+        what an active conversation loses first under host pressure.
+        """
+        local_tokens = req_status.num_locally_computed_tokens
+        shared_boundary = int(getattr(req_status.req, "shared_prefix_boundary", 0) or 0)
+        # 1. Touch ALL FullAttention chunks in reverse order (tail -> chunk_0)
+        #    so the entire active conversation stays ahead of inactive
+        #    conversations AND chunk_0 (the prefix root) is the most recently
+        #    used entry and can never be evicted before the tail.
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            if group_config.sliding_window_size_in_chunks is not None:
+                continue
+            if group_state.offload_keys:
+                self.manager.touch(
+                    list(reversed(group_state.offload_keys)),
+                    req_status.req_context,
+                )
+
+        # 2. Touch Mamba / sliding-window boundary chunks AFTER FullAttention so
+        #    active recurrent boundary states stay at the MRU head of the host cache.
+        for group_config, group_state in zip(
+            self.config.kv_group_configs, req_status.group_states
+        ):
+            if group_config.sliding_window_size_in_chunks is None:
+                continue
+            chunks_to_skip = max(
+                0,
+                group_state.num_hit_chunks - group_config.sliding_window_size_in_chunks,
+            )
+            keys_to_touch = list(group_state.offload_keys[chunks_to_skip:])
+            if shared_boundary >= group_config.tokens_per_chunk:
+                fork_idx = (shared_boundary // group_config.tokens_per_chunk) - 1
+                if 0 <= fork_idx < chunks_to_skip and fork_idx < len(
+                    group_state.offload_keys
+                ):
+                    keys_to_touch.append(group_state.offload_keys[fork_idx])
+            if keys_to_touch:
+                self.manager.touch(keys_to_touch, req_status.req_context)
+
+        # 3. Touch partial-tail boundary keys LAST (both CPU-matched partial
+        #    tails and HBM-matched partial tails).
+        boundaries_to_touch: list[int] = []
+        if req_status.partial_tail_boundary is not None:
+            boundaries_to_touch.append(int(req_status.partial_tail_boundary))
+        if (
+            self.config.supports_partial_tail
+            and local_tokens > 0
+            and local_tokens % self._partial_tail_block_size != 0
+            and local_tokens % self.config.tokens_per_hash == 0
+            and local_tokens not in boundaries_to_touch
+        ):
+            boundaries_to_touch.append(local_tokens)
+        for boundary in boundaries_to_touch:
+            self._touch_partial_tail(req_status.req, req_status.req_context, boundary)
+
+    def _touch_partial_tail(
+        self, request: Request, req_context: Any, boundary: int
+    ) -> None:
+        """Refreshes the keys of the partial tail at ``boundary``: one per
+        group, at the token position upstream keys that group's partial tail
+        at in store, load and lookup (``_partial_tail_key_tokens``). Nothing
+        when the request has no block hash at a key's position yet."""
+        positions = [
+            (group, self._partial_tail_key_tokens(group, boundary))
+            for group in self.config.kv_group_configs
+        ]
+        if any(
+            tokens // self.config.tokens_per_hash - 1 >= len(request.block_hashes)
+            for _, tokens in positions
+        ):
+            return
+        self.manager.touch(
+            tuple(
+                self._make_boundary_key(request, group.group_idx, tokens, req_context)
+                for group, tokens in positions
+            ),
+            req_context,
+        )
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
+            ready_jobs: list[tuple[int, _ParkedStore]] = []
             for job_id, count in meta.fenced_jobs.items():
                 parked = self._fence_pending.get(job_id)
                 if parked is None:
@@ -320,10 +502,37 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 assert parked.acks <= self.config.num_workers
                 if parked.acks == self.config.num_workers:
                     del self._fence_pending[job_id]
-                    self._raiden_manager.submit_store_job(
-                        job_id, parked.keys, parked.device_block_ids
-                    )
+                    ready_jobs.append((job_id, parked))
+            if self._host_tier_recency:
+                ready_jobs.sort(key=lambda item: (-len(item[1].keys), item[0]))
+            for job_id, parked in ready_jobs:
+                self._raiden_manager.submit_store_job(
+                    job_id, parked.keys, parked.device_block_ids
+                )
         super().update_connector_output(connector_output)
+
+    def _quiet_lookup(
+        self,
+        req_status: Any,
+        base_tokens: int,
+        max_num_new_tokens: int | None = None,
+    ) -> int | None:
+        """Probe ``self._lookup(req_status, max_num_new_tokens)`` starting
+        from ``base_tokens``. The cap passes the hook's ``max_num_new_tokens``
+        (upstream's ``_max_loadable_tokens``), so a request that can load
+        nothing is not deferred. The lookup state the probe moves (the locally
+        computed tokens and the partial-tail boundary) is restored afterwards,
+        also on an error. The events tracker sees what upstream's lookup
+        records: its ``record_lookup`` and ``record_partial_lookup`` emit no
+        event and keep one payload per offload key."""
+        orig_local = req_status.num_locally_computed_tokens
+        orig_boundary = req_status.partial_tail_boundary
+        req_status.num_locally_computed_tokens = base_tokens
+        try:
+            return self._lookup(req_status, max_num_new_tokens)
+        finally:
+            req_status.num_locally_computed_tokens = orig_local
+            req_status.partial_tail_boundary = orig_boundary
 
 
 class TPURaidenOffloadingConnector(OffloadingConnector):
