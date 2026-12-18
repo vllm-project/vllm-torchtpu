@@ -10440,13 +10440,8 @@ class TPUModelRunner(GPUModelRunner):
         # fixed-shape H2D copy per tensor to keep decode shape-stable.
         padded_num_reqs = logits.shape[0]
         num_active_reqs = cur_end_idx - cur_start_idx
-        temps_cpu = torch.ones(padded_num_reqs, dtype=temp_dtype or logits.dtype)
         top_k_cpu = torch.zeros(padded_num_reqs, dtype=torch.int32)
         top_p_cpu = torch.ones(padded_num_reqs, dtype=torch.float32)
-
-        temps_cpu[:num_active_reqs].copy_(
-            self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
-        )
         active_top_k = self.input_batch.top_k_cpu_tensor[cur_start_idx:cur_end_idx]
         top_k_cpu[:num_active_reqs].copy_(
             torch.where(
@@ -10460,10 +10455,27 @@ class TPUModelRunner(GPUModelRunner):
         )
 
         return (
-            temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
+            self._build_padded_temperatures(
+                cur_start_idx, cur_end_idx, logits, temp_dtype=temp_dtype
+            ),
             top_k_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
             top_p_cpu.unsqueeze(1).to(logits.device, non_blocking=True),
         )
+
+    def _build_padded_temperatures(
+        self,
+        cur_start_idx: int,
+        cur_end_idx: int,
+        logits: torch.Tensor,
+        *,
+        temp_dtype: torch.dtype | None = None,
+    ) -> torch.Tensor:
+        """The temperatures of `_build_padded_sampling_params`, alone."""
+        temps_cpu = torch.ones(logits.shape[0], dtype=temp_dtype or logits.dtype)
+        temps_cpu[: cur_end_idx - cur_start_idx].copy_(
+            self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
+        )
+        return temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
 
     def _topk_candidate_blocks(self) -> int:
         """`topk_candidate_blocks` for TPU_SAMPLER_TOPK_CANDIDATES and this
@@ -10621,12 +10633,6 @@ class TPUModelRunner(GPUModelRunner):
     ) -> torch.Tensor:
         assert self._distributed_sampling_owner is not None
         distributed_sampling.log_step_path(mode, self.input_batch.req_ids)
-        temperatures, top_k, top_p = self._build_padded_sampling_params(
-            cur_start_idx,
-            cur_end_idx,
-            sample_hidden_states,
-            temp_dtype=torch.float32,
-        )
         tp_size, shard_vocab = distributed_sampling.head_tp_and_shard_vocab(
             self._distributed_sampling_owner
         )
@@ -10643,6 +10649,23 @@ class TPUModelRunner(GPUModelRunner):
                 generator=sampling_generator,
             )
 
+        if mode is modes.PURE_TEMP:
+            # Reads no top-k / top-p: stage and upload the temperatures alone.
+            temperatures = self._build_padded_temperatures(
+                cur_start_idx,
+                cur_end_idx,
+                sample_hidden_states,
+                temp_dtype=torch.float32,
+            )
+            return self.sample_distributed_pure_temp(
+                sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
+            )
+        temperatures, top_k, top_p = self._build_padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            sample_hidden_states,
+            temp_dtype=torch.float32,
+        )
         if mode is modes.TOPK_TOPP:
             return self.sample_distributed_topk_topp(
                 sample_hidden_states,
@@ -10650,10 +10673,6 @@ class TPUModelRunner(GPUModelRunner):
                 top_k,
                 top_p,
                 _draw_u(modes.TOPK_TOPP),
-            )
-        if mode is modes.PURE_TEMP:
-            return self.sample_distributed_pure_temp(
-                sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
             )
         topk_tokens = self.sample_distributed_topk_topp(
             sample_hidden_states,
