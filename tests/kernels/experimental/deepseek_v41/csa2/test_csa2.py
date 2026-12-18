@@ -513,22 +513,34 @@ def test_compress_ratio_zero_validation():
     swa_kwargs = {
         k: v for k, v in kwargs.items() if k not in ("main_lengths", "compress_ratio")
     }
+    empty_args = (
+        args[0][:0],
+        args[3],
+        jnp.zeros_like(args[4]),
+        args[5][:0],
+        args[6],
+        args[7][:0],
+    )
     with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
         with pytest.raises(ValueError, match="compress_ratio"):
-            csa2(*args, **{**kwargs, "compress_ratio": 0})
-        empty_out = csa2(
-            args[0][:0],
-            None,
-            None,
-            args[3],
-            jnp.zeros_like(args[4]),
-            args[5][:0],
-            args[6],
-            args[7][:0],
-            compress_ratio=0,
-            **swa_kwargs,
-        )
-    assert empty_out.shape == (0, 8, 512)
+            jax.make_jaxpr(lambda *x: csa2(*x, **{**kwargs, "compress_ratio": 0}))(
+                *args
+            )
+        traced = jax.make_jaxpr(
+            lambda q, swa, starts, pos, sink, rope: csa2(
+                q,
+                None,
+                None,
+                swa,
+                starts,
+                pos,
+                sink,
+                rope,
+                compress_ratio=0,
+                **swa_kwargs,
+            )
+        )(*empty_args)
+    assert traced.out_avals[0].shape == (0, 8, 512)
 
 
 def test_csa2_rejects_non_tpu7x_device():

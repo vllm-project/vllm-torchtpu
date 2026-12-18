@@ -435,9 +435,12 @@ def test_publish_shared_word_pool(sparsecore_device, banked, shift, adjacent):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("fusion_mode", ["auto", "off"])
 @pytest.mark.parametrize("tokens", sorted(prep.SWA_PACK_TOKENS))
-def test_publish_word_pool_fused_pack_tpu(sparsecore_device, monkeypatch, tokens):
-    """Exercise the fused swa_word_pool_pack Mosaic path on hardware."""
+def test_publish_word_pool_fused_pack_tpu(
+    sparsecore_device, monkeypatch, tokens, fusion_mode
+):
+    """Exercise write_swa_word_pool's fused pack and static fusion_mode on hardware."""
     if problem := prep.tpu_version_problem():
         pytest.skip(f"Fused swa_pack requires measured TPU version: {problem}")
     page_size, rows = 64, 16384
@@ -464,8 +467,9 @@ def test_publish_word_pool_fused_pack_tpu(sparsecore_device, monkeypatch, tokens
         jnp.asarray(records),
         jnp.asarray(values),
         page_size=page_size,
+        fusion_mode=fusion_mode,
     )
-    assert admitted == [True]
+    assert admitted == [fusion_mode == "auto"]
     np.testing.assert_array_equal(np.asarray(updated), expected)
 
 
@@ -632,6 +636,7 @@ def _offset_inputs(ragged):
 def test_offset_attention_requires_matching_owners():
     inputs, random = _offset_inputs(False)
     q = random((96, 8, 512))
+    kv_out = jnp.zeros((96, 512, 128), jnp.int32)
     mesh = jax.sharding.AbstractMesh(
         (1,),
         ("core",),
@@ -639,26 +644,32 @@ def test_offset_attention_requires_matching_owners():
     )
     with jax.sharding.use_abstract_mesh(mesh):
         with pytest.raises(ValueError, match="require out and kv_out"):
-            csa2(q, **inputs, query_offset=24)
+            jax.make_jaxpr(lambda q_, d: csa2(q_, **d, query_offset=24))(q, inputs)
         with pytest.raises(ValueError, match="together"):
-            csa2(q, **inputs, query_offset=24, out=q)
+            jax.make_jaxpr(lambda q_, d: csa2(q_, **d, query_offset=24, out=q_))(
+                q, inputs
+            )
         with pytest.raises(ValueError, match="excludes"):
-            csa2(
-                q,
-                **inputs,
-                query_offset=24,
-                out=q,
-                kv_out=jnp.zeros((96, 512, 128), jnp.int32),
-                new_owners=True,
-            )
+            jax.make_jaxpr(
+                lambda q_, d, kv_: csa2(
+                    q_,
+                    **d,
+                    query_offset=24,
+                    out=q_,
+                    kv_out=kv_,
+                    new_owners=True,
+                )
+            )(q, inputs, kv_out)
         with pytest.raises(ValueError, match="within q"):
-            csa2(
-                q,
-                **inputs,
-                query_offset=60,
-                out=q,
-                kv_out=jnp.zeros((96, 512, 128), jnp.int32),
-            )
+            jax.make_jaxpr(
+                lambda q_, d, kv_: csa2(
+                    q_,
+                    **d,
+                    query_offset=60,
+                    out=q_,
+                    kv_out=kv_,
+                )
+            )(q, inputs, kv_out)
 
 
 @pytest.mark.tpu_test
