@@ -100,6 +100,8 @@ _CASES = [
     # DP4 + TP2 (n_kq=8, n_v=32, W=1 and W=4).
     ("dp4tp2_c64_b8", 8, 32, 8, 32, 1, F32, (2, 8)),
     ("dp4tp2_c64_b32", 8, 32, 32, 32, 1, F32, (4, 32)),
+    # 16 sequences: the VMEM fit (4) is above main's target (2) here.
+    ("dp4tp2_c16_b16", 8, 32, 16, 16, 1, F32, (4, 16)),
     ("dp4tp2_c64_b2048", 8, 32, 2048, 32, 1, F32, (4, 128)),
     ("dp4tp2_mtp3_c16_b64_f32", 8, 32, 64, 16, 4, F32, (1, 64)),
     ("dp4tp2_mtp3_c32_b128_bf16", 8, 32, 128, 32, 4, BF16, (2, 128)),
@@ -117,6 +119,26 @@ _CASES = [
 )
 def test_qwen3_5_397b_tile_selection(n_kq, n_v, b, n, w, state_dtype, expected):
     assert _tiles(n_kq, n_v, b, n, w, state_dtype) == expected
+
+
+@pytest.mark.parametrize(
+    ("num_seqs", "n_v", "target", "main_target"),
+    [
+        (64, 32, 8, 4),
+        (16, 32, 4, 2),
+        (6, 8, 4, 2),
+        (8, 64, 2, 1),
+        # No sequence: one, with or without the guard (sqrt(0) maps to 1).
+        (0, 8, 1, 1),
+        # Below zero only the guard keeps the square root defined.
+        (-1, 8, 1, 1),
+    ],
+)
+def test_the_tiler_target_is_not_mains(num_seqs, n_v, target, main_target):
+    """At these sequence and value-head counts the step-model target and
+    main's target differ, so a tiler that fell back to main's would fail."""
+    assert tiling.decode_tile_target(num_seqs, n_v) == target
+    assert tiling.main_decode_tile_target(num_seqs, n_v) == main_target
 
 
 def test_w1_decode_tiles_count_an_input_and_an_output_state_slot():
@@ -142,6 +164,14 @@ def test_a_caller_chunk_is_capped_at_the_vmem_fit():
         (dict(default_tile=8, dyn_tile=None, num_spec_tokens=0, spec_tile_cap=2), 2),
         # Verify windows without the tiler: the token-count heuristic.
         (dict(default_tile=8, dyn_tile=None, num_spec_tokens=3), 4),
+        # ... at each token-count boundary of token_count_verify_tile.
+        (dict(default_tile=8, dyn_tile=None, num_spec_tokens=3, batch_size=8), 1),
+        (dict(default_tile=8, dyn_tile=None, num_spec_tokens=3, batch_size=9), 2),
+        (dict(default_tile=8, dyn_tile=None, num_spec_tokens=3, batch_size=32), 2),
+        (dict(default_tile=8, dyn_tile=None, num_spec_tokens=3, batch_size=33), 4),
+        # Without verify windows the tiler's pick has its own VMEM fit and
+        # skips the window cap.
+        (dict(default_tile=4, dyn_tile=2, num_spec_tokens=0, spec_tile_cap=1), 2),
         # The tiler's pick replaces the heuristic and is capped for windows.
         (dict(default_tile=4, dyn_tile=16, num_spec_tokens=3, spec_tile_cap=8), 8),
         # An explicit override wins, capped at the sequence count.
@@ -203,6 +233,13 @@ def test_select_decode_tile_size(kwargs, expected):
     )
     args.update(kwargs)
     assert tiling.select_decode_tile_size(**args) == expected
+
+
+@pytest.mark.parametrize(
+    ("batch_size", "tile"), [(1, 1), (8, 1), (9, 2), (32, 2), (33, 4), (160, 4)]
+)
+def test_token_count_verify_tile(batch_size, tile):
+    assert tiling.token_count_verify_tile(batch_size) == tile
 
 
 def _call_kernels(
@@ -304,6 +341,29 @@ def test_decode_tile_per_call(
         state,
         decode_tile_override=override,
     ) == (f"batched_{batched}", f"per_seq_b1_{mixed}")
+
+
+def test_a_dynamic_w1_decode_is_not_capped_by_the_window_cap(monkeypatch):
+    """16 one-token decodes at the TP1 shape with an f32 state: the window
+    cap allows one sequence, the tiler's pick (under its own VMEM fit) is 2,
+    and without verify windows the pick stands."""
+    n_kq, n_v = 16, 64
+    cap = tiling.spec_window_tile_cap(
+        window=1,
+        n_v=n_v,
+        d_k=D_K,
+        d_v=D_V,
+        kernel_size=KERNEL_SIZE,
+        dim=2 * n_kq * D_K + n_v * D_V,
+        aligned_num_v_heads=128,
+        num_buffers=2,
+        vmem_budget=config.GDNConfig.get_vmem_limit_bytes(1),
+        rec_state_bytes=4,
+        act_out_bytes=2,
+    )
+    assert cap == 1
+    monkeypatch.setattr(envs, "TPU_ENABLE_GDN_DYNAMIC_TILING", True)
+    assert _batched_tile(_call_kernels(n_kq, n_v, 1, 16, 16, F32)) == 2
 
 
 def _cfg(
@@ -566,6 +626,59 @@ def test_the_decode_tile_override_reaches_the_kernel():
     assert "_b1_c4_w4" in _decode_call_params(
         decode_tile_size=4, decode_tile_override=1
     )
+
+
+def test_a_read_offset_into_a_checkpoint_table_is_clipped_to_the_window(
+    monkeypatch,
+):
+    """With ckpt_indices, read offsets of -1 and 4 in a window of 4 read
+    checkpoints 0 and 3, the window's ends, rather than past the table."""
+    n_kq, n_v, window, num_seqs = 1, 2, 4, 2
+    dim = 2 * n_kq * D_K + n_v * D_V
+    num_tokens = num_seqs * window
+    ckpt_indices = jnp.array([[10, 11, 12, 13], [20, 21, 22, 23]], jnp.int32)
+    seen = {}
+
+    class _Stop(Exception):
+        pass
+
+    def recording(**kwargs):
+        seen.update(kwargs)
+        raise _Stop
+
+    monkeypatch.setattr(metadata, "compute_batched_seq_metadata", recording)
+    with pytest.raises(_Stop):
+        wrapper.fused_conv1d_gdn.__wrapped__(
+            qkv=jnp.zeros((num_tokens, dim), jnp.bfloat16),
+            b=jnp.zeros((num_tokens, n_v), jnp.bfloat16),
+            a=jnp.zeros((num_tokens, n_v), jnp.bfloat16),
+            states=(
+                jnp.zeros((32, KERNEL_SIZE - 1, dim)),
+                jnp.zeros((32, n_v, D_K, D_V)),
+            ),
+            conv_weight=jnp.zeros((dim, 1, KERNEL_SIZE), jnp.bfloat16),
+            conv_bias=None,
+            a_log=jnp.zeros((n_v,), F32),
+            dt_bias=jnp.zeros((n_v,), F32),
+            query_start_loc=jnp.arange(num_seqs + 1, dtype=jnp.int32) * window,
+            state_indices=jnp.array([10, 20], jnp.int32),
+            distribution=jnp.array([num_seqs] * 3, jnp.int32),
+            seq_lens=jnp.full((num_seqs,), 20, jnp.int32),
+            read_offsets=jnp.array([-1, 4], jnp.int32),
+            ckpt_indices=ckpt_indices,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=D_K,
+            d_v=D_V,
+            kernel_size=KERNEL_SIZE,
+            num_spec_tokens=window - 1,
+            batched_only=True,
+        )
+    offsets = np.asarray(seen["read_offsets"])
+    np.testing.assert_array_equal(offsets, [0, 3])
+    np.testing.assert_array_equal(seen["ckpt_indices"], ckpt_indices)
+    blocks = np.asarray(ckpt_indices)[np.arange(num_seqs), offsets]
+    np.testing.assert_array_equal(blocks, [10, 23])
 
 
 @pytest.mark.parametrize(
