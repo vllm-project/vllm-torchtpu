@@ -22,6 +22,7 @@ from unittest import mock
 import pytest
 from transformers import Qwen4ExpConfig
 from vllm.config import ModelConfig
+from vllm.config import engram as vllm_engram
 from vllm.model_executor.model_loader import utils as loader_utils
 from vllm.model_executor.models import ModelRegistry
 from vllm.model_executor.models.config import MODELS_CONFIG_MAP
@@ -29,6 +30,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 import vllm_torchtpu.models.qwen4_exp.experimental as pkg
 from tests.models.test_model_directories import _check_import_free
 from vllm_torchtpu import model_features, models
+from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
     DEFAULT_PROFILE,
@@ -105,11 +107,13 @@ def test_serves_only_the_tiers_architecture_with_a_model_plan(additional, served
 
 @pytest.fixture
 def _registries():
+    # The tier's config hook writes its name into vLLM's n-gram layer table.
     with (
         mock.patch.dict(ModelRegistry.models),
         mock.patch.dict(MODELS_CONFIG_MAP),
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
+        mock.patch.dict(vllm_engram._NGRAM_LAYER_FIELDS),
     ):
         register_models()
         pkg.register()
@@ -135,6 +139,8 @@ def test_tier_architecture_serves_the_tiers_model():
     )
 
     assert ModelRegistry.models[_ARCH].load_model_cls() is Qwen4ExpForCausalLM
+    # Block size, the unified pool and PCP read the GDN layout by name.
+    assert _ARCH in POOLED_GDN_ARCHITECTURES
 
 
 @pytest.mark.usefixtures("_registries")
@@ -270,22 +276,18 @@ def test_get_model_cls_gives_each_architecture_its_class_in_one_process(checkpoi
 @pytest.mark.usefixtures("_registries")
 def test_the_tier_gets_cores_engram_config(checkpoint):
     """vLLM resolves engram_config by architecture name after the config
-    hooks; the tier's name gets the same config as core's."""
-    from vllm.config import CacheConfig, DeviceConfig, VllmConfig
-    from vllm.config import engram as vllm_engram
+    hooks; the tier's name gets the same config as core's. Prefix caching
+    stays on, so the platform's GDN pool layout check runs for both."""
+    from vllm.config import DeviceConfig, VllmConfig
 
     def engram_config(tier: bool, additional: dict):
         return VllmConfig(
             model_config=_model_config(checkpoint, tier),
             device_config=DeviceConfig(device="cpu"),
-            # Off: the platform's prefix caching check reads the GDN pool
-            # layout by architecture name; only engram_config is compared.
-            cache_config=CacheConfig(enable_prefix_caching=False),
             additional_config=additional,
         ).engram_config
 
     with (
-        mock.patch.dict(vllm_engram._NGRAM_LAYER_FIELDS),
         mock.patch(f"{_EXP}.config.TPUQwen4ExpConfig.verify_and_update_config"),
         mock.patch(
             "vllm_torchtpu.models.qwen4_exp.config.TPUQwen4ExpConfig."
