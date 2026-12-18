@@ -161,6 +161,42 @@ class DSparkProposer(DFlashProposer):
                     d2t.shape[0], device=d2t.device, dtype=torch.int64
                 ) + d2t.to(torch.int64)
 
+    def _sample_greedy_from_hidden(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        """Sequential greedy Markov sampling from backbone hidden states."""
+        assert self.draft_model is not None
+        padded_num_reqs = hidden.shape[0] // block_size
+        valid_hidden = hidden[: padded_num_reqs * block_size]
+
+        if self._decode_samples is not None:
+            tokens = self._decode_samples(valid_hidden, input_ids, block_size)
+            if tokens is not None:
+                return tokens
+
+        # Draft-vocab logits for every slot; the Markov bias is added in
+        # draft space and ids are remapped to target vocab after argmax.
+        logits = self.draft_model.compute_draft_logits(valid_hidden)
+        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
+
+        ids_3d = input_ids[: padded_num_reqs * block_size].view(
+            padded_num_reqs, block_size
+        )
+        prev = ids_3d[:, 0]
+        draft_tokens = []
+        sample_start = 0 if self.sample_from_anchor else 1
+        for i in range(sample_start, block_size):
+            bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
+            step = self.draft_model.map_draft_to_target(
+                (logits_3d[:, i] + bias).argmax(dim=-1)
+            )
+            draft_tokens.append(step)
+            prev = step
+        return torch.stack(draft_tokens, dim=1)
+
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
     def _dflash_forward_and_sample(
         self,
@@ -182,60 +218,55 @@ class DSparkProposer(DFlashProposer):
             input_ids=input_ids,
             positions=positions,
         )
-
-        padded_num_reqs = hidden.shape[0] // block_size
-        valid_hidden = hidden[: padded_num_reqs * block_size]
-
-        if self._decode_samples is not None:
-            tokens = self._decode_samples(valid_hidden, input_ids, block_size)
-            if tokens is not None:
-                return tokens, hidden
-
-        # Draft-vocab logits for every slot; the Markov bias is added in
-        # draft space and ids are remapped to target vocab after argmax.
-        logits = self.draft_model.compute_draft_logits(valid_hidden)
-        logits_3d = logits.view(padded_num_reqs, block_size, logits.shape[-1])
-
-        ids_3d = input_ids[: padded_num_reqs * block_size].view(
-            padded_num_reqs, block_size
-        )
-        prev = ids_3d[:, 0]
-        draft_tokens = []
-        sample_start = 0 if self.sample_from_anchor else 1
-        for i in range(sample_start, block_size):
-            bias = self.draft_model.markov_bias(self.draft_model.markov_embed(prev))
-            step = self.draft_model.map_draft_to_target(
-                (logits_3d[:, i] + bias).argmax(dim=-1)
-            )
-            draft_tokens.append(step)
-            prev = step
-        draft_tokens_chunk = torch.stack(draft_tokens, dim=1)
-
-        return draft_tokens_chunk, hidden
+        return self._sample_greedy_from_hidden(hidden, input_ids, block_size), hidden
 
     @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-    def _dspark_forward_and_sample_probabilistic(
+    def _dspark_backbone_forward(
         self,
         input_ids: torch.Tensor,
         positions: torch.Tensor,
+    ) -> torch.Tensor:
+        """Compiled draft backbone shared across EP-DP ranks in probabilistic mode.
+
+        All cross-DP collectives (e.g. MoE EP all-to-all) live inside
+        `self.draft_model.model`. Sharing this compiled backbone across idle
+        (`_dp_dummy_forward`), greedy, and probabilistic ranks keeps EP-DP
+        lockstep collectives identical while each rank runs its local head.
+        """
+        assert self.draft_model is not None
+        return self.draft_model.model(
+            input_ids=input_ids,
+            positions=positions,
+        )
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _dspark_sample_greedy(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
+        block_size: int,
+    ) -> torch.Tensor:
+        """Compiled greedy Markov head run after `_dspark_backbone_forward`."""
+        return self._sample_greedy_from_hidden(hidden, input_ids, block_size)
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def _dspark_sample_probabilistic(
+        self,
+        hidden: torch.Tensor,
+        input_ids: torch.Tensor,
         block_size: int,
         temperatures: torch.Tensor,
         draft_u: torch.Tensor,
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """Backbone forward + sequential Gumbel-max Markov sampling, in-graph.
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compiled sequential Gumbel-max Markov head for probabilistic drafting.
 
-        Returns `(draft_tokens, draft_logits, hidden)` where `draft_logits` are
+        Returns `(draft_tokens, draft_logits)` where `draft_logits` are
         pre-temperature target-vocabulary logits of shape
         `[padded_num_reqs, K, target_vocab_size]` in `temperatures.dtype` so
         rejection sampling recovers `q = softmax(logits / T)` from the same
         cached logits.
         """
         assert self.draft_model is not None
-        hidden = self.draft_model.model(
-            input_ids=input_ids,
-            positions=positions,
-        )
-
         padded_num_reqs = hidden.shape[0] // block_size
         valid_hidden = hidden[: padded_num_reqs * block_size]
         logits = self.draft_model.compute_draft_logits(valid_hidden)
@@ -292,7 +323,6 @@ class DSparkProposer(DFlashProposer):
         return (
             torch.stack(draft_tokens, dim=1),
             torch.stack(draft_logits_steps, dim=1),
-            hidden,
         )
 
     @torch.no_grad()
@@ -307,6 +337,34 @@ class DSparkProposer(DFlashProposer):
             return
         self._propose_probabilistic = not bool(self.runner.input_batch.all_greedy)
 
+    def _dummy_draft_forward(
+        self,
+        num_tokens: int,
+        use_max_model_len: bool,
+        sync: bool,
+    ) -> None:
+        if not self._probabilistic:
+            super()._dummy_draft_forward(num_tokens, use_max_model_len, sync)
+            return
+        runner = self.runner
+        input_ids, positions, query_start_loc, per_layer_attn_metadata = (
+            self._prepare_dummy_draft_forward(num_tokens, use_max_model_len)
+        )
+        with (
+            set_forward_context(
+                per_layer_attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
+            token_padding.mark_stage_padding(query_start_loc, num_tokens)
+            hidden = self._dspark_backbone_forward(input_ids, positions)
+            synchronize_tensors(hidden, wait=sync)
+
     def _run_draft_chunk(
         self,
         chunk: DraftChunkInputs,
@@ -314,18 +372,21 @@ class DSparkProposer(DFlashProposer):
         positions: torch.Tensor,
         block_size: int,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
-        if not self._propose_probabilistic:
+        if not self._probabilistic:
             return super()._run_draft_chunk(chunk, input_ids, positions, block_size)
+        hidden = self._dspark_backbone_forward(input_ids, positions)
+        if not self._propose_probabilistic:
+            return self._dspark_sample_greedy(hidden, input_ids, block_size), None
         runner = self.runner
         padded_num_reqs = input_ids.shape[0] // block_size
         # Match TPUModelRunner._build_padded_sampling_params temperature dtype.
-        temps_cpu = torch.ones(padded_num_reqs, dtype=runner._hidden_states_dtype)
-        temps_cpu[: chunk.num_reqs].copy_(
+        temps_cpu = torch.ones((padded_num_reqs, 1), dtype=runner._hidden_states_dtype)
+        temps_cpu[: chunk.num_reqs, 0].copy_(
             runner.input_batch.temperature_cpu_tensor[
                 chunk.start_index : chunk.start_index + chunk.num_reqs
             ]
         )
-        temperatures = stage_h2d_upload(runner, temps_cpu).unsqueeze(1)
+        temperatures = stage_h2d_upload(runner, temps_cpu)
         k = self.speculative_config.num_speculative_tokens
         draft_u = torch.rand(
             (padded_num_reqs, k, runner.vocab_size),
@@ -333,8 +394,8 @@ class DSparkProposer(DFlashProposer):
             device=runner.device,
             generator=runner._get_sampling_generator(),
         )
-        tokens, draft_logits, _ = self._dspark_forward_and_sample_probabilistic(
-            input_ids, positions, block_size, temperatures, draft_u
+        tokens, draft_logits = self._dspark_sample_probabilistic(
+            hidden, input_ids, block_size, temperatures, draft_u
         )
         return tokens, draft_logits
 
@@ -363,53 +424,50 @@ class DSparkProposer(DFlashProposer):
         runner = self.runner
         cache = runner._draft_logits_cache
         assert cache is not None
-        with runner._precompile_timed("dspark probabilistic drafter"):
+        block_size = self.block_size
+        k = self.speculative_config.num_speculative_tokens
+        with runner._precompile_timed("dspark probabilistic heads"):
             for num_tokens in self._draft_token_paddings():
-                draft_logits = self._dummy_probabilistic_draft_forward(
-                    num_tokens=num_tokens, use_max_model_len=True, sync=True
+                padded_num_reqs = num_tokens // block_size
+                input_ids, positions, query_start_loc, per_layer_attn_metadata = (
+                    self._prepare_dummy_draft_forward(
+                        num_tokens, use_max_model_len=True
+                    )
                 )
-                if runner.most_model_len is not None:
-                    self._dummy_probabilistic_draft_forward(
-                        num_tokens=num_tokens, use_max_model_len=False, sync=True
+                temperatures = torch.ones(
+                    (padded_num_reqs, 1),
+                    dtype=runner._hidden_states_dtype,
+                    device=runner.device,
+                )
+                draft_u = torch.rand(
+                    (padded_num_reqs, k, runner.vocab_size),
+                    dtype=torch.float32,
+                    device=runner.device,
+                    generator=runner._get_sampling_generator(),
+                )
+                with (
+                    set_forward_context(
+                        per_layer_attn_metadata,
+                        self.vllm_config,
+                        num_tokens=num_tokens,
+                        num_tokens_across_dp=runner._dp_num_tokens_across_dp(
+                            num_tokens
+                        ),
+                    ),
+                    set_vllm_model_wrapper_context(
+                        mesh=runner.mesh, vllm_config=self.vllm_config
+                    ),
+                ):
+                    token_padding.mark_stage_padding(query_start_loc, num_tokens)
+                    hidden = self._dspark_backbone_forward(input_ids, positions)
+                    greedy_tokens = self._dspark_sample_greedy(
+                        hidden, input_ids, block_size
+                    )
+                    prob_tokens, draft_logits = self._dspark_sample_probabilistic(
+                        hidden, input_ids, block_size, temperatures, draft_u
+                    )
+                    synchronize_tensors(
+                        (greedy_tokens, prob_tokens, draft_logits), wait=True
                     )
                 cache.precompile_write(draft_logits)
         cache.clear()
-
-    def _dummy_probabilistic_draft_forward(
-        self, num_tokens: int, use_max_model_len: bool, sync: bool
-    ) -> torch.Tensor:
-        runner = self.runner
-        block_size = self.block_size
-        padded_num_reqs = num_tokens // block_size
-        input_ids, positions, query_start_loc, per_layer_attn_metadata = (
-            self._prepare_dummy_draft_forward(num_tokens, use_max_model_len)
-        )
-        k = self.speculative_config.num_speculative_tokens
-        temperatures = torch.ones(
-            (padded_num_reqs, 1),
-            dtype=runner._hidden_states_dtype,
-            device=runner.device,
-        )
-        draft_u = torch.full(
-            (padded_num_reqs, k, runner.vocab_size),
-            0.5,
-            dtype=torch.float32,
-            device=runner.device,
-        )
-        with (
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
-            ),
-            set_vllm_model_wrapper_context(
-                mesh=runner.mesh, vllm_config=self.vllm_config
-            ),
-        ):
-            token_padding.mark_stage_padding(query_start_loc, num_tokens)
-            tokens, draft_logits, _ = self._dspark_forward_and_sample_probabilistic(
-                input_ids, positions, block_size, temperatures, draft_u
-            )
-            synchronize_tensors((tokens, draft_logits), wait=sync)
-        return draft_logits

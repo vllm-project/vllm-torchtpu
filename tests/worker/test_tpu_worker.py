@@ -319,6 +319,7 @@ def _ep_dp_worker(monkeypatch, dp_size, expert_parallel, local, peer):
     # determine_available_memory applies last returns the budget unchanged.
     worker.vllm_config = SimpleNamespace(
         kv_transfer_config=None,
+        speculative_config=None,
         model_config=SimpleNamespace(hf_config=SimpleNamespace(architectures=[])),
     )
     worker.devices = []

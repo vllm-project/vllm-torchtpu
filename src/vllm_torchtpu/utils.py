@@ -233,29 +233,19 @@ def estimate_kv_connector_hbm_reserve(vllm_config: Any) -> int:
     return int(estimator(vllm_config))
 
 
-def estimate_spec_decode_hbm_reserve(vllm_config: Any) -> int:
-    """Return HBM allocated after profiling by probabilistic speculative decode.
+MIN_NUM_SEQS = 8
 
-    Probabilistic DSpark keeps a persistent `[max_num_reqs * K + 2, vocab_size]`
-    draft-logits table across steps and allocates a per-step float32 Gumbel
-    noise tensor `[padded_reqs, K, vocab_size]`. Neither exists during
-    `profile_run()`, so reserve their combined bytes from the KV-cache budget.
-    """
-    spec = vllm_config.speculative_config
-    if (
-        spec is None
-        or spec.method != "dspark"
-        or spec.draft_sample_method != "probabilistic"
-    ):
-        return 0
-    max_num_reqs = int(vllm_config.scheduler_config.max_num_seqs)
-    k = int(spec.num_speculative_tokens)
-    vocab_size = int(vllm_config.model_config.get_vocab_size())
-    dtype = vllm_config.model_config.dtype
-    dtype_bytes = dtype.itemsize if isinstance(dtype, torch.dtype) else 2
-    table_bytes = (max_num_reqs * k + 2) * vocab_size * dtype_bytes
-    noise_bytes = max_num_reqs * k * vocab_size * 4
-    return int(table_bytes + noise_bytes)
+
+def effective_max_num_reqs(max_num_seqs: int) -> int:
+    """Return the floored request-row capacity used by `TPUModelRunner`."""
+    return max(int(max_num_seqs), MIN_NUM_SEQS)
+
+
+def estimate_spec_decode_hbm_reserve(vllm_config: Any) -> int:
+    """Return HBM allocated after profiling by probabilistic speculative decode."""
+    from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
+
+    return DraftLogitsCache.estimate_hbm_reserve_bytes(vllm_config)
 
 
 def get_padded_head_dim(head_dim: int) -> int:

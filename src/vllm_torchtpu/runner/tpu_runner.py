@@ -475,8 +475,8 @@ def _build_kv_connector_output(
     return KVConnectorOutput(**kwargs)
 
 
-# Smallest output size
-MIN_NUM_SEQS = 8
+# Smallest output size (single definition in utils so HBM reserve sizing matches).
+MIN_NUM_SEQS = utils.MIN_NUM_SEQS
 
 
 def _get_sequence_layout_planner_for_runner(runner: Any):
@@ -861,7 +861,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         # InputBatch needs to work with sampling tensors greater than padding
         # to avoid dynamic shapes. Also, avoid suboptimal alignment.
-        self.max_num_reqs = max(self.max_num_reqs, MIN_NUM_SEQS)
+        self.max_num_reqs = utils.effective_max_num_reqs(self.max_num_reqs)
         # TPUPlatform sets compile_sizes to the token padding buckets, so they
         # are ints here; the config field's own type also admits str and None.
         compile_sizes = vllm_config.compilation_config.compile_sizes
@@ -1010,11 +1010,7 @@ class TPUModelRunner(GPUModelRunner):
         spec = self.speculative_config
         self._draft_logits_cache: DraftLogitsCache | None = (
             DraftLogitsCache(self, spec.num_speculative_tokens)
-            if (
-                spec is not None
-                and spec.method == "dspark"
-                and spec.draft_sample_method == "probabilistic"
-            )
+            if DraftLogitsCache.is_enabled(spec)
             else None
         )
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM

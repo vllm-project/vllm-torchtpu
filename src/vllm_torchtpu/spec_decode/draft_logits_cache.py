@@ -11,7 +11,7 @@ import numpy as np
 import torch
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import effective_max_num_reqs, synchronize_tensors
 
 if TYPE_CHECKING:
     from vllm.v1.spec_decode.metadata import SpecDecodeMetadata
@@ -51,6 +51,33 @@ class DraftLogitsCache:
       padded, or discarded rows in a draft chunk.
     """
 
+    @staticmethod
+    def is_enabled(spec_config: Any) -> bool:
+        """True when speculative decoding caches per-step draft logits."""
+        return (
+            spec_config is not None
+            and spec_config.method == "dspark"
+            and spec_config.draft_sample_method == "probabilistic"
+        )
+
+    @classmethod
+    def estimate_hbm_reserve_bytes(cls, vllm_config: Any) -> int:
+        """Estimate post-profile HBM needed by this cache and draft Gumbel noise.
+
+        Uses the same `MIN_NUM_SEQS` floor as `TPUModelRunner.max_num_reqs` so
+        the KV budget matches the actual table and per-step noise shapes.
+        """
+        spec = vllm_config.speculative_config
+        if not cls.is_enabled(spec):
+            return 0
+        capacity = effective_max_num_reqs(vllm_config.scheduler_config.max_num_seqs)
+        k = int(spec.num_speculative_tokens)
+        vocab_size = int(vllm_config.model_config.get_vocab_size())
+        dtype_bytes = vllm_config.model_config.dtype.itemsize
+        table_bytes = (capacity * k + 2) * vocab_size * dtype_bytes
+        noise_bytes = capacity * k * vocab_size * 4
+        return int(table_bytes + noise_bytes)
+
     def __init__(self, runner: Any, num_spec_tokens: int) -> None:
         self.runner = runner
         self.k = num_spec_tokens
@@ -68,10 +95,6 @@ class DraftLogitsCache:
     @property
     def scratch_row(self) -> int:
         return self.capacity * self.k + 1
-
-    @property
-    def has_entries(self) -> bool:
-        return bool(self._slot_map)
 
     def ensure_allocated(self) -> torch.Tensor:
         if self._table is None:

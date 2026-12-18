@@ -31,8 +31,8 @@ PLACEHOLDER_TOKEN_ID = -1
 # logits into a one-hot at argmax -> deterministic accept/recover for free
 # (mirrors JAX tpu-inference's `logits /= (temperatures + 1e-9)`).
 TEMPERATURE_EPS = 1e-9
-# Matches TPUModelRunner.SAMPLING_EPS so draft and verification agree on which
-# rows are greedy vs probabilistic.
+# Shared threshold imported by TPUModelRunner and DSparkProposer so draft and
+# verification agree on which rows are greedy vs probabilistic.
 SAMPLING_EPS = 1e-5
 
 

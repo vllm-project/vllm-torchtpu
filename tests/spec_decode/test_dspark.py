@@ -339,6 +339,14 @@ def test_rejects_probabilistic_with_replicated_drafter_under_tp():
             draft_tp=1,
             draft_sample_method="probabilistic",
         )
+    # Greedy replicated drafter under TP > 1 remains accepted.
+    p_greedy = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": 4, **_LAYER_IDS},
+        target_tp=2,
+        draft_tp=1,
+        draft_sample_method="greedy",
+    )
+    assert p_greedy._probabilistic is False
     # Matching sharded TP (draft_tp == target_tp) is allowed.
     p = _make_proposer(
         {"dspark_noise_token_id": 7, "dspark_block_size": 4, **_LAYER_IDS},
@@ -407,9 +415,12 @@ def test_probabilistic_forward_gumbel_greedy_fallback_and_tail(
 
     input_ids = torch.zeros((batch * block_size,), dtype=torch.int64)
     input_ids[0::block_size] = torch.tensor([0, 1, 2, 3])
-    tokens, draft_logits, actual_hidden = inspect.unwrap(
-        DSparkProposer._dspark_forward_and_sample_probabilistic
-    )(proposer, input_ids, input_ids, block_size, temps, draft_u)
+    actual_hidden = inspect.unwrap(DSparkProposer._dspark_backbone_forward)(
+        proposer, input_ids, input_ids
+    )
+    tokens, draft_logits = inspect.unwrap(DSparkProposer._dspark_sample_probabilistic)(
+        proposer, actual_hidden, input_ids, block_size, temps, draft_u
+    )
 
     assert actual_hidden is hidden
     assert tokens.shape == (batch, k)
@@ -480,9 +491,9 @@ def test_probabilistic_forward_reduced_vocab_d2t_scatter():
     draft_u[:, :, 0] = 1e-12
     draft_u[1, :, 7] = 1e-6
     ids = torch.zeros((4,), dtype=torch.int64)
-    tokens, draft_logits, _ = inspect.unwrap(
-        DSparkProposer._dspark_forward_and_sample_probabilistic
-    )(proposer, ids, ids, 2, temps, draft_u)
+    tokens, draft_logits = inspect.unwrap(DSparkProposer._dspark_sample_probabilistic)(
+        proposer, hidden, ids, 2, temps, draft_u
+    )
 
     assert tokens[0].tolist() == [5, 5]
     assert tokens[1].tolist() == [7, 7]
@@ -516,17 +527,22 @@ def test_run_draft_chunk_slices_temperatures_and_stages_upload():
     proposer.runner = runner
 
     recorded: list[tuple[torch.Tensor, torch.Tensor]] = []
+    backbone_calls: list[int] = []
 
-    def fake_forward(input_ids, positions, block_size, temperatures, draft_u):
+    def fake_backbone(input_ids, positions):
+        backbone_calls.append(int(input_ids.shape[0]))
+        return torch.zeros((input_ids.shape[0], 2), dtype=torch.float32)
+
+    def fake_sample(hidden, input_ids, block_size, temperatures, draft_u):
         recorded.append((temperatures.clone(), draft_u.clone()))
         padded_reqs = input_ids.shape[0] // block_size
         return (
             torch.zeros((padded_reqs, k), dtype=torch.int32),
             torch.zeros((padded_reqs, k, vocab), dtype=torch.float32),
-            torch.zeros((input_ids.shape[0], 2)),
         )
 
-    proposer._dspark_forward_and_sample_probabilistic = fake_forward
+    proposer._dspark_backbone_forward = fake_backbone
+    proposer._dspark_sample_probabilistic = fake_sample
     chunk0 = SimpleNamespace(start_index=0, num_reqs=1)
     chunk1 = SimpleNamespace(start_index=1, num_reqs=2)
     proposer._begin_propose([chunk0, chunk1])
@@ -534,6 +550,7 @@ def test_run_draft_chunk_slices_temperatures_and_stages_upload():
     proposer._run_draft_chunk(chunk0, padded_ids, padded_ids, k)
     proposer._run_draft_chunk(chunk1, padded_ids, padded_ids, k)
 
+    assert backbone_calls == [4 * k, 4 * k]
     assert len(recorded) == 2
     # Chunk 0: [T0, 1.0, 1.0, 1.0]; Chunk 1: [T1, T2, 1.0, 1.0].
     torch.testing.assert_close(
@@ -549,6 +566,91 @@ def test_run_draft_chunk_slices_temperatures_and_stages_upload():
     assert len(runner._unfenced_h2d_sources) == 2
 
 
+def test_probabilistic_ep_dp_lockstep_shares_backbone():
+    """Under probabilistic mode, idle (_dummy_draft_forward), greedy-only, and
+    probabilistic ranks all execute the same `_dspark_backbone_forward` graph
+    so EP-DP MoE collectives stay identical across ranks."""
+    k, vocab = 2, 6
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": k, **_LAYER_IDS},
+        num_speculative_tokens=k,
+        draft_sample_method="probabilistic",
+    )
+    gen = torch.Generator(device="cpu").manual_seed(7)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab_size=vocab,
+        _hidden_states_dtype=torch.float32,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        _get_sampling_generator=lambda: gen,
+        mesh=None,
+        _dp_num_tokens_across_dp=lambda n: None,
+        input_batch=SimpleNamespace(
+            all_greedy=True,
+            temperature_cpu_tensor=torch.tensor([0.7], dtype=torch.float32),
+        ),
+    )
+    proposer.runner = runner
+
+    events: list[str] = []
+
+    def fake_backbone(input_ids, positions):
+        events.append("backbone")
+        return torch.zeros((input_ids.shape[0], 2), dtype=torch.float32)
+
+    def fake_greedy(hidden, input_ids, block_size):
+        events.append("greedy_head")
+        return torch.zeros((input_ids.shape[0] // block_size, k), dtype=torch.int64)
+
+    def fake_prob(hidden, input_ids, block_size, temperatures, draft_u):
+        events.append("prob_head")
+        n = input_ids.shape[0] // block_size
+        return (
+            torch.zeros((n, k), dtype=torch.int64),
+            torch.zeros((n, k, vocab), dtype=torch.float32),
+        )
+
+    proposer._dspark_backbone_forward = fake_backbone
+    proposer._dspark_sample_greedy = fake_greedy
+    proposer._dspark_sample_probabilistic = fake_prob
+    proposer._prepare_dummy_draft_forward = lambda n, _use_max: (
+        torch.zeros(n, dtype=torch.int32),
+        torch.zeros(n, dtype=torch.int32),
+        torch.zeros(n // k + 1, dtype=torch.int32),
+        {},
+    )
+
+    chunk = SimpleNamespace(start_index=0, num_reqs=1)
+    ids = torch.zeros((4 * k,), dtype=torch.int32)
+
+    # 1. Idle rank replay (`_dummy_draft_forward` used by `_dp_dummy_forward`).
+    with (
+        mock.patch("vllm_torchtpu.spec_decode.dspark.set_forward_context"),
+        mock.patch("vllm_torchtpu.spec_decode.dspark.set_vllm_model_wrapper_context"),
+        mock.patch("vllm_torchtpu.spec_decode.dspark.token_padding.mark_stage_padding"),
+        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_tensors"),
+    ):
+        proposer._dummy_draft_forward(4 * k, use_max_model_len=True, sync=False)
+    assert events == ["backbone"]
+
+    # 2. Greedy-only busy rank: shared backbone + local greedy head.
+    events.clear()
+    runner.input_batch.all_greedy = True
+    proposer._begin_propose([chunk])
+    toks, logits = proposer._run_draft_chunk(chunk, ids, ids, k)
+    assert events == ["backbone", "greedy_head"]
+    assert logits is None and toks.shape == (4, k)
+
+    # 3. Non-greedy busy rank: shared backbone + local probabilistic head.
+    events.clear()
+    runner.input_batch.all_greedy = False
+    proposer._begin_propose([chunk])
+    toks, logits = proposer._run_draft_chunk(chunk, ids, ids, k)
+    assert events == ["backbone", "prob_head"]
+    assert logits is not None and logits.shape == (4, k, vocab)
+
+
 def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     import inspect
 
@@ -559,7 +661,16 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
 
     for name in ("_write_draft_logits_chunk", "_gather_draft_logits_rows"):
-        monkeypatch.setattr(cache_mod, name, inspect.unwrap(getattr(cache_mod, name)))
+        monkeypatch.setattr(
+            cache_mod,
+            name,
+            torch.compile(
+                inspect.unwrap(getattr(cache_mod, name)),
+                backend="eager",
+                fullgraph=True,
+                dynamic=False,
+            ),
+        )
 
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, "dspark_block_size": 2, **_LAYER_IDS},
@@ -641,12 +752,12 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     # Verify gather_chunk handles reordering, missing ids, zero-length drafts,
     # sink padding, stages both uploads, and consumes entries.
     staged_before = len(runner._unfenced_h2d_sources)
-    runner.input_batch.req_ids = ["r3", "r1", "r0"]
+    runner.input_batch.req_ids = ["r3", "r_zero", "r1", "r0"]
     md = SimpleNamespace(
         draft_token_ids=torch.zeros(6, dtype=torch.int32),
-        draft_lengths_cpu=np.array([1, 2, 2], dtype=np.int32),
+        draft_lengths_cpu=np.array([1, 0, 2, 2], dtype=np.int32),
     )
-    gathered, has_mask = cache.gather_chunk(md, 0, 3, 6)
+    gathered, has_mask = cache.gather_chunk(md, 0, 4, 6)
     assert len(runner._unfenced_h2d_sources) == staged_before + 2
     assert has_mask.tolist() == [True, False, False, True, True, False]
     torch.testing.assert_close(gathered[0], logits_b[0, 0])
@@ -654,10 +765,10 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     assert torch.equal(gathered[2], torch.zeros(vocab))
     torch.testing.assert_close(gathered[3:5], logits0[0])
     assert torch.equal(gathered[5], torch.zeros(vocab))
-    assert not cache.has_entries
+    assert not cache._slot_map
 
     # Gathering again with empty slot_map returns sink zeros + all-False mask.
-    gathered2, has_mask2 = cache.gather_chunk(md, 0, 3, 6)
+    gathered2, has_mask2 = cache.gather_chunk(md, 0, 4, 6)
     assert has_mask2.tolist() == [False] * 6
     assert torch.equal(gathered2, torch.zeros((6, vocab)))
 
@@ -672,13 +783,13 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     # prepare_prefill_handoff clears slot entries.
     with mock.patch.object(DFlashProposer, "prepare_prefill_handoff"):
         proposer.prepare_prefill_handoff()
-    assert not cache.has_entries
+    assert not cache._slot_map
 
 
 def test_estimate_spec_decode_hbm_reserve():
-    from vllm_torchtpu.utils import estimate_spec_decode_hbm_reserve
+    from vllm_torchtpu.utils import MIN_NUM_SEQS, estimate_spec_decode_hbm_reserve
 
-    def _cfg(method, sample_method, dtype=torch.bfloat16):
+    def _cfg(method, sample_method, max_num_seqs=48, dtype=torch.bfloat16):
         return SimpleNamespace(
             speculative_config=None
             if method is None
@@ -687,7 +798,7 @@ def test_estimate_spec_decode_hbm_reserve():
                 draft_sample_method=sample_method,
                 num_speculative_tokens=5,
             ),
-            scheduler_config=SimpleNamespace(max_num_seqs=48),
+            scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
             model_config=SimpleNamespace(get_vocab_size=lambda: 129280, dtype=dtype),
         )
 
@@ -696,3 +807,13 @@ def test_estimate_spec_decode_hbm_reserve():
     assert estimate_spec_decode_hbm_reserve(_cfg("eagle", "probabilistic")) == 0
     expected = (48 * 5 + 2) * 129280 * 2 + (48 * 5) * 129280 * 4
     assert estimate_spec_decode_hbm_reserve(_cfg("dspark", "probabilistic")) == expected
+    # max_num_seqs < MIN_NUM_SEQS uses the same floor as TPUModelRunner.max_num_reqs.
+    expected_small = (MIN_NUM_SEQS * 5 + 2) * 129280 * 2 + (
+        MIN_NUM_SEQS * 5
+    ) * 129280 * 4
+    assert (
+        estimate_spec_decode_hbm_reserve(
+            _cfg("dspark", "probabilistic", max_num_seqs=4)
+        )
+        == expected_small
+    )

@@ -336,6 +336,56 @@ class TestKVCacheManager:
         assert self.runner.cache_config.num_gpu_blocks_override == 2096323
 
     @patch(
+        "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_page_size_bytes",
+        return_value=4096,
+    )
+    @patch(
+        "vllm_torchtpu.utils.torch.accelerator.get_memory_info",
+        return_value=(10 * 1024 * 1024 * 1024, 10 * 1024 * 1024 * 1024),
+    )
+    def test_spec_decode_reserve_shrinks_num_blocks_override(
+        self, mock_mem_info, mock_get_page_size
+    ):
+        """Probabilistic DSpark's post-profile HBM reserve must come out of
+        `_available_kv_cache_hbm` so block-count overrides shrink by the same
+        reserve the worker subtracts."""
+        from types import SimpleNamespace
+
+        from vllm_torchtpu.utils import estimate_spec_decode_hbm_reserve
+
+        self.runner.vllm_config.speculative_config = SimpleNamespace(
+            method="dspark",
+            draft_sample_method="probabilistic",
+            num_speculative_tokens=5,
+        )
+        self.runner.vllm_config.scheduler_config = SimpleNamespace(max_num_seqs=16)
+        self.runner.vllm_config.model_config = SimpleNamespace(
+            get_vocab_size=lambda: 129280,
+            dtype=torch.bfloat16,
+        )
+
+        layers = {}
+        mock_attn = _attention_layer_mock()
+        mock_attn.num_kv_heads = 2
+        mock_attn.head_size = 128
+        layers["attn_0"] = mock_attn
+        for i in range(3):
+            layers[f"mamba_{i}"] = DummyMamba()
+
+        self.runner.kv_cache_manager._update_mamba_page_size_padded(layers)
+
+        reserve = estimate_spec_decode_hbm_reserve(self.runner.vllm_config)
+        assert reserve > 0
+        # Compare against the 0-reserve baseline (2,358,467 blocks):
+        #   avail = 10 GiB * 0.9 - reserve
+        #   attn_num_blocks = (avail - 3 * 17 * 66560) // 4096
+        expected = (
+            int(10 * 1024 * 1024 * 1024 * 0.9) - reserve - 3 * 17 * 66560
+        ) // 4096
+        assert self.runner.cache_config.num_gpu_blocks_override == expected
+        assert expected < 2358467
+
+    @patch(
         "vllm_torchtpu.runner.tpu_runner.PallasAttentionBackend.get_kv_cache_shape",
         return_value=(100, 16, 2, 1, 128),
     )
