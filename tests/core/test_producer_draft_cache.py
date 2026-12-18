@@ -332,3 +332,67 @@ def test_install_tier_refuses_staged_and_non_victim():
     )
     with pytest.raises(ValueError, match="staged offload is enabled"):
         pdc._install_tier(sched, kv_cfg)
+
+
+def test_inflight_draft_chunks_do_not_delay_target_lookup(monkeypatch):
+    """In-flight draft keys in _chunks_being_loaded must not defer super()._lookup(),
+    while remaining visible to draft_tier_lookup() / _inflight_cut()."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+    monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_CACHE", "1")
+    monkeypatch.setenv("QWEN4_EXP_PD_DRAFT_KV", "1")
+    pdc.patch_draft_tier()
+
+    def fake_super_lookup(self, req_status, *args, **kwargs):
+        # Mirror vLLM _lookup_complete_chunks checking all groups against
+        # _chunks_being_loaded.
+        loading = self._chunks_being_loaded or set()
+        for gs in req_status.group_states:
+            if any(k in loading for k in gs.offload_keys):
+                return None
+        return 64
+
+    monkeypatch.setattr(OffloadingConnectorScheduler, "_lookup", fake_super_lookup)
+
+    sched = object.__new__(TPURaidenOffloadingScheduler)
+    sched.__dict__[pdc._TIER] = (1,)
+    sched.__dict__[pdc._TIER_TEL] = {
+        "lookups": 0,
+        "deferred": 0,
+        "windows": 0,
+        "window_tokens": 0,
+        "inflight_cuts": 0,
+    }
+    sched.config = SimpleNamespace(
+        kv_group_configs=[
+            SimpleNamespace(group_idx=0, tokens_per_chunk=32),
+            SimpleNamespace(group_idx=1, tokens_per_chunk=32),
+        ]
+    )
+    # Req A is loading draft chunk "d0" (e.g. draft from 0 while target had local hit),
+    # and target chunk "t0" is NOT in flight.
+    sched._chunks_being_loaded = {"d0"}
+    sched._maximal_prefix_lookup = lambda keys, *_a: len(keys)
+
+    req_b = SimpleNamespace(request_id="req_b", _q38_draft_local=0)
+    req_status = SimpleNamespace(
+        req=req_b,
+        req_context=SimpleNamespace(req_id="req_b"),
+        num_locally_computed_tokens=0,
+        group_states=[
+            SimpleNamespace(offload_keys=["t0", "t1"]),
+            SimpleNamespace(offload_keys=["d0", "d1"]),
+        ],
+    )
+
+    ext = sched._lookup(req_status)
+    # Target lookup succeeds (not deferred by in-flight draft key "d0").
+    assert ext == 64
+    # Draft key "d0" was restored before draft_tier_lookup, so _inflight_cut stops at 0.
+    assert sched._chunks_being_loaded == {"d0"}
+    assert getattr(req_b, pdc.TIER_ATTR) == (0, 0)
+    assert sched.__dict__[pdc._TIER_TEL]["inflight_cuts"] == 1
