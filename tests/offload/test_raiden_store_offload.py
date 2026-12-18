@@ -1126,11 +1126,14 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 
     def _make_scheduler(self, manager, num_workers=2):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         sched = object.__new__(TPURaidenOffloadingScheduler)
         sched.config = SimpleNamespace(num_workers=num_workers)
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         return sched
 
     def _stock_meta(self, store_jobs=None, load_jobs=None, jobs_to_flush=None):
@@ -1369,6 +1372,7 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         )
 
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.telemetry.recall_wait import RequestRecallWaitTracker
 
         class _TestTPURaidenOffloadingScheduler(TPURaidenOffloadingScheduler):
             def __getattr__(self, name):
@@ -1399,6 +1403,8 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         sched.manager = manager
         sched._raiden_manager = manager
         sched._fence_pending = {}
+        sched._recall_tracker = RequestRecallWaitTracker()
+        sched._cached_hit_source_splits = {}
         sched._req_status = {}
         sched._jobs = {}
         sched._job_counter = 0
@@ -5568,6 +5574,432 @@ class TestPrepareLoadKeySources(unittest.TestCase):
                 mixed: ((host, 2), (p2p, 1), (disk, 1)),
             },
         )
+
+
+class TestRecallWaitConnectorWiring(unittest.TestCase):
+    """End-to-end real connector/scheduler wiring for opt-in recall telemetry."""
+
+    BLOCK = 16
+
+    def test_real_connector_recall_lifecycle_flag_on_and_off(self):
+        """Drive lookup -> admit -> submit -> poll -> schedule -> stats -> finish."""
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+            KVConnectorBase_V1,
+            SupportsHMA,
+        )
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+            TPUMultiConnector,
+        )
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingConnector,
+            TPURaidenOffloadingScheduler,
+        )
+        from vllm_torchtpu.telemetry.recall_wait import RECALL_TELEMETRY_PARAM_KEY
+
+        class _HmaPdConnector(KVConnectorBase_V1, SupportsHMA):
+            pass
+
+        cases = (
+            # (flag_on, opt_in, through_multi, use_all_groups)
+            (False, False, False, False),
+            (True, False, False, False),
+            (True, True, False, False),
+            (True, True, False, True),
+            (False, False, True, False),
+            (True, False, True, False),
+            (True, True, True, False),
+            (True, True, True, True),
+        )
+        for flag_on, opt_in, through_multi, use_all_groups in cases:
+            clock = [100.000]
+            with (
+                self.subTest(
+                    flag_on=flag_on,
+                    opt_in=opt_in,
+                    through_multi=through_multi,
+                    use_all_groups=use_all_groups,
+                ),
+                patch.dict(
+                    os.environ,
+                    {"VLLM_TPU_AGENTIC_TELEMETRY": "1" if flag_on else "0"},
+                ),
+                patch(
+                    "vllm_torchtpu.telemetry.recall_wait.time.monotonic",
+                    side_effect=lambda c=clock: c[0],
+                ),
+            ):
+                store = FakeKVCacheStore()
+                manager = make_manager(store)
+                spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                    manager, block_size=self.BLOCK
+                )
+                offload = object.__new__(TPURaidenOffloadingConnector)
+                offload._kv_cache_config = kv_cache_config
+                offload.connector_scheduler = TPURaidenOffloadingScheduler(
+                    spec, vllm_config, kv_cache_config
+                )
+                offload.connector_worker = None
+                offload.owns_raiden_telemetry_drain = False
+
+                connector = offload
+                if through_multi:
+                    pd_child = MagicMock(spec=_HmaPdConnector)
+                    pd_child.get_num_new_matched_tokens.return_value = (0, False)
+                    pd_child.build_connector_meta.return_value = MagicMock()
+                    pd_child.request_finished.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    pd_child.request_finished_all_groups.return_value = (
+                        True,
+                        {"do_remote_decode": True, "remote_host": "10.0.0.9"},
+                    )
+                    connector = object.__new__(TPUMultiConnector)
+                    connector._connectors = [pd_child, offload]
+                    connector._requests_to_connector = {}
+                    connector._extra_async_saves = {}
+                    connector._all_support_hma = True
+
+                req = _make_hashed_request(
+                    f"req-{int(flag_on)}-{int(opt_in)}-{int(through_multi)}-{int(use_all_groups)}",
+                    2 * self.BLOCK + 1,
+                    self.BLOCK,
+                )
+                if opt_in:
+                    req.sampling_params.extra_args = {"_tpu_obs": 1}
+                connector.on_new_request(req)
+                host_key, disk_key = (
+                    make_offload_key(bh, 0) for bh in req.block_hashes
+                )
+                seed_host_entries(store, host_key)
+                seed_storage_entries(store, disk_key)
+
+                # 1. Lookup at t=100.000, admit at t=100.020 (skip
+                #    get_external_cache_hit_sources to verify tier tokens
+                #    populate when log_stats=False).
+                clock[0] = 100.000
+                ext_tokens, load_async = connector.get_num_new_matched_tokens(req, 0)
+                self.assertEqual(ext_tokens, 2 * self.BLOCK)
+                self.assertTrue(load_async)
+                clock[0] = 100.020
+                blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+                connector.update_state_after_alloc(
+                    req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+                )
+
+                # 2. Step 1 at t=100.050: submit load job to FakeKVCacheStore
+                #    (50 ms lookup-to-submit wait proves lookup hook ran).
+                clock[0] = 100.050
+                connector.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertTrue(store._loading)
+                self.assertTrue(store._remote_reading)
+                store.complete_load(list(store._loading))
+                store.complete_remote_read(list(store._remote_reading))
+
+                # 3. Step 2 at t=100.065: poll finished load job (15 ms load).
+                clock[0] = 100.065
+                meta2 = offload.build_connector_meta(SchedulerOutput.make_empty())
+                self.assertIn(req.request_id, meta2.finished_load_jobs.values())
+
+                # 4. Step 3 at t=100.080: reschedule closes blocked window (80 ms).
+                clock[0] = 100.080
+                sched_out_3 = SchedulerOutput.make_empty()
+                sched_out_3.num_scheduled_tokens = {req.request_id: 1}
+                offload.build_connector_meta(sched_out_3)
+
+                # 5. Drain stats via real get_kv_connector_stats().
+                stats = offload.get_kv_connector_stats()
+                if flag_on:
+                    self.assertIsNotNone(stats)
+                    assert stats is not None
+                    blocked_samples = stats.data["recall_blocked_samples"]
+                    self.assertEqual(len(blocked_samples), 1)
+                    self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
+                    self.assertAlmostEqual(blocked_samples[0][2], 0.080, places=6)
+                else:
+                    if stats is not None:
+                        self.assertFalse(stats.data.get("recall_blocked_samples"))
+
+                # 6. Finish via real request_finished / request_finished_all_groups.
+                if use_all_groups:
+                    delay_free, params = connector.request_finished_all_groups(
+                        req, ([10, 11, 12],)
+                    )
+                else:
+                    delay_free, params = connector.request_finished(req, [10, 11, 12])
+                self.assertIsInstance(delay_free, bool)
+
+                if flag_on and opt_in:
+                    self.assertIsNotNone(params)
+                    assert params is not None
+                    self.assertIn(RECALL_TELEMETRY_PARAM_KEY, params)
+                    recall = params[RECALL_TELEMETRY_PARAM_KEY]
+                    self.assertEqual(recall["recall_outcome"], "ok")
+                    self.assertAlmostEqual(recall["recall_blocked_ms"], 80.0, places=3)
+                    self.assertEqual(recall["dram_tokens"], self.BLOCK)
+                    self.assertEqual(recall["ssd_tokens"], self.BLOCK)
+                    self.assertNotIn("recall_load_ms", recall)
+                    self.assertNotIn("recall_tier", recall)
+                    if through_multi:
+                        self.assertTrue(params["do_remote_decode"])
+                        self.assertEqual(params["remote_host"], "10.0.0.9")
+                elif through_multi:
+                    self.assertEqual(
+                        params, {"do_remote_decode": True, "remote_host": "10.0.0.9"}
+                    )
+                else:
+                    self.assertIsNone(params)
+
+    def test_flag_on_cached_hit_source_split_and_miss_clears_matched(self):
+        """Flag-on lookup miss clears matched_ts and get_external_cache_hit_sources
+        reuses cached splits only when num_external_tokens matches."""
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.metrics.cache_hit_source import CacheHitSource
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingScheduler,
+        )
+
+        with patch.dict(os.environ, {"VLLM_TPU_AGENTIC_TELEMETRY": "1"}):
+            store = FakeKVCacheStore()
+            manager = make_manager(store)
+            spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                manager, block_size=self.BLOCK
+            )
+            sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+
+            # 1) Lookup miss after a prior matched timestamp must clear it.
+            req_miss = _make_hashed_request("req-miss", 2 * self.BLOCK + 1, self.BLOCK)
+            sched.on_new_request(req_miss)
+            sched._recall_tracker.on_recall_matched(req_miss.request_id, now=50.0)
+            self.assertIsNotNone(
+                sched._recall_tracker._matched_ts.peek(req_miss.request_id)
+            )
+            ext_miss, async_miss = sched.get_num_new_matched_tokens(req_miss, 0)
+            self.assertEqual((ext_miss, async_miss), (0, False))
+            self.assertIsNone(
+                sched._recall_tracker._matched_ts.peek(req_miss.request_id)
+            )
+
+            # 2) Lookup hit -> update_state_after_alloc caches the split, so
+            #    get_external_cache_hit_sources pops it without recomputing.
+            req = _make_hashed_request(
+                "req-cache-split", 2 * self.BLOCK + 1, self.BLOCK
+            )
+            sched.on_new_request(req)
+            host_key, disk_key = (make_offload_key(bh, 0) for bh in req.block_hashes)
+            seed_host_entries(store, host_key)
+            seed_storage_entries(store, disk_key)
+            ext_tokens, load_async = sched.get_num_new_matched_tokens(req, 0)
+            self.assertEqual((ext_tokens, load_async), (2 * self.BLOCK, True))
+            blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+            sched.update_state_after_alloc(
+                req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+            )
+            self.assertIn(req.request_id, sched._cached_hit_source_splits)
+
+            with patch.object(
+                sched,
+                "_compute_external_cache_hit_sources",
+                wraps=sched._compute_external_cache_hit_sources,
+            ) as spy:
+                split = sched.get_external_cache_hit_sources(req, ext_tokens)
+                self.assertEqual(
+                    split,
+                    {CacheHitSource.HOST: self.BLOCK, CacheHitSource.DISK: self.BLOCK},
+                )
+                self.assertEqual(spy.call_count, 0)
+                self.assertNotIn(req.request_id, sched._cached_hit_source_splits)
+
+                # 3) Mismatched num_external_tokens ignores stale cached split
+                #    and falls back to _compute_external_cache_hit_sources.
+                sched._cached_hit_source_splits[req.request_id] = (
+                    ext_tokens + self.BLOCK,
+                    {CacheHitSource.P2P: ext_tokens + self.BLOCK},
+                )
+                recomputed = sched.get_external_cache_hit_sources(req, ext_tokens)
+                self.assertEqual(
+                    recomputed,
+                    {CacheHitSource.HOST: self.BLOCK, CacheHitSource.DISK: self.BLOCK},
+                )
+                self.assertEqual(spy.call_count, 1)
+
+    def test_admit_hook_starts_blocked_window_without_lookup_timestamp(self):
+        """Verifies update_state_after_alloc invokes on_recall_admitted."""
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            TPURaidenOffloadingScheduler,
+        )
+
+        clock = [200.000]
+        with (
+            patch.dict(os.environ, {"VLLM_TPU_AGENTIC_TELEMETRY": "1"}),
+            patch(
+                "vllm_torchtpu.telemetry.recall_wait.time.monotonic", lambda: clock[0]
+            ),
+        ):
+            store = FakeKVCacheStore()
+            manager = make_manager(store)
+            spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                manager, block_size=self.BLOCK
+            )
+            sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+            req = _make_hashed_request("req-admit-only", 2 * self.BLOCK + 1, self.BLOCK)
+            sched.on_new_request(req)
+            host_key, disk_key = (make_offload_key(bh, 0) for bh in req.block_hashes)
+            seed_host_entries(store, host_key)
+            seed_storage_entries(store, disk_key)
+
+            ext_tokens, load_async = sched.get_num_new_matched_tokens(req, 0)
+            self.assertEqual((ext_tokens, load_async), (2 * self.BLOCK, True))
+            # Clear the lookup timestamp so the blocked clock MUST start at
+            # update_state_after_alloc (t=200.010), not at lookup or submit (200.060).
+            sched._recall_tracker.clear_recall_matched(req.request_id)
+
+            clock[0] = 200.010
+            blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+            sched.update_state_after_alloc(
+                req, KVCacheBlocks(blocks=(blocks,)), ext_tokens
+            )
+
+            clock[0] = 200.060
+            sched.build_connector_meta(SchedulerOutput.make_empty())
+            store.complete_load(list(store._loading))
+            store.complete_remote_read(list(store._remote_reading))
+
+            clock[0] = 200.075
+            sched.build_connector_meta(SchedulerOutput.make_empty())
+
+            clock[0] = 200.090
+            sched_out = SchedulerOutput.make_empty()
+            sched_out.num_scheduled_tokens = {req.request_id: 1}
+            sched.build_connector_meta(sched_out)
+
+            blocked_samples = sched.drain_recall_blocked_samples()
+            self.assertEqual(len(blocked_samples), 1)
+            self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
+            # 200.090 - 200.010 = 0.080s (would be 0.030s without on_recall_admitted).
+            self.assertAlmostEqual(blocked_samples[0][2], 0.080, places=6)
+
+    def test_preempted_reload_does_not_inflate_tier_tokens_above_ext(self):
+        """F8: preempted reloads keep dt+pt+st <= ext on both ok and failed Load 1."""
+        from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+        from vllm.v1.core.kv_cache_utils import KVCacheBlock
+        from vllm.v1.core.sched.output import SchedulerOutput
+        from vllm.v1.outputs import KVConnectorOutput
+
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingWorkerMetadata,
+            TPURaidenOffloadingScheduler,
+        )
+
+        def _echo_completed_loads(sched_obj, meta_obj) -> None:
+            sched_obj.update_connector_output(
+                KVConnectorOutput(
+                    kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                        completed_jobs={
+                            jid: sched_obj.config.num_workers
+                            for jid in meta_obj.finished_load_jobs
+                        }
+                    )
+                )
+            )
+
+        with patch.dict(os.environ, {"VLLM_TPU_AGENTIC_TELEMETRY": "1"}):
+            # Case A: DISK load 1 succeeds -> preempt -> HOST load 2 succeeds.
+            store = FakeKVCacheStore()
+            manager = make_manager(store)
+            spec, vllm_config, kv_cache_config = _make_scheduler_args(
+                manager, block_size=self.BLOCK
+            )
+            sched = TPURaidenOffloadingScheduler(spec, vllm_config, kv_cache_config)
+            req = _make_hashed_request("req-preempt-ok", 2 * self.BLOCK + 1, self.BLOCK)
+            sched.on_new_request(req)
+            k0, k1 = (make_offload_key(bh, 0) for bh in req.block_hashes)
+            seed_storage_entries(store, k0)
+            seed_storage_entries(store, k1)
+
+            ext1, _ = sched.get_num_new_matched_tokens(req, 0)
+            self.assertEqual(ext1, 2 * self.BLOCK)
+            blocks = [KVCacheBlock(bid) for bid in (10, 11, 12)]
+            sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), ext1)
+            sched.build_connector_meta(SchedulerOutput.make_empty())
+            store.complete_remote_read(list(store._remote_reading))
+            meta1 = sched.build_connector_meta(SchedulerOutput.make_empty())
+            _echo_completed_loads(sched, meta1)
+
+            # Preempt and reload from HOST (num_preemptions == 1): must not add dt.
+            req.num_preemptions = 1
+            seed_host_entries(store, k0)
+            seed_host_entries(store, k1)
+            ext2, _ = sched.get_num_new_matched_tokens(req, 0)
+            self.assertEqual(ext2, 2 * self.BLOCK)
+            sched.update_state_after_alloc(req, KVCacheBlocks(blocks=(blocks,)), ext2)
+            sched.build_connector_meta(SchedulerOutput.make_empty())
+            store.complete_load(list(store._loading))
+            sched.build_connector_meta(SchedulerOutput.make_empty())
+
+            payload = sched.pop_request_recall_telemetry(
+                req.request_id, include_payload=True
+            )
+            self.assertIsNotNone(payload)
+            assert payload is not None
+            self.assertEqual(payload.get("ssd_tokens"), 2 * self.BLOCK)
+            self.assertNotIn("dram_tokens", payload)
+
+            # Case B: DISK load 1 fails on fk1 (fk0 stays loadable) -> preempt ->
+            # HOST load 2 for fk0 succeeds. Unconditional pop on failure ensures
+            # stale DISK tokens from Load 1 are not stamped onto Load 2.
+            req_fail = _make_hashed_request(
+                "req-preempt-fail", 2 * self.BLOCK + 1, self.BLOCK
+            )
+            store_b = FakeKVCacheStore()
+            manager_b = make_manager(store_b)
+            spec_b, vc_b, kvc_b = _make_scheduler_args(manager_b, block_size=self.BLOCK)
+            sched_b = TPURaidenOffloadingScheduler(spec_b, vc_b, kvc_b)
+            sched_b.on_new_request(req_fail)
+            fk0, fk1 = (make_offload_key(bh, 0) for bh in req_fail.block_hashes)
+            seed_storage_entries(store_b, fk0)
+            seed_storage_entries(store_b, fk1)
+
+            fext1, _ = sched_b.get_num_new_matched_tokens(req_fail, 0)
+            self.assertEqual(fext1, 2 * self.BLOCK)
+            sched_b.update_state_after_alloc(
+                req_fail, KVCacheBlocks(blocks=(blocks,)), fext1
+            )
+            sched_b.build_connector_meta(SchedulerOutput.make_empty())
+            store_b.complete_remote_read(sub_hashes(fk0), success=True)
+            store_b.complete_remote_read(sub_hashes(fk1), success=False)
+            meta_b1 = sched_b.build_connector_meta(SchedulerOutput.make_empty())
+            _echo_completed_loads(sched_b, meta_b1)
+
+            req_fail.num_preemptions = 1
+            seed_host_entries(store_b, fk0)
+            fext2, _ = sched_b.get_num_new_matched_tokens(req_fail, 0)
+            self.assertEqual(fext2, self.BLOCK)
+            sched_b.update_state_after_alloc(
+                req_fail, KVCacheBlocks(blocks=(blocks,)), fext2
+            )
+            sched_b.build_connector_meta(SchedulerOutput.make_empty())
+            store_b.complete_load(list(store_b._loading))
+            sched_b.build_connector_meta(SchedulerOutput.make_empty())
+
+            payload_b = sched_b.pop_request_recall_telemetry(
+                req_fail.request_id, include_payload=True
+            )
+            self.assertIsNotNone(payload_b)
+            assert payload_b is not None
+            self.assertEqual(payload_b["recall_outcome"], "failed")
+            self.assertNotIn("ssd_tokens", payload_b)
+            self.assertNotIn("dram_tokens", payload_b)
 
 
 if __name__ == "__main__":
