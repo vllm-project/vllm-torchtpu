@@ -708,6 +708,29 @@ def build_kind(ctx: BuildContext) -> str:
     return "other"
 
 
+# The lanes whose steps record which code they run in a Nightly of main
+# (records_diff_aware). Never perf: recording would skew its numbers.
+DIFF_AWARE_RECORD_LANES = frozenset({"tests", "integration"})
+# Set on each of those steps; kubernetes/run.sh records when it is 1.
+_DIFF_AWARE_RECORD_ENV = "CI_DIFF_AWARE_RECORD"
+
+
+def records_diff_aware(ctx: BuildContext) -> bool:
+    """Whether this build's DIFF_AWARE_RECORD_LANES steps record which code
+    they run (.buildkite/README.md, "Recording which code each step runs").
+
+    Only a Nightly of main as it stands: the scheduled NIGHTLY=1 build or a
+    functional build. Not a pull-request-like build, a vLLM canary, or one
+    that tests another vLLM commit, whose recordings would describe other code.
+    """
+    return (
+        build_kind(ctx) == "nightly"
+        and not ctx.is_pr_like
+        and not ctx.is_vllm_canary
+        and not ctx.vllm_commit_override
+    )
+
+
 # Commit-message, merged-PR, release, and vLLM-pin patterns. Which files count
 # as docs is select_pr_tests.DOCS_RE, which diff-aware selection also reads.
 _SKIP_CI_RE = re.compile(r"\[(skip\sci|ci\sskip)\]")
@@ -1147,6 +1170,26 @@ def _add_fail_fast(steps: Sequence[Any]) -> None:
                     config["test-cmd"] = "pytest -x " + cmd.removeprefix("pytest ")
 
 
+def _add_record_env(steps: Sequence[Any]) -> int:
+    """Set CI_DIFF_AWARE_RECORD=1 on a parsed pipeline's command steps.
+
+    `steps` is the `steps` of `pipeline upload --dry-run --format json`, edited
+    in place. Step env, not the pipeline's: it reaches only these steps, and
+    kubernetes/run.sh forwards it into the pod. Returns how many steps.
+    """
+    count = 0
+    for step in tpu_generations.own_steps(steps):
+        # The agent treats a step with any of these keys as a command step.
+        if not {"command", "commands", "plugins"} & step.keys():
+            continue
+        env = step.setdefault("env", {})
+        if not isinstance(env, dict):
+            raise ValueError(f"step {step.get('key')!r} has a non-mapping env")
+        env[_DIFF_AWARE_RECORD_ENV] = "1"
+        count += 1
+    return count
+
+
 def _diff_aware_skips(env: Mapping[str, str]) -> dict[str, str]:
     """Step key -> skip reason, from this build's `diff-aware` meta-data.
 
@@ -1215,6 +1258,7 @@ def upload_with_priority(
     tpu_generation: tpu_generations.TpuGeneration | None = None,
     fail_fast: bool = False,
     diff_aware_skips: Mapping[str, str] | None = None,
+    diff_aware_record: bool = False,
 ) -> None:
     """Upload one pipeline YAML file with priority, diff-aware skips, and
     optional PR TPU capping.
@@ -1227,6 +1271,8 @@ def upload_with_priority(
 
     `fail_fast` makes the steps stop once the build fails (_add_fail_fast).
     `diff_aware_skips` (step key -> reason) marks those steps `skip:`.
+    `diff_aware_record` makes the steps record which code they run
+    (_add_record_env).
     """
     upload = yaml_file
     if tpu_generation is not None:
@@ -1244,6 +1290,7 @@ def upload_with_priority(
         and not pr_tpu_concurrency_group
         and not fail_fast
         and not skips
+        and not diff_aware_record
     ):
         _agent("pipeline", "upload", input_text=payload, env=env)
         return
@@ -1294,6 +1341,20 @@ def upload_with_priority(
             print(
                 f"WARNING: could not apply diff-aware skips to {upload} "
                 f"({error or problem}); uploading it without them",
+                file=sys.stderr,
+            )
+
+    # A Nightly of main's steps record which code they run. If that fails the
+    # file goes up unrecorded rather than failing the build.
+    if diff_aware_record:
+        recorded, count, error = _edited_copy(pipeline, _add_record_env)
+        if recorded is not None:
+            pipeline = recorded
+            print(f"Diff-aware recording on for {count} step(s) of {upload}")
+        elif tpu_generation is None or pipeline is not None:
+            print(
+                f"WARNING: could not turn on diff-aware recording for {upload} "
+                f"({error or problem}); uploading it unrecorded",
                 file=sys.stderr,
             )
 
@@ -1381,6 +1442,7 @@ def upload_stages(
     repo_root: pathlib.Path = _REPO_ROOT,
     stage_index: int = 0,
     fail_fast: bool = False,
+    record_lanes: Collection[str] = (),
 ) -> int:
     """Upload `stages[0]`'s lane files and, if more stages remain, `wait` + uploader.
 
@@ -1390,7 +1452,10 @@ def upload_stages(
     a retried uploader skips lanes it already uploaded.
     A file in TPU_GENERATION_FILES goes up once per generation the build's
     CI_EXTRAS picks (see upload_generations). With `fail_fast` every stage's
-    steps stop once the build fails (_add_fail_fast).
+    steps stop once the build fails (_add_fail_fast). The steps of
+    `record_lanes` record which code they run (_add_record_env); only this
+    call's stage, as no later stage's uploader is passed them, which is enough
+    for the single-stage suites of a Nightly of main.
     """
     for stage in stages:
         for lane in stage:
@@ -1509,6 +1574,7 @@ def upload_stages(
                 tpu_generation=generation,
                 fail_fast=fail_fast,
                 diff_aware_skips=diff_aware_skips,
+                diff_aware_record=lane in record_lanes,
             )
             _agent("meta-data", "set", meta_key, "1", env=child_env)
     return 0
@@ -1855,7 +1921,21 @@ def run_bootstrap(
     stages = suite.stages
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
-    upload_stages(stages, child_env, repo_root=repo_root, fail_fast=fail_fast)
+    # A Nightly of main records which code its tests and integration steps run.
+    record_lanes = (
+        DIFF_AWARE_RECORD_LANES & set(stages[0])
+        if records_diff_aware(ctx)
+        else frozenset()
+    )
+    if record_lanes:
+        print(f"Diff-aware recording on for lanes: {', '.join(sorted(record_lanes))}")
+    upload_stages(
+        stages,
+        child_env,
+        repo_root=repo_root,
+        fail_fast=fail_fast,
+        record_lanes=record_lanes,
+    )
     print("--- Buildkite Bootstrap Finished")
     return 0
 

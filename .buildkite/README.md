@@ -431,7 +431,18 @@ record as it happens, so a torn-down pod's recording keeps everything it ran;
 only its `#end` line, which marks a clean exit, is missing. The other
 multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
 `disagg_engine.sh`) do not record.
-Nothing sets the variable yet.
+
+Bootstrap sets the variable on every step of the `tests` and `integration`
+lanes of a Nightly of main: the scheduled `NIGHTLY=1` build and a
+`functional` build (`bootstrap.records_diff_aware`). It goes on each step's
+own `env`, after the lane file is parsed, so no other lane gets it: never
+`perf`, whose numbers recording would skew. Pull-request-like builds, vLLM
+canaries, builds of another branch and builds that test another vLLM commit
+(`VLLM_COMMIT_HASH_OVERRIDE`) are not recorded. If the steps cannot be edited
+the lane goes up unrecorded, with a warning. Nightly runs the `*_nightly`
+unit-test steps, which run the same test files as the PR steps with more
+markers, and the same integration steps as PRs, so their recordings cover
+what the PR steps run.
 
 The recorder only sees code Python actually runs. Code inside a
 `torch.compile` region is traced by Dynamo, not run, so it leaves no record:
