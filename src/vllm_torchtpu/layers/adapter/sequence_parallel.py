@@ -90,7 +90,9 @@ def follows_step_form() -> bool:
 
 def moe_dispatch_follows_step_form() -> bool:
     """Whether every MoE dispatch and combine in use honours a replicated step
-    (`rows_are_replicated`).
+    (`rows_are_replicated`): exactly when the FP8 MoE does not take vLLM's
+    collectives (`fp8.moe_owns_collectives`, which decides that for its own
+    layers and is asked here rather than copied).
 
     vLLM's dispatch and combine on TPU (`TpuDeviceCommunicator`) and the fused
     EP kernels do. The FP8 MoE's chunk pipeline and FP8 all-gather
@@ -99,7 +101,10 @@ def moe_dispatch_follows_step_form() -> bool:
     rows over the whole EP group, which repeats replicated rows tp times, and
     their chunk count assumes a sliced step's rows.
     """
-    return envs.TPU_MOE_COLLECTION_CHUNK_SIZE <= 0 and not envs.TPU_MOE_FP8_ALL_GATHER
+    # Lazy, so that importing this module does not load the FP8 MoE method.
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import moe_owns_collectives
+
+    return not moe_owns_collectives()
 
 
 def gates_rows() -> bool:

@@ -143,6 +143,37 @@ def test_moe_collectives_that_ignore_the_replicated_form_keep_every_step_sliced(
     assert not sp.step_is_sequence_parallel(320)
 
 
+@pytest.mark.parametrize("fp8_all_gather", [False, True])
+@pytest.mark.parametrize("chunk_size", [-1, 0, 1, 512, 1024, 16384])
+def test_moe_dispatch_form_is_the_negation_of_the_fp8_moes_collectives_gate(
+    monkeypatch, chunk_size, fp8_all_gather
+):
+    """Over every chunk size and FP8 all-gather setting, the row gating's MoE
+    condition is the negation of the FP8 MoE's own gate
+    (`fp8.moe_owns_collectives`), which sends its layers to
+    pipelined_fused_moe_gmm: no chunk size above 0 and no FP8 all-gather."""
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", fp8_all_gather)
+    follows = sp.moe_dispatch_follows_step_form()
+    assert follows is (not fp8.moe_owns_collectives())
+    assert follows is (chunk_size <= 0 and not fp8_all_gather)
+
+
+@pytest.mark.parametrize("owns", [False, True])
+def test_moe_dispatch_form_asks_the_fp8_moe(monkeypatch, owns):
+    """The row gating asks the FP8 MoE's gate instead of repeating its
+    conditions, so a condition that gate gains also keeps every
+    sequence-parallel step sliced."""
+    from vllm_torchtpu.layers.adapter.quantization import fp8
+
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 0)
+    monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", False)
+    monkeypatch.setattr(fp8, "moe_owns_collectives", lambda: owns)
+    assert sp.moe_dispatch_follows_step_form() is (not owns)
+
+
 @pytest.mark.parametrize(
     "enabled,rows,expected",
     [(True, 511, False), (True, 512, True), (True, 4096, True), (False, 4096, False)],
