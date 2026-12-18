@@ -110,12 +110,19 @@ class _LP:
 
 
 @pytest.mark.parametrize("soft_cap,scale", [(None, 1.0), (30.0, 0.5)])
-def test_greedy_draft_token_wiring(monkeypatch, soft_cap, scale):
+@pytest.mark.parametrize(
+    "shard_flag,top_tokens_flag",
+    [(True, False), (False, True)],
+)
+def test_greedy_draft_token_wiring(
+    monkeypatch, soft_cap, scale, shard_flag, top_tokens_flag
+):
     tp, org = 4, 1000
     full = _logits(11, org, tp, torch.bfloat16, seed=3) * 3
     vpad = full.shape[-1]
     shard = vpad // tp
-    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", shard_flag)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_TOP_TOKENS", top_tokens_flag)
     monkeypatch.setattr(
         shard_argmax, "get_tensor_model_parallel_world_size", lambda: tp
     )
@@ -144,6 +151,7 @@ def test_greedy_draft_token_wiring(monkeypatch, soft_cap, scale):
 
 def test_flag_off_uses_compute_logits(monkeypatch):
     monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_TOP_TOKENS", False)
     logits = torch.tensor([[0.0, 2.0, 2.0, 1.0]])
     model = types.SimpleNamespace(compute_logits=lambda h: logits)
     assert greedy_draft_token(model, torch.zeros(1, 8)).tolist() == [1]
@@ -160,7 +168,11 @@ class _HeadModel(torch.nn.Module):
         self.logits_processor = _LP(empty, tp, rank, org, None, 1.0)
 
 
-def test_fp8_head_attach_and_logits(monkeypatch):
+@pytest.mark.parametrize(
+    "shard_flag,top_tokens_flag",
+    [(True, False), (False, True)],
+)
+def test_fp8_head_attach_and_logits(monkeypatch, shard_flag, top_tokens_flag):
     tp, rank, shard, hidden = 4, 1, 256, 64
     g = torch.Generator().manual_seed(5)
     weight = (torch.randn(shard, hidden, generator=g) * 0.02).to(torch.bfloat16)
@@ -170,8 +182,10 @@ def test_fp8_head_attach_and_logits(monkeypatch):
         shard_argmax, "get_tensor_model_parallel_world_size", lambda: tp
     )
     monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", False)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_TOP_TOKENS", False)
     assert not shard_argmax.attach_fp8_head(model)
-    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_SHARD_ARGMAX", shard_flag)
+    monkeypatch.setattr(envs, "VLLM_TPU_DRAFT_TOP_TOKENS", top_tokens_flag)
     assert shard_argmax.attach_fp8_head(model)
     assert model.draft_head_fp8.dtype == torch.float8_e4m3fn
     assert model.draft_head_fp8.shape == weight.t().shape

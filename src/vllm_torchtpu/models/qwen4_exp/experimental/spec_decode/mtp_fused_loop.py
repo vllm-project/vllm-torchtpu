@@ -151,7 +151,7 @@ def mk_draft_rows_ok(inner: Any, rows: int, rows_per_request: int) -> bool:
 def mk_draft_compile_config(vllm_config: VllmConfig, inner: Any, rows_per_request: int):
     """`(config, sizes)`: the draft config with compile sizes cut to the draft
     kernel's rows (`MkDraft.max_rows`), so the MK draft programs are never built at a
-    prefill-sized range (VMEM: 1872 MiB at 8192 rows, za9e j-c6b8b17f). Empty sizes:
+    prefill-sized range (VMEM: 1872 MiB at 8192 rows). Empty sizes:
     no MK program."""
     import copy
 
@@ -169,7 +169,7 @@ def mk_draft_compile_config(vllm_config: VllmConfig, inner: Any, rows_per_reques
     cc.compile_ranges_endpoints = []
     # Built after the stock draft programs compiled: by then the shared inductor config
     # carries the backend's pre-grad pass, which a fresh backend asserts absent
-    # (vllm backends.configure_post_pass; exos j-87ff00d1). Give the MK programs their
+    # (vllm backends.configure_post_pass). Give the MK programs their
     # own copy without it.
     cc.inductor_compile_config = {
         k: v
@@ -267,7 +267,7 @@ def build_mk_draft_step0(
     )
     # The compile wrapper builds its backend from the *current* config, not the
     # vllm_config argument: pin it here so the caller's context cannot widen the
-    # compile sizes (za9j j-d4040629).
+    # compile sizes.
     with set_current_vllm_config(vllm_config):
         return cls(
             vllm_config=vllm_config,
@@ -358,4 +358,171 @@ def build_mk_draft_step0_loop(
             mtp=mtp,
             num_steps=num_steps,
             rows_per_request=rows_per_request,
+        )
+
+
+class _MtpFusedAllSteps(nn.Module):
+    """VLLM_TPU_FUSED_DRAFT_ALL_STEPS: MTP draft step 0 (row-selected) + its
+    greedy token + loop steps 1..K-1 as one compiled program.
+
+    The forward context holds step 0's metadata; loop steps pass their own
+    ``query_start_loc`` (one query per request) and ``seq_lens`` (step 0's
+    ``+ 1 - num_rejected``, then ``+ 1`` per step) explicitly so step 0's
+    metadata is never mutated. Block tables are per request and read from the
+    forward context by every step.
+    """
+
+    def __init__(
+        self,
+        *,
+        vllm_config: VllmConfig,
+        prefix: str = "",
+        mtp: MtpDraftModel,
+        num_steps: int,
+        tokens_per_request: int = 0,
+    ) -> None:
+        super().__init__()
+        self.prefix = prefix
+        self.mtp = mtp
+        self.num_steps = num_steps
+        self.tokens_per_request = tokens_per_request
+
+    @staticmethod
+    def _unwrap(out: Any) -> tuple[torch.Tensor, torch.Tensor]:
+        if isinstance(out, (list, tuple)) and len(out) == 1:
+            out = out[0]
+        if isinstance(out, (list, tuple)):
+            return out[0], out[1]
+        return out, out
+
+    def _run_all_steps(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        out0 = type(self.mtp).forward(
+            self.mtp, input_ids, positions, hidden_states, None, None, 0, rows
+        )
+        last_hidden, loop_hidden = self._unwrap(out0)
+        tok = greedy_draft_token(self.mtp, last_hidden)
+        tokens = [tok]
+        loop_positions = torch.index_select(
+            positions, positions.ndim - 1, rows.clamp_min(0)
+        )
+        cur_seq_lens = step0_seq_lens + 1 - num_rejected
+        for step_idx in range(1, self.num_steps):
+            loop_positions = loop_positions + 1
+            if step_idx > 1:
+                cur_seq_lens = cur_seq_lens + 1
+            out = type(self.mtp).forward(
+                self.mtp,
+                tok,
+                loop_positions,
+                loop_hidden,
+                None,
+                None,
+                spec_step_idx=step_idx,
+                draft_rows=None,
+                query_start_loc=loop_qsl,
+                seq_lens=cur_seq_lens,
+            )
+            last_hidden, loop_hidden = self._unwrap(out)
+            tok = greedy_draft_token(self.mtp, last_hidden)
+            tokens.append(tok)
+        return (torch.stack(tokens, dim=1),)
+
+
+class _MtpFusedAllStepsDecodeRows(_MtpFusedAllSteps):
+    """``draft_rows`` is token-length (dynamic dim 0); evaluates its first
+    ``decode_rows_count(T, tokens_per_request)`` rows."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        draft_rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        from vllm_torchtpu.spec_decode.mtp_loop_model import decode_rows_count
+
+        rows = draft_rows[
+            : decode_rows_count(draft_rows.shape[0], self.tokens_per_request)
+        ]
+        return self._run_all_steps(
+            input_ids,
+            positions,
+            hidden_states,
+            rows,
+            step0_seq_lens,
+            num_rejected,
+            loop_qsl,
+        )
+
+
+class _MtpFusedAllStepsCapacityRows(_MtpFusedAllSteps):
+    """``draft_rows`` at static request capacity; evaluates all of its rows."""
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        hidden_states: torch.Tensor,
+        draft_rows: torch.Tensor,
+        step0_seq_lens: torch.Tensor,
+        num_rejected: torch.Tensor,
+        loop_qsl: torch.Tensor,
+    ) -> tuple[torch.Tensor]:
+        return self._run_all_steps(
+            input_ids,
+            positions,
+            hidden_states,
+            draft_rows,
+            step0_seq_lens,
+            num_rejected,
+            loop_qsl,
+        )
+
+
+def build_mtp_fused_all_steps(
+    *,
+    vllm_config: VllmConfig,
+    prefix: str,
+    mtp: MtpDraftModel,
+    num_steps: int,
+    dynamic_arg_dims: dict,
+    tokens_per_request: int = 0,
+) -> nn.Module:
+    """Compile ``_MtpFusedAllStepsDecodeRows`` (``tokens_per_request > 0``) or
+    ``_MtpFusedAllStepsCapacityRows`` with the draft's dynamic token dims."""
+    base: type[_MtpFusedAllSteps] = (
+        _MtpFusedAllStepsDecodeRows
+        if tokens_per_request > 0
+        else _MtpFusedAllStepsCapacityRows
+    )
+    fwd_args = inspect.signature(base.forward).parameters
+    dims = {
+        k: v
+        for k, v in dict(dynamic_arg_dims).items()
+        if k in ("input_ids", "positions", "hidden_states") and k in fwd_args
+    }
+    if tokens_per_request > 0:
+        dims["draft_rows"] = 0
+    cls = support_torch_compile(dynamic_arg_dims=dims)(
+        type(base.__name__.lstrip("_"), (base,), {})
+    )
+    with set_current_vllm_config(vllm_config):
+        return cls(
+            vllm_config=vllm_config,
+            prefix=prefix,
+            mtp=mtp,
+            num_steps=num_steps,
+            tokens_per_request=tokens_per_request,
         )

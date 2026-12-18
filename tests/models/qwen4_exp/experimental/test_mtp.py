@@ -19,8 +19,8 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
-
 from tests.models.qwen4_exp.experimental.test_parallel import config
+
 from vllm_torchtpu.models.qwen4_exp.experimental.config import (
     max_qsa_speculative_tokens,
     mtp_layer_prefixes,
@@ -170,10 +170,10 @@ def test_specs_add_mtp_qsa_owner_and_state_checkpoints():
 
 @pytest.mark.parametrize("prefix", [False, True])
 def test_pool_plan_covers_mtp_layers_with_uniform_pages(prefix):
+    from tests.models.qwen4_exp.experimental.runner.test_pool import pool_config
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
     from vllm.v1.kv_cache_interface import MambaSpec
 
-    from tests.models.qwen4_exp.experimental.runner.test_pool import pool_config
     from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
         pooled_cache_specs,
     )
@@ -242,11 +242,11 @@ def cpu_vllm_config():
 
 @pytest.mark.usefixtures("cpu_vllm_config")
 def test_predictor_fuses_upstream_inputs_and_returns_both_streams(monkeypatch):
-    from torch import nn
-
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
         q4exp_text_config,
     )
+    from torch import nn
+
     from vllm_torchtpu.models.qwen4_exp.experimental import mtp
 
     text = q4exp_text_config(
@@ -458,12 +458,12 @@ def test_ngram_context_reads_device_verified_tokens():
 @pytest.mark.usefixtures("cpu_vllm_config")
 def test_draft_loads_every_checkpoint_mtp_tensor(monkeypatch):
     """Real decoder layer/QSA/HC modules; only the MoE block is stubbed."""
-    from torch import nn
-    from vllm.config import CompilationMode
-
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
         q4exp_text_config,
     )
+    from torch import nn
+    from vllm.config import CompilationMode
+
     from vllm_torchtpu.models.qwen4_exp.experimental import model, mtp
 
     text = q4exp_text_config(
@@ -607,12 +607,12 @@ def test_draft_rows_match_all_token_step_at_those_rows(monkeypatch):
     are row-wise stand-ins. The stand-in attention also checks that the
     rows step still hands every token to QSA (its cache writes).
     """
-    from torch import nn
-    from vllm.config import CompilationMode
-
     from tests.models.qwen4_exp.experimental.qwen38_test_utils import (
         q4exp_text_config,
     )
+    from torch import nn
+    from vllm.config import CompilationMode
+
     from vllm_torchtpu.models.qwen4_exp.experimental import model, mtp
 
     text = q4exp_text_config(
@@ -802,3 +802,341 @@ def test_mtp_skips_target_tensors_and_remote_expert_block_scales(
 
     draft = NS(_unused_check_local_ids=local_ids)
     assert Qwen4ExpMTP.is_unused_checkpoint_weight(draft, name) is unused
+
+
+def test_replicated_lookup_matches_vocab_parallel_bounds():
+    from vllm_torchtpu.models.qwen4_exp.experimental.model import replicated_lookup
+
+    table = torch.arange(1, 25, dtype=torch.bfloat16).reshape(6, 4)
+    ids = torch.tensor([0, 5, -1, 6, 100, 2], dtype=torch.int32)
+    got = replicated_lookup(table, ids)
+    assert got.shape == (6, 4) and got.dtype == torch.bfloat16
+    torch.testing.assert_close(got[0], table[0], rtol=0, atol=0)
+    torch.testing.assert_close(got[1], table[5], rtol=0, atol=0)
+    torch.testing.assert_close(got[5], table[2], rtol=0, atol=0)
+    assert (got[2] == 0).all()
+    assert (got[3] == 0).all()
+    assert (got[4] == 0).all()
+
+
+def test_draft_embed_h8_routes_through_h8_and_falls_back(monkeypatch):
+    import vllm.distributed as vllm_dist
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import mtp
+
+    class _FakeEmb(torch.nn.Module):
+        tp_size = 8
+
+        def __init__(self):
+            super().__init__()
+            self.table = torch.arange(1, 33, dtype=torch.bfloat16).reshape(8, 4)
+
+        def _tpu_partial(self, input_ids):
+            return self.table[input_ids.long()]
+
+        def forward(self, input_ids):
+            raise AssertionError("stock forward should not run when embed_h8 is active")
+
+    pred = object.__new__(mtp.Qwen4ExpMultiTokenPredictor)
+    torch.nn.Module.__init__(pred)
+    pred.embed_tokens = _FakeEmb()
+    pred.embed_h8 = True
+    pred.embed_repl = False
+
+    ids = torch.tensor([1, 3, 5], dtype=torch.int32)
+    h8_calls = []
+    ar_calls = []
+
+    fake_tp_ar = NS(
+        use_kernel=lambda x: True,
+        kernel_all_reduce=lambda x: (h8_calls.append(tuple(x.shape)) or x * 2),
+    )
+    monkeypatch.setattr(mtp, "_load_tp_ar_decode", lambda: fake_tp_ar)
+    monkeypatch.setattr(
+        vllm_dist,
+        "tensor_model_parallel_all_reduce",
+        lambda x: (ar_calls.append(tuple(x.shape)) or x * 3),
+    )
+
+    out_h8 = pred.embed(ids)
+    assert h8_calls == [(3, 4)] and not ar_calls
+    torch.testing.assert_close(out_h8, pred.embed_tokens._tpu_partial(ids) * 2)
+
+    # When H8 declines the tensor (or module absent), fall back to stock TP all-reduce.
+    fake_tp_ar.use_kernel = lambda x: False
+    out_ar = pred.embed(ids)
+    assert ar_calls == [(3, 4)]
+    torch.testing.assert_close(out_ar, pred.embed_tokens._tpu_partial(ids) * 3)
+
+    monkeypatch.setattr(mtp, "_load_tp_ar_decode", lambda: None)
+    out_ar2 = pred.embed(ids)
+    assert len(ar_calls) == 2
+    torch.testing.assert_close(out_ar2, pred.embed_tokens._tpu_partial(ids) * 3)
+
+
+def test_draft_and_target_replicated_embedding_bind_and_forward(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import model as qmodel
+    from vllm_torchtpu.models.qwen4_exp.experimental import mtp
+    from vllm_torchtpu.spec_decode import utils as sd_utils
+
+    full_table = torch.arange(1, 41, dtype=torch.bfloat16).reshape(10, 4)
+
+    class _FakeSharedEmb(torch.nn.Module):
+        tp_size = 4
+        org_vocab_size = 10
+        embedding_dim = 4
+
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(
+                torch.zeros(3, 4, dtype=torch.bfloat16), requires_grad=False
+            )
+
+        def forward(self, input_ids):
+            raise AssertionError("collective forward should be bypassed")
+
+    def _make_draft(repl: bool, tgt: bool, h8: bool = False):
+        draft = object.__new__(mtp.Qwen4ExpMTP)
+        torch.nn.Module.__init__(draft)
+        pred = object.__new__(mtp.Qwen4ExpMultiTokenPredictor)
+        torch.nn.Module.__init__(pred)
+        pred.embed_tokens = _FakeSharedEmb()
+        pred.embed_repl = repl
+        pred.embed_repl_tgt = tgt
+        pred.embed_h8 = h8
+        draft.model = pred
+        return draft
+
+    # Rank disagreement must fail-stop.
+    monkeypatch.setattr(mtp, "_gather_tp_agreement", lambda vec: [[1, 1], [0, 0]])
+    with pytest.raises(RuntimeError, match="differ across TP ranks"):
+        _make_draft(True, True).bind_replicated_embedding()
+
+    # TARGET_EMBED_REPL without DRAFT_EMBED_REPL must fail-stop.
+    monkeypatch.setattr(mtp, "_gather_tp_agreement", lambda vec: [list(vec), list(vec)])
+    with pytest.raises(ValueError, match="VLLM_TPU_TARGET_EMBED_REPL=1 needs"):
+        _make_draft(False, True).bind_replicated_embedding()
+
+    # Quantized embedding must be rejected.
+    qdraft = _make_draft(True, False)
+    qdraft.model.embed_tokens.weight_scale = torch.ones(3)
+    with pytest.raises(ValueError, match="unquantized shared embedding"):
+        qdraft.bind_replicated_embedding()
+
+    # Unbound embed_full fails-stop on embed().
+    unbound = _make_draft(True, False)
+    with pytest.raises(RuntimeError, match="never bound"):
+        unbound.model.embed(torch.tensor([0, 1], dtype=torch.int32))
+
+    # Full bind: DRAFT_EMBED_REPL + TARGET_EMBED_REPL takes precedence over H8 and
+    # binds the same tensor onto both draft.model.embed_full and emb._q38_repl_table.
+    monkeypatch.setattr(
+        sd_utils,
+        "gather_sharded_weight",
+        lambda emb: (full_table, 10, 4, emb.weight.dtype),
+    )
+    draft = _make_draft(True, True, h8=True)
+    assert draft.bind_replicated_embedding() is True
+    assert draft.model.embed_full is full_table
+    assert draft.model.embed_tokens._q38_repl_table is full_table
+
+    ids = torch.tensor([0, 9, -1, 12], dtype=torch.int32)
+    expected = qmodel.replicated_lookup(full_table, ids)
+    torch.testing.assert_close(draft.embed_input_ids(ids), expected, rtol=0, atol=0)
+
+    # Qwen4ExpBackbone._embed_tokens uses _q38_repl_table with no collective call.
+    backbone = object.__new__(qmodel.Qwen4ExpBackbone)
+    torch.nn.Module.__init__(backbone)
+    backbone.embed_tokens = draft.model.embed_tokens
+    torch.testing.assert_close(backbone._embed_tokens(ids), expected, rtol=0, atol=0)
+
+    # _ReplicatedTargetEmbedding.forward also routes direct emb(ids) calls cleanly.
+    repl_emb = object.__new__(qmodel._ReplicatedTargetEmbedding)
+    torch.nn.Module.__init__(repl_emb)
+    repl_emb.register_buffer("_q38_repl_table", full_table, persistent=False)
+    torch.testing.assert_close(repl_emb(ids), expected, rtol=0, atol=0)
+
+
+def test_draft_lm_head_hidden_major_copies_shared_head_and_preserves_logits(
+    monkeypatch,
+):
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        ParallelLMHead,
+        UnquantizedEmbeddingMethod,
+    )
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs, mtp
+
+    def _make_head(weight: torch.Tensor, bias: torch.Tensor | None = None):
+        head = object.__new__(ParallelLMHead)
+        torch.nn.Module.__init__(head)
+        head.weight = torch.nn.Parameter(weight.clone(), requires_grad=False)
+        head.bias = (
+            torch.nn.Parameter(bias.clone(), requires_grad=False)
+            if bias is not None
+            else None
+        )
+        head.quant_method = UnquantizedEmbeddingMethod()
+        return head
+
+    g = torch.Generator().manual_seed(7)
+    w = torch.randn(32, 16, generator=g, dtype=torch.bfloat16)
+    b = torch.randn(32, generator=g, dtype=torch.bfloat16)
+    x = torch.randn(5, 16, generator=g, dtype=torch.bfloat16)
+
+    shared_head = _make_head(w)
+    lp = NS(head_dtype=None)
+    target = NS(lm_head=shared_head, logits_processor=lp, model=NS(embed_tokens=None))
+    draft = object.__new__(mtp.Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    draft.lm_head = shared_head
+    draft.logits_processor = lp
+    draft.model = NS(embed_tokens=None)
+
+    monkeypatch.setattr(envs, "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT", True)
+    census = draft.arm_hidden_major_lm_head(target)
+    assert "own hidden-major copy" in census["draft"]
+    assert "kept [vocab, hidden]" in census["verify"]
+    # Target head stays untouched in [vocab, hidden]; draft gets hidden-major copy.
+    assert target.lm_head is shared_head
+    assert tuple(target.lm_head.weight.shape) == (32, 16)
+    assert type(target.lm_head.quant_method) is UnquantizedEmbeddingMethod
+    assert draft.lm_head is not shared_head
+    assert tuple(draft.lm_head.weight.shape) == (16, 32)
+    assert isinstance(draft.lm_head.quant_method, mtp.HiddenMajorLMHeadMethod)
+
+    got = draft.lm_head.quant_method.apply(draft.lm_head, x)
+    want = torch.nn.functional.linear(x, w)
+    torch.testing.assert_close(got, want, rtol=1e-2, atol=1e-2)
+
+    # Idempotent on repeat call.
+    census2 = draft.arm_hidden_major_lm_head(target)
+    assert "already hidden-major" in census2["draft"]
+
+    # Bias path and embedding() refusal.
+    biased = _make_head(w, b)
+    biased_copy = mtp.hidden_major_head_copy(biased)
+    got_b = biased_copy.quant_method.apply(biased_copy, x, bias=biased_copy.bias)
+    want_b = torch.nn.functional.linear(x, w, b)
+    torch.testing.assert_close(got_b, want_b, rtol=1e-2, atol=1e-2)
+    with pytest.raises(RuntimeError, match="not an embedding table"):
+        biased_copy.quant_method.embedding(biased_copy, torch.tensor([0]))
+
+    # Unshared draft head relayouts in place.
+    own_head = _make_head(w)
+    unshared_draft = NS(
+        lm_head=own_head, logits_processor=lp, model=NS(embed_tokens=None)
+    )
+    census_own = mtp.arm_draft_lm_head_hidden_major(target, unshared_draft)
+    assert "hidden-major in place" in census_own["draft"]
+    assert unshared_draft.lm_head is own_head
+    assert tuple(own_head.weight.shape) == (16, 32)
+
+    # Tied head is refused.
+    tied_head = _make_head(w)
+    tied_draft = NS(
+        lm_head=tied_head,
+        logits_processor=lp,
+        model=NS(embed_tokens=NS(weight=tied_head.weight)),
+    )
+    with pytest.raises(ValueError, match="tied to the input embedding"):
+        mtp.arm_draft_lm_head_hidden_major(None, tied_draft)
+
+
+def test_draft_no_index_state_rejected_on_kv_producer(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs, mtp
+
+    assert mtp.draft_kv_producer(NS(kv_transfer_config=None)) is False
+    assert (
+        mtp.draft_kv_producer(NS(kv_transfer_config=NS(kv_role="kv_consumer"))) is False
+    )
+    assert (
+        mtp.draft_kv_producer(NS(kv_transfer_config=NS(kv_role="kv_producer"))) is True
+    )
+    assert mtp.draft_kv_producer(NS(kv_transfer_config=NS(kv_role="kv_both"))) is True
+
+    draft = object.__new__(mtp.Qwen4ExpMTP)
+    torch.nn.Module.__init__(draft)
+    draft.model = NS(embed_tokens=None)
+    draft.kv_producer = True
+    monkeypatch.setattr(envs, "VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE", True)
+    monkeypatch.setattr(envs, "VLLM_TPU_LMH_HIDDEN_MAJOR_DRAFT", False)
+    with pytest.raises(ValueError, match="VLLM_TPU_QSA_DRAFT_NO_INDEX_STATE=1"):
+        draft.bind_shared_selection(NS(), max_tokens=64)
+
+
+@pytest.mark.parametrize("meta_i32", [False, True])
+def test_mtp_meta_i32_keeps_ragged_metadata_int32(monkeypatch, meta_i32):
+    """``Qwen4ExpMultiTokenPredictor.meta_i32`` switches ragged metadata dtypes
+    between int64 (default) and int32 (for DRAFT_ASM_ONE / DRAFT_ASM_CAP)."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import mtp
+
+    seen = []
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.self_attn = NS(prefix="mtp.layers.2.self_attn")
+
+        def forward(
+            self,
+            hidden,
+            positions,
+            input_ids,
+            starts,
+            ngram_context,
+            state_slots,
+            context,
+            valid_tokens,
+            main_tables,
+            comp_tables,
+        ):
+            seen.append(("all", positions.dtype, input_ids.dtype, context.dtype))
+            return hidden
+
+        def forward_rows(
+            self,
+            hidden,
+            positions,
+            rows,
+            starts,
+            state_slots,
+            context,
+            main_tables,
+            comp_tables,
+        ):
+            seen.append(("rows", positions.dtype, rows.dtype, context.dtype))
+            return hidden[: rows.shape[0]]
+
+    pred = object.__new__(mtp.Qwen4ExpMultiTokenPredictor)
+    torch.nn.Module.__init__(pred)
+    pred.layers = torch.nn.ModuleList([_FakeLayer()])
+    pred.hyper_connection_mixer = NS(mix=lambda h: (h[:, :4], None))
+    pred.mk_tail = None
+    pred.meta_i32 = meta_i32
+    pred.fuse_inputs = lambda ids, h, emb=None: h
+
+    md = NS(
+        query_start_loc=torch.tensor([0, 2, 4], dtype=torch.int32),
+        seq_lens=torch.tensor([5, 6], dtype=torch.int32),
+        block_tables=torch.zeros((2, 4), dtype=torch.int32),
+    )
+    monkeypatch.setattr(
+        mtp,
+        "get_forward_context",
+        lambda: NS(attn_metadata={"mtp.layers.2.self_attn": md}),
+    )
+
+    ids = torch.tensor([1, 2, 3, 4], dtype=torch.int32)
+    pos = torch.tensor([3, 4, 4, 5], dtype=torch.int32)
+    hid = torch.zeros((4, 8), dtype=torch.bfloat16)
+    rows = torch.tensor([1, 3], dtype=torch.int32)
+
+    pred(ids, pos, hid, None, step=0, rows=None)
+    pred(ids, pos, hid, None, step=0, rows=rows)
+
+    want_dtype = torch.int32 if meta_i32 else torch.int64
+    assert seen == [
+        ("all", want_dtype, want_dtype, want_dtype),
+        ("rows", want_dtype, want_dtype, want_dtype),
+    ]

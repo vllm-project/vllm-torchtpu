@@ -614,7 +614,7 @@ def test_candidate_chunk_folds_read_offsets_only_when_switched_on(monkeypatch):
             TPUModelRunner._candidate_read_offsets, runner
         )
         # With the fold the program also returns the per-row offsets.
-        runner._sample_spec_verify_candidates = lambda *a: (
+        runner._sample_spec_verify_vocab_shard_candidates = lambda *a: (
             passed.append(a[5]) or ("tokens" if a[5] is None else ("tokens", "offsets"))
         )
         _bind_candidate_chunk(runner, TPUModelRunner)
@@ -640,7 +640,9 @@ def test_candidate_chunk_hands_hidden_rows_when_logits_deferred():
     runner = types.SimpleNamespace(
         _candidate_read_offsets=lambda: None, _candidate_seed_args=lambda *a: None
     )
-    runner._sample_spec_verify_candidates = lambda *a: passed.append(a) or "tokens"
+    runner._sample_spec_verify_vocab_shard_candidates = (
+        lambda *a: passed.append(a) or "tokens"
+    )
     _bind_candidate_chunk(runner, TPUModelRunner)
     md = types.SimpleNamespace(draft_token_ids=object())
     hidden, indices = object(), object()
@@ -761,7 +763,11 @@ def test_candidate_chunk_stashes_the_folded_seed_for_the_drafter(monkeypatch):
             stash_verify_seed=lambda *a: stashed.append(a)
         ),
     )
-    runner._sample_spec_verify_candidates = lambda *a: ("tokens", "ids", "gather")
+    runner._sample_spec_verify_vocab_shard_candidates = lambda *a: (
+        "tokens",
+        "ids",
+        "gather",
+    )
     _bind_candidate_chunk(runner, TPUModelRunner)
     md = types.SimpleNamespace(draft_token_ids=object())
     out = TPUModelRunner._sample_spec_verify_chunk(
