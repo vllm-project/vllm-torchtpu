@@ -25,9 +25,8 @@ import importlib
 # with a `register()` that does nothing yet (`qwen3_5`). Later entries win
 # when two register the same architecture. An entry is a package path relative
 # to this package; a dotted entry is a tier inside a model directory that
-# registers itself (`qwen4_exp.experimental` serves the Qwen4Exp architectures
-# over the core model, which `register_models()` still registers, for a config
-# that names a model plan).
+# registers itself (`qwen4_exp.experimental` adds its own architecture beside
+# the core Qwen4Exp entries that `register_models()` registers).
 MODEL_DIRECTORIES: tuple[str, ...] = (
     "beam",
     "bailing_moe_v3",

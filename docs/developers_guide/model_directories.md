@@ -145,11 +145,33 @@ Once the plan is tracked and shared:
 2. Add the package name to `MODEL_DIRECTORIES` in `models/__init__.py`. This is
    the one line outside the model directory, and the `models/` code owners
    (`@kyuyeunk`, `@qizzzh`, or `@Nanfang-Li`) review it.
-   A tier that overrides its model's registration (for example
-   `qwen4_exp.experimental`) is listed by its dotted path, so the core package
-   never imports the tier. The core package need not be listed:
-   `models/qwen4_exp/` has no `register()`, and `register_models()` still
-   registers the core Qwen4Exp model.
+   A tier of a model (for example `qwen4_exp.experimental`) is listed by its
+   dotted path, so the core package never imports the tier. The core package
+   need not be listed: `models/qwen4_exp/` has no `register()`, and
+   `register_models()` still registers the core Qwen4Exp model.
+
+### A tier under its own architecture name
+
+A tier only adds registry entries under names it owns; it never replaces the
+core model's entries. `qwen4_exp.experimental` registers
+`Qwen4ExpExperimentalForCausalLM` (model, config hook and model adapter) in
+`register()`, and a served config selects it for a Qwen4Exp checkpoint with
+vLLM's architecture override:
+
+```bash
+--hf-overrides '{"architectures": ["Qwen4ExpExperimentalForCausalLM"]}'
+--additional-config '{"model_plan": {"profile": "agentx-c32"}}'
+```
+
+- Do not swap the core entry from a config hook or the runner setup. The hook
+  runs only in the process that builds `VllmConfig` (below), and vLLM's loader
+  caches the model class per process, keyed on the checkpoint and its
+  architectures.
+- Shared tables keyed on the architecture name must list the tier's name too
+  (`QWEN_GDN_ARCHITECTURES` in `gdn_pool_layout.py`).
+- A setting the core model would ignore must fail at startup:
+  `shared_features()` runs for every served config, so the tier raises there
+  for a `model_plan` on the core architecture.
 
 A folder under `models/` that is not listed is never imported at plugin load,
 so a model directory can hold code before it registers anything.
