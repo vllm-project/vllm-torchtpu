@@ -1346,6 +1346,28 @@ def test_topk_candidates_step_eligible():
     )
 
 
+def test_topk_candidates_step_eligible_bounds_every_requests_top_k():
+    """The 1 <= top_k <= 32 bound holds whatever the request id: a request
+    without top-k is refused under a "__"-prefixed id too (the runner's
+    sampled warm-ups set top_k instead, see _spec_warmup_top_k)."""
+    no_topk = SamplingParams(temperature=1.0)
+    top32 = SamplingParams(temperature=1.0, top_k=32)
+
+    def batch(params):
+        requests = {"__spec_warmup_0__": SimpleNamespace(sampling_params=params)}
+        input_batch = SimpleNamespace(
+            all_greedy=False,
+            max_num_logprobs=None,
+            logprob_token_ids={},
+            req_ids=[*requests, None],
+            req_id_to_index={r: i for i, r in enumerate(requests)},
+        )
+        return input_batch, requests
+
+    assert not greedy_top_tokens.topk_candidates_step_eligible(*batch(no_topk))
+    assert greedy_top_tokens.topk_candidates_step_eligible(*batch(top32))
+
+
 def test_log_topk_candidates_step_path_logs_each_path_once():
     if hasattr(vllm_logger, "_print_info_once"):
         vllm_logger._print_info_once.cache_clear()
