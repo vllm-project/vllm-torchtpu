@@ -116,6 +116,15 @@ def test_constructor_rejects_unimplemented_state_lifecycles(option):
         connector(cfg)
 
 
+def test_constructor_rejects_inline_load_for_staged_tp_consumer(monkeypatch):
+    monkeypatch.setenv("TPU_RAIDEN_POOL_TAGS_PER_LAYER", "1")
+    monkeypatch.setenv("TPU_RAIDEN_INLINE_LOAD", "1")
+    monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "2")
+    cfg = _make_vllm_config(tp_size=2, is_producer=False)
+    with pytest.raises(ValueError, match="TPU_RAIDEN_INLINE_LOAD=1"):
+        connector(cfg)
+
+
 def apc_connector(*, producer=True):
     from tests.models.qwen4_exp.experimental.pd.test_qwen4_exp_pd import (
         align_cache_groups,

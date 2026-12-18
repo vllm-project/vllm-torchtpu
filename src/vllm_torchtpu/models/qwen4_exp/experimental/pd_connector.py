@@ -34,6 +34,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm_torchtpu import (  # experimental-env-read: deployment config
     envs as shared_envs,  # experimental-env-read: shared PD/Raiden flags
 )
+from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.raiden.byte_spans import (
     PoolByteSpan,
     PoolSpanRegistration,
@@ -205,6 +206,19 @@ class Qwen4ExpRaidenConnector(TPURaidenConnector):
             )
         ):
             raise ValueError("Qwen PD cannot use another model's pool admission")
+        is_staged_consumer = (
+            transfer is not None
+            and not transfer.is_kv_producer
+            and _use_per_layer_pool_tags()
+            and parallel.pipeline_parallel_size == 1
+            and parallel.tensor_parallel_size > 1
+        )
+        if is_staged_consumer and dist_utils.get_raiden_inline_load():
+            raise ValueError(
+                "Qwen PD staged TP>1 consumer does not support "
+                "TPU_RAIDEN_INLINE_LOAD=1 (staged repack requires async "
+                "completion via get_finished)"
+            )
         super().__init__(vllm_config, role, kv_cache_config)
         # QWEN4_EXP_PD_SYNC_REPACK: the scheduler names the loads that landed
         # on every rank; each rank's staged repack runs in the step that
