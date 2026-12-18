@@ -71,6 +71,7 @@ def _make_scheduler(
     s._paw_cold_tokens = 0
     s._paw_prompt_tokens = 0
     s._paw_scoring_broken = False
+    s._paw_skip_full = False
 
     coordinator = MagicMock()
 
@@ -238,3 +239,70 @@ def test_coordinator_failure_falls_back_to_fcfs():
     assert q is not None
     assert [r.request_id for r in q] == ["r1", "r2"]
     assert s._paw_scoring_broken is True
+
+
+def test_skip_full_skips_scoring_only_when_no_seat_is_free():
+    reqs = [_make_request("cold", 1000, 0.0), _make_request("warm", 1000, 1.0)]
+    # window == len(queue): the skip still applies at the boundary.
+    s = _make_scheduler(reqs, {"warm": 900}, window=2)
+    s._paw_skip_full = True
+    s.max_num_active_reqs = 2
+    s.num_waiting_for_streaming_input = 0
+    s.running = [object(), object()]
+    s._promote_warmest(s.waiting)
+    assert [r.request_id for r in s.waiting] == ["cold", "warm"]
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_not_called()
+    s.running = [object()]
+    s._promote_warmest(s.waiting)
+    assert [r.request_id for r in s.waiting] == ["warm", "cold"]
+
+
+def _full_seats(s, running: int, streaming: int = 0, limit: int = 2):
+    s._paw_skip_full = True
+    s.max_num_active_reqs = limit
+    s.num_waiting_for_streaming_input = streaming
+    s.running = [object()] * running
+
+
+def test_skip_full_keeps_the_first_pick_but_not_the_rest_of_the_order():
+    """Skipped promotions leave a different order behind: the next pick is
+    the same, the request after it can differ (two seats freeing in one step
+    admit B, C with it off and B, A with it on)."""
+    orders = {}
+    for on in (False, True):
+        reqs = [_make_request(n, 1000, float(i)) for i, n in enumerate("ABC")]
+        warmth = {}
+        s = _make_scheduler(reqs, warmth)
+        _full_seats(s, running=2)
+        s._paw_skip_full = on
+        warmth["C"] = 900
+        s._promote_warmest(s.waiting)
+        warmth["B"] = 950
+        s._promote_warmest(s.waiting)
+        s.running = []
+        s._promote_warmest(s.waiting)
+        orders[on] = [r.request_id for r in s.waiting]
+    assert orders == {False: ["B", "C", "A"], True: ["B", "A", "C"]}
+
+
+def test_skip_full_counts_requests_waiting_for_streaming_input():
+    reqs = [_make_request("cold", 1000, 0.0), _make_request("warm", 1000, 1.0)]
+    s = _make_scheduler(reqs, {"warm": 900})
+    _full_seats(s, running=1, streaming=1)
+    s._promote_warmest(s.waiting)
+    assert [r.request_id for r in s.waiting] == ["cold", "warm"]
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_not_called()
+
+
+def test_skip_full_scores_when_the_queue_is_longer_than_the_window():
+    """Past the window the order left behind matters: keep scoring."""
+    reqs = [
+        _make_request("cold", 1000, 0.0),
+        _make_request("warm", 1000, 1.0),
+        _make_request("late", 1000, 2.0),
+    ]
+    s = _make_scheduler(reqs, {"warm": 900}, window=2)
+    _full_seats(s, running=2)
+    s._promote_warmest(s.waiting)
+    assert [r.request_id for r in s.waiting][0] == "warm"
+    s.kv_cache_manager.coordinator.find_longest_cache_hit.assert_called()

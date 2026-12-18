@@ -58,6 +58,13 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # PrefixAwareScheduler skips warmth scoring when no seat is free and the queue
+    # fits the window; the next request promoted is the same, the order behind it
+    # can differ. Off by default: this field has no on/off run of its own.
+    # TODO(vllm-project/vllm#72881, the same skip upstream): default after a
+    # same-rig A/B, then remove. Graph-neutral: only the scheduler reads it.
+    paw_skip_full: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

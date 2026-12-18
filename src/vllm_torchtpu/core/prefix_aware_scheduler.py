@@ -40,6 +40,8 @@ from vllm.v1.core.sched.request_queue import (
 )
 from vllm.v1.request import Request
 
+from vllm_torchtpu import model_features
+
 logger = init_logger("vllm." + __name__)
 
 _LOG_EVERY = 1000
@@ -61,6 +63,7 @@ class PrefixAwareScheduler(AsyncScheduler):
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
         self._paw_scoring_broken = False
+        self._paw_skip_full = model_features.current().paw_skip_full
 
         logger.info("PrefixAwareScheduler ACTIVE (window=%d)", self.WINDOW)
 
@@ -112,9 +115,23 @@ class PrefixAwareScheduler(AsyncScheduler):
             self._promote_warmest(queue)
         return super().schedule(throttle_prefills)
 
+    def _no_seat_free(self) -> bool:
+        """True when this schedule() cannot admit a waiting request: every
+        seat is taken at entry, and seats only free up in update_from_output
+        (a preemption inside schedule() blocks admissions for the step)."""
+        running = len(self.running) + self.num_waiting_for_streaming_input
+        return running >= self.max_num_active_reqs
+
     def _promote_warmest(self, queue: RequestQueue) -> None:
         """Promote the request with the fewest uncached tokens within WINDOW."""
         if self.policy != SchedulingPolicy.FCFS or len(queue) < 2:
+            return
+        if self._paw_skip_full and len(queue) <= self.WINDOW and self._no_seat_free():
+            # Nothing is admitted this step, and with the whole queue inside
+            # the window the next promotion picks the same argmin regardless
+            # of the order left behind (keys include arrival_time, no ties):
+            # skip the per-request prefix-cache lookups. The rest of the
+            # order can differ from scoring every step.
             return
 
         window = list(islice(queue, self.WINDOW))
