@@ -44,7 +44,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import nullcontext
 from math import gcd
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 import torch
 from jax.experimental.pallas import tpu as pltpu
@@ -1469,6 +1469,15 @@ def _wrap_block_scale_weight_loader(weight_loader: Callable) -> Callable:
     return _wrapped
 
 
+class _NullInputQuantKernel:
+    """Placeholder kernel so upstream create_weights' expose_input_quant_key
+    is a no-op; TPU FP8 quantizes activations inside its own matmul bridge."""
+
+    @staticmethod
+    def input_quant_key() -> None:
+        return None
+
+
 @register_weight_loader_v2_supported_method
 class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     """
@@ -1514,7 +1523,11 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self.weight_quant_key = None
         self.input_dtype = torch.get_default_dtype()
         self.out_dtype = torch.get_default_dtype()
-        vllm_fp8.init_fp8_linear_kernel = lambda *args, **kwargs: None
+
+        def _null_fp8_kernel(*args: Any, **kwargs: Any) -> Any:
+            return _NullInputQuantKernel()
+
+        cast(Any, vllm_fp8).init_fp8_linear_kernel = _null_fp8_kernel
         self.linear_config = linear_config
         self.w8a16_max_rows = (
             linear_config.w8a16_max_rows
