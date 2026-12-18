@@ -917,6 +917,55 @@ def test_decode_carry_program_is_warmed_at_every_carried_shape(
         assert all(a.dtype == torch.int32 for a in tensors)
 
 
+@pytest.mark.parametrize("uses_mrope", [False, True])
+@pytest.mark.parametrize("carry_on", [False, True])
+def test_uncarried_subtraction_is_warmed_in_the_form_serving_runs(
+    monkeypatch, carry_on, uses_mrope
+):
+    """On TPU, _prepare_inputs uploads 1-D positions and seq_lens as one
+    tensor for the packed subtraction, except under M-RoPE and under the
+    decode carry (whose program takes them as two tensors). There every
+    uncarried step, and every carried step that falls back, runs the unfused
+    subtraction. The warm-up compiles the form serving runs at every
+    (token bucket, chunk request count) of `_async_spec_glue_shapes`, with
+    positions [3, N] under M-RoPE and [N] otherwise, and not the other form."""
+    import vllm_torchtpu.runner.tpu_runner as tpu_runner
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    _record_carry_warmup(monkeypatch)
+    unfused: list = []
+    packed: list = []
+
+    def subtract(*args):
+        unfused.append(args)
+        return args[0], args[1]
+
+    def subtract_packed(*args):
+        packed.append(args)
+        return args[0], args[0]
+
+    monkeypatch.setattr(tpu_runner, "compiled_subtract_num_rejected_tokens", subtract)
+    monkeypatch.setattr(
+        tpu_runner, "compiled_subtract_rejected_packed", subtract_packed
+    )
+    runner = _warmup_runner(
+        carry_on=carry_on, paddings=[4, 8, 16, 32], uses_mrope=uses_mrope
+    )
+    TPUModelRunner._precompile_async_spec_glue(runner)
+    shapes, _ = runner._async_spec_glue_shapes()
+    if carry_on or uses_mrope:
+        assert packed == []
+        warmed = [(args[4].shape[0], args[0].shape[0]) for args in unfused]
+        assert sorted(warmed) == sorted(shapes)
+        for args in unfused:
+            n = args[4].shape[0]
+            assert tuple(args[1].shape) == ((3, n) if uses_mrope else (n,))
+            assert all(a.dtype == torch.int32 for a in args)
+    else:
+        assert unfused == []
+        assert sorted((args[4].shape[0], args[1]) for args in packed) == sorted(shapes)
+
+
 def test_decode_carry_program_is_not_warmed_without_the_carry(monkeypatch):
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
