@@ -39,7 +39,7 @@ def _label(frame) -> str:
         if i >= 0:
             path = path[i:]
             break
-    return f"{path}:{code.co_name}"
+    return f"{path}:{code.co_qualname}"
 
 
 def _run(target_ident: int, seconds: float, interval: float, rank: int) -> None:

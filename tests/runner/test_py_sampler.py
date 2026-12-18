@@ -102,3 +102,35 @@ def test_sampler_env_knobs_reject_invalid_values(monkeypatch, var_name, bad_valu
     monkeypatch.setenv(var_name, bad_value)
     with pytest.raises(ValueError, match=var_name):
         getattr(envs, var_name)
+
+
+def test_sampler_distinguishes_nested_same_named_methods(monkeypatch):
+    logged = []
+    monkeypatch.setattr(
+        py_sampler.logger, "info", lambda msg, *a: logged.append(msg % a)
+    )
+
+    class Outer:
+        def forward(self, stop):
+            Inner().forward(stop)
+
+    class Inner:
+        def forward(self, stop):
+            while not stop.is_set():
+                sum(range(1000))
+
+    stop = threading.Event()
+    worker = threading.Thread(target=Outer().forward, args=(stop,))
+    worker.start()
+    try:
+        py_sampler._run(worker.ident, 0.3, 0.002, rank=0)
+    finally:
+        stop.set()
+        worker.join()
+    self_lines = [line for line in logged if " SELF: " in line]
+    incl_lines = [line for line in logged if " INCLUSIVE: " in line]
+    assert len(self_lines) == 1 and len(incl_lines) == 1
+    assert "Inner.forward" in self_lines[0]
+    assert "Outer.forward" not in self_lines[0]
+    assert "Outer.forward" in incl_lines[0]
+    assert "Inner.forward" in incl_lines[0]
