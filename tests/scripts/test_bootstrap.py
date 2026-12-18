@@ -3025,7 +3025,7 @@ class TestBootstrapUnits(unittest.TestCase):
 
         def skipped_keys(rec: _RunRecorder) -> dict[str, set[str]]:
             # Only diff-aware skips, under the key before the generation
-            # prefix; the pipeline's own skips (the Omni steps) are left out.
+            # prefix; the pipeline's own skips are left out.
             out: dict[str, set[str]] = {}
             for tag, rendered, _ in rec.uploads:
                 lane = tag.split(":")[0]  # "tests:v7x" -> "tests"
