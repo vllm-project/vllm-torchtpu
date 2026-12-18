@@ -600,6 +600,7 @@ class TestTpuCompilerCache:
             "TPU_VISIBLE_DEVICE_PATHS",
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
+            "TPU_WORKER_HOSTNAMES",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED

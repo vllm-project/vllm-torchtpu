@@ -188,6 +188,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     "TPU_WORKER_ID",
+    # Per-deployment host names (e.g. pod DNS); used only to pick this host's
+    # slicebuilder address, so they must not split the shared compile cache.
+    "TPU_WORKER_HOSTNAMES",
     # Host VFIO device node selection; does not change the compiled XLA program.
     "TPU_VISIBLE_DEVICE_PATHS",
     # Pod/host orchestration identity under Kubernetes LeaderWorkerSet; varies

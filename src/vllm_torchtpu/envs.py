@@ -37,6 +37,7 @@ if TYPE_CHECKING:
     TPU_NAME: str | None = None
     TPU_LIBRARY_PATH: str | None = None
     TPU_WORKER_ID: str | None = None
+    TPU_WORKER_HOSTNAMES: str = ""
     TPU_VISIBLE_DEVICE_PATHS: str = ""
     LWS_WORKER_INDEX: int | None = None
     LWS_LEADER_ADDRESS: str = ""
@@ -561,6 +562,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_LIBRARY_PATH": lambda: os.getenv("TPU_LIBRARY_PATH", None),
     # Worker ID for multi-host TPU setups
     "TPU_WORKER_ID": lambda: os.getenv("TPU_WORKER_ID", None),
+    # Comma-separated peer-resolvable hostnames of every host in the slice, in
+    # TPU_WORKER_ID order, set by the TPU runtime or orchestrator. Declared for
+    # the registry and compile-cache checks; it is read raw (not via envs) by
+    # the stdlib-only probe in distributed/slicebuilder_hosts.py.
+    # TODO(https://github.com/google-pytorch/torch_tpu/issues/7040): remove with
+    # the IPv6 slicebuilder-host probe, along with its entries in
+    # _TPU_COMPILE_ENV_IGNORED and tools/check_env_reads.py.
+    "TPU_WORKER_HOSTNAMES": env_str("TPU_WORKER_HOSTNAMES", ""),
     # Comma-separated /dev/vfio/* paths injected by bare-metal K8s device plugins
     "TPU_VISIBLE_DEVICE_PATHS": env_str("TPU_VISIBLE_DEVICE_PATHS", ""),
     # 0-indexed pod ordinal injected by Kubernetes LeaderWorkerSet (LWS)
