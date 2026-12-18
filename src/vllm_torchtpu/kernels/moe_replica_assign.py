@@ -858,22 +858,29 @@ def splits(num_tokens: int, topk: int, min_tokens: int) -> bool:
 
 
 def _split_kernel(
-    load_ref, suf_ref, mv_ref, cut_ref, ld_ref, done_ref, *, local, slots, k, nb
+    load_ref,
+    suf_ref,
+    mv_ref,
+    rank_ref,
+    cut_ref,
+    ld_ref,
+    order_ref,
+    *,
+    local,
+    slots,
+    k,
+    nb,
 ):
     # suf_ref[b * k + i]: routes of copy i's expert in token blocks b..
-    # (b <= nb). Out: per copy, the block it takes its expert's routes from.
+    # (b <= nb); rank_ref[i]: copy i's place in the take order. Out: per
+    # copy, the block it takes its expert's routes from.
     for r in range(load_ref.shape[0]):
         ld_ref[r] = load_ref[r]
     for i in range(k):
-        done_ref[i] = 0
+        order_ref[rank_ref[i]] = i
 
-    def heaviest(i, best):
-        more = suf_ref[i] > suf_ref[jnp.maximum(best, 0)]
-        return jnp.where((done_ref[i] == 0) & ((best < 0) | more), i, best)
-
-    def take_copy(_, c):
-        i = lax.fori_loop(0, k, heaviest, jnp.int32(-1))
-        done_ref[i] = 1
+    def take_copy(j, c):
+        i = order_ref[j]
         h = mv_ref[2 * i] // local
         r = mv_ref[2 * i + 1] // slots
         take = _split_take(ld_ref[h], ld_ref[r])
@@ -961,16 +968,24 @@ def replica_split(
     if jax.default_backend() != "tpu" and not interpret:
         cut = _split_cuts_reference(load, suf, moves, local=local, slots=slots)
     else:
+        # Take order: most routes first, ties in table order (the reference's
+        # stable argsort), as each copy's rank among the copies.
+        tot = suf[0]
+        idx = jnp.arange(k, dtype=jnp.int32)
+        ahead = (tot[None, :] > tot[:, None]) | (
+            (tot[None, :] == tot[:, None]) & (idx[None, :] < idx[:, None])
+        )
+        rank = jnp.sum(ahead, axis=1, dtype=jnp.int32)
         smem = pl.BlockSpec(memory_space=pltpu.SMEM)
         cut = pl.pallas_call(
             functools.partial(_split_kernel, local=local, slots=slots, k=k, nb=nb),
             out_shape=jax.ShapeDtypeStruct((k,), jnp.int32),
-            in_specs=[smem, smem, smem],
+            in_specs=[smem, smem, smem, smem],
             out_specs=smem,
             scratch_shapes=[pltpu.SMEM((ep,), jnp.int32), pltpu.SMEM((k,), jnp.int32)],
             interpret=interpret,
             name="moe_replica_split",
-        )(load, suf.reshape(-1), moves)
+        )(load, suf.reshape(-1), moves, rank)
     # Per route, its expert's copy and cut (at most one copy per expert).
     hot = ids[..., None] == rep_e
     cut_r = jnp.sum(jnp.where(hot, cut, 0), axis=-1)
