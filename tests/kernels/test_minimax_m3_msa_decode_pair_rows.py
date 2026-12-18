@@ -388,13 +388,23 @@ def _run_one_call(served, args, reqs, rows, ids, **patch):
     )  # fmt: skip
 
 
-@pytest.mark.parametrize("reqs", [6, 12, 16, 22])
+@pytest.mark.parametrize("reqs", [8, 12, 16, 22])
 def test_qk_ahead_same_bits(served, reqs):
-    """Lean paired sets issue each tile's QK dot `_DECODE_QK_AHEAD` tiles ahead
-    of its softmax and p @ v: the bits of one tile at a time."""
+    """Lean paired sets from `_DECODE_QK_AHEAD_MIN_TOKENS` issue each tile's QK
+    dot `_DECODE_QK_AHEAD` tiles ahead of its softmax and p @ v: the bits of
+    one tile at a time (64 tokens: below the gate, off)."""
     rows = 512
     args = _inputs(np.random.default_rng(reqs * 17), 4, 16, reqs, rows, 12)
+    seen = []
+    orig = msa_attention_lse._pair_loop
+
+    def spy(*a, **k):
+        seen.append(k["qk_ahead"])
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", spy)
     ref = _run_one_call(served, args, reqs, rows, True, _DECODE_QK_AHEAD=0)
+    assert seen == [reqs * 8 >= msa_attention_lse._DECODE_QK_AHEAD_MIN_TOKENS]
     for ahead in (1, 3):
         _same(ref, _run_one_call(
             served, args, reqs, rows, True, _DECODE_QK_AHEAD=ahead

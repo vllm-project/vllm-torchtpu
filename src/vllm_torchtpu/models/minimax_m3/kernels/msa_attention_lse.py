@@ -734,6 +734,7 @@ def _kernel(
     lse_heads: bool = False,
     starts_in_body: bool = False,
     scale_rows_only: bool = False,
+    qk_ahead: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -2080,6 +2081,7 @@ def _kernel(
         q_ready=q_ready,
         starts_in_body=starts_in_body,
         scale_row0=scale_row0,
+        qk_ahead=qk_ahead,
         rows=(
             None
             if table_rows is None
@@ -2094,7 +2096,7 @@ def _pair_loop(
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, starts_in_body=False,
-    scale_row0=None,
+    scale_row0=None, qk_ahead=False,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2409,18 +2411,17 @@ def _pair_loop(
                 if lean:
                     for j in range(n):
                         wait(w + j, width)
-                # Each tile's QK dot is issued `_DECODE_QK_AHEAD` tiles ahead
-                # of its softmax and p @ v, so the MXUs have the next tiles'
-                # scores to compute while the VPU runs a tile's softmax (lean
-                # sets only: the 32-token calls' plain 4-tile sets measured
-                # +1.6..3.7% a step with it in the decode microbenchmark).
+                # With `qk_ahead` each tile's QK dot is issued
+                # `_DECODE_QK_AHEAD` tiles ahead of its softmax and p @ v, so
+                # the MXUs have the next tiles' scores to compute while the
+                # VPU runs a tile's softmax.
                 steps = [g.attend_steps(width, True) for g in gs]
-                qk_ahead = min(_DECODE_QK_AHEAD, n) if lean else 0
-                for j in range(n + qk_ahead):
+                ahead_n = min(_DECODE_QK_AHEAD, n) if qk_ahead else 0
+                for j in range(n + ahead_n):
                     if j < n:
                         next(steps[j], None)
-                    if j >= qk_ahead:
-                        for _ in steps[j - qk_ahead]:
+                    if j >= ahead_n:
+                        for _ in steps[j - ahead_n]:
                             pass
                 store()
                 if in_body:
@@ -2834,6 +2835,7 @@ def _attention_call(
             lean=lean,
             lse_heads=lse_heads,
             starts_in_body=starts_in_body,
+            qk_ahead=lean and num_tokens >= _DECODE_QK_AHEAD_MIN_TOKENS,
             scale_rows_only=(
                 fp4 and lean and pair_ids
                 and num_tokens >= _DECODE_SCALE_ROWS_MIN_TOKENS
@@ -4472,6 +4474,11 @@ _DECODE_TILES_PER_BODY = 8
 # 4-bit max-free "pv1" groups of decode calls, `attend_steps`); 0 = one tile
 # at a time.
 _DECODE_QK_AHEAD = 1
+# Lean decode calls of at least this many tokens issue QK dots ahead
+# (`_pair_loop` `qk_ahead`). The c32 twin ran the 64-token call (one set of 8
+# tiles a grid step) +62% slower with it (j-cd22d481 vs j-95db6a61), 96-512
+# tokens 7-12% faster; plain (non-lean) sets measured +1.6..3.7% a step.
+_DECODE_QK_AHEAD_MIN_TOKENS = 96
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
 # the whole table instead of streaming its rows: the prefetch's fixed cost
 # (~4 us for a 256 KiB table) is below the rows' per-group cost from 128
