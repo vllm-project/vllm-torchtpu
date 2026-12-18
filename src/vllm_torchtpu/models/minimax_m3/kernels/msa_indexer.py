@@ -337,6 +337,9 @@ class DecodeOpt(NamedTuple):
     # folded index heads). Not with `quad`, `tail` or `tm`/`tm8`.
     flat: int = 0
     flat_min_rows: int = 0
+    # Classes of at most this many query rows walk 4 chunks per grid step
+    # instead of `flat` (0: off).
+    flat4_max_rows: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -487,6 +490,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(flat=int(item[4:]))
         elif item.startswith("flatmin") and item[7:].isdigit():
             opt = opt._replace(flat_min_rows=int(item[7:]))
+        elif item.startswith("flat4max") and item[8:].isdigit():
+            opt = opt._replace(flat4_max_rows=int(item[8:]))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
         elif item in ("tm", "tm8"):
@@ -505,7 +510,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s flat=%d flatmin=%d.",
+            "half=%s flat=%d flatmin=%d flat4max=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -526,6 +531,7 @@ def decode_opt() -> DecodeOpt:
             opt.half,
             opt.flat,
             opt.flat_min_rows,
+            opt.flat4_max_rows,
         )
     return opt
 
@@ -2595,7 +2601,8 @@ def _class_scores(
             and out_shape.shape[0] * out_shape.shape[1] * 4 <= _VMEM_OUT_MAX_BYTES
         ):
             # Every decode tile's pages as one chunk stream (`_kernel_v3_flat`).
-            step_pages = dopt.flat * _FLAT_CHUNK
+            flat_chunks = 4 if num_tokens <= dopt.flat4_max_rows else dopt.flat
+            step_pages = flat_chunks * _FLAT_CHUNK
             num_chunks = jnp.sum(
                 jnp.where(in_use, -(-jnp.maximum(tile_pages, 1) // _FLAT_CHUNK), 0)
             )
@@ -2633,7 +2640,7 @@ def _class_scores(
                 disable_bounds_checks=True,
                 vmem_limit_bytes=ring + (16 << 20),
             )
-            grid = (jnp.maximum(-(-num_chunks // dopt.flat), 1),)
+            grid = (jnp.maximum(-(-num_chunks // flat_chunks), 1),)
             operands = (
                 work,
                 tile_info,
