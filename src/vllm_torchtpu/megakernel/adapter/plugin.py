@@ -49,7 +49,13 @@ class Shorthand(NamedTuple):
 
 # Built-in templates by shorthand name. Imported by string only, so the
 # adapter never imports a template at module load.
-SHORTHANDS: Mapping[str, Shorthand] = {}
+SHORTHANDS: Mapping[str, Shorthand] = {
+    "gemma4": Shorthand(
+        module="vllm_torchtpu.models.gemma4.megakernel",
+        architectures=("Gemma4ForCausalLM",),
+        model_types=("gemma4_text",),
+    ),
+}
 
 
 class RunnerProtocol(Protocol):
