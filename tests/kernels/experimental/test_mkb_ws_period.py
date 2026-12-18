@@ -52,9 +52,11 @@ def _run(case, mesh, pool):
     return dict(zip(outs, one(*pool.args(case))))
 
 
-@pytest.mark.parametrize("t", [32])
-def test_ws_period_matches_layer_chain(served_interp, monkeypatch, t):
+@pytest.mark.parametrize("t,att_scoped", [(32, "0"), (32, "1")])
+def test_ws_period_matches_layer_chain(served_interp, monkeypatch, t, att_scoped):
     # reduced: H 1024, EP F 512 (the stream slots assume H == 2F), shared slice 128 (served H fills host RAM)
+    # att_scoped: MKB_WS_ATT_SCOPED (the attention-only buffers in a per-layer scope): same bits as the layer chain
+    monkeypatch.setenv("MKB_WS_ATT_SCOPED", att_scoped)
     monkeypatch.setattr(ws_mb.B, "F_EP", 512)
     cfg = C.served(layers=1, interpret=True, ctx=CTX, h=1024, is_=128)
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))

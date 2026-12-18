@@ -387,120 +387,127 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
             # o_w / o_s / qk_tab of this layer (started one layer ahead)
             pf = ow_copy(lay)
             pf[2].wait()
-            # 1. qk_norm_rope
-            sc.enter("mk_s01_rope")
-            stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
-            # 2. index q gather
-            sc.enter("mk_s02_gather_start")
-            jitter(lay, 0)
-            if onebar:
-                tar.BARRIER_SKIP[0] = True
-                try:
-                    gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
-                finally:
-                    tar.BARRIER_SKIP[0] = False
-            else:
-                with barrier(tar, bar.at[0]):
-                    gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
-            # 3. fp4 KV / index write (write-through)
-            sc.enter("mk_s03_write")
-            stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
-                      lead=tuple(runs_s))
-            idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
-
-            def gather_qrows():
-                # 4.
-                sc.enter("mk_s04_gather_finish")
-                gpart.finish(me_s, gat_v, grecv, gsends)
-                if idx_early:  # the indexer prologue's page groups (after the index write), under the q rows
-                    indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
-                # 5. indexer q rows
-                sc.enter("mk_s05_qrows")
-                rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
-                onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
-                qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
-                qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
-
-            # 6. + 7. indexer and the folded rows' score-row gather
-            def idx_region(out_v, *scr):
-                sc_v, scr = (scr[0], scr[1:]) if SCORES_SCOPED else (scores_v, scr)
-                if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
-                    idx_bufs[:] = [out_v, *scr]
-                    sc.enter("mk_s03b_idx_runs")
-                    indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
-                    gather_qrows()
-                    sc.enter("mk_s06_indexer")
-                indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
-                                                    prologue=not idx_early, **v3)
-
-                def row(i, carry):
-                    sc_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
-                    return carry
-                lax.fori_loop(0, nrows, row, 0)
-                if SCORES_SCOPED:  # 8. candidates inside the region: the gathered scores live only here
-                    sc.enter("mk_s08_candidates")
-                    stage.run(cp["kern"], [cpos_v, sc_v], [cand_v], cp["scratch"], lead=(vrank_s,))
-                if idx_early:  # the scopes opened in this region close in it
-                    sc.close()
-            idx_bufs = []
-            if idx_early:  # scopes opened outside close outside (the region opens its own)
-                sc.close()
-            if not idx_early:
-                gather_qrows()
-                sc.enter("mk_s06_indexer")
-            pl.run_scoped(idx_region, idx_out, *([pltpu.VMEM((nrows, plan.width), F32)] if SCORES_SCOPED else []),
-                          *idx_scratch)
-            if not SCORES_SCOPED:  # 8. candidates
-                sc.enter("mk_s08_candidates")
-                stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
-            # 9. parts all-to-all
-            sc.enter("mk_s09_a2a_start")
-            for a in range(lanes):
-                a2a_in[a] = cand_v[pl.ds(a * t, t), :]
-            jitter(lay, 1)
-            if onebar:
-                tar.BARRIER_SKIP[0] = True
-                try:
-                    asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
-                finally:
-                    tar.BARRIER_SKIP[0] = False
-            else:
-                with barrier(tar, bar.at[1]):
-                    asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
-            # 10. q rotation under the exchange
-            sc.enter("mk_s10_qrot")
-            for i in range(hl):
-                qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
-            # 11.
-            sc.enter("mk_s11_a2a_finish")
-            apart.finish(me_s, a2a_out, arecv, asends)
-            # 12. fused DCP attention
-            sc.enter("mk_s12_fused")
-            jitter(lay, 2)
-            msa_dcp_fused.BARRIER_SKIP[0] = onebar
-            try:
-                with barrier(msa_dcp_fused, bar.at[2]):
-                    fscr = [stage.Given(fkeep[i]) if i in fkeep else s_ for i, s_ in enumerate(fp.scratch)]
-                    stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
-                              fscr, lead=tuple(fsp), bufs=fbufs)
-            finally:
-                msa_dcp_fused.BARRIER_SKIP[0] = False
-            if negctl:  # fingerprint (wrapping int32 sum of the bits) instead of a copy: VMEM at T64
-                snap_v[0] = _bitsum(gat_v)
-            sc.enter("mk_s13_oproj")
-            # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
-            pf[0].wait()
-            pf[1].wait()
-            xa_r = res_c[1 - j % 2] if SHARE_XA else xa_v  # SHARE_XA: o_proj out in the residual-out buffer
-            xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
-
             def next_ow():
                 @pl.when(lay + 1 < P.base + P.layers)
                 def _():
                     for c in ow_copy(lay + 1):
                         c.start()
-            if not borrow:
-                next_ow()
+            xa_r = res_c[1 - j % 2] if SHARE_XA else xa_v  # SHARE_XA: o_proj out in the residual-out buffer
+
+            # MKB_WS_ATT_SCOPED: the attention-only buffers live in a scope around steps 1-13 (dead during the MoE block)
+            def attn_part(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v):
+                # 1. qk_norm_rope
+                sc.enter("mk_s01_rope")
+                stage.run(rope, [qkv_v, cs_v, qt_v, pa_v, fa_v], [q_v, k_v, v_v, iq_v, ik_v], ())
+                # 2. index q gather
+                sc.enter("mk_s02_gather_start")
+                jitter(lay, 0)
+                if onebar:
+                    tar.BARRIER_SKIP[0] = True
+                    try:
+                        gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+                    finally:
+                        tar.BARRIER_SKIP[0] = False
+                else:
+                    with barrier(tar, bar.at[0]):
+                        gsends = gpart.start(me_s, iq_v, gat_v, gsend, grecv)
+                # 3. fp4 KV / index write (write-through)
+                sc.enter("mk_s03_write")
+                stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
+                          lead=tuple(runs_s))
+                idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
+
+                def gather_qrows():
+                    # 4.
+                    sc.enter("mk_s04_gather_finish")
+                    gpart.finish(me_s, gat_v, grecv, gsends)
+                    if idx_early:  # the indexer prologue's page groups (after the index write), under the q rows
+                        indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
+                    # 5. indexer q rows
+                    sc.enter("mk_s05_qrows")
+                    rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
+                    onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+                    qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
+                    qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+
+                # 6. + 7. indexer and the folded rows' score-row gather
+                def idx_region(out_v, *scr):
+                    sc_v, scr = (scr[0], scr[1:]) if SCORES_SCOPED else (scores_v, scr)
+                    if idx_early:  # WS_IDX_EARLY: steps 4 / 5 inside the indexer's scope, its table runs under them
+                        idx_bufs[:] = [out_v, *scr]
+                        sc.enter("mk_s03b_idx_runs")
+                        indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
+                        gather_qrows()
+                        sc.enter("mk_s06_indexer")
+                    indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q,
+                                                        prologue=not idx_early, **v3)
+
+                    def row(i, carry):
+                        sc_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
+                        return carry
+                    lax.fori_loop(0, nrows, row, 0)
+                    if SCORES_SCOPED:  # 8. candidates inside the region: the gathered scores live only here
+                        sc.enter("mk_s08_candidates")
+                        stage.run(cp["kern"], [cpos_v, sc_v], [cand_v], cp["scratch"], lead=(vrank_s,))
+                    if idx_early:  # the scopes opened in this region close in it
+                        sc.close()
+                idx_bufs = []
+                if idx_early:  # scopes opened outside close outside (the region opens its own)
+                    sc.close()
+                if not idx_early:
+                    gather_qrows()
+                    sc.enter("mk_s06_indexer")
+                pl.run_scoped(idx_region, idx_out, *([pltpu.VMEM((nrows, plan.width), F32)] if SCORES_SCOPED else []),
+                              *idx_scratch)
+                if not SCORES_SCOPED:  # 8. candidates
+                    sc.enter("mk_s08_candidates")
+                    stage.run(cp["kern"], [cpos_v, scores_v], [cand_v], cp["scratch"], lead=(vrank_s,))
+                # 9. parts all-to-all
+                sc.enter("mk_s09_a2a_start")
+                for a in range(lanes):
+                    a2a_in[a] = cand_v[pl.ds(a * t, t), :]
+                jitter(lay, 1)
+                if onebar:
+                    tar.BARRIER_SKIP[0] = True
+                    try:
+                        asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+                    finally:
+                        tar.BARRIER_SKIP[0] = False
+                else:
+                    with barrier(tar, bar.at[1]):
+                        asends = apart.start(me_s, a2a_in, a2a_out, asend, arecv)
+                # 10. q rotation under the exchange
+                sc.enter("mk_s10_qrot")
+                for i in range(hl):
+                    qrot_v[i] = rotate_stage.rotate_rows(q_v[i], hmat)
+                # 11.
+                sc.enter("mk_s11_a2a_finish")
+                apart.finish(me_s, a2a_out, arecv, asends)
+                # 12. fused DCP attention
+                sc.enter("mk_s12_fused")
+                jitter(lay, 2)
+                msa_dcp_fused.BARRIER_SKIP[0] = onebar
+                try:
+                    with barrier(msa_dcp_fused, bar.at[2]):
+                        fscr = [stage.Given(fkeep[i]) if i in fkeep else s_ for i, s_ in enumerate(fp.scratch)]
+                        stage.run(fp.kern, [qrot_v, a2a_out, lp_v, ll_v, base_v, atab, kv_r, sc_r, had_v], [attn_v],
+                                  fscr, lead=tuple(fsp), bufs=fbufs)
+                finally:
+                    msa_dcp_fused.BARRIER_SKIP[0] = False
+                if negctl:  # fingerprint (wrapping int32 sum of the bits) instead of a copy: VMEM at T64
+                    snap_v[0] = _bitsum(gat_v)
+                sc.enter("mk_s13_oproj")
+                # 13. o_proj, then the next layer's o_w / o_s / qk_tab DMA (under the MoE block)
+                pf[0].wait()
+                pf[1].wait()
+                xa_r[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], stab_v[...], scale=oscale)
+
+                if not borrow:
+                    next_ow()
+            if att_scoped:
+                pl.run_scoped(attn_part, *att_shapes)
+            else:
+                attn_part(q_v, k_v, v_v, iq_v, ik_v, qrows_v, cand_v, qrot_v, attn_v)
 
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
@@ -570,6 +577,16 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         for c in out:
             c.wait()
 
+    # MKB_WS_ATT_SCOPED ("1" / "+" list of T, default off): q, k, v, iq, ik, the indexer q rows, the candidates, the
+    # rotated q and the attention out are attention-only (written and read inside steps 1-13 of a layer, never remote
+    # written): with it they live in a scope around those steps instead of persistent VMEM, so the MoE block's peak
+    # does not hold them (same bits). The remote-written buffers (gathered index q, all-to-all in / out) stay.
+    att_scoped = _onebar_on(os.environ.get("MKB_WS_ATT_SCOPED", "0"), t)
+    att_shapes = [pltpu.VMEM((hl, t, d), BF16), *[pltpu.VMEM((t, d), BF16)] * 4,
+                  pltpu.VMEM((nrows + plan.q_pad, d), F32), pltpu.VMEM((nrows, 2 * topk), F32),
+                  pltpu.VMEM((hl, t, d), BF16), pltpu.VMEM((t, hl * d), BF16)]
+    att_p = [pltpu.VMEM((8, 128), x.dtype) for x in att_shapes] if att_scoped else att_shapes
+    att_bytes = _bytes(att_shapes) if att_scoped else 0
     ow1 = o_w[0]
     staged_scratch = ([pltpu.SMEM(tuple(x.shape), x.dtype) for x in smem_tabs]
                       + [pltpu.VMEM(tuple(x.shape), x.dtype) for x in staged]
@@ -578,16 +595,16 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     persist = [
         pltpu.VMEM((t, g.h), BF16),                        # residual ping-pong (b)
         pltpu.VMEM(tuple(qk_tab.shape[1:]), F32),          # qk_tab of the layer
-        pltpu.VMEM((hl, t, d), BF16),                      # q
-        *[pltpu.VMEM((t, d), BF16)] * 4,                   # k, v, iq, ik
+        att_p[0],                                          # q
+        *att_p[1:5],                                       # k, v, iq, ik
         pltpu.VMEM((lanes, t, d), BF16),                   # gathered index q
-        pltpu.VMEM((nrows + plan.q_pad, d), F32),          # indexer q rows
+        att_p[5],                                          # indexer q rows
         pltpu.VMEM((8, 128) if SCORES_SCOPED else (nrows, plan.width), F32),  # gathered scores (scoped: a stand-in)
-        pltpu.VMEM((nrows, 2 * topk), F32),                # candidates
+        att_p[6],                                          # candidates
         pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all in
         pltpu.VMEM((lanes, t, 2 * topk), F32),             # all-to-all out
-        pltpu.VMEM((hl, t, d), BF16),                      # rotated q
-        pltpu.VMEM((t, hl * d), BF16),                     # attention out
+        att_p[7],                                          # rotated q
+        att_p[8],                                          # attention out
         pltpu.VMEM((8, 128) if SHARE_XA else (t, g.h), BF16),  # o_proj out (xa; SHARE_XA: a stand-in)
         pltpu.VMEM(tuple(ow1.shape), ow1.dtype),           # o_w (one layer)
         pltpu.VMEM(tuple(o_s.shape[1:]), F32),             # o_s
@@ -624,7 +641,8 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
     if borrow:  # the gathered rows live in the o_w buffer
         ka_bytes -= ws_moe_tp.moe_bytes(ep.cfg)["y_all"] if tp else xr * g.h * 2
-    vmem = persist_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"], ka_bytes) + (8 << 20)
+    vmem = persist_bytes + max(att_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"]),
+                               ka_bytes) + (8 << 20)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, nq), BF16), jax.ShapeDtypeStruct((t, g.h), BF16)]
