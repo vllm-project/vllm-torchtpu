@@ -298,6 +298,66 @@ def test_pair_ids_lean_starts_same_bits(served, reqs, pool):
     _same(off, on)
 
 
+
+def _run_ids(args, reqs, rows, monkeypatch):
+    """The served paired one-call call on a work list carrying its pages."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    monkeypatch.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+    jax.clear_caches()
+    q, kv, sel, local, limit, table, sc = args
+    base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
+    return msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+        scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+        step_widths=msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE, token_base=base,
+        row_words=rows,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize(
+    "reqs,pool",
+    [
+        (16, 12),  # 128 tokens: 16-tile steps, 2 sets a step
+        (20, 12),  # 160 tokens: 2 sets of 8 + a closing set of 4
+        (24, 30),  # 192 tokens, wide pools: sets wider than the one before
+    ],
+)
+def test_pair_ids_starts_in_body_same_bits(served, reqs, pool):
+    """`_DECODE_STARTS_IN_BODY_MIN_TOKENS` (a set's copies start at the end
+    of the width body two sets before, ring of 3 sets) and
+    `_DECODE_SCALE_ROWS_MIN_TOKENS` (only a page's KV-head scale rows) keep
+    the bits of the call without them; scale rows of the wrong KV head are
+    caught."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 13 + pool), 2, 4, reqs, rows, pool)
+    seen = []
+    orig = msa_attention_lse._pair_loop
+
+    def spy(*a, **k):
+        seen.append((k["starts_in_body"], k["scale_row0"] is not None))
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", spy)
+    ref = _run_ids(args, reqs, rows, served)
+    assert seen and not any(any(x) for x in seen), seen
+    served.setattr(msa_attention_lse, "_DECODE_STARTS_IN_BODY_MIN_TOKENS", 64)
+    served.setattr(msa_attention_lse, "_DECODE_SCALE_ROWS_MIN_TOKENS", 64)
+    seen.clear()
+    got = _run_ids(args, reqs, rows, served)
+    assert seen and all(all(x) for x in seen), seen
+    _same(ref, got)
+
+    def wrong_head(*a, **k):
+        row0 = k["scale_row0"]
+        k["scale_row0"] = lambda h: (row0(h) + 2) % 4
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_pair_loop", wrong_head)
+    bad = _run_ids(args, reqs, rows, served)
+    assert not np.array_equal(np.asarray(ref[0]), np.asarray(bad[0]))
+
+
 def test_pair_tail_unsorted_same_bits(served):
     """Without the work-list kernel (no sorted sets), a step's last 2 tiles
     store their rows as one set after the sets of 4 (18-tile steps)."""

@@ -732,6 +732,8 @@ def _kernel(
     lean: bool = False,
     q_ready=None,
     lse_heads: bool = False,
+    starts_in_body: bool = False,
+    scale_rows_only: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -2049,6 +2051,11 @@ def _kernel(
     if not pair:
         jax.lax.fori_loop(block_start_ref[b], block_start_ref[b + 1], loop, 0)
         return
+    scale_row0 = None  # `scale_rows_only`: a KV head's K scale row
+    if scale_rows_only and fp4_rows == "head":
+        scale_row0 = lambda h: 2 * h  # noqa: E731
+    elif scale_rows_only and isinstance(fp4_rows, tuple) and isinstance(fp4_rows[0], str):
+        scale_row0 = lambda h, row0=fp4_rows[1]: row0 + 2 * h  # noqa: E731
     _pair_loop(
         group, b, block_start_ref, num_groups, tiles_per_step, work_page_ref,
         work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
@@ -2059,6 +2066,8 @@ def _kernel(
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
         lean=lean,
         q_ready=q_ready,
+        starts_in_body=starts_in_body,
+        scale_row0=scale_row0,
         rows=(
             None
             if table_rows is None
@@ -2072,7 +2081,8 @@ def _pair_loop(
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
-    steps_per_head=0, lean=False, q_ready=None,
+    steps_per_head=0, lean=False, q_ready=None, starts_in_body=False,
+    scale_row0=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2111,9 +2121,24 @@ def _pair_loop(
     if not lean:
         steps_per_head = 0
     ring = sem_ref.shape[0]
-    assert ring == 2 * n_par, (ring, n_par)  # n_par running groups + n_par in flight
+    # n_par running groups + (depth - 1) * n_par in flight.
+    depth = ring // n_par
+    assert ring == depth * n_par and depth in (2, 3), (ring, n_par)
+    assert depth == 2 or (starts_in_body and lean), depth
+    ahead = (depth - 1) * n_par
     row_width = buf_ref.shape[-1]
     fp4 = scale_hbm_ref is not None
+
+    def scale_copy(slot, sem_slot, page, kv_head, n=1, g=0):
+        """The scale page copy of ``n`` pages; with `scale_row0`, only the KV
+        head's K and V rows (``scale_row0(kv_head)`` and the next), into the
+        same rows of the buffer (the rows the page's scales are read from)."""
+        src = scale_hbm_ref.at[pl.ds(page, n)]
+        dst = scale_buf_ref.at[slot, pl.ds(g, n), 0]
+        if scale_row0 is not None:
+            rows = pl.ds(scale_row0(kv_head), 2)
+            src, dst = src.at[:, rows], dst.at[:, rows]
+        return pltpu.make_async_copy(src, dst, scale_sem_ref.at[sem_slot, 0])
 
     def copies(slot, sem_slot, page, kv_head, n=1, g=0):
         src = kv_hbm_ref.at[pl.ds(page, n), :, :, pl.ds(kv_head * row_width, row_width)]
@@ -2123,13 +2148,7 @@ def _pair_loop(
             )
         ]
         if fp4:
-            out.append(
-                pltpu.make_async_copy(
-                    scale_hbm_ref.at[pl.ds(page, n)],
-                    scale_buf_ref.at[slot, pl.ds(g, n), 0],
-                    scale_sem_ref.at[sem_slot, 0],
-                )
-            )
+            out.append(scale_copy(slot, sem_slot, page, kv_head, n, g))
         return out
 
     table_rows = rows is not None
@@ -2149,7 +2168,7 @@ def _pair_loop(
         for copy in copies(slot, slot, page, kv_head, g=g):
             copy.start(priority=queue)
 
-    def start_head_page(head_rows, slot, page, g, queue):
+    def start_head_page(head_rows, kv_head, slot, page, g, queue):
         """`start_page` of a known `page` from its KV head's rows."""
         pltpu.make_async_copy(
             head_rows.at[pl.ds(page, 1)],
@@ -2157,11 +2176,7 @@ def _pair_loop(
             sem_ref.at[slot, 0],
         ).start(priority=queue)
         if fp4:
-            pltpu.make_async_copy(
-                scale_hbm_ref.at[pl.ds(page, 1)],
-                scale_buf_ref.at[slot, pl.ds(g, 1), 0],
-                scale_sem_ref.at[slot, 0],
-            ).start(priority=queue)
+            scale_copy(slot, slot, page, kv_head, g=g).start(priority=queue)
 
     def start(group_id, kv_head=None):
         slot = group_id % ring
@@ -2231,14 +2246,14 @@ def _pair_loop(
         if rows is not None:
             for d in range(n_par):
                 pl.when(d < num_groups)(functools.partial(copy_rows, d))
-        for d in range(n_par):
+        for d in range(ahead):
             start_if(d)
 
     if q_ready is not None:
         q_ready()
 
     def one_by_one(w, carry):
-        start_if(w + n_par)
+        start_if(w + ahead)
         wait(w)
         g = group(w, mode="setup")
         g.run_widths()
@@ -2247,63 +2262,93 @@ def _pair_loop(
 
     widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
 
-    def start_set(first_group, n):
-        """Groups ``first_group .. first_group + n - 1``'s page copies in one
-        straight-line body at the width of the set's largest group, each copy
-        under its own ``g < count`` predicate: no loop per group, so the
-        copies' scalar address chains overlap (`start`'s loops serialize
-        them; bench: -1% of a 192-token call)."""
+    def set_groups(first_group, n):
+        """Groups ``first_group .. first_group + n - 1``: (ids, ids clamped to
+        the call's groups, page counts, 0 past the last group)."""
         gids = [first_group + j for j in range(n)]
         safe = [jnp.minimum(g, num_groups - 1) for g in gids]
         counts = [
             jnp.where(g < num_groups, work_count_ref[sg], 0)
             for g, sg in zip(gids, safe)
         ]
-        most = functools.reduce(jnp.maximum, counts)
+        return gids, safe, counts
 
-        def body(width):
-            for gid, sg, count in zip(gids, safe, counts):
-                slot = gid % ring
-                base = msa_attention._slot(work_meta_ref[sg], pages_per_step, 0)
-                kv_head = step_head(gid)
-                if kv_head is None:
-                    kv_head = group_head(sg)
-                if packed_ids and _DECODE_LEAN_STARTS:
-                    head_rows = kv_hbm_ref.at[
-                        :, :, :, pl.ds(kv_head * row_width, row_width)
-                    ]
-                    for g in range(width):
-                        # Read past the group's pages too (its union row holds
-                        # them): only the copies are predicated.
-                        page = _packed_page(work_page_ref[base + g])
-                        pl.when(g < count)(
-                            functools.partial(
-                                start_head_page, head_rows, slot, page, g, g % 2
-                            )
-                        )
-                    continue
-
+    def start_pages(groups, width):
+        """Pages ``0 .. width - 1`` of `groups` (`set_groups`) in one
+        straight-line body, each copy under its own ``g < count`` predicate:
+        no loop per group, so the copies' scalar address chains overlap
+        (`start`'s loops serialize them; bench: -1% of a 192-token call)."""
+        for gid, sg, count in zip(*groups):
+            slot = gid % ring
+            base = msa_attention._slot(work_meta_ref[sg], pages_per_step, 0)
+            kv_head = step_head(gid)
+            if kv_head is None:
+                kv_head = group_head(sg)
+            if packed_ids and _DECODE_LEAN_STARTS:
+                head_rows = kv_hbm_ref.at[
+                    :, :, :, pl.ds(kv_head * row_width, row_width)
+                ]
                 for g in range(width):
+                    # Read past the group's pages too (its union row holds
+                    # them): only the copies are predicated.
+                    page = _packed_page(work_page_ref[base + g])
                     pl.when(g < count)(
-                        functools.partial(start_page, slot, base, kv_head, g, g % 2)
+                        functools.partial(
+                            start_head_page, head_rows, kv_head, slot, page, g, g % 2
+                        )
                     )
+                continue
 
+            for g in range(width):
+                pl.when(g < count)(
+                    functools.partial(start_page, slot, base, kv_head, g, g % 2)
+                )
+
+    def start_rest(groups, done):
+        """Pages ``done ..`` of `groups` (`done` a run-time count), a loop a
+        group."""
+        for gid, sg, count in zip(*groups):
+            slot = gid % ring
+            base = msa_attention._slot(work_meta_ref[sg], pages_per_step, 0)
+            kv_head = step_head(gid)
+            if kv_head is None:
+                kv_head = group_head(sg)
+
+            def one(g, carry, slot=slot, base=base, kv_head=kv_head):
+                start_page(slot, base, kv_head, g)
+                return carry
+
+            jax.lax.fori_loop(done, count, one, 0)
+
+    def start_set(first_group, n):
+        """`start_pages` of the groups at the width of the set's largest."""
+        groups = set_groups(first_group, n)
+        most = functools.reduce(jnp.maximum, groups[2])
         for k, width in enumerate(widths):
             fits = most > (widths[k - 1] if k else 0)
             if width < pages_per_step:
                 fits = fits & (most <= width)
-            pl.when(fits)(functools.partial(body, width))
+            pl.when(fits)(functools.partial(start_pages, groups, width))
 
     def run_set(w, n, i):
         """Groups ``w .. w + n - 1`` (``n <= n_par`` tiles, set `i` of `n_par`
         tiles from the step's first: its output rows) in one body. The rows
         start at ``n_par * i * block_q``, a multiple of ``gcd(n, n_par) *
         block_q`` for a closing set of ``n < n_par`` tiles too."""
-        if lean and not table_rows:
-            start_set(w + n_par, n)
+        # `starts_in_body`: the copies of the groups `ahead` on start at the
+        # end of this set's width body, up to its width (pages past it first,
+        # in loops): a copy start is ordered after the body's page loads (the
+        # ring slots are run-time indices), so its scalar work then issues
+        # beside the body's last vector and MXU work instead of before it;
+        # the ring holds one more set to cover the later start.
+        in_body = starts_in_body and lean and not table_rows
+        if in_body:
+            nxt = set_groups(w + ahead, n)
+        elif lean and not table_rows:
+            start_set(w + ahead, n)
         else:
             for j in range(n):
-                start_if(w + n_par + j, step_head(w + n_par + j))
+                start_if(w + ahead + j, step_head(w + ahead + j))
         if not lean:
             for j in range(n):
                 wait(w + j)
@@ -2330,6 +2375,14 @@ def _pair_loop(
                 [out.pop() for out in outs], axis=1
             ).astype(o_ref.dtype)
 
+        if in_body:
+            # The width this set runs at (the empty body starts the first's).
+            ran = jnp.int32(widths[0])
+            for k in range(1, len(widths)):
+                ran = jnp.where(count > widths[k - 1], widths[k], ran)
+            most = functools.reduce(jnp.maximum, nxt[2])
+            pl.when(most > ran)(functools.partial(start_rest, nxt, ran))
+
         for k, width in enumerate(widths):
             fits = count > (widths[k - 1] if k else 0)
             if width < pages_per_step:
@@ -2344,6 +2397,8 @@ def _pair_loop(
                 for g in gs:
                     g.attend(width, True)
                 store()
+                if in_body:
+                    start_pages(nxt, width)
 
             pl.when(fits)(all_of)
 
@@ -2352,6 +2407,8 @@ def _pair_loop(
             for g in gs:
                 g.empty()
             store()
+            if in_body:
+                start_pages(nxt, widths[0])
 
     def n_at_a_time(i, carry):
         run_set(lo + n_par * i, n_par, i)
@@ -2580,8 +2637,13 @@ def _attention_call(
     ) else 0
     if pair > 2:
         pair = 2 if tiles_per_step % 2 else max(2, min(pair, tiles_per_step) // 2 * 2)
+    lean = bool(pair) and num_tokens >= _LEAN_MIN_TOKENS
+    starts_in_body = (
+        lean and pair_ids and tiles_per_step >= 2 * pair
+        and num_tokens >= _DECODE_STARTS_IN_BODY_MIN_TOKENS
+    )
     if pair:
-        ring = 2 * pair
+        ring = (3 if starts_in_body else 2) * pair
     # Streamed pages (no page cache; `pair` only with `pair_rows`): the table
     # stays out of SMEM, its rows copied a group ahead (two ahead measured the
     # same). A table copies in whole rows: a plain one is padded to them, a
@@ -2743,8 +2805,10 @@ def _attention_call(
             carry_full_width=carry_full_width,
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
-            lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
+            lean=lean,
             lse_heads=lse_heads,
+            starts_in_body=starts_in_body,
+            scale_rows_only=fp4 and lean and num_tokens >= _DECODE_SCALE_ROWS_MIN_TOKENS,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -4384,6 +4448,14 @@ _PAIR_TABLE_MIN_TOKENS = 128
 # call, -6.0% at 384; on the 8-tile schedule -2.2% at 64, -4.4% at 96; at 32 /
 # 48 tokens the extra code was slower in the full-model microbenchmark).
 _LEAN_MIN_TOKENS = 64
+# `lean` + `pair_ids` decode calls of at least this many tokens start each
+# set's page copies at the end of the width body two sets before it
+# (`_pair_loop` `starts_in_body`), and 4-bit ones copy only the K and V scale
+# rows of a page's KV head (`_kernel` `scale_rows_only`), not its whole scale
+# page. Kernel bench at DCP 8, both together: -4.3..-7.2% a 512-token call,
+# -4.9..-6.3% at 384, -0.2..-2.8% at 448; either alone -0..-3.5% / null.
+_DECODE_STARTS_IN_BODY_MIN_TOKENS = 288
+_DECODE_SCALE_ROWS_MIN_TOKENS = 288
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
