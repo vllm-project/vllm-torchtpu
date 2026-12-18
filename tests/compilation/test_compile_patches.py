@@ -21,6 +21,7 @@ import vllm.compilation.wrapper as wrapper_mod
 from vllm.compilation.backends import set_model_tag
 from vllm.compilation.piecewise_backend import PiecewiseBackend
 from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+from vllm.model_executor.layers.linear import ReplicatedLinear
 
 from vllm_torchtpu import (
     _patch_vllm_compile_prefix_isolation,
@@ -225,3 +226,17 @@ class TestCompilePrefixIsolation:
             TorchCompileWithNoGuardsWrapper.__init__(module)
         assert all(p.startswith("_tpu_instance_") for p in prefixes)
         assert len(set(prefixes)) == 2
+
+    def test_infers_prefix_from_real_vllm_linear(self, prefixes):
+        model = torch.nn.Module()
+        model.proj = ReplicatedLinear(
+            4,
+            4,
+            bias=False,
+            params_dtype=torch.float32,
+            prefix="model.proj",
+            disable_tp=True,
+        )
+
+        TorchCompileWithNoGuardsWrapper.__init__(model)
+        assert prefixes == ["model"]
