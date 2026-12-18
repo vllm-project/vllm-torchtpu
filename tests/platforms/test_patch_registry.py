@@ -322,6 +322,7 @@ for name in ('TPURaidenConnector', 'TPUMultiConnector',
 def test_register_supported_tpu_kv_connector(monkeypatch):
     from vllm_torchtpu.distributed.kv_transfer import connector_names
 
+    monkeypatch.setattr(connector_names, "_AUTO_REGISTERED", True)
     monkeypatch.setattr(
         connector_names,
         "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",

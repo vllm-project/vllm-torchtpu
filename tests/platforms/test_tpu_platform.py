@@ -1078,6 +1078,53 @@ class TestTpuPlatform:
 
         TpuPlatform.check_and_update_config(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_accepts_registered_extra_kv_connector(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        from vllm_torchtpu.distributed.kv_transfer import connector_names
+
+        monkeypatch.setattr(connector_names, "_AUTO_REGISTERED", True)
+        monkeypatch.setattr(
+            connector_names,
+            "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",
+            set(connector_names._EXTRA_SUPPORTED_TPU_KV_CONNECTORS),
+        )
+        monkeypatch.setattr(
+            connector_names,
+            "_EXTRA_TPU_KV_CONNECTOR_SPECS",
+            dict(connector_names._EXTRA_TPU_KV_CONNECTOR_SPECS),
+        )
+        monkeypatch.setattr(
+            KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
+        )
+        custom_name = "TestRegisteredModelConnector"
+        connector_names.register_supported_tpu_kv_connector(
+            custom_name,
+            module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            class_name="TPURaidenConnector",
+        )
+        vllm_config.cache_config.block_size = 16
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=custom_name, kv_role="kv_both"
+        )
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="UnregisteredCustomConnector", kv_role="kv_both"
+        )
+        with pytest.raises(AssertionError, match="TPU only supports"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize(
         (
             "connector_name",

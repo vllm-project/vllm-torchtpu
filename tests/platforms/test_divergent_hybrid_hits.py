@@ -217,3 +217,119 @@ def test_multi_state_group_clears_all_state_groups_when_one_diverges(patched):
     assert len(blocks.blocks[1]) == 0
     assert len(blocks.blocks[2]) == 2
     assert len(blocks.blocks[3]) == 2
+
+
+def test_target_miss_returns_zero_and_not_diverged(patched):
+    manager = _manager(num_attn_groups=2)
+    req = _request("r1", list(range(4 * B + 1)))
+    # State and attn_0 have cached blocks, but attn_1 misses completely.
+    _seed_group(manager, req, gid=0, num_blocks=2)
+    _seed_group(manager, req, gid=1, num_blocks=2)
+
+    blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(req)
+    assert (hit, boundary, diverged) == (0, 0, False)
+    assert all(len(g) == 0 for g in blocks.blocks)
+
+
+def test_state_ahead_of_shortest_token_hit_flags_divergent(patched):
+    manager = _manager(num_attn_groups=2)
+    req = _request("r1", list(range(4 * B + 1)))
+    # State group hit (3 blocks) exceeds shortest token hit (2 blocks).
+    _seed_group(manager, req, gid=0, num_blocks=3)
+    _seed_group(manager, req, gid=1, num_blocks=3)
+    _seed_group(manager, req, gid=2, num_blocks=2)
+
+    blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(req)
+    assert (hit, boundary, diverged) == (2 * B, 0, True)
+    assert len(blocks.blocks[0]) == 0
+    assert len(blocks.blocks[1]) == 2
+    assert len(blocks.blocks[2]) == 2
+
+
+@pytest.mark.parametrize(
+    ("kv_transfer_params", "max_hit", "lookup_enabled"),
+    [
+        ({"num_tokens": 1}, None, True),
+        (None, 0, True),
+        (None, None, False),
+    ],
+)
+def test_zero_max_length_or_disabled_lookup_returns_empty(
+    patched, monkeypatch, kv_transfer_params, max_hit, lookup_enabled
+):
+    manager = _manager(num_attn_groups=2)
+    req = _request("r1", list(range(4 * B + 1)), kv_transfer_params=kv_transfer_params)
+    _seed_group(manager, req, gid=0, num_blocks=2)
+    _seed_group(manager, req, gid=1, num_blocks=2)
+    _seed_group(manager, req, gid=2, num_blocks=2)
+    if not lookup_enabled:
+        monkeypatch.setattr(manager, "prefix_cache_lookup_enabled", lambda _r: False)
+
+    blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(
+        req, max_hit
+    )
+    assert (hit, boundary, diverged) == (0, 0, False)
+    assert all(len(g) == 0 for g in blocks.blocks)
+
+
+def test_non_prefix_cacheable_group_returns_empty_blocks(patched):
+    class _UncacheableAttentionSpec(FullAttentionSpec):
+        @property
+        def prefix_cacheable(self) -> bool:
+            return False
+
+    init_none_hash(sha256)
+    attn = FullAttentionSpec(
+        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
+    )
+    state = MambaSpec(
+        block_size=B,
+        shapes=((1, 64),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        page_size_padded=attn.page_size_bytes,
+    )
+    uncacheable = _UncacheableAttentionSpec(
+        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
+    )
+    assert not uncacheable.prefix_cacheable
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["state"], state),
+            KVCacheGroupSpec(["attn_0"], attn),
+            KVCacheGroupSpec(["attn_1"], attn),
+            KVCacheGroupSpec(["uncacheable"], uncacheable),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    manager = KVCacheManager(
+        config,
+        max_model_len=512,
+        scheduler_block_size=B,
+        hash_block_size=B,
+        enable_caching=True,
+    )
+    req = _request("r1", list(range(4 * B + 1)))
+    _seed_group(manager, req, gid=0, num_blocks=2)
+    _seed_group(manager, req, gid=1, num_blocks=2)
+    _seed_group(manager, req, gid=2, num_blocks=2)
+
+    blocks, hit, boundary, diverged = manager.get_computed_blocks_for_connector(req)
+    assert (hit, boundary, diverged) == (2 * B, 0, False)
+    assert len(blocks.blocks[0]) > 0
+    assert len(blocks.blocks[1]) == 2
+    assert len(blocks.blocks[2]) == 2
+    assert len(blocks.blocks[3]) == 0
+
+
+def test_non_mamba_manager_delegates_to_upstream(patched, monkeypatch):
+    manager = _manager(num_attn_groups=2, num_state_groups=0)
+    req = _request("r1", list(range(3 * B + 1)))
+    called = []
+    monkeypatch.setattr(
+        dhh, "divergent_local_hit", lambda m, r, *a: called.append(r.request_id)
+    )
+    manager.get_computed_blocks_for_connector(req, None)
+    assert called == []
