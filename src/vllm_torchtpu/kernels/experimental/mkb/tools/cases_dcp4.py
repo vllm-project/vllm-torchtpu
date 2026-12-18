@@ -824,6 +824,8 @@ def mkb_attn_dcp4(t, cfg):
 # form. Env overrides (AOT sweeps): MKB_L_KA, MKB_L_SCOPE, MKB_L_SLOTS, MKB_L_AR, MKB_L_RC ("<T>=<n>;*=<n>").
 KA_SCOPE_C48 = "96=o+y;128=o+y;192=o+y;*=o+a+y"
 EP_SCOPE_C48 = "x+a+g+r+p+k"
+# 2 stream slots at T256 / T288: with 3 the EP phase needs 62.6 / 63.4 MiB (> 60; S6.md), with 2 57.9 / 58.7
+SLOTS_C48 = "256=2;288=2;*=3"
 EP_E, EP_LOCAL, EP_F, EP_IS, NQ = 128, 16, 3072, 384, 1536
 
 
@@ -865,7 +867,7 @@ def mkb_layer_dcp4(t, cfg):
         C.Operand("sq", (NQ,), F32, False, C.const(2.0 ** -10))]
     ka = _per_t(os.environ.get("MKB_L_KA", ""), t, _per_t(KA_SCOPE_C48, t, ""))
     scope = _per_t(os.environ.get("MKB_L_SCOPE", ""), t, EP_SCOPE_C48)
-    slots = int(_per_t(os.environ.get("MKB_L_SLOTS", ""), t, "3"))
+    slots = int(_per_t(os.environ.get("MKB_L_SLOTS", ""), t, _per_t(SLOTS_C48, t, "3")))
     ar = _per_t(os.environ.get("MKB_L_AR", ""), t, "rh_bf16@4")
     rc = int(_per_t(os.environ.get("MKB_L_RC", ""), t, str(rc_for(t))))
     attn_fn = case.fn
