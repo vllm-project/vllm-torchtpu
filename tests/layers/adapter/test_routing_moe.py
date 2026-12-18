@@ -480,15 +480,17 @@ def _reference_moe(x, weights, ids, w1, w2):
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
 @pytest.mark.parametrize("inter", [256, 2048], ids=["one_k2_slice", "k2_slices"])
+@pytest.mark.parametrize("rows", [16, 64])
 def test_op_body_matches_a_reference(
-    two_devices, use_sp, order, remote_scatter, padded, inter
+    two_devices, use_sp, order, remote_scatter, padded, inter, rows
 ):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
-    both scatter modes, padded rows that reach the op with zero weights, and an
-    intermediate _gmm_plan slices."""
-    ep, local, hidden, topk, rows = 2, 4, 256, 2, 16
+    both scatter modes, padded rows that reach the op with zero weights, an
+    intermediate _gmm_plan slices, and (64 replicated rows with remote
+    scatter) the dispatch kernel of routing_moe_replicated."""
+    ep, local, hidden, topk = 2, 4, 256, 2
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
     w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
@@ -535,3 +537,75 @@ def test_op_body_matches_a_reference(
     # of tests/models/qwen4_exp/test_qwen4_exp_moe.py).
     assert np.linalg.norm(got - want) / np.linalg.norm(want) < 5e-2
     np.testing.assert_allclose(got, want, rtol=1e-1, atol=1e-1)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
+def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded):
+    """routing_moe_replicated (one-kernel index glue) against tokamax's own
+    replicated-token remote-scatter op on the same operands and plan: the
+    same kernels on the same arrays, so the outputs are equal bitwise."""
+    from tokamax._src.ops.experimental.routing_moe.layer import modular
+
+    from vllm_torchtpu.kernels import routing_moe_replicated
+
+    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 64
+    rng = np.random.default_rng(1)
+    w1, w1_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
+    )
+    w2, w2_scale = _quantize_fp8(
+        rng.standard_normal((ep * local, inter, hidden)).astype(np.float32) * 0.1
+    )
+    x = np.asarray(rng.standard_normal((rows, hidden)) * 0.5, jnp.bfloat16)
+    weights, ids = _topk(rng.standard_normal((rows, ep * local)), topk)
+    if padded:
+        weights[rows // 2 :] = 0.0
+    assert routing_moe_replicated.supported(rows, topk, ep * local, ep)
+
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    spec = bridge._moe_spec(mesh, "silu", use_sp=False)
+
+    def put(a, spec):
+        return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
+
+    args = (
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        put(w1, spec.w1_pspec),
+        put(w2, spec.w2_pspec),
+        put(w1_scale, spec.w1_scale_pspec),
+        put(w2_scale, spec.w2_scale_pspec),
+        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+    plan = bridge._moe_plan(
+        True,
+        num_tokens=rows,
+        topk=topk,
+        num_experts=ep * local,
+        intermediate_size=inter,
+    )
+    ours = jax.jit(
+        lambda *a: routing_moe_replicated.routing_moe(
+            *a, mesh=mesh, activation="silu", ep_axis=bridge.EP_AXIS_NAME, plan=plan
+        )
+    )(*args)
+    theirs = jax.jit(
+        lambda *a: modular.routing_moe(
+            *a[:7],
+            None,
+            None,
+            mesh=mesh,
+            activation="silu",
+            tp_axis=None,
+            ep_axis=bridge.EP_AXIS_NAME,
+            use_sp=False,
+            reduce_output=True,
+            plan=plan,
+            ep_shard_idx=a[7],
+        )
+    )(*args)
+    np.testing.assert_array_equal(
+        np.asarray(ours, np.float32), np.asarray(theirs, np.float32)
+    )

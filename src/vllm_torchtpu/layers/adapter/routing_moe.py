@@ -32,7 +32,8 @@ built for replicated tokens, inside `replicated_tokens()`: remote scatter then
 sends each row to the rank that owns its token's shard, and the op all-gathers
 the shards: on the 32 TensorCores of a 2x2x4 tpu7x slice with the staged
 all-gather of kernels/collectives/staged_tp32.py (TPU_STAGED_TP32_COLLECTIVES),
-elsewhere with XLA's.
+elsewhere with XLA's. That op runs on kernels/routing_moe_replicated.py where
+its shapes allow, which computes tokamax's index glue in one kernel.
 
 The experts are picked before the op by the shared router
 (moe_routing.route). The whole layer is one op over the EP mesh that takes
@@ -73,6 +74,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_rank_order,
     mesh_device_attributes,
 )
+from vllm_torchtpu.kernels import routing_moe_replicated
 from vllm_torchtpu.kernels.collectives import staged_tp32
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.logger import init_logger
@@ -308,10 +310,36 @@ def _moe_fn(
             num_experts=w1.shape[0],
             intermediate_size=w2.shape[1],
         )
+        # A bucket whose gather does not fit staged_tp32's VMEM keeps XLA's.
         rows_per_rank = (x.shape[0] // ep, x.shape[1])
-        if gather_layout is not None and staged_tp32.all_gather_fits(
-            rows_per_rank, x.dtype, gather_layout[1]
+        staged_layout = (
+            gather_layout
+            if gather_layout is not None
+            and staged_tp32.all_gather_fits(rows_per_rank, x.dtype, gather_layout[1])
+            else None
+        )
+        if (
+            remote_scatter
+            and not spec.use_sp
+            and routing_moe_replicated.supported(
+                x.shape[0], topk_ids.shape[1], w1.shape[0], ep
+            )
         ):
+            return routing_moe_replicated.routing_moe(
+                x,
+                topk_weights,
+                topk_ids,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                ep_shard_idx,
+                mesh=mesh,
+                activation=spec.activation,
+                ep_axis=spec.ep_axis,
+                plan=moe_plan,
+            )
+        if staged_layout is not None:
             return _replicated_routing_moe_staged(
                 x,
                 topk_weights,
@@ -324,7 +352,7 @@ def _moe_fn(
                 mesh=mesh,
                 spec=spec,
                 plan=moe_plan,
-                gather_layout=gather_layout,
+                gather_layout=staged_layout,
             )
         return tk_modular.routing_moe(
             x,
