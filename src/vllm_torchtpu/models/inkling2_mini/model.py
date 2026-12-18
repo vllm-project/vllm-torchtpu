@@ -883,9 +883,11 @@ class Inkling2DecoderLayer(nn.Module):
             {name: Inkling2RMSNorm(hidden, self.eps) for name in input_norms}
         )
         self.mlp_norm = Inkling2RMSNorm(hidden, self.eps)
+        # fp32, as the conv kernel reads them: cast per step, the attention-out
+        # taps cost a ~0.9 us convert from HBM in every decode layer.
         taps_shape = (config.sconv_kernel_size, hidden)
-        self.attn_taps = _parameter(taps_shape, dtype, _load_conv_taps)
-        self.mlp_taps = _parameter(taps_shape, dtype, _load_conv_taps)
+        self.attn_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
+        self.mlp_taps = _parameter(taps_shape, torch.float32, _load_conv_taps)
         self.mlp = Inkling2MoE(
             vllm_config, f"{prefix}.mlp", moe_expert_tp_size, moe_replicated_fraction
         )
