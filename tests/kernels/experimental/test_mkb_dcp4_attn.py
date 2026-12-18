@@ -53,8 +53,8 @@ def _mesh():
     return Mesh(np.array(jax.devices()[:DCP]), ("x",))
 
 
-def _inputs(t, seed=0, ctx=(1500, 6000)):
-    cfg = K.smoke(ctx=ctx)
+def _inputs(t, seed=0, ctx=(1500, 6000), pps=256):
+    cfg = K.smoke(ctx=ctx, pages_per_seq=pps)
     (sl, bt, cu, dist), pages = K.step_meta(t, cfg, seed)
     rng = np.random.default_rng(seed + 7 * t)
     bf = lambda *s: jnp.asarray(rng.standard_normal(s)).astype(BF16)  # noqa: E731
@@ -129,8 +129,8 @@ def _mkb(qkv, cos_sin, qkt, kv, idx, sc, o_w, o_s, rank, meta, row0, t, upto):
 
 
 @functools.lru_cache(maxsize=None)
-def _run_cached(t, upto, row0, seed):
-    w, meta, pages = _inputs(t, seed)
+def _run_cached(t, upto, row0, seed, long=False):
+    w, meta, pages = _inputs(t, seed, *(((140000, 200000), 512) if long else ()))
     mesh = _mesh()
     rep = P()
     rows = P("x")
@@ -159,8 +159,8 @@ def _bits(x):
     return x.view({1: np.uint8, 2: np.uint16, 4: np.uint32}[x.dtype.itemsize])
 
 
-def _check(t, upto, row0=0, seed=0):
-    s, m = _run_cached(t, upto, row0, seed)
+def _check(t, upto, row0=0, seed=0, long=False):
+    s, m = _run_cached(t, upto, row0, seed, long)
     bad = {}
     for st in dcp4_layer.STAGES[:dcp4_layer.STAGES.index(upto) + 1]:
         for n in CHECKS[st]:
@@ -179,6 +179,12 @@ def test_front_t96(upto):
 @pytest.mark.parametrize("t", BUCKETS)
 def test_layer_bitwise(t):
     _check(t, "oproj", row0=4 if t % 64 else 0)
+
+
+def test_layer_bitwise_long_ctx_t96():
+    """Contexts of 140k-200k tokens: several 256-page indexer groups per request on every rank (the work list's
+    second / later groups, the ring's steady state), 512 pages per request."""
+    _check(96, "oproj", long=True)
 
 
 def test_kv_gather_two_lanes():
