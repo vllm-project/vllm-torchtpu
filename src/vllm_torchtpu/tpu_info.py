@@ -253,8 +253,17 @@ def _accel_device_files() -> list[str]:
 
 
 def get_num_chips() -> int:
-    if envs.VLLM_TPU_NUM_CHIPS is not None:
-        return envs.VLLM_TPU_NUM_CHIPS
+    num_chips = envs.VLLM_TPU_NUM_CHIPS
+    if num_chips is not None:
+        # scope="process": get_num_chips() also runs during `import vllm`
+        # (_log_tpu_info), before vllm.distributed.parallel_state can import.
+        logger.warning_once(
+            "tpu_info | Using VLLM_TPU_NUM_CHIPS=%d override; skipping "
+            "/dev/accel* and /dev/vfio* device detection.",
+            num_chips,
+            scope="process",
+        )
+        return num_chips
     accel_files = _accel_device_files()
     if accel_files:
         return len(accel_files)
