@@ -41,6 +41,8 @@ This patch, for hybrids with more than one prefix-cacheable token group:
 Models with a single token group keep the upstream behaviour.
 """
 
+import importlib
+
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -50,18 +52,18 @@ _PATCH_FLAG = "_tpu_divergent_hybrid_hits_patch"
 
 def _draft_group_ids(kv_cache_config) -> set[int]:
     try:
-        from .producer_draft_cache import draft_group_ids
+        mod = importlib.import_module("vllm_torchtpu.core.producer_draft_cache")
     except ImportError:
         return set()
-    return set(draft_group_ids(kv_cache_config))
+    return set(mod.draft_group_ids(kv_cache_config))
 
 
 def _fill_draft_blocks(manager, request, blocks, max_length):
     try:
-        from .producer_draft_cache import fill_draft_blocks
+        mod = importlib.import_module("vllm_torchtpu.core.producer_draft_cache")
     except ImportError:
         return blocks
-    return fill_draft_blocks(manager, request, blocks, max_length)
+    return mod.fill_draft_blocks(manager, request, blocks, max_length)
 
 
 def _token_groups(kv_cache_config) -> list[int]:
