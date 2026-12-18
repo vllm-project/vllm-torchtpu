@@ -605,7 +605,7 @@ def ring_replica_onehot_routing(
     if routes > ONEHOT_ROUTING_MAX_ROUTES or topk > 256:
         raise ValueError(
             f"One-hot ring routing sorts at most {ONEHOT_ROUTING_MAX_ROUTES} "
-            f"routes of at most 256 experts each, got {tokens} x {topk}."
+            f"routes with top-k at most 256, got {tokens} x {topk}."
         )
     hidden = hidden_states.shape[1]
     local_experts = experts_per_group + replicas

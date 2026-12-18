@@ -1345,7 +1345,10 @@ def rel_sink_paged_attention(
             # block_tables (clipped, or bounded by the decode block), page
             # writes clip the page id (phys_page) and token ranges follow
             # query_start_loc; the checks cost ~12 scalar ops per page copy,
-            # serial on the decode path.
+            # serial on the decode path. Window-decode copies past a short
+            # context read the row's trailing block-table entries unclipped:
+            # the runner zero-fills them or they hold once-valid page ids, and
+            # those pages are only read, never written.
             disable_bounds_checks=True,
         ),
         interpret=interpret,

@@ -17,6 +17,7 @@ import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter.router_topk import (
     rowmax_select,
     rowmax_select_gather,
@@ -361,6 +362,7 @@ def select_experts(
         scores_for_choice = scores + bias
         if (
             _ROUTER_TOPK == "rowmax"
+            and shape_variants.can_branch_on_token_count()
             and scores.shape[0] <= _SELECT_GATHER_MAX_ROWS
             and scores.shape[-1] % 128 == 0
         ):
