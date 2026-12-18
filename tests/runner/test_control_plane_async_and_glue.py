@@ -37,6 +37,7 @@ def test_collect_mamba_state_seed_copies_uses_numpy_and_matches_tensor_fallback(
     def _run(numpy_only: bool):
         runner = object.__new__(TPUModelRunner)
         runner.device = torch.device("cpu")
+        runner.requests = {"r0": object(), "r1": object()}
         runner._registered_h2d_sources = set()
         runner._unfenced_h2d_sources = []
         runner._mamba_state_block_size = 128
