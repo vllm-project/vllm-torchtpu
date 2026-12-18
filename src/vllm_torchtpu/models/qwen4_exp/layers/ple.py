@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol, cast
+from typing import TYPE_CHECKING, NamedTuple, Protocol, cast
 
 import torch
 import torch.nn.functional as F
@@ -85,6 +85,10 @@ class _PLEAttnMetadata(Protocol):
     mamba_request_distribution: torch.Tensor | None
     mamba_prefill_ckpt_offsets: torch.Tensor | None
     mamba_prefill_ckpt_indices: torch.Tensor | None
+
+
+class _HasKVCacheConfig(Protocol):
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> object: ...
 
 
 @dataclass(frozen=True)
@@ -626,7 +630,9 @@ class PLEStateCache(nn.Module, MambaBase):
         return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)
 
     def get_kv_cache_config(self, vllm_config: VllmConfig) -> object:
-        return cast(Any, self._state_spec_layer[0]).get_kv_cache_config(vllm_config)
+        return cast("_HasKVCacheConfig", self._state_spec_layer[0]).get_kv_cache_config(
+            vllm_config
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self._state_spec_layer[0].get_attn_backend()
