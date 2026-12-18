@@ -94,7 +94,6 @@ from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheSpec,
     MLAAttentionSpec,
 )
 from vllm.v1.kv_offload.base import (

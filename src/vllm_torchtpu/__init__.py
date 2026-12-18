@@ -1090,9 +1090,8 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
 
         FullAttentionSpec.max_memory_usage_bytes = full_attention_max_memory_usage_bytes
     elif not FullAttentionManager.__dict__.get("_tpu_pcp_max_alloc_patched", False):
-        original_max_alloc = getattr(
-            FullAttentionManager, "max_allocated_blocks_per_request"
-        )
+        full_attention_manager = cast(Any, FullAttentionManager)
+        original_max_alloc = full_attention_manager.max_allocated_blocks_per_request
 
         @classmethod
         def _tpu_max_allocated_blocks_per_request(
@@ -1116,12 +1115,10 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 cls, config, block_size, dcp_sharded, vllm_config
             )
 
-        setattr(
-            FullAttentionManager,
-            "max_allocated_blocks_per_request",
-            _tpu_max_allocated_blocks_per_request,
+        full_attention_manager.max_allocated_blocks_per_request = (
+            _tpu_max_allocated_blocks_per_request
         )
-        setattr(FullAttentionManager, "_tpu_pcp_max_alloc_patched", True)
+        full_attention_manager._tpu_pcp_max_alloc_patched = True
 
     already_patched = getattr(
         kv_cache_utils, "_tpu_hybrid_pcp_block_sizes_patch", False
