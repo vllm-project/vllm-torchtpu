@@ -316,6 +316,23 @@ def test_unmatched_varying_input_stays_on_torch(env):
     assert direct.stats["direct"] == 0 and direct.stats["torch"] == 6
 
 
+def test_registered_global_root_goes_direct(env, monkeypatch):
+    """The same per-step tensor under a registered module-global root (_GLOBAL_ROOTS, e.g. the token padding mask)
+    has a source: the key goes direct and every step stays bitwise."""
+    monkeypatch.setattr(fd, "_GLOBAL_ROOTS", ((__name__, "EXTRA"),))
+    fd.install_runtime_wrapper_recorder()
+    f, ref, m, r = _pair(extra=True)
+    direct = _fd()
+    ok = []
+    for s in range(8):
+        EXTRA.t = torch.full((D,), 0.01 * s)
+        ok += _run(direct, f, ref, m, r, 1)
+    assert all(ok)
+    (e,) = direct.entries.values()
+    assert e.state == fd._DIRECT, e.why
+    assert direct.stats["direct"] == 6
+
+
 def test_recheck_turns_off_rebound_invariant(env):
     """An invariant tensor rebound after going direct is caught by the next
     recheck; the key then stays on the torch path (bitwise again)."""

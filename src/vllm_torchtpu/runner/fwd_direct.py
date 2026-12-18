@@ -292,7 +292,8 @@ def _walk(
 
 
 def _sources(kwargs: dict[str, Any], md: Any) -> dict[int, tuple]:
-    """id(tensor) -> (root, steps); root 0 = forward kwargs, 1 = attn_metadata, 2 = the rest of the forward context."""
+    """id(tensor) -> (root, steps); root 0 = forward kwargs, 1 = attn_metadata, 2 = the rest of the forward context,
+    3.. = _GLOBAL_ROOTS."""
     out: dict[int, tuple] = {}
     for k, v in kwargs.items():
         if isinstance(v, torch.Tensor):
@@ -308,6 +309,27 @@ def _sources(kwargs: dict[str, Any], md: Any) -> dict[int, tuple]:
         _walk(fc, (), found, _DEPTH, {id(md)} if md is not None else set())
         for i, steps in found.items():
             out.setdefault(i, (2, steps))
+    # roots 3..: module globals the forward reads per step (Dynamo lifts them to graph inputs), e.g. the token padding
+    # mask TPU_HOST_TOKEN_PADDING_REUSE swaps to another cached device tensor every step
+    for r, root in enumerate(_global_roots()):
+        found = {}
+        _walk(root, (), found, _DEPTH, set())
+        for i, steps in found.items():
+            out.setdefault(i, (3 + r, steps))
+    return out
+
+
+# (module, attribute) of per-step module-global state the model reads
+_GLOBAL_ROOTS = (("vllm_torchtpu.layers.adapter.token_padding", "_padding_state"),)
+
+
+def _global_roots() -> list[Any]:
+    import sys
+
+    out = []
+    for mod, attr in _GLOBAL_ROOTS:
+        m = sys.modules.get(mod)
+        out.append(getattr(m, attr, None) if m is not None else None)
     return out
 
 
@@ -327,7 +349,7 @@ def _arg_desc(x: Any) -> str:
 
 def _resolve(kwargs: dict[str, Any], md: Any, src: tuple) -> Any:
     root, steps = src
-    obj = kwargs if root == 0 else md if root == 1 else _forward_context()
+    obj = kwargs if root == 0 else md if root == 1 else _forward_context() if root == 2 else _global_roots()[root - 3]
     try:
         for kind, k in steps:
             obj = obj[k] if kind == 0 else getattr(obj, k)
