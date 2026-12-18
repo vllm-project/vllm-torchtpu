@@ -23,9 +23,8 @@ A feature is named after the served reference config's variable that selected
 it. `DEFAULTS` is each feature's reference default (the behavior with the
 variable unset); unbound code (unit tests, tools) sees it. A variant lists the
 features it sets to another value. Some features the agentx points set have no
-reader on main yet; each comes alive with the pull request
-`test_profile_equivalence.AWAITING_READER` names for it, and changes nothing
-until then.
+reader yet (`test_profile_equivalence.AWAITING_READER`); they change nothing
+until a reader lands.
 
 Slot ``agentx_point``: the exact feature values of one served agentx point of
 the mixed 256K curve (TP8, EP, MTP K=3): c1, c4, c8, c16 and c32 (the served
