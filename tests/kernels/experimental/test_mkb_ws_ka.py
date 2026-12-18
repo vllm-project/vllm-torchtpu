@@ -1,0 +1,266 @@
+# SPDX-License-Identifier: Apache-2.0
+"""MKB whole-step period program with a Kernel A segment (ws_period_call(ka=ws_ka.KaSeg)): the mixed layout (KA layers
+then EP layers, the KA -> EP switch inside a period as served 25 -> 26) in ONE program vs the chain of per-layer
+calls (c32_split_layer, then Kernel A with its own TP-dense experts = the MODE=full KA body (ws_ka.ka_moe) or the EP
+block (ep_layer.ep_moe)), CPU interpret mode, 8 ranks: qkv carry, residual, KV / index / scale caches, bitwise.
+Reduced geometry (H 1024, TP-dense fs 256, EP F 512), flat AR (the hier / RH kernels have no interpreter path).
+Run with XLA_FLAGS=--xla_force_host_platform_device_count=8."""
+
+import functools
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+from jax.experimental import pallas as pl  # noqa: E402
+from jax.experimental.pallas import tpu as pltpu  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.kernels.experimental.mkb import c32_attn as M  # noqa: E402,I001,F401
+from vllm_torchtpu.kernels.collectives import tp_all_reduce as tar  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mkb import ws_ka, ws_mb, ws_period  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mkb.tools import cases as C  # noqa: E402
+from vllm_torchtpu.kernels.experimental.mkb.tools import harness  # noqa: E402
+
+N = 8
+CTX = (2000, 30000)
+NL, NKA = 8, 6  # 2 periods: p0 all KA, p1 = KA KA EP EP (the switch at j = 2, as served layer 26 = base 4 + 22)
+
+
+class _InterpretPl:
+    def __getattr__(self, name):
+        if name == "pallas_call":
+            return functools.partial(pl.pallas_call, interpret=pltpu.InterpretParams())
+        return getattr(pl, name)
+
+
+def _np_bitcast(x, dtype):
+    """state.utils.bitcast (the TPU ref bitcast: the second-minor dim scales by the bitwidth ratio) in numpy."""
+    dtype = np.dtype(dtype)
+    xb, yb = x.dtype.itemsize * 8, dtype.itemsize * 8
+    shape = list(x.shape)
+    shape[-2] = shape[-2] * xb // yb
+    x = np.ascontiguousarray(x)
+    if xb < yb:
+        r = yb // xb
+        x = np.ascontiguousarray(x.reshape(*x.shape[:-2], x.shape[-2] // r, r, x.shape[-1]).swapaxes(-1, -2))
+        return x.view(dtype)[..., 0]
+    if xb > yb:
+        y = x[..., None].view(dtype)  # [..., a, b, r]
+        return np.ascontiguousarray(y.swapaxes(-1, -2)).reshape(shape)
+    return x.view(dtype)
+
+
+def _bitcast_aware_interpreter(monkeypatch):
+    """The TPU-semantic interpreter (InterpretParams) of this jax has no ref .bitcast in load / store
+    ('BitcastTransform' / 'ReshapeTransform' object has no attribute 'indices': the msa fp4 write's
+    in_buf.bitcast(uint32)[...] and reshaped views, so every ws program fails in it, test_mkb_ws_period included). Teach its get / swap callbacks the discharge interpreter's
+    semantics (state.discharge.transform_array / transform_swap_array: index, then bitcast, then index): read the
+    pre-bitcast window, bitcast it in numpy, index / update it, write it back. The per-layer chain runs under the
+    discharge interpreter (interpret=True), so both sides then share one definition of the bitcast."""
+    from jax._src.pallas.mosaic.interpret import interpret_pallas_call as ipc
+    from jax._src.pallas.mosaic.interpret import utils as iu
+    from jax._src.state import indexing
+    from jax._src.state.types import BitcastTransform, ReshapeTransform
+
+    og, osw, ost = ipc.get, ipc.swap, ipc.store
+
+    def split(tr):
+        """(leading NDIndexers, the rest from the first bitcast / reshape) or None (indexers only)."""
+        tr = list(tr)
+        for i, x in enumerate(tr):
+            if not isinstance(x, indexing.NDIndexer):
+                return tuple(tr[:i]), tuple(jax.tree.map(int, tr[i:]))
+        return None
+
+    def fwd(x, rest):  # state.discharge.transform_array in numpy; returns every intermediate
+        xs = [x]
+        for t in rest:
+            if isinstance(t, BitcastTransform):
+                x = _np_bitcast(x, t.dtype)
+            elif isinstance(t, ReshapeTransform):
+                x = np.ascontiguousarray(x).reshape(t.shape)
+            else:
+                assert isinstance(t, indexing.NDIndexer), t
+                x = x[iu.to_range((t,))]
+            xs.append(x)
+        return xs
+
+    def bwd(xs, rest, new):  # transform_swap_array's write phase: new value of the base window
+        for x, t in zip(reversed(xs[:-1]), reversed(rest)):
+            if isinstance(t, BitcastTransform):
+                new = _np_bitcast(np.asarray(new), x.dtype)
+            elif isinstance(t, ReshapeTransform):
+                new = np.asarray(new).reshape(x.shape)
+            else:
+                y = np.array(x)
+                y[iu.to_range((t,))] = new
+                new = y
+        return new
+
+    def make_get(og):
+        def get(token, device_id, local_core_id, memory_space, buffer_id, transforms, *a, **kw):
+            sp = split(transforms)
+            if sp is None:
+                return og(token, device_id, local_core_id, memory_space, buffer_id, transforms, *a, **kw)
+            pre, rest = sp
+            token, x = og(token, device_id, local_core_id, memory_space, buffer_id, pre, *a, **kw)
+            return token, np.ascontiguousarray(fwd(np.asarray(x), rest)[-1])
+        return get
+
+    def make_swap(og, osw):
+        def swap(token, device_id, local_core_id, memory_space, buffer_id, transforms, val, mask, **kw):
+            sp = split(transforms)
+            if sp is None:
+                return osw(token, device_id, local_core_id, memory_space, buffer_id, transforms, val, mask, **kw)
+            pre, rest = sp
+            token, x = og(token, device_id, local_core_id, memory_space, buffer_id, pre, **kw)
+            xs = fwd(np.asarray(x), rest)
+            old = np.array(xs[-1])
+            val = np.asarray(val)
+            new = val if mask is None else np.where(np.asarray(mask), val, old)
+            token, _ = osw(token, device_id, local_core_id, memory_space, buffer_id, pre, bwd(xs, rest, new), None,
+                           **kw)
+            return token, old
+        return swap
+
+    def make_store(og, ost):
+        def store(token, device_id, local_core_id, memory_space, buffer_id, transforms, val, *a, **kw):
+            sp = split(transforms)
+            if sp is None:
+                return ost(token, device_id, local_core_id, memory_space, buffer_id, transforms, val, *a, **kw)
+            pre, rest = sp
+            _, x = og(token, device_id, local_core_id, memory_space, buffer_id, pre)
+            xs = fwd(np.asarray(x), rest)
+            return ost(token, device_id, local_core_id, memory_space, buffer_id, pre, bwd(xs, rest, np.asarray(val)),
+                       *a, **kw)
+        return store
+
+    # the DMA engine calls get.__wrapped__ / store.__wrapped__ (the undecorated bodies): patch both levels
+    get = make_get(og)
+    get.__wrapped__ = make_get(og.__wrapped__)
+    swap = make_swap(og, osw)
+    swap.__wrapped__ = make_swap(og.__wrapped__, osw.__wrapped__)
+    store = make_store(og.__wrapped__, ost)
+    store.__wrapped__ = make_store(og.__wrapped__, ost.__wrapped__)
+    monkeypatch.setattr(ipc, "get", get)
+    monkeypatch.setattr(ipc, "swap", swap)
+    monkeypatch.setattr(ipc, "store", store)
+
+
+@pytest.fixture
+def served_interp(monkeypatch):
+    if len(jax.devices()) < N:
+        pytest.skip("needs XLA_FLAGS=--xla_force_host_platform_device_count=8")
+    _bitcast_aware_interpreter(monkeypatch)
+    monkeypatch.setattr(tar, "pl", _InterpretPl())
+    tar._group_call.cache_clear()
+    yield
+    tar._group_call.cache_clear()
+
+
+def _bits(x):
+    x = np.asarray(x)
+    return x.view({1: np.uint8, 2: np.uint16, 4: np.uint32}[x.dtype.itemsize])
+
+
+def _run(case, mesh, pool):
+    one, _, outs, _ = harness.programs(case, mesh, donate=False)
+    return dict(zip(outs, one(*pool.args(case))))
+
+
+def _small(monkeypatch):
+    monkeypatch.setattr(ws_mb.B, "F_EP", 512)
+    monkeypatch.setattr(ws_mb, "KA_FS", 256)
+    monkeypatch.setattr(ws_mb, "KA_N", str(NKA))
+    return C.served(layers=1, interpret=True, ctx=CTX, h=1024, is_=128)
+
+
+def _check_prologue(t):
+    """T8 / T24: the c32 prologue's 16-row padded write (the c16 small-T buckets' work) must be in the tree."""
+    from vllm_torchtpu.kernels.experimental.mkb import c32_prologue
+    import inspect
+    src = inspect.getsource(c32_prologue.c32_prologue)
+    if t % 16 and "fp4 write path of whole 16-row tiles" in src:
+        pytest.skip(f"T{t}: c32_prologue takes T % 16 == 0 only (16-row padded write not in this tree)")
+
+
+@pytest.mark.parametrize("opt", [False, True], ids=["plain", "bskip_pre"])
+@pytest.mark.parametrize("t", [8, 16, 24, 32])
+def test_ws_period_ka_matches_layer_chain(served_interp, monkeypatch, t, opt):
+    _check_prologue(t)
+    cfg = _small(monkeypatch)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    pool = harness.Pool(mesh, seed=0)
+    ref = _run(ws_mb.ws_seq_ka(t, cfg, nl=NL), mesh, pool)
+    case = ws_mb.ws_period(t, cfg, nl=NL, moe="mix", bskip=opt, pre=opt)
+    got = _run(case, mesh, pool)
+    sn = C._scale_name(ws_mb._cfg(cfg), 0)
+    for k in ("qkv", "residual"):
+        assert np.isfinite(np.asarray(ref[k], np.float32)).all()
+        assert np.array_equal(_bits(ref[k]), _bits(got[k])), k
+    nsc = -(-NL // 4)
+    scs = np.asarray(got[f"{sn}_stk"]).reshape(N, nsc, -1)
+    # the chain carries one scale row (its layers all write row 0's page group in this reduced case): the last one
+    assert np.array_equal(_bits(np.asarray(ref[sn]).reshape(N, -1)), _bits(scs[:, -1])), sn
+    kv, idx = np.asarray(got["kv_stk"]), np.asarray(got["idx_stk"])
+    for l in range(NL):
+        assert np.array_equal(_bits(kv.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"kv_{l:02d}"]).reshape(N, -1))), l
+        assert np.array_equal(_bits(idx.reshape(N, NL, -1)[:, l]),
+                              _bits(np.asarray(ref[f"idx_{l:02d}"]).reshape(N, -1))), l
+
+
+@pytest.mark.parametrize("t", [8, 16, 24, 32])
+def test_ka_moe_ws_form_matches_full_form(served_interp, t):
+    """The KA segment's Kernel A build (qkvn_late: the qkv weight in a scope after the routed experts) equals the
+    MODE=full KA build (qkv weight in Kernel A's scratch) bitwise, at every c16 decode bucket (no c32 prologue)."""
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    h, e, fs, is_, nq = 1024, 128, 256, 128, 1536
+    rows, srows = h + (h // (2 * fs)) * fs, h // 128 + (h // (2 * fs)) * (fs // 128)
+    ks = iter(jax.random.split(jax.random.PRNGKey(t), 16))
+    nrm = lambda shp, s=1.0: (s * jax.random.normal(next(ks), shp)).astype(jnp.float32)  # noqa: E731
+    xa = nrm((N * t, h)).astype(jnp.bfloat16)
+    res = nrm((N * t, h)).astype(jnp.bfloat16)
+    nw = 1.0 + nrm((h,), 0.1)
+    gate = nrm((e, h), 0.05).astype(jnp.bfloat16)
+    bias = nrm((e,), 0.01)
+    w1 = (64.0 * nrm((N * h, 2 * is_))).astype(jnp.float8_e4m3fn)
+    s1 = jnp.full((N * 2 * is_,), 2.0 ** -10, jnp.float32)
+    w2 = (64.0 * nrm((N * is_, h))).astype(jnp.float8_e4m3fn)
+    s2 = jnp.full((N * h,), 2.0 ** -10, jnp.float32)
+    tw = (2.0 * nrm((N, 2, e, rows, 2 * fs))).astype(jnp.float4_e2m1fn).reshape(N * 2, e, rows, 2 * fs)
+    ts = jax.random.uniform(next(ks), (N * 2, e, srows, 2 * fs), jnp.float32, 0.002, 0.008)
+    nw2 = 1.0 + nrm((h,), 0.1)
+    wq = (64.0 * nrm((N * h, nq))).astype(jnp.float8_e4m3fn)
+    sq = jnp.full((N * nq,), 2.0 ** -12, jnp.float32)
+
+    def run(late):
+        def f(xa, res, w1, s1, w2, s2, tw, ts, wq, sq):
+            return ws_ka.ka_moe(xa, res, nw, gate, bias, w1, s1, w2, s2, tw, ts, jnp.int32(1), n=N, rank_axis="x",
+                                qkv_next=(nw2, wq, sq), interpret=True, qkvn_late=late)
+        sm = jax.shard_map(f, mesh=mesh, in_specs=(P("x"),) * 10, out_specs=(P("x"), P("x")), check_vma=False)
+        return jax.jit(sm)(xa, res, w1, s1, w2, s2, tw, ts, wq, sq)
+
+    a, b = run(False), run(True)
+    for x, y in zip(a, b):
+        assert np.isfinite(np.asarray(x, np.float32)).all()
+        assert np.array_equal(_bits(x), _bits(y))
+
+
+def test_ka_remote_scratch_layouts():
+    """The KA segment's peer-written scratch (barrier skip) has the EP tail's shapes: the program shares one set."""
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    h, e, nq, t = 1024, 128, 1536, 32
+    ka = ws_ka.ka_stage(n=N, t=t, h=h, e=e, is2=256, rows=1536, srows=12, f2=512, lo=0, hi=1, rank_axis="x", nq=nq,
+                        interpret=True)
+    ep = ep_layer.ep_stage(n=N, t=t, h=h, f=512, e=e, is2=256, num_experts=128, local=16, groups=18, num_moves=16,
+                           rank_axis="x", nq=nq, gate_dtype=jnp.bfloat16, qkvn_late=True, interpret=True)
+    ki = ws_period.ka_remote_scratch(ka.parts, routed=False)
+    ei = ws_period.ka_remote_scratch(ep.ka_parts)
+    sig = lambda p, ix: [(tuple(p.scratch[i].shape), str(getattr(p.scratch[i], "dtype", p.scratch[i]))) for i in ix]  # noqa: E731
+    assert sig(ka.parts, ki) == sig(ep.ka_parts, ei)
+    assert len(ka.parts.scratch) == len(ep.ka_parts.scratch) + 7

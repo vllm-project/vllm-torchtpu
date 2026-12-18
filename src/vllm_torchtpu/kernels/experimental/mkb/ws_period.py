@@ -63,12 +63,18 @@ SHARE_XA = os.environ.get("MKB_WS_SHARE_XA", "1") == "1"
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 
 
-def ka_remote_scratch(parts):
+def ka_remote_scratch(parts, routed=True):
     """Indices of Kernel A's scratch written by peers (or signalled by them), wdma + qkvn layout (mega_moe._build):
     0 AR2 AG landing (qkvn out), 3 recv1, 5 y1 (AR1 AG landing), 6 recv2, 11..len-9 the hier / RH blocks, len-5 / len-4
-    the AR1 / AR2 DMA sems."""
+    the AR1 / AR2 DMA sems. routed=False (the KA segment, ws_ka: Kernel A's own TP-dense experts): the expert
+    stream's 7 local buffers (11..17: weight-column slots, accumulator, weight / scale rings, hit list) sit ahead of
+    the hier / RH blocks, so those start at 18."""
     n = len(parts.scratch)
-    idx = [0, 3, 5, 6] + list(range(11, n - 8)) + [n - 5, n - 4]
+    lo = 11 if routed else 18
+    if not routed:  # the stream's buffers are where _build puts them (slots x rows x f2 ring at 13, hit count at 17)
+        ring, cnt = parts.scratch[13], parts.scratch[17]
+        assert len(ring.shape) == 3 and tuple(cnt.shape) == (1,), (ring.shape, cnt.shape)
+    idx = [0, 3, 5, 6] + list(range(lo, n - 8)) + [n - 5, n - 4]
     sems = [parts.scratch[i] for i in (n - 5, n - 4)]
     assert all(not hasattr(s, "dtype") or "sem" in str(getattr(s, "dtype", "")) for s in sems), sems
     return idx
@@ -153,7 +159,7 @@ def valid_mask(t: int, cu) -> jax.Array:
 
 def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_table, me, ep_ops, nxt_ops,
                    *, period, geom, ep, ar_tab=None, ovl=None, interpret=False, alias_caches=None, ka_barrier_skip=None,
-                   ka_pre=None, aux_rows=(), hook=None):
+                   ka_pre=None, aux_rows=(), hook=None, ka=None, ka_ops=None):
     """period.layers c32 decode layers per rank in one call. plan / meta / cos_sin / s_table / me as
     c32_split_layer; qkv0 [T, Nq] bf16 the first layer's qkv, res0 [T, H] bf16 its residual; qk_tab [L, 11, D] f32,
     kv / idx [L, ...], sc [L / sc_share, ...] the layer-major caches; o_w [L, Hl D, H] e4m3, o_s [L, 1, H] f32;
@@ -168,6 +174,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     the call's, hook.at_layer(lay, j, h) runs at every layer entry (lay traced, j static: guard with pl.when) and
     hook.at_end(h) after the last layer; h = WsHookRefs. Remote DMAs must start after the program entry round (any
     layer entry is) and complete before at_end returns (a recv semaphore is call-scope scratch).
+    ka: an optional ws_ka.KaSeg (default None: one MoE kind, the program is unchanged). Layers lay in [ka.lo, ka.hi)
+    then run Kernel A's own TP-dense routed experts on ka_ops = {"tw": [L_ka, E, rows, f2] fp4, "ts": [L_ka, E,
+    srows, f2] f32} at Period.row("tw" / "ts", lay); every other layer runs ep. The small / router / shared stacks
+    (ep_ops nw .. w2s) and the qkvn stacks are shared: their rows cover both kinds. The MoE block is a runtime branch
+    on lay (both bodies compiled once per static j, the attention stages once).
     Returns (qkv [T, Nq] of the layer after the last, residual [T, H], kv, idx, sc[, aux][, *hook outputs])."""
     g, P = geom, period
     t, d, hl, lanes = g.t, g.d, g.nq_heads, g.lanes
@@ -257,6 +268,18 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     # its first page groups under the q rows), steps 4-7 in one scope (the indexer's: same peak). Same bits.
     idx_early = os.environ.get("WS_IDX_EARLY", "1") == "1"  # default on (62 A/B: -0.6..-1.0 us/layer, bitwise)
     stk_of = {**ep_ops, **nxt_ops}
+    from vllm_torchtpu.kernels.experimental.mkb import ws_ka
+    if ka is not None:
+        assert not tp, "KA segment: next to the EP tail only"
+        assert set(ka_ops or {}) == set(ws_ka.KA_NAMES), sorted(ka_ops or {})
+        assert ka.parts.collective_id == parts.collective_id, (ka.parts.collective_id, parts.collective_id)
+        assert ka.hier == ep.hier, ("KA / EP all-reduce forms differ (one ar_tab)", ka.hier, ep.hier)
+        assert P.base <= ka.lo < ka.hi <= P.base + P.layers, (ka.lo, ka.hi, P.base, P.layers)
+        ka_hbm = [s is not None and getattr(s, "memory_space", None) in (pltpu.HBM, pl.ANY) for s in ka.parts.in_specs]
+        assert ka_hbm[ws_ka.TW_SLOT] and ka_hbm[ws_ka.TS_SLOT], "KA segment: tw / ts read in HBM"
+        # the parent hands both kinds the same refs: same VMEM / HBM split on every other operand slot
+        assert [h_ for i, h_ in enumerate(ka_hbm) if i not in (ws_ka.TW_SLOT, ws_ka.TS_SLOT)] == \
+            [h_ for i, h_ in enumerate(hbm_kind) if i not in (ws_ka.TW_SLOT, ws_ka.TS_SLOT)], (ka_hbm, hbm_kind)
     assert not ka_pre or not any(hbm_kind[i] for i, _ in KA_PRE), "WS_KA_PRE: an operand Kernel A takes from HBM"
 
     me_op = me.reshape(1).astype(I32)
@@ -269,9 +292,10 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
     tab_ops = [jnp.asarray(ar_tab, I32)] if has_tab else []
     ep_list = [ep_ops[k] for k in names]
     nxt_list = [nxt_ops[k] for k in NXT_NAMES]
+    ka_list = [ka_ops[k] for k in ws_ka.KA_NAMES] if ka is not None else []
     any_ops = [*smem_tabs, *staged, *tab_ops, plan.itable, plan.atable,
                *c32_layer.hbm_caches((kv_st, idx_st, sc_st), alias), qk_tab.astype(F32), o_w, o_s.astype(F32),
-               s_table, *ep_list, *nxt_list]
+               s_table, *ep_list, *nxt_list, *ka_list]
     n_main = len(any_ops)
     hk_ops = list(hook.operands) if hook is not None else []
     hk_alias = tuple(hook.alias) if hook is not None else ()
@@ -289,6 +313,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         ep_h = dict(zip(names, take(len(names))))
         nx_h = dict(zip(NXT_NAMES, take(len(NXT_NAMES))))
         src_h = {**ep_h, **nx_h}
+        ka_h = dict(zip(ws_ka.KA_NAMES, take(len(ka_list))))
         hk_in = take(len(hk_ops))
         qkv_out, res_out = take(2)
         kv_r0, idx_r0, sc_r0 = take(3) if alias else (kv_in, idx_in, sc_in)
@@ -310,6 +335,11 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         fkeep = dict(zip(fused_keep, take(len(fused_pers))))
         ka_p = dict(zip(ka_idx, take(len(ka_idx))))  # after pre_scr (scratch order)
         ka_scr = [stage.Given(ka_p[i]) if i in ka_p else s_ for i, s_ in enumerate(parts.scratch)]
+        kseg_scr = None
+        if ka is not None:  # the KA segment's remote-written scratch: the EP's own buffers when the layouts match
+            own = dict(zip(kseg_idx, take(len(kseg_own))))
+            kseg_p = {i: (ka_p[ka_idx[k]] if kseg_share else own[i]) for k, i in enumerate(kseg_idx)}
+            kseg_scr = [stage.Given(kseg_p[i]) if i in kseg_p else s_ for i, s_ in enumerate(ka.parts.scratch)]
         jit_s = take(1)[0] if jit_max else None
         snap_v = take(1)[0] if negctl else None
         hk = WsHookRefs(hk_in, hk_out, take(len(hook.scratch)) if hook is not None else [], me_s) \
@@ -511,7 +541,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
 
             sc.enter("mk_s14_moe_block")
             # 14. Kernel A + EP routed + qkvn: residual res_c[j % 2] -> res_c[1 - j % 2], qkv -> qkv_v
-            def ka_block(kern):
+            def ka_block(kern, scr=ka_scr, is_ka=False):  # is_ka: the KA segment (ws_ka, own TP-dense experts)
                 vm = [xa_r, res_c[j % 2], None, None, mask_v] + [None] * 10        # parent VMEM refs
                 if ka_pre:
                     for (i, _), v in zip(KA_PRE, pre_v):
@@ -520,8 +550,9 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                         c.wait()
                 R = lambda k: P.row(k, lay)  # noqa: E731
                 hb = [None, None, e["nw"].at[R("nw")], e["bias"].at[R("bias")], None, e["s1"].at[R("s1")],
-                      e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")], None,
-                      None, nx_h["nw2"].at[R("nw2")], nx_h["wq"].at[R("wq")], nx_h["sq"].at[R("sq")]]  # HBM stack rows
+                      e["s2"].at[R("s2")], e["gate"].at[R("gate")], e["w1s"].at[R("w1s")], e["w2s"].at[R("w2s")],
+                      *((ka_h["tw"].at[R("tw")], ka_h["ts"].at[R("ts")]) if is_ka else (None, None)),
+                      nx_h["nw2"].at[R("nw2")], nx_h["wq"].at[R("wq")], nx_h["sq"].at[R("sq")]]  # HBM stack rows
                 ops = []
                 for i, (v, h) in enumerate(zip(vm, hb)):
                     if v is not None:
@@ -535,7 +566,7 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                     mk.BARRIER_SKIP[0] = True  # the program entry round covers the first layer and the cross-call case
                 try:
                     with barrier(mk, bar.at[3]):
-                        stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], ka_scr, lead=(None, tab_s),
+                        stage.run(kern, ops, [qkv_v, res_c[1 - j % 2]], scr, lead=(None, tab_s),
                                   scope="mk_s20_ka_copyin")
                 finally:
                     mk.BARRIER_SKIP[0] = False
@@ -555,27 +586,36 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
                         c.wait()
 
             e = ep_h
-            if tp:
-                rhook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
-                                          x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
-                ka_block(functools.partial(parts.kern, routed=rhook))
-            else:
-                er = P.row("w13", lay)
 
-                def ep_block(ring=None):
-                    rhook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
-                                                e["s2e"].at[er], e["moves"].at[er], ovl=ovl, ring=ring,
-                                                x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
+            def moe_tail():
+                if tp:
+                    rhook = ws_tp_tail.tp_hook(ep, ws_moe_tp.MoeRefs(e["tw1"], e["ts1"], e["tw2"], e["ts2"]), P.row("tw1", lay),
+                                              x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
                     ka_block(functools.partial(parts.kern, routed=rhook))
-                if "s" in ovl and epr.spec_chunks(ep.geom):
-                    # knob s: the stream's weight ring opens once the attention stages closed; slot 0's first chunks
-                    # go out under Kernel A's entry / AR1 / norm / router (ep_routed.spec_start, a prefetch)
-                    def with_ring(w, s_, sem):
-                        k = epr.spec_start(ep.geom, e["w13"].at[er], e["s13"].at[er], w, s_, sem)
-                        ep_block((w, s_, sem, k))
-                    pl.run_scoped(with_ring, *ep_layer.ring_shapes(ep))
                 else:
-                    ep_block()
+                    er = P.row("w13", lay)
+
+                    def ep_block(ring=None):
+                        rhook = ep_layer.routed_hook(ep, e["w13"].at[er], e["s13"].at[er], e["w2"].at[er],
+                                                    e["s2e"].at[er], e["moves"].at[er], ovl=ovl, ring=ring,
+                                                    x_buf=ow_v.bitcast(BF16).at[pl.ds(0, xr)] if borrow else None)
+                        ka_block(functools.partial(parts.kern, routed=rhook))
+                    if "s" in ovl and epr.spec_chunks(ep.geom):
+                        # knob s: the stream's weight ring opens once the attention stages closed; slot 0's first chunks
+                        # go out under Kernel A's entry / AR1 / norm / router (ep_routed.spec_start, a prefetch)
+                        def with_ring(w, s_, sem):
+                            k = epr.spec_start(ep.geom, e["w13"].at[er], e["s13"].at[er], w, s_, sem)
+                            ep_block((w, s_, sem, k))
+                        pl.run_scoped(with_ring, *ep_layer.ring_shapes(ep))
+                    else:
+                        ep_block()
+
+            if ka is None:
+                moe_tail()
+            else:  # runtime branch on the traced layer: both MoE bodies per static j, the attention once
+                kin = ka.has(lay)
+                pl.when(kin)(lambda: ka_block(ka.parts.kern, kseg_scr, True))
+                pl.when(jnp.logical_not(kin))(moe_tail)
 
             sc.close()
 
@@ -637,11 +677,19 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         assert ow1_.dtype.itemsize == 1 and ow1_.shape[0] // 2 >= xr and ow1_.shape[1] == g.h, (ow1_.shape, xr)
     ka_idx = ka_remote_scratch(parts) if skip else []
     ka_pers = [parts.scratch[i] for i in ka_idx]
+    # KA segment (barrier skip): its remote-written scratch must be call-lifetime too. Same AR protocol and shapes as
+    # the EP's (both are Kernel A's AR1 / AR2 + qkvn): the KA layers then use the EP's persistent buffers (no extra
+    # VMEM; the barrier-skip argument is the same at a kind switch, a peer's next use is still after this rank's
+    # attention rounds). Otherwise the KA segment gets its own.
+    kseg_idx = ka_remote_scratch(ka.parts, routed=False) if (ka is not None and skip) else []
+    kseg_sig = lambda xs: [(tuple(x.shape), str(getattr(x, "dtype", x))) for x in xs]  # noqa: E731
+    kseg_share = bool(kseg_idx) and kseg_sig([ka.parts.scratch[i] for i in kseg_idx]) == kseg_sig(ka_pers)
+    kseg_own = [] if kseg_share else [ka.parts.scratch[i] for i in kseg_idx]
     pre_scr = ([pltpu.VMEM(tuple(stk_of[k].shape[1:]), stk_of[k].dtype) for _, k in KA_PRE]
                + [pltpu.SemaphoreType.DMA((len(KA_PRE),))]) if ka_pre else []
-    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + dbg_scr
+    scratch = staged_scratch + persist + list(fused_bufs) + [pltpu.SemaphoreType.DMA((1,))] + pre_scr + fused_pers + ka_pers + kseg_own + dbg_scr
     scratch += list(hook.scratch) if hook is not None else []
-    persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(fused_pers)
+    persist_bytes = (_bytes(staged) + _bytes(persist) + _bytes(ka_pers) + _bytes(kseg_own) + _bytes(fused_pers)
                      + sum(_bytes([stk_of[k][0]]) for _, k in KA_PRE) * bool(ka_pre))
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4 + ((nrows * plan.width * 4 + cp["vmem_bytes"]) if SCORES_SCOPED else 0)
     if os.environ.get("MKB_WS_VMEM_DEBUG") == "1":
@@ -650,12 +698,15 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         print(f"WS_VMEM t{t} persist {persist_bytes / 2**20:.2f} MiB idx {idx_bytes / 2**20:.2f} fused "
               f"{max(f.vmem_limit for f in fps.values()) / 2**20:.2f} cand {cp['vmem_bytes'] / 2**20:.2f} "
               f"ka {(ep.vmem_scoped if tp else 0) / 2**20:.2f} ka_used {parts.vmem_used / 2**20:.2f} "
+              f"kseg {(ka.parts.vmem_used / 2**20 if ka is not None else 0):.2f} kseg_share {kseg_share} "
               f"moe {ws_moe_tp.moe_bytes(ep.cfg) if tp else None}", flush=True)
         for b_, sh, dt in big:
             print(f"WS_VMEM   {b_ / 2**20:.2f} MiB {sh} {dt}", flush=True)
     ka_bytes = ep.vmem_scoped if tp else parts.vmem_used + ep.sparts["vmem_bytes"]
     if borrow:  # the gathered rows live in the o_w buffer
         ka_bytes -= ws_moe_tp.moe_bytes(ep.cfg)["y_all"] if tp else xr * g.h * 2
+    if ka is not None:  # the two MoE bodies are separate scopes: the program needs the larger
+        ka_bytes = max(ka_bytes, ka.parts.vmem_used)
     vmem = persist_bytes + max(att_bytes + max(idx_bytes, max(f.vmem_limit for f in fps.values()), cp["vmem_bytes"]),
                                ka_bytes) + (8 << 20)
 
