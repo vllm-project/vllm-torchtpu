@@ -168,6 +168,7 @@ def test_scheduler_telemetry_counters_and_period_gating(monkeypatch):
     # per period.
     monkeypatch.setenv("VLLM_TPU_OFFLOAD_TELEMETRY_S", "60")
     clock[0] = 100.0
+
     def _gpu_spec(ids):
         return GPULoadStoreSpec(
             np.array(ids, dtype=np.int64),
