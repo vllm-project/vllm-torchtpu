@@ -10918,8 +10918,10 @@ class TPUModelRunner(GPUModelRunner):
             recv = self._fused_logit_rows_all_to_all(
                 selected.index_select(0, both), False, num_rows
             )
-        elif bonus_logits_indices.shape[0] <= num_rows and self._fused_logit_rows_fit(
-            num_rows, selected, num_rows
+        elif (
+            target_logits_indices.shape[0] == num_rows
+            and bonus_logits_indices.shape[0] <= num_rows
+            and self._fused_logit_rows_fit(num_rows, selected, num_rows)
         ):
             # As many target rows as the call's. Each rank's bonus block is
             # padded with row 0 to the call's per-rank rows: a 64-row call at
