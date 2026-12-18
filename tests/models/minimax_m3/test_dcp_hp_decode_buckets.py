@@ -148,7 +148,7 @@ ENVS = {
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": "1",
     "TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A": "1",
 }
-NUM_TOKENS = (4096, 8192)  # head-parallel steps (>= HEAD_PARALLEL_MIN_TOKENS)
+NUM_TOKENS = (4096, 8192)  # head-parallel steps (>= the 2048 default threshold)
 
 
 @pytest.fixture(scope="module")

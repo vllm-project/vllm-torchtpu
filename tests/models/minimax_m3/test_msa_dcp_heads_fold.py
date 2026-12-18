@@ -123,6 +123,20 @@ def test_fold_applies_rule(monkeypatch):
     ) or msa_dcp_heads.uses_dcp_attention(512, 64, 8, 256)
 
 
+def test_head_parallel_threshold_env(monkeypatch):
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    hp_env = "TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS"
+    # max_num_seqs 32 x 8 decode rows: the decode floor (2 x 256) is below both.
+    assert msa_dcp_heads.uses_dcp_attention(1024, 32, 8)  # default 2048
+    assert not msa_dcp_heads.uses_dcp_attention(2048, 32, 8)
+    monkeypatch.setitem(envs.environment_variables, hp_env, lambda: 1024)
+    assert not msa_dcp_heads.uses_dcp_attention(1024, 32, 8)
+    assert msa_dcp_heads.uses_dcp_attention(512, 32, 8)
+    assert msa_dcp_heads.uses_dcp_attention(1024, 32, 8, 2048)  # explicit wins
+
+
 def test_heads_op_fold_dynamo(monkeypatch):
     """Dynamo over the whole 4-bit DCP op (c64 DCP 4 layout) with the fold on:
     fullgraph, meta tensors; the folded output carries every group head."""

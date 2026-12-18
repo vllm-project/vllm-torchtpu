@@ -35,7 +35,7 @@ from tests.utils.placeholder_signature import (
 pytest.importorskip("torch_tpu")
 
 SHAPE = dict(ft.SERVED["c64"], dcp=4, g=2)
-NUM_TOKENS = (4096, 8192)  # head-parallel steps (>= HEAD_PARALLEL_MIN_TOKENS)
+NUM_TOKENS = (4096, 8192)  # head-parallel steps (>= the 2048 default threshold)
 GLUE = ("", "unrot2d+rs8+kvhm")
 # Unique op names in this process (op names carry the scale).
 _SCALES = {GLUE[0]: ft.SCALE * 3.125, GLUE[1]: ft.SCALE * 3.375}

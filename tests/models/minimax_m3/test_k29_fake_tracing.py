@@ -31,7 +31,7 @@ ENVS = {
     "TPU_MINIMAX_M3_K29_GLUE": "unrot2d+rs8+kvhm",
     "TPU_MINIMAX_M3_SP_QUANT_PALLAS": "2k",
 }
-HP_TOKENS = 4096  # >= HEAD_PARALLEL_MIN_TOKENS: the head-parallel path
+HP_TOKENS = 4096  # >= the 2048 default threshold: the head-parallel path
 _SCALE = ft.SCALE * 2.875  # unique op names in this process
 
 
