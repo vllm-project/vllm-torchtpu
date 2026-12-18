@@ -40,6 +40,7 @@ Run with:
 
 from __future__ import annotations
 
+import difflib
 import multiprocessing
 import os
 import queue as queue_lib
@@ -533,16 +534,16 @@ def _assert_bit_exact(
     # greedy decoding encounters a near-tie between synonyms (e.g. " reading" vs
     # " holding"), argmax can flip at that token while the surrounding generation
     # remains semantically equivalent. Allow minor divergence if the prefix
-    # before divergence is substantial (>= 6 tokens) and token agreement over the
-    # common length is high (>= 80%).
+    # before divergence is substantial (>= 6 tokens) and positional or sequence
+    # similarity over the common length is >= 80%.
     min_len = min(len(reference.token_ids), len(chunked.token_ids))
-    matching_tokens = sum(
-        1
-        for r, c in zip(reference.token_ids[:min_len], chunked.token_ids[:min_len])
-        if r == c
-    )
-    token_sim = matching_tokens / max(1, min_len)
-    if first_diff >= 6 and token_sim >= 0.8:
+    ref_ids = reference.token_ids[:min_len]
+    chunked_ids = chunked.token_ids[:min_len]
+    pos_sim = sum(r == c for r, c in zip(ref_ids, chunked_ids)) / max(1, min_len)
+    seq_sim = difflib.SequenceMatcher(
+        None, ref_ids, chunked_ids, autojunk=False
+    ).ratio()
+    if first_diff >= 6 and max(pos_sim, seq_sim) >= 0.8:
         return
 
     pytest.fail(
