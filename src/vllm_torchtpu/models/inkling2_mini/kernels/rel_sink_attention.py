@@ -124,13 +124,10 @@ class _Geometry:
             and block_kv >= self.window + block_q + self.page_size - 2
         )
 
-    def reads_past_copies(self, block_kv: int, decode: bool) -> bool:
+    def reads_past_copies(self, block_kv: int) -> bool:
         """Whether a ``run_phase`` block may compute over ring rows its page
         copies did not fill: copies come in runs of ``dma_pages`` over whole
-        blocks. A single-block decode's copies fill every row it computes
-        from its shift on, and it reads the rows before as zeros."""
-        if decode and self.single_block(1, block_kv):
-            return False
+        blocks."""
         run = min(self.dma_pages, block_kv // self.page_size) * self.page_size
         return run < block_kv
 
@@ -142,10 +139,17 @@ class _Geometry:
         return self.window is not None and self.single_block(1, self.block_kv_decode)
 
     @property
+    def ring_decodes(self) -> bool:
+        """Whether decodes run one at a time from the ring with their pages
+        landed shifted (``run_ring_decodes``): global layers whose decode block
+        holds a whole sequence."""
+        return self.window is None and self.single_block(1, self.block_kv_decode)
+
+    @property
     def decode_widths(self) -> tuple[int, ...]:
-        """Static key counts a single-block ring decode computes over: the
-        smallest one holding its context runs, so a short context does not pay
-        for the whole block."""
+        """Static key counts a ring decode computes over: the smallest one
+        holding its context runs, so a short context does not pay for the
+        whole block."""
         return tuple(
             range(
                 self.decode_width_step, self.block_kv_decode + 1, self.decode_width_step
@@ -232,10 +236,10 @@ def _kernel(
     # Scratch.
     kv_buf,  # [kv_slots, block_kv_ring, kv_rows, packing, D]
     dec_buf,  # [decode_sets * decode_group, block_kv_decode, kv_rows, packing, D]
-    q_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * D] f32
-    aux_buf,  # [max(2, decode_sets), max(block_q, decode_group), 1, Hq * R + Hq] f32
+    q_buf,  # [in_slots, max(block_q, decode_group), 1, Hq * D] f32
+    aux_buf,  # [in_slots, max(block_q, decode_group), 1, Hq * R + Hq] f32
     out_buf,  # [2, max(block_q, decode_group), 1, Hq * D] f32
-    kv_row_buf,  # [max(2, decode_sets), decode_group, kv_rows, packing, D]
+    kv_row_buf,  # [in_slots, decode_group, kv_rows, packing, D]
     m_ref,  # [Hkv, rows_max, 128] f32
     l_ref,  # [Hkv, rows_max, 128] f32
     acc_ref,  # [Hkv, rows_max, D] f32
@@ -243,7 +247,7 @@ def _kernel(
     counters_ref,  # SMEM [_KV_ROWS + kv_slots]
     kv_sems,  # DMA [kv_slots]
     dec_sems,  # DMA [decode_sets * decode_group]
-    in_sems,  # DMA [max(2, decode_sets), 3]
+    in_sems,  # DMA [in_slots, 3]
     out_sems,  # DMA [2]
     write_sem,  # DMA
     *,
@@ -417,21 +421,18 @@ def _kernel(
         runs = _cdiv(_cdiv(key_end - k0, ps), run)
         return jnp.minimum(block_pages, runs * run)
 
-    def start_kv(seq, k0, key_end, slot, block_kv, shift=None):
+    def start_kv(seq, k0, key_end, slot, block_kv):
         """Copies the block's pages, a run of ``dma_pages`` per branch: the
-        copies of a run issue with no branch between them. With ``shift``,
-        page ``i`` lands at row ``shift + i * page_size``, a page past
-        ``block_kv`` on the spare page after it."""
+        copies of a run issue with no branch between them."""
         block_pages = block_kv // ps
         run = min(g.dma_pages, block_pages)
         num = kv_pages(k0, key_end, block_kv)
 
         def copy_run(first):
             for i in range(first, min(first + run, block_pages)):
-                row = i * ps if shift is None else jnp.minimum(shift + i * ps, block_kv)
                 pltpu.make_async_copy(
                     cache_hbm.at[phys_page(seq, _div(k0, ps) + i)],
-                    kv_buf.at[slot, pl.ds(row, ps)],
+                    kv_buf.at[slot, pl.ds(i * ps, ps)],
                     kv_sems.at[slot],
                 ).start()
 
@@ -539,15 +540,6 @@ def _kernel(
     def run_phase(num_items, item, block_q, block_kv):
         rows, stack = stacker(block_q)
         single_block = g.single_block(block_q, block_kv)
-        # A single-block decode lands its pages shifted so that its own key is
-        # the last row of the width it computes: row r of width w then holds
-        # distance w - 1 - r, the bias is a fixed rel_proj window on the last
-        # rows, and the new K/V row a static store (no wait for the writes).
-        shifted = single_block and item is decode_item
-        step = g.decode_width_step
-
-        def shift_of(pos0):
-            return step - 1 - lax.rem(pos0, step)
 
         def item_kv(i):
             seq, _, n, pos0 = item(i)
@@ -568,11 +560,10 @@ def _kernel(
             @pl.when(la_item < num_items)
             def _():
                 la_block = counters_ref[_LA_BLOCK]
-                seq, pos0, k_first, key_end, num_blocks, _ = item_kv(la_item)
+                seq, _, k_first, key_end, num_blocks, _ = item_kv(la_item)
                 k0 = k_first + la_block * block_kv
                 slot = counters_ref[_KV_FETCH]
-                shift = shift_of(pos0) if shifted else None
-                start_kv(seq, k0, key_end, slot, block_kv, shift)
+                start_kv(seq, k0, key_end, slot, block_kv)
                 counters_ref[_KV_ROWS + slot] = kv_pages(k0, key_end, block_kv) * ps
                 counters_ref[_KV_FETCH] = next_slot(slot, g.kv_slots)
                 next_item = la_block + 1 >= num_blocks
@@ -582,7 +573,7 @@ def _kernel(
         @pl.when(num_items > 0)
         def _():
             _, token, n, _ = item(0)
-            for c in input_copies(token, n, counters_ref[_IN_CNT], shifted):
+            for c in input_copies(token, n, counters_ref[_IN_CNT]):
                 c.start()
             counters_ref[_LA_ITEM] = 0
             counters_ref[_LA_BLOCK] = 0
@@ -594,13 +585,13 @@ def _kernel(
                 _, token, n, pos0 = item(i)
                 in_slot = counters_ref[_IN_CNT]
                 counters_ref[_IN_CNT] = 1 - in_slot
-                for c in input_copies(token, n, in_slot, shifted):
+                for c in input_copies(token, n, in_slot):
                     c.wait()
 
                 @pl.when(i + 1 < num_items)
                 def _():
                     _, token1, n1, _ = item(i + 1)
-                    for c in input_copies(token1, n1, 1 - in_slot, shifted):
+                    for c in input_copies(token1, n1, 1 - in_slot):
                         c.start()
 
                 q_all = q_buf[in_slot, :block_q, 0, :]
@@ -626,11 +617,9 @@ def _kernel(
                     m_ref[kh, :rows] = jnp.broadcast_to(sinks, (rows, _LANES))
                     l_ref[kh, :rows] = jnp.ones((rows, _LANES), jnp.float32)
                     acc_ref[kh, :rows] = jnp.zeros((rows, D), jnp.float32)
-                if not shifted:
-                    row_pos = pos0 + stack(
-                        [lax.broadcasted_iota(jnp.int32, (block_q, block_kv), 0)]
-                        * group
-                    )
+                row_pos = pos0 + stack(
+                    [lax.broadcasted_iota(jnp.int32, (block_q, block_kv), 0)] * group
+                )
 
                 def kv_step(b, near):
                     kv_slot = counters_ref[_KV_CNT]
@@ -638,59 +627,19 @@ def _kernel(
                     k0 = k_first + b * block_kv
                     fetch_ahead()
                     wait_kv(kv_slot)
-                    if not shifted:
-                        attend_keys(kv_slot, k0, block_kv, near)
-                        return
-                    keys = pos0 + 1 - k0
-                    lo = 0
-                    for width in g.decode_widths:
-                        pl.when((keys > lo) & (keys <= width))(
-                            functools.partial(attend_keys, kv_slot, k0, width, near)
-                        )
-                        lo = width
-
-                def put_new_row(kv_slot, row):
-                    """This step's K/V row into ring row ``row``: the page copy
-                    may have read the page before the row's write landed."""
-                    if interpret:
-                        kv_buf[kv_slot, row : row + 1] = kv_row_buf[in_slot, 0:1]
-                        return
-                    n = g.kv_rows
-                    kv_words[kv_slot, row * n : (row + 1) * n] = kv_row_words[
-                        in_slot, 0:n
-                    ]
-
-                def shifted_bias(rels_kh, width):
-                    """Bias of the last ``min(width, rel_extent)`` rows (in
-                    whole lanes) of a shifted decode; the rest are farther."""
-                    n = min(width, align_to(g.rel_extent, _LANES))
-                    return n, jnp.dot(
-                        stack(rels_kh),
-                        proj_ref[:, pl.ds(g.anchor - (n - 1), n)],
-                        precision=lax.Precision.HIGHEST
-                        if g.bias_dtype == jnp.float32
-                        else None,
-                        preferred_element_type=jnp.float32,
-                    )
+                    attend_keys(kv_slot, k0, block_kv, near)
 
                 def attend_keys(kv_slot, k0, width, near):
                     """Online-softmax update with the slot's first ``width``
                     keys, from ``k0``."""
-                    first_valid = None
-                    if shifted:
-                        put_new_row(kv_slot, width - 1)
-                        first_valid = shift_of(pos0)
-                        row = lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-                        mask = row >= first_valid
-                    else:
-                        key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-                        dist = row_pos[:, :width] - key_pos
-                        mask = (dist >= 0) if near else None
-                        if g.window is not None:
-                            in_window = dist < g.window
-                            mask = in_window if mask is None else mask & in_window
+                    key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+                    dist = row_pos[:, :width] - key_pos
+                    mask = (dist >= 0) if near else None
+                    if g.window is not None:
+                        in_window = dist < g.window
+                        mask = in_window if mask is None else mask & in_window
                     for kh in range(g.num_kv_heads):
-                        k, v = load_kv(kv_slot, kh, width, first_valid=first_valid)
+                        k, v = load_kv(kv_slot, kh, width)
                         s = lax.dot_general(
                             qs[kh],
                             k,
@@ -698,15 +647,7 @@ def _kernel(
                             preferred_element_type=jnp.float32,
                         )
                         s = s * g.sm_scale
-                        if shifted:
-                            n, bias = shifted_bias(rels[kh], width)
-                            tail = s[:, width - n :] + bias
-                            s = (
-                                jnp.concatenate([s[:, : width - n], tail], 1)
-                                if n < width
-                                else tail
-                            )
-                        elif near:
+                        if near:
                             s = s + rel_bias(rels[kh], pos0, k0, block_q, width)
                         if mask is not None:
                             s = jnp.where(mask, s, _NEG)
@@ -965,19 +906,165 @@ def _kernel(
                 pl.when(pending > 0)(functools.partial(wait_out, slot, pending))
                 counters_ref[_OUT_PEND + slot] = 0
 
+    def run_ring_decodes(num_items, block_kv):
+        """Global decodes whose block holds their whole sequence, one at a
+        time: item ``i``'s q / aux / K|V rows and pages land in ring slot ``i %
+        kv_slots``, issued ``kv_slots - 1`` items ahead, its pages shifted so
+        that its key is the last row of the smallest ``decode_width_step``
+        multiple holding its context. Row ``r`` of width ``w`` then holds
+        distance ``w - 1 - r``: the bias is a fixed ``rel_proj`` window on the
+        last rows, the new K/V row a static store (no wait for the writes), and
+        the softmax one pass from the sink."""
+        slots, step = g.kv_slots, g.decode_width_step
+        rows, stack = stacker(1)
+        sink_col = g.num_q_heads * R
+        run = min(g.dma_pages, block_kv // ps)
+        bias_keys = align_to(g.rel_extent, _LANES)
+
+        def item_of(i):
+            """``(request, token, key position, row of its first page)``."""
+            r = lists_ref[0, i]
+            pos0 = seq_lens_ref[r] - 1
+            return r, qsl_ref[r], pos0, step - 1 - lax.rem(pos0, step)
+
+        def start(i, slot):
+            r, token, pos0, shift = item_of(i)
+            for c in input_copies(token, 1, slot, new_row=True):
+                c.start()
+            # The pages holding the context: logical pages below pps (the
+            # block holds the sequence), landing below its width plus a page.
+            num = _cdiv(pos0 + 1, ps)
+            counters_ref[_KV_ROWS + slot] = num * ps
+            table = r * pps
+
+            def copy(page):
+                pltpu.make_async_copy(
+                    cache_hbm.at[block_tables_ref[table + page]],
+                    kv_buf.at[slot, pl.ds(shift + page * ps, ps)],
+                    kv_sems.at[slot],
+                ).start()
+
+            full_runs = _div(num, run)
+
+            @pl.loop(0, full_runs)
+            def _(k):
+                for page in range(run):
+                    copy(k * run + page)
+
+            for page in range(run - 1):
+                first = full_runs * run + page
+                pl.when(first < num)(functools.partial(copy, first))
+
+        def attend(slot, shift, width):
+            """Output rows ``[rows, D]`` per KV head of the slot's decode over
+            the slot's first ``width`` rows."""
+            if interpret:
+                kv_buf[slot, width - 1 : width] = kv_row_buf[slot, 0:1]
+            else:
+                n = g.kv_rows
+                kv_words[slot, (width - 1) * n : width * n] = kv_row_words[slot, 0:n]
+            q_row = q_buf[slot, 0:1, 0, :]
+            aux_row = aux_buf[slot, 0:1, 0, :]
+            # Column c of the window is distance nb - 1 - c: the last nb keys.
+            nb = min(width, bias_keys)
+            window = proj_ref[:, pl.ds(g.anchor - (nb - 1), nb)]
+            precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
+            mask = lax.broadcasted_iota(jnp.int32, (rows, width), 1) >= shift
+            outs = []
+            for kh, hs in enumerate(heads):
+                q = stack([q_row[:, h * D : (h + 1) * D] for h in hs])
+                rels = stack([aux_row[:, h * R : (h + 1) * R] for h in hs])
+                sink = stack([aux_row[:, sink_col + h : sink_col + h + 1] for h in hs])
+                k, v = load_kv(slot, kh, width, first_valid=shift)
+                s = lax.dot_general(
+                    q.astype(g.compute_dtype),
+                    k,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                s = s * g.sm_scale
+                tail = s[:, width - nb :] + jnp.dot(
+                    rels.astype(g.bias_dtype),
+                    window,
+                    precision=precision,
+                    preferred_element_type=jnp.float32,
+                )
+                s = (
+                    jnp.concatenate([s[:, : width - nb], tail], 1)
+                    if nb < width
+                    else tail
+                )
+                s = jnp.where(mask, s, _NEG)
+                # The online-softmax update of run_phase from m = sink, l = 1,
+                # acc = 0, step for step (the same rounding).
+                m_prev = jnp.broadcast_to(sink, (rows, _LANES))
+                m_cur = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
+                prob = jnp.exp(s - m_cur[:, :1])
+                alpha = jnp.exp(m_prev - m_cur)
+                denom = alpha * jnp.ones((rows, _LANES), jnp.float32) + jnp.sum(
+                    prob, axis=1, keepdims=True
+                )
+                pv = jnp.dot(
+                    prob.astype(g.compute_dtype), v, preferred_element_type=jnp.float32
+                )
+                acc = alpha[:, :1] * jnp.zeros((rows, D), jnp.float32) + pv
+                outs.append(acc / denom[:, :1])
+            return outs
+
+        @pl.when(num_items > 0)
+        def _():
+            for i in range(slots - 1):
+                pl.when(i < num_items)(functools.partial(start, i, i))
+
+            @pl.loop(0, num_items)
+            def _(i):
+                ahead = i + slots - 1
+
+                @pl.when(ahead < num_items)
+                def _():
+                    start(ahead, lax.rem(ahead, slots))
+
+                slot = lax.rem(i, slots)
+                _, token, pos0, shift = item_of(i)
+                for c in input_copies(token, 1, slot, new_row=True):
+                    c.wait()
+                wait_kv(slot)
+                oslot = i & 1
+                pl.when(i >= 2)(functools.partial(wait_out, oslot, 1))
+
+                def emit(width):
+                    for hs, out in zip(heads, attend(slot, shift, width)):
+                        for j, h in enumerate(hs):
+                            out_buf[oslot, 0:1, 0, h * D : (h + 1) * D] = out[j : j + 1]
+
+                lo = 0
+                for width in g.decode_widths:
+                    pl.when((pos0 >= lo) & (pos0 < width))(
+                        functools.partial(emit, width)
+                    )
+                    lo = width
+                pltpu.make_async_copy(
+                    out_buf.at[oslot, pl.ds(0, 1)],
+                    out_hbm.at[pl.ds(token, 1)],
+                    out_sems.at[oslot],
+                ).start()
+
+            for slot in range(2):
+                pl.when(num_items > slot)(functools.partial(wait_out, slot, 1))
+
     def phase(num_items, item, block_q, block_kv):
-        if g.reads_past_copies(block_kv, item is decode_item):
+        if g.reads_past_copies(block_kv):
             pl.when(num_items > 0)(functools.partial(zero_ring, block_kv))
         run_phase(num_items, item, block_q, block_kv)
 
-    # Window and single-block decodes take this step's K/V row from
-    # kv_new_hbm (run_group, attend_keys): their page copies need not wait
-    # for the writes.
+    # Window and ring decodes take this step's K/V row from kv_new_hbm
+    # (run_group, run_ring_decodes): their page copies need not wait for the
+    # writes.
     if g.decode_groups:
         run_decode_groups(counters_ref[_N_DEC], g.block_kv_decode)
         wait_writes()
-    elif g.single_block(1, g.block_kv_decode):
-        phase(counters_ref[_N_DEC], decode_item, 1, g.block_kv_decode)
+    elif g.ring_decodes:
+        run_ring_decodes(counters_ref[_N_DEC], g.block_kv_decode)
         wait_writes()
     else:  # multi-block decodes read this step's row from its page
         wait_writes()
@@ -1153,8 +1240,10 @@ def rel_sink_paged_attention(
         dec_slots, dec_rows = decode_sets * decode_group, block_kv_decode + page_size
         in_slots = max(in_slots, decode_sets)
     else:
-        # A page past the decode block: where shifted decodes' unused pages land.
+        # A page past the decode block: where ring decodes' last pages end.
         ring_rows = max(ring_rows, block_kv_decode + page_size)
+        if geo.ring_decodes:
+            in_slots = max(in_slots, kv_slots)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     f32 = jnp.float32
     grid_spec = pltpu.PrefetchScalarGridSpec(
@@ -1193,7 +1282,9 @@ def rel_sink_paged_attention(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=48 << 20,
-            # Page indices are clipped (phys_page) and token ranges follow
+            # Logical page indices stay in their sequence's row of
+            # block_tables (clipped, or bounded by the decode block), page
+            # writes clip the page id (phys_page) and token ranges follow
             # query_start_loc; the checks cost ~12 scalar ops per page copy,
             # serial on the decode path.
             disable_bounds_checks=True,
