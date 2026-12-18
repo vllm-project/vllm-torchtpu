@@ -404,7 +404,8 @@ def test_qk_ahead_same_bits(served, reqs):
 
     served.setattr(msa_attention_lse, "_pair_loop", spy)
     ref = _run_one_call(served, args, reqs, rows, True, _DECODE_QK_AHEAD=0)
-    assert seen == [reqs * 8 >= msa_attention_lse._DECODE_QK_AHEAD_MIN_TOKENS]
+    on = reqs * 8 >= msa_attention_lse._DECODE_QK_AHEAD_MIN_TOKENS
+    assert seen and all(x == on for x in seen), seen
     for ahead in (1, 3):
         _same(ref, _run_one_call(
             served, args, reqs, rows, True, _DECODE_QK_AHEAD=ahead

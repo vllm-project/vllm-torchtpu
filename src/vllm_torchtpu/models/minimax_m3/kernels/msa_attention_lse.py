@@ -4476,7 +4476,7 @@ _DECODE_TILES_PER_BODY = 8
 _DECODE_QK_AHEAD = 1
 # Lean decode calls of at least this many tokens issue QK dots ahead
 # (`_pair_loop` `qk_ahead`). The c32 twin ran the 64-token call (one set of 8
-# tiles a grid step) +62% slower with it (j-cd22d481 vs j-95db6a61), 96-512
+# tiles a grid step) 62% slower with it (j-cd22d481 vs j-95db6a61), 96-512
 # tokens 7-12% faster; plain (non-lean) sets measured +1.6..3.7% a step.
 _DECODE_QK_AHEAD_MIN_TOKENS = 96
 # `pair` + `rows` decode calls of at least this many tokens scalar-prefetch
