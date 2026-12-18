@@ -75,6 +75,12 @@ class StreamIndexComponents:
     # With table_expansion and a KV block of whole entries: one DMA per entry
     # (its `expansion` kernel pages are consecutive) instead of one per page.
     coalesce_entries: bool = False
+    # HEAD_ALONG_SUBLANE only: DMA just the first `key_lanes` lanes of every
+    # storage row (0: the whole row). Keys narrower than their storage row
+    # (e.g. 128-dim BF16 index keys in 256-lane pool rows) then move only
+    # their real lanes; the lanes past `key_lanes` are never read. A multiple
+    # of 128, at least the query width, at most the storage width.
+    key_lanes: int = 0
     # With per_token_scores: the same per-token scores from a head-major q
     # block, whole-vreg head sums and a key block read by `keys.read_block`.
     dense_step: bool = False

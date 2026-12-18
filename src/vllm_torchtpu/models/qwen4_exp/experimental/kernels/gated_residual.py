@@ -46,7 +46,11 @@ def _kernel(residual_ref, block_ref, gates_ref, output_ref, *, branches, hidden)
 
 @functools.cache
 def gated_residual_fn(
-    branches: int, hidden: int, token_tile: int, hardware: HcHardware | None = None
+    branches: int,
+    hidden: int,
+    token_tile: int,
+    hardware: HcHardware | None = None,
+    partial: bool = False,
 ) -> Callable[[jax.Array, jax.Array, jax.Array], jax.Array]:
     """Build a tiled residual merge with BF16 inputs/output and FP32 gates.
 
@@ -55,6 +59,9 @@ def gated_residual_fn(
         hidden: Width of each branch, aligned to 128 TPU vector lanes.
         token_tile: Full token rows per tile, aligned to dtype sublane packing.
         hardware: Optional immutable layout facts; resolved at TPU tracing otherwise.
+        partial: Accept a partial last tile (any multiple of 16 rows); the
+            grid covers it and out-of-range rows of that block are dropped on
+            write (TPU_QWEN4_HC_PREFILL_PARTIAL_TILE).
 
     Returns:
         A JAX function taking residual, block output, and scalar gates.
@@ -71,7 +78,7 @@ def gated_residual_fn(
         tokens = residual.shape[0]
         if (
             tokens == 0
-            or tokens % token_tile
+            or (tokens % 16 if partial else tokens % token_tile)
             or residual.shape != (tokens, branches * hidden)
             or block.shape != (tokens, hidden)
             or gates.shape != (tokens, branches)
@@ -89,7 +96,7 @@ def gated_residual_fn(
             )
         return pl.pallas_call(
             functools.partial(_kernel, branches=branches, hidden=hidden),
-            grid=(tokens // token_tile,),
+            grid=(pl.cdiv(tokens, token_tile) if partial else tokens // token_tile,),
             in_specs=(
                 pl.BlockSpec(
                     (token_tile, branches * hidden),

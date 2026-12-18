@@ -27,7 +27,9 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk import metadata
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels.streamindex_topk import (
+    metadata,
+)
 
 
 def _step_offset(meta_ref: Any, chunk_idx: int):
@@ -81,9 +83,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     )
     # Page ids from the block's first table row with the static offset, no
     # per-page carry or end clamp (see `copy_in`).
-    lean_addresses: bool = dataclasses.field(
-        default=False, metadata=dict(static=True)
-    )
+    lean_addresses: bool = dataclasses.field(default=False, metadata=dict(static=True))
     # (group pages, keys per page, block keys, compression shift, cp_size,
     # interleave_c): copy only the groups of `group pages` kernel pages that
     # hold keys of the step's sequence; the source tuple then also carries
@@ -91,6 +91,9 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
     tail_skip: tuple[int, int, int, int, int, int] | None = dataclasses.field(
         default=None, metadata=dict(static=True)
     )
+    # > 0: every copy moves only lanes [0, lanes) of each storage row (the
+    # VMEM window is `lanes` wide); 0 moves whole rows.
+    lanes: int = dataclasses.field(default=0, metadata=dict(static=True))
 
     @classmethod
     # pyrefly: ignore[bad-override]
@@ -112,6 +115,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         coalesce_entries: bool = False,
         lean_addresses: bool = False,
         tail_skip: tuple[int, int, int, int, int, int] | None = None,
+        lanes: int = 0,
     ):
         assert buffer_type == pltpu.BufferType.INPUT
         standard_ref = pltpu.BufferedRef.create(
@@ -133,6 +137,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             coalesce_entries=coalesce_entries,
             lean_addresses=lean_addresses,
             tail_skip=tail_skip,
+            lanes=lanes,
             **{
                 f.name: getattr(standard_ref, f.name)
                 for f in dataclasses.fields(pltpu.BufferedRef)
@@ -158,6 +163,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
         coalesce_entries: bool = False,
         lean_addresses: bool = False,
         tail_skip: tuple[int, int, int, int, int, int] | None = None,
+        lanes: int = 0,
         **kwargs: Any,
     ):
         return cls.create(
@@ -177,7 +183,15 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
             coalesce_entries=coalesce_entries,
             lean_addresses=lean_addresses,
             tail_skip=tail_skip,
+            lanes=lanes,
         )
+
+    def row_source(self, cache_ref: Any, index: Any) -> Any:
+        """The copy source ``cache_ref.at[index]``: with ``lanes`` set, only
+        lanes ``[0, lanes)`` of its last (storage lane) axis, as one indexer."""
+        if not self.lanes:
+            return cache_ref.at[index]
+        return cache_ref.at[index, ..., pl.ds(0, self.lanes)]
 
     def page_id(self, page_indices_ref: jax.Ref, seq: Any, start: Any, i: int) -> Any:
         """Physical page of kernel page ``start + i`` of sequence ``seq``.
@@ -289,10 +303,16 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
                     else None
                 )
 
-                def entries(first_page, pages, batch_idx=batch_idx,
-                            kv_p_start=kv_p_start, first=first):
-                    for e in range(first_page // expansion,
-                                   (first_page + pages) // expansion):
+                def entries(
+                    first_page,
+                    pages,
+                    batch_idx=batch_idx,
+                    kv_p_start=kv_p_start,
+                    first=first,
+                ):
+                    for e in range(
+                        first_page // expansion, (first_page + pages) // expansion
+                    ):
                         if self.lean_addresses:
                             entry = jnp.minimum(first + e, num_page_indices - 1)
                             page = page_indices_ref[entry] * stride + page_offset
@@ -308,7 +328,7 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
                             jnp.maximum(0, max_hbm_pages - run),
                         )
                         pltpu.make_async_copy(
-                            reshaped_cache_hbm_ref.at[pl.ds(offset, run)],
+                            self.row_source(reshaped_cache_hbm_ref, pl.ds(offset, run)),
                             vmem_dst.at[  # pytype: disable=attribute-error
                                 batch_idx, pl.ds(e * run, run)
                             ],
@@ -334,24 +354,28 @@ class StreamIndexKVBufferedRef(pltpu.BufferedRef):
                 else None
             )
 
-            def pages_of(first_page, pages, batch_idx=batch_idx,
-                         kv_p_start=kv_p_start, row=row):
+            def pages_of(
+                first_page, pages, batch_idx=batch_idx, kv_p_start=kv_p_start, row=row
+            ):
                 for i in range(first_page, first_page + pages):
                     if lean:
                         page = page_indices_ref[row + i]
                     else:
                         page = self.page_id(
-                            page_indices_ref, effective_seq_idx + batch_idx,
-                            kv_p_start, i,
+                            page_indices_ref,
+                            effective_seq_idx + batch_idx,
+                            kv_p_start,
+                            i,
                         )
                     safe_page_offset = jnp.minimum(
                         page * self.page_size_per_kv_packing,
                         jnp.maximum(0, max_hbm_pages - self.page_size_per_kv_packing),
                     )
                     pltpu.make_async_copy(
-                        reshaped_cache_hbm_ref.at[
-                            pl.ds(safe_page_offset, self.page_size_per_kv_packing)
-                        ],
+                        self.row_source(
+                            reshaped_cache_hbm_ref,
+                            pl.ds(safe_page_offset, self.page_size_per_kv_packing),
+                        ),
                         vmem_dst.at[  # pytype: disable=attribute-error
                             batch_idx,
                             pl.ds(

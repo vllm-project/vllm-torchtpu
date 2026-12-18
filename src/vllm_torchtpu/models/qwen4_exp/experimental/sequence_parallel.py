@@ -511,6 +511,10 @@ def reduce(x: torch.Tensor, sequence_parallel: bool) -> torch.Tensor:
         if groups == 1:
             return reduce_scatter_rows(x)
         return torch.cat([reduce_scatter_rows(p) for p in group_rows(x, groups)])
+    from .ops import tp_ar_decode
+
+    if tp_ar_decode.use_kernel(x):
+        return tp_ar_decode.kernel_all_reduce(x)
     return tensor_model_parallel_all_reduce(x)
 
 

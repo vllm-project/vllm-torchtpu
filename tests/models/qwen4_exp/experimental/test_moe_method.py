@@ -98,3 +98,224 @@ def test_apply_without_adaptive_keeps_the_shared_path(monkeypatch):
         VllmFp8MoEMethodTPU, "apply_monolithic", lambda self, *a: "shared"
     )
     assert _owned(False).apply_monolithic(NS(), "x", "logits") == "shared"
+
+
+def test_nonep_moe_env_knobs_are_registered_and_validated(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import envs
+
+    expected_names = (
+        "TPU_MOE_NONEP_GATHER",
+        "TPU_MOE_NONEP_PERMUTE",
+        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT",
+        "TPU_MOE_NONEP_FUSED_MLP",
+        "TPU_MOE_NONEP_COMBINE_PACKED",
+        "TPU_MOE_NONEP_COMBINE_PRESORTED",
+        "TPU_MOE_NONEP_GMM_BUCKET",
+        "TPU_SC_COMBINE_DENSE",
+        "TPU_MOE_NONEP_RFORM_PORT",
+        "TPU_MOE_COMBINE_PRESORTED",
+        "TPU_MOE_NONEP_DISPATCH_CHUNKS",
+        "FUSED_MOE_DECODE_COMPACT_ROWS",
+        "FUSED_MOE_DECODE_COMPACT_PIPE",
+        "FUSED_MOE_DECODE_COMPACT_PIPE_ROWS",
+    )
+    for name in expected_names:
+        assert name in envs.environment_variables, name
+
+    monkeypatch.delenv("TPU_MOE_NONEP_FUSED_MLP", raising=False)
+    assert envs.TPU_MOE_NONEP_FUSED_MLP is False
+    monkeypatch.setenv("TPU_MOE_NONEP_FUSED_MLP", "1")
+    assert envs.TPU_MOE_NONEP_FUSED_MLP is True
+
+    monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "2")
+    assert int(envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT) == 2
+    monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "3")
+    with pytest.raises(ValueError):
+        _ = envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT
+    monkeypatch.delenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT")
+    assert envs.TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT == "1"
+
+    monkeypatch.setenv("TPU_MOE_NONEP_DISPATCH_CHUNKS", "2")
+    assert envs.TPU_MOE_NONEP_DISPATCH_CHUNKS == "2"
+    monkeypatch.setenv("TPU_MOE_NONEP_DISPATCH_CHUNKS", "3")
+    with pytest.raises(ValueError):
+        _ = envs.TPU_MOE_NONEP_DISPATCH_CHUNKS
+    monkeypatch.delenv("TPU_MOE_NONEP_DISPATCH_CHUNKS")
+    assert envs.TPU_MOE_NONEP_DISPATCH_CHUNKS == "1"
+
+
+def _nonep_layer(use_ep: bool = False):
+    layer = torch.nn.Module()
+    layer.moe_config = NS(
+        experts_per_token=10,
+        moe_parallel_config=NS(use_ep=use_ep),
+    )
+    layer._experts_start = torch.zeros((), dtype=torch.int32) if use_ep else None
+    layer.w13_weight = "w13"
+    layer.w2_weight = "w2"
+    layer.w13_weight_scale_inv = "s13"
+    layer.w2_weight_scale_inv = "s2"
+    return layer
+
+
+def test_apply_routes_non_ep_optimizations_to_model_owned_nonep_moe(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import moe_decode
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe import (
+        vllm_adapter as nonep_moe,
+    )
+
+    monkeypatch.setenv("TPU_MOE_NONEP_GATHER", "sc_padded")
+    monkeypatch.setenv("TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT", "2")
+    monkeypatch.setenv("TPU_SC_COMBINE_DENSE", "reg")
+    monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1")
+    monkeypatch.setattr(
+        moe_decode, "fused_moe_decode_forward", lambda *a: None, raising=False
+    )
+    monkeypatch.setattr(
+        moe_method, "enable_pipelined_collective_and_compute", lambda: False
+    )
+    monkeypatch.setattr(
+        moe_method.moe_routing,
+        "route",
+        lambda layer, x, logits, topk_weights_float32: ("wts", "ids"),
+    )
+    padded_calls = []
+    monkeypatch.setattr(
+        moe_method.token_padding,
+        "zero_routing_weights_for_padding",
+        lambda ids, wts, is_local_tensor: (
+            padded_calls.append(is_local_tensor) or ("ids_z", "wts_z")
+        ),
+    )
+    seen = []
+    monkeypatch.setattr(
+        nonep_moe,
+        "fused_moe_gmm",
+        lambda **kw: seen.append(kw) or "nonep_out",
+    )
+
+    method = _owned(False)
+    method._tpu_activation_str = "silu"
+    method._tpu_topk_weights_float32 = False
+    layer = _nonep_layer(use_ep=False)
+    assert method.apply_monolithic(layer, "x", "logits") == "nonep_out"
+    assert padded_calls == [False]
+    assert len(seen) == 1
+    call = seen[0]
+    assert call["topk"] == 10
+    assert call["activation"] == "silu"
+    assert call["topk_ids"] == "ids_z"
+    assert call["topk_weights"] == "wts_z"
+    assert call["skip_padded_tokens"] is True
+    assert call["config"].gather == "sc_padded"
+    assert call["config"].gmm_experts_per_visit == 2
+    assert call["config"].sc_combine_dense == "reg"
+
+
+def test_apply_skips_nonep_moe_when_ep_enabled(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental import moe_decode
+
+    monkeypatch.setenv("TPU_MOE_NONEP_GATHER", "sc_padded")
+    monkeypatch.setattr(
+        moe_decode, "fused_moe_decode_forward", lambda *a: None, raising=False
+    )
+    monkeypatch.setattr(
+        VllmFp8MoEMethodTPU, "apply_monolithic", lambda self, *a: "shared_ep"
+    )
+    method = _owned(False)
+    method._tpu_activation_str = "silu"
+    assert method.apply_monolithic(_nonep_layer(use_ep=True), "x", "logits") == (
+        "shared_ep"
+    )
+
+
+def test_process_weights_prebuilds_nonep_moe_when_enabled(monkeypatch):
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe import (
+        vllm_adapter as nonep_moe,
+    )
+
+    monkeypatch.setenv("TPU_MOE_NONEP_COMBINE_PACKED", "1")
+    monkeypatch.setattr(
+        VllmFp8MoEMethodTPU,
+        "process_weights_after_loading",
+        lambda self, layer: None,
+    )
+    built = []
+    monkeypatch.setattr(
+        nonep_moe,
+        "prebuild_fused_moe_kernel",
+        lambda **kw: built.append(kw),
+    )
+    method = _owned(False)
+    method._tpu_activation_str = "silu"
+    method._tpu_topk_weights_float32 = True
+    method.process_weights_after_loading(_nonep_layer(use_ep=False))
+    assert len(built) == 1
+    assert built[0]["topk"] == 10
+    assert built[0]["activation"] == "silu"
+    assert built[0]["use_ep"] is False
+    assert built[0]["topk_weights_float32"] is True
+    assert built[0]["config"].combine_packed is True
+
+
+def test_nonep_moe_config_rform_port_and_4026_fields(monkeypatch):
+    import dataclasses
+
+    from vllm_torchtpu.models.qwen4_exp.experimental.kernels.nonep_moe import (
+        vllm_adapter as nonep_moe,
+    )
+
+    @dataclasses.dataclass(frozen=True)
+    class _AlignedNonepMoEConfig:
+        use_sparse_core: bool = True
+        onehot_permute_threshold: int = 0
+        dense_expert_threshold: int = 0
+        gather: str = "default"
+        permute: str = "default"
+        gmm_experts_per_visit: int = 1
+        fused_mlp: bool = False
+        combine_packed: bool = False
+        gmm_bucket: int = 0
+        sc_combine_dense: str = "off"
+        dispatch_chunks: int = 1
+        combine_presorted: bool = False
+
+    monkeypatch.setattr(nonep_moe, "NonepMoEConfig", _AlignedNonepMoEConfig)
+    for var in (
+        "TPU_MOE_NONEP_GATHER",
+        "TPU_MOE_NONEP_PERMUTE",
+        "TPU_MOE_NONEP_GMM_EXPERTS_PER_VISIT",
+        "TPU_MOE_NONEP_FUSED_MLP",
+        "TPU_MOE_NONEP_COMBINE_PACKED",
+        "TPU_MOE_NONEP_COMBINE_PRESORTED",
+        "TPU_MOE_NONEP_GMM_BUCKET",
+        "TPU_SC_COMBINE_DENSE",
+        "TPU_MOE_NONEP_RFORM_PORT",
+        "TPU_MOE_COMBINE_PRESORTED",
+        "TPU_MOE_NONEP_DISPATCH_CHUNKS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    default_cfg = moe_method._nonep_moe_config()
+    assert default_cfg.gather == "xla"
+    assert default_cfg.permute == "sorts"
+    assert default_cfg.dispatch_chunks == 1
+    assert default_cfg.combine_presorted is False
+
+    monkeypatch.setenv("TPU_MOE_NONEP_RFORM_PORT", "1")
+    cfg = moe_method._nonep_moe_config()
+    assert cfg is not None
+    assert cfg.permute == "packed_onehot"
+    assert cfg.gather == "sc_fp8"
+    assert cfg.dispatch_chunks == 2
+    assert cfg.combine_presorted is True
+
+    monkeypatch.delenv("TPU_MOE_NONEP_RFORM_PORT")
+    monkeypatch.setenv("TPU_MOE_NONEP_DISPATCH_CHUNKS", "4")
+    monkeypatch.setenv("TPU_MOE_COMBINE_PRESORTED", "1")
+    cfg = moe_method._nonep_moe_config()
+    assert cfg is not None
+    assert cfg.dispatch_chunks == 4
+    assert cfg.combine_presorted is True
+    assert cfg.gather == "xla"
+    assert cfg.permute == "sorts"

@@ -24,6 +24,8 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.logger import init_logger
 
+from .. import envs
+
 logger = init_logger(__name__)
 
 # Query block -> scoped VMEM MiB. Q256/KV256 compiles to 61.13 MiB on v7;
@@ -34,8 +36,9 @@ PAIRED_PAGE_VMEM_MIB = {128: 61, 256: 62}
 #  physical cache page shape, query dtype, cache dtype) -> (query block, KV tile).
 # T8192, contexts 0/8192, uniform/recent selections: Q256/KV256 reduced isolated
 # latency 22-37% relative to Q256/KV128 with FP32 attention accumulation.
-# The unified serving pool uses 1664-token pages (13 mask segments);
-# dedicated attention caches use 128. Both require segment-wise addressing.
+# The unified serving pool uses 1664-token pages (13 mask segments), and a
+# TP1 pipeline stage's 3200-token pages (25 segments); dedicated attention
+# caches use 128. All require segment-wise addressing.
 SPARSE_PREFILL_TILES = {
     (
         pltpu.ChipVersion.TPU_7X,
@@ -50,6 +53,24 @@ SPARSE_PREFILL_TILES = {
     ): (256, 256)
     for page_size in (128, 1664)
 }
+# A TP1 pipeline stage's 3200-token pages: Q256/KV512 instead of Q256/KV256. A longer KV tile
+# amortizes the per-tile FP32 accumulator rescale and KV decode over more keys (as the TP-shard
+# tiles below found); one paired QSA call is still ~35 ms of the odd/even stage gap at 256k.
+SPARSE_PREFILL_TILES.update(
+    {
+        (
+            pltpu.ChipVersion.TPU_7X,
+            8192,
+            24,
+            2,
+            256,
+            4,
+            (3200, 1, 4, 256),
+            "bfloat16",
+            "float8_e4m3fn",
+        ): (256, 512)
+    }
+)
 
 # Tensor-parallel ranks hold one KV head and 24 / TP query heads (TP8 Q3,
 # TP4 Q6, TP2 Q12), which missed the table above and fell back to Q256/KV128.
@@ -132,6 +153,20 @@ def get_sparse_prefill_tiles(
     tiles = _get_sparse_prefill_tiles(query, cache, kv_heads=kv_heads, ratio=ratio)
     if len(tiles) == 2:
         tiles = (*tiles, None)
+    # VLLM_TPU_QSA_PREFILL_QUERY_TILE: a query subtile for paired-page entries
+    # that leave it to the kernel. Query rows are independent, so the output is
+    # bitwise unchanged; only how many rows share one decoded KV tile changes.
+    subtile = envs.VLLM_TPU_QSA_PREFILL_QUERY_TILE
+    if (
+        subtile
+        and tiles[2] is None
+        and tiles[1] in (256, 512, 1024, 2048)
+        and not cache.shape[1] % 128
+        and subtile % 8 == 0
+        and subtile < tiles[0]
+        and tiles[0] % subtile == 0
+    ):
+        tiles = (tiles[0], tiles[1], subtile)
     return tiles if with_query_tile else tiles[:2]
 
 
@@ -159,6 +194,31 @@ def _get_sparse_prefill_tiles(query, cache, *, kv_heads, ratio):
         while query_block > 256 and query_block >= 2 * tokens:
             query_block //= 2
         return query_block, kv_tile, min(query_tile, query_block)
+    # The table was measured at T8192, but a pipeline stage's dynamic chunks run any multiple of
+    # the chunk granule (1024 tokens); a deep-context chunk cut to 7168 tokens missed it and ran
+    # the unpaired Q256/KV128 kernel. The paired-page tiles need only query blocks that divide the
+    # step, so reuse the T8192 entry for any step that is a multiple of its query block.
+    if key not in SPARSE_PREFILL_TILES:
+        full = (key[0], 8192, key[2], key[3], key[4], key[5], key[6], key[7], key[8])
+        tiles = SPARSE_PREFILL_TILES.get(full)
+        if tiles is not None and tokens % tiles[0] == 0:
+            return tiles
+        # VLLM_TPU_QSA_PREFILL_Q128_FALLBACK (gated): a TP1 stage's 3200-token
+        # bucket is not a multiple of the 256-row query block, so it fell back
+        # to the unpaired Q256/KV128 kernel. Half the query block keeps the
+        # paired KV tile; its output equals the Q256/KV512 computation bit for
+        # bit (query rows are independent), so 3200-token steps match the
+        # 4096/6400/8192 buckets. Not bitwise against the 3200-token KV128
+        # output (the online softmax regroups at 512 keys).
+        if (
+            envs.VLLM_TPU_QSA_PREFILL_Q128_FALLBACK
+            and tiles is not None
+            and cache.shape[1] == 3200
+            and tiles[0] == 256
+            and tokens % 128 == 0
+            and tokens >= 1024
+        ):
+            return 128, tiles[1]
     if key not in SPARSE_PREFILL_TILES:
         logger.warning_once("QSA uses default prefill tiles for key: %s", key)
         # Keep query/state windows within the measured Q24/D256 footprint

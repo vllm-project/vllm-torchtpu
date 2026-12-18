@@ -111,8 +111,9 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import qsa_union_dense as ud
 from vllm_torchtpu.kernels.sparse_core import core_map_helper
+
+from . import qsa_union_dense as ud
 
 LANES = 16  # SparseCore vector lanes (v7x); checked against the TPU info.
 WORD_BITS = 32
@@ -201,12 +202,16 @@ def kv_row_index(rows, ratio):
 def bits_row_index(ids, gwords):
     """Row of the flat bitset ``[ngroups * words, width]`` holding id ``ids``.
 
-    Padding ids (-1) read one of the group's first 8 words by lane (their lines are zeroed, so the row is free):
-    every padding rank reading word 0 made one 512 B row a hot spot (a TPU run: the padding hot spot dominated the
+    Padding ids (-1) read one of the group's first 8 words by lane (their lines are
+    zeroed, so the row is free):
+    every padding rank reading word 0 made one 512 B row a hot spot (a TPU run: the
+    padding hot spot dominated the
     gather). ``words`` is a multiple of 8, so the rows exist.
     """
     lane = lax.broadcasted_iota(jnp.int32, jnp.shape(ids), jnp.ndim(ids) - 1) & 7
-    return gwords + jnp.where(ids >= 0, lax.shift_right_logical(jnp.maximum(ids, 0), 5), lane)
+    return gwords + jnp.where(
+        ids >= 0, lax.shift_right_logical(jnp.maximum(ids, 0), 5), lane
+    )
 
 
 def live_rank_end(usize, *, cap_ranks, ratio, kv_tile):
@@ -543,7 +548,8 @@ def _item_steps(steps_v, plan: GatherPlan):
 
 
 def _emit_items(item_step, worker, plan: GatherPlan, staged, steps_hbm):
-    """The outer pipeline: per item, stage ``part_ranks`` of each staged array (and its step count)."""
+    """The outer pipeline: per item, stage ``part_ranks`` of each staged array (and its
+    step count)."""
 
     def item_block(k):
         return (staged_block(worker_item(worker, k, plan), plan),)
@@ -569,6 +575,7 @@ def _gather_kernel(
     ratio,
     line_matmul,
     skip_dead,
+    bits_group_offset=0,
 ):
     if skip_dead:
         steps_hbm, kv_out_hbm, lines_hbm, kv_sem = refs
@@ -619,7 +626,13 @@ def _gather_kernel(
             )
             for s in range(streams)
         )
-        bit_specs = _bits_specs(ids_v, g * words, bits_hbm.shape[1], plan)
+        # (no add when the offset is 0: the kernel body stays the sliced form's)
+        bit_specs = _bits_specs(
+            ids_v,
+            (g + bits_group_offset) * words if bits_group_offset else g * words,
+            bits_hbm.shape[1],
+            plan,
+        )
         lines_spec = _lines_spec(item, plan, repeat, lines_hbm.shape[1])
 
         @pl.when(jnp.logical_and(item < plan.items, steps > 0))
@@ -679,7 +692,17 @@ def choose_gather_plan(
 
 
 def union_sc_gather(
-    pool, bits, rows, ids, *, ratio, line_matmul, usize=None, kv_tile=None, streams=None
+    pool,
+    bits,
+    rows,
+    ids,
+    *,
+    ratio,
+    line_matmul,
+    usize=None,
+    kv_tile=None,
+    streams=None,
+    bits_group_offset=0,
 ):
     """SparseCore gather step: ``union_gather_reference``'s ``(gathered_kv, lines)``.
 
@@ -694,12 +717,20 @@ def union_sc_gather(
     attention kernel never reads (see the module docstring); those KV rows and
     lines are then unspecified. ``streams``: concurrent indirect gathers per
     pipeline step (default: 2 if the VMEM budget allows, else 1).
+
+    ``bits_group_offset`` (static): ``bits`` may hold more query groups than
+    ``rows``/``ids``; group ``g`` of this
+    call then reads bits group ``g + bits_group_offset`` (one chunk of a larger
+    plan, without a sliced copy of its bits).
     """
     pages, page_size, head_axis, packing, dim = pool.shape
     ngroups, cap_ranks = rows.shape
     bgroups, words, width = bits.shape
-    if ids.shape != rows.shape or bgroups != ngroups:
-        raise ValueError("rows, ids and bits must share the query groups")
+    if ids.shape != rows.shape or not 0 <= int(bits_group_offset) <= bgroups - ngroups:
+        raise ValueError(
+            "rows, ids and bits must share the query groups (bits may hold more, from "
+            "bits_group_offset)"
+        )
     if jnp.dtype(pool.dtype).itemsize * packing != 4:
         raise ValueError("the pool's packed sublanes must make 32-bit words")
     _log2(ratio)
@@ -728,7 +759,7 @@ def union_sc_gather(
         # Splits the token dim only (major dims): free.
         pool.reshape(pages * page_size // ratio, ratio, head_axis, packing, dim),
         # Free when words % 8 == 0 (union_bits_plan pads words to 8).
-        bits.reshape(ngroups * words, width),
+        bits.reshape(bgroups * words, width),
         rows.astype(jnp.int32).reshape(-1),
         ids.astype(jnp.int32).reshape(-1),
     ]
@@ -745,6 +776,7 @@ def union_sc_gather(
             ratio=ratio,
             line_matmul=line_matmul,
             skip_dead=skip,
+            bits_group_offset=int(bits_group_offset),
         ),
         out_type=(
             jax.ShapeDtypeStruct((ranks, ratio, head_axis, packing, dim), pool.dtype),
@@ -908,7 +940,8 @@ def start_flags(rows, ids, prev_rows, prev_ids, slot, ratio):
 
 
 def run_ids(start, runs_before, cumsum):
-    """Each rank's run number in its tile: the runs started before the vector plus the inclusive count of starts, less 1."""
+    """Each rank's run number in its tile: the runs started before the vector plus the
+    inclusive count of starts, less 1."""
     return runs_before + cumsum(start.astype(jnp.int32)) - 1
 
 
@@ -932,12 +965,14 @@ def piece_flags(slot, run_start, run_end, max_run):
 
 
 def run_entry(rows, slot, ratio):
-    """A piece's entry: its first pool group (``rows >> log2(ratio)``) above its 9-bit tile slot."""
+    """A piece's entry: its first pool group (``rows >> log2(ratio)``) above its
+    9-bit tile slot."""
     return (lax.shift_right_logical(rows, _log2(ratio)) << 9) | slot
 
 
 def list_base(size_index, gpt):
-    """Start of a size's piece list in the lists scratch (each list has 16 slots of slack)."""
+    """Start of a size's piece list in the lists scratch (each list has 16 slots of
+    slack)."""
     return size_index * (gpt + LANES)
 
 
@@ -994,18 +1029,36 @@ class ScOps:
 
 
 def carry_pad(nsizes, even_carry=True):
-    """Dummy counts that make pass B's tuple carry even: 1 for an odd carry above 1 (R4: 3 sizes, R16: 5), else 0.
+    """Dummy counts that make pass B's tuple carry even: 1 for an odd carry above 1
+    (R4: 3 sizes, R16: 5), else 0.
 
-    a TPU run (M, TPU): R4 tables at KV1024 failed and halted the device on mixed-size tiles, while R1/R2/R8/R32 (carries of
-    1/2/4/6 counts) passed and the CPU emulation of R4 passed. R4 was the only odd carry above 1 tested. Hypothesis
-    (I, unconfirmed): an odd scalar-tuple carry in ``parallel_loop(unroll=2)`` miscompiles on the SparseCore. The
-    dummy is carried unchanged and never read. ``even_carry=False`` keeps the old carry (TPU diagnosis only).
+    a TPU run (M, TPU): R4 tables at KV1024 failed and halted the device on
+    mixed-size tiles, while R1/R2/R8/R32 (carries of
+    1/2/4/6 counts) passed and the CPU emulation of R4 passed. R4 was the only odd
+    carry above 1 tested. Hypothesis
+    (I, unconfirmed): an odd scalar-tuple carry in ``parallel_loop(unroll=2)``
+    miscompiles on the SparseCore. The
+    dummy is carried unchanged and never read. ``even_carry=False`` keeps the old
+    carry (TPU diagnosis only).
     """
     return int(even_carry and nsizes > 1 and nsizes % 2 == 1)
 
 
-def run_table_tile(ops, rows, ids, counts_out, entries_out, t, scratch, *, gpt, ratio, max_run,
-                   even_carry=True, copy_unroll=1):
+def run_table_tile(
+    ops,
+    rows,
+    ids,
+    counts_out,
+    entries_out,
+    t,
+    scratch,
+    *,
+    gpt,
+    ratio,
+    max_run,
+    even_carry=True,
+    copy_unroll=1,
+):
     """One KV tile's run table: tile ``t`` of the staged ``rows``/``ids`` block.
 
     Writes the tile's ``gpt`` entries at ``entries_out[t * gpt]`` and its counts
@@ -1060,7 +1113,9 @@ def run_table_tile(ops, rows, ids, counts_out, entries_out, t, scratch, *, gpt, 
             new.append(n + ops.popcount(flag))
         return tuple(new) + tuple(counts[nsizes:])  # the dummy, unchanged
 
-    counts = ops.loop(0, vectors, carry=(jnp.int32(0),) * (nsizes + pad), unroll=2)(place)[:nsizes]
+    counts = ops.loop(0, vectors, carry=(jnp.int32(0),) * (nsizes + pad), unroll=2)(
+        place
+    )[:nsizes]
 
     # Concatenate the size lists (largest first), zero the rest, copy out.
     at = jnp.int32(0)
@@ -1116,7 +1171,8 @@ class TablePlan:
 
 
 def table_scratch_sizes(gpt, nsizes):
-    """int32 slots of ``run_table_tile``'s scratch: run list (with its sentinel), run ids, size lists, tile.
+    """int32 slots of ``run_table_tile``'s scratch: run list (with its sentinel),
+    run ids, size lists, tile.
 
     The run list, each size list and the tile take 16 slots of slack for the
     overflow of their last full-vector store.
@@ -1125,20 +1181,30 @@ def table_scratch_sizes(gpt, nsizes):
 
 
 def table_vmem_bytes(gpt, tiles_per_step, nsizes):
-    """VMEM per subcore: double-buffered rows/ids/entries/counts blocks plus the tile scratch."""
+    """VMEM per subcore: double-buffered rows/ids/entries/counts blocks plus the tile
+    scratch."""
     blocks = 2 * 4 * tiles_per_step * (3 * gpt + LANES)
     return blocks + 4 * sum(table_scratch_sizes(gpt, nsizes))
 
 
 def table_plan(
-    ngroups, tiles, gpt, *, workers, tiles_per_step=None, max_tiles_per_step=16,
+    ngroups,
+    tiles,
+    gpt,
+    *,
+    workers,
+    tiles_per_step=None,
+    max_tiles_per_step=16,
     bubble_tiles=0.5,
 ):
-    """Tiles per step: a divisor of the tile count, fewest steps-per-worker x (tiles + bubble)."""
+    """Tiles per step: a divisor of the tile count, fewest steps-per-worker x (tiles +
+    bubble)."""
     total = ngroups * tiles
     if tiles_per_step is not None:
         if total % tiles_per_step:
-            raise ValueError(f"tiles_per_step={tiles_per_step} must divide {total} tiles")
+            raise ValueError(
+                f"tiles_per_step={tiles_per_step} must divide {total} tiles"
+            )
         return TablePlan(ngroups, tiles, gpt, workers, tiles_per_step)
     best, best_cost = None, None
     for k in range(1, max_tiles_per_step + 1):
@@ -1158,8 +1224,16 @@ def worker_steps(worker, plan: TablePlan):
 
 
 def _tables_kernel(
-    rows_hbm, ids_hbm, counts_hbm, entries_hbm, *scratch, plan: TablePlan, ratio, max_run,
-    even_carry=True, copy_unroll=1,
+    rows_hbm,
+    ids_hbm,
+    counts_hbm,
+    entries_hbm,
+    *scratch,
+    plan: TablePlan,
+    ratio,
+    max_run,
+    even_carry=True,
+    copy_unroll=1,
 ):
     worker = lax.axis_index(("core", "subcore"))
     first, count = worker_steps(worker, plan)
@@ -1168,8 +1242,18 @@ def _tables_kernel(
     def step(rows_b, ids_b, counts_b, entries_b):
         def tile(t, carry):
             run_table_tile(
-                ScOps, rows_b, ids_b, counts_b, entries_b, t, scratch,
-                gpt=gpt, ratio=ratio, max_run=max_run, even_carry=even_carry, copy_unroll=copy_unroll,
+                ScOps,
+                rows_b,
+                ids_b,
+                counts_b,
+                entries_b,
+                t,
+                scratch,
+                gpt=gpt,
+                ratio=ratio,
+                max_run=max_run,
+                even_carry=even_carry,
+                copy_unroll=copy_unroll,
             )
             return carry
 
@@ -1208,20 +1292,35 @@ def check_run_table_args(rows_shape, ids_shape, *, ratio, kv_tile, max_run):
     return gpt, cap_ranks // gpt
 
 
-def union_sc_run_tables(rows, ids, *, ratio, kv_tile, max_run=8, tiles_per_step=None, even_carry=True,
-                        copy_unroll=1):
-    """SparseCore run-table step: ``union_run_tables_xla``'s ``(counts, entries)``, bit for bit.
+def union_sc_run_tables(
+    rows,
+    ids,
+    *,
+    ratio,
+    kv_tile,
+    max_run=8,
+    tiles_per_step=None,
+    even_carry=True,
+    copy_unroll=1,
+):
+    """SparseCore run-table step: ``union_run_tables_xla``'s ``(counts, entries)``,
+    bit for bit.
 
     ``rows``/``ids`` int32[ngroups, cap_ranks]: the list step's. Returns
     ``counts`` int32[ngroups, cap_tiles, log2(max_run) + 1] (pieces per size,
     sizes descending) and ``entries`` int32[ngroups, cap_ranks] (per tile, each
     size's pieces in rank order, sizes descending, ``(pool group << 9) |
     slot``; unused slots 0). ``tiles_per_step``: tiles per pipeline step (a
-    divisor of ``ngroups * cap_tiles``; default from ``table_plan``). ``even_carry``: see ``carry_pad`` (keep
-    the default; False only to diagnose the old R4/R16 carry on TPU). ``copy_unroll``: unroll of the tile's
-    list-concatenation and zero-fill loops (dynamic trip counts). 1, the default since a TPU run (M): at 2, R4 tables at
-    KV512 and KV1024 put the size-2 list late (overlapping full-vector stores reordered, I) and a walk on them halted
-    the device; at 1 every R4 case matches the host reference. 2 is kept only to reproduce that on TPU.
+    divisor of ``ngroups * cap_tiles``; default from ``table_plan``).
+    ``even_carry``: see ``carry_pad`` (keep
+    the default; False only to diagnose the old R4/R16 carry on TPU).
+    ``copy_unroll``: unroll of the tile's
+    list-concatenation and zero-fill loops (dynamic trip counts). 1, the default
+    since a TPU run (M): at 2, R4 tables at
+    KV512 and KV1024 put the size-2 list late (overlapping full-vector stores
+    reordered, I) and a walk on them halted
+    the device; at 1 every R4 case matches the host reference. 2 is kept only to
+    reproduce that on TPU.
     """
     gpt, tiles = check_run_table_args(
         rows.shape, ids.shape, ratio=ratio, kv_tile=kv_tile, max_run=max_run
@@ -1230,15 +1329,24 @@ def union_sc_run_tables(rows, ids, *, ratio, kv_tile, max_run=8, tiles_per_step=
     nsizes = len(run_sizes(max_run))
     sc = _sc_geometry()
     plan = table_plan(
-        ngroups, tiles, gpt, workers=sc.num_cores * sc.num_subcores,
+        ngroups,
+        tiles,
+        gpt,
+        workers=sc.num_cores * sc.num_subcores,
         tiles_per_step=tiles_per_step,
     )
     need = table_vmem_bytes(gpt, plan.tiles_per_step, nsizes)
     if need > _GATHER_VMEM_BUDGET:
         raise ValueError(f"run-table buffers need {need} bytes of VMEM per subcore")
     counts, entries = core_map_helper.kernel(
-        functools.partial(_tables_kernel, plan=plan, ratio=ratio, max_run=max_run, even_carry=even_carry,
-                          copy_unroll=copy_unroll),
+        functools.partial(
+            _tables_kernel,
+            plan=plan,
+            ratio=ratio,
+            max_run=max_run,
+            even_carry=even_carry,
+            copy_unroll=copy_unroll,
+        ),
         out_type=(
             jax.ShapeDtypeStruct((plan.total * LANES,), jnp.int32),
             jax.ShapeDtypeStruct((ngroups * cap_ranks,), jnp.int32),
@@ -1251,23 +1359,31 @@ def union_sc_run_tables(rows, ids, *, ratio, kv_tile, max_run=8, tiles_per_step=
             disable_bounds_checks=True, needs_layout_passes=False
         ),
         name=f"qsa_union_sc_run_tables_g{gpt}_r{max_run}_k{plan.tiles_per_step}"
-        + ("_ec" if carry_pad(nsizes, even_carry) else "") + ("" if copy_unroll == 1 else f"_cu{copy_unroll}"),
+        + ("_ec" if carry_pad(nsizes, even_carry) else "")
+        + ("" if copy_unroll == 1 else f"_cu{copy_unroll}"),
     )(rows.astype(jnp.int32).reshape(-1), ids.astype(jnp.int32).reshape(-1))
     counts = counts.reshape(plan.total, LANES)[:, :nsizes]
     return counts.reshape(ngroups, tiles, nsizes), entries.reshape(ngroups, cap_ranks)
 
 
-# SparseCore selection bitset (lane_attn.md option A): union_bits_plan's per-row bitset built on the SparseCore, off
-# the TensorCore (a TPU run xprof, M: the TensorCore bitset was 1.15 ms of an 11.85 ms FA call, serial before attention).
+# SparseCore selection bitset (lane_attn.md option A): union_bits_plan's per-row bitset
+# built on the SparseCore, off
+# the TensorCore (a TPU run xprof, M: the TensorCore bitset was 1.15 ms of an 11.85 ms
+# FA call, serial before attention).
 
 
 def bits_slab(ops, sel, lengths, out, *, k, words, ratio, groups):
-    """One 16-row slab's selection bitset, as ``bsp._selection_bitset`` builds it for those rows.
+    """One 16-row slab's selection bitset, as ``bsp._selection_bitset`` builds it
+    for those rows.
 
-    ``sel`` [16 * k] (the slab's rows of the plan's selections, row-major, invalid -1), ``lengths`` [16] (the plan's
-    bit lengths), ``out`` [words * 16] (word-major, a row per lane). Each row adds bit ``g % 32`` of word ``g // 32``
-    for every selected group ``g`` below ``groups`` and for its partial tail group (``lengths // ratio`` when
-    ``lengths % ratio != 0``). Adds, not ORs, so duplicates give the TensorCore kernel's bits exactly. A scatter's
+    ``sel`` [16 * k] (the slab's rows of the plan's selections, row-major, invalid
+    -1), ``lengths`` [16] (the plan's
+    bit lengths), ``out`` [words * 16] (word-major, a row per lane). Each row adds
+    bit ``g % 32`` of word ``g // 32``
+    for every selected group ``g`` below ``groups`` and for its partial tail group
+    (``lengths // ratio`` when
+    ``lengths % ratio != 0``). Adds, not ORs, so duplicates give the TensorCore
+    kernel's bits exactly. A scatter's
     16 lanes are 16 different rows, so its addresses never collide.
     """
     lane = ops.lane()
@@ -1292,7 +1408,9 @@ def bits_slab(ops, sel, lengths, out, *, k, words, ratio, groups):
     ops.loop(0, k, unroll=2)(column)
     length = ops.load(lengths, 0)
     tail = lax.shift_right_logical(jnp.maximum(length, 0), log_ratio)
-    add(tail, (length > 0) & (jnp.bitwise_and(length, ratio - 1) != 0) & (tail < groups))
+    add(
+        tail, (length > 0) & (jnp.bitwise_and(length, ratio - 1) != 0) & (tail < groups)
+    )
 
 
 def bits_vmem_bytes(k, words):
@@ -1307,7 +1425,9 @@ def _bits_kernel(sel_hbm, len_hbm, out_hbm, *, items, k, words, ratio, groups, w
     count = jnp.clip(items - first, 0, per)
 
     def step(sel_b, len_b, out_b):
-        bits_slab(ScOps, sel_b, len_b, out_b, k=k, words=words, ratio=ratio, groups=groups)
+        bits_slab(
+            ScOps, sel_b, len_b, out_b, k=k, words=words, ratio=ratio, groups=groups
+        )
 
     def block(i):
         return (first + i,)
@@ -1322,39 +1442,197 @@ def _bits_kernel(sel_hbm, len_hbm, out_hbm, *, items, k, words, ratio, groups, w
         )(sel_hbm, len_hbm, out_hbm)
 
 
+def plan_block(item, nslab):
+    """Slab ``item``'s block of the plan layout [G * words, 128] in (words, 16)
+    blocks: (its group, its slab).
+
+    Slab ``s`` of group ``g`` holds the group's rows ``16 s .. 16 s + 15``, which
+    the plan keeps on lanes ``16 s ..``
+    of rows ``g * words .. (g + 1) * words - 1``. ``nslab`` = group // 16, a power
+    of two."""
+    return lax.shift_right_logical(item, _log2(nslab)), jnp.bitwise_and(item, nslab - 1)
+
+
+def plan_cell(index):
+    """``bits_slab``'s flat word-major offset ``word * 16 + lane`` -> its
+    (word, lane) cell of a (words, 16) block."""
+    return lax.shift_right_logical(index, _log2(LANES)), jnp.bitwise_and(
+        index, LANES - 1
+    )
+
+
+class PlanOps(ScOps):
+    """``ScOps`` with ``bits_slab``'s output a 2-D (words, 16) block (the
+    plan-layout kernel's): its flat offsets are
+    mapped by ``plan_cell``. Loads, gathers and loops are ``ScOps``'s (their refs
+    stay 1-D)."""
+
+    @staticmethod
+    def store(ref, at, x):
+        ref[plan_cell(at)[0], :] = x
+
+    @staticmethod
+    def addupdate_scatter(ref, index, x, mask):
+        plsc.addupdate_scatter(ref, list(plan_cell(index)), x, mask=mask)
+
+
+def _bits_plan_kernel(
+    sel_hbm, len_hbm, out_hbm, *, items, k, words, ratio, groups, workers, nslab
+):
+    """``_bits_kernel`` writing the plan layout: each slab's (words, 16) block goes
+    to its group's rows at lanes
+    ``16 s`` of the [G * words, 128] output (a strided write, 64 B per word row);
+    lanes >= group are never written."""
+    worker = lax.axis_index(("core", "subcore"))
+    per = -(-items // workers)
+    first = worker * per
+    count = jnp.clip(items - first, 0, per)
+
+    def step(sel_b, len_b, out_b):
+        bits_slab(
+            PlanOps, sel_b, len_b, out_b, k=k, words=words, ratio=ratio, groups=groups
+        )
+
+    def block(i):
+        return (first + i,)
+
+    def plan(i):
+        return plan_block(first + i, nslab)
+
+    @pl.when(count > 0)
+    def _():
+        pltpu.emit_pipeline(
+            step,
+            grid=(count,),
+            in_specs=(pl.BlockSpec((LANES * k,), block), pl.BlockSpec((LANES,), block)),
+            out_specs=pl.BlockSpec((words, LANES), plan),
+        )(sel_hbm, len_hbm, out_hbm)
+
+
 def bits_slabs_to_plan(flat, *, tokens, group, words):
-    """[items * words * 16] slab-major SparseCore output -> ``union_bits_plan``'s ``bits`` [T // group, words, 128]."""
+    """[items * words * 16] slab-major SparseCore output -> ``union_bits_plan``'s
+    ``bits`` [T // group, words, 128]."""
     nslab = group // LANES
     bits = flat.reshape(tokens // group, nslab, words, LANES).transpose(0, 2, 1, 3)
-    return jnp.pad(bits.reshape(tokens // group, words, group), ((0, 0), (0, 0), (0, 128 - group)))
+    return jnp.pad(
+        bits.reshape(tokens // group, words, group), ((0, 0), (0, 0), (0, 128 - group))
+    )
 
 
-def union_sc_bits(sel, bit_lengths, *, ratio, groups, words, group):
-    """SparseCore build of ``union_bits_plan``'s ``bits``: int32[T // group, words, 128], bit for bit.
+def union_sc_bits(sel, bit_lengths, *, ratio, groups, words, group, plan_layout=False):
+    """SparseCore build of ``union_bits_plan``'s ``bits``: int32[T // group, words,
+    128], bit for bit.
 
-    ``sel`` int32[T, k] (the plan's selections: invalid entries -1, ids below ``groups``), ``bit_lengths`` int32[T]
-    (the plan's lengths, tail dropped where the tail is already selected). One work item per 16-row slab, a
-    contiguous run of items per vector subcore; the slab-major output is regrouped by XLA as the TensorCore plan
+    ``sel`` int32[T, k] (the plan's selections: invalid entries -1, ids below
+    ``groups``), ``bit_lengths`` int32[T]
+    (the plan's lengths, tail dropped where the tail is already selected). One work
+    item per 16-row slab, a
+    contiguous run of items per vector subcore; the slab-major output is regrouped
+    by XLA as the TensorCore plan
     regroups its own.
+
+    ``plan_layout``: the kernel writes the plan layout itself
+    (``_bits_plan_kernel``: a [T // group * words, 128]
+    output in the SparseCore tiling, which XLA bitcasts to the TensorCore's (8, 128)
+    tiles; no regroup). Lanes 0..group-1
+    are the same bits; lanes group..127 are left unwritten (unspecified), so a
+    reader must take ``[..., :group]``.
     """
-    tokens, k = sel.shape
+    tokens = sel.shape[0]
     if group % LANES or 128 % group or tokens % group:
-        raise ValueError(f"the SparseCore bitset needs groups of whole 16-row slabs that split the {tokens} rows")
+        raise ValueError(
+            "the SparseCore bitset needs groups of whole 16-row slabs "
+            f"that split the {tokens} rows"
+        )
+    if plan_layout:
+        return _union_sc_bits_plan(
+            sel, bit_lengths, ratio=ratio, groups=groups, words=words, group=group
+        )
+    flat = union_sc_bits_flat(sel, bit_lengths, ratio=ratio, groups=groups, words=words)
+    return bits_slabs_to_plan(flat, tokens=tokens, group=group, words=words)
+
+
+def _union_sc_bits_plan(sel, bit_lengths, *, ratio, groups, words, group):
+    """``union_sc_bits(plan_layout=True)``
+    (VLLM_TPU_QSA_PREFILL_UNION_SC_BITS_PLAN): writes the plan layout
+    directly from SparseCore via ``_bits_plan_kernel``."""
+    tokens, k = sel.shape
     if words % 8 or groups > words * WORD_BITS:
         raise ValueError("words must be a multiple of 8 covering every group")
     _log2(ratio)
     need = bits_vmem_bytes(k, words)
     if need > _GATHER_VMEM_BUDGET:
-        raise ValueError(f"the SparseCore bitset needs {need} bytes of VMEM per subcore")
+        raise ValueError(
+            f"the SparseCore bitset needs {need} bytes of VMEM per subcore"
+        )
+    sc = _sc_geometry()
+    workers = sc.num_cores * sc.num_subcores
+    items = tokens // LANES
+    bits = core_map_helper.kernel(
+        functools.partial(
+            _bits_plan_kernel,
+            items=items,
+            k=k,
+            words=words,
+            ratio=ratio,
+            groups=groups,
+            workers=workers,
+            nslab=group // LANES,
+        ),
+        out_type=jax.ShapeDtypeStruct((tokens // group * words, 128), jnp.int32),
+        mesh=_mesh(sc),
+        scratch_types=(),
+        # The SparseCore tiling: the (words, 16) VMEM block is not padded to 128 lanes
+        # (the TensorCore tiling
+        # pads it past the VMEM budget), and the output's [N, 128] SparseCore layout is
+        # a bitcast of the
+        # TensorCore's (8, 128) tiles.
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True,
+            needs_layout_passes=False,
+            use_tc_tiling_on_sc=False,
+        ),
+        name=f"qsa_union_sc_bits_plan_k{k}_w{words}",
+    )(sel.astype(jnp.int32).reshape(-1), bit_lengths.astype(jnp.int32))
+    return bits.reshape(tokens // group, words, 128)
+
+
+def union_sc_bits_flat(sel, bit_lengths, *, ratio, groups, words):
+    """``union_sc_bits``' slab-major output, int32[T // 16 * words * 16]: each
+    16-row slab's bitset words, a row a
+    lane (the compare core's union groups are these slabs)."""
+    tokens, k = sel.shape
+    if tokens % LANES:
+        raise ValueError(
+            f"the SparseCore bitset needs whole 16-row slabs, not {tokens} rows"
+        )
+    if words % 8 or groups > words * WORD_BITS:
+        raise ValueError("words must be a multiple of 8 covering every group")
+    _log2(ratio)
+    need = bits_vmem_bytes(k, words)
+    if need > _GATHER_VMEM_BUDGET:
+        raise ValueError(
+            f"the SparseCore bitset needs {need} bytes of VMEM per subcore"
+        )
     sc = _sc_geometry()
     workers = sc.num_cores * sc.num_subcores
     items = tokens // LANES
     flat = core_map_helper.kernel(
-        functools.partial(_bits_kernel, items=items, k=k, words=words, ratio=ratio, groups=groups, workers=workers),
+        functools.partial(
+            _bits_kernel,
+            items=items,
+            k=k,
+            words=words,
+            ratio=ratio,
+            groups=groups,
+            workers=workers,
+        ),
         out_type=jax.ShapeDtypeStruct((items * words * LANES,), jnp.int32),
         mesh=_mesh(sc),
         scratch_types=(),
-        compiler_params=pltpu.CompilerParams(disable_bounds_checks=True, needs_layout_passes=False),
+        compiler_params=pltpu.CompilerParams(
+            disable_bounds_checks=True, needs_layout_passes=False
+        ),
         name=f"qsa_union_sc_bits_k{k}_w{words}",
     )(sel.astype(jnp.int32).reshape(-1), bit_lengths.astype(jnp.int32))
-    return bits_slabs_to_plan(flat, tokens=tokens, group=group, words=words)
+    return flat

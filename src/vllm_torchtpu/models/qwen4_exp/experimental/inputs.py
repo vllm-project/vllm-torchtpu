@@ -40,7 +40,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
-from . import plan
+from . import plan, ple_offload
 from .cache import Qwen4ExpCache
 from .config import (
     first_qsa_layer_index,
@@ -303,6 +303,19 @@ class Qwen4ExpAdapter(ModelAdapter):
         return build_attention_metadata(self.runner, ctx, num_reqs_padded)
 
     def bind_model(self, model):
+        self._host_ple = None
+        if ple_offload.host_ids_enabled():
+            for module in model.modules():
+                index = getattr(module, "host_ple_index", None)
+                if index is not None:
+                    self._host_ple = module.layers[index].ple
+                    break
+            logger.info(
+                "PLE host ids: %s",
+                f"on for {self._host_ple.prefix}"
+                if self._host_ple is not None
+                else "no host-offloaded PLE on this stage",
+            )
         if self.pooled:
             from .pooled_cache import Qwen4ExpPooledCache
 
@@ -318,6 +331,9 @@ class Qwen4ExpAdapter(ModelAdapter):
             "target model",
             padding_mask=envs.FUSED_MOE_DECODE_KERNEL_PADDING_MASK,
         )
+        from .ops import tp_ar_decode
+
+        tp_ar_decode.arm(self.runner)
 
     def bind_draft(self, drafter):
         """Attach the MTP proposer once the draft model has loaded.
@@ -542,7 +558,38 @@ class Qwen4ExpAdapter(ModelAdapter):
             main_block_table=tables[0],
             compressed_block_table=tables[1],
         )
+        host_ple = self.__dict__.get("_host_ple")
+        if host_ple is not None:
+            self._stash_host_ple_ids(host_ple, snapshot, rows)
         return kwargs
+
+    def _stash_host_ple_ids(self, ple, snapshot, rows):
+        """VLLM_TPU_PLE_HOST_IDS: compute this chunk's PLE table rows on the host."""
+        ple_offload.clear_host_ids()
+        runner = self.runner
+        if (
+            snapshot.row_start != 0
+            or snapshot.num_requests != runner.input_batch.num_reqs
+            or self.spec_window
+            or runner.scheduler_config.async_scheduling
+            or plan.value("VLLM_TPU_PLE_HOST_FAST_LOOKUP")
+            or plan.value("VLLM_TPU_PLE_HOST_OVERLAP")
+        ):
+            return
+        qsl = runner.query_start_loc_cpu[: rows + 1]
+        seq = runner.seq_lens_cpu[:rows]
+        context = (seq - (qsl[1:] - qsl[:-1])).to(torch.int64)
+        store = runner.input_batch.token_ids_cpu_tensor
+        row_ids = torch.arange(rows, dtype=torch.int64) + snapshot.row_start
+        row_ids = row_ids.clamp(max=store.shape[0] - 1)
+        history = ngram_context_from_store(
+            store, row_ids, context, self.config.eos_token_id, self.config.ngram_size
+        )
+        ids = ple.host_ids(
+            runner.input_ids_cpu[: snapshot.num_tokens], qsl, history, qsl[-1:]
+        )
+        if ids is not None:
+            ple_offload.stash_host_ids(ple.prefix, ids)
 
     def _block_tables(self, snapshot, rows):
         attention = f"{self.attention_prefix}.self_attn"
@@ -572,6 +619,9 @@ class Qwen4ExpAdapter(ModelAdapter):
         """VLLM_TPU_QWEN4_FUSED_PREP: ``prepare_inputs`` with its device work in
         one compiled program (``fused_step_inputs``) fed by at most two uploads."""
         import numpy as np
+
+        if self.__dict__.get("_host_ple") is not None:
+            ple_offload.clear_host_ids()
 
         runner = self.runner
         ctx = runner._attn_metadata_builder_ctx
@@ -759,10 +809,9 @@ class Qwen4ExpAdapter(ModelAdapter):
         if not plan.value("VLLM_TPU_QWEN4_FUSED_PREP"):
             return
         runner = self.runner
-        if not substitution_sources:
+        if not substitution_sources and hasattr(runner, "_step_substitution_sources"):
             # The shared capture passes none: take Qwen38Runner's.
-            if hasattr(runner, "_step_substitution_sources"):
-                substitution_sources = runner._step_substitution_sources()
+            substitution_sources = runner._step_substitution_sources()
         device = runner.device
         window = _ngram_window()
         store_rows = runner.input_batch.token_ids_cpu_tensor.shape[0]

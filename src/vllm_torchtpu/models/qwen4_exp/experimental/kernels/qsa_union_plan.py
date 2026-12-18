@@ -62,7 +62,9 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.models.qwen4_exp.experimental.kernels import block_sparse_gqa_prefill as bsp
+from vllm_torchtpu.models.qwen4_exp.experimental.kernels import (
+    block_sparse_gqa_prefill as bsp,
+)
 
 _LANES = 128
 
@@ -168,15 +170,38 @@ def _rank_pass(query, ubits, before, *, group):
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         out_shape=jax.ShapeDtypeStruct((nblocks, rows, _LANES), jnp.int32),
         name="qsa_union_rank",
-    )(first, end, q, per_lane(lax.bitcast_convert_type(ubits, jnp.int32)), per_lane(before))
+    )(
+        first,
+        end,
+        q,
+        per_lane(lax.bitcast_convert_type(ubits, jnp.int32)),
+        per_lane(before),
+    )
     return out.transpose(0, 2, 1).reshape(padded, rows)[:tokens, :width_q]
 
 
 @functools.partial(
-    jax.jit, static_argnames=("group", "union_cap", "groups_cap", "ratio", "shift", "rank_kernel")
+    jax.jit,
+    static_argnames=(
+        "group",
+        "union_cap",
+        "groups_cap",
+        "ratio",
+        "shift",
+        "rank_kernel",
+    ),
 )
-def union_plan_nosort(blocks, lengths, *, group, union_cap, groups_cap, ratio=4, shift=0,
-                      rank_kernel=False):
+def union_plan_nosort(
+    blocks,
+    lengths,
+    *,
+    group,
+    union_cap,
+    groups_cap,
+    ratio=4,
+    shift=0,
+    rank_kernel=False,
+):
     """``union_plan`` without sort, argsort, searchsorted or repeated-index scatters.
 
     blocks: int32[T, K] selected group ids (-1 padded); lengths: int32[T]
@@ -218,7 +243,9 @@ def union_plan_nosort(blocks, lengths, *, group, union_cap, groups_cap, ratio=4,
 
     # Union bitset: OR over each group's ``group`` consecutive lanes.
     nblocks, segments = padded // query_block, query_block // group
-    bits = lax.bitcast_convert_type(bits, jnp.uint32).reshape(nblocks, words, segments, group)
+    bits = lax.bitcast_convert_type(bits, jnp.uint32).reshape(
+        nblocks, words, segments, group
+    )
     ubits = lax.reduce(bits, np.uint32(0), lax.bitwise_or, (3,))
     ubits = ubits.transpose(0, 2, 1).reshape(nblocks * segments, words)[:ngroups]
 
@@ -253,8 +280,10 @@ def union_plan_nosort(blocks, lengths, *, group, union_cap, groups_cap, ratio=4,
     lanes = jnp.arange(words, dtype=jnp.int32)
     slots = jnp.where((counts > 0) & (before < union_cap), before, union_cap + lanes)
     rows = jnp.arange(ngroups, dtype=jnp.int32)[:, None]
-    starts = jnp.full((ngroups, union_cap + words), -1, jnp.int32).at[rows, slots].set(
-        jnp.broadcast_to(lanes, (ngroups, words)), unique_indices=True
+    starts = (
+        jnp.full((ngroups, union_cap + words), -1, jnp.int32)
+        .at[rows, slots]
+        .set(jnp.broadcast_to(lanes, (ngroups, words)), unique_indices=True)
     )
     slot_word = jnp.maximum(lax.cummax(starts[:, :union_cap], axis=1), 0)
     slot = jnp.arange(union_cap, dtype=jnp.int32)[None, :]
@@ -278,8 +307,12 @@ def plan_selections(blocks, lengths, *, groups_cap, ratio=4, live=None, tail=Non
     return sel, jnp.where(tail_selected, lengths - lengths % ratio, lengths)
 
 
-@functools.partial(jax.jit, static_argnames=("group", "union_cap", "groups_cap", "ratio", "bitset"))
-def union_bits_plan(blocks, lengths, *, group, union_cap, groups_cap, ratio=4, bitset="tensorcore"):
+@functools.partial(
+    jax.jit, static_argnames=("group", "union_cap", "groups_cap", "ratio", "bitset")
+)
+def union_bits_plan(
+    blocks, lengths, *, group, union_cap, groups_cap, ratio=4, bitset="tensorcore"
+):
     """The plan the walking D2 kernel needs: no union list, no ranks, no virtual bitset.
 
     Returns ``bits`` int32[T // group, words, 128] (each row's selection bitset
@@ -288,8 +321,10 @@ def union_bits_plan(blocks, lengths, *, group, union_cap, groups_cap, ratio=4, b
     ``usize`` int32[T // group] and ``vlengths`` int32[T] (the virtual causal
     lengths of ``union_plan``: rank of the row's tail id times the ratio plus
     ``length % ratio``; one [T] gather pair). ``group`` must divide 128.
-    Same id contract as ``union_plan_nosort``. ``bitset``: "tensorcore" (``bsp._selection_bitset``) or
-    "sparsecore" (``qsa_union_sc_gather.union_sc_bits``, the same bits, off the TensorCore; TPU only).
+    Same id contract as ``union_plan_nosort``. ``bitset``: "tensorcore" (``bsp._selection_bitset``),
+    "sparsecore" (``qsa_union_sc_gather.union_sc_bits``, the same bits, off the TensorCore; TPU only), or
+    "sparsecore_plan" (``union_sc_bits(plan_layout=True)``: the SparseCore kernel writes this layout itself, so there is
+    no regroup; lanes 0..group-1 are the same bits, lanes group..127 are unwritten and must not be read; TPU only).
     """
     tokens, k = blocks.shape
     if tokens % group or _LANES % group:
@@ -301,30 +336,68 @@ def union_bits_plan(blocks, lengths, *, group, union_cap, groups_cap, ratio=4, b
 
     live = lengths > 0
     tail = lengths // ratio
-    sel, bit_lengths = plan_selections(blocks, lengths, groups_cap=groups_cap, ratio=ratio, live=live, tail=tail)
+    sel, bit_lengths = plan_selections(
+        blocks, lengths, groups_cap=groups_cap, ratio=ratio, live=live, tail=tail
+    )
     if bitset == "sparsecore":
-        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_sc_gather import union_sc_bits
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_sc_gather import (
+            union_sc_bits,
+        )
 
-        bits = union_sc_bits(sel, bit_lengths, ratio=ratio, groups=groups_cap, words=words, group=group)
+        bits = union_sc_bits(
+            sel, bit_lengths, ratio=ratio, groups=groups_cap, words=words, group=group
+        )
         ubits = lax.reduce(
-            lax.bitcast_convert_type(bits[:, :, :group], jnp.uint32), np.uint32(0), lax.bitwise_or, (2,)
+            lax.bitcast_convert_type(bits[:, :, :group], jnp.uint32),
+            np.uint32(0),
+            lax.bitwise_or,
+            (2,),
+        )
+    elif bitset == "sparsecore_plan":
+        from vllm_torchtpu.models.qwen4_exp.experimental.kernels.qsa_union_sc_gather import (
+            union_sc_bits,
+        )
+
+        bits = union_sc_bits(
+            sel,
+            bit_lengths,
+            ratio=ratio,
+            groups=groups_cap,
+            words=words,
+            group=group,
+            plan_layout=True,
+        )
+        ubits = lax.reduce(
+            lax.bitcast_convert_type(bits[:, :, :group], jnp.uint32),
+            np.uint32(0),
+            lax.bitwise_or,
+            (2,),
         )
     elif bitset == "tensorcore":
         packed = bsp._selection_bitset(
             jnp.pad(sel, ((0, padded - tokens), (0, 0)), constant_values=-1),
             jnp.pad(bit_lengths, (0, padded - tokens)),
-            ratio=ratio, groups=groups_cap, words=words, query_block=_LANES, width=_LANES,
+            ratio=ratio,
+            groups=groups_cap,
+            words=words,
+            query_block=_LANES,
+            width=_LANES,
         )  # [padded // 128, words, 128]
         nblocks, segments = padded // _LANES, _LANES // group
         split = packed.reshape(nblocks, words, segments, group)
         ubits = lax.reduce(
-            lax.bitcast_convert_type(split, jnp.uint32), np.uint32(0), lax.bitwise_or, (3,)
+            lax.bitcast_convert_type(split, jnp.uint32),
+            np.uint32(0),
+            lax.bitwise_or,
+            (3,),
         )
         ubits = ubits.transpose(0, 2, 1).reshape(nblocks * segments, words)[:ngroups]
-        bits = split.transpose(0, 2, 1, 3).reshape(nblocks * segments, words, group)[:ngroups]
+        bits = split.transpose(0, 2, 1, 3).reshape(nblocks * segments, words, group)[
+            :ngroups
+        ]
         bits = jnp.pad(bits, ((0, 0), (0, 0), (0, _LANES - group)))
     else:
-        raise ValueError("bitset: 'tensorcore' or 'sparsecore'")
+        raise ValueError("bitset: 'tensorcore', 'sparsecore' or 'sparsecore_plan'")
 
     counts = lax.population_count(ubits).astype(jnp.int32)
     inclusive = jnp.cumsum(counts, axis=1, dtype=jnp.int32)
@@ -337,5 +410,12 @@ def union_bits_plan(blocks, lengths, *, group, union_cap, groups_cap, ratio=4, b
     below = (jnp.uint32(1) << (inside % 32).astype(jnp.uint32)) - jnp.uint32(1)
     tail_rank = base + lax.population_count(word & below).astype(jnp.int32)
     tail_rank = jnp.where(tail >= groups_cap, jnp.repeat(usize, group), tail_rank)
-    vlengths = jnp.where(live, jnp.minimum(tail_rank, union_cap) * ratio + lengths % ratio, 0)
-    return bits, lax.bitcast_convert_type(ubits, jnp.int32), usize, vlengths.astype(jnp.int32)
+    vlengths = jnp.where(
+        live, jnp.minimum(tail_rank, union_cap) * ratio + lengths % ratio, 0
+    )
+    return (
+        bits,
+        lax.bitcast_convert_type(ubits, jnp.int32),
+        usize,
+        vlengths.astype(jnp.int32),
+    )
