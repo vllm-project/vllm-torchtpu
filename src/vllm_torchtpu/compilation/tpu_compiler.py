@@ -29,13 +29,15 @@ import json
 import os
 import pickle
 import re
+import shlex
 import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -277,12 +279,18 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
 }
 
-_NATIVE_TPU_COMPILE_ENV_VARS = (
-    "LIBTPU_INIT_ARGS",
-    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
-    "TORCH_TPU_INTERNAL_XLA_OPTIONS",
-    "XLA_FLAGS",
+# XLA / Abseil flags whose parser accumulates across repeated occurrences
+# instead of replacing the previous value.
+_CUMULATIVE_XLA_FLAGS = frozenset(
+    {
+        "--vmodule",
+        "--xla_backend_extra_options",
+        "--xla_disable_hlo_passes",
+        "--xla_enable_hlo_passes_only",
+    }
 )
+_NATIVE_BOOL_TRUE = frozenset({"1", "on", "true", "yes"})
+_NATIVE_BOOL_FALSE = frozenset({"0", "false", "no", "off"})
 
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
@@ -520,6 +528,131 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+def _is_xla_flag_token(token: str) -> bool:
+    if token.startswith("--"):
+        return len(token) > 2 and (token[2].isalpha() or token[2] == "_")
+    if token.startswith("-"):
+        return len(token) > 1 and (token[1].isalpha() or token[1] == "_")
+    return False
+
+
+def _is_incremental_flag_modifier(value: str | None) -> bool:
+    if not value or len(value) < 2:
+        return False
+    if value[0] == "+":
+        return True
+    return value[0] == "-" and (value[1].isalpha() or value[1] == "_")
+
+
+def _normalize_xla_flag_env(raw: str | None) -> str | None:
+    """Canonicalize an XLA/libtpu CLI flag string for cache-key hashing.
+
+    Wrapper scripts and ``env_override`` frequently prepend or append flags,
+    leaving shadowed earlier ``--flag=old`` entries or reordered tokens whose
+    effective XLA/libtpu configuration is identical.
+    """
+    if raw is None:
+        return None
+    try:
+        tokens = shlex.split(raw)
+    except ValueError:
+        tokens = raw.split()
+    if not tokens:
+        return None
+
+    flags: dict[str, list[str | None]] = {}
+    extra_tokens: list[str] = []
+    idx = 0
+    while idx < len(tokens):
+        token = tokens[idx]
+        if token == "--":
+            extra_tokens.extend(tokens[idx:])
+            break
+        if not _is_xla_flag_token(token):
+            extra_tokens.append(token)
+            idx += 1
+            continue
+
+        body = token[2:] if token.startswith("--") else token[1:]
+        if "=" in body:
+            name, value = body.split("=", 1)
+            idx += 1
+        elif (
+            idx + 1 < len(tokens)
+            and tokens[idx + 1] != "--"
+            and not _is_xla_flag_token(tokens[idx + 1])
+        ):
+            name = body
+            value = tokens[idx + 1]
+            idx += 2
+        else:
+            name = body
+            value = None
+            idx += 1
+
+        flag_key = f"--{name}"
+        if flag_key in _CUMULATIVE_XLA_FLAGS or _is_incremental_flag_modifier(value):
+            existing = flags.setdefault(flag_key, [])
+            if value and "" not in existing and value in existing:
+                continue
+            existing.append(value)
+        else:
+            flags[flag_key] = [value]
+
+    normalized: list[str] = []
+    for flag_key in sorted(flags):
+        for val in flags[flag_key]:
+            if val is None:
+                normalized.append(flag_key)
+            else:
+                normalized.append(f"{flag_key}={shlex.quote(val)}")
+    normalized.extend(shlex.quote(tok) for tok in extra_tokens)
+    return " ".join(normalized) if normalized else None
+
+
+def _normalize_native_bool_env(raw: str | None) -> str | None:
+    """Canonicalize a C++/runtime boolean env var without altering unset state."""
+    if raw is None:
+        return None
+    stripped = raw.strip()
+    if not stripped:
+        return None
+    lowered = stripped.lower()
+    if lowered in _NATIVE_BOOL_TRUE:
+        return "true"
+    if lowered in _NATIVE_BOOL_FALSE:
+        return "false"
+    return stripped
+
+
+def _normalize_raw_env(raw: str | None) -> str | None:
+    return raw
+
+
+# Each native C++ compile env var binds an explicit grammar normalizer so raw
+# spelling variations (shadowed CLI flags, boolean case/0-1 aliases) do not
+# split the compile cache. Keys are iterated in sorted order and serialized with
+# json.dumps(..., sort_keys=True).
+_NATIVE_TPU_COMPILE_ENV_NORMALIZERS: Mapping[
+    str, Callable[[str | None], str | None]
+] = MappingProxyType(
+    {
+        "LIBTPU_INIT_ARGS": _normalize_xla_flag_env,
+        "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_native_bool_env,
+        "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_raw_env,
+        "XLA_FLAGS": _normalize_xla_flag_env,
+    }
+)
+_NATIVE_TPU_COMPILE_ENV_VARS = tuple(_NATIVE_TPU_COMPILE_ENV_NORMALIZERS)
+
+
+def _native_tpu_compile_env_factors() -> dict[str, str | None]:
+    return {
+        name: normalize(os.getenv(name))
+        for name, normalize in sorted(_NATIVE_TPU_COMPILE_ENV_NORMALIZERS.items())
+    }
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -565,7 +698,7 @@ def compute_tpu_compilation_hash(
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
-        "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        "native_env": _native_tpu_compile_env_factors(),
         # vLLM env vars that pick a different TPU program without changing
         # vLLM's config hash. The pooled GDN op compares the raw
         # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while
