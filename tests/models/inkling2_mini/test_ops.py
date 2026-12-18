@@ -1161,6 +1161,45 @@ def test_fused_layer_input_row_parts(
         )
 
 
+@pytest.mark.parametrize("num_outputs", [1, 3])
+def test_gated_layer_input_row_halves(
+    monkeypatch: pytest.MonkeyPatch, num_outputs: int
+) -> None:
+    """One-query gated inputs on 64-row tiles gate each tile's row halves
+    apart; the outputs are the unsplit (16-row tile) kernel's bit for bit, a
+    part-real last tile included."""
+    gen = torch.Generator().manual_seed(4)
+    tokens, real, hidden, rank = 128, 90, 256, 64
+
+    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype)
+
+    blocks = [randn(tokens, hidden, scale=i + 1) for i in range(3)]
+    partial = [randn(tokens, hidden, scale=1.5)]
+    queries = randn(1, hidden, scale=0.05, dtype=torch.float32)
+    weights = [1 + randn(hidden, scale=0.1) for _ in range(num_outputs)]
+    gates = attn_res.MessageGates(
+        blocks=[randn(tokens, hidden, scale=2.0)],
+        last=randn(tokens, hidden, scale=0.7),
+        queries=randn(4, hidden, scale=0.05, dtype=torch.float32),
+        query_offset=4 - num_outputs,
+        down=[randn(rank, 2 * hidden, scale=0.05) for _ in range(num_outputs)],
+        forget_gain=[randn(2 * hidden, 128, scale=0.05) for _ in range(num_outputs)],
+    )
+    total = torch.tensor([real], dtype=torch.int32)
+
+    def outputs(block_tokens):
+        _host_layer_input_ops(monkeypatch, block_tokens=block_tokens)
+        return attn_res.fused_layer_input(
+            blocks, partial, queries, weights, total, 1e-6, gates
+        )
+
+    for split, whole in zip(outputs(64), outputs(16), strict=True):
+        np.testing.assert_array_equal(
+            split.view(torch.int16).numpy(), whole.view(torch.int16).numpy()
+        )
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 

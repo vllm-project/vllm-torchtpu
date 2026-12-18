@@ -184,6 +184,60 @@ def _kernel(
             out_refs[o].dtype
         )
 
+    def gate_rows(part, part_rows):
+        """The message gates and output norms of rows ``part`` of the tile,
+        ``part_rows`` each."""
+        rs = pl.ds(part * part_rows, part_rows)
+        columns = _GATE_COLUMNS if hidden % _GATE_COLUMNS == 0 else hidden
+        for o in range(num_outputs):
+            q = mix_of(o)
+            down = down_refs[o]
+            g = jax.lax.dot_general(
+                xn_scr[q][rs, :],
+                down[:, :hidden],
+                _NT,
+                preferred_element_type=jnp.float32,
+            ) + jax.lax.dot_general(
+                mn_scr[o][rs, :],
+                down[:, hidden:],
+                _NT,
+                preferred_element_type=jnp.float32,
+            )
+            g = g.astype(down.dtype)
+            rank = g.shape[1]
+            fg = fg_refs[o]
+            sumsq = jnp.zeros((part_rows, 1), jnp.float32)
+            for c in range(hidden // columns):
+                cols = pl.ds(c * columns, columns)
+                forget, gain = (
+                    jnp.tanh(
+                        jax.lax.dot_general(
+                            g,
+                            fg[pl.ds(offset + c * columns, columns), pl.ds(0, rank)],
+                            _NT,
+                            preferred_element_type=jnp.float32,
+                        )
+                    )
+                    for offset in (0, hidden)
+                )
+                y = (1 - forget) * x_scr[q][rs, cols] + gain * m_scr[o][rs, cols]
+                y_scr[rs, cols] = y
+                sumsq = sumsq + jnp.sum(y * y, axis=-1, keepdims=True)
+            inv = jax.lax.rsqrt(sumsq / hidden + eps)
+
+            token = (
+                tile_start
+                + part * part_rows
+                + jax.lax.broadcasted_iota(jnp.int32, (part_rows, 1), 0)
+            )
+            w = norm_refs[o][...].astype(jnp.float32).reshape(1, hidden)
+            for c in range(hidden // columns):
+                cols = pl.ds(c * columns, columns)
+                w_cols = w[:, c * columns : (c + 1) * columns]
+                out_refs[o][rs, cols] = jnp.where(
+                    token < total, y_scr[rs, cols] * inv * w_cols, 0.0
+                ).astype(out_refs[o].dtype)
+
     @pl.when(tile_start >= total)
     def _():
         for r in out_refs:
@@ -216,58 +270,22 @@ def _kernel(
                 mn_scr[o][row_slice, :] = (m * inv_rms(m)).astype(mn_scr[o].dtype)
             return carry
 
-        # Unrolled: the scheduler overlaps one chunk's reductions with the next.
-        jax.lax.fori_loop(0, block_tokens // rows, row_body, 0, unroll=True)
+        num_chunks = block_tokens // rows
         if not gated:
+            # Unrolled: the scheduler overlaps one chunk's reductions with the next.
+            jax.lax.fori_loop(0, num_chunks, row_body, 0, unroll=True)
             return
-
-        columns = _GATE_COLUMNS if hidden % _GATE_COLUMNS == 0 else hidden
-        for o in range(num_outputs):
-            q = mix_of(o)
-            down = down_refs[o]
-            g = jax.lax.dot_general(
-                xn_scr[q][...],
-                down[:, :hidden],
-                _NT,
-                preferred_element_type=jnp.float32,
-            ) + jax.lax.dot_general(
-                mn_scr[o][...],
-                down[:, hidden:],
-                _NT,
-                preferred_element_type=jnp.float32,
-            )
-            g = g.astype(down.dtype)
-            rank = g.shape[1]
-            fg = fg_refs[o]
-            sumsq = jnp.zeros((block_tokens, 1), jnp.float32)
-            for c in range(hidden // columns):
-                cols = pl.ds(c * columns, columns)
-                forget, gain = (
-                    jnp.tanh(
-                        jax.lax.dot_general(
-                            g,
-                            fg[pl.ds(offset + c * columns, columns), pl.ds(0, rank)],
-                            _NT,
-                            preferred_element_type=jnp.float32,
-                        )
-                    )
-                    for offset in (0, hidden)
-                )
-                y = (1 - forget) * x_scr[q][:, cols] + gain * m_scr[o][:, cols]
-                y_scr[:, cols] = y
-                sumsq = sumsq + jnp.sum(y * y, axis=-1, keepdims=True)
-            inv = jax.lax.rsqrt(sumsq / hidden + eps)
-
-            token = tile_start + jax.lax.broadcasted_iota(
-                jnp.int32, (block_tokens, 1), 0
-            )
-            w = norm_refs[o][...].astype(jnp.float32).reshape(1, hidden)
-            for c in range(hidden // columns):
-                cols = pl.ds(c * columns, columns)
-                w_cols = w[:, c * columns : (c + 1) * columns]
-                out_refs[o][:, cols] = jnp.where(
-                    token < total, y_scr[:, cols] * inv * w_cols, 0.0
-                ).astype(out_refs[o].dtype)
+        for c in range(num_chunks):
+            row_body(c, 0)
+        # With one query, the gates run per row half: the first half's gates
+        # (MXU, EUP) depend only on its own mixes, so the scheduler overlaps
+        # them with the second half's mixes (VALU); three mixes per row leave
+        # the gates nothing to hide behind.
+        if num_queries > 1 or num_chunks % 2 or block_tokens <= 2 * _ROW_CHUNK:
+            gate_rows(0, block_tokens)
+        else:
+            gate_rows(0, block_tokens // 2)
+            gate_rows(1, block_tokens // 2)
 
 
 def _vmem_limit(
