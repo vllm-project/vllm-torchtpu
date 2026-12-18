@@ -1069,7 +1069,8 @@ def _vocab_parallel_draft_top_tokens(
 def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     """``owner`` with its BF16 head replaced by a ``_VocabParallelDraftHead``
     when the DP / EP / TP group sizes allow it (EP group = DP x TP, TP shard
-    divisible by DP); ``owner`` unchanged otherwise. The EP group must order
+    divisible by DP) and the head has no bias and no LoRA logits processor;
+    ``owner`` unchanged otherwise. The EP group must order
     its ranks ``dp * tp_size + tp``, or it raises. The caller decides that the
     draft runs under EP-DP lockstep with a TP-sharded head."""
     from vllm.distributed.parallel_state import (
@@ -1089,7 +1090,11 @@ def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
     dp, ep, tp = get_dp_group(), get_ep_group(), get_tp_group()
     dp_size, tp_size = int(dp.world_size), int(tp.world_size)
     reason = None
-    if getattr(head, "bias", None) is not None:
+    if isinstance(owner.logits_processor, LogitsProcessorWithLoRA):
+        # top_tokens keeps the lm_head LoRA delta only for the LoRA processor
+        # itself; the slices' processor would reach the base layer's head.
+        reason = "the lm_head has a LoRA logits processor"
+    elif getattr(head, "bias", None) is not None:
         # The slices carry the weight only; top_tokens passes the head's bias,
         # which the per-TP-group head applies and the slices would drop.
         reason = "the head has a bias"
@@ -1170,6 +1175,8 @@ def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | 
     """
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
     target_lm = (
         cast(Any, target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
@@ -1178,10 +1185,18 @@ def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | 
     head = getattr(target_lm, "lm_head", None)
     weight: Any = getattr(head, "weight", None)
     embed = getattr(getattr(target_lm, "model", None), "embed_tokens", None)
+    # A head a quantization method already processed (QUANTIZE_ON_LOAD_PREFIXES
+    # gives an LM head VllmFp8LinearMethodTPU) keeps _quant_mode None but holds
+    # a transposed FP8 weight and its scale; quantizing it again would read
+    # those bytes as the head's rows.
     if (
         not isinstance(head, ParallelLMHead)
         or not isinstance(weight, torch.Tensor)
+        or weight.dtype != torch.bfloat16
         or getattr(head, "_quant_mode", None) is not None
+        or hasattr(head, "weight_scale")
+        or hasattr(head, "weight_scale_inv")
+        or getattr(head, WEIGHT_FLIPPED_ATTR, False)
         or getattr(embed, "weight", None) is weight
     ):
         logger.warning(

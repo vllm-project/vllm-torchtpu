@@ -181,6 +181,45 @@ def test_a_head_tied_to_the_embedding_keeps_its_precision():
     assert target.lm_head is head and getattr(head, "_quant_mode", None) is None
 
 
+@pytest.mark.parametrize(
+    "state", ["fp8_on_load", "fp8_weight", "scale", "scale_inv", "flipped"]
+)
+def test_an_already_quantized_head_keeps_its_precision(state):
+    """A head a quantization method already processed is left alone.
+    ``fp8_on_load`` is what VllmFp8LinearMethodTPU leaves on an LM head that
+    QUANTIZE_ON_LOAD_PREFIXES selects: a transposed float8_e4m3fn weight, its
+    per-row scale, the flipped flag and its own quant_method, with
+    ``_quant_mode`` still None. The other cases each carry one of those marks
+    alone."""
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    target = _Target()
+    head = target.lm_head
+    if state in ("fp8_on_load", "fp8_weight"):
+        transposed = head.weight.detach().t().contiguous()
+        head.weight = torch.nn.Parameter(
+            transposed.to(torch.float8_e4m3fn), requires_grad=False
+        )
+    if state in ("fp8_on_load", "scale"):
+        head.weight_scale = torch.nn.Parameter(torch.ones(VOCAB), requires_grad=False)
+    if state == "scale_inv":
+        head.weight_scale_inv = torch.nn.Parameter(
+            torch.ones(VOCAB), requires_grad=False
+        )
+    if state in ("fp8_on_load", "flipped"):
+        setattr(head, WEIGHT_FLIPPED_ATTR, True)
+    if state == "fp8_on_load":
+        head.quant_method = object()
+    weight, method = head.weight, head.quant_method
+
+    assert gtt.quantize_target_lm_head(target) is None
+
+    assert target.lm_head is head
+    assert head.weight is weight and head.quant_method is method
+    assert getattr(head, "_quant_mode", None) is None
+    assert not hasattr(head, "_w8a8_weight_kn")
+
+
 def _init_greedy_head(draft: torch.nn.Module, lockstep: bool = False):
     from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 

@@ -11046,7 +11046,10 @@ class TPUModelRunner(GPUModelRunner):
         Under a pipeline every stage runs the synthetic prefills, since the
         last stage's forward takes its input from the hand-off, and there is
         no retry: a stage retrying alone would leave the others waiting.
-        A draft whose form varies with its rows gets one trace per side.
+        A draft whose form varies with its rows gets one trace per side; a
+        side only steps of several prompts reach (token buckets above
+        max_model_len) is built by `_warmup_mtp_prefill_batched`, except under
+        a pipeline or context parallelism, where the start is refused.
         """
         if not envs.SPEC_WARMUP:
             if not self.enforce_eager:
@@ -11105,12 +11108,53 @@ class TPUModelRunner(GPUModelRunner):
                             "proposal would hit the same failure"
                         )
             if buckets is not None:
+                if cp_split[0] == 1 and not pipeline:
+                    self._warmup_mtp_prefill_batched(buckets)
                 self._check_draft_buckets_built(buckets)
         logger.info(
             "MTP prefill warmup at P=%s compiled %d graphs",
             prompt_lens,
             self.num_xla_graphs - n0,
         )
+
+    def _warmup_mtp_prefill_batched(
+        self, buckets: shape_variants.BucketExecutables
+    ) -> None:
+        """Build the draft at the token buckets above max_model_len that no
+        trace built and a step of several prompts reaches, as the spec-decode
+        warm-up does (`_warmup_spec_first_pass`): one prompt holds at most
+        max_model_len tokens, so the one-prompt sweep never runs them. A
+        bucket some trace built, or no step reaches, is left as it is. Without
+        context parallelism only: there a bucket is a step's whole token
+        count. Not under a pipeline: only the last stage holds the draft, so a
+        first pass there would wait for a hand-off the other stages never
+        send; the start is refused as before."""
+        for i, bucket in enumerate(self.num_tokens_paddings):
+            if int(bucket) <= self.max_model_len or not buckets.needs_retrace(
+                int(bucket)
+            ):
+                continue
+            total = warmup_buckets.step_total(
+                int(bucket),
+                self.num_tokens_paddings,
+                int(self.scheduler_config.max_num_batched_tokens),
+                int(self.scheduler_config.max_num_seqs),
+                self.max_model_len,
+            )
+            if total is None:
+                continue
+            self._retrace_eagle_draft()
+            if not self._warmup_spec_first_pass(
+                total, idx=i, quiet=True
+            ) and not self._warmup_spec_first_pass(total, idx=i):
+                raise RuntimeError(
+                    "MTP prefill warmup could not run the draft's first pass of "
+                    f"{total} tokens for token bucket {bucket} (above "
+                    f"max_model_len={self.max_model_len}) after retracing the "
+                    "draft (see the warning or error above); refusing to start "
+                    "a producer whose draft would serve that bucket with the "
+                    "other side's graph"
+                )
 
     def _warmup_one_mtp_prefill(self, P: int, quiet: bool = False) -> bool:
         """Run one synthetic prefill through target sampling + K1 propose."""

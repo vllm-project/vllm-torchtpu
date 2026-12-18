@@ -1065,6 +1065,7 @@ _SPEC_WARMUP_HELPERS = (
     "_retrace_eagle_draft",
     "_check_draft_buckets_built",
     "_require_draft_traces_per_side",
+    "_warmup_mtp_prefill_batched",
 )
 
 
@@ -1762,6 +1763,86 @@ def test_mtp_prefill_warmup_advice_fits_a_short_max_model_len(
     else:
         _run_mtp_prefill_warmup(runner)
         assert ran == [256, 512, 1024]
+
+
+@pytest.mark.parametrize("pipeline", [False, True])
+@pytest.mark.parametrize(
+    ("max_num_seqs", "first_pass_ok"),
+    [(8, True), (8, False), (1, True)],
+    ids=["batched_step", "first_pass_fails", "no_batched_step"],
+)
+def test_mtp_prefill_warmup_builds_buckets_above_max_model_len(
+    monkeypatch, pipeline, max_num_seqs, first_pass_ok
+):
+    """A producer without context parallelism, max_model_len = 256 and a
+    budget of 1024 tokens, whose draft is sliced from 512 rows. One prompt
+    holds at most 256 tokens, so the one-prompt sweep traces the replicated
+    side only, and buckets 512 and 1024 are refused. With max_num_seqs = 8 a
+    step of several prompts reaches both: the warm-up builds that side with a
+    first pass of 512 tokens split over prompts that fit max_model_len, as the
+    spec-decode warm-up does, and the start goes on. A first pass that fails
+    twice refuses the start. Under a pipeline the first pass does not run
+    (only the last stage holds the draft, so it would wait for a hand-off the
+    other stages never send) and the start is refused as before. With
+    max_num_seqs = 1 no step reaches them, nothing more runs, and the start
+    goes on."""
+    paddings = [128, 256, 512, 1024]
+    runner, draft = _sided_draft_runner(
+        monkeypatch,
+        paddings,
+        lambda n: n >= 512,
+        k=1,
+        max_model_len=256,
+        max_num_seqs=max_num_seqs,
+        max_num_batched_tokens=1024,
+    )
+    runner.drafter.draft_form_varies_with_rows = lambda: True
+    runner.parallel_config.pipeline_parallel_size = 2 if pipeline else 1
+
+    def attempt(P, quiet=False):
+        try:
+            draft(tpu_runner._get_padded_token_len(paddings, P))
+        except tpu_runner.shape_variants.ShapeSpecializationError:
+            return False
+        return True
+
+    runner._warmup_one_mtp_prefill = MagicMock(side_effect=attempt)
+    if not first_pass_ok:
+        runner._warmup_spec_first_pass = MagicMock(return_value=False)
+    if pipeline and max_num_seqs > 1:
+        with pytest.raises(
+            tpu_runner.shape_variants.ShapeSpecializationError,
+            match=r"\[512, 1024\]",
+        ):
+            _run_mtp_prefill_warmup(runner)
+        assert runner._warmup_spec_first_pass.call_args_list == []
+        assert draft.traced_at == [128]
+        return
+    if not first_pass_ok:
+        with pytest.raises(RuntimeError, match=r"512 tokens for token bucket 512"):
+            _run_mtp_prefill_warmup(runner)
+        assert runner._warmup_spec_first_pass.call_args_list == [
+            ((512,), {"idx": 2, "quiet": True}),
+            ((512,), {"idx": 2}),
+        ]
+        return
+
+    _run_mtp_prefill_warmup(runner)
+
+    assert [c.args[0] for c in runner._warmup_one_mtp_prefill.call_args_list] == [
+        128,
+        256,
+    ]
+    if max_num_seqs == 1:
+        assert runner._warmup_spec_first_pass.call_args_list == []
+        assert draft.traced_at == [128]
+        return
+    assert runner._warmup_spec_first_pass.call_args_list == [
+        ((512,), {"idx": 2, "quiet": True})
+    ]
+    assert draft.traced_at == [128, 512]
+    for bucket in paddings:
+        draft(bucket)
 
 
 @pytest.mark.parametrize("pcp", [1, 2])
