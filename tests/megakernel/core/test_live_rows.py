@@ -16,16 +16,23 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
+from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
+import pytest
 
 from tests.megakernel.core.megakernel_fakes import FakeGeometry
-from vllm_torchtpu.megakernel.core import planner
+from vllm_torchtpu.megakernel.core import live_rows, planner
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.live_rows import (
     LIVE_ROWS,
+    live_on,
     live_rows_from_qsl,
+    log_moe_live,
+    req_live,
+    row_live,
 )
 from vllm_torchtpu.megakernel.core.ops import I32
 from vllm_torchtpu.megakernel.core.spec import ExtraInput, LayerType, ModelSpec, Module
@@ -58,3 +65,38 @@ def test_planner_adds_the_live_rows_input_only_in_live_mode(fake_ex: ExecSpec) -
         ExtraInput("in_a", "hbm", (ex.B, 8), I32),
         ExtraInput(LIVE_ROWS, "smem", (ex.B,), I32),
     ]
+
+
+def test_live_row_helpers_and_moe_log_dedup(
+    fake_ex: ExecSpec,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    mask = jnp.array([1, 1, 0, 0, 1, 1], jnp.int32)
+    ex_off = dataclasses.replace(fake_ex, B=6, T=2, R=1, live_rows=0)
+    ex_on = dataclasses.replace(ex_off, live_rows=1)
+
+    assert not live_on(SimpleNamespace(ex=ex_off, extra={LIVE_ROWS: mask}))
+    assert not live_on(SimpleNamespace(ex=ex_on, extra={}))
+
+    ctx = SimpleNamespace(ex=ex_on, extra={LIVE_ROWS: mask})
+    assert live_on(ctx)
+    assert [bool(row_live(ctx, b)) for b in range(6)] == [
+        True,
+        True,
+        False,
+        False,
+        True,
+        True,
+    ]
+    assert [bool(req_live(ctx, s)) for s in range(3)] == [True, False, True]
+
+    monkeypatch.setattr(live_rows, "_MOE_LOGGED", set())
+    with caplog.at_level(logging.INFO, logger=live_rows.logger.name):
+        log_moe_live(ex_on)
+        log_moe_live(ex_on)
+        log_moe_live(dataclasses.replace(ex_on, B=12, R=2))
+
+    assert len(caplog.records) == 2
+    assert "B=6 R=1" in caplog.records[0].getMessage()
+    assert "B=12 R=2" in caplog.records[1].getMessage()

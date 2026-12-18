@@ -65,7 +65,7 @@ def live_rows_from_qsl(qsl: Any, NS: int, T: int) -> Any:
 
 def live_on(ctx: Any) -> bool:
     """Whether this kernel takes the live-row mask."""
-    return bool(getattr(ctx.ex, "live_rows", 0)) and LIVE_ROWS in ctx.extra
+    return bool(ctx.ex.live_rows) and LIVE_ROWS in ctx.extra
 
 
 def row_live(ctx: Any, b: Any) -> Any:
