@@ -335,3 +335,162 @@ def test_local_padding_rows_without_attention_metadata_falls_back(monkeypatch):
         assert rows.tolist() == [False, False, True, True]
     finally:
         token_padding.set_padding_state(None)
+
+
+def _eplb_dropped_fill_rule(monkeypatch, masked: bool):
+    """Dynamic EPLB treating padded rows as masked (or not), and a spy on the
+    trace-time warning."""
+    warnings = []
+    monkeypatch.setattr(token_padding.expert_load, "padded_rows_masked", lambda: masked)
+    monkeypatch.setattr(
+        token_padding.logger, "warning_once", lambda msg, *args: warnings.append(args)
+    )
+    return warnings
+
+
+def _forward_context(monkeypatch, context):
+    monkeypatch.setattr(token_padding.envs, "TPU_MOE_SKIP_PADDED_TOKENS", True)
+    monkeypatch.setattr(token_padding, "is_forward_context_available", lambda: True)
+    monkeypatch.setattr(token_padding, "get_forward_context", lambda: context)
+
+
+def _unmarked_draft_context():
+    # A draft forward that marked no mask of its own: the target step's 32
+    # positions do not describe its 16 rows.
+    return _attn_context(
+        _stage_metadata([0, 4, 8, 8], torch.zeros(32, dtype=torch.int32))
+    )
+
+
+@pytest.mark.parametrize(
+    ("masked", "counted", "warns"),
+    [(True, True, True), (False, True, False), (True, False, False)],
+    ids=["fill_rule_dropped", "fill_rule_kept", "layer_not_counted"],
+)
+def test_counted_rows_without_a_mask_warn_only_when_the_fill_rule_is_dropped(
+    monkeypatch, masked, counted, warns
+):
+    token_padding.set_padding_state(None)
+    warnings = _eplb_dropped_fill_rule(monkeypatch, masked)
+    _forward_context(monkeypatch, _unmarked_draft_context())
+
+    assert token_padding.local_padding_rows(16, counted=counted) is None
+    assert warnings == ([("no mask describes its rows",)] if warns else [])
+
+
+@pytest.mark.parametrize(
+    ("context", "reason"),
+    [
+        (
+            SimpleNamespace(
+                additional_kwargs={"token_padding_mask": torch.tensor([False, True])}
+            ),
+            "its own mask has a different row count",
+        ),
+        # No attention metadata (a DBO ubatch past the list, for one) and no
+        # runner mask: nothing marks the padded rows.
+        (
+            SimpleNamespace(additional_kwargs={}, attn_metadata=None),
+            "no mask describes its rows",
+        ),
+    ],
+    ids=["own_mask_of_other_rows", "no_metadata"],
+)
+def test_every_unmasked_counted_forward_warns(monkeypatch, context, reason):
+    token_padding.set_padding_state(None)
+    warnings = _eplb_dropped_fill_rule(monkeypatch, True)
+    _forward_context(monkeypatch, context)
+
+    assert token_padding.local_padding_rows(3, counted=True) is None
+    assert warnings == [(reason,)]
+
+
+def test_masked_counted_forwards_do_not_warn(monkeypatch):
+    """A mask derived from the stage's metadata, and the runner's mask when
+    the metadata gives none, both cover the rows."""
+    warnings = _eplb_dropped_fill_rule(monkeypatch, True)
+    token_padding.set_padding_state(None)
+    _forward_context(
+        monkeypatch,
+        _attn_context(_stage_metadata([0, 3, 3, 3], torch.zeros(4, dtype=torch.int32))),
+    )
+    assert token_padding.local_padding_rows(4, counted=True).tolist() == [
+        False,
+        False,
+        False,
+        True,
+    ]
+
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(4, dtype=torch.bool))
+    provider.update(2, 4)
+    token_padding.set_padding_state(provider)
+    _forward_context(
+        monkeypatch, SimpleNamespace(additional_kwargs={}, attn_metadata=None)
+    )
+    try:
+        assert token_padding.local_padding_rows(4, counted=True).tolist() == [
+            False,
+            False,
+            True,
+            True,
+        ]
+    finally:
+        token_padding.set_padding_state(None)
+    assert warnings == []
+
+
+@pytest.mark.parametrize("has_accumulator", [False, True])
+def test_fused_moe_ep_counts_the_rows_of_a_layer_with_an_accumulator(
+    monkeypatch, has_accumulator
+):
+    """`fused_moe_ep` asks for the padding mask as counted exactly when the
+    layer hands it an expert-load accumulator, and masks the padded rows."""
+    from vllm_torchtpu.layers.adapter import fused_moe_ep
+
+    seen, logits_in = [], []
+
+    def spy(num_rows, *, counted=False):
+        seen.append((num_rows, counted))
+        return torch.tensor([False, True])
+
+    def op(hidden, w1, w2, s1, s2, router_logits, rank_buffer, *extra):
+        logits_in.append(router_logits)
+        return (hidden, extra[0] + 1) if extra else hidden
+
+    monkeypatch.setattr(fused_moe_ep.token_padding, "local_padding_rows", spy)
+    owner = SimpleNamespace(**{fused_moe_ep.FUSED_MOE_EP_OP_ATTR: op})
+    load = torch.zeros(4, dtype=torch.int32) if has_accumulator else None
+    hidden = torch.ones(2, 8)
+    out = fused_moe_ep.fused_moe_ep(
+        owner,
+        hidden,
+        torch.zeros(4, 8, 8),
+        torch.zeros(4, 8, 8),
+        torch.ones(4, 8),
+        torch.ones(4, 8),
+        torch.zeros(2, 4),
+        expert_load=load,
+    )
+
+    assert out is hidden
+    assert seen == [(2, has_accumulator)]
+    assert torch.isinf(logits_in[0][1]).all() and not torch.isinf(logits_in[0][0]).any()
+    if has_accumulator:
+        assert load.tolist() == [1, 1, 1, 1]
+
+
+def test_the_warning_compiles_with_a_dynamic_row_count(monkeypatch):
+    """vLLM traces with a symbolic token count; the warning must not break the
+    graph or fail to convert its arguments, and it fires during the trace."""
+    token_padding.set_padding_state(None)
+    warnings = _eplb_dropped_fill_rule(monkeypatch, True)
+    _forward_context(monkeypatch, _unmarked_draft_context())
+
+    def route(x):
+        rows = token_padding.local_padding_rows(x.shape[0], counted=True)
+        return x if rows is None else x.masked_fill(rows[:, None], 0)
+
+    torch._dynamo.reset()
+    compiled = torch.compile(route, backend="eager", fullgraph=True, dynamic=True)
+    assert compiled(torch.ones(16, 4)).sum().item() == 64
+    assert warnings == [("no mask describes its rows",)]

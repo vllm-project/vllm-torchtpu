@@ -1022,6 +1022,21 @@ def test_runner_says_padded_rows_reach_the_counts_when_they_are_not_masked(
     assert TPUModelRunner.padded_rows_reach_expert_load(_padding_runner()) is True
 
 
+@pytest.mark.parametrize(
+    ("enabled", "reach", "masked"),
+    [(True, False, True), (True, True, False), (False, False, False)],
+    ids=["fill-rule-dropped", "padded-rows-counted", "eplb-off"],
+)
+def test_runner_records_whether_padded_rows_are_masked_before_tracing(
+    monkeypatch, enabled, reach, masked
+):
+    monkeypatch.setattr(expert_load, "_PADDED_ROWS_MASKED", not masked)
+    monkeypatch.setattr(expert_load, "enabled", lambda: enabled)
+    runner = SimpleNamespace(padded_rows_reach_expert_load=lambda: reach)
+    TPUModelRunner._record_padded_rows_masked(runner)
+    assert expert_load.padded_rows_masked() is masked
+
+
 def _armed_moe_layer():
     """An MoE layer whose `FusedMoEMethodBase` quant method prebuild armed
     for the fused EP op."""
