@@ -928,20 +928,31 @@ class Inkling2DecoderLayer(nn.Module):
         gathered rows."""
         dtype = h.dtype
         norms = list(self.input_norms.values())
-        if self.attn_query is None:
-            inputs = [h] * len(norms)
-        else:
-            inputs = list(attn_res.block_attn_res(blocks, h, self.attn_query, self.eps))
-        if self.is_local:
-            inputs, norms = inputs * 3, norms * 3
         gates = self.message_gates
-        if messages is not None:
-            assert gates is not None
-            inputs = [
-                gates[kind](x, m)
-                for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
-            ]
-        xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
+        # The fused decode kernel takes a mix and its norms with no gate between.
+        fused = messages is None and attn_res.kernel_applies(h)
+        if fused and self.attn_query is not None:
+            weights = [norm.weight for norm in norms]
+            xs = attn_res.attn_res_norm_kernel(
+                blocks, [h], self.attn_query, weights, self.eps
+            )
+            xq, xk, xv = xs * 3 if self.is_local else xs
+        else:
+            if self.attn_query is None:
+                inputs = [h] * len(norms)
+            else:
+                inputs = list(
+                    attn_res.block_attn_res(blocks, h, self.attn_query, self.eps)
+                )
+            if self.is_local:
+                inputs, norms = inputs * 3, norms * 3
+            if messages is not None:
+                assert gates is not None
+                inputs = [
+                    gates[kind](x, m)
+                    for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
+                ]
+            xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
         if self.is_local:
             tau = None
         chain = None
@@ -962,14 +973,21 @@ class Inkling2DecoderLayer(nn.Module):
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
-            partial = a.float()
+            last, partial = [a], a.float()
         else:
-            partial = h.float() + a.float()
-        (mlp_in,) = attn_res.block_attn_res(blocks, partial, self.mlp_query, self.eps)
-        if messages is not None:
-            assert gates is not None
-            mlp_in = gates["mlp"](mlp_in, messages[3])
-        mlp_in = self.mlp_norm(mlp_in, dtype)
+            last, partial = [h, a], h.float() + a.float()
+        if fused:
+            (mlp_in,) = attn_res.attn_res_norm_kernel(
+                blocks, last, self.mlp_query, [self.mlp_norm.weight], self.eps
+            )
+        else:
+            (mlp_in,) = attn_res.block_attn_res(
+                blocks, partial, self.mlp_query, self.eps
+            )
+            if messages is not None:
+                assert gates is not None
+                mlp_in = gates["mlp"](mlp_in, messages[3])
+            mlp_in = self.mlp_norm(mlp_in, dtype)
         if shard is None:
             out = tensor_model_parallel_all_reduce(self.mlp(mlp_in))
             out, _ = caches.conv_state.conv_chained(
@@ -1142,8 +1160,13 @@ class Inkling2LoopModel(nn.Module):
             if layers[i].is_block_boundary:
                 blocks = [*blocks, h]
             h = out
-        (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)
-        final = self.norm(final, h.dtype)
+        if attn_res.kernel_applies(h):
+            (final,) = attn_res.attn_res_norm_kernel(
+                blocks, [h], self.output_query, [self.norm.weight], self.eps
+            )
+        else:
+            (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)
+            final = self.norm(final, h.dtype)
         return final if shard is None else shard.gather(final)
 
 

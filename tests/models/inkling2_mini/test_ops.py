@@ -30,7 +30,11 @@ from torch._subclasses.fake_tensor import FakeTensorMode
 from tests.models.inkling2_mini import reference
 from tests.models.inkling2_mini.attention_reference import segment_loop_attention
 from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
-from vllm_torchtpu.models.inkling2_mini.kernels import rel_sink_attention, short_conv
+from vllm_torchtpu.models.inkling2_mini.kernels import (
+    attn_res_norm,
+    rel_sink_attention,
+    short_conv,
+)
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 
 _HEAD_DIM = 128
@@ -949,6 +953,84 @@ def test_block_attn_res(num_queries: int, num_blocks: int) -> None:
         np.testing.assert_allclose(out.numpy(), exp, atol=1e-5, rtol=1e-5)
 
 
+def _attn_res_norm_inputs(rows, num_blocks, num_queries, num_last, hidden=4608):
+    """Sources whose RMS grows with depth, as the residual stream's does."""
+    rng = np.random.default_rng(100 * num_blocks + 10 * num_queries + num_last)
+    scales = np.geomspace(1.0, 30.0, num_blocks + num_last)
+    sources = [_bf16(rng, (rows, hidden), s) for s in scales]
+    queries = jnp.asarray(
+        rng.standard_normal((num_queries, hidden)) * 0.05, jnp.float32
+    )
+    num_outputs = 3 if num_queries == 3 else 1
+    weights = [_bf16(rng, (hidden,), 0.2) + 1 for _ in range(num_outputs)]
+    return sources[:num_blocks], sources[num_blocks:], queries, weights
+
+
+def _attn_res_norm_reference(blocks, last, queries, weights, eps=1e-6):
+    """float64 ``rms_norm(block_attn_res(...), w)`` per weight."""
+    sources = [_f64(b) for b in blocks] + [sum(_f64(x) for x in last)]
+    mixes = reference.block_attn_res(sources, np.asarray(queries), eps)
+    outs = []
+    for o, w in enumerate(weights):
+        x = mixes[o if len(mixes) > 1 else 0]
+        outs.append(x / np.sqrt((x**2).mean(-1, keepdims=True) + eps) * _f64(w))
+    return outs
+
+
+def _assert_bf16_close(got: jax.Array, want: np.ndarray) -> None:
+    # bf16 outputs: a reduction order other than the reference's may move a
+    # value across one rounding boundary.
+    np.testing.assert_allclose(_f64(got), want, rtol=2**-8, atol=1e-5)
+
+
+@pytest.mark.parametrize("rows,hidden", [(16, 4608), (32, 4608), (16, 384)], ids=str)
+@pytest.mark.parametrize("num_blocks", [0, 1, 4, 8])
+@pytest.mark.parametrize(
+    "num_queries,num_last", [(1, 1), (3, 1), (1, 2)], ids=["local", "global", "moe"]
+)
+def test_attn_res_norm_kernel(
+    rows: int, hidden: int, num_blocks: int, num_queries: int, num_last: int
+) -> None:
+    """The fused decode kernel (interpreted) against the float64 mix and norm,
+    for a local, a global and an MoE layer input."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(
+        rows, num_blocks, num_queries, num_last, hidden
+    )
+    outs = attn_res_norm.attn_res_norm(
+        blocks, last, queries, weights, eps=1e-6, interpret=True
+    )
+    want = _attn_res_norm_reference(blocks, last, queries, weights)
+    assert len(outs) == len(weights)
+    for out, exp in zip(outs, want, strict=True):
+        assert out.dtype == jnp.bfloat16 and out.shape == (rows, hidden)
+        _assert_bf16_close(out, exp)
+
+
+@pytest.mark.parametrize(
+    "fault", ["drop_last_term", "drop_block", "unit_norm_weight", "swap_queries"]
+)
+def test_attn_res_norm_kernel_tolerance_catches_faults(fault: str) -> None:
+    """The tolerance of ``test_attn_res_norm_kernel`` rejects a kernel fed the
+    wrong operands."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(32, 4, 3, 1)
+    if fault == "drop_last_term":
+        blocks, last, queries, weights = _attn_res_norm_inputs(32, 4, 1, 2)
+    want = _attn_res_norm_reference(blocks, last, queries, weights)
+    if fault == "drop_last_term":
+        last = last[:1]
+    elif fault == "drop_block":
+        blocks = blocks[1:]
+    elif fault == "unit_norm_weight":
+        weights = [jnp.ones_like(w) for w in weights]
+    else:
+        queries = queries[::-1]
+    outs = attn_res_norm.attn_res_norm(
+        blocks, last, queries, weights, eps=1e-6, interpret=True
+    )
+    with pytest.raises(AssertionError):
+        _assert_bf16_close(outs[0], want[0])
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 
@@ -1027,3 +1109,10 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
         )  # fmt: skip
         assert y.shape == shard.shape
         assert y.dtype == shard.dtype
+
+        h = torch.empty(32, 4608, dtype=torch.bfloat16)
+        norm_weight = torch.empty(4608, dtype=torch.bfloat16)
+        outs = attn_res.attn_res_norm_kernel(
+            [h, h], [h, h], torch.empty(3, 4608), [norm_weight] * 3, 1e-6
+        )
+        assert [(o.shape, o.dtype) for o in outs] == [(h.shape, h.dtype)] * 3

@@ -1,0 +1,214 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Decode-sized Inkling2 block attention residual and the RMSNorm after it.
+
+Per row (fp32 throughout, as ``ops/attn_res.py:block_attn_res`` and
+``model.py:rms_norm``), with sources ``s`` and queries ``q``:
+
+    r_s   = rsqrt(mean(src_s^2) + eps)
+    x_q   = sum_s softmax_s(q . src_s * r_s / sqrt(H)) * r_s * src_s
+    out_o = bf16(x_q * rsqrt(mean(x_q^2) + eps) * w_o)
+
+One grid-less call holds every row of a decode step, for all of a layer
+input's queries and norms: each bf16 source is read once for its sum of
+squares and query dots (its fp32 copy stays in VMEM for the weighted sum), and
+the mix is normed in VMEM. Row sums accumulate in 128-lane partials and fold
+across lanes once per source.
+"""
+
+from __future__ import annotations
+
+import functools
+from collections.abc import Sequence
+
+import jax
+import jax.numpy as jnp
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
+
+_LANES = 128
+# Rows per group: one packed bf16 sublane tile. Rows are independent, so each
+# group runs the whole computation and its per-row scalars stay in 2 vregs.
+_GROUP_ROWS = 16
+# Lanes per column chunk: up to 8 fp32 vregs of a 16-row group.
+_MAX_CHUNK_LANES = 512
+
+
+def supports(num_rows: int, hidden: int) -> bool:
+    """Whether the kernel takes ``[num_rows, hidden]`` sources."""
+    return num_rows % _GROUP_ROWS == 0 and hidden % _LANES == 0
+
+
+def _chunk_lanes(hidden: int) -> int:
+    lanes = _MAX_CHUNK_LANES
+    while hidden % lanes:
+        lanes //= 2
+    return lanes
+
+
+def _fold(x: jax.Array) -> jax.Array:
+    """``[R, k * 128] -> [R, 128]``: the sum of the 128-lane slices."""
+    out = x[:, :_LANES]
+    for k in range(1, x.shape[1] // _LANES):
+        out = out + x[:, k * _LANES : (k + 1) * _LANES]
+    return out
+
+
+def _kernel(
+    *refs,
+    num_blocks: int,
+    num_last: int,
+    num_queries: int,
+    num_outputs: int,
+    eps: float,
+):
+    refs = list(refs)
+
+    def take(n):
+        taken = refs[:n]
+        del refs[:n]
+        return taken
+
+    block_refs = take(num_blocks)
+    last_refs = take(num_last)
+    (q_ref,) = take(1)
+    w_refs = take(num_outputs)
+    out_refs = take(num_outputs)
+    (f32_ref,) = take(1)  # [num_sources, G, H]: the group's sources in fp32
+    (x_ref,) = take(1)  # [G, H]: one query's mix
+    assert not refs
+
+    num_rows, hidden = out_refs[0].shape
+    num_sources = num_blocks + 1
+    lanes = _chunk_lanes(hidden)
+    chunks = [slice(c, c + lanes) for c in range(0, hidden, lanes)]
+
+    def row_sum(acc):
+        return jnp.sum(acc, axis=-1, keepdims=True)
+
+    def group(rows):
+        def load(s, cols):
+            if s < num_blocks:
+                return block_refs[s][rows, cols].astype(jnp.float32)
+            v = last_refs[0][rows, cols].astype(jnp.float32)
+            for r in last_refs[1:]:
+                v = v + r[rows, cols].astype(jnp.float32)
+            return v
+
+        # Pass 1: per source, the sum of squares and every query's dot; the
+        # fp32 values are kept for pass 2.
+        inv_rms, logits = [], []
+        for s in range(num_sources):
+            sq = jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)
+            dots = [jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)] * num_queries
+            for cols in chunks:
+                v = load(s, cols)
+                f32_ref[s, :, cols] = v
+                sq = sq + _fold(v * v)
+                for q in range(num_queries):
+                    dots[q] = dots[q] + _fold(v * q_ref[q : q + 1, cols])
+            r = jax.lax.rsqrt(row_sum(sq) / hidden + eps)
+            inv_rms.append(r)
+            logits.append([row_sum(d) * (r * hidden**-0.5) for d in dots])
+
+        for q in range(num_queries):
+            # Softmax over the sources, folded with each source's inverse RMS.
+            col = [logits[s][q] for s in range(num_sources)]
+            top = functools.reduce(jnp.maximum, col)
+            exps = [jnp.exp(c - top) for c in col]
+            denom = functools.reduce(jnp.add, exps)
+            weights = [e / denom * r for e, r in zip(exps, inv_rms, strict=True)]
+
+            # Pass 2: the weighted sum, then the RMSNorm of each output of it.
+            sq = jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)
+            for cols in chunks:
+                x = weights[0] * f32_ref[0, :, cols]
+                for s in range(1, num_sources):
+                    x = x + weights[s] * f32_ref[s, :, cols]
+                x_ref[:, cols] = x
+                sq = sq + _fold(x * x)
+            r = jax.lax.rsqrt(row_sum(sq) / hidden + eps)
+            for o in range(num_outputs) if num_queries == 1 else [q]:
+                for cols in chunks:
+                    w = w_refs[o][cols].astype(jnp.float32).reshape(1, -1)
+                    out_refs[o][rows, cols] = (x_ref[:, cols] * r * w).astype(
+                        out_refs[o].dtype
+                    )
+
+    for g in range(num_rows // _GROUP_ROWS):
+        group(slice(g * _GROUP_ROWS, (g + 1) * _GROUP_ROWS))
+
+
+def attn_res_norm(
+    blocks: Sequence[jax.Array],
+    last: Sequence[jax.Array],
+    queries: jax.Array,
+    norm_weights: Sequence[jax.Array],
+    *,
+    eps: float,
+    interpret: bool = False,
+) -> list[jax.Array]:
+    """``rms_norm(block_attn_res(blocks, sum(last), queries), w)``, one
+    ``[T, H]`` per norm weight, in ``last[0]``'s dtype.
+
+    Every operand is a VMEM block of the whole array: XLA stages the block
+    states and parameters ahead of the call, behind the ops before it.
+
+    Args:
+      blocks: the block states, each ``[T, H]``.
+      last: one or two ``[T, H]`` summed in fp32 into the last source.
+      queries: fp32 ``[num_queries, H]``; output ``o`` normalizes mix ``o``
+        (or mix 0 when there is one query).
+      norm_weights: the ``[H]`` RMSNorm weight of each output.
+    """
+    rows, hidden = last[0].shape
+    num_queries = queries.shape[0]
+    num_outputs = len(norm_weights)
+    if num_queries not in (1, num_outputs):
+        raise ValueError(f"{num_queries} queries for {num_outputs} outputs.")
+    if len(last) not in (1, 2) or not supports(rows, hidden):
+        raise ValueError(f"{len(last)} last terms of shape {last[0].shape}.")
+    num_blocks = len(blocks)
+    kernel = functools.partial(
+        _kernel,
+        num_blocks=num_blocks,
+        num_last=len(last),
+        num_queries=num_queries,
+        num_outputs=num_outputs,
+        eps=eps,
+    )
+    elements = rows * hidden
+    # For XLA's scheduler, which overlaps the operands' staging with the ops
+    # before the call.
+    num_sources = num_blocks + 1
+    cost = pl.CostEstimate(
+        # Per source: squares and query dots, then each query's weighted sum;
+        # per output: its sum of squares and the scaling.
+        flops=2 * elements * (num_sources * (1 + 2 * num_queries) + 2 * num_outputs),
+        transcendentals=rows * (num_sources * (num_queries + 1) + num_queries),
+        bytes_accessed=2 * elements * (num_blocks + len(last) + num_outputs),
+    )
+    return list(
+        pl.pallas_call(
+            kernel,
+            out_shape=[jax.ShapeDtypeStruct((rows, hidden), last[0].dtype)]
+            * num_outputs,
+            scratch_shapes=[
+                pltpu.VMEM((num_blocks + 1, _GROUP_ROWS, hidden), jnp.float32),
+                pltpu.VMEM((_GROUP_ROWS, hidden), jnp.float32),
+            ],
+            cost_estimate=cost,
+            interpret=interpret,
+        )(*blocks, *last, queries, *norm_weights)
+    )

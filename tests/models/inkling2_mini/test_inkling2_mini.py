@@ -59,7 +59,8 @@ from vllm_torchtpu.models.inkling2_mini.hf_config import (
     Inkling2LoopMMConfig,
     Inkling2LoopTextConfig,
 )
-from vllm_torchtpu.models.inkling2_mini.ops import attention, sconv
+from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_norm
+from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tpu_info import get_chip_version
 
@@ -1136,6 +1137,49 @@ def test_chunked_prefill_and_decode_carry_every_visits_caches(tiny_model):
     cos = _visit_cosines(stepped.visit_outputs, one_step.visit_outputs)
     # Same model and numerics, only chunked: no chaos to amplify.
     assert cos.min() > 0.999, cos
+
+
+def _host_attn_res_norm(blocks, last, queries, norm_weights, eps):
+    """``attn_res.attn_res_norm_kernel`` on the host: the kernel interpreted,
+    its rows padded (with zeros) to whole 16-row groups."""
+    rows = last[0].shape[0]
+
+    def padded(t: torch.Tensor) -> jax.Array:
+        return jnp.pad(_to_jax(t), ((0, -rows % 16), (0, 0)))
+
+    outs = attn_res_norm.attn_res_norm(
+        [padded(b) for b in blocks],
+        [padded(x) for x in last],
+        _to_jax(queries),
+        [_to_jax(w) for w in norm_weights],
+        eps=eps,
+        interpret=True,
+    )
+    return [_to_torch(o[:rows], last[0].dtype) for o in outs]
+
+
+def test_decode_kernel_layer_inputs_match_the_torch_path(tiny_model, monkeypatch):
+    """The decode kernel (interpreted) on every ungated mix -- each layer and
+    MoE input and the final mix, prefill and decode steps alike -- matches
+    transformers and the torch path it replaces."""
+    _, reference, run = tiny_model
+    steps = ([24], [11, 6, 1, 1, 1, 1, 1, 1, 1])
+    torch_path = [run(chunks) for chunks in steps]
+    calls: list[int] = []
+
+    def kernel(*args):
+        calls.append(len(args[0]))
+        return _host_attn_res_norm(*args)
+
+    monkeypatch.setattr(attn_res, "kernel_applies", lambda x: True)
+    monkeypatch.setattr(attn_res, "attn_res_norm_kernel", kernel)
+    for chunks, expected in zip(steps, torch_path, strict=True):
+        calls.clear()
+        fused = run(chunks)
+        assert calls, "no mix ran the kernel"
+        _assert_matches_transformers(reference, fused)
+        cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
+        assert cos[:_TIGHT_VISITS].min() > 0.999, cos
 
 
 def test_messages_reach_the_output(tiny_model):

@@ -15,14 +15,24 @@
 
 Each query mixes the unweighted-RMS-normalized sources (the block states and
 the partial block) with softmax weights of ``query . normed / sqrt(hidden)``
-over the sources, in fp32. Plain torch, traced into the model graph.
+over the sources, in fp32. ``block_attn_res`` is plain torch, traced into the
+model graph; ``attn_res_norm_kernel`` runs a decode-sized mix and the RMSNorm
+after it as one Pallas kernel (``kernels/attn_res_norm.py``).
 """
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
+import jax
 import torch
+from torch.tpu import pallas
+
+from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_norm
+
+# Mixes of at most this many rows (the decode buckets) run the kernel.
+KERNEL_MAX_ROWS = 32
 
 
 def block_attn_res(
@@ -58,3 +68,51 @@ def block_attn_res(
     for i in range(1, len(sources)):
         out = out + weights[..., i : i + 1] * sources[i].unsqueeze(1)
     return tuple(out.unbind(1))
+
+
+def kernel_applies(x: torch.Tensor) -> bool:
+    """Whether a mix whose sources are shaped like ``x`` runs the kernel;
+    decided from the static shape, so every rank decides alike."""
+    rows, hidden = x.shape
+    return (
+        x.device.type == "tpu"
+        and shape_variants.can_branch_on_token_count()
+        and rows <= KERNEL_MAX_ROWS
+        and attn_res_norm.supports(rows, hidden)
+    )
+
+
+def attn_res_norm_kernel(
+    blocks: Sequence[torch.Tensor],
+    last: Sequence[torch.Tensor],
+    queries: torch.Tensor,
+    norm_weights: Sequence[torch.Tensor],
+    eps: float,
+) -> list[torch.Tensor]:
+    """``rms_norm(block_attn_res(blocks, sum(last), queries), w)`` per norm
+    weight, in ``last[0]``'s dtype; ``last`` (one or two tensors) is summed in
+    fp32 into the last source, and output ``o`` normalizes mix ``o`` (mix 0
+    with one query)."""
+    return _attn_res_norm_op(list(blocks), list(last), queries, list(norm_weights), eps)
+
+
+@pallas.jax_op("pallas::inkling2_mini_attn_res_norm")
+def _attn_res_norm_op(
+    blocks: Sequence[jax.Array],
+    last: Sequence[jax.Array],
+    queries: jax.Array,
+    norm_weights: Sequence[jax.Array],
+    eps: float,
+) -> list[jax.Array]:
+    return attn_res_norm.attn_res_norm(blocks, last, queries, norm_weights, eps=eps)
+
+
+@_attn_res_norm_op.register_fake
+def _(
+    blocks: Sequence[torch.Tensor],
+    last: Sequence[torch.Tensor],
+    queries: torch.Tensor,
+    norm_weights: Sequence[torch.Tensor],
+    eps: float,
+) -> list[torch.Tensor]:
+    return [torch.empty_like(last[0]) for _ in norm_weights]
