@@ -14,39 +14,35 @@
 """EP-sharded weight filtering for the Run:AI streamer and DefaultModelLoader.
 
 vLLM's ``--enable-ep-weight-filter`` skips non-local expert tensors during
-loading, but only in ``DefaultModelLoader`` (local files) and only for
-tensor names ending in ``.weight``. Neither restriction works for TPU MoE
-serving from object storage:
+loading, but only in ``DefaultModelLoader`` (local files) and without
+per-expert weight scales. Neither restriction works for TPU MoE serving
+from object storage:
 
 - ``RunaiModelStreamerLoader`` (the only ``gs://`` weight path) streams the
   FULL checkpoint into anonymous host memory on every rank. For a 1.5 TB
   MoE checkpoint at 8 ranks/host this exceeds host RAM long before the
   load finishes (Ray OOM kill at 95% of a 944 GB host).
-- Compressed-tensors MXFP4 checkpoints name their expert weights
-  ``.weight_packed`` / ``.weight_scale``, which the upstream filter never
-  matches.
+- Quantized MoE checkpoints store per-expert weight scales under suffixes
+  in ``_EXPERT_WEIGHT_SUFFIXES`` that the upstream filter does not match.
 
 The Run:AI patch below teaches the Run:AI path to build its fetch plan from
 the safetensors headers and REQUEST ONLY the byte ranges of tensors this
 rank keeps: dense weights, plus the packed weights AND scales of its own
 experts. Skipped tensors are never fetched from storage at all.
 
-The DefaultModelLoader patch below fixes the matching gap in vLLM 0.27.0's
-local-files path: ``should_skip_weight`` only matches names ending in
-``.weight``, so for quantized MoE checkpoints it keeps every expert's
-packed/scale tensors (such as ``.weight_packed``, ``.weight_scale``,
-``.weight_scale_inv``, ``.weight_scale_2``, and ``.scale``). The patch
-replaces the predicate with one whose suffix allowlist
-(``_EXPERT_WEIGHT_SUFFIXES``) covers all of those per-expert suffixes.
+The DefaultModelLoader patch below widens upstream ``should_skip_weight``
+in the local-files path to match ``_EXPERT_WEIGHT_SUFFIXES``, so quantized
+MoE checkpoints skip non-local experts' packed weights and per-expert
+weight scales before reading them.
 
 Divergence from upstream noted: upstream deliberately keeps every expert's
 scale tensors because some GPU backends reduce a global activation-scale
 max across experts. The TPU compressed-tensors MoE methods consume scales
 strictly per local expert (see ``compressed_tensors_moe/utils.py``), and at
 896 experts the scales alone are ~85 GB per rank, so they are filtered
-here like the packed weights. Per-expert activation ``.input_scale``
-tensors (ModelOpt NVFP4, needed globally by FlashInfer backends) are not
-in the allowlist and stay unfiltered.
+here like the packed weights. Per-expert activation scales (``.input_scale``
+and ``.input_global_scale``, needed globally by FlashInfer backends) are not
+in ``_EXPERT_WEIGHT_SUFFIXES`` and stay unfiltered.
 """
 
 import functools
@@ -157,20 +153,17 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
     )
 
 
-# Suffixes of per-expert tensors that are safe to skip for non-local
-# experts. Anything else (dense, shared experts, gate, norms, and NVFP4
-# ``.input_scale`` scalars needed for global activation-scale reductions) is
-# fetched by every rank. ``.scale`` is DeepSeek-V4's per-expert block scale
-# (``ffn.experts.<e>.w1.scale``), 47 GiB across all 384 experts;
-# ``.weight_scale_inv`` is block-scaled FP8's per-expert inverse scale; and
-# ``.weight_scale_2`` is ModelOpt NVFP4's per-expert global weight scale.
+# Per-expert weight and weight-scale suffixes safe to skip for non-local
+# experts. Dense/shared tensors and activation scales (``.input_scale``,
+# ``.input_global_scale``) remain unfiltered on every rank.
 _EXPERT_WEIGHT_SUFFIXES = (
     ".weight",
     ".weight_packed",
     ".weight_scale",
-    ".weight_scale_inv",
-    ".weight_scale_2",
-    ".scale",
+    ".weight_scale_inv",  # block-scaled FP8 inverse scale
+    ".weight_scale_2",  # ModelOpt NVFP4 global weight scale
+    ".weight_global_scale",  # compressed-tensors NVFP4 global weight scale
+    ".scale",  # DeepSeek-V4 per-expert MXFP4 block scale
 )
 
 # Set to ``source.is_unused_weight`` while ``DefaultModelLoader._get_weights_iterator``
@@ -204,11 +197,10 @@ def _should_skip_weight_tpu(
     """Drop-in replacement for vLLM's ``should_skip_weight``.
 
     Same contract as upstream (``local_expert_ids=None`` means no
-    filtering), but the suffix allowlist (``_EXPERT_WEIGHT_SUFFIXES``) also
-    covers ``.weight_packed``, ``.weight_scale``, ``.weight_scale_inv``,
-    ``.weight_scale_2``, and ``.scale``, so non-local experts are skipped
-    before their bytes are read. Also skips weights marked unused by the
-    loading model's ``is_unused_checkpoint_weight``.
+    filtering), widened to ``_EXPERT_WEIGHT_SUFFIXES`` so non-local
+    experts' weights and weight scales are skipped before their bytes are
+    read. Also skips weights marked unused by the loading model's
+    ``is_unused_checkpoint_weight``.
     """
     if _unused_weight_predicate is not None and _unused_weight_predicate(weight_name):
         # Unused by the loading model (e.g. MTP draft). Used tensors still
@@ -749,11 +741,9 @@ def patch_runai_sharded_expert_streaming() -> None:
 def patch_default_loader_ep_weight_filter() -> None:
     """Widen ``DefaultModelLoader``'s EP weight filter to ``_EXPERT_WEIGHT_SUFFIXES``.
 
-    vLLM 0.27.0's ``should_skip_weight`` only skips names ending in
-    ``.weight``; quantized MoE checkpoints store per-expert packed weights
-    and scales under ``.weight_packed``, ``.weight_scale``,
-    ``.weight_scale_inv``, ``.weight_scale_2``, or ``.scale``, so the stock
-    filter reads every expert's tensors on every rank. ``weight_utils``
+    Upstream ``should_skip_weight`` does not cover per-expert weight scales
+    listed in ``_EXPERT_WEIGHT_SUFFIXES``, so quantized MoE checkpoints would
+    otherwise read every expert's scale tensors on every rank. ``weight_utils``
     imports the predicate by value, so both module references are replaced.
     Inert when the EP weight filter is off: ``safetensors_weights_iterator``
     then passes ``local_expert_ids=None`` and the predicate keeps everything.
