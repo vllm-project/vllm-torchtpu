@@ -260,6 +260,18 @@ def _compact_active(active):
     return compact[..., :size]
 
 
+def _selection_words_split(blocks, lengths, *, ratio, groups):
+    """Return (word, bit) for ``blocks`` and (tail_word, tail_bit) for ``lengths``."""
+    valid_blk = (blocks >= 0) & (blocks < groups)
+    word = jnp.where(valid_blk, blocks // 32, -1)
+    bit = jnp.where(valid_blk, jnp.int32(1) << (blocks % 32), 0)
+    tail = lengths // ratio
+    valid_tail = (lengths > 0) & (lengths % ratio != 0) & (tail < groups)
+    tail_word = jnp.where(valid_tail, tail // 32, -1)
+    tail_bit = jnp.where(valid_tail, jnp.int32(1) << (tail % 32), 0)
+    return word, bit, tail_word, tail_bit
+
+
 def _selection_words(blocks, lengths, *, ratio, groups):
     """Per-selection mask word index and bit; invalid entries get -1 and 0.
 
@@ -339,7 +351,17 @@ def _bitset_kernel(first_ref, end_ref, word_ref, bit_ref, out_ref):
 
 
 def _ranged_bitset_kernel(
-    first_ref, end_ref, lo_ref, hi_ref, word_ref, bit_ref, out_ref, *, groups
+    first_ref,
+    end_ref,
+    lo_ref,
+    hi_ref,
+    word_ref,
+    bit_ref,
+    tail_word_ref,
+    tail_bit_ref,
+    out_ref,
+    *,
+    groups,
 ):
     """``_bitset_kernel`` visiting, per eight-word group, only the selection
     chunks ``[lo, hi)`` that can hold one of its words (``_chunk_ranges``).
@@ -352,6 +374,8 @@ def _ranged_bitset_kernel(
     width = word_ref.shape[2]
     out_ref[...] = jnp.zeros(out_ref.shape, jnp.int32)
     sublane = lax.broadcasted_iota(jnp.int32, (8, width), 0)
+    t_word = tail_word_ref[0, :, :]
+    t_bit = tail_bit_ref[0, :, :]
 
     def group(index, _):
         base = index * 8
@@ -369,7 +393,7 @@ def _ranged_bitset_kernel(
             lo_ref[entry],
             hi_ref[entry],
             accumulate,
-            tuple(jnp.zeros((8, width), jnp.int32) for _ in range(8)),
+            tuple(jnp.where(t_word == base + k, t_bit, 0) for k in range(8)),
         )
         slab = jnp.zeros((8, width), jnp.int32)
         for k, acc in enumerate(accs):
@@ -453,12 +477,24 @@ def _selection_bitset(
     """
     tokens = blocks.shape[0]
     nblocks = tokens // query_block
-    word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
+    if ranged is None:
+        ranged = envs.VLLM_TPU_QSA_PREFILL_BITSET_RANGED
+    groups_per_block = words // 8
+    use_ranged = (
+        ranged
+        and words % 8 == 0
+        and (2 * nblocks * groups_per_block * 4 <= RANGED_BITSET_SMEM_BYTES)
+    )
+    if use_ranged:
+        word, bit, tail_w, tail_b = _selection_words_split(
+            blocks, lengths, ratio=ratio, groups=groups
+        )
+    else:
+        word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
+        tail_w = tail_b = None
     if owned is not None:
         rank, world, per_tile, live_words = owned
         if shift_owned and _power_of_two(per_tile) and _power_of_two(world):
-            # Valid words are >= 0, where // and % by powers of two are shifts
-            # and masks; invalid words (-1) are dropped by ``word >= 0``.
             tile_bits = per_tile.bit_length() - 1
             pair_bits = (per_tile * world).bit_length() - 1
             local = ((word >> pair_bits) << tile_bits) | (word & (per_tile - 1))
@@ -469,10 +505,24 @@ def _selection_bitset(
         keep = (word >= 0) & (owner == rank) & (local < live_words)
         word = jnp.where(keep, local, -1)
         bit = jnp.where(keep, bit, 0)
+        if tail_w is not None:
+            if shift_owned and _power_of_two(per_tile) and _power_of_two(world):
+                t_local = ((tail_w >> pair_bits) << tile_bits) | (
+                    tail_w & (per_tile - 1)
+                )
+                t_owner = (tail_w >> tile_bits) & (world - 1)
+            else:
+                t_local = (tail_w // (per_tile * world)) * per_tile + tail_w % per_tile
+                t_owner = (tail_w // per_tile) % world
+            t_keep = (tail_w >= 0) & (t_owner == rank) & (t_local < live_words)
+            tail_w = jnp.where(t_keep, t_local, -1)
+            tail_b = jnp.where(t_keep, tail_b, 0)
     rows = (word.shape[1] + 7) // 8 * 8
 
     def layout(array, fill):
         array = array.reshape(nblocks, query_block, -1).transpose(0, 2, 1)
+        if rows == array.shape[1] and width == query_block:
+            return array
         return jnp.pad(
             array,
             ((0, 0), (0, rows - array.shape[1]), (0, width - query_block)),
@@ -482,16 +532,15 @@ def _selection_bitset(
     per_block = word.reshape(nblocks, -1)
     lowest = jnp.min(jnp.where(per_block >= 0, per_block, words), axis=1)
     highest = jnp.max(per_block, axis=1)
+    if tail_w is not None:
+        t_block = tail_w.reshape(nblocks, query_block)
+        lowest = jnp.minimum(
+            lowest, jnp.min(jnp.where(t_block >= 0, t_block, words), axis=1)
+        )
+        highest = jnp.maximum(highest, jnp.max(t_block, axis=1))
     first = lowest // 8
     end = jnp.where(highest >= 0, highest // 8 + 1, 0)
-    if ranged is None:
-        ranged = envs.VLLM_TPU_QSA_PREFILL_BITSET_RANGED
-    groups_per_block = words // 8
-    if (
-        ranged
-        and words % 8 == 0
-        and (2 * nblocks * groups_per_block * 4 <= RANGED_BITSET_SMEM_BYTES)
-    ):
+    if use_ranged:
         logger.info_once(
             "QSA prefill selection bitset: ranged kernel on "
             "(VLLM_TPU_QSA_PREFILL_BITSET_RANGED, %d words, %d selection rows)",
@@ -499,6 +548,16 @@ def _selection_bitset(
             rows,
         )
         word_layout, bit_layout = layout(word, -1), layout(bit, 0)
+        t_w_layout = jnp.pad(
+            tail_w.reshape(nblocks, 1, query_block),
+            ((0, 0), (0, 7), (0, width - query_block)),
+            constant_values=-1,
+        )
+        t_b_layout = jnp.pad(
+            tail_b.reshape(nblocks, 1, query_block),
+            ((0, 0), (0, 7), (0, width - query_block)),
+            constant_values=0,
+        )
         lo, hi = _chunk_ranges(word_layout, groups_per_block)
         return pl.pallas_call(
             functools.partial(_ranged_bitset_kernel, groups=groups_per_block),
@@ -508,6 +567,8 @@ def _selection_bitset(
                 in_specs=[
                     pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
                     pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
+                    pl.BlockSpec((1, 8, width), lambda b, *_: (b, 0, 0)),
+                    pl.BlockSpec((1, 8, width), lambda b, *_: (b, 0, 0)),
                 ],
                 out_specs=pl.BlockSpec((1, words, width), lambda b, *_: (b, 0, 0)),
             ),
@@ -515,7 +576,7 @@ def _selection_bitset(
             out_shape=jax.ShapeDtypeStruct((nblocks, words, width), jnp.int32),
             interpret=interpret,
             name="qsa_prefill_selection_bitset_ranged",
-        )(first, end, lo, hi, word_layout, bit_layout)
+        )(first, end, lo, hi, word_layout, bit_layout, t_w_layout, t_b_layout)
     return pl.pallas_call(
         _bitset_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2421,14 +2482,18 @@ def block_sparse_gqa_attention(
         )
         stab = bound_stabilizer(query, k_scale=k_scale, bound=bound)
         live_rows = (lengths > 0)[:, None]
-        if dcp is not None:
-            group = jnp.where(blocks >= 0, blocks, 0)
-            visible = (blocks >= 0) & (
-                (group * ratio // cache.shape[1]) % dcp[1] == dcp[0][0]
-            )
-        else:
-            visible = blocks >= 0
-        has_key = live_rows & jnp.any(visible, axis=1)[:, None]
+        def _compute_lost():
+            if dcp is not None:
+                group = jnp.where(blocks >= 0, blocks, 0)
+                visible = (blocks >= 0) & (
+                    (group * ratio // cache.shape[1]) % dcp[1] == dcp[0][0]
+                )
+            else:
+                visible = blocks >= 0
+            has_key = live_rows & jnp.any(visible, axis=1)[:, None]
+            return jnp.any(has_key & jnp.isneginf(lse))
+
+        has_neginf_lse = jnp.any(live_rows & jnp.isneginf(lse))
         # A row runs with stabilizer stab or 0 (BOUND_STAB_ZERO_LIMIT): the
         # low guard takes the larger.
         low = (
@@ -2436,14 +2501,14 @@ def block_sparse_gqa_attention(
             & jnp.isfinite(lse)
             & (lse - jnp.maximum(stab, 0) < BOUND_STAB_GUARD)
         )
-        lost = has_key & jnp.isneginf(lse)
+        lost_any = lax.cond(has_neginf_lse, _compute_lost, lambda: jnp.bool_(False))
         # A layer whose keys exceed the bound (not one that noted it) can only
         # push probabilities up: e^65 x 448 x 37888 < FP32 max, so rows under
         # the high guard cannot have overflowed; rows above it re-run.
         high = live_rows & (
             jnp.isnan(lse) | jnp.isposinf(lse) | (lse - stab > BOUND_STAB_GUARD_HIGH)
         )
-        rerun = jnp.any(low | lost | high)
+        rerun = jnp.any(low | high) | lost_any
         # Without return_lse out_b is already bf16(out) (guarded_output), the
         # values the kernel writes without lse.
         output = (out_b, lse) if return_lse else out_b
