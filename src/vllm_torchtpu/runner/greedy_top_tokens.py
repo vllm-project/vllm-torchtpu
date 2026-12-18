@@ -1170,6 +1170,8 @@ def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | 
     """
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
     target_lm = (
         cast(Any, target_model).get_language_model()
         if hasattr(target_model, "get_language_model")
@@ -1178,10 +1180,18 @@ def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | 
     head = getattr(target_lm, "lm_head", None)
     weight: Any = getattr(head, "weight", None)
     embed = getattr(getattr(target_lm, "model", None), "embed_tokens", None)
+    # A head a quantization method already processed (QUANTIZE_ON_LOAD_PREFIXES
+    # gives an LM head VllmFp8LinearMethodTPU) keeps _quant_mode None but holds
+    # a transposed FP8 weight and its scale; quantizing it again would read
+    # those bytes as the head's rows.
     if (
         not isinstance(head, ParallelLMHead)
         or not isinstance(weight, torch.Tensor)
+        or weight.dtype != torch.bfloat16
         or getattr(head, "_quant_mode", None) is not None
+        or hasattr(head, "weight_scale")
+        or hasattr(head, "weight_scale_inv")
+        or getattr(head, WEIGHT_FLIPPED_ATTR, False)
         or getattr(embed, "weight", None) is weight
     ):
         logger.warning(
