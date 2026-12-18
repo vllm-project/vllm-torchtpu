@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from collections.abc import Callable
 from typing import Any, Protocol, cast, runtime_checkable
 
 import torch
@@ -182,6 +183,12 @@ class MMEncoderManager(EncoderCudaGraphManager):
                         for key, val in capture.values.items()
                     }
                 self.budget_templates[path] = templates
+        # How CPU inputs reach the device. TorchTPU holds no reference to a
+        # non-blocking upload's CPU source, so standalone usage blocks unless
+        # the runner installs its input staging (`stage_h2d_upload`), which
+        # keeps host sources alive until the next input-staging fence.
+        self.upload: Callable[[torch.Tensor], torch.Tensor] = self._upload_blocking
+
         # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
         # separately rather than storing template dicts in that upstream map.
         self.compiled_budgets: dict[str, set[int]] = {
@@ -239,6 +246,27 @@ class MMEncoderManager(EncoderCudaGraphManager):
         """Keep power-of-2 XLA buckets for fixed-size encoder paths too."""
         return MMEncoderManager._generate_budgets(item_tokens, max_budget)
 
+    def _upload_blocking(self, host: torch.Tensor) -> torch.Tensor:
+        return host.to(self.device)
+
+    def _move_to_template_device(
+        self,
+        src: torch.Tensor,
+        tmpl_device: torch.device,
+    ) -> torch.Tensor:
+        """Move `src` to `tmpl_device` using staged non-blocking H2D when wired."""
+        if src.device == tmpl_device:
+            return src
+        if src.is_cpu and tmpl_device == self.device:
+            return self.upload(src.contiguous())
+        return src.to(device=tmpl_device, non_blocking=True)
+
+    def _copy_padded_buffer(self, tmpl: torch.Tensor, src: torch.Tensor) -> None:
+        """Zero-pad `src` into `tmpl`, routing CPU sources through `self.upload`."""
+        tmpl.zero_()
+        slices = tuple(slice(0, s) for s in src.shape)
+        tmpl[slices].copy_(self._move_to_template_device(src, tmpl.device))
+
     def _pad_to_template(
         self,
         replay_values: dict[str, torch.Tensor | None],
@@ -256,15 +284,18 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 continue
 
             if not hasattr(src, "shape") or src.ndim == 0:
-                # Only scalar values, copy directly to template
-                tmpl.copy_(src.to(device=tmpl.device))
+                # Only scalar values; upload through staged non-blocking H2D when
+                # wired so torch_tpu >= 0.2.1/0.3.0 does not drain the TPU stream.
+                if isinstance(src, torch.Tensor):
+                    src = self._move_to_template_device(src, tmpl.device)
+                tmpl.copy_(src)
                 padded[key] = tmpl
                 continue
 
             if src.shape == tmpl.shape:
                 # Already perfectly bucket-sized. Detach if needed so the
                 # input matches the template's requires_grad=False guard.
-                src = src.to(device=tmpl.device)
+                src = self._move_to_template_device(src, tmpl.device)
                 padded[key] = src.detach() if src.requires_grad else src
                 continue
 
