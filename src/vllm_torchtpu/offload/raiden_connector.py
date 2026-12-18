@@ -554,6 +554,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._abandoned_victim_store_ids: set[int] = set()
         # VLLM_TPU_OFFLOAD_DIVERGENT_HITS: every tier load restores the state
         # groups at its boundary (read by supports_divergent_local_hybrid_hits).
         self._restores_state = divergent_hits_restore_state(
@@ -818,6 +819,13 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 tel["victim_drain_us"] = tel.get("victim_drain_us", 0) + int(
                     (time.perf_counter() - t0) * 1e6
                 )
+                if not any(f.job_id == job_id for f in done):
+                    # Timed-out synchronous victim store is still live in the
+                    # manager; suppress its late completion from finished_store_ids
+                    # since victim jobs never enter upstream OffloadingConnector._jobs.
+                    self.__dict__.setdefault("_abandoned_victim_store_ids", set()).add(
+                        job_id
+                    )
                 ok = any(f.job_id == job_id and f.success for f in done)
                 tel["victim_stores" if ok else "victim_store_failed"] = (
                     tel.get("victim_stores" if ok else "victim_store_failed", 0) + 1
@@ -1038,8 +1046,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
 
         # Collect completed/drained jobs for the worker echo channel.
+        abandoned_victims = self.__dict__.get("_abandoned_victim_store_ids")
         for finished_job in [*late_drained, *drained, *manager.poll_finished_jobs()]:
             if finished_job.op == AdmissionOp.STORE:
+                if abandoned_victims and finished_job.job_id in abandoned_victims:
+                    abandoned_victims.discard(finished_job.job_id)
+                    continue
                 finished_store_ids.append(finished_job.job_id)
             else:
                 assert finished_job.req_id is not None
