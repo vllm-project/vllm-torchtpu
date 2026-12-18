@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import inspect
 import math
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
@@ -35,18 +36,21 @@ from vllm.config import (
     set_current_vllm_config,
 )
 from vllm.model_executor.layers import rotary_embedding as rope_lib
+from vllm.model_executor.layers.attention import Attention
 from vllm.platforms import current_platform
 
 import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
 from vllm_torchtpu import rope_in_graph, rope_in_graph_flag
+from vllm_torchtpu.models.qwen4_exp.adapter import qsa as qsa_adapter
 from vllm_torchtpu.models.qwen4_exp.adapter.qsa import qsa_attention
 from vllm_torchtpu.models.qwen4_exp.kernels.qsa import (
     qsa_attention as qsa_attention_kernel,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
+from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCacheOwner
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Collection, Sequence
 
 
 def _apply_partial_rope(x: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
@@ -61,9 +65,12 @@ def _apply_partial_rope(x: torch.Tensor, cos_sin: torch.Tensor) -> torch.Tensor:
 
 H, KVH, D, DI, IH = 4, 2, 32, 16, 3
 RATIO, TOPK = 4, 2
-PAGE, PAGES_PER_REQ = 4, 10
+# Two compressed blocks per main page, the smallest an index page can hold.
+PAGE, PAGES_PER_REQ = 2 * RATIO, 5
+BLOCKS_PER_PAGE = PAGE // RATIO
 ROTARY = 8
 SCALE = D**-0.5
+_MAIN_PAGE_SHAPE = (PAGE, 2 * KVH, 1, 128)
 _QSA_KWARGS = {
     "num_kv_heads": KVH,
     "compress_ratio": RATIO,
@@ -71,6 +78,23 @@ _QSA_KWARGS = {
     "scale": SCALE,
     "norm_eps": 1e-6,
 }
+
+
+def _index_pool(num_pages: int, blocks_per_page: int = BLOCKS_PER_PAGE) -> jax.Array:
+    return jnp.zeros((num_pages, blocks_per_page // 2, 2, DI), jnp.bfloat16)
+
+
+def _raw_ring(num_slots: int, ring_size: int = RATIO) -> jax.Array:
+    return jnp.zeros((num_slots, ring_size, DI), jnp.bfloat16)
+
+
+def _bf16(x: torch.Tensor) -> torch.Tensor:
+    """``x`` after a round trip through the indexer cache's bfloat16."""
+    return x.to(torch.bfloat16).float()
+
+
+def _to_torch(x: jax.Array) -> torch.Tensor:
+    return torch.from_numpy(np.asarray(x, dtype=np.float32).copy())
 
 
 def _cos_sin(max_pos: int) -> torch.Tensor:
@@ -97,27 +121,51 @@ def _reference_pooled_keys(
     k_norm_weight: torch.Tensor,
     cos_sin: torch.Tensor,
 ) -> torch.Tensor:
-    raw = seq["raw"][: num_blocks * RATIO].view(num_blocks, RATIO, DI)
+    """Compressed keys as cached: bf16 raw keys pooled in fp32, stored in bf16."""
+    raw = _bf16(seq["raw"][: num_blocks * RATIO]).view(num_blocks, RATIO, DI)
     pooled = _gemma_norm(raw.mean(1), k_norm_weight)
     starts = torch.arange(num_blocks) * RATIO
-    return _apply_partial_rope(pooled[:, None], cos_sin[starts])[:, 0]
+    return _bf16(_apply_partial_rope(pooled[:, None], cos_sin[starts])[:, 0])
+
+
+def _cached_keys(
+    index_pool: jax.Array,
+    table: torch.Tensor,
+    num_blocks: int,
+    blocks_per_page: int = BLOCKS_PER_PAGE,
+) -> torch.Tensor:
+    """The first ``num_blocks`` compressed keys of the request with ``table``."""
+    pool = _to_torch(index_pool)
+    keys = torch.empty(num_blocks, DI)
+    for b in range(num_blocks):
+        offset = b % blocks_per_page
+        keys[b] = pool[table[b // blocks_per_page], offset // 2, offset % 2]
+    return keys
 
 
 def _reference(
     seq: dict[str, torch.Tensor],
     p: int,
-    k_norm_weight: torch.Tensor,
+    keys: torch.Tensor,
     cos_sin: torch.Tensor,
 ) -> torch.Tensor:
-    """HF's indexer and masked attention for the query at position p."""
+    """HF's indexer and masked attention for the query at position p.
+
+    ``keys`` are the cached compressed keys of the request's complete blocks.
+    Selecting with them rather than recomputed ones keeps a near-tie between
+    two blocks from flipping on a bfloat16 rounding difference; the cached
+    keys are checked against ``_reference_pooled_keys`` separately.
+    """
     visible = p + 1
     num_blocks = visible // RATIO
     selected = list(range(visible))
     if num_blocks > 0:
-        keys = _reference_pooled_keys(seq, num_blocks, k_norm_weight, cos_sin)
+        keys = keys[:num_blocks]
         iq_roped = _apply_partial_rope(seq["iq"][p : p + 1], cos_sin[p : p + 1])[0]
         scores = torch.relu(iq_roped @ keys.T).sum(0) / math.sqrt(DI)
-        top = scores.topk(min(TOPK, num_blocks)).indices
+        # ReLU leaves exact ties at 0; like the kernel, prefer earlier blocks.
+        order = torch.sort(scores, descending=True, stable=True).indices
+        top = order[: min(TOPK, num_blocks)]
         selected = [b * RATIO + i for b in top.tolist() for i in range(RATIO)]
         selected += list(range(num_blocks * RATIO, visible))
     idx = torch.tensor(sorted(selected))
@@ -149,6 +197,186 @@ def _write_main(
             pool[page, p % PAGE, 2 * h + 1, 0, :D] = seq["v"][p, h]
 
 
+class _Sim:
+    """Feeds ``qsa_attention_kernel`` step by step and keeps its indexer cache.
+
+    Request ``r`` owns main pages ``1 + r, 1 + r + num_reqs, ...``; page 0 is
+    the null page. ``ring_slots[r]`` is its raw-key ring slot (default ``r``).
+    With ``own_index_tables`` the index pool has its own page tables and four
+    compressed blocks per page instead of sharing the main block tables.
+    """
+
+    _OWN_INDEX_BLOCKS_PER_PAGE = 4
+
+    def __init__(
+        self,
+        lengths: Sequence[int],
+        *,
+        ring_size: int = RATIO,
+        ring_slots: Sequence[int] | None = None,
+        own_index_tables: bool = False,
+    ) -> None:
+        torch.manual_seed(0)
+        num_reqs = len(lengths)
+        self.seqs = [
+            {
+                "q": torch.randn(n, H, D),
+                "k": torch.randn(n, KVH, D),
+                "v": torch.randn(n, KVH, D),
+                "iq": torch.randn(n, IH, DI),
+                "raw": torch.randn(n, DI),
+                # Raw keys of speculative tokens that are rejected later.
+                "junk": torch.randn(n, DI),
+            }
+            for n in lengths
+        ]
+        self.k_norm_weight = torch.randn(DI) * 0.1
+        self.cos_sin = _cos_sin(64)
+        self.num_pages = 1 + num_reqs * PAGES_PER_REQ
+        self.tables = torch.tensor(
+            [
+                [1 + r + num_reqs * i for i in range(PAGES_PER_REQ)]
+                for r in range(num_reqs)
+            ]
+        )
+        self.main_pool = torch.zeros(self.num_pages, *_MAIN_PAGE_SHAPE)
+        self.ring_slots = list(range(num_reqs) if ring_slots is None else ring_slots)
+        self.raw_ring = _raw_ring(max(self.ring_slots) + 1, ring_size)
+        self.index_tables = self.tables
+        self.index_blocks_per_page = BLOCKS_PER_PAGE
+        if own_index_tables:
+            self.index_blocks_per_page = self._OWN_INDEX_BLOCKS_PER_PAGE
+            pages_per_req = math.ceil(
+                PAGES_PER_REQ * BLOCKS_PER_PAGE / self.index_blocks_per_page
+            )
+            # Unlike the main tables, a request's index pages are contiguous.
+            self.index_tables = 1 + torch.arange(num_reqs * pages_per_req).view(
+                num_reqs, pages_per_req
+            )
+        self.own_index_tables = own_index_tables
+        self.index_pool = _index_pool(
+            1 + int(self.index_tables.max()), self.index_blocks_per_page
+        )
+        self.seq_lens = [0] * num_reqs
+
+    def step(
+        self,
+        rows: Sequence[Sequence[int]],
+        *,
+        order: Sequence[int] | None = None,
+        junk: Collection[tuple[int, int]] = (),
+        block_tile: int = 4096,
+        tables: torch.Tensor | None = None,
+    ) -> dict[tuple[int, int], torch.Tensor]:
+        """Runs one step and returns the attention output of each token.
+
+        ``rows[r]`` lists the consecutive positions request ``r`` computes,
+        ``order`` the batch row of each request, ``junk`` the ``(request,
+        position)`` tokens whose raw key is a rejected draft's, and ``tables``
+        overrides the block tables the kernel sees.
+        """
+        order = list(range(len(rows)) if order is None else order)
+        for r, positions in enumerate(rows):
+            _write_main(self.main_pool, self.tables, r, positions, self.seqs[r])
+            if positions:
+                self.seq_lens[r] = positions[-1] + 1
+        flat = [(r, p) for r in order for p in rows[r]]
+        pad = 3
+
+        def padded(values: list[torch.Tensor]) -> jax.Array:
+            padding = [torch.zeros_like(values[0])] * pad
+            return jnp.asarray(torch.stack(values + padding).numpy())
+
+        def tokens(name: str) -> jax.Array:
+            return padded([self.seqs[r][name][p] for r, p in flat])
+
+        raw = [self.seqs[r]["junk" if (r, p) in junk else "raw"][p] for r, p in flat]
+        positions = jnp.asarray([p for _, p in flat] + [0] * pad, jnp.int32)
+        index_cos_sin, pooled_cos_sin = _cos_sin_rows(self.cos_sin, positions)
+        tables = self.tables if tables is None else tables
+        out, self.index_pool, self.raw_ring = qsa_attention_kernel(
+            q=tokens("q"),
+            index_q=tokens("iq"),
+            raw_keys=padded(raw),
+            dense_out=padded([_dense(self.seqs[r], p) for r, p in flat]),
+            positions=positions,
+            query_start_loc=jnp.asarray(
+                np.cumsum([0] + [len(rows[r]) for r in order]), jnp.int32
+            ),
+            seq_lens=jnp.asarray([self.seq_lens[r] for r in order], jnp.int32),
+            block_tables=jnp.asarray(tables[order].reshape(-1).numpy(), jnp.int32),
+            main_pool=jnp.asarray(self.main_pool.numpy()),
+            index_pool=self.index_pool,
+            raw_ring=self.raw_ring,
+            index_cos_sin=index_cos_sin,
+            pooled_cos_sin=pooled_cos_sin,
+            k_norm_weight=jnp.asarray(self.k_norm_weight.numpy()),
+            kv_scales=jnp.ones(2, jnp.float32),
+            **_QSA_KWARGS,
+            raw_ring_indices=jnp.asarray(
+                [self.ring_slots[r] for r in order], jnp.int32
+            ),
+            index_block_tables=(
+                jnp.asarray(self.index_tables[order].numpy(), jnp.int32)
+                if self.own_index_tables
+                else None
+            ),
+            token_batch=4,
+            block_tile=block_tile,
+        )
+        out = _to_torch(out)
+        return {token: out[i] for i, token in enumerate(flat)}
+
+    def check_outputs(self, outs: dict[tuple[int, int], torch.Tensor]) -> None:
+        """Every output matches the reference, and so do the keys it used."""
+        for r, seq_len in enumerate(self.seq_lens):
+            self.check_cached_keys(r, seq_len)
+        for (r, p), out in outs.items():
+            keys = self.cached_keys(r, (p + 1) // RATIO)
+            expected = _reference(self.seqs[r], p, keys, self.cos_sin)
+            torch.testing.assert_close(out, expected, rtol=1e-5, atol=1e-5)
+
+    def cached_keys(self, req: int, num_blocks: int) -> torch.Tensor:
+        """The index pool's compressed keys of ``req``'s first ``num_blocks``."""
+        return _cached_keys(
+            self.index_pool,
+            self.index_tables[req],
+            num_blocks,
+            self.index_blocks_per_page,
+        )
+
+    def check_cached_keys(self, req: int, num_tokens: int) -> None:
+        """Every block completed within ``num_tokens`` holds the reference key."""
+        num_blocks = num_tokens // RATIO
+        expected = _reference_pooled_keys(
+            self.seqs[req], num_blocks, self.k_norm_weight, self.cos_sin
+        )
+        # One bfloat16 ulp: the pooling sums are not bit-reproducible.
+        torch.testing.assert_close(
+            self.cached_keys(req, num_blocks), expected, rtol=1e-2, atol=1e-3
+        )
+
+    def check_ring(self, req: int, positions: Sequence[int]) -> None:
+        """The ring slot of ``req`` holds the raw keys of ``positions``."""
+        ring = _to_torch(self.raw_ring)[self.ring_slots[req]]
+        for p in positions:
+            assert torch.equal(ring[p % ring.shape[0]], _bf16(self.seqs[req]["raw"][p]))
+
+
+def _rows_per_step(chunks: Sequence[Sequence[int]]) -> list[list[list[int]]]:
+    """Per step, the positions each request computes given its chunk lengths."""
+    done = [0] * len(chunks)
+    steps = []
+    for step in range(max(map(len, chunks))):
+        rows = []
+        for r, chunk in enumerate(chunks):
+            n = chunk[step] if step < len(chunk) else 0
+            rows.append(list(range(done[r], done[r] + n)))
+            done[r] += n
+        steps.append(rows)
+    return steps
+
+
 @pytest.mark.parametrize("block_tile", [4096, 3], ids=["single_tile", "multi_tile"])
 @pytest.mark.parametrize(
     "chunks",
@@ -158,99 +386,98 @@ def _write_main(
 def test_any_chunking_matches_reference_math(
     chunks: list[list[int]], block_tile: int
 ) -> None:
+    """Blocks that straddle decode steps or prefill chunks pool the same keys."""
+    sim = _Sim([sum(c) for c in chunks])
     with jax.default_matmul_precision("highest"):
-        _run_any_chunking_matches_reference_math(chunks, block_tile=block_tile)
+        for rows in _rows_per_step(chunks):
+            sim.check_outputs(sim.step(rows, block_tile=block_tile))
+    for r, chunk in enumerate(chunks):
+        sim.check_cached_keys(r, sum(chunk))
+    # Padding tokens and padded requests never write the null page.
+    assert not np.asarray(sim.index_pool[0], dtype=np.float32).any()
 
 
-def _run_any_chunking_matches_reference_math(
-    chunks: list[list[int]], *, block_tile: int = 4096
+def test_index_block_tables_address_a_separate_index_pool() -> None:
+    """With its own page tables the index pool need not mirror the main pool."""
+    chunks = [[9, 3, 1, 10], [14, 9]]
+    sim = _Sim([sum(c) for c in chunks], own_index_tables=True)
+    assert sim.index_pool.shape[:2] != (sim.num_pages, BLOCKS_PER_PAGE // 2)
+    with jax.default_matmul_precision("highest"):
+        for rows in _rows_per_step(chunks):
+            sim.check_outputs(sim.step(rows))
+    for r, chunk in enumerate(chunks):
+        sim.check_cached_keys(r, sum(chunk))
+
+
+def test_ring_slots_follow_requests_across_batch_reordering() -> None:
+    """A request keeps its ring slot when its batch row changes between steps."""
+    chunks = [[5, 1, 2, 1, 3], [2, 3, 1, 2, 1]]
+    sim = _Sim([sum(c) for c in chunks], ring_slots=[2, 0])
+    with jax.default_matmul_precision("highest"):
+        for step, rows in enumerate(_rows_per_step(chunks)):
+            sim.check_outputs(sim.step(rows, order=[1, 0] if step % 2 else [0, 1]))
+    for r, chunk in enumerate(chunks):
+        sim.check_cached_keys(r, sum(chunk))
+        sim.check_ring(r, range(sum(chunk) - RATIO, sum(chunk)))
+    # No request owns slot 1.
+    assert not np.asarray(sim.raw_ring[1], dtype=np.float32).any()
+
+
+def test_prefill_longer_than_the_ring_keeps_its_last_raw_keys() -> None:
+    """Only the last ring_size raw keys of a long step are kept, uncollided."""
+    num_prefill, num_tokens = 22, 25
+    sim = _Sim([num_tokens])
+    sim.step([list(range(num_prefill))])
+    sim.check_cached_keys(0, num_prefill)
+    sim.check_ring(0, range(num_prefill - RATIO, num_prefill))
+    # The next step closes the block the prefill left open from the ring.
+    sim.step([list(range(num_prefill, num_tokens))])
+    sim.check_cached_keys(0, num_tokens)
+    sim.check_ring(0, range(num_tokens - RATIO, num_tokens))
+
+
+def test_rejected_drafts_are_rewritten_before_they_are_read() -> None:
+    """A ring covering the open block plus the drafts needs no rollback."""
+    num_drafts = RATIO - 1
+    ring_size = 2 * RATIO  # Smallest multiple of RATIO >= RATIO + num_drafts.
+    num_tokens = 4 * RATIO
+    sim = _Sim([num_tokens], ring_size=ring_size)
+    # Block 2 is open with one committed raw key (position 8).
+    sim.step([list(range(9))])
+    # A verify window: positions 9 and 10 are accepted, 11 and 12 rejected.
+    # It closes block 2 with a rejected key and writes rejected raw keys.
+    window = list(range(9, 9 + 1 + num_drafts))
+    sim.step([window], junk={(0, 11), (0, 12)})
+    block2 = sim.cached_keys(0, 3)[2].clone()
+    # The next window recomputes from position 11 and closes block 2 again.
+    sim.step([list(range(11, 11 + 1 + num_drafts))])
+    sim.check_cached_keys(0, 3 * RATIO)
+    assert not torch.equal(sim.cached_keys(0, 3)[2], block2)
+    # Block 3 then closes from ring keys the recomputed window rewrote.
+    sim.step([[15]])
+    sim.check_cached_keys(0, num_tokens)
+
+
+@pytest.mark.parametrize("slot", [-1, 1], ids=["negative", "past_the_ring"])
+def test_requests_without_a_ring_slot_drop_ring_writes_and_straddling_blocks(
+    slot: int,
 ) -> None:
-    torch.manual_seed(0)
-    lengths = [sum(c) for c in chunks]
-    seqs = [
-        {
-            "q": torch.randn(n, H, D),
-            "k": torch.randn(n, KVH, D),
-            "v": torch.randn(n, KVH, D),
-            "iq": torch.randn(n, IH, DI),
-            "raw": torch.randn(n, DI),
-        }
-        for n in lengths
-    ]
-    k_norm_weight = torch.randn(DI) * 0.1
-    cos_sin = _cos_sin(64)
-    num_pages = 1 + len(seqs) * PAGES_PER_REQ
-    # Request r owns pages 1 + r, 1 + r + 2, ...; page 0 is the null page.
-    tables = torch.tensor(
-        [
-            [1 + r + len(seqs) * i for i in range(PAGES_PER_REQ)]
-            for r in range(len(seqs))
-        ]
-    )
-    main_pool = torch.zeros(num_pages, PAGE, 2 * KVH, 1, 128)
-    index_pool = jnp.zeros((num_pages, PAGE, 2 * KVH, 1, 128), jnp.float32)
-    done = [0] * len(seqs)
-    for step in range(max(map(len, chunks))):
-        rows = []
-        for r, c in enumerate(chunks):
-            n = c[step] if step < len(c) else 0
-            rows.append(list(range(done[r], done[r] + n)))
-            _write_main(main_pool, tables, r, rows[r], seqs[r])
-            done[r] += n
-        flat = [(r, p) for r in range(len(seqs)) for p in rows[r]]
-        pad = 3
-        query_start_loc = np.cumsum([0] + [len(x) for x in rows])
-        q = torch.stack([seqs[r]["q"][p] for r, p in flat] + [torch.zeros(H, D)] * pad)
-        iq = torch.stack(
-            [seqs[r]["iq"][p] for r, p in flat] + [torch.zeros(IH, DI)] * pad
-        )
-        raw = torch.stack(
-            [seqs[r]["raw"][p] for r, p in flat] + [torch.zeros(DI)] * pad
-        )
-        dense = torch.stack(
-            [_dense(seqs[r], p) for r, p in flat] + [torch.zeros(H, D)] * pad
-        )
-        positions = [p for _, p in flat] + [0] * pad
-        pos_arr = jnp.asarray(positions, jnp.int32)
-        index_cos_sin, pooled_cos_sin = _cos_sin_rows(cos_sin, pos_arr)
-        out, index_pool = qsa_attention_kernel(
-            q=jnp.asarray(q.numpy()),
-            index_q=jnp.asarray(iq.numpy()),
-            raw_keys=jnp.asarray(raw.numpy()),
-            dense_out=jnp.asarray(dense.numpy()),
-            positions=pos_arr,
-            query_start_loc=jnp.asarray(query_start_loc, jnp.int32),
-            seq_lens=jnp.asarray(done, jnp.int32),
-            block_tables=jnp.asarray(tables.reshape(-1).numpy(), jnp.int32),
-            main_pool=jnp.asarray(main_pool.numpy()),
-            index_pool=index_pool,
-            index_cos_sin=index_cos_sin,
-            pooled_cos_sin=pooled_cos_sin,
-            k_norm_weight=jnp.asarray(k_norm_weight.numpy()),
-            kv_scales=jnp.ones(2, jnp.float32),
-            **_QSA_KWARGS,
-            token_batch=4,
-            block_tile=block_tile,
-        )
-        out = torch.from_numpy(np.asarray(out))
-        for i, (r, p) in enumerate(flat):
-            expected = _reference(seqs[r], p, k_norm_weight, cos_sin)
-            torch.testing.assert_close(out[i], expected, rtol=1e-5, atol=1e-5)
+    sim = _Sim([2 * RATIO], ring_slots=[0])
+    sim.ring_slots = [slot]
+    # Block 0 is complete within the step, so it needs no ring.
+    sim.step([list(range(RATIO + 2))])
+    sim.check_cached_keys(0, RATIO)
+    # Block 1 needs positions 4 and 5 from an earlier step: it is not written.
+    sim.step([[RATIO + 2, RATIO + 3]])
+    assert not sim.cached_keys(0, 2)[1].any()
+    assert not np.asarray(sim.raw_ring, dtype=np.float32).any()
 
-    # Index pool stores raw_keys in head 0 and pooled keys in head 1.
-    pool_t = torch.from_numpy(np.asarray(index_pool).copy()).reshape(
-        -1, 2 * KVH, 1, 128
-    )
-    for r, length in enumerate(lengths):
-        num_blocks = length // RATIO
-        block_ends = [b * RATIO + RATIO - 1 for b in range(num_blocks)]
-        slots = [int(tables[r, p // PAGE]) * PAGE + (p % PAGE) for p in block_ends]
-        expected_keys = _reference_pooled_keys(
-            seqs[r], num_blocks, k_norm_weight, cos_sin
-        )
-        torch.testing.assert_close(
-            pool_t[slots, 1, 0, :DI], expected_keys, rtol=1e-5, atol=1e-5
-        )
+
+@pytest.mark.parametrize("page", [-1, 1 + PAGES_PER_REQ], ids=["negative", "too_large"])
+def test_out_of_range_pages_are_not_written(page: int) -> None:
+    sim = _Sim([2 * RATIO])
+    sim.step([list(range(2 * RATIO))], tables=torch.full_like(sim.tables, page))
+    assert not np.asarray(sim.index_pool, dtype=np.float32).any()
 
 
 def test_short_queries_return_dense_output_unchanged() -> None:
@@ -261,7 +488,7 @@ def test_short_queries_return_dense_output_unchanged() -> None:
     dense = torch.randn(n, H, D)
     positions = jnp.arange(n, dtype=jnp.int32)
     index_cos_sin, pooled_cos_sin = _cos_sin_rows(_cos_sin(64), positions)
-    out, _ = qsa_attention_kernel(
+    out, _, _ = qsa_attention_kernel(
         q=jnp.zeros((n, H, D)),
         index_q=jnp.zeros((n, IH, DI)),
         raw_keys=jnp.zeros((n, DI)),
@@ -270,8 +497,9 @@ def test_short_queries_return_dense_output_unchanged() -> None:
         query_start_loc=jnp.asarray([0, n], jnp.int32),
         seq_lens=jnp.asarray([n], jnp.int32),
         block_tables=jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
-        main_pool=jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128)),
-        index_pool=jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128)),
+        main_pool=jnp.zeros((1 + PAGES_PER_REQ, *_MAIN_PAGE_SHAPE)),
+        index_pool=_index_pool(1 + PAGES_PER_REQ),
+        raw_ring=_raw_ring(1),
         index_cos_sin=index_cos_sin,
         pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=jnp.zeros(DI),
@@ -286,19 +514,19 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
     """Uninitialized fp8 NaNs in masked-out tail slots must not poison output."""
     n = (TOPK + 1) * RATIO
     main_pool = jnp.full(
-        (1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128), jnp.nan, dtype=jnp.float8_e4m3fn
+        (1 + PAGES_PER_REQ, *_MAIN_PAGE_SHAPE), jnp.nan, dtype=jnp.float8_e4m3fn
     )
     # Write finite values only to the [0, n) positions used by the request.
     slots = jnp.arange(PAGE, PAGE + n)
-    flat = main_pool.reshape(-1, 2 * KVH, 1, 128)
+    flat = main_pool.reshape(-1, *_MAIN_PAGE_SHAPE[1:])
     main_pool = (
         flat.at[slots]
-        .set(jnp.ones((n, 2 * KVH, 1, 128), dtype=jnp.float8_e4m3fn))
+        .set(jnp.ones((n, *_MAIN_PAGE_SHAPE[1:]), dtype=jnp.float8_e4m3fn))
         .reshape(main_pool.shape)
     )
     positions = jnp.arange(n, dtype=jnp.int32)
     index_cos_sin, pooled_cos_sin = _cos_sin_rows(_cos_sin(64), positions)
-    out, _ = qsa_attention_kernel(
+    out, _, _ = qsa_attention_kernel(
         q=jnp.ones((n, H, D), dtype=jnp.bfloat16),
         index_q=jnp.ones((n, IH, DI), dtype=jnp.bfloat16),
         raw_keys=jnp.ones((n, DI), dtype=jnp.bfloat16),
@@ -308,9 +536,8 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
         seq_lens=jnp.asarray([n], jnp.int32),
         block_tables=jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
         main_pool=main_pool,
-        index_pool=jnp.zeros(
-            (1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128), dtype=jnp.float8_e4m3fn
-        ),
+        index_pool=_index_pool(1 + PAGES_PER_REQ),
+        raw_ring=_raw_ring(1),
         index_cos_sin=index_cos_sin,
         pooled_cos_sin=pooled_cos_sin,
         k_norm_weight=jnp.zeros(DI, dtype=jnp.bfloat16),
@@ -321,43 +548,80 @@ def test_nan_in_unwritten_tail_does_not_reach_output() -> None:
     assert np.isfinite(np.asarray(out, dtype=np.float32)).all()
 
 
-def test_mismatched_input_shapes_are_rejected() -> None:
-    n = 4
-    pool = jnp.zeros((1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128))
+def _valid_kernel_inputs(n: int = RATIO) -> dict[str, object]:
+    """Inputs ``qsa_attention_kernel`` accepts; tests override one at a time."""
     rows = jnp.zeros((n, ROTARY), dtype=jnp.float32)
-    one_row = jnp.zeros((1, ROTARY), dtype=jnp.float32)
-    common = {
+    return {
         "q": jnp.zeros((n, H, D)),
         "index_q": jnp.zeros((n, IH, DI)),
         "raw_keys": jnp.zeros((n, DI)),
+        "dense_out": jnp.zeros((n, H, D)),
         "positions": jnp.arange(n, dtype=jnp.int32),
         "query_start_loc": jnp.asarray([0, n], jnp.int32),
         "seq_lens": jnp.asarray([n], jnp.int32),
         "block_tables": jnp.arange(1, 1 + PAGES_PER_REQ, dtype=jnp.int32),
-        "main_pool": pool,
-        "index_pool": pool,
+        "main_pool": jnp.zeros((1 + PAGES_PER_REQ, *_MAIN_PAGE_SHAPE)),
+        "index_pool": _index_pool(1 + PAGES_PER_REQ),
+        "raw_ring": _raw_ring(1),
+        "index_cos_sin": rows,
+        "pooled_cos_sin": rows,
         "k_norm_weight": jnp.zeros(DI),
         "kv_scales": jnp.ones(2, jnp.float32),
         **_QSA_KWARGS,
     }
-    with pytest.raises(ValueError, match="q and dense_out"):
-        qsa_attention_kernel(
-            dense_out=jnp.zeros((n, H, D + 1)),
-            index_cos_sin=rows,
-            pooled_cos_sin=rows,
-            **common,
-        )
-    for name, index_rows, pooled_rows in (
-        ("index_cos_sin", one_row, rows),
-        ("pooled_cos_sin", rows, one_row),
+
+
+def test_mismatched_input_shapes_are_rejected() -> None:
+    n = RATIO
+    one_row = jnp.zeros((1, ROTARY), dtype=jnp.float32)
+    for match, override in (
+        ("q and dense_out", {"dense_out": jnp.zeros((n, H, D + 1))}),
+        ("index_cos_sin", {"index_cos_sin": one_row}),
+        ("pooled_cos_sin", {"pooled_cos_sin": one_row}),
     ):
-        with pytest.raises(ValueError, match=name):
-            qsa_attention_kernel(
-                dense_out=jnp.zeros((n, H, D)),
-                index_cos_sin=index_rows,
-                pooled_cos_sin=pooled_rows,
-                **common,
-            )
+        with pytest.raises(ValueError, match=match):
+            qsa_attention_kernel(**{**_valid_kernel_inputs(n), **override})
+
+
+# Arrays are built inside the test: creating one here would initialize the JAX
+# backend during collection.
+@pytest.mark.parametrize(
+    ("match", "name", "shape", "dtype"),
+    [
+        ("index_pool must be bfloat16", "index_pool", (6, 1, 2, DI), "float32"),
+        ("index_pool must be a non-empty", "index_pool", (6, PAGE, 4, 1, 128), "bf16"),
+        ("index_pool must be a non-empty", "index_pool", (6, 1, 2, DI + 1), "bf16"),
+        ("at least 6 pages", "index_pool", (PAGES_PER_REQ, 1, 2, DI), "bf16"),
+        ("blocks_per_index_page must be 2", "index_pool", (6, 2, 2, DI), "bf16"),
+        # A main page must hold whole compressed blocks, and an even number.
+        ("multiple of 2 compressed", "main_pool", (6, PAGE + 1, 4, 1, 128), "float32"),
+        ("multiple of 2 compressed", "main_pool", (6, 3 * RATIO, 4, 1, 128), "float32"),
+        ("raw_ring must be bfloat16", "raw_ring", (1, RATIO, DI), "float32"),
+        (r"raw_ring must be \[num_ring_slots", "raw_ring", (RATIO, DI), "bf16"),
+        ("positive multiple of compress_ratio", "raw_ring", (1, RATIO + 1, DI), "bf16"),
+        (r"raw_ring_indices must be int32 \[1\]", "raw_ring_indices", (1,), "float32"),
+        (r"raw_ring_indices must be int32 \[1\]", "raw_ring_indices", (2,), "int32"),
+        ("index_block_tables must be int32", "index_block_tables", (1, 3), "float32"),
+    ],
+)
+def test_invalid_indexer_cache_is_rejected(
+    match: str, name: str, shape: tuple[int, ...], dtype: str
+) -> None:
+    jax_dtype = jnp.bfloat16 if dtype == "bf16" else jnp.dtype(dtype)
+    inputs = {**_valid_kernel_inputs(), name: jnp.zeros(shape, jax_dtype)}
+    with pytest.raises(ValueError, match=match):
+        qsa_attention_kernel(**inputs)
+
+
+def test_default_ring_slots_need_one_slot_per_request() -> None:
+    inputs = _valid_kernel_inputs()
+    inputs.update(
+        query_start_loc=jnp.asarray([0, RATIO, RATIO], jnp.int32),
+        seq_lens=jnp.asarray([RATIO, 0], jnp.int32),
+        block_tables=jnp.ones((2 * PAGES_PER_REQ,), jnp.int32),
+    )
+    with pytest.raises(ValueError, match="at least 2 slots"):
+        qsa_attention_kernel(**inputs)
 
 
 def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
@@ -376,14 +640,13 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
     cos_sin = _cos_sin(64)
     num_pages = 1 + PAGES_PER_REQ
     tables = torch.arange(1, num_pages, dtype=torch.int32)
-    main_pool = torch.zeros(num_pages, PAGE, 2 * KVH, 1, 128, dtype=torch.float8_e4m3fn)
+    main_pool = torch.zeros(num_pages, *_MAIN_PAGE_SHAPE, dtype=torch.float8_e4m3fn)
     _write_main(main_pool, tables[None], 0, range(n), seq)
-    index_pool = jnp.zeros((num_pages, PAGE, 2 * KVH, 1, 128), jnp.bfloat16)
 
     positions = jnp.arange(n, dtype=jnp.int32)
     index_cos_sin, pooled_cos_sin = _cos_sin_rows(cos_sin, positions)
     with jax.default_matmul_precision("highest"):
-        out, _ = qsa_attention_kernel(
+        out, index_pool, _ = qsa_attention_kernel(
             q=jnp.asarray(seq["q"].float().numpy(), jnp.bfloat16),
             index_q=jnp.asarray(seq["iq"].float().numpy(), jnp.bfloat16),
             raw_keys=jnp.asarray(seq["raw"].float().numpy(), jnp.bfloat16),
@@ -395,7 +658,8 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
             main_pool=jnp.asarray(main_pool.view(torch.uint8).numpy()).view(
                 jnp.float8_e4m3fn
             ),
-            index_pool=index_pool,
+            index_pool=_index_pool(num_pages),
+            raw_ring=_raw_ring(1),
             index_cos_sin=index_cos_sin,
             pooled_cos_sin=pooled_cos_sin,
             k_norm_weight=jnp.asarray(k_norm_weight.float().numpy(), jnp.bfloat16),
@@ -403,6 +667,8 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
             **_QSA_KWARGS,
             token_batch=4,
         )
+    # The index pool stays bfloat16 whatever the main pool's dtype is.
+    assert index_pool.dtype == jnp.bfloat16
     ref_seq = {
         "q": seq["q"].float(),
         "k": seq["k"].float() * k_scale,
@@ -410,25 +676,45 @@ def test_fp8_main_pool_with_kv_scales_matches_reference() -> None:
         "iq": seq["iq"].float(),
         "raw": seq["raw"].float(),
     }
-    out_t = torch.from_numpy(np.asarray(out, dtype=np.float32))
+    keys = _cached_keys(index_pool, tables, n // RATIO)
+    torch.testing.assert_close(
+        keys,
+        _reference_pooled_keys(ref_seq, n // RATIO, k_norm_weight.float(), cos_sin),
+        rtol=1e-2,
+        atol=1e-3,
+    )
+    out_t = _to_torch(out)
     # Positions >= (TOPK + 1) * RATIO - 1 take the sparse path.
     first_sparse = (TOPK + 1) * RATIO - 1
     for p in range(first_sparse, n):
-        expected = _reference(ref_seq, p, k_norm_weight.float(), cos_sin)
+        expected = _reference(ref_seq, p, keys, cos_sin)
         torch.testing.assert_close(out_t[p], expected, rtol=2e-2, atol=2e-2)
 
 
-def test_qsa_attention_op_traces_with_symbolic_fake_tensors() -> None:
+def test_qsa_op_donates_only_the_indexer_cache() -> None:
+    """``donate_argnums`` names index_pool and raw_ring, never main_pool."""
+    kernel = qsa_adapter._qsa_op._init_fn
+    params = list(inspect.signature(kernel).parameters)
+    assert [params[i] for i in kernel.donate_argnums] == ["index_pool", "raw_ring"]
+    assert tuple(kernel.donate_argnums) == (
+        qsa_adapter.INDEX_POOL_ARGNUM,
+        qsa_adapter.RAW_RING_ARGNUM,
+    )
+
+
+@pytest.mark.parametrize("with_indices", [True, False])
+def test_qsa_attention_op_traces_with_symbolic_fake_tensors(with_indices: bool) -> None:
     """Static jax_op registration traces cleanly under symbolic FakeTensorMode."""
     shape_env = ShapeEnv()
     with FakeTensorMode(shape_env=shape_env):
         num_tokens = shape_env.create_unbacked_symint()
         q = torch.empty((num_tokens, H, D), dtype=torch.bfloat16)
         dense_out = torch.empty((num_tokens, H, D), dtype=torch.bfloat16)
-        pool = torch.empty(
-            (1 + PAGES_PER_REQ, PAGE, 2 * KVH, 1, 128), dtype=torch.bfloat16
+        num_pages = 1 + PAGES_PER_REQ
+        index_pool = torch.empty(
+            (num_pages, BLOCKS_PER_PAGE // 2, 2, DI), dtype=torch.bfloat16
         )
-        index_pool = torch.empty_like(pool)
+        raw_ring = torch.empty((1, RATIO, DI), dtype=torch.bfloat16)
         out = qsa_attention(
             q=q,
             index_q=torch.empty((num_tokens, IH, DI), dtype=torch.bfloat16),
@@ -438,26 +724,34 @@ def test_qsa_attention_op_traces_with_symbolic_fake_tensors() -> None:
             query_start_loc=torch.empty((2,), dtype=torch.int32),
             seq_lens=torch.empty((1,), dtype=torch.int32),
             block_tables=torch.empty((PAGES_PER_REQ,), dtype=torch.int32),
-            main_pool=pool,
+            main_pool=torch.empty((num_pages, *_MAIN_PAGE_SHAPE), dtype=torch.bfloat16),
             index_pool=index_pool,
+            raw_ring=raw_ring,
             index_cos_sin=torch.empty((num_tokens, ROTARY), dtype=torch.float32),
             pooled_cos_sin=torch.empty((num_tokens, ROTARY), dtype=torch.float32),
             k_norm_weight=torch.empty((DI,), dtype=torch.bfloat16),
             kv_scales=torch.empty((2,), dtype=torch.float32),
             **_QSA_KWARGS,
+            raw_ring_indices=(
+                torch.empty((1,), dtype=torch.int64) if with_indices else None
+            ),
+            index_block_tables=(
+                torch.empty((1, PAGES_PER_REQ), dtype=torch.int64)
+                if with_indices
+                else None
+            ),
         )
         assert out.shape == (num_tokens, H, D)
         assert out.dtype == torch.bfloat16
+        # The donated caches are written back in place, keeping their layout.
+        assert index_pool.shape == (num_pages, BLOCKS_PER_PAGE // 2, 2, DI)
+        assert raw_ring.shape == (1, RATIO, DI)
 
 
-@pytest.mark.parametrize("in_graph", [False, True], ids=["tensor_table", "in_graph"])
-def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
-    monkeypatch: pytest.MonkeyPatch,
-    request: pytest.FixtureRequest,
-    cpu_model_tests: object,  # noqa: ARG001
-    in_graph: bool,
-) -> None:
-    """Qwen4ExpQSA hands qsa_attention per-token rows in both RoPE modes."""
+def _sparse_attention_layer(
+    monkeypatch: pytest.MonkeyPatch, request: pytest.FixtureRequest, *, in_graph: bool
+) -> Qwen4ExpAttention:
+    """A one-layer Qwen4ExpAttention on CPU whose context is long enough for QSA."""
     monkeypatch.setattr(current_platform, "device_name", "cpu")
     monkeypatch.setattr(current_platform, "device_type", "cpu")
     # Resolve dist_ctx after monkeypatching current_platform so distributed
@@ -502,7 +796,7 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
     vllm_cfg.compilation_config.mode = CompilationMode.NONE
 
     with set_current_vllm_config(vllm_cfg):
-        layer = Qwen4ExpAttention(
+        return Qwen4ExpAttention(
             text_cfg,
             model_config=vllm_cfg.model_config,
             cache_config=vllm_cfg.cache_config,
@@ -510,6 +804,55 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
             prefix="model.layers.0.self_attn",
         )
 
+
+_LAYER_NUM_TOKENS = 8
+
+
+def _run_qsa(
+    layer: Qwen4ExpAttention,
+    dense_out: torch.Tensor,
+    main_pool: torch.Tensor,
+    raw_ring_indices: torch.Tensor | None,
+) -> torch.Tensor:
+    """Calls the layer's QSA core on ``_LAYER_NUM_TOKENS`` tokens of one request."""
+    qsa = layer.indexer
+    assert qsa is not None
+    num_tokens = _LAYER_NUM_TOKENS
+    bound = main_pool.numel() > 0
+    return qsa(
+        q=torch.zeros(num_tokens, layer.num_heads, layer.head_dim),
+        kv=(
+            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
+            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
+        ),
+        positions=torch.arange(num_tokens, dtype=torch.int64),
+        hidden_states=torch.zeros(num_tokens, qsa.index_qk_proj.input_size),
+        main_pool=main_pool,
+        metadata=(
+            SimpleNamespace(
+                query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
+                seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
+                block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
+                qsa_raw_ring_indices=raw_ring_indices,
+            )
+            if bound
+            else None
+        ),
+        kv_scales=torch.ones(2) if bound else None,
+        cos_sin_cache=layer.rotary_emb.cos_sin_cache,
+        dense_attn=lambda _q, _k, _v: dense_out,
+    )
+
+
+@pytest.mark.parametrize("in_graph", [False, True], ids=["tensor_table", "in_graph"])
+def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    cpu_model_tests: object,  # noqa: ARG001
+    in_graph: bool,
+) -> None:
+    """Qwen4ExpQSA hands qsa_attention per-token rows in both RoPE modes."""
+    layer = _sparse_attention_layer(monkeypatch, request, in_graph=in_graph)
     qsa = layer.indexer
     assert qsa is not None
     cos_sin_cache = layer.rotary_emb.cos_sin_cache
@@ -518,17 +861,12 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
     else:
         assert isinstance(cos_sin_cache, torch.Tensor)
 
-    captured: dict[str, torch.Tensor] = {}
+    captured: dict[str, object] = {}
 
     def _fake_qsa_attention(**kwargs: object) -> torch.Tensor:
-        index_rows = kwargs["index_cos_sin"]
-        pooled_rows = kwargs["pooled_cos_sin"]
         dense_arg = kwargs["dense_out"]
-        assert isinstance(index_rows, torch.Tensor)
-        assert isinstance(pooled_rows, torch.Tensor)
         assert isinstance(dense_arg, torch.Tensor)
-        captured["index_cos_sin"] = index_rows
-        captured["pooled_cos_sin"] = pooled_rows
+        captured.update(kwargs)
         return dense_arg.clone()
 
     monkeypatch.setattr(
@@ -536,40 +874,93 @@ def test_qwen4_exp_qsa_gathers_cos_sin_rows_in_both_rope_modes(
         _fake_qsa_attention,
     )
 
-    num_tokens = 8
-    generator = torch.Generator().manual_seed(0)
-    positions = torch.arange(num_tokens, dtype=torch.int64)
+    num_tokens = _LAYER_NUM_TOKENS
     dense_out = torch.randn(
-        num_tokens, layer.num_heads * layer.head_dim, generator=generator
+        num_tokens,
+        layer.num_heads * layer.head_dim,
+        generator=torch.Generator().manual_seed(0),
     )
-    out = qsa(
-        q=torch.zeros(num_tokens, layer.num_heads, layer.head_dim),
-        kv=(
-            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
-            torch.zeros(num_tokens, layer.num_kv_heads, layer.head_dim),
-        ),
-        positions=positions,
-        hidden_states=torch.randn(
-            num_tokens, text_cfg.hidden_size, generator=generator
-        ),
-        main_pool=torch.zeros(2, 16, 2, 1, 16),
-        metadata=SimpleNamespace(
-            query_start_loc=torch.tensor([0, num_tokens], dtype=torch.int32),
-            seq_lens=torch.tensor([num_tokens], dtype=torch.int32),
-            block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
-        ),
-        kv_scales=torch.ones(2),
-        cos_sin_cache=cos_sin_cache,
-        dense_attn=lambda _q, _k, _v: dense_out,
-    )
+    index_pool = torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16)
+    raw_ring = torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16()
+    raw_ring_indices = torch.zeros(1, dtype=torch.int32)
+    qsa.bind_side_caches(index_pool=index_pool, raw_ring=raw_ring)
+    out = _run_qsa(layer, dense_out, torch.zeros(2, 16, 2, 1, 16), raw_ring_indices)
 
     assert torch.equal(out, dense_out.view(-1, layer.num_heads, layer.head_dim))
+    # The bound caches and the step's ring slots reach the op unchanged, and
+    # the index pool shares the main block tables.
+    assert captured["index_pool"] is index_pool
+    assert captured["raw_ring"] is raw_ring
+    assert captured["raw_ring_indices"] is raw_ring_indices
+    assert captured.get("index_block_tables") is None
     rows_shape = (num_tokens, layer.rotary_emb.rotary_dim)
+    positions = torch.arange(num_tokens, dtype=torch.int64)
     for name, row_positions in (
         ("index_cos_sin", positions),
         # A literal list also rules out unshifted positions.
         ("pooled_cos_sin", torch.tensor([0, 0, 0, 0, 1, 2, 3, 4])),
     ):
-        assert isinstance(captured[name], torch.Tensor)
-        assert captured[name].shape == rows_shape
-        assert torch.equal(captured[name], cos_sin_cache[row_positions])
+        rows = captured[name]
+        assert isinstance(rows, torch.Tensor)
+        assert rows.shape == rows_shape
+        assert torch.equal(rows, cos_sin_cache[row_positions])
+
+
+def test_qwen4_exp_qsa_keeps_its_indexer_cache_out_of_the_checkpoint(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    cpu_model_tests: object,  # noqa: ARG001
+) -> None:
+    """The indexer cache is plain tensors the runner binds, not a KV layer."""
+    layer = _sparse_attention_layer(monkeypatch, request, in_graph=False)
+    qsa = layer.indexer
+    assert qsa is not None
+    # The main attention is the layer's only vLLM KV cache layer.
+    kv_layers = [n for n, m in layer.named_modules() if isinstance(m, Attention)]
+    assert kv_layers == ["attn"]
+    # The runner finds the layer through this structural protocol, and sizes
+    # the index pool from the KV pool of the layer's main attention.
+    assert isinstance(qsa, QsaSideCacheOwner)
+    assert qsa.main_attn_layer_name == layer.attn.layer_name
+    assert qsa.index_pool.numel() == 0
+    assert qsa.raw_ring.numel() == 0
+
+    index_pool = torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16)
+    raw_ring = torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16()
+    qsa.bind_side_caches(raw_ring=raw_ring)
+    assert qsa.raw_ring is raw_ring
+    assert qsa.index_pool.numel() == 0
+    qsa.bind_side_caches(index_pool=index_pool)
+    assert qsa.index_pool is index_pool
+    assert qsa.raw_ring is raw_ring
+
+    assert not any("index_pool" in k or "raw_ring" in k for k in layer.state_dict())
+    assert all(b is not index_pool and b is not raw_ring for b in layer.buffers())
+    with pytest.raises(ValueError, match="index_pool must be bfloat16"):
+        qsa.bind_side_caches(index_pool=index_pool.float())
+    with pytest.raises(ValueError, match="raw_ring must be bfloat16"):
+        qsa.bind_side_caches(raw_ring=raw_ring[..., 1:])
+
+
+def test_qwen4_exp_qsa_needs_its_indexer_cache_only_with_a_bound_main_pool(
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    cpu_model_tests: object,  # noqa: ARG001
+) -> None:
+    layer = _sparse_attention_layer(monkeypatch, request, in_graph=False)
+    dense_out = torch.randn(_LAYER_NUM_TOKENS, layer.num_heads * layer.head_dim)
+    # Memory profiling runs before any cache is allocated: dense output only.
+    out = _run_qsa(layer, dense_out, torch.empty(0), None)
+    assert torch.equal(out, dense_out.view(-1, layer.num_heads, layer.head_dim))
+    main_pool = torch.zeros(2, 16, 2, 1, 16)
+    with pytest.raises(AssertionError, match="bind_side_caches"):
+        _run_qsa(layer, dense_out, main_pool, torch.zeros(1, dtype=torch.int32))
+    # Bound caches still need the runner's per-request ring slots.
+    qsa = layer.indexer
+    assert qsa is not None
+    qsa.bind_side_caches(
+        index_pool=torch.zeros(2, 2, 2, qsa.index_head_dim, dtype=torch.bfloat16),
+        raw_ring=torch.zeros(1, qsa.compress_ratio, qsa.index_head_dim).bfloat16(),
+    )
+    with pytest.raises(AssertionError):
+        _run_qsa(layer, dense_out, main_pool, None)

@@ -202,6 +202,11 @@ from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracke
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
+from vllm_torchtpu.runner.kv_cache_qsa import (
+    NO_RING_SLOT,
+    QsaSideCaches,
+    qsa_side_caches,
+)
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
     SupportsAudioEncoderWarmup,
@@ -1035,6 +1040,10 @@ class TPUModelRunner(GPUModelRunner):
         # The model's runner hook points (no-ops unless a model registers
         # hooks; runner/model_adapters.py), set again in load_model.
         self.model_hooks: ModelHooks = ModelHooks()
+        # Indexer caches of the model's sparse QSA layers, set again in
+        # load_model; None for a model without such layers. Read it through
+        # `qsa_side_caches(self)`.
+        self._qsa_side_caches: QsaSideCaches | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -2403,6 +2412,30 @@ class TPUModelRunner(GPUModelRunner):
             indices[i] = slot
         return stage_h2d_upload(self, indices)
 
+    def _build_qsa_raw_ring_indices(
+        self, start_index: int, num_reqs: int, target_num_reqs: int
+    ) -> torch.Tensor:
+        """Build the device `qsa_raw_ring_indices` for the current chunk.
+
+        An int32 tensor of length `target_num_reqs`: the raw-key ring slot of
+        the request in each batch row, and `NO_RING_SLOT` for rows without a
+        request (see `QsaSideCaches.fill_ring_slots`). A request keeps its slot
+        while it is live, across steps that do not schedule it and across
+        batch reordering, because the slots are keyed on the request id.
+        """
+        side_caches = qsa_side_caches(self)
+        assert side_caches is not None
+        # Preempted and finished requests release their slots in
+        # _update_states; this also covers requests dropped any other way.
+        side_caches.release_stale(self.requests.keys())
+        # Per-call buffer: a later chunk must not refill it while its upload
+        # is in flight (see `_build_mamba_state_indices`).
+        indices = zeros_h2d_source(self, target_num_reqs)
+        side_caches.fill_ring_slots(
+            indices, self.input_batch.req_ids, start_index, num_reqs
+        )
+        return stage_h2d_upload(self, indices)
+
     def _build_mamba_copy_plan(
         self,
         kv_cache_config: KVCacheConfig,
@@ -2873,6 +2906,10 @@ class TPUModelRunner(GPUModelRunner):
             self, torch.tensor([dst for _, dst in pairs], dtype=torch.int32)
         )
         self._copy_mamba_state_blocks(self.kv_cache_raw_tensors, src_t, dst_t)
+        if (side_caches := qsa_side_caches(self)) is not None:
+            # QSA index pages are 1:1 with the pool's kernel-granular rows, so
+            # the compressed keys of a copied block follow it.
+            copy_pool_blocks(side_caches.index_pools, src_t, dst_t)
 
     def _dense_kv_copy_supported(self) -> bool:
         """Whether CoW copies run on the per-layer KV cache tensors.
@@ -3233,6 +3270,8 @@ class TPUModelRunner(GPUModelRunner):
             if slot is not None:
                 self._free_mamba_slots.append(slot)
         self._mamba_offset_seeded.difference_update(invalidated_req_ids)
+        if (side_caches := qsa_side_caches(self)) is not None:
+            side_caches.release(invalidated_req_ids)
         if self._bounded_replay is not None:
             self._bounded_replay.discard(invalidated_req_ids)
         if self._pre_async_results is not None and invalidated_req_ids:
@@ -3258,6 +3297,12 @@ class TPUModelRunner(GPUModelRunner):
         use_dense_copy = bool(
             copies and not use_page_local_copy and self._dense_kv_copy_supported()
         )
+        if copies and not use_page_local_copy and qsa_side_caches(self) is not None:
+            raise NotImplementedError(
+                "KV block copies (partial prefix-cache hits) with sparse QSA need "
+                "the unified KV block pool: only its copy path also copies the "
+                "QSA index pool pages of a block."
+            )
         # The base implementation uses an advanced-index assignment which
         # TorchTPU functionalizes into a full raw-storage result. Hide only
         # the copy field from it; state updates stay intact. The base never
@@ -4236,6 +4281,14 @@ class TPUModelRunner(GPUModelRunner):
             else None
         )
 
+        # Sparse QSA: the raw-key ring slot of each request in this chunk.
+        # None for models without sparse QSA layers, which are unaffected.
+        qsa_raw_ring_indices = (
+            self._build_qsa_raw_ring_indices(start_index, num_reqs, target_num_reqs)
+            if qsa_side_caches(self) is not None
+            else None
+        )
+
         # Spec decode with mamba layers: the GDN kernel's windowed segment
         # covers 1-token decodes AND speculative verify windows (the batch is
         # ordered [decode][verify][prefill/mixed] by _reorder_batch_for_rpa),
@@ -4319,6 +4372,7 @@ class TPUModelRunner(GPUModelRunner):
                 if self._unified_kv_layout and self.mamba_slot_read_offsets is not None
                 else None
             ),
+            qsa_raw_ring_indices=qsa_raw_ring_indices,
             sequence_layout_descriptor=layout_descriptor,
         )
         slot_mappings = self.empty_slot_mappings
@@ -7000,6 +7054,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.is_pooling_model:
             self._resolve_static_pooler()
         self._needs_host_schedule = isinstance(self.model, utils.HostScheduleModel)
+        self._qsa_side_caches = QsaSideCaches.for_runner(self)
         if self.parallel_config.pipeline_parallel_size > 1:
             # A sparse model's layers share one top-k index table, and under a
             # pipeline the layer that writes it and the layers that reuse it
@@ -7569,6 +7624,14 @@ class TPUModelRunner(GPUModelRunner):
                 if self._prefill_ckpt_units is not None
                 else None
             )
+            # Same shape as a serving step's ring slots, so warmup compiles the
+            # QSA op serving runs. No row has a slot: a dummy run must not
+            # write a live request's raw-key ring.
+            dummy_qsa_raw_ring_indices = (
+                torch.full((num_reqs,), NO_RING_SLOT, dtype=torch.int32).to(self.device)
+                if qsa_side_caches(self) is not None
+                else None
+            )
             self._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
                 num_reqs=num_reqs,
                 start_index=0,
@@ -7595,6 +7658,7 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_ckpt_window=self._mamba_ckpt_window,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
+                qsa_raw_ring_indices=dummy_qsa_raw_ring_indices,
                 sequence_layout_descriptor=dummy_layout_descriptor,
             )
             slot_mappings = self.empty_slot_mappings
@@ -9398,6 +9462,12 @@ class TPUModelRunner(GPUModelRunner):
                 tuple(id(r) for r in self.kv_cache_raw_tensors),
                 self.kv_cache_raw_tensors,
             )
+            if (side_caches := qsa_side_caches(self)) is not None:
+                # A KV block copy also copies the QSA index pool pages.
+                raw_sets.setdefault(
+                    tuple(id(p) for p in side_caches.index_pools),
+                    side_caches.index_pools,
+                )
         with self._precompile_timed("mamba state seed copies"):
             num_groups = max(
                 1,

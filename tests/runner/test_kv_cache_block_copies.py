@@ -23,6 +23,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 
 import vllm_torchtpu
 import vllm_torchtpu.runner.tpu_runner as runner_mod
+from vllm_torchtpu.runner.kv_cache_qsa import QsaSideCaches
 from vllm_torchtpu.runner.min_tokens import MinTokensTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -178,6 +179,86 @@ def test_page_local_copy_expands_split_and_updates_every_pool(monkeypatch):
     for raw, old in zip(raw_tensors, before):
         torch.testing.assert_close(raw[21:24], old[18:21])
         torch.testing.assert_close(raw[24], old[24])
+
+
+def _qsa_side_caches(index_pools):
+    """Sparse QSA side caches that hold just the given index pools."""
+    side_caches = QsaSideCaches([], max_num_reqs=1, num_speculative_tokens=0)
+    side_caches.index_pools = index_pools
+    return side_caches
+
+
+def _cpu_page_copy(pools, src, dst):
+    for pool in pools:
+        pool[dst.long()] = pool[src.long()]
+
+
+def test_page_local_copy_moves_the_qsa_index_pages_of_a_block(monkeypatch):
+    """A copied KV block brings its compressed QSA keys along.
+
+    A partial prefix-cache hit copies the cached block and reads the copy.
+    Without its index page, sparse QSA would select blocks from stale or empty
+    keys. Index pools have one page per kernel-granular pool row, so they take
+    the same fanned-out, bucket-padded pairs as the raw pool buffers.
+    """
+    num_rows, split = 32, 2
+    raw = torch.arange(num_rows * 4, dtype=torch.float32).reshape(num_rows, 4)
+    # Every key of a page holds the page's row, offset per layer.
+    rows = torch.arange(num_rows).view(num_rows, 1, 1, 1)
+    index_pools = [
+        (rows + offset).expand(num_rows, 3, 2, 4).to(torch.bfloat16).contiguous()
+        for offset in (0, 100)
+    ]
+    before = [pool.clone() for pool in index_pools]
+    fake = _page_local_runner([raw], split=split)
+    fake._qsa_side_caches = _qsa_side_caches(index_pools)
+    monkeypatch.setattr(runner_mod, "copy_mamba_state_blocks", _cpu_page_copy)
+    index_copies = []
+
+    def copy_index_pages(pools, src, dst):
+        index_copies.append((pools, src.tolist(), dst.tolist()))
+        _cpu_page_copy(pools, src, dst)
+
+    monkeypatch.setattr(runner_mod, "copy_pool_blocks", copy_index_pages)
+
+    TPUModelRunner._apply_kv_cache_block_copies(
+        fake, [KVCacheBlockCopy(src_block_id=6, dst_block_id=7)]
+    )
+
+    src_rows, dst_rows = [12, 13], [14, 15]
+    assert index_copies == [
+        (index_pools, src_rows + [0] * 6, dst_rows + [0] * 6),
+    ]
+    torch.testing.assert_close(raw[dst_rows], raw[src_rows])
+    untouched = [row for row in range(num_rows) if row not in dst_rows]
+    for pool, old in zip(index_pools, before, strict=True):
+        assert torch.equal(pool[dst_rows], old[src_rows])
+        assert torch.equal(pool[untouched], old[untouched])
+
+
+def test_update_states_rejects_copies_that_leave_qsa_index_pages_behind(monkeypatch):
+    """Outside the unified pool no copy path covers the QSA index pools."""
+    base_outputs = []
+    monkeypatch.setattr(
+        GPUModelRunner,
+        "_update_states",
+        lambda _runner, scheduler_output: base_outputs.append(scheduler_output),
+    )
+    runner = _runner_with_raw_tensors([])
+    runner._qsa_side_caches = _qsa_side_caches([torch.zeros(8, 2, 2, 4)])
+    scheduler_output = SchedulerOutput.make_empty()
+    scheduler_output.kv_cache_block_copies = [
+        KVCacheBlockCopy(src_block_id=6, dst_block_id=7)
+    ]
+
+    with pytest.raises(NotImplementedError, match="unified KV block pool"):
+        TPUModelRunner._update_states(runner, scheduler_output)
+    assert base_outputs == []
+
+    # A step without copies is unaffected.
+    scheduler_output.kv_cache_block_copies = None
+    TPUModelRunner._update_states(runner, scheduler_output)
+    assert base_outputs == [scheduler_output]
 
 
 def test_tpu_bind_kv_cache_unpacks_lists():
@@ -348,6 +429,49 @@ def test_precompile_mamba_state_seed_copies_covers_all_groups_and_raw_tensors(
     # Old single-group formula gave _bucket_len(1 * 3 * 2 = 6) = 8.
     # New multi-group formula gives _bucket_len(2 * 3 * 2 = 12) = 32.
     assert max(compiled_lens) == 32
+
+
+def test_precompile_mamba_state_seed_copies_covers_qsa_index_pools(monkeypatch):
+    """A KV block copy also copies the QSA index pools, so their copy program
+    is warmed at the same bucket lengths as the raw pool's."""
+    kv_raw = [torch.zeros(16, 4)]
+    index_pools = [torch.zeros(16, 2, 2, 4), torch.zeros(16, 2, 2, 4)]
+
+    @contextmanager
+    def mock_timed(_name):
+        yield
+
+    fake = SimpleNamespace(
+        _mamba_copy_plan=[],
+        kv_cache_raw_tensors=kv_raw,
+        kv_cache_config=SimpleNamespace(kv_cache_groups=[object()]),
+        max_num_reqs=3,
+        _pool_block_split=2,
+        _bucket_len=TPUModelRunner._bucket_len,
+        _precompile_timed=mock_timed,
+        device="cpu",
+        bm_pool_layout=None,
+        _qsa_side_caches=_qsa_side_caches(index_pools),
+    )
+    fake._copy_mamba_state_blocks = TPUModelRunner._copy_mamba_state_blocks.__get__(
+        fake
+    )
+    compiled = []
+    synchronized = []
+    monkeypatch.setattr(
+        runner_mod,
+        "copy_mamba_state_blocks",
+        lambda raws, src, _dst: compiled.append((id(raws), len(src))),
+    )
+    monkeypatch.setattr(runner_mod, "synchronize_tensors", synchronized.append)
+
+    TPUModelRunner._precompile_mamba_state_seed_copies(fake)
+
+    raw_lens = [n for raws, n in compiled if raws == id(kv_raw)]
+    index_lens = [n for raws, n in compiled if raws == id(index_pools)]
+    assert raw_lens == index_lens == [8]
+    # Both sets are flushed, so they are quiescent for the first real copy.
+    assert synchronized == [kv_raw, index_pools]
 
 
 def test_is_unified_pool_used():

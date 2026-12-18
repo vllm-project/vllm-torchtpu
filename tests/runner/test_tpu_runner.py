@@ -76,6 +76,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
+from vllm_torchtpu.runner.kv_cache_qsa import NO_RING_SLOT, QsaSideCaches
 from vllm_torchtpu.runner.model_adapters import ModelHooks
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpeculativeDecodingManager,
@@ -3664,6 +3665,40 @@ class TestInputStagingFence:
         TPUModelRunner._dummy_run(runner, num_tokens=16, num_reqs=4, num_blocks=4)
         assert seen == [True]
         assert not megakernel_adapter.is_suppressed(runner)
+
+    @pytest.mark.parametrize("sparse_qsa", [True, False])
+    def test_dummy_run_gives_sparse_qsa_rows_no_ring_slot(
+        self, monkeypatch, sparse_qsa
+    ):
+        """Warmup and idle-DP dummy runs feed the QSA op the ring-slot shape a
+        serving step does, with no slot in any row, so they compile the same
+        program and never write a live request's raw-key ring. Models without
+        sparse QSA get no such input."""
+        seen = []
+
+        def set_forward_context(attn_metadata, *args, **kwargs):
+            seen.append(attn_metadata["attn.0"].qsa_raw_ring_indices)
+            return contextlib.nullcontext()
+
+        runner = _dummy_run_stand_in(
+            monkeypatch, lambda **kw: (torch.zeros((4, 8), dtype=torch.float32), None)
+        )
+        monkeypatch.setattr(tpu_runner, "set_forward_context", set_forward_context)
+        if sparse_qsa:
+            runner._qsa_side_caches = QsaSideCaches(
+                [], max_num_reqs=4, num_speculative_tokens=0
+            )
+
+        for dp_lockstep in (False, True):
+            TPUModelRunner._dummy_run(
+                runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
+            )
+        if not sparse_qsa:
+            assert seen == [None, None]
+            return
+        for ring_indices in seen:
+            assert ring_indices.dtype == torch.int32
+            assert ring_indices.tolist() == [NO_RING_SLOT] * 4
 
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must

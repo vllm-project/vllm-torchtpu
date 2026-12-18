@@ -21,7 +21,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
@@ -101,6 +101,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.kv_cache_qsa import qsa_side_caches
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -1837,6 +1838,8 @@ class KVCacheManager:
             logger.debug("%s reuses KV cache of %s", layer_name, target_layer_name)
             kv_caches[layer_name] = kv_caches[target_layer_name]
 
+        self._initialize_qsa_side_caches(kv_cache_config, kv_caches)
+
         if self.runner._unified_kv_layout:
             # Flush the pool zero-fill before any compiled execution. PJRT
             # only donates quiescent buffers: a pending write at enqueue time
@@ -2013,6 +2016,24 @@ class KVCacheManager:
         if hasattr(kv_connector, "register_runner"):
             kv_connector.register_runner(self.runner)
         return True
+
+    def _initialize_qsa_side_caches(
+        self, kv_cache_config: KVCacheConfig, kv_caches: Mapping[str, LayerKVCache]
+    ) -> None:
+        """Allocate and bind the indexer caches of sparse QSA layers, if any.
+
+        Runs with the KV caches, before any compiled forward can see them.
+        `kv_caches` are the per-layer KV pools about to be bound: each layer's
+        index pool is sized from its own.
+        """
+        side_caches = qsa_side_caches(self.runner)
+        if side_caches is None:
+            return
+        side_caches.check_cache_hit_alignment(
+            kv_cache_config.cache_hit_alignment_tokens
+        )
+        side_caches.allocate_index_pools(kv_caches, self.runner.device)
+        side_caches.allocate_raw_rings(self.runner.device)
 
     def _set_empty_slot_mappings(self, kv_cache_config: KVCacheConfig) -> None:
         """Dummy slot mapping, not used anywhere in the TPU code flow. But
@@ -2555,6 +2576,7 @@ class KVCacheManager:
             synchronize_tensors(device_caches)
 
         self._add_shared_kv_cache_aliases(kv_caches)
+        self._initialize_qsa_side_caches(kv_cache_config, kv_caches)
 
         # Mark KV cache buffers as donation candidates outside torch.compile
         # regions to avoid Dynamo tracing through pybind calls.

@@ -225,6 +225,46 @@ class TestAttentionMetadataBuilderPlumbing:
         )
         assert replaced.host_schedule is None
 
+    def test_build_carries_qsa_raw_ring_indices_on_attention_groups_only(self):
+        runner = self._make_runner_mock()
+        ring_indices = torch.tensor([2, 1, -1, -1], dtype=torch.int32)
+
+        def build(builder, qsa_raw_ring_indices):
+            runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+                num_reqs=2,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([25, 17, 0, 0], dtype=torch.int32),
+                query_start_loc=torch.tensor([0, 1, 2, 2, 2], dtype=torch.int32),
+                request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+                qsa_raw_ring_indices=qsa_raw_ring_indices,
+            )
+            return builder.build(
+                common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+            )
+
+        attention = build(self._make_builder(runner), ring_indices)
+        assert attention.qsa_raw_ring_indices is ring_indices
+        # A Mamba group's op signature does not grow a QSA input.
+        mamba = build(self._make_mamba_builder(runner), ring_indices)
+        assert mamba.qsa_raw_ring_indices is None
+        # Models without sparse QSA carry no ring slots at all.
+        assert build(self._make_builder(runner), None).qsa_raw_ring_indices is None
+
+    def test_qsa_raw_ring_indices_round_trip_through_the_pytree(self):
+        ring_indices = jnp.array([2, 1, -1, -1], dtype=jnp.int32)
+        meta = AttentionMetadata(
+            input_positions=jnp.zeros(4, dtype=jnp.int32),
+            qsa_raw_ring_indices=ring_indices,
+        )
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        assert any(leaf is ring_indices for leaf in leaves)
+        restored = jax.tree_util.tree_unflatten(treedef, leaves)
+        assert restored.qsa_raw_ring_indices is ring_indices
+        # Without sparse QSA the field adds no leaf.
+        without = AttentionMetadata(input_positions=jnp.zeros(4, dtype=jnp.int32))
+        assert len(jax.tree_util.tree_leaves(without)) == len(leaves) - 1
+
     def test_build_mamba_state_indices_from_current_block_table_entry(self):
         runner = self._make_runner_mock(max_num_blocks_per_req=4)
         runner._unified_kv_layout = True
