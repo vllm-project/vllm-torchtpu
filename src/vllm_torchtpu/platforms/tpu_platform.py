@@ -1213,6 +1213,8 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        # Parsing rejects a bad value here, not after the weights load.
+        _ = envs.RMOE_GMM_VMEM_USAGE_FRACTION
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.

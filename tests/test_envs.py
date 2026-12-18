@@ -132,3 +132,12 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_a_bad_routing_gmm_vmem_fraction(monkeypatch, vllm_config):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("RMOE_GMM_VMEM_USAGE_FRACTION", "1.2")
+
+    with pytest.raises(ValueError, match="RMOE_GMM_VMEM_USAGE_FRACTION"):
+        TpuPlatform.check_and_update_config(vllm_config)

@@ -27,6 +27,7 @@ import numpy as np
 import pytest
 import torch
 from jax.sharding import Mesh, NamedSharding
+from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 
 import vllm_torchtpu.envs as envs
@@ -145,6 +146,30 @@ def test_remote_scatter_refuses_replicated_tokens():
     """Remote scatter needs each device to hold its own tokens."""
     with pytest.raises(ValueError, match="hold its own tokens"):
         _prebuild(_layer(), additional_config={"tpu_moe_remote_scatter": True})
+
+
+_GMM_BUDGET = tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6)
+
+
+@pytest.mark.parametrize(
+    "remote_scatter, fraction, want",
+    [
+        (False, None, None),
+        (True, None, tk_plan.RoutingMoEPlan(remote_scatter=True)),
+        (False, 0.6, tk_plan.RoutingMoEPlan(gmm_plan=_GMM_BUDGET)),
+        (
+            True,
+            0.6,
+            tk_plan.RoutingMoEPlan(remote_scatter=True, gmm_plan=_GMM_BUDGET),
+        ),
+    ],
+    ids=["neither", "remote_scatter", "gmm_budget", "both"],
+)
+def test_plan_leaves_unset_choices_to_tokamax(remote_scatter, fraction, want):
+    """RMOE_GMM_VMEM_USAGE_FRACTION reaches routing_gmm's plan; a choice not
+    asked for stays None so tokamax's heuristic makes it."""
+    with patch.object(envs, "RMOE_GMM_VMEM_USAGE_FRACTION", fraction):
+        assert bridge._moe_plan(remote_scatter) == want
 
 
 @pytest.mark.parametrize(

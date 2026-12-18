@@ -382,6 +382,26 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_optional_fraction(env_name: str) -> Callable[[], float | None]:
+    """Optional fraction knob in (0, 1]; unset or empty reads as ``None``."""
+    parse_float = env_float(env_name, 0.0)
+
+    def _get_optional_fraction_env() -> float | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        fraction = parse_float()
+        # Written so that nan fails too: every comparison with nan is False.
+        if not 0.0 < fraction <= 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be a number "
+                "greater than 0 and at most 1."
+            )
+        return fraction
+
+    return _get_optional_fraction_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -920,8 +940,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (tokamax RoutingGmmPlan.vmem_usage_fraction). Unset keeps tokamax's
     # default (0.9). Lower it when routing_gmm fails to compile with a VMEM
     # out-of-memory error.
-    "RMOE_GMM_VMEM_USAGE_FRACTION": lambda: (
-        float(v) if (v := os.getenv("RMOE_GMM_VMEM_USAGE_FRACTION")) else None
+    "RMOE_GMM_VMEM_USAGE_FRACTION": env_optional_fraction(
+        "RMOE_GMM_VMEM_USAGE_FRACTION"
     ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
