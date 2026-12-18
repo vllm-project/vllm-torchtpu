@@ -237,6 +237,33 @@ def test_sampled_spec_warmups_set_top_k_for_the_packed_candidates(
     )
 
 
+@pytest.mark.parametrize(
+    ("key", "section", "top_k"),
+    [(None, True, 32), (None, False, 0), (False, True, 0), (True, False, 32)],
+    ids=["unset-section_on", "unset-section_off", "off-section_on", "on-section_off"],
+)
+def test_sampled_spec_warmup_top_k_follows_the_section_when_the_key_is_unset(
+    monkeypatch, key, section, top_k
+):
+    """With TPU_GREEDY_TOP_TOKENS unset, the tpu_draft_path section's
+    greedy_top_tokens decides whether the sampled spec-decode warm-ups set
+    top_k = 32, as it decides the serving gate (`_topk_candidates_this_step`);
+    a key that is set wins."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", key)
+    monkeypatch.setattr(tpu_runner.envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+    monkeypatch.setattr(
+        greedy_top_tokens, "topk_candidates_supported", lambda owner: True
+    )
+    runner = SimpleNamespace(
+        _greedy_head_owner=object(),
+        _draft_path_greedy_top_tokens=section,
+        _distributed_sampling_owner=None,
+    )
+    assert TPUModelRunner._spec_warmup_top_k(runner) == top_k
+
+
 def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     """Each warmup decode step verifies the K drafts the step before proposed,
     also when a dynamic speculative decoding schedule cuts host drafts."""
@@ -1133,7 +1160,6 @@ _SPEC_WARMUP_HELPERS = (
     "_retrace_eagle_draft",
     "_check_draft_buckets_built",
     "_require_draft_traces_per_side",
-    "_warmup_mtp_prefill_batched",
 )
 
 
@@ -1834,38 +1860,34 @@ def test_mtp_prefill_warmup_advice_fits_a_short_max_model_len(
 
 
 @pytest.mark.parametrize("pipeline", [False, True])
-@pytest.mark.parametrize(
-    ("max_num_seqs", "first_pass_ok"),
-    [(8, True), (8, False), (1, True)],
-    ids=["batched_step", "first_pass_fails", "no_batched_step"],
-)
-def test_mtp_prefill_warmup_builds_buckets_above_max_model_len(
-    monkeypatch, pipeline, max_num_seqs, first_pass_ok
+def test_capture_model_builds_mtp_draft_buckets_above_max_model_len(
+    monkeypatch, pipeline
 ):
-    """A producer without context parallelism, max_model_len = 256 and a
-    budget of 1024 tokens, whose draft is sliced from 512 rows. One prompt
-    holds at most 256 tokens, so the one-prompt sweep traces the replicated
-    side only, and buckets 512 and 1024 are refused. With max_num_seqs = 8 a
-    step of several prompts reaches both: the warm-up builds that side with a
-    first pass of 512 tokens split over prompts that fit max_model_len, as the
-    spec-decode warm-up does, and the start goes on. A first pass that fails
-    twice refuses the start. Under a pipeline the first pass does not run
-    (only the last stage holds the draft, so it would wait for a hand-off the
-    other stages never send) and the start is refused as before. With
-    max_num_seqs = 1 no step reaches them, nothing more runs, and the start
-    goes on."""
+    """An MTP engine without context parallelism, max_model_len = 256, a
+    budget of 1024 tokens and max_num_seqs = 8, whose draft is sliced from 512
+    rows. One prompt holds at most 256 tokens, so a one-prompt sweep traces
+    the replicated side only, and only a step of several prompts reaches
+    buckets 512 and 1024.
+
+    Without a pipeline the engine is not a prefill-only producer
+    (`_prefill_only_mtp`), so capture_model runs the spec-decode warm-up,
+    which retraces the draft and runs a first pass of 512 tokens, and every
+    bucket is served. Under a pipeline it is one: capture_model runs the MTP
+    prefill warm-up, which runs no first pass (only the last stage holds the
+    draft, so it would wait for a hand-off the other stages never send) and
+    refuses the start."""
     paddings = [128, 256, 512, 1024]
-    runner, draft = _sided_draft_runner(
+    stand_in, draft = _sided_draft_runner(
         monkeypatch,
         paddings,
         lambda n: n >= 512,
         k=1,
         max_model_len=256,
-        max_num_seqs=max_num_seqs,
+        max_num_seqs=8,
         max_num_batched_tokens=1024,
     )
-    runner.drafter.draft_form_varies_with_rows = lambda: True
-    runner.parallel_config.pipeline_parallel_size = 2 if pipeline else 1
+    stand_in.drafter.draft_form_varies_with_rows = lambda: True
+    stand_in.parallel_config.pipeline_parallel_size = 2 if pipeline else 1
 
     def attempt(P, quiet=False):
         try:
@@ -1874,37 +1896,55 @@ def test_mtp_prefill_warmup_builds_buckets_above_max_model_len(
             return False
         return True
 
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_a, **_k: None
+    )
+    runner = _LoadAndCaptureRunner(**vars(stand_in))
+    _bind_spec_warmup_helpers(runner)
+    for name in ("_warmup_mtp_prefill", "_warmup_spec_decode"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    runner._mtp_prefill_only = TPUModelRunner._prefill_only_mtp(
+        runner.parallel_config, False, True
+    )
     runner._warmup_one_mtp_prefill = MagicMock(side_effect=attempt)
-    if not first_pass_ok:
-        runner._warmup_spec_first_pass = MagicMock(return_value=False)
-    if pipeline and max_num_seqs > 1:
-        with pytest.raises(
-            tpu_runner.shape_variants.ShapeSpecializationError,
-            match=r"\[512, 1024\]",
-        ):
-            _run_mtp_prefill_warmup(runner)
-        assert runner._warmup_spec_first_pass.call_args_list == []
-        assert draft.traced_at == [128]
-        return
-    if not first_pass_ok:
-        with pytest.raises(RuntimeError, match=r"512 tokens for token bucket 512"):
-            _run_mtp_prefill_warmup(runner)
-        assert runner._warmup_spec_first_pass.call_args_list == [
-            ((512,), {"idx": 2, "quiet": True}),
-            ((512,), {"idx": 2}),
+    runner._async_drafter = SimpleNamespace(precompile=lambda: None)
+    runner._pp_handoff = object()
+    runner._megakernel = None
+    runner.lora_config = None
+    runner.maybe_setup_dummy_loras = lambda _config: contextlib.nullcontext()
+    runner.model_adapter = None
+    runner.model = None
+    runner.vllm_config = None
+    runner.device = None
+    runner._sampler_draws_in_graph = lambda: False
+
+    with (
+        patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
+        patch.object(
+            tpu_runner,
+            "_suspend_kv_transfer_group",
+            return_value=contextlib.nullcontext(),
+        ),
+    ):
+        if pipeline:
+            with pytest.raises(
+                tpu_runner.shape_variants.ShapeSpecializationError,
+                match=r"\[512, 1024\]",
+            ):
+                TPUModelRunner.capture_model(runner)
+        else:
+            TPUModelRunner.capture_model(runner)
+
+    if pipeline:
+        assert [c.args[0] for c in runner._warmup_one_mtp_prefill.call_args_list] == [
+            128,
+            256,
         ]
-        return
-
-    _run_mtp_prefill_warmup(runner)
-
-    assert [c.args[0] for c in runner._warmup_one_mtp_prefill.call_args_list] == [
-        128,
-        256,
-    ]
-    if max_num_seqs == 1:
+        assert runner._warmup_one_spec_request.call_args_list == []
         assert runner._warmup_spec_first_pass.call_args_list == []
         assert draft.traced_at == [128]
         return
+    assert runner._warmup_one_mtp_prefill.call_args_list == []
     assert runner._warmup_spec_first_pass.call_args_list == [
         ((512,), {"idx": 2, "quiet": True})
     ]
