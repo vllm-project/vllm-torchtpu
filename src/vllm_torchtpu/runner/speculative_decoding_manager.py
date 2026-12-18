@@ -13,6 +13,7 @@
 # limitations under the License.
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -20,6 +21,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.ngram_device import DeviceNgramProposer
@@ -39,27 +41,37 @@ class SpecDecodeMetadata:
     # `deferred_draft_token_ids_cpu`).
     draft_token_ids: torch.Tensor | None
     # [padded_num_reqs] per-request draft-token count (device copy).
-    draft_lengths: torch.Tensor
+    # None when `host_only_verify=True` (host-side greedy spec verify).
+    draft_lengths: torch.Tensor | None
     # [num_reqs] per-request draft-token count (host copy, unpadded).
     draft_lengths_cpu: np.ndarray
     # [padded_logits_length] row into this step's logits/hidden-states for each draft
-    # token being validated.
-    target_logits_indices: torch.Tensor
+    # token being validated. None when `host_only_verify=True`.
+    target_logits_indices: torch.Tensor | None
     # [padded_num_reqs] row into this step's logits/hidden-states for each request's
-    # bonus (last sampled) token.
-    bonus_logits_indices: torch.Tensor
+    # bonus (last sampled) token. None when `host_only_verify=True`.
+    bonus_logits_indices: torch.Tensor | None
     # [padded_logits_length] row into the input batch for every draft + bonus
     # position the target model forward needs logits for.
     final_logits_indices: torch.Tensor
     # [padded_logits_length] request index each position belongs to; padding
-    # uses the out-of-range sentinel num_reqs (not 0).
-    segment_ids: torch.Tensor
+    # uses the out-of-range sentinel num_reqs (not 0). None when
+    # `host_only_verify=True`.
+    segment_ids: torch.Tensor | None
     # [padded_logits_length] within-request draft-slot index of each position.
-    group_indices: torch.Tensor
+    # None when `host_only_verify=True`.
+    group_indices: torch.Tensor | None
     # Host copy of draft_token_ids when its upload was deferred: under async
     # scheduling execute_model re-sources the drafts from the device and
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
+    # True when greedy speculative verification runs on CPU directly from the
+    # sharded-structured-greedy token ids (no 6-tensor H2D upload or TPU
+    # rejection-sampler launch).
+    host_only_verify: bool = False
+    # Unpadded [total_draft_tokens] int32 host draft tokens when
+    # `host_only_verify=True`.
+    host_draft_token_ids_cpu: np.ndarray | None = None
 
     def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
@@ -93,6 +105,12 @@ class SpeculativeDecodingManager:
         # (logits_indices, target_logits_indices, padded_logits_length) from
         # the cached build — needed to re-extract draft_token_ids on a hit.
         self._meta_cache_np: tuple[np.ndarray, np.ndarray, int] | None = None
+        # Bounded 64-entry LRU device cache for `final_logits_indices` used by
+        # host-side greedy spec verification (holds `(dev_tensor, host_tensor)`
+        # so async non-blocking DMA source stays alive across reuse).
+        self._final_logits_indices_lru: OrderedDict[
+            tuple, tuple[torch.Tensor, torch.Tensor]
+        ] = OrderedDict()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._staged_draft_copy is not None:
@@ -218,6 +236,9 @@ class SpeculativeDecodingManager:
             )
         assert self.runner.speculative_config is not None
         if self.runner.speculative_config.method == "ngram":
+            if envs.TPU_XGRAMMAR_JUMP_SPEC:
+                self._draft_token_ids = None
+                return None
             assert isinstance(self.runner.drafter, NgramProposer)
             assert sampled_token_ids is not None
             assert scheduler_output is not None
@@ -284,6 +305,7 @@ class SpeculativeDecodingManager:
         cu_num_scheduled_tokens: np.ndarray,
         padded_num_reqs: int,
         defer_draft_token_ids: bool = False,
+        host_only_verify: bool = False,
     ) -> SpecDecodeMetadata:
         """Calculates indices for speculative decoding forward pass and
         rejection sampling.
@@ -295,11 +317,95 @@ class SpeculativeDecodingManager:
           defer_draft_token_ids: Leave `draft_token_ids` None and keep its
             host copy in `deferred_draft_token_ids_cpu` instead of uploading
             it; the caller fills it in.
+          host_only_verify: Skip building and uploading the 6 device tensors
+            only needed by the TPU rejection sampler; upload/reuse only
+            `final_logits_indices` via an LRU cache and keep unpadded host
+            `host_draft_token_ids_cpu` for CPU greedy acceptance.
 
         Returns:
           A SpecDecodeMetadata object containing the necessary indices for
           speculative decoding.
         """
+        if host_only_verify:
+            from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+            num_sampled_tokens = num_draft_tokens + 1
+            cu_num_sampled_tokens = np.cumsum(num_sampled_tokens)
+            total_sampled = int(cu_num_sampled_tokens[-1])
+            arange_cpu_np = self.runner.arange_np
+            is_contiguous_arange = (
+                cu_num_sampled_tokens.shape == cu_num_scheduled_tokens.shape
+                and np.array_equal(cu_num_sampled_tokens, cu_num_scheduled_tokens)
+            )
+            if is_contiguous_arange:
+                logits_indices = arange_cpu_np[:total_sampled]
+            else:
+                arange = np.concatenate([arange_cpu_np[:n] for n in num_sampled_tokens])
+                logits_indices = (
+                    np.repeat(
+                        cu_num_scheduled_tokens - num_sampled_tokens,
+                        num_sampled_tokens,
+                    )
+                    + arange
+                )
+
+            target_logits_indices = np.repeat(
+                cu_num_sampled_tokens - num_sampled_tokens, num_draft_tokens
+            )
+            if target_logits_indices.size > 0:
+                arange_draft = np.concatenate(
+                    [arange_cpu_np[:n] for n in num_draft_tokens]
+                )
+                target_logits_indices = target_logits_indices + arange_draft
+                assert int(target_logits_indices.max()) + 1 < logits_indices.shape[0], (
+                    f"draft bonus index {int(target_logits_indices.max()) + 1} >= "
+                    f"logits_indices length {logits_indices.shape[0]}"
+                )
+                all_token_ids = self.runner.input_ids_cpu.numpy()
+                draft_token_ids = np.array(
+                    all_token_ids[logits_indices[target_logits_indices + 1]],
+                    dtype=np.int32,
+                    copy=True,
+                )
+            else:
+                draft_token_ids = np.empty(0, dtype=np.int32)
+
+            padded_logits_length = _get_padded_token_len(
+                self.runner.num_tokens_paddings, total_sampled
+            )
+            lru_key = (
+                (padded_logits_length, total_sampled, True)
+                if is_contiguous_arange
+                else (padded_logits_length, logits_indices.tobytes(), False)
+            )
+            lru = self._final_logits_indices_lru
+            cached_entry = lru.get(lru_key)
+            if cached_entry is not None:
+                lru.move_to_end(lru_key)
+                final_logits_dev = cached_entry[0]
+            else:
+                padded_logits_indices = np.zeros(padded_logits_length, dtype=np.int32)
+                padded_logits_indices[:total_sampled] = logits_indices
+                host_tensor = torch.from_numpy(padded_logits_indices)
+                final_logits_dev = host_tensor.to(self.runner.device, non_blocking=True)
+                lru[lru_key] = (final_logits_dev, host_tensor)
+                if len(lru) > 64:
+                    lru.popitem(last=False)
+
+            return SpecDecodeMetadata(
+                draft_token_ids=None,
+                draft_lengths=None,
+                draft_lengths_cpu=num_draft_tokens.copy(),
+                target_logits_indices=None,
+                bonus_logits_indices=None,
+                final_logits_indices=final_logits_dev,
+                segment_ids=None,
+                group_indices=None,
+                deferred_draft_token_ids_cpu=None,
+                host_only_verify=True,
+                host_draft_token_ids_cpu=draft_token_ids,
+            )
+
         cache_key = (
             num_draft_tokens.tobytes(),
             cu_num_scheduled_tokens.tobytes(),

@@ -30,6 +30,43 @@ if TYPE_CHECKING:
 INVALID_TOKEN_ID = -1
 
 
+def greedy_verify_host_tokens(
+    tokens_np: np.ndarray,
+    draft_lengths_np: np.ndarray,
+    draft_token_ids_np: np.ndarray,
+) -> list[list[int]]:
+    """Host-side greedy speculative verification.
+
+    Matches ``_greedy_rejection_sample_with_segment`` + ``parse_output``:
+    for each request ``r`` with ``d = draft_lengths_np[r]`` draft tokens,
+    ``tokens_np`` holds ``d`` target argmax predictions followed by 1 bonus
+    token at ``tok_off + d``. Every draft token matching its target argmax is
+    accepted; on the first mismatch at ``j``, ``target[j]`` is emitted and
+    verification stops for that request; if all ``d`` drafts match (or ``d == 0``),
+    the bonus token at ``tok_off + d`` is appended.
+    """
+    tok_flat = tokens_np.reshape(-1)
+    out: list[list[int]] = []
+    tok_off = 0
+    draft_off = 0
+    for d_raw in draft_lengths_np:
+        d = int(d_raw)
+        req_out: list[int] = []
+        all_ok = True
+        for j in range(d):
+            t_tok = int(tok_flat[tok_off + j])
+            req_out.append(t_tok)
+            if t_tok != int(draft_token_ids_np[draft_off + j]):
+                all_ok = False
+                break
+        if all_ok:
+            req_out.append(int(tok_flat[tok_off + d]))
+        out.append(req_out)
+        tok_off += d + 1
+        draft_off += d
+    return out
+
+
 @dataclass
 class LogprobsChunk:
     """One chunk's logprobs, one row per logits row.
@@ -111,6 +148,9 @@ class AsyncTPUCopyState:
     logprobs: list[LogprobsChunk] | None = None
     # Device sources of `logprobs`, kept alive until the copy lands.
     _logprobs_tpu: list[LogprobsTensors] | None = None
+    # Per-chunk `(draft_lengths_np, draft_token_ids_np)` when host-side greedy
+    # spec verify ran for that chunk (None for non-verify / device-verified chunks).
+    chunk_host_spec_verify: list[tuple[np.ndarray, np.ndarray] | None] | None = None
 
     @classmethod
     def from_device_chunks(
@@ -118,8 +158,12 @@ class AsyncTPUCopyState:
         chunks_tpu: list[torch.Tensor],
         chunk_real_lens: list[int],
         logprobs: list[LogprobsChunk] | None = None,
+        chunk_host_spec_verify: list[tuple[np.ndarray, np.ndarray] | None]
+        | None = None,
     ) -> "AsyncTPUCopyState":
         assert len(chunks_tpu) == len(chunk_real_lens) and len(chunks_tpu) > 0
+        if chunk_host_spec_verify is not None:
+            assert len(chunk_host_spec_verify) == len(chunks_tpu)
         chunks_cpu = [t.to("cpu", non_blocking=True) for t in chunks_tpu]
         logprobs_tpu = None
         if logprobs:
@@ -142,6 +186,7 @@ class AsyncTPUCopyState:
             chunks_tpu=chunks_tpu,
             logprobs=logprobs or None,
             _logprobs_tpu=logprobs_tpu,
+            chunk_host_spec_verify=chunk_host_spec_verify,
         )
 
     def fence_pending_device_work(self) -> None:
@@ -231,6 +276,41 @@ class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
             return self._model_runner_output
 
         self.copy_state.wait()
+        host_verify = self.copy_state.chunk_host_spec_verify
+        if host_verify is not None and any(m is not None for m in host_verify):
+            valid_sampled_token_ids: list[list[int]] = []
+            for chunk_cpu, real_len, meta in zip(
+                self.copy_state.chunks_cpu,
+                self.copy_state.chunk_real_lens,
+                host_verify,
+            ):
+                if meta is not None:
+                    draft_lens_np, draft_toks_np = meta
+                    valid_sampled_token_ids.extend(
+                        greedy_verify_host_tokens(
+                            chunk_cpu.numpy(), draft_lens_np, draft_toks_np
+                        )
+                    )
+                else:
+                    trimmed = chunk_cpu[:real_len]
+                    if trimmed.numel() == 0:
+                        continue
+                    if trimmed.dim() == 1:
+                        trimmed = trimmed.unsqueeze(-1)
+                    if trimmed.shape[-1] == 1:
+                        valid_sampled_token_ids.extend(trimmed.tolist())
+                    else:
+                        valid_mask = trimmed != INVALID_TOKEN_ID
+                        chunk_gen_lens = valid_mask.sum(dim=1).tolist()
+                        valid_sampled_token_ids.extend(
+                            seq.tolist()
+                            for seq in trimmed[valid_mask].split(chunk_gen_lens)
+                        )
+            for i in self.discard_sampled_tokens_req_indices:
+                valid_sampled_token_ids[i].clear()
+            self._model_runner_output.sampled_token_ids = valid_sampled_token_ids
+            return self._model_runner_output
+
         selected_token_ids = self.copy_state.sampled_token_ids_cpu
         if selected_token_ids.numel() == 0:
             self._model_runner_output.sampled_token_ids = []
