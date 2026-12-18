@@ -286,8 +286,10 @@ def quantize_tensor(
     abs_max = blocked.abs().amax(dim=-1, keepdim=True)
     # Use explicit fp32 reciprocal multiply for stable FP8 scale rounding.
     # Plain division can land one ULP lower and change tie-point buckets.
-    dtype_max_recip = torch.tensor(
-        1.0 / float(dtype_info.max), dtype=torch.float32, device=tensor.device
+    # Use `torch.full` (traced aten::full constant) instead of `torch.tensor`
+    # so AOT `torch_tpu` export does not capture an eager device buffer.
+    dtype_max_recip = torch.full(
+        (), 1.0 / float(dtype_info.max), dtype=torch.float32, device=tensor.device
     )
     scale = abs_max * dtype_max_recip
 

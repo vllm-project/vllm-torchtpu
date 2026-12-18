@@ -222,8 +222,14 @@ def test_qwen4_exp_adapter_contract_and_dedup() -> None:
     assert mtp_states[0].shape == (cfg.num_blocks, 3, KB, *ROW_SHAPE)
 
     assert adapter.req_dist_len() == 6
-    assert adapter.forward_extra_outputs() == [("aux_hidden_states", 32)]
-    assert adapter.drafter_intermediates() == ("aux_hidden_states",)
+    assert adapter.forward_extra_outputs() == [
+        ("aux_hidden_states", 32),
+        ("qsa_last_selection", 512, "i32"),
+    ]
+    assert adapter.drafter_intermediates() == (
+        "aux_hidden_states",
+        "qsa_last_selection",
+    )
     assert exporter._draft_intermediates(adapter, exporter._DRAFTERS["mtp"], 8)[0][
         0
     ] == ("aux_hidden_states")

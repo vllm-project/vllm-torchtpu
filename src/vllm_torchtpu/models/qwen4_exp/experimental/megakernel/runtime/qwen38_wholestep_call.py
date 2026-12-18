@@ -51,6 +51,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full i
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.qsa_full_c import (
     IR_NEW,
     KR_NEW,
+    LAST_QU_CD,
+    LAST_QU_ID,
+    LAST_SGA,
     UNION_STATS,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.wholestep.spec import (
@@ -406,6 +409,50 @@ def _wholestep_tiles(B: int, max_groups: int = 0) -> Tiles:
     return segment_tiles(B)
 
 
+def unpack_union_selection(
+    qu_id: jax.Array,
+    qu_cd: jax.Array,
+    sga_row: jax.Array,
+    context: jax.Array,
+    starts: jax.Array,
+    *,
+    budget: int,
+    T: int,
+    B: int,
+) -> jax.Array:
+    """Unpacks per-request union ``(qu_id, qu_cd)`` and per-row ``sga_row``
+    (``g_a = c0 // 4`` selected flag) into ``[B, budget]`` int32 ascending
+    group IDs (``-1`` padded), matching ``pooled_qsa``'s per-row selection."""
+    nreq = qu_id.shape[0]
+    width = qu_id.shape[-1]
+    ids_2d = qu_id.reshape(nreq, width).astype(jnp.int32)
+    cds_2d = qu_cd.reshape(nreq, width).astype(jnp.int32)
+    bits = jnp.left_shift(jnp.int32(1), jnp.arange(T, dtype=jnp.int32))[None, :, None]
+    mask = (cds_2d[:, None, :] & bits) != 0
+    ids = jnp.broadcast_to(ids_2d[:, None, :], (nreq, T, width))
+
+    ctx = context[:nreq].astype(jnp.int32)
+    if ctx.shape[0] < nreq:
+        ctx = jnp.pad(ctx, (0, nreq - ctx.shape[0]))
+    ga = jnp.broadcast_to((ctx // 4)[:, None, None], (nreq, T, 1))
+    sga = sga_row.reshape(-1)[: nreq * T].reshape(nreq, T, 1) > 0
+
+    all_mask = jnp.concatenate([mask, sga], axis=-1)
+    all_ids = jnp.concatenate([ids, ga], axis=-1)
+
+    sentinel = jnp.int32(1 << 30)
+    keys = jnp.where(all_mask, sentinel - all_ids, jnp.int32(-1))
+    top_keys, _ = jax.lax.top_k(keys, budget)
+    groups = jnp.where(top_keys >= 0, sentinel - top_keys, jnp.int32(-1))
+
+    st = starts[: nreq + 1].astype(jnp.int32)
+    if st.shape[0] < nreq + 1:
+        st = jnp.pad(st, (0, nreq + 1 - st.shape[0]), mode="edge")
+    live_req = (st[1:] > st[:-1])[:, None, None]
+    groups = jnp.where(live_req, groups, jnp.int32(-1))
+    return groups.reshape(nreq * T, budget)[:B]
+
+
 def build_wholestep_call(
     mesh: Any,
     g: Any,
@@ -424,6 +471,7 @@ def build_wholestep_call(
     tail: bool = False,
     stacked_meta: bool = False,
     split_pools: bool = False,
+    emit_last_selection: bool = False,
 ) -> tuple[Any, tuple, tuple, tuple]:
     """`tail` (VLLM_TPU_MK_WHOLE_L47): the last QSA layer (model layer 47) runs as a
     second, one-layer kernel (`wholestep_spec(L=1)`) right after the `L`-layer one, in
@@ -453,7 +501,7 @@ def build_wholestep_call(
     assert len(qsa_layers) == n_qsa, (len(qsa_layers), n_qsa)
     pps = max_groups * 4 // 128
 
-    def spec_for(layers: int, n_layers: int):
+    def spec_for(layers: int, n_layers: int, *, emit_sel: bool = False):
         return wholestep_spec(
             g,
             R,
@@ -469,6 +517,7 @@ def build_wholestep_call(
                 n_layers=n_layers,
                 **{**indexed_options(B), "xreq_prefetch": xreq_prefetch_for(B)},
                 **main_call_options(),
+                **({"emit_last_selection": True} if emit_sel else {}),
             ),
             hc_fp8=mk_options.VLLM_TPU_MK_HC_FP8,
             gdn_prefetch=VLLM_TPU_MK_GDN_STATE_PREFETCH,
@@ -476,13 +525,18 @@ def build_wholestep_call(
             expert_slots=expert_slots(g, R) if layers > 1 else 0,
         )
 
-    spec = spec_for(L, n_att)
+    sel_outs = (LAST_QU_ID, LAST_QU_CD, LAST_SGA)
+    main_emit_sel = bool(emit_last_selection and not tail)
+    tail_emit_sel = bool(emit_last_selection and tail)
+    spec = spec_for(L, n_att, emit_sel=main_emit_sel)
     stats = union_stats_on()
     fn, k_specs, _, n_w = make_flat_segment_step(
         mesh,
         spec,
         ex,
-        extra_outs=(KV_NEW, KR_NEW, IR_NEW) + ((UNION_STATS,) if stats else ()),
+        extra_outs=(KV_NEW, KR_NEW, IR_NEW)
+        + ((UNION_STATS,) if stats else ())
+        + (sel_outs if main_emit_sel else ()),
     )
     M, NS = ex.M, B // T
     tp, rep = P("tp"), P()
@@ -508,10 +562,14 @@ def build_wholestep_call(
     x_specs = k_specs[2 : 2 + len(fn.extra_names)]
     hbm = {x for x, s in zip(fn.extra_names, x_specs) if s == tp}
     if tail:  # model layer 47: QSA + MoE, no GDN layer
+        spec_t = spec_for(1, 1, emit_sel=tail_emit_sel)
         fn_t, k_specs_t, _, n_w_t = make_flat_segment_step(
-            mesh, spec_for(1, 1), ex, extra_outs=(KV_NEW, KR_NEW, IR_NEW)
+            mesh,
+            spec_t,
+            ex,
+            extra_outs=(KV_NEW, KR_NEW, IR_NEW) + (sel_outs if tail_emit_sel else ()),
         )
-        targets_t = weight_targets(spec_for(1, 1))
+        targets_t = weight_targets(spec_t)
         x_specs_t = k_specs_t[2 : 2 + len(fn_t.extra_names)]
         hbm |= {x for x, s in zip(fn_t.extra_names, x_specs_t) if s == tp}
     else:
@@ -599,6 +657,37 @@ def build_wholestep_call(
     )
 
     dcp_size = main_kv_dcp()
+    cdcp = compressed_dcp()
+    ku = -(-(T * budget) // 128) * 128
+
+    def _per_rank_unpack(qu_id, qu_cd, sga_row, context, starts, *rank_args):
+        if cdcp:
+            rk = rank_args[0].reshape(()).astype(jnp.int32)
+            my_id = jax.lax.dynamic_slice_in_dim(qu_id, rk * ku, ku, axis=-1)
+            my_cd = jax.lax.dynamic_slice_in_dim(qu_cd, rk * ku, ku, axis=-1)
+            pairs = [(r, r ^ 1) for r in range(R)]
+            peer_id = jax.lax.ppermute(my_id, "tp", pairs)
+            peer_cd = jax.lax.ppermute(my_cd, "tp", pairs)
+            even = rk == 0
+            qu_id = jnp.concatenate(
+                [jnp.where(even, my_id, peer_id), jnp.where(even, peer_id, my_id)],
+                axis=-1,
+            )
+            qu_cd = jnp.concatenate(
+                [jnp.where(even, my_cd, peer_cd), jnp.where(even, peer_cd, my_cd)],
+                axis=-1,
+            )
+        return unpack_union_selection(
+            qu_id, qu_cd, sga_row, context, starts, budget=budget, T=T, B=B
+        )
+
+    unpack_sel = jax.shard_map(
+        _per_rank_unpack,
+        mesh=mesh,
+        in_specs=(tp, tp, tp, rep, rep) + ((tp,) if cdcp else ()),
+        out_specs=rep,
+        check_vma=False,
+    )
 
     def per_rank_writes(
         pool,
@@ -727,6 +816,10 @@ def build_wholestep_call(
         outs = fn(pos0, x, *(xs[k] for k in fn.extra_names), *w)
         res, conv_ck, rec_ck, kv, kr, ir = outs[:6]
         extra: tuple = ()
+        last_sel_raw: tuple = ()
+        if main_emit_sel:
+            sel_off = 6 + int(stats)
+            last_sel_raw = tuple(outs[sel_off : sel_off + 3])
         if tail:  # the pool is read-only in both kernels; every write follows them
             *xin_t, ring_t, tags_t = inputs_t(
                 pool, state_pool, tables, positions, starts, context, trig
@@ -734,6 +827,8 @@ def build_wholestep_call(
             xt = dict(zip(names, xin_t, strict=True))
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
+            if tail_emit_sel:
+                last_sel_raw = tuple(outs_t[4:7])
         written = writes(
             pool,
             state_pool,
@@ -754,21 +849,31 @@ def build_wholestep_call(
             *extra,
             *rank,
         )
+        sel_out: tuple = ()
+        if emit_last_selection:
+            sel_out = (
+                unpack_sel(
+                    last_sel_raw[0],
+                    last_sel_raw[1],
+                    last_sel_raw[2],
+                    context,
+                    starts,
+                    *(rank if cdcp else ()),
+                ),
+            )
         if split_pools:
             pool, state_pool = written
-            return (
-                (unpad(res), pool, state_pool, outs[6])
-                if stats
-                else (unpad(res), pool, state_pool)
-            )
-        return (unpad(res), written, outs[6]) if stats else (unpad(res), written)
+            base_out = (unpad(res), pool, state_pool)
+        else:
+            base_out = (unpad(res), written)
+        return base_out + ((outs[6],) if stats else ()) + sel_out
 
     pool_idx = 1 + n_w + n_w_t
     pool_specs = (tp, tp) if split_pools else (tp,)
     out_specs = (
-        ((tp, tp, tp, tp) if stats else (tp, tp, tp))
-        if split_pools
-        else ((tp, tp, tp) if stats else (tp, tp))
+        (tp, *pool_specs)
+        + ((tp,) if stats else ())
+        + ((rep,) if emit_last_selection else ())
     )
     donate = (pool_idx, pool_idx + 1) if split_pools else (pool_idx,)
     in_specs = (

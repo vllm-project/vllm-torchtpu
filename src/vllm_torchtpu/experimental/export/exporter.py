@@ -742,9 +742,10 @@ def _drafter(cfg: api.TextOnlyLLMExportConfig) -> tuple[str, _Drafter] | None:
 
 def _forward_extra_outputs(
     model: api.ExportableTextOnlyLLM,
-) -> list[tuple[str, int]]:
-    """`(name, width)` of the intermediates `forward` returns after
-    `hidden_states`, each `[B, width]` in the activation dtype."""
+) -> list[tuple[str, int] | tuple[str, int, str]]:
+    """`(name, width)` or `(name, width, dtype)` of the intermediates `forward`
+    returns after `hidden_states`, each `[B, width]`. Omitted `dtype` defaults
+    to the activation dtype."""
     extra_fn = getattr(model, "forward_extra_outputs", None)
     return list(extra_fn()) if callable(extra_fn) else []
 
@@ -755,11 +756,18 @@ def _forward_intermediates(
     """The intermediates `forward_bucket{B}` returns, by name, in order."""
     cfg = model.export_config
     act = tpu_lowering.dtype_name(cfg.dtype)
-    widths = [("hidden_states", cfg.hidden_size), *_forward_extra_outputs(model)]
-    return {
-        name: api.ShapeDtypeStruct((bucket_size, int(width)), act)
-        for name, width in widths
+    specs: dict[str, api.ShapeDtypeStruct] = {
+        "hidden_states": api.ShapeDtypeStruct((bucket_size, cfg.hidden_size), act)
     }
+    for entry in _forward_extra_outputs(model):
+        if len(entry) == 3:
+            name, width, dtype = entry
+            dtype_str = tpu_lowering.dtype_name(dtype)
+        else:
+            name, width = entry
+            dtype_str = act
+        specs[name] = api.ShapeDtypeStruct((bucket_size, int(width)), dtype_str)
+    return specs
 
 
 def _draft_intermediates(

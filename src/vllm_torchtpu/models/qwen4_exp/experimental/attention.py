@@ -598,6 +598,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
         self._rows_op = partial(build_pooled_qsa_rows_op(), **keywords)
         self._shared_ops = None
         self._shared_main_kv_op = None
+        self._shared_rows_main_kv_op = None
         if plan.value("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
             from .ops.qsa_op import (
                 build_pooled_qsa_shared_op,
@@ -611,6 +612,9 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             if plan.value("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"):
                 self._shared_main_kv_op = partial(
                     build_pooled_qsa_shared_op(False, main_kv_only=True), **keywords
+                )
+                self._shared_rows_main_kv_op = partial(
+                    build_pooled_qsa_shared_op(True, main_kv_only=True), **keywords
                 )
         # The select op (`select_for_kernel`) is built here, outside the traced
         # forward (jax_op inspects the step signature, which Dynamo cannot trace),
@@ -711,6 +715,7 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
                 if self._shared_ops is not None:
                     self._shared_ops = (draft(True, False), draft(True, True))
                     self._shared_main_kv_op = None  # _attach_mtp_tail refuses DCP
+                    self._shared_rows_main_kv_op = None
             if getattr(self, "token_shard", False) or getattr(
                 self, "replicated_token_shard", False
             ):
@@ -1025,15 +1030,31 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             # attends each request's last verified row, which is that row of
             # the target's step; later steps (one row per request, in the same
             # order) reuse what step 0 took.
-            carried = cast(torch.Tensor, self._selection_rows)
-            if rows is not None:
-                shared = shared_step0_rows(source, rows, hidden.shape[0])
-                update_rows_(carried, shared)
+            if getattr(self, "_functional_selection", False):
+                if rows is not None:
+                    shared = shared_step0_rows(source, rows, hidden.shape[0])
+                    self._functional_selection_rows = shared
+                else:
+                    carried = getattr(self, "_functional_selection_rows", None)
+                    shared = source if carried is None else carried[: hidden.shape[0]]
             else:
-                shared = carried[: hidden.shape[0]]
+                carried = cast(torch.Tensor, self._selection_rows)
+                if rows is not None:
+                    shared = shared_step0_rows(source, rows, hidden.shape[0])
+                    update_rows_(carried, shared)
+                else:
+                    shared = carried[: hidden.shape[0]]
         use_shared = shared is not None and shared_ops is not None and not pick_rows
         if use_shared:
-            op = shared_ops[rows is not None]
+            main_kv_op = (
+                getattr(self, "_shared_rows_main_kv_op", None)
+                if rows is not None
+                else self._shared_main_kv_op
+            )
+            if getattr(self, "_main_kv_only_all", False) and main_kv_op is not None:
+                op = main_kv_op
+            else:
+                op = shared_ops[rows is not None]
         if main_kv_only:
             assert use_shared and rows is None, "main_kv_only: an all-token shared step"
             assert self._shared_main_kv_op is not None, (
@@ -1041,15 +1062,43 @@ class Qwen4ExpQSA(nn.Module, AttentionLayerBase):
             )
             op = self._shared_main_kv_op
         assert op is not None
+        skip_indexer_k = use_shared and (
+            op is self._shared_main_kv_op
+            or op is getattr(self, "_shared_rows_main_kv_op", None)
+        )
+        skip_indexer_q = use_shared or skip_indexer_k
+        index_qk = (
+            hidden.new_zeros(
+                (hidden.shape[0], (self.index_n_heads + 1) * self.index_head_dim)
+            )
+            if skip_indexer_k
+            else self.indexer.index_qk_proj(hidden)
+        )
+        index_q_norm = (
+            hidden.new_zeros(
+                (self.index_head_dim,),
+                dtype=self.indexer.q_layernorm.weight.dtype,
+            )
+            if skip_indexer_q
+            else self.indexer.q_layernorm.weight
+        )
+        index_k_norm = (
+            hidden.new_zeros(
+                (self.index_head_dim,),
+                dtype=self.indexer.k_layernorm.weight.dtype,
+            )
+            if skip_indexer_k
+            else self.indexer.k_layernorm.weight
+        )
         output, selected = op(
             self.q_proj(hidden),
             self.k_proj(hidden),
             self.v_proj(hidden),
-            self.indexer.index_qk_proj(hidden),
+            index_qk,
             self.q_norm.weight,
             self.k_norm.weight,
-            self.indexer.q_layernorm.weight,
-            self.indexer.k_layernorm.weight,
+            index_q_norm,
+            index_k_norm,
             positions,
             self.rope_cache,
             *self.cache_owners,

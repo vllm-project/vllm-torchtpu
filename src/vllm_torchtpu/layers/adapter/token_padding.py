@@ -75,6 +75,19 @@ def get_local_valid_tokens() -> torch.Tensor | None:
     return _padding_state.local_valid_tokens
 
 
+def local_valid_count(num_tokens: int) -> torch.Tensor:
+    """Return this rank's valid-row count in ``[:num_tokens]`` as int32 [1].
+
+    Uses ``local_valid_tokens`` when tracked on the active padding state, or
+    counts unmasked prefix rows from ``local_padding_mask`` otherwise.
+    """
+    assert _padding_state is not None, "local_valid_count needs a padding state"
+    if _padding_state.local_valid_tokens is not None:
+        return _padding_state.local_valid_tokens.to(torch.int32).reshape(1)
+    padding = _padding_state.get_local_padding_mask(num_tokens)
+    return (num_tokens - padding.sum(dtype=torch.int32)).reshape(1)
+
+
 def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
     """Describe the rows of the next forward: [num_valid_tokens,
     num_padded_tokens) are padding. A no-op when no padding state is set.

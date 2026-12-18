@@ -102,9 +102,11 @@ class _WholeKind:
         tail: bool = False,
         L: int = L_WHOLE,
         split_pools: bool = False,
+        emit_last_selection: bool = False,
     ) -> None:
         self.mesh, self.g, self.layout, self.qsa = mesh, g, layout, qsa
         self.tail, self.L, self.split_pools = tail, L, split_pools
+        self.emit_last_selection = bool(emit_last_selection)
         self.kw = dict(
             budget=budget,
             max_groups=max_groups,
@@ -113,6 +115,7 @@ class _WholeKind:
             write=write,
             stacked_meta=stacked_mamba_operands(),
             split_pools=split_pools,
+            emit_last_selection=self.emit_last_selection,
         )
         self._calls: dict[int, Any] = {}
         self.tag = tag
@@ -133,6 +136,10 @@ class _WholeKind:
                 # copy, [11, 16, 1, 128] -> [88, 16, 1, 128]); bucket-independent.
                 shape = (len(qsa) - int(tail), UNION_STATS_REQS, 1, 128)
                 out.append(hidden.new_empty(shape, dtype=torch.int32))
+            if self.emit_last_selection:
+                out.append(
+                    hidden.new_empty((hidden.shape[0], budget), dtype=torch.int32)
+                )
             return out
 
         self.op = op
@@ -191,6 +198,7 @@ class Qwen38WholeStep(nn.Module):
         tag: str = "whole",
         hold: str = "buffer",
         tail: bool | None = None,
+        emit_last_selection: bool = False,
     ) -> None:
         super().__init__()
         from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.exec_spec import (
@@ -314,6 +322,8 @@ class Qwen38WholeStep(nn.Module):
         self.pool: torch.Tensor | None = None
         self.state_pool: torch.Tensor | None = None
         self.kind: _WholeKind | None = None
+        self.emit_last_selection = bool(emit_last_selection)
+        self.last_selection: torch.Tensor | None = None
 
     def bind_pool(
         self,
@@ -356,6 +366,7 @@ class Qwen38WholeStep(nn.Module):
             tail=self.tail and not self.fused,
             L=self.L,
             split_pools=state_pool is not None,
+            emit_last_selection=self.emit_last_selection,
         )
         self.kind.pool_index = self.n_w
 
@@ -437,15 +448,18 @@ class Qwen38WholeStep(nn.Module):
         outs = self.kind.op(hidden, args)
         res, pool = outs[0], outs[1]
         self.pool.copy_(pool)
-        stat_idx = 2
+        out_idx = 2
         if self.state_pool is not None:
-            self.state_pool.copy_(outs[2])
-            stat_idx = 3
-        if len(outs) > stat_idx and self.union_stats is not None:
+            self.state_pool.copy_(outs[out_idx])
+            out_idx += 1
+        if union_stats_on() and len(outs) > out_idx and self.union_stats is not None:
             # Python control flow or a host read here would be traced into the compiled
             # program (w06g j-b1a76c09: ShapeSpecializationError at bucket 32); only
             # copy.
-            self.union_stats.copy_(outs[stat_idx])
+            self.union_stats.copy_(outs[out_idx])
+            out_idx += 1
+        if self.emit_last_selection and len(outs) > out_idx:
+            self.last_selection = outs[out_idx]
         return res
 
     def log_union_stats(self, calls: int) -> None:

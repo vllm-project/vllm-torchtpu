@@ -128,6 +128,15 @@ def _write_main_cache_universal(pool, rows, page, logical, valid):
     tile = 128
 
     if len(rows) % tile or pool.shape[1] % tile:
+        if (
+            len(rows) == 1
+            and rows.shape[1:] == pool.shape[2:]
+            and rows.dtype == pool.dtype
+        ):
+            masked_page = jnp.where(valid, page, len(pool))
+            return write_main_rows(
+                pool, rows, masked_page, logical % pool.shape[1]
+            )
         return pool.at[page, logical % pool.shape[1]].set(rows, mode="drop")
 
     offsets = logical % pool.shape[1]
@@ -2300,15 +2309,19 @@ def _attend(
 def shared_blocks(shared, lengths, compress_ratio, token_topk):
     """Blocks taken from another layer's selection instead of this indexer.
 
-    ``shared`` is that layer's ``selected`` (``selected_tokens`` layout,
-    ``[rows, token_topk + ratio - 1]``) for the rows attended here: block j
-    sits at columns ``[j * ratio, (j + 1) * ratio)``. Rows whose completed
-    groups all fit keep every visible block, as the indexer would; a group
-    the other layer did not cover falls back to group 0.
+    ``shared`` is either that layer's ``selected`` (``selected_tokens`` layout,
+    ``[rows, token_topk + ratio - 1]``, where block j sits at columns
+    ``[j * ratio, (j + 1) * ratio)``) or compact int32 group IDs of shape
+    ``[rows, token_topk // compress_ratio]`` (-1 for invalid). Rows whose
+    completed groups all fit keep every visible block, as the indexer would;
+    a group the other layer did not cover falls back to group 0.
     """
     block_topk = token_topk // compress_ratio
-    groups = shared[:, :token_topk:compress_ratio]
-    groups = jnp.where(groups >= 0, groups // compress_ratio, 0).astype(jnp.int32)
+    if shared.shape[-1] == block_topk:
+        groups = jnp.where(shared >= 0, shared, 0).astype(jnp.int32)
+    else:
+        groups = shared[:, :token_topk:compress_ratio]
+        groups = jnp.where(groups >= 0, groups // compress_ratio, 0).astype(jnp.int32)
     visible = visible_blocks(lengths, compress_ratio, block_topk)
     fits = (lengths // compress_ratio <= block_topk)[:, None]
     return jnp.where(fits, visible, groups)
@@ -3539,6 +3552,70 @@ def pooled_qsa_shared_rows_step(
         max_query_len=max_query_len,
         rows=rows,
         shared=shared,
+    )
+
+
+def pooled_qsa_shared_rows_main_kv_step(
+    qgate: jax.Array,
+    key: jax.Array,
+    value: jax.Array,
+    index_qk: jax.Array,
+    nq: jax.Array,
+    nk: jax.Array,
+    niq: jax.Array,
+    nik: jax.Array,
+    positions: jax.Array,
+    trig: jax.Array,
+    pool: jax.Array,
+    starts: jax.Array,
+    context: jax.Array,
+    ring_ids: jax.Array,
+    main_table: jax.Array,
+    compressed_table: jax.Array,
+    rows: jax.Array,
+    shared: jax.Array,
+    compress_ratio: int,
+    token_topk: int,
+    norm_eps: float,
+    rotary_dim: int,
+    k_scale: float = 1.0,
+    v_scale: float = 1.0,
+    compressed_slot: int = 0,
+    main_slot: int = -1,
+    max_query_len: int = 1,
+) -> tuple[jax.Array, jax.Array, jax.Array]:
+    """``pooled_qsa_shared_rows_step`` writing main K/V only (no indexer ring or
+    compressed keys), for MTP draft step 0 when every draft step attends the
+    target's shared selection."""
+    return _pooled_qsa(
+        qgate,
+        key,
+        value,
+        index_qk,
+        nq,
+        nk,
+        niq,
+        nik,
+        positions,
+        trig,
+        pool,
+        starts,
+        context,
+        ring_ids,
+        main_table,
+        compressed_table,
+        compress_ratio,
+        token_topk,
+        norm_eps,
+        rotary_dim,
+        k_scale,
+        v_scale,
+        compressed_slot,
+        main_slot,
+        max_query_len=max_query_len,
+        rows=rows,
+        shared=shared,
+        write_indexer=False,
     )
 
 

@@ -79,11 +79,11 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MEGAKERNEL": (
         "whole=1,wholeshard=1,wholeunion=1,wholeloop=1,wholerows=64,"
         "wholecap=262144,wholekeylanes=128,wholekeyslots=auto,wholephys=1,"
-        "mtp=1,mtpgreedy=1,mkdraft=1"
+        "mtp=1,mtpgreedy=1"
     ),
     "VLLM_TPU_MK_WHOLE_L45": "1",
     "VLLM_TPU_MK_WHOLE_L47": "1",
-    "VLLM_TPU_MK_EXPERT_COPIES": "21",
+    "VLLM_TPU_MK_EXPERT_COPIES": "0",
     "VLLM_TPU_MK_HC_FP8": "1",
     "VLLM_TPU_MK_STACKED_QSA_WRITES": "1",
     "VLLM_TPU_MK_COMPRESSED_UNIQUE_WRITE": "1",
@@ -101,9 +101,14 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_MK_AR_HIER_SMALL": "1",
     "VLLM_TPU_MK_BUCKET_TUNE": "1",
     "VLLM_TPU_MK_BUCKET_TUNE_WIDE": "1",
-    "VLLM_TPU_MK_DRAFT": "1",
-    "VLLM_TPU_MK_DRAFT_FUSED_LOOP": "1",
+    "VLLM_TPU_MK_DRAFT": "0",
+    "VLLM_TPU_MK_DRAFT_FUSED_LOOP": "0",
     "VLLM_TPU_DRAFT_LM_HEAD_FP8": "1",
+    "VLLM_TPU_MTP_DRAFT_ROWS": "1",
+    "VLLM_TPU_DRAFT_CARRY_FUSED": "1",
+    "VLLM_TPU_DRAFT_SHARD_ARGMAX": "1",
+    "VLLM_TPU_MTP_DRAFT_PADDING_MASK": "1",
+    "VLLM_TPU_PAW_SKIP_FULL": "1",
     "VLLM_TPU_QSA_DECODE_KV_BLOCK": "3328",
     # Stock decode / QSA RPA & indexer optimizations (active above wholerows=64).
     "VLLM_TPU_QSA_DECODE_COMPACT_SCHEDULE": "1",
@@ -151,6 +156,7 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "MOE_ADAPTIVE_COMBINE_LANDED": "1",
     "MOE_ADAPTIVE_PREFILL_RUNGS": "1",
     "TPU_MOE_ROUTER_TOPK": "rowmax",
+    "TPU_MOE_DENSE_EXPERT_THRESHOLD": "0",
     "TPU_MOE_SINGLE_SORT": "1",
     "TPU_MOE_SKIP_PADDED_TOKENS": "1",
     # Keep adaptive_fused_moe on the rank-ordered EP mesh so _RANK_BUFFER
@@ -194,8 +200,11 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_QSA_INDEXER_HOIST_META": "1",
     "VLLM_TPU_QSA_INDEXER_MIXED_ONLY": "1",
     "VLLM_TPU_QSA_INDEXER_TILE_ALIGNED_SCORES": "1",
+    "VLLM_TPU_QSA_MAIN_RUN_WRITE": "1",
     "VLLM_TPU_QSA_MAIN_RUN_WRITE_TILE": "1024",
+    "VLLM_TPU_QSA_COMPRESSED_RUN_WRITE": "1",
     "VLLM_TPU_QSA_COMPRESSED_PAIR_SHIFT": "1",
+    "VLLM_TPU_QSA_DCP_PREFILL_QUERY_BLOCK": "0",
     "VLLM_TPU_QSA_VISIBLE_BYPASS": "1",
     "VLLM_TPU_QSA_RING_SELECT": "1",
     "VLLM_TPU_QSA_RING_DMA_BATCH": "32",
@@ -208,6 +217,7 @@ _DEFAULT_MK_ENV: dict[str, str] = {
     "VLLM_TPU_GDN_HOIST_METADATA": "1",
     "VLLM_TPU_GDN_PREFILL_RAW_QKV": "1",
     "VLLM_TPU_GDN_V3_SINGLE_LAUNCH": "1",
+    "VLLM_TPU_GDN_CONV_WEIGHT_KMAJOR": "1",
     "VLLM_TPU_PLE_FUSED_GATE": "1",
     "VLLM_TPU_PLE_CONV_HISTORY_FAST": "1",
     "VLLM_TPU_PLE_LOOKUP_CHUNK_TOKENS": "1024",
@@ -309,6 +319,118 @@ def _resolve_dcp_config(
     return dcp, compressed_dcp, mtp_kv_dcp, xreq_prefetch
 
 
+def _resolve_mtp_shared_selection_config(
+    *,
+    has_mtp: bool,
+    unified_hybrid_pool: bool,
+    mtp_kv_dcp: bool,
+) -> tuple[bool, bool]:
+    """Returns ``(shared_selection, mtp_main_kv_only)`` for MTP draft export.
+
+    When ``MkDraft`` is off and ``VLLM_TPU_QSA_DRAFT_SHARED_SELECTION`` is on
+    (the agentx-c32 default), target forward emits layer 47's compact group
+    selection as an on-device intermediate and MTP attends it directly. When
+    ``VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY`` is also on (and MTP KV is unsplit),
+    neither step 0 nor the draft loop writes compressed keys or raw rings, so
+    ``mtp_pool`` stores main KV only.
+    """
+    if not has_mtp:
+        return False, False
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.qwen4_exp.experimental import plan as qwen4_plan
+
+    def _plan_flag(key: str) -> bool:
+        if qwen4_plan._bound is not None:
+            return bool(qwen4_plan.value(key))
+        return _DEFAULT_MK_ENV.get(key, "0").strip().lower() in ("1", "true", "on")
+
+    raw_mk = envs.VLLM_TPU_MEGAKERNEL or _DEFAULT_MK_ENV["VLLM_TPU_MEGAKERNEL"]
+    mk_parts = set(raw_mk.split(","))
+    use_mk_draft = (
+        _plan_flag("VLLM_TPU_MK_DRAFT") or "mkdraft=1" in mk_parts
+    ) and "mkdraft=0" not in mk_parts
+    if use_mk_draft:
+        return False, False
+    if not _plan_flag("VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"):
+        return False, False
+    main_kv_only = (
+        unified_hybrid_pool
+        and not mtp_kv_dcp
+        and _plan_flag("VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY")
+    )
+    return True, main_kv_only
+
+
+def _compact_selection_groups(
+    selected: torch.Tensor, *, compress_ratio: int, token_topk: int
+) -> torch.Tensor:
+    """Compacts ``[B, token_topk + compress_ratio - 1]`` token indices to
+    ``[B, token_topk // compress_ratio]`` int32 group IDs (``-1`` for invalid)."""
+    block_topk = token_topk // compress_ratio
+    if selected.shape[-1] == block_topk:
+        return selected.to(torch.int32)
+    groups = selected[:, :token_topk:compress_ratio].to(torch.int32)
+    return torch.where(
+        groups >= 0,
+        torch.div(groups.clamp_min(0), compress_ratio, rounding_mode="floor"),
+        torch.full_like(groups, -1),
+    )
+
+
+@contextlib.contextmanager
+def _capture_last_qsa_selection(last_attn: Any) -> Iterator[list[torch.Tensor]]:
+    """Captures the last QSA layer's ``write_selection_sink`` tensor purely
+    functionally during export tracing without mutating any registered buffer."""
+    captured: list[torch.Tensor] = []
+    if last_attn is None:
+        yield captured
+        return
+    had_sink = "_selection_sink" in last_attn.__dict__
+    prev_sink = last_attn.__dict__.get("_selection_sink")
+    had_write = "write_selection_sink" in last_attn.__dict__
+    prev_write = last_attn.__dict__.get("write_selection_sink")
+    last_attn.__dict__["_selection_sink"] = True
+    last_attn.__dict__["write_selection_sink"] = captured.append
+    try:
+        yield captured
+    finally:
+        if had_sink:
+            last_attn.__dict__["_selection_sink"] = prev_sink
+        else:
+            last_attn.__dict__.pop("_selection_sink", None)
+        if had_write:
+            last_attn.__dict__["write_selection_sink"] = prev_write
+        else:
+            last_attn.__dict__.pop("write_selection_sink", None)
+
+
+@contextlib.contextmanager
+def _bind_functional_shared_selection(
+    mtp_attn: Any, source: torch.Tensor, *, main_kv_only_all: bool
+) -> Iterator[None]:
+    """Binds a traced target selection tensor onto ``mtp_attn`` without
+    registering buffers or performing in-place ``update_rows_`` mutations."""
+    keys = (
+        "_selection_source",
+        "_functional_selection",
+        "_functional_selection_rows",
+        "_main_kv_only_all",
+    )
+    saved = {k: (k in mtp_attn.__dict__, mtp_attn.__dict__.get(k)) for k in keys}
+    mtp_attn.__dict__["_selection_source"] = source
+    mtp_attn.__dict__["_functional_selection"] = True
+    mtp_attn.__dict__["_functional_selection_rows"] = None
+    mtp_attn.__dict__["_main_kv_only_all"] = bool(main_kv_only_all)
+    try:
+        yield
+    finally:
+        for k, (had, val) in saved.items():
+            if had:
+                mtp_attn.__dict__[k] = val
+            else:
+                mtp_attn.__dict__.pop(k, None)
+
+
 def _configure_attn_dcp(attn: Any, dcp: int) -> None:
     """Sets ``attn.main_kv_dcp`` and registers ``dcp_rank`` when ``dcp > 1``."""
     attn.main_kv_dcp = dcp
@@ -362,15 +484,25 @@ def _wholestep_qsa_budget_and_max_groups(
     return budget, max_groups
 
 
-def _valid_tokens(
+def _valid_tokens_and_count(
     query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
-) -> torch.Tensor:
-    """Returns ``[bucket_size]`` bool mask of valid tokens without ``local_scalar_dense``."""
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Returns ``(valid_mask [bucket_size], num_valid [1] int32)``."""
     qsl = query_start_loc.to(torch.int32)
     num_seqs = req_dist[2].to(torch.int32).clamp(0, qsl.shape[0] - 1)
     qsl_idx = torch.arange(qsl.shape[0], device=qsl.device, dtype=torch.int32)
     num_valid = (qsl * (qsl_idx == num_seqs).to(torch.int32)).sum()
-    return torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
+    valid_mask = (
+        torch.arange(bucket_size, device=qsl.device, dtype=torch.int32) < num_valid
+    )
+    return valid_mask, num_valid.reshape(1)
+
+
+def _valid_tokens(
+    query_start_loc: torch.Tensor, req_dist: torch.Tensor, bucket_size: int
+) -> torch.Tensor:
+    """Returns ``[bucket_size]`` bool mask of valid tokens without ``local_scalar_dense``."""
+    return _valid_tokens_and_count(query_start_loc, req_dist, bucket_size)[0]
 
 
 _MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
@@ -379,10 +511,120 @@ _MODULE_RANK_BUFFER_MODULES: tuple[str, ...] = (
         "vllm_torchtpu.models.qwen4_exp.experimental.kernels"
         ".adaptive_fused_moe.vllm_adapter"
     ),
+    "vllm_torchtpu.models.qwen4_exp.experimental.moe_decode",
     "vllm_torchtpu.layers.adapter.fused_moe_ep",
     "vllm_torchtpu.layers.adapter.fused_moe_decode",
     "vllm_torchtpu.layers.adapter.moe_tp_decode",
 )
+
+
+_EXPORT_SP_TP_RANK_BUFFER = "_export_sp_tp_rank"
+
+
+def _register_sp_tp_rank_buffer(model: nn.Module, tp_size: int) -> None:
+    """Registers each rank's TP index as a ``[1]`` ``int32`` buffer on ``model``.
+
+    ``sequence_parallel.chunk_rows`` normally calls vLLM's rank-dependent
+    ``sequence_parallel_chunk`` op, which bakes rank 0's slice into a single
+    SPMD exported StableHLO program. Exposing the rank as a per-rank sharded
+    buffer lets ``_spmd_sequence_parallel_chunk`` slice each rank's rows
+    identically across all TP shards.
+    """
+    if tp_size <= 1 or _EXPORT_SP_TP_RANK_BUFFER in dict(model.named_buffers()):
+        return
+    tp_rank = 0
+    try:
+        from vllm.distributed import (
+            get_tensor_model_parallel_rank,
+            model_parallel_is_initialized,
+        )
+
+        if model_parallel_is_initialized():
+            tp_rank = int(get_tensor_model_parallel_rank())
+    except Exception:
+        logger.debug("TP rank lookup unavailable; falling back to module tp_rank")
+    if tp_rank == 0:
+        for sub in model.modules():
+            r = getattr(sub, "tp_rank", None)
+            if isinstance(r, int) and r != 0:
+                tp_rank = r
+                break
+    dev: torch.device | str = "cpu"
+    for tensor in itertools.chain(model.parameters(), model.buffers()):
+        if not tensor.is_meta:
+            dev = tensor.device
+            break
+    model.register_buffer(
+        _EXPORT_SP_TP_RANK_BUFFER,
+        torch.full((1,), tp_rank, dtype=torch.int32, device=dev),
+        persistent=False,
+    )
+
+
+@contextlib.contextmanager
+def _spmd_sequence_parallel_chunk(model: nn.Module, tp_size: int) -> Iterator[None]:
+    """Replaces ``sequence_parallel.chunk_rows`` with a per-rank buffer slice."""
+    if tp_size <= 1 or not hasattr(model, _EXPORT_SP_TP_RANK_BUFFER):
+        yield
+        return
+    from vllm_torchtpu.models.qwen4_exp.experimental import sequence_parallel as sp
+
+    orig = sp.chunk_rows
+
+    def _spmd_chunk_rows(x: torch.Tensor) -> torch.Tensor:
+        rank = getattr(model, _EXPORT_SP_TP_RANK_BUFFER)
+        return x.unflatten(0, (tp_size, -1)).index_select(0, rank).squeeze(0)
+
+    sp.chunk_rows = _spmd_chunk_rows
+    try:
+        yield
+    finally:
+        sp.chunk_rows = orig
+
+
+@contextlib.contextmanager
+def _spmd_shard_argmax_rank(model: nn.Module, tp_size: int) -> Iterator[None]:
+    """Replaces ``shard_argmax.local_candidates``'s static ``tp_rank`` int with
+    the per-rank sharded ``_export_sp_tp_rank`` buffer for SPMD AOT export."""
+    if tp_size <= 1 or not hasattr(model, _EXPORT_SP_TP_RANK_BUFFER):
+        yield
+        return
+    from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import shard_argmax
+
+    orig = shard_argmax.local_candidates
+
+    def _spmd_local_candidates(
+        local_logits: torch.Tensor, _tp_rank: int, org_vocab_size: int
+    ) -> torch.Tensor:
+        rank = getattr(model, _EXPORT_SP_TP_RANK_BUFFER).to(torch.int64)
+        return orig(local_logits, rank, org_vocab_size)  # type: ignore[arg-type]
+
+    shard_argmax.local_candidates = _spmd_local_candidates  # type: ignore[assignment]
+    try:
+        yield
+    finally:
+        shard_argmax.local_candidates = orig
+
+
+@contextlib.contextmanager
+def _traced_token_padding_state(
+    valid_tokens: torch.Tensor, valid_count: torch.Tensor
+) -> Iterator[None]:
+    """Binds an in-graph ``TokenPaddingState`` so fused MoE decode and adaptive
+    EP MoE mask padded rows without capturing mutable host-updated buffers."""
+    from vllm_torchtpu.layers.adapter import token_padding
+
+    prev = token_padding._padding_state
+    token_padding.set_padding_state(
+        token_padding.TokenPaddingState(
+            local_padding_mask=~valid_tokens.to(torch.bool),
+            local_valid_tokens=valid_count.to(torch.int32).reshape(1),
+        )
+    )
+    try:
+        yield
+    finally:
+        token_padding.set_padding_state(prev)
 
 
 def _register_module_rank_buffers(model: nn.Module) -> None:
@@ -573,6 +815,29 @@ class Qwen4ExpExportableLLM:
             tp_size=export_config.tensor_parallel_size,
             unified_hybrid_pool=self._unified_hybrid_pool,
         )
+        self._mtp_draft = getattr(model, universal_adapter.MTP_DRAFT_ATTR, None)
+        self._has_mtp = (
+            export_config.speculative_config is not None
+            and export_config.speculative_config.get("method") == "mtp"
+            and self._mtp_draft is not None
+        )
+        self._mtp_shared_selection, self._mtp_main_kv_only = (
+            _resolve_mtp_shared_selection_config(
+                has_mtp=self._has_mtp,
+                unified_hybrid_pool=self._unified_hybrid_pool,
+                mtp_kv_dcp=self._mtp_kv_dcp,
+            )
+        )
+        last_qsa_attn = (
+            getattr(layers[self._qsa_layer_ids[-1]], "self_attn", None)
+            if self._qsa_layer_ids and self._qsa_layer_ids[-1] < len(layers)
+            else None
+        )
+        self._qsa_token_topk = int(getattr(last_qsa_attn, "token_topk", 2048))
+        self._qsa_compress_ratio = int(
+            getattr(last_qsa_attn, "compress_ratio", qwen4_exp_pool.COMPRESS_RATIO)
+        )
+        self._qsa_budget = self._qsa_token_topk // self._qsa_compress_ratio
         self._layout = qwen4_exp_pool.Qwen4ExpPoolLayout(
             block_tokens=export_config.block_size,
             n_qsa=len(self._qsa_layer_ids),
@@ -580,6 +845,7 @@ class Qwen4ExpExportableLLM:
             main_kv_dcp=self._main_kv_dcp,
             compressed_dcp=self._compressed_dcp,
             mtp_kv_dcp=self._mtp_kv_dcp,
+            mtp_main_kv_only=self._mtp_main_kv_only,
         )
         self._use_unified_mtp_pool = (
             self._unified_hybrid_pool
@@ -601,12 +867,6 @@ class Qwen4ExpExportableLLM:
                 block_size=self._layout.logical_block_tokens,
                 recurrent_pages_per_slot=pages_per_slot,
             )
-        self._mtp_draft = getattr(model, universal_adapter.MTP_DRAFT_ATTR, None)
-        self._has_mtp = (
-            export_config.speculative_config is not None
-            and export_config.speculative_config.get("method") == "mtp"
-            and self._mtp_draft is not None
-        )
         if self._has_mtp:
             backbone.emit_mtp_hidden = True
 
@@ -639,8 +899,12 @@ class Qwen4ExpExportableLLM:
                 qwen4_plan._features["VLLM_TPU_MK_QSA_XREQ_PREFETCH"] = (
                     self._xreq_prefetch
                 )
-                if self._compressed_dcp:
+                if self._compressed_dcp or self._mtp_shared_selection:
                     qwen4_plan._features["VLLM_TPU_QSA_DRAFT_SHARED_SELECTION"] = True
+                if self._has_mtp:
+                    qwen4_plan._features["VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"] = (
+                        self._mtp_main_kv_only
+                    )
                 qwen4_plan._features["MOE_FUSED_EP_SORTED_GATHER"] = True
                 qwen4_plan.configure_kernels(import_all=False)
             except Exception:
@@ -658,7 +922,87 @@ class Qwen4ExpExportableLLM:
                         _configure_attn_dcp(attn, mtp_dcp)
         if enable_megakernel and len(layers) == 48:
             self._maybe_attach_megakernel()
+        self._finalize_ple_weights()
+        if layers:
+            self._arm_decode_fast_paths()
         _register_module_rank_buffers(self._model)
+        _register_sp_tp_rank_buffer(
+            self._model, self._export_config.tensor_parallel_size
+        )
+
+    def _arm_decode_fast_paths(self) -> None:
+        """Arms post-load decode fast paths matching vLLM's live Qwen4Exp runner:
+
+        1. ``moe_decode.arm_model`` on target (with in-kernel padding mask) and
+           MTP draft so buckets above ``wholerows`` (e.g. 96, 128, 256) run the
+           fused Pallas MoE decode kernel instead of unfused GMM MoE + AR.
+        2. ``tpu_communicator.install_model_all_reduce`` so BF16 TP all-reduces
+           at ``<= VLLM_TPU_TP_ONESHOT_AR_MAX_ROWS`` use one-shot all-gather.
+        3. ``shard_argmax.attach_fp8_head`` on the MTP draft model so non-MK
+           draft steps run FP8 vocab-sharded argmax instead of full logits gather.
+        """
+        from vllm_torchtpu.layers.adapter import token_padding
+        from vllm_torchtpu.models.qwen4_exp.experimental import (
+            moe_decode,
+        )
+        from vllm_torchtpu.models.qwen4_exp.experimental import (
+            plan as qwen4_plan,
+        )
+
+        dev: torch.device | str = "cpu"
+        for tensor in itertools.chain(self._model.parameters(), self._model.buffers()):
+            if not tensor.is_meta:
+                dev = tensor.device
+                break
+
+        padding_mask = bool(
+            qwen4_plan.value("FUSED_MOE_DECODE_KERNEL_PADDING_MASK")
+            if qwen4_plan._bound is not None
+            else _DEFAULT_MK_ENV.get("FUSED_MOE_DECODE_KERNEL_PADDING_MASK") == "1"
+        )
+        # Provide a temporary TokenPaddingState during arm_model so
+        # _padding_mask_declined() accepts in-kernel padding mask; each traced
+        # forward supplies the live in-graph state via _traced_token_padding_state.
+        prev_padding = token_padding._padding_state
+        if padding_mask and prev_padding is None:
+            token_padding.set_padding_state(
+                token_padding.TokenPaddingState(
+                    local_padding_mask=torch.zeros(1, dtype=torch.bool, device=dev),
+                    local_valid_tokens=torch.zeros(1, dtype=torch.int32, device=dev),
+                )
+            )
+        try:
+            moe_decode.arm_model(self._model, "target model", padding_mask=padding_mask)
+            if self._has_mtp and self._mtp_draft is not None:
+                moe_decode.arm_model(self._mtp_draft, "draft model")
+        finally:
+            token_padding.set_padding_state(prev_padding)
+
+        try:
+            from vllm.distributed import model_parallel_is_initialized
+
+            mp_ready = bool(model_parallel_is_initialized())
+        except Exception:
+            mp_ready = False
+        if mp_ready:
+            from vllm_torchtpu.distributed import tpu_communicator
+
+            tpu_communicator.install_model_all_reduce(
+                self._model, self._vllm_config, torch.device(dev)
+            )
+
+        if self._has_mtp and self._mtp_draft is not None:
+            fp8_head = bool(
+                qwen4_plan.value("VLLM_TPU_DRAFT_LM_HEAD_FP8")
+                if qwen4_plan._bound is not None
+                else _DEFAULT_MK_ENV.get("VLLM_TPU_DRAFT_LM_HEAD_FP8") == "1"
+            )
+            if fp8_head:
+                from vllm_torchtpu.models.qwen4_exp.experimental.spec_decode import (
+                    shard_argmax,
+                )
+
+                shard_argmax.attach_fp8_head(self._mtp_draft)
 
     @property
     def model(self) -> nn.Module:
@@ -840,6 +1184,7 @@ class Qwen4ExpExportableLLM:
             write=True,
             tag="whole_export",
             hold="buffer",
+            emit_last_selection=self._mtp_shared_selection,
         )
         # Register as submodules so checkpoint.local_tensors / abstract_params pick up
         # all packed megakernel operands automatically.
@@ -890,15 +1235,18 @@ class Qwen4ExpExportableLLM:
                     rotary_dim=rotary_dim,
                 )
                 self._mtp_draft.model.mk_draft = self._mk_draft
-            elif "mtp=1" in mk_parts and not self._mtp_kv_dcp:
+            if "mtp=1" in mk_parts and not self._mtp_kv_dcp:
                 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.runtime import (  # noqa: E501
                     qwen38_driver,
                     qwen38_mtp_tail,
                 )
 
-                # Exported draft subgraph has no cross-subgraph _selection_sink
-                # from target forward, so disable main-KV-only loop mode.
-                if getattr(mtp_attn, "_selection_source", None) is None:
+                # Disable main-KV-only loop mode only when no shared target
+                # selection is wired to the exported draft subgraph.
+                if (
+                    not self._mtp_shared_selection
+                    and getattr(mtp_attn, "_selection_source", None) is None
+                ):
                     qwen4_plan._features["VLLM_TPU_MTP_LOOP_MAIN_KV_ONLY"] = False
                     qwen4_plan.configure_kernels(import_all=False)
                 chunk = min(max(mk_buckets), _WHOLESTEP_MAX_ROWS)
@@ -985,13 +1333,22 @@ class Qwen4ExpExportableLLM:
             ]
         return extras
 
-    def forward_extra_outputs(self) -> list[tuple[str, int]]:
+    def forward_extra_outputs(
+        self,
+    ) -> list[tuple[str, int] | tuple[str, int, str]]:
         if not self._has_mtp:
             return []
-        return [("aux_hidden_states", self._hc_count * self._export_config.hidden_size)]
+        outs: list[tuple[str, int] | tuple[str, int, str]] = [
+            ("aux_hidden_states", self._hc_count * self._export_config.hidden_size),
+        ]
+        if self._mtp_shared_selection:
+            outs.append(("qsa_last_selection", self._qsa_budget, "i32"))
+        return outs
 
     def drafter_intermediates(self) -> tuple[str, ...]:
         if self._has_mtp:
+            if self._mtp_shared_selection:
+                return ("aux_hidden_states", "qsa_last_selection")
             return ("aux_hidden_states",)
         return ("hidden_states",)
 
@@ -1317,6 +1674,24 @@ class Qwen4ExpExportableLLM:
 
         return md
 
+    def _finalize_ple_weights(self) -> None:
+        """Finalizes PLE storage weights eagerly outside FX tracing."""
+        backbone = getattr(self._model, "model", self._model)
+        layers = getattr(backbone, "layers", ())
+        for idx in self._ple_layer_ids:
+            if idx >= len(layers):
+                continue
+            ple = getattr(layers[idx], "ple", None)
+            if ple is None or getattr(ple, "_finalized", True):
+                continue
+            if hasattr(ple, "storage") and not getattr(ple.storage, "_finalized", True):
+                if not getattr(ple.storage, "_owned_ranges", None):
+                    ple.storage._owned_ranges = [
+                        (0, ple.storage.shard_indices.num_org_elements)
+                    ]
+                ple.storage.finalize_weights()
+            ple._finalized = True
+
     def _bind_pools_for_layers(
         self,
         qsa_pool_view: torch.Tensor,
@@ -1357,6 +1732,21 @@ class Qwen4ExpExportableLLM:
                 ple._finalized = True
             ple.bind_pool(state_mb_view)
 
+    def _select_backbone_mode(self, num_tokens: int) -> tuple[bool, bool]:
+        """Returns ``(sequence_parallel, replicated_token_shard)`` matching
+        ``Qwen4ExpForCausalLM.forward``'s ``model_sp`` / ``model_rp`` router."""
+        model_sp = getattr(self._model, "model_sp", None)
+        model_rp = getattr(self._model, "model_rp", None)
+        if model_sp is None and model_rp is None:
+            return False, False
+        from vllm_torchtpu.compilation import bucket_filter
+
+        if model_sp is not None and bucket_filter.module_serves(model_sp, num_tokens):
+            return True, False
+        if model_rp is not None and bucket_filter.module_serves(model_rp, num_tokens):
+            return False, True
+        return False, False
+
     def _forward_layers(
         self,
         weights: Mapping[str, Any],
@@ -1377,7 +1767,9 @@ class Qwen4ExpExportableLLM:
         from vllm.forward_context import set_forward_context
 
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
+        valid_tokens, valid_count = _valid_tokens_and_count(
+            query_start_loc, req_dist, int(input_ids.shape[0])
+        )
         if self._unified_hybrid_pool:
             qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
             state_pool = qsa_pool
@@ -1421,21 +1813,59 @@ class Qwen4ExpExportableLLM:
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         backbone = self._model.model
+        sequence_parallel, replicated_token_shard = self._select_backbone_mode(
+            int(input_ids.shape[0])
+        )
+        sp_ctx = (
+            _spmd_sequence_parallel_chunk(
+                self._model, self._export_config.tensor_parallel_size
+            )
+            if sequence_parallel
+            else contextlib.nullcontext()
+        )
+        last_qsa_attn = (
+            getattr(backbone.layers[self._qsa_layer_ids[-1]], "self_attn", None)
+            if self._mtp_shared_selection
+            and self._qsa_layer_ids
+            and self._qsa_layer_ids[-1] < len(backbone.layers)
+            else None
+        )
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
+            _traced_token_padding_state(valid_tokens, valid_count),
+            sp_ctx,
+            _capture_last_qsa_selection(last_qsa_attn) as captured_sel,
         ):
-            out = backbone(
-                input_ids,
-                positions,
-                query_start_loc=query_start_loc,
-                ngram_context=ngram_context,
-                state_slots=state_slots,
-                context_lens=context_lens,
-                valid_tokens=valid_tokens,
-                main_block_table=block_tables,
-                compressed_block_table=block_tables,
-            )
+            if (sequence_parallel or replicated_token_shard) and hasattr(
+                backbone, "_forward_impl"
+            ):
+                out = backbone._forward_impl(
+                    input_ids,
+                    positions,
+                    None,
+                    sequence_parallel=sequence_parallel,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    state_slots=state_slots,
+                    context_lens=context_lens,
+                    valid_tokens=valid_tokens,
+                    main_block_table=block_tables,
+                    compressed_block_table=block_tables,
+                    replicated_token_shard=replicated_token_shard,
+                )
+            else:
+                out = backbone(
+                    input_ids,
+                    positions,
+                    query_start_loc=query_start_loc,
+                    ngram_context=ngram_context,
+                    state_slots=state_slots,
+                    context_lens=context_lens,
+                    valid_tokens=valid_tokens,
+                    main_block_table=block_tables,
+                    compressed_block_table=block_tables,
+                )
         if self._unified_hybrid_pool:
             ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
                 ngram_pool,
@@ -1462,6 +1892,21 @@ class Qwen4ExpExportableLLM:
             ]
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
+            if self._mtp_shared_selection:
+                if captured_sel:
+                    last_sel = _compact_selection_groups(
+                        captured_sel[-1],
+                        compress_ratio=self._qsa_compress_ratio,
+                        token_topk=self._qsa_token_topk,
+                    )
+                else:
+                    last_sel = torch.full(
+                        (int(input_ids.shape[0]), self._qsa_budget),
+                        -1,
+                        dtype=torch.int32,
+                        device=input_ids.device,
+                    )
+                return (out_states, mixed, raw_hidden, last_sel)
             return (out_states, mixed, raw_hidden)
         return (out_states, out)
 
@@ -1493,7 +1938,9 @@ class Qwen4ExpExportableLLM:
 
         assert self._whole is not None and self._segments is not None
         _, context_lens = _step_seq_and_context_lens(kv_lens, query_start_loc)
-        valid_tokens = _valid_tokens(query_start_loc, req_dist, int(input_ids.shape[0]))
+        valid_tokens, valid_count = _valid_tokens_and_count(
+            query_start_loc, req_dist, int(input_ids.shape[0])
+        )
         if self._unified_hybrid_pool:
             qsa_pool, ngram_pool = kv_caches[0], kv_caches[1]
             state_pool = qsa_pool
@@ -1558,9 +2005,22 @@ class Qwen4ExpExportableLLM:
             mamba_slot_read_offsets=mamba_slot_read_offsets,
         )
         backbone = self._model.model
+        whole_has_last = bool(getattr(self._whole, "tail", False))
+        last_qsa_attn = (
+            getattr(backbone.layers[self._qsa_layer_ids[-1]], "self_attn", None)
+            if self._mtp_shared_selection
+            and not whole_has_last
+            and self._qsa_layer_ids
+            and self._qsa_layer_ids[-1] < len(backbone.layers)
+            else None
+        )
+        whole_last_sel: torch.Tensor | None = None
+        if whole_has_last and self._mtp_shared_selection:
+            self._whole.last_selection = None
         with (
             _bind_all_weights(self._model, self._expand_aliases(weights)),
             set_forward_context(attn_md, self._vllm_config),
+            _capture_last_qsa_selection(last_qsa_attn) as captured_sel,
         ):
             out = type(backbone).forward_wholestep(
                 backbone,
@@ -1576,6 +2036,8 @@ class Qwen4ExpExportableLLM:
                 main_block_table=block_tables,
                 compressed_block_table=block_tables,
             )
+            if whole_has_last and self._mtp_shared_selection:
+                whole_last_sel = getattr(self._whole, "last_selection", None)
         if self._unified_hybrid_pool:
             ngram_pool = qwen4_exp_pool.write_ngram_context_unified(
                 ngram_pool,
@@ -1602,6 +2064,26 @@ class Qwen4ExpExportableLLM:
             ]
         if self._has_mtp and isinstance(out, tuple):
             mixed, raw_hidden = out[0], out[1]
+            if self._mtp_shared_selection:
+                if whole_has_last:
+                    assert whole_last_sel is not None, (
+                        "Qwen38WholeStep did not emit last_selection"
+                    )
+                    last_sel = whole_last_sel
+                elif captured_sel:
+                    last_sel = _compact_selection_groups(
+                        captured_sel[-1],
+                        compress_ratio=self._qsa_compress_ratio,
+                        token_topk=self._qsa_token_topk,
+                    )
+                else:
+                    last_sel = torch.full(
+                        (int(input_ids.shape[0]), self._qsa_budget),
+                        -1,
+                        dtype=torch.int32,
+                        device=input_ids.device,
+                    )
+                return (out_states, mixed, raw_hidden, last_sel)
             return (out_states, mixed, raw_hidden)
         return (out_states, out)
 
@@ -1684,6 +2166,7 @@ class Qwen4ExpExportableLLM:
         req_dist: Any,
         last_token_indices: Any,
         aux_hidden_states: Any,
+        qsa_last_selection: Any = None,
         mamba_state_indices: Any = None,
         mamba_state_blocks: Any = None,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
@@ -1699,6 +2182,7 @@ class Qwen4ExpExportableLLM:
             req_dist=req_dist,
             last_token_indices=last_token_indices,
             aux_hidden_states=aux_hidden_states,
+            qsa_last_selection=qsa_last_selection,
             mamba_state_indices=mamba_state_indices,
             mamba_state_blocks=mamba_state_blocks,
             use_mk=False,
@@ -1717,6 +2201,7 @@ class Qwen4ExpExportableLLM:
         req_dist: Any,
         last_token_indices: Any,
         aux_hidden_states: Any,
+        qsa_last_selection: Any = None,
         mamba_state_indices: Any = None,
         mamba_state_blocks: Any = None,
         use_mk: bool = False,
@@ -1843,10 +2328,27 @@ class Qwen4ExpExportableLLM:
                 block_tables=loop_comp,
             )
 
+        draft_valid_count = loop_live.sum(dtype=torch.int32).reshape(1)
+        shared_sel_ctx = (
+            _bind_functional_shared_selection(
+                mtp_attn,
+                qsa_last_selection,
+                main_kv_only_all=self._mtp_main_kv_only,
+            )
+            if (
+                self._mtp_shared_selection
+                and qsa_last_selection is not None
+                and not use_mk_draft
+            )
+            else contextlib.nullcontext()
+        )
         with (
             _bind_all_weights(self._model, target_weights),
             _bind_all_weights(mtp, mtp_weights),
             set_forward_context(attn_md, self._vllm_config),
+            _traced_token_padding_state(loop_live, draft_valid_count),
+            _spmd_shard_argmax_rank(self._model, cfg.tensor_parallel_size),
+            shared_sel_ctx,
         ):
             if use_mk_draft:
                 carry0, tok0 = mtp.mk_draft_step(
@@ -1894,6 +2396,10 @@ class Qwen4ExpExportableLLM:
                     last_h, carry_h = out0 if isinstance(out0, tuple) else (out0, out0)
                     tok = greedy_draft_token(mtp, last_h[loop_idx]).to(torch.int32)
                     cur_h = carry_h[loop_idx]
+                    if self._mtp_shared_selection and qsa_last_selection is not None:
+                        mtp_attn.__dict__["_functional_selection_rows"] = (
+                            qsa_last_selection[loop_idx]
+                        )
                 tok = torch.where(loop_live, tok, zeros)
                 tokens.append(tok)
                 has_greedy_fn = getattr(mtp, "has_mk_tail_greedy", None)
