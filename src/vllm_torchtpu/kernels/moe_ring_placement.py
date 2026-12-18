@@ -33,7 +33,9 @@ between the two groups by its routes' tokens (``_place_split_rows``).
 
 It is one VMEM-resident Pallas call: as a chain of XLA ops the same integer
 arithmetic is ~15 small kernels, which cost more than their work in a decode
-layer.
+layer. For the same reason ``ring_replica_onehot_routing`` goes on, in the
+same call, to the operands of the decode one-hot MoE path (the counting sort
+of the routes by local expert).
 """
 
 import functools
@@ -61,6 +63,8 @@ MAX_TOKENS = 8192
 # group. Smaller (decode) calls keep whole experts (their work is the
 # touched-expert count).
 SPLIT_MIN_TOKENS = 1024
+# The one-hot routing's counting sort splits bucket sizes into 5-bit halves.
+ONEHOT_ROUTING_MAX_ROUTES = (1 << 10) - 1
 # Candidate levels of the search, on lanes: the mean plus k / _LEVELS of the
 # way to the busiest load (the last lane is the busiest: always feasible).
 _LEVELS = 128
@@ -151,20 +155,10 @@ def _level_flow(load, group_movable, lane_group, *, groups: int) -> jax.Array:
     )
 
 
-def _kernel(
-    group_ref,
-    ids_ref,
-    out_ref,
-    *,
-    groups: int,
-    per_group: int,
-    replicas: int,
-    rows_per_expert_load: int,
-):
+def _count_routes(ids_ref, lane) -> jax.Array:
+    """Each expert's routes in ``ids_ref``, on lanes: int32 ``[1, experts]``."""
     rows, topk = ids_ref.shape
-    experts = groups * per_group
-    first_replica = per_group - replicas
-    lane = lax.broadcasted_iota(jnp.int32, (1, experts), 1)
+    experts = lane.shape[1]
 
     def count(ids: jax.Array) -> jax.Array:
         hits = jnp.zeros((ids.shape[0], experts), jnp.int32)
@@ -183,21 +177,22 @@ def _kernel(
         counts = lax.fori_loop(0, full, body, counts)
     if tail:
         counts += count(ids_ref[pl.ds(full * _CHUNK_ROWS, tail), :])
+    return counts
 
-    group = group_ref[0]
-    # The split's token-prefix counts take whole chunks of tokens.
-    if rows >= SPLIT_MIN_TOKENS and rows % _CHUNK_ROWS == 0:
-        _place_split_rows(
-            ids_ref,
-            out_ref,
-            counts,
-            lane,
-            group,
-            groups=groups,
-            per_group=per_group,
-            replicas=replicas,
-        )
-        return
+
+def _whole_expert_placer(
+    counts,
+    lane,
+    group,
+    *,
+    groups: int,
+    per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+):
+    """The decode placement: whole experts move. Returns ``ids -> local ids``
+    (-1 where another group runs the route)."""
+    first_replica = per_group - replicas
     lane_group, replica_lane, movable, load, group_movable, passed = _group_work(
         counts,
         lane,
@@ -222,6 +217,46 @@ def _kernel(
         local = jnp.where(is_moved, per_group + replica, offset)
         return jnp.where(placed == group, local, -1)
 
+    return place
+
+
+def _kernel(
+    group_ref,
+    ids_ref,
+    out_ref,
+    *,
+    groups: int,
+    per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+):
+    rows = ids_ref.shape[0]
+    lane = lax.broadcasted_iota(jnp.int32, (1, groups * per_group), 1)
+    counts = _count_routes(ids_ref, lane)
+    group = group_ref[0]
+    # The split's token-prefix counts take whole chunks of tokens.
+    if rows >= SPLIT_MIN_TOKENS and rows % _CHUNK_ROWS == 0:
+        _place_split_rows(
+            ids_ref,
+            out_ref,
+            counts,
+            lane,
+            group,
+            groups=groups,
+            per_group=per_group,
+            replicas=replicas,
+        )
+        return
+    place = _whole_expert_placer(
+        counts,
+        lane,
+        group,
+        groups=groups,
+        per_group=per_group,
+        replicas=replicas,
+        rows_per_expert_load=rows_per_expert_load,
+    )
+    full, tail = divmod(rows, _CHUNK_ROWS)
     if full:
 
         @pl.loop(0, full)
@@ -391,3 +426,168 @@ def ring_replica_local_ids(
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         interpret=interpret,
     )(group, topk_ids.astype(jnp.int32))
+
+
+def _onehot_routing_kernel(
+    group_ref,
+    ids_ref,
+    weights_ref,
+    sizes_ref,
+    dispatch_ref,
+    combine_ref,
+    computed_ref,
+    sizes_vmem,
+    sizes_sem,
+    *,
+    groups: int,
+    per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+):
+    rows, topk = ids_ref.shape
+    routes = rows * topk
+    local_experts = per_group + replicas
+    lane = lax.broadcasted_iota(jnp.int32, (1, groups * per_group), 1)
+    place = _whole_expert_placer(
+        _count_routes(ids_ref, lane),
+        lane,
+        group_ref[0],
+        groups=groups,
+        per_group=per_group,
+        replicas=replicas,
+        rows_per_expert_load=rows_per_expert_load,
+    )
+    local = place(ids_ref[...])
+    valid = local >= 0
+    # A stable counting sort of the routes, in flat (row, k) order, by local
+    # expert with the other groups' routes last: route (t, k) goes to its
+    # expert's base, plus that expert's routes of the rows before t, plus
+    # those of row t before k. Buckets on lanes, rows on sublanes.
+    key = jnp.where(valid, local, local_experts)
+    # Lanes for the local experts and the other groups' bucket.
+    bucket = lax.broadcasted_iota(
+        jnp.int32, (1, pl.cdiv(local_experts + 1, 128) * 128), 1
+    )
+    hits = [(key[:, k : k + 1] == bucket).astype(jnp.int32) for k in range(topk)]
+    per_row = functools.reduce(jnp.add, hits)
+    sizes = jnp.sum(per_row, axis=0, keepdims=True)
+    sizes_vmem[...] = sizes[:, :local_experts]
+    sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sizes_sem)
+    sizes_copy.start()
+
+    def before(n: int, m: int, axis: int) -> jax.Array:
+        """0/1 bf16 [n, m]: index along ``axis`` below the other one."""
+        index = [lax.broadcasted_iota(jnp.int32, (n, m), d) for d in (0, 1)]
+        return (index[axis] < index[1 - axis]).astype(jnp.bfloat16)
+
+    def dot(a: jax.Array, b: jax.Array) -> jax.Array:
+        return jnp.dot(a, b, preferred_element_type=jnp.float32)
+
+    # Both prefix sums on the MXU (a chain of lane rolls takes longer), exact:
+    # 0/1 terms against integers bf16 holds (a row's routes per bucket, at
+    # most topk; a bucket's routes in 5-bit halves), summed below 2**24.
+    buckets = bucket.shape[1]
+    halves = lax.broadcasted_iota(jnp.int32, (8, buckets), 0)
+    halves = jnp.where(
+        halves == 0,
+        lax.shift_right_logical(sizes, 5),
+        jnp.where(halves == 1, sizes & 31, 0),
+    )
+    base = dot(halves.astype(jnp.bfloat16), before(buckets, buckets, 0))
+    start = dot(before(rows, rows, 1), per_row.astype(jnp.bfloat16))
+    start += 32 * base[0:1] + base[1:2]
+    start = start.astype(jnp.int32)
+    weights = jnp.where(valid, weights_ref[...].astype(jnp.float32), 0.0)
+    route = lax.broadcasted_iota(jnp.int32, (1, routes), 1)
+    dispatch = jnp.zeros((rows, routes), jnp.float32)
+    combine = jnp.zeros((rows, routes), jnp.float32)
+    for k in range(topk):
+        position = jnp.sum(hits[k] * start, axis=1, keepdims=True)
+        start += hits[k]
+        sorted_here = position == route
+        dispatch += sorted_here.astype(jnp.float32)
+        combine += jnp.where(sorted_here, weights[:, k : k + 1], 0.0)
+    dispatch_ref[...] = dispatch.astype(dispatch_ref.dtype)
+    combine_ref[...] = combine.astype(combine_ref.dtype)
+    valid_routes = routes - jnp.sum(jnp.where(bucket == local_experts, sizes, 0))
+    computed_ref[...] = (route < valid_routes).astype(jnp.int32)
+    sizes_copy.wait()
+
+
+def ring_replica_onehot_routing(
+    topk_ids: jax.Array,
+    topk_weights: jax.Array,
+    experts_start: jax.Array,
+    *,
+    num_groups: int,
+    experts_per_group: int,
+    replicas: int,
+    rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """This rank's routes under ring replication, as one-hot matmul operands.
+
+    The placement of ``ring_replica_local_ids`` (decode: whole experts move),
+    then this rank's routes sorted stably by local expert, the other groups'
+    routes last: the layout ``fused_moe_gmm``'s one-hot path builds from
+    those local ids, without the XLA ops in between.
+
+    Args:
+        topk_ids: as ``ring_replica_local_ids``, fewer than
+            ``SPLIT_MIN_TOKENS`` tokens.
+        topk_weights: ``[tokens, topk]`` routing weights; its dtype is that of
+            ``combine``.
+        experts_start, num_groups, experts_per_group, replicas,
+            rows_per_expert_load, interpret: as ``ring_replica_local_ids``.
+
+    Returns:
+        ``(group_sizes, dispatch, combine, computed)``, with M = tokens * topk
+        sorted routes: int32 ``[local experts]`` routes per local expert;
+        ``[tokens, M]`` one-hot ``dispatch[t, m]``, 1 where sorted route m is
+        token t's; ``combine``, ``dispatch`` times the route's weight on this
+        rank's routes and 0 on the others; int32 ``[M]`` ``computed``, 1 on
+        this rank's routes (the sorted prefix).
+    """
+    if not 0 < replicas <= experts_per_group:
+        raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
+    tokens, topk = topk_ids.shape
+    if tokens >= SPLIT_MIN_TOKENS:
+        raise ValueError(
+            f"One-hot ring routing takes decode calls (< {SPLIT_MIN_TOKENS} "
+            f"tokens), got {tokens}."
+        )
+    routes = tokens * topk
+    if routes > ONEHOT_ROUTING_MAX_ROUTES or topk > 256:
+        raise ValueError(
+            f"One-hot ring routing sorts at most {ONEHOT_ROUTING_MAX_ROUTES} "
+            f"routes of at most 256 experts each, got {tokens} x {topk}."
+        )
+    local_experts = experts_per_group + replicas
+    kernel = functools.partial(
+        _onehot_routing_kernel,
+        groups=num_groups,
+        per_group=experts_per_group,
+        replicas=replicas,
+        rows_per_expert_load=rows_per_expert_load,
+    )
+    group = lax.div(experts_start.astype(jnp.int32), experts_per_group).reshape(1)
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    sizes, dispatch, combine, computed = pl.pallas_call(
+        kernel,
+        out_shape=(
+            pltpu.HBM((1, local_experts), jnp.int32),
+            jax.ShapeDtypeStruct((tokens, routes), topk_weights.dtype),
+            jax.ShapeDtypeStruct((tokens, routes), topk_weights.dtype),
+            jax.ShapeDtypeStruct((1, routes), jnp.int32),
+        ),
+        in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), vmem, vmem],
+        # The GMMs read the group sizes from HBM: written there directly, not
+        # left in VMEM for XLA to copy out.
+        out_specs=(pl.BlockSpec(memory_space=pltpu.HBM), vmem, vmem, vmem),
+        scratch_shapes=[
+            pltpu.VMEM((1, local_experts), jnp.int32),
+            pltpu.SemaphoreType.DMA,
+        ],
+        interpret=interpret,
+    )(group, topk_ids.astype(jnp.int32), topk_weights)
+    return sizes.reshape(-1), dispatch, combine, computed.reshape(-1)

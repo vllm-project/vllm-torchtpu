@@ -20,10 +20,12 @@ import pytest
 
 from vllm_torchtpu.kernels.moe_ring_placement import (
     MAX_TOKENS,
+    ONEHOT_ROUTING_MAX_ROUTES,
     PREFILL_ROWS_PER_EXPERT_LOAD,
     ROWS_PER_EXPERT_LOAD,
     SPLIT_MIN_TOKENS,
     ring_replica_local_ids,
+    ring_replica_onehot_routing,
 )
 
 GROUPS, PER_GROUP, REPLICAS, TOPK = 8, 48, 24, 8
@@ -292,3 +294,85 @@ def test_prefill_of_partial_chunks_keeps_whole_experts():
     local = _place(ids)
     for g in range(GROUPS):
         np.testing.assert_array_equal(local[g], _reference(ids, g * PER_GROUP))
+
+
+def _onehot_routing(ids, weights, group):
+    fn = jax.jit(
+        lambda i, w, start: ring_replica_onehot_routing(
+            i,
+            w,
+            start,
+            num_groups=GROUPS,
+            experts_per_group=PER_GROUP,
+            replicas=REPLICAS,
+            interpret=True,
+        )
+    )
+    out = fn(jnp.asarray(ids, jnp.int32), weights, jnp.int32(group * PER_GROUP))
+    return [np.asarray(x) for x in out]
+
+
+def _onehot_reference(ids, weights, group, row_order=1):
+    """The one-hot operands from the reference placement in NumPy: routes
+    sorted stably by local expert, other groups' routes last. ``row_order=-1``
+    takes an expert's rows backwards (a wrong sort)."""
+    local = _reference(ids, group * PER_GROUP)
+    tokens, topk = local.shape
+    experts = PER_GROUP + REPLICAS
+    key = np.where(local >= 0, local, experts)
+    flat = (np.arange(tokens)[::row_order, None] * topk + np.arange(topk)).ravel()
+    order = np.lexsort((flat, key.ravel()))
+    position = np.empty(order.size, np.int64)
+    position[order] = np.arange(order.size)
+    position = position.reshape(tokens, topk)
+    weights = np.where(local >= 0, np.asarray(weights.astype(jnp.float32)), 0)
+    dispatch = np.zeros((tokens, order.size), np.float32)
+    combine = np.zeros((tokens, order.size), np.float32)
+    rows = np.repeat(np.arange(tokens), topk)
+    dispatch[rows, position.ravel()] = 1
+    combine[rows, position.ravel()] = weights.ravel()
+    sizes = np.bincount(key.ravel(), minlength=experts + 1)[:experts]
+    computed = np.arange(order.size) < sizes.sum()
+    return sizes, dispatch, combine, computed
+
+
+def _assert_onehot_matches(got, want):
+    sizes, dispatch, combine, computed = got
+    np.testing.assert_array_equal(sizes, want[0])
+    # The bf16 operands bit for bit (0, 1 and the bf16 weights).
+    np.testing.assert_array_equal(dispatch.astype(np.float32), want[1])
+    np.testing.assert_array_equal(combine.astype(np.float32), want[2])
+    np.testing.assert_array_equal(computed != 0, want[3])
+
+
+@pytest.mark.parametrize("tokens", [1, 8, 16, 32, 63])
+@pytest.mark.parametrize("alpha", [0.3, 50.0])
+def test_onehot_routing_matches_the_reference_exactly(tokens, alpha):
+    rng = np.random.default_rng(100 + tokens)
+    ids = _routes(tokens, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, alpha)))
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    for g in range(GROUPS):
+        got = _onehot_routing(ids, weights, g)
+        assert got[1].dtype == got[2].dtype == jnp.bfloat16
+        _assert_onehot_matches(got, _onehot_reference(ids, weights, g))
+
+
+def test_onehot_routing_check_rejects_a_wrong_sort():
+    """The check above sees the order of an expert's rows (hot experts take
+    several), as the grouped matmul's rows do."""
+    rng = np.random.default_rng(9)
+    ids = _routes(32, rng, rng.dirichlet(np.full(GROUPS * PER_GROUP, 0.3)))
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    got = _onehot_routing(ids, weights, 3)
+    with pytest.raises(AssertionError):
+        _assert_onehot_matches(got, _onehot_reference(ids, weights, 3, row_order=-1))
+
+
+def test_onehot_routing_refuses_more_routes_than_it_sorts():
+    tokens = ONEHOT_ROUTING_MAX_ROUTES // TOPK + 1
+    with pytest.raises(ValueError, match="at most"):
+        _onehot_routing(
+            np.zeros((tokens, TOPK), np.int32),
+            jnp.zeros((tokens, TOPK), jnp.bfloat16),
+            0,
+        )

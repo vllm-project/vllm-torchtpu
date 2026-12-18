@@ -32,7 +32,11 @@ from vllm_torchtpu.kernels.megablox.moe_range_unpermute import (
     can_use_range_onehot_unpermute,
     range_onehot_unpermute,
 )
-from vllm_torchtpu.kernels.moe_ring_placement import ring_replica_local_ids
+from vllm_torchtpu.kernels.moe_ring_placement import (
+    ONEHOT_ROUTING_MAX_ROUTES,
+    ring_replica_local_ids,
+    ring_replica_onehot_routing,
+)
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
@@ -556,6 +560,48 @@ def prepare_routed_gmm_inputs(
     )
 
 
+def _routed_gmm(
+    x: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    group_sizes: jax.Array,
+    *,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None,
+) -> jax.Array:
+    """Both grouped GEMMs over the expert-sorted rows ``x``; rows past the
+    groups are left unwritten."""
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    gmm1_res = gmm_wrapper(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    return gmm_wrapper(
+        gmm1_res,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+
+
 def moe_gmm(
     x: jax.Array,
     w1: jax.Array,
@@ -586,36 +632,20 @@ def moe_gmm(
     path uniform for both EP and non-EP.
     EP uses SparseCore ragged_gather + ragged_gather_reduce for token movement.
     """
-    group_offset = jnp.array([0], dtype=jnp.int32)
-
-    gmm1_res = gmm_wrapper(
+    gmm2_res = _routed_gmm(
         x,
         w1,
         w1_scale,
         w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
-    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
-
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
         w2,
         w2_scale,
         w2_bias,
         group_sizes,
-        group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
+        activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
     )
+    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
     use_local_ragged_combine = (
@@ -862,7 +892,8 @@ def fused_moe_func(
     on ``num_groups`` groups whose local weights end with a copy of the
     previous group's last ``replicas`` experts; each call then places the
     routes with ``kernels/moe_ring_placement.ring_replica_local_ids`` instead of the
-    linear ``experts_start`` remap.
+    linear ``experts_start`` remap; on the one-hot decode path,
+    ``ring_replica_onehot_routing`` also builds the sorted routing operands.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -901,6 +932,45 @@ def fused_moe_func(
 
     if ring_replicas is not None and not (use_ep and experts_start is not None):
         raise ValueError("ring_replicas places experts under EP only")
+    if (
+        ring_replicas is not None
+        and use_sparse_core
+        and num_tokens * topk <= onehot_moe_permute_threshold
+        and num_tokens * topk <= ONEHOT_ROUTING_MAX_ROUTES
+        and not skip_padded_tokens
+        and not return_rows
+        and topk_weights.dtype == hidden_states.dtype
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and num_tokens > max(0, _DENSE_EXPERT_THRESHOLD)
+    ):
+        # The decode one-hot path with its routing operands from one kernel;
+        # the same matmuls and GMMs as the local-id path below.
+        num_groups, replicas = ring_replicas
+        group_sizes, dispatch, combine, computed = ring_replica_onehot_routing(
+            topk_ids,
+            topk_weights,
+            experts_start,
+            num_groups=num_groups,
+            experts_per_group=w1.shape[0] - replicas,
+            replicas=replicas,
+        )
+        x = dispatch.T @ hidden_states
+        x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
+        gmm2_res = _routed_gmm(
+            x,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            group_sizes,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+        )
+        # Zero the rows the GMMs leave unwritten, as moe_gmm does.
+        gmm2_res = jnp.where(computed[:, None] != 0, gmm2_res, 0)
+        return (combine @ gmm2_res).astype(x.dtype)[:, :hidden_size]
     if use_ep and experts_start is not None:
         if ring_replicas is None:
             local_ids = topk_ids - experts_start

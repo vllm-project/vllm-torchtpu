@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the local-routing fused MoE GMM wrapper."""
 
+import functools
 import types
 from unittest.mock import patch
 
@@ -1653,3 +1654,115 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
     assert num_sorts == expected_sorts, (
         f"Expected {expected_sorts} comparison sort ops, got {num_sorts}"
     )
+
+
+_RING_GROUPS, _RING_PER_GROUP, _RING_REPLICAS = 4, 8, 4
+
+
+def _ring_onehot_inputs(num_tokens, topk=4, hidden=128, inter=128):
+    """Skewed global routing over ring-replicated experts (one group's
+    weights: its experts, then the previous group's replicated ones)."""
+    rng = np.random.default_rng(num_tokens)
+    experts = _RING_GROUPS * _RING_PER_GROUP
+    local = _RING_PER_GROUP + _RING_REPLICAS
+    probs = rng.dirichlet(np.full(experts, 0.3))
+    ids = np.stack(
+        [rng.choice(experts, topk, replace=False, p=probs) for _ in range(num_tokens)]
+    )
+    weights = rng.random((num_tokens, topk))
+    return dict(
+        hidden_states=jnp.asarray(rng.normal(size=(num_tokens, hidden)), jnp.bfloat16),
+        w1=jnp.asarray(rng.normal(size=(local, hidden, 2 * inter)) / 8, jnp.bfloat16),
+        w2=jnp.asarray(rng.normal(size=(local, inter, hidden)) / 8, jnp.bfloat16),
+        w1_scale=None,
+        w2_scale=None,
+        w1_bias=None,
+        w2_bias=None,
+        topk_weights=jnp.asarray(weights / weights.sum(1, keepdims=True), jnp.float32),
+        topk_ids=jnp.asarray(ids, jnp.int32),
+        topk=topk,
+        activation="silu",
+        use_ep=True,
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=511,
+        ring_replicas=(_RING_GROUPS, _RING_REPLICAS),
+    )
+
+
+def _ring_moe_both_paths(kwargs, group):
+    """fused_moe_func with the one-hot routing kernel, and with the local-id
+    path it replaces (the kernel's route cap patched to 0)."""
+    start = jnp.int32(group * _RING_PER_GROUP)
+    outputs = []
+    for cap in (fused_moe_gmm.ONEHOT_ROUTING_MAX_ROUTES, 0):
+        # The cap is read at trace time; drop traces cached under the other.
+        jax.clear_caches()
+        with patch.object(fused_moe_gmm, "ONEHOT_ROUTING_MAX_ROUTES", cap):
+            outputs.append(np.asarray(fused_moe_func(experts_start=start, **kwargs)))
+    return outputs
+
+
+def _fake_gmm(lhs, rhs, rhs_scale, rhs_bias, group_sizes, group_offset, **kwargs):
+    """gmm_v2's contract in plain JAX: row r runs its group's expert, rows
+    past the groups stay unwritten (NaN here)."""
+    ends = jnp.cumsum(group_sizes)
+    row = jnp.arange(lhs.shape[0])
+    expert = jnp.minimum(
+        jnp.sum(row[:, None] >= ends[None, :], axis=1), rhs.shape[0] - 1
+    )
+    out = jnp.einsum(
+        "mk,mkn->mn", lhs.astype(jnp.float32), rhs[expert].astype(jnp.float32)
+    )
+    if kwargs.get("fuse_act"):
+        gate, up = jnp.split(out, 2, axis=-1)
+        out = jax.nn.silu(gate) * up
+    out = jnp.where((row < ends[-1])[:, None], out, jnp.nan)
+    return out.astype(kwargs.get("preferred_element_type") or lhs.dtype)
+
+
+def _interpret_ring_kernels(monkeypatch):
+    for name in ("ring_replica_local_ids", "ring_replica_onehot_routing"):
+        kernel = getattr(fused_moe_gmm, name)
+        monkeypatch.setattr(
+            fused_moe_gmm, name, functools.partial(kernel, interpret=True)
+        )
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", _fake_gmm)
+
+
+@pytest.mark.parametrize("num_tokens", [16, 32])
+@pytest.mark.parametrize("group", [0, 3])
+def test_ring_onehot_routing_kernel_matches_local_id_path(
+    monkeypatch, num_tokens, group
+):
+    """The decode one-hot path gives the GMMs the same rows and group sizes
+    and combines with the same weights and mask: bit-identical outputs."""
+    _interpret_ring_kernels(monkeypatch)
+    kwargs = _ring_onehot_inputs(num_tokens)
+    fused, local_ids = _ring_moe_both_paths(kwargs, group)
+    assert np.isfinite(fused).all()
+    np.testing.assert_array_equal(fused.view(np.uint16), local_ids.view(np.uint16))
+
+
+def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):
+    """A routing whose mask keeps one unwritten GMM row (a fault the check
+    must see: its NaN reaches every token through the combine matmul)."""
+    _interpret_ring_kernels(monkeypatch)
+    routing = fused_moe_gmm.ring_replica_onehot_routing
+
+    def off_by_one_mask(*args, **kwargs):
+        sizes, dispatch, combine, computed = routing(*args, **kwargs)
+        return sizes, dispatch, combine, jnp.roll(computed, 1).at[0].set(1)
+
+    monkeypatch.setattr(fused_moe_gmm, "ring_replica_onehot_routing", off_by_one_mask)
+    fused, local_ids = _ring_moe_both_paths(_ring_onehot_inputs(32), 1)
+    assert not np.array_equal(fused.view(np.uint16), local_ids.view(np.uint16))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [8, 16, 32, 48])
+def test_ring_onehot_routing_kernel_matches_local_id_path_on_tpu(num_tokens):
+    _require_tpu()
+    kwargs = _ring_onehot_inputs(num_tokens)
+    for group in range(_RING_GROUPS):
+        fused, local_ids = _ring_moe_both_paths(kwargs, group)
+        np.testing.assert_array_equal(fused.view(np.uint16), local_ids.view(np.uint16))
