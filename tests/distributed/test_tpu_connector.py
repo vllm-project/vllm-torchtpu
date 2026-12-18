@@ -8116,6 +8116,64 @@ class TestStage3TransferGroupsAndRegisterAhead:
         worker._record_stage3_load_failure("grp-pfx", load.local_block_ids)
         assert worker.get_block_ids_with_load_errors() == {11}
 
+    def test_grouped_prefix_fail_only_preserves_shared_prefix_blocks(self):
+        def _make_req(req_id: str) -> MagicMock:
+            req = MagicMock()
+            req.request_id = req_id
+            req.num_prompt_tokens = 32
+            req.num_computed_tokens = 0
+            req.prompt_token_ids = list(range(32))
+            req.kv_transfer_params = {
+                "req_id": f"{req_id}-src",
+                "uuid": 503,
+                "num_tokens": 32,
+                "src_controller_address": "prefill-controller.test:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "producer-engine",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 1,
+                "dst_tp_size": 1,
+                "dst_dcp_size": 1,
+            }
+            return req
+
+        # Case 1: Secondary positional-state group is incomplete.
+        consumer1 = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer1._stage3_grouped_prefix_loads = True
+        consumer1._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1,
+                page_tokens=16,
+                request_state=True,
+                positional_state=True,
+            ),
+        )
+        blocks1 = MagicMock()
+        blocks1.get_block_ids.return_value = ([10, 11], [20])
+        consumer1.update_state_after_alloc(_make_req("grp-fail-pos"), blocks1, 16)
+        fail1 = consumer1.reqs_to_load["grp-fail-pos"]
+        assert fail1.fail_only is True
+        assert fail1.local_block_ids == [11]
+
+        # Case 2: Secondary token group page boundary is misaligned (skip=16 vs 32).
+        consumer2 = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer2._stage3_grouped_prefix_loads = True
+        consumer2._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(cache_group_index=1, page_tokens=32),
+        )
+        blocks2 = MagicMock()
+        blocks2.get_block_ids.return_value = ([10, 11], [30])
+        consumer2.update_state_after_alloc(_make_req("grp-fail-align"), blocks2, 16)
+        fail2 = consumer2.reqs_to_load["grp-fail-align"]
+        assert fail2.fail_only is True
+        assert fail2.local_block_ids == [11]
+
     def test_single_request_state_group_consumer_matches_producer(self):
         consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
         consumer._stage3_transfer_groups = (

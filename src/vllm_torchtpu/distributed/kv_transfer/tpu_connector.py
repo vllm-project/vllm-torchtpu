@@ -1465,6 +1465,19 @@ class TPURaidenConnectorScheduler:
         if reason is not None:
             self._fail_load(request, local_block_ids, reason)
             return
+        # For grouped prefix loads whose primary token group ends on a page
+        # boundary, exclude shared local prefix pages from load-error reporting
+        # (both fail_only validation failures and submitted transfer failures).
+        grouped_skip_tokens = num_tokens - external_tokens if grouped_prefix else 0
+        suffix_local_block_ids = (
+            local_block_ids[grouped_skip_tokens // primary_group.page_tokens :]
+            if (
+                grouped_prefix
+                and not primary_group.request_state
+                and grouped_skip_tokens % primary_group.page_tokens == 0
+            )
+            else local_block_ids
+        )
         group_block_ids: list[list[int]] | None = None
         if grouped:
             group_block_ids = []
@@ -1477,7 +1490,7 @@ class TPURaidenConnectorScheduler:
                     else _incomplete_pages(ids, group)
                 )
                 if reason is not None:
-                    self._fail_load(request, local_block_ids, reason)
+                    self._fail_load(request, suffix_local_block_ids, reason)
                     return
                 assert ids is not None
                 group_block_ids.append(ids)
@@ -1491,7 +1504,7 @@ class TPURaidenConnectorScheduler:
             return
         if grouped_prefix:
             assert group_block_ids is not None
-            skip_tokens = num_tokens - external_tokens
+            skip_tokens = grouped_skip_tokens
             # Every token group's local prefix must end on one of its page
             # boundaries: those pages are shared prefix-cache pages, adopted
             # as they are, and the suffix starts on a fresh page.
@@ -1503,7 +1516,7 @@ class TPURaidenConnectorScheduler:
             if misaligned:
                 self._fail_load(
                     request,
-                    local_block_ids,
+                    suffix_local_block_ids,
                     "Grouped prefix hits must end on every token group's page "
                     f"boundary: skip_tokens={skip_tokens}, (group, page_tokens)="
                     f"{misaligned}",
@@ -1513,11 +1526,6 @@ class TPURaidenConnectorScheduler:
             # by absolute token position); local_block_ids records only the
             # transferred suffix pages so load failures never invalidate shared
             # local prefix blocks.
-            suffix_local_block_ids = (
-                local_block_ids[skip_tokens // primary_group.page_tokens :]
-                if not primary_group.request_state
-                else local_block_ids
-            )
             self.reqs_to_load[request.request_id] = LoadMeta(
                 uuid=uuid,
                 source_req_id=source_req_id,
