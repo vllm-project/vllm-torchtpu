@@ -5716,17 +5716,12 @@ class TestRecallWaitConnectorWiring(unittest.TestCase):
                 if flag_on:
                     self.assertIsNotNone(stats)
                     assert stats is not None
-                    load_samples = stats.data["recall_load_samples"]
                     blocked_samples = stats.data["recall_blocked_samples"]
-                    self.assertEqual(len(load_samples), 1)
-                    self.assertEqual(load_samples[0][:2], ["disk", "ok"])
-                    self.assertAlmostEqual(load_samples[0][2], 0.015, places=6)
                     self.assertEqual(len(blocked_samples), 1)
                     self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
                     self.assertAlmostEqual(blocked_samples[0][2], 0.080, places=6)
                 else:
                     if stats is not None:
-                        self.assertFalse(stats.data.get("recall_load_samples"))
                         self.assertFalse(stats.data.get("recall_blocked_samples"))
 
                 # 6. Finish via real request_finished / request_finished_all_groups.
@@ -5743,12 +5738,12 @@ class TestRecallWaitConnectorWiring(unittest.TestCase):
                     assert params is not None
                     self.assertIn(RECALL_TELEMETRY_PARAM_KEY, params)
                     recall = params[RECALL_TELEMETRY_PARAM_KEY]
-                    self.assertEqual(recall["recall_tier"], "disk")
                     self.assertEqual(recall["recall_outcome"], "ok")
-                    self.assertAlmostEqual(recall["recall_load_ms"], 15.0, places=3)
                     self.assertAlmostEqual(recall["recall_blocked_ms"], 80.0, places=3)
                     self.assertEqual(recall["dram_tokens"], self.BLOCK)
                     self.assertEqual(recall["ssd_tokens"], self.BLOCK)
+                    self.assertNotIn("recall_load_ms", recall)
+                    self.assertNotIn("recall_tier", recall)
                     if through_multi:
                         self.assertTrue(params["do_remote_decode"])
                         self.assertEqual(params["remote_host"], "10.0.0.9")
@@ -5888,7 +5883,7 @@ class TestRecallWaitConnectorWiring(unittest.TestCase):
             sched_out.num_scheduled_tokens = {req.request_id: 1}
             sched.build_connector_meta(sched_out)
 
-            _, blocked_samples = sched.drain_recall_wait_samples()
+            blocked_samples = sched.drain_recall_blocked_samples()
             self.assertEqual(len(blocked_samples), 1)
             self.assertEqual(blocked_samples[0][:2], ["disk", "ok"])
             # 200.090 - 200.010 = 0.080s (would be 0.030s without on_recall_admitted).

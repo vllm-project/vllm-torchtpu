@@ -244,16 +244,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             str, tuple[int, dict[CacheHitSource, int]]
         ] = {}
 
-    def drain_recall_wait_samples(
-        self,
-    ) -> tuple[list[list[Any]], list[list[Any]]]:
-        """Drain buffered `(load_samples, blocked_samples)` in seconds."""
+    def drain_recall_blocked_samples(self) -> list[list[Any]]:
+        """Drain buffered `blocked_samples` (`[tier, outcome, seconds]`)."""
         if not tpu_envs.VLLM_TPU_AGENTIC_TELEMETRY:
-            return [], []
-        return (
-            self._recall_tracker.drain_load_samples(),
-            self._recall_tracker.drain_blocked_samples(),
-        )
+            return []
+        return self._recall_tracker.drain_blocked_samples()
 
     def pop_request_recall_telemetry(
         self, req_id: str, *, include_payload: bool
@@ -795,15 +790,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             base_stats = self.connector_scheduler.get_stats()
             if isinstance(self.connector_scheduler, TPURaidenOffloadingScheduler):
-                load_samples, blocked_samples = (
-                    self.connector_scheduler.drain_recall_wait_samples()
+                blocked_samples = (
+                    self.connector_scheduler.drain_recall_blocked_samples()
                 )
             else:
-                load_samples, blocked_samples = None, None
+                blocked_samples = None
             return RaidenOffloadingConnectorStats.from_base_stats(
                 base_stats,
                 samples,
-                recall_load_samples=load_samples,
                 recall_blocked_samples=blocked_samples,
             )
         if self.connector_worker is not None:

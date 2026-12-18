@@ -11,30 +11,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Per-request KV recall wait tracking and zero-SHM wire helpers.
+"""Per-request KV recall blocked-wait tracking and zero-SHM wire helpers.
 
-Tracks two explicit step-polled latency windows for async KV offload recalls in
-`TPURaidenOffloadingScheduler` when `VLLM_TPU_AGENTIC_TELEMETRY=1`:
-1. `load`: from `submit_load_job()` to `poll_finished_jobs()` in
-   `build_connector_meta()` (step-polled store recall time; covers all submitted
-   loads, including mid-load client aborts upon completion).
-2. `blocked`: from async recall admission (including any `deferred_loads` wait
-   and worker completion echo) until the request is next scheduled onto a
-   forward step (or terminates on a failed load; excludes client aborts before
-   rescheduling and deferred-load aborts before submission).
+Tracks scheduler-side recall blocked-wait latency for async KV offload recalls
+in `TPURaidenOffloadingScheduler` when `VLLM_TPU_AGENTIC_TELEMETRY=1`: from
+async recall admission (including any `deferred_loads` wait and worker
+completion echo) until the request is next scheduled onto a forward step (or
+terminates on a failed load; excludes client aborts before rescheduling and
+deferred-load aborts before submission).
 
 Exports:
-- Prometheus histograms (`vllm:tpu_kv_recall_load_seconds` and
-  `vllm:tpu_kv_recall_blocked_seconds`, one sample per completed recall load /
-  blocked cycle) over vLLM's existing `KVConnectorStats` ZMQ channel (works
-  across single-host and multi-node DP).
+- Prometheus histogram (`vllm:tpu_kv_recall_blocked_seconds{tier, outcome}`,
+  one sample per completed recall cycle) over vLLM's existing `KVConnectorStats`
+  ZMQ channel (works across single-host and multi-node DP).
 - Private per-request telemetry under `kv_transfer_params["_tpu_agentic_recall"]`
   (per-request sum across loads), emitted only when the API server opts a
   traced request in via `sampling_params.extra_args["_tpu_obs"] = 1` (any
   client-supplied `_tpu_obs` is stripped when tracing is off). `OutputProcessor`
   strips `_tpu_agentic_recall` before building `RequestOutput` so nothing leaks
   into HTTP API responses, and packs the fields into `vllm.kv` (`ro`, `dt`,
-  `pt`, `st`, `rl`, `rb`, `rt`).
+  `pt`, `st`, `rb`).
 """
 
 from __future__ import annotations
@@ -51,7 +47,6 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 RECALL_OPT_IN_ARG_KEY = "_tpu_obs"
 RECALL_TELEMETRY_PARAM_KEY = "_tpu_agentic_recall"
-RECALL_LOAD_HISTOGRAM_NAME = "vllm:tpu_kv_recall_load_seconds"
 RECALL_BLOCKED_HISTOGRAM_NAME = "vllm:tpu_kv_recall_blocked_seconds"
 RECALL_WAIT_BUCKETS_SECONDS: tuple[float, ...] = (
     0.0005,
@@ -120,9 +115,7 @@ class _AwaitingReschedule:
 
 @dataclass(slots=True)
 class _CompletedRecall:
-    total_load_s: float = 0.0
     total_blocked_s: float = 0.0
-    tier: CacheHitSource | None = None
     outcome: str = "ok"
     dram_tokens: int = 0
     p2p_tokens: int = 0
@@ -132,7 +125,7 @@ class _CompletedRecall:
 
 
 class RequestRecallWaitTracker:
-    """Bounded scheduler-side tracker for KV offload recall load and blocked waits."""
+    """Bounded scheduler-side tracker for KV offload recall blocked waits."""
 
     def __init__(
         self,
@@ -149,7 +142,6 @@ class RequestRecallWaitTracker:
         )
         self._awaiting_reschedule: OrderedDict[str, _AwaitingReschedule] = OrderedDict()
         self._completed: LRUCache[str, _CompletedRecall] = LRUCache(self._max_requests)
-        self._pending_load_samples: list[list[Any]] = []
         self._pending_blocked_samples: list[list[Any]] = []
         self._max_pending_samples = max(1, max_pending_samples)
 
@@ -255,7 +247,7 @@ class RequestRecallWaitTracker:
         key_sources: Mapping[Any, Sequence[tuple[CacheHitSource, int]]] | None = None,
         now: float | None = None,
     ) -> None:
-        """Start the load timer when `submit_load_job()` runs.
+        """Record an in-flight recall job's tier and fallback blocked-start ts.
 
         Always derives the job tier from `key_sources` first so preempted
         reloads do not inherit an earlier load's stale tier.
@@ -287,25 +279,16 @@ class RequestRecallWaitTracker:
         job_id: int,
         req_id: str,
         success: bool,
-        now: float | None = None,
-    ) -> float | None:
-        """Stop the load timer on poll completion and stage blocked-window end.
+    ) -> None:
+        """Record load completion and stage blocked-window end until rescheduled.
 
-        Returns the load duration in seconds, or ``None`` if ``job_id`` was not
-        tracked. Never re-creates ``_completed`` entries for already-popped
-        (aborted) requests.
+        Never re-creates ``_completed`` entries for already-popped (aborted)
+        requests.
         """
         inflight = self._inflight_jobs.pop(job_id, None)
         if inflight is None:
-            return None
-        end_ts = time.monotonic() if now is None else float(now)
-        load_s = max(0.0, end_ts - inflight.start_ts)
+            return
         outcome = "ok" if success else "failed"
-
-        if len(self._pending_load_samples) < self._max_pending_samples:
-            self._pending_load_samples.append(
-                [inflight.tier.value, outcome, round(load_s, 6)]
-            )
 
         target_req_id = req_id or inflight.req_id
         if target_req_id:
@@ -315,12 +298,6 @@ class RequestRecallWaitTracker:
             hit = self._hit_sources.pop(target_req_id, None)
             rec = self._completed.get(target_req_id)
             if rec is not None:
-                rec.total_load_s += load_s
-                rec.tier = (
-                    inflight.tier
-                    if rec.tier is None
-                    else outermost_tier((rec.tier, inflight.tier))
-                )
                 if not success:
                     rec.outcome = "failed"
                 elif hit is not None:
@@ -339,7 +316,6 @@ class RequestRecallWaitTracker:
                         outcome=outcome,
                     ),
                 )
-        return load_s
 
     def has_awaiting_reschedule(self) -> bool:
         """Whether any recall-completed request is awaiting its next scheduled step."""
@@ -371,14 +347,6 @@ class RequestRecallWaitTracker:
         sched_ts = time.monotonic() if now is None else float(now)
         for rid in matched_ids:
             self._close_awaiting_reschedule(rid, end_ts=sched_ts)
-
-    def drain_load_samples(self) -> list[list[Any]]:
-        """Return and clear buffered `[tier, outcome, load_seconds]` samples."""
-        if not self._pending_load_samples:
-            return []
-        samples = self._pending_load_samples
-        self._pending_load_samples = []
-        return samples
 
     def drain_blocked_samples(self) -> list[list[Any]]:
         """Return and clear buffered `[tier, outcome, blocked_seconds]` samples."""
@@ -422,14 +390,7 @@ class RequestRecallWaitTracker:
 
         if not include_payload or rec is None or rec.loads <= 0:
             return None
-        tier = (
-            rec.tier.value
-            if rec.tier is not None
-            else CacheHitSource.EXTERNAL_UNSPECIFIED.value
-        )
         payload: dict[str, Any] = {
-            "recall_load_ms": round(rec.total_load_s * 1000.0, 3),
-            "recall_tier": tier,
             "recall_outcome": rec.outcome,
         }
         if rec.blocked_samples > 0:
@@ -499,14 +460,6 @@ def recall_payload_to_kv_entries(
         raw_tok = payload.get(src_key)
         if isinstance(raw_tok, int) and not isinstance(raw_tok, bool) and raw_tok > 0:
             entries[dst_key] = raw_tok
-    load_ms = payload.get("recall_load_ms")
-    if (
-        isinstance(load_ms, (int, float))
-        and not isinstance(load_ms, bool)
-        and math.isfinite(load_ms)
-        and load_ms >= 0.0
-    ):
-        entries["rl"] = round(float(load_ms), 3)
     blocked_ms = payload.get("recall_blocked_ms")
     if (
         isinstance(blocked_ms, (int, float))
@@ -515,7 +468,4 @@ def recall_payload_to_kv_entries(
         and blocked_ms >= 0.0
     ):
         entries["rb"] = round(float(blocked_ms), 3)
-    tier = payload.get("recall_tier")
-    if isinstance(tier, str) and tier:
-        entries["rt"] = tier
     return entries
