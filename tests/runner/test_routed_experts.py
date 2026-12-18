@@ -187,7 +187,8 @@ def test_layers_that_differ_in_who_gathers_are_rejected(monkeypatch, on_host):
     model[1].do_naive_dispatch_combine = False
 
     with pytest.raises(
-        NotImplementedError, match=r"vLLM gathers them before MoE layers \[0, 2\]"
+        NotImplementedError,
+        match=r"vLLM gathers them before MoE layers \[0, 2\].*TPU_MOE_RAGGED_A2A",
     ):
         _capture(monkeypatch, model)
 
