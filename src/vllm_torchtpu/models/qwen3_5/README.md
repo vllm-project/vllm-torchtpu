@@ -56,10 +56,15 @@ Qwen3.5-122B-A10B (Qwen3.5-397B-A17B's GDN geometry, hidden size 3072) and
 Qwen3.8-2.4T, and so do every other model and the PCP prefills.
 
 - **Copy again.** Main's changes to `kernels/gdn/v3` are not picked up
-  automatically. The copy is copied again from `kernels/gdn/v3` whenever this
-  directory's GDN changes are rebased onto main, and before any PR that changes
-  the copy lands. Each file's header names the main commit it was copied at and
-  lists its changes from that source.
+  automatically, and a merge or rebase onto main does not take the copy again:
+  the copy stays pinned at the main commit its header records. Moving it to a
+  newer `kernels/gdn/v3` changes the kernel that the configurations in
+  `GDN_KERNEL_COPY_CONFIGS` run, so it is a change of its own, with end-to-end
+  TPU results on C1 or C3 first, like any other change to the copy. A bug fix
+  to `kernels/gdn/v3` is checked against the copy when it lands on main
+  (R-3.2). Each file's header names the main commit it was copied at and lists
+  its changes from that source; reviews and fold backs compare the copy with
+  `kernels/gdn/v3` at that commit.
 - **Fold back.** A Qwen3.5 change moves into `kernels/gdn/v3`, through a
   review by the GDN kernel owners, once it has end-to-end TPU results on one of
   the production configs below (C1 or C3) and either keeps every value (bit for
