@@ -18,6 +18,7 @@ step where it would not, and _prepare_inputs wires it in.
 
 import contextlib
 import types
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -508,7 +509,9 @@ def _execute_model_inputs(runner, out):
     """The step's input ids and drafts as execute_model finishes them after
     _prepare_inputs (its async substitution block, line for line): a carried
     step's program already substituted and extracted; any other step
-    substitutes now and re-sources the drafts from the device."""
+    substitutes now and re-sources the drafts from the device. The tests
+    `test_execute_model_*_step` below run the real execute_model on both
+    branches."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
     from vllm_torchtpu.runner.tpu_runner_async_output import (
         compiled_extract_draft_token_ids,
@@ -1002,3 +1005,111 @@ def test_decode_carry_program_is_not_warmed_without_the_carry(monkeypatch):
         _warmup_runner(carry_on=False, paddings=[4, 8, 16])
     )
     assert calls == []
+
+
+# execute_model after _prepare_inputs: the real method, on one verify chunk.
+
+
+def _execute_one_verify_chunk(monkeypatch, *, carried):
+    """One verify chunk (request r0: its bonus token and K drafts in a bucket
+    of 1 + K) through the real TPUModelRunner.execute_model on an async
+    engine, with _prepare_inputs replaced by one that returns the chunk's
+    substitution indices and spec-decode metadata and, for a carried step,
+    sets _fused_async_subst_done as the decode carry's program does. Returns
+    the runner, the metadata, the drafts it came with, the runner's input
+    ids, the forward stand-in and the substitution and extraction calls."""
+    from runner_output_test_utils import step_runner
+
+    import vllm_torchtpu.runner.tpu_runner as tpu_runner
+    from vllm_torchtpu.runner.model_adapters import ModelHooks
+
+    def no_context(*_args, **_kwargs):
+        return contextlib.nullcontext()
+
+    calls: list = []
+    extracted = torch.full((K,), 99, dtype=torch.int32)
+
+    def extract(*args):
+        calls.append("extract")
+        return extracted
+
+    def substitute(ids, *_args, **_kwargs):
+        calls.append("substitute")
+        return ids + 100
+
+    monkeypatch.setattr(tpu_runner, "compiled_extract_draft_token_ids", extract)
+    monkeypatch.setattr(tpu_runner, "has_kv_transfer_group", lambda: False)
+    monkeypatch.setattr(tpu_runner, "set_forward_context", no_context)
+    monkeypatch.setattr(tpu_runner, "set_vllm_model_wrapper_context", no_context)
+    drafts = torch.tensor([12, 13, 14], dtype=torch.int32)
+    md = types.SimpleNamespace(
+        draft_token_ids=drafts,
+        draft_lengths=None,
+        final_logits_indices=torch.arange(D),
+        target_logits_indices=torch.arange(K),
+    )
+    input_ids = torch.tensor([11, 12, 13, 14], dtype=torch.int32)
+    forward = mock.MagicMock(return_value=(torch.ones(D, 2), None))
+    runner = step_runner(
+        [[("r0", D)]],
+        D,
+        forward,
+        model_hooks=ModelHooks(),
+        scheduler_config=types.SimpleNamespace(async_scheduling=True),
+        _unmap_disjoint_async_results=lambda: None,
+        _apply_async_token_substitution=substitute,
+        input_ids=input_ids,
+        sequence_layout_planner=types.SimpleNamespace(
+            maybe_select_logits_hidden_states=lambda *_args: None
+        ),
+        _finalize_hidden_states=lambda hs, _plan: hs,
+        _logits_at_dp_vocab_rows=lambda hs, idx: hs[idx],
+    )
+    stock_prepare = runner._prepare_inputs
+    indices = torch.arange(D, dtype=torch.int32)
+
+    def prepare_inputs(so, start_index, *args):
+        out = list(stock_prepare(so, start_index, *args))
+        out[5] = out[6] = indices
+        out[7] = md
+        runner._fused_async_subst_done = carried
+        return tuple(out)
+
+    runner._prepare_inputs = prepare_inputs
+    scheduler_output = types.SimpleNamespace(
+        total_num_scheduled_tokens=D,
+        scheduled_encoder_inputs={},
+        num_scheduled_tokens={"r0": D},
+        finished_req_ids=set(),
+        has_structured_output_requests=False,
+    )
+    assert runner.execute_model(scheduler_output) is None
+    return runner, md, drafts, input_ids, forward, calls
+
+
+def test_execute_model_skips_its_substitution_after_a_carried_step(monkeypatch):
+    """After a carried step the decode carry's program has substituted the
+    input ids and extracted the drafts: execute_model forwards the runner's
+    input ids as they are, keeps the drafts, runs neither the substitution
+    nor the extraction, and clears the flag for the next chunk."""
+    runner, md, drafts, input_ids, forward, calls = _execute_one_verify_chunk(
+        monkeypatch, carried=True
+    )
+    assert calls == []
+    assert runner._fused_async_subst_done is False
+    assert md.draft_token_ids is drafts
+    assert forward.call_count == 1
+    assert forward.call_args.kwargs["input_ids"] is input_ids
+
+
+def test_execute_model_substitutes_after_an_uncarried_step(monkeypatch):
+    """Any other step (the carry off, or not carried) substitutes the input
+    ids and re-sources the drafts from them, as an engine without the carry
+    does."""
+    runner, md, _drafts, input_ids, forward, calls = _execute_one_verify_chunk(
+        monkeypatch, carried=False
+    )
+    assert calls == ["substitute", "extract"]
+    assert runner._fused_async_subst_done is False
+    assert md.draft_token_ids.tolist() == [99] * K
+    assert forward.call_args.kwargs["input_ids"].tolist() == [111, 112, 113, 114]
