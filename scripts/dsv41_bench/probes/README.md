@@ -54,6 +54,8 @@ too few tokens per chip at a 103K mean prompt.
 | bc-p19m | + move waiting sessions only to idle P ranks (`PROXY_PREFIX_MIGRATE_FACTOR=1`) | | 12.43 (minutes 28-33) | 0.64 |
 | bc-p21b | + a finishing rank settles its results after the next launch | 20.0 ms per finished request, down from 24.5 | | |
 | bc-p22a | + v2 MoE on P (`MOE_FUSED_EP_KERNEL_IMPL=v2`) | 42.3 us per token, 43.2 before (within noise; kernel 158 us per layer faster) | | |
+| bc-p30b | + static 49-slot P expert layout (`TPU_EXPERT_PLACEMENT=dsv41_flash_p8_agentx`) | 81.1 ms mean, down from 90.1 | | |
+| bc-p31a | + one proxy admission gate for P rank and D slot (`PROXY_P_RANK_WINDOW=12`) | | 14.11 ok, 10.88 before | |
 
 Prefix hit reaches 94.6% (minutes 30-40) with the 4x window. Tying InferenceX's B300
 disaggregated curve takes p near 0.45; the plan is 0.25. The largest loss left is lockstep: each
