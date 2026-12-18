@@ -574,3 +574,27 @@ def test_update_mamba_page_size_padded_matches_planner_groups_on_cpu(
         planner_specs, rule
     )
     assert len(planner_groups) == expected_attn_groups + expected_mamba_groups
+
+
+def test_kv_cache_layer_buckets_keeps_equal_same_class_specs_apart_by_instance_tag():
+    """Equal frozen specs with distinct non-comparing tags stay separate."""
+    from dataclasses import dataclass, field
+
+    from vllm_torchtpu import kv_group_size
+
+    @dataclass(frozen=True)
+    class TaggedSpec:
+        block_size: int
+        kv_cache_bucket: str | None = field(default=None, compare=False)
+
+        @classmethod
+        def merge(cls, specs):
+            return specs[0]
+
+    target = TaggedSpec(block_size=16, kv_cache_bucket=None)
+    draft = TaggedSpec(block_size=16, kv_cache_bucket="draft")
+    assert target == draft
+    buckets = kv_group_size.kv_cache_layer_buckets(
+        {"t0": target, "t1": target, "d0": draft}
+    )
+    assert buckets == [["t0", "t1"], ["d0"]]
