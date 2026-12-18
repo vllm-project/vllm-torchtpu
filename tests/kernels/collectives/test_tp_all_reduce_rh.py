@@ -81,6 +81,16 @@ def test_layout_table(order, balanced):
             assert dx == (d.core_on_chip == 0)
 
 
+@pytest.mark.parametrize("order", ORDERS)
+def test_code_table_is_the_table(order):
+    """The kernel's compiled-in table reads every entry of `layout_table`."""
+    tab = rh.layout_table(_devices(order))
+    code = rh._CodeTable(tuple(int(v) for v in tab.ravel()))
+    for row in range(tab.shape[0]):
+        for i in range(N):
+            assert int(code[row, jnp.int32(i)]) == tab[row, i]
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     if len(jax.devices()) < N:

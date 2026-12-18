@@ -132,6 +132,23 @@ def layout_table(devices, balanced: bool = True) -> np.ndarray:
     return tab
 
 
+class _CodeTable:
+    """`layout_table` as code: ``[row, i]`` for a static row and a traced mesh
+    index i is a select chain over the 8 columns, so a kernel reads it with no
+    table operand (no copy of it before the call, no SMEM load at entry)."""
+
+    def __init__(self, flat: tuple[int, ...]):
+        self._tab = np.asarray(flat, np.int32).reshape(_TAB_ROWS, _N)
+
+    def __getitem__(self, idx):
+        row, i = idx
+        col = self._tab[row]
+        v = jnp.int32(col[_N - 1])
+        for c in range(_N - 2, -1, -1):
+            v = jnp.where(i == c, jnp.int32(col[c]), v)
+        return v
+
+
 def supported(rows: int, hidden: int) -> bool:
     """Whether bf16 [rows, hidden] splits in 8 lane-aligned column chunks of
     whole bf16 row tiles (the kernel runs on x's own layout)."""
@@ -346,14 +363,24 @@ def _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib, col
 
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
-          estimate: bool = False, xchg: bool = False):
-    """``xchg``: the third level exchanges both partials (`_rh_stages`)."""
+          estimate: bool = False, xchg: bool = False,
+          table: tuple[int, ...] | None = None):
+    """``xchg``: the third level exchanges both partials (`_rh_stages`).
+    ``table``: the flattened `layout_table`, compiled into the kernel
+    (`_CodeTable`), which then takes (rank, x) and runs without Mosaic's
+    bounds and exit-semaphore checks (every DMA offset comes from the
+    validated table, and every DMA is waited before the kernel ends); None:
+    the table is an operand (rank, tab, x, ...)."""
     w = h // _N
     parts = parts_for(w, parts)
     acc_t = F32 if mode == "f32" else BF16
     rb = 16 if m % 16 == 0 else 8  # epilogue row block
 
-    def kernel(rank_ref, tab_ref, x_ref, *refs):
+    def kernel(rank_ref, *refs):
+        if table is None:
+            tab_ref, x_ref, *refs = refs
+        else:
+            tab_ref, (x_ref, *refs) = _CodeTable(table), refs
         if fused:
             (res_ref, w_ref, n_out, r_out, y_ref, s1_in, s2_src, s2_keep, s2_in,
              s3_src, s3_keep, s3_in, red, *sems) = refs
@@ -411,7 +438,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         kernel,
         out_shape=out_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=2 if table is None else 1,
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,
@@ -419,6 +446,8 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=vmem_bytes(m, h, mode, fused, xchg) + (4 << 20),
+            disable_bounds_checks=table is not None,
+            disable_semaphore_checks=table is not None,
         ),
         cost_estimate=(
             flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
@@ -1306,12 +1335,13 @@ def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32"
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
+    r = rank.reshape(1).astype(jnp.int32)
     if mode in Q_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+            return _call_q(rows, hidden, parts, mode == "i8")(r, jnp.asarray(tab), x)
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg)(*args)
+    table = tuple(int(v) for v in np.asarray(tab).ravel())
+    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg, table)(r, x)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,
