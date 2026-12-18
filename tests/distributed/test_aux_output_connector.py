@@ -177,7 +177,8 @@ def _serve(monkeypatch, seed, num_spec, flaw=None):
             coordinator=SimpleNamespace(single_type_managers=[manager]),
             block_pool=pool,
             kv_cache_config=SimpleNamespace(num_blocks=1024),
-        )
+        ),
+        num_objects=1024,
     )
     prompts = [[rng.randrange(50000) for _ in range(n)] for n in (5, 9, 18)]
     arrivals = deque(

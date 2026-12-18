@@ -150,7 +150,7 @@ def test_connector_sees_unwritten_blocks_and_admission_does_not(manager):
     manager.new_step_starts()
     filler = _request("filler")
     _admit(manager, filler)
-    connector = AuxOutputSchedulerConnector(manager)
+    connector = AuxOutputSchedulerConnector(manager, num_objects=16)
 
     assert connector._gpu_cached(filler.block_hashes[0]) is not None
     assert _admit(manager, _request("same_step")) == 0
@@ -170,7 +170,8 @@ def test_connector_asks_the_pools_own_lookup():
             ),
             block_pool=pool,
             kv_cache_config=SimpleNamespace(num_blocks=16),
-        )
+        ),
+        num_objects=16,
     )
 
     assert connector._gpu_cached(b"block") == [cached]
