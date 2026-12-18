@@ -291,7 +291,9 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         for c in st:
             c.start()
         (w_qkv, w_cs, w_pa, w_fa, w_qt, w_src, w_cpos, w_lp, w_ll, w_base) = st
-        pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in enumerate(((ow_h, ow_v), (os_h, os_v)))]
+        # a replicated o_proj weight [blocks, Hl D, H] (TPU_MINIMAX_M3_SP_A2A_OPROJ=replicate) starts at this rank's block
+        ow_src = ow_h.at[0] if len(ow_h.shape) == 3 else ow_h
+        pf = [pltpu.make_async_copy(src, dst, psem.at[i]) for i, (src, dst) in enumerate(((ow_src, ow_v), (os_h, os_v)))]
         if g.oproj_at == "entry":
             for c in pf:
                 c.start()
@@ -398,7 +400,7 @@ def attn_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_
         pltpu.VMEM((t, hl * d), BF16),                     # attention out
         pltpu.VMEM((d, d), BF16),                          # hadamard (the stage's unrotation)
         pltpu.VMEM((t, g.h), BF16),                        # o_proj out
-        pltpu.VMEM(tuple(o_w.shape), o_w.dtype), pltpu.VMEM(tuple(o_s_op.shape), o_s_op.dtype),
+        pltpu.VMEM(tuple(o_w.shape[-2:]), o_w.dtype), pltpu.VMEM(tuple(o_s_op.shape), o_s_op.dtype),
     ]
     sems = [
         pltpu.SemaphoreType.DMA((n_staged,)), pltpu.SemaphoreType.DMA((2,)),
