@@ -499,3 +499,36 @@ def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():
         ),
     )
     assert planner.plan(ms_nocomm, ex) is not None
+
+    # SwitchSlot mixing ar_slots or allreduce across active branches -> rejected.
+    sw_mixed_slot = SwitchSlot(
+        name="mix_sw_bad_slot",
+        branches=(
+            _wrap(_NamedMixer("m0"), ar_slot=0),
+            _wrap(_NamedMixer("m1"), ar_slot=1),
+        ),
+        branch_counts=(1, 1),
+    )
+    ms_bad_slot = ModelSpec(
+        "hc_bad_sw_slot",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(sw_mixed_slot,)),
+    )
+    with pytest.raises(MegakernelConfigError, match="mixes communicating"):
+        planner.plan(ms_bad_slot, ex)
+
+    sw_mixed_ar = SwitchSlot(
+        name="mix_sw_bad_ar",
+        branches=(
+            _wrap(_NamedMixer("m0"), allreduce=False, ar_slot=0),
+            _wrap(_NamedMixer("m1"), allreduce=True, ar_slot=0),
+        ),
+        branch_counts=(1, 1),
+    )
+    ms_bad_ar = ModelSpec(
+        "hc_bad_sw_ar",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(sw_mixed_ar,)),
+    )
+    with pytest.raises(MegakernelConfigError, match="mixes communicating"):
+        planner.plan(ms_bad_ar, ex)

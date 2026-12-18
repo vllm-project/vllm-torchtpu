@@ -194,16 +194,31 @@ class HCSublayer(Block):
             seen: dict[int, tuple[int, str]] = {}
             for slot_i, s in enumerate(plan.model_spec.layer_type.slots):
                 mods = s.active_branches if isinstance(s, SwitchSlot) else (s,)
-                for m in mods:
-                    if isinstance(m, HCSublayer) and m.allreduce:
-                        prev = seen.get(m.ar_slot)
-                        if prev is not None and prev[0] != slot_i:
-                            raise MegakernelConfigError(
-                                f"Sequential communicating HCSublayers {prev[1]!r} "
-                                f"(slot {prev[0]}) and {m.name!r} (slot {slot_i}) "
-                                f"share ar_slot={m.ar_slot}; assign distinct slots."
-                            )
-                        seen[m.ar_slot] = (slot_i, m.name)
+                comm_hc = [m for m in mods if isinstance(m, HCSublayer) and m.allreduce]
+                if (
+                    isinstance(s, SwitchSlot)
+                    and comm_hc
+                    and len(mods) > 1
+                    and (
+                        len(comm_hc) != len(mods)
+                        or len({m.ar_slot for m in comm_hc}) > 1
+                    )
+                ):
+                    names = [m.name for m in mods]
+                    raise MegakernelConfigError(
+                        f"SwitchSlot {s.name!r} mixes communicating HCSublayer "
+                        f"ar_slots across active branches {names}; "
+                        "all active branches must communicate on the same ar_slot."
+                    )
+                for m in comm_hc:
+                    prev = seen.get(m.ar_slot)
+                    if prev is not None and prev[0] != slot_i:
+                        raise MegakernelConfigError(
+                            f"Sequential communicating HCSublayers {prev[1]!r} "
+                            f"(slot {prev[0]}) and {m.name!r} (slot {slot_i}) "
+                            f"share ar_slot={m.ar_slot}; assign distinct slots."
+                        )
+                    seen[m.ar_slot] = (slot_i, m.name)
         return self.inner.plan_params(self.gi, ex, plan)
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
