@@ -229,11 +229,14 @@ def test_fused_gemm_shard_order_matches_forward_split():
     wk_ckpt = torch.randn(HEAD_DIM, HIDDEN_SIZE) * 0.1
     w_proj_ckpt = torch.randn(N_HEAD, HIDDEN_SIZE) * 0.1
 
-    param = layer.wk_weights_proj.weight
-    param.weight_loader(param, wk_ckpt, 0)
-    param.weight_loader(param, w_proj_ckpt, 1)
-    torch.testing.assert_close(param.data[:HEAD_DIM], wk_ckpt, rtol=0, atol=0)
-    torch.testing.assert_close(param.data[HEAD_DIM:], w_proj_ckpt, rtol=0, atol=0)
+    wk_param = layer.wk.weight
+    wk_param.weight_loader(wk_param, wk_ckpt)
+    w_proj_param = layer.weights_proj.weight
+    w_proj_param.weight_loader(w_proj_param, w_proj_ckpt)
+    layer.process_weights_after_loading()
+    fused = layer.wk_weights_proj.weight
+    torch.testing.assert_close(fused[:HEAD_DIM], wk_ckpt, rtol=0, atol=0)
+    torch.testing.assert_close(fused[HEAD_DIM:], w_proj_ckpt, rtol=0, atol=0)
 
     with torch.no_grad():  # not _randomize: it would clobber the loaded shards
         layer.wq_b.weight.normal_(0.0, 0.1)
