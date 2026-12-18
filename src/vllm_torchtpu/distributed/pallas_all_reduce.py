@@ -858,13 +858,16 @@ def arm(hidden: int, device: torch.device) -> bool:
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
-    op = _make_op(*op_args)
+    op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
         raise RuntimeError(
             f"tp_all_reduce: self-test failed (rows per rank): {failures}"
         )
+    if envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE:
+        logger.info("tp_all_reduce: flat / RH calls state their duration"
+                    " (TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)")
     if hier_tab is not None:
         hier_test_rows = max(min(32, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS) // 8 * 8, 8,
                              -(-envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS // 8) * 8)
@@ -976,7 +979,7 @@ def arm(hidden: int, device: torch.device) -> bool:
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
                    hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -990,7 +993,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
         op_args = (mesh, max_bytes, direct_rows, qdq_min_rows, 0, hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",

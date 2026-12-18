@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE: bool = False
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
@@ -1625,6 +1626,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # under them instead of streaming them from HBM after. Same bits.
     "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
+    ),
+    # The same for the target op's own flat and RH all-reduce calls (the
+    # two-level kernel always states it; kernels that fold the reduction in
+    # keep their own knobs): XLA schedules weight prefetches and other async
+    # copies around them instead of treating them as free. Same bits; a
+    # scheduling hint only.
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE", default=False
     ),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
