@@ -394,15 +394,18 @@ def test_step_glue_and_draft_helpers_use_direct_dispatch_without_dynamo_reentry(
     assert torch.equal(lp1, lp2)
 
     # 2. Rejection sampler helpers
-    accepted = torch.tensor([[True, False, True], [True, True, True]])
-    recovered = torch.tensor([[101, 102, 103], [201, 202, 203]], dtype=torch.int32)
-    draft_2d = torch.tensor([[11, 12, 13], [21, 22, 23]], dtype=torch.int32)
-    bonus_1d = torch.tensor([99, 88], dtype=torch.int32)
     num_draft = torch.tensor([3, 3], dtype=torch.int32)
+    seg_ids, grp_idx = rejection_sampler._get_segment_info(num_draft, 6)
+    accepted = torch.tensor([1, 0, 1, 1, 1, 1], dtype=torch.int32)
+    recovered = torch.tensor([101, 102, 103, 201, 202, 203], dtype=torch.int32)
+    draft_1d = torch.tensor([11, 12, 13, 21, 22, 23], dtype=torch.int32)
+    bonus_1d = torch.tensor([99, 88], dtype=torch.int32)
     r_cand, fn_cand = _region_and_callable(rejection_sampler.candidate_rejection_output)
     out1, out2 = _assert_direct_only(
         r_cand,
-        lambda: fn_cand(accepted, recovered, draft_2d, bonus_1d, num_draft, 3),
+        lambda: fn_cand(
+            accepted, recovered, draft_1d, num_draft, bonus_1d, seg_ids, grp_idx, 3
+        ),
     )
     assert torch.equal(out1, out2)
 
