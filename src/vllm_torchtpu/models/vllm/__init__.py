@@ -81,8 +81,8 @@ def register_models() -> None:
         TPUOlmo35Config,
         register_olmo35_config,
     )
+    from vllm_torchtpu.models.qwen4_exp import QWEN4_MOE_ARCHITECTURES
     from vllm_torchtpu.models.qwen4_exp.config import (
-        QWEN4_MOE_ARCHITECTURES,
         TPUQwen4ExpConfig,
         register_qwen4_moe_hf_config,
     )

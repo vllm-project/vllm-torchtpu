@@ -16,3 +16,10 @@
 Kept import-free: plugin registration imports ``config`` at startup, and the
 registry imports ``model`` lazily by its module path.
 """
+
+# Architectures a Qwen4-MoE checkpoint can declare; both serve the Qwen4Exp
+# text model.
+QWEN4_MOE_ARCHITECTURES = (
+    "Qwen4MoeForCausalLM",
+    "Qwen4MoeForConditionalGeneration",
+)
