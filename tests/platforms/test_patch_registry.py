@@ -282,6 +282,12 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
     assert "patch_mm_host_copies" in stages["worker_init"]
+    # The Qwen4Exp tier's callback installs only when it sees the served
+    # config; without the flag apply() never passes it.
+    block_table_entry = next(
+        p for p in reg.PATCHES if p.target.endswith(":maybe_patch_block_table_version")
+    )
+    assert block_table_entry.vllm_config is True
 
 
 def test_plugin_import_sets_environment_before_jax():
