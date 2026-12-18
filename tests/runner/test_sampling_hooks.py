@@ -59,6 +59,7 @@ def _runner(hooks, greedy_head_owner=None):
         _precompile_rejection_sampler=lambda: stock.append("sweep"),
         _precompile_top_token_verify_sweep=lambda: stock.append("top_tokens"),
         _greedy_head_owner=greedy_head_owner,
+        _candidate_head=None,
     )
     return runner, stock
 
@@ -81,6 +82,26 @@ def test_precompile_verify_runs_the_top_token_sweep_with_a_greedy_head(skip):
     runner, stock = _runner(_Skip(skip=skip), greedy_head_owner=object())
     TPUModelRunner._precompile_verify(runner)
     assert stock == (["top_tokens"] if skip else ["sweep", "top_tokens"])
+
+
+@pytest.mark.parametrize("skip", [False, True])
+def test_precompile_verify_runs_the_candidate_sweep_with_a_candidate_head(
+    monkeypatch, skip
+):
+    """TPU_CANDIDATE_SAMPLING's verify program is warmed at the stock
+    sweep's shapes once load_model armed a candidate head, whatever the
+    predicate returns."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    runner, stock = _runner(_Skip(skip=skip))
+    runner._candidate_head = object()
+    monkeypatch.setattr(
+        candidate_sampling,
+        "precompile_verify",
+        lambda r: stock.append("candidates") if r is runner else None,
+    )
+    TPUModelRunner._precompile_verify(runner)
+    assert stock == (["candidates"] if skip else ["sweep", "candidates"])
 
 
 def test_capture_model_warms_verify_through_the_hook(monkeypatch):
