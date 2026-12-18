@@ -79,7 +79,9 @@ def test_qwen_prepared_input_uses_real_torch_bridge_and_preserves_state():
                 dtype=torch.bfloat16, architecture="Qwen4ExpForCausalLM"
             )
             attn.cache_config = NS(
-                mamba_cache_dtype="bfloat16", mamba_ssm_cache_dtype="bfloat16"
+                mamba_cache_dtype="bfloat16",
+                mamba_ssm_cache_dtype="bfloat16",
+                use_replayssm=False,
             )
             operators.append(
                 torch.compile(
