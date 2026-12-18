@@ -74,7 +74,6 @@ def mtp_config(k=3, tp=8):
         "layer_types": ["full_attention"],
         "num_hidden_layers": 1,
     }
-    cfg.cache_config.mamba_cache_mode = "align"
     cfg.speculative_config = spec_config(k)
     return cfg
 
@@ -84,8 +83,6 @@ def spec_config(k):
         method="mtp",
         num_speculative_tokens=k,
         draft_tensor_parallel_size=None,
-        use_eagle=lambda: True,
-        use_eagle_block_drop=lambda: False,
     )
 
 
@@ -123,7 +120,6 @@ def test_admits_native_mtp_on_unified_pool(k):
             ),
             "exactly one",
         ),
-        (lambda c: setattr(c.cache_config, "mamba_cache_mode", "all"), "mamba_cache"),
     ],
 )
 def test_rejects_unsupported_mtp(mutate, error):
@@ -160,18 +156,25 @@ def test_specs_add_mtp_qsa_owner_and_state_checkpoints():
     assert {base, base + ".compressed_k", base + ".raw_ring"} <= specs.keys()
     assert specs[base] == specs["model.layers.3.self_attn"]
     assert specs[base + ".raw_ring"] == specs["model.layers.3.self_attn.raw_ring"]
-    assert specs["model.layers.0.linear_attn"].num_speculative_blocks == 3
-    assert specs["model.layers.1.ple"].num_speculative_blocks == 3
+    assert (
+        specs["model.layers.0.linear_attn"].manager_config.params.num_speculative_blocks
+        == 3
+    )
+    assert specs["model.layers.1.ple"].manager_config.params.num_speculative_blocks == 3
 
     assert not any(name.startswith("mtp.") for name in plain_specs)
-    assert plain_specs["model.layers.0.linear_attn"].num_speculative_blocks == 0
-    assert plain_specs["model.layers.1.ple"].num_speculative_blocks == 0
+    plain_gdn = plain_specs["model.layers.0.linear_attn"]
+    assert plain_gdn.manager_config.params.num_speculative_blocks == 0
+    assert (
+        plain_specs["model.layers.1.ple"].manager_config.params.num_speculative_blocks
+        == 0
+    )
 
 
 @pytest.mark.parametrize("prefix", [False, True])
 def test_pool_plan_covers_mtp_layers_with_uniform_pages(prefix):
     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups
-    from vllm.v1.kv_cache_interface import MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
     from tests.models.qwen4_exp.experimental.runner.test_pool import pool_config
     from vllm_torchtpu.models.qwen4_exp.experimental.pool_layout import (
@@ -180,17 +183,18 @@ def test_pool_plan_covers_mtp_layers_with_uniform_pages(prefix):
 
     cfg = pool_config(tp=8)
     cfg.cache_config.enable_prefix_caching = prefix
-    cfg.cache_config.mamba_cache_mode = "align" if prefix else "none"
     cfg.model_config.hf_text_config.mtp_num_hidden_layers = 1
     cfg.speculative_config = spec_config(3)
     layout, specs = pooled_cache_specs(cfg)
-    assert {spec.page_size_bytes for spec in specs.values()} == {layout.page_bytes}
+    assert {entry.spec.page_size_bytes for entry in specs.values()} == {
+        layout.page_bytes
+    }
     groups = get_kv_cache_groups(cfg, specs)
     names = {name for group in groups for name in group.layer_names}
     assert names == specs.keys()
     for group in groups:
-        if isinstance(group.kv_cache_spec, MambaSpec):
-            assert group.kv_cache_spec.num_speculative_blocks == 3
+        if group.manager_cls is MambaManager:
+            assert group.manager_config.params.num_speculative_blocks == 3
 
 
 def test_checkpoint_names_map_onto_draft_modules():

@@ -3923,33 +3923,48 @@ def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
     page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
         16, kv_heads, 128, torch.bfloat16
     )
-    exact = FullAttentionSpec(
-        block_size=16,
-        num_kv_heads=kv_heads,
-        head_size=128,
-        dtype=runner.kv_cache_dtype,
-        page_size_padded=page_bytes,
-        sliding_window=sliding_window,
+    exact = dataclasses.replace(
+        FullAttentionManager.layer_config(
+            AttentionSpec(
+                block_size=16,
+                num_kv_heads=kv_heads,
+                head_size=128,
+                dtype=runner.kv_cache_dtype,
+                page_size_padded=page_bytes,
+            )
+        ),
         is_draft=True,
     )
-    assert type(new) is FullAttentionSpec
+    assert _is_full_attention(new)
+    assert new.is_draft == exact.is_draft
+    new_spec = new.spec
+    exact_spec = exact.spec
     assert (
-        dataclasses.replace(new, num_head_slots=None, state_content_bytes=None) == exact
+        dataclasses.replace(new_spec, num_head_slots=None, state_content_bytes=None)
+        == exact_spec
     )
-    assert (new.num_head_slots, new.state_content_bytes) == (1, page_bytes // 16)
-    assert new.page_size_bytes == new.real_page_size_bytes == exact.page_size_bytes
+    assert (new_spec.num_head_slots, new_spec.state_content_bytes) == (
+        1,
+        page_bytes // 16,
+    )
+    assert (
+        new_spec.page_size_bytes
+        == new_spec.real_page_size_bytes
+        == exact_spec.page_size_bytes
+    )
 
     # The fields the Raiden offload connector reads (its geometry key, its
     # draft-KV filter and the page bytes).
-    def offload_fields(spec):
+    def offload_fields(entry):
+        spec = entry.spec
         return (
             spec.block_size,
             spec.num_kv_heads,
             spec.head_size,
             spec.dtype,
             spec.page_size_bytes,
-            spec.is_draft,
-            spec.sliding_window,
+            entry.is_draft,
+            entry.manager_cls,
         )
 
     assert offload_fields(new) == offload_fields(exact)
@@ -3958,21 +3973,24 @@ def test_sharded_draft_dcp_spec_normalized_like_the_exact_spec(
     # and their f32 scale pages (MLA specs, as `MiniMaxM3Cache` publishes
     # them) next to two draft layers with the spec under test.
     target = {
-        "target.0.kv": MLAAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.uint8
+        "target.0.kv": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=128, dtype=torch.uint8
+            )
         ),
-        "target.0.scale": MLAAttentionSpec(
-            block_size=16, num_kv_heads=1, head_size=128, dtype=torch.float32
+        "target.0.scale": FullAttentionManager.layer_config(
+            MLAAttentionSpec(
+                block_size=16, num_kv_heads=1, head_size=128, dtype=torch.float32
+            )
         ),
     }
-    budget = 4 * (page_bytes * 2 + sum(s.page_size_bytes for s in target.values()))
 
-    def plan(draft_spec):
-        specs = {**target, "draft.0": draft_spec, "draft.1": draft_spec}
+    def plan(draft_entry):
+        specs = {**target, "draft.0": draft_entry, "draft.1": draft_entry}
         groups = get_kv_cache_groups(runner.vllm_config, specs)
-        config = get_kv_cache_config_from_groups(runner.vllm_config, groups, budget)
+        config = get_kv_cache_config_from_groups(runner.vllm_config, groups, 4)
         return (
-            [(sorted(g.layer_names), type(g.kv_cache_spec).__name__) for g in groups],
+            [(sorted(g.layer_names), g.manager_cls.__name__) for g in groups],
             config.num_blocks,
             [dataclasses.asdict(t) for t in config.kv_cache_tensors],
         )

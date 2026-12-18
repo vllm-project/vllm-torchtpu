@@ -2197,7 +2197,9 @@ def test_prefill_only_mtp_draft_cache_specs_require_full_attention():
     proposer.runner = SimpleNamespace(
         get_kv_cache_layer_configs=lambda: {"draft.attn": mamba}
     )
-    with pytest.raises(NotImplementedError, match="FullAttentionSpec.*draft.attn"):
+    with pytest.raises(
+        NotImplementedError, match="full attention.*draft.attn.*MambaManager"
+    ):
         proposer._validate_prefill_only_draft_model(draft_attn_layer_names)
 
 
