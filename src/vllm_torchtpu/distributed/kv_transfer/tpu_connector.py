@@ -4303,13 +4303,21 @@ class TPURaidenConnectorWorker:
         own controller client; the bookkeeping it writes is taken under
         _stage3_poll_lock, and get_finished waits for the registration of a
         request before it acts on that request's finish.
+
+        A step with nothing to register or release submits nothing: a
+        producer waiting for its sends to finish runs such steps back to
+        back (kv_connector_no_forward), and each would queue behind a slow
+        registration. Its only work, expiring terminal sends, runs here.
         """
+        req_ids = frozenset(metadata.reqs_to_send) | frozenset(metadata.reqs_to_release)
+        if not req_ids:
+            self._expire_stage3_terminal_sends()
+            return
         if self._stage3_register_executor is None:
             self._stage3_register_executor = concurrent.futures.ThreadPoolExecutor(
                 max_workers=1, thread_name_prefix="raiden-register"
             )
         _, address = self._require_stage3_controller()
-        req_ids = frozenset(metadata.reqs_to_send) | frozenset(metadata.reqs_to_release)
         gate = threading.Event()
         self._stage3_register_gate = gate
         delay_s = _STAGE3_ASYNC_REGISTER_DELAY_S
@@ -4350,6 +4358,21 @@ class TPURaidenConnectorWorker:
                 else:
                     pending[req_id] -= 1
                 self._stage3_early_send_terminals.pop(req_id, None)
+
+    def _expire_stage3_terminal_sends(self) -> None:
+        """Drops the terminal sends whose expiration time has passed, under
+        the poll lock."""
+        now = time.time()
+        with self._stage3_poll_lock:
+            expired_terminal_req_ids = [
+                req_id
+                for req_id, registration in self._stage3_terminal_sends.items()
+                if registration.expiration_time <= now
+            ]
+            for req_id in expired_terminal_req_ids:
+                self._stage3_terminal_sends.pop(req_id, None)
+                self._stage3_reported_sends.discard(req_id)
+                self._stage3_prune_state_send_tracking(req_id)
 
     def _reap_stage3_registrations(self, finished_req_ids: set[str] | None) -> None:
         """Waits for the registrations of the finished requests and raises
@@ -4393,17 +4416,7 @@ class TPURaidenConnectorWorker:
             lowering_parallelism = parallelism // self.tp_size
             lowering_rank = transfer_rank // self.tp_size
 
-        now = time.time()
-        with self._stage3_poll_lock:
-            expired_terminal_req_ids = [
-                req_id
-                for req_id, registration in self._stage3_terminal_sends.items()
-                if registration.expiration_time <= now
-            ]
-            for req_id in expired_terminal_req_ids:
-                self._stage3_terminal_sends.pop(req_id, None)
-                self._stage3_reported_sends.discard(req_id)
-                self._stage3_prune_state_send_tracking(req_id)
+        self._expire_stage3_terminal_sends()
 
         # Retires this stage's registration of a uuid the scheduler published
         # ahead of the finish and did not hand to a consumer; no
