@@ -396,8 +396,10 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     # 2. _collect_mamba_state_seed_copies interior steady fast-return vs edge fallthrough
     runner2 = object.__new__(TPUModelRunner)
     runner2.device = torch.device("cpu")
+    runner2._mamba_copy_plan = [(0, [])]
+    runner2.requests = {"r0": object(), "r1": object()}
     runner2._mamba_state_block_size = 128
-    runner2._mamba_state_pos = {"r0": 1, "r1": 2}
+    runner2._mamba_state_pos = {"r0": 1, "r1": 1}
     runner2.scheduler_config = SimpleNamespace(async_scheduling=True)
     runner2.speculative_config = SimpleNamespace(num_speculative_tokens=3)
     runner2._attn_metadata_builder_ctx = SimpleNamespace(steady_hit=True)
@@ -405,10 +407,13 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     runner2._pre_async_results = SimpleNamespace(
         num_draft_per_req={0: 3, 1: 3},
         req_id_to_index_copy={"r0": 0, "r1": 1},
-        wait_for_copy=lambda: (wait_called.append(True) or torch.ones((2, 4), dtype=torch.int32)),
+        wait_for_copy=lambda: (
+            wait_called.append(True)
+            or torch.tensor([[1, 1, 1, 1], [1, -1, -1, -1]], dtype=torch.int32)
+        ),
     )
     runner2.input_batch = SimpleNamespace(
-        num_computed_tokens_cpu=np.array([150, 300], dtype=np.int32),
+        num_computed_tokens_cpu=np.array([150, 200], dtype=np.int32),
         req_ids=["r0", "r1"],
         block_table={},
     )
@@ -418,7 +423,6 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
 
     # Near block edge (255 -> 255+4-1 = 258 crosses 256): falls through and waits
     runner2.input_batch.num_computed_tokens_cpu = np.array([150, 255], dtype=np.int32)
-    runner2._mamba_copy_plan = []
     runner2._mamba_ckpt_window = 2
     runner2.mamba_slot_read_offsets = torch.zeros((16,), dtype=torch.int32)
     runner2._collect_mamba_state_seed_copies(so, 0, 2)
