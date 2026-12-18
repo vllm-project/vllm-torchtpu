@@ -223,11 +223,11 @@ class TPUModelRunnerOutput(ModelRunnerOutput):
     """`ModelRunnerOutput` carrying TPU-only per-step metadata.
 
     Upstream `ModelRunnerOutput` uses `slots=True` in vLLM v0.35+, so
-    ad-hoc attribute assignment raises `AttributeError`. Declaring
-    `__slots__` adds the field without re-synthesizing `__init__`.
+    ad-hoc attribute assignment on the base class raises `AttributeError`.
+    Subclassing without `__slots__` gives instances a `__dict__` for the
+    extra field without colliding with the parent's `slots=True` dataclass.
     """
 
-    __slots__ = ("other_rank_decoding",)
     other_rank_decoding: bool | None
 
     def __init__(
