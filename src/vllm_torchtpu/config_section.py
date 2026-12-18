@@ -13,13 +13,46 @@
 # limitations under the License.
 """Strict parsing of one ``additional_config`` section into a frozen dataclass.
 
-Shared by the option modules of the TPU sections. Every field's annotation
-must be a class, not a string, so the option modules do not use
-``from __future__ import annotations``.
+Shared by the option modules of the TPU sections, and ``typed_fields`` also by
+the KV connector options reader (``connector_options.read_options``). Every
+field's annotation must be a class, not a string, so the option modules do not
+use ``from __future__ import annotations``.
 """
 
 import dataclasses
+from collections.abc import Callable, Mapping
 from typing import Any
+
+
+def typed_fields[T](
+    options_cls: type[T],
+    raw: Mapping[str, Any],
+    *,
+    must_be: Callable[[str, type], str],
+    non_negative_ints: bool = False,
+) -> dict[str, Any]:
+    """The values in ``raw`` of ``options_cls``'s fields, type-checked.
+
+    Keys of ``raw`` that name no field are left out; the caller decides
+    whether they are an error. A value whose type is not exactly its field's
+    annotation (``1`` for a bool, say), or a negative int when
+    ``non_negative_ints`` is set, raises ``ValueError`` with the message
+    ``f"{must_be(name, field_type)}, got {value!r}"``.
+    """
+    values: dict[str, Any] = {}
+    # dataclasses.fields is typed for DataclassInstance, which a type
+    # parameter cannot name; every caller passes a frozen dataclass.
+    # pyrefly: ignore[bad-argument-type]
+    for field in dataclasses.fields(options_cls):
+        if field.name not in raw:
+            continue
+        value = raw[field.name]
+        want = field.type
+        assert isinstance(want, type)  # the annotations are classes, not strings
+        if type(value) is not want or (non_negative_ints and want is int and value < 0):
+            raise ValueError(f"{must_be(field.name, want)}, got {value!r}")
+        values[field.name] = value
+    return values
 
 
 def parse[T](options_cls: type[T], section: str, raw: Any) -> T:
@@ -38,22 +71,21 @@ def parse[T](options_cls: type[T], section: str, raw: Any) -> T:
     # dataclasses.fields is typed for DataclassInstance, which a type
     # parameter cannot name; every caller passes a frozen dataclass.
     # pyrefly: ignore[bad-argument-type]
-    fields = {f.name: f.type for f in dataclasses.fields(options_cls)}
-    unknown = sorted(set(raw) - set(fields))
+    names = sorted(f.name for f in dataclasses.fields(options_cls))
+    unknown = sorted(set(raw) - set(names))
     if unknown:
         raise ValueError(
             f"additional_config.{section} has unknown keys {unknown}; "
-            f"valid keys: {sorted(fields)}"
+            f"valid keys: {names}"
         )
-    for name, value in raw.items():
-        want = fields[name]
-        assert isinstance(want, type)  # the annotations are classes, not strings
-        if type(value) is not want:
-            raise ValueError(
-                f"additional_config.{section}.{name} must be a "
-                f"{want.__name__}, got {value!r}"
-            )
-    return options_cls(**raw)
+    values = typed_fields(
+        options_cls,
+        raw,
+        must_be=lambda name, want: (
+            f"additional_config.{section}.{name} must be a {want.__name__}"
+        ),
+    )
+    return options_cls(**values)
 
 
 def get[T](options_cls: type[T], section: str, vllm_config: Any) -> T:

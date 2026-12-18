@@ -4,7 +4,7 @@ Prefill/Decode (P/D) disaggregation separates compute-bound **Prefill** (`kv_pro
 
 `vllm-torchtpu` supports two KV cache transfer connectors:
 
-1. **Raiden KV Connector (`TpuRaidenConnector`)**: High-bandwidth PJRT DMA/RDMA engine powered by `tpu-sync-torch` (`tpu_sync`) with a central coordinator (`run_raiden_controller.py`) and support for **heterogeneous P/D resharding** (e.g., Prefill with `PCP=4, TP=2` transferring KV cache into Decode with `DP=8, TP=1`).
+1. **Raiden KV Connector (`TPURaidenConnector`)**: High-bandwidth PJRT DMA/RDMA engine powered by `tpu-sync-torch` (`tpu_sync`) with a central coordinator (`run_raiden_controller.py`) and support for **heterogeneous P/D resharding** (e.g., Prefill with `PCP=4, TP=2` transferring KV cache into Decode with `DP=8, TP=1`).
 2. **Host TCP/Side-Channel Connector (`TPUConnector`)**: Lightweight single-host or multi-host connector for functional testing and local disaggregation (`examples/disagg/run_disagg_single_host.sh`).
 
 ---
@@ -36,9 +36,9 @@ The script pins separate `/dev/vfio/<N>` devices to the Prefill (`kv_producer`) 
 
 ---
 
-## 3. Multi-Host Disaggregated Serving with Raiden (`TpuRaidenConnector`)
+## 3. Multi-Host Disaggregated Serving with Raiden (`TPURaidenConnector`)
 
-For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `moonshotai/Kimi-K3`, and `deepseek-ai/DeepSeek-V4`, use `TpuRaidenConnector` with `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1`.
+For large models such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `moonshotai/Kimi-K3`, and `deepseek-ai/DeepSeek-V4`, use `TPURaidenConnector` with `TPU_USE_RAIDEN_KV_CACHE_MANAGER=1`.
 
 ### Step 1: Start the Raiden Controller
 
@@ -68,8 +68,8 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   --block-size 256 \
   --attention-backend CUSTOM \
   --kv-transfer-config '{
-    "kv_connector": "TpuRaidenConnector",
-    "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.raiden.raiden_connector",
+    "kv_connector": "TPURaidenConnector",
+    "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
     "kv_role": "kv_producer"
   }'
 ```
@@ -107,8 +107,8 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   --block-size 256 \
   --attention-backend CUSTOM \
   --kv-transfer-config '{
-    "kv_connector": "TpuRaidenConnector",
-    "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.raiden.raiden_connector",
+    "kv_connector": "TPURaidenConnector",
+    "kv_connector_module_path": "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
     "kv_role": "kv_consumer"
   }'
 ```
@@ -187,4 +187,17 @@ Capacity-preemption abort follows `kv_load_failure_policy` by default (`"fail"` 
 | `TPU_RAIDEN_ENGINE_ID` | `"0"` | Unique engine replica ID within the job role. |
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of concurrent DMA transfer streams per worker. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | KV resharding implementation (`controller` or `host`) when Prefill and Decode shardings differ. |
-| `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | Transport protocol for host-side KV resharding (`zmq` or `tcp`). |
+| `TPU_KV_RESHARD_TRANSPORT` | `"zmq"` | KV transfer transport: `zmq` (the default connector protocol) or `raiden` (the controller-driven Stage-3 path, which the `TPURaidenConnector` options of section 7 require). |
+
+---
+
+## 7. Raiden Connector Options
+
+These opt-in options go in a connector's own `kv_connector_extra_config` in `--kv-transfer-config` (for a `TPUMultiConnector`, in the child's entry of `connectors`). Unset, each connector behaves as it does without the option. `vllm_torchtpu/distributed/kv_transfer/connector_options.py` reads them: a value must be a JSON boolean or a non-negative JSON integer as listed, and an option set on another connector than the one below is refused at start-up. The `TPURaidenConnector` options are checked while the engine's configuration is built, before the model loads. Other keys of `kv_connector_extra_config` (such as `cpu_bytes_to_use`) belong to their own readers.
+
+The refusal covers every connector of `--kv-transfer-config`, each child of a `TPUMultiConnector` or vLLM `MultiConnector` and the multi-connector's own `kv_connector_extra_config` included, whatever the option's value, and happens while the engine's configuration is built. A `TPUConnector` that runs the Raiden worker (with `TPU_KV_RESHARD_TRANSPORT=raiden`, with `use_raiden_connector` true in its own `kv_connector_extra_config`, or, where that is unset, with `TPU_USE_RAIDEN_CONNECTOR=1`) reads the `TPURaidenConnector` options.
+
+| Option | Connector | Default | Role | Effect | Limits |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| `async_complete` | `TPURaidenConnector` | `false` | KV producer | Issues the post-transfer `complete_request_blocks` RPC on a background thread instead of inside the engine step. | Refused at start-up on a `kv_consumer` engine, and without `TPU_KV_RESHARD_TRANSPORT=raiden`. The environment variables it replaces, `TPU_RAIDEN_ASYNC_COMPLETE` and `TPU_RAIDEN_COMPLETE_SLOW_MS`, are refused at start-up. A failed call is retried on that thread, up to 5 attempts 0.1 s apart; the next poll raises a call that failed every attempt. |
+| `async_register` | `TPURaidenConnector` | `false` | KV producer | Registers a step's request blocks on a side thread that starts once the forward is dispatched (or after 10 ms). | Refused at start-up on a `kv_consumer` engine, without `TPU_KV_RESHARD_TRANSPORT=raiden`, and with DSv4, GLM or Kimi-K3 admission, which register synchronously. |
