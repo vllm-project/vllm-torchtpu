@@ -40,8 +40,10 @@ _BLOCK_TOKENS = 256
 _CHUNK_TILES = 64
 # Tiles a chunk's matmul contracts: the smallest of these that holds its
 # copies, else the whole chunk. A uniformly routed block of 256 top-8 tokens
-# over 16 local experts copies ~31 tiles.
+# over 16 local experts copies ~31 tiles and often a few more; 8-tile steps
+# instead of 32 took 2.7% (uniform) to 11% (concentrated routing) off a call.
 _CONTRACT_TILES = (16, 24, 32, 40, 48)
+_MAX_EXPERTS = 64
 _VMEM_FRACTION = 0.75
 # The tile table sits in SMEM, one int32 per tile of every block.
 _MAX_TILES = 16384
@@ -82,7 +84,7 @@ def can_use_range_onehot_unpermute(
         return False
     # Each (block, expert) range pads up to two partial tiles, which the
     # matmul contracts too: past twice a block's routes it is unmeasured.
-    if (_ALIGN - 1) * num_experts > _BLOCK_TOKENS * topk:
+    if num_experts > _MAX_EXPERTS or (_ALIGN - 1) * num_experts > _BLOCK_TOKENS * topk:
         return False
     # Off TPU (CPU tests) the caller's SparseCore wrapper takes its XLA path.
     if get_sparse_core_info() is None:
