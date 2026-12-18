@@ -1536,33 +1536,11 @@ def _sort_bitonic(v: list, c: list) -> None:
         dist //= 2
 
 
-def _merge_exchange_pairs(lo: int, hi: int, r: int):
-    """Batcher's odd-even merge of the sorted halves of ``[lo, hi]`` (inclusive)
-    at stride `r`: compare-exchange index pairs, the lower index first."""
-    step = 2 * r
-    if step < hi - lo:
-        yield from _merge_exchange_pairs(lo, hi, step)
-        yield from _merge_exchange_pairs(lo + r, hi, step)
-        yield from ((i, i + r) for i in range(lo + r, hi - r, step))
-    else:
-        yield (lo, lo + r)
-
-
-def _sort_pairs(lo: int, hi: int):
-    """Batcher's odd-even merge sort network of ``[lo, hi]`` (inclusive, a
-    power-of-2 count): 63 compare-exchanges for 16 entries."""
-    if hi > lo:
-        mid = (lo + hi) // 2
-        yield from _sort_pairs(lo, mid)
-        yield from _sort_pairs(mid + 1, hi)
-        yield from _merge_exchange_pairs(lo, hi, 1)
-
-
 def _network_sort(vals: list, cols: list) -> tuple[list, list]:
     """A power-of-2 count of score vregs and their columns, sorted
     elementwise by `_beats` (best first)."""
     v, c = list(vals), list(cols)
-    for i, k in _sort_pairs(0, len(v) - 1):
+    for i, k in _sorting_network(len(v)):
         win = _beats(v[i], c[i], v[k], c[k])
         v[i], v[k] = jnp.where(win, v[i], v[k]), jnp.where(win, v[k], v[i])
         c[i], c[k] = jnp.where(win, c[i], c[k]), jnp.where(win, c[k], c[i])
@@ -1737,6 +1715,9 @@ def _stream_candidates_kernel(
             return tuple(lists)
 
         def sorted_chunk(j):
+            # Masked columns sort in as (-inf, column) where an inserted
+            # list keeps (-inf, _NO_COLUMN): the same picks, as every -inf
+            # pick's id is written -1 below.
             out = []
             for vals, cols in chunk_columns(j):
                 vals, cols = _network_sort(vals, cols)
