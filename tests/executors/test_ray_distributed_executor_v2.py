@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import os
 import socket
 from unittest.mock import MagicMock, patch
 
@@ -30,18 +31,29 @@ from vllm_torchtpu.executors.ray_distributed_executor_v2 import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
+_ISOLATED_ENV_VARS = (
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "TPU_CHIPS_PER_HOST_BOUNDS",
+)
+
 
 @pytest.fixture(autouse=True)
-def _isolate_ray_topology_env(monkeypatch):
+def _isolate_ray_topology_env():
     """Prevent _init_executor() os.environ writes from leaking across tests."""
-    for var in (
-        "TORCH_TPU_SLICEBUILDER_ADDRESSES",
-        "TORCH_TPU_XPROF_SESSION_ID",
-        "MASTER_ADDR",
-        "MASTER_PORT",
-        "TPU_CHIPS_PER_HOST_BOUNDS",
-    ):
-        monkeypatch.delenv(var, raising=False)
+    prior = {var: os.environ.get(var) for var in _ISOLATED_ENV_VARS}
+    for var in _ISOLATED_ENV_VARS:
+        os.environ.pop(var, None)
+    try:
+        yield
+    finally:
+        for var, val in prior.items():
+            if val is None:
+                os.environ.pop(var, None)
+            else:
+                os.environ[var] = val
 
 
 class MockParallelConfig:
@@ -547,7 +559,7 @@ class TestTpuRayDistributedExecutorV2:
         monkeypatch.setenv(
             "TORCH_TPU_SLICEBUILDER_ADDRESSES", "10.0.0.2:18070,10.0.0.1:18070"
         )
-        monkeypatch.setenv("MASTER_ADDR", "10.0.0.2")
+        monkeypatch.setenv("MASTER_ADDR", "10.0.0.9")
         monkeypatch.setenv("MASTER_PORT", "12345")
         monkeypatch.setenv("TPU_CHIPS_PER_HOST_BOUNDS", "1,1,1")
 
@@ -626,14 +638,178 @@ class TestTpuRayDistributedExecutorV2:
             env_1 = mock_actor_1.initialize_worker.remote.call_args[0][1]
             assert env_0["NODE_RANK"] == "0"
             assert env_1["NODE_RANK"] == "1"
-            assert env_0["MASTER_ADDR"] == "10.0.0.2"
-            assert env_0["MASTER_PORT"] == "12345"
-            assert (
-                env_0["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
-                == "10.0.0.2:18070,10.0.0.1:18070"
-            )
-            assert env_0["TPU_CHIPS_PER_HOST_BOUNDS"] == "1,1,1"
+            for env in (env_0, env_1):
+                assert env["MASTER_ADDR"] == "10.0.0.9"
+                assert env["MASTER_PORT"] == "12345"
+                assert (
+                    env["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+                    == "10.0.0.2:18070,10.0.0.1:18070"
+                )
+                assert env["TPU_CHIPS_PER_HOST_BOUNDS"] == "1,1,1"
             mock_port.assert_not_called()
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_sequential_instances_do_not_reuse_generated_sb_addresses(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_control_env_var = "TPU_VISIBLE_CHIPS"
+        mock_ray.is_initialized.return_value = True
+
+        # Instance 1: single IPv6 host, 1 chip.
+        pg1 = MagicMock()
+        pg1.bundle_specs = [{"TPU": 1.0}]
+        # Instance 2: two IPv6 hosts, 2 chips total.
+        pg2 = MagicMock()
+        pg2.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.side_effect = [pg1, pg2]
+
+        node_a, node_b, node_c = "a" * 56, "b" * 56, "c" * 56
+        nodes_1 = [
+            {
+                "NodeID": node_a,
+                "NodeManagerAddress": "fd00::1",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            }
+        ]
+        nodes_2 = [
+            {
+                "NodeID": node_b,
+                "NodeManagerAddress": "fd00::2",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "0"},
+            },
+            {
+                "NodeID": node_c,
+                "NodeManagerAddress": "fd00::3",
+                "Resources": {"TPU": 1.0},
+                "labels": {"ray.io/tpu-worker-id": "1"},
+            },
+        ]
+        state = {"nodes": nodes_1, "node_id": node_a}
+        mock_ray.nodes.side_effect = lambda: state["nodes"]
+        mock_ray.get_runtime_context().get_node_id.side_effect = lambda: state[
+            "node_id"
+        ]
+
+        actor_1 = MagicMock()
+        actor_2a = MagicMock()
+        actor_2b = MagicMock()
+        mock_remote_class = MagicMock()
+        mock_remote_class.options.return_value.remote.side_effect = [
+            actor_1,
+            actor_2a,
+            actor_2b,
+        ]
+        probe_remote = MagicMock()
+        probe_remote.options.return_value.remote.return_value = "probe_ref_c"
+        mock_ray.remote.side_effect = (
+            lambda target: mock_remote_class
+            if isinstance(target, type)
+            else probe_remote
+        )
+        mock_ray.get.side_effect = [
+            [(node_a, [0])],
+            "tcp://[fd00::1]:9000",
+            [None],
+            [{"status": "READY", "handle": "h1"}],
+            [(1, "host-c.internal")],
+            [(node_b, [0]), (node_c, [0])],
+            "tcp://[fd00::2]:9000",
+            [None, None],
+            [
+                {"status": "READY", "handle": "h2a"},
+                {"status": "READY", "handle": "h2b"},
+            ],
+        ]
+
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                side_effect=[
+                    [(0, node_a, "fd00::1")],
+                    [(0, node_b, "fd00::2"), (1, node_c, "fd00::3")],
+                ],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="2x1",
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "resolve_local_slicebuilder_host",
+                side_effect=["host-a.internal", "host-b.internal"],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "validate_slicebuilder_hosts",
+                side_effect=[
+                    ["host-a.internal"],
+                    ["host-b.internal", "host-c.internal"],
+                ],
+            ) as mock_validate_sb,
+        ):
+            self.parallel_config.world_size = 1
+            self.parallel_config.tensor_parallel_size = 1
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 1
+            exec1 = RayDistributedExecutorV2(self.vllm_config)
+            exec1.vllm_config = self.vllm_config
+            exec1.parallel_config = self.parallel_config
+            try:
+                exec1._init_executor()
+            finally:
+                exec1.ray_worker_handles = []
+
+            assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+            assert (
+                actor_1.initialize_worker.remote.call_args[0][1][
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+                ]
+                == "host-a.internal:8070"
+            )
+
+            state["nodes"] = nodes_2
+            state["node_id"] = node_b
+            self.parallel_config.placement_group = None
+            self.parallel_config.world_size = 2
+            self.parallel_config.tensor_parallel_size = 2
+            exec2 = RayDistributedExecutorV2(self.vllm_config)
+            exec2.vllm_config = self.vllm_config
+            exec2.parallel_config = self.parallel_config
+            try:
+                exec2._init_executor()
+            finally:
+                exec2.ray_worker_handles = []
+
+            assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+            assert mock_validate_sb.call_count == 2
+            assert (
+                actor_2a.initialize_worker.remote.call_args[0][1][
+                    "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+                ]
+                == "host-b.internal:8070,host-c.internal:8070"
+            )
 
     def test_ray_distributed_executor_v2_bundle_expansion(
         self, mock_wait_until_pg_ready, mock_get_ip, mock_platform, mock_ray
@@ -888,6 +1064,9 @@ class TestTpuRayDistributedExecutorV2:
         monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
         monkeypatch.delenv("TORCH_TPU_DP_MASTER_PORT", raising=False)
         monkeypatch.delenv("TORCH_TPU_BASE_PORT", raising=False)
+        # Pre-set MASTER_ADDR (e.g., local 127.0.0.1) must not override DP
+        # rendezvous on host_order[0].
+        monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
         monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", bundle_indices)
 
         mock_platform.ray_device_key = "TPU"
