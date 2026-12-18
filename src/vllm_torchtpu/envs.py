@@ -206,6 +206,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
+    VLLM_TPU_PAD_MM_EMBEDDINGS: bool = False
     VLLM_TPU_STATIC_POOLER: bool = True
     VLLM_TPU_POOLING_KV_CACHE_TOKENS: int = -1
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
@@ -1343,6 +1344,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE": env_nonnegative_int(
         "MM_ENCODER_FRAME_CHUNK_PATCH_SIZE", 0
     ),
+    # Opt-in (default False). Pad plain 2D multimodal embeddings to the active
+    # token bucket inside TPUModelRunner._get_model_inputs and precompile the
+    # padded merges at startup so VocabParallelEmbedding's TP collective does
+    # not recompile per unseen multimodal token count.
+    "VLLM_TPU_PAD_MM_EMBEDDINGS": env_bool("VLLM_TPU_PAD_MM_EMBEDDINGS"),
     # Pooling models: run LAST/CLS/MEAN embed pooling through the AOT-compiled
     # static pooler over the (token, request) bucket grid. 0 falls back to the
     # eager vLLM pooler (finished-mask gating still applies).
