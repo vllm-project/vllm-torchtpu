@@ -243,7 +243,7 @@ def test_graph_neutral_shared_features_stay_out_of_the_compile_key(
         paw_skip_full: bool = False
 
     monkeypatch.setattr(model_features, "SharedFeatures", Features)
-    # The fields' entries come with the PRs that add them (#3992, #4003).
+    # Entries for the two test fields (one graph-neutral, one not).
     monkeypatch.setattr(
         plan,
         "SHARED_FEATURES",

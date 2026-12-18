@@ -78,38 +78,40 @@ def test_shared_features_are_served(point):
     assert plan.shared_features(cfg) == {**want, **plan.ALWAYS_SHARED_FEATURES}
 
 
-# Features the agentx points set that nothing on main reads yet, with the pull
-# request that brings each one's reader: a SharedFeatures field (whose PR adds
-# the `plan.SHARED_FEATURES` entry), or for the in-step substitution the
-# adapter hook it needs. Until then they change nothing.
-AWAITING_READER = {
-    "VLLM_TPU_SAMPLING_PARAMS_REUSE": 2609,
-    "VLLM_TPU_SAMPLING_PARAMS_MEMO": 4076,
-    "VLLM_TPU_SAMPLING_COPIES_WHOLE": 4639,
-    "VLLM_TPU_SPEC_TAIL_COMPILED": 4077,
-    "VLLM_TPU_SUBST_FRESH_IDS": 4641,
-    "VLLM_TPU_SUBST_EXTRACT_FUSED": 4642,
-    "VLLM_TPU_SEED_COPIES_LATE": 4643,
-    "VLLM_TPU_EXTRACT_AFTER_FORWARD": 4644,
-    "VLLM_TPU_HOST_TOKEN_LISTS": 4645,
-    "VLLM_TPU_PINNED_TOKEN_COPY": 4646,
-    "VLLM_TPU_STEADY_DECODE_METADATA": 4078,
-    "VLLM_TPU_ZERO_PADDED_SEQ_LENS": 4647,
-    "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS": 4079,
-    "VLLM_TPU_DIRECT_DISPATCH": 4651,
-    "VLLM_TPU_SUBST_IN_STEP_INPUTS": 4183,
-    "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS": 3991,
-    "VLLM_TPU_SEGMENT_TOKENIZE": 3992,
-    "VLLM_TPU_ENVS_FREEZE": 3995,
-    "VLLM_TPU_GIL_SWITCH_INTERVAL_US": 3996,
-    "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE": 3997,
-    "VLLM_TPU_KV_COORD_TAIL_SCAN": 3999,
-    "VLLM_TPU_KV_COORD_GROUP_REPLAY": 3999,
-    "VLLM_TPU_PAW_SKIP_FULL": 4003,
-    "VLLM_TPU_QSA_DCP_FINE_PREFIX": 3998,
-    "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL": 3998,
-    "VLLM_TPU_SPLIT_DIRECT_CALL": 4006,
-}
+# Features the agentx points set that nothing reads yet: each waits for its
+# SharedFeatures field (whose PR adds the `plan.SHARED_FEATURES` entry) or,
+# for the in-step substitution, the adapter hook it needs. Until then they
+# change nothing.
+AWAITING_READER = frozenset(
+    {
+        "VLLM_TPU_DIRECT_DISPATCH",
+        "VLLM_TPU_ENVS_FREEZE",
+        "VLLM_TPU_EXTRACT_AFTER_FORWARD",
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+        "VLLM_TPU_HOST_TOKEN_LISTS",
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
+        "VLLM_TPU_KV_COORD_GROUP_REPLAY",
+        "VLLM_TPU_KV_COORD_TAIL_SCAN",
+        "VLLM_TPU_PAW_SKIP_FULL",
+        "VLLM_TPU_PINNED_TOKEN_COPY",
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX",
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
+        "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS",
+        "VLLM_TPU_SAMPLING_COPIES_WHOLE",
+        "VLLM_TPU_SAMPLING_PARAMS_MEMO",
+        "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+        "VLLM_TPU_SEED_COPIES_LATE",
+        "VLLM_TPU_SEGMENT_TOKENIZE",
+        "VLLM_TPU_SPEC_TAIL_COMPILED",
+        "VLLM_TPU_SPLIT_DIRECT_CALL",
+        "VLLM_TPU_STEADY_DECODE_METADATA",
+        "VLLM_TPU_SUBST_EXTRACT_FUSED",
+        "VLLM_TPU_SUBST_FRESH_IDS",
+        "VLLM_TPU_SUBST_IN_STEP_INPUTS",
+        "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS",
+        "VLLM_TPU_ZERO_PADDED_SEQ_LENS",
+    }
+)
 
 
 def _unread_features() -> set[str]:
@@ -133,7 +135,7 @@ def _unread_features() -> set[str]:
     return set(DEFAULTS) - read
 
 
-def test_unread_features_wait_for_a_numbered_reader():
+def test_unread_features_are_listed():
     """Every plan feature has a reader, or is listed in AWAITING_READER; a
     listed feature that gains a reader leaves the list."""
     assert _unread_features() == set(AWAITING_READER)
