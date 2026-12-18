@@ -677,3 +677,19 @@ def pytest_collection_finish(session):
         "the module: bisect with `pytest --collect-only <subset>` and check "
         "`jax._src.xla_bridge.backends_are_initialized()` after each."
     )
+
+
+@pytest.fixture(autouse=True)
+def _restore_sequence_parallel_step_form():
+    """The runner records each step's sequence-parallel form in a module global
+    (``sequence_parallel.set_active``), and a sequence-parallel MoE layer reads
+    it for its padding mask. Restore it after every test, so a test that runs
+    ``forward_model`` does not change what later tests read. Imports nothing:
+    a module no test has loaded yet holds its default."""
+    name = "vllm_torchtpu.layers.adapter.sequence_parallel"
+    module = sys.modules.get(name)
+    saved = True if module is None else module._ACTIVE
+    yield
+    module = sys.modules.get(name)
+    if module is not None:
+        module._ACTIVE = saved

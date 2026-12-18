@@ -187,6 +187,22 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def _retain_rank(state: TokenPaddingState, mask: torch.Tensor) -> torch.Tensor:
+    """``mask``, unchanged, with a read of the state's TP rank, for a
+    replicated step: the model branches on the row threshold, so the two step
+    forms are separate traces, the sliced one reads the rank to select its
+    shard, and the warmup hands a bucket over only between traces that lift
+    the same buffers (as ``small_all_reduce_op.retain``). A read whose result
+    is dead would be eliminated, so it rides on the mask: ``rank.ne(rank)``
+    is all False."""
+    from vllm_torchtpu.compilation import shape_variants
+
+    rank = state.sequence_parallel_rank
+    if rank is None or not shape_variants.in_warmup():
+        return mask
+    return mask | rank.ne(rank)
+
+
 def _local_padding_mask(
     state: "TokenPaddingState | _RowSubsetPadding",
     num_tokens: int,
@@ -194,9 +210,14 @@ def _local_padding_mask(
 ) -> torch.Tensor:
     """The padding mask of this rank's `num_tokens` local rows.
 
-    Under sequence-parallel MoE the rows are this TP rank's shard of the step.
+    Under sequence-parallel MoE the rows are this TP rank's shard of the step,
+    unless the step runs replicated (below the layout's row threshold,
+    `sequence_parallel.rows_are_replicated`): then every rank holds every row.
     The shard is selected with the rank as a device tensor, not a Python int,
     so every TP rank traces the same graph.
+
+    In the warmup a replicated step reads the rank too, without using it
+    (`_retain_rank`).
     """
     if not is_sequence_parallel:
         return state.get_local_padding_mask(num_tokens)
@@ -206,6 +227,10 @@ def _local_padding_mask(
         raise NotImplementedError(
             "Sequence-parallel MoE inside padding_of_rows is not supported."
         )
+    from vllm_torchtpu.layers.adapter import sequence_parallel
+
+    if sequence_parallel.rows_are_replicated(is_sequence_parallel):
+        return _retain_rank(state, state.get_local_padding_mask(num_tokens))
     if state.sequence_parallel_rank is None:
         raise ValueError(
             "Sequence-parallel MoE needs a TokenPaddingState created with "
