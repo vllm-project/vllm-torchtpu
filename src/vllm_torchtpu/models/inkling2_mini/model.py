@@ -83,6 +83,7 @@ from vllm.v1.attention.backend import AttentionType
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
+from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
 from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
@@ -451,6 +452,11 @@ class Inkling2Attention(nn.Module):
             )
 
         self.wq_du = column(num_heads * self.head_dim, "wq_du")
+        if self.is_local:
+            # XLA folds the l2 clip's per-head norm into the local layers'
+            # q matmul, which reads the weight [out, in]; flipped to
+            # [in, out] it was relayouted in whole on every step.
+            setattr(self.wq_du, KEEP_VLLM_LAYOUT_ATTR, True)
         self.wr_du = column(num_heads * config.d_rel, "wr_du")
         self.gate_attn = column(num_heads * self.head_dim, "gate_attn")
         self.attn_sink_proj = column(num_heads, "attn_sink_proj")
