@@ -34,8 +34,6 @@ def _default_vmem_limit_bytes() -> int:
     return int(pltpu.get_tpu_info().vmem_capacity_bytes) * 3 // 4
 
 
-# Same as `vllm_torchtpu.kernels.deepseek_v4.o_projection.expand_cos_sin`; keep the
-# two in sync.
 def expand_cos_sin(cos_sin: jax.Array, *, inverse: bool = False) -> jax.Array:
     """Packs `[T, rotary_dim]` cos/sin into `[T, 2 * LANE]` fp32 as `[cos | sin]`.
 
