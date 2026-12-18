@@ -446,6 +446,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_ROUTER_WEIGHT_BF16: bool = True
     TPU_MINIMAX_M3_DCP_MERGE_KERNEL_MIN_CANDIDATES: int = 64
     TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS: int = 0
+    TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
     TPU_MINIMAX_M3_DCP_HP_ROUND_FACTOR: int = 1
     TPU_MINIMAX_M3_DCP_HP_ROW_SPLIT: bool = False
@@ -3267,9 +3268,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS", 0
     ),
+    # MiniMax M3 DCP attention over several KV heads (`msa_dcp_heads`): steps
+    # of at least this many tokens (and more than twice max_num_seqs x the
+    # decode rows) attend their prefill requests head-parallel (a page
+    # exchange) instead of every row by the query gather and LSE merge.
+    "TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS", 2048
+    ),
     # MiniMax M3 head-parallel DCP prefill attention (`msa_dcp_heads`, steps of
-    # at least 2,048 tokens at DCP 8) kernel config, "<block_q>:<pages per
-    # step>:<step widths, '/'-separated>:<page cache slots>", e.g.
+    # at least TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS tokens) config,
+    # "<block_q>:<pages per step>:<step widths, '/'-separated>:<page cache
+    # slots>", e.g.
     # "16:16:2/4/6/8/12:512". Empty keeps msa_dcp_heads' defaults (block_q
     # 8, 64 pages per step, the kernel's widths, no page cache); the
     # TPU_MINIMAX_M3_MSA_PREFILL_* flags apply only to `msa_attend_dcp`.

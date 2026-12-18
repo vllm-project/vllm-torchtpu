@@ -60,11 +60,18 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     sp_quant_rows,
 )
 
-# Steps of at least this many tokens attend their prefill requests
-# head-parallel. Each round moves a static page buffer (~35 MB per rank at
-# max_model_len 256K), which a step's query gather and merge exceed from
-# about 2K tokens (~0.16 us per token at c64 DCP 8, j-0a66fa2e).
-HEAD_PARALLEL_MIN_TOKENS = 2048
+
+def head_parallel_threshold() -> int:
+    """TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS (read when a program is
+    traced): steps of at least this many tokens attend their prefill requests
+    head-parallel. Each round moves a static page buffer (~35 MB per rank at
+    max_model_len 256K), which a step's query gather and merge exceed from
+    about 2K tokens at c64 DCP 8 (~0.16 us per token, j-0a66fa2e)."""
+    from vllm_torchtpu import envs
+
+    return envs.TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS
+
+
 # Tiles and pages per kernel step of the head-parallel calls (8 query heads
 # each, every rank's pages): wide groups amortize the kernel's per-step cost
 # (`msa_attention.PREFILL_BLOCK_Q_4BIT`). Standalone 8192-token call, 8 query
@@ -167,10 +174,12 @@ def uses_dcp_attention(
     num_tokens: int,
     max_num_seqs: int,
     decode_rows: int,
-    head_parallel_min_tokens: int = HEAD_PARALLEL_MIN_TOKENS,
+    head_parallel_min_tokens: int | None = None,
 ) -> bool:
     """Whether a step of `num_tokens` rows attends every row with the DCP
     attention (query gather + merge) rather than head-parallel."""
+    if head_parallel_min_tokens is None:
+        head_parallel_min_tokens = head_parallel_threshold()
     return num_tokens < max(head_parallel_min_tokens, 2 * max_num_seqs * decode_rows)
 
 
@@ -217,8 +226,6 @@ def heads_fold_applies(
     ``[T, dcp * Hl, D]`` (TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS) for a step
     of these shapes: a DCP-attention (decode) step of at most that many rows."""
     limit = heads_fold_max_tokens()
-    if head_parallel_min_tokens is None:
-        head_parallel_min_tokens = HEAD_PARALLEL_MIN_TOKENS
     return 0 < num_tokens <= limit and uses_dcp_attention(
         num_tokens, max_num_seqs, decode_rows, head_parallel_min_tokens
     )
@@ -2790,7 +2797,7 @@ def _attend_and_merge(
     topk: int,
     decode_rows: int,
     rs_out_precision: bool,
-    head_parallel_min_tokens: int = HEAD_PARALLEL_MIN_TOKENS,
+    head_parallel_min_tokens: int | None = None,
     interpret: bool = False,
     q_gathered: bool = False,
     q_dec: jax.Array | None = None,
