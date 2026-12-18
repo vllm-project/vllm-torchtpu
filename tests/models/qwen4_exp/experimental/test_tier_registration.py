@@ -272,6 +272,35 @@ def test_shared_features_is_empty_for_other_models():
     plan_features.assert_not_called()
 
 
+@pytest.fixture
+def _fresh_features():
+    model_features.reset()
+    yield
+    model_features.reset()
+
+
+@pytest.mark.parametrize("arch", _CORE_ARCHS)
+def test_a_model_plan_on_cores_architecture_fails(arch):
+    # Core would serve the checkpoint and ignore the plan.
+    with (
+        mock.patch(f"{_EXP}.plan.shared_features") as plan_features,
+        pytest.raises(ValueError, match="ignores model_plan"),
+    ):
+        pkg.shared_features(_config(arch, _WITH_PLAN))
+    plan_features.assert_not_called()
+    for additional in _NO_PLAN:
+        assert pkg.shared_features(_config(arch, additional)) == {}
+
+
+@pytest.mark.usefixtures("_fresh_features")
+def test_configure_fails_for_a_model_plan_on_cores_architecture(monkeypatch):
+    # The listed tier's shared_features() runs in model_features.configure()
+    # for every config, core's included.
+    monkeypatch.setattr(models, "MODEL_DIRECTORIES", ("qwen4_exp.experimental",))
+    with pytest.raises(ValueError, match="ignores model_plan"):
+        model_features.configure(_config(_CORE_ARCHS[0], _WITH_PLAN))
+
+
 def test_shared_features_asks_the_plan_for_the_tier():
     cfg = _config(_ARCH, _WITH_PLAN)
     with mock.patch(
@@ -299,13 +328,6 @@ def test_shared_features_are_shared_features_fields(profile):
     fields = {field.name for field in dataclasses.fields(model_features.SharedFeatures)}
     asked = pkg.shared_features(_served_config(profile))
     assert set(asked) <= fields, sorted(set(asked) - fields)
-
-
-@pytest.fixture
-def _fresh_features():
-    model_features.reset()
-    yield
-    model_features.reset()
 
 
 @pytest.mark.usefixtures("_fresh_features")
