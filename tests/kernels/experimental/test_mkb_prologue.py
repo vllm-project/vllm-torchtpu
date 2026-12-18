@@ -154,8 +154,13 @@ def _compare(plan, served, meta, T):
     fu = served["minimax_m3_msa_dcp_fused_decode"]["ops"]
     pairs = []
     if plan.write_fp4:
-        pairs += list(zip(("num_runs", "run_page", "run_lo", "run_hi", "run_tok0"),
-                          (plan.num_runs, plan.run_page, plan.run_lo, plan.run_hi, plan.run_tok0), w[:5]))
+        # msa_write.write_fp4_runs' operands: (num_runs, run pages padded to [1, lanes], concat of the 4 tables)
+        n, run_pages, tables = w[:3]
+        pairs += [("num_runs", plan.num_runs, n), ("run_page", plan.run_page, run_pages[0, :plan.max_runs]),
+                  ("run_pad", run_pages[0, plan.max_runs:], np.zeros_like(run_pages[0, plan.max_runs:])),
+                  ("run_lo", plan.run_lo, tables[plan.max_runs:2 * plan.max_runs]),
+                  ("run_hi", plan.run_hi, tables[2 * plan.max_runs:3 * plan.max_runs]),
+                  ("run_tok0", plan.run_tok0, tables[3 * plan.max_runs:])]
     else:
         pairs += [("pages", plan.pages, w[0]), ("slots", plan.slots, w[1])]
     pairs += [("work", plan.work, ix["ops"][0]), ("tile_info", plan.tile_info, ix["ops"][1]),

@@ -21,6 +21,7 @@ import dataclasses
 import jax
 import jax.numpy as jnp
 
+from vllm_torchtpu.kernels.experimental.mkb import dcp4_stage
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
     msa_attention_lse,
@@ -43,6 +44,12 @@ class PrologueCfg:
     topk: int = 16
     decode_rows: int = 8  # 1 + speculative tokens
     fp4: bool = True
+    # DCP 4 (c48 / c56): the attention is mkb.dcp4_stage (candidates from the served score op), not the DCP 2
+    # fused call. Skips _fused_operands (sp / words / attn_pos stay None) and emits the stage's operands instead
+    # (local_page / local_limit / base, attn_table = its table); T up to dcp4_stage.MAX_TOKENS. index_heads: the
+    # KV heads of the DCP group G (served c48: 2), folded into the indexer's query rows (msa.partial_block_scores).
+    dcp4: bool = False
+    index_heads: int = 1
 
 
 @jax.tree_util.register_dataclass
@@ -94,6 +101,13 @@ class StepPlan:
     attn_table: jax.Array  # the fused call's table (== table unless padded to a 128-word row)
     # Kernel A
     ka_valid: jax.Array  # bool[T] (mega_moe body's valid = ~is_padding[:T])
+    # DCP 4 stage (cfg.dcp4; None otherwise): mkb.dcp4_stage._call's operands, i32[T, 1] each as it passes them
+    local_page: jax.Array | None = None
+    local_limit: jax.Array | None = None
+    base: jax.Array | None = None
+    # folded index heads (cfg.index_heads > 1): the score row of each (head, token), [G * T] head-major =
+    # small_col[row_order] (msa.fold_index_heads rows; the served compose + col_lookup gather)
+    col_rows: jax.Array | None = None
     # statics
     num_tokens: int = dataclasses.field(metadata=dict(static=True), default=0)
     max_runs: int = dataclasses.field(metadata=dict(static=True), default=0)
@@ -158,12 +172,20 @@ def _fused_operands(rank, seq_id, pos, valid, block_tables, *, num_tokens, max_n
 
 
 def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
-    """The layer-invariant operands of a decode step of `T` rows (T % 8 == 0, T <= 128: decode tiles only)."""
+    """The layer-invariant operands of a decode step of `T` rows (T % 8 == 0; T <= msa_dcp_fused.MAX_TOKENS, or
+    dcp4_stage.MAX_TOKENS with cfg.dcp4: decode tiles only)."""
     num_tokens = T
     seq_lens, block_tables, cu = meta.seq_lens, meta.block_tables, meta.query_start_loc
     max_num_seqs = seq_lens.shape[0]
-    if num_tokens % 8 or num_tokens > msa_dcp_fused.MAX_TOKENS or msa_indexer.is_prefill_step(
-            num_tokens, max_num_seqs, cfg.decode_rows):
+    heads = cfg.index_heads
+    if cfg.dcp4 and (cfg.dcp != dcp4_stage.DCP or not cfg.fp4):
+        raise ValueError(f"prologue: dcp4 takes dcp={dcp4_stage.DCP} and 4-bit caches, got dcp={cfg.dcp}")
+    if heads != 1 and not cfg.dcp4:
+        raise NotImplementedError("prologue: folded index heads with the DCP 4 stage only")
+    max_tokens = dcp4_stage.MAX_TOKENS if cfg.dcp4 else msa_dcp_fused.MAX_TOKENS
+    # msa_dcp.candidates_dcp's decode test (the folded rows of all G heads)
+    if num_tokens % 8 or num_tokens > max_tokens or msa_indexer.is_prefill_step(
+            heads * num_tokens, max_num_seqs, heads * cfg.decode_rows):
         raise ValueError(f"prologue: decode steps of whole 8-row tiles, got T={num_tokens} (S={max_num_seqs})")
     rank = msa_dcp.rank_array(meta.dcp_rank)
     block_size = msa.page_size(cfg.kv_cache)
@@ -180,18 +202,44 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         num_runs, *tables = msa_write.token_runs(pages, slots, cfg.kv_cache.shape[0], max_runs)
         runs = (num_runs[None], *tables)
 
-    # indexer (msa_dcp.candidates_dcp -> msa._block_scores -> msa_indexer.block_scores -> class_plan.small)
+    # indexer (msa_dcp.candidates_dcp -> msa._block_scores -> msa_indexer.block_scores -> class_plan.small; G > 1
+    # heads: msa.partial_block_scores(shards=1) -> _partial_block_scores_folded, G * T rows, cu * G)
     local_lens = msa_dcp.local_seq_lens(seq_lens, block_size=block_size, rank=rank[0], dcp=cfg.dcp)
     plan = msa_indexer.class_plan(
-        jnp.zeros((num_tokens, 1, cfg.index_cache.shape[-1]), jnp.bfloat16), cfg.index_cache, local_lens,
-        block_tables, cu, meta.request_distribution[2], fp8_q=False, **msa.block_score_options(1))
-    if plan.max_large or not plan.token_major:
+        jnp.zeros((heads * num_tokens, 1, cfg.index_cache.shape[-1]), jnp.bfloat16), cfg.index_cache, local_lens,
+        block_tables, heads * cu, meta.request_distribution[2], fp8_q=False, **msa.block_score_options(heads))
+    # DCP 4 above 128 folded rows (T >= 65 at G = 2): the served class_plan has max_large = G * T // 129 >= 1 (no
+    # INDEXER_DECODE_TIGHT in the served c48 / c56 env), so block_scores compiles the large class inside
+    # lax.cond(any(is_large)); a decode request has G * decode_rows <= block_q folded rows, so the large branch
+    # never runs and the small plan below is what the served step scores with (DECODE_TIGHT rows32 drops the
+    # large class and leaves this small plan unchanged at 16-row tiles; tests/.../test_mkb_prologue_dcp4.py).
+    if (plan.max_large and not cfg.dcp4) or not plan.token_major:
         raise NotImplementedError("prologue: decode steps scored by token-major small tiles only")
+    if cfg.dcp4 and heads * cfg.decode_rows > msa.block_score_options(heads)["block_q"]:
+        raise NotImplementedError("prologue: decode requests past the small class's block_q")
     small = plan.small.keywords
     ip = plan.small(plan_only=True)
+    col_rows = None
+    if heads > 1:
+        _, rows = msa.fold_index_heads(jnp.zeros((num_tokens, heads, 1), jnp.bfloat16), local_lens, cu)
+        row_order = rows.reshape(-1)
+        # block_scores' col_lookup (INDEXER_COL_LOOKUP) or plain gather: the same indices
+        if row_order.shape[0] <= msa_indexer._COL_LOOKUP_MAX_ROWS:
+            col_rows = msa_indexer.lookup(ip.col, row_order.astype(ip.col.dtype))
+        else:
+            col_rows = ip.col[row_order]
 
-    sp, words, attn_pos, attn_table = _fused_operands(rank, seq_id, pos, valid, block_tables,
-                                                      num_tokens=num_tokens, max_num_seqs=max_num_seqs, cfg=cfg)
+    stage = (None,) * 3
+    if cfg.dcp4:
+        local_page, local_limit, base, table = dcp4_stage.step_operands(
+            rank, seq_lens, block_tables, cu, num_tokens=num_tokens, kv_cache=cfg.kv_cache, dcp=cfg.dcp)
+        stage = (local_page[:, None], local_limit[:, None], base[:, None])
+        sp = words = attn_pos = None
+        attn_table = dcp4_stage.stage_table(table)
+    else:
+        sp, words, attn_pos, attn_table = _fused_operands(rank, seq_id, pos, valid, block_tables,
+                                                          num_tokens=num_tokens, max_num_seqs=max_num_seqs,
+                                                          cfg=cfg)
     cos_sin = jnp.take(meta.cos_sin_cache, meta.positions.reshape(-1).astype(jnp.int32), axis=0, mode="clip")
     if meta.is_padding is None:
         ka_valid = jnp.ones((num_tokens,), jnp.bool_)
@@ -202,6 +250,7 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         num_runs=runs[0], run_page=runs[1], run_lo=runs[2], run_hi=runs[3], run_tok0=runs[4],
         work=ip.work, tile_info=ip.tile_info, seq_pages=ip.seq_pages, nwork=ip.nwork, col=ip.col, table=ip.table,
         sp=sp, words=words, attn_pos=attn_pos, attn_table=attn_table, ka_valid=ka_valid,
+        local_page=stage[0], local_limit=stage[1], base=stage[2], col_rows=col_rows,
         num_tokens=num_tokens, max_runs=max_runs if fp4w else 0, max_tiles=small["max_tiles"],
         block_q=small["block_q"], q_pad=plan.small.keywords.get("q_pad", small["block_q"]), write_fp4=fp4w,
         pages_per_step=small["pages_per_step"])

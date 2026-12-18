@@ -379,6 +379,46 @@ def attend_merged(
     )
 
 
+def step_operands(
+    rank, seq_lens, block_tables, cu_q_lens, *, num_tokens, kv_cache, dcp=DCP
+):
+    """The layer-invariant XLA operands `_call` builds for a step of
+    `num_tokens` rows: ``(local_page, local_limit, base, table)``, the first
+    three ``i32[T]`` (the call takes them as ``[T, 1]``), `table` the flat
+    `page_table.prefetch` table (`stage_table` gives the call's operand).
+    `rank`: ``i32[1]`` (`msa_dcp.rank_array`). `kv_cache`: its shape only
+    (page size, page count). The MKB step prologue (`mkb.prologue`, DCP 4)
+    builds them with this function, once per step."""
+    block_size = msa.page_size(kv_cache)
+    max_num_seqs = seq_lens.shape[0]
+    pages_per_seq = block_tables.reshape(max_num_seqs, -1).shape[1]
+    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
+    own_block = pos // block_size
+    local_page = jnp.where(
+        valid & (own_block % dcp == rank[0]),
+        seq_id * pages_per_seq + own_block // dcp,
+        -1,
+    )
+    local_limit = pos % block_size + 1
+    base = jnp.where(valid, seq_id * pages_per_seq, -1)
+    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
+    return local_page, local_limit, base, table
+
+
+def stage_table(table):
+    """The table operand `_call` hands its pallas_call: the attention's own
+    (`decode_heads_parts(...).attn.operands[4]`, padded to whole
+    `_TABLE_ROW`-word rows) when it streams the table rows, else `table`.
+    The stage's attention has no page cache and `eligible` requires
+    ``pair => rows``, so it streams rows unless a packed table is short of a
+    whole row (`msa_attention_lse._heads_impl` table_rows)."""
+    row = msa_attention_lse._TABLE_ROW
+    rows_short = table.shape[0] % row
+    if not rows_short or page_table_lib.is_packed(table):
+        return table
+    return jnp.pad(table, (0, row - rows_short))
+
+
 def _call(
     rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
     *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
@@ -398,19 +438,10 @@ def _call(
     if num_tokens % msa_attention.SMALL_BATCH_BLOCK_Q or num_tokens > MAX_TOKENS:
         raise ValueError(f"{num_tokens} rows")
     rank = msa_dcp.rank_array(rank)
-    block_size = msa.page_size(kv_cache)
-    max_num_seqs = seq_lens.shape[0]
-    pages_per_seq = block_tables.reshape(max_num_seqs, -1).shape[1]
-    seq_id, pos, valid = msa.token_positions(num_tokens, seq_lens, cu_q_lens)
-    own_block = pos // block_size
-    local_page = jnp.where(
-        valid & (own_block % dcp == rank[0]),
-        seq_id * pages_per_seq + own_block // dcp,
-        -1,
+    local_page, local_limit, base, table = step_operands(
+        rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
+        kv_cache=kv_cache, dcp=dcp,
     )
-    local_limit = pos % block_size + 1
-    base = jnp.where(valid, seq_id * pages_per_seq, -1)
-    table = page_table_lib.prefetch(block_tables, kv_cache.shape[0])
     # The served decode configuration (`msa_dcp._attend_selected`).
     decode_opt = (
         msa_attention_lse.decode_opt()
