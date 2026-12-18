@@ -145,6 +145,12 @@ def apply_act_fn(acc: jax.Array, fuse_act: str | None):
             raise NotImplementedError(f"Unsupported activation function: {fuse_act}")
 
 
+# Pipeline depth of every rhs block (weights, and the block scales fetched with
+# them): a scale tile on two buffers waits on its fetch once a step's matmul is
+# shorter than that fetch, as small-batch decode steps are.
+RHS_BUFFER_COUNT = 3
+
+
 def align_to(x, a):
     return pl.cdiv(x, a) * a
 
@@ -422,7 +428,7 @@ def generate_block_specs(
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -437,6 +443,7 @@ def generate_block_specs(
         rhs_scale_block_spec = pl.BlockSpec(
             scale_shape,
             index_map.rhs_scale_index_map,
+            pipeline_mode=pl.Buffered(buffer_count=RHS_BUFFER_COUNT),
         )
     if cfgs.rhs_cfgs.has_global_scale:
         rhs_global_scale_spec = pl.BlockSpec(
@@ -1056,7 +1063,7 @@ def calculate_tiling(
             )
             lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
+        # 2. RHS tile (weights and scales RHS_BUFFER_COUNT-buffered, bias double)
         # If fuse_act is enabled, we have both gate and up weights,
         # so RHS memory is doubled.
         rhs_weight_vmem = tk * tn * rhs_bits // 8
@@ -1070,7 +1077,8 @@ def calculate_tiling(
         num_per_channel = int(rhs_cfgs.has_bias) + int(rhs_cfgs.has_global_scale)
         rhs_per_channel_vmem = num_per_channel * tn * 4
         rhs_vmem = fuse_act_factor * (
-            3 * rhs_weight_vmem + 2 * rhs_scale_vmem + 2 * rhs_per_channel_vmem
+            RHS_BUFFER_COUNT * (rhs_weight_vmem + rhs_scale_vmem)
+            + 2 * rhs_per_channel_vmem
         )
 
         # 3. Accumulator
@@ -1412,7 +1420,7 @@ def gmm_v2(
 
     Dynamically calculate offset lhs/out tiles to reduce redundant computations.
     Additionally, it adjusts dma size based on number of valid rows and utilize
-    triple buffering on weights to better utilize memory.
+    triple buffering on weights and their scales to better utilize memory.
 
     Args:
         lhs: lhs with shape [size_m, size_k].
