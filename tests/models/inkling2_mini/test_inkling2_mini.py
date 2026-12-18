@@ -1002,19 +1002,17 @@ def test_chunked_prefill_and_decode_carry_every_visits_caches(tiny_model):
     assert cos.min() > 0.999, cos
 
 
-def test_fused_ungated_layer_inputs_match_the_xla_path(tiny_model, monkeypatch):
-    """The fused mix / norm kernel (interpreted) on the ungated layer inputs
-    too, as on the large buckets, prefill and decode steps alike, matches
-    transformers and the torch path the small buckets keep. (The message-gated
-    inputs run the kernel at every size, in every tiny-model test.)"""
-    _, reference, run = tiny_model
+def test_fused_layer_inputs_match_the_xla_path(tiny_model, monkeypatch):
+    """The fused mix / norm kernel (interpreted) every layer input runs, on
+    prefill and decode steps alike, matches the torch path of a model the
+    kernel does not take."""
+    model, _, run = tiny_model
     steps = ([24], [11, 6, 1, 1, 1, 1, 1, 1, 1])
-    xla = [run(chunks) for chunks in steps]
-    monkeypatch.setattr(attn_res, "FUSED_MIN_TOKENS", 1)
-    for chunks, expected in zip(steps, xla, strict=True):
-        fused = run(chunks)
-        _assert_matches_transformers(reference, fused)
-        cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
+    fused = [run(chunks) for chunks in steps]
+    for module in (model.model, *model.model.layers):
+        monkeypatch.setattr(module, "fusable", False)
+    for chunks, got in zip(steps, fused, strict=True):
+        cos = _visit_cosines(got.visit_outputs, run(chunks).visit_outputs)
         assert cos[:_TIGHT_VISITS].min() > 0.999, cos
 
 

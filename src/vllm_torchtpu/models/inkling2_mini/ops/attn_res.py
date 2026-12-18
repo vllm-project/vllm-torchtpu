@@ -17,8 +17,7 @@ Each query mixes the unweighted-RMS-normalized sources (the block states and
 the partial block) with softmax weights of ``query . normed / sqrt(hidden)``
 over the sources, in fp32. ``block_attn_res`` is plain torch, traced into the
 model graph; ``fused_layer_input`` runs a layer input's mix, message gates and
-RMSNorms as one Pallas kernel (``kernels/attn_res_mix.py``): message-gated
-inputs on every bucket, ungated ones on the large buckets.
+RMSNorms as one Pallas kernel (``kernels/attn_res_mix.py``), on every bucket.
 """
 
 from __future__ import annotations
@@ -29,7 +28,6 @@ import jax
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.models.inkling2_mini.kernels.attn_res_mix import (
     MessageGates,
     attn_res_mix,
@@ -38,11 +36,6 @@ from vllm_torchtpu.models.inkling2_mini.kernels.attn_res_mix import (
     supports as attn_res_mix_supports,
 )
 
-# Ungated layer inputs of at least this many tokens run the fused kernel. On
-# the decode buckets (16, 32 tokens) a call's fixed cost exceeds the few XLA
-# fusions of an ungated input; a gated input (four messages, three gates and
-# their projections) is cheaper fused at every size.
-FUSED_MIN_TOKENS = 64
 # Block sources the fused ops take (Mini's layers read at most 4 blocks);
 # unused slots carry a dummy the kernel never reads.
 _MAX_BLOCKS = 4
@@ -91,12 +84,6 @@ def supports(hidden: int, max_blocks: int, max_message_blocks: int) -> bool:
         and max_blocks <= _MAX_BLOCKS
         and max_message_blocks <= _MAX_MESSAGE_BLOCKS
     )
-
-
-def use_fused(num_tokens: int | torch.SymInt) -> bool:
-    """Whether an ungated layer input of ``num_tokens`` (padded) runs the
-    fused kernel; message-gated ones always do."""
-    return shape_variants.can_branch_on_token_count() and num_tokens >= FUSED_MIN_TOKENS
 
 
 def real_tokens(

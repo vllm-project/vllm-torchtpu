@@ -699,9 +699,7 @@ class Inkling2DecoderLayer(nn.Module):
         gates = self.message_gates
         if message_source is not None:
             assert gates is not None and message_queries is not None
-        fused = self.fusable and (
-            message_source is not None or attn_res.use_fused(h.shape[0])
-        )
+        fused = self.fusable
         norms = list(self.input_norms.values())
         messages = None
         if message_source is not None and not fused:
@@ -945,7 +943,7 @@ class Inkling2LoopModel(nn.Module):
                 blocks = [*blocks, _whole(h_parts)]
             h_parts = out
         h = _whole(h_parts)
-        if self.fusable and attn_res.use_fused(h.shape[0]):
+        if self.fusable:
             (final,) = attn_res.fused_layer_input(
                 blocks, [h], self.output_query, [self.norm.weight], num_tokens, self.eps
             )
