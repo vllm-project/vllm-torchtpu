@@ -293,6 +293,43 @@ def test_planner_custom_module_extension(fake_ex: ExecSpec):
     assert p.shared_widths["acc"] >= 512 and p.shared_widths["xb2"] >= 512
 
 
+def test_planner_acc_fit_sizes_acc_to_declared_widths(fake_ex: ExecSpec):
+    """`Tiles.acc_fit=True` sizes `acc` to max declared width (floor 128)."""
+
+    class NarrowAccModule(Module):
+        name = "narrow_acc"
+        reduction = "none"
+
+        def __init__(self, width: int | None):
+            self._width = width
+
+        def shared_widths(self, g: FakeGeometry, ex: ExecSpec) -> dict[str, int]:
+            del g, ex
+            return {} if self._width is None else {"acc": self._width}
+
+    g = FakeGeometry(L=1, H=512)
+    ex_off = dataclasses.replace(
+        fake_ex, tiles=dataclasses.replace(fake_ex.resolved_tiles, acc_fit=False)
+    )
+    ex_on = dataclasses.replace(
+        fake_ex, tiles=dataclasses.replace(fake_ex.resolved_tiles, acc_fit=True)
+    )
+
+    # Declared width 256 < H=512: acc_fit=True uses 256, acc_fit=False keeps H=512.
+    ms_256 = ModelSpec(
+        "acc_256", config=g, layer_type=LayerType("l", (NarrowAccModule(256),))
+    )
+    assert planner.plan(ms_256, ex_off).shared_widths["acc"] == 512
+    assert planner.plan(ms_256, ex_on).shared_widths["acc"] == 256
+
+    # No declared acc width: acc_fit=True uses the 128 floor, acc_fit=False keeps H=512.
+    ms_none = ModelSpec(
+        "acc_none", config=g, layer_type=LayerType("l", (NarrowAccModule(None),))
+    )
+    assert planner.plan(ms_none, ex_off).shared_widths["acc"] == 512
+    assert planner.plan(ms_none, ex_on).shared_widths["acc"] == 128
+
+
 def test_unsupported_stream_ring_is_config_error(
     fake_ex: ExecSpec, monkeypatch: pytest.MonkeyPatch
 ):

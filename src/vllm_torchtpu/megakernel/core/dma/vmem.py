@@ -51,7 +51,6 @@ _PACKED_FP8_PAGE_BUFFERS: frozenset[str] = frozenset(
         "gdn_in_page",
         "gdn_out_page",
         "kv_scat_page",
-        "qa_ring",
     }
 )
 
@@ -61,10 +60,11 @@ def _vmem_storage_bytes(
 ) -> int:
     """Return `(8 * packing, 128)`-tiled VMEM storage bytes for `shape`/`dtype`.
 
-    When `packed=True` (set for `_PACKED_FP8_PAGE_BUFFERS`), sublane-packed
-    32-bit word layouts `(..., rows_u32, packing, cols)` (such as paged KV
-    `(..., HD // 4, 4, BLK)` fp8) and `(..., rows_u32, 1, packing, cols)` (such
-    as `qa_ring` `(slots, TILE, 1, 4, 256)` fp8) pack `packing` elements per
+    When `packed=True` (set via `ScratchReq(..., packed=True)` or
+    `_PACKED_FP8_PAGE_BUFFERS`), sublane-packed 32-bit word layouts
+    `(..., rows_u32, packing, cols)` (such as paged KV
+    `(..., HD // 4, 4, BLK)` fp8) and `(..., rows_u32, 1, packing, cols)`
+    (such as `(slots, TILE, 1, 4, 256)` fp8) pack `packing` elements per
     32-bit sublane word along `rows_u32`, so their physical row extent is
     `rows_u32 * packing`. Unmarked buffers are never guessed packed from their
     shape.
@@ -307,7 +307,7 @@ def build_scratch(
     typed = bool(ex.interpret)
 
     all_mods = model_spec.all_modules()
-    need_part = any(not getattr(m, "owns_part", False) for m in all_mods)
+    need_part = any(not m.owns_part for m in all_mods)
     need_ring = any(i is not None for i in p.slot_ar_index)
     cp = comm_params(
         ex,

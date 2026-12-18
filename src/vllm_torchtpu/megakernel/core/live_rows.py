@@ -19,8 +19,9 @@ A served bucket pads its rows (e.g. 2 live requests of 4 at 16 rows). With
 work. Pad rows' outputs are discarded and their state writes go to the null
 block, so live rows' outputs stay bit-identical.
 
-`ExecSpec.live_rows` is the mode: 0 off, 1 the mask (pad requests skip their
-pool-state gather DMAs; GDN recurrence unchanged).
+`ExecSpec.live_rows` is the mode: 0 off, 1 enables the SMEM mask input and
+core helpers (`live_on`, `row_live`, `req_live`, `log_moe_live`) consumed by
+module-level optimizations (e.g. MoE pad-row dedup skipping in follow-up PRs).
 
 Modules gate on `ctx.ex.live_rows` and read the mask through `row_live` /
 `req_live`; they never declare the input themselves. The mask is constant over

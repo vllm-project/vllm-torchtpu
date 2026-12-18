@@ -68,7 +68,6 @@ class KernelContext:
     sc: Any
     norm_x: Any = None
     raw_refs: Any = None
-    xlayer_prefetch: Any = None
 
     def module_params(self, name: str) -> Any:
         """Return the build-time parameters computed by `Module.plan_params`."""
@@ -142,7 +141,10 @@ def build(
     x_names = [x.name for x in extras]
 
     # `tiles.hbm_io` needs output rows == activation rows (no zero tail to write).
-    assert not tiles.hbm_io or ex.MB == ex.M, (ex.MB, ex.M)
+    if tiles.hbm_io and ex.MB != ex.M:
+        raise MegakernelConfigError(
+            f"Tiles.hbm_io=True requires MB == M, got MB={ex.MB}, M={ex.M}"
+        )
     io_c = tiles.io_chunk if tiles.io_chunk and ex.MB % tiles.io_chunk == 0 else ex.MB
     io_chunks = [(r0, io_c) for r0 in range(0, ex.MB, io_c)]
 
@@ -171,61 +173,6 @@ def build(
 
         stream = TwoRing(sp, W, scr, interpret=bool(ex.interpret), skip=skip, sc=sc)
         comm = AllReduceRing(cp, scr, me, skip=skip, sc=sc)
-        xlayer_on = (
-            bool(tiles.xlayer_prefetch)
-            and g.L > 1
-            and not skip
-            and any(
-                getattr(sl, "ar_slot", None) == 1
-                and getattr(getattr(sl, "inner", sl), "_emits_xlayer_prefetch", False)
-                for sl in model_spec.layer_type.slots
-            )
-        )
-
-        def _xlayer_prefetch(_caller_ctx: Any, l: Any) -> None:  # noqa: E741
-            slot0 = model_spec.layer_type.slots[0]
-
-            @pl.when(l + 1 < g.L)
-            def _():
-                nl = l + 1
-                with sc("xlayer_prefetch", 2):
-                    if isinstance(slot0, SwitchSlot):
-                        active = slot0.active_branches
-                        if len(active) == 1:
-                            b = active[0]
-                            b_ctx = (
-                                b._inner_ctx(ctx) if hasattr(b, "_inner_ctx") else ctx
-                            )
-                            getattr(b, "inner", b).prefetch_next(b_ctx, nl)
-                        elif len(active) == 2:
-                            c0 = slot0.active_counts[0]
-                            is_b1 = (nl % slot0.period) >= c0
-                            b0, b1 = active[0], active[1]
-
-                            @pl.when(is_b1)
-                            def _():
-                                b1_ctx = (
-                                    b1._inner_ctx(ctx)
-                                    if hasattr(b1, "_inner_ctx")
-                                    else ctx
-                                )
-                                getattr(b1, "inner", b1).prefetch_next(b1_ctx, nl)
-
-                            @pl.when(jnp.logical_not(is_b1))
-                            def _():
-                                b0_ctx = (
-                                    b0._inner_ctx(ctx)
-                                    if hasattr(b0, "_inner_ctx")
-                                    else ctx
-                                )
-                                getattr(b0, "inner", b0).prefetch_next(b0_ctx, nl)
-                    else:
-                        b_ctx = (
-                            slot0._inner_ctx(ctx)
-                            if hasattr(slot0, "_inner_ctx")
-                            else ctx
-                        )
-                        getattr(slot0, "inner", slot0).prefetch_next(b_ctx, nl)
 
         ctx = KernelContext(
             g=g,
@@ -246,7 +193,6 @@ def build(
             skip=skip,
             sc=sc,
             raw_refs=raw_refs,
-            xlayer_prefetch=_xlayer_prefetch if xlayer_on else None,
         )
 
         def _emit_mod(mod: Any, lyr: Any, slot: Any) -> Any:

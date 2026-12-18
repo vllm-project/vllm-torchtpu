@@ -787,3 +787,19 @@ def test_random_spec_logical_weights_eplb_shapes_values_and_subset_layer_rejecti
     w_fake = random_spec_logical_weights(jax.random.PRNGKey(45), full_no_hf, ex)
     assert w_fake["e_cores"] == want_cores
     np.testing.assert_array_equal(w_fake["ecopy"], want_ecopy)
+
+
+def test_hbm_io_rejects_mb_neq_m():
+    """`Tiles.hbm_io=True` raises `MegakernelConfigError` when `MB != M`."""
+    ms = make_fake_model_spec(L=1, att_every=1, H=256)
+    ex = ExecSpec(
+        B=4,
+        T=1,
+        R=2,
+        ctx=128,
+        tiles=dataclasses.replace(TINY_TILES, hbm_io=True, mb8=2),
+        interpret=True,
+    )
+    assert ex.MB != ex.M
+    with pytest.raises(MegakernelConfigError, match="hbm_io.*MB.*M"):
+        kernel.build(ms, ex)

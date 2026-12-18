@@ -47,6 +47,7 @@ class Module:
     name: str = "module"
     reduction: Literal["allreduce", "none", "custom"] = "allreduce"
     input_norm: str | None = None
+    owns_part: bool = False
     Tunables: ClassVar[type | None] = None
     Debug: ClassVar[type | None] = None
     GEOMETRY_FIELDS: ClassVar[dict[str, tuple[str, Any]]] = {}

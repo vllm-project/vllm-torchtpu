@@ -164,9 +164,7 @@ SUPPORTED_ONCHIP_FAMILIES: frozenset[str] = frozenset(
     {"gqa", "mla", "dsa", "gdn", "kda", "dense_mlp", "moe"}
 )
 # Layer families that megakernel/core ships a module package for.
-CORE_MODULE_FAMILIES: frozenset[str] = frozenset(
-    {"gqa", "gdn", "hc", "moe", "qsa_attn"}
-)
+CORE_MODULE_FAMILIES: frozenset[str] = frozenset({"gqa", "gdn", "moe"})
 # Weight dtypes the megakernel/core kernels read.
 CORE_SUPPORTED_DTYPES: frozenset[str] = frozenset({"fp8", "bf16"})
 # Entries of `ModelProfile.layer_families` that describe stack structure.
