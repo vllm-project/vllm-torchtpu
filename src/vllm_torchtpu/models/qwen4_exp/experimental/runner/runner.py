@@ -3450,14 +3450,6 @@ class Qwen38Runner(TPUModelRunner):
         can_use_distributed = (
             not top_tokens and self._distributed_sampling_step_eligible()
         )
-        vps_step = (
-            not top_tokens
-            and not candidate_logits
-            and not can_use_distributed
-            and self._vps_step_eligible()
-        )
-        vps_list: list[bool] = []
-        vps_fb_list: list[int] = []
         distributed_sampling_modes: list[
             distributed_sampling_ops.DistributedSamplingMode | None
         ] = []
@@ -3784,30 +3776,6 @@ class Qwen38Runner(TPUModelRunner):
                 None
             )
             use_candidates = False
-            vps_skip_topk = (
-                self._vps_fb_path
-                and getattr(
-                    shared_envs, "VLLM_TPU_L4_SAMP_FB_ORDER", False
-                )  # experimental-env-read: vps
-            )
-            vps_chunk = (
-                vps_step
-                and not vps_skip_topk
-                and spec_decode_metadata is not None
-                and self._sampler_topk_candidates(start_index, end_index, None) > 0
-            )
-            vps_fb = 0
-            if vps_step and spec_decode_metadata is not None and self._vps_fb_path:
-                fb_rows = self._vps_fallback_rows(start_index, end_index)
-                vps_chunk = fb_rows is not None
-                vps_fb = fb_rows or 0
-            vfy_defer = (
-                vps_chunk
-                and spec_decode_metadata is not None
-                and self.__dict__.get("_vfy") is not None
-                and self._vfy is not None
-                and self._vfy.decide(self, target_num_chunks == 1)
-            )
             if self.is_pooling_model:
                 hidden_states = self._finalize_hidden_states(hidden_states, layout_plan)
                 logits = torch.empty((0,), device=self.device)
@@ -3836,23 +3804,11 @@ class Qwen38Runner(TPUModelRunner):
                     and spec_decode_metadata is not None
                     and sample_hidden_states is None
                 )
-                if vfy_defer:
-                    logits, hidden_states = self._vfy_defer_logits(
-                        layout_plan,
-                        hidden_states,
-                        sample_hidden_states,
-                        logits_indices,
-                    )
-                elif sample_hidden_states is None:
+                if sample_hidden_states is None:
                     hidden_states = self._finalize_hidden_states(
                         hidden_states, layout_plan
                     )
-                    if vps_chunk:
-                        logits = self.compute_selected_local_logits(
-                            hidden_states,
-                            logits_indices,  # pyrefly: ignore[bad-argument-count]
-                        )
-                    elif top_tokens:
+                    if top_tokens:
                         logits = self.compute_selected_top_tokens(
                             hidden_states, logits_indices
                         )
@@ -3882,10 +3838,6 @@ class Qwen38Runner(TPUModelRunner):
                         logits = self._logits_at_dp_vocab_rows(
                             hidden_states, logits_indices
                         )
-                elif vps_chunk:
-                    logits = self.compute_local_logits_from_hidden_states(
-                        sample_hidden_states
-                    )
                 elif top_tokens:
                     logits = self.compute_top_tokens_from_hidden_states(
                         sample_hidden_states
@@ -3905,8 +3857,6 @@ class Qwen38Runner(TPUModelRunner):
                         prompt_logprobs_chunks.append((prompt_chunk, hidden_states))
 
             logits_list.append(logits)
-            vps_list.append(vps_chunk)
-            vps_fb_list.append(vps_fb)
             distributed_sampling_modes.append(chunk_dist_mode)
             if not self.is_pooling_model:
                 candidate_chunks.append(use_candidates)
@@ -3982,8 +3932,6 @@ class Qwen38Runner(TPUModelRunner):
             kv_save_nan_check=nan_check,
             prompt_logprobs_chunks=[chunk for chunk, _ in prompt_logprobs_chunks],
             candidate_chunks=candidate_chunks,
-            vps_chunks=vps_list if any(vps_list) else [],
-            vps_fallback=vps_fb_list if any(vps_list) else [],
         )
         if self._shard_head_owner is not None and any(
             md is not None for md in spec_decode_metadata_list
@@ -4314,16 +4262,6 @@ class Qwen38Runner(TPUModelRunner):
         assert not state.top_tokens or (
             grammar_output is None and not needs_logprobs and not min_toks
         ), "top_tokens chosen with grammar, logprobs or a request below min_tokens"
-        rep_pen = not self.input_batch.no_penalties
-        assert not getattr(state, "vps_chunks", None) or (
-            grammar_output is None
-            and not needs_logprobs
-            and not min_toks
-            and not rep_pen
-        ), (
-            "VPS verify chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
-        )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
         # request counts; kept at bucketed shapes so the async D2H copy hits
@@ -4369,12 +4307,6 @@ class Qwen38Runner(TPUModelRunner):
             candidate_chunks = state.candidate_chunks or [False] * len(
                 state.logits_list
             )
-            vps_chunks = getattr(state, "vps_chunks", None) or [False] * len(
-                state.logits_list
-            )
-            vps_fbs = getattr(state, "vps_fallback", None) or [0] * len(
-                state.logits_list
-            )
             for (
                 logits,
                 num_reqs,
@@ -4383,8 +4315,6 @@ class Qwen38Runner(TPUModelRunner):
                 boundary_plan,
                 chunk,
                 candidates,
-                vps_chunk,
-                vps_fb,
             ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
@@ -4393,8 +4323,6 @@ class Qwen38Runner(TPUModelRunner):
                 boundary_plans,
                 draft_chunks,
                 candidate_chunks,
-                vps_chunks,
-                vps_fbs,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
                 if md is not None:
@@ -4416,8 +4344,6 @@ class Qwen38Runner(TPUModelRunner):
                             state.top_tokens,
                             min_toks,
                             candidates=candidates,
-                            vps=vps_chunk,
-                            vps_fallback=vps_fb,
                         )
                     self._verify_seed_chunk = None
                     combined_selected_tokens.append(next_tokens)
