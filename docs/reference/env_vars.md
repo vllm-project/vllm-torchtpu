@@ -167,7 +167,7 @@ Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_
 
 ### In-graph RoPE
 
-`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. DeepSeek-V4 Pallas rotary kernels keep the precomputed table until migrated, so a DeepSeek-V4 server sets `tpu_rope_in_graph` back to `false` at startup and logs a warning. A non-bool value fails at startup.
+`--additional-config '{"tpu_rope_in_graph": true}'` (default `false`) computes rotary `cos`/`sin` in-graph from positions instead of indexing a precomputed `[max_position, rotary_dim]` HBM table. A non-bool value fails at startup.
 
 The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated before the KV cache stores it. Instances that exchange KV pages (disaggregated prefill/decode, KV transfer) must therefore all use the same value; the Raiden layout fingerprint records it so mixed peers fail closed at plan time. The Raiden offload namespace is salted when it is on, so instances that share a global registry or a storage tier never load pages stored in the other mode.
 
@@ -203,6 +203,10 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_TRACE_MODE` | `"TRACE_COMPUTE"` | SparseCore trace mode (`"TRACE_COMPUTE"`, `"TRACE_COMPUTE_AND_DMA"`, etc.). |
 | `TPU_NUM_SPARSE_CORES_TO_TRACE` | `1` | Number of SparseCores to trace when SparseCore tracing is active. |
 | `TPU_KERNEL_ITER_MODE` | `False` | Enables fast Pallas kernel hot-reloading without restarting the vLLM server (`TPU_KERNEL_RELOAD_MODULES`). |
+
+### Parallel configuration at startup
+
+`--additional-config '{"tpu_emit_placement": true}'` (default `false`) writes the engine's parallel configuration to the server log as one `rank_placement` JSON line at API-server startup. A non-bool value fails at startup. The setting does not change any compiled graph, so it is not part of the compile cache key. See [Parallelism](../user_guide/parallelism.md#7-telemetry-parallel-configuration-at-startup).
 
 ---
 

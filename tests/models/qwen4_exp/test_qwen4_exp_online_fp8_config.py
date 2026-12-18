@@ -24,7 +24,6 @@ import torch
 import vllm.model_executor.layers.linear as vllm_linear
 import vllm.model_executor.layers.rotary_embedding as vllm_rope
 import vllm.model_executor.parameter as vllm_parameter
-from jax.experimental.pallas import tpu as pltpu
 from torch import nn
 from transformers import Qwen4ExpConfig, Qwen4ExpTextConfig
 from vllm.config import (
@@ -43,7 +42,6 @@ from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_s
 from vllm.model_executor.model_loader.utils import configure_quant_config
 from vllm.v1.kv_cache_layout import KVCacheLayout
 
-from vllm_torchtpu import tpu_info
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8Config,
     VllmFp8LinearMethodTPU,
@@ -58,7 +56,6 @@ from vllm_torchtpu.models.qwen4_exp.config import (
     TPUQwen4ExpConfig,
     checkpoint_keeps_qsa_projections_bf16,
     default_qsa_online_fp8,
-    native_fp8_tpu_type,
     qsa_online_fp8_config,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention import Qwen4ExpAttention
@@ -74,11 +71,6 @@ EXPECTED = {
     "enabled": True,
     "targets": ["*.self_attn.qkv_proj", "*.self_attn.o_proj"],
     "weight_scheme": "per_channel",
-}
-NATIVE_FP8 = {
-    pltpu.ChipVersion.TPU_7,
-    pltpu.ChipVersion.TPU_7X,
-    pltpu.ChipVersion.TPU_8I,
 }
 
 
@@ -144,43 +136,6 @@ def _config(
         ),
         additional_config={} if additional_config is None else additional_config,
     )
-
-
-# ---------------------------------------------------------------------------
-# Accelerator types
-# ---------------------------------------------------------------------------
-@pytest.mark.parametrize(
-    ("tpu_type", "native"),
-    [
-        ("tpu7x-8", True),
-        ("tpu7x", True),
-        ("v7x-16", True),
-        (" TPU7X-8\n", True),
-        ("tpu7-4", True),
-        ("tpu8i-4", True),
-        ("tpu8i", True),
-        ("v6e-8", False),
-        ("v5p-8", False),
-        ("v5litepod-8", False),
-        ("v4-8", False),
-        ("tpu99-4", False),
-        ("tpu7xx-8", False),
-        ("foo-8", False),
-        ("", False),
-        (None, False),
-    ],
-)
-def test_native_fp8_tpu_type(tpu_type: str | None, native: bool) -> None:
-    assert native_fp8_tpu_type(tpu_type) is native
-
-
-@pytest.mark.parametrize(
-    "tpu_type",
-    ["tpu7x-8", "v7x-16", "tpu7-4", "tpu8i-4", "v6e-8", "v5p-8", "v4-8"],
-)
-def test_native_fp8_tpu_type_agrees_with_tpu_info(tpu_type: str) -> None:
-    chip = tpu_info.parse_chip_version(tpu_type)
-    assert native_fp8_tpu_type(tpu_type) is (chip in NATIVE_FP8)
 
 
 # ---------------------------------------------------------------------------

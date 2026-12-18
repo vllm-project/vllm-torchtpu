@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Tests for the per-chunk sampling helpers of ``TPUModelRunner``."""
+"""Tests for the per-chunk sampling helpers in ``runner/chunk_sampling.py``."""
 
 from types import SimpleNamespace
 from unittest.mock import MagicMock
@@ -22,6 +22,7 @@ from sampling_test_utils import _sampling_runner, _sampling_step, _verify_md
 from vllm import SamplingParams
 
 from vllm_torchtpu.runner import chunk_sampling, min_tokens
+from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
 NEG_INF = float("-inf")
 
@@ -517,3 +518,36 @@ def test_sampled_verify_of_an_argmax_draft(top_k: int, accepted: bool) -> None:
         # Rejected at the first draft, which the recovered token never is.
         assert sampled[0] != 30 and sampled[1:] == [-1, -1]
     assert bounds == [(3, 4)]
+
+
+def test_padded_sampling_params_uploads_are_staged() -> None:
+    """`_build_padded_sampling_params` fills three host tensors for the chunk
+    and uploads each through `stage_h2d_upload`, which keeps it alive until a
+    fence recorded after the upload has been waited on. On CPU an upload
+    returns its host tensor, so each returned tensor is one held in
+    `_unfenced_h2d_sources`."""
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab_size=100,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([0.5, 0.7, 0.9]),
+            top_k_cpu_tensor=torch.tensor([5, 100, 7], dtype=torch.int32),
+            top_p_cpu_tensor=torch.tensor([0.8, 0.9, 1.0]),
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
+    )
+
+    params = TPUModelRunner._build_padded_sampling_params(
+        runner, 1, 3, torch.zeros((4, 100))
+    )
+
+    assert [id(t) for t in params] == [
+        id(host) for host, _ in runner._unfenced_h2d_sources
+    ]
+    # Batch rows 1-2, padded to the chunk's 4 rows with neutral values; a
+    # top-k at or above the vocabulary size means no top-k (0).
+    temperatures, top_k, top_p = (t[:, 0].tolist() for t in params)
+    assert temperatures == pytest.approx([0.7, 0.9, 1.0, 1.0])
+    assert top_k == [0, 7, 0, 0]
+    assert top_p == pytest.approx([0.9, 1.0, 1.0, 1.0])

@@ -11,12 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""The TPU chip an accelerator type names."""
+"""The TPU chip an accelerator type names, and which dtypes its MXU multiplies."""
 
 import logging
 import re
 
+import jax.numpy as jnp
 import pytest
+from jax._src import xla_bridge
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import tpu_info
@@ -77,3 +79,75 @@ def test_get_num_cores_per_chip_does_not_cache_the_import_time_chip(monkeypatch)
 
     monkeypatch.setattr(tpu_info, "get_tpu_type", lambda: "v6e-8")
     assert tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E
+
+
+FP8 = "float8_e4m3fn"
+
+
+@pytest.mark.parametrize("fp8", [FP8, jnp.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "tpu_type",
+    ["tpu7-4", "tpu7x-8", "v7x-16", "tpu8i-4", "tpu8i", "tpu8t-4", "tpu8t"],
+)
+def test_a_chip_with_native_fp8_matmul(tpu_type, fp8):
+    assert tpu_info.is_matmul_supported(tpu_type, fp8, fp8) is True
+
+
+@pytest.mark.parametrize("fp8", [FP8, jnp.float8_e4m3fn])
+@pytest.mark.parametrize(
+    "tpu_type",
+    ["v4-8", "v5p-8", "v5litepod-8", "v6e-8", "tpu99-4", "tpu7xx-8", "", None],
+)
+def test_a_type_without_native_fp8_matmul(tpu_type, fp8):
+    # Older chips, and types that name no chip, answer False instead of raising.
+    assert tpu_info.is_matmul_supported(tpu_type, fp8, fp8) is False
+
+
+@pytest.mark.parametrize(
+    ("tpu_type", "lhs", "rhs", "supported"),
+    [
+        ("v4-8", "bfloat16", "bfloat16", True),
+        ("v6e-8", "bfloat16", "bfloat16", True),
+        ("tpu7x-8", "bfloat16", FP8, True),
+        ("v6e-8", "bfloat16", FP8, False),
+        ("tpu8i-4", FP8, "int4", True),
+        ("tpu7x-8", FP8, "int4", False),
+    ],
+)
+def test_matmul_support_depends_on_both_dtypes(tpu_type, lhs, rhs, supported):
+    assert tpu_info.is_matmul_supported(tpu_type, lhs, rhs) is supported
+
+
+def test_an_invalid_dtype_raises():
+    # Only the accelerator type falls back to False; a bad dtype is a bug.
+    with pytest.raises(TypeError, match="not understood"):
+        tpu_info.is_matmul_supported("tpu7x-8", "float8", FP8)
+
+
+def test_is_matmul_supported_never_opens_the_tpu(monkeypatch):
+    # Host-side callers run before any TPU client exists: no backend or device
+    # query, only JAX's static per-chip table.
+    def fail(*_args: object, **_kwargs: object) -> None:
+        msg = "the TPU must not be opened"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(pltpu, "get_tpu_info", fail)
+    monkeypatch.setattr(xla_bridge, "backends", fail)
+    monkeypatch.setattr(xla_bridge, "get_backend", fail)
+    native_fp8 = set()
+    for chip in pltpu.ChipVersion:
+        info = pltpu.get_tpu_info_for_chip(chip, 1)
+        native = info.is_matmul_supported(jnp.float8_e4m3fn, jnp.float8_e4m3fn)
+        answer = tpu_info.is_matmul_supported(chip.value, FP8, FP8)
+        # Checks the wrapper's plumbing; the patched lookups above are the
+        # no-TPU-client guard.
+        assert answer is bool(native), chip
+        if answer:
+            native_fp8.add(chip)
+    # The chips JAX 0.12.0 reports with native float8_e4m3fn matmul.
+    assert native_fp8 == {
+        pltpu.ChipVersion.TPU_7,
+        pltpu.ChipVersion.TPU_7X,
+        pltpu.ChipVersion.TPU_8I,
+        pltpu.ChipVersion.TPU_8T,
+    }

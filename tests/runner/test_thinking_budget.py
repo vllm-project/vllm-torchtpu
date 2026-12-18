@@ -815,7 +815,10 @@ class TestLifecyclePreemptionAndChunkedPrefill:
 
         with pytest.raises(RuntimeError, match="RequestSlotAllocator is full"):
             tracker.prepare_step(["r0", "r1", "r2"], reqs)
-        # r0 keeps its slot while unscheduled; preempting it frees one for r2.
+        # r0 keeps its slot while unscheduled, so a two-request batch still
+        # cannot admit r2 until r0 is preempted.
+        with pytest.raises(RuntimeError, match="RequestSlotAllocator is full"):
+            tracker.prepare_step(["r1", "r2"], {"r1": reqs["r1"], "r2": reqs["r2"]})
         tracker.on_preempted(["r0"])
         assert (
             tracker.prepare_step(["r1", "r2"], {"r1": reqs["r1"], "r2": reqs["r2"]})
@@ -973,8 +976,23 @@ class TestLifecyclePreemptionAndChunkedPrefill:
         assert set(runner.requests) == {"r4", "r0"} and len(tracker.requests) == 5
         # r0 already has [20] (1/2 budget used): next token [21] hits 2/2, then forces!
         assert decode_wave(["r4", "r0"], [60, 21]) == [60, 21]
-        assert decode_wave(["r4", "r0"], [61, 22]) == [GEMMA4_END[0], GEMMA4_END[0]]
-        assert decode_wave(["r4", "r0"], [62, 23]) == [GEMMA4_END[1], GEMMA4_END[1]]
+        slot_r0 = tracker.slots.allocator.slot_for("r0")
+        assert slot_r0 is not None
+
+        # Skip r0 for one step (schedule only r4 as a cached request); r0
+        # leaves input_batch but keeps its slot and device state.
+        schedule_wave(["r4"], [], set())
+        assert "r0" not in runner.input_batch.req_id_to_index
+        assert decode_wave(["r4"], [61]) == [GEMMA4_END[0]]
+        assert tracker.slots.allocator.slot_for("r0") == slot_r0
+
+        # Return r0 as a cached request through real _update_states; it keeps
+        # its slot and forces its end-of-thinking sequence.
+        schedule_wave(["r4", "r0"], [], set())
+        assert "r0" in runner.input_batch.req_id_to_index
+        assert tracker.slots.allocator.slot_for("r0") == slot_r0
+        assert decode_wave(["r4", "r0"], [62, 22]) == [GEMMA4_END[1], GEMMA4_END[0]]
+        assert decode_wave(["r4", "r0"], [63, 23]) == [63, GEMMA4_END[1]]
 
     def test_a_skipped_request_keeps_its_slot_and_state(self) -> None:
         """A budgeted request that a step does not schedule keeps its slot and

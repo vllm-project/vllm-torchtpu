@@ -284,6 +284,18 @@ def test_rows_are_validated() -> None:
         pool.sync_step(["a"], {"a"}, lambda rid: (1, 2, 3))
 
 
+def test_mark_dirty_stores_immutable_copy() -> None:
+    pool: RequestSlotTable[list[int]] = RequestSlotTable(
+        max_num_reqs=2, num_cols=2, device=CPU
+    )
+    row = [3, 4]
+    pool.mark_dirty("a", row)
+    row[:] = [99, 100]
+    tbl = pool.sync_step(["a"], {"a"}, lambda rid: [0, 0])
+    assert tbl is not None
+    assert _row(pool, tbl, "a") == [3, 4]
+
+
 def test_chunk_slot_ids_layout() -> None:
     pool: RequestSlotTable[tuple[int]] = RequestSlotTable(
         max_num_reqs=4, num_cols=1, device=CPU
