@@ -77,6 +77,19 @@ def registered_layers() -> int:
     return len(_REGISTERED)
 
 
+def set_padded_rows_masked(masked: bool) -> None:
+    """Record whether the dynamic re-layout treats padded rows as left out of
+    the counts (TPUModelRunner.padded_rows_reach_expert_load() is False), and
+    so samples partly filled steps. Set before the model's programs are
+    traced."""
+    _STATE["padded_rows_masked"] = masked
+
+
+def padded_rows_masked() -> bool:
+    """What `set_padded_rows_masked` recorded."""
+    return bool(_STATE.get("padded_rows_masked", False))
+
+
 def counts_leave_out_masked_rows() -> bool:
     """Whether every accumulator leaves out the rows a padding mask marks:
     true when each registered layer runs the fused EP op, whose router sends

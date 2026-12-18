@@ -6508,6 +6508,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def capture_model(self) -> None:
         """Precompile every torch.compile subgraph across all input buckets."""
+        self._record_padded_rows_masked()
         self._add_pipeline_chunk_buckets()
         if self.parallel_config.pipeline_parallel_size > 1 and self._pp_wave is None:
             self._pp_intermediate_tensors(1, zeros=True)
@@ -7513,6 +7514,17 @@ class TPUModelRunner(GPUModelRunner):
                 self.drafter is None
                 or isinstance(self.drafter, (NgramProposer, DFlashProposer))
             )
+        )
+
+    def _record_padded_rows_masked(self) -> None:
+        """Tell the MoE layers, before they are traced, whether dynamic EPLB
+        will treat padded rows as masked (and drop its fill rule): a forward
+        whose counted padded rows then get no mask warns while tracing
+        (token_padding.local_padding_rows)."""
+        expert_load.set_padded_rows_masked(
+            expert_load.enabled()
+            and envs.TPU_MOE_EPLB_MODE != expert_relayout.EplbMode.OFF
+            and not self.padded_rows_reach_expert_load()
         )
 
     def _token_padding_update(self, num_tokens_padded: int) -> None:

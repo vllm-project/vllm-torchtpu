@@ -18,6 +18,10 @@ import torch
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.layers.adapter import expert_load
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 _padding_state: "TokenPaddingState | None" = None
 
@@ -117,7 +121,7 @@ def _stage_padding_rows(stage_metadata, num_rows: int):
     return _rows_past_end(query_start_loc, num_rows)
 
 
-def local_padding_rows(num_rows: int) -> torch.Tensor | None:
+def local_padding_rows(num_rows: int, *, counted: bool = False) -> torch.Tensor | None:
     """This rank's `[num_rows]` padding mask, or None when rows are all real.
 
     With `TPU_MOE_SKIP_PADDED_TOKENS=0` there is no mask at all. Otherwise the
@@ -125,6 +129,10 @@ def local_padding_rows(num_rows: int) -> torch.Tensor | None:
     `query_start_loc[-1]` (no host allocation, no H2D copy); a model that
     supplies an explicit mask wins, and the runner's persistent mask remains
     the fallback for callers without attention metadata.
+
+    `counted` says the caller's rows reach dynamic EPLB's expert-load counts.
+    If no mask is found for them while the re-layout treats padded rows as
+    masked, a warning is logged at trace time (`_warn_padded_rows_counted`).
     """
     if not envs.TPU_MOE_SKIP_PADDED_TOKENS:
         return None
@@ -133,15 +141,37 @@ def local_padding_rows(num_rows: int) -> torch.Tensor | None:
         context = get_forward_context()
         stage_mask = context.additional_kwargs.get("token_padding_mask")
         if stage_mask is not None:
-            return stage_mask if stage_mask.shape[0] == num_rows else None
+            if stage_mask.shape[0] == num_rows:
+                return stage_mask
+            if counted and expert_load.padded_rows_masked():
+                _warn_padded_rows_counted("its own mask has a different row count")
+            return None
         stage_metadata = _current_attn_metadata(context)
         if stage_metadata is not None:
             mask = _stage_padding_rows(stage_metadata, num_rows)
     if mask is None and _padding_state is not None:
         mask = _padding_state.get_local_padding_mask(num_rows)
     if mask is None or mask.shape[0] != num_rows:
+        if counted and expert_load.padded_rows_masked():
+            _warn_padded_rows_counted("no mask describes its rows")
         return None
     return mask
+
+
+@torch.compiler.assume_constant_result
+def _warn_padded_rows_counted(reason: str) -> None:
+    """Warn while tracing a forward whose padded rows reach the expert-load
+    counts unmasked, when dynamic EPLB treats padded rows as masked and so
+    has dropped its 80% fill rule (expert_load.padded_rows_masked). Those
+    rows then count as real rows in the steps it samples. Runs at trace time
+    only, once per reason. Takes only constants: the traced row count is
+    symbolic, and `assume_constant_result` cannot take it."""
+    logger.warning_once(
+        "MoE forward gets no padding mask (%s): dynamic EPLB dropped its fill "
+        "rule because padded rows should be masked, but this forward's padded "
+        "rows count as real rows in its expert-load counts.",
+        reason,
+    )
 
 
 def zero_routing_weights_for_padding(
