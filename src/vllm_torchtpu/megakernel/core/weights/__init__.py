@@ -11,7 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Weight ops, EPLB packing, and ModelSpec input packing (`megakernel.core.weights`)."""
+"""Generic declarative weight loaders and packers (`megakernel.core.weights`).
+
+Sublayers:
+- `ops`, `eplb`, `spec_pack`: `ArrayOps`/`WeightSource` protocols, alias
+  slicing, EPLB `ecopy` encoding, and `ModelSpec` logical-to-kernel packing;
+- `logical`, `synthetic`, `vllm_synth`: HuggingFace/logical weight loading and
+  synthetic weight/input generation;
+- `loader`: unified `load_weights` entry point over any `WeightSource`.
+"""
 
 from __future__ import annotations
 
@@ -21,7 +29,9 @@ from .logical import (
     load_hf,
     load_logical_weights,
     pack_logical_weights,
+    pack_spec_logical_weights,
     resolve_spec_and_norms,
+    switch_branch_for_layer,
 )
 from .ops import (
     ArrayOps,
@@ -31,29 +41,37 @@ from .ops import (
     slice_alias_targets,
     target_axis_widths,
 )
-from .spec_inputs import (
-    coerce_canonical_hf_entry,
+from .synthetic import (
+    pack_inputs,
     pack_spec_inputs,
+    random_hf_weights,
+    random_inputs,
+    random_logical_inputs,
     random_spec_inputs,
     random_spec_logical_weights,
 )
-from .spec_pack import pack_spec_logical_weights, switch_branch_for_layer
+from .vllm_synth import SyntheticVLLMWeightSource, normalize_hf_for_vllm
 
 __all__ = [
     "ArrayOps",
     "JaxArrayOps",
     "MappingWeightSource",
+    "SyntheticVLLMWeightSource",
     "WeightSource",
     "apply_decl_pad",
-    "coerce_canonical_hf_entry",
     "default_eplb_cores",
     "encode_eplb_ecopy",
     "load_hf",
     "load_logical_weights",
     "load_weights",
+    "normalize_hf_for_vllm",
+    "pack_inputs",
     "pack_logical_weights",
     "pack_spec_inputs",
     "pack_spec_logical_weights",
+    "random_hf_weights",
+    "random_inputs",
+    "random_logical_inputs",
     "random_spec_inputs",
     "random_spec_logical_weights",
     "resolve_mapping_ecopy",
