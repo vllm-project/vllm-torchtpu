@@ -86,10 +86,11 @@ def token_buckets(runner: TPUModelRunner) -> list[int]:
     """The token buckets of the steps the carry runs: one request
     (max_num_seqs == 1) scheduling its bonus token and 1 to K drafts, padded to
     the first token bucket at or above that count. Under EP-DP lockstep a step
-    is raised to the DP-wide bucket, which can be any token bucket."""
+    is raised to the DP-wide bucket, which can be any token bucket of at least
+    two tokens: a carried step verifies at least one draft and its bonus."""
     paddings = runner.num_tokens_paddings
     if runner._dp_lockstep_enabled():
-        return list(paddings)
+        return [t for t in paddings if t >= 2]
     assert runner.speculative_config is not None
     k = runner.speculative_config.num_speculative_tokens
     return sorted({paddings[bisect.bisect_left(paddings, n)] for n in range(2, k + 2)})

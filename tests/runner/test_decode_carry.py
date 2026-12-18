@@ -872,19 +872,23 @@ def _record_carry_warmup(monkeypatch):
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
 @pytest.mark.parametrize("lockstep", [False, True])
-@pytest.mark.parametrize("paddings", [[4, 8, 16, 32], [2, 4, 16, 32]])
+@pytest.mark.parametrize(
+    "paddings", [[4, 8, 16, 32], [2, 4, 16, 32], [1, 2, 4, 16, 32]]
+)
 def test_decode_carry_program_is_warmed_at_every_carried_shape(
     monkeypatch, paddings, lockstep, uses_mrope
 ):
     """A carried step is one request (max_num_seqs == 1) with its bonus token
     and 1 to K drafts, padded to the first token bucket at or above that count
-    (under EP-DP lockstep, to the DP-wide bucket, which can be any), at either
-    chunk request count (8 and 4), with step_delta = 1 + K. The warm-up
-    compiles exactly those shapes, with serving's dtypes and argument shapes:
-    int32 throughout, positions [3, N] under M-RoPE, the parked source
-    rows * (1 + K) and rejected counts of rows, and the final and target logits
-    indices [N] as two tensors, under no_grad as execute_model runs it. With
-    K = 3 the carried counts 2 to 4 pad to bucket 4 alone, or to 2 and 4."""
+    (under EP-DP lockstep, to the DP-wide bucket, which can be any of at least
+    two tokens), at either chunk request count (8 and 4), with
+    step_delta = 1 + K. The warm-up compiles exactly those shapes, with
+    serving's dtypes and argument shapes: int32 throughout, positions [3, N]
+    under M-RoPE, the parked source rows * (1 + K) and rejected counts of
+    rows, and the final and target logits indices [N] as two tensors, under
+    no_grad as execute_model runs it. With K = 3 the carried counts 2 to 4
+    pad to bucket 4 alone, or to 2 and 4 (also when the engine has a
+    one-token bucket)."""
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     calls = _record_carry_warmup(monkeypatch)
@@ -893,7 +897,7 @@ def test_decode_carry_program_is_warmed_at_every_carried_shape(
     )
     TPUModelRunner._precompile_async_spec_glue(runner)
     buckets = (
-        set(paddings)
+        {t for t in paddings if t >= 2}
         if lockstep
         else {min(t for t in paddings if t >= n) for n in range(2, K + 2)}
     )
@@ -915,6 +919,30 @@ def test_decode_carry_program_is_warmed_at_every_carried_shape(
         assert args[9] is not args[10]
         tensors = [a for i, a in enumerate(args) if i != 2]
         assert all(a.dtype == torch.int32 for a in tensors)
+
+
+@pytest.mark.parametrize("uses_mrope", [False, True])
+def test_lockstep_carry_warmup_runs_the_real_program_at_every_bucket(uses_mrope):
+    """Under EP-DP lockstep the warm-up sweeps the token buckets a carried
+    step can be raised to. A one-token bucket is not one of them (a carried
+    step holds a draft and its bonus), and the program's draft extraction
+    could not run there: it reads the row after the first logits index. With
+    a one-token bucket in the engine's buckets, the warm-up runs the real
+    program (eager on CPU) at every other bucket and chunk request count."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner = _warmup_runner(
+        carry_on=True, paddings=[1, 2, 4, 8], lockstep=True, uses_mrope=uses_mrope
+    )
+
+    def zeros(*shape):
+        return torch.zeros(shape, dtype=torch.int32)
+
+    with torch.no_grad():
+        TPUModelRunner._precompile_decode_carry(
+            runner, runner._async_spec_source_rows(), zeros
+        )
+    assert dc.token_buckets(runner) == [2, 4, 8]
 
 
 @pytest.mark.parametrize("uses_mrope", [False, True])
