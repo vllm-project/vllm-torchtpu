@@ -693,7 +693,7 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
             n, e, topk, fs, k, nch, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug, mutate,
             act, probe, hier, wsplit=1, wdma=False, ar_shot=0, gate_pre=False, ar2l=None, barrier=True,
             rank_axis=None, wdma_at="entry", qkvn=None, qkvn_eps=1e-6, routed=None, qkvn_late=False,
-            gate_borrow=False):
+            gate_borrow=False, ka_scope=frozenset()):
     probe, nfix = parse_probe(probe)
     if debug:
         dbg_xn, dbg_g, dbg_sh, dbg_rt = rest[:4]
@@ -707,6 +707,11 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
         assert not bd2 and not debug and probe <= {"ar1_local", "ar2_local", "norm_off", "shared_off_t"}, \
             "routed: no bd2 / debug; probes ar1_local / ar2_local / norm_off / shared_off_t only"
         (recv1, red1, y1, recv2, red2, part, xn_v, g_v, *rest) = rest
+    if "y" in ka_scope and qkvn is not None:
+        # KA scope y: the second all-reduce's result (qkvn: a scratch) in the normed rows' buffer. xn_v's last reader
+        # is the routed step (gather / shared expert); peers write this rank's result only once they hold its
+        # second all-reduce contribution, sent after that step.
+        out_ref = xn_v
     if bd2:
         xbd, hbd, *rest = rest
     rh = rh_form(hier)
@@ -745,16 +750,26 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 # is first written by the shared expert, and a peer writes this rank's second all-reduce result only
                 # once it holds this rank's contribution (sent after the router). Its VMEM scratch is a stand-in.
                 eh = gate_hbm.shape[0] // 2
-                wcp[0] = _Pair(pltpu.make_async_copy(gate_hbm.at[pl.ds(0, eh)], part.at[pl.ds(0, eh)], wsem.at[0]),
-                               pltpu.make_async_copy(gate_hbm.at[pl.ds(eh, eh)], out_ref.at[pl.ds(0, eh)],
-                                                     wsem.at[0]))
-                gate_v = (part.at[pl.ds(0, eh)], out_ref.at[pl.ds(0, eh)])
+                # KA scope y: out_ref is xn_v's buffer (written by the norm, before the router): the second half
+                # lands in part's rows [E / 2, E) when E <= T, else in a phase-A scope buffer (gate_b, _phase_a).
+                gate_dst2 = out_ref
+                if "y" in ka_scope and qkvn is not None:
+                    gate_dst2 = part.at[pl.ds(eh, eh)] if 2 * eh <= xa_ref.shape[0] else None
+                if gate_dst2 is None:
+                    wcp[0] = None  # built and started in the phase-A scope
+                else:
+                    wcp[0] = _Pair(pltpu.make_async_copy(gate_hbm.at[pl.ds(0, eh)], part.at[pl.ds(0, eh)],
+                                                         wsem.at[0]),
+                                   pltpu.make_async_copy(gate_hbm.at[pl.ds(eh, eh)], gate_dst2.at[pl.ds(0, eh)],
+                                                         wsem.at[0]))
+                    gate_v = (part.at[pl.ds(0, eh)], gate_dst2.at[pl.ds(0, eh)])
         # wdma_at: where the three DMAs start. "entry" ahead of the barrier; "bar" once the barrier round is done;
         # "ar1" once the first all-reduce's first-round sends are in flight (its ICI DMAs queue first). Each is
         # waited right before its first use (router / shared expert), so the bytes ride the HBM-idle barrier + AR1.
         if wdma_at == "entry":
             for c in wcp:
-                c.start()
+                if c is not None:
+                    c.start()
     else:
         (ar1_sems, ar2_sems, hsem, esem) = rest
     if qkvn is not None:
@@ -773,34 +788,8 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
     me = rank_ref[0] if rank_axis is None else lax.axis_index(rank_axis)
     mp, h = xa_ref.shape
     _sc = KaScopes()
-    _sc.enter("mk_s21_bar")
     cw = h // n
     f2 = 2 * fs
-
-    if barrier and "nobarrier" not in probe and BARRIER_SKIP[0] is not True:
-        bsem = _barrier_semaphore()
-
-        def _round():
-            for d in range(n):
-                pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
-            pl.semaphore_wait(bsem, n)
-        if BARRIER_SKIP[0] is False:
-            _round()
-        else:
-            pl.when(jnp.logical_not(BARRIER_SKIP[0]))(_round)
-    if wdma and wdma_at == "bar":
-        for c in wcp:
-            c.start()
-    if "empty" in probe:
-        if probe & {"inany", "outany", "nobarrier"} and probe - {"empty", "inany", "outany", "nobarrier", "wany"}:
-            raise ValueError(probe)
-        if wdma:
-            if wdma_at == "ar1":
-                for c in wcp:
-                    c.start()
-            for c in wcp:
-                c.wait()
-        return
 
     def chunk(ref, t):
         return ref.at[:, pl.ds(pl.multiple_of(t * cw, cw), cw)]
@@ -1005,88 +994,178 @@ def _kernel(rank_ref, tab_ref, xa_ref, res_ref, nw_ref, bias_ref, mask_ref, s1_r
                 wcp[0].wait()
             gate_cast()
 
-    _sc.enter("mk_s22_ar1")
-    sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
-                       under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
+    def _phase_a(xa_ref, res_ref, recv1, red1, y1, sib1, g_v, gate_v):
+        """Steps 0-3 (entry barrier, first all-reduce, residual add + norm, router). Run in place, or (KA scope,
+        MKB_KA_SCOPE) inside a pl.run_scoped region holding this phase's buffers. None: the empty probe returned."""
+        idxs = wks = g = hitrow = hitlist = None
+        _sc.enter("mk_s21_bar")
+        if barrier and "nobarrier" not in probe and BARRIER_SKIP[0] is not True:
+            bsem = _barrier_semaphore()
 
-    # 2. residual add (rounded) + Gemma RMSNorm in f32.
-    _sc.enter("mk_s23_norm")
-    if "norm_off" in probe:
-        xn = y1[...]
-        resout_ref[...] = xn
-    else:
-        rn = (y1[...].astype(F32) + res_ref[...].astype(F32)).astype(BF16)
-        resout_ref[...] = rn
-        rf = rn.astype(F32)
-        var = jnp.mean(rf * rf, axis=-1, keepdims=True)
-        xn = ((rf * lax.rsqrt(var + eps)) * nw_ref[...]).astype(BF16)
-    xn_v[...] = xn
-
-    lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-    if wdma and not (gate_pre and router_prec != "f32"):  # gate_pre waited for it under the first all-reduce
-        _sc.enter("mk_s24_gwait")
-        wcp[0].wait()
-    _sc.enter("mk_s25_router")
-    if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
-        row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
-        g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
-        g_v[...] = g
-        hitrow = jnp.where(lax.broadcasted_iota(jnp.int32, (1, e), 1) < nfix, 1, 0)
-        hitlist = lax.broadcasted_iota(jnp.int32, (1, e), 1)
-    else:
-        # 3. router.
-        if router_prec == "f32":
-            xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
-        else:
-            # gate_pre: the bf16 router weight was cast under the first all-reduce's first round (same bits).
-            xg, wg, prec = xn, (None if gate_borrow else gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
-        dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
-        if gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
-            eh = e // 2
-            for i, gh in enumerate(gate_v):
-                g_v[:, i * eh:(i + 1) * eh] = lax.dot_general(xg, gh[...], dims, preferred_element_type=F32)
-            logits = g_v[...]
-        else:
-            logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
-        scores = jax.nn.sigmoid(logits)
-        choice = scores + bias_ref[...]
-        lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
-        cur = jnp.where(choice > _NEG, choice, _NEG)
-        masked = jnp.finfo(F32).min
-        picks, vals, idxs = [], [], []
-        for _ in range(topk):
-            m = jnp.max(cur, axis=1, keepdims=True)
-            if mutate == "tie_high":
-                idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
+            def _round():
+                for d in range(n):
+                    pl.semaphore_signal(bsem, inc=1, device_id=(d,), device_id_type=_MESH)
+                pl.semaphore_wait(bsem, n)
+            if BARRIER_SKIP[0] is False:
+                _round()
             else:
-                idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
-            pick = lane == idx
-            idxs.append(idx)
-            vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
-            picks.append(pick)
-            cur = jnp.where(pick, masked, cur)
-        tot = vals[0]
-        for v in vals[1:]:
-            tot = tot + v
-        tot = jnp.maximum(tot, 1e-20)
-        scale = 1.0 if mutate == "no_scale" else routed_scale
-        rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
-        g = jnp.zeros((mp, e), F32)
-        wks = []
-        for pick, v in zip(picks, vals):
-            w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
-            wks.append(w)
-            g = jnp.where(pick, w, g)
-        g_v[...] = g
-        if routed is None:
-            # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
-            hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
-            sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
-            lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
-            cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
-            hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
-            # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
-            # count cross from the vector unit to the scalar core directly.
+                pl.when(jnp.logical_not(BARRIER_SKIP[0]))(_round)
+        if wdma and wdma_at == "bar":
+            for c in wcp:
+                c.start()
+        if "empty" in probe:
+            if probe & {"inany", "outany", "nobarrier"} and probe - {"empty", "inany", "outany", "nobarrier", "wany"}:
+                raise ValueError(probe)
+            if wdma:
+                if wdma_at == "ar1":
+                    for c in wcp:
+                        c.start()
+                for c in wcp:
+                    c.wait()
+            return None
+
+        _sc.enter("mk_s22_ar1")
+        sends = all_reduce(xa_ref, recv1, red1, y1, ar1_sems, sib1, "ar1_local" in probe, shot1,
+                           under1 if (gate_pre and router_prec != "f32") or (wdma and wdma_at == "ar1") else None)
+
+        # 2. residual add (rounded) + Gemma RMSNorm in f32.
+        _sc.enter("mk_s23_norm")
+        if "norm_off" in probe:
+            xn = y1[...]
+            resout_ref[...] = xn
+        else:
+            rn = (y1[...].astype(F32) + res_ref[...].astype(F32)).astype(BF16)
+            resout_ref[...] = rn
+            rf = rn.astype(F32)
+            var = jnp.mean(rf * rf, axis=-1, keepdims=True)
+            xn = ((rf * lax.rsqrt(var + eps)) * nw_ref[...]).astype(BF16)
+        xn_v[...] = xn
+
+        lane0 = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+        if wdma and not (gate_pre and router_prec != "f32"):  # gate_pre waited for it under the first all-reduce
+            _sc.enter("mk_s24_gwait")
+            wcp[0].wait()
+        _sc.enter("mk_s25_router")
+        if "router_off" in probe:  # timing only: hit list = experts 0..nfix-1, constant weights
+            row0 = lax.broadcasted_iota(jnp.int32, (mp, e), 0)
+            g = jnp.where((lane0 < nfix) & (lax.rem(lane0, mp) == row0), 0.25, 0.0).astype(F32)
+            g_v[...] = g
+            hitrow = jnp.where(lax.broadcasted_iota(jnp.int32, (1, e), 1) < nfix, 1, 0)
+            hitlist = lax.broadcasted_iota(jnp.int32, (1, e), 1)
+        else:
+            # 3. router.
+            if router_prec == "f32":
+                xg, wg, prec = xn.astype(F32), gate_v[...], lax.Precision.HIGHEST
+            else:
+                # gate_pre: the bf16 router weight was cast under the first all-reduce's first round (same bits).
+                xg, wg, prec = xn, (None if gate_borrow else gbf[...] if gate_pre else gate_v[...].astype(BF16)), None
+            dims = (((1,), (1,)), ((), ())) if gate_ek else (((1,), (0,)), ((), ()))
+            if gate_borrow:  # the two row halves of the router weight (each logit: the same contraction)
+                eh = e // 2
+                for i, gh in enumerate(gate_v):
+                    g_v[:, i * eh:(i + 1) * eh] = lax.dot_general(xg, gh[...], dims, preferred_element_type=F32)
+                logits = g_v[...]
+            else:
+                logits = lax.dot_general(xg, wg, dims, precision=prec, preferred_element_type=F32)
+            scores = jax.nn.sigmoid(logits)
+            choice = scores + bias_ref[...]
+            lane = lax.broadcasted_iota(jnp.int32, (mp, e), 1)
+            cur = jnp.where(choice > _NEG, choice, _NEG)
+            masked = jnp.finfo(F32).min
+            picks, vals, idxs = [], [], []
+            for _ in range(topk):
+                m = jnp.max(cur, axis=1, keepdims=True)
+                if mutate == "tie_high":
+                    idx = jnp.max(jnp.where(cur == m, lane, 0), axis=1, keepdims=True)
+                else:
+                    idx = jnp.min(jnp.where(cur == m, lane, e - 1), axis=1, keepdims=True)
+                pick = lane == idx
+                idxs.append(idx)
+                vals.append(jnp.max(jnp.where(pick, scores, -jnp.inf), axis=1, keepdims=True))
+                picks.append(pick)
+                cur = jnp.where(pick, masked, cur)
+            tot = vals[0]
+            for v in vals[1:]:
+                tot = tot + v
+            tot = jnp.maximum(tot, 1e-20)
+            scale = 1.0 if mutate == "no_scale" else routed_scale
+            rowmask = mask_ref[...] if mutate != "no_mask" else jnp.ones((mp, 1), F32)
+            g = jnp.zeros((mp, e), F32)
+            wks = []
+            for pick, v in zip(picks, vals):
+                w = (v / tot * scale).astype(BF16).astype(F32) * rowmask
+                wks.append(w)
+                g = jnp.where(pick, w, g)
+            g_v[...] = g
+            if routed is None:
+                # Hit experts in ascending id order (moe_tp_dense.tp_dense_routed's stable argsort of the hit mask).
+                hitrow = jnp.max(jnp.where(g != 0.0, 1, 0), axis=0, keepdims=True)  # [1, e] int32
+                sub_e = lax.broadcasted_iota(jnp.int32, (e, e), 0)
+                lane_e = lax.broadcasted_iota(jnp.int32, (e, e), 1)
+                cnt_col = jnp.sum(jnp.where(lane_e <= sub_e, hitrow, 0), axis=1, keepdims=True)  # [e, 1] inclusive count
+                hitlist = jnp.sum(jnp.where(cnt_col <= lane_e, 1, 0), axis=0, keepdims=True)  # [1, e]: k-th hit expert
+                # The whole list to SMEM by one DMA, landing under the shared expert; only the first slots - 1 ids and the
+                # count cross from the vector unit to the scalar core directly.
+        return sends, xn, idxs, wks, g, hitrow, hitlist
+
+    gate_b = wdma and wcp[0] is None
+    if not (ka_scope - {"y"} or gate_b):
+        _a = _phase_a(xa_ref, res_ref, recv1, red1, y1, sib1, g_v, gate_v)
+    else:
+        # MKB_KA_SCOPE (ka_scope, _build): phase A's buffers in one pl.run_scoped region, freed before the routed
+        # experts (W0 recipe 1: the call's peak is the max over phases, not the sum). o: the o_proj partial lands in
+        # a scope buffer (xa is an HBM operand) and the residual operand lands in resout (the add runs in place);
+        # a: AR1's landing buffers (recv1 / red1 / y1, the hier / RH blocks) and the routing table; y with
+        # gate_borrow and E > T: the router weight's second half (gate_b). The AR1 sends are waited at the scope's
+        # end (their source / landing bytes are freed there). Same arithmetic, same bits.
+        assert routed is not None and not debug and wdma and wdma_at == "entry" and "empty" not in probe, \
+            "KA scope: routed (EP) Kernel A, wdma at entry, no debug / empty probe"
+        shapes = []
+        if "o" in ka_scope:
+            shapes += [pltpu.VMEM((mp, h), BF16), pltpu.SemaphoreType.DMA((2,))]
+        if "a" in ka_scope:
+            # peers write recv1 / y1 / the AR1 blocks only after the entry barrier round, which this rank joins
+            # inside the scope; a parent that skips the round (BARRIER_SKIP) keeps them persistent instead
+            assert barrier and "nobarrier" not in probe and BARRIER_SKIP[0] is False, \
+                "KA scope a: needs the call's own entry barrier round"
+            sib_shapes = (_rh_scratch(rh[0], mp, cw) if rh is not None else
+                          [pltpu.VMEM((_CHIPS, mp, cw), BF16)] if hier else [])
+            shapes += [pltpu.VMEM((n, mp, cw), BF16), pltpu.VMEM((mp, cw), BF16), pltpu.VMEM((mp, h), BF16),
+                       pltpu.VMEM((mp, e), F32), *sib_shapes]
+        if gate_b:
+            shapes += [pltpu.VMEM((e // 2, h), gate_hbm.dtype)]
+
+        def _scoped(*bufs):
+            it = iter(bufs)
+            xa_, res_, rc1, rd1, yy1, sb1, gv, gtv = xa_ref, res_ref, recv1, red1, y1, sib1, g_v, gate_v
+            if "o" in ka_scope:
+                xa_, osem = next(it), next(it)
+                ocp = [pltpu.make_async_copy(xa_ref, xa_, osem.at[0]),
+                       pltpu.make_async_copy(res_ref, resout_ref, osem.at[1])]
+                for c in ocp:
+                    c.start()
+                for c in ocp:
+                    c.wait()
+                res_ = resout_ref
+            if "a" in ka_scope:
+                rc1, rd1, yy1, gv = next(it), next(it), next(it), next(it)
+                sb1 = tuple(next(it) for _ in sib_shapes) if rh is not None else (next(it) if hier else None)
+            if gate_b:
+                gb = next(it)
+                eh = e // 2
+                wcp[0] = _Pair(pltpu.make_async_copy(gate_hbm.at[pl.ds(0, eh)], part.at[pl.ds(0, eh)], wsem.at[0]),
+                               pltpu.make_async_copy(gate_hbm.at[pl.ds(eh, eh)], gb, wsem.at[0]))
+                wcp[0].start()
+                gtv = (part.at[pl.ds(0, eh)], gb)
+            r = _phase_a(xa_, res_, rc1, rd1, yy1, sb1, gv, gtv)
+            for c in r[0]:
+                c.wait_send()
+            return r[2], r[3]
+        _a = pl.run_scoped(_scoped, *shapes)
+        _a = ([], None, _a[0], _a[1], None, None, None)
+    if _a is None:
+        return
+    sends, xn, idxs, wks, g, hitrow, hitlist = _a
     if routed is None:
         hl_v[...] = hitlist
         hl_cp = pltpu.make_async_copy(hl_v, hit_s, hsem.at[0])
@@ -1396,18 +1475,48 @@ def _shared_rows(kern, npre, stacked, offset, is2, h):
     return wrapped
 
 
+def _ka_scope_standins(scratch, used, ka_scope, qkvn, mp, h, rh, hier, n):
+    """_build's scratch with the ka_scope buffers as small stand-ins (positions kept), and the call-lifetime bytes
+    without them (the phase-A ones sit under the routed step's scope)."""
+    scratch = list(scratch)
+    at = 3 if qkvn else 0  # qkvn: y2, the qkv weight and its semaphore lead the scratch
+    small = lambda x: pltpu.VMEM((1,) * (len(x.shape) - 2) + (8, 128), x.dtype)  # noqa: E731
+    idx = []
+    if "y" in ka_scope and qkvn:
+        idx.append(0)
+    if "a" in ka_scope:
+        idx += [at, at + 1, at + 2, at + 7]  # recv1, red1, y1, routing table
+        blk = at + 8  # the hier / RH blocks after the 8 shared entries (routed: no TP-dense stream scratch)
+        if rh is not None:
+            idx += list(range(blk, blk + len(_rh_scratch(rh[0], mp, h // n))))  # AR1's (AR2's follow)
+        elif hier:
+            idx.append(blk)
+    for i in idx:
+        used -= _nbytes(scratch[i].shape, scratch[i].dtype)
+        scratch[i] = small(scratch[i])
+    return scratch, used
+
+
 @functools.cache
 def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, gate_ek, router_prec, bd2, debug,
            mutate, act, gate_dtype, w_dtype, sw_dtype, interpret, probe=None, hier=None, wsplit=1, wdma=False,
            ar_shot=0, gate_pre=False, ar2l=None, layers=1, rank_axis=None, copts=frozenset(), x2w=False,
            wdma_at="entry", nq=0, qkvn_eps=1e-6, parts=False, stacked=False, routed=None, shared_stacked=False,
-           shared_offset=0, qkvn_late=False, gate_borrow=False):
+           shared_offset=0, qkvn_late=False, gate_borrow=False, ka_scope=frozenset()):
     """The Kernel A pallas_call; parts=True returns its pieces instead (StageParts) so a parent kernel (the decode
     megakernel, kernels/experimental/mkb) can run the same body on the same scratch under pl.run_scoped.
     stacked: tw / ts are [L, ...] stacks and the call takes the layer as its LAST scalar-prefetch operand; the body
     sees tw.at[layer] / ts.at[layer] (kernels/stacked.layer_kernel), the arithmetic is unchanged.
     routed (parts only): a callable that replaces step 5 (EP layers; see _kernel): the TP-dense expert operands
-    (tw, ts) are passed as None and their scratch is not allocated."""
+    (tw, ts) are passed as None and their scratch is not allocated.
+    ka_scope (parts + routed only; mkb.ep_layer MKB_KA_SCOPE): Kernel A's VMEM phase layout, same bits. "o" the o_proj
+    partial and residual operands in HBM (the partial lands in a phase-A scope buffer, the residual in the residual
+    output); "a" the first all-reduce's landing buffers and the routing table in the phase-A scope (needs the call's
+    own entry barrier); "y" (qkvn) the second all-reduce's result in the normed rows' buffer. Their call-lifetime
+    scratch entries become stand-ins (same scratch order: mkb.ws_period indexes it)."""
+    ka_scope = frozenset(ka_scope)
+    assert not ka_scope - {"o", "a", "y"}, ka_scope
+    assert not ka_scope or (routed is not None and wdma and wdma_at == "entry"), "ka_scope: routed, wdma at entry"
     assert routed is None or (parts and not bd2 and not debug and layers == 1), "routed: parts, no bd2 / debug"
     # gate_borrow: the router weight's VMEM is `part` + the output's first rows (_kernel); no scratch of its own
     assert not gate_borrow or (routed is not None and wdma and gate_ek and not gate_pre and router_prec == "bf16"
@@ -1435,7 +1544,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         hier=hier, wsplit=wsplit, wdma=wdma, ar_shot=ar_shot, gate_pre=gate_pre, ar2l=ar2l, rank_axis=rank_axis,
         wdma_at=wdma_at,
         **({"x2w": x2w} if layers == 2 else {}), **({"qkvn_eps": qkvn_eps, "qkvn_late": bool(qkvn_late)} if qkvn else {}),
-        **({"routed": routed} if routed is not None else {}), **({"gate_borrow": True} if gate_borrow else {}))
+        **({"routed": routed} if routed is not None else {}), **({"gate_borrow": True} if gate_borrow else {}),
+        **({"ka_scope": ka_scope} if ka_scope else {}))
     if qkvn:
         kern = functools.partial(_kernel_qkvn, **kern.keywords)
     outs = [jax.ShapeDtypeStruct((mp, nq) if qkvn else (mp, h), BF16), jax.ShapeDtypeStruct((mp, h), BF16)]
@@ -1510,6 +1620,11 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
                 + ([vmem] * 7 + [hbm if x2w else vmem] * 3 + [hbm] * 2) * (layers - 1)
                 + ([vmem, hbm, vmem] if qkvn else []))
     out_specs = tuple([hbm if "outany" in parse_probe(probe)[0] else vmem] * len(outs))
+    if ka_scope:  # phase-A / aliased buffers: their call-lifetime scratch entries become stand-ins
+        scratch, used = _ka_scope_standins(scratch, used, ka_scope, qkvn, mp, h, rh, hier, n)
+        if "o" in ka_scope:
+            in_specs = (hbm, hbm) + tuple(in_specs[2:])
+            used -= 2 * _nbytes((mp, h), BF16)
     if parts:
         return StageParts(kern=kern, outs=tuple(outs), in_specs=tuple(in_specs), out_specs=out_specs,
                           scratch=tuple(scratch), vmem_used=used, collective_id=COLLECTIVE_ID)

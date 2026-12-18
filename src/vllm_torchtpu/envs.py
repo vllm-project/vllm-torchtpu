@@ -4212,6 +4212,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MINIMAX_M3_MK_WS_KA_LAYERS is set ("+" / "," separated; default "16": KA wins only at T <= 16, mb j-f5fd1c18).
     # A padded src (24:32, 8:16) runs its dst's program, so it gets KA iff the dst is listed.
     "TPU_MINIMAX_M3_MK_WS_KA_BUCKETS": lambda: os.getenv("TPU_MINIMAX_M3_MK_WS_KA_BUCKETS", "16"),
+    # MKB EP block (ep_layer.ep_moe): Kernel A's VMEM phase layout, "<T>=<knobs>;*=<knobs>", knobs "+"-joined:
+    # o (o_proj partial / residual from HBM into the phase-A scope), a (AR1 landing buffers + routing table in the
+    # phase-A scope), y (qkvn: AR2 result in the normed rows' buffer). Same bits; empty (default) = the old layout.
+    # Read by kernels/experimental/mkb/ep_layer.ka_scope_knobs.
+    "MKB_KA_SCOPE": lambda: os.getenv("MKB_KA_SCOPE", ""),
 }
 
 
