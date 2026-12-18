@@ -395,8 +395,8 @@ class PPRing:
 
     def _verify(self, kind: str, transfer: int, x: torch.Tensor) -> None:
         """Logs the digest of one sampled transfer's activations on this end
-        (TPU_PP_RING_VERIFY); the reader pairs the sending rank's ``send``
-        line with the next rank's ``recv`` line of the same transfer."""
+        (TPU_PP_RING_VERIFY); the reader pairs the ``send`` and ``recv`` lines
+        with the same directed global ``link`` and ``transfer``."""
         flip = kind == "recv" and self._verify_flip
         try:
             with TraceAnnotation("PP:Verify"):
@@ -409,10 +409,16 @@ class PPRing:
                 exc,
             )
             return
+        link = (
+            f"{self.global_rank}->{self.next}"
+            if kind == "send"
+            else f"{self.prev}->{self.global_rank}"
+        )
         logger.info(
-            "PP ring verify %s rank %d transfer %d rows %d digest %d/%d/%d%s",
+            "PP ring verify %s rank %d link %s transfer %d rows %d digest %d/%d/%d%s",
             kind,
             self.rank,
+            link,
             transfer,
             x.shape[0],
             *digest,
