@@ -16,6 +16,7 @@
 from __future__ import annotations
 
 import contextlib
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -42,6 +43,7 @@ from .planner import (
 from .pool.config import POOL_STATE_NAME, cache_exec
 from .spec import ModelSpec, SwitchSlot
 
+logger = logging.getLogger(__name__)
 ABLATIONS = ("dense", "experts", "kv", "gdn_state", "attn", "gdn", "comm")
 
 
@@ -145,7 +147,16 @@ def build(
         raise MegakernelConfigError(
             f"Tiles.hbm_io=True requires MB == M, got MB={ex.MB}, M={ex.M}"
         )
-    io_c = tiles.io_chunk if tiles.io_chunk and ex.MB % tiles.io_chunk == 0 else ex.MB
+    if tiles.io_chunk and ex.MB % tiles.io_chunk != 0:
+        logger.warning(
+            "Tiles.io_chunk=%d does not divide MB=%d; falling back to io_chunk=%d",
+            tiles.io_chunk,
+            ex.MB,
+            ex.MB,
+        )
+        io_c = ex.MB
+    else:
+        io_c = tiles.io_chunk or ex.MB
     io_chunks = [(r0, io_c) for r0 in range(0, ex.MB, io_c)]
 
     def kernel(*refs):
