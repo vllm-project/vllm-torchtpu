@@ -271,6 +271,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "maybe_patch_gemma4_mm_dp_encoder",
         "maybe_patch_bailing_moe_v3",
         "maybe_patch_gemma4_rmsnorm_fp8",
+        "maybe_patch_block_table_version",
     ]
     gemma4_patch_entry = next(
         p
