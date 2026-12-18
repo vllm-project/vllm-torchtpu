@@ -13,6 +13,8 @@
 # limitations under the License.
 UNQUANTIZED = "unquantized"
 MXFP4 = "mxfp4"
+# vLLM resolves gpt-oss MXFP4 checkpoints to this name (GptOssForCausalLMConfig).
+GPT_OSS_MXFP4 = "gpt_oss_mxfp4"
 AWQ = "awq"
 FP8 = "fp8"
 COMPRESSED_TENSORS = "compressed-tensors"
