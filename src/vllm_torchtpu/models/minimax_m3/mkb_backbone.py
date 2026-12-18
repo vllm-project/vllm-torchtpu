@@ -1760,9 +1760,13 @@ def _anchor_operands(inner: Any, plan: Plan) -> list[torch.Tensor]:
 
 
 def anchor_skip_patterns() -> tuple[str, ...]:
-    """TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP as fnmatch patterns (comma list; empty: anchor everything)."""
+    """TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP as fnmatch patterns (empty: anchor everything).
+
+    Separators: ',' or '+' ('+' lets the list live inside a comma-separated EXTRA_SERVER_ENV)."""
+    import re
+
     raw = envs.TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP
-    return tuple(p.strip() for p in raw.split(",") if p.strip())
+    return tuple(p.strip() for p in re.split(r"[,+]", raw) if p.strip())
 
 
 def _skipped(name: str, patterns: tuple[str, ...]) -> bool:

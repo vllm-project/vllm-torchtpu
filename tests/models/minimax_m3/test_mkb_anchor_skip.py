@@ -131,3 +131,10 @@ def test_skipped_unread_tensor_is_no_graph_input():
     with_norms = _placeholders(m, lambda: read + norms)
     without = _placeholders(m, lambda: read)
     assert with_norms - without == len(norms) == 3
+
+
+def test_anchor_skip_plus_separator(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3 import mkb_backbone
+
+    monkeypatch.setenv("TPU_MINIMAX_M3_MK_BACKBONE_ANCHOR_SKIP", "a.weight+ b.*,c")
+    assert mkb_backbone.anchor_skip_patterns() == ("a.weight", "b.*", "c")
