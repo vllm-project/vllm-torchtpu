@@ -1585,6 +1585,82 @@ class TestSchedulerFenceFlow(unittest.TestCase):
         self.assertEqual(output.kv_connector_worker_meta.completed_jobs, {7: 2})
         self.assertEqual(output.finished_recving, set())
 
+    def _polling_sched_with_a_failed_store(self):
+        """A polling scheduler whose store 7 failed (the store rejected its
+        insert): the manager finishes it with success=False and no req_id."""
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        sched._jobs = {7: SimpleNamespace(is_store=True, req_id="r1")}
+        sched._req_status = {}
+        self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        store.fail_insert = True
+        manager.submit_store_job(7, [_key(0)], [5])
+        return sched
+
+    def _assert_the_failed_store_completed(self, output, sched):
+        self.assertEqual(output.kv_connector_worker_meta.completed_jobs, {7: 2})
+        self.assertEqual(output.finished_recving, set())
+        self.assertEqual(sched._pending_failed_jobs, [])
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_store_job_ids, [])
+        self.assertEqual(meta.finished_load_jobs, {})
+        self.assertEqual(meta.failed_load_req_ids, set())
+
+    def test_a_failed_store_the_poll_finds_completes_as_a_store(self):
+        """A failed store finishes as a successful one does (the manager has
+        already unwound it): the poll counts it, it names no request, and
+        nothing waits for the worker echo."""
+        sched = self._polling_sched_with_a_failed_store()
+        output = sched.poll_and_complete_transfers(idle=False)
+        self._assert_the_failed_store_completed(output, sched)
+
+    def test_a_failed_store_found_at_build_time_completes_with_the_next_poll(self):
+        sched = self._polling_sched_with_a_failed_store()
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_store_job_ids, [])
+        self.assertEqual(meta.finished_load_jobs, {})
+        self.assertEqual(meta.failed_load_req_ids, set())
+        output = sched.poll_and_complete_transfers(idle=False)
+        self._assert_the_failed_store_completed(output, sched)
+
+    def test_a_failing_poll_hands_a_cancelled_store_to_the_worker_echo(self):
+        """A fence-pending store cancelled while the scheduler polls waits
+        for the next poll; if that poll fails, the next build_connector_meta
+        reports the store to the workers, and only once."""
+        from vllm_torchtpu.offload import raiden_connector
+
+        store = FakeKVCacheStore()
+        manager = make_manager(store)
+        manager.prepare_store([_key(0)], _ctx())
+        sched = self._make_scheduler(manager)
+        sched._jobs = {7: SimpleNamespace(is_store=True, req_id="r1")}
+        sched._req_status = {}
+        sched._poll_failures = 0
+        sched._poll_failure_logged_at = None
+        self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self._build_meta(
+            sched, self._stock_meta(store_jobs={7: self._store_job([_key(0)], [5])})
+        )
+        meta = self._build_meta(sched, self._stock_meta(jobs_to_flush={7}))
+        self.assertEqual(meta.finished_store_job_ids, [])
+        self.assertEqual(sched._unreported_store_ids, [7])
+        with (
+            patch.object(
+                manager, "poll_finished_jobs", side_effect=RuntimeError("store down")
+            ),
+            self.assertLogs(raiden_connector.logger.name, "ERROR"),
+        ):
+            self.assertIsNone(sched.poll_and_complete_transfers(idle=False))
+        self.assertFalse(sched._scheduler_polls)
+
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_store_job_ids, [7])
+        self.assertEqual(sched._unreported_store_ids, [])
+        meta = self._build_meta(sched, self._stock_meta())
+        self.assertEqual(meta.finished_store_job_ids, [])
+
     def test_flush_cancels_fence_pending_store(self):
         store = FakeKVCacheStore()
         manager = make_manager(store)
