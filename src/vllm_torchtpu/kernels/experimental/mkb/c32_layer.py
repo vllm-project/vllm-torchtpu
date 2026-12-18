@@ -5,7 +5,8 @@ gridless parent pallas_call (grid=(1,)) per layer, per rank of the 8-rank TP mes
 Served composition replaced (mkb.c32_attn.served_attention_c32 + o_proj; ops/msa.py split branch):
   qk_norm_rope -> group gather of index q over the lane's 4 ranks -> fp4 write -> split_candidates (rotate + fold
   index q, small-class block scores, score-row gather, slot candidates) -> group all-to-all of the parts ->
-  rotate q -> fused DCP attention (OPT pair+rows+mt+rls+one+pv1+g32+ip+pes: lanes' lists merged in the body) -> o_proj.
+  rotate q -> fused DCP attention (OPT pair+rows+mt+rls+one+pv1+g32+ip+pes: lanes' lists merged in the body; unpaired
+  below FUSED_PAIR_MIN_TOKENS) -> o_proj.
 
 Stages in the parent (each the served kernel body through stage.run, except the rotations / fold / o_proj, which
 are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
@@ -15,7 +16,8 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
   4 gather.finish
   5 q rows               per lane slab: rotate_stage.rotate_rows (bf16 rounded), then the served K25 fold as a
                          one-hot matmul by the prologue's fold_src (exact), f32, zero pad rows
-  6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores
+  6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores;
+                         its prologue split around 4 / 5 (table runs before 4, first page groups between 4 and 5)
   7 row gather           scores[i] = out[col_rows[i]] for the H * T folded rows
   8 candidates           msa_dcp.decode_candidates_parts body (vrank of vdcp 8)
   9 a2a.start            group_parts(all-to-all) start of the [4, T, 32] parts
@@ -89,9 +91,10 @@ class C32Geom:
 
 # VMEM limit headroom over the declared scratch (Mosaic's internal scratch).
 VMEM_MARGIN = 6 << 20
-# The fused stage pairs its 8-row tiles ("pair") from this many rows. A 16-row step is one pair, which runs no faster
-# paired (bench: same fused stage time at T16), while the paired bodies are ~7k of the call's ~26k bundles, code the
-# program loads at every call (xprof overlay-wait at the call's start ~0.37 ns per bundle in the 60-layer program).
+# The fused stage pairs its 8-row tiles ("pair") from this many rows (every step below it runs unpaired). A 16-row step
+# is one pair, which runs no faster paired (bench: same fused stage time at T16), while the paired bodies are ~7k of
+# the call's ~26k bundles, code the program loads at every call (xprof overlay-wait at the call's start, ~0.37 ns per
+# bundle in the 60-layer program).
 FUSED_PAIR_MIN_TOKENS = 32
 
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
@@ -340,9 +343,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 return carry
             lax.fori_loop(0, nrows, row, 0)
             sc.close()  # the scopes opened in the region close in it
+        sc.close()
         need("idx")
         need("col")
-        sc.close()
         pl.run_scoped(idx_region, idx_out, *idx_scratch)
         if oproj_at == "idx":
             for c in pf:
