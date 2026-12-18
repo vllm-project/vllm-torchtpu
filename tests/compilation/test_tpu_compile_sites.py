@@ -424,6 +424,10 @@ DISPATCHED_DIRECTLY = [
         "_compiled_assemble_two_chunks_spec_and_rejected",
     ),
     ("runner.tpu_runner_async_output", "_compiled_assemble_prefill_bootstrap"),
+    (
+        "runner.tpu_runner_async_output",
+        "_carry_subtract_and_substitute_draft_token_ids_tpu",
+    ),
     ("runner.tpu_runner", "_compiled_assemble_spec_rejected_and_read_offsets"),
     (
         "runner.tpu_runner",
