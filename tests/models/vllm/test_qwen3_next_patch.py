@@ -1612,7 +1612,7 @@ def test_patched_sparse_moe_forward_takes_prenorm_outputs(monkeypatch):
 
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.zeros(1),
+        _fused_gate_gu_fp8_weight=torch.zeros(1),
         _fused_se_is_replicated=True,
         tp_size=1,
         experts=experts,
@@ -1652,7 +1652,7 @@ def test_patched_sparse_moe_forward_v2_owns_combine_no_double_all_reduce(monkeyp
     routed_experts = SimpleNamespace(quant_method=qm)
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.ones(1),
+        _fused_gate_gu_fp8_weight=torch.ones(1),
         _fused_se_is_replicated=False,
         replicate_shared_expert=False,
         is_sequence_parallel=False,
@@ -1716,7 +1716,7 @@ def test_patched_sparse_moe_forward_owning_kernels_without_fused_ep_flag(
     setattr(qm if on_quant_method else routed_experts, attr, object())
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.ones(1),
+        _fused_gate_gu_fp8_weight=torch.ones(1),
         _fused_se_is_replicated=False,
         replicate_shared_expert=False,
         is_sequence_parallel=False,
@@ -1762,7 +1762,7 @@ def test_patched_sparse_moe_forward_reduces_routed_and_shared_when_nothing_owns(
     routed_experts = SimpleNamespace(quant_method=SimpleNamespace())
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.ones(1),
+        _fused_gate_gu_fp8_weight=torch.ones(1),
         _fused_se_is_replicated=False,
         replicate_shared_expert=False,
         is_sequence_parallel=False,
@@ -2336,7 +2336,20 @@ def test_attn_moe_overlap_keeps_the_gate_and_experts_it_calls(
 
     if not overlap:
         assert layer_cls.forward is patched_decoder_layer_forward
-        assert moe._fused_gate_se_weight is not None
+        assert moe._fused_gate_gu_fp8_weight is not None
+        # The fused weight is registered once: no alias parameter, so
+        # state_dict holds each fused tensor under one key.
+        assert not hasattr(moe, "_fused_gate_se_weight")
+        fused = [k for k in moe.state_dict() if k.startswith("_fused_")]
+        assert sorted(fused) == sorted(
+            [
+                "_fused_gate_gu_fp8_weight",
+                "_fused_gate_gu_fp8_scale",
+                "_fused_se_gate_weight",
+                "_fused_se_down_fp8_weight",
+                "_fused_se_down_fp8_scale",
+            ]
+        )
         assert not hasattr(moe.gate, "weight")
         assert moe.experts._shared_experts is None
         return
@@ -2355,5 +2368,5 @@ def test_attn_moe_overlap_keeps_the_gate_and_experts_it_calls(
     assert out.shape == x.shape
     assert layer_cls.forward is qwen3_5_patch._overlap_forward
     assert qwen3_next.Qwen3NextDecoderLayer.forward is UPSTREAM_DECODER_LAYER_FORWARD
-    assert getattr(moe, "_fused_gate_se_weight", None) is None
+    assert getattr(moe, "_fused_gate_gu_fp8_weight", None) is None
     assert moe.experts._shared_experts is moe.shared_expert

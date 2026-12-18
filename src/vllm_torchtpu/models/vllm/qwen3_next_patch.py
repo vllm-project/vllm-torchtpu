@@ -707,7 +707,7 @@ def maybe_setup_fused_gate_se(moe: Any) -> bool:
     (`[I, 4096]` FP8), and folds `sigmoid(se_gate)` directly into `down_proj`'s
     per-token FP8 scale.
     """
-    if getattr(moe, "_fused_gate_se_weight", None) is not None:
+    if getattr(moe, "_fused_gate_gu_fp8_weight", None) is not None:
         return True
     if getattr(moe, "_fused_gate_se_checked", False):
         return False
@@ -816,14 +816,12 @@ def maybe_setup_fused_gate_se(moe: Any) -> bool:
         moe.register_parameter("_fused_se_gate_weight", p_w_seg)
         moe.register_parameter("_fused_se_down_fp8_weight", p_w_down)
         moe.register_parameter("_fused_se_down_fp8_scale", p_s_down)
-        moe._fused_gate_se_weight = p_w_gu
     else:
         moe._fused_gate_gu_fp8_weight = p_w_gu
         moe._fused_gate_gu_fp8_scale = p_s_gu
         moe._fused_se_gate_weight = p_w_seg
         moe._fused_se_down_fp8_weight = p_w_down
         moe._fused_se_down_fp8_scale = p_s_down
-        moe._fused_gate_se_weight = p_w_gu
 
     moe._fused_gate_se_is_fp8 = True
     moe._fused_gate_se_sizes = (n_gate, n_se_gu, n_se_gate)
@@ -906,7 +904,7 @@ def patched_sparse_moe_forward(
         and not torch.compiler.is_compiling()
     ):
         maybe_setup_fused_gate_se(self)
-    if getattr(self, "_fused_gate_se_weight", None) is None:
+    if getattr(self, "_fused_gate_gu_fp8_weight", None) is None:
         return UPSTREAM_SPARSE_MOE_FORWARD(
             self,
             hidden_states,
