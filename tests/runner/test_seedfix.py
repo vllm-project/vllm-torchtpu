@@ -80,9 +80,7 @@ def _compile_env_ignored() -> set[str]:
 
         return set(tpu_compiler._TPU_COMPILE_ENV_IGNORED)
     except ImportError:
-        path = (
-            Path(envs.__file__).resolve().parent / "compilation" / "tpu_compiler.py"
-        )
+        path = Path(envs.__file__).resolve().parent / "compilation" / "tpu_compiler.py"
         tree = ast.parse(path.read_text())
         for node in tree.body:
             if isinstance(node, ast.Assign):
@@ -209,16 +207,71 @@ def test_overlay_rows_and_targets_preserve_unseeded_bitwise(
         assert torch.equal(recover[sl], plan.pieces[batch_idx][2][:d])
 
 
-def test_overlay_fb_places_seeded_range_rows_in_stable_slots(monkeypatch):
-    monkeypatch.setenv(FLAG, "1")
-    vp_mod = NS(VP_KC=32)
+def _install_fake_vp_sampler(monkeypatch, kc: int = 32) -> None:
+    vp_mod = NS(VP_KC=kc)
     sample_pkg = NS(vp_sampler=vp_mod)
-    monkeypatch.setitem(
-        sys.modules, "vllm_torchtpu.layers.adapter.sample", sample_pkg
-    )
+    monkeypatch.setitem(sys.modules, "vllm_torchtpu.layers.adapter.sample", sample_pkg)
     monkeypatch.setitem(
         sys.modules, "vllm_torchtpu.layers.adapter.sample.vp_sampler", vp_mod
     )
+
+
+def test_overlay_verify_cand_draws(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    _install_fake_vp_sampler(monkeypatch, kc=8)
+    runner, sched = _make_runner(
+        [
+            ("u0", None, False),
+            ("s1", 601, False),
+            ("u2", None, False),
+            ("s3", 603, False),
+        ],
+        vocab=16,
+        k=3,
+        cand_width=8,
+    )
+    plan = sf.build_plan(runner, sched)
+    assert plan is not None
+    assert plan.cw == 8
+
+    expected = sf.draw_pieces(
+        torch.Generator(device="cpu").manual_seed(601), 16, 3, 8, torch.device("cpu")
+    )
+    assert plan.pieces[1][3] is not None
+    assert plan.pieces[1][4] is not None
+    assert torch.equal(plan.pieces[1][3], expected[3])
+    assert torch.equal(plan.pieces[1][4], expected[4])
+
+    base_gen = torch.Generator(device="cpu").manual_seed(11)
+    bonus_base = torch.rand((6, 8), dtype=torch.float32, generator=base_gen)
+    accept_base = torch.rand((12,), dtype=torch.float32, generator=base_gen)
+    recover_base = torch.rand((12, 8), dtype=torch.float32, generator=base_gen)
+
+    bonus = bonus_base.clone()
+    accept = accept_base.clone()
+    recover = recover_base.clone()
+    md = NS(draft_lengths_cpu=np.array([2, 3, 1, 2], dtype=np.int32))
+
+    sf.overlay_verify(runner, plan, bonus, accept, recover, 0, 4, md, cand=True)
+
+    for row in (0, 2, 4, 5):
+        assert torch.equal(bonus[row], bonus_base[row])
+    seeded_slots = {2, 3, 4, 6, 7}
+    for slot in range(12):
+        if slot not in seeded_slots:
+            assert torch.equal(accept[slot], accept_base[slot])
+            assert torch.equal(recover[slot], recover_base[slot])
+
+    for batch_idx, sl in ((1, slice(2, 5)), (3, slice(6, 8))):
+        d = sl.stop - sl.start
+        assert torch.equal(bonus[batch_idx], plan.pieces[batch_idx][3])
+        assert torch.equal(accept[sl], plan.pieces[batch_idx][1][:d])
+        assert torch.equal(recover[sl], plan.pieces[batch_idx][4][:d])
+
+
+def test_overlay_fb_places_seeded_range_rows_in_stable_slots(monkeypatch):
+    monkeypatch.setenv(FLAG, "1")
+    _install_fake_vp_sampler(monkeypatch, kc=32)
     # top_k=0 -> range row (outside [1, VP_KC]), top_k=20 -> in-range (< vocab).
     runner, sched = _make_runner(
         [("u0", None, False), ("s1", 701, False), ("u2", None, False)],
@@ -247,7 +300,8 @@ def test_overlay_fb_places_seeded_range_rows_in_stable_slots(monkeypatch):
 
 
 def test_warm_rows_and_warm_bucket_respect_flag(monkeypatch):
-    runner, _ = _make_runner([("s0", 11, False)], vocab=16, k=2)
+    _install_fake_vp_sampler(monkeypatch, kc=8)
+    runner, _ = _make_runner([("s0", 11, False)], vocab=16, k=2, cand_width=8)
     s0_state = runner.input_batch.generators[0].get_state().clone()
 
     monkeypatch.setenv(FLAG, "0")
@@ -258,8 +312,12 @@ def test_warm_rows_and_warm_bucket_respect_flag(monkeypatch):
     monkeypatch.setenv(FLAG, "1")
     sf.warm_rows(runner, 4, 16)
     sf.warm_bucket(runner, 8, 4, (2,))
+    assert "pieces" in runner._seedfix_warmed
     assert ("rows", 4, 16) in runner._seedfix_warmed
     assert ("tgt", 8, 16) in runner._seedfix_warmed
+    assert ("rows", 4, 8) in runner._seedfix_warmed
+    assert ("tgt", 8, 8) in runner._seedfix_warmed
+    assert ("fb", 2, 16) in runner._seedfix_warmed
     # Serving generator is untouched by warmup.
     assert torch.equal(runner.input_batch.generators[0].get_state(), s0_state)
 
@@ -347,16 +405,12 @@ def test_precompile_rejection_sampler_vps_cand_draws(monkeypatch, flag_val):
     import functools
 
     from vllm_torchtpu.runner import tpu_runner as tr
+    from vllm_torchtpu.runner import vps_wiring
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 
     monkeypatch.setenv(FLAG, flag_val)
     monkeypatch.setattr(tr, "synchronize_tensors", lambda *_: None)
-    warmed: list[tuple] = []
-    monkeypatch.setattr(
-        sf,
-        "warm_bucket",
-        lambda _runner, nt, nr, fb: warmed.append((nt, nr, tuple(fb))),
-    )
+    _install_fake_vp_sampler(monkeypatch, kc=8)
 
     class _FakeRejectionSampler:
         synthetic_mode = False
@@ -391,8 +445,18 @@ def test_precompile_rejection_sampler_vps_cand_draws(monkeypatch, flag_val):
         TPUModelRunner._spec_verify_bucket_reachable, runner
     )
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    assert warmed
     if flag_val == "1":
-        assert all(len(fb) > 0 for _, _, fb in warmed)
+        warmed = runner._seedfix_warmed
+        assert "pieces" in warmed
+        assert ("rows", 4, 16) in warmed
+        assert ("tgt", 8, 16) in warmed
+        assert ("rows", 4, 8) in warmed
+        assert ("tgt", 8, 8) in warmed
+        fb_variants = [
+            f for f in vps_wiring.fallback_variants(runner._vps_fb_max) if f > 0
+        ]
+        assert fb_variants
+        for f in fb_variants:
+            assert ("fb", f, 16) in warmed
     else:
-        assert all(fb == () for _, _, fb in warmed)
+        assert "_seedfix_warmed" not in runner.__dict__

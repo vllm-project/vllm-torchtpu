@@ -162,8 +162,8 @@ def draw_pieces(
 
 
 def _cand_width(runner: Any) -> int:
-    vh = getattr(runner, "_vps_head", None)
-    if vh is None or not getattr(runner, "_vps_cand_draws", False):
+    vh = runner._vps_head
+    if vh is None or not runner._vps_cand_draws:
         return 0
     from vllm_torchtpu.layers.adapter.sample import vp_sampler
 
@@ -171,7 +171,7 @@ def _cand_width(runner: Any) -> int:
 
 
 def _num_spec(runner: Any) -> int:
-    sc = getattr(runner, "speculative_config", None)
+    sc = runner.speculative_config
     return int(sc.num_speculative_tokens) if sc is not None else 0
 
 
