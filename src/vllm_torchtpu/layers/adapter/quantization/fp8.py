@@ -82,6 +82,9 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
+from vllm_torchtpu.kernels.v6e_lm_head_grammar_kernel import (
+    matmul_lm_head_kmaj_torch,
+)
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_op,
@@ -93,7 +96,9 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
 )
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
+    PREQUANT_SLOT_ATTR,
     WEIGHT_FLIPPED_ATTR,
+    get_prequantized_matmul_op,
     quantized_matmul,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
@@ -1422,16 +1427,9 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             else envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
         )
 
-        if quant_config.is_checkpoint_fp8_serialized:
-            self._linear_quant_config = _get_linear_quant_config(self.linear_config)
-        else:
-            # Load-time quantization has its own fixed per-channel contract.
-            self._linear_quant_config = (
-                "float8_e4m3fn",
-                torch.float8_e4m3fn,
-                None,
-                False,
-            )
+        # Honor REQUANTIZE_WEIGHT_DTYPE (e.g. int8 on v6e) for load-time
+        # quantization too.
+        self._linear_quant_config = _get_linear_quant_config(self.linear_config)
 
     def create_weights(
         self,
@@ -1550,6 +1548,68 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 ):
                     param.weight_loader = layer.weight_loader
         else:
+            if envs.TPU_STREAMING_INT8_LOAD and not isinstance(
+                layer, VocabParallelEmbedding
+            ):
+                from vllm.distributed import (
+                    get_tensor_model_parallel_rank,
+                    get_tensor_model_parallel_world_size,
+                )
+
+                from vllm_torchtpu.layers.adapter.quantization.streaming_int8_loader import (  # noqa: E501
+                    StreamingQuantWeightParameter,
+                    make_replicated_streaming_loader,
+                )
+
+                n_out_part = sum(output_partition_sizes)
+                linear_quant_config = getattr(self, "_linear_quant_config", None)
+                if linear_quant_config is None:
+                    linear_quant_config = _get_linear_quant_config(self.linear_config)
+                (
+                    desired_quant_dtype,
+                    requant_dtype,
+                    requant_block_size,
+                    blockwise_kernel,
+                ) = linear_quant_config
+                target_device = torch.empty((), dtype=params_dtype).device
+                attrs = dict(extra_weight_attrs)
+                weight_loader = attrs.pop(
+                    "weight_loader", getattr(layer, "weight_loader", None)
+                )
+                input_dim = attrs.pop("input_dim", 1)
+                output_dim = attrs.pop("output_dim", 0)
+                tp_rank = getattr(layer, "tp_rank", None)
+                if tp_rank is None:
+                    tp_rank = get_tensor_model_parallel_rank()
+                tp_size = getattr(layer, "tp_size", None)
+                if tp_size is None:
+                    tp_size = get_tensor_model_parallel_world_size()
+                weight = StreamingQuantWeightParameter(
+                    data=torch.empty(
+                        n_out_part,
+                        input_size_per_partition,
+                        dtype=params_dtype,
+                        device="meta",
+                    ),
+                    layer=layer,
+                    requant_dtype=requant_dtype,
+                    requant_dtype_name=desired_quant_dtype,
+                    requant_block_size=requant_block_size,
+                    blockwise_kernel=blockwise_kernel,
+                    target_device=target_device,
+                    tp_rank=int(tp_rank),
+                    tp_size=int(tp_size),
+                    input_dim=input_dim,
+                    output_dim=output_dim,
+                    weight_loader=weight_loader,
+                )
+                if not hasattr(layer, "weight_loader_v2"):
+                    weight.weight_loader = make_replicated_streaming_loader(weight)
+                if attrs:
+                    set_weight_attrs(weight, attrs)
+                layer.register_parameter("weight", weight)
+                return
+
             from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
             UnquantizedLinearMethod().create_weights(
@@ -1565,6 +1625,13 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Convert dense linear checkpoint weights to runtime FP8."""
         layer = cast("TpuLinear", layer)
+        if getattr(layer, "_already_called_process_weights_after_loading", False):
+            return
+        if hasattr(layer, "weight") and hasattr(
+            layer.weight, "flush_dummy_if_unloaded"
+        ):
+            layer.weight.flush_dummy_if_unloaded()
+            return
         if self.online_fp8:
             if layer._tpu_online_fp8_processed:
                 return
@@ -1652,14 +1719,16 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         weight = fresh_buffer(weight)
         weight_scale = fresh_buffer(weight_scale)
 
-        replace_parameter(
-            layer, "weight", torch.nn.Parameter(weight, requires_grad=False)
-        )
+        # Rebind rather than replace_parameter so the BF16 buffer is freed.
+        layer.weight.data = weight
         if not keep_vllm_layout:
             setattr(layer, WEIGHT_FLIPPED_ATTR, True)
         if hasattr(layer, "weight_scale_inv"):
             delattr(layer, "weight_scale_inv")
-        replace_parameter(layer, "weight_scale", weight_scale)
+        if self.quant_config.is_checkpoint_fp8_serialized:
+            layer.weight_scale.data = weight_scale
+        else:
+            replace_parameter(layer, "weight_scale", weight_scale)
         # Derive weight_block_size explicitly from weight_scale layout when
         # requant_block_size is unspecified.
         # Setting (1, weight.shape[1]) vs (weight.shape[0], 1) guarantees downstream
@@ -1684,6 +1753,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
 
         if self.online_fp8:
             layer._tpu_online_fp8_processed = True
+        layer._already_called_process_weights_after_loading = True
 
         scale_desc = (
             "per-channel" if requant_block_size is None else str(requant_block_size)
@@ -1700,24 +1770,48 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
     ) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
-        weight = layer.weight
-        if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
-            # Stored [n_out, n_in] for a raw consumer; `quantized_matmul`
-            # takes the canonical (k, n), so flip the view for the contraction.
-            weight = weight.transpose(0, 1)
         if isinstance(layer, VocabParallelEmbedding):
             # Prevent the quantization of activations to FP8 (W8A16).
-            out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
+            if getattr(layer, "_pallas_lm_head_single_copy", False):
+                out = matmul_lm_head_kmaj_torch(
+                    x,
+                    layer._pallas_lm_head_w_i8_kmaj,
+                    int(layer.num_embeddings_per_partition),
+                ) * layer.weight_scale.to(x.dtype)
+            else:
+                weight = layer.weight
+                if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+                    weight = weight.transpose(0, 1)
+                out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(
+                    x.dtype
+                )
         else:
-            fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
-            if fence is not None:
-                x = fence(x)
-            out = quantized_matmul(
-                x,
-                weight,
-                layer.weight_scale,
-                w8a16_max_rows=self.w8a16_max_rows,
-            )
+            weight = layer.weight
+            if getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False):
+                # Stored [n_out, n_in] for a raw consumer; `quantized_matmul`
+                # takes the canonical (k, n), so flip the view for the contraction.
+                weight = weight.transpose(0, 1)
+            slot = getattr(layer, PREQUANT_SLOT_ATTR, None)
+            if slot is not None and slot.value is not None:
+                x_q, x_s = slot.value
+                slot.value = None
+                out_2d = get_prequantized_matmul_op()(
+                    x_q.reshape(-1, x_q.shape[-1]),
+                    x_s.reshape(-1, 1),
+                    weight,
+                    layer.weight_scale,
+                )
+                out = out_2d.reshape(*x_q.shape[:-1], out_2d.shape[-1])
+            else:
+                fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
+                if fence is not None:
+                    x = fence(x)
+                out = quantized_matmul(
+                    x,
+                    weight,
+                    layer.weight_scale,
+                    w8a16_max_rows=self.w8a16_max_rows,
+                )
         if bias is not None:
             out = out + bias
         return out
@@ -1770,7 +1864,10 @@ def tag_attn_out_relayout_projections(model: torch.nn.Module) -> int:
         if (
             not isinstance(o_proj.quant_method, VllmFp8LinearMethodTPU)
             or not isinstance(o_proj.weight, torch.Tensor)
-            or not o_proj.weight.dtype.is_floating_point
+            or not (
+                o_proj.weight.dtype.is_floating_point
+                or o_proj.weight.dtype == torch.int8
+            )
         ):
             continue
         if get_chip_version() not in _FENCED_ATTN_OUT_CHIPS:

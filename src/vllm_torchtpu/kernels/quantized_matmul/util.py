@@ -301,18 +301,17 @@ def get_max_min(target_dtype):
 
 
 def quantize_block(data, axis, target_dtype):
-    """Calculates scale and quantizes a block of data."""
-    abs_max = jnp.max(
-        jnp.abs(data),
-        axis=axis,
-        keepdims=True,
-    )
+    """Calculates scale and quantizes a block of data (FP32 scale + reciprocal mul)."""
+    abs_max = jnp.max(jnp.abs(data), axis=axis, keepdims=True).astype(jnp.float32)
     dtype_max, dtype_min = get_max_min(target_dtype)
-    scale = abs_max / dtype_max
-    scale = jnp.where(scale == 0, 1.0, scale)
+    dtype_max_f = jnp.asarray(dtype_max, dtype=jnp.float32)
+    zero_mask = abs_max == 0
+    scale = jnp.where(zero_mask, 1.0, abs_max / dtype_max_f)
+    scale_inv = jnp.where(zero_mask, 0.0, dtype_max_f / abs_max)
+    scaled = data.astype(jnp.float32) * scale_inv
 
     if jnp.issubdtype(target_dtype, jnp.floating):
-        data_q = (data / scale).clip(dtype_min, dtype_max).astype(target_dtype)
+        data_q = scaled.clip(dtype_min, dtype_max).astype(target_dtype)
     else:
-        data_q = jnp.round(data / scale).astype(target_dtype)
+        data_q = jnp.round(scaled).clip(-dtype_max_f, dtype_max_f).astype(target_dtype)
     return data_q, scale
