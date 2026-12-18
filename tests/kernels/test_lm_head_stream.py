@@ -96,3 +96,21 @@ def test_block_fits_budget():
     assert kernel.block_v(320, 6144, budget) == 1792
     assert not kernel.tile_fits(384, 6144, 1792, budget)
     assert kernel.tile_fits(512, 6144, 896, budget)
+    # Its merged call at 512 verify rows: 512 target + 64 bonus rows.
+    assert kernel.tile_fits(576, 6144, 896, budget)
+
+
+def test_a_held_call_is_bounded_by_vmem_only():
+    """`StreamLMHeadMethod.fits` (a call held to another call's tile) admits
+    rows past `kernel.MAX_ROWS` while their buffers fit; `block` does not."""
+    import torch
+
+    from vllm_torchtpu.layers.adapter.lm_head_stream import StreamLMHeadMethod
+
+    method = StreamLMHeadMethod(64 * (1 << 20) - kernel.VMEM_HEADROOM)
+    x = torch.empty(0, 6144, dtype=torch.bfloat16)
+    w = torch.empty(25008, 6144, dtype=torch.bfloat16)
+    assert method.block(576, x, w) is None
+    assert method.fits(576, x, w, 896, 576)
+    assert not method.fits(576, x, w, 1792, 576)
+    assert not method.fits(576, x.float(), w, 896, 576)
