@@ -237,6 +237,33 @@ def test_sampled_spec_warmups_set_top_k_for_the_packed_candidates(
     )
 
 
+@pytest.mark.parametrize(
+    ("key", "section", "top_k"),
+    [(None, True, 32), (None, False, 0), (False, True, 0), (True, False, 32)],
+    ids=["unset-section_on", "unset-section_off", "off-section_on", "on-section_off"],
+)
+def test_sampled_spec_warmup_top_k_follows_the_section_when_the_key_is_unset(
+    monkeypatch, key, section, top_k
+):
+    """With TPU_GREEDY_TOP_TOKENS unset, the tpu_draft_path section's
+    greedy_top_tokens decides whether the sampled spec-decode warm-ups set
+    top_k = 32, as it decides the serving gate (`_topk_candidates_this_step`);
+    a key that is set wins."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", key)
+    monkeypatch.setattr(tpu_runner.envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+    monkeypatch.setattr(
+        greedy_top_tokens, "topk_candidates_supported", lambda owner: True
+    )
+    runner = SimpleNamespace(
+        _greedy_head_owner=object(),
+        _draft_path_greedy_top_tokens=section,
+        _distributed_sampling_owner=None,
+    )
+    assert TPUModelRunner._spec_warmup_top_k(runner) == top_k
+
+
 def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     """Each warmup decode step verifies the K drafts the step before proposed,
     also when a dynamic speculative decoding schedule cuts host drafts."""
