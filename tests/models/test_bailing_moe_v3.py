@@ -418,22 +418,33 @@ def test_warmup_does_not_invoke_kda(make_layer, metadata, monkeypatch, missing, 
 
 
 @pytest.mark.parametrize(
-    "pooled,streaming", [(True, True), (True, False), (False, False)]
+    "pooled,streaming,error,message",
+    [
+        (True, True, NotImplementedError, "PCP streaming"),
+        (True, False, RuntimeError, "mamba_state_indices"),
+        (
+            False,
+            False,
+            NotImplementedError,
+            "a KV connector without the unified KV pool",
+        ),
+    ],
 )
-def test_forward_rejects_invalid_metadata(make_layer, metadata, pooled, streaming):
+def test_forward_rejects_invalid_metadata(
+    make_layer, metadata, pooled, streaming, error, message
+):
     layer = make_layer(pooled=pooled)
     if streaming:
         metadata.use_pcp_streaming = True
-        error, message = NotImplementedError, "PCP streaming"
     else:
         metadata.mamba_state_indices = None
-        error, message = RuntimeError, "mamba_state_indices"
-    with pytest.raises(error, match=message):
+    with pytest.raises(error, match=message) as exc_info:
         layer(
             torch.ones(2, 10, dtype=torch.bfloat16),
             torch.arange(2),
             torch.empty(2, 10, dtype=torch.bfloat16),
         )
+    assert exc_info.type is error
     layer._tpu_kda_op.assert_not_called()
     layer._tpu_pooled_kda_op.assert_not_called()
 

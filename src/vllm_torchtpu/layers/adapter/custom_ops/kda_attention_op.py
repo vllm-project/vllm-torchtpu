@@ -145,6 +145,12 @@ def run_kda_attention(
         )
     state_indices = metadata.mamba_state_indices
     if state_indices is None:
+        if not pooled:
+            raise NotImplementedError(
+                "KDA does not support a KV connector without the unified KV pool "
+                "when the connector uses the uniform Mamba layout. "
+                "Set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=1."
+            )
         raise RuntimeError("KDA requires mamba_state_indices in the attention metadata")
 
     # Donated state follows the four projections in both custom-op signatures.
