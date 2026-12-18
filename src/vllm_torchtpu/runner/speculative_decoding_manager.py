@@ -131,6 +131,9 @@ class SpecDecodeMetadata:
     # logits; the chunk's logits are then this rank's block of the target
     # rows (`compute_verify_logit_rows`).
     split_bonus_logits: torch.Tensor | None = None
+    # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL: the top-p kernel samples
+    # the chunk's target block (no request sets top-k).
+    split_topp_kernel: bool = False
     # TPU_SPEC_VERIFY_COARSE_PAD: the row count the token buckets pad this
     # chunk's verify rows to (padded_logits_length is the coarse one). Eager
     # uniforms over the verify rows are drawn at this length and zero-padded,

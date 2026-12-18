@@ -705,6 +705,7 @@ def _random_rejection_sample_with_segment_impl(
     row_split_rank: torch.Tensor | None = None,
     row_split_tp: int = 1,
     target_rows_split: bool = False,
+    topp_kernel: bool = False,
 ) -> torch.Tensor:
     """Vectorized non-greedy speculative decoding validation in Torch.
 
@@ -715,7 +716,8 @@ def _random_rejection_sample_with_segment_impl(
     Both are exact for the target distribution p.
 
     ``target_rows_split``: ``target_logits`` holds only block
-    ``row_split_rank`` of the verify rows (`random_rejection_sample_keyed_rows`).
+    ``row_split_rank`` of the verify rows (`random_rejection_sample_keyed_rows`);
+    ``topp_kernel``: their words from the top-p kernel (`_verify_rows_block`).
     """
     assert not target_rows_split or (row_split_rank is not None and draft_probs is None)
     total_tokens = draft_token_ids.shape[0]
@@ -755,6 +757,7 @@ def _random_rejection_sample_with_segment_impl(
             apply_topk_topp,
             apply_top_k,
             target_rows_split,
+            topp_kernel,
         )
     if synthetic_mode:
         # The schedule alone decides acceptance.
@@ -988,6 +991,7 @@ def _split_verify_rows(
     apply_topk_topp: bool,
     apply_top_k: bool,
     target_rows_split: bool = False,
+    topp_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Per verify row ``[rows]``: the target argmax (int32), the recovered
     token (int32) and the target probability of the row's draft (f32), with
@@ -1015,6 +1019,7 @@ def _split_verify_rows(
         apply_topk_topp,
         apply_top_k,
         target_rows_split,
+        topp_kernel,
     )
     gathered = tp_all_gather(words, dim=0)  # [rows, 3], rows in rank order
     return (
@@ -1037,11 +1042,13 @@ def _verify_rows_block(
     apply_topk_topp: bool,
     apply_top_k: bool,
     target_rows_split: bool = False,
+    topp_kernel: bool = False,
 ) -> torch.Tensor:
     """int32 ``[rows / tp, 3]``: block ``rank``'s per-row (argmax, recovered
     token, draft probability bits), the rank-local half of
     `_split_verify_rows`. ``target_rows_split``: ``target_logits`` is
-    already that block."""
+    already that block. ``topp_kernel``: the top-p kernel computes the words
+    (`top_p_sample.verify_rows`; keyed, no top-k)."""
     per_rank = draft_token_ids.shape[0] // tp
     logits = (
         target_logits
@@ -1057,6 +1064,12 @@ def _verify_rows_block(
         if recover_u.ndim > 1
         else _rank_rows(recover_u, rank, per_rank)
     )
+    if topp_kernel:
+        assert _is_keys(recover_u)
+        assert topk_candidates == 0 and not (apply_topk_topp and apply_top_k)
+        return top_p_sample.verify_rows(
+            logits, draft, temps, row_top_p if apply_topk_topp else None, u
+        )
     argmax = torch.argmax(logits, dim=-1).to(torch.int32)
     probs = _target_probs(
         logits, temps, row_top_k, row_top_p, topk_candidates, apply_topk_topp,
@@ -1944,13 +1957,16 @@ def _random_rejection_sample_keyed_rows_impl(
     apply_top_k: bool,
     row_split_rank: torch.Tensor,
     row_split_tp: int,
+    topp_kernel: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`random_rejection_sample_keyed` with its row split on logits the LM
     head already split by rows (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD):
     ``target_rows`` is block ``row_split_rank`` of the verify rows and
     ``bonus_rows`` that block of the bonus rows. The bonus rows are sampled
     on their block too and their tokens all-gathered. Every key is per global
-    row, so the tokens equal the unsplit keyed verify's."""
+    row, so the tokens equal the unsplit keyed verify's. ``topp_kernel``
+    (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL): the top-p kernel computes
+    the target block's verify words."""
     from vllm_torchtpu.distributed.pallas_all_reduce import tp_all_gather
 
     per_rank = bonus_rows.shape[0]
@@ -1993,6 +2009,7 @@ def _random_rejection_sample_keyed_rows_impl(
         row_split_rank,
         row_split_tp,
         target_rows_split=True,
+        topp_kernel=topp_kernel,
     )
     return out, rng_counter + 1
 

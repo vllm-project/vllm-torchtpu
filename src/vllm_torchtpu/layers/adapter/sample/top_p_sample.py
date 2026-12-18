@@ -64,6 +64,30 @@ def _get_skip_pad_op():
     return op
 
 
+def _get_verify_op():
+    """`top_p_rows` returning the verify words
+    (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL)."""
+    key = ("verify",)
+    op = _variant_ops.get(key)
+    if op is None:
+        import functools
+
+        from torch_tpu._internal import pallas
+
+        op = pallas.jax_op(
+            "pallas::top_p_rows_verify",
+            functools.partial(kernel.top_p_rows, verify=True),
+        )
+        op.register_fake(_fake)
+        _variant_ops[key] = op
+    return op
+
+
+def arm_verify() -> None:
+    """Register `verify_rows`' op eagerly, before any sampler graph traces."""
+    _get_verify_op()
+
+
 def _get_shards_op(row_width: int, vocab: int):
     """`top_p_rows_shards` for one head geometry (TPU_SAMPLER_SHARD_LAYOUT)."""
     key = ("shards", row_width, vocab)
@@ -178,3 +202,31 @@ def recover_shards(
     params = torch.stack([temperatures, top_p])
     draft = draft_token_ids.to(torch.int32).view(rows)
     return op(logits, recover_u, params, draft)[:rows, 0]
+
+
+def verify_rows(
+    logits: torch.Tensor,
+    draft_token_ids: torch.Tensor,
+    temperatures: torch.Tensor,
+    top_p: torch.Tensor | None,
+    keys: torch.Tensor,
+) -> torch.Tensor:
+    """int32 ``[rows, 3]``: per row of ``logits [rows, vocab]`` (vocab a
+    multiple of 128) the verify words of `rejection_sampler._verify_rows_block`
+    (target argmax, recovered token, the bits of the draft's top-p
+    probability) without top-k (``top_p`` None: no top-p), 8 rows per call.
+    ``keys``: int32 ``[rows]`` stream keys. The sums run in another order
+    than XLA's: same ids up to float32 rounding at a boundary."""
+    op = _get_verify_op()
+    rows, vocab = logits.shape
+    logits = logits.view(rows, vocab // 128, 128)
+    temperatures = temperatures.float().view(rows)
+    top_p = torch.ones_like(temperatures) if top_p is None else top_p.float().view(rows)
+    draft = draft_token_ids.to(torch.int32).view(rows)
+    words = []
+    for lo in range(0, rows, kernel.ROWS):
+        hi = min(lo + kernel.ROWS, rows)
+        params = torch.stack([temperatures[lo:hi], top_p[lo:hi]])
+        out = op(logits[lo:hi], keys[lo:hi], params, draft[lo:hi])
+        words.append(out[: hi - lo, :3])
+    return words[0] if len(words) == 1 else torch.cat(words)

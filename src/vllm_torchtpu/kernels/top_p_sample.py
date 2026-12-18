@@ -83,8 +83,13 @@ def _full(x: jax.Array, op) -> jax.Array:
     return op(op(x, axis=first, keepdims=True), axis=1 - first, keepdims=True)
 
 
-def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed):
-    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab."""
+def _slab_token(
+    r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keyed, verify=False
+):
+    """Row ``r``'s token ``[1, 1]``: the row is a dense ``[G, W]`` slab.
+    ``verify``: its verify words instead, (argmax, token, the bits of the
+    draft's top-p probability), the draft clamped at 0 as
+    `rejection_sampler` gathers it."""
     temperature, top_p, draft = params_ref[0, r], params_ref[1, r], draft_ref[r]
     x = logits_ref[r].astype(jnp.float32)
     if valid is not None:
@@ -113,7 +118,12 @@ def _slab_token(r, params_ref, draft_ref, logits_ref, u_ref, *, ids, valid, keye
         score = jnp.where(valid, score, 0.0)  # whatever the padding's u
     token = _full(jnp.where(score == _full(score, jnp.max), ids, _BIG), jnp.min)
     sampled = (temperature != 0.0) & (_full(q, jnp.max) > 0.0)
-    return jnp.where(sampled, token, argmax)
+    token = jnp.where(sampled, token, argmax)
+    if not verify:
+        return token
+    kept_draft = _full(jnp.where(ids == jnp.maximum(draft, 0), kept, 0.0), jnp.sum)
+    draft_p = lax.bitcast_convert_type(kept_draft / _full(kept, jnp.sum), jnp.int32)
+    return argmax, token, draft_p
 
 
 def _kernel(
@@ -129,9 +139,11 @@ def _kernel(
     vocab,
     keyed,
     skip_pad=False,
+    verify=False,
 ):
     """``u_ref``: the uniforms ``[rows, G, W]`` in VMEM, or with ``keyed``
     each row's stream key in SMEM (`uniform_from_key` of the vocab ids).
+    ``verify``: row r's lanes 0-2 hold its verify words (`_slab_token`).
 
     With ``skip_pad`` (TPU_SAMPLER_TOP_P_SKIP_PAD) a row whose top_p is
     `PAD_TOP_P` runs nothing and keeps token 0; the other rows run the very
@@ -154,6 +166,7 @@ def _kernel(
         ids=ids,
         valid=valid,
         keyed=keyed,
+        verify=verify,
     )
     if skip_pad:
         out_ref[...] = jnp.zeros((ROWS, 128), jnp.int32)
@@ -165,9 +178,13 @@ def _kernel(
 
         return
     sublane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 0)
+    lane = lax.broadcasted_iota(jnp.int32, (ROWS, 128), 1)
     out = jnp.zeros((ROWS, 128), jnp.int32)
     for r in range(rows):
         result = token(r)
+        if verify:
+            argmax, tok, draft_p = result
+            result = jnp.where(lane == 0, argmax, jnp.where(lane == 1, tok, draft_p))
         out = jnp.where(sublane == r, jnp.broadcast_to(result, (ROWS, 128)), out)
     out_ref[...] = out
 
@@ -185,6 +202,7 @@ def top_p_rows(
     row_width: int | None = None,
     vocab: int | None = None,
     skip_pad: bool = False,
+    verify: bool = False,
 ) -> jax.Array:
     """Token per row of ``logits`` ``[rows, G, W]`` (rows <= 8, W a multiple
     of 128), sampling with uniforms ``recover_u`` f32 ``[rows, G, W]``, or
@@ -197,8 +215,11 @@ def top_p_rows(
     ``[2, rows]``: temperature (0: greedy) and top_p (>= 1: no top-p;
     `PAD_TOP_P` with ``skip_pad``: a padding row, not computed, token 0);
     ``draft`` int32 ``[rows]``: the rejected draft to exclude (-1: none).
-    Returns int32 ``[8, 128]``, row r's token in sublane r."""
+    Returns int32 ``[8, 128]``, row r's token in sublane r (``verify``:
+    its lanes 0-2 are the verify words, `_slab_token`)."""
     rows, groups, lanes = logits.shape
+    if verify and skip_pad:
+        raise ValueError("top_p_rows: verify words take no skip_pad")
     if lanes % 128 or not supports(rows, groups * lanes):
         raise ValueError(f"top_p_rows does not take logits {logits.shape}")
     width = lanes if row_width is None else row_width
@@ -214,6 +235,7 @@ def top_p_rows(
             vocab=groups * width if vocab is None else vocab,
             keyed=keyed,
             skip_pad=skip_pad,
+            verify=verify,
         ),
         in_specs=[smem, smem, vmem, smem if keyed else vmem],
         out_specs=vmem,

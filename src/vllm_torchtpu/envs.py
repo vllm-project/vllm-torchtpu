@@ -271,6 +271,7 @@ if TYPE_CHECKING:
     TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS: int = 0
     TPU_SPEC_VERIFY_ROW_SPLIT_SLICE: bool = False
     TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: bool = True
+    TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL: bool = False
     TPU_SPEC_SUBST_EXTRACT_FUSION: bool = False
     TPU_SPEC_DRAFT_EXTRACT_FIXED_SHAPE: bool = False
     TPU_HOST_STAGE_TIMING_HOST_ONLY: bool = False
@@ -2309,6 +2310,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the bonus rows are sampled split too. Same tokens.
     "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=True
+    ),
+    # With TPU_SPEC_VERIFY_ROW_SPLIT_HEAD, when no request sets top-k: the
+    # dense-row top-p Pallas kernel computes each rank's verify rows (argmax,
+    # recovered token, draft probability), 8 rows per call with each row a
+    # dense slab in VMEM, instead of XLA's ~35 HBM passes over f32 [rows,
+    # vocab] (43 us per 8 rows of a 200064 vocab vs ~0.8 ms for 64 rows). The
+    # per-row sums run in another order: probabilities equal to float32
+    # rounding, a token can differ at a top-p boundary. Needs an accuracy
+    # check.
+    "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL": env_bool(
+        "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL", default=False
     ),
     # Async spec, steady decode: when the next step's input_ids are the first
     # rows of the parked substitution source (fast token substitution's

@@ -581,3 +581,45 @@ def test_onehot_row_params_keeps_placeholders(monkeypatch, buckets):
         monkeypatch=monkeypatch,
         num_tokens=buckets,
     )
+
+
+@pytest.mark.parametrize("rows,seed", [(8, 0), (5, 1), (8, 2)])
+def test_dense_kernel_verify_words_match_xla(rows, seed):
+    """``verify=True`` (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL): each
+    row's (argmax, recovered token, draft probability) against the XLA verify
+    words (`_verify_rows_block`, top-p only) on the same keys. The sums run
+    in another order: same ids here, probabilities equal to float32
+    rounding."""
+    logits, drafts, temps, top_p, keys = _rows(rows, seed=seed, vocab=2048)
+    want = rs._verify_rows_block(
+        logits,
+        drafts,
+        temps.view(-1, 1).bfloat16(),
+        torch.zeros(rows, 1, dtype=torch.int32),
+        top_p.view(-1, 1),
+        keys,
+        torch.tensor([0], dtype=torch.int32),
+        1,
+        0,
+        True,
+        False,
+    )
+    params = np.stack([temps.bfloat16().float().numpy(), top_p.numpy()])
+    out = kernel.top_p_rows(
+        jnp.asarray(logits.float().numpy().reshape(rows, 16, 128)).astype(jnp.bfloat16),
+        jnp.asarray(keys.numpy()),
+        jnp.asarray(params.astype(np.float32)),
+        jnp.asarray(drafts.numpy().astype(np.int32)),
+        interpret=True,
+        verify=True,
+    )
+    got = torch.from_numpy(np.asarray(out)[:rows, :3].copy())
+    assert torch.equal(got[:, 0], want[:, 0])  # argmax
+    assert torch.equal(got[:, 1], want[:, 1])  # recovered token
+    sampled = temps != 0  # a greedy row's probability is never read
+    torch.testing.assert_close(
+        got[sampled, 2].view(torch.float32),
+        want[sampled, 2].view(torch.float32),
+        rtol=1e-5,
+        atol=1e-7,
+    )

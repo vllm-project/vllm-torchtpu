@@ -1402,6 +1402,8 @@ class TPUModelRunner(GPUModelRunner):
         # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD is armed (`_verify_head_split_enabled`);
         # set at load.
         self._verify_head_split = False
+        # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL is armed; set at load.
+        self._verify_head_topp = False
         # Whether the model returns the final hidden states of some steps
         # row-sharded over TP (`_shard_final_hidden_states`); set at load.
         self._final_rows_sharded = False
@@ -5449,6 +5451,25 @@ class TPUModelRunner(GPUModelRunner):
             )
         return enabled
 
+    def _verify_head_topp_enabled(self) -> bool:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL: the split verify's
+        target rows can be sampled by the dense-row top-p kernel (a vocab of
+        whole 128-lane rows); registers its op."""
+        if not (
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL
+            and self._verify_head_split
+            and self.vocab_size % 128 == 0
+        ):
+            return False
+        from vllm_torchtpu.layers.adapter.sample import top_p_sample
+
+        top_p_sample.arm_verify()
+        logger.info(
+            "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD_TOPP_KERNEL=1: the split verify rows "
+            "are sampled by the top-p kernel when no request sets top-k."
+        )
+        return True
+
     def _verify_head_split_this_step(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step's non-greedy verify chunks may take
         `compute_verify_logit_rows`: the keyed verify samples them and nothing
@@ -5510,6 +5531,7 @@ class TPUModelRunner(GPUModelRunner):
             row_shards,
         )
         md.split_bonus_logits = bonus
+        md.split_topp_kernel = self._verify_head_topp and self.input_batch.no_top_k
         return target
 
     def _synthetic_verify_logits(
@@ -6125,6 +6147,7 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_applies_topk_topp(),
             self._sampler_applies_top_k(),
             *self.rejection_sampler.verify_row_split,
+            md.split_topp_kernel,
         )
         return out
 
@@ -6896,6 +6919,7 @@ class TPUModelRunner(GPUModelRunner):
         if self.rejection_sampler is not None:
             self.rejection_sampler.verify_row_split = self._verify_row_split()
         self._verify_head_split = self._verify_head_split_enabled()
+        self._verify_head_topp = self._verify_head_topp_enabled()
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -8579,10 +8603,17 @@ class TPUModelRunner(GPUModelRunner):
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
         counter = torch.zeros((), dtype=torch.int32).to(self.device)
-        variants = [(0, True, True), (0, False, True), (0, True, False)]
+        variants = [
+            (0, True, True, False),
+            (0, False, True, False),
+            (0, True, False, False),
+        ]
         if blocks := self._topk_candidate_blocks():
-            variants.append((blocks, True, True))
-        for topk_candidates, apply_topk_topp, apply_top_k in variants:
+            variants.append((blocks, True, True, False))
+        if self._verify_head_topp:
+            # The top-p kernel's steps: no request sets top-k.
+            variants += [(0, True, False, True), (0, False, True, True)]
+        for topk_candidates, apply_topk_topp, apply_top_k, topp_kernel in variants:
             out, _ = random_rejection_sample_keyed_rows(
                 draft_token_ids,
                 target,
@@ -8601,6 +8632,7 @@ class TPUModelRunner(GPUModelRunner):
                 apply_topk_topp,
                 apply_top_k,
                 *self.rejection_sampler.verify_row_split,
+                topp_kernel,
             )
             synchronize_tensors(out)
 
