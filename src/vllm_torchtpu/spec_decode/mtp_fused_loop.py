@@ -37,7 +37,73 @@ import torch
 from torch import nn
 from vllm.compilation.decorators import support_torch_compile
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed import (
+    get_tensor_model_parallel_world_size,
+    tensor_model_parallel_all_gather,
+)
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
+from vllm.model_executor.layers.vocab_parallel_embedding import (
+    VocabParallelEmbedding,
+)
 from vllm.sequence import IntermediateTensors
+
+
+def draft_shard_argmax_usable(model: Any) -> bool:
+    """True when `model`'s greedy draft argmax can run per TP vocab shard and
+    all-gather only `[rows, 2]` float32 `(max_val, local_arg)` instead of the
+    full `[rows, vocab]` logits.
+
+    Requires an unpadded, contiguous, rank-ordered TP vocab split
+    (`num_embeddings_per_partition * tp_size == org_vocab_size`) so the graph
+    is completely rank-symmetric (no `tp_rank` constant baked into a shared
+    XLA compile cache) and bit-identical to `compute_logits(h).argmax(-1)`.
+    """
+    lp = getattr(model, "logits_processor", None)
+    head = getattr(model, "lm_head", None)
+    if not (isinstance(lp, LogitsProcessor) and isinstance(head, VocabParallelEmbedding)):
+        return False
+    if getattr(model, "masked_embedding", None) is not None:
+        return False
+    if getattr(model, "_suppress_idx", None) is not None or getattr(
+        model, "_suppress_token_ids", None
+    ):
+        return False
+    if getattr(head, "_tpu_dp_vocab", False):
+        return False
+    if head.tp_size <= 1 or head.tp_size != get_tensor_model_parallel_world_size():
+        return False
+    if lp.logits_as_input or not lp.use_all_gather:
+        return False
+    shard_indices = getattr(head, "shard_indices", None)
+    if shard_indices is None or shard_indices.num_added_elements_padded != 0:
+        return False
+    shard = getattr(head, "num_embeddings_per_partition", 0)
+    return bool(shard > 0 and shard < (1 << 24) and shard * head.tp_size == lp.org_vocab_size)
+
+
+def greedy_draft_token(
+    model: Any, hidden: torch.Tensor, *, use_shard_argmax: bool = False
+) -> torch.Tensor:
+    """Return int32 `[rows]` greedy token IDs matching `compute_logits(hidden).argmax(-1)`."""
+    if not use_shard_argmax:
+        return model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
+    lp, head = model.logits_processor, model.lm_head
+    local = lp._get_logits(hidden, head, None, skip_gather=True)
+    if lp.soft_cap is not None:
+        local = torch.tanh(local / lp.soft_cap) * lp.soft_cap
+    if lp.scale != 1.0:
+        local = local * lp.scale
+    shard = local.shape[-1]
+    arg = local.argmax(dim=-1, keepdim=True)
+    val = torch.gather(local, -1, arg).float()
+    cand = torch.cat([val, arg.float()], dim=-1)
+    gathered = tensor_model_parallel_all_gather(cand, dim=-1)
+    vals = gathered[..., 0::2]
+    ids = gathered[..., 1::2]
+    best = vals.argmax(dim=-1, keepdim=True)
+    return best.squeeze(-1).to(torch.int32) * shard + torch.gather(
+        ids, -1, best
+    ).squeeze(-1).to(torch.int32)
 
 
 class MtpDraftModel(Protocol):
@@ -58,6 +124,9 @@ class _MtpFusedLoop(nn.Module):
         mtp: MtpDraftModel,
         num_steps: int,
         advance_positions: bool = True,
+        start_step_idx: int = 1,
+        stack_output: bool = False,
+        use_shard_argmax: bool = False,
     ) -> None:
         super().__init__()
         # Own compile-cache folder, as in MtpLoopStepModel.
@@ -65,6 +134,9 @@ class _MtpFusedLoop(nn.Module):
         self.mtp = mtp
         self.num_steps = num_steps
         self.advance_positions = advance_positions
+        self.start_step_idx = start_step_idx
+        self.stack_output = stack_output
+        self.use_shard_argmax = use_shard_argmax
 
     def forward(
         self,
@@ -74,21 +146,23 @@ class _MtpFusedLoop(nn.Module):
         seq_lens: torch.Tensor,
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor, ...]:
-        """`positions` and `seq_lens` are step 1's. Returns the K-1 draft
-        tokens, one [p] int32 tensor per step."""
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor:
+        """`positions` and `seq_lens` are the first step's (`start_step_idx`).
+        Returns either a tuple of `num_steps` `[p]` int32 tensors or, when
+        `stack_output=True`, one `[p, num_steps]` int32 tensor."""
         tokens = []
         for i in range(self.num_steps):
             if i > 0 and self.advance_positions:
                 positions = positions + 1
                 seq_lens.add_(1)
+            step_idx = self.start_step_idx + i
             if intermediate_tensors is None and inputs_embeds is None:
                 out = type(self.mtp).forward(
                     self.mtp,
                     input_ids=input_ids,
                     positions=positions,
                     hidden_states=hidden_states,
-                    spec_step_idx=i + 1,
+                    spec_step_idx=step_idx,
                 )
             else:
                 out = type(self.mtp).forward(
@@ -98,7 +172,7 @@ class _MtpFusedLoop(nn.Module):
                     hidden_states,
                     intermediate_tensors,
                     inputs_embeds,
-                    spec_step_idx=i + 1,
+                    spec_step_idx=step_idx,
                 )
             # Same normalisation as EagleProposer._unwrap_model_out.
             if isinstance(out, (list, tuple)) and len(out) == 1:
@@ -107,10 +181,12 @@ class _MtpFusedLoop(nn.Module):
                 last_hidden, hidden_states = out
             else:
                 last_hidden = hidden_states = out
-            input_ids = (
-                self.mtp.compute_logits(last_hidden).argmax(dim=-1).to(torch.int32)
+            input_ids = greedy_draft_token(
+                self.mtp, last_hidden, use_shard_argmax=self.use_shard_argmax
             )
             tokens.append(input_ids)
+        if self.stack_output:
+            return torch.stack(tokens, dim=1)
         return tuple(tokens)
 
 
@@ -122,6 +198,9 @@ def build_mtp_fused_loop(
     num_steps: int,
     dynamic_arg_dims: dict,
     advance_positions: bool = True,
+    start_step_idx: int = 1,
+    stack_output: bool = False,
+    use_shard_argmax: bool = False,
 ) -> nn.Module:
     """Compile `_MtpFusedLoop` with the draft's own dynamic dims (Qwen3.5's
     MTP marks positions -1, DeepSeek's 0), so both programs specialise the
@@ -138,4 +217,7 @@ def build_mtp_fused_loop(
             mtp=mtp,
             num_steps=num_steps,
             advance_positions=advance_positions,
+            start_step_idx=start_step_idx,
+            stack_output=stack_output,
+            use_shard_argmax=use_shard_argmax,
         )

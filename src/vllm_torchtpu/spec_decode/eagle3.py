@@ -16,6 +16,7 @@ from __future__ import annotations
 import contextlib
 import copy
 import dataclasses
+import os
 from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Any, NamedTuple, cast
 
@@ -43,6 +44,10 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.spec_decode.mtp_fused_loop import (
+    draft_shard_argmax_usable,
+    greedy_draft_token,
+)
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -61,6 +66,10 @@ if TYPE_CHECKING:
 # async substitution tensors). Matches RejectionSampler.PLACEHOLDER_TOKEN_ID and
 # the async runner's INVALID_TOKEN_ID.
 INVALID_TOKEN_ID = -1
+
+
+def _env_flag(name: str, default: str) -> bool:
+    return os.environ.get(name, default).strip().lower() in ("1", "true", "yes", "on")
 
 
 def _maybe_pad_dim0(t: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -334,6 +343,23 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_seen_sizes: set[int] = set()
+        # Host-overhead bundle for Q-only KV-sharing MTP (Gemma-4): reuse
+        # target attn_metadata (1a), compiled async seed+gather+seq_lens (1b),
+        # 1-tok/req step-0 pre-gather + all-K fused loop (1c), and cached
+        # constant loop metadata tensors. Kill-switch: VLLM_TPU_MTP_HOSTOPT=0.
+        self._hostopt: bool = _env_flag("VLLM_TPU_MTP_HOSTOPT", "1")
+        self._hostopt_qonly_step0: bool = False
+        self._hostopt_all_k_fused: bool = False
+        self._use_shard_argmax: bool = False
+        self._hostopt_md_reuse_logged: bool = False
+        self._hostopt_md_miss_logged: bool = False
+        self._hostopt_first_propose_logged: bool = False
+        self._device_constants: dict[Any, torch.Tensor] = {}
+        # Owned per-chunk [p, K] draft tensors from the most recent
+        # return_device=True Q-only propose(), consumed by TPUModelRunner's
+        # fused single-chunk async-spec assemble+park helper.
+        self._last_bucketed_drafts: list[torch.Tensor] | None = None
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -402,6 +428,38 @@ class Eagle3Proposer:
 
         self._validate_mtp_layer_count()
         self._init_mtp_index_sharing()
+        self._hostopt_qonly_step0 = bool(
+            self._hostopt
+            and self._draft_kv_shared
+            and self.speculative_config.method == "mtp"
+            and not self._share_mtp_indices
+            and self.runner.pcp_manager is None
+            and int(self.vllm_config.parallel_config.prefill_context_parallel_size or 1)
+            == 1
+            and not self.runner._dp_lockstep_enabled()
+        )
+        if _env_flag("VLLM_TPU_DRAFT_SHARD_ARGMAX", "0"):
+            self._use_shard_argmax = bool(
+                not self._draft_replicated
+                and getattr(self.draft_model, "draft_id_to_target_id", None) is None
+                and draft_shard_argmax_usable(self.draft_model)
+            )
+            if not self._use_shard_argmax:
+                logger.warning(
+                    "VLLM_TPU_DRAFT_SHARD_ARGMAX=1 requested but %s is not "
+                    "eligible (replicated=%s); falling back to full-vocab argmax.",
+                    type(self.draft_model).__name__,
+                    self._draft_replicated,
+                )
+        logger.info(
+            "MTP hostopt config: enabled=%s kv_shared=%s qonly_step0=%s "
+            "shard_argmax=%s fused_draft_loop=%s",
+            self._hostopt,
+            self._draft_kv_shared,
+            self._hostopt_qonly_step0,
+            self._use_shard_argmax,
+            bool(envs.VLLM_TPU_FUSED_DRAFT_LOOP),
+        )
         if self._share_mtp_indices:
             self._build_mtp_loop_model()
         self._build_mtp_fused_loop()
@@ -637,8 +695,14 @@ class Eagle3Proposer:
             )
             return
         K = self.speculative_config.num_speculative_tokens
-        if K < 2:
+        all_k = self._hostopt_qonly_step0
+        if K < (1 if all_k else 2):
             return
+        num_steps = K if all_k else K - 1
+        start_step_idx = 0 if all_k else 1
+        prefix = (
+            f"mtp_fused_loop_allk{K}" if all_k else f"mtp_fused_loop_k{K}"
+        ) + ("_sa" if self._use_shard_argmax else "")
         try:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
 
@@ -667,11 +731,14 @@ class Eagle3Proposer:
                 object.__setattr__(loop_cfg, "compilation_config", loop_cc)
                 self._mtp_fused_loop = build_mtp_fused_loop(
                     vllm_config=loop_cfg,
-                    prefix=f"mtp_fused_loop_k{K}",
+                    prefix=prefix,
                     mtp=draft_model,
-                    num_steps=K - 1,
+                    num_steps=num_steps,
                     dynamic_arg_dims=draft_dims,
                     advance_positions=self.advance_draft_positions,
+                    start_step_idx=start_step_idx,
+                    stack_output=all_k,
+                    use_shard_argmax=self._use_shard_argmax,
                 )
         except Exception:
             logger.warning(
@@ -680,9 +747,20 @@ class Eagle3Proposer:
                 exc_info=True,
             )
             self._mtp_fused_loop = None
+            self._hostopt_all_k_fused = False
             return
+        self._hostopt_all_k_fused = all_k
         self._mtp_fused_loop_warm = False
-        logger.info("MTP draft loop steps 1..%d run as one compiled program.", K - 1)
+        self._mtp_fused_loop_seen_sizes.clear()
+        logger.info(
+            "MTP draft loop steps %d..%d run as one compiled program "
+            "(all_k=%s, shard_argmax=%s, compile_sizes=%s).",
+            start_step_idx,
+            K - 1,
+            all_k,
+            self._use_shard_argmax,
+            kept_cs,
+        )
 
     def _run_mtp_fused_loop(
         self,
@@ -694,12 +772,13 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None,
         loop_query_start_loc: torch.Tensor,
         loop_request_distribution: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...] | None:
-        """Draft steps 1..K-1 of one chunk in one dispatch.
+        loop_seq_lens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...] | torch.Tensor | None:
+        """Draft steps 1..K-1 (or 0..K-1 when `_hostopt_all_k_fused`) of one
+        chunk in one dispatch.
 
-        `input_ids` is step 0's token and `positions` step 1's. Returns the
-        K-1 tokens, or None when this chunk's metadata doesn't fit the
-        program (the caller then runs the per-step loop).
+        Returns the tuple of K-1 `[p]` tokens (or one `[p, K]` tensor when
+        `all_k`), or None when this chunk's metadata doesn't fit the program.
         """
         advance = self.advance_draft_positions
         attn_metadata = self._build_draft_attn_metadata(
@@ -711,6 +790,7 @@ class Eagle3Proposer:
             num_rejected_dev=num_rejected_dev,
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
+            loop_seq_lens=loop_seq_lens,
         )
         # The program bumps seq_lens in place between steps; every draft
         # layer must read that one tensor. It is fresh from the step-1 build
@@ -746,12 +826,54 @@ class Eagle3Proposer:
                 if seq_lens_step1 is not None:
                     seq_lens.copy_(seq_lens_step1)
                 self._mtp_fused_loop_warm = True
+                self._mtp_fused_loop_seen_sizes.add(int(num_tokens))
                 logger.info(
-                    "MTP fused draft loop warmed (advance_positions=%s, n=%d).",
+                    "MTP fused draft loop warmed (advance_positions=%s, "
+                    "all_k=%s, shard_argmax=%s, n=%d).",
                     advance,
+                    self._hostopt_all_k_fused,
+                    self._use_shard_argmax,
                     num_tokens,
                 )
+            elif int(num_tokens) not in self._mtp_fused_loop_seen_sizes:
+                self._mtp_fused_loop_seen_sizes.add(int(num_tokens))
+                logger.info(
+                    "MTP fused draft loop first run at bucket n=%d (all_k=%s).",
+                    num_tokens,
+                    self._hostopt_all_k_fused,
+                )
             return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+
+    def _device_constant(
+        self, key: Any, build: Callable[[], torch.Tensor]
+    ) -> torch.Tensor:
+        """Small read-only device tensor keyed by `key`, uploaded once."""
+        t = self._device_constants.get(key)
+        if t is None:
+            t = build().to(self.runner.device)
+            self._device_constants[key] = t
+        return t
+
+    def _loop_qsl_and_reqdist(
+        self, knr: int, num_reqs: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self._hostopt:
+            qsl = self._device_constant(
+                ("loop_qsl", knr, num_reqs),
+                lambda: torch.from_numpy(
+                    np.minimum(np.arange(knr + 1, dtype=np.int32), num_reqs)
+                ),
+            )
+            reqdist = self._device_constant(
+                ("loop_reqdist", num_reqs),
+                lambda: torch.tensor([num_reqs] * 3, dtype=torch.int32),
+            )
+            return qsl, reqdist
+        qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), num_reqs)
+        return (
+            torch.from_numpy(qsl_np).to(self.runner.device),
+            torch.tensor([num_reqs] * 3, dtype=torch.int32, device=self.runner.device),
+        )
 
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
@@ -790,10 +912,8 @@ class Eagle3Proposer:
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
-        qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        request_distribution = torch.tensor(
-            [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
+        query_start_loc, request_distribution = self._loop_qsl_and_reqdist(
+            knr, chunk.num_reqs
         )
         return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
 
@@ -1247,6 +1367,10 @@ class Eagle3Proposer:
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
+            if self._use_shard_argmax:
+                return greedy_draft_token(
+                    self.draft_model, hidden, use_shard_argmax=True
+                )
             return (
                 self.draft_model.compute_logits(hidden).argmax(dim=-1).to(torch.int32)
             )
@@ -1322,6 +1446,310 @@ class Eagle3Proposer:
             (last_token_indices,), next_token_ids.to(input_ids.dtype)
         )
 
+    @static_shape_args_owned
+    @tpu_compile
+    def _qonly_prep_async(
+        self,
+        next_tokens: torch.Tensor,
+        num_draft: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        base_seq_lens: torch.Tensor,
+        overrides: torch.Tensor,
+        n_dev: torch.Tensor,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        p: int,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Fuse Q-only MTP async seed extraction, last-accepted-token gather,
+        and `seq_lens = base_seq_lens - num_rejected` into one static-shape
+        program (replaces ~18 eager ops + full-T shift/scatter + post-gather).
+
+        Returns `(seed_p [p] i32, pos_p [p]|[3,p], hidden_p [p, H], seq_lens [knr] i32)`.
+        """
+        width = next_tokens.shape[0]
+        knr = base_seq_lens.shape[0]
+        num_valid = (
+            (next_tokens != INVALID_TOKEN_ID).sum(dim=1, dtype=torch.int32).clamp(min=1)
+        )
+        last_valid_col = (num_valid - 1).to(torch.int64).unsqueeze(1)
+        seed_ids = next_tokens.gather(1, last_valid_col).squeeze(1).to(torch.int32)
+        nd = num_draft[:width].to(torch.int32)
+        if nd.shape[0] < width:
+            nd = torch.nn.functional.pad(nd, (0, width - nd.shape[0]))
+        accepted = torch.minimum((num_valid - 1).clamp(min=0), nd)
+        num_rejected = nd - accepted
+        qsl_end = query_start_loc[1 : width + 1].to(torch.int32)
+        if qsl_end.shape[0] < width:
+            qsl_end = torch.cat([qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])])
+        lti = qsl_end - 1 - num_rejected
+        seed_ids = torch.where(overrides != INVALID_TOKEN_ID, overrides, seed_ids)
+        valid = torch.arange(width, dtype=torch.int32, device=next_tokens.device) < n_dev
+        last = (n_dev - 1).clamp(min=0).to(torch.int64).view(1)
+        lti = torch.where(valid, lti, lti.index_select(0, last)).clamp(min=0)
+        seed_ids = torch.where(valid, seed_ids, seed_ids.index_select(0, last))
+        num_rejected = torch.where(valid, num_rejected, torch.zeros_like(num_rejected))
+        # Pad rows past `width` with 0 (valid row/token id; ignored by RPAd
+        # because query_start_loc and request_distribution cap at num_reqs).
+        lti_p = _maybe_pad_dim0(lti[:p], p).to(torch.int64)
+        seed_p = _maybe_pad_dim0(seed_ids[:p], p)
+        hidden_p = torch.index_select(target_hidden, 0, lti_p)
+        pos_p = (
+            torch.index_select(positions, 1, lti_p)
+            if positions.ndim == 2
+            else torch.index_select(positions, 0, lti_p)
+        )
+        rej_knr = _maybe_pad_dim0(num_rejected[:knr], knr)
+        seq_lens = base_seq_lens - rej_knr
+        return seed_p, pos_p, hidden_p, seq_lens
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _qonly_gather_step0(
+        self,
+        target_hidden: torch.Tensor,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Gather `[p]` last-token target hidden states and positions for a
+        Q-only draft's prefill/bootstrap or sync step 0."""
+        pos_p = (
+            torch.index_select(positions, 1, indices)
+            if positions.ndim == 2
+            else torch.index_select(positions, 0, indices)
+        )
+        return torch.index_select(target_hidden, 0, indices), pos_p
+
+    def _propose_qonly(
+        self,
+        chunks: list[DraftChunkInputs],
+        sampled_token_ids: list[list[int]] | None,
+        discard_sampled_tokens_req_indices: list[int],
+        num_rejected_tokens_np: np.ndarray | None,
+        scheduler_output,
+        return_device: bool,
+        next_tokens_per_chunk: list[torch.Tensor] | None,
+        device_seed: torch.Tensor | None,
+    ) -> list[list[int]] | torch.Tensor:
+        """Fast propose() for Q-only KV-sharing MTP drafts (Gemma-4 MTP).
+
+        Because every draft layer has `skip_kv_update=True` and no cross-token
+        ops outside causal attention into the target's KV cache, step 0 only
+        depends on each request's last accepted slot (`qsl_end - 1 - rejected`)
+        attending to `seq_lens = base_seq_lens - rejected`. Gathering that one
+        row per request before step 0 eliminates full-prefill / `K+1`-wide
+        draft-0 work and lets all `K` steps run in one fused program with one
+        shared (reused) attention metadata dict.
+        """
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        discard_set = (
+            set(discard_sampled_tokens_req_indices)
+            if discard_sampled_tokens_req_indices
+            else set()
+        )
+        if not self._hostopt_first_propose_logged:
+            self._hostopt_first_propose_logged = True
+            logger.info(
+                "MTP hostopt 1b/1c: active Q-only 1-tok/req propose "
+                "(K=%d, all_k_fused=%s, shard_argmax=%s).",
+                K,
+                self._hostopt_all_k_fused,
+                self._use_shard_argmax,
+            )
+        per_chunk_stacked: list[torch.Tensor] = []
+        for ci, chunk in enumerate(chunks):
+            assert chunk.hidden_states is not None, (
+                "DraftChunkInputs.hidden_states is required for Q-only MTP."
+            )
+            target_hidden = chunk.hidden_states
+            num_reqs = chunk.num_reqs
+            start = chunk.start_index
+            p = self._loop_bucket(num_reqs)
+            assert num_reqs <= p, (
+                f"Q-only MTP chunk num_reqs={num_reqs} exceeds loop bucket p={p}"
+            )
+            knr = (
+                runner.num_reqs_max_model_len
+                if chunk.attn_ctx.use_max_model_len
+                else runner.num_reqs_most_model_len
+            )
+            assert knr is not None
+            has_discard = bool(discard_set) and any(
+                (start + i) in discard_set for i in range(num_reqs)
+            )
+            nt_dev = (
+                None if next_tokens_per_chunk is None else next_tokens_per_chunk[ci]
+            )
+            rej_np: np.ndarray | None = None
+            loop_seq_lens: torch.Tensor | None = None
+            if nt_dev is not None:
+                width = nt_dev.shape[0]
+                if nt_dev.dtype != torch.int32:
+                    nt_dev = nt_dev.to(torch.int32)
+                if chunk.draft_lengths is not None:
+                    num_draft_dev = chunk.draft_lengths
+                else:
+                    req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+                    num_draft_np = np.zeros(width, dtype=np.int32)
+                    num_draft_np[:num_reqs] = [
+                        len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
+                        for rid in req_ids
+                    ]
+                    num_draft_dev = torch.from_numpy(num_draft_np).to(runner.device)
+                if has_discard:
+                    req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+                    overrides = self._seed_overrides(
+                        scheduler_output,
+                        req_ids,
+                        start,
+                        np.minimum(np.arange(width), num_reqs - 1),
+                        discard_set,
+                    )
+                else:
+                    overrides = self._device_constant(
+                        ("no_overrides", width),
+                        lambda w=width: torch.full(
+                            (w,), INVALID_TOKEN_ID, dtype=torch.int32
+                        ),
+                    )
+                n_dev = self._device_constant(
+                    ("n_dev", num_reqs),
+                    lambda n=num_reqs: torch.tensor(n, dtype=torch.int32),
+                )
+                seed_p, pos_p, hidden_p, loop_seq_lens = self._qonly_prep_async(
+                    nt_dev,
+                    num_draft_dev,
+                    chunk.attn_ctx.query_start_loc,
+                    chunk.attn_ctx.seq_lens,
+                    overrides,
+                    n_dev,
+                    target_hidden,
+                    chunk.position_ids,
+                    p,
+                )
+            elif device_seed is not None:
+                qsl_np = chunk.query_start_loc_np[: num_reqs + 1]
+                lti_np = qsl_np[1 : num_reqs + 1].astype(np.int64) - 1
+                rows = np.minimum(np.arange(p), num_reqs - 1)
+                lti_p = torch.from_numpy(lti_np[rows]).to(runner.device)
+                seed_p = device_seed.index_select(
+                    0, torch.from_numpy(start + rows).to(runner.device)
+                ).to(torch.int32)
+                if has_discard:
+                    req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+                    overrides = self._seed_overrides(
+                        scheduler_output, req_ids, start, rows, discard_set
+                    )
+                    seed_p = torch.where(
+                        overrides != INVALID_TOKEN_ID, overrides, seed_p
+                    )
+                hidden_p, pos_p = self._qonly_gather_step0(
+                    target_hidden, chunk.position_ids, lti_p
+                )
+                # Non-spec/prefill bootstrap has 0 rejections, and Q-only draft
+                # never mutates seq_lens (advance_positions=False).
+                loop_seq_lens = chunk.attn_ctx.seq_lens
+            else:
+                assert sampled_token_ids is not None
+                qsl_np = chunk.query_start_loc_np[: num_reqs + 1]
+                orig_lens = qsl_np[1:] - qsl_np[:-1]
+                if num_rejected_tokens_np is None:
+                    rej_np = np.zeros(num_reqs, dtype=np.int32)
+                else:
+                    rej_np = np.minimum(
+                        num_rejected_tokens_np[start : start + num_reqs].astype(
+                            np.int32, copy=False
+                        ),
+                        orig_lens - 1,
+                    )
+                lti_np = (
+                    qsl_np[1 : num_reqs + 1].astype(np.int64)
+                    - 1
+                    - rej_np.astype(np.int64)
+                )
+                req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+                next_ids_np = np.zeros(num_reqs, dtype=np.int32)
+                for i in range(num_reqs):
+                    batch_i = start + i
+                    if batch_i in discard_set:
+                        rid = req_ids[i]
+                        rs = runner.requests[rid]
+                        next_ids_np[i] = rs.get_token_id(
+                            rs.num_computed_tokens
+                            + scheduler_output.num_scheduled_tokens[rid]
+                        )
+                    else:
+                        ids = (
+                            sampled_token_ids[batch_i]
+                            if batch_i < len(sampled_token_ids)
+                            else []
+                        )
+                        next_ids_np[i] = ids[-1] if ids else 0
+                rows = np.minimum(np.arange(p), num_reqs - 1)
+                lti_p = torch.from_numpy(lti_np[rows]).to(runner.device)
+                seed_p = torch.from_numpy(next_ids_np[rows]).to(runner.device)
+                hidden_p, pos_p = self._qonly_gather_step0(
+                    target_hidden, chunk.position_ids, lti_p
+                )
+
+            loop_qsl, loop_reqdist = self._loop_qsl_and_reqdist(knr, num_reqs)
+            if self._hostopt_all_k_fused and self._mtp_fused_loop is not None:
+                fused = self._run_mtp_fused_loop(
+                    chunk=chunk,
+                    input_ids=seed_p,
+                    positions=pos_p,
+                    hidden_states=hidden_p,
+                    num_rejected_np=rej_np,
+                    num_rejected_dev=None,
+                    loop_query_start_loc=loop_qsl,
+                    loop_request_distribution=loop_reqdist,
+                    loop_seq_lens=loop_seq_lens,
+                )
+                if fused is not None:
+                    assert isinstance(fused, torch.Tensor)
+                    per_chunk_stacked.append(fused)
+                    continue
+
+            # Unfused fallback (e.g. VLLM_TPU_FUSED_DRAFT_LOOP=0): still
+            # 1-tok/req across all K steps, sharing one metadata dict.
+            attn_md = self._build_draft_attn_metadata(
+                chunk=chunk,
+                step_idx=1,
+                seq_lens_delta=0,
+                num_rejected_np=rej_np,
+                num_tokens_padded=p,
+                num_rejected_dev=None,
+                loop_query_start_loc=loop_qsl,
+                loop_request_distribution=loop_reqdist,
+                loop_seq_lens=loop_seq_lens,
+            )
+            cur_ids, cur_h = seed_p, hidden_p
+            toks: list[torch.Tensor] = []
+            for step in range(K):
+                last_h, cur_h = self._run_draft_model(
+                    input_ids=cur_ids,
+                    positions=pos_p,
+                    target_hidden_states=cur_h,
+                    step_idx=step,
+                    attn_metadata=attn_md,
+                )
+                with set_model_tag("eagle_head"):
+                    cur_ids = self._draft_propose_token(last_h)
+                toks.append(cur_ids)
+            per_chunk_stacked.append(torch.stack(toks, dim=1))
+
+        if return_device:
+            self._last_bucketed_drafts = per_chunk_stacked
+            if len(per_chunk_stacked) == 1:
+                return per_chunk_stacked[0][: chunks[0].num_reqs]
+            return torch.cat(
+                [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
+            )
+        result = []
+        for s, c in zip(per_chunk_stacked, chunks):
+            result.extend(s.cpu().tolist()[: c.num_reqs])
+        return result
+
     def propose(
         self,
         sampled_token_ids: list[list[int]] | None,
@@ -1359,6 +1787,7 @@ class Eagle3Proposer:
         """
         runner = self.runner
         self._draft_md_cache.clear()
+        self._last_bucketed_drafts = None
         num_reqs = runner.input_batch.num_reqs
         if num_reqs == 0:
             return []
@@ -1372,6 +1801,23 @@ class Eagle3Proposer:
                 "captured (aux_hidden_states was None for every target chunk "
                 "in eagle3, or no hidden_states were captured). "
                 "Ensure target verify step correctly recorded state."
+            )
+        if self._hostopt_qonly_step0:
+            if any(c.pcp_draft_layout is not None for c in chunks):
+                raise RuntimeError(
+                    "MTP hostopt Q-only 1-tok/req draft cannot fall back to "
+                    "K+1-wide step 0 when pcp_draft_layout is set (draft "
+                    "attention kernels are initialized with decode_query_size=1)."
+                )
+            return self._propose_qonly(
+                chunks=chunks,
+                sampled_token_ids=sampled_token_ids,
+                discard_sampled_tokens_req_indices=discard_sampled_tokens_req_indices,
+                num_rejected_tokens_np=num_rejected_tokens_np,
+                scheduler_output=scheduler_output,
+                return_device=return_device,
+                next_tokens_per_chunk=next_tokens_per_chunk,
+                device_seed=device_seed,
             )
         # First pass, per chunk — mirrors the target's chunked verify forward.
         # _prepare_draft_inputs returns last_token_indices padded to the chunk's
@@ -1871,7 +2317,7 @@ class Eagle3Proposer:
         inside the target's cache group and gets the group's full dict from
         the rebuild, not just the draft layers' entries.
         """
-        if self._draft_kv_shared:
+        if self._draft_kv_shared and not self._hostopt:
             return None
         target_md = getattr(chunk, "attn_metadata", None)
         if not target_md or chunk.attn_ctx.position_ids_override is not None:
@@ -1880,6 +2326,31 @@ class Eagle3Proposer:
         assert names is not None, (
             "draft attn layer names were not captured during load_model"
         )
+        if self._draft_kv_shared:
+            # A KV-sharing draft (Gemma-4 MTP) runs inside the target's KV
+            # cache groups and expects the full dict (matching the rebuild path
+            # below). Reusing target_md skips 2/3 of stage_block_table_uploads.
+            if not names.issubset(target_md.keys()) or not all(
+                isinstance(md, AttentionMetadata) for md in target_md.values()
+            ):
+                if not self._hostopt_md_miss_logged:
+                    self._hostopt_md_miss_logged = True
+                    logger.warning(
+                        "MTP hostopt 1a: target attn_metadata reuse skipped "
+                        "(missing=%s); falling back to rebuild.",
+                        sorted(names - set(target_md.keys())),
+                    )
+                return None
+            if not self._hostopt_md_reuse_logged:
+                self._hostopt_md_reuse_logged = True
+                logger.info(
+                    "MTP hostopt 1a: reusing target attn_metadata "
+                    "(%d layers, %d draft, %d unique md objects).",
+                    len(target_md),
+                    len(names),
+                    len({id(md) for md in target_md.values()}),
+                )
+            return dict(target_md)
         result = {name: md for name, md in target_md.items() if name in names}
         if len(result) != len(names) or not all(
             isinstance(md, AttentionMetadata) for md in result.values()
@@ -1962,6 +2433,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        loop_seq_lens: torch.Tensor | None = None,
     ) -> dict:
         """Build draft attention metadata for one chunk.
 
@@ -2007,16 +2479,25 @@ class Eagle3Proposer:
         if target_md is not None:
             if step_idx == 0:
                 return target_md
-            seq_lens, query_start_loc, request_distribution = (
-                self._loop_step_attn_inputs(
-                    chunk,
-                    seq_lens_delta=seq_lens_delta,
-                    num_rejected_np=num_rejected_np,
-                    num_rejected_dev=num_rejected_dev,
-                    loop_query_start_loc=loop_query_start_loc,
-                    loop_request_distribution=loop_request_distribution,
+            if (
+                loop_seq_lens is not None
+                and loop_query_start_loc is not None
+                and loop_request_distribution is not None
+            ):
+                seq_lens = loop_seq_lens
+                query_start_loc = loop_query_start_loc
+                request_distribution = loop_request_distribution
+            else:
+                seq_lens, query_start_loc, request_distribution = (
+                    self._loop_step_attn_inputs(
+                        chunk,
+                        seq_lens_delta=seq_lens_delta,
+                        num_rejected_np=num_rejected_np,
+                        num_rejected_dev=num_rejected_dev,
+                        loop_query_start_loc=loop_query_start_loc,
+                        loop_request_distribution=loop_request_distribution,
+                    )
                 )
-            )
             result = _narrow_target_md(
                 target_md, seq_lens, query_start_loc, request_distribution
             )
@@ -2050,16 +2531,25 @@ class Eagle3Proposer:
             max_query_len = 1
         else:
             num_tokens = num_reqs
-            seq_lens, query_start_loc, request_distribution = (
-                self._loop_step_attn_inputs(
-                    chunk,
-                    seq_lens_delta=seq_lens_delta,
-                    num_rejected_np=num_rejected_np,
-                    num_rejected_dev=num_rejected_dev,
-                    loop_query_start_loc=loop_query_start_loc,
-                    loop_request_distribution=loop_request_distribution,
+            if (
+                loop_seq_lens is not None
+                and loop_query_start_loc is not None
+                and loop_request_distribution is not None
+            ):
+                seq_lens = loop_seq_lens
+                query_start_loc = loop_query_start_loc
+                request_distribution = loop_request_distribution
+            else:
+                seq_lens, query_start_loc, request_distribution = (
+                    self._loop_step_attn_inputs(
+                        chunk,
+                        seq_lens_delta=seq_lens_delta,
+                        num_rejected_np=num_rejected_np,
+                        num_rejected_dev=num_rejected_dev,
+                        loop_query_start_loc=loop_query_start_loc,
+                        loop_request_distribution=loop_request_distribution,
+                    )
                 )
-            )
             max_query_len = 1
 
         effective_num_tokens = num_tokens_padded if num_tokens_padded else num_tokens
@@ -2379,6 +2869,9 @@ class Eagle3Proposer:
 
     def _precompile_draft_seed(self) -> None:
         runner = self.runner
+        if self._hostopt_qonly_step0:
+            self._precompile_qonly_prep()
+            return
         # T is the global bucket (local bucket * pcp_size under PcpManager);
         # index length p stays bounded by the loop bucket pad(max_num_reqs).
         max_loop_bucket = self._max_loop_bucket()
@@ -2397,6 +2890,73 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+
+    def _precompile_qonly_prep(self) -> None:
+        """Warm `_qonly_prep_async` and `_qonly_gather_step0` across every
+        reachable `(T, width, p, knr)` bucket so mixed prefill+verify steps
+        never trigger a mid-serving compile."""
+        from vllm_torchtpu.runner.tpu_runner import (
+            _get_padded_num_reqs_with_upper_limit,
+        )
+
+        runner = self.runner
+        K = self.speculative_config.num_speculative_tokens
+        hsize = runner.model_config.get_hidden_size()
+        max_reqs = int(runner.max_num_reqs)
+        wp_min_r: dict[tuple[int, int], int] = {}
+        p_min_r: dict[int, int] = {}
+        for r in range(1, max_reqs + 1):
+            w = _get_padded_num_reqs_with_upper_limit(r, max_reqs)
+            p = self._loop_bucket(r)
+            wp_min_r.setdefault((w, p), r)
+            p_min_r.setdefault(p, r)
+        knrs = runner._chunk_request_capacities()
+        n_dev = self._device_constant(
+            ("n_dev", 1), lambda: torch.tensor(1, dtype=torch.int32)
+        )
+        n_async = 0
+        n_gather = 0
+        with runner._precompile_timed("drafter qonly_prep"):
+            for T in runner.num_tokens_paddings:
+                dummy_h = torch.zeros(
+                    (T, hsize), dtype=runner._hidden_states_dtype
+                ).to(runner.device)
+                pos_shape = (3, T) if runner.uses_mrope else (T,)
+                dummy_pos = torch.zeros(pos_shape, dtype=torch.int32).to(runner.device)
+                for p, min_r in sorted(p_min_r.items()):
+                    if min_r > T:
+                        continue
+                    lti = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                    out_g = self._qonly_gather_step0(dummy_h, dummy_pos, lti)
+                    synchronize_tensors(list(out_g))
+                    n_gather += 1
+                for (w, p), min_r in sorted(wp_min_r.items()):
+                    if min_r > T:
+                        continue
+                    nt = torch.zeros((w, K + 1), dtype=torch.int32).to(runner.device)
+                    nd = torch.zeros(w, dtype=torch.int32).to(runner.device)
+                    ovr = self._device_constant(
+                        ("no_overrides", w),
+                        lambda ww=w: torch.full(
+                            (ww,), INVALID_TOKEN_ID, dtype=torch.int32
+                        ),
+                    )
+                    for knr in knrs:
+                        if min_r > knr:
+                            continue
+                        qsl = torch.ones(knr + 1, dtype=torch.int32).to(runner.device)
+                        sl = torch.ones(knr, dtype=torch.int32).to(runner.device)
+                        out_a = self._qonly_prep_async(
+                            nt, nd, qsl, sl, ovr, n_dev, dummy_h, dummy_pos, p
+                        )
+                        synchronize_tensors(list(out_a))
+                        n_async += 1
+                del dummy_h, dummy_pos
+            logger.info(
+                "  -- qonly_prep_async shapes: %d, qonly_gather_step0 shapes: %d",
+                n_async,
+                n_gather,
+            )
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner
