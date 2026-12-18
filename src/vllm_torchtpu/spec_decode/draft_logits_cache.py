@@ -29,7 +29,7 @@ def _write_draft_logits_chunk(
     """Update `table` rows in-place from `[padded_reqs, K, V]` draft logits.
 
     Uses a coalesced row gather + masked select instead of `index_copy_`,
-    which avoids XLA's slow scatter lowering on TPU (~8x faster at B=48).
+    avoiding XLA's scatter lowering on TPU.
     """
     flat_updates = chunk_logits.reshape(-1, table.shape[-1])
     gathered = torch.index_select(flat_updates, 0, src_rows)

@@ -722,7 +722,7 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     c_a = SimpleNamespace(start_index=0, num_reqs=1)
     c_b = SimpleNamespace(start_index=1, num_reqs=1)
     logits_a = torch.full((2, k, vocab), 11.0)
-    logits_a[1] = 99.0  # padding row -> scratch_row, never sink_row
+    logits_a[1] = 99.0  # padding row -> never written (masked out), never sink_row
     logits_b = torch.full((2, k, vocab), 22.0)
     logits_b[1] = 88.0
     proposer._begin_propose([c_a, c_b])
@@ -952,6 +952,7 @@ def test_probabilistic_precompile_warms_heads_without_rerunning_backbone(monkeyp
             side_effect=lambda t, *, wait=False: events.append(("cache_sync", wait)),
         ),
     ):
+        cache._slot_map["stale"] = 0
         proposer.precompile()
 
     super_precompile.assert_called_once_with()
