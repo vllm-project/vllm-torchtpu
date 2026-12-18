@@ -502,9 +502,11 @@ class TestTpuPlatform:
         for attr in all_pass_attrs:
             assert attr in pass_config_fields
 
-        vllm_config.compilation_config.pass_config = PassConfig(
-            **{attr: True for attr in all_pass_attrs}
-        )
+        pass_config = PassConfig()
+        for attr in all_pass_attrs:
+            setattr(pass_config, attr, True)
+            assert getattr(pass_config, attr) is True
+        vllm_config.compilation_config.pass_config = pass_config
         TpuPlatform.check_and_update_config(vllm_config)
         for attr in all_pass_attrs:
             assert getattr(vllm_config.compilation_config.pass_config, attr) is False
