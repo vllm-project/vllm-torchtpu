@@ -87,6 +87,9 @@ class C32Geom:
         return self.n // self.dcp
 
 
+# VMEM limit headroom over the declared scratch (Mosaic's internal scratch).
+VMEM_MARGIN = 6 << 20
+
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
 
@@ -420,9 +423,14 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch
-    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + (_bytes(fused_bufs) if entry else 0)
+    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + _bytes(fused_bufs)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
-    vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"], tail.vmem_scoped if tail else 0) + (8 << 20)
+    # The largest stage scratch scoped inside the body. The fused stage's is its own scratch, scoped unless the parent
+    # holds it (fused_bufs): fp.vmem_limit is its standalone call's limit, not a need, and a VMEM limit above the need
+    # costs time on every call (kernels/tight_vmem.py).
+    fused_scoped = 0 if fused_bufs else _bytes(stage.shapes([], [], fp.scratch))
+    vmem = (persist_bytes + max(idx_bytes, fused_scoped, cp["vmem_bytes"], tail.vmem_scoped if tail else 0)
+            + VMEM_MARGIN)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)] if tail is None else list(t_outs)
