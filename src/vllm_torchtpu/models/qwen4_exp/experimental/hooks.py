@@ -75,6 +75,8 @@ def register_runtime() -> None:
 
     # The MTP draft runs on this directory's proposer; the runner selects it
     # after this setup returns. Registering the same factory again is a no-op.
+    # The registry is process-global and keyed by draft architecture: only the
+    # tier's Qwen4ExpExperimentalMTP, so core's Qwen4ExpMTP keeps the shared one.
     from vllm_torchtpu.spec_decode.proposer_registry import register_draft_proposer
 
     register_draft_proposer(MTP_DRAFT_ARCHITECTURES, make_draft_proposer)
