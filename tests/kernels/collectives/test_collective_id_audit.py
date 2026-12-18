@@ -99,9 +99,10 @@ def test_current_tree_state():
     for s in sites:
         if s.family not in audit.NOT_CORESIDENT:
             by_id.setdefault(s.value, set()).add(s.family)
-    # The MKB DCP-4 stage owns id 11 and axis_all_gather owns id 7.
+    # The MKB DCP-4 stage owns id 11, axis_all_gather id 13, rows_all_to_all id 7.
     assert by_id[11] == {"kernels.experimental.mkb.dcp4_stage"}
-    assert by_id[7] == {"kernels.collectives.axis_all_gather"}
+    assert by_id[13] == {"kernels.collectives.axis_all_gather"}
+    assert by_id[7] == {"kernels.collectives.rows_all_to_all"}
     assert by_id[5] == {"kernels.collectives.tp_all_reduce:group_exchange"}
     assert by_id[3] == {"kernels.collectives.qar_all_reduce",
                         "kernels.collectives.qar_reduce_scatter"}
