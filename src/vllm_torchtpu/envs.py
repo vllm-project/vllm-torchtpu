@@ -401,6 +401,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_ATTN_WORK_CAP: int = 0
     VLLM_TPU_SRPT_ATTN_TILE_TOKENS: int = 32
     VLLM_TPU_PREFILL_SPACING_FRAC: float = 0.5
+    VLLM_TPU_ENGINE_GC_FREEZE: bool = False
     VLLM_TPU_EVICT_DECODE_FIRST: bool = False
     VLLM_TPU_EVICT_PROTECT_HITS: int = 0
     VLLM_TPU_EVICT_PROTECTED_FRAC: float = 0.3
@@ -2953,6 +2954,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EVICT_PROTECTED_FRAC": env_nonnegative_float(
         "VLLM_TPU_EVICT_PROTECTED_FRAC", 0.3
     ),
+    # PrefixAwareScheduler / PrefillSpacingScheduler under async scheduling:
+    # collect the engine core's young GC generations and freeze the survivors
+    # at the start of each update_from_output() (core/engine_gc.py). Can leak
+    # garbage cycles among long-lived objects; watch frozen_objects in its log.
+    "VLLM_TPU_ENGINE_GC_FREEZE": env_bool("VLLM_TPU_ENGINE_GC_FREEZE", default=False),
     # PrefillSpacingScheduler: decode-only time owed after a step that runs a
     # chunk of a long prompt, as a fraction of that step's time (0 disables
     # spacing; prefill chunks are still ordered shortest first).

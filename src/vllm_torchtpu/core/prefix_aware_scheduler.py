@@ -78,6 +78,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core import reuse_aware_eviction
+from vllm_torchtpu.core.engine_gc import StepGcFreeze
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
 from vllm_torchtpu.runner.utils import (
@@ -182,9 +183,11 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _sib_local: dict[str, int] | None = None
     _sib_holds: int = 0
     _sib_expired: int = 0
+    _step_gc: StepGcFreeze | None = None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
+        self._step_gc = StepGcFreeze(self.scheduler_config.async_scheduling)
         self._paw_n = 0
         self._paw_cold_tokens = 0
         self._paw_prompt_tokens = 0
@@ -611,6 +614,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 len(queue),
                 self._paw_aged,
             )
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        # Async with a full batch queue: the next step is already queued here.
+        if self._step_gc is not None:
+            self._step_gc.step()
+        return super().update_from_output(scheduler_output, model_runner_output)
 
 
 class PrefixAwareScheduler(_PrefixAwareMixin, AsyncScheduler):
