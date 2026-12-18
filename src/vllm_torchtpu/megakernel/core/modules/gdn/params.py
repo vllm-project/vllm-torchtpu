@@ -123,7 +123,7 @@ class GDNTunables:
         "conv_stage": "approx",  # fused-path conv staging
         "gdn_head_major": "approx",  # head-major state update (reassociates)
         "vec_rec": "approx",  # vectorized conv_step and recurrence
-        "kern_rec_skip": "exact",  # pad-row recurrence skip under live_rows == 1
+        "kern_rec_skip": "approx",  # pad-row recurrence skip (vectorized update)
     }
 
 
