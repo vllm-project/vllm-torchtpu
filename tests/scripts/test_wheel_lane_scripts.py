@@ -163,10 +163,13 @@ class TestWheelLaneScripts(unittest.TestCase):
             path.chmod(0o755)
         self.elsewhere = self.tmp / "elsewhere"
         self.elsewhere.mkdir()
+        # No GIT_* variables: GIT_DIR (set under a git hook) would point the
+        # scripts' git at another repository and its HEAD.
         self.env = {
             k: v
             for k, v in os.environ.items()
             if k not in ("PUBLISH_PYPI", "VLLM_REF_OVERRIDE")
+            and not k.startswith("GIT_")
         }
         self.env["PATH"] = f"{self.stub / 'bin'}{os.pathsep}{self.env['PATH']}"
         self.env["STUB_DIR"] = str(self.stub)
@@ -340,9 +343,10 @@ class TestWheelLaneScripts(unittest.TestCase):
 
     def _git(self, root: pathlib.Path, *args: str) -> str:
         env = {
-            k: v for k, v in self.env.items() if not k.startswith(("GIT_", "BUILDKITE"))
+            **self.env,
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "GIT_CONFIG_SYSTEM": os.devnull,
         }
-        env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_SYSTEM=os.devnull)
         return subprocess.run(
             ["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t"]
             + list(args),

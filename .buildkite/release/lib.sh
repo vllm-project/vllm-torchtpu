@@ -68,12 +68,9 @@ _read_release_metadata() {
     esac
 }
 
-# Print the commit the checkout at <repo_root> holds, after checking it is the
-# one preflight.sh gated on CI and stored as release-revision. Each release
-# step checks out on its own agent and may land on a later commit, so every
-# step that builds from its checkout calls this first: a mismatch fails here,
-# before anything is built. With nothing stored (a standalone run, or the CI
-# wheel lane), the checkout's commit is printed unchecked.
+# Print the commit the checkout at <repo_root> holds; die unless it is the one
+# preflight.sh gated (release-revision), since each step checks out on its own
+# agent. Build steps call this first. With nothing stored, it is unchecked.
 release_revision() {
     local repo_root="$1" checkout gated rc=0
     # errexit is off inside the caller's $(...), so a failure is passed on by hand.
