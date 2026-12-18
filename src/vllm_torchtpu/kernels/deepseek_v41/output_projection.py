@@ -77,6 +77,23 @@ TWO_TILE_MIN = 416
 STORE_ROWS = 16
 
 
+_LANES = 128
+
+
+class _Copies(NamedTuple):
+    """Copies sharing one semaphore, started and waited together."""
+
+    copies: tuple
+
+    def start(self, **kwargs):
+        for copy in self.copies:
+            copy.start(**kwargs)
+
+    def wait(self):
+        for copy in self.copies:
+            copy.wait()
+
+
 def is_supported(
     x: jax.Array, wa: jax.Array, sa: jax.Array, wb: jax.Array, sb: jax.Array
 ) -> bool:
@@ -149,7 +166,9 @@ def _tile(
     out,  # [T, 5120] bf16
     # VMEM scratch; P is tokens rounded up to QUANT_ROWS. Padding rows of xb
     # stay zero, so they quantize and project to zeros.
-    xb,  # [group depth, P, 8, 512] bf16
+    # [group depth, P, 8, 512] bf16, or for prefill tiles x by 128-lane column
+    # block, [group depth, 512 / 128, P, 8, 128] (see quantize_a)
+    xb,
     wab,  # [group depth, 4096, 1024] fp8
     # Quantized wo_a input of groups g and g + 1; once wo_a is done, the
     # quantized wo_b input, columns slot * 4096 .. (slot + 1) * 4096.
@@ -186,6 +205,7 @@ def _tile(
     chunks = rows_p // QUANT_ROWS
     half = qa.shape[2]
     group_depth, window_depth = xb.shape[0], wbb.shape[0]
+    strided = xb.ndim == 5
 
     def succ(slot, depth):
         # Next ring slot. Loops carry the slot instead of computing i % depth,
@@ -203,13 +223,22 @@ def _tile(
 
     def x_copy(g, slot, at=None):
         at = start if at is None else at
-        return pltpu.make_async_copy(
-            x.at[
-                pl.ds(x_base + at, tokens),
-                pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP),
-            ],
-            xb.at[slot, pl.ds(0, tokens)],
-            xsem.at[slot],
+        heads = pl.ds(g * HEADS_PER_GROUP, HEADS_PER_GROUP)
+        if not strided:
+            return pltpu.make_async_copy(
+                x.at[pl.ds(x_base + at, tokens), heads],
+                xb.at[slot, pl.ds(0, tokens)],
+                xsem.at[slot],
+            )
+        return _Copies(
+            tuple(
+                pltpu.make_async_copy(
+                    x.at[pl.ds(x_base + at, tokens), heads, pl.ds(c * _LANES, _LANES)],
+                    xb.at[slot, c, pl.ds(0, tokens)],
+                    xsem.at[slot],
+                )
+                for c in range(xb.shape[1])
+            )
         )
 
     def wa_copy(g, slot):
@@ -248,12 +277,39 @@ def _tile(
         # Same operations as wo_a_projection's quantized _kernel body. Rows
         # are independent, so a row chunk gives the same bits as the whole.
         rows = pl.ds(0, rows_p) if rows is None else rows
-        v = xb[xslot, rows].reshape(rows.size, -1)
-        amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
+        if strided:
+            # Head h's rows of column block c, read by a strided load: no
+            # [rows, 8, 512] -> [rows, 4096] relayout. Columns of qa keep the
+            # head-major order h * 512 + c * 128 + lane.
+            parts = {}
+            for c in range(xb.shape[1]):
+                flat = xb.at[xslot, c].reshape(rows_p * HEADS_PER_GROUP, _LANES)
+                for h in range(HEADS_PER_GROUP):
+                    parts[h, c] = flat[
+                        pl.ds(
+                            rows.start * HEADS_PER_GROUP + h,
+                            rows.size,
+                            stride=HEADS_PER_GROUP,
+                        ),
+                        :,
+                    ]
+            amax = jnp.max(
+                functools.reduce(jnp.maximum, [jnp.abs(v) for v in parts.values()]),
+                axis=1,
+                keepdims=True,
+            )
+        else:
+            v = xb[xslot, rows].reshape(rows.size, -1)
+            amax = jnp.max(jnp.abs(v), axis=1, keepdims=True)
         inv = (FP8_E4M3_MAX / jnp.maximum(amax, jnp.bfloat16(1e-30))).astype(
             jnp.bfloat16
         )
-        qa[slot, rows] = (v * inv).astype(qa.dtype)
+        if strided:
+            for (h, c), v in parts.items():
+                cols = pl.ds(h * xb.shape[1] * _LANES + c * _LANES, _LANES)
+                qa[slot, rows, cols] = (v * inv).astype(qa.dtype)
+        else:
+            qa[slot, rows] = (v * inv).astype(qa.dtype)
         ia[slot, rows] = inv.astype(jnp.float32)
 
     def aligned(start, size):
@@ -395,9 +451,8 @@ def _tile(
         when(first, start_groups)
         ya[...] = jnp.zeros(ya.shape, ya.dtype)
         if rows_p > tokens:
-            xb[:, tokens:] = jnp.zeros(
-                (group_depth, rows_p - tokens, *xb.shape[2:]), xb.dtype
-            )
+            pad = xb.at[:, :, tokens:] if strided else xb.at[:, tokens:]
+            pad[...] = jnp.zeros(pad.shape, xb.dtype)
         x_copy(0, 0).wait()
         quantize_a(0, 0)
         when(first, sa_copy.wait)
@@ -565,8 +620,17 @@ def _call(
     # STORE_ROWS-aligned rows; the caller's rows are sliced back out.
     padded = -(-total // STORE_ROWS) * STORE_ROWS
     rows = -(-tokens // QUANT_ROWS) * QUANT_ROWS
-    depths = DEPTHS if rows <= MAX_TILE else PREFILL_DEPTHS
+    prefill = rows > MAX_TILE
+    depths = PREFILL_DEPTHS if prefill else DEPTHS
     group_depth, window_depth = depths.group, depths.window
+    # Prefill tiles land x by 128-lane column block for quantize_a's strided
+    # loads; at decode sizes they measured no faster, so decode keeps x whole.
+    assert head_dim % _LANES == 0
+    xb_shape = (
+        (group_depth, head_dim // _LANES, rows, HEADS_PER_GROUP, _LANES)
+        if prefill
+        else (group_depth, rows, HEADS_PER_GROUP, head_dim)
+    )
     hbm = pltpu.HBM
     inputs = (x, wa, sa, wb, sb) + (() if out is None else (out,))
     inputs = tuple(pltpu.with_memory_space_constraint(a, hbm) for a in inputs)
@@ -584,7 +648,7 @@ def _call(
         in_specs=(pl.BlockSpec(memory_space=hbm),) * len(inputs),
         out_specs=pl.BlockSpec(memory_space=hbm),
         scratch_shapes=(
-            pltpu.VMEM((group_depth, rows, HEADS_PER_GROUP, head_dim), x.dtype),
+            pltpu.VMEM(xb_shape, x.dtype),
             pltpu.VMEM((group_depth, reduction, width), fp8),
             pltpu.VMEM((2, rows, reduction), fp8),
             pltpu.VMEM((2, rows, 1), f32),
