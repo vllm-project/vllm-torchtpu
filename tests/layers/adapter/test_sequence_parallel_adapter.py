@@ -107,6 +107,43 @@ def test_a_model_that_follows_the_form_raises_the_threshold(
 
 
 @pytest.mark.parametrize(
+    "chunk_size,fp8_all_gather", [(1024, False), (0, True), (1024, True)]
+)
+def test_moe_collectives_that_ignore_the_replicated_form_keep_every_step_sliced(
+    groups, monkeypatch, chunk_size, fp8_all_gather
+):
+    """The FP8 MoE's chunk pipeline and FP8 all-gather gather a sequence-
+    parallel layer's rows over the whole EP group and size their chunks for a
+    sliced step, so with either on no step runs replicated: the threshold
+    stays 0, as on main."""
+    from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
+        calculate_moe_chunks,
+    )
+
+    groups(1, 8)
+    monkeypatch.setattr(envs, "TPU_MOE_SEQUENCE_PARALLEL", True)
+    monkeypatch.setattr(sp, "_FOLLOWS_STEP_FORM", True)
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size)
+    monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", fp8_all_gather)
+    assert not sp.moe_dispatch_follows_step_form()
+    assert not sp.gates_rows()
+    assert sp.min_rows() == sp.min_rows(_parallel(1, 8)) == 0
+    assert sp.step_is_sequence_parallel(320)
+    # Why: a replicated 320-row step at TP8 has no valid chunk count for a
+    # 1024-row chunk; its sliced form (40 rows per rank) is one chunk.
+    with pytest.raises(ValueError, match="not divisible"):
+        calculate_moe_chunks(320, 8, 1024)
+    assert calculate_moe_chunks(320 // 8, 8, 1024) == (1, 40)
+
+    monkeypatch.setattr(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 0)
+    monkeypatch.setattr(envs, "TPU_MOE_FP8_ALL_GATHER", False)
+    assert sp.moe_dispatch_follows_step_form()
+    assert sp.gates_rows()
+    assert sp.min_rows() == 512
+    assert not sp.step_is_sequence_parallel(320)
+
+
+@pytest.mark.parametrize(
     "enabled,rows,expected",
     [(True, 511, False), (True, 512, True), (True, 4096, True), (False, 4096, False)],
 )

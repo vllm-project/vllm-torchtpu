@@ -169,6 +169,74 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
     assert len(block_ids) <= spec.max_num_blocks_per_req(config, 40960)
 
 
+@pytest.mark.parametrize(
+    ("candidates", "distributed", "top_k"),
+    [(40, False, 32), (0, False, 0), (40, True, 0)],
+    ids=["packed", "no_candidates", "distributed_sampling"],
+)
+def test_sampled_spec_warmups_set_top_k_for_the_packed_candidates(
+    monkeypatch, candidates, distributed, top_k
+):
+    """Sampled warm-up requests (one request, and the batch with its mixed
+    prefills) set top_k = 32 where eligible sampled steps take the packed
+    candidates, so topk_candidates_step_eligible admits the warm-up steps;
+    elsewhere they keep vLLM's default top_k = 0."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", True)
+    monkeypatch.setattr(tpu_runner.envs, "TPU_SAMPLER_TOPK_CANDIDATES", candidates)
+    monkeypatch.setattr(
+        greedy_top_tokens, "topk_candidates_supported", lambda owner: True
+    )
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    new_reqs: list = []
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=lambda so: new_reqs.extend(so.scheduled_new_reqs),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+        _greedy_head_owner=object(),
+        _draft_path_greedy_top_tokens=False,
+        _distributed_sampling_owner=object() if distributed else None,
+    )
+    runner._spec_warmup_top_k = lambda: TPUModelRunner._spec_warmup_top_k(runner)
+
+    assert TPUModelRunner._warmup_one_spec_request(runner, 16, idx=0, greedy=False)
+    TPUModelRunner._warmup_spec_batch(
+        runner, 2, 16, greedy=False, short=True, mixed=True
+    )
+
+    # One request, two decoders, then one and two mixed prefill requests.
+    assert len(new_reqs) == 6
+    assert {r.sampling_params.temperature for r in new_reqs} == {1.0}
+    assert {r.sampling_params.top_k for r in new_reqs} == {top_k}
+    requests = {r.req_id: r for r in new_reqs}
+    input_batch = SimpleNamespace(
+        all_greedy=False,
+        max_num_logprobs=None,
+        logprob_token_ids={},
+        req_ids=list(requests),
+        req_id_to_index={r: i for i, r in enumerate(requests)},
+    )
+    assert greedy_top_tokens.topk_candidates_step_eligible(input_batch, requests) is (
+        top_k == 32
+    )
+
+
 def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     """Each warmup decode step verifies the K drafts the step before proposed,
     also when a dynamic speculative decoding schedule cuts host drafts."""
@@ -6864,6 +6932,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         _warmup_spec_decode_cleanup=lambda rids: True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _spec_warmup_top_k=lambda: 0,
     )
     runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
         runner

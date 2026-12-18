@@ -1529,10 +1529,6 @@ def topk_candidates_step_eligible(
             return False
         if params.temperature == 0:
             continue
-        top_k = int(params.top_k)
-        if req_id.startswith("__"):
-            if top_k > max_local_k:
-                return False
-        elif not (1 <= top_k <= max_local_k):
+        if not (1 <= int(params.top_k) <= max_local_k):
             return False
     return has_req

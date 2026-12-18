@@ -110,6 +110,9 @@ from vllm.sequence import IntermediateTensors
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
+    adaptive_fused_moe_supported,
+)
 from vllm_torchtpu.layers.adapter import (
     fused_moe_ep,
     fused_moe_ep_v3,
@@ -122,6 +125,7 @@ from vllm_torchtpu.layers.adapter.linear_common import (
     WEIGHT_FLIPPED_ATTR,
 )
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.layers.adapter.routing_moe import routing_moe_supported
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import hooks as qwen3_5_hooks
 from vllm_torchtpu.models.qwen3_5 import settings as qwen3_5_settings
@@ -467,8 +471,25 @@ _norm_quantize_rows_no_res_ops: dict[float, Callable] = {}
 _norm_fp8_gate_and_se_ops: dict[float, Callable] = {}
 
 
+# The op-name tag of each epsilon an op was built for (`_eps_op_tag`).
+_eps_op_tags: dict[float, str] = {}
+
+
 def _eps_op_tag(eps: float) -> str:
-    return f"{eps:.0e}".replace("-", "m").replace("+", "p").replace(".", "_")
+    """A Torch op-name suffix for `eps`, unique per exact value.
+
+    The short form (`1em06`) rounds to one significant digit, so distinct
+    epsilons can share it (1e-6, 1.2e-6 and 9.6e-7 all give `1em06`); a later
+    one gets `_<n>` appended, n counting the epsilons tagged before it. The
+    first epsilon with a short form keeps it unchanged."""
+    key = float(eps)
+    tag = _eps_op_tags.get(key)
+    if tag is None:
+        tag = f"{key:.0e}".replace("-", "m").replace("+", "p").replace(".", "_")
+        if tag in _eps_op_tags.values():
+            tag = f"{tag}_{len(_eps_op_tags)}"
+        _eps_op_tags[key] = tag
+    return tag
 
 
 def _gemma_rms_norm_jax(
@@ -676,22 +697,12 @@ def _clear_moe_experts_internal_se_and_gate(moe: Any) -> None:
         if hasattr(experts, "_select_forward") and callable(experts._select_forward):
             experts._forward_entry = experts._select_forward()
         moe_cfg = getattr(experts, "moe_config", None)
-        if moe_cfg is not None:
-            if hasattr(moe_cfg, "skip_final_all_reduce") and not getattr(
-                moe, "_fused_se_is_replicated", False
-            ):
-                moe_cfg.skip_final_all_reduce = True
-            if not envs.TPU_MOE_SEQUENCE_PARALLEL:
-                sp_prop = getattr(type(moe_cfg), "is_sequence_parallel", None)
-                if isinstance(sp_prop, property):
-                    if sp_prop.fset is not None:
-                        moe_cfg.is_sequence_parallel = False
-                    else:
-                        p_cfg = getattr(moe_cfg, "moe_parallel_config", None)
-                        if p_cfg is not None and hasattr(p_cfg, "sp_size"):
-                            p_cfg.sp_size = 1
-                elif hasattr(moe_cfg, "is_sequence_parallel"):
-                    moe_cfg.is_sequence_parallel = False
+        if (
+            moe_cfg is not None
+            and hasattr(moe_cfg, "skip_final_all_reduce")
+            and not getattr(moe, "_fused_se_is_replicated", False)
+        ):
+            moe_cfg.skip_final_all_reduce = True
 
 
 def maybe_setup_fused_gate_se(moe: Any) -> bool:
@@ -706,7 +717,7 @@ def maybe_setup_fused_gate_se(moe: Any) -> bool:
     (`[I, 4096]` FP8), and folds `sigmoid(se_gate)` directly into `down_proj`'s
     per-token FP8 scale.
     """
-    if getattr(moe, "_fused_gate_se_weight", None) is not None:
+    if getattr(moe, "_fused_gate_gu_fp8_weight", None) is not None:
         return True
     if getattr(moe, "_fused_gate_se_checked", False):
         return False
@@ -815,14 +826,12 @@ def maybe_setup_fused_gate_se(moe: Any) -> bool:
         moe.register_parameter("_fused_se_gate_weight", p_w_seg)
         moe.register_parameter("_fused_se_down_fp8_weight", p_w_down)
         moe.register_parameter("_fused_se_down_fp8_scale", p_s_down)
-        moe._fused_gate_se_weight = p_w_gu
     else:
         moe._fused_gate_gu_fp8_weight = p_w_gu
         moe._fused_gate_gu_fp8_scale = p_s_gu
         moe._fused_se_gate_weight = p_w_seg
         moe._fused_se_down_fp8_weight = p_w_down
         moe._fused_se_down_fp8_scale = p_s_down
-        moe._fused_gate_se_weight = p_w_gu
 
     moe._fused_gate_se_is_fp8 = True
     moe._fused_gate_se_sizes = (n_gate, n_se_gu, n_se_gate)
@@ -905,7 +914,7 @@ def patched_sparse_moe_forward(
         and not torch.compiler.is_compiling()
     ):
         maybe_setup_fused_gate_se(self)
-    if getattr(self, "_fused_gate_se_weight", None) is None:
+    if getattr(self, "_fused_gate_gu_fp8_weight", None) is None:
         return UPSTREAM_SPARSE_MOE_FORWARD(
             self,
             hidden_states,
@@ -928,19 +937,31 @@ def patched_sparse_moe_forward(
         hidden_states=hidden_states,
         router_logits=router_logits,
     )
-    # When Fused EP (v3 or v2) owns dispatch (`USE_MOE_FUSED_EP_KERNEL=1`),
-    # `self.experts(...)` already returns `final_hidden_states` reduced across
-    # EP/TP (`_apply_owning_dispatch_v3` or `fused_moe_ep` v2). When
-    # `USE_MOE_FUSED_EP_KERNEL=0` and `se_is_replicated=False`,
-    # `skip_final_all_reduce=True` leaves `final_hidden_states` unreduced across
-    # EP/TP so it can be all-reduced together with `shared_output`.
+    # When a kernel that owns dispatch and combine is armed on this layer --
+    # fused EP v3 or v2 (`USE_MOE_FUSED_EP_KERNEL=1`), the adaptive fused MoE,
+    # or routing_moe (`TPU_USE_ROUTING_MOE=1`) -- `self.experts(...)` already
+    # returns `final_hidden_states` reduced across EP/TP. These kernels arm
+    # at weight load, before `_clear_moe_experts_internal_se_and_gate` sets
+    # `skip_final_all_reduce`, so the flag does not stop them (the same set
+    # `moe_runner._fused_output_is_reduced` asks about). Otherwise, with
+    # `se_is_replicated=False`, `skip_final_all_reduce=True` leaves
+    # `final_hidden_states` unreduced across EP/TP so it can be all-reduced
+    # together with `shared_output`.
     routed_experts = getattr(self.experts, "routed_experts", self.experts)
     qm = getattr(routed_experts, "quant_method", None)
-    fused_ep_owns_combine = envs.USE_MOE_FUSED_EP_KERNEL and (
-        fused_moe_ep_v3.fused_moe_ep_supported(routed_experts)
-        or fused_moe_ep_v3.fused_moe_ep_supported(qm)
-        or fused_moe_ep.fused_moe_ep_supported(routed_experts)
-        or fused_moe_ep.fused_moe_ep_supported(qm)
+    fused_ep_owns_combine = (
+        envs.USE_MOE_FUSED_EP_KERNEL
+        and (
+            fused_moe_ep_v3.fused_moe_ep_supported(routed_experts)
+            or fused_moe_ep_v3.fused_moe_ep_supported(qm)
+            or fused_moe_ep.fused_moe_ep_supported(routed_experts)
+            or fused_moe_ep.fused_moe_ep_supported(qm)
+        )
+    ) or (
+        adaptive_fused_moe_supported(routed_experts)
+        or adaptive_fused_moe_supported(qm)
+        or routing_moe_supported(routed_experts)
+        or routing_moe_supported(qm)
     )
     se_is_replicated = bool(
         getattr(self, "_fused_se_is_replicated", False)
@@ -1293,7 +1314,13 @@ def patched_decoder_layer_forward(
     # slices them after attention; every later layer takes this rank's slice.
     input_is_sliced = sp and residual is not None
 
-    # Rank tensors enter every layer's graph, so all layers trace alike.
+    # Rank tensors enter every layer's graph, so all layers trace alike. A
+    # linear-attention layer never reads `positions` again, and the add stays
+    # anyway: Dynamo lifts the rank as a graph input from this read whether
+    # or not its result is used, and dead-code elimination never removes a
+    # graph input. So layer 0, whose rank only the sliced form reads
+    # (`_sp_chunk`), takes the same inputs in both step forms, as the
+    # warmup's bucket hand-over requires.
     sp_rank: Any = getattr(self, "_tpu_sp_rank", None)
     if isinstance(sp_rank, torch.Tensor):
         positions = positions + (sp_rank * 0)[0]
