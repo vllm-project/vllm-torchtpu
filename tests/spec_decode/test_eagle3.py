@@ -4053,6 +4053,106 @@ def test_loop_programs_trace_once_outside_the_warmup_with_one_row_form(
     assert active == [False, False]
 
 
+@pytest.mark.parametrize("compiled", [True, False])
+@pytest.mark.parametrize("program", ["fused_loop", "loop_step"])
+def test_loop_programs_record_the_row_form_their_model_takes(
+    monkeypatch, program, compiled
+):
+    """The row form a loop program records must be the one its model's row
+    gating takes, or the MoE combine all-reduces sliced rows. Loop buckets 8
+    to 16, min_rows 16, a chunk at 16 rows. Compiled, the program's one trace
+    reads the recorded form (replicated: the smallest bucket's). Uncompiled
+    (vLLM's compile wrapper sets do_not_compile under enforce_eager), nothing
+    is traced, so the gating slices by the row count: 16 rows are sliced, and
+    the recorded form must say so. No warning about replicated rows then."""
+    import vllm_torchtpu.spec_decode.eagle3 as e3
+    from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+        _rows_are_sequence_parallel,
+    )
+
+    proposer, _ = _forward_draft_harness(monkeypatch)
+    proposer._draft_sequence_parallel = True
+    proposer.runner.max_num_reqs = 16
+    proposer._padded_loop_bucket = lambda _num_reqs: 8
+    proposer._loop_bucket = lambda _num_reqs: 16
+    proposer._max_loop_bucket = lambda: 16
+    monkeypatch.setattr(e3.sequence_parallel, "min_rows", lambda: 16)
+    monkeypatch.setattr(e3.sequence_parallel, "_ACTIVE", True)
+    warned = []
+    monkeypatch.setattr(
+        e3.logger, "warning_once", lambda msg, *args: warned.append(msg)
+    )
+    seen = []
+
+    def record(num_tokens):
+        # (recorded form, the model's row gating at this row count); a
+        # compiled program's gating runs while Dynamo traces it.
+        with mock.patch.object(torch.compiler, "is_compiling", return_value=compiled):
+            gating = _rows_are_sequence_parallel(num_tokens)
+        seen.append((e3.sequence_parallel.is_active(), gating))
+
+    if program == "fused_loop":
+        md = SimpleNamespace(seq_lens=torch.zeros(4, dtype=torch.int32))
+        proposer._build_draft_attn_metadata = lambda **_kwargs: {"a": md}
+
+        class _FusedLoop:
+            do_not_compile = not compiled
+
+            def __call__(self, input_ids, positions, hidden_states, seq_lens_arg):
+                record(positions.shape[-1])
+                return torch.zeros((hidden_states.shape[0], 3), dtype=torch.int32)
+
+        proposer._mtp_fused_loop = _FusedLoop()
+        proposer._mtp_fused_loop_warm = False
+
+        def run():
+            proposer._run_mtp_fused_loop(
+                chunk=SimpleNamespace(num_reqs=9),
+                positions=torch.zeros(16, dtype=torch.int32),
+                hidden_states=torch.zeros((16, 4)),
+                num_rejected_np=None,
+                num_rejected_dev=None,
+                loop_query_start_loc=torch.zeros(17, dtype=torch.int32),
+                loop_request_distribution=torch.zeros(3, dtype=torch.int32),
+            )
+
+    else:
+        log = []
+        proposer.draft_model = _RecordingProgram("draft", log)
+
+        class _LoopStep(_RecordingProgram):
+            do_not_compile = not compiled
+
+            def __call__(self, **kwargs):
+                record(kwargs["positions"].shape[-1])
+                return super().__call__(**kwargs)
+
+        proposer._mtp_loop_model = _LoopStep("loop", log)
+        proposer._mtp_loop_model_warm = False
+
+        def run():
+            proposer._forward_draft(
+                chunk=SimpleNamespace(num_reqs=9),
+                input_ids=torch.zeros(16, dtype=torch.int32),
+                positions=torch.zeros(16, dtype=torch.int32),
+                target_hidden_states=torch.zeros((16, 2)),
+                step_idx=1,
+                seq_lens_delta=1,
+                num_rejected_np=None,
+            )
+
+    run()
+    run()
+
+    # Three calls: the first run's call and its repeat, then the second run.
+    if compiled:
+        assert seen == [(False, False)] * 3
+        assert len(warned) == 1
+    else:
+        assert seen == [(True, True)] * 3
+        assert warned == []
+
+
 def _check_prep_emits_padded_step0_gather_indices(
     proposer, device, seed_source, pad_len
 ):
