@@ -416,6 +416,7 @@ def test_update_states_tracks_new_requests_and_forgets_finished_ones():
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
     runner._pre_async_results = None
+    runner._draft_logits_cache = None
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None
@@ -451,6 +452,7 @@ def test_update_states_keeps_preempted_and_resumed_requests():
     runner._mamba_state_pos, runner._mamba_slot_by_req_id = {}, {}
     runner._free_mamba_slots, runner._mamba_offset_seeded = [], set()
     runner._pre_async_results = None
+    runner._draft_logits_cache = None
     runner.requests = {}
     runner._install_spec_token_room_guard = lambda: None
     runner._record_replay_starts = lambda _: None
@@ -955,6 +957,7 @@ def _verify(min_toks, grammar=False, start=0, grammar_only_stop=None, greedy=Tru
         synthetic_acceptance_rates=None,
     )
     runner = _runner(SimpleNamespace(no_top_k=True, no_top_p=True))
+    runner._draft_logits_cache = None
     runner.speculative_config = spec_config
     runner.rejection_sampler = RejectionSampler(spec_config, torch.device("cpu"))
     runner.sample_from_logits_func = runner.sample_from_logits

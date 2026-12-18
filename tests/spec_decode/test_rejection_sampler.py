@@ -931,7 +931,7 @@ def test_rejection_sampler_probabilistic_mixed_edge_cases(device):
     sampler = RejectionSampler()
     # Row 0: T=0.0 greedy, draft matches argmax -> accept even at accept_u=0.99.
     # Row 1: T=1e-6 (<= SAMPLING_EPS) greedy, draft misses argmax -> reject.
-    # Row 2: T=0.5, p == q at pre-temperature logits -> accept at accept_u=1.0.
+    # Row 2: T=0.5, p == q at pre-temperature logits -> accept at accept_u=0.9999.
     # Row 3: T=1.0, p(draft)==0 (top_k=1 masks draft) -> reject even at accept_u=0.0.
     # Row 4: T=1.0, has_draft_logits=False with -inf draft logits -> one-hot fallback.
     # Row 5: T=1.0, q(draft)==0 (-inf) -> reject cleanly without NaN.

@@ -27,6 +27,7 @@ def _runner_with_raw_tensors(raw_tensors):
     runner._replay_starts = {}
     runner.kv_cache_config = None
     runner._pre_async_results = None
+    runner._draft_logits_cache = None
     runner._unified_kv_layout = bool(raw_tensors)
     runner.kv_cache_raw_tensors = raw_tensors
     runner._install_spec_token_room_guard = lambda: None

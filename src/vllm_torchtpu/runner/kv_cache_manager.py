@@ -807,8 +807,10 @@ class KVCacheManager:
         budget = utils.compute_hbm_budget(
             [self.runner.device], self.runner.cache_config.gpu_memory_utilization
         )
-        return budget.available - utils.estimate_kv_connector_hbm_reserve(
-            self.runner.vllm_config
+        return (
+            budget.available
+            - utils.estimate_kv_connector_hbm_reserve(self.runner.vllm_config)
+            - utils.estimate_spec_decode_hbm_reserve(self.runner.vllm_config)
         )
 
     def _maybe_set_compact_mamba_num_blocks_override(

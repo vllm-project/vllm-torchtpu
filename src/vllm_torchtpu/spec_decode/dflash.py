@@ -777,14 +777,12 @@ class DFlashProposer:
             )
             synchronize_tensors(out, wait=sync)
 
-    def _dummy_draft_forward(
+    def _prepare_dummy_draft_forward(
         self,
         num_tokens: int,
         use_max_model_len: bool,
-        sync: bool,
-    ) -> None:
-        """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, AttentionMetadata]]:
+        """Build constant dummy inputs and per-layer metadata for one draft forward."""
         runner = self.runner
         block_size = self.block_size
 
@@ -794,7 +792,7 @@ class DFlashProposer:
                 f"its query block size {block_size}"
             )
 
-        input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(runner.device)
+        input_ids = torch.zeros((num_tokens,), dtype=torch.int32).to(runner.device)
         positions = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
 
         padded_num_reqs = num_tokens // block_size
@@ -815,6 +813,21 @@ class DFlashProposer:
             request_distribution=request_distribution,
             position_ids_override=positions,
             padded_num_reqs=padded_num_reqs,
+        )
+        return input_ids, positions, query_start_loc, per_layer_attn_metadata
+
+    def _dummy_draft_forward(
+        self,
+        num_tokens: int,
+        use_max_model_len: bool,
+        sync: bool,
+    ) -> None:
+        """One draft forward on constant dummies; `sync` as in
+        `_dummy_precompute_and_update_kv_cache`."""
+        runner = self.runner
+        block_size = self.block_size
+        input_ids, positions, query_start_loc, per_layer_attn_metadata = (
+            self._prepare_dummy_draft_forward(num_tokens, use_max_model_len)
         )
         with (
             # Same contract as propose(): precomputed DP metadata, no

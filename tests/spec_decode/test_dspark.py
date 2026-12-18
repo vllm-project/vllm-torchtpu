@@ -21,7 +21,14 @@ class _FakeHFConfig:
         return out
 
 
-def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
+def _make_proposer(
+    hf_dict,
+    num_speculative_tokens=4,
+    *,
+    target_tp=1,
+    draft_tp=1,
+    **spec_fields,
+):
     # The vLLM 0.29 drafting fields at their defaults; tests override them.
     fields = dict(
         draft_sample_method="greedy",
@@ -31,7 +38,7 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
     fields.update(spec_fields)
     speculative_config = SimpleNamespace(
         num_speculative_tokens=num_speculative_tokens,
-        draft_tensor_parallel_size=1,
+        draft_tensor_parallel_size=draft_tp,
         draft_model_config=SimpleNamespace(hf_config=_FakeHFConfig(hf_dict)),
         **fields,
     )
@@ -46,7 +53,7 @@ def _make_proposer(hf_dict, num_speculative_tokens=4, **spec_fields):
         ),
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
-            tensor_parallel_size=1,
+            tensor_parallel_size=target_tp,
             is_moe_model=False,
             use_sequence_parallel_moe=False,
         ),
@@ -324,6 +331,24 @@ def test_accepts_probabilistic_draft_sample_method():
     assert p._probabilistic is True
 
 
+def test_rejects_probabilistic_with_replicated_drafter_under_tp():
+    with pytest.raises(ValueError, match="replicated drafter"):
+        _make_proposer(
+            {"dspark_noise_token_id": 7, "dspark_block_size": 4, **_LAYER_IDS},
+            target_tp=2,
+            draft_tp=1,
+            draft_sample_method="probabilistic",
+        )
+    # Matching sharded TP (draft_tp == target_tp) is allowed.
+    p = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": 4, **_LAYER_IDS},
+        target_tp=2,
+        draft_tp=2,
+        draft_sample_method="probabilistic",
+    )
+    assert p._probabilistic is True
+
+
 @pytest.mark.parametrize("logits_dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("sample_from_anchor", [True, False])
 def test_probabilistic_forward_gumbel_greedy_fallback_and_tail(
@@ -410,14 +435,15 @@ def test_probabilistic_forward_gumbel_greedy_fallback_and_tail(
 def test_probabilistic_forward_reduced_vocab_d2t_scatter():
     import inspect
 
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, "dspark_block_size": 2, **_LAYER_IDS},
         num_speculative_tokens=2,
         draft_sample_method="probabilistic",
     )
-    # Draft ids [0, 1, 2] map to target ids [2, 5, 7] via delta [2, 4, 5].
+    # Draft ids [0, 1, 2] map to target ids [2, 5, 7] via EAGLE3 offset [2, 4, 5].
     d2t = torch.tensor([2, 4, 5], dtype=torch.int64)
-    proposer._d2t_scatter_index = torch.arange(3) + d2t
     hidden = torch.zeros((4, 2), dtype=torch.float32)
     draft_space_logits = torch.tensor(
         [
@@ -428,13 +454,26 @@ def test_probabilistic_forward_reduced_vocab_d2t_scatter():
         ],
         dtype=torch.float32,
     )
-    proposer.draft_model = SimpleNamespace(
+    draft_model = SimpleNamespace(
         model=lambda **kwargs: hidden,
         compute_draft_logits=lambda x: draft_space_logits,
         markov_embed=lambda ids: ids,
         markov_bias=lambda ids: torch.zeros((ids.shape[0], 3)),
         map_draft_to_target=lambda ids: ids + d2t[ids],
+        has_own_lm_head=True,
+        has_own_embed_tokens=True,
+        draft_id_to_target_id=d2t,
     )
+    # Exercise load_model's arange + d2t construction directly.
+    with mock.patch.object(
+        DFlashProposer,
+        "load_model",
+        side_effect=lambda _target: setattr(proposer, "draft_model", draft_model),
+    ):
+        proposer.load_model(object())
+    assert proposer._d2t_scatter_index is not None
+    assert proposer._d2t_scatter_index.tolist() == [2, 5, 7]
+
     temps = torch.tensor([[0.0], [1.0]], dtype=torch.float32)
     # Give unmapped target id 0 the tiny u=1e-12; it is -inf and must not win.
     draft_u = torch.full((2, 2, 8), 0.9, dtype=torch.float32)
@@ -454,20 +493,73 @@ def test_probabilistic_forward_reduced_vocab_d2t_scatter():
     )
 
 
+def test_run_draft_chunk_slices_temperatures_and_stages_upload():
+    k, vocab = 2, 6
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": k, **_LAYER_IDS},
+        num_speculative_tokens=k,
+        draft_sample_method="probabilistic",
+    )
+    gen = torch.Generator(device="cpu").manual_seed(123)
+    runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        vocab_size=vocab,
+        _hidden_states_dtype=torch.float32,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+        _get_sampling_generator=lambda: gen,
+        input_batch=SimpleNamespace(
+            all_greedy=False,
+            temperature_cpu_tensor=torch.tensor([0.3, 0.7, 0.9], dtype=torch.float32),
+        ),
+    )
+    proposer.runner = runner
+
+    recorded: list[tuple[torch.Tensor, torch.Tensor]] = []
+
+    def fake_forward(input_ids, positions, block_size, temperatures, draft_u):
+        recorded.append((temperatures.clone(), draft_u.clone()))
+        padded_reqs = input_ids.shape[0] // block_size
+        return (
+            torch.zeros((padded_reqs, k), dtype=torch.int32),
+            torch.zeros((padded_reqs, k, vocab), dtype=torch.float32),
+            torch.zeros((input_ids.shape[0], 2)),
+        )
+
+    proposer._dspark_forward_and_sample_probabilistic = fake_forward
+    chunk0 = SimpleNamespace(start_index=0, num_reqs=1)
+    chunk1 = SimpleNamespace(start_index=1, num_reqs=2)
+    proposer._begin_propose([chunk0, chunk1])
+    padded_ids = torch.zeros((4 * k,), dtype=torch.int32)
+    proposer._run_draft_chunk(chunk0, padded_ids, padded_ids, k)
+    proposer._run_draft_chunk(chunk1, padded_ids, padded_ids, k)
+
+    assert len(recorded) == 2
+    # Chunk 0: [T0, 1.0, 1.0, 1.0]; Chunk 1: [T1, T2, 1.0, 1.0].
+    torch.testing.assert_close(
+        recorded[0][0], torch.tensor([[0.3], [1.0], [1.0], [1.0]])
+    )
+    torch.testing.assert_close(
+        recorded[1][0], torch.tensor([[0.7], [0.9], [1.0], [1.0]])
+    )
+    assert recorded[0][1].shape == (4, k, vocab)
+    assert recorded[1][1].shape == (4, k, vocab)
+    assert recorded[0][1].dtype == torch.float32
+    # Both temperature uploads were staged via stage_h2d_upload.
+    assert len(runner._unfenced_h2d_sources) == 2
+
+
 def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     import inspect
 
     import numpy as np
 
-    from vllm_torchtpu.spec_decode import dspark as dspark_mod
+    from vllm_torchtpu.spec_decode import draft_logits_cache as cache_mod
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+    from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
 
-    for name in (
-        "_pad_draft_logits_table",
-        "_expand_draft_logits_table",
-        "_scatter_draft_logits_chunk",
-        "_finalize_draft_logits_table",
-    ):
-        monkeypatch.setattr(dspark_mod, name, inspect.unwrap(getattr(dspark_mod, name)))
+    for name in ("_write_draft_logits_chunk", "_gather_draft_logits_rows"):
+        monkeypatch.setattr(cache_mod, name, inspect.unwrap(getattr(cache_mod, name)))
 
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, "dspark_block_size": 2, **_LAYER_IDS},
@@ -478,9 +570,10 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     runner = SimpleNamespace(
         max_num_reqs=cap,
         vocab_size=vocab,
-        _logits_dtype=torch.float32,
+        _hidden_states_dtype=torch.float32,
         device=torch.device("cpu"),
-        _pending_draft_logits=None,
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
         requests={"r0": object(), "r1": object(), "r2": object(), "r3": object()},
         input_batch=SimpleNamespace(
             all_greedy=False,
@@ -488,95 +581,118 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
             temperature_cpu_tensor=torch.tensor([0.7, 0.8, 0.9]),
         ),
     )
+    cache = DraftLogitsCache(runner, k)
+    runner._draft_logits_cache = cache
     proposer.runner = runner
 
-    # Single-chunk fast path with discard on index 1 ("r1").
+    # Single-chunk write with discard on index 1 ("r1").
     c0 = SimpleNamespace(start_index=0, num_reqs=3)
     logits0 = torch.arange(cap * k * vocab, dtype=torch.float32).reshape(cap, k, vocab)
     proposer._begin_propose([c0])
     proposer._end_propose([c0], [logits0], discard_req_indices=[1])
-    assert runner._pending_draft_logits is not None
-    slot_map, table = runner._pending_draft_logits
-    assert slot_map == {"r0": 0, "r2": 2}
-    assert table.shape == (cap * k + 1, vocab)
-    assert torch.equal(table[-1], torch.zeros(vocab))
-    torch.testing.assert_close(table[0:2], logits0[0])
-    torch.testing.assert_close(table[4:6], logits0[2])
+    assert cache._table is not None
+    table = cache._table
+    assert set(cache._slot_map) == {"r0", "r2"}
+    assert table.shape == (cap * k + 2, vocab)
+    # Immutable zero sink row stays zero; write staged through stage_h2d_upload.
+    assert torch.equal(table[cache.sink_row], torch.zeros(vocab))
+    assert len(runner._unfenced_h2d_sources) == 1
+    torch.testing.assert_close(
+        table[cache._slot_map["r0"] * k : (cache._slot_map["r0"] + 1) * k], logits0[0]
+    )
+    torch.testing.assert_close(
+        table[cache._slot_map["r2"] * k : (cache._slot_map["r2"] + 1) * k], logits0[2]
+    )
 
-    # Next step runs multi-chunk for r1 and r3 while r0 is paused and r2 finished.
+    # Multi-chunk write for r1 and r3 while r0 is paused and r2 finished.
+    # Persistent table is updated in place without reallocation.
     del runner.requests["r2"]
     runner.input_batch.req_ids = ["r1", "r3"]
     c_a = SimpleNamespace(start_index=0, num_reqs=1)
     c_b = SimpleNamespace(start_index=1, num_reqs=1)
     logits_a = torch.full((2, k, vocab), 11.0)
-    logits_a[1] = 99.0  # padding row -> must go to scratch sink
+    logits_a[1] = 99.0  # padding row -> scratch_row, never sink_row
     logits_b = torch.full((2, k, vocab), 22.0)
     logits_b[1] = 88.0
     proposer._begin_propose([c_a, c_b])
     proposer._end_propose([c_a, c_b], [logits_a, logits_b], discard_req_indices=[])
-    slot_map, table = runner._pending_draft_logits
-    assert set(slot_map) == {"r0", "r1", "r3"}
-    assert len(set(slot_map.values())) == 3
-    assert torch.equal(table[-1], torch.zeros(vocab))
+    assert cache._table is table
+    assert set(cache._slot_map) == {"r0", "r1", "r3"}
+    assert len(set(cache._slot_map.values())) == 3
+    assert torch.equal(table[cache.sink_row], torch.zeros(vocab))
     torch.testing.assert_close(
-        table[slot_map["r0"] * k : (slot_map["r0"] + 1) * k], logits0[0]
+        table[cache._slot_map["r0"] * k : (cache._slot_map["r0"] + 1) * k], logits0[0]
     )
     torch.testing.assert_close(
-        table[slot_map["r1"] * k : (slot_map["r1"] + 1) * k], logits_a[0]
+        table[cache._slot_map["r1"] * k : (cache._slot_map["r1"] + 1) * k], logits_a[0]
     )
     torch.testing.assert_close(
-        table[slot_map["r3"] * k : (slot_map["r3"] + 1) * k], logits_b[0]
+        table[cache._slot_map["r3"] * k : (cache._slot_map["r3"] + 1) * k], logits_b[0]
     )
 
-    # Greedy step on r1 drops r1's probabilistic entry, preserves paused r0 & r3.
+    # Greedy step on r1 drops r1's entry, preserves paused r0 & r3 in place.
     runner.input_batch.all_greedy = True
     runner.input_batch.req_ids = ["r1"]
     proposer._begin_propose([SimpleNamespace(start_index=0, num_reqs=1)])
     assert proposer._propose_probabilistic is False
     proposer._end_propose([SimpleNamespace(start_index=0, num_reqs=1)], [None], [])
-    assert set(runner._pending_draft_logits[0]) == {"r0", "r3"}
+    assert set(cache._slot_map) == {"r0", "r3"}
 
-    # Verify TPUModelRunner._gather_chunk_draft_logits handles reordering,
-    # missing ids, zero-length drafts, sink padding, and consumes entries.
-    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-    runner.speculative_config = SimpleNamespace(
-        method="dspark",
-        draft_sample_method="probabilistic",
-        num_speculative_tokens=k,
-    )
-    runner.spec_gather_draft_logits = inspect.unwrap(
-        TPUModelRunner.spec_gather_draft_logits
-    ).__get__(runner, SimpleNamespace)
+    # Verify gather_chunk handles reordering, missing ids, zero-length drafts,
+    # sink padding, stages both uploads, and consumes entries.
+    staged_before = len(runner._unfenced_h2d_sources)
     runner.input_batch.req_ids = ["r3", "r1", "r0"]
     md = SimpleNamespace(
         draft_token_ids=torch.zeros(6, dtype=torch.int32),
         draft_lengths_cpu=np.array([1, 2, 2], dtype=np.int32),
     )
-    target_logits = torch.zeros((6, vocab), dtype=torch.float32)
-    gathered, has_mask = TPUModelRunner._gather_chunk_draft_logits(
-        runner, md, 0, 3, target_logits
-    )
+    gathered, has_mask = cache.gather_chunk(md, 0, 3, 6)
+    assert len(runner._unfenced_h2d_sources) == staged_before + 2
     assert has_mask.tolist() == [True, False, False, True, True, False]
     torch.testing.assert_close(gathered[0], logits_b[0, 0])
     assert torch.equal(gathered[1], torch.zeros(vocab))
     assert torch.equal(gathered[2], torch.zeros(vocab))
     torch.testing.assert_close(gathered[3:5], logits0[0])
     assert torch.equal(gathered[5], torch.zeros(vocab))
-    # Both r3 and r0 were consumed; table is cleared.
-    assert runner._pending_draft_logits is None
+    assert not cache.has_entries
 
-    # Gathering again with None returns zeros + all-False mask.
-    gathered2, has_mask2 = TPUModelRunner._gather_chunk_draft_logits(
-        runner, md, 0, 3, target_logits
-    )
+    # Gathering again with empty slot_map returns sink zeros + all-False mask.
+    gathered2, has_mask2 = cache.gather_chunk(md, 0, 3, 6)
     assert has_mask2.tolist() == [False] * 6
-    assert torch.equal(gathered2, torch.zeros_like(target_logits))
+    assert torch.equal(gathered2, torch.zeros((6, vocab)))
 
-    # prepare_prefill_handoff clears pending draft logits.
-    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+    # drop() invalidates finished/preempted/resumed ids and prune_missing()
+    # removes ids no longer in runner.requests.
+    cache._slot_map.update({"p1": 0, "p2": 1, "keep": 2, "gone": 3})
+    cache.drop({"p1", "p2"})
+    assert set(cache._slot_map) == {"keep", "gone"}
+    cache.prune_missing({"keep"})
+    assert set(cache._slot_map) == {"keep"}
 
-    runner._pending_draft_logits = ({"r0": 0}, torch.zeros((cap * k + 1, vocab)))
+    # prepare_prefill_handoff clears slot entries.
     with mock.patch.object(DFlashProposer, "prepare_prefill_handoff"):
         proposer.prepare_prefill_handoff()
-    assert runner._pending_draft_logits is None
+    assert not cache.has_entries
+
+
+def test_estimate_spec_decode_hbm_reserve():
+    from vllm_torchtpu.utils import estimate_spec_decode_hbm_reserve
+
+    def _cfg(method, sample_method, dtype=torch.bfloat16):
+        return SimpleNamespace(
+            speculative_config=None
+            if method is None
+            else SimpleNamespace(
+                method=method,
+                draft_sample_method=sample_method,
+                num_speculative_tokens=5,
+            ),
+            scheduler_config=SimpleNamespace(max_num_seqs=48),
+            model_config=SimpleNamespace(get_vocab_size=lambda: 129280, dtype=dtype),
+        )
+
+    assert estimate_spec_decode_hbm_reserve(_cfg(None, "greedy")) == 0
+    assert estimate_spec_decode_hbm_reserve(_cfg("dspark", "greedy")) == 0
+    assert estimate_spec_decode_hbm_reserve(_cfg("eagle", "probabilistic")) == 0
+    expected = (48 * 5 + 2) * 129280 * 2 + (48 * 5) * 129280 * 4
+    assert estimate_spec_decode_hbm_reserve(_cfg("dspark", "probabilistic")) == expected

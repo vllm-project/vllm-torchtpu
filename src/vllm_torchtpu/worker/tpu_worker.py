@@ -531,8 +531,12 @@ class TPUWorker(WorkerBase):
         kv_connector_hbm_reserve = utils.estimate_kv_connector_hbm_reserve(
             self.vllm_config
         )
+        spec_decode_hbm_reserve = utils.estimate_spec_decode_hbm_reserve(
+            self.vllm_config
+        )
         available = utils.min_across_ep_dp(
-            self.parallel_config, budget.available - kv_connector_hbm_reserve
+            self.parallel_config,
+            budget.available - kv_connector_hbm_reserve - spec_decode_hbm_reserve,
         )
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)

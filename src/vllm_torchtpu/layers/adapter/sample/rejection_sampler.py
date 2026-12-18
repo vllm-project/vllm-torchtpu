@@ -553,7 +553,7 @@ def _random_rejection_sample_with_draft_logits(
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
 ) -> torch.Tensor:
-    """Vectorized non-greedy validation with optional pre-temperature draft logits."""
+    """Vectorized non-greedy validation with pre-temperature draft logits."""
     return _random_rejection_sample_impl(
         draft_token_ids,
         target_logits,
