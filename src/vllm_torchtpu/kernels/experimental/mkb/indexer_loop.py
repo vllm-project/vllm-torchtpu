@@ -72,6 +72,17 @@ def stage_config(index_cache_shape, index_cache_dtype, table_shape, table_dtype,
     return scratch, tuple(sorted(opts.items()))
 
 
+def plan_config(plan, index_cache_shape, index_cache_dtype, table_shape, table_dtype):
+    """(scratch list, v3 options) of the gridless loop for the served class plan's own decode tiles:
+    `plan` = msa_indexer's small-class plan_only result (v3_options, block_q, pages_per_step, slots), e.g. the c48
+    folded 16-row / 256-page tiles (ds, spread, even; no defer at S48). The options are the served call's as is."""
+    opts = dict(plan.v3_options)
+    scratch, _ = scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table_dtype,
+                                block_q=plan.block_q, pages_per_step=plan.pages_per_step, slots=plan.slots,
+                                defer=opts["defer"])
+    return scratch, opts
+
+
 def _chunk(index_cache_shape, index_cache_dtype, block_q, pages_per_step):
     page_size = mi._page_tokens(index_cache_shape[1], index_cache_dtype)
     return page_size, mi._v3_chunk(pages_per_step, block_q, page_size, 0)
@@ -120,19 +131,33 @@ def block_scores_prologue(part, work_s, tile_info_s, seq_pages_s, nwork_s, q_v, 
 def block_scores_loop_body(work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index_cache_hbm, table_hbm, out_ref,
                            *scratch, block_q=BLOCK_Q, prologue=True, **v3_options):
     """The served decode indexer over all work items, gridless. `scratch` as `scratch_shapes`; `v3_options`
-    default to SERVED_V3_OPTIONS (token-major with defer: the output ref is the whole resident block).
+    default to SERVED_V3_OPTIONS (token-major with defer: the output ref is the whole resident block). Without
+    defer (the served c48 tiles at S48: their output is past the defer bound) each work item writes its own
+    (tile, page group) block of the resident output, as the served out BlockSpec hands it to the body.
     nwork_s[0] must be >= 1 (the served grid is max(group_ends[-1], 1))."""
     v3_options = {**SERVED_V3_OPTIONS, **v3_options}
-    if not (v3_options["transposed"] and v3_options["defer"]):
-        raise NotImplementedError("the gridless indexer needs token-major tiles with the deferred (resident) output")
+    if not v3_options["transposed"]:
+        raise NotImplementedError("the gridless indexer needs token-major tiles")
+    defer = v3_options["defer"]
     nwork = nwork_s[0]
+    pages_per_step = scratch[0].shape[1]
 
     def q_tile(w):
         row0 = tile_info_s[work_s[w] >> mi._TILE_SHIFT] >> mi._ROW_SHIFT
         return q_v.at[pl.ds(pl.multiple_of(row0, mi._ROW_ALIGN), block_q)]
 
+    def o_block(w):
+        # Without defer the served call pipelines its output per work item: the block (tile, page group) of the
+        # resident output, as its out BlockSpec gives the body (msa_indexer._class_scores, token-major).
+        if defer:
+            return out_ref
+        entry = work_s[w]
+        row0 = pl.multiple_of((entry >> mi._TILE_SHIFT) * block_q, block_q)
+        col0 = pl.multiple_of((entry & mi._GROUP_MASK) * pages_per_step, pages_per_step)
+        return out_ref.at[pl.ds(row0, block_q), pl.ds(col0, pages_per_step)]
+
     def run(w, mode):
-        mi._kernel_v3_table_runs(work_s, tile_info_s, seq_pages_s, q_tile(w), index_cache_hbm, table_hbm, out_ref,
+        mi._kernel_v3_table_runs(work_s, tile_info_s, seq_pages_s, q_tile(w), index_cache_hbm, table_hbm, o_block(w),
                                  *scratch, step=w, num_steps=nwork, mode=mode, **v3_options)
 
     sc = mi._IdxScopes()
@@ -146,16 +171,17 @@ def block_scores_loop_body(work_s, tile_info_s, seq_pages_s, nwork_s, q_v, index
         return carry
 
     jax.lax.fori_loop(0, nwork, step, 0)
-    sc.enter("mk_s06y_final")
-    run(nwork - 1, "flush")  # the last grid step's flush
-    sc.close()
+    if defer:
+        sc.enter("mk_s06y_final")
+        run(nwork - 1, "flush")  # the last grid step's flush
+        sc.close()
 
 
 def vmem_bytes(index_cache_shape, index_cache_dtype, table_shape, table_dtype, *, num_q_rows, max_tiles,
-               pages_per_seq, block_q=BLOCK_Q, pages_per_step=PAGES_PER_STEP, slots=SLOTS):
+               pages_per_seq, block_q=BLOCK_Q, pages_per_step=PAGES_PER_STEP, slots=SLOTS, defer=True):
     """VMEM of the standalone call: q rows + the resident output + the body's scratch."""
     _, scr = scratch_shapes(index_cache_shape, index_cache_dtype, table_shape, table_dtype, block_q=block_q,
-                            pages_per_step=pages_per_step, slots=slots)
+                            pages_per_step=pages_per_step, slots=slots, defer=defer)
     out = out_shape(max_tiles, pages_per_seq, block_q=block_q, pages_per_step=pages_per_step)
     return num_q_rows * index_cache_shape[3] * 4 + out.shape[0] * out.shape[1] * 4 + scr
 
@@ -169,12 +195,13 @@ def block_scores_loop_call(work, tile_info, seq_pages, nwork, q_rows, index_cach
     index_stack = index_cache
     if layer is not None:
         index_cache = stacked_ops.layer_view(index_cache)
+    defer = {**SERVED_V3_OPTIONS, **v3_options}["defer"]
     scratch, _ = scratch_shapes(index_cache.shape, index_cache.dtype, table.shape, table.dtype, block_q=block_q,
-                                pages_per_step=pages_per_step, slots=slots)
+                                pages_per_step=pages_per_step, slots=slots, defer=defer)
     out = out_shape(max_tiles, pages_per_seq, block_q=block_q, pages_per_step=pages_per_step)
     vmem = vmem_bytes(index_cache.shape, index_cache.dtype, table.shape, table.dtype, num_q_rows=q_rows.shape[0],
                       max_tiles=max_tiles, pages_per_seq=pages_per_seq, block_q=block_q,
-                      pages_per_step=pages_per_step, slots=slots)
+                      pages_per_step=pages_per_step, slots=slots, defer=defer)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     vmem_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     hbm = pl.BlockSpec(memory_space=pl.ANY)

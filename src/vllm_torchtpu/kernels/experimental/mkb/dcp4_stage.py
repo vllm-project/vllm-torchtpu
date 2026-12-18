@@ -28,9 +28,11 @@ same bodies on the same tiles); `attend_partials` returns them as
 """
 
 import functools
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
+import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -107,7 +109,14 @@ def _block(ref, block_shape, index):
     return ref.at[tuple(idx)]
 
 
-def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
+def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False,
+          barrier_sem=None):
+    """The stage body (refs as `_call` hands them). `barrier_sem`: a parent
+    kernel's own REGULAR semaphore for the entry barrier (MKB: barrier counts
+    are fungible, so a stage must not share the call's barrier semaphore
+    with another collective), None = the call's barrier semaphore. `axis`:
+    a mesh axis name, or a callable DCP index -> device id
+    (`msa_dcp_fused._device`; `lane_axis` under the 1-D TP mesh)."""
     attn = parts.attn
     g_ = num_kv
     (rank_ref,), refs = refs[:1], refs[1:]
@@ -166,10 +175,11 @@ def _body(*refs, axis, dcp, topk, num_kv, parts, merge, interpret, local=False):
 
     # 1. Every rank is in the call; its query heads go out first.
     if not interpret and not local:
-        barrier = pltpu.get_barrier_semaphore()
+        barrier = barrier_sem if barrier_sem is not None else pltpu.get_barrier_semaphore()
         for k in peers:
             pl.semaphore_signal(
-                barrier, inc=1, device_id={axis: peer(k)},
+                barrier, inc=1,
+                device_id=msa_dcp_fused._device(axis, peer(k), interpret),
                 device_id_type=pl.DeviceIdType.MESH,
             )
         pl.semaphore_wait(barrier, dcp - 1)
@@ -419,39 +429,70 @@ def stage_table(table):
     return jnp.pad(table, (0, row - rows_short))
 
 
-def _call(
-    rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
-    *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
-    local=False,
+class lane_axis:  # noqa: N801
+    """Callable axis for `_body` (and the MKB KV gather) under the 1-D TP
+    mesh: DCP index d -> the device id of DCP rank d in this rank's lane,
+    ``dcp * (tp // dcp) + d`` (the served ``(lane, dcp)`` layout: lane =
+    TP rank // dcp, dcp rank = TP rank % dcp). The TP rank comes from
+    ``lax.axis_index(tp_axis)``, or from `me_ref` (an SMEM ref the parent
+    sets) where the CPU interpreter has no mesh axis inside the kernel."""
+
+    def __init__(self, tp_axis, dcp=DCP):
+        self.tp_axis = tp_axis
+        self.dcp = dcp
+        self.me_ref = None
+
+    def __call__(self, dcp_index, interpret):
+        me = self.me_ref[0] if self.me_ref is not None else jax.lax.axis_index(self.tp_axis)
+        dev = me - jax.lax.rem(me, self.dcp) + dcp_index
+        return dev if interpret else (dev,)
+
+
+class StageParts(NamedTuple):
+    """`stage_parts`: the stage body for a parent kernel (MKB `stage.run`)
+    or its own pallas_call (`_call`). ``kern(rank_smem, *inputs, *outputs,
+    *scratch)``: inputs q ``[Hl, T, D]`` head-major, candidates ``[T, G * 2
+    * topk]`` f32, local_page / local_limit / base ``i32[T, 1]`` (VMEM), the
+    table, kv and scale pages (HBM), and with `merge` the hadamard ``bf16[D,
+    D]`` (VMEM); outputs (VMEM) with `merge` the merged ``[T, Hl * D]``,
+    then the attention's out / lse (`out_shape`)."""
+
+    kern: object
+    in_vmem: tuple  # per input: True = VMEM, False = HBM / ANY
+    out_shape: tuple
+    scratch: tuple
+    parts: object  # msa_attention_lse.DecodeParts
+    num_kv: int
+    vmem_bytes: int
+
+
+def stage_parts(
+    num_tokens, num_heads, head_dim, dtype, kv_cache, scale_cache, table, width,
+    *, axis, dcp, sm_scale, topk, merge, interpret, local=False, barrier_sem=None,
 ):
+    """The stage's body, operand kinds, outputs and scratch for a step of
+    `num_tokens` rows. `kv_cache` / `scale_cache` (its row0 view) / `table`:
+    the arrays (or tracers) the call reads; only their shapes reach the
+    body. `width`: the candidates' columns."""
     if dcp != DCP:
         raise ValueError(f"the DCP-4 stage takes dcp={DCP}, got {dcp}")
     if scale_cache is None:
         raise ValueError("the DCP-4 stage takes 4-bit caches")
-    if q_head_major:
-        num_heads, num_tokens, head_dim = q.shape
-    else:
-        num_tokens, num_heads, head_dim = q.shape
-    width = candidates.shape[1]
     num_kv = width // (2 * topk)
     group_heads = dcp * num_heads
     if num_tokens % msa_attention.SMALL_BATCH_BLOCK_Q or num_tokens > MAX_TOKENS:
         raise ValueError(f"{num_tokens} rows")
-    rank = msa_dcp.rank_array(rank)
-    local_page, local_limit, base, table = step_operands(
-        rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
-        kv_cache=kv_cache, dcp=dcp,
-    )
     # The served decode configuration (`msa_dcp._attend_selected`).
     decode_opt = (
         msa_attention_lse.decode_opt()
         if num_tokens >= msa_dcp._DECODE_OPT_MIN_TOKENS
         else {}
     )
-    q_hm = jnp.zeros((group_heads, num_tokens, head_dim), q.dtype)
+    q_hm = jnp.zeros((group_heads, num_tokens, head_dim), dtype)
     sel_hint = jnp.zeros((num_tokens, num_kv, topk), jnp.int32)
+    tok = jnp.zeros((num_tokens,), jnp.int32)
     parts = msa_attention_lse.decode_heads_parts(
-        q_hm, kv_cache, sel_hint, local_page, local_limit, table,
+        q_hm, kv_cache, sel_hint, tok, tok, table,
         sm_scale=sm_scale,
         block_q=msa_attention.SMALL_BATCH_BLOCK_Q,
         pages_per_step=decode_opt.get(
@@ -462,12 +503,7 @@ def _call(
         q_head_major=True,
         interpret=interpret,
     )
-    attn = parts.attn
     tiles = num_tokens // parts.block_q
-    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    hbm = pl.BlockSpec(memory_space=pl.ANY)
-    # The attention's own scale cache operand (split scales) is attn.operands[-1].
-    scale_in = attn.operands[-1]
     merge_padded = _merge_body(num_tokens)[2]
     group = group_heads // num_kv  # Hg
     if merge and group % num_heads:
@@ -475,48 +511,97 @@ def _call(
     padded = -(-num_tokens // 128) * 128
     xchg = [
         # Slot ``dcp``: the interpreter's junk slot (`_exchange_steps`).
-        pltpu.VMEM((dcp + interpret, num_heads, num_tokens, head_dim), q.dtype),
+        pltpu.VMEM((dcp + interpret, num_heads, num_tokens, head_dim), dtype),
         pltpu.VMEM((dcp + interpret, tiles, 1, group * parts.block_q), jnp.float32),
         pltpu.VMEM((dcp, num_heads, padded), jnp.float32),
         pltpu.VMEM((dcp, num_tokens, num_heads), jnp.float32),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
     ] if merge else []
+    scratch = (
+        pltpu.VMEM((group_heads, num_tokens, head_dim), dtype),
+        pltpu.VMEM((dcp, merge_padded, width), jnp.float32),
+        pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
+        pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
+        pltpu.VMEM((num_kv * tiles, parts.block_q * topk), jnp.int32),
+        pltpu.VMEM((1, parts.work_length), jnp.int32),
+        pltpu.SMEM((parts.work_length,), jnp.int32),
+        pltpu.SMEM((2,), jnp.int32),
+        pltpu.SMEM((1,), jnp.int32),
+        pltpu.SemaphoreType.DMA((2, dcp)),
+        pltpu.SemaphoreType.DMA((2, dcp)),
+        pltpu.SemaphoreType.DMA((1,)),
+        *xchg,
+        *parts.attn.scratch,
+    )
+    out_shape = (
+        [jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), dtype)] * merge
+        + list(parts.attn.out_shape)
+    )
+    kern = functools.partial(
+        _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
+        merge=merge, interpret=interpret, local=local, barrier_sem=barrier_sem,
+    )
+
+    def nbytes(shapes):
+        n = 0
+        for x in shapes:
+            if isinstance(x, (jax.ShapeDtypeStruct,)) or (
+                hasattr(x, "shape") and hasattr(x, "dtype") and not isinstance(x, pltpu.SemaphoreType)
+            ):
+                try:
+                    n += int(np.prod(x.shape)) * jnp.dtype(x.dtype).itemsize
+                except TypeError:
+                    pass
+        return n
+
+    vmem = nbytes(scratch) + nbytes(out_shape)
+    return StageParts(
+        kern=kern,
+        in_vmem=(True,) * 5 + (False,) * 3 + ((True,) if merge else ()),
+        out_shape=tuple(out_shape),
+        scratch=scratch,
+        parts=parts,
+        num_kv=num_kv,
+        vmem_bytes=vmem,
+    )
+
+
+def _call(
+    rank, q, kv_cache, scale_cache, candidates, seq_lens, block_tables, cu_q_lens,
+    *, axis, dcp, sm_scale, topk, merge, interpret, q_head_major=False,
+    local=False,
+):
+    if q_head_major:
+        num_heads, num_tokens, head_dim = q.shape
+    else:
+        num_tokens, num_heads, head_dim = q.shape
+    rank = msa_dcp.rank_array(rank)
+    local_page, local_limit, base, table = step_operands(
+        rank, seq_lens, block_tables, cu_q_lens, num_tokens=num_tokens,
+        kv_cache=kv_cache, dcp=dcp,
+    )
+    sp = stage_parts(
+        num_tokens, num_heads, head_dim, q.dtype, kv_cache, scale_cache, table,
+        candidates.shape[1], axis=axis, dcp=dcp, sm_scale=sm_scale, topk=topk,
+        merge=merge, interpret=interpret, local=local,
+    )
+    parts = sp.parts
+    attn = parts.attn
+    vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=1,
         grid=(1,),
-        in_specs=[vmem] * 5 + [hbm, hbm, hbm] + ([vmem] if merge else []),
-        out_specs=[vmem] * (3 if merge else 2),
-        scratch_shapes=[
-            pltpu.VMEM((group_heads, num_tokens, head_dim), q.dtype),
-            pltpu.VMEM((dcp, merge_padded, width), jnp.float32),
-            pltpu.VMEM((merge_padded, num_kv * topk), jnp.int32),
-            pltpu.VMEM((num_kv, num_tokens, topk), jnp.int32),
-            pltpu.VMEM((num_kv * tiles, parts.block_q * topk), jnp.int32),
-            pltpu.VMEM((1, parts.work_length), jnp.int32),
-            pltpu.SMEM((parts.work_length,), jnp.int32),
-            pltpu.SMEM((2,), jnp.int32),
-            pltpu.SMEM((1,), jnp.int32),
-            pltpu.SemaphoreType.DMA((2, dcp)),
-            pltpu.SemaphoreType.DMA((2, dcp)),
-            pltpu.SemaphoreType.DMA((1,)),
-            *xchg,
-            *attn.scratch,
-        ],
-    )
-    out_shape = (
-        [jax.ShapeDtypeStruct((num_tokens, num_heads * head_dim), q.dtype)]
-        * merge
-        + list(attn.out_shape)
+        in_specs=[vmem if v else hbm for v in sp.in_vmem],
+        out_specs=[vmem] * len(sp.out_shape),
+        scratch_shapes=list(sp.scratch),
     )
     hadamard = (jnp.asarray(msa_fp4.hadamard(head_dim), jnp.bfloat16),) if merge else ()
     result = pl.pallas_call(
-        functools.partial(
-            _body, axis=axis, dcp=dcp, topk=topk, num_kv=num_kv, parts=parts,
-            merge=merge, interpret=interpret, local=local,
-        ),
+        sp.kern,
         grid_spec=grid_spec,
-        out_shape=out_shape,
+        out_shape=list(sp.out_shape),
         compiler_params=pltpu.CompilerParams(
             collective_id=_COLLECTIVE_ID,
             vmem_limit_bytes=48 * 1024 * 1024,
@@ -533,9 +618,10 @@ def _call(
         local_limit[:, None],
         base[:, None],
         # The attention's own table operand (padded to whole rows).
-        attn.operands[4] if attn.table_rows else table,
+        stage_table(table) if attn.table_rows else table,
         kv_cache,
-        scale_in,
+        # The attention's own scale cache operand (the split scales' pages).
+        msa_fp4.pages_of(scale_cache),
         *hadamard,
     )
     if merge:

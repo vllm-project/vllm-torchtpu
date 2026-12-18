@@ -752,3 +752,64 @@ ARMS = ("served_heads", "served_heads_nopair", "served_heads_nopair_a2a", "serve
 PAIRS = (("served_heads_nopair_a2a", "fused4_idx", True), ("served_core_nopair_a2a", "fused4", True),
          ("served_heads_nopair", "fused4_idx", False), ("served_heads", "served_heads_nopair", False),
          ("served_heads", "served_heads_earlyq", True))
+
+
+# ---- MKB DCP 4 attention layer (mkb.dcp4_layer through layer.layers_call(moe=ATTN_DCP4), S4) ------------------
+# One c48 / c56 attention layer + o_proj per rank on the 1-D TP mesh "x" (the layer maps DCP ranks to devices
+# itself: lane = rank // 4), served geometry by default: --env c48, n = 8, max_seqs 48 (56 at T288), 2048 pages per
+# request. Outputs the o_proj partial xa [T, H] and the written caches. The served S0 attention flags (DCP4 stage,
+# FP4 score glue, small AG; INDEX_HEADS_FOLDED_SCALES off as in the served argv) apply while it traces.
+#   python -m vllm_torchtpu.kernels.experimental.mkb.tools.aot_sweep --env c48 \
+#     --case vllm_torchtpu.kernels.experimental.mkb.tools.cases_dcp4:mkb_attn_dcp4 --tokens 96,128,192,256,288
+# MKB_DCP4_UPTO=<stage> (dcp4_layer.STAGES) builds the layer up to that stage (per-stage AOT).
+MKB_ATTN_ENV = {"TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS": "256", "TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT": "1",
+                "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": "65536", "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES": None}
+H_MODEL = 6144
+
+
+def _served_seqs(t):
+    return 56 if t > 256 else 48
+
+
+def mkb_attn_dcp4(t, cfg):
+    import dataclasses
+    import os
+    from vllm_torchtpu.kernels.experimental.mkb.tools import served_env
+    if cfg.n == 8 and cfg.pages_per_seq == C.Cfg().pages_per_seq and not cfg.interpret:  # served geometry
+        cfg = dataclasses.replace(cfg, max_seqs=_served_seqs(t), pages_per_seq=served_env.C48_PAGES_PER_SEQ,
+                                  ctx=(40000, 200000))
+    assert not cfg.dcp_mesh, "mkb_attn_dcp4: the 1-D TP mesh (the layer maps lanes itself)"
+    meta_ops, pages = _meta_operands(t, cfg)
+    ops = [C.Operand("qkv", (t, QKV_W), BF16, True, C.normal(1.0)),
+           C.Operand("cos_sin", (t, 64), BF16, False, C.uniform(-1.0, 1.0)),
+           C.Operand("qkt_00", (HL + 2 * NKV + 1, D), F32, False, C.normal(0.1, 1.0)),
+           *_layer_operands(cfg, pages, 0),
+           C.Operand("wo_00", (HL * D, H_MODEL), jnp.float8_e4m3fn, False, C.normal(0.5), weight=True),
+           C.Operand("so_00", (H_MODEL,), F32, False, C.const(2.0 ** -7)),
+           *meta_ops]
+    upto = os.environ.get("MKB_DCP4_UPTO", "oproj")
+
+    def fn(o):
+        from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer, layer
+        from vllm_torchtpu.kernels.experimental.mkb import prologue as pro
+        sl, bt, cu, dist = _meta(o)
+        me = lax.axis_index("x").reshape(1).astype(I32)
+        dr = lax.rem(me, DCP) if cfg.n != DCP else me
+        kv, idx, sc = o["kv_00"], o["idx_00"], o[_scale(0)]
+        pcfg = pro.PrologueCfg(kv_cache=kv, index_cache=idx, dcp=DCP, dcp4=True, index_heads=G,
+                               decode_rows=cfg.decode_rows)
+        m = pro.StepMeta(seq_lens=sl, block_tables=bt, query_start_loc=cu, request_distribution=dist,
+                         positions=jnp.zeros((t,), I32), dcp_rank=dr, cos_sin_cache=o["cos_sin"])
+        plan = pro.prologue(m, T=t, cfg=pcfg)
+        xa, kv, idx, sc = layer.layers_call(
+            dcp4_layer.Dcp4Geom(t=t, h=H_MODEL, upto=upto), 1, moe=layer.ATTN_DCP4, interpret=cfg.interpret,
+            dcp4=dict(plan=plan, meta=(sl, bt, cu), qkv=o["qkv"], cos_sin=o["cos_sin"], qk_tab=o["qkt_00"], kv=kv,
+                      idx=idx, sc=sc, o_w=o["wo_00"], o_s=o["so_00"], me=me, dcp_rank=dr, row0=_row0(0)))
+        xa, kv, idx, sc = lax.optimization_barrier((xa, kv, idx, sc))  # write-through caches: read after the call
+        return {"o": xa, "kv_00": kv, "idx_00": idx, _scale(0): sc}
+
+    meta = dict(layers=1, pages=pages, env=dict(MKB_ATTN_ENV), variant="mkb_attn", upto=upto)
+    case = C.Case("mkb_attn_dcp4", t, cfg, ops, fn, ("o", "kv_00", "idx_00", _scale(0)), {}, compare=("o",),
+                  family="dcp4_mkb_attn", meta=meta)
+    return case
+

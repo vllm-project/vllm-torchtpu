@@ -202,6 +202,12 @@ KV_NAMES = ("kv", "idx", "sc")
 # consumes the o_proj partial. Per-layer operands: the attention + o_proj groups only.
 ATTN = "attn"
 ATTN_PER_LAYER = ("qk_tab", "kv", "idx", "sc", "o_w", "o_s")
+# DCP 4 attention-only (c48 / c56, S4; default off: only a caller passing moe=ATTN_DCP4 takes it): one layer's
+# attention + o_proj by mkb.dcp4_layer.attn_layer (the KV gather over the 4-rank lane, the folded two-head indexer,
+# the DCP 4 stage), output the o_proj partial [T, H] that ep_layer.ep_moe(xa, ...) / EpMoe takes. Called as
+# layers_call(geom, 1, moe=ATTN_DCP4, dcp4=dict(plan=..., meta=..., operands..., row0=...)); geom: a
+# dcp4_layer.Dcp4Geom.
+ATTN_DCP4 = "attn_dcp4"
 
 
 def operand_groups(moe=None, stack=(), unstack=()):
@@ -232,8 +238,9 @@ def layer_call(geom, *, write_parts, fused_parts, ka_parts, idx_scratch, interpr
                        idx_scratch=idx_scratch, interpret=interpret, me=me)
 
 
-def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, interpret=False, me=None, debug=False,
-                probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True, unstack=()):
+def layers_call(geom, nl, *, write_parts=None, fused_parts=None, ka_parts=None, idx_scratch=None, interpret=False,
+                me=None, debug=False, probe=frozenset(), moe=None, stack=(), stack_offset=None, qkvn=True, unstack=(),
+                dcp4=None):
     """nl consecutive KA layers in one call (S2), statically unrolled: the per-layer weights of the XLA-consumed
     groups stay separate operands (no stack + originals), the Kernel A expert slices come stacked [nl, ...] and are
     read with .at[l]. write_parts / fused_parts: one per layer (their static scale row0 = 2 * (layer % 4)); the
@@ -249,7 +256,18 @@ def layers_call(geom, nl, *, write_parts, fused_parts, ka_parts, idx_scratch, in
     stacks live in different row spaces (the o_proj / shared stacks over every decoder layer, the KA / EP copies
     over their segment, the EP experts over the MoE layers); l0 is the segment's own row, the offsets map it.
     unstack: names of STACKED / EP_STACKED passed per layer instead (operand_groups): layer i reads its own ref,
-    picked statically, so nl > 1 needs no stack for them."""
+    picked statically, so nl > 1 needs no stack for them.
+    moe=ATTN_DCP4 (c48 / c56 DCP 4 attention-only, default off): dcp4 = dcp4_layer.attn_layer's arguments (plan,
+    meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, me, dcp_rank, row0, [alias_caches]); returns its outputs
+    (xa [T, H], kv, idx, sc[, debug outputs]) instead of a pallas_call."""
+    if moe == ATTN_DCP4:
+        from vllm_torchtpu.kernels.experimental.mkb import dcp4_layer
+        assert nl == 1 and dcp4 is not None and not probe and not stack and not unstack, \
+            "ATTN_DCP4: one layer per call (the MoE runs between calls), its operands in dcp4="
+        kw = dict(dcp4)
+        args = [kw.pop(n) for n in ("plan", "meta", "qkv", "cos_sin", "qk_tab", "kv", "idx", "sc", "o_w", "o_s", "me",
+                                    "dcp_rank")]
+        return dcp4_layer.attn_layer(*args, geom=geom, interpret=interpret, debug=debug, **kw)
     off = dict(stack_offset or {})
     attn = moe == ATTN
     moe_hier = bool(geom.moe_hier) and not attn

@@ -108,6 +108,11 @@ class StepPlan:
     # folded index heads (cfg.index_heads > 1): the score row of each (head, token), [G * T] head-major =
     # small_col[row_order] (msa.fold_index_heads rows; the served compose + col_lookup gather)
     col_rows: jax.Array | None = None
+    # DCP 4 attention in the MKB layer (mkb.dcp4_layer): the head fold's source row of each folded index-q row in
+    # the head-major [G * T] layout (fold_index_heads' gather source t * G + h as h * T + t), i32[G * T]; the slot
+    # candidates' positions (jnp.tile(pos, G) padded to whole 128-row blocks with -page), i32[1, lanes]
+    fold_src: jax.Array | None = None
+    cand_pos: jax.Array | None = None
     # statics
     num_tokens: int = dataclasses.field(metadata=dict(static=True), default=0)
     max_runs: int = dataclasses.field(metadata=dict(static=True), default=0)
@@ -116,6 +121,10 @@ class StepPlan:
     q_pad: int = dataclasses.field(metadata=dict(static=True), default=0)
     write_fp4: bool = dataclasses.field(metadata=dict(static=True), default=True)
     pages_per_step: int = dataclasses.field(metadata=dict(static=True), default=128)  # indexer groups (pages<N>)
+    # the served small-class call's v3 options (sorted items) and ring slots (cfg.dcp4: the gridless loop's config,
+    # indexer_loop.plan_config)
+    idx_opts: tuple = dataclasses.field(metadata=dict(static=True), default=())
+    idx_slots: int = dataclasses.field(metadata=dict(static=True), default=0)
 
 
 def write_fp4_step(num_tokens: int, cfg: PrologueCfg) -> bool:
@@ -219,7 +228,7 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         raise NotImplementedError("prologue: decode requests past the small class's block_q")
     small = plan.small.keywords
     ip = plan.small(plan_only=True)
-    col_rows = None
+    col_rows = fold_src = cand_pos = None
     if heads > 1:
         _, rows = msa.fold_index_heads(jnp.zeros((num_tokens, heads, 1), jnp.bfloat16), local_lens, cu)
         row_order = rows.reshape(-1)
@@ -228,6 +237,18 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
             col_rows = msa_indexer.lookup(ip.col, row_order.astype(ip.col.dtype))
         else:
             col_rows = ip.col[row_order]
+
+    if heads > 1 and cfg.dcp4:
+        # The fold's own source rows: fold the flat row ids (low / high byte per lane, exact in bf16 under the
+        # gather and the K25 one-hot alike) through the served fold_index_heads.
+        ids = jnp.arange(num_tokens * heads, dtype=jnp.int32).reshape(num_tokens, heads, 1)
+        pair = jnp.concatenate([ids % 256, ids // 256], axis=2).astype(jnp.bfloat16)
+        folded, _ = msa.fold_index_heads(pair, local_lens, cu)
+        src = folded[:, 0].astype(jnp.int32) + 256 * folded[:, 1].astype(jnp.int32)  # t * G + h
+        fold_src = (src % heads) * num_tokens + src // heads
+        lanes = -(-heads * num_tokens // msa_dcp._SLOT_ROWS) * msa_dcp._SLOT_ROWS
+        cand_pos = jnp.pad(jnp.tile(pos, heads), (0, lanes - heads * num_tokens),
+                           constant_values=-block_size)[None].astype(jnp.int32)
 
     stage = (None,) * 3
     if cfg.dcp4:
@@ -250,7 +271,9 @@ def prologue(meta: StepMeta, *, T: int, cfg: PrologueCfg) -> StepPlan:
         num_runs=runs[0], run_page=runs[1], run_lo=runs[2], run_hi=runs[3], run_tok0=runs[4],
         work=ip.work, tile_info=ip.tile_info, seq_pages=ip.seq_pages, nwork=ip.nwork, col=ip.col, table=ip.table,
         sp=sp, words=words, attn_pos=attn_pos, attn_table=attn_table, ka_valid=ka_valid,
-        local_page=stage[0], local_limit=stage[1], base=stage[2], col_rows=col_rows,
+        local_page=stage[0], local_limit=stage[1], base=stage[2], col_rows=col_rows, fold_src=fold_src,
+        cand_pos=cand_pos, idx_opts=tuple(sorted(dict(ip.v3_options).items())) if ip.v3_options else (),
+        idx_slots=int(ip.slots or 0),
         num_tokens=num_tokens, max_runs=max_runs if fp4w else 0, max_tiles=small["max_tiles"],
         block_q=small["block_q"], q_pad=plan.small.keywords.get("q_pad", small["block_q"]), write_fp4=fp4w,
         pages_per_step=small["pages_per_step"])
