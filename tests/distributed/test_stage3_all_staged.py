@@ -81,6 +81,38 @@ def _rank(rank, init, q):
         assert batch.expired("req_c", 2, waits) is False
         assert waits["req_c"] == (2, now + 5.0)
 
+        # Exercise async_op=True wait_hook and local_free=None on gloo.
+        hook_calls = 0
+
+        def _wait_hook() -> bool:
+            nonlocal hook_calls
+            hook_calls += 1
+            return hook_calls < 2
+
+        waits_none: dict[str, tuple[object, float]] = {
+            "req_x": ("meta_x", now - 1.0 if rank == 1 else now + 10.0),
+        }
+        batch_none = adm.prepare(
+            [("req_x", 5), ("req_y", 5)],
+            None,
+            waits_none,
+            budget_s=5.0,
+            now=now,
+            group=group,
+            wait_hook=_wait_hook,
+        )
+        assert batch_none.collectives == 1
+        assert batch_none.reduced_free is None
+        assert batch_none.not_expired == {"req_x": False, "req_y": True}
+        seen_rf: list[torch.Tensor | None] = []
+
+        def _reserve_none(need: int, reduced_free: torch.Tensor | None) -> bool:
+            seen_rf.append(reduced_free)
+            return need <= 5
+
+        assert batch_none.reserve("req_y", 5, _reserve_none, lambda need: need) is True
+        assert seen_rf == [None]
+
         dist.barrier()
         q.put((rank, staged_out))
     finally:

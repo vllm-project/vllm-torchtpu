@@ -181,12 +181,27 @@ def test_destination_wait_park_redrive_and_expire(batched):
     rig = _Rig(no_room={"sWait", "sExpire"}, budget=10.0)
     w = rig.worker
 
+    seen_reduced_free: list[torch.Tensor | None] = []
+    ar_calls = 0
+
     def reserve_reduced(meta, reduced_free):
+        seen_reduced_free.append(reduced_free)
         return meta.source_req_id not in rig.no_room
+
+    def reserve_dest_spy(dest, meta, tp_group):
+        return meta.source_req_id not in rig.no_room
+
+    def fake_all_reduce(t, op=None, group=None):
+        nonlocal ar_calls
+        ar_calls += 1
 
     with (
         rig.env(),
         patch(f"{_MOD}.time.time", side_effect=lambda: now[0]),
+        patch("torch.distributed.all_reduce", side_effect=fake_all_reduce),
+        patch.object(
+            w, "_stage3_reserve_destination", side_effect=reserve_dest_spy
+        ) as mock_res_dest,
         patch.object(w, "_stage3_batched_admission_enabled", return_value=batched),
         patch.object(
             w,
@@ -195,7 +210,7 @@ def test_destination_wait_park_redrive_and_expire(batched):
         ),
         patch.object(
             w, "_stage3_reserve_destination_reduced", side_effect=reserve_reduced
-        ),
+        ) as mock_res_red,
     ):
         # 1. Both loads have no room -> parked in _stage3_destination_waits.
         rig.step(_md(dW=_meta(71, "sWait", [1]), dE=_meta(72, "sExpire", [2])))
@@ -203,6 +218,15 @@ def test_destination_wait_park_redrive_and_expire(batched):
         assert set(w._stage3_destination_waits) == {"dW", "dE"}
         assert rig.facade.start_transfer.call_count == 0
         assert not w._failed_recving
+        if batched:
+            assert mock_res_dest.call_count == 0
+            assert mock_res_red.call_count == 2
+            assert all(rf is not None for rf in seen_reduced_free)
+            assert ar_calls == 1
+        else:
+            assert mock_res_dest.call_count == 2
+            assert mock_res_red.call_count == 0
+            assert ar_calls == 2
 
         # 2. Room opens for sWait; re-driven on next pass and submitted.
         rig.no_room.discard("sWait")
@@ -222,3 +246,36 @@ def test_destination_wait_park_redrive_and_expire(batched):
         assert "dE" not in w._stage3_destination_waits
         assert "dE" in w._failed_recving
         assert rig.facade.cancel_request_blocks_if_unclaimed.call_count == 1
+
+
+def test_destination_wait_synchronous_fails_immediately():
+    """Synchronous inline loads must not park across steps when no room exists."""
+    rig = _Rig(no_room={"sSync"}, budget=10.0)
+    w = rig.worker
+    with rig.env():
+        w._submit_stage3_loads(_md(dS=_meta(81, "sSync", [1])), rig.engine, True)
+    assert "dS" not in w._stage3_destination_waits
+    assert "dS" in w._failed_recving
+    assert rig.facade.start_transfer.call_count == 0
+    assert rig.facade.cancel_request_blocks_if_unclaimed.call_count == 1
+
+
+def test_destination_wait_abort_while_parked_cleanup():
+    """Aborting a parked load removes it from waits and releases producer."""
+    rig = _Rig(no_room={"sAbort"}, budget=10.0)
+    w = rig.worker
+    with rig.env():
+        rig.step(_md(dA=_meta(82, "sAbort", [1])))
+        _flush_stage3_submits(w)
+        assert "dA" in w._stage3_destination_waits
+
+        _, done_recving = w.get_finished({"dA"})
+        assert "dA" not in w._stage3_destination_waits
+        assert done_recving is not None and "dA" in done_recving
+        assert rig.facade.cancel_request_blocks_if_unclaimed.call_count == 1
+
+        # Next step must not re-drive the aborted load even if room opens.
+        rig.no_room.discard("sAbort")
+        rig.step(_md())
+        _flush_stage3_submits(w)
+        assert rig.facade.start_transfer.call_count == 0

@@ -4953,7 +4953,7 @@ class TPURaidenConnectorWorker:
                 t_m = time.perf_counter_ns()
             if reserved:
                 self._stage3_destination_waits.pop(destination_req_id, None)
-            elif not (
+            elif not synchronous and not (
                 admission.expired(
                     destination_req_id,
                     req_meta,
@@ -4978,8 +4978,10 @@ class TPURaidenConnectorWorker:
             else:
                 if marks:
                     _s3a.charge("s3_exp", time.perf_counter_ns() - t_m)
-                # Still no room after the wait budget: fail the load rather
-                # than waiting indefinitely on destination storage.
+                # Still no room after the wait budget (or synchronous inline
+                # load cannot park across steps): fail immediately rather than
+                # waiting indefinitely on destination storage.
+                self._stage3_destination_waits.pop(destination_req_id, None)
                 self._record_stage3_load_failure(destination_req_id, local_blocks)
                 if tp_group is None or self.tp_rank == 0:
                     self._stage3_release_producer_registration(
@@ -5794,7 +5796,7 @@ class TPURaidenConnectorWorker:
         )
         self._stage3_destination_waits[destination_req_id] = (req_meta, deadline)
         expired = now >= deadline
-        if tp_group is not None and getattr(tp_group, "world_size", 1) > 1:
+        if tp_group is not None and int(tp_group.world_size) > 1:
             flag = torch.tensor([int(expired)], dtype=torch.int32)
             torch.distributed.all_reduce(
                 flag, op=torch.distributed.ReduceOp.MAX, group=tp_group.cpu_group
