@@ -137,6 +137,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     _synthetic_verify_rows_rng_impl,
     initial_rng_counter,
     random_rejection_sample_keyed,
+    random_rejection_sample_keyed_rows,
     synthetic_sample_and_assemble,
     synthetic_sample_and_assemble_keyed,
     synthetic_sample_and_assemble_rng,
@@ -393,6 +394,36 @@ def _pad_lanes_128(x: torch.Tensor) -> torch.Tensor:
     """``x [rows, w]`` zero-padded to a multiple of 128 columns."""
     pad = -x.shape[-1] % 128
     return torch.nn.functional.pad(x, (0, pad)) if pad else x
+
+
+def _verify_rows_send(
+    shard: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+    bonus_logits_indices: torch.Tensor,
+    tp: int,
+) -> torch.Tensor:
+    """``[tp, (targets + bonuses) / tp, shard width]``: block ``d`` is TP rank
+    ``d``'s block of the target rows, then of the bonus rows, of this rank's
+    vocab shard of the verify logits (`compute_verify_logit_rows`)."""
+    width = shard.shape[1]
+    return torch.cat(
+        [
+            shard.index_select(0, idx).view(tp, idx.shape[0] // tp, width)
+            for idx in (target_logits_indices, bonus_logits_indices)
+        ],
+        dim=1,
+    )
+
+
+def _verify_rows_recv(
+    recv: torch.Tensor, target_rows: int, vocab: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """This rank's (bonus, target) logits rows, full vocabulary, from the
+    all-to-all of `_verify_rows_send` (block ``s`` from TP rank ``s``)."""
+    tp, rows, _ = recv.shape
+    logits = recv.permute(1, 0, 2).reshape(rows, -1)[:, :vocab]
+    target_per_rank = target_rows // tp
+    return logits[target_per_rank:], logits[:target_per_rank]
 
 
 def _tp_all_to_all(x: torch.Tensor) -> torch.Tensor:
@@ -1391,6 +1422,9 @@ class TPUModelRunner(GPUModelRunner):
         # This rank's TP rank (int32 [1]) when the synthetic one-row verify
         # splits its requests' rows over the TP ranks; set at load.
         self._synthetic_row_rank: torch.Tensor | None = None
+        # TPU_SPEC_VERIFY_ROW_SPLIT_HEAD is armed (`_verify_head_split_enabled`);
+        # set at load.
+        self._verify_head_split = False
         # Whether the model returns the final hidden states of some steps
         # row-sharded over TP (`_shard_final_hidden_states`); set at load.
         self._final_rows_sharded = False
@@ -4503,6 +4537,11 @@ class TPUModelRunner(GPUModelRunner):
         synthetic_verify = not top_tokens and self._synthetic_verify_this_step(
             scheduler_output
         )
+        verify_head_split = (
+            not top_tokens
+            and not synthetic_verify
+            and self._verify_head_split_this_step(scheduler_output)
+        )
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
@@ -4836,6 +4875,16 @@ class TPUModelRunner(GPUModelRunner):
                                 end_index,
                                 row_shards,
                             )
+                    elif (
+                        verify_head_split
+                        and spec_decode_metadata is not None
+                        and self._verify_head_split_applies(
+                            hidden_states, spec_decode_metadata, row_shards
+                        )
+                    ):
+                        logits = self._verify_head_split_logits(
+                            hidden_states, spec_decode_metadata, row_shards
+                        )
                     elif fine_indices is not None:
                         # TPU_SPEC_VERIFY_COARSE_PAD: the LM head at the
                         # token-bucket row count (its per-row results depend
@@ -5403,6 +5452,89 @@ class TPUModelRunner(GPUModelRunner):
         )
         return rank, tp
 
+    def _verify_head_split_enabled(self) -> bool:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD: the keyed row-split verify
+        (TPU_SAMPLER_KEYED_ROW_SPLIT over `_verify_row_split`) can take its
+        rows from the LM head's vocab shards (`compute_verify_logit_rows`)."""
+        enabled = bool(
+            envs.TPU_SPEC_VERIFY_ROW_SPLIT_HEAD
+            and envs.TPU_SAMPLER_KEYED_RNG
+            and envs.TPU_SAMPLER_KEYED_ROW_SPLIT
+            and self.rejection_sampler is not None
+            and self.rejection_sampler.verify_row_split is not None
+            and hasattr(self.model, "compute_logits_shard")
+        )
+        if enabled:
+            logger.info(
+                "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD=1: the row-split verify takes "
+                "its target and bonus rows from an all-to-all of the LM head's "
+                "vocab shards."
+            )
+        return enabled
+
+    def _verify_head_split_this_step(self, scheduler_output: "SchedulerOutput") -> bool:
+        """Whether this step's non-greedy verify chunks may take
+        `compute_verify_logit_rows`: the keyed verify samples them and nothing
+        needs every verify row's full logits (grammar masks, logprobs,
+        min_tokens masks, the greedy verify)."""
+        return (
+            self._verify_head_split
+            and not self.input_batch.all_greedy
+            and not scheduler_output.has_structured_output_requests
+            and self.input_batch.max_num_logprobs is None
+            and not self._min_tokens.any_in(self.input_batch.req_id_to_index)
+        )
+
+    def _verify_head_split_applies(
+        self,
+        hidden_states: torch.Tensor,
+        md: SpecDecodeMetadata,
+        row_shards: int = 1,
+    ) -> bool:
+        """`compute_verify_logit_rows` serves this verify chunk: its row
+        counts fit (`_verify_head_split_fits`) and every hidden-state row is a
+        verify row (a decode-only chunk, the shapes the precompile warms)."""
+        target_rows = md.target_logits_indices.shape[0]
+        return (
+            md.fine_logits_indices is None
+            and hidden_states.shape[0] * row_shards == target_rows
+            and self._verify_head_split_fits(
+                target_rows, md.bonus_logits_indices.shape[0]
+            )
+        )
+
+    def _verify_head_split_fits(self, target_rows: int, bonus_rows: int) -> bool:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD is armed and a verify of these row
+        counts splits its target rows as the rejection sampler does
+        (`RejectionSampler._row_split_args`) and its bonus rows evenly."""
+        from vllm.distributed import get_tensor_model_parallel_world_size
+
+        tp = get_tensor_model_parallel_world_size()
+        return (
+            self._verify_head_split
+            and target_rows % tp == 0
+            and target_rows >= envs.TPU_SPEC_VERIFY_ROW_SPLIT_MIN_ROWS
+            and bonus_rows % tp == 0
+        )
+
+    def _verify_head_split_logits(
+        self,
+        hidden_states: torch.Tensor,
+        md: SpecDecodeMetadata,
+        row_shards: int = 1,
+    ) -> torch.Tensor:
+        """This rank's block of the chunk's target rows' logits; its block of
+        the bonus rows' goes on ``md`` (`_sample_real_verify_keyed_split`)."""
+        bonus, target = self.compute_verify_logit_rows(
+            hidden_states,
+            md.final_logits_indices,
+            md.target_logits_indices,
+            md.bonus_logits_indices,
+            row_shards,
+        )
+        md.split_bonus_logits = bonus
+        return target
+
     def _synthetic_verify_logits(
         self,
         hidden_states: torch.Tensor,
@@ -5761,6 +5893,10 @@ class TPUModelRunner(GPUModelRunner):
             return self._sample_synthetic_verify(
                 logits, md, cur_start_idx, cur_end_idx, sampling_generator
             )
+        if md.split_bonus_logits is not None:
+            return self._sample_real_verify_keyed_split(
+                logits, md, cur_start_idx, cur_end_idx
+            )
         if top_tokens:
             assert self.rejection_sampler is not None
             assert self.speculative_config is not None
@@ -5967,6 +6103,47 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_applies_topk_topp(),
             self._sampler_applies_top_k(),
             *self._keyed_row_split_args(target_logits),
+        )
+        return out
+
+    def _sample_real_verify_keyed_split(
+        self,
+        target_rows: torch.Tensor,
+        md: SpecDecodeMetadata,
+        cur_start_idx: int,
+        cur_end_idx: int,
+    ) -> torch.Tensor:
+        """`_sample_real_verify_keyed` on this rank's blocks of the target and
+        bonus rows (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD, `_verify_head_split_logits`)."""
+        assert self.rejection_sampler is not None and self.speculative_config
+        assert self.rejection_sampler.verify_row_split is not None
+        assert md.draft_token_ids is not None and md.split_bonus_logits is not None
+        self._log_spec_glue_once("TPU_SPEC_VERIFY_ROW_SPLIT_HEAD")
+        req_temperatures, req_top_k, req_top_p = self._padded_sampling_params(
+            cur_start_idx,
+            cur_end_idx,
+            md.bonus_logits_indices.shape[0],
+            target_rows.dtype,
+            target_rows.device,
+        )
+        out, self._synthetic_rng_counter = random_rejection_sample_keyed_rows(
+            md.draft_token_ids,
+            target_rows,
+            md.split_bonus_logits,
+            md.draft_lengths,
+            md.segment_ids,
+            md.group_indices,
+            self.speculative_config.num_speculative_tokens,
+            req_temperatures,
+            req_top_k,
+            req_top_p,
+            self._get_synthetic_rng_counter(),
+            self.rejection_sampler.synthetic_conditional_rates,
+            self.rejection_sampler.synthetic_mode,
+            self._sampler_topk_candidates(cur_start_idx, cur_end_idx, None),
+            self._sampler_applies_topk_topp(),
+            self._sampler_applies_top_k(),
+            *self.rejection_sampler.verify_row_split,
         )
         return out
 
@@ -6737,6 +6914,7 @@ class TPUModelRunner(GPUModelRunner):
         self._synthetic_row_rank = self._synthetic_row_split_rank()
         if self.rejection_sampler is not None:
             self.rejection_sampler.verify_row_split = self._verify_row_split()
+        self._verify_head_split = self._verify_head_split_enabled()
 
         # If using eagle3/mtp or dflash speculative decoding, load the draft model and
         # share the target's embeddings / LM head (if the draft requires it).
@@ -8308,6 +8486,15 @@ class TPUModelRunner(GPUModelRunner):
                         group_indices,
                         draft_lengths,
                     )
+                if self._verify_head_split_fits(num_tokens, num_reqs):
+                    self._precompile_verify_head_split(
+                        draft_token_ids,
+                        target_logits_indices,
+                        bonus_logits_indices,
+                        segment_ids,
+                        group_indices,
+                        draft_lengths,
+                    )
                 if (
                     envs.TPU_SPEC_SYNTHETIC_ONE_ROW_VERIFY
                     and self.rejection_sampler.synthetic_mode
@@ -8374,6 +8561,65 @@ class TPUModelRunner(GPUModelRunner):
                 apply_topk_topp,
                 apply_top_k,
                 *self._keyed_row_split_args(target_logits),
+            )
+            synchronize_tensors(out)
+
+    def _precompile_verify_head_split(
+        self,
+        draft_token_ids: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        segment_ids: torch.Tensor,
+        group_indices: torch.Tensor,
+        draft_lengths: torch.Tensor,
+    ) -> None:
+        """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's head (`compute_verify_logit_rows`,
+        on a decode-only chunk's hidden rows) and its sampler in every variant
+        `_precompile_real_verify_keyed` warms, at one (padded_logits_length,
+        padded_num_reqs) pair. Both hold collectives: the rejection-sampler
+        sweep runs unrotated under the row split."""
+        assert self.rejection_sampler is not None
+        assert self.rejection_sampler.verify_row_split is not None
+        assert self.speculative_config is not None
+        num_tokens = draft_token_ids.shape[0]
+        num_reqs = draft_lengths.shape[0]
+        hidden, row_shards = self._dummy_final_hidden(num_tokens)
+        bonus, target = self.compute_verify_logit_rows(
+            hidden,
+            target_logits_indices,
+            target_logits_indices,
+            bonus_logits_indices,
+            row_shards,
+        )
+        synchronize_tensors([bonus, target])
+        temps = torch.ones((num_reqs, 1), dtype=self._hidden_states_dtype).to(
+            self.device
+        )
+        top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
+        top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
+        counter = torch.zeros((), dtype=torch.int32).to(self.device)
+        variants = [(0, True, True), (0, False, True), (0, True, False)]
+        if blocks := self._topk_candidate_blocks():
+            variants.append((blocks, True, True))
+        for topk_candidates, apply_topk_topp, apply_top_k in variants:
+            out, _ = random_rejection_sample_keyed_rows(
+                draft_token_ids,
+                target,
+                bonus,
+                draft_lengths,
+                segment_ids,
+                group_indices,
+                self.speculative_config.num_speculative_tokens,
+                temps,
+                top_k,
+                top_p,
+                counter,
+                self.rejection_sampler.synthetic_conditional_rates,
+                self.rejection_sampler.synthetic_mode,
+                topk_candidates,
+                apply_topk_topp,
+                apply_top_k,
+                *self.rejection_sampler.verify_row_split,
             )
             synchronize_tensors(out)
 
@@ -10651,6 +10897,39 @@ class TPUModelRunner(GPUModelRunner):
         shard_vocab = recv.shape[2]
         logits = recv.permute(1, 0, 2).reshape(num_rows // tp, tp * shard_vocab)
         return logits[:, : self.model.logits_processor.org_vocab_size]
+
+    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    def compute_verify_logit_rows(
+        self,
+        hidden_states: torch.Tensor,
+        final_logits_indices: torch.Tensor,
+        target_logits_indices: torch.Tensor,
+        bonus_logits_indices: torch.Tensor,
+        row_shards: int = 1,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """This rank's blocks of a verify chunk's bonus and target logits
+        rows (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD), full vocabulary: the
+        ``compute_selected_logits`` rows that `spec_gather_bonus_and_target_
+        logits` would gather and the row-split sampler would slice. The LM
+        head runs on the same rows; one all-to-all sends each rank its rows'
+        vocab shards, 1/tp of the rows of the full logits' all-gather."""
+        from vllm.distributed import get_tp_group
+
+        selected = row_sharded_hidden.select_rows(
+            hidden_states, final_logits_indices, row_shards
+        )
+        shard = self.model.compute_logits_shard(selected)  # [rows, vocab / tp]
+        send = _verify_rows_send(
+            shard,
+            target_logits_indices,
+            bonus_logits_indices,
+            get_tp_group().world_size,
+        )
+        return _verify_rows_recv(
+            _tp_all_to_all(send),
+            target_logits_indices.shape[0],
+            self.model.logits_processor.org_vocab_size,
+        )
 
     def _fused_logit_rows_all_to_all(
         self, selected: torch.Tensor, pad_lanes: bool

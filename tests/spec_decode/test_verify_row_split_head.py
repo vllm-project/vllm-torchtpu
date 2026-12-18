@@ -1,0 +1,131 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_SPEC_VERIFY_ROW_SPLIT_HEAD on 8 simulated TP ranks: the all-to-all of
+the LM head's vocab shards hands each rank exactly its blocks of the gathered
+target and bonus rows, and the keyed verify on those blocks
+(`random_rejection_sample_keyed_rows`) gives the unsplit keyed tokens bit for
+bit."""
+
+from unittest import mock
+
+import pytest
+import torch
+
+from tests.spec_decode.test_keyed_row_split import TP, _batch
+from vllm_torchtpu.distributed import pallas_all_reduce
+from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
+from vllm_torchtpu.runner.tpu_runner import _verify_rows_recv, _verify_rows_send
+
+
+def _verify_indices(counts, padded_rows, padded_reqs):
+    """`get_spec_decode_metadata`'s padded target and bonus rows."""
+    target, bonus, start = [], [], 0
+    for n in counts:
+        target += range(start, start + n)
+        bonus.append(start + n)
+        start += n + 1
+    target += [0] * (padded_rows - len(target))
+    bonus += [0] * (padded_reqs - len(bonus))
+    return (
+        torch.tensor(target, dtype=torch.int32),
+        torch.tensor(bonus, dtype=torch.int32),
+    )
+
+
+@pytest.mark.parametrize("vocab", [8 * 48, 8 * 48 - 5])
+def test_rows_reach_their_rank(vocab):
+    counts = [7, 7, 3, 7, 0, 7, 7, 1, 7]
+    target_idx, bonus_idx = _verify_indices(counts, 64, 16)
+    width = -(-vocab // TP)
+    logits = torch.randn(64, TP * width).to(torch.bfloat16)
+    sends = [
+        _verify_rows_send(
+            logits[:, s * width : (s + 1) * width], target_idx, bonus_idx, TP
+        )
+        for s in range(TP)
+    ]
+    for r in range(TP):
+        recv = torch.stack([sends[s][r] for s in range(TP)])  # the all-to-all
+        bonus, target = _verify_rows_recv(recv, target_idx.shape[0], vocab)
+        full = logits[:, :vocab]
+        assert torch.equal(target, full[target_idx].view(TP, -1, vocab)[r])
+        assert torch.equal(bonus, full[bonus_idx].view(TP, -1, vocab)[r])
+
+
+def _rows_run(batch, fault=None):
+    """Every rank's (tokens, counter) on its blocks, each all-gather emulated
+    in two passes (record each rank's blocks in call order, then hand every
+    rank their rank-ordered concatenation)."""
+    target, bonus = batch["target_logits"], batch["bonus_logits"]
+    args = {
+        k: v for k, v in batch.items() if k not in ("target_logits", "bonus_logits")
+    }
+    blocks: dict[tuple[int, int], torch.Tensor] = {}
+    current = {}
+
+    def record(x, dim=0):
+        blocks[(current["rank"], current["call"])] = x.clone()
+        current["call"] += 1
+        return torch.cat([x] * TP, dim=dim)
+
+    def gather(x, dim=0):
+        call = current["call"]
+        current["call"] += 1
+        return torch.cat([blocks[(r, call)] for r in range(TP)], dim=dim)
+
+    outs = []
+    for stub in (record, gather):
+        outs = []
+        with mock.patch.object(pallas_all_reduce, "tp_all_gather", stub):
+            for r in range(TP):
+                current.update(rank=r, call=0)
+                bonus_block = (r + 1) % TP if fault == "bonus" else r
+                outs.append(
+                    rs._random_rejection_sample_keyed_rows_impl(
+                        target_rows=target.view(TP, -1, target.shape[-1])[r],
+                        bonus_rows=bonus.view(TP, -1, bonus.shape[-1])[bonus_block],
+                        topk_candidates=0,
+                        apply_topk_topp=True,
+                        apply_top_k=True,
+                        row_split_rank=torch.tensor([r], dtype=torch.int32),
+                        row_split_tp=TP,
+                        **args,
+                    )
+                )
+    return outs
+
+
+@pytest.mark.parametrize("synthetic", [True, False], ids=["synthetic", "real"])
+@pytest.mark.parametrize("seed", [0, 1, 2, 3])
+def test_keyed_rows_match_unsplit(monkeypatch, synthetic, seed):
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    batch = _batch(seed, synthetic)
+    expected, counter = rs._random_rejection_sample_keyed_impl(**batch)
+    for out, out_counter in _rows_run(batch):
+        assert torch.equal(out, expected)
+        assert torch.equal(out_counter, counter)
+
+
+def test_wrong_bonus_block_is_caught(monkeypatch):
+    """A rank sampling another rank's bonus rows changes the tokens on some
+    seed (a request whose drafts are all accepted takes its bonus token)."""
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    caught = False
+    for seed in range(4):
+        batch = _batch(seed, True)
+        expected, _ = rs._random_rejection_sample_keyed_impl(**batch)
+        caught |= any(
+            not torch.equal(o, expected) for o, _ in _rows_run(batch, fault="bonus")
+        )
+    assert caught
