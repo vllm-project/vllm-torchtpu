@@ -79,7 +79,11 @@ warmest-first admission, each step this scheduler:
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
   (``max_num_batched_tokens``; a partial step owes its share, rounded up) go
-  before the next prefill step, while requests decode.
+  before the next prefill step, while requests decode. With
+  ``VLLM_TPU_PREFILL_CADENCE_REF_DECODERS`` = R the steps owed are scaled by
+  (requests decoding now / R) ^ ``VLLM_TPU_PREFILL_CADENCE_REF_POWER``,
+  re-evaluated every step: a prefill step stalls every decoding request, so
+  prefill waits longer while many decode and less while few do.
 * with ``VLLM_TPU_PREFILL_COALESCE_TOKENS`` set, while requests decode, holds
   prefill until the pending prefill tokens (uncached tokens of the waiting
   prompts the free running slots can admit, plus the running chunks' tokens
@@ -99,6 +103,7 @@ Select with ``--scheduler-cls``
 """
 
 import json
+import math
 import time
 from itertools import chain, islice
 
@@ -316,6 +321,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # Longest-output-first rides the aged key, so it turns that key on.
         self.srpt = envs.VLLM_TPU_PREFILL_SRPT or self.lof > 0
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
+        self.cadence_ref = envs.VLLM_TPU_PREFILL_CADENCE_REF_DECODERS
+        self.cadence_power = envs.VLLM_TPU_PREFILL_CADENCE_REF_POWER
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
@@ -361,6 +368,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # steps deferred by the cadence / coalescing / let through by the
         # TTFT bound.
         self._cadence_left = 0
+        # Decoder-scaled cadence: decode-only steps owed at the reference
+        # decoder count, and decode-only steps run since the last prefill step.
+        self._cadence_base = 0.0
+        self._cadence_done = 0
         self._cadence_steps = 0
         self._coalesce_steps = 0
         self._bound_steps = 0
@@ -426,9 +437,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
         if self.cadence or self.coalesce_tokens:
             logger.info(
-                "PrefillSpacingScheduler decode cadence=%d coalesce_tokens=%d "
-                "coalesce_max_wait_s=%.2f cadence_max_wait_s=%.1f",
+                "PrefillSpacingScheduler decode cadence=%d ref_decoders=%d "
+                "ref_power=%.2f coalesce_tokens=%d coalesce_max_wait_s=%.2f "
+                "cadence_max_wait_s=%.1f",
                 self.cadence,
+                self.cadence_ref,
+                self.cadence_power,
                 self.coalesce_tokens,
                 self.coalesce_max_wait_s,
                 self.cadence_max_wait_s,
@@ -649,6 +663,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self._tail_begin_step(decoders)
         if queue is not None:
             self._promote_warmest(queue)
+        if self.cadence_ref and self._cadence_base:
+            self._scale_cadence(len(decoders))
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0
@@ -787,6 +803,13 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self._coalesce_steps += 1
             return True
         return False
+
+    def _scale_cadence(self, num_decoders: int) -> None:
+        """Decode-only steps still owed at the current decoder count."""
+        scale = (num_decoders / self.cadence_ref) ** self.cadence_power
+        owed = math.ceil(self._cadence_base * scale)
+        self._cadence_full = int(owed)
+        self._cadence_left = max(int(owed) - self._cadence_done, 0)
 
     def _pending_prefill_tokens(self) -> int:
         """Uncached tokens of the waiting prompts the free running slots can
@@ -992,8 +1015,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                     -self.cadence * prefill_tokens // self.max_num_scheduled_tokens
                 )
                 self._cadence_full = self._cadence_left
-            elif self._cadence_left > 0:
-                self._cadence_left -= 1
+                self._cadence_base = (
+                    self.cadence * prefill_tokens / self.max_num_scheduled_tokens
+                )
+                self._cadence_done = 0
+            else:
+                self._cadence_done += 1
+                if self._cadence_left > 0:
+                    self._cadence_left -= 1
         if not decoding:
             self._debt_s = 0.0
         elif kind == _LONG:

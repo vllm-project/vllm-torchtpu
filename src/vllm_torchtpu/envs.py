@@ -437,6 +437,8 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
     VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT: int = 0
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
+    VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: int = 0
+    VLLM_TPU_PREFILL_CADENCE_REF_POWER: float = 1.0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
@@ -3197,6 +3199,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # turns it off.
     "VLLM_TPU_PREFILL_DECODE_CADENCE": env_nonnegative_int(
         "VLLM_TPU_PREFILL_DECODE_CADENCE", 0
+    ),
+    # With VLLM_TPU_PREFILL_DECODE_CADENCE: the decode-only steps owed scale
+    # with the requests decoding now, N x (decoding / this many) ^ _REF_POWER
+    # (a prefill step stalls every decoding request). Re-evaluated every step
+    # against the decode-only steps already run. 0 (default): fixed cadence.
+    "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS", 0
+    ),
+    # With VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: the scale is
+    # (decoding / ref) to this power.
+    "VLLM_TPU_PREFILL_CADENCE_REF_POWER": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_CADENCE_REF_POWER", 1.0
     ),
     # With VLLM_TPU_PREFILL_DECODE_CADENCE or VLLM_TPU_PREFILL_COALESCE_TOKENS:
     # neither defers prefill while a waiting prompt not started yet arrived
