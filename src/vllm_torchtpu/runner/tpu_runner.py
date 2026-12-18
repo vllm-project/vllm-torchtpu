@@ -10938,14 +10938,24 @@ class TPUModelRunner(GPUModelRunner):
         rows = _rank_logit_rows(recv, vocab)
         return rows[target_per_rank:], rows[:target_per_rank]
 
+    def _a2a_lm_head(self) -> torch.nn.Module | None:
+        """The LM head when TPU_LM_HEAD_STREAM_A2A armed its fused head +
+        all-to-all, else None."""
+        head = self.model._modules.get("lm_head")
+        # Checked first: an armed head means the module is already imported
+        # (its import registers ops, which a traced program must not do).
+        method = None if head is None else head.__dict__.get("quant_method")
+        if method is None or method.__dict__.get("a2a") is None:
+            return None
+        return head
+
     def _fused_logit_rows_fit(
         self, rows: int, selected: torch.Tensor, tile_rows: int | None = None
     ) -> bool:
         """Whether `_fused_logit_rows_all_to_all` takes ``rows`` rows like
         ``selected`` (a static shape test)."""
-        head = self.model._modules.get("lm_head")
-        method = None if head is None else head.__dict__.get("quant_method")
-        if method is None or method.__dict__.get("a2a") is None:
+        head = self._a2a_lm_head()
+        if head is None:
             return False
         from vllm_torchtpu.layers.adapter import lm_head_stream
 
@@ -10964,11 +10974,8 @@ class TPUModelRunner(GPUModelRunner):
         `lm_head_stream.logit_rows_all_to_all`, at the weight tile of a
         ``tile_rows``-row call when given), or None when it does not
         apply."""
-        head = self.model._modules.get("lm_head")
-        # Checked first: an armed head means the module is already imported
-        # (its import registers ops, which a traced program must not do).
-        method = None if head is None else head.__dict__.get("quant_method")
-        if method is None or method.__dict__.get("a2a") is None:
+        head = self._a2a_lm_head()
+        if head is None:
             return None
         from vllm_torchtpu.layers.adapter import lm_head_stream
 
