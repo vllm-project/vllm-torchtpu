@@ -31,6 +31,7 @@ import pytest
 import yaml
 from vllm.v1.core.sched.request_queue import FCFSRequestQueue, SchedulingPolicy
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import additional_config_sections, config_section
@@ -107,6 +108,7 @@ def _sched(cost=None, running=(), waiting=(), **attrs) -> TpuPipelineChunkSchedu
     s._retention = None
     s._paw_aging_tok_per_s = 0.0
     s._step_wall_time = None
+    s._transfer_poller = None
     s.kv_cache_manager = SimpleNamespace(enable_caching=False)
     s.connector = None
     s._is_kv_consumer = False
@@ -432,6 +434,23 @@ def test_kv_both_is_not_a_kv_consumer(kv_role, consumer):
     assert s._is_kv_producer is (kv_role == "kv_producer")
 
 
+class _HookedConnector:
+    """A connector with the hooks the prefix-aware admission calls, as the
+    multi-connector and the Raiden offloading connector define them."""
+
+    def poll_and_complete_transfers(self, idle):
+        return None
+
+
+def test_the_connector_hooks_are_read_through_named_interfaces():
+    connector = _HookedConnector()
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=connector)
+    assert s._transfer_poller is connector
+    # A connector without the hooks gets none of them.
+    s, _ = _built({"tpu_pp_scheduler": {"prefix_aware": True}}, connector=object())
+    assert s._transfer_poller is None
+
+
 _RETAIN = {"tpu_pp_scheduler": {"hybrid_state_retention": True}}
 
 
@@ -595,7 +614,10 @@ def test_without_options_the_step_limit_is_mains():
 
 
 def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
-    packs = []
+    polls, packs = [], []
+    connector = SimpleNamespace(
+        poll_and_complete_transfers=lambda idle: polls.append(idle),
+    )
     deep = _req(163840, 163840 + 3800, "deep")
     shallow = _req(0, 4096, "shallow")
     step = SimpleNamespace(total_num_scheduled_tokens=0, scheduled_new_reqs=[1])
@@ -603,6 +625,8 @@ def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
         s = _sched(
             cost=_model(),
             running=[deep, shallow],
+            connector=connector,
+            _transfer_poller=connector,
             _prefix_aware=prefix_aware,
             _srpf_running=prefix_aware,
             _quadratic_cost=True,
@@ -618,7 +642,37 @@ def test_without_options_schedule_runs_none_of_the_prefix_aware_steps():
             assert order == ["shallow", "deep"]
         else:
             assert order == ["deep", "shallow"]
-    assert packs == [True]
+    assert len(polls) == 1 and packs == [True]
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_schedule_applies_the_polled_transfers_as_a_step_output(running):
+    """The poll's finished transfers reach the scheduler through
+    _update_from_kv_xfer_finished, as a step's output does, and only when
+    there are any; the poll is told whether any request is running."""
+    output = KVConnectorOutput(finished_recving={"r1"})
+    answers = [output, None]
+    idles, applied = [], []
+    connector = SimpleNamespace(
+        poll_and_complete_transfers=lambda idle: idles.append(idle) or answers.pop(0),
+        supports_divergent_local_hybrid_hits=False,
+    )
+    s = _sched(
+        cost=_model(),
+        running=[_req(0, 4096, "r0")] if running else [],
+        connector=connector,
+        _transfer_poller=connector,
+        _prefix_aware=True,
+        _srpf_running=False,
+        _paw_aging_tok_per_s=0.0,
+    )
+    s._update_from_kv_xfer_finished = applied.append
+    s._maybe_pack_prompt_ids = lambda out: None
+    for _ in range(2):
+        with patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP):
+            s.schedule()
+    assert idles == [not running] * 2
+    assert applied == [output]
 
 
 def test_promotion_and_sort_run_when_their_flags_are_set():
@@ -917,6 +971,25 @@ def _waiting(request_id: str, arrival_time: float) -> SimpleNamespace:
         num_preemptions=0,
         arrival_time=arrival_time,
     )
+
+
+def test_a_failing_poll_is_not_swallowed():
+    """A connector handles the poll failures it can recover from itself (the
+    Raiden offloading connector falls back to the worker echo); schedule()
+    does not catch what a poll raises, so the step does not go on as if
+    nothing had failed."""
+
+    def poll(idle):
+        raise RuntimeError("store down")
+
+    connector = SimpleNamespace(poll_and_complete_transfers=poll)
+    s = _sched(connector=connector, _transfer_poller=connector, _prefix_aware=True)
+    with (
+        patch.object(Scheduler, "schedule", return_value=_EMPTY_STEP) as base,
+        pytest.raises(RuntimeError, match="store down"),
+    ):
+        s.schedule()
+    base.assert_not_called()
 
 
 def test_promotion_ranks_with_the_free_block_fit():

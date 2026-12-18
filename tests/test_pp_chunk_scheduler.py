@@ -91,6 +91,7 @@ def _scheduler(
     scheduler._retention = None
     scheduler._paw_aging_tok_per_s = 0.0
     scheduler._step_wall_time = None
+    scheduler._transfer_poller = None
     scheduler.kv_cache_manager = SimpleNamespace(enable_caching=False)
     scheduler.connector = None
     scheduler._is_kv_consumer = False

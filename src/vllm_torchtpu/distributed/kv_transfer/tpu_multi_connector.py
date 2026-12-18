@@ -13,9 +13,19 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
-from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.distributed.kv_transfer.kv_connector.v1.base import (
+    KVConnectorRole,
+    KVConnectorWorkerMetadata,
+)
+from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
+    MultiConnector,
+    MultiKVConnectorWorkerMetadata,
+)
+from vllm.v1.outputs import KVConnectorOutput
 
+from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    TransferPoller,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -94,3 +104,34 @@ class TPUMultiConnector(MultiConnector):
                 )
             index = child_index
         return index
+
+    def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None:
+        """The children's finished transfers, from each child's schedule-start
+        poll, in one output shaped like the workers' echo: the finished
+        requests of all children, and each child's worker metadata in its
+        slot, which ``update_connector_output`` hands back to that child.
+        None when no child has anything (asked by the pipeline chunk
+        scheduler's prefix-aware admission at the start of each step)."""
+        finished_recving: set[str] = set()
+        metadata: list[KVConnectorWorkerMetadata | None] = []
+        polled = False
+        for c in self._connectors:
+            output = (
+                c.poll_and_complete_transfers(idle)
+                if isinstance(c, TransferPoller)
+                else None
+            )
+            if output is None:
+                metadata.append(None)
+                continue
+            polled = True
+            metadata.append(output.kv_connector_worker_meta)
+            finished_recving |= output.finished_recving or set()
+        if not polled:
+            return None
+        return KVConnectorOutput(
+            finished_recving=finished_recving,
+            kv_connector_worker_meta=MultiKVConnectorWorkerMetadata(
+                metadata=tuple(metadata)
+            ),
+        )

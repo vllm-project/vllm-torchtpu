@@ -71,6 +71,9 @@ from vllm_torchtpu.core.prefix_aware_scheduler import (
     trim_resend_token_ids,
 )
 from vllm_torchtpu.core.scheduler_utils import kv_roles, run_decoders_first
+from vllm_torchtpu.distributed.kv_transfer.connector_hooks import (
+    TransferPoller,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -223,6 +226,11 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
         self._promote_waiting = (
             options.prefix_aware
             and scheduler_options.get(self.vllm_config).promote_warmest
+        )
+        # The connector's async-load poll, which the prefix-aware admission
+        # uses.
+        self._transfer_poller: TransferPoller | None = (
+            self.connector if isinstance(self.connector, TransferPoller) else None
         )
         self._retention: HybridStateRetention | None = None
         # The platform's check refuses the option off a KV producer.
@@ -617,6 +625,16 @@ class TpuPipelineChunkScheduler(PrefixAwareAdmission):
 
     def schedule(self, throttle_prefills: bool = False):
         prefix_aware = self._prefix_aware
+        poller = self._transfer_poller
+        if prefix_aware and poller is not None:
+            # Completed async loads promote their requests this step. The
+            # poll's output is applied as a step's output is. A connector
+            # handles the poll failures it can recover from itself (the
+            # Raiden offloading connector falls back to the worker echo), so
+            # anything the poll raises is not caught here.
+            finished = poller.poll_and_complete_transfers(not self.running)
+            if finished is not None:
+                self._update_from_kv_xfer_finished(finished)
         if self._retention is not None:
             try:
                 self._retention.pin_running(self.running)

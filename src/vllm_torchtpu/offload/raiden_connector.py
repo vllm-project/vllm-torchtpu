@@ -49,6 +49,7 @@ Core mechanisms:
 from __future__ import annotations
 
 import os
+import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
@@ -88,7 +89,7 @@ from vllm.v1.kv_offload.base import (
     OffloadKey,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer.connector_options import (
@@ -107,6 +108,24 @@ if TYPE_CHECKING:
     from vllm.distributed.kv_events import KVCacheEvent
 
 logger = init_logger(__name__)
+
+# How long poll_and_complete_transfers waits for a pending host-tier load when
+# a request is blocked on one, and how long when no request is running.
+_LOAD_WAIT_MS = 1.5
+_IDLE_LOAD_WAIT_MS = 5.0
+# How often that wait polls the manager.
+_LOAD_POLL_INTERVAL_S = 0.0001
+# How often a failing poll is logged at most: every failure falls back to the
+# worker echo, and the first one in each interval is logged with the count.
+_POLL_FAILURE_LOG_INTERVAL_S = 60.0
+
+
+def _load_failed(finished_job: Any) -> bool:
+    """Whether a finished Raiden job is a failed load. vLLM takes load
+    failures only from a step's output (``failed_recving``), so these go
+    through the worker echo; a failed store finishes as a successful one does
+    (the manager has already unwound it)."""
+    return finished_job.op == AdmissionOp.LOAD and not finished_job.success
 
 
 def _enqueue_pool_writes(pool_tensors: list[torch.Tensor]) -> None:
@@ -229,8 +248,185 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        # Set by poll_and_complete_transfers, which the scheduler calls at the
+        # start of every schedule(), and cleared by a poll that fails: while it
+        # is set, build_connector_meta hands the transfers it finds to the
+        # next poll (_unreported_jobs, _unreported_store_ids) instead of the
+        # workers.
+        self._scheduler_polls = False
+        self._unreported_jobs: list[Any] = []
+        self._unreported_store_ids: list[int] = []
+        # Failing polls since the last one logged, and when that was.
+        self._poll_failures = 0
+        self._poll_failure_logged_at: float | None = None
+        # Failed loads a poll found, for the worker echo of the next
+        # build_connector_meta: vLLM takes load failures only from a step's
+        # output (failed_recving).
+        self._pending_failed_jobs: list[Any] = []
         self._max_async_loads = options.max_async_loads
         self._host_tier_recency = options.host_tier_recency
+
+    def _collect_finished(
+        self,
+        finished_jobs: Iterable[Any],
+        completed_jobs: dict[int, int],
+        finished_recving: set[str],
+        failed_jobs: list[Any],
+    ) -> None:
+        """Adds finished Raiden jobs to a poll's completed job counts and
+        finished requests, as the worker echo would report them: every
+        worker's count for a job, and a load's request once none of its
+        other loads is pending. A failed load goes to ``failed_jobs``, for
+        the worker echo."""
+        num_workers = self.config.num_workers
+        load_req_ids: list[str] = []
+        for finished_job in finished_jobs:
+            if _load_failed(finished_job):
+                failed_jobs.append(finished_job)
+                continue
+            if finished_job.job_id in self._jobs:
+                completed_jobs[finished_job.job_id] = num_workers
+            if finished_job.op == AdmissionOp.LOAD and finished_job.req_id is not None:
+                load_req_ids.append(finished_job.req_id)
+        for req_id in load_req_ids:
+            req_status = self._req_status.get(req_id)
+            if req_status is None or not any(
+                self._load_pending(jid, completed_jobs)
+                for jid in req_status.transfer_jobs
+            ):
+                finished_recving.add(req_id)
+
+    def _load_pending(self, job_id: int, completed_jobs: dict[int, int]) -> bool:
+        job = self._jobs.get(job_id)
+        return job is not None and not job.is_store and job_id not in completed_jobs
+
+    def _load_awaited(self, completed_jobs: dict[int, int]) -> bool:
+        """Whether a request waits for a host-tier load that the manager
+        still runs. A load the manager has finished can stay in ``_jobs``
+        for several steps, until the worker echo returns it: a failed load,
+        or one that finished while the connector used the echo. No poll
+        returns such a load, so none waits for it."""
+        manager = self._raiden_manager
+        for job_id, job in self._jobs.items():
+            if not self._load_pending(job_id, completed_jobs):
+                continue
+            if not manager.is_job_launched(job_id):
+                continue
+            req_status = self._req_status.get(job.req_id)
+            if (
+                req_status is not None
+                and req_status.req.status == RequestStatus.WAITING_FOR_REMOTE_KVS
+            ):
+                return True
+        return False
+
+    def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None:
+        """Host-tier transfers that finished, for the scheduler to apply at
+        the start of ``schedule()``, so a request whose load landed is
+        scheduled in that step instead of after the worker echo.
+
+        Returns them as the worker echo reports them: a ``KVConnectorOutput``
+        whose ``finished_recving`` names each request whose loads have all
+        finished and whose worker metadata counts the completed jobs, or None
+        when nothing finished. The scheduler applies it with
+        ``_update_from_kv_xfer_finished``, the method that applies a step's
+        output; this connector neither keeps nor calls the scheduler. A
+        failed load still goes through the worker echo, which reports it in
+        ``failed_recving``.
+
+        If no request's loads have finished and a request waits for one that
+        the manager still runs, the poll waits up to ``_LOAD_WAIT_MS`` for it
+        (``_IDLE_LOAD_WAIT_MS`` when the scheduler is ``idle``, with no
+        request running). The wait ends once no request waits for such a
+        load.
+
+        A poll that fails, also while it waits, is logged as an error and
+        returns None. It hands every transfer it took back to the worker
+        echo, counted or not: the next ``build_connector_meta`` reports them
+        to the workers, as it does before the first poll, and the next poll
+        tries again.
+
+        The pipeline chunk scheduler's prefix-aware admission calls it at the
+        start of each step."""
+        self._scheduler_polls = True
+        taken = self._unreported_jobs
+        store_ids = self._unreported_store_ids
+        self._unreported_jobs = []
+        self._unreported_store_ids = []
+        try:
+            return self._poll_transfers(idle, taken, store_ids)
+        except Exception:
+            self._poll_failed(taken, store_ids)
+            return None
+
+    def _poll_transfers(
+        self, idle: bool, taken: list[Any], store_ids: list[int]
+    ) -> KVConnectorOutput | None:
+        """The body of poll_and_complete_transfers. ``taken`` holds the
+        finished jobs the poll owns (each job the manager hands out is added
+        to it before it is counted), and ``store_ids`` the cancelled stores
+        it owns. It catches nothing: poll_and_complete_transfers hands both
+        to the worker echo when it raises."""
+        manager = self._raiden_manager
+        completed_jobs = {
+            job_id: self.config.num_workers
+            for job_id in store_ids
+            if job_id in self._jobs
+        }
+        finished_recving: set[str] = set()
+        failed_jobs: list[Any] = []
+        taken.extend(manager.poll_finished_jobs())
+        self._collect_finished(taken, completed_jobs, finished_recving, failed_jobs)
+        if not finished_recving and self._load_awaited(completed_jobs):
+            wait_ms = _IDLE_LOAD_WAIT_MS if idle else _LOAD_WAIT_MS
+            deadline_ns = time.perf_counter_ns() + int(wait_ms * 1_000_000.0)
+            while time.perf_counter_ns() < deadline_ns:
+                time.sleep(_LOAD_POLL_INTERVAL_S)
+                polled = manager.poll_finished_jobs()
+                if polled:
+                    taken.extend(polled)
+                    self._collect_finished(
+                        polled, completed_jobs, finished_recving, failed_jobs
+                    )
+                    if finished_recving or not self._load_awaited(completed_jobs):
+                        break
+                elif not manager.has_pending_work():
+                    break
+        output = None
+        if completed_jobs or finished_recving:
+            output = KVConnectorOutput(
+                finished_recving=finished_recving,
+                kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                    # pyrefly: ignore[unexpected-keyword]
+                    completed_jobs=completed_jobs,
+                    fenced_jobs={},
+                ),
+            )
+        self._pending_failed_jobs.extend(failed_jobs)
+        return output
+
+    def _poll_failed(self, taken: list[Any], store_ids: list[int]) -> None:
+        """Hands a failed poll's transfers back to the worker echo, which
+        build_connector_meta uses again until a poll succeeds, and logs the
+        failure (at most once per ``_POLL_FAILURE_LOG_INTERVAL_S``, with the
+        number of failures since the last one logged)."""
+        self._scheduler_polls = False
+        self._unreported_jobs = taken + self._unreported_jobs
+        self._unreported_store_ids = store_ids + self._unreported_store_ids
+        self._poll_failures += 1
+        now = time.monotonic()
+        last = self._poll_failure_logged_at
+        if last is None or now - last >= _POLL_FAILURE_LOG_INTERVAL_S:
+            logger.exception(
+                "TPURaidenOffloadingConnector: poll_and_complete_transfers failed "
+                "(%d failures since the last report); its %d finished jobs go "
+                "to the worker echo, which the connector uses until a poll "
+                "succeeds",
+                self._poll_failures,
+                len(taken) + len(store_ids),
+            )
+            self._poll_failure_logged_at = now
+            self._poll_failures = 0
 
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
@@ -299,16 +495,40 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             elif manager.is_job_launched(job_id):
                 launched_flush_ids.add(job_id)
         drained = manager.drain_jobs(launched_flush_ids) if launched_flush_ids else []
+        polled = manager.poll_finished_jobs()
 
-        # Collect completed/drained jobs for the worker echo channel.
-        for finished_job in list(drained) + manager.poll_finished_jobs():
-            if finished_job.op == AdmissionOp.STORE:
-                finished_store_ids.append(finished_job.job_id)
-            else:
-                assert finished_job.req_id is not None
-                finished_loads[finished_job.job_id] = finished_job.req_id
-                if not finished_job.success:
-                    failed_load_req_ids.add(finished_job.req_id)
+        if self._scheduler_polls:
+            # The next poll returns these to the scheduler, at the start of
+            # the next schedule() and before it decides anything; failed
+            # loads go through the worker echo.
+            for finished_job in list(drained) + polled:
+                if _load_failed(finished_job):
+                    self._pending_failed_jobs.append(finished_job)
+                else:
+                    self._unreported_jobs.append(finished_job)
+            self._unreported_store_ids.extend(finished_store_ids)
+            finished_store_ids = []
+            for failed_job in self._pending_failed_jobs:
+                assert failed_job.req_id is not None
+                finished_loads[failed_job.job_id] = failed_job.req_id
+                failed_load_req_ids.add(failed_job.req_id)
+            self._pending_failed_jobs.clear()
+        else:
+            # Collect completed/drained jobs for the worker echo channel, with
+            # the ones a failed poll handed back.
+            finished_jobs = self._unreported_jobs + self._pending_failed_jobs
+            finished_store_ids.extend(self._unreported_store_ids)
+            self._unreported_jobs = []
+            self._unreported_store_ids = []
+            self._pending_failed_jobs = []
+            for finished_job in finished_jobs + list(drained) + polled:
+                if finished_job.op == AdmissionOp.STORE:
+                    finished_store_ids.append(finished_job.job_id)
+                else:
+                    assert finished_job.req_id is not None
+                    finished_loads[finished_job.job_id] = finished_job.req_id
+                    if _load_failed(finished_job):
+                        failed_load_req_ids.add(finished_job.req_id)
 
         # Return empty load_jobs/store_jobs: workers act as passive DMA endpoints.
         return RaidenOffloadingConnectorMetadata(
@@ -642,6 +862,12 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def poll_and_complete_transfers(self, idle: bool) -> KVConnectorOutput | None:
+        """The scheduler side's finished transfers; None on a worker."""
+        if self.connector_scheduler is None:
+            return None
+        return self.connector_scheduler.poll_and_complete_transfers(idle)
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(
