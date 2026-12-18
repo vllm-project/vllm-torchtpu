@@ -403,15 +403,15 @@ def test_probabilistic_forward_gumbel_greedy_fallback_and_tail(
         map_draft_to_target=lambda ids: ids,
     )
     temps = torch.tensor([[0.0], [1e-6], [0.7], [1.0]], dtype=logits_dtype)
-    draft_u = torch.full((batch, k, vocab), 0.9, dtype=torch.float32)
-    # Give token 4 an overwhelming positive Gumbel jump (u -> 0) on every row;
+    draft_u = torch.full((batch, k, vocab), 0.1, dtype=torch.float32)
+    # Give token 4 an overwhelming positive Gumbel jump (u -> 1) on every row;
     # greedy rows must ignore it while row 2 must pick token 4.
-    draft_u[:3, :, 4] = 1e-12
+    draft_u[:3, :, 4] = 1.0 - 1e-6
     # Exercise exact fp32 clamp extremes (0.0 and 1.0) on row 3 without NaN.
-    draft_u[3, :, :] = 1.0
-    draft_u[3, 0, 2] = 0.0
-    draft_u[3, 1, 3] = 0.0
-    draft_u[3, 2, 1] = 0.0
+    draft_u[3, :, :] = 0.0
+    draft_u[3, 0, 2] = 1.0
+    draft_u[3, 1, 3] = 1.0
+    draft_u[3, 2, 1] = 1.0
 
     input_ids = torch.zeros((batch * block_size,), dtype=torch.int64)
     input_ids[0::block_size] = torch.tensor([0, 1, 2, 3])
@@ -486,10 +486,10 @@ def test_probabilistic_forward_reduced_vocab_d2t_scatter():
     assert proposer._d2t_scatter_index.tolist() == [2, 5, 7]
 
     temps = torch.tensor([[0.0], [1.0]], dtype=torch.float32)
-    # Give unmapped target id 0 the tiny u=1e-12; it is -inf and must not win.
-    draft_u = torch.full((2, 2, 8), 0.9, dtype=torch.float32)
-    draft_u[:, :, 0] = 1e-12
-    draft_u[1, :, 7] = 1e-6
+    # Give unmapped target id 0 the max u=1.0; it is -inf and must not win.
+    draft_u = torch.full((2, 2, 8), 0.1, dtype=torch.float32)
+    draft_u[:, :, 0] = 1.0
+    draft_u[1, :, 7] = 1.0 - 1e-6
     ids = torch.zeros((4,), dtype=torch.int64)
     tokens, draft_logits = inspect.unwrap(DSparkProposer._dspark_sample_probabilistic)(
         proposer, hidden, ids, 2, temps, draft_u
@@ -704,10 +704,10 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     assert cache._table is not None
     table = cache._table
     assert set(cache._slot_map) == {"r0", "r2"}
-    assert table.shape == (cap * k + 2, vocab)
-    # Immutable zero sink row stays zero; write staged through stage_h2d_upload.
+    assert table.shape == (cap * k + 1, vocab)
+    # Immutable zero sink row stays zero; src_rows + write_mask staged via H2D helper.
     assert torch.equal(table[cache.sink_row], torch.zeros(vocab))
-    assert len(runner._unfenced_h2d_sources) == 1
+    assert len(runner._unfenced_h2d_sources) == 2
     torch.testing.assert_close(
         table[cache._slot_map["r0"] * k : (cache._slot_map["r0"] + 1) * k], logits0[0]
     )
@@ -780,10 +780,15 @@ def test_probabilistic_propose_cache_packing_surviving_and_handoff(monkeypatch):
     cache.prune_missing({"keep"})
     assert set(cache._slot_map) == {"keep"}
 
-    # prepare_prefill_handoff clears slot entries.
+    # prepare_prefill_handoff drops only the handoff chunks' requests and
+    # non-live entries while preserving paused live requests.
+    runner.requests = {"keep": object(), "handoff": object()}
+    runner.input_batch.req_ids = ["handoff"]
+    cache._slot_map.update({"keep": 2, "handoff": 1, "stale": 3})
+    proposer.draft_chunks = [SimpleNamespace(start_index=0, num_reqs=1)]
     with mock.patch.object(DFlashProposer, "prepare_prefill_handoff"):
         proposer.prepare_prefill_handoff()
-    assert not cache._slot_map
+    assert cache._slot_map == {"keep": 2}
 
 
 def test_estimate_spec_decode_hbm_reserve():
@@ -805,10 +810,10 @@ def test_estimate_spec_decode_hbm_reserve():
     assert estimate_spec_decode_hbm_reserve(_cfg(None, "greedy")) == 0
     assert estimate_spec_decode_hbm_reserve(_cfg("dspark", "greedy")) == 0
     assert estimate_spec_decode_hbm_reserve(_cfg("eagle", "probabilistic")) == 0
-    expected = (48 * 5 + 2) * 129280 * 2 + (48 * 5) * 129280 * 4
+    expected = (48 * 5 + 1) * 129280 * 2 + (48 * 5) * 129280 * 4
     assert estimate_spec_decode_hbm_reserve(_cfg("dspark", "probabilistic")) == expected
     # max_num_seqs < MIN_NUM_SEQS uses the same floor as TPUModelRunner.max_num_reqs.
-    expected_small = (MIN_NUM_SEQS * 5 + 2) * 129280 * 2 + (
+    expected_small = (MIN_NUM_SEQS * 5 + 1) * 129280 * 2 + (
         MIN_NUM_SEQS * 5
     ) * 129280 * 4
     assert (
@@ -819,13 +824,60 @@ def test_estimate_spec_decode_hbm_reserve():
     )
 
 
-def test_probabilistic_precompile_warms_heads_without_rerunning_backbone():
-    """Head precompile uses dummy hidden states and constant draft_u rather than
-    re-invoking `_dspark_backbone_forward` (already warmed by super().precompile)
-    or touching the sampling generator."""
-    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+def test_probabilistic_zero_uniform_maps_to_lower_tail():
+    """Exact 0.0 draws from TPU's 2^-23 torch.rand lattice must map to the
+    negative lower Gumbel tail, never overriding high-probability tokens."""
+    import inspect
 
-    k, vocab, hidden_size = 4, 16, 64
+    k, vocab = 2, 16
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": k, **_LAYER_IDS},
+        num_speculative_tokens=k,
+        draft_sample_method="probabilistic",
+    )
+    base_logits = torch.zeros((k, vocab), dtype=torch.bfloat16)
+    base_logits[:, 5] = 30.0
+    proposer.draft_model = SimpleNamespace(
+        compute_draft_logits=lambda x: base_logits,
+        markov_embed=lambda ids: ids,
+        markov_bias=lambda ids: torch.zeros(
+            (ids.shape[0], vocab), dtype=torch.bfloat16
+        ),
+    )
+    hidden = torch.zeros((k, 4), dtype=torch.bfloat16)
+    input_ids = torch.zeros((k,), dtype=torch.int32)
+    temps = torch.ones((1, 1), dtype=torch.bfloat16)
+    # Token 11 gets u == 0.0 (lower endpoint of torch.rand); token 5 must win.
+    draft_u = torch.full((1, k, vocab), 0.5, dtype=torch.float32)
+    draft_u[:, :, 11] = 0.0
+    tokens, _ = inspect.unwrap(DSparkProposer._dspark_sample_probabilistic)(
+        proposer, hidden, input_ids, k, temps, draft_u
+    )
+    assert tokens.tolist() == [[5, 5]]
+
+
+def test_probabilistic_precompile_warms_heads_without_rerunning_backbone(monkeypatch):
+    """Head precompile warms both heads on dummy hidden states and constant
+    draft_u without re-running `_dspark_backbone_forward` or the sampling
+    generator, and exercises real `DraftLogitsCache.precompile_write`."""
+    import inspect
+
+    from vllm_torchtpu.spec_decode import draft_logits_cache as cache_mod
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+    from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
+
+    monkeypatch.setattr(
+        cache_mod,
+        "_write_draft_logits_chunk",
+        torch.compile(
+            inspect.unwrap(cache_mod._write_draft_logits_chunk),
+            backend="eager",
+            fullgraph=True,
+            dynamic=False,
+        ),
+    )
+
+    k, vocab, hidden_size, cap = 4, 16, 64, 4
     proposer = _make_proposer(
         {"dspark_noise_token_id": 7, "dspark_block_size": k, **_LAYER_IDS},
         num_speculative_tokens=k,
@@ -833,37 +885,56 @@ def test_probabilistic_precompile_warms_heads_without_rerunning_backbone():
     )
     proposer.speculative_config.draft_model_config.get_hidden_size = lambda: hidden_size
     proposer.draft_model = object()
-    cache = mock.MagicMock()
     runner = mock.MagicMock()
     runner.device = torch.device("cpu")
     runner.vocab_size = vocab
+    runner.max_num_reqs = cap
     runner._hidden_states_dtype = torch.bfloat16
+    cache = DraftLogitsCache(runner, k)
     runner._draft_logits_cache = cache
     proposer.runner = runner
     proposer._draft_token_paddings = lambda: [8, 16]
 
     backbone = mock.Mock(side_effect=AssertionError("backbone must not re-run"))
-    greedy_shapes: list[tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]] = []
-    prob_shapes: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+    events: list[tuple] = []
 
     def fake_greedy(hidden, input_ids, block_size):
         assert block_size == k
-        greedy_shapes.append(
-            (tuple(hidden.shape), hidden.dtype, tuple(input_ids.shape))
+        events.append(
+            (
+                "greedy",
+                tuple(hidden.shape),
+                hidden.dtype,
+                tuple(input_ids.shape),
+                input_ids.dtype,
+            )
         )
         return torch.zeros((hidden.shape[0] // block_size, k), dtype=torch.int64)
 
     def fake_prob(hidden, input_ids, block_size, temperatures, draft_u):
         assert block_size == k
-        assert torch.equal(draft_u, torch.full_like(draft_u, 0.5))
-        prob_shapes.append(
-            (tuple(hidden.shape), tuple(temperatures.shape), tuple(draft_u.shape))
+        assert torch.equal(draft_u, torch.full(draft_u.shape, 0.5, dtype=torch.float32))
+        events.append(
+            (
+                "prob",
+                tuple(hidden.shape),
+                hidden.dtype,
+                tuple(input_ids.shape),
+                input_ids.dtype,
+                tuple(temperatures.shape),
+                temperatures.dtype,
+                tuple(draft_u.shape),
+                draft_u.dtype,
+            )
         )
         n = hidden.shape[0] // block_size
         return (
             torch.zeros((n, k), dtype=torch.int64),
-            torch.zeros((n, k, vocab), dtype=torch.bfloat16),
+            torch.full((n, k, vocab), 7.0, dtype=torch.bfloat16),
         )
+
+    def record_sync(tensors, *, wait=False):
+        events.append(("sync", wait))
 
     proposer._dspark_backbone_forward = backbone
     proposer._dspark_sample_greedy = fake_greedy
@@ -872,22 +943,159 @@ def test_probabilistic_precompile_warms_heads_without_rerunning_backbone():
     with (
         mock.patch.object(DFlashProposer, "precompile") as super_precompile,
         mock.patch("vllm_torchtpu.spec_decode.dspark.set_vllm_model_wrapper_context"),
-        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_tensors") as sync_mock,
+        mock.patch(
+            "vllm_torchtpu.spec_decode.dspark.synchronize_tensors",
+            side_effect=record_sync,
+        ),
+        mock.patch(
+            "vllm_torchtpu.spec_decode.draft_logits_cache.synchronize_tensors",
+            side_effect=lambda t, *, wait=False: events.append(("cache_sync", wait)),
+        ),
     ):
         proposer.precompile()
 
     super_precompile.assert_called_once_with()
     backbone.assert_not_called()
     runner._get_sampling_generator.assert_not_called()
-    assert greedy_shapes == [
-        ((8, hidden_size), torch.bfloat16, (8,)),
-        ((16, hidden_size), torch.bfloat16, (16,)),
+    assert events == [
+        ("greedy", (8, hidden_size), torch.bfloat16, (8,), torch.int32),
+        ("sync", True),
+        (
+            "prob",
+            (8, hidden_size),
+            torch.bfloat16,
+            (8,),
+            torch.int32,
+            (2, 1),
+            torch.bfloat16,
+            (2, k, vocab),
+            torch.float32,
+        ),
+        ("sync", True),
+        ("cache_sync", True),
+        ("greedy", (16, hidden_size), torch.bfloat16, (16,), torch.int32),
+        ("sync", True),
+        (
+            "prob",
+            (16, hidden_size),
+            torch.bfloat16,
+            (16,),
+            torch.int32,
+            (4, 1),
+            torch.bfloat16,
+            (4, k, vocab),
+            torch.float32,
+        ),
+        ("sync", True),
+        ("cache_sync", True),
     ]
-    assert prob_shapes == [
-        ((8, hidden_size), (2, 1), (2, k, vocab)),
-        ((16, hidden_size), (4, 1), (4, k, vocab)),
+    assert cache._table is not None
+    assert torch.equal(
+        cache._table[cache.sink_row], torch.zeros(vocab, dtype=torch.bfloat16)
+    )
+    assert not cache._slot_map
+
+
+def test_sample_spec_verify_chunk_gathers_draft_logits_at_nonzero_offset(monkeypatch):
+    """`_sample_spec_verify_chunk` aligns `DraftLogitsCache.gather_chunk` with a
+    non-zero `cur_start_idx` slice and passes the logits to rejection_sampler."""
+    import inspect
+
+    import numpy as np
+
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+    from vllm_torchtpu.spec_decode import draft_logits_cache as cache_mod
+    from vllm_torchtpu.spec_decode.draft_logits_cache import DraftLogitsCache
+
+    for name in ("_write_draft_logits_chunk", "_gather_draft_logits_rows"):
+        monkeypatch.setattr(
+            cache_mod,
+            name,
+            torch.compile(
+                inspect.unwrap(getattr(cache_mod, name)),
+                backend="eager",
+                fullgraph=True,
+                dynamic=False,
+            ),
+        )
+
+    k, vocab, cap = 2, 5, 4
+    runner = TPUModelRunner.__new__(TPUModelRunner)
+    runner.device = torch.device("cpu")
+    runner.vocab_size = vocab
+    runner.max_num_reqs = cap
+    runner._hidden_states_dtype = torch.float32
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=k)
+    runner.requests = {f"r{i}": object() for i in range(4)}
+    runner.input_batch = SimpleNamespace(
+        req_ids=["r0", "r1", "r2", "r3"],
+        temperature_cpu_tensor=torch.tensor([0.5, 0.6, 0.7, 0.8]),
+        top_k_cpu_tensor=torch.zeros(4, dtype=torch.int32),
+        top_p_cpu_tensor=torch.ones(4, dtype=torch.float32),
+    )
+
+    cache = DraftLogitsCache(runner, k)
+    runner._draft_logits_cache = cache
+    # Populate slots for r0, r2, r3 (leaving r1 uncached).
+    chunk_all = SimpleNamespace(start_index=0, num_reqs=4)
+    stored_logits = torch.arange(cap * k * vocab, dtype=torch.float32).reshape(
+        cap, k, vocab
+    )
+    cache.store_chunks([chunk_all], [stored_logits], discard_req_indices=[1])
+
+    # Verify chunk covering cur_start_idx=2..4 (requests r2, r3).
+    logits = torch.zeros((6, vocab), dtype=torch.float32)
+    md = SimpleNamespace(
+        draft_token_ids=torch.tensor([1, 2, 3, 4, 0, 0], dtype=torch.int32),
+        draft_lengths=torch.tensor([2, 2], dtype=torch.int32),
+        draft_lengths_cpu=np.array([2, 2], dtype=np.int32),
+        bonus_logits_indices=torch.tensor([2, 5], dtype=torch.int32),
+        target_logits_indices=torch.tensor([0, 1, 3, 4, 0, 0], dtype=torch.int32),
+        segment_ids=torch.tensor([0, 0, 1, 1, 0, 0], dtype=torch.int64),
+        group_indices=torch.tensor([0, 1, 0, 1, 0, 0], dtype=torch.int32),
+    )
+
+    captured: dict = {}
+
+    def fake_rejection_sampler(**kwargs):
+        captured.update(kwargs)
+        return torch.zeros((2, k + 1), dtype=torch.int32)
+
+    fake_rejection_sampler.synthetic_mode = False
+    runner.rejection_sampler = fake_rejection_sampler
+    runner.spec_gather_bonus_and_target_logits = lambda x, b, t: (
+        x[b],
+        x[t],
+    )
+    runner.sample_from_logits_func = lambda x, *a, **kw: torch.zeros(
+        (x.shape[0], 1), dtype=torch.int64
+    )
+
+    gen = torch.Generator(device="cpu").manual_seed(0)
+    runner._sample_spec_verify_chunk(
+        logits=logits,
+        md=md,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+        cur_start_idx=2,
+        cur_end_idx=4,
+        all_greedy=False,
+        sampling_generator=gen,
+        min_toks=None,
+    )
+
+    assert captured["has_draft_logits"].tolist() == [
+        True,
+        True,
+        True,
+        True,
+        False,
+        False,
     ]
-    assert sync_mock.call_count == 4
-    assert all(call.kwargs == {"wait": True} for call in sync_mock.call_args_list)
-    assert cache.precompile_write.call_count == 2
-    cache.clear.assert_called_once_with()
+    torch.testing.assert_close(captured["draft_logits"][0:2], stored_logits[2])
+    torch.testing.assert_close(captured["draft_logits"][2:4], stored_logits[3])
+    assert torch.equal(captured["draft_logits"][4:6], torch.zeros((2, vocab)))
+    # r0 (outside cur_start_idx=2..4) must remain cached; r2 and r3 were consumed.
+    assert set(cache._slot_map) == {"r0"}

@@ -308,9 +308,13 @@ class DSparkProposer(DFlashProposer):
                 )
             draft_logits_steps.append(step_logits)
 
+            # torch.rand on TPU produces values on the 2^-23 lattice
+            # [0, 1 - 2^-23], including exact 0.0 at rate ~2^-23. Use
+            # -log(-log(u)) (matching TPUModelRunner.sample_from_logits) so
+            # u == 0.0 maps to the harmless negative lower tail instead of
+            # clamping 0.0 -> finfo.tiny into a +87.34 upper-tail Gumbel spike.
             u = torch.clamp(draft_u[:, step_idx], min=finfo.tiny, max=1.0 - finfo.eps)
-            # Draw the winning positive tail from u -> 0 to keep full fp32 resolution.
-            gumbel_noise = -torch.log(-torch.log1p(-u).clamp(max=-finfo.tiny))
+            gumbel_noise = -torch.log(-torch.log(u))
             noisy_logits = step_logits.to(torch.float32) / safe_temp + gumbel_noise
             step_ids = torch.where(
                 is_greedy_1d,
@@ -329,7 +333,12 @@ class DSparkProposer(DFlashProposer):
     def prepare_prefill_handoff(self) -> None:
         super().prepare_prefill_handoff()
         if self._probabilistic and self.runner._draft_logits_cache is not None:
-            self.runner._draft_logits_cache.clear()
+            self.runner._draft_logits_cache.store_chunks(
+                self.draft_chunks or [],
+                [],
+                [],
+                keep_existing_only=True,
+            )
 
     def _begin_propose(self, chunks: list[DraftChunkInputs] | None) -> None:
         if not self._probabilistic or chunks is None:

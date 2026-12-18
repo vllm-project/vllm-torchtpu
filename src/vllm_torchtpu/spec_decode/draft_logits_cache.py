@@ -22,12 +22,18 @@ if TYPE_CHECKING:
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
 def _write_draft_logits_chunk(
     table: torch.Tensor,
-    dst_rows: torch.Tensor,
+    src_rows: torch.Tensor,
+    write_mask: torch.Tensor,
     chunk_logits: torch.Tensor,
 ) -> None:
-    """In-place scatter `[padded_reqs, K, V]` draft logits into 2D `table`."""
+    """Update `table` rows in-place from `[padded_reqs, K, V]` draft logits.
+
+    Uses a coalesced row gather + masked select instead of `index_copy_`,
+    which avoids XLA's slow scatter lowering on TPU (~8x faster at B=48).
+    """
     flat_updates = chunk_logits.reshape(-1, table.shape[-1])
-    table.index_copy_(0, dst_rows, flat_updates)
+    gathered = torch.index_select(flat_updates, 0, src_rows)
+    table.copy_(torch.where(write_mask.unsqueeze(-1), gathered, table))
 
 
 @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
@@ -42,13 +48,11 @@ def _gather_draft_logits_rows(
 class DraftLogitsCache:
     """Fixed-shape TPU table caching pre-temperature draft logits across steps.
 
-    Layout is 2D `[capacity * K + 2, vocab_size]` so both writes and gathers
+    Layout is 2D `[capacity * K + 1, vocab_size]` so both writes and gathers
     index rows natively without any table-sized XLA layout reshape:
     - rows `0 .. capacity * K - 1`: `K` draft positions per request slot;
     - row `capacity * K` (`sink_row`): immutable zero row for missing/greedy
-      verification rows (`has_draft_logits=False`);
-    - row `capacity * K + 1` (`scratch_row`): write-only sink for unused,
-      padded, or discarded rows in a draft chunk.
+      verification rows (`has_draft_logits=False`).
     """
 
     @staticmethod
@@ -74,7 +78,7 @@ class DraftLogitsCache:
         k = int(spec.num_speculative_tokens)
         vocab_size = int(vllm_config.model_config.get_vocab_size())
         dtype_bytes = vllm_config.model_config.dtype.itemsize
-        table_bytes = (capacity * k + 2) * vocab_size * dtype_bytes
+        table_bytes = (capacity * k + 1) * vocab_size * dtype_bytes
         noise_bytes = capacity * k * vocab_size * 4
         return int(table_bytes + noise_bytes)
 
@@ -93,14 +97,14 @@ class DraftLogitsCache:
         return self.capacity * self.k
 
     @property
-    def scratch_row(self) -> int:
+    def table_rows(self) -> int:
         return self.capacity * self.k + 1
 
     def ensure_allocated(self) -> torch.Tensor:
         if self._table is None:
             runner = self.runner
             self._table = torch.zeros(
-                (self.capacity * self.k + 2, runner.vocab_size),
+                (self.table_rows, runner.vocab_size),
                 dtype=runner._hidden_states_dtype,
                 device=runner.device,
             )
@@ -179,18 +183,20 @@ class DraftLogitsCache:
 
         table = self.ensure_allocated()
         k = self.k
-        scratch = self.scratch_row
+        table_rows = self.table_rows
         for chunk_logits, assignments in zip(draft_logits_chunks, per_chunk):
             if chunk_logits is None or not assignments:
                 continue
-            padded_reqs = chunk_logits.shape[0]
-            dst_rows = np.full(padded_reqs * k, scratch, dtype=np.int64)
+            src_rows = np.zeros(table_rows, dtype=np.int32)
+            write_mask = np.zeros(table_rows, dtype=np.bool_)
             for row_idx, slot in assignments:
-                dst_rows[row_idx * k : (row_idx + 1) * k] = np.arange(
-                    slot * k, (slot + 1) * k, dtype=np.int64
+                src_rows[slot * k : (slot + 1) * k] = np.arange(
+                    row_idx * k, (row_idx + 1) * k, dtype=np.int32
                 )
-            dst_rows_tpu = stage_h2d_upload(runner, torch.from_numpy(dst_rows))
-            _write_draft_logits_chunk(table, dst_rows_tpu, chunk_logits)
+                write_mask[slot * k : (slot + 1) * k] = True
+            src_rows_tpu = stage_h2d_upload(runner, torch.from_numpy(src_rows))
+            write_mask_tpu = stage_h2d_upload(runner, torch.from_numpy(write_mask))
+            _write_draft_logits_chunk(table, src_rows_tpu, write_mask_tpu, chunk_logits)
 
     def gather_chunk(
         self,
@@ -236,13 +242,17 @@ class DraftLogitsCache:
 
     def precompile_write(self, draft_logits: torch.Tensor) -> None:
         table = self.ensure_allocated()
-        dst_rows = torch.full(
-            (draft_logits.shape[0] * self.k,),
-            self.scratch_row,
-            dtype=torch.int64,
+        src_rows = torch.zeros(
+            (self.table_rows,),
+            dtype=torch.int32,
             device=self.runner.device,
         )
-        _write_draft_logits_chunk(table, dst_rows, draft_logits)
+        write_mask = torch.zeros(
+            (self.table_rows,),
+            dtype=torch.bool,
+            device=self.runner.device,
+        )
+        _write_draft_logits_chunk(table, src_rows, write_mask, draft_logits)
         synchronize_tensors(table, wait=True)
 
     def precompile_gather(self, num_tokens: int) -> tuple[torch.Tensor, torch.Tensor]:
