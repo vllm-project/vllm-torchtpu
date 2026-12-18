@@ -364,13 +364,14 @@ def test_identity_ep_order_needs_no_relabelling():
     assert seen[0][2] is None
 
 
-def _plan(num_tokens, inter=2048, remote_scatter=True):
+def _plan(num_tokens, inter=2048, remote_scatter=True, split=1):
     return bridge._gmm_plan(
         num_tokens,
-        topk=10,
-        num_experts=512,
+        topk=10 * split,
+        num_experts=512 * split,
         intermediate_size=inter,
         remote_scatter=remote_scatter,
+        split=split,
     )
 
 
@@ -398,23 +399,26 @@ def test_gmm_plan_sizes_row_buckets_to_the_rows_per_expert(
 
 
 @pytest.mark.parametrize(
-    ("num_tokens", "inter", "remote_scatter", "want_k2"),
+    ("num_tokens", "inter", "remote_scatter", "split", "want_k2"),
     [
-        (64, 2048, True, 256),
-        (128, 2048, True, 256),
+        (64, 2048, True, 1, 256),
+        (128, 2048, True, 1, 256),
         # 128-row tiles keep tokamax's slicing.
-        (2048, 2048, True, None),
-        (64, 256, True, None),
-        (64, 1024, True, None),
-        (64, 2048, False, None),
+        (2048, 2048, True, 1, None),
+        (64, 256, True, 1, None),
+        (64, 1024, True, 1, None),
+        # 2048-wide experts served in two slices; narrower slices are not.
+        (64, 1024, True, 2, 256),
+        (64, 512, True, 4, None),
+        (64, 2048, False, 1, None),
         # tokamax's own tiling (160 rows per expert): not sliced either.
-        (8192, 2048, True, None),
+        (8192, 2048, True, 1, None),
     ],
 )
 def test_gmm_plan_slices_wide_intermediates_of_decode_tiles(
-    num_tokens, inter, remote_scatter, want_k2
+    num_tokens, inter, remote_scatter, split, want_k2
 ):
-    plan = _plan(num_tokens, inter, remote_scatter)
+    plan = _plan(num_tokens, inter, remote_scatter, split)
     assert plan.tile_k2 == want_k2
     assert plan.max_num_w_buffers is None
 
@@ -424,6 +428,60 @@ def test_gmm_plan_carries_the_vmem_fraction():
         assert _plan(64).vmem_usage_fraction == 0.8
     with patch.object(envs, "RMOE_GMM_VMEM_USAGE_FRACTION", None):
         assert _plan(64).vmem_usage_fraction is None
+
+
+@pytest.mark.parametrize(
+    "split, inter, want",
+    [
+        (0, 256, "not a slice count"),
+        (4, 256, "does not divide 2 EP ranks"),
+        (2, 192, "128-column slices"),
+    ],
+)
+def test_split_refuses_what_it_cannot_cut(split, inter, want):
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", split),
+        pytest.raises(ValueError, match=want),
+    ):
+        _prebuild(_layer(inter=inter))
+
+
+def test_split_slices_the_weights_and_builds_split_ops():
+    """Both ops (SP and replicated tokens) take the split, and the layer's
+    experts are exchanged once, after its EP index is known."""
+    seen, exchanged = [], []
+    layer = _layer(inter=256, moe_config=_moe_config(sequence_parallel=True))
+
+    def exchange(layer, mesh, split):
+        index = getattr(layer, bridge.ROUTING_MOE_EP_SHARD_IDX_ATTR)
+        exchanged.append((index.tolist(), split))
+
+    with (
+        patch.object(envs, "TPU_ROUTING_MOE_EXPERT_SPLIT", 2),
+        patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 256),
+        patch.object(bridge, "_split_layer_experts", side_effect=exchange),
+    ):
+        _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
+    assert exchanged == [([1], 2)]
+    assert [args[5] for args in seen] == [2, 2]
+
+
+@pytest.mark.parametrize(
+    "order, split", [(None, 2), ((2, 0, 3, 1), 2), (None, 4), ((3, 1, 0, 2), 4)]
+)
+def test_slice_table(order, split):
+    """Slice h of every expert lives on member h of its mesh index's group,
+    and the slices of all experts fill every kernel id once."""
+    ep, local = 4, 3
+    table = bridge._slice_table(order, local, ep, split)
+    held = order or tuple(range(ep))
+    for g, slices in enumerate(table):
+        m = held.index(g // local)
+        for h, kernel_id in enumerate(slices):
+            assert kernel_id // (split * local) == m - m % split + h
+    assert sorted(k for slices in table for k in slices) == list(
+        range(split * ep * local)
+    )
 
 
 def test_relabel_table():
@@ -474,7 +532,38 @@ def _reference_moe(x, weights, ids, w1, w2):
     return out
 
 
+def test_split_experts_fn_cuts_and_exchanges_slices(two_devices):
+    """On a 2-device mesh, member r ends with slice r of both devices'
+    experts: the columns of gate and up and the rows of w2 that slice holds,
+    and their scales, at the kernel ids `_slice_table` gives."""
+    ep, local, hidden, inter, split = 2, 3, 8, 256, 2
+    rng = np.random.default_rng(0)
+    w13 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32)
+    w2 = rng.standard_normal((ep * local, inter, hidden)).astype(np.float32)
+    s13 = rng.standard_normal((ep * local, 2, 1, 2 * inter)).astype(np.float32)
+    s2 = rng.standard_normal((ep * local, 1, 1, hidden)).astype(np.float32)
+    mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
+    sharded = NamedSharding(mesh, jax.sharding.PartitionSpec(bridge.EP_AXIS_NAME))
+    args = [jax.device_put(a, sharded) for a in (w13, w2, s13, s2)]
+    args.append(jax.device_put(np.arange(ep, dtype=np.int32), sharded))
+    got = [np.asarray(o) for o in jax.jit(bridge._split_experts_fn(mesh, split))(*args)]
+    cols = inter // split
+    table = bridge._slice_table(None, local, ep, split)
+    for g in range(ep * local):
+        for h, kernel_id in enumerate(table[g]):
+            gate_up = np.r_[
+                h * cols : (h + 1) * cols, inter + h * cols : inter + (h + 1) * cols
+            ]
+            np.testing.assert_array_equal(got[0][kernel_id], w13[g][:, gate_up])
+            np.testing.assert_array_equal(
+                got[1][kernel_id], w2[g][h * cols : (h + 1) * cols]
+            )
+            np.testing.assert_array_equal(got[2][kernel_id], s13[g][..., gate_up])
+            np.testing.assert_array_equal(got[3][kernel_id], s2[g])
+
+
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 @pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
@@ -482,14 +571,15 @@ def _reference_moe(x, weights, ids, w1, w2):
 @pytest.mark.parametrize("inter", [256, 2048], ids=["one_k2_slice", "k2_slices"])
 @pytest.mark.parametrize("rows", [16, 64])
 def test_op_body_matches_a_reference(
-    two_devices, use_sp, order, remote_scatter, padded, inter, rows
+    two_devices, use_sp, order, remote_scatter, padded, inter, rows, split
 ):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
     both scatter modes, padded rows that reach the op with zero weights, an
-    intermediate _gmm_plan slices, and (64 replicated rows with remote
-    scatter) the dispatch kernel of routing_moe_replicated."""
+    intermediate _gmm_plan slices, (64 replicated rows with remote scatter)
+    the dispatch kernel of routing_moe_replicated, and experts served in
+    slices."""
     ep, local, hidden, topk = 2, 4, 256, 2
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
@@ -515,16 +605,25 @@ def test_op_body_matches_a_reference(
     def put(a, spec):
         return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
 
-    moe = bridge._moe_fn(mesh, spec, remote_scatter, None if order == (0, 1) else order)
-    out = jax.jit(moe)(
-        put(x, spec.act_pspec),
-        put(weights, spec.act_pspec),
-        put(ids.astype(np.int32), spec.act_pspec),
+    mesh_order = None if order == (0, 1) else order
+    shard_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    weights_args = (
         put(w1_q[held], spec.w1_pspec),
         put(w2_q[held], spec.w2_pspec),
         put(w1_scale[held], spec.w1_scale_pspec),
         put(w2_scale[held], spec.w2_scale_pspec),
-        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
+    )
+    if split > 1:
+        weights_args = jax.jit(bridge._split_experts_fn(mesh, split))(
+            *weights_args, shard_idx
+        )
+    moe = bridge._moe_fn(mesh, spec, remote_scatter, mesh_order, split=split)
+    out = jax.jit(moe)(
+        put(x, spec.act_pspec),
+        put(weights, spec.act_pspec),
+        put(ids.astype(np.int32), spec.act_pspec),
+        *weights_args,
+        shard_idx,
     )
 
     w1_deq = w1_q.astype(np.float32) * w1_scale[:, 0]

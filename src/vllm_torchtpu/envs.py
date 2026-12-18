@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     RMOE_GMM_VMEM_USAGE_FRACTION: float | None = None
+    TPU_ROUTING_MOE_EXPERT_SPLIT: int = 1
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -939,6 +940,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "RMOE_GMM_VMEM_USAGE_FRACTION": lambda: (
         float(v) if (v := os.getenv("RMOE_GMM_VMEM_USAGE_FRACTION")) else None
     ),
+    # Under TPU_USE_ROUTING_MOE, serve each expert as this many slices of its
+    # intermediate width, spread over as many devices (layers/adapter/
+    # routing_moe.py, "Expert slices"). 1 keeps whole experts.
+    "TPU_ROUTING_MOE_EXPERT_SPLIT": env_int("TPU_ROUTING_MOE_EXPERT_SPLIT", 1),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.
