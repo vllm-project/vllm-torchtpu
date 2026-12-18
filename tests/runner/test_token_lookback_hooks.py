@@ -219,6 +219,16 @@ def test_should_reject_token_lookback_when_pcp_enabled(
         assert runner._token_lookback is None
 
 
+def test_should_skip_runner_config_lookups_when_model_has_no_lookback() -> None:
+    """Non-lookback models (and depth=0) return before reading scheduler_config
+    or PCP flags on minimal load_model test harnesses."""
+    for model in (_DummyPlainModel(), _DummyLookbackModel(depth=0)):
+        runner = object.__new__(TPUModelRunner)
+        runner.model = model
+        TPUModelRunner._init_token_lookback(runner)
+        assert runner._token_lookback is None
+
+
 def test_should_fill_lookback_tokens_for_prefix_chunked_and_decode() -> None:
     staging = np.zeros((4, 3), dtype=np.int32)
     batch = _make_batch(

@@ -6927,10 +6927,12 @@ class TPUModelRunner(GPUModelRunner):
         # TPUModelRunner does not delegate to GPUModelRunner.load_model; H2D
         # uploads in _prepare_inputs share the runner's input staging fence.
         if (
-            isinstance(self.model, utils.TokenLookbackModel)
-            and self.model.token_lookback_depth > 0
-            and (self._pcp_enabled or self.pcp_manager is not None)
+            not isinstance(self.model, utils.TokenLookbackModel)
+            or self.model.token_lookback_depth <= 0
         ):
+            self._token_lookback = None
+            return
+        if self._pcp_enabled or self.pcp_manager is not None:
             raise NotImplementedError(
                 "TokenLookbackModel is not supported with prefill context "
                 "parallelism (PCP): lookback staging uses global request "
