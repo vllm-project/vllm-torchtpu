@@ -312,7 +312,10 @@ class PhaseBasedProfiler:
         self._pending_stats.append((datetime.datetime.now(), stats.copy()))
 
     def _flush_batch_stats(self) -> None:
-        assert self.profile_dir_with_phase_suffix is not None
+        if not self._pending_stats or self.profile_dir_with_phase_suffix is None:
+            self._pending_stats.clear()
+            return
+
         for timestamp, stats in self._pending_stats:
             filename = f"batch_composition_stats_{timestamp:%Y_%m_%d_%H_%M_%S_%f}.json"
             try:
