@@ -20,7 +20,9 @@ replaced, for calls of at most ``kernel.MAX_ROWS`` rows whose weight tile fits
 VMEM (rows are static per compiled bucket, so each bucket takes one path).
 
 `arm_all_to_all` (TPU_LM_HEAD_STREAM_A2A) adds the kernel with the split
-verify head's row-block all-to-all fused in (`logit_rows_all_to_all`)."""
+verify head's row-block all-to-all fused in (`logit_rows_all_to_all`); a call
+of it held to another call's weight tile may exceed ``kernel.MAX_ROWS`` while
+its buffers fit VMEM."""
 
 import dataclasses
 import faulthandler
