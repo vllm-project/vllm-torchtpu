@@ -44,10 +44,8 @@ def _vllm_config(
     use_mla=False,
     index_topk=None,
 ):
-    hf_text_config = (
-        SimpleNamespace()
-        if index_topk is None
-        else SimpleNamespace(index_topk=index_topk)
+    hf_text_config = SimpleNamespace(
+        **({} if index_topk is None else {"index_topk": index_topk})
     )
     return SimpleNamespace(
         model_config=(
@@ -183,7 +181,7 @@ def test_static_validator_accepts_supported_pcp_platform_config():
 
 def test_static_validator_accepts_pcp_inside_pipeline_stages():
     config = PcpStaticSupportValidator.validate_platform_config(
-        _vllm_config(pipeline_parallel_size=2, architecture="LlamaForCausalLM"),
+        _vllm_config(pipeline_parallel_size=2),
         kv_cache_layout="NHD",
     )
 
@@ -200,26 +198,18 @@ def test_static_validator_headtail_rejects_pp_kv_transfer_and_mtp():
         use_mla=True,
         index_topk=2048,
     )
-    ok = PcpStaticSupportValidator.validate_platform_config(
+    assert PcpStaticSupportValidator.validate_platform_config(
         _vllm_config(**base_ht), kv_cache_layout="HND"
-    )
-    assert ok.enabled is True
-
-    with pytest.raises(NotImplementedError, match="pipeline"):
-        PcpStaticSupportValidator.validate_platform_config(
-            _vllm_config(**base_ht, pipeline_parallel_size=2),
-            kv_cache_layout="HND",
-        )
-    with pytest.raises(NotImplementedError, match="KV"):
-        PcpStaticSupportValidator.validate_platform_config(
-            _vllm_config(**base_ht, kv_role="kv_producer"),
-            kv_cache_layout="HND",
-        )
-    with pytest.raises(NotImplementedError, match="speculative"):
-        PcpStaticSupportValidator.validate_platform_config(
-            _vllm_config(**base_ht, speculative_method="mtp", num_speculative_tokens=1),
-            kv_cache_layout="HND",
-        )
+    ).enabled
+    for extra, match in (
+        ({"pipeline_parallel_size": 2}, "pipeline"),
+        ({"kv_role": "kv_producer"}, "KV"),
+        ({"speculative_method": "mtp", "num_speculative_tokens": 1}, "speculative"),
+    ):
+        with pytest.raises(NotImplementedError, match=match):
+            PcpStaticSupportValidator.validate_platform_config(
+                _vllm_config(**base_ht, **extra), kv_cache_layout="HND"
+            )
 
 
 def test_static_validator_accepts_moe_pcp_with_expert_parallel():

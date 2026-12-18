@@ -214,6 +214,9 @@ from vllm_torchtpu.runner.model_adapters import (
     select_model_adapter,
 )
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
+from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+    pcp_streaming_hbm_reserve_bytes,
+)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -7197,10 +7200,6 @@ class TPUModelRunner(GPUModelRunner):
             or not self.num_tokens_paddings
         ):
             return 0
-        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
-            pcp_streaming_hbm_reserve_bytes,
-        )
-
         return pcp_streaming_hbm_reserve_bytes(
             self.vllm_config,
             self.num_tokens_paddings[-1],

@@ -2239,7 +2239,8 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
     The runner deals a step's tokens to ranks in chunks of
     cp_kv_cache_interleave_size, round-robin from rank 0
     (pcp_local_token_counts), so rank 0 holds the most rows and is the one
-    that must fit.
+    that must fit. Sparse MLA (HeadTail) PCP also replicates decodes and is
+    bounded by ``pcp_max_local_tokens``.
 
     Raises:
         ValueError: if a step of the full budget could put more rows on one

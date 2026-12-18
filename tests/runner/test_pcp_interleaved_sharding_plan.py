@@ -1243,97 +1243,65 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
         model_config=SimpleNamespace(
-            dtype=torch.bfloat16,
-            architecture="Qwen3_5MoeForConditionalGeneration",
+            dtype=torch.bfloat16, architecture="Qwen3_5MoeForConditionalGeneration"
         ),
         cache_config=SimpleNamespace(enable_prefix_caching=False),
         compilation_config=SimpleNamespace(static_forward_context={}),
     )
 
-    # Disabled / non-streaming / empty buckets return 0.
-    for pcp_manager, paddings in (
+    def mk_runner(mgr, pads, n=8):
+        return SimpleNamespace(
+            pcp_manager=mgr, num_tokens_paddings=pads, vllm_config=cfg, max_num_reqs=n
+        )
+
+    streaming = SimpleNamespace(uses_pcp_streaming=True)
+    for mgr, pads in (
         (None, [512]),
         (SimpleNamespace(uses_pcp_streaming=False), [512]),
-        (SimpleNamespace(uses_pcp_streaming=True), []),
+        (streaming, []),
     ):
-        runner = SimpleNamespace(
-            pcp_manager=pcp_manager,
-            num_tokens_paddings=paddings,
-            vllm_config=cfg,
-            max_num_reqs=8,
-        )
-        assert TPUModelRunner.pcp_streaming_hbm_reserve_bytes(runner) == 0
-
+        assert TPUModelRunner.pcp_streaming_hbm_reserve_bytes(mk_runner(mgr, pads)) == 0
     assert pcp_streaming_hbm_reserve_bytes(cfg, 0, 8) == 0
-    cfg_pcp1 = SimpleNamespace(
-        parallel_config=SimpleNamespace(prefill_context_parallel_size=1),
-        model_config=cfg.model_config,
-    )
-    assert pcp_streaming_hbm_reserve_bytes(cfg_pcp1, 512, 8) == 0
+    assert pcp_streaming_hbm_reserve_bytes(_vllm_config(pcp_size=1), 512, 8) == 0
 
-    # Attention-only layer (FP8 KV).
     impl = object.__new__(PallasAttentionBackendImpl)
-    impl.num_heads = 16
-    impl.num_kv_heads = 1
-    impl.head_size = 256
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
     impl.kv_cache_quantized_dtype = torch.float8_e4m3fn
-    attn_layer = SimpleNamespace(impl=impl)
-
+    attn = SimpleNamespace(impl=impl)
+    expected_rpa = 512 * (16 * (2 * ONLINE_STATE_PADDED_LANES + 256) * 4 + 4 * 2 * 256)
+    gdn_layers: dict = {}
     monkeypatch.setattr(
         "vllm.config.get_layers_from_vllm_config",
-        lambda _cfg, cls: {"attn": attn_layer}
-        if cls is not VllmGatedDeltaNetAttention
-        else {},
+        lambda _c, cls: gdn_layers
+        if cls is VllmGatedDeltaNetAttention
+        else {"attn": attn},
     )
-    expected_rpa = (
-        2 * 16 * 512 * ONLINE_STATE_PADDED_LANES * 4
-        + 16 * 512 * 256 * 4
-        + 512 * 4 * 2 * 1 * 256 * 1
+    assert (
+        TPUModelRunner.pcp_streaming_hbm_reserve_bytes(mk_runner(streaming, [256, 512]))
+        == expected_rpa
     )
-    runner = SimpleNamespace(
-        pcp_manager=SimpleNamespace(uses_pcp_streaming=True),
-        num_tokens_paddings=[512],
-        vllm_config=cfg,
-        max_num_reqs=8,
-    )
-    assert TPUModelRunner.pcp_streaming_hbm_reserve_bytes(runner) == expected_rpa
 
-    # Add a pooled GDN layer that dominates attention scratch, with/without checkpoints.
-    gdn_layer = SimpleNamespace(
+    gdn = SimpleNamespace(
         tp_head_geometry=derive_gdn_head_geometry(16, 64, 2),
         head_k_dim=128,
         head_v_dim=128,
         conv_kernel_size=4,
         get_state_dtype=lambda: (torch.float32, torch.bfloat16),
     )
-
-    monkeypatch.setattr(
-        "vllm.config.get_layers_from_vllm_config",
-        lambda _cfg, cls: {"gdn": gdn_layer}
-        if cls is VllmGatedDeltaNetAttention
-        else {"attn": attn_layer},
-    )
+    gdn_layers["gdn"] = gdn
     monkeypatch.setattr(
         "vllm_torchtpu.gdn_pool_layout.unified_kv_layout_enabled_for_architecture",
-        lambda _arch: True,
+        lambda _a: True,
     )
-    monkeypatch.setattr(
-        "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
-        lambda _cfg: False,
-    )
-    tp_dim = 2 * 8 * 128 + 32 * 128
-    tp_v_dim = 32 * 128
-    pcp_dim = tp_dim // 4
-    state_per_seq = 8 * 128 * 128 * 2 + 3 * pcp_dim * 4
+    tp_dim, tp_v_dim = 2 * 8 * 128 + 32 * 128, 32 * 128
+    state_per_seq = 8 * 128 * 128 * 2 + 3 * (tp_dim // 4) * 4
     base_gdn = 512 * (tp_dim + 3 * tp_v_dim) * 2
-    assert pcp_streaming_hbm_reserve_bytes(cfg, 512, 256) == max(
-        expected_rpa, base_gdn + 256 * state_per_seq
-    )
-
-    monkeypatch.setattr(
-        "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
-        lambda _cfg: True,
-    )
-    assert pcp_streaming_hbm_reserve_bytes(cfg, 512, 256) == max(
-        expected_rpa, base_gdn + 2 * 256 * state_per_seq
-    )
+    for ckpt, mult in ((False, 1), (True, 2)):
+        monkeypatch.setattr(
+            "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
+            lambda _c, ckpt=ckpt: ckpt,
+        )
+        got = TPUModelRunner.pcp_streaming_hbm_reserve_bytes(
+            mk_runner(streaming, [256, 512], n=256)
+        )
+        assert got == max(expected_rpa, base_gdn + mult * 256 * state_per_seq)

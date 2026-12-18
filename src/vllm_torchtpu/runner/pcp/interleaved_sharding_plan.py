@@ -567,15 +567,12 @@ class InterleavedPcpShardingPlan(PcpShardingPlan):
 
 
 def pcp_streaming_hbm_reserve_bytes(
-    vllm_config: VllmConfig,
-    local_num_tokens: int,
-    max_num_seqs: int,
+    vllm_config: VllmConfig, local_num_tokens: int, max_num_seqs: int
 ) -> int:
     """Peak single-layer HBM for skipped interleaved PCP kernels.
 
-    ``profile_run`` runs with an empty KV cache and skips both streamed PCP
-    attention and GDN PCP kernels. Layers run sequentially, so the reserve is
-    the maximum across attention and GDN layers at ``local_num_tokens``.
+    ``profile_run`` runs on an empty KV cache and skips streamed PCP attention
+    and GDN kernels; layers execute sequentially, so take the per-layer max.
     """
     pcp_size = int(vllm_config.parallel_config.prefill_context_parallel_size)
     model_config = vllm_config.model_config
@@ -598,12 +595,9 @@ def pcp_streaming_hbm_reserve_bytes(
         VllmGatedDeltaNetAttention,
     )
 
-    act_bytes = (
-        model_config.dtype.itemsize
-        if isinstance(model_config.dtype, torch.dtype)
-        else torch.bfloat16.itemsize
-    )
-    fp32_bytes = torch.float32.itemsize
+    dtype = model_config.dtype
+    act_bytes = dtype.itemsize if isinstance(dtype, torch.dtype) else 2
+    fp32 = torch.float32.itemsize
     peak_bytes = 0
 
     attn_layers = get_layers_from_vllm_config(
@@ -614,59 +608,51 @@ def pcp_streaming_hbm_reserve_bytes(
         impl = getattr(layer, "impl", None)
         if not isinstance(impl, PallasAttentionBackendImpl):
             continue
-        kv_bytes = (
-            impl.kv_cache_quantized_dtype.itemsize
-            if impl.kv_cache_quantized_dtype is not None
-            else act_bytes
+        q_dtype = impl.kv_cache_quantized_dtype
+        kv_bytes = q_dtype.itemsize if q_dtype is not None else act_bytes
+        q_heads, kv_heads, head_dim = (
+            int(impl.num_heads),
+            int(impl.num_kv_heads),
+            int(impl.head_size),
         )
-        q_heads = int(impl.num_heads)
-        kv_heads = int(impl.num_kv_heads)
-        head_dim = int(impl.head_size)
-        state_lm = (
-            2 * q_heads * local_num_tokens * ONLINE_STATE_PADDED_LANES * fp32_bytes
+        # m/l online state (2 * padded_lanes) + fp32 accumulator + captured KV.
+        layer_bytes = local_num_tokens * (
+            q_heads * (2 * ONLINE_STATE_PADDED_LANES + head_dim) * fp32
+            + pcp_size * 2 * kv_heads * head_dim * kv_bytes
         )
-        state_acc = q_heads * local_num_tokens * head_dim * fp32_bytes
-        captured_kv = local_num_tokens * pcp_size * 2 * kv_heads * head_dim * kv_bytes
-        peak_bytes = max(peak_bytes, state_lm + state_acc + captured_kv)
+        peak_bytes = max(peak_bytes, layer_bytes)
 
     gdn_layers = get_layers_from_vllm_config(vllm_config, VllmGatedDeltaNetAttention)
-    if gdn_layers:
-        unified = unified_kv_layout_enabled_for_architecture(model_config.architecture)
-        ckpt_copies = 2 if unified and prefill_checkpoint_enabled(vllm_config) else 1
-        for layer in gdn_layers.values():
-            tp_geom = layer.tp_head_geometry
-            pcp_geom = derive_gdn_head_geometry(
-                tp_geom.local_num_kq_heads, tp_geom.local_num_v_heads, pcp_size
+    unified = bool(gdn_layers) and unified_kv_layout_enabled_for_architecture(
+        model_config.architecture
+    )
+    ckpt_copies = 2 if unified and prefill_checkpoint_enabled(vllm_config) else 1
+    for layer in gdn_layers.values():
+        tp_geom = layer.tp_head_geometry
+        pcp_geom = derive_gdn_head_geometry(
+            tp_geom.local_num_kq_heads, tp_geom.local_num_v_heads, pcp_size
+        )
+        d_k, d_v = int(layer.head_k_dim), int(layer.head_v_dim)
+        tp_v_dim = tp_geom.local_num_v_heads * d_v
+        # projected_qkv + packed_out + gdn_out (+ fused pooled Z output).
+        v_mult = 3 if unified else 2
+        layer_bytes = (
+            local_num_tokens * (tp_geom.local_conv_dim(d_k, d_v) + v_mult * tp_v_dim)
+        ) * act_bytes
+        if unified and max_num_seqs > 0:
+            rec_dtype = layer.get_state_dtype()[1]
+            rec_bytes = (
+                rec_dtype.itemsize if isinstance(rec_dtype, torch.dtype) else fp32
             )
-            d_k = int(layer.head_k_dim)
-            d_v = int(layer.head_v_dim)
-            tp_local_dim = tp_geom.local_conv_dim(d_k, d_v)
-            tp_local_v_dim = tp_geom.local_num_v_heads * d_v
-            pcp_local_dim = pcp_geom.local_conv_dim(d_k, d_v)
-            projected_qkv = local_num_tokens * tp_local_dim * act_bytes
-            packed_out = local_num_tokens * tp_local_v_dim * act_bytes
-            gdn_out = local_num_tokens * tp_local_v_dim * act_bytes
-            layer_bytes = projected_qkv + packed_out + gdn_out
-            if unified:
-                # Fused pooled PCP emits Z inside the skipped kernel and
-                # stages per-sequence state updates (doubled with checkpoints).
-                layer_bytes += local_num_tokens * tp_local_v_dim * act_bytes
-                if max_num_seqs > 0:
-                    rec_dtype = layer.get_state_dtype()[1]
-                    rec_bytes = (
-                        rec_dtype.itemsize
-                        if isinstance(rec_dtype, torch.dtype)
-                        else fp32_bytes
-                    )
-                    conv_bytes = (
-                        max(0, int(layer.conv_kernel_size) - 1)
-                        * pcp_local_dim
-                        * fp32_bytes
-                    )
-                    state_per_seq = (
-                        pcp_geom.local_num_v_heads * d_k * d_v * rec_bytes + conv_bytes
-                    )
-                    layer_bytes += ckpt_copies * max_num_seqs * state_per_seq
-            peak_bytes = max(peak_bytes, layer_bytes)
+            conv_bytes = (
+                max(0, int(layer.conv_kernel_size) - 1)
+                * pcp_geom.local_conv_dim(d_k, d_v)
+                * fp32
+            )
+            state_per_seq = (
+                pcp_geom.local_num_v_heads * d_k * d_v * rec_bytes + conv_bytes
+            )
+            layer_bytes += ckpt_copies * max_num_seqs * state_per_seq
+        peak_bytes = max(peak_bytes, layer_bytes)
 
     return peak_bytes

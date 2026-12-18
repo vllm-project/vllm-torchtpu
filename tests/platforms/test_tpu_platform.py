@@ -336,8 +336,6 @@ class TestTpuPlatform:
         vllm_config.aux_output_config = AuxOutputConfig()
         vllm_config.parallel_config = MagicMock()
         vllm_config.parallel_config.prefill_context_parallel_size = 1
-        vllm_config.parallel_config.decode_context_parallel_size = 1
-        vllm_config.parallel_config.cp_kv_cache_interleave_size = 1
         vllm_config.parallel_config.is_moe_model = False
         vllm_config.parallel_config.nnodes = 1
         vllm_config.parallel_config.node_rank = 0
