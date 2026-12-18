@@ -801,11 +801,26 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     assert calls == [want]
 
 
-def test_rh_xchg_min_rows():
+def test_rh_transport(monkeypatch):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
-    assert not par.rh_xchg(64, 128) and not par.rh_xchg(96, 128)
-    assert par.rh_xchg(128, 128) and par.rh_xchg(512, 128)
-    assert not par.rh_xchg(512, 0)
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", raising=False)
+    assert par.rh_transport(64, H, 2) == (False, 2)
+    assert par.rh_transport(96, H, 2) == (True, 3)
+    assert par.rh_transport(192, H, 2) == (True, 3)
+    assert par.rh_transport(208, H, 2) == (True, 3)
+    assert par.rh_transport(224, H, 2) == (True, 2)
+    assert par.rh_transport(512, H, 2) == (True, 2)
+    assert par.rh_transport(128, 4096, 2) == (False, 2)  # no plan for that size
+    plan = "64-128:xchg:1, 160-160:rh:3"
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", plan)
+    assert par.rh_transport(64, H, 2) == (True, 1)
+    assert par.rh_transport(160, H, 2) == (False, 3)
+    assert par.rh_transport(192, H, 2) == (False, 2)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", "none")
+    assert par.rh_transport(128, H, 2) == (False, 2)
+    for bad in ("64:xchg:2", "64-32:xchg:2", "64-64:i8:2", "64-64:xchg:0"):
+        with pytest.raises(ValueError):
+            par.parse_rh_plan(bad)
 
 
 def test_rh_extended_vmem_fallback():

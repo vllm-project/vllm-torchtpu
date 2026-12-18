@@ -1271,6 +1271,26 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     )
 
 
+# The fastest transport and column parts of the bf16 / f32 all-reduce by
+# hidden size and row range: (lo, hi, xchg, parts). Measured standalone on the
+# 8 cores of a tpu7x 2x2x1 with the served LIBTPU flags, bf16[rows, 6144], us
+# per call (default transport, 2 parts -> this plan): 96 rows 19.4-20.2 ->
+# 18.2-19.0, 128 23.5-23.9 -> 21.2-21.6, 160 26.8-27.1 -> 23.1, 192 29.0-30.2
+# -> 25.8-26.9, 224 32.6-33.5 -> 29.8-30.3, 256 35.6-36.6 -> 32.5-33.0,
+# 512 61.7-62.3 -> 59.8-60.3. Rows outside every range keep the default
+# transport and the caller's parts; every transport gives the same bits.
+# Tuned on that slice and flag set, in mode bf16 (mode f32 inherits it
+# unmeasured).
+PLANS: dict[int, tuple[tuple[int, int, bool, int], ...]] = {
+    6144: ((96, 223, True, 3), (224, 512, True, 2)),
+}
+
+
+def planned(rows: int, plan) -> tuple[bool, int] | None:
+    """(xchg, parts) of the first plan entry whose row range holds rows."""
+    return next(((x, p) for lo, hi, x, p in plan if lo <= rows <= hi), None)
+
+
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1, estimate: bool = False,
                q_group_min_rows: int | None = None, xchg: bool = False) -> jax.Array:
