@@ -30,10 +30,6 @@ def test_register_runtime_registers_runner_extensions():
         mock.patch.dict(tpu_compiler._MODEL_CACHE_KEY_PATHS, clear=True),
         mock.patch.dict(tpu_compiler._MODEL_ENV_FACTORS, clear=True),
         mock.patch.object(tpu_compiler, "_COMPILE_HASH_COMPUTED", False),
-        mock.patch(
-            "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
-            "_install_block_table_version"
-        ) as block_table_version,
     ):
         hooks.register_runtime()
         paths = dict(tpu_compiler._MODEL_CACHE_KEY_PATHS)
@@ -45,7 +41,6 @@ def test_register_runtime_registers_runner_extensions():
         folder + "moe_decode.py",
         folder + "sample/candidate_sampling.py",
     )
-    block_table_version.assert_called_once_with()
     # The registry calls env_factors(vllm_config).
     factors = env_factors["qwen4_exp"](None)
     assert {"model_plan", "model_plan_features"} <= set(factors)
@@ -94,3 +89,34 @@ def test_setup_runs_first_in_the_runner_init():
 
 class _Stop(Exception):
     pass
+
+
+@pytest.mark.parametrize(
+    ("arch", "additional", "installed"),
+    [
+        (pkg.ARCHITECTURES[0], {"model_plan": {"profile": "agentx-c32"}}, True),
+        (pkg.ARCHITECTURES[0], {"model_plan": None}, False),
+        ("Qwen4ExpForCausalLM", {"model_plan": {"profile": "agentx-c32"}}, False),
+    ],
+    ids=["tier-with-plan", "tier-no-plan", "core"],
+)
+def test_block_table_version_patch_only_for_a_served_config(
+    arch, additional, installed
+):
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.models.qwen4_exp.experimental import patch
+
+    cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=arch),
+        additional_config=additional,
+    )
+    with mock.patch(
+        "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
+        "_install_block_table_version"
+    ) as install:
+        result = patch.maybe_patch_block_table_version(vllm_config=cfg)
+        assert patch.maybe_patch_block_table_version(vllm_config=None) is False
+    # False leaves the registry entry eligible for a later stage.
+    assert result is (None if installed else False)
+    assert install.call_count == int(installed)
