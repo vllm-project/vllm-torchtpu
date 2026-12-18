@@ -59,8 +59,9 @@ def stub_engine(**additional_config):
         device_config=DeviceConfig(device="cpu"), additional_config=additional_config
     )
     engine.vllm_config.model_config = SimpleNamespace(
-        served_model_name="stub", tokenizer_mode="auto"
+        served_model_name="stub", tokenizer_mode="auto", max_model_len=1024
     )
+    engine.model_config.max_model_len = 1024
     engine.get_supported_tasks.return_value = ("generate",)
     return engine
 

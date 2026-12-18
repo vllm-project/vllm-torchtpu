@@ -45,11 +45,10 @@ def _reference_prefill_checkpoints(num_computed, num_scheduled, block_size, unit
     end = start + num_scheduled.astype(np.int64)
     position = np.maximum((end - 1) // unit * unit, 0)
     column = -(-end // block_size) - 2
-    initial_column = (start - 1) // block_size
     valid = (
         (num_scheduled > 0)
         & (start % unit == 0)
-        & (column > initial_column)
+        & (column >= start // block_size)
         & (start + unit <= position)
         & (start < position)
         & (position < end)

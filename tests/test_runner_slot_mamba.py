@@ -190,7 +190,7 @@ class TestGate:
 
 class TestGateOtherLayers:
     def test_other_mamba_keeps_stock_layer(self, flag_default):
-        layer = _mamba_layer(mamba_type=MambaAttentionBackendEnum.MAMBA1)
+        layer = _mamba_layer(mamba_type=MambaAttentionBackendEnum.SHORT_CONV)
         with patch.object(runner_slot_mamba.logger, "debug_once") as log:
             out = maybe_runner_slot_mamba_spec(
                 layer, _vllm_config(), runner_owns_slots=True
