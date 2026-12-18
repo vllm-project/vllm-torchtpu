@@ -568,6 +568,7 @@ if TYPE_CHECKING:
     TPU_MOE_ONEHOT_BOUNDED_SUBLANE_TOKENS: bool = False
     TPU_MINIMAX_M3_KV4_INDEXER_LARGE_BLOCK_Q: int = 0
     TPU_MINIMAX_M3_MK_PRECAST_SMALL: bool = False
+    TPU_MINIMAX_M3_MK_SMALL_STACKS: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
@@ -4164,6 +4165,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared gate_up / down / next qkv_proj weight scales, the router correction bias) at arm, so the MKB layer calls
     # take them as f32 and the per-call in-graph converts go away (same bits).
     "TPU_MINIMAX_M3_MK_PRECAST_SMALL": env_bool("TPU_MINIMAX_M3_MK_PRECAST_SMALL", default=False),
+    # MKB (MODE=full): the o_proj / shared gate_up / shared down weight scales as three f32 [L, N] MKB-only stacks
+    # (oproj_s / sh_gu_s / sh_dn_s, read at the layer row in-kernel) instead of one f32 copy per layer: 3 x 57 fewer
+    # backbone graph inputs (the anchor list), same values.
+    "TPU_MINIMAX_M3_MK_SMALL_STACKS": env_bool("TPU_MINIMAX_M3_MK_SMALL_STACKS", default=False),
     # Profiling only: each stage of the RH all-reduce kernels (barrier, reduce-scatter levels, all-gather, drain) in
     # its own named scope (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES": env_bool("TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES", default=False),

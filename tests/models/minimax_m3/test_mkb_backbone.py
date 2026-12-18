@@ -141,6 +141,29 @@ def test_ka_body_traces_with_oproj_stack():
     assert q2.shape == (t * N, 1536)
 
 
+@pytest.mark.parametrize("kind", ["ka", "ep"])
+def test_body_traces_with_small_stacks(kind):
+    """TPU_MINIMAX_M3_MK_SMALL_STACKS: o_s / s1 / s2 read from f32 [L, N] stacks (o_w / w1 / w2 per layer)."""
+    mesh = _mesh()
+    t = 16
+    meta = _meta(t)
+    ins = [_sds(*meta[nm]) for nm in mb.META_IN]
+    p = dict(zip(mb.PLAN_OUT, jax.eval_shape(_local(mb._prologue_fn(2, 16, 8), mesh, len(ins), len(mb.PLAN_OUT)),
+                                             *ins)))
+    off = 0 if kind == "ka" else 23
+    c = _cfg(kind, stack=("o_s", "s1", "s2"), offsets=(("o_s", off), ("s1", off), ("s2", off)))
+    assert {"o_s", "s1", "s2"} <= set(c.stk_names) and not {"o_s", "s1", "s2"} & set(c.per_names)
+    assert {"o_w", "w1", "w2"} <= set(c.per_names)
+    stk = dict(STK_SHAPES, o_s=((57, H), F32), s1=((57, 768), F32), s2=((57, H), F32))
+    fixed = dict(l0=_sds((1,), I32), qkv=_sds((t, 1536), BF16), res=_sds((t, H), BF16),
+                 sl=ins[0], bt=ins[1], cu=ins[2], dr=ins[5], hadamard=_sds((128, 128), BF16))
+    fixed.update(p)
+    args = ([fixed[nm] for nm in mb.LAYER_FIXED] + [_sds(*PER_SHAPES[nm]) for nm in c.per_names]
+            + [_sds(*stk[nm]) for nm in c.stk_names])
+    q2, r2 = jax.eval_shape(_local(mb.layer_body(c), mesh, len(args), 2), *args)
+    assert q2.shape == (t * N, 1536) and r2.shape == (t * N, H)
+
+
 @pytest.mark.parametrize("kind", ["ka", "ep", "attn"])
 def test_body_traces_with_norm_stacks(kind):
     """TPU_MINIMAX_M3_NORM_STACK: q/k tables [60, 11, 128] and the 6144 norms [121, H] (rows 2 l / 2 l + 1) as

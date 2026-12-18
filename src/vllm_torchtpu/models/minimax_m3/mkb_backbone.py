@@ -1036,6 +1036,10 @@ def env_refusals(env: Mapping[str, str], args: str | None = None) -> list[str]:
     if env.get("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "") and mode_ != "ws":
         # MODE=ws stacks them as MKB-only copies (mkb_layout.restack_linears(copy=True)): no property views
         out.append("TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS must be empty (o_proj / shared property views pending)")
+    if _on(env, "TPU_MINIMAX_M3_MK_SMALL_STACKS") and (mode_ != "full" or env.get(
+            "TPU_MINIMAX_M3_MK_BACKBONE_XLA_STACKS", "") or env.get("TPU_MINIMAX_M3_MK_BACKBONE_PLANS", "")):
+        out.append("TPU_MINIMAX_M3_MK_SMALL_STACKS needs TPU_MINIMAX_M3_MK_BACKBONE_MODE=full, no XLA_STACKS and no "
+                   "PLANS (the attention-only / extra plans read the per-layer scales)")
     if _on(env, "TPU_HOST_PARAMS_AS_GRAPH_ATTRS"):
         out.append("TPU_MINIMAX_M3_MK_BACKBONE needs TPU_HOST_PARAMS_AS_GRAPH_ATTRS off (vLLM piecewise get_attr)")
     if _on(env, "TPU_MINIMAX_M3_MK_BACKBONE_C4_CANDS"):
@@ -1424,6 +1428,8 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
     moe_offset = int(stats.get("ep_moe_offset") or 0) if restacked else 0
     # an extra plan (plan_scope) reads each layer's own o_proj / shared weights: the XLA stacks a MODE=ws main plan
     # builds are MKB-only copies laid out for its program (scales not f32); a single-plan MODE=full keeps them empty
+    if envs.TPU_MINIMAX_M3_MK_SMALL_STACKS and _SCOPE["spec"] is None:
+        build_small_stacks(layers[first:])
     stack = () if _SCOPE["spec"] is not None else tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
     for n in stack:
         if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
@@ -1458,7 +1464,7 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
             mod = attn.o_proj if n in ("o_w", "o_s") else (
                 ly.block_sparse_moe.shared_experts.gate_up_proj if n in ("w1", "s1")
                 else ly.block_sparse_moe.shared_experts.down_proj)
-            offs.append((n, int(mkb_layout.row(mod, _XLA_STACK[n])) - l0))
+            offs.append((n, int(_stack_row(mod, _XLA_STACK[n])) - l0))
         nxt = layers[i + 1] if i + 1 < len(layers) else ly
         noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
@@ -2216,9 +2222,51 @@ def persist_small_f32(layers: list) -> int:
             t = getattr(mod, nm, None)
             if not isinstance(t, torch.Tensor) or t.dtype == torch.float32 or (F32_COPY + nm) in mod._buffers:
                 continue
+            if nm == "weight_scale" and mod.__dict__.get(SMALL_ROWS):  # read from its SMALL_STACKS row
+                continue
             mod.register_buffer(F32_COPY + nm, t.detach().to(torch.float32), persistent=False)
             n += 1
     return n
+
+
+# TPU_MINIMAX_M3_MK_SMALL_STACKS: mkb name -> the f32 [L, N] MKB-only stack of the module's weight_scale
+SMALL_STACKS = {"o_s": "oproj_s", "s1": "sh_gu_s", "s2": "sh_dn_s"}
+SMALL_ROWS = "_mkb_small_rows"  # module attribute: {stack group: row} of a SMALL_STACKS copy
+
+
+def _small_holder(ly: Any, nm: str) -> Any:
+    if nm == "o_s":
+        return ly.self_attn.o_proj
+    sh = ly.block_sparse_moe.shared_experts
+    return sh.gate_up_proj if nm == "s1" else sh.down_proj
+
+
+def build_small_stacks(mkb_layers: list) -> int:
+    """TPU_MINIMAX_M3_MK_SMALL_STACKS: stack the MKB layers' o_proj / shared gate_up / shared down weight scales as
+    exact f32 MKB-only copies (row r = mkb_layers[r]; the modules keep their bf16 scales for the served path) and
+    record each module's row (SMALL_ROWS). The program reads o_s / s1 / s2 at the layer row of these stacks (the
+    _XLA_STACK names, [L, N] vector form) instead of one per-layer operand each, and persist_small_f32 skips their
+    per-layer copies: 3 x len(mkb_layers) fewer anchor operands, same f32 values. Returns the stacks built."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    n = 0
+    for nm, g in SMALL_STACKS.items():
+        if mkb_layout.has(g):  # an earlier arm (or XLA_STACKS, refused with this flag) built it
+            continue
+        mods = [_small_holder(ly, nm) for ly in mkb_layers]
+        mkb_layout.restack(g, [(m, "weight_scale") for m in mods], copy=True, cast=torch.float32)
+        for r, m in enumerate(mods):
+            m.__dict__.setdefault(SMALL_ROWS, {})[g] = r
+        n += 1
+    return n
+
+
+def _stack_row(mod: Any, group: str) -> int | None:
+    """The module's row in an XLA stack group: a restacked row, else a SMALL_STACKS copy row."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    r = mkb_layout.row(mod, group)
+    return mod.__dict__.get(SMALL_ROWS, {}).get(group) if r is None else r
 
 
 def _f32(mod: Any, nm: str):
