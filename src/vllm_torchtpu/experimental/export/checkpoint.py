@@ -158,7 +158,8 @@ def fill_router_splits(
     loaded with bf16-valued (or non-finite) weights does not have. The missing
     split is built from `{prefix}.weight`: bf16 terms that sum to it, or, for a
     non-finite weight, `bf16(W)` and two zero terms, so the artifact routes with
-    `bf16(W)` as the gate's fallback does.
+    `bf16(W)` as the gate's fallback does. Likewise an artifact traced with
+    bf16-valued weights reads their bf16 copy, built here as `bf16(W)`.
     """
     import torch
     from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
@@ -166,20 +167,24 @@ def fill_router_splits(
         split_bf16x3,
     )
 
-    from vllm_torchtpu.layers.adapter.gate_linear import BF16X3_WEIGHT_BUFFER
+    from vllm_torchtpu.layers.adapter.gate_linear import (
+        BF16_WEIGHT_BUFFER,
+        BF16X3_WEIGHT_BUFFER,
+    )
 
     filled = dict(tensors)
     for spec in inputs:
         name = spec["name"]
         prefix, _, buffer = name.rpartition(".")
-        if name in filled or buffer != BF16X3_WEIGHT_BUFFER:
+        if name in filled or buffer not in (BF16X3_WEIGHT_BUFFER, BF16_WEIGHT_BUFFER):
             continue
         weight = filled.get(f"{prefix}.weight")
+        terms = [BF16X3_TERMS] if buffer == BF16X3_WEIGHT_BUFFER else []
         # The split is replicated, so its global shape is the local one.
         if (
             weight is None
             or weight.dtype != torch.float32
-            or [BF16X3_TERMS, *weight.shape] != list(spec["shape"])
+            or [*terms, *weight.shape] != list(spec["shape"])
         ):
             found = None if weight is None else (weight.dtype, list(weight.shape))
             raise ValueError(
@@ -188,7 +193,9 @@ def fill_router_splits(
                 f"to build it from (found {found})"
             )
         weight = weight.detach().cpu()
-        if torch.isfinite(weight).all():
+        if not terms:
+            filled[name] = weight.bfloat16()
+        elif torch.isfinite(weight).all():
             filled[name] = split_bf16x3(weight)
         else:
             hi = weight.bfloat16()

@@ -33,6 +33,7 @@ from vllm.model_executor.layers.fused_moe import GateLinear
 
 from vllm_torchtpu.experimental.export import checkpoint, tpu_lowering
 from vllm_torchtpu.layers.adapter.gate_linear import (
+    BF16_WEIGHT_BUFFER,
     BF16X3_WEIGHT_BUFFER,
     TpuGateLinear,
 )
@@ -179,6 +180,14 @@ def test_a_missing_router_split_is_built_from_an_fp32_weight() -> None:
     weight = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
     tensors = checkpoint.fill_router_splits(inputs, {"gate.weight": weight})
     assert torch.equal(tensors[name].double().sum(0), weight.double())
+
+
+def test_a_missing_bf16_router_copy_is_built_from_an_fp32_weight() -> None:
+    name = f"gate.{BF16_WEIGHT_BUFFER}"
+    inputs = [_spec(name, [4, 8], "bf16", [None, None])]
+    weight = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))
+    tensors = checkpoint.fill_router_splits(inputs, {"gate.weight": weight})
+    assert torch.equal(tensors[name], weight.bfloat16())
 
 
 _WEIGHT = torch.randn(4, 8, generator=torch.Generator().manual_seed(0))

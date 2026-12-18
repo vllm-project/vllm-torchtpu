@@ -17,7 +17,9 @@ Upstream ``GateLinear`` has no TPU tier for an fp32 router weight and falls
 back to ``F.linear``, which TorchTPU runs as one bf16 pass, so the router
 effectively uses ``bf16(W)`` and flips some top-k picks. ``TpuGateLinear``
 adds upstream's ROCm bf16x3 design: the weight is split once after loading
-into three bf16 terms that sum back to it exactly.
+into three bf16 terms that sum back to it exactly. A weight bf16 holds exactly
+(a bf16 checkpoint in an fp32 gate) needs one term: the gate reads it as
+bf16, half the bytes of the fp32 weight, for the same one-pass logits.
 """
 
 from typing import cast
@@ -38,6 +40,16 @@ logger = init_logger(__name__)
 # The non-persistent buffer upstream GateLinear registers for the split; AOT
 # export lays it out as a weight.
 BF16X3_WEIGHT_BUFFER = "_bf16x3_weight"
+# The bf16 copy of a weight bf16 holds exactly, likewise a non-persistent buffer.
+BF16_WEIGHT_BUFFER = "_bf16_weight"
+
+
+def _bf16_router_logits(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+    """fp32 ``x @ W.T`` from bf16 ``x`` and ``W``: one bf16 pass, exact
+    products, fp32 sums, the logits upstream's fp32 ``F.linear`` gives a weight
+    bf16 holds exactly; XLA folds the upcasts into the matmul."""
+    assert x.dtype == weight.dtype == torch.bfloat16
+    return torch.nn.functional.linear(x.float(), weight.float())
 
 
 def _bf16x3_router_logits(x: torch.Tensor, weight_split: torch.Tensor) -> torch.Tensor:
@@ -67,6 +79,7 @@ class _TpuGateLinearMethod(UnquantizedLinearMethod):
         # Decided here, once out_dtype is final; a reload decides again.
         gate.allow_tpu_bf16x3_router_gemm = False
         gate._bf16x3_weight = None
+        gate._bf16_weight = None
         # Split before the base hook, which may drop layer.weight on CPU.
         if gate.out_dtype == torch.float32:
             weight = cast(torch.Tensor, gate.weight).detach()
@@ -75,8 +88,12 @@ class _TpuGateLinearMethod(UnquantizedLinearMethod):
             host_weight = weight.cpu()
             # A weight that bf16 holds exactly (a bf16 checkpoint in an fp32
             # gate) is already exact in upstream's one pass; its split would
-            # add only zero terms.
-            if not torch.equal(host_weight, host_weight.bfloat16().float()):
+            # add only zero terms, so it keeps one: the weight as bf16.
+            if torch.equal(host_weight, host_weight.bfloat16().float()):
+                gate._bf16_weight = host_weight.bfloat16().to(weight.device)
+                if weight.device.type == "tpu":
+                    synchronize_tensors([gate._bf16_weight])
+            else:
                 try:
                     split = split_bf16x3(host_weight)
                 except ValueError as exc:
@@ -101,15 +118,18 @@ class TpuGateLinear(GateLinear):
     """``GateLinear`` with a bf16x3 tier for fp32 router weights.
 
     The weight stays fp32 ``[E, H]``; the split is a non-persistent
-    ``[3, E, H]`` bf16 buffer.
+    ``[3, E, H]`` bf16 buffer, or for a weight bf16 holds exactly an ``[E, H]``
+    one.
     """
 
     allow_tpu_bf16x3_router_gemm: bool
     _bf16x3_weight: torch.Tensor | None
+    _bf16_weight: torch.Tensor | None
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.allow_tpu_bf16x3_router_gemm = False
+        self.register_buffer(BF16_WEIGHT_BUFFER, None, persistent=False)
         # Exactly the plain method: a TPU or quantized one may change the
         # weight's layout or dtype. Unlike upstream's tiers, VLLM_BATCH_INVARIANT
         # does not turn this one off: it never picks a kernel by token count.
@@ -134,4 +154,6 @@ class TpuGateLinear(GateLinear):
         if self.allow_tpu_bf16x3_router_gemm and x.dtype == torch.bfloat16:
             weight_split = cast(torch.Tensor, self._bf16x3_weight)
             return self._return(_bf16x3_router_logits(x, weight_split))
+        if self._bf16_weight is not None and x.dtype == torch.bfloat16:
+            return self._return(_bf16_router_logits(x, self._bf16_weight))
         return super().forward(x)

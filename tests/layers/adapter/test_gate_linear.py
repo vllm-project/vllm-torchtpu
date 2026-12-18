@@ -178,6 +178,24 @@ def test_bf16_valued_weight_is_not_split():
 
 
 @torch.no_grad()
+def test_bf16_valued_weight_is_read_as_bf16(monkeypatch):
+    """It is read from a bf16 copy instead, for the stock gate's logits; a
+    reload with fp32 values drops the copy."""
+    weight, x = _router_inputs(64, weight_values="bf16-values")
+    gate = _loaded_gate(weight)
+    assert gate._bf16_weight.dtype == BF16
+    assert torch.equal(gate._bf16_weight.float(), weight)
+    assert "_bf16_weight" not in gate.state_dict()
+    logits, _ = gate(x)
+    monkeypatch.delitem(op_registry_oot, "GateLinear")
+    stock_logits, _ = _loaded_gate(weight)(x)
+    torch.testing.assert_close(logits, stock_logits, rtol=0, atol=0)
+    _load(gate, _router_weight())
+    assert gate._bf16_weight is None
+    assert gate.allow_tpu_bf16x3_router_gemm
+
+
+@torch.no_grad()
 def test_tier_is_off_with_the_tpu_linear_method(bf16x3_calls, monkeypatch):
     """TPU's linear method, which flips the weight to [H, E], is left alone,
     and the gate says so."""
