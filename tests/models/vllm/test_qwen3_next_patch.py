@@ -1612,7 +1612,7 @@ def test_patched_sparse_moe_forward_takes_prenorm_outputs(monkeypatch):
 
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.zeros(1),
+        _fused_gate_gu_fp8_weight=torch.zeros(1),
         _fused_se_is_replicated=True,
         tp_size=1,
         experts=experts,
@@ -1652,7 +1652,7 @@ def test_patched_sparse_moe_forward_v2_owns_combine_no_double_all_reduce(monkeyp
     routed_experts = SimpleNamespace(quant_method=qm)
     moe = SimpleNamespace(
         _fused_gate_se_checked=True,
-        _fused_gate_se_weight=torch.ones(1),
+        _fused_gate_gu_fp8_weight=torch.ones(1),
         _fused_se_is_replicated=False,
         replicate_shared_expert=False,
         is_sequence_parallel=False,
@@ -1672,6 +1672,157 @@ def test_patched_sparse_moe_forward_v2_owns_combine_no_double_all_reduce(monkeyp
     torch.testing.assert_close(all_reduced[0], shared_partial)
     # Expected: routed_out (2.0) + tp * shared_partial (8 * 0.25 = 2.0) = 4.0
     torch.testing.assert_close(out, routed_out + shared_partial * tp)
+
+
+@pytest.mark.parametrize("on_quant_method", [True, False], ids=["qm", "experts"])
+@pytest.mark.parametrize("kernel", ["adaptive", "routing_moe"])
+def test_patched_sparse_moe_forward_owning_kernels_without_fused_ep_flag(
+    monkeypatch, kernel, on_quant_method
+):
+    """The adaptive fused MoE and routing_moe return the routed output already
+    reduced across EP/TP, like fused EP. They arm at weight load whatever
+    `USE_MOE_FUSED_EP_KERNEL` says (routing_moe is `TPU_USE_ROUTING_MOE`), so
+    with TP > 1, SP off and the shared expert TP-partial only the shared output
+    is all-reduced: reducing the routed output again multiplies it by tp."""
+    from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
+        vllm_adapter as adaptive_moe,
+    )
+    from vllm_torchtpu.layers.adapter import routing_moe
+
+    tp = 2
+    all_reduced: list[torch.Tensor] = []
+    _fake_tp_collectives(monkeypatch, tp, all_reduced=all_reduced)
+    monkeypatch.setattr(patch_mod.sequence_parallel, "is_active", lambda: False)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    hidden_dim = 64
+    tokens = 4
+    x = torch.ones(tokens, hidden_dim, dtype=torch.bfloat16)
+    routed_out = torch.full((tokens, hidden_dim), 2.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((tokens, hidden_dim), 0.25, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        patch_mod,
+        "compute_fused_gate_and_shared_expert",
+        lambda _moe, _h: (torch.zeros(tokens, 8), shared_partial),
+    )
+
+    attr = (
+        adaptive_moe.FUSED_MOE_EP_OP_ATTR
+        if kernel == "adaptive"
+        else routing_moe.ROUTING_MOE_OP_ATTR
+    )
+    qm = SimpleNamespace()
+    routed_experts = SimpleNamespace(quant_method=qm)
+    setattr(qm if on_quant_method else routed_experts, attr, object())
+    moe = SimpleNamespace(
+        _fused_gate_se_checked=True,
+        _fused_gate_gu_fp8_weight=torch.ones(1),
+        _fused_se_is_replicated=False,
+        replicate_shared_expert=False,
+        is_sequence_parallel=False,
+        tp_size=tp,
+        experts=type(
+            "_E",
+            (),
+            {
+                "routed_experts": routed_experts,
+                "__call__": lambda self, hidden_states, router_logits: routed_out,
+            },
+        )(),
+    )
+
+    out = patched_sparse_moe_forward(moe, x)
+    assert len(all_reduced) == 1
+    torch.testing.assert_close(all_reduced[0], shared_partial)
+    torch.testing.assert_close(out, routed_out + shared_partial * tp)
+
+
+def test_patched_sparse_moe_forward_reduces_routed_and_shared_when_nothing_owns(
+    monkeypatch,
+):
+    """With no owning kernel armed (`skip_final_all_reduce` leaves the routed
+    output unreduced), the routed and shared outputs are summed and reduced
+    once, together."""
+    tp = 2
+    all_reduced: list[torch.Tensor] = []
+    _fake_tp_collectives(monkeypatch, tp, all_reduced=all_reduced)
+    monkeypatch.setattr(patch_mod.sequence_parallel, "is_active", lambda: False)
+    monkeypatch.setattr(envs, "USE_MOE_FUSED_EP_KERNEL", False)
+
+    hidden_dim = 64
+    tokens = 4
+    x = torch.ones(tokens, hidden_dim, dtype=torch.bfloat16)
+    routed_partial = torch.full((tokens, hidden_dim), 1.0, dtype=torch.bfloat16)
+    shared_partial = torch.full((tokens, hidden_dim), 0.25, dtype=torch.bfloat16)
+    monkeypatch.setattr(
+        patch_mod,
+        "compute_fused_gate_and_shared_expert",
+        lambda _moe, _h: (torch.zeros(tokens, 8), shared_partial),
+    )
+    routed_experts = SimpleNamespace(quant_method=SimpleNamespace())
+    moe = SimpleNamespace(
+        _fused_gate_se_checked=True,
+        _fused_gate_gu_fp8_weight=torch.ones(1),
+        _fused_se_is_replicated=False,
+        replicate_shared_expert=False,
+        is_sequence_parallel=False,
+        tp_size=tp,
+        experts=type(
+            "_E",
+            (),
+            {
+                "routed_experts": routed_experts,
+                "__call__": lambda self, hidden_states, router_logits: routed_partial,
+            },
+        )(),
+    )
+
+    out = patched_sparse_moe_forward(moe, x)
+    assert len(all_reduced) == 1
+    torch.testing.assert_close(all_reduced[0], routed_partial + shared_partial)
+    torch.testing.assert_close(out, (routed_partial + shared_partial) * tp)
+
+
+def test_norm_ops_of_nearby_epsilons_get_distinct_op_names(monkeypatch):
+    """Epsilons that round to the same one-digit form (1e-6, 1.2e-6, 9.6e-7)
+    each get their own fused norm ops under their own Torch op names; 1e-6,
+    built first, keeps its plain name."""
+    names: list[str] = []
+
+    class _Op:
+        def register_fake(self, fn):
+            return fn
+
+    def jax_op(name, fn):
+        # torch.library refuses a second definition of the same op name.
+        assert name not in names, f"op {name} defined twice"
+        names.append(name)
+        return _Op()
+
+    monkeypatch.setattr(patch_mod, "pallas", SimpleNamespace(jax_op=jax_op))
+    monkeypatch.setattr(patch_mod, "_eps_op_tags", {}, raising=False)
+    monkeypatch.setattr(patch_mod, "_norm_quantize_rows_with_res_ops", {})
+    monkeypatch.setattr(patch_mod, "_norm_quantize_rows_no_res_ops", {})
+    monkeypatch.setattr(patch_mod, "_norm_fp8_gate_and_se_ops", {})
+
+    epsilons = (1e-6, 1.2e-6, 9.6e-7)
+    for eps in epsilons:
+        patch_mod._prebuild_norm_ops(eps)
+    # Built once per epsilon: asking again reuses the ops.
+    patch_mod._prebuild_norm_ops(1.2e-6)
+    assert len(names) == 3 * len(epsilons)
+    assert names[:3] == [
+        "pallas::qwen3_next_norm_quant_rows_res_1em06",
+        "pallas::qwen3_next_norm_quant_rows_nores_1em06",
+        "pallas::qwen3_next_norm_fp8_gate_se_bf16_1em06",
+    ]
+    for cache in (
+        patch_mod._norm_quantize_rows_with_res_ops,
+        patch_mod._norm_quantize_rows_no_res_ops,
+        patch_mod._norm_fp8_gate_and_se_ops,
+    ):
+        assert sorted(cache) == sorted(epsilons)
+        assert len({id(op) for op in cache.values()}) == len(epsilons)
 
 
 def test_sp_row_decision_inside_and_outside_shape_variant_warmup(monkeypatch):
@@ -2185,7 +2336,20 @@ def test_attn_moe_overlap_keeps_the_gate_and_experts_it_calls(
 
     if not overlap:
         assert layer_cls.forward is patched_decoder_layer_forward
-        assert moe._fused_gate_se_weight is not None
+        assert moe._fused_gate_gu_fp8_weight is not None
+        # The fused weight is registered once: no alias parameter, so
+        # state_dict holds each fused tensor under one key.
+        assert not hasattr(moe, "_fused_gate_se_weight")
+        fused = [k for k in moe.state_dict() if k.startswith("_fused_")]
+        assert sorted(fused) == sorted(
+            [
+                "_fused_gate_gu_fp8_weight",
+                "_fused_gate_gu_fp8_scale",
+                "_fused_se_gate_weight",
+                "_fused_se_down_fp8_weight",
+                "_fused_se_down_fp8_scale",
+            ]
+        )
         assert not hasattr(moe.gate, "weight")
         assert moe.experts._shared_experts is None
         return
@@ -2204,5 +2368,5 @@ def test_attn_moe_overlap_keeps_the_gate_and_experts_it_calls(
     assert out.shape == x.shape
     assert layer_cls.forward is qwen3_5_patch._overlap_forward
     assert qwen3_next.Qwen3NextDecoderLayer.forward is UPSTREAM_DECODER_LAYER_FORWARD
-    assert getattr(moe, "_fused_gate_se_weight", None) is None
+    assert getattr(moe, "_fused_gate_gu_fp8_weight", None) is None
     assert moe.experts._shared_experts is moe.shared_expert
