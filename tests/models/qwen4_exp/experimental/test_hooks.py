@@ -120,3 +120,65 @@ def test_block_table_version_patch_only_for_a_served_config(
     # False leaves the registry entry eligible for a later stage.
     assert result is (None if installed else False)
     assert install.call_count == int(installed)
+
+
+_BLOCK_TABLE_PATCH = (
+    "vllm_torchtpu.models.qwen4_exp.experimental.patch:maybe_patch_block_table_version"
+)
+_INSTALL = (
+    "vllm_torchtpu.models.qwen4_exp.experimental.runner.metadata."
+    "_install_block_table_version"
+)
+
+
+@pytest.fixture
+def tier_patch_registry():
+    """A fresh `patch_registry` whose manifest is the tier's real entry only."""
+    import sys
+
+    from tests.platforms.test_patch_registry import _load_registry
+
+    registry = _load_registry()
+    registry.PATCHES = tuple(
+        p for p in registry.PATCHES if p.target == _BLOCK_TABLE_PATCH
+    )
+    assert len(registry.PATCHES) == 1
+    yield registry
+    sys.modules.pop(registry.__name__, None)
+
+
+def test_patch_registry_installs_the_block_table_version_for_a_served_config(
+    tier_patch_registry,
+):
+    # The worker's model_load stage: apply() passes vllm_config only to an
+    # entry declared with vllm_config=True; without it the callback never
+    # sees the served config and the version never counts.
+    from types import SimpleNamespace
+
+    served = SimpleNamespace(
+        model_config=SimpleNamespace(architecture=pkg.ARCHITECTURES[0]),
+        additional_config={"model_plan": {"profile": "agentx-c32"}},
+    )
+    with mock.patch(_INSTALL) as install:
+        tier_patch_registry.apply(
+            "model_load", model_config=served.model_config, vllm_config=served
+        )
+    install.assert_called_once_with()
+    assert _BLOCK_TABLE_PATCH in tier_patch_registry._applied
+
+
+def test_patch_registry_skips_a_config_without_a_model(tier_patch_registry):
+    # TpuPlatform.check_and_update_config applies platform_activation for a
+    # VllmConfig without a model too (CPU device: this host has no TPU).
+    from vllm.config import DeviceConfig, VllmConfig
+
+    cfg = VllmConfig(device_config=DeviceConfig(device="cpu"))
+    assert cfg.model_config is None
+    assert pkg.serves(cfg) is False
+    with mock.patch(_INSTALL) as install:
+        tier_patch_registry.apply(
+            "platform_activation", model_config=cfg.model_config, vllm_config=cfg
+        )
+    install.assert_not_called()
+    # Not consumed: a later stage with a served config still installs it.
+    assert _BLOCK_TABLE_PATCH not in tier_patch_registry._applied
