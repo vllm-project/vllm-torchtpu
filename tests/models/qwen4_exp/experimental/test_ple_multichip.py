@@ -67,6 +67,15 @@ def test_compiled_ple_transport_preserves_raw_bits(tp, tmp_path):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
+                # SIGKILL returns before the workers let go of the chips, and
+                # torchrun workers can sit outside this group. Without this
+                # wait, the next test that builds an engine on this host hits
+                # "Internal error when accessing libtpu multi-process lockfile".
+                # Imported here: this file also runs as the worker script,
+                # where tests/ is not on sys.path.
+                from tpu_release import wait_for_tpu_release
+
+                wait_for_tpu_release()
         return code, log_path.read_text(errors="replace"), attempt_dir
 
     code, log_text, attempt_dir = _run_attempt(0)
