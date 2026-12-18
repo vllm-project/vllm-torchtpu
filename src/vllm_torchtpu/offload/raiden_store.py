@@ -133,6 +133,7 @@ from vllm_torchtpu.kv_cache_compat import (
     is_mamba_entry,
     is_sliding_window_entry,
     iter_leaf_entries,
+    iter_leaf_specs,
     unwrap_layer_spec,
 )
 from vllm_torchtpu.logger import init_logger
