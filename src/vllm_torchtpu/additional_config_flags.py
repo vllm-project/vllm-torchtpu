@@ -51,6 +51,12 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in physical-device ordering for multi-host DCP/TP/EP/EPLB process groups
+# (`dcp_size > local_world_size`). Off by default until a public accuracy eval
+# validates enabling it by default; remove this gate once physical-device
+# ordering becomes the default.
+DCP_TOPOLOGY_ORDER_KEY = "tpu_dcp_topology_order"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

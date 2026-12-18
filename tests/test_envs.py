@@ -92,6 +92,7 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
         "tpu_moe_remote_scatter",
         "tpu_attn_batched_rpa",
         "tpu_emit_placement",
+        "tpu_dcp_topology_order",
     ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
