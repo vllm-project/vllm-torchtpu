@@ -371,7 +371,9 @@ def iter_leaf_entries(
         )
         assert KVCacheLayerConfig is not None
         return tuple(
-            KVCacheLayerConfig(manager_config=spec_or_group.manager_config, spec=leaf)
+            KVCacheLayerConfig(
+                manager_config=cast(Any, spec_or_group.manager_config), spec=leaf
+            )
             for leaf in specs
         )
     if _is_group_with_spec(spec_or_group):

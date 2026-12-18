@@ -25,7 +25,7 @@ from vllm.config import VllmConfig, get_current_vllm_config
 from vllm.forward_context import get_forward_context
 from vllm.models.deepseek_v4 import compressor as dsv4_compressor
 from vllm.models.deepseek_v4.compressor import CompressorStateCache, DeepseekCompressor
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
 from vllm_torchtpu.kernels.deepseek_v4.compress_and_store import (
     config as compressor_config,
@@ -424,8 +424,8 @@ class VllmCompressorStateCache(CompressorStateCache):
             alignment=None,
         )
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
-        return self._build_state_entry(vllm_config)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return cast(KVCacheLayerConfig, self._build_state_entry(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return unwrap_layer_spec(self._build_state_entry(vllm_config))

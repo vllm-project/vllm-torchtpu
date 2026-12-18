@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-from typing import Protocol, runtime_checkable
+from typing import Protocol, cast, runtime_checkable
 
 from vllm.config import VllmConfig
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
 from vllm_torchtpu.kv_cache_compat import (
     HAS_KV_CACHE_LAYER_CONFIG,
@@ -59,14 +60,16 @@ class TpuOwnedKVCache(AttentionLayerBase):
 
         def get_kv_cache_config(
             self, vllm_config: VllmConfig
-        ) -> KVCacheLayerEntry | None:
+        ) -> KVCacheLayerConfig | None:
             """Wrap legacy `get_kv_cache_spec` for subclasses not yet migrated."""
             if not isinstance(self, _LegacyKVCacheSpecLayer):
                 raise NotImplementedError
             spec = self.get_kv_cache_spec(vllm_config)
             if spec is None or is_layer_config(spec):
-                return spec
-            return wrap_full_attention_entry(spec)
+                return cast(KVCacheLayerConfig | None, spec)
+            return cast(
+                KVCacheLayerConfig, wrap_full_attention_entry(cast(KVCacheSpec, spec))
+            )
 
     def kv_cache_shape(self, num_blocks: int) -> tuple[int, ...] | None:
         """The exact shape of this layer's cache tensor for `num_blocks`

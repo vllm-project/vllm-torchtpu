@@ -260,7 +260,7 @@ def verify_and_update_text_config(vllm_config: VllmConfig) -> None:
         for config in (model_config.hf_config, model_config.hf_text_config)
     }
     for config in configs.values():
-        rope_parameters = getattr(config, "rope_parameters", None)
+        rope_parameters = config.__dict__.get("rope_parameters")
         if rope_parameters is not None:
             rope_parameters.pop("mrope_section", None)
             rope_parameters.pop("mrope_interleaved", None)

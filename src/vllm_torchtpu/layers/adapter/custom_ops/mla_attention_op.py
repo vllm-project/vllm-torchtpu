@@ -1008,7 +1008,8 @@ class VllmTPUIndexer(Indexer):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """`(k_pe, k_nope, weights)`: K normed and split, before the rope."""
         # Fused wk + weights_proj: one GEMM, then split
-        kw, _ = self.wk_weights_proj(hidden_states)
+        wk_weights_proj = cast(torch.nn.Module, self.wk_weights_proj)
+        kw, _ = wk_weights_proj(hidden_states)
         k = kw[:, : self.head_dim]
         weights = kw[:, self.head_dim :]
 
@@ -1470,6 +1471,7 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         llama_4_scaling: torch.Tensor | None = None,
+        skip_o_proj: bool = False,
         prefill_group=None,
     ) -> torch.Tensor:
         if self.kimi_preprocess is not None:
@@ -1570,6 +1572,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             attn_out *= output_gate.sigmoid()
         elif self.g_proj is not None:
             attn_out *= self.g_proj(hidden_states)[0].sigmoid()
+        if skip_o_proj:
+            return attn_out
         if prefill_group is not None:
             return prefill_group.project_reduce_scatter(attn_out, self.o_proj)
         return self.o_proj(attn_out)[0]

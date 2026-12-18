@@ -652,11 +652,6 @@
     },
     {
       "path": "src/vllm_torchtpu/layers/adapter/custom_ops/gdn_attention_op.py",
-      "name": "bad-override",
-      "concise_description": "Class member `VllmGatedDeltaNetAttention.get_state_shape` overrides parent class `QwenGatedDeltaNetAttention` in an inconsistent manner"
-    },
-    {
-      "path": "src/vllm_torchtpu/layers/adapter/custom_ops/gdn_attention_op.py",
       "name": "not-callable",
       "concise_description": "Expected a callable, got `Tensor`"
     },
@@ -779,11 +774,6 @@
       "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
       "name": "bad-assignment",
       "concise_description": "`(*args: Unknown, **kwargs: Unknown) -> None` is not assignable to attribute `Event` with type `type[Event]`"
-    },
-    {
-      "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",
-      "name": "bad-argument-type",
-      "concise_description": "Argument `(vllm_config: VllmConfig) -> KVCacheSpec | None` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
     },
     {
       "path": "src/vllm_torchtpu/models/vllm/deepseek_v4/attention.py",

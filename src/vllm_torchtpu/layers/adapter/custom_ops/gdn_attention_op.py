@@ -30,7 +30,7 @@ from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
 )
 from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
-from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec, MambaSpec
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.block_major_pool import (
@@ -50,9 +50,6 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     derive_gdn_head_geometry,
 )
 from vllm_torchtpu.kv_cache_compat import (
-    HAS_KV_CACHE_LAYER_CONFIG,
-    KVCacheLayerConfigLike,
-    LayerWithKVCacheConfig,
     replace_layer_manager_params,
     replace_layer_spec,
     unwrap_layer_spec,
@@ -476,7 +473,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         num_v_heads: int,
         quant_config: QuantizationConfig | None,
         prefix: str,
-    ) -> MergedColumnParallelLinear:
+    ) -> torch.nn.Module:
         if self.gqa_interleaved_layout:
             group_v = num_v_heads // self.num_k_heads
             return GdnInterleavedColumnParallelLinear(
@@ -517,40 +514,25 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             d_v=self.head_v_dim,
         )
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        spec = super().get_kv_cache_spec(vllm_config)
-        if spec is None:
-            return None
-        spec = self._localize_spec_for_pcp(spec, vllm_config)
-        if not HAS_KV_CACHE_LAYER_CONFIG and prefill_checkpoint_enabled(vllm_config):
-            # Gate only on config shared across all processes so every stage and
-            # rank declares identical MambaSpecs (required by the scheduler).
-            # Alignment is 1 because the GDN v3 kernels can export a checkpoint
-            # at any query row.
-            spec = dataclasses.replace(
-                spec,
-                num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=1,
-            )
-        return spec
-
     def get_kv_cache_config(
         self, vllm_config: VllmConfig
-    ) -> KVCacheLayerConfigLike | None:
-        assert isinstance(QwenGatedDeltaNetAttention, LayerWithKVCacheConfig)
-        config = QwenGatedDeltaNetAttention.get_kv_cache_config(self, vllm_config)
+    ) -> KVCacheLayerConfig | None:
+        config = super().get_kv_cache_config(vllm_config)
         if config is None:
             return None
         config = replace_layer_spec(
             config, self._localize_spec_for_pcp(unwrap_layer_spec(config), vllm_config)
         )
         if prefill_checkpoint_enabled(vllm_config):
-            return replace_layer_manager_params(
-                config,
-                num_prefill_checkpoint_blocks=1,
-                prefill_checkpoint_alignment=1,
+            return cast(
+                KVCacheLayerConfig,
+                replace_layer_manager_params(
+                    config,
+                    num_prefill_checkpoint_blocks=1,
+                    prefill_checkpoint_alignment=1,
+                ),
             )
-        return config
+        return cast(KVCacheLayerConfig, config)
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()

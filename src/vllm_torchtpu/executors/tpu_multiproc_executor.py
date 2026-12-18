@@ -19,14 +19,10 @@ instead of all 14 shapes sharing a single window and timing out.
 """
 
 from vllm.v1.executor.multiproc_executor import MultiprocExecutor
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 
 from vllm_torchtpu.executors.kv_block_override import (
     adopt_worker_num_gpu_blocks_override,
-)
-from vllm_torchtpu.kv_cache_compat import (
-    ExecutorWithLayerConfigs,
-    KVCacheLayerEntry,
 )
 
 
@@ -38,14 +34,8 @@ class TpuMultiprocExecutor(MultiprocExecutor):
         _patch_multiproc_worker_global_rank_env()
         super()._init_executor()
 
-    def get_kv_cache_specs(self) -> list[dict[str, KVCacheSpec]]:
-        specs = super().get_kv_cache_specs()
-        adopt_worker_num_gpu_blocks_override(self)
-        return specs
-
-    def get_kv_cache_layer_configs(self) -> list[dict[str, KVCacheLayerEntry]]:
-        assert isinstance(MultiprocExecutor, ExecutorWithLayerConfigs)
-        configs = MultiprocExecutor.get_kv_cache_layer_configs(self)
+    def get_kv_cache_layer_configs(self) -> list[dict[str, KVCacheLayerConfig]]:
+        configs = super().get_kv_cache_layer_configs()
         adopt_worker_num_gpu_blocks_override(self)
         return configs
 

@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import cast
+
 import jax
 import jax.numpy as jnp
 import torch
@@ -23,7 +25,7 @@ from vllm.v1.attention.backends.mla.sparse_swa import (
     DeepseekSparseSWABackend,
     DeepseekV4SWACache,
 )
-from vllm.v1.kv_cache_interface import KVCacheSpec
+from vllm.v1.kv_cache_interface import KVCacheLayerConfig, KVCacheSpec
 
 from vllm_torchtpu.kernels.deepseek_v4.core_attention.mla import (
     mla_ragged_paged_attention,
@@ -346,8 +348,8 @@ class VllmDeepseekV4SWACache(DeepseekV4SWACache):
             alignment=None,
         )
 
-    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerEntry:
-        return self._build_swa_entry(vllm_config)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+        return cast(KVCacheLayerConfig, self._build_swa_entry(vllm_config))
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
         return unwrap_layer_spec(self._build_swa_entry(vllm_config))

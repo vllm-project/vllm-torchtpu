@@ -866,6 +866,7 @@ def _patch_vllm_offloading_config_build() -> None:
     """
     import sys
     from dataclasses import replace
+    from typing import Any
 
     from vllm.distributed.kv_transfer.kv_connector.v1.offloading import (
         config as offloading_config_module,
@@ -915,7 +916,7 @@ def _patch_vllm_offloading_config_build() -> None:
         def logical_group(group):
             tokens_per_block = group.tokens_per_block * pcp
             kv_group = kv_cache_config.kv_cache_groups[group.group_id]
-            sw_target = (
+            sw_target: Any = (
                 kv_group
                 if HAS_KV_CACHE_LAYER_CONFIG
                 else group_representative_spec(kv_group)
@@ -1060,12 +1061,14 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     import math
     import sys
     from dataclasses import replace
+    from typing import Any, cast
 
     from vllm.utils.math_utils import cdiv
     from vllm.v1.core import kv_cache_coordinator, kv_cache_planning, kv_cache_utils
     from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
     from vllm.v1.kv_cache_interface import (
         AttentionSpec,
+        KVCacheLayerConfig,
         KVCacheSpec,
         MambaSpec,
     )
@@ -1073,7 +1076,6 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     from vllm_torchtpu.kv_cache_compat import (
         HAS_KV_CACHE_LAYER_CONFIG,
         FullAttentionSpec,
-        KVCacheLayerEntry,
         is_uniform_type_spec,
         iter_leaf_specs,
     )
@@ -1120,7 +1122,7 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
                 cls, config, block_size, dcp_sharded, vllm_config
             )
 
-        FullAttentionManager.max_allocated_blocks_per_request = (
+        cast(Any, FullAttentionManager).max_allocated_blocks_per_request = (
             _tpu_max_allocated_blocks_per_request
         )
         FullAttentionManager._tpu_pcp_max_alloc_patched = True
@@ -1157,8 +1159,13 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
             effective_block_size = math.lcm(
                 *(leaf.block_size for leaf in effective_specs.values())
             )
-            return replace(
-                spec, block_size=effective_block_size, kv_cache_specs=effective_specs
+            return cast(
+                KVCacheSpec,
+                replace(
+                    spec,
+                    block_size=effective_block_size,
+                    kv_cache_specs=effective_specs,
+                ),
             )
         if isinstance(spec, AttentionSpec):
             # Attention KV cache is partitioned along the 1D Context Parallel (CP)
@@ -1360,8 +1367,8 @@ def _patch_vllm_hybrid_pcp_block_sizes() -> None:
     if not getattr(original_promote, "_tpu_hybrid_promote_patch", False):
 
         def patched_promote(
-            kv_cache_spec: dict[str, KVCacheLayerEntry],
-        ) -> dict[str, KVCacheLayerEntry]:
+            kv_cache_spec: dict[str, KVCacheLayerConfig],
+        ) -> dict[str, KVCacheLayerConfig]:
             try:
                 return original_promote(kv_cache_spec)
             except ValueError:

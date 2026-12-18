@@ -57,12 +57,12 @@ Port of vllm-project/tpu-inference#3736.
 
 import dataclasses
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, ManagerConfig
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.kv_cache_compat import (
@@ -70,7 +70,6 @@ from vllm_torchtpu.kv_cache_compat import (
     KVCacheGroupEntry,
     KVCacheLayerEntry,
     KVCacheSpecRegistry,
-    ManagerConfigLike,
     get_manager_cls,
     group_representative_spec,
     is_layer_config,
@@ -103,7 +102,7 @@ class RunnerSlotMambaSpec(MambaSpec):
         # attention blocks only.
         model_config = vllm_config.model_config
         if model_config is not None and model_config.is_attention_free is True:
-            return super().max_memory_usage_bytes(vllm_config)
+            return cast(Any, super()).max_memory_usage_bytes(vllm_config)
         return 0
 
     def max_num_blocks_per_req(self, vllm_config: "VllmConfig", max_len: int) -> int:
@@ -136,7 +135,7 @@ class RunnerSlotMambaManager(MambaManager):
     @classmethod
     def max_allocated_blocks_per_request(
         cls,
-        config: ManagerConfigLike,
+        config: ManagerConfig,
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
@@ -156,7 +155,7 @@ class RunnerSlotMambaManager(MambaManager):
     @classmethod
     def max_num_blocks_per_req(
         cls,
-        config: ManagerConfigLike,
+        config: ManagerConfig,
         block_size: int,
         dcp_sharded: bool,
         vllm_config: "VllmConfig",

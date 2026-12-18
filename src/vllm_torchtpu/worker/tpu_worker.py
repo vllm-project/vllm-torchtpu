@@ -52,7 +52,7 @@ from vllm.lora.request import LoRARequest
 from vllm.utils.gc_utils import freeze_gc_heap, maybe_attach_gc_debug_callback
 from vllm.utils.torch_utils import set_torch_threads_for_runtime
 from vllm.v1 import utils as vllm_utils
-from vllm.v1.kv_cache_interface import KVCacheConfig
+from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheLayerConfig
 from vllm.v1.worker.worker_base import CompilationTimes, WorkerBase
 
 from vllm_torchtpu import additional_config_flags, envs, profiler_trace, utils
@@ -1175,8 +1175,11 @@ class TPUWorker(WorkerBase):
     def get_kv_cache_spec(self):
         return self.model_runner.get_kv_cache_spec()
 
-    def get_kv_cache_layer_configs(self):
-        return self.model_runner.get_kv_cache_layer_configs()
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerConfig]:
+        return cast(
+            dict[str, KVCacheLayerConfig],
+            self.model_runner.get_kv_cache_layer_configs(),
+        )
 
     def reset_encoder_cache(self) -> None:
         self.model_runner.reset_encoder_cache()
