@@ -977,6 +977,12 @@ def test_block_attn_res(num_queries: int, num_blocks: int) -> None:
         np.testing.assert_allclose(out.numpy(), exp, atol=1e-5, rtol=1e-5)
 
 
+_LAYER_INPUT_OPS = (
+    "norm1", "norm3", "gated1", "gated3",
+    "norm1_pending", "norm3_pending", "gated3_pending",
+)  # fmt: skip
+
+
 def _host_layer_input_ops(monkeypatch: pytest.MonkeyPatch, block_tokens: int) -> None:
     """Runs ``attn_res.fused_layer_input``'s jax ops on the host, interpreted."""
     monkeypatch.setattr(
@@ -1009,7 +1015,7 @@ def _host_layer_input_ops(monkeypatch: pytest.MonkeyPatch, block_tokens: int) ->
 
         return call
 
-    for name in ("norm1", "norm3", "gated1", "gated3"):
+    for name in _LAYER_INPUT_OPS:
         monkeypatch.setattr(
             attn_res, f"_{name}_op", host(getattr(attn_res, f"_{name}"))
         )
@@ -1161,6 +1167,81 @@ def test_fused_layer_input_row_parts(
         )
 
 
+@pytest.mark.parametrize("num_outputs,gated", [(1, False), (3, False), (3, True)])
+@pytest.mark.parametrize("num_parts", [1, 2])
+def test_fused_layer_input_sums_the_pending_residual(
+    monkeypatch: pytest.MonkeyPatch, gated: bool, num_parts: int, num_outputs: int
+) -> None:
+    """Given the residual stream's pending terms (h + a + out, each holding
+    just the part's rows), the layer input is the one of the summed state
+    bit for bit, and returns that state, rounded as the residual add rounds
+    it (``model.settle``); summed without the rounding, the inputs differ."""
+    _host_layer_input_ops(monkeypatch, block_tokens=16)
+    gen = torch.Generator().manual_seed(2)
+    tokens, real, hidden, rank = 64, 40, 256, 64
+
+    def randn(*shape, scale=1.0, dtype=torch.bfloat16):
+        return (torch.randn(*shape, generator=gen) * scale).to(dtype)
+
+    blocks = [randn(tokens, hidden, scale=i + 1) for i in range(3)]
+    terms = [randn(tokens, hidden, scale=s) for s in (1.5, 1.0, 0.4)]
+    queries = randn(num_outputs, hidden, scale=0.05, dtype=torch.float32)
+    weights = [1 + randn(hidden, scale=0.1) for _ in range(num_outputs)]
+    gates = None
+    if gated:
+        gates = attn_res.MessageGates(
+            blocks=[randn(tokens, hidden, scale=2.0)],
+            last=randn(tokens, hidden, scale=0.7),
+            queries=randn(4, hidden, scale=0.05, dtype=torch.float32),
+            query_offset=0,
+            down=[randn(rank, 2 * hidden, scale=0.05) for _ in range(num_outputs)],
+            forget_gain=[
+                randn(2 * hidden, 128, scale=0.05) for _ in range(num_outputs)
+            ],
+        )
+    total = torch.tensor([real], dtype=torch.int32)
+    settled = model_mod.settle(terms, torch.bfloat16)
+
+    def layer_input(partial, part, pending=False):
+        return attn_res.fused_layer_input(
+            blocks, partial, queries, weights, total, 1e-6, gates,
+            (part, num_parts), pending,
+        )  # fmt: skip
+
+    for part in range(num_parts):
+        rows = slice(part * tokens // num_parts, (part + 1) * tokens // num_parts)
+        expected = layer_input([settled], part)
+        *outs, state = layer_input([t[rows] for t in terms], part, pending=True)
+        assert len(outs) == num_outputs
+        for out, exp in zip(outs, expected, strict=True):
+            np.testing.assert_array_equal(
+                out.view(torch.int16).numpy(), exp.view(torch.int16).numpy()
+            )
+        live = min(max(real - rows.start, 0), tokens // num_parts)
+        np.testing.assert_array_equal(
+            state[:live].view(torch.int16).numpy(),
+            settled[rows][:live].view(torch.int16).numpy(),
+        )
+    if gates is None:
+        # The kernel summing the same terms without the rounding (interpreted
+        # directly, as no op takes three plain terms) gives other inputs.
+        def to_jax(t):
+            dtype = jnp.bfloat16 if t.dtype == torch.bfloat16 else t.numpy().dtype
+            return jnp.asarray(t.float().numpy()).astype(dtype)
+
+        first = slice(0, tokens // num_parts)
+        unrounded = attn_res.attn_res_mix(
+            [to_jax(b) for b in blocks], [to_jax(t[first]) for t in terms],
+            to_jax(queries), [to_jax(w) for w in weights], to_jax(total),
+            eps=1e-6, row_part=(0, num_parts),
+        )  # fmt: skip
+        expected = layer_input([settled], 0)
+        assert any(
+            not np.array_equal(np.asarray(u.astype(jnp.float32)), e.float().numpy())
+            for u, e in zip(unrounded, expected, strict=True)
+        )
+
+
 @pytest.mark.parametrize("num_outputs", [1, 3])
 def test_gated_layer_input_row_halves(
     monkeypatch: pytest.MonkeyPatch, num_outputs: int
@@ -1285,6 +1366,16 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
                         [w] * num_outputs, total, 1e-6, g, (1, 2),
                     )  # fmt: skip
                     assert [o.shape for o in outs] == [(t // 2, 256)] * num_outputs
+                if g is not None and num_outputs == 1:
+                    continue  # MoE inputs take no pending terms
+                # The pending residual's terms, summed and returned after the
+                # outputs.
+                outs = attn_res.fused_layer_input(
+                    [h], [h[: t // 2]] * 3, torch.empty(num_outputs, 256),
+                    [w] * num_outputs, total, 1e-6, g, (1, 2), pending=True,
+                )  # fmt: skip
+                assert [o.shape for o in outs] == [(t // 2, 256)] * (num_outputs + 1)
+                assert all(o.dtype == h.dtype for o in outs)
 
 
 def test_traced_row_parts_add_up_to_the_step() -> None:

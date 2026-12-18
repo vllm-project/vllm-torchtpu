@@ -26,6 +26,10 @@ with the gate only when message sources are given. Tokens are tiled by
 rows; every intermediate stays in VMEM, so HBM sees only the bf16 sources
 and outputs. Tiles past the step's real tokens read nothing and write
 zeros.
+
+The last source can be the residual stream's next state, given as its
+pending terms (``h + a + out``): summed in fp32, rounded as the stream is,
+and returned, so the kernel stands in for the residual add.
 """
 
 from __future__ import annotations
@@ -93,6 +97,7 @@ def _kernel(
     *refs,
     num_blocks: int,
     num_partial: int,
+    pending: bool,
     num_queries: int,
     num_outputs: int,
     num_msg_blocks: int | None,
@@ -117,6 +122,7 @@ def _kernel(
         down_refs = take(num_outputs)
         fg_refs = take(num_outputs)
     out_refs = take(num_outputs)
+    last_out = take(1)[0] if pending else None
     if gated:
         x_scr = take(num_queries)
         xn_scr = take(num_queries)
@@ -126,6 +132,7 @@ def _kernel(
     assert not refs
 
     block_tokens, hidden = out_refs[0].shape
+    stream_dtype = partial_refs[0].dtype
     rows = _row_chunk(block_tokens)
     tile_start = pl.program_id(0) * block_tokens
     total = total_ref[0]
@@ -175,7 +182,17 @@ def _kernel(
                 v = v + r[row_slice, :].astype(jnp.float32)
             return v
 
-        return loaders + [last]
+        if last_out is None:
+            return loaders + [last]
+        # reduce_precision, not a cast pair: Mosaic (and XLA's excess
+        # precision) fold an fp32 -> bf16 -> fp32 round trip away.
+        rounded = jax.lax.reduce_precision(
+            last(),
+            exponent_bits=jnp.finfo(stream_dtype).nexp,
+            mantissa_bits=jnp.finfo(stream_dtype).nmant,
+        )
+        last_out[row_slice, :] = rounded.astype(last_out.dtype)
+        return loaders + [lambda: rounded]
 
     def norm_store(o, row_slice, v, inv, row0, nrows):
         token = row0 + jax.lax.broadcasted_iota(jnp.int32, (nrows, 1), 0)
@@ -240,8 +257,9 @@ def _kernel(
 
     @pl.when(tile_start >= total)
     def _():
-        for r in out_refs:
-            r[...] = jnp.zeros(r.shape, r.dtype)
+        for r in [*out_refs, last_out]:
+            if r is not None:
+                r[...] = jnp.zeros(r.shape, r.dtype)
 
     @pl.when(tile_start < total)
     def _():
@@ -295,11 +313,12 @@ def _vmem_limit(
     num_queries: int,
     num_outputs: int,
     gates: MessageGates | None,
+    pending: bool,
 ) -> int:
     """Scoped VMEM of one call: double-buffered bf16 token tiles in and out,
     the gate scratch and weights, and room for Mosaic's temporaries."""
     tile = block_tokens * hidden * 2
-    total = 2 * tile * (num_sources + num_outputs)
+    total = 2 * tile * (num_sources + num_outputs + pending)
     if gates is not None:
         total += 2 * tile * (len(gates.blocks) + 1)
         # fp32 x (per mix), m (per output) and y; bf16 rms(x) and rms(m).
@@ -322,21 +341,27 @@ def attn_res_mix(
     *,
     eps: float,
     gates: MessageGates | None = None,
+    pending: bool = False,
     block_tokens: int = _BLOCK_TOKENS,
     row_part: tuple[int, int] = (0, 1),
     interpret: bool = False,
 ) -> list[jax.Array]:
-    """The normed (and gated) layer inputs, one bf16 ``[T, H]`` per norm weight.
+    """The normed (and gated) layer inputs, one bf16 ``[T, H]`` per norm weight,
+    then, with ``pending``, the last source.
 
     Args:
       blocks: the block states, each ``[T, H]``.
-      partial: one or two ``[T, H]`` summed in fp32 into the last source; with
-        ``row_part``, a term may instead hold only the part's ``T / n`` rows.
+      partial: one to three ``[T, H]`` summed in fp32, in order, into the last
+        source; with ``row_part``, a term may instead hold only the part's
+        ``T / n`` rows.
       queries: fp32 ``[num_queries, H]``; output ``o`` normalizes mix ``o``
         (or mix 0 when there is one query).
       norm_weights: the ``[H]`` RMSNorm weight of each output.
       total: int32 count of real tokens; later rows of every output are 0.
       gates: the message gates of a core layer's pass >= 1, or None.
+      pending: ``partial`` is the residual stream's pending terms: their sum
+        is rounded to ``partial``'s dtype, as the stream is, before it is
+        mixed, and returned (rows of tiles with no real token are 0).
       block_tokens: token rows per grid step (at most the token count).
       row_part: ``(p, n)``: only the rows of part ``p`` of ``n`` equal row
         parts of the step, read from the full sources: outputs are
@@ -357,6 +382,8 @@ def attn_res_mix(
     num_outputs = len(norm_weights)
     if num_queries not in (1, num_outputs):
         raise ValueError(f"{num_queries} queries for {num_outputs} outputs.")
+    if not 1 <= len(partial) <= 3:
+        raise ValueError(f"{len(partial)} partial terms.")
     out_dtype = partial[0].dtype
     # A last tile past the tokens computes padding rows, whose writes are dropped.
     block_tokens = min(block_tokens, num_tokens)
@@ -416,10 +443,12 @@ def attn_res_mix(
     part_total = jnp.clip(
         jnp.reshape(total, (1,)).astype(jnp.int32) - first_row, 0, num_tokens
     )
+    num_returned = num_outputs + pending
     kernel = functools.partial(
         _kernel,
         num_blocks=len(blocks),
         num_partial=len(partial),
+        pending=pending,
         num_queries=num_queries,
         num_outputs=num_outputs,
         num_msg_blocks=num_msg_blocks,
@@ -433,14 +462,21 @@ def attn_res_mix(
             grid=grid,
             in_specs=in_specs,
             out_specs=[pl.BlockSpec((block_tokens, hidden), lambda i, t: (i, 0))]
-            * num_outputs,
+            * num_returned,
             scratch_shapes=scratch,
         ),
-        out_shape=[jax.ShapeDtypeStruct((num_tokens, hidden), out_dtype)] * num_outputs,
+        out_shape=[jax.ShapeDtypeStruct((num_tokens, hidden), out_dtype)]
+        * num_returned,
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_vmem_limit(
-                block_tokens, hidden, len(sources), num_queries, num_outputs, gates
+                block_tokens,
+                hidden,
+                len(sources),
+                num_queries,
+                num_outputs,
+                gates,
+                pending,
             ),
         ),
         interpret=interpret,

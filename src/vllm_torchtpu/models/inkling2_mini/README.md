@@ -37,8 +37,9 @@ and sink (`kernels/rel_sink_attention.py`) over the paged KV cache of a stock
 `Attention` layer; `ops/attention.py` keeps the XLA reference it is tested
 against. Each layer input's block attention residual, loop message gates
 and RMSNorms run as one Pallas kernel (`kernels/attn_res_mix.py`, through
-`ops/attn_res.py`): message-gated inputs on every bucket, ungated ones on
-the buckets of 64 tokens or more (below, they keep the torch code).
+`ops/attn_res.py`) on every bucket. On a row-half step the second half's
+input kernel also sums the residual add's terms (h + attention + MoE
+output) and returns the sum.
 Sampling defaults to vocabulary-parallel (`tpu_vocab_parallel_sampling`
 `"all"`, set by `TPUInkling2LoopConfig` unless the launch passes a mode): each
 rank samples from its LM-head shard and only per-row pairs cross TP.

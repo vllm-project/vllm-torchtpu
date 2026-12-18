@@ -40,6 +40,8 @@ from vllm_torchtpu.models.inkling2_mini.kernels.attn_res_mix import (
 # unused slots carry a dummy the kernel never reads.
 _MAX_BLOCKS = 4
 _MAX_MESSAGE_BLOCKS = 2
+# Terms of a residual stream state the pending ops sum (h + a + out).
+_MAX_PENDING = 3
 
 
 def block_attn_res(
@@ -112,6 +114,7 @@ def fused_layer_input(
     eps: float,
     gates: MessageGates | None = None,
     row_part: tuple[int, int] = (0, 1),
+    pending: bool = False,
 ) -> list[torch.Tensor]:
     """``rms_norm(gate(block_attn_res(blocks, sum(partial), queries)), w)``,
     one ``[T, H]`` per norm weight, in ``partial``'s dtype; rows past
@@ -122,15 +125,23 @@ def fused_layer_input(
 
     ``partial`` (one or two tensors, summed in fp32) is the last source;
     output ``o`` takes mix ``o``, or mix 0 with one query. ``gates`` holds
-    torch tensors here.
+    torch tensors here. With ``pending``, ``partial`` is instead the residual
+    stream's pending terms (``h + a + out``, up to three): their sum is
+    rounded as the residual add rounds it and returned after the outputs
+    (attention inputs only).
     """
-    if len(blocks) > _MAX_BLOCKS or len(partial) not in (1, 2):
-        raise ValueError(f"{len(blocks)} blocks, {len(partial)} partial terms")
     num_outputs = len(norm_weights)
     if num_outputs not in (1, 3):
         raise ValueError(f"{num_outputs} outputs")
     pad = partial[0]
     sources = [*blocks, *[pad] * (_MAX_BLOCKS - len(blocks))]
+    if pending:
+        return _pending_layer_input(
+            sources, len(blocks), partial, queries, norm_weights, total, eps, gates,
+            row_part,
+        )  # fmt: skip
+    if len(blocks) > _MAX_BLOCKS or len(partial) not in (1, 2):
+        raise ValueError(f"{len(blocks)} blocks, {len(partial)} partial terms")
     sources += [partial[0], partial[-1]]
     static = (len(blocks), len(partial), eps)
     if gates is None:
@@ -156,6 +167,42 @@ def fused_layer_input(
     return list(_gated3_op(*args, *weights, *static, *row_part))
 
 
+def _pending_layer_input(
+    sources: list[torch.Tensor],
+    num_blocks: int,
+    terms: Sequence[torch.Tensor],
+    queries: torch.Tensor,
+    norm_weights: Sequence[torch.Tensor],
+    total: torch.Tensor,
+    eps: float,
+    gates: MessageGates | None,
+    row_part: tuple[int, int],
+) -> list[torch.Tensor]:
+    """``fused_layer_input`` of a residual stream state given as its pending
+    terms: the outputs, then the state."""
+    if num_blocks > _MAX_BLOCKS or not 1 <= len(terms) <= _MAX_PENDING:
+        raise ValueError(f"{num_blocks} blocks, {len(terms)} pending terms")
+    sources = [*sources, *terms, *[terms[-1]] * (_MAX_PENDING - len(terms))]
+    static = (num_blocks, len(terms), eps)
+    args = (*sources, queries, *norm_weights, total)
+    if gates is None:
+        op = _norm1_pending_op if len(norm_weights) == 1 else _norm3_pending_op
+        return list(op(*args, *static, *row_part))
+    if len(norm_weights) != 3 or len(gates.blocks) > _MAX_MESSAGE_BLOCKS:
+        raise ValueError("Pending terms take a three-output gated input.")
+    messages = [
+        *gates.blocks,
+        *[gates.last] * (_MAX_MESSAGE_BLOCKS - len(gates.blocks)),
+        gates.last,
+    ]
+    return list(
+        _gated3_pending_op(
+            *args, *messages, gates.queries, *gates.down, *gates.forget_gain,
+            *static, len(gates.blocks), gates.query_offset, *row_part,
+        )
+    )  # fmt: skip
+
+
 def _mix(
     sources: Sequence[jax.Array],
     queries: jax.Array,
@@ -170,6 +217,7 @@ def _mix(
     num_message_blocks: int = 0,
     query_offset: int = 0,
     row_part: tuple[int, int] = (0, 1),
+    pending: bool = False,
 ) -> list[jax.Array]:
     gates = None
     if message_queries is not None:
@@ -191,6 +239,7 @@ def _mix(
         total,
         eps=eps,
         gates=gates,
+        pending=pending,
         row_part=row_part,
     )
 
@@ -347,11 +396,134 @@ def _gated3(
     )
 
 
+def _norm1_pending(
+    b0: jax.Array,
+    b1: jax.Array,
+    b2: jax.Array,
+    b3: jax.Array,
+    p0: jax.Array,
+    p1: jax.Array,
+    p2: jax.Array,
+    queries: jax.Array,
+    w0: jax.Array,
+    total: jax.Array,
+    num_blocks: int,
+    num_partial: int,
+    eps: float,
+    part: int,
+    num_parts: int,
+) -> tuple[jax.Array, jax.Array]:
+    out, state = _mix(
+        (b0, b1, b2, b3, p0, p1, p2),
+        queries,
+        (w0,),
+        total,
+        num_blocks,
+        num_partial,
+        eps,
+        row_part=(part, num_parts),
+        pending=True,
+    )
+    return out, state
+
+
+def _norm3_pending(
+    b0: jax.Array,
+    b1: jax.Array,
+    b2: jax.Array,
+    b3: jax.Array,
+    p0: jax.Array,
+    p1: jax.Array,
+    p2: jax.Array,
+    queries: jax.Array,
+    w0: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    total: jax.Array,
+    num_blocks: int,
+    num_partial: int,
+    eps: float,
+    part: int,
+    num_parts: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    q, k, v, state = _mix(
+        (b0, b1, b2, b3, p0, p1, p2),
+        queries,
+        (w0, w1, w2),
+        total,
+        num_blocks,
+        num_partial,
+        eps,
+        row_part=(part, num_parts),
+        pending=True,
+    )
+    return q, k, v, state
+
+
+def _gated3_pending(
+    b0: jax.Array,
+    b1: jax.Array,
+    b2: jax.Array,
+    b3: jax.Array,
+    p0: jax.Array,
+    p1: jax.Array,
+    p2: jax.Array,
+    queries: jax.Array,
+    w0: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    total: jax.Array,
+    mb0: jax.Array,
+    mb1: jax.Array,
+    m_last: jax.Array,
+    message_queries: jax.Array,
+    down0: jax.Array,
+    down1: jax.Array,
+    down2: jax.Array,
+    forget_gain0: jax.Array,
+    forget_gain1: jax.Array,
+    forget_gain2: jax.Array,
+    num_blocks: int,
+    num_partial: int,
+    eps: float,
+    num_message_blocks: int,
+    query_offset: int,
+    part: int,
+    num_parts: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    q, k, v, state = _mix(
+        (b0, b1, b2, b3, p0, p1, p2),
+        queries,
+        (w0, w1, w2),
+        total,
+        num_blocks,
+        num_partial,
+        eps,
+        (mb0, mb1, m_last),
+        message_queries,
+        (down0, down1, down2, forget_gain0, forget_gain1, forget_gain2),
+        num_message_blocks,
+        query_offset,
+        row_part=(part, num_parts),
+        pending=True,
+    )
+    return q, k, v, state
+
+
 # The jax functions stay importable (tests run them on the host).
 _norm1_op = pallas.jax_op("pallas::inkling2_mini_attn_res_norm1", _norm1)
 _norm3_op = pallas.jax_op("pallas::inkling2_mini_attn_res_norm3", _norm3)
 _gated1_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated1", _gated1)
 _gated3_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated3", _gated3)
+_norm1_pending_op = pallas.jax_op(
+    "pallas::inkling2_mini_attn_res_norm1_pending", _norm1_pending
+)
+_norm3_pending_op = pallas.jax_op(
+    "pallas::inkling2_mini_attn_res_norm3_pending", _norm3_pending
+)
+_gated3_pending_op = pallas.jax_op(
+    "pallas::inkling2_mini_attn_res_gated3_pending", _gated3_pending
+)
 
 
 def _fake_out(b0: torch.Tensor, part: int, num_parts: int) -> torch.Tensor:
@@ -368,3 +540,13 @@ _norm1_op.register_fake(lambda *a: _fake_out(a[0], *a[-2:]))
 _norm3_op.register_fake(lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(3)))
 _gated1_op.register_fake(lambda *a: _fake_out(a[0], *a[-2:]))
 _gated3_op.register_fake(lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(3)))
+# The pending ops return the summed state after the outputs.
+_norm1_pending_op.register_fake(
+    lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(2))
+)
+_norm3_pending_op.register_fake(
+    lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(4))
+)
+_gated3_pending_op.register_fake(
+    lambda *a: tuple(_fake_out(a[0], *a[-2:]) for _ in range(4))
+)

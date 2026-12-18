@@ -264,6 +264,15 @@ def _whole(parts: Sequence[torch.Tensor]) -> torch.Tensor:
     return parts[0] if len(parts) == 1 else torch.cat(parts)
 
 
+def settle(terms: Sequence[torch.Tensor], dtype: torch.dtype) -> torch.Tensor:
+    """The residual stream state whose pending terms (``h + a + out``, a layer's
+    output) are ``terms``: summed in fp32 in order and rounded to ``dtype``,
+    as the residual add rounds it."""
+    if len(terms) == 1:
+        return terms[0]
+    return functools.reduce(torch.add, (t.float() for t in terms)).to(dtype)
+
+
 def _project(layer: nn.Module, parts: Sequence[torch.Tensor]) -> torch.Tensor:
     """``layer``'s output of the rows given as consecutive row parts, one
     call per part."""
@@ -674,28 +683,29 @@ class Inkling2DecoderLayer(nn.Module):
 
     def forward(
         self,
-        h_parts: Sequence[torch.Tensor],
+        h_parts: Sequence[Sequence[torch.Tensor]],
         blocks: Sequence[torch.Tensor],
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         num_tokens: torch.Tensor,
         message_source: tuple[Sequence[torch.Tensor], torch.Tensor] | None = None,
         message_queries: torch.Tensor | None = None,
-    ) -> list[torch.Tensor]:
+    ) -> tuple[list[list[torch.Tensor]], list[torch.Tensor]]:
         """``h_parts`` the layer input as consecutive row parts (one, or a big
-        step's halves: ``Inkling2LoopModel.forward``), ``blocks`` the
-        completed blocks so far, ``num_tokens`` the step's real tokens (int32
-        ``[1]``); a core layer's pass >= 1 reads its (q, k, v, mlp) messages
-        from ``message_source`` (the previous pass's blocks and output) with
-        ``message_queries``. Returns the layer output in the same row parts.
+        step's halves: ``Inkling2LoopModel.forward``), each as the pending
+        terms of the residual stream (``settle``), ``blocks`` the completed
+        blocks so far, ``num_tokens`` the step's real tokens (int32 ``[1]``);
+        a core layer's pass >= 1 reads its (q, k, v, mlp) messages from
+        ``message_source`` (the previous pass's blocks and output) with
+        ``message_queries``. Returns the layer output's pending terms in the
+        same row parts, and the layer input's parts.
 
         Each part runs its own layer inputs, attention output projection (and
         all-reduce), convs and MoE (and all-reduce); only the attention core
         takes all rows. So one part's work runs while the other part's
         all-reduces are in flight."""
         num_parts = len(h_parts)
-        h = _whole(h_parts)
-        dtype = h.dtype
+        dtype = h_parts[0][0].dtype
         gates = self.message_gates
         if message_source is not None:
             assert gates is not None and message_queries is not None
@@ -707,10 +717,22 @@ class Inkling2DecoderLayer(nn.Module):
                 *message_source, message_queries, self.eps
             )
         if fused and self.attn_query is not None:
-            part_inputs = [
-                self._fused_inputs(
+            part_inputs = []
+            for part, terms in enumerate(h_parts):
+                # Only a row-half step's second half sums its residual in the
+                # kernel. Its XLA add ran after the second half's MoE
+                # all-reduce, on the critical path. The first half's add runs
+                # while that all-reduce is in flight, and without it XLA
+                # waited for the all-reduce before the first half's input
+                # (+2.1 ms per 8192-token step); on the decode buckets the
+                # kernel sums cost the 32-token step ~0.1 ms in neighbouring
+                # ops (microbenchmark).
+                pending = part > 0 and len(terms) > 1
+                if not pending:
+                    terms = [settle(terms, dtype)]
+                inputs = self._fused_inputs(
                     blocks=blocks,
-                    partial=[h_part],
+                    partial=terms,
                     queries=self.attn_query,
                     norms=norms,
                     num_tokens=num_tokens,
@@ -718,11 +740,14 @@ class Inkling2DecoderLayer(nn.Module):
                     message_queries=message_queries,
                     kinds=MESSAGE_KINDS[:3],
                     row_part=(part, num_parts),
+                    pending=pending,
                 )
-                for part, h_part in enumerate(h_parts)
-            ]
-            xq, xk, xv = (list(x) for x in zip(*part_inputs, strict=True))
+                part_inputs.append(inputs if pending else [*inputs, terms[0]])
+            xq, xk, xv, input_parts = (list(x) for x in zip(*part_inputs, strict=True))
+            h = _whole(input_parts)
         else:
+            input_parts = [settle(terms, dtype) for terms in h_parts]
+            h = _whole(input_parts)
             if self.attn_query is None:
                 inputs = [h] * len(norms)
             else:
@@ -749,13 +774,9 @@ class Inkling2DecoderLayer(nn.Module):
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
-            residuals = [[] for _ in h_parts]
+            residuals = [[] for _ in input_parts]
         else:
-            residuals = [[h_part] for h_part in h_parts]
-        partials = [
-            functools.reduce(torch.add, (t.float() for t in [*residual, a_part]))
-            for residual, a_part in zip(residuals, a_parts, strict=True)
-        ]
+            residuals = [[h_part] for h_part in input_parts]
         if fused:
             mlp_parts = [
                 self._fused_inputs(
@@ -774,6 +795,10 @@ class Inkling2DecoderLayer(nn.Module):
                 )
             ]
         else:
+            partials = [
+                functools.reduce(torch.add, (t.float() for t in [*residual, a_part]))
+                for residual, a_part in zip(residuals, a_parts, strict=True)
+            ]
             (mlp_x,) = attn_res.block_attn_res(
                 blocks, _whole(partials), self.mlp_query, self.eps
             )
@@ -786,9 +811,9 @@ class Inkling2DecoderLayer(nn.Module):
             parts, self.mlp_taps, ConvStream.MLP_OUT, planes
         )
         return [
-            (partial + out.float()).to(dtype)
-            for partial, out in zip(partials, parts, strict=True)
-        ]
+            [*residual, a_part, out]
+            for residual, a_part, out in zip(residuals, a_parts, parts, strict=True)
+        ], input_parts
 
     def _fused_inputs(
         self,
@@ -801,10 +826,13 @@ class Inkling2DecoderLayer(nn.Module):
         message_queries: torch.Tensor | None,
         kinds: Sequence[str],
         row_part: tuple[int, int] = (0, 1),
+        pending: bool = False,
     ) -> list[torch.Tensor]:
         """The kernel path of a layer input: one output per message kind
         (local layers norm their one mix three times), of the rows of
-        ``row_part`` (``attn_res.fused_layer_input``)."""
+        ``row_part``, then with ``pending`` (``partial`` the residual
+        stream's pending terms) the summed stream state
+        (``attn_res.fused_layer_input``)."""
         weights = [norm.weight for norm in norms]
         if len(weights) < len(kinds):
             weights = weights * len(kinds)
@@ -824,9 +852,18 @@ class Inkling2DecoderLayer(nn.Module):
             # Ungated local layers: q, k and v read the same normed mix.
             weights = weights[:1]
         outs = attn_res.fused_layer_input(
-            blocks, partial, queries, weights, num_tokens, self.eps, gates, row_part
+            blocks,
+            partial,
+            queries,
+            weights,
+            num_tokens,
+            self.eps,
+            gates,
+            row_part,
+            pending,
         )
-        return outs * (len(kinds) // len(outs))
+        last = [outs.pop()] if pending else []
+        return outs * (len(kinds) // len(outs)) + last
 
 
 @support_torch_compile(
@@ -906,7 +943,10 @@ class Inkling2LoopModel(nn.Module):
         # Big steps (ROW_HALVES_MIN_TOKENS) carry the hidden state in row
         # halves between the layers.
         num_parts = 2 if self.row_halves and _big_step(step_tokens) else 1
-        h_parts, blocks = list(inputs_embeds.chunk(num_parts)), []
+        # Each part as the pending terms of the residual stream (``settle``).
+        h_parts = [[x] for x in inputs_embeds.chunk(num_parts)]
+        blocks: list[torch.Tensor] = []
+        dtype = inputs_embeds.dtype
         metadata = runtime_metadata(visits[0].attn.layer_name)
         num_tokens = attn_res.real_tokens(
             None if metadata is None else metadata.query_start_loc,
@@ -914,7 +954,7 @@ class Inkling2LoopModel(nn.Module):
             step_tokens,
             inputs_embeds.device,
         )
-        pre_loop: tuple[list[torch.Tensor], list[torch.Tensor]] | None = None
+        pre_loop: tuple[list[list[torch.Tensor]], list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
         for visit, i in enumerate(self.visit_layer_ids):
             if i == core.start and core:
@@ -925,12 +965,15 @@ class Inkling2LoopModel(nn.Module):
                     # the previous pass: its blocks past its first core block
                     # (whose input, the prelude's output, every pass shares)
                     # and its output.
-                    message_source = blocks[len(pre_loop[1]) + 1 :], _whole(h_parts)
+                    message_source = (
+                        blocks[len(pre_loop[1]) + 1 :],
+                        _whole([settle(terms, dtype) for terms in h_parts]),
+                    )
                     h_parts, blocks = pre_loop
             gated = message_source is not None and i in core
             if gated:
                 assert self.message_queries is not None
-            out = layers[i](
+            h_parts, layer_input = layers[i](
                 h_parts,
                 blocks,
                 tau,
@@ -940,9 +983,8 @@ class Inkling2LoopModel(nn.Module):
                 self.message_queries[i - core.start] if gated else None,
             )
             if layers[i].is_block_boundary:
-                blocks = [*blocks, _whole(h_parts)]
-            h_parts = out
-        h = _whole(h_parts)
+                blocks = [*blocks, _whole(layer_input)]
+        h = _whole([settle(terms, dtype) for terms in h_parts])
         if self.fusable:
             (final,) = attn_res.fused_layer_input(
                 blocks, [h], self.output_query, [self.norm.weight], num_tokens, self.eps

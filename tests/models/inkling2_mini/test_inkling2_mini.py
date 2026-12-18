@@ -907,7 +907,10 @@ def _build_tiny(build_model, monkeypatch, text_config):
         "attn_res_mix",
         functools.partial(attn_res_mix.attn_res_mix, interpret=True),
     )
-    for name in ("norm1", "norm3", "gated1", "gated3"):
+    for name in (
+        "norm1", "norm3", "gated1", "gated3",
+        "norm1_pending", "norm3_pending", "gated3_pending",
+    ):  # fmt: skip
         op = _host_jax_op(getattr(attn_res, f"_{name}"))
         monkeypatch.setattr(attn_res, f"_{name}_op", op)
     routes: list[torch.Tensor] = []
@@ -919,8 +922,18 @@ def _build_tiny(build_model, monkeypatch, text_config):
     )
     num_visits = len(model.config.visit_layer_ids)
     visit_outputs: list[torch.Tensor] = []
+
+    def keep_output(_, args, out):
+        # The layer output's pending terms per row part, summed as the next
+        # layer's input sums them.
+        terms_parts, _ = out
+        dtype = terms_parts[0][0].dtype
+        visit_outputs.append(
+            torch.cat([model_mod.settle(terms, dtype) for terms in terms_parts])
+        )
+
     for layer in model.model.layers:
-        layer.register_forward_hook(lambda _, args, out: visit_outputs.append(out))
+        layer.register_forward_hook(keep_output)
 
     def run(chunks: list[int]):
         _allocate_caches(model)
