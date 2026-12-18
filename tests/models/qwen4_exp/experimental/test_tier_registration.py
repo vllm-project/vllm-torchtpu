@@ -303,7 +303,9 @@ def _fresh_features():
     model_features.reset()
 
 
-@pytest.mark.parametrize("arch", _CORE_ARCHS)
+@pytest.mark.parametrize(
+    "arch", [*_CORE_ARCHS, "Qwen4MoeForCausalLM", "Qwen4MoeForConditionalGeneration"]
+)
 def test_a_model_plan_on_cores_architecture_fails(arch):
     # Core would serve the checkpoint and ignore the plan.
     with (
