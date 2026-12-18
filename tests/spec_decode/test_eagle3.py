@@ -24,6 +24,7 @@ import torch
 from model_features_test_utils import turn_on
 from torch._dynamo.testing import CompileCounterWithBackend
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.config import AuxOutputConfig
 from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
@@ -2405,6 +2406,9 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
         inductor_compile_config={}
     )
     proposer.speculative_config.draft_model_config = SimpleNamespace(runner_type=None)
+    proposer.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True
+    )
     loaded = {}
 
     class _Loader:
@@ -2433,6 +2437,9 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
 
     assert proposer.draft_vllm_config is loaded["vllm_config"]
     assert wrapper_configs == [proposer.draft_vllm_config]
+    # Only the target returns routed experts.
+    assert not proposer.draft_vllm_config.aux_output_config.enabled
+    assert proposer.vllm_config.aux_output_config.enabled
 
 
 @pytest.mark.parametrize(

@@ -157,8 +157,11 @@ def _reference(
     cap,
     stride,
     layout,
+    return_expert_ids=False,
 ):
-    """layer.xla_route_plan over the XLA all-gather of the same payloads."""
+    """Returns the tables layer.xla_route_plan builds from an XLA all-gather
+    of the same payloads. With `return_expert_ids` it also returns the
+    gathered expert ids."""
     packed = packed_l[0]
     exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(ep, layout[-1])
     local_blocks = packed[: t_local * topk].reshape(-1, block)
@@ -178,11 +181,24 @@ def _reference(
         quantized=True,
         sharded_plan=True,
     )
-    return _flat(rp)
+    if not return_expert_ids:
+        return _flat(rp)
+    return (*_flat(rp), exchange[:, : t_local * topk][None])
 
 
 def _kernel(
-    packed_l, rank_l, *, ep, e_total, t_local, topk, block, cap, stride, layout
+    packed_l,
+    rank_l,
+    *,
+    ep,
+    e_total,
+    t_local,
+    topk,
+    block,
+    cap,
+    stride,
+    layout,
+    return_expert_ids=False,
 ):
     fn = route_plan.build_route_plan(
         ep=ep,
@@ -194,8 +210,10 @@ def _kernel(
         shard_stride=stride,
         layout=layout,
         quantized=True,
+        return_expert_ids=return_expert_ids,
     )
-    return _flat(fn(packed_l[0], rank_l))
+    plan, ids = fn(packed_l[0], rank_l)
+    return (*_flat(plan), ids[None]) if return_expert_ids else _flat(plan)
 
 
 NAMES = (
@@ -218,7 +236,7 @@ NAMES = (
 _DEVICE_COUNT_FLAG = "--xla_force_host_platform_device_count"
 
 
-def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
+def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, return_expert_ids):
     """Run one case in a child process with `ep` interpreted CPU devices.
 
     The host device count is fixed when JAX starts its CPU backend, and on a
@@ -234,7 +252,7 @@ def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
         JAX_PLATFORMS="cpu",
         XLA_FLAGS=" ".join([*flags, f"{_DEVICE_COUNT_FLAG}={ep}"]),
     )
-    args = [ep, g_local, t_local, topk, routing, seed]
+    args = [ep, g_local, t_local, topk, routing, seed, int(return_expert_ids)]
     proc = subprocess.run(
         [sys.executable, __file__, *map(str, args)],
         env=env,
@@ -245,11 +263,11 @@ def _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed):
     assert proc.returncode == 0, proc.stdout[-3000:] + proc.stderr[-5000:]
 
 
-def _run(ep, g_local, t_local, topk, routing, seed):
+def _run(ep, g_local, t_local, topk, routing, seed, return_expert_ids=False):
     tpu = jax.devices()[0].platform == "tpu"
     devices = jax.devices() if tpu else jax.devices("cpu")
     if len(devices) < ep:
-        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed)
+        _run_in_cpu_child(ep, g_local, t_local, topk, routing, seed, return_expert_ids)
         return
     mesh = Mesh(np.array(devices[:ep]), ("ep",))
     e_total = ep * g_local
@@ -290,13 +308,14 @@ def _run(ep, g_local, t_local, topk, routing, seed):
             )
         )
 
-    want = sm(_reference, ax="ep")(packed, rank)
+    want = sm(_reference, ax="ep", return_expert_ids=return_expert_ids)(packed, rank)
     if tpu:
-        got = sm(_kernel)(packed, rank)
+        got = sm(_kernel, return_expert_ids=return_expert_ids)(packed, rank)
     else:
         with pltpu.force_tpu_interpret_mode(pltpu.InterpretParams()):
-            got = sm(_kernel)(packed, rank)
-    for name, w, g in zip(NAMES, want, got):
+            got = sm(_kernel, return_expert_ids=return_expert_ids)(packed, rank)
+    names = (*NAMES, "expert_ids") if return_expert_ids else NAMES
+    for name, w, g in zip(names, want, got, strict=True):
         w, g = np.asarray(w), np.asarray(g)
         assert w.shape == g.shape, (name, w.shape, g.shape)
         for d in range(ep):
@@ -388,7 +407,35 @@ def test_route_plan_matches_the_xla_tables(ep, g_local, t_local, topk, routing):
     _run(ep, g_local, t_local, topk, routing, seed=7)
 
 
+@pytest.mark.multichip
+@pytest.mark.timeout(CASE_TIMEOUT_S)
+@pytest.mark.parametrize(
+    "ep,g_local,t_local,topk",
+    [
+        # 160 pairs take two lane rows and 10 pairs take one. Neither fills
+        # its rows, so both cases check that the padding is dropped.
+        pytest.param(8, 24, 16, 10, id="ep8_g24_t16"),
+        pytest.param(8, 24, 1, 10, id="ep8_g24_t1"),
+    ],
+)
+def test_route_plan_also_returns_every_shards_expert_ids(ep, g_local, t_local, topk):
+    """With return_expert_ids, the kernel also returns every shard's expert
+    ids, and its routing tables still match the XLA path's."""
+    # The kernel copies the ids without looking at their values, so one
+    # routing is enough.
+    _run(ep, g_local, t_local, topk, "skewed", seed=7, return_expert_ids=True)
+
+
 if __name__ == "__main__":
-    # The child process of _run_in_cpu_child: ep g_local t_local topk routing seed.
-    ep, g_local, t_local, topk, routing, seed = sys.argv[1:]
-    _run(int(ep), int(g_local), int(t_local), int(topk), routing, int(seed))
+    # The child process of _run_in_cpu_child:
+    # ep g_local t_local topk routing seed return_expert_ids.
+    ep, g_local, t_local, topk, routing, seed, return_expert_ids = sys.argv[1:]
+    _run(
+        int(ep),
+        int(g_local),
+        int(t_local),
+        int(topk),
+        routing,
+        int(seed),
+        bool(int(return_expert_ids)),
+    )

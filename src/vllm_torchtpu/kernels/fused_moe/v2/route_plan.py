@@ -75,6 +75,9 @@ WORD_BITS = 32
 # DMA semaphore slots.
 _SEM_SEND, _SEM_RECV, _SEM_OWN, _SEM_ZERO, _SEM_PAIRS, _SEM_STAGE, _SEM_OUT = range(7)
 _N_SEMS = 7
+# The expert-id copy's slot. The kernel allocates it only with
+# return_expert_ids.
+_SEM_IDS = _N_SEMS
 
 
 class RoutePlan(NamedTuple):
@@ -186,7 +189,17 @@ def _exact_dot_nt(lhs, rhs):
 
 
 def _build_route_plan(
-    *, ep, e_total, t_local, topk, block, tile_m, shard_stride, layout, quantized
+    *,
+    ep,
+    e_total,
+    t_local,
+    topk,
+    block,
+    tile_m,
+    shard_stride,
+    layout,
+    quantized,
+    return_expert_ids=False,
 ):
     G = e_total // ep
     TK = t_local * topk
@@ -240,16 +253,14 @@ def _build_route_plan(
         mir_ref,
         tg_hbm,
         sc_hbm,
-        gbuf,
-        stage,
-        zbuf,
-        pairs_sm,
-        stage_sm,
-        tg_sm,
-        sc_sm,
-        cnt_sm,
-        sems,
+        *ids_and_scratch,
     ):
+        # Pallas passes the outputs before the scratch buffers. The ids
+        # output is the last output, so it is the first entry of
+        # `ids_and_scratch`.
+        refs = iter(ids_and_scratch)
+        ids_hbm = next(refs) if return_expert_ids else None
+        gbuf, stage, zbuf, pairs_sm, stage_sm, tg_sm, sc_sm, cnt_sm, sems = refs
         del tg_zero_hbm, sc_zero_hbm  # aliased by tg_hbm, sc_hbm
         me = rank_ref[0]
         first = me * G
@@ -291,6 +302,15 @@ def _build_route_plan(
         for c in sends:
             c.wait_send()
         own.wait()
+        # The expert ids are the pairs section of the gathered payload. They
+        # are copied to HBM while the kernel builds the tables, which only
+        # read gbuf from here on.
+        ids_copy = None
+        if ids_hbm is not None:
+            ids_copy = pltpu.make_async_copy(
+                gbuf.at[:, pl.ds(0, TKp)], ids_hbm, sems.at[_SEM_IDS]
+            )
+            ids_copy.start()
 
         # The pairs (and row scales) go to SMEM for the scalar placement while
         # the vector unit builds the tables.
@@ -500,6 +520,8 @@ def _build_route_plan(
 
         lax.fori_loop(0, n_chunks, start, jnp.int32(0))
         lax.fori_loop(0, n_chunks, wait, jnp.int32(0))
+        if ids_copy is not None:
+            ids_copy.wait()
 
     vmem = pl.BlockSpec(memory_space=pltpu.MemorySpace.VMEM)
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
@@ -514,13 +536,14 @@ def _build_route_plan(
         jax.ShapeDtypeStruct((TK, 1), i32),
         jax.ShapeDtypeStruct((tg_out_rows, LANES), i32),
         jax.ShapeDtypeStruct((sc_rows, LANES), i32),
+        *((jax.ShapeDtypeStruct((ep, TKp), i32),) if return_expert_ids else ()),
     )
     call = pl.pallas_call(
         kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             in_specs=[vmem, hbm, hbm],
-            out_specs=[vmem] * 11 + [hbm, hbm],
+            out_specs=[vmem] * 11 + [hbm, hbm] + ([hbm] if return_expert_ids else []),
             scratch_shapes=(
                 pltpu.VMEM((ep, width_g), i32),
                 pltpu.VMEM((st_rows, LANES), i32),
@@ -530,7 +553,7 @@ def _build_route_plan(
                 pltpu.SMEM((tg_rows, LANES), i32),
                 pltpu.SMEM((sc_rows, LANES), i32),
                 pltpu.SMEM((g8,), i32),
-                pltpu.SemaphoreType.DMA((_N_SEMS,)),
+                pltpu.SemaphoreType.DMA((_N_SEMS + int(return_expert_ids),)),
             ),
             grid=(),
         ),
@@ -550,7 +573,11 @@ def _build_route_plan(
     tokp[:TK] = np.arange(TK) // topk
 
     def fn(payload, rank):
-        """payload [width] i32 (this shard's), rank [1, 1] i32 -> RoutePlan."""
+        """payload [width] i32 (this shard's), rank [1, 1] i32 -> (RoutePlan, ids).
+
+        ids holds the pairs section of every shard's payload, one row per
+        shard. It is None unless `return_expert_ids` is set.
+        """
         if payload.dtype != jnp.int32 or tuple(payload.shape) != (width,):
             raise ValueError(
                 f"payload must be int32[{width}], "
@@ -564,8 +591,8 @@ def _build_route_plan(
             jnp.zeros((tg_out_rows, LANES), i32),
             jnp.zeros((sc_rows, LANES), i32),
         )
-        rs, al, co, pd, tr, er, sb, visit, counts, pos, mir, tg, sc = outs
-        return RoutePlan(
+        rs, al, co, pd, tr, er, sb, visit, counts, pos, mir, tg, sc, *ids_out = outs
+        plan = RoutePlan(
             kernel_tables=(rs, al, co, pd, tr),
             token_gather=tg.reshape(-1),
             expert_rows=er.reshape(G),
@@ -576,6 +603,7 @@ def _build_route_plan(
             pos=pos.reshape(t_local, topk),
             mirror_pos=mir.reshape(t_local, topk),
         )
+        return plan, (ids_out[0][:, :TK] if return_expert_ids else None)
 
     return fn
 

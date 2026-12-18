@@ -189,17 +189,20 @@ def test_fused_output_is_reduced_under_torch_compile(
 
 
 @pytest.mark.parametrize(
-    ("armed_attr", "expected"),
+    ("armed_attr", "in_route", "captured"),
     [
-        (None, True),
-        (FUSED_MOE_EP_OP_ATTR, False),
-        (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False),
-        (moe_tp_decode._OP_ATTR, False),
+        (None, True, True),
+        # The fused EP kernel returns the experts it picked.
+        (FUSED_MOE_EP_OP_ATTR, False, True),
+        (adaptive_moe.FUSED_MOE_EP_OP_ATTR, False, False),
+        (moe_tp_decode._OP_ATTR, False, False),
         # Routing MoE takes the shared router's top-k.
-        (ROUTING_MOE_OP_ATTR, True),
+        (ROUTING_MOE_OP_ATTR, True, True),
     ],
 )
-def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expected):
+def test_who_picks_the_experts_and_whether_capture_sees_them(
+    armed_attr, in_route, captured
+):
     quant_method = SimpleNamespace()
     if armed_attr is not None:
         setattr(quant_method, armed_attr, "op")
@@ -207,7 +210,8 @@ def test_picks_experts_in_route_unless_a_fused_kernel_is_armed(armed_attr, expec
     torch.nn.Module.__init__(runner)
     runner.routed_experts = SimpleNamespace(quant_method=quant_method)
 
-    assert runner.picks_experts_in_route is expected
+    assert runner.picks_experts_in_route is in_route
+    assert runner.captures_routed_experts is captured
 
 
 def test_routing_simulation_keeps_real_logits_for_tpu_methods(monkeypatch):
