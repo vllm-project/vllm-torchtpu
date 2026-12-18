@@ -520,9 +520,13 @@ def prepare_routed_gmm_inputs(
         if packable:
             # Packing (key, token) into one int32 keeps the payload out of the sort
             # and drops the follow-up gather. Equal packed values carry the same
-            # token id, so their order cannot matter.
+            # token id, so their order cannot matter -- nor can the input order,
+            # so the values go in route-slot-major ([topk, tokens], the order the
+            # router's top-k lays them out) rather than relaid out token-major.
             packed = jax.lax.sort(
-                jnp.left_shift(sort_keys, token_bits) | token_indices_flat,
+                (jnp.left_shift(sort_keys, token_bits) | token_indices_flat)
+                .reshape(num_tokens_local, topk)
+                .T.reshape(-1),
                 is_stable=False,
             )
             token_indices_sorted = jnp.bitwise_and(packed, (1 << token_bits) - 1)
