@@ -113,8 +113,19 @@ in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
 completes; the pod runs the CI image, so the step waits for the image build.
 Both steps take the wheels from the build's artifacts. The smoke test is the
 one TPU step of stage 0, kept in this lane so the wheel steps stay one chain.
-It runs only on a build that runs TPU lanes, so `pr+cpu-only` builds still use
-no TPU.
+It checks the wheels ahead of a release, so it runs only where a release is
+checked (`runs_wheel_smoke_test` in `bootstrap.py`):
+
+- on a build of `main` or of a release branch or tag, and in the merge queue
+  of a release branch;
+- on a build that runs the nightly suite (`NIGHTLY=1`, or the `nightly-suite`
+  extra, which the `run-full-ci` label sets), whatever its branch:
+  `release/ci_gate.py` accepts such a build for a release;
+- on a build that promotes the vLLM pin (the `vllm-canary` suite).
+
+No other PR, `/ci run` or merge-queue build runs it, and no build without TPU
+lanes or without this lane does.
+
 vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane

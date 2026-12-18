@@ -475,12 +475,17 @@ class Suite:
     # None follows the build's NIGHTLY.
     heavy_perf: bool | None = None
 
+    @property
+    def lanes(self) -> tuple[str, ...]:
+        """Every lane of the suite, in stage order."""
+        return tuple(lane for stage in self.stages for lane in stage)
+
 
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
 # on build_docker themselves, and so does build_wheels' last step, the smoke
 # test. That step holds a TPU chip, the only one of this stage that does, and
-# runs only when the suite has a lane outside this stage (BUILD_RUNS_TPU). No
-# step of another lane depends on build_wheels.
+# runs only where runs_wheel_smoke_test says (RUN_WHEEL_SMOKE_TEST). No step of
+# another lane depends on build_wheels.
 _CPU_STAGE = ("build", "cpu", "build_wheels")
 _DEFAULT_TPU = ("tests", "integration", "verify")
 _FULL_TPU = ("tests", "integration", "perf", "verify")
@@ -586,6 +591,23 @@ def choose_suite(ctx: BuildContext) -> Suite:
     return SUITES["full"] if ctx.nightly_env or ctx.is_release else SUITES["default"]
 
 
+def runs_wheel_smoke_test(ctx: BuildContext, suite: Suite) -> bool:
+    """Whether the build runs the wheel smoke test (pipeline_build_wheels.yml).
+    .buildkite/README.md states the rule."""
+    lanes = suite.lanes
+    if "build_wheels" not in lanes:
+        return False  # no wheel lane, so no smoke test step
+    if all(lane in _CPU_STAGE for lane in lanes):
+        return False  # no TPU lanes: the build holds no chip
+    if "promote" in lanes:
+        return True  # pipeline_promote.yml waits for it before the vLLM pin moves
+    # release/ci_gate.py takes a nightly-suite build of any branch. A release
+    # branch's merge queue is one (BuildContext.extras).
+    if ctx.nightly_env or suite.nightly:
+        return True
+    return not ctx.is_pr_like and (ctx.branch == "main" or ctx.is_release)
+
+
 def tpu_generations_note(ctx: BuildContext, suite: Suite) -> str | None:
     """Check the build's TPU generation extra; return its annotation, if any.
 
@@ -614,7 +636,7 @@ def tpu_generations_note(ctx: BuildContext, suite: Suite) -> str | None:
             "merge-queue, release or vLLM-canary build"
         )
     files = gens.TPU_GENERATION_FILES
-    lanes = [lane for stage in suite.stages for lane in stage]
+    lanes = suite.lanes
     # Each lane of the build in TPU_GENERATION_FILES, with the generations its
     # file lists.
     in_build = {
@@ -1881,18 +1903,15 @@ def run_bootstrap(
 
     # 5. Diff-aware test selection (its record, read by every stage's upload,
     # is the build's `diff-aware` meta-data), then env exports (NIGHTLY,
-    # HEAVY_PERF, BUILD_RUNS_TPU, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # HEAVY_PERF, RUN_WHEEL_SMOKE_TEST, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
     _diff_aware_selection(ctx, suite, changed_files, env=child_env, repo_root=repo_root)
     if nightly:
         child_env["NIGHTLY"] = "1"
     child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
-    # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
-    # of stage 0 that holds a TPU chip. From the suite that goes up, which a
-    # CI_SUITE override picks whatever ctx.runs_tpu says.
-    runs_tpu_lanes = any(
-        lane not in _CPU_STAGE for stage in suite.stages for lane in stage
+    # Read by the `if` of pipeline_build_wheels.yml's smoke test.
+    child_env["RUN_WHEEL_SMOKE_TEST"] = (
+        "1" if runs_wheel_smoke_test(ctx, suite) else "0"
     )
-    child_env["BUILD_RUNS_TPU"] = "1" if runs_tpu_lanes else "0"
     # upload_stages, here and in a later stage's uploader, reads the generations
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
