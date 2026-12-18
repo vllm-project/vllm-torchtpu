@@ -17,7 +17,7 @@ import pytest
 import torch
 
 from tests.dispatch_test_utils import RecordOps
-from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+from vllm_torchtpu.layers.adapter.multimodal_utils import merge_multimodal_embeddings
 
 
 def _inputs():

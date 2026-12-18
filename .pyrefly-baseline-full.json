@@ -938,16 +938,6 @@
     {
       "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
       "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `build_app`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `ModuleType` has no attribute `_tpu_kernel_reload_patch`"
-    },
-    {
-      "path": "src/vllm_torchtpu/platforms/tpu_platform.py",
-      "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
     },
     {
