@@ -817,3 +817,77 @@ def test_estimate_spec_decode_hbm_reserve():
         )
         == expected_small
     )
+
+
+def test_probabilistic_precompile_warms_heads_without_rerunning_backbone():
+    """Head precompile uses dummy hidden states and constant draft_u rather than
+    re-invoking `_dspark_backbone_forward` (already warmed by super().precompile)
+    or touching the sampling generator."""
+    from vllm_torchtpu.spec_decode.dflash import DFlashProposer
+
+    k, vocab, hidden_size = 4, 16, 64
+    proposer = _make_proposer(
+        {"dspark_noise_token_id": 7, "dspark_block_size": k, **_LAYER_IDS},
+        num_speculative_tokens=k,
+        draft_sample_method="probabilistic",
+    )
+    proposer.speculative_config.draft_model_config.get_hidden_size = lambda: hidden_size
+    proposer.draft_model = object()
+    cache = mock.MagicMock()
+    runner = mock.MagicMock()
+    runner.device = torch.device("cpu")
+    runner.vocab_size = vocab
+    runner._hidden_states_dtype = torch.bfloat16
+    runner._draft_logits_cache = cache
+    proposer.runner = runner
+    proposer._draft_token_paddings = lambda: [8, 16]
+
+    backbone = mock.Mock(side_effect=AssertionError("backbone must not re-run"))
+    greedy_shapes: list[tuple[tuple[int, ...], torch.dtype, tuple[int, ...]]] = []
+    prob_shapes: list[tuple[tuple[int, ...], tuple[int, ...], tuple[int, ...]]] = []
+
+    def fake_greedy(hidden, input_ids, block_size):
+        assert block_size == k
+        greedy_shapes.append(
+            (tuple(hidden.shape), hidden.dtype, tuple(input_ids.shape))
+        )
+        return torch.zeros((hidden.shape[0] // block_size, k), dtype=torch.int64)
+
+    def fake_prob(hidden, input_ids, block_size, temperatures, draft_u):
+        assert block_size == k
+        assert torch.equal(draft_u, torch.full_like(draft_u, 0.5))
+        prob_shapes.append(
+            (tuple(hidden.shape), tuple(temperatures.shape), tuple(draft_u.shape))
+        )
+        n = hidden.shape[0] // block_size
+        return (
+            torch.zeros((n, k), dtype=torch.int64),
+            torch.zeros((n, k, vocab), dtype=torch.bfloat16),
+        )
+
+    proposer._dspark_backbone_forward = backbone
+    proposer._dspark_sample_greedy = fake_greedy
+    proposer._dspark_sample_probabilistic = fake_prob
+
+    with (
+        mock.patch.object(DFlashProposer, "precompile") as super_precompile,
+        mock.patch("vllm_torchtpu.spec_decode.dspark.set_vllm_model_wrapper_context"),
+        mock.patch("vllm_torchtpu.spec_decode.dspark.synchronize_tensors") as sync_mock,
+    ):
+        proposer.precompile()
+
+    super_precompile.assert_called_once_with()
+    backbone.assert_not_called()
+    runner._get_sampling_generator.assert_not_called()
+    assert greedy_shapes == [
+        ((8, hidden_size), torch.bfloat16, (8,)),
+        ((16, hidden_size), torch.bfloat16, (16,)),
+    ]
+    assert prob_shapes == [
+        ((8, hidden_size), (2, 1), (2, k, vocab)),
+        ((16, hidden_size), (4, 1), (4, k, vocab)),
+    ]
+    assert sync_mock.call_count == 4
+    assert all(call.kwargs == {"wait": True} for call in sync_mock.call_args_list)
+    assert cache.precompile_write.call_count == 2
+    cache.clear.assert_called_once_with()

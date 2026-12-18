@@ -426,48 +426,46 @@ class DSparkProposer(DFlashProposer):
         assert cache is not None
         block_size = self.block_size
         k = self.speculative_config.num_speculative_tokens
-        with runner._precompile_timed("dspark probabilistic heads"):
+        draft_hidden_size = self.speculative_config.draft_model_config.get_hidden_size()
+        # `_dspark_backbone_forward` is already warmed and synced by
+        # `super().precompile()`. Warm both rank-local heads directly on dummy
+        # hidden states so head precompile emits no cross-DP collectives and
+        # uses constant uniform inputs like `_precompile_rejection_sampler`.
+        with (
+            runner._precompile_timed("dspark probabilistic heads"),
+            set_vllm_model_wrapper_context(
+                mesh=runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
             for num_tokens in self._draft_token_paddings():
                 padded_num_reqs = num_tokens // block_size
-                input_ids, positions, query_start_loc, per_layer_attn_metadata = (
-                    self._prepare_dummy_draft_forward(
-                        num_tokens, use_max_model_len=True
-                    )
+                dummy_hidden = torch.zeros(
+                    (num_tokens, draft_hidden_size),
+                    dtype=runner._hidden_states_dtype,
+                    device=runner.device,
+                )
+                input_ids = torch.zeros(
+                    (num_tokens,), dtype=torch.int32, device=runner.device
                 )
                 temperatures = torch.ones(
                     (padded_num_reqs, 1),
                     dtype=runner._hidden_states_dtype,
                     device=runner.device,
                 )
-                draft_u = torch.rand(
+                draft_u = torch.full(
                     (padded_num_reqs, k, runner.vocab_size),
+                    0.5,
                     dtype=torch.float32,
                     device=runner.device,
-                    generator=runner._get_sampling_generator(),
                 )
-                with (
-                    set_forward_context(
-                        per_layer_attn_metadata,
-                        self.vllm_config,
-                        num_tokens=num_tokens,
-                        num_tokens_across_dp=runner._dp_num_tokens_across_dp(
-                            num_tokens
-                        ),
-                    ),
-                    set_vllm_model_wrapper_context(
-                        mesh=runner.mesh, vllm_config=self.vllm_config
-                    ),
-                ):
-                    token_padding.mark_stage_padding(query_start_loc, num_tokens)
-                    hidden = self._dspark_backbone_forward(input_ids, positions)
-                    greedy_tokens = self._dspark_sample_greedy(
-                        hidden, input_ids, block_size
-                    )
-                    prob_tokens, draft_logits = self._dspark_sample_probabilistic(
-                        hidden, input_ids, block_size, temperatures, draft_u
-                    )
-                    synchronize_tensors(
-                        (greedy_tokens, prob_tokens, draft_logits), wait=True
-                    )
+                greedy_tokens = self._dspark_sample_greedy(
+                    dummy_hidden, input_ids, block_size
+                )
+                synchronize_tensors(greedy_tokens, wait=True)
+                prob_tokens, draft_logits = self._dspark_sample_probabilistic(
+                    dummy_hidden, input_ids, block_size, temperatures, draft_u
+                )
+                synchronize_tensors((prob_tokens, draft_logits), wait=True)
                 cache.precompile_write(draft_logits)
+                logger.info("  -- num_tokens: %d", num_tokens)
         cache.clear()
