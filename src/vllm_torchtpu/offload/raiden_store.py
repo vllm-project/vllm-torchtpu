@@ -1601,6 +1601,7 @@ class RaidenOffloadingManager(OffloadingManager):
         counts = self._demote_counts
         counts["room_calls"] += 1
         evicted = 0
+        deferred: list[OffloadKey] = []
         while deficit > 0 and queue:
             batch = []
             while queue and len(batch) < deficit:
@@ -1616,14 +1617,14 @@ class RaidenOffloadingManager(OffloadingManager):
             self._store.evict(self._expand_keys(batch))
             gone = [key for key in batch if not self.holds(key)]
             kept = [key for key in batch if key not in gone]
-            # A pinned key (a load in flight) stays demoted.
-            for key in kept:
-                queue[key] = None
+            # A pinned key (a load in flight) stays demoted, deferred until
+            # after this pass so unpinned demoted keys behind it can still go.
+            deferred.extend(kept)
             counts["requeued"] += len(kept)
             evicted += len(gone)
             deficit -= len(gone)
-            if not gone:
-                break
+        for key in deferred:
+            queue[key] = None
         counts["evicted"] += evicted
         return evicted
 

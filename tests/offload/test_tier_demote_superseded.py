@@ -261,6 +261,23 @@ def test_a_pinned_demoted_key_is_requeued():
     assert stats["requeued"] == 1 and stats["queued"] == 1
 
 
+def test_pinned_head_demoted_key_does_not_block_later_unpinned_demoted_key():
+    store = _EvictableFakeStore()
+    manager = _manager(store, num_blocks=3)
+    manager.set_demote(True)
+    old = [_key(1, GDN_A), _key(2, GDN_A), _key(3, GDN_A)]
+    _store_keys(manager, store, 1, old)
+    # Demote pinned head first, then unpinned second; old[2] stays live.
+    manager.demote([old[0], old[1]])
+    store.entries[_sub(old[0])].pin_count = 1
+    manager.submit_store_job(2, [_key(4, GDN_A)], [9])
+    assert manager.holds(old[0])
+    assert not manager.holds(old[1])
+    assert manager.holds(old[2])
+    stats = manager.demote_stats()
+    assert stats["evicted"] == 1 and stats["requeued"] == 1 and stats["queued"] == 1
+
+
 def test_tier_routes_demotion_by_class_and_sums_counters():
     tier, stores = _evictable_tier()
     tier.set_demote(True)
