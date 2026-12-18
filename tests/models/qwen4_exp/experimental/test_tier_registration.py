@@ -28,7 +28,7 @@ from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
 import vllm_torchtpu.models.qwen4_exp.experimental as pkg
 from tests.models.test_model_directories import _check_import_free
-from vllm_torchtpu import model_features, models
+from vllm_torchtpu import model_features, models, patch_registry
 from vllm_torchtpu.gdn_pool_layout import POOLED_GDN_ARCHITECTURES
 from vllm_torchtpu.models.qwen4_exp.experimental import plan
 from vllm_torchtpu.models.qwen4_exp.experimental.profiles import (
@@ -49,6 +49,7 @@ def test_register_adds_only_the_tiers_names():
         mock.patch.dict(MODELS_CONFIG_MAP),
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
+        mock.patch.object(patch_registry, "PATCHES", patch_registry.PATCHES),
     ):
         hooks_before = dict(MODELS_CONFIG_MAP)
         adapters_before = set(model_adapters._FACTORIES)
@@ -111,6 +112,7 @@ def _registries():
         mock.patch.dict(MODELS_CONFIG_MAP),
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
+        mock.patch.object(patch_registry, "PATCHES", patch_registry.PATCHES),
     ):
         register_models()
         pkg.register()

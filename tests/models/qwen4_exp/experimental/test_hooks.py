@@ -132,19 +132,26 @@ _INSTALL = (
 
 
 @pytest.fixture
-def tier_patch_registry():
-    """A fresh `patch_registry` whose manifest is the tier's real entry only."""
-    import sys
+def tier_patch_registry(monkeypatch):
+    """`patch_registry` whose manifest is only the entry the tier's register()
+    adds."""
+    from vllm.model_executor.models import ModelRegistry
+    from vllm.model_executor.models.config import MODELS_CONFIG_MAP
 
-    from tests.platforms.test_patch_registry import _load_registry
+    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu.runner import model_adapters
 
-    registry = _load_registry()
-    registry.PATCHES = tuple(
-        p for p in registry.PATCHES if p.target == _BLOCK_TABLE_PATCH
-    )
-    assert len(registry.PATCHES) == 1
-    yield registry
-    sys.modules.pop(registry.__name__, None)
+    monkeypatch.setattr(patch_registry, "PATCHES", ())
+    monkeypatch.setattr(patch_registry, "_applied", set())
+    with (
+        mock.patch.object(ModelRegistry, "register_model"),
+        mock.patch.dict(MODELS_CONFIG_MAP),
+        mock.patch.dict(model_adapters._FACTORIES),
+        mock.patch.dict(model_adapters._SETUPS),
+    ):
+        pkg.register()
+    assert [p.target for p in patch_registry.PATCHES] == [_BLOCK_TABLE_PATCH]
+    return patch_registry
 
 
 def test_patch_registry_installs_the_block_table_version_for_a_served_config(
