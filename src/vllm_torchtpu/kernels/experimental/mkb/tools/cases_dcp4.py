@@ -763,7 +763,8 @@ PAIRS = (("served_heads_nopair_a2a", "fused4_idx", True), ("served_core_nopair_a
 #     --case vllm_torchtpu.kernels.experimental.mkb.tools.cases_dcp4:mkb_attn_dcp4 --tokens 96,128,192,256,288
 # MKB_DCP4_UPTO=<stage> (dcp4_layer.STAGES) builds the layer up to that stage (per-stage AOT).
 MKB_ATTN_ENV = {"TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS": "256", "TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT": "1",
-                "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": "65536", "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES": None}
+                "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": "65536", "TPU_MINIMAX_M3_INDEX_HEADS_FOLDED_SCALES": None,
+                "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS": "qkv_proj@97-512;o_proj@97-512"}
 H_MODEL = 6144
 
 

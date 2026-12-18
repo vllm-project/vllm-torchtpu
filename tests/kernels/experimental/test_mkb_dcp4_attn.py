@@ -32,7 +32,8 @@ from vllm_torchtpu.kernels.experimental.mkb.tools import served_env  # noqa: E40
 F32, BF16, I32, U8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint8
 D, HL, G, DCP, TOPK, H, NQ = 128, 8, 2, 4, 16, 6144, 1536
 S0 = {"TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS": "256", "TPU_MINIMAX_M3_FP4_SCORE_GLUE_OPT": "1",
-      "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": "65536", K.A2A_ENV: "512"}
+      "TPU_MINIMAX_M3_DCP_SMALL_AG_MAX_BYTES": "65536", K.A2A_ENV: "512",
+      "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS": "qkv_proj@97-512;o_proj@97-512"}
 BUCKETS = (96, 128, 192, 256, 288)
 
 
