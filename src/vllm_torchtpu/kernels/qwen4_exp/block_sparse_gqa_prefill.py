@@ -1848,7 +1848,7 @@ def _block_sparse_gqa_prefill(
     # VLLM_TPU_QSA_PREFILL_VPU: the per-segment bits need one 128-key
     # selection word per lane row (ratio 4); BF16 operands need BF16 queries.
     vpu = vpu_features() if ratio * 32 == 128 and bf16_io else ()
-    if (
+    if False and (
         bound_stab
         and key_norm_bound is not None
         and vpu
