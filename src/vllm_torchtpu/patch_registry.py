@@ -122,6 +122,14 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # Raiden contiguous_alloc_scan_factor: hand out a bound pool's fresh
+    # blocks as consecutive runs (contiguous_alloc.oldest_runs). Changes only
+    # the pools the scheduler binds with contiguous_alloc.install (off by
+    # default).
+    # TODO(https://github.com/vllm-project/vllm/issues/71729): Remove once the
+    # pinned vLLM has a BlockPool allocation-order hook (which free blocks
+    # get_new_blocks hands out); pass contiguous_alloc.oldest_runs through it.
+    Patch("vllm_torchtpu.offload.contiguous_alloc:patch_block_pool", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
