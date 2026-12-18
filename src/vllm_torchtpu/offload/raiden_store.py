@@ -1965,12 +1965,19 @@ def resolve_attention_geometry(
         )
 
     if len(groups) == 1:
+        leaves = iter_leaf_specs(groups[0])
         spec0 = group_representative_spec(groups[0])
-        assert is_full_attention_entry(groups[0]) and isinstance(
-            spec0, AttentionSpec
+        assert (
+            is_full_attention_entry(groups[0])
+            and isinstance(spec0, AttentionSpec)
+            and all(
+                isinstance(leaf, AttentionSpec)
+                and _attention_geometry_key(leaf) == _attention_geometry_key(spec0)
+                for leaf in leaves
+            )
         ), (
-            "TPURaidenOffloadingConnector: single-group models must be full-attention; "
-            f"got {type(spec0).__name__}"
+            "TPURaidenOffloadingConnector: single-group models must be uniform "
+            f"full-attention; got {type(spec0).__name__}"
         )
     else:
         # In hybrid models, group 0 may be a Mamba layer; filter for attention groups.

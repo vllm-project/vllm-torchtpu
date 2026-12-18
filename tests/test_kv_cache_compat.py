@@ -13,6 +13,7 @@
 # limitations under the License.
 from types import SimpleNamespace
 
+import pytest
 import torch
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import (
@@ -118,7 +119,7 @@ def test_normalizer_and_pooling_cap_preserve_policy():
     assert cap is not None and cap > 0
 
 
-def test_group_page_sizes_and_raiden_helpers():
+def test_group_page_sizes_and_raiden_helpers(monkeypatch):
     fa = kcc.make_full_attention_entry(
         block_size=16, num_kv_heads=4, head_size=128, dtype=torch.bfloat16
     )
@@ -162,12 +163,20 @@ def test_group_page_sizes_and_raiden_helpers():
         kv_cache_tensors=[],
         kv_cache_groups=[grp_mla, grp_swa_mla],
     )
+    monkeypatch.setattr(raiden_store, "_all_ranks_leaf_kv_cache_specs", None)
     leaves = raiden_store.record_all_ranks_leaf_kv_cache_specs([cfg_multi])
     assert len(leaves) == 2
     assert raiden_store.has_multi_shapes_kv_caches() is True
 
 
 def test_runner_slot_mamba_dual_api():
+    # Populate vLLM's built-in KV cache specs before registering the custom
+    # RunnerSlotMambaSpec so the registry does not miss built-ins.
+    kcc.get_manager_cls(
+        kcc.make_full_attention_entry(
+            block_size=16, num_kv_heads=2, head_size=64, dtype=torch.bfloat16
+        )
+    )
     register_runner_slot_mamba_spec()
     mamba_spec = MambaSpec(
         shapes=((4, 16), (4, 16, 16)),
@@ -194,3 +203,11 @@ def test_runner_slot_mamba_dual_api():
     assert kcc.group_max_num_blocks_per_req(grp_rs, dummy_vcfg, 128) == 1
     cfg_rs = KVCacheConfig(num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[grp_rs])
     check_runner_slot_groups(cfg_rs, runner_owns_slots=True)
+    with pytest.raises(RuntimeError):
+        check_runner_slot_groups(cfg_rs, runner_owns_slots=False)
+
+    grp_plain = kcc.make_kv_cache_group(["g0"], entry)
+    cfg_plain = KVCacheConfig(
+        num_blocks=8, kv_cache_tensors=[], kv_cache_groups=[grp_plain]
+    )
+    check_runner_slot_groups(cfg_plain, runner_owns_slots=False)

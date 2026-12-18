@@ -323,6 +323,15 @@ def test_decision_from_the_recorded_specs(layout):
     )
 
 
+def test_resolve_kernel_geometry_rejects_heterogeneous_single_group():
+    """Single-group mixed MLA + drafter K/V (deepseek_v3_eagle) must still be
+    rejected on the single-shape path rather than silently adopting one leaf."""
+    cfg = _LAYOUTS["deepseek_v3_eagle"]
+    raiden_store.record_all_ranks_leaf_kv_cache_specs([cfg])
+    with pytest.raises(AssertionError, match="uniform full-attention"):
+        raiden_store.resolve_kernel_geometry(SimpleNamespace(), cfg)
+
+
 @pytest.mark.parametrize("layout", _MULTI_SHAPES_LAYOUTS)
 def test_geometry_on_worker_and_flattened_scheduler_config(layout):
     worker = _LAYOUTS[layout]

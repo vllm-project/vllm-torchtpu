@@ -309,8 +309,15 @@ def _smem_runner(dcp_size=8, kernel_page_size=384, most_model_len=65536):
     [(1, 384, 47, 2731, 171), (8, 384, 64, 342, 22), (8, 16, 15, 8208, 528)],
 )
 @pytest.mark.parametrize("uniform_group", [False, True])
+@pytest.mark.parametrize("kernel_sized_builder", [False, True])
 def test_smem_caps_match_metadata_and_schedule_geometry(
-    dcp_size, kernel_page_size, expected_cap, expected_pages, most_pages, uniform_group
+    dcp_size,
+    kernel_page_size,
+    expected_cap,
+    expected_pages,
+    most_pages,
+    uniform_group,
+    kernel_sized_builder,
 ):
     runner = _smem_runner(dcp_size, kernel_page_size)
     if uniform_group:
@@ -325,8 +332,11 @@ def test_smem_caps_match_metadata_and_schedule_geometry(
     assert runner._attention_capacity == {}
     assert runner._decode_device_cache_key is None
 
+    builder_spec = runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec
+    if kernel_sized_builder and not uniform_group:
+        builder_spec = builder_spec.copy_with_new_block_size(kernel_page_size)
     builder = AttentionMetadataBuilder(
-        runner.kv_cache_config.kv_cache_groups[0].kv_cache_spec,
+        builder_spec,
         ["attn.0"],
         runner.vllm_config,
         torch.device("cpu"),

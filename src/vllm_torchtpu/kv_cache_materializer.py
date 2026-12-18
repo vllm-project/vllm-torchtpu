@@ -36,6 +36,7 @@ from vllm_torchtpu.kv_cache_compat import (
     is_full_attention_entry,
     is_mamba_entry,
     is_uniform_type_spec,
+    iter_leaf_specs,
 )
 
 _FP8_DTYPES = (torch.float8_e4m3fn, torch.float8_e5m2)
@@ -514,22 +515,15 @@ def materialize_shared_attention_cache(
 def _can_allocate_attention_cache_directly(
     kv_cache_config: KVCacheConfig,
 ) -> bool:
-    return all(
-        isinstance(group_representative_spec(group), AttentionSpec)
-        and not is_uniform_type_spec(group_spec_for_builder(group))
-        for group in kv_cache_config.kv_cache_groups
-    )
-
-
-def _select_representative_kv_cache_spec(kv_cache_spec: KVCacheSpec) -> KVCacheSpec:
-    if is_uniform_type_spec(kv_cache_spec):
-        specs = kv_cache_spec.kv_cache_specs
-        if not specs:
-            raise ValueError(
-                "UniformTypeKVCacheSpecs must contain at least one KV cache spec"
-            )
-        return next(iter(specs.values()))
-    return kv_cache_spec
+    for group in kv_cache_config.kv_cache_groups:
+        rep = group_representative_spec(group)
+        if not isinstance(rep, AttentionSpec):
+            return False
+        if is_uniform_type_spec(group_spec_for_builder(group)):
+            return False
+        if any(leaf != rep for leaf in iter_leaf_specs(group)):
+            return False
+    return True
 
 
 def build_kernel_block_size_by_group_id(

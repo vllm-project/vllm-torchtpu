@@ -15,7 +15,8 @@
 # Trimmed copy of vllm/v1/worker/gpu_model_runner.py from vLLM v0.33.0. It keeps
 # only the GPUModelRunner methods TPUModelRunner (or vLLM's WorkerBase, by name)
 # reaches. __init__, _update_states and get_model drop the GPU-only drafter,
-# sampler, CUDA graph and n-gram GPU code; other bodies are unchanged. See
+# sampler, CUDA graph and n-gram GPU code, and may_reinitialize_input_batch
+# routes through kv_cache_compat; other bodies are unchanged. See
 # vllm_torchtpu/runner/vllm_v1/__init__.py.
 
 

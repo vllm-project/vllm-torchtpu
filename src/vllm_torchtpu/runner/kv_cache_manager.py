@@ -1369,31 +1369,32 @@ class KVCacheManager:
         allocating millions of idle Mamba state tensors even though prefix
         caching is off and each active request needs only one recurrent slot.
         """
-        mamba_specs: dict[str, MambaSpec] = {}
+        mamba_entries: dict[str, KVCacheLayerEntry] = {}
+        unpadded_page_sizes: list[int] = []
         for layer_name, module in layers.items():
             if isinstance(module, MambaBase):
-                spec = module.get_kv_cache_spec(self.runner.vllm_config)
-                if isinstance(spec, MambaSpec):
-                    mamba_specs[layer_name] = spec
-        if not mamba_specs:
+                entry = get_layer_kv_cache_entry(module, self.runner.vllm_config)
+                if entry is not None:
+                    spec = unwrap_layer_spec(entry)
+                    if isinstance(spec, MambaSpec):
+                        mamba_entries[layer_name] = entry
+                        unpadded_page_sizes.append(int(spec.real_page_size_bytes))
+        if not mamba_entries:
             return
         # Pass a copy: `get_kv_cache_groups` mutates the input dict in-place
         # when `disable_hybrid_kv_cache_manager=True`.
         num_mamba_groups = len(
             get_kv_cache_groups(
                 self.runner.vllm_config,
-                cast("dict[str, KVCacheSpec]", dict(mamba_specs)),
+                dict(mamba_entries),
             )
         )
-        unpadded_page_sizes = [
-            int(spec.real_page_size_bytes) for spec in mamba_specs.values()
-        ]
         self._maybe_select_compact_mamba_layout(
             attn_page_size_bytes=0,
             unpadded_mamba_page_size_bytes=max(unpadded_page_sizes),
             num_attn_groups=0,
             num_mamba_groups=num_mamba_groups,
-            group_size=len(mamba_specs),
+            group_size=len(mamba_entries),
             mamba_slot_bytes=sum(unpadded_page_sizes),
         )
 

@@ -57,7 +57,7 @@ Port of vllm-project/tpu-inference#3736.
 
 import dataclasses
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -141,6 +141,15 @@ class RunnerSlotMambaManager(MambaManager):
         dcp_sharded: bool,
         vllm_config: "VllmConfig",
     ) -> int:
+        # On attention-free models every group is Mamba; returning 0 across all
+        # groups causes vLLM's get_max_concurrency_for_kv_cache_config to divide
+        # by zero. Keep the stock per-request block count there, matching
+        # RunnerSlotMambaSpec.max_memory_usage_bytes.
+        model_config = vllm_config.model_config
+        if model_config is not None and model_config.is_attention_free is True:
+            return cast(Any, super()).max_allocated_blocks_per_request(
+                config, block_size, dcp_sharded, vllm_config
+            )
         # A request holds no blocks of this group, so startup memory checks and
         # max-concurrency estimates must not charge blocks for it.
         return 0
