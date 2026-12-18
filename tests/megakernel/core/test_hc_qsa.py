@@ -34,6 +34,7 @@ from tests.megakernel.core.megakernel_fakes import (
 )
 from vllm_torchtpu.megakernel.core import kernel, planner, vmem
 from vllm_torchtpu.megakernel.core.collectives import HIER_AR2D, HIER_EXACT_WIDTH
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.modules.hc import (
     RESIDUAL_OUT,
@@ -54,7 +55,13 @@ from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
     reference_rows,
 )
 from vllm_torchtpu.megakernel.core.ops import BF16, F32, FP8, I32, round_bf16
-from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, Module, ScratchReq
+from vllm_torchtpu.megakernel.core.spec import (
+    LayerType,
+    ModelSpec,
+    Module,
+    ScratchReq,
+    SwitchSlot,
+)
 
 
 def test_hc_reference_math_identities_and_sublayer_composition():
@@ -415,3 +422,80 @@ def test_qsa_attend_row_matches_reference_rows_in_pallas(fold: bool):
     assert float(jnp.max(jnp.abs(ref[0]))) > 0.05
     np.testing.assert_array_equal(got[1], 0.0)
     np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():
+    """Sequential communicating HCSublayers must use distinct `ar_slot` values,
+    while mutually exclusive `SwitchSlot` branches or `allreduce=False` may share."""
+    nhc, h, lr = 4, 128, 32
+    g_inner = FakeGeometry(L=2, att_every=2, H=h, NH=8, NKV=8, HD=128, I=1024, IS=1024)
+    g_outer = dataclasses.replace(g_inner, H=nhc * h)
+    ex = ExecSpec(B=4, T=1, R=8, tiles=dataclasses.replace(TINY_TILES, bank=512 << 10))
+
+    class _NamedMixer(FakeMixerModule):
+        def __init__(self, mod_name: str):
+            self.name = mod_name
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[Any]:
+            return [
+                dataclasses.replace(w, name=f"{self.name}_{w.name}")
+                for w in super().weights(g, ex)
+            ]
+
+        def states(self, g: Any, ex: ExecSpec) -> list[Any]:
+            return [
+                dataclasses.replace(s, name=f"{self.name}_{s.name}")
+                for s in super().states(g, ex)
+            ]
+
+        def outputs(self, g: Any, ex: ExecSpec) -> list[Any]:
+            return [
+                dataclasses.replace(o, name=f"{self.name}_{o.name}")
+                for o in super().outputs(g, ex)
+            ]
+
+    def _wrap(mod: Module, **kw: Any) -> HCSublayer:
+        return HCSublayer(mod, inner_geometry=g_inner, nhc=nhc, lowrank=lr, **kw)
+
+    # Sequential communicating wrappers both defaulting to ar_slot=0 -> rejected.
+    ms_dup = ModelSpec(
+        "hc_dup",
+        config=g_outer,
+        layer_type=LayerType(
+            "lt",
+            slots=(_wrap(FakeMixerModule()), _wrap(FakeFFNModule())),
+        ),
+    )
+    with pytest.raises(MegakernelConfigError, match="share ar_slot=0"):
+        planner.plan(ms_dup, ex)
+
+    # Distinct ar_slot across sequential slots + shared ar_slot across mutually
+    # exclusive SwitchSlot branches -> accepted.
+    sw = SwitchSlot(
+        name="mix_sw",
+        branches=(
+            _wrap(_NamedMixer("m0"), ar_slot=0),
+            _wrap(_NamedMixer("m1"), ar_slot=0),
+        ),
+        branch_counts=(1, 1),
+    )
+    ms_ok = ModelSpec(
+        "hc_ok",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(sw, _wrap(FakeFFNModule(), ar_slot=1))),
+    )
+    assert planner.plan(ms_ok, ex) is not None
+
+    # Non-communicating wrapper sharing ar_slot=0 with a communicating one -> accepted.
+    ms_nocomm = ModelSpec(
+        "hc_nocomm",
+        config=g_outer,
+        layer_type=LayerType(
+            "lt",
+            slots=(
+                _wrap(FakeMixerModule(), allreduce=False, ar_slot=0),
+                _wrap(FakeFFNModule(), allreduce=True, ar_slot=0),
+            ),
+        ),
+    )
+    assert planner.plan(ms_nocomm, ex) is not None

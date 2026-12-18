@@ -45,12 +45,13 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
 from ...module import Module as Block
 from ...ops import BF16, F32, FP8, rmsnorm
 from ...ops import round_bf16 as rnd
 from ...ops import round_up as rup
-from ...spec import ScratchReq, SmallField, StateDecl, WeightDecl
+from ...spec import ScratchReq, SmallField, StateDecl, SwitchSlot, WeightDecl
 from .comm import hc_comm_scratch, hc_drain, hc_ring
 
 RESIDUAL_OUT = "hc_res"
@@ -184,6 +185,25 @@ class HCSublayer(Block):
         return sw
 
     def plan_params(self, g: Any, ex: ExecSpec, plan: Any) -> Any:
+        if self.allreduce:
+            if self.ar_slot not in (0, 1):
+                raise MegakernelConfigError(
+                    f"HCSublayer {self.name!r} ar_slot must be 0 or 1, "
+                    f"got {self.ar_slot}"
+                )
+            seen: dict[int, tuple[int, str]] = {}
+            for slot_i, s in enumerate(plan.model_spec.layer_type.slots):
+                mods = s.active_branches if isinstance(s, SwitchSlot) else (s,)
+                for m in mods:
+                    if isinstance(m, HCSublayer) and m.allreduce:
+                        prev = seen.get(m.ar_slot)
+                        if prev is not None and prev[0] != slot_i:
+                            raise MegakernelConfigError(
+                                f"Sequential communicating HCSublayers {prev[1]!r} "
+                                f"(slot {prev[0]}) and {m.name!r} (slot {slot_i}) "
+                                f"share ar_slot={m.ar_slot}; assign distinct slots."
+                            )
+                        seen[m.ar_slot] = (slot_i, m.name)
         return self.inner.plan_params(self.gi, ex, plan)
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
