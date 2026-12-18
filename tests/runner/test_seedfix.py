@@ -298,6 +298,36 @@ def test_overlay_fb_places_seeded_range_rows_in_stable_slots(monkeypatch):
     assert torch.equal(fb[4], plan.pieces[1][2][1])
     assert torch.equal(fb[5], fb_base[5])
 
+    # Boundary case: chunk start > 0, greedy row excluded, top_k >= vocab_size
+    # normalized to 0 (range row), and slot >= fallback_rows skipped & counted.
+    runner2, sched2 = _make_runner(
+        [
+            ("prefix_u0", None, False),
+            ("greedy_s1", 702, False),
+            ("vocabk_s2", 703, False),
+            ("inrange_u3", None, False),
+        ],
+        vocab=64,
+        k=2,
+        top_k=[0, 0, 64, 20],
+        temps=[0.8, 0.0, 0.8, 0.8],
+    )
+    plan2 = sf.build_plan(runner2, sched2)
+    assert plan2 is not None
+    md2 = NS(draft_lengths_cpu=np.array([1, 2, 1], dtype=np.int32))
+    plan2.chunk = (1, 4, md2, torch.float32)
+
+    before_uncovered = sf._counts["fb_tie_or_uncovered"]
+    fb2_base = torch.rand((2, 64), dtype=torch.float32)
+    fb2 = fb2_base.clone()
+    sf.overlay_fb(runner2, plan2, fb2, fallback_rows=2)
+
+    # Only vocabk_s2 (batch_idx=2) is a range row in [1, 4):
+    # bonus -> slot 0, target[0] -> slot 1, target[1] -> slot 2 (uncovered).
+    assert torch.equal(fb2[0], plan2.pieces[2][0])
+    assert torch.equal(fb2[1], plan2.pieces[2][2][0])
+    assert sf._counts["fb_tie_or_uncovered"] == before_uncovered + 1
+
 
 def test_warm_rows_and_warm_bucket_respect_flag(monkeypatch):
     _install_fake_vp_sampler(monkeypatch, kc=8)
