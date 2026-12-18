@@ -1939,6 +1939,82 @@ class TestTPURunner:
         )
         assert self.runner.mrope_positions.np.dtype == np.int32
 
+    @pytest.mark.parametrize(
+        ("pp_is_last", "runner_type", "expect_tracker"),
+        [
+            (True, "generate", True),
+            (False, "generate", False),
+            (True, "pooling", False),
+        ],
+    )
+    def test_thinking_budget_tracker_init_guard(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        pp_is_last: bool,
+        runner_type: str,
+        expect_tracker: bool,
+    ):
+        """TPUModelRunner.__init__ builds ThinkingBudgetTracker only on the
+        last PP stage of a non-pooling model."""
+        from vllm_torchtpu.runner.thinking_budget_tracker import (
+            ThinkingBudgetTracker,
+        )
+        from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+            InputBatch as GPUInputBatch,
+        )
+
+        self.runner.dtype = torch.bfloat16
+        self.runner.parallel_config = self.runner.vllm_config.parallel_config
+        self.runner.uses_mrope = False
+        self.runner.supports_mm_inputs = False
+        self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
+        self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
+        self.runner.input_batch = SimpleNamespace()
+        self.runner._thinking_budget = None
+        monkeypatch.setattr(self.runner.model_config, "runner_type", runner_type)
+        # Restore the class-level monkeypatch made by __init__ for pooling models.
+        monkeypatch.setattr(
+            GPUInputBatch,
+            "get_pooling_metadata",
+            GPUInputBatch.get_pooling_metadata,
+        )
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
+
+        with (
+            patch.object(GPUModelRunner, "__init__", return_value=None),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner._torch_tpu_wrapper",
+                side_effect=lambda: contextlib.nullcontext(),
+            ),
+            patch("vllm_torchtpu.runner.tpu_runner._validate_libtpu_version"),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner.pp_rank_flags",
+                return_value=(True, pp_is_last),
+            ),
+            patch("vllm_torchtpu.runner.tpu_pooling.install_tpu_pooling_patches"),
+            patch.object(
+                TPUModelRunner, "_create_mesh_for_parallelism", return_value=MagicMock()
+            ),
+        ):
+            TPUModelRunner.__init__(
+                self.runner,
+                self.runner.vllm_config,
+                self.mock_device,
+                profiler_rank=0,
+                profiler_world_size=1,
+            )
+
+        if expect_tracker:
+            assert isinstance(self.runner._thinking_budget, ThinkingBudgetTracker)
+        else:
+            assert self.runner._thinking_budget is None
+
 
 class TestAttentionMetadataBuilder:
     """Direct tests for AttentionMetadataBuilder.build, exercising the

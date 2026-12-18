@@ -1262,15 +1262,16 @@ class TPUModelRunner(GPUModelRunner):
         self._bounded_replay: bounded_replay.BoundedReplayTracker | None = (
             bounded_replay.BoundedReplayTracker()
         )
-        self._thinking_budget = thinking_budget_tracker.ThinkingBudgetTracker(
-            self.vllm_config.reasoning_config,
-            max_num_reqs=self.max_num_reqs,
-            device=self.device,
-            # Synchronous: sample_tokens() runs after the input-staging fence.
-            upload=lambda key, host: self._upload_unless_unchanged(
-                key, host, non_blocking=False
-            ),
-        )
+        if self._pp_is_last and not self.is_pooling_model:
+            self._thinking_budget = thinking_budget_tracker.ThinkingBudgetTracker(
+                self.vllm_config.reasoning_config,
+                max_num_reqs=self.max_num_reqs,
+                device=self.device,
+                # Synchronous: sample_tokens() runs after the input-staging fence.
+                upload=lambda key, host: self._upload_unless_unchanged(
+                    key, host, non_blocking=False
+                ),
+            )
         if self.model_config.enable_trace_replay:
             # _validate_tpu_runner_features rejects a speculative config here.
             self._trace_replay = trace_replay.TraceReplayTracker(
@@ -3282,9 +3283,7 @@ class TPUModelRunner(GPUModelRunner):
         if self._bounded_replay is not None:
             self._bounded_replay.update(scheduler_output)
         if self._thinking_budget is not None:
-            self._thinking_budget.update_states(
-                scheduler_output, self.input_batch.req_id_to_index, self.requests
-            )
+            self._thinking_budget.update_states(scheduler_output, self.requests)
         if self._trace_replay is not None:
             self._trace_replay.update_states(scheduler_output)
         if use_page_local_copy:
@@ -5872,6 +5871,14 @@ class TPUModelRunner(GPUModelRunner):
                 self._settle_prev_async_results()
                 return
 
+    def _settle_in_flight_outputs(self, req_id: str) -> None:
+        """Write the previous step's async results into ``output_token_ids``
+        now if one of them belongs to ``req_id``. The thinking-budget tracker
+        calls it before it rebuilds a request's state from its outputs."""
+        pre = self._pre_async_results
+        if pre is not None and req_id in pre.req_ids:
+            self._settle_prev_async_results()
+
     def _mask_min_tokens(
         self,
         logits: torch.Tensor,
@@ -5938,7 +5945,7 @@ class TPUModelRunner(GPUModelRunner):
         processors: list[chunk_processors.PlainChunkProcessor] = []
         req_ids = self.input_batch.req_ids
         if tb_step is not None:
-            tb_chunk = tb_step.plain_chunk(req_ids, start_idx, end_idx)
+            tb_chunk = tb_step.plain_chunk(start_idx, end_idx)
             if tb_chunk is not None:
                 processors.append(tb_chunk)
         if self._trace_replay:
@@ -6399,14 +6406,11 @@ class TPUModelRunner(GPUModelRunner):
             self._settle_prev_async_results()
         tb_step = None
         if not self.is_pooling_model and state.logits_list and self._thinking_budget:
-            if self._pre_async_results is not None:
-                in_flight = set(self._pre_async_results.req_ids)
-                if self._thinking_budget.needs_output_reseed(
-                    r for r in req_ids if r in in_flight
-                ):
-                    self._settle_prev_async_results()
             tb_step = self._thinking_budget.step_state(
-                req_ids, self.requests, discard_sampled_tokens_req_ids
+                req_ids,
+                self.requests,
+                discard_sampled_tokens_req_ids,
+                self._settle_in_flight_outputs,
             )
         if self.is_pooling_model:
             self._update_num_xla_graphs("pooling_step")
@@ -6433,9 +6437,7 @@ class TPUModelRunner(GPUModelRunner):
                 if md is not None:
                     spec_processors: list[chunk_processors.SpecChunkProcessor] = []
                     if tb_step is not None:
-                        tb_chunk = tb_step.spec_chunk(
-                            self.input_batch.req_ids, cur_start_idx, cur_end_idx
-                        )
+                        tb_chunk = tb_step.spec_chunk(cur_start_idx, cur_end_idx)
                         if tb_chunk is not None:
                             spec_processors.append(tb_chunk)
                     with self._stage_timing.stage("sample"):
