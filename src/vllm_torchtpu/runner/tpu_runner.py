@@ -4875,11 +4875,15 @@ class TPUModelRunner(GPUModelRunner):
                 self._execute_dp_mm_encoder(scheduler_output)
             else:
                 has_encoder_inputs = bool(scheduler_output.scheduled_encoder_inputs)
+                # Flush deferred ops before and after the encoder so its ops
+                # run as their own program instead of fusing with the
+                # surrounding text prep. The host does not read any result
+                # here, so it does not wait for the flushes to finish.
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    synchronize_tensors(wait=False)
                 self._execute_mm_encoder(scheduler_output)
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    synchronize_tensors(wait=False)
 
         step_token_store = (
             self.model_adapter.begin_step() if self.model_adapter is not None else None
