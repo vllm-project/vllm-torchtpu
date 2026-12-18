@@ -595,7 +595,7 @@ class KVCacheManager:
                         # `normalize_kv_cache_specs_for_tpu` like any other
                         # layer. Full attention, as vLLM's sliding-window
                         # manager rejects DCP (the window is applied on read).
-                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                        kv_cache_spec[layer_name] = make_full_attention_entry(
                             block_size=block_size,
                             num_kv_heads=impl.sharded_draft_dcp_kv_heads,
                             head_size=attn_module.head_size,
@@ -624,7 +624,7 @@ class KVCacheManager:
                         # applied by the kernel), as vLLM's sliding-window
                         # manager rejects DCP. Normalization would size the
                         # page for block_size tokens, so it skips the layer.
-                        kv_cache_spec[layer_name] = FullAttentionSpec(
+                        kv_cache_spec[layer_name] = make_full_attention_entry(
                             block_size=block_size,
                             num_kv_heads=attn_module.num_kv_heads,
                             head_size=attn_module.head_size,
