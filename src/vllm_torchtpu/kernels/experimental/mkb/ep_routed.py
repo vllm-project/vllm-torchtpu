@@ -136,6 +136,8 @@ def scope_knobs(spec=None, t=None):
       k   Kernel A: the router weight's VMEM in a scope of the AR1 + norm + router phase (freed before the routed
           experts), not the call-lifetime scratch.
       c<N> the stream's weight chunk rows (a DMA granule: same bits; N % 128, divides H and F).
+          exos mb j-b0dccc0b (12-18): c768 costs ~+20 us/layer at T64/96/128 vs the default chunk; use it only
+          where VMEM forces it (x+a+g+r+p+k with the default chunk and 3 slots fits T128 on TPU).
     "1" / "all" = x+a+g+r+k+p."""
     raw = os.environ.get("MKB_EP_SCOPE", "") if spec is None else spec
     if not isinstance(raw, str):
