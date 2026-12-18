@@ -68,6 +68,10 @@ from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
 
 logger = init_logger(__name__)
 
+# An SP layer's reduce-scattered FFN output, whole or as its row pieces in
+# order (`MiniMaxM3DecoderLayer._ffn_sp`).
+Update = torch.Tensor | tuple[torch.Tensor, ...] | None
+
 
 class _RoutedRows(NamedTuple):
     """An SP step's gathered e4m3 rows and their routing, made before the
@@ -328,8 +332,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         shard: torch.Tensor | None,
-        update: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        update: Update = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, Update]:
         """Sequence-parallel layer: the residual stream stays a token shard.
 
         ``shard`` is this rank's rows of the residual stream (None for the
@@ -348,7 +352,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self,
         norm: GemmaRMSNorm,
         shard: torch.Tensor,
-        update: torch.Tensor | None,
+        update: Update,
         fp8: bool,
         e4m3_out: bool = False,
         route: Callable[[torch.Tensor, torch.Tensor], GatherRoute | None] | None = (
@@ -368,8 +372,14 @@ class MiniMaxM3DecoderLayer(nn.Module):
         TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
         and are unpacked to those words after the gather. ``shard_rows``
         (with ``fp8``) returns the e4m3 rows and scales un-gathered, as
-        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself."""
-        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
+        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself.
+        An update in row pieces (`_ffn_sp`) gets one fused pass per piece,
+        each free to run while the next piece's reduce-scatter lands."""
+        fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and all(
+            map(_fits_sp_norm, (shard, *(update if isinstance(update, tuple) else ())))
+        )
+        if isinstance(update, tuple) and (words or not (fp8 and fused)):
+            update = torch.cat(update)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)
             fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and sp_norm.fits_fp4(*shard.shape)
@@ -395,8 +405,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
-            q, scale = self._add_norm_rows(shard, update, weight)
-            (shard,) = self._add_res(shard, update, weight)
+            if isinstance(update, tuple):
+                outs = [
+                    self._add_norm_quant(s, piece, weight)
+                    for s, piece in zip(shard.chunk(len(update)), update)
+                ]
+                shard, q, scale = (torch.cat(out) for out in zip(*outs))
+            else:
+                q, scale = self._add_norm_rows(shard, update, weight)
+                (shard,) = self._add_res(shard, update, weight)
         else:
             if update is not None:
                 shard = shard + update
@@ -423,8 +440,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         shard: torch.Tensor | None,
-        update: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        update: Update,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, Update]:
         layer_input = None
         o_proj = self.self_attn.o_proj
         if shard is None:
@@ -476,7 +493,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def _ffn_sp(
         self, shard: torch.Tensor, update: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, Update]:
         """(shard + update, reduce-scattered FFN(all-gathered norm of it)).
         With row pieces (`_ffn_pieces`, TPU_MINIMAX_M3_SP_FFN_PIECES) each
         piece of the shard is normed and all-gathered on its own and the FFN
@@ -526,9 +543,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 out = ffn(
                     gathered.rows, route=gathered.route, row_pieces=(tp, pieces)
                 )
-                return shard, torch.cat(
-                    [_reduce_scatter_rows(o) for o in out.chunk(pieces)]
-                )
+                # Left in pieces for the next layer's entry norm.
+                return shard, tuple(_reduce_scatter_rows(o) for o in out.chunk(pieces))
             out = ffn(gathered.rows, route=gathered.route)
             return shard, _reduce_scatter_rows(out)
         if n == 1:
@@ -557,7 +573,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self,
         norm: GemmaRMSNorm,
         shard: torch.Tensor,
-        update: torch.Tensor | None,
+        update: Update,
         fp8: bool,
         e4m3_out: bool,
     ) -> tuple[torch.Tensor, object]:
@@ -568,6 +584,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         n = _ffn_pieces(shard.shape[0], self.tp_size)
         if n == 1:
             return self._norm_gather(norm, shard, update, fp8, e4m3_out)
+        update = _joined(update)
         updates = (None,) * n if update is None else update.chunk(n)
         shards, gathered = [], []
         for piece, piece_update in zip(shard.chunk(n), updates):
@@ -668,6 +685,10 @@ def _rows_slice(
     x: torch.Tensor,
 ) -> torch.Tensor:
     return rows(x)[start : start + length]
+
+
+def _joined(update: Update) -> torch.Tensor | None:
+    return torch.cat(update) if isinstance(update, tuple) else update
 
 
 def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
@@ -902,7 +923,7 @@ class MiniMaxM3Model(nn.Module):
                 )
                 if idx > 0 and idx in self.aux_hidden_state_layers:
                     aux_hidden_states.append(aux_of(layer_input))
-            shard = shard + update
+            shard = shard + _joined(update)
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(aux_of(shard))
             hidden_states = self.norm(shard)

@@ -202,6 +202,33 @@ def test_ffn_pieces_reduce_scatter_through_sp_rows(tp, monkeypatch, op):
     assert calls.count(op) == 8  # 4 layers x 2 FFN pieces
 
 
+def test_entry_norm_takes_update_pieces(tp, monkeypatch):
+    """A reduce-scattered update in row pieces (a routed MoE layer's
+    TPU_MINIMAX_M3_MOE_RS_PIECES output): one fused pass per piece, the
+    joined update's bits."""
+    base._set_env(monkeypatch, TPU_MINIMAX_M3_SP_FUSED_NORM=True)
+    layer = base._layer(1, 0, tp, fused=True)
+    rows = []
+
+    def counted(shard, update, weight):
+        rows.append(shard.shape[0])
+        return base._fused_norm_op(shard, update, weight)
+
+    layer._add_norm_quant = counted
+    shard = base._randn((512, base.H), ("shard",)).to(torch.bfloat16)
+    update = base._randn((512, base.H), ("update",)).to(torch.bfloat16)
+    norm = layer.input_layernorm
+    want = layer._norm_gather(norm, shard, update, True, True, shard_rows=True)
+    assert rows == []
+    got = layer._norm_gather(
+        norm, shard, tuple(update.chunk(4)), True, True, shard_rows=True
+    )
+    assert rows == [128] * 4
+    torch.testing.assert_close(got[0], want[0], rtol=0, atol=0)
+    assert torch.equal(got[1].q.view(torch.uint8), want[1].q.view(torch.uint8))
+    torch.testing.assert_close(got[1].scale, want[1].scale, rtol=0, atol=0)
+
+
 def test_piece_major_rows():
     x = torch.arange(32)
     got = mm._piece_major_rows(16, 2, 2, x)
