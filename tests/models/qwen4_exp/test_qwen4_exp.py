@@ -581,13 +581,18 @@ def test_config_rejects_ple_or_hybrid_without_the_unified_pool(
         )
 
 
+@pytest.mark.parametrize(
+    "layer_types",
+    [["linear_attention"] * 2, ["full_attention"] * 2],
+    ids=["linear_only", "attention_only"],
+)
 def test_config_accepts_non_hybrid_non_ple_without_the_unified_pool(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, layer_types: list[str]
 ) -> None:
     monkeypatch.setattr(
         "vllm_torchtpu.envs.TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", False, raising=False
     )
-    text_config = _text_config(ple_layer_ids=[], layer_types=["linear_attention"] * 2)
+    text_config = _text_config(ple_layer_ids=[], layer_types=layer_types)
     TPUQwen4ExpConfig.verify_and_update_config(_vllm_config_for_checks(text_config))
 
 
