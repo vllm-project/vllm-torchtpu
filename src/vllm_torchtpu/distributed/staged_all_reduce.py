@@ -49,8 +49,11 @@ class _Armed(NamedTuple):
 
 
 _ARMED: _Armed | None = None
-# Arming runs at most once per process.
+# Arming runs at most once per engine.
 _DONE = False
+# Built ops by mesh device ids: ops registered under one name share a dispatch
+# entry, so a later engine on the same mesh reuses its op.
+_OPS: dict[tuple[int, ...], Any] = {}
 
 
 def _unsupported_world_reason() -> str | None:
@@ -73,6 +76,13 @@ def _unsupported_world_reason() -> str | None:
 
 
 def _build_op(mesh: Any, axis: str, table: np.ndarray) -> Any:
+    ids = tuple(int(d.id) for d in mesh.devices.flat)
+    if ids in _OPS:
+        return _OPS[ids]
+    if _OPS:
+        raise RuntimeError(
+            f"{OP_NAME} is registered for devices {next(iter(_OPS))}, not {ids}"
+        )
     import jax
     import jax.numpy as jnp
     from jax import lax
@@ -104,6 +114,7 @@ def _build_op(mesh: Any, axis: str, table: np.ndarray) -> Any:
     )
     # vLLM traces with a dynamic token dimension; rows in == rows out.
     op.register_fake(lambda x, rank: torch.empty_like(x))
+    _OPS[ids] = op
     return op
 
 
@@ -190,7 +201,8 @@ def prebuild_staged_all_reduce(device: torch.device, hidden_size: int) -> bool:
 
 
 def reset() -> None:
-    """Forget the armed op: the next engine arms its own (its mesh may differ)."""
+    """Forget the armed op, so the next engine arms again (and refuses a mesh
+    other than the one the op was registered for, `_build_op`)."""
     global _ARMED, _DONE
     _ARMED, _DONE = None, False
 
