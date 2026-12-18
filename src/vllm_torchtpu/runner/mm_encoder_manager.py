@@ -636,21 +636,14 @@ class MMEncoderManager(EncoderCudaGraphManager):
         """Execute one item group, temporally chunking videos over max budget."""
         total_tokens = sum(spec.output_tokens for spec in item_specs)
         max_budget = max(self.token_budgets, default=0)
-        if total_tokens > max_budget > 0 and self.host_batches:
-            # A group past the largest budget (a video to chunk) takes the
-            # device path: the layout-free path serves budget graphs only.
-            self.host_batches = False
-            try:
-                return self._execute_group(
-                    _to_device(mm_kwargs, self.device), item_specs
-                )
-            finally:
-                self.host_batches = True
         # When total batch tokens exceed the largest compiled bucket
         # (max_budget), embed_multimodal_chunked temporally splits oversized
         # videos so each call to upstream _execute_local fits in a compiled
         # bucket, avoiding unbucketed eager fallback, XLA recompilation, and
-        # VMEM OOM on long videos.
+        # VMEM OOM on long videos. When `self.host_batches` is active, keep
+        # chunkable CPU video pixels on host so each chunk uses the staged
+        # non-blocking `rows_to_device` upload instead of blocking `_to_device`
+        # on the entire video upfront.
         if total_tokens > max_budget > 0:
             total_patches = sum(spec.input_size for spec in item_specs)
             max_patches = get_video_chunk_patch_size(
@@ -658,13 +651,34 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 default_max_patches=max_budget * total_patches // total_tokens,
             )
             if max_patches > 0:
-                return list(
-                    embed_multimodal_chunked(
-                        lambda **kw: super(MMEncoderManager, self)._execute_local(kw),
-                        mm_kwargs,
-                        max_patches,
+                chunk_kwargs = mm_kwargs
+                if self.host_batches:
+                    pv = chunk_kwargs.get("pixel_values_videos")
+                    if isinstance(pv, list) and len(pv) == 1:
+                        chunk_kwargs = dict(chunk_kwargs)
+                        chunk_kwargs["pixel_values_videos"] = pv[0]
+                if not self.host_batches or isinstance(
+                    chunk_kwargs.get("pixel_values_videos"), torch.Tensor
+                ):
+                    return list(
+                        embed_multimodal_chunked(
+                            lambda **kw: super(MMEncoderManager, self)._execute_local(
+                                kw
+                            ),
+                            chunk_kwargs,
+                            max_patches,
+                        )
                     )
+        if total_tokens > max_budget > 0 and self.host_batches:
+            # A non-chunkable group past the largest budget takes the device
+            # path: the layout-free path serves budget graphs only.
+            self.host_batches = False
+            try:
+                return self._execute_group(
+                    _to_device(mm_kwargs, self.device), item_specs
                 )
+            finally:
+                self.host_batches = True
         if self.layout_free:
             return self._execute_rows(mm_kwargs)
         return super()._execute_local(mm_kwargs)

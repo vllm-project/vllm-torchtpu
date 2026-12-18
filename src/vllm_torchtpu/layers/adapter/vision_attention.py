@@ -43,7 +43,15 @@ from torch_tpu._internal import pallas
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.attention.mm_encoder_attention import MMEncoderAttention
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.kernels.flash_attention.kernel import SegmentIds, flash_attention
+from vllm_torchtpu.kernels.flash_attention.v6e_vision_flash_kernel import (
+    LOG2E as _V6E_LOG2E,
+)
+from vllm_torchtpu.kernels.flash_attention.v6e_vision_flash_kernel import (
+    sparse_segment_flash_attention_v6e,
+    vision_flash_attention_v6e_v2,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -69,6 +77,36 @@ def _vision_flash_core(
     )
 
 
+def _vision_flash_v6e_1024_core(
+    q: jax.Array, k: jax.Array, v: jax.Array, q_seg: jax.Array, kv_seg: jax.Array
+) -> jax.Array:
+    return sparse_segment_flash_attention_v6e(
+        q,
+        k,
+        v,
+        q_seg,
+        kv_seg,
+        sm_scale=1.0,
+        q_prescaled_log2e=True,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        block_q=1024,
+        block_k=1024,
+    )
+
+
+def _vision_flash_v6e_v2_core(
+    q: jax.Array, k: jax.Array, v: jax.Array, cu_seqlens: jax.Array
+) -> jax.Array:
+    return vision_flash_attention_v6e_v2(
+        q,
+        k,
+        v,
+        cu_seqlens,
+        sm_scale=None,
+        vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+    )
+
+
 @CustomOp.register_oot(name="MMEncoderAttention")
 class TpuMMEncoderAttention(MMEncoderAttention):
     """MMEncoderAttention whose TPU path uses the Pallas flash kernel."""
@@ -76,6 +114,8 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     # One shared jax op (sm_scale folded into q -> scale-agnostic), built once,
     # eagerly -- never inside a compiled region.
     _vision_op = None
+    _vision_op_v6e_1024 = None
+    _vision_op_v6e_v2 = None
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -83,6 +123,29 @@ class TpuMMEncoderAttention(MMEncoderAttention):
             op = pallas.jax_op("pallas::vision_flash_attention", _vision_flash_core)
             op.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
             TpuMMEncoderAttention._vision_op = op
+        self._use_v6e_1024 = bool(envs.TPU_V6E_VISION_FLASH_1024)
+        self._use_v6e_v2 = bool(envs.TPU_V6E_VISION_FLASH_V2)
+        if self._use_v6e_1024 and TpuMMEncoderAttention._vision_op_v6e_1024 is None:
+            op1024 = pallas.jax_op(
+                "pallas::vision_flash_v6e_1024", _vision_flash_v6e_1024_core
+            )
+            op1024.register_fake(lambda q, k, v, q_seg, kv_seg: torch.empty_like(q))
+            TpuMMEncoderAttention._vision_op_v6e_1024 = op1024
+            logger.info_once(
+                "Registered TPU v6e 1024x1024 vision flash attention op (vmem=%d MiB).",
+                _VMEM_LIMIT_BYTES // (1024 * 1024),
+            )
+        if self._use_v6e_v2 and TpuMMEncoderAttention._vision_op_v6e_v2 is None:
+            op_v2 = pallas.jax_op(
+                "pallas::vision_flash_v6e_v2", _vision_flash_v6e_v2_core
+            )
+            op_v2.register_fake(lambda q, k, v, cu_seqlens: torch.empty_like(q))
+            TpuMMEncoderAttention._vision_op_v6e_v2 = op_v2
+            logger.info_once(
+                "Registered TPU v6e per-frame vision flash attention v2 op "
+                "(vmem=%d MiB).",
+                _VMEM_LIMIT_BYTES // (1024 * 1024),
+            )
 
     def forward_oot(
         self,
@@ -121,8 +184,78 @@ class TpuMMEncoderAttention(MMEncoderAttention):
     ) -> torch.Tensor:
         """q,k,v: ``[batch, seq, num_heads, head_dim]``; cu_seqlens packs images."""
         bsz, seq_len, num_heads, head_dim = q.shape
-        pad = (-seq_len) % _BLOCK_SIZE  # flash kernel needs seq % 128 == 0
+        if (
+            self._use_v6e_v2
+            and bsz == 1
+            and seq_len >= 2048
+            and num_heads % 2 == 0
+            and head_dim < 128
+            and q.dtype == torch.bfloat16
+            and k.dtype == torch.bfloat16
+            and v.dtype == torch.bfloat16
+            and abs(float(self.scale) - (head_dim**-0.5)) < 1e-5
+            and TpuMMEncoderAttention._vision_op_v6e_v2 is not None
+        ):
+            if cu_seqlens is None:
+                cu_dev = torch.tensor([0, seq_len], dtype=torch.int32, device=q.device)
+            else:
+                cu_dev = cu_seqlens.to(device=q.device, dtype=torch.int32)
+            op_v2 = TpuMMEncoderAttention._vision_op_v6e_v2
+            assert op_v2 is not None
+            return op_v2(q, k, v, cu_dev)
+
+        use_v6e_1024 = (
+            self._use_v6e_1024
+            and seq_len >= 2048
+            and head_dim <= 128
+            and TpuMMEncoderAttention._vision_op_v6e_1024 is not None
+        )
+        block_size = 1024 if use_v6e_1024 else _BLOCK_SIZE
+        pad = (-seq_len) % block_size
         padded = seq_len + pad
+
+        def _prep(x: torch.Tensor) -> torch.Tensor:
+            # [b, s, h, d] -> pad seq -> [b, h, s_pad, d]
+            if pad:
+                x = F.pad(x, (0, 0, 0, 0, 0, pad))
+            return x.permute(0, 2, 1, 3).contiguous()
+
+        if use_v6e_1024:
+            # Compile-safe segment IDs: real tokens get 1..K, padding gets
+            # q_seg=-1 / kv_seg=-2 so fully padded blocks skip KV DMA and compute.
+            positions = torch.arange(padded, device=q.device)
+            if cu_seqlens is not None:
+                cu = cu_seqlens.to(positions.dtype)
+                seg = (positions[None, :] >= cu[:, None]).sum(dim=0).to(torch.int32)
+                is_pad = (positions >= cu[-1]) | (positions >= seq_len)
+            else:
+                seg = torch.ones((padded,), dtype=torch.int32, device=q.device)
+                is_pad = positions >= seq_len
+            q_seg = (
+                torch.where(is_pad, -1, seg)
+                .to(torch.int32)
+                .unsqueeze(0)
+                .expand(bsz, padded)
+                .contiguous()
+            )
+            kv_seg = (
+                torch.where(is_pad, -2, seg)
+                .to(torch.int32)
+                .unsqueeze(0)
+                .expand(bsz, padded)
+                .contiguous()
+            )
+            op1024 = TpuMMEncoderAttention._vision_op_v6e_1024
+            assert op1024 is not None
+            out = op1024(
+                _prep(q * (self.scale * _V6E_LOG2E)),
+                _prep(k),
+                _prep(v),
+                q_seg,
+                kv_seg,
+            )
+            out = out.permute(0, 2, 1, 3)  # [b, s_pad, h, d]
+            return out[:, :seq_len].contiguous()
 
         # segment ids (compile-safe): seg[t] = number of cu_seqlens boundaries
         # <= t. Real image i -> id i+1; padding positions (>= cu_seqlens[-1])
@@ -140,12 +273,6 @@ class TpuMMEncoderAttention(MMEncoderAttention):
         else:
             seg = torch.zeros((bsz, padded), dtype=torch.int32, device=q.device)
             seg[:, :seq_len] = 1
-
-        def _prep(x: torch.Tensor) -> torch.Tensor:
-            # [b, s, h, d] -> pad seq -> [b, h, s_pad, d]
-            if pad:
-                x = F.pad(x, (0, 0, 0, 0, 0, pad))
-            return x.permute(0, 2, 1, 3).contiguous()
 
         op = TpuMMEncoderAttention._vision_op
         # __init__ builds the shared op before any forward runs.

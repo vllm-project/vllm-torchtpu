@@ -299,8 +299,28 @@ def _encode_video_item(
         chunk_t * rows_per_t,
     )
 
+    use_chunk_tp = False
+    tp_group = None
+    chunk_indices = list(range(num_chunks))
+    if envs.TPU_CHUNK_PARALLEL_VIT and envs.TPU_LOCAL_VIT_NO_COLLECTIVES:
+        from vllm.distributed.parallel_state import get_tp_group
+
+        tp_group = get_tp_group()
+        tp_size = tp_group.world_size
+        if (
+            tp_size > 1
+            and num_chunks % tp_size == 0
+            and t % num_chunks == 0
+            and chunk_t * num_chunks == t
+        ):
+            per_rank = num_chunks // tp_size
+            r = tp_group.rank_in_group
+            chunk_indices = list(range(r * per_rank, (r + 1) * per_rank))
+            use_chunk_tp = True
+
     chunk_outs = []
-    for t_start in range(0, t, chunk_t):
+    for c_idx in chunk_indices:
+        t_start = c_idx * chunk_t
         chunk_len = min(chunk_t, t - t_start)
         row_start = t_start * rows_per_t
         row_end = (t_start + chunk_len) * rows_per_t
@@ -327,7 +347,56 @@ def _encode_video_item(
         synchronize_tensors(out[0], wait=False)
         chunk_outs.append(out[0])
 
-    return torch.cat(chunk_outs, dim=0)
+    local_cat = chunk_outs[0] if len(chunk_outs) == 1 else torch.cat(chunk_outs, dim=0)
+    if use_chunk_tp:
+        assert tp_group is not None
+        # TPU_VIT_SP_LOCAL_HALO (TP=2): exchange only `halo` boundary rows
+        # with the peer instead of all-gathering the whole video embedding.
+        halo = 256
+        if (
+            envs.TPU_VIT_SP_LOCAL_HALO
+            and tp_group.world_size == 2
+            and local_cat.ndim == 2
+            and local_cat.shape[0] >= 2 * halo
+        ):
+            from vllm_torchtpu.runner.mm_encoder_rows import ShardedHaloVideoEmbeds
+
+            rank = tp_group.rank_in_group
+            half_n = int(local_cat.shape[0])
+            send_halo = (
+                local_cat[half_n - halo : half_n] if rank == 0 else local_cat[:halo]
+            ).contiguous()
+            synchronize_tensors(send_halo, wait=not envs.TPU_VIT_ASYNC_CHUNK_GATHER)
+            halo_both = tp_group.all_gather(send_halo, dim=0)
+            # Materialize the all_gather before the rank-dependent cat so that
+            # with TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false it
+            # is never fused into rank-divergent XLA graphs.
+            synchronize_tensors(halo_both, wait=False)
+            if rank == 0:
+                window = torch.cat([local_cat, halo_both[halo : 2 * halo]], dim=0)
+                window_offset = 0
+            else:
+                window = torch.cat([halo_both[:halo], local_cat], dim=0)
+                window_offset = half_n - halo
+            synchronize_tensors(window, wait=False)
+            return ShardedHaloVideoEmbeds(
+                window=window,
+                window_offset=window_offset,
+                half_n=half_n,
+                halo=halo,
+                total_rows=2 * half_n,
+                tp_group=tp_group,
+                rank=rank,
+            )
+        # Materialize the local chunk output before the eager TP all_gather so
+        # both TP ranks enter it in lockstep. With TPU_VIT_ASYNC_CHUNK_GATHER
+        # the flush is enqueued asynchronously on the in-order device stream,
+        # so host-side input staging is not stalled.
+        synchronize_tensors(local_cat, wait=not envs.TPU_VIT_ASYNC_CHUNK_GATHER)
+        gathered = tp_group.all_gather(local_cat.contiguous(), dim=0)
+        synchronize_tensors(gathered, wait=False)
+        return gathered
+    return local_cat
 
 
 def _select_item_timestamps(timestamps: Any, i: int) -> Any:

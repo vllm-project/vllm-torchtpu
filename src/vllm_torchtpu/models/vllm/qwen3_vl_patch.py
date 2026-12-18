@@ -19,7 +19,7 @@ import inspect
 import sys
 import threading
 from collections.abc import Callable
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 import torch
@@ -657,6 +657,18 @@ def _prepare_encoder_budget_inputs(
         ]
         pixels = self._get_pixel_values_by_modality(mm_kwargs)
 
+    pad_to = template["cu_seqlens"].shape[0] - 1
+    meta_cache = getattr(visual, "_tpu_budget_meta_cache", None)
+    if meta_cache is None:
+        meta_cache = {}
+        visual._tpu_budget_meta_cache = meta_cache
+    cache_key = (tuple(grid), rows, pad_to, template_embeds.dtype, visual.dtype)
+    cached_meta = meta_cache.get(cache_key)
+    if cached_meta is not None:
+        values: dict[str, torch.Tensor | list[torch.Tensor] | None] = dict(cached_meta)
+        values["pixel_values"] = pixels
+        return values
+
     cos, sin = visual.rotary_pos_emb.get_cos_sin(
         visual.rotary_pos_emb.cos_sin_cache.shape[0]
     )
@@ -677,19 +689,17 @@ def _prepare_encoder_budget_inputs(
             pos_ids[start:end] = item_pos_ids
             start = end
 
-    embeds = visual.pos_embed.weight[upload(corners)]
-    embeds *= upload(weights).unsqueeze(-1)
-    pos_ids = upload(pos_ids)
-    values: dict[str, torch.Tensor | list[torch.Tensor] | None] = {
-        "pixel_values": pixels,
-        "pos_embeds": embeds.sum(dim=0).to(template_embeds.dtype),
-        "rotary_pos_emb_cos": torch.nn.functional.pad(cos, (0, 0, 0, 1))[
-            pos_ids
-        ].flatten(1),
-        "rotary_pos_emb_sin": torch.nn.functional.pad(sin, (0, 0, 0, 1))[
-            pos_ids
-        ].flatten(1),
-    }
+    with torch.no_grad():
+        embeds = visual.pos_embed.weight[upload(corners)]
+        embeds *= upload(weights).unsqueeze(-1)
+        pos_ids = upload(pos_ids)
+        pos_embeds = embeds.sum(dim=0).to(template_embeds.dtype).detach()
+        rot_cos = (
+            torch.nn.functional.pad(cos, (0, 0, 0, 1))[pos_ids].flatten(1).detach()
+        )
+        rot_sin = (
+            torch.nn.functional.pad(sin, (0, 0, 0, 1))[pos_ids].flatten(1).detach()
+        )
 
     # The attention metadata, as `Qwen3_VisionTransformer.prepare_encoder_metadata`
     # builds it for the replay buffers, but padded to the template's sequence
@@ -699,7 +709,6 @@ def _prepare_encoder_budget_inputs(
         dtype=np.int32
     )
     cu_seqlens = np.concatenate([np.zeros(1, dtype=np.int32), cu_seqlens])
-    pad_to = template["cu_seqlens"].shape[0] - 1
     if len(cu_seqlens) - 1 < pad_to:
         cu_seqlens = np.concatenate(
             [
@@ -712,13 +721,13 @@ def _prepare_encoder_budget_inputs(
     sequence_lengths = MMEncoderAttention.maybe_compute_seq_lens(
         backend, cu_seqlens, host
     )
-    values["sequence_lengths"] = (
-        None if sequence_lengths is None else upload(sequence_lengths)
+    seq_lens_dev = (
+        None if sequence_lengths is None else upload(sequence_lengths).detach()
     )
-    values["max_seqlen"] = torch.tensor(
+    max_seqlen_t = torch.tensor(
         MMEncoderAttention.compute_max_seqlen(backend, cu_seqlens), dtype=torch.int32
     )
-    values["cu_seqlens"] = upload(
+    cu_seqlens_dev = upload(
         MMEncoderAttention.maybe_recompute_cu_seqlens(
             backend,
             cu_seqlens,
@@ -727,7 +736,31 @@ def _prepare_encoder_budget_inputs(
             host,
             fp8_padded_hidden_size=visual.fp8_padded_hidden_size,
         )
-    )
+    ).detach()
+    meta_entry: dict[str, torch.Tensor | list[torch.Tensor] | None] = {
+        "pos_embeds": pos_embeds,
+        "rotary_pos_emb_cos": rot_cos,
+        "rotary_pos_emb_sin": rot_sin,
+        "sequence_lengths": seq_lens_dev,
+        "max_seqlen": max_seqlen_t,
+        "cu_seqlens": cu_seqlens_dev,
+    }
+    # Materialize cached TPU tensors asynchronously once so repeated hits reuse
+    # concrete device buffers with zero per-chunk eager gather/H2D overhead.
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    tpu_tensors = [
+        t
+        for t in meta_entry.values()
+        if isinstance(t, torch.Tensor) and t.device.type != "cpu"
+    ]
+    if tpu_tensors:
+        synchronize_tensors(tpu_tensors, wait=False)
+    if len(meta_cache) >= 16:
+        meta_cache.pop(next(iter(meta_cache)))
+    meta_cache[cache_key] = meta_entry
+    values = dict(meta_entry)
+    values["pixel_values"] = pixels
     return values
 
 
@@ -805,4 +838,528 @@ def maybe_patch_qwen3_vl_budget_inputs(
         logger.info(
             "Applied TPU patch: Qwen3-VL builds encoder inputs at budget shapes."
         )
+    return None
+
+
+_ORIG_QWEN2_MLP_FORWARD: Callable | None = None
+
+
+def _fused_swiglu_down_mlp_forward(self, x: torch.Tensor) -> torch.Tensor:
+    """Fused SiluAndMul + INT8 down_proj for Qwen2MLP; upstream forward otherwise."""
+    from vllm.distributed import tensor_model_parallel_all_reduce
+    from vllm.model_executor.layers.activation import SiluAndMul
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.layers.adapter.linear_common import (
+        KEEP_VLLM_LAYOUT_ATTR,
+        fused_swiglu_down_proj,
+    )
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+
+    dn = getattr(self, "down_proj", None)
+    if (
+        envs.TPU_V6E_FUSED_SWIGLU_DOWN
+        and dn is not None
+        and isinstance(getattr(self, "act_fn", None), SiluAndMul)
+        and isinstance(getattr(dn, "quant_method", None), VllmFp8LinearMethodTPU)
+        and dn.weight.dtype == torch.int8
+        and tuple(dn.weight.shape) in ((6400, 5120), (12800, 5120))
+        and getattr(dn, "bias", None) is None
+        and not getattr(dn, KEEP_VLLM_LAYOUT_ATTR, False)
+        and getattr(dn, "input_is_parallel", True)
+    ):
+        gate_up, _ = self.gate_up_proj(x)
+        w8a16_max_rows = getattr(dn.quant_method, "w8a16_max_rows", 0)
+        out = fused_swiglu_down_proj(
+            gate_up, dn.weight, dn.weight_scale, w8a16_max_rows=w8a16_max_rows
+        )
+        if getattr(dn, "reduce_results", False) and getattr(dn, "tp_size", 1) > 1:
+            out = tensor_model_parallel_all_reduce(out)
+        return out
+    assert _ORIG_QWEN2_MLP_FORWARD is not None
+    return _ORIG_QWEN2_MLP_FORWARD(self, x)
+
+
+def maybe_patch_qwen3_vl_fused_swiglu_down(
+    model_config: Optional["ModelConfig"] = None,
+) -> bool | None:
+    """Install the fused SwiGLU + INT8 down_proj forward on Qwen2MLP."""
+    global _ORIG_QWEN2_MLP_FORWARD
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_V6E_FUSED_SWIGLU_DOWN:
+        return None
+    if model_config is None or not _has_qwen3_vl_vision(model_config):
+        return False
+    from vllm.model_executor.models import qwen2
+
+    if _ORIG_QWEN2_MLP_FORWARD is None:
+        _ORIG_QWEN2_MLP_FORWARD = qwen2.Qwen2MLP.forward
+        qwen2.Qwen2MLP.forward = _fused_swiglu_down_mlp_forward
+        logger.info("Applied TPU patch: Qwen3-VL fused SwiGLU + INT8 down_proj.")
+    return None
+
+
+def maybe_patch_qwen3_vl_local_vit(
+    model_config: Optional["ModelConfig"] = None,
+) -> bool | None:
+    """Build the Qwen3-VL vision tower replicated (no TP, no collectives).
+
+    Keeps --mm-encoder-tp-mode=weights so EncoderCudaGraphManager retains
+    use_dp=False and layout_free=True, while every TP rank runs the ViT
+    locally on a full replica of its weights.
+    """
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_LOCAL_VIT_NO_COLLECTIVES:
+        return None
+    if model_config is None or not _has_qwen3_vl_vision(model_config):
+        return False
+
+    def _always_true(*_args, **_kwargs) -> bool:
+        return True
+
+    patched = []
+    for mod_name in (
+        "vllm.model_executor.models.vision",
+        "vllm.model_executor.models.qwen3_vl",
+        "vllm.model_executor.models.qwen2_5_vl",
+        "vllm.model_executor.models.qwen2_vl",
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=["is_vit_use_data_parallel"])
+        except Exception:
+            continue
+        if hasattr(mod, "is_vit_use_data_parallel"):
+            # pyrefly: ignore[missing-attribute]
+            mod.is_vit_use_data_parallel = _always_true
+            patched.append(mod_name.rsplit(".", 1)[-1])
+    logger.info(
+        "Applied TPU patch: replicated local Qwen3-VL ViT (patched=%s).",
+        patched,
+    )
+    return None
+
+
+_UPSTREAM_QWEN3_VL_FORWARD: Callable | None = None
+
+
+def _embed_input_ids_sp_local(
+    self,
+    input_ids: torch.Tensor,
+    window: torch.Tensor,
+    own_local_idx: torch.Tensor,
+    own_mask: torch.Tensor,
+    full_is_mm: torch.Tensor,
+    exchange: Any,
+    compact_src_idx: torch.Tensor | None = None,
+    own_text_idx: torch.Tensor | None = None,
+    use_pallas_merge: bool = False,
+) -> torch.Tensor:
+    """TP-rank-local text + vision + deepstack embedding merge (TP=2 SP).
+
+    Compact path (``compact_src_idx``/``own_text_idx`` given, i.e. at most
+    ``k_text`` non-multimodal tokens, as in a video prefill): embeds only those
+    text token IDs, gathered on device so async-scheduled token substitutions
+    stay identical on both ranks, which shrinks the ``VocabParallelEmbedding``
+    collective to ``k_text`` rows. When the shapes allow, one Pallas kernel
+    then emits ``(own_embeds, ds0, ds1, ds2)`` from the vision window directly.
+
+    Otherwise: embeds the full ``input_ids``, takes this rank's rows with the
+    device-tensor ``exchange.own_rows`` and merges with
+    ``window[own_local_idx]`` + ``torch.where``.
+    """
+    if compact_src_idx is not None and own_text_idx is not None:
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        compact_ids = input_ids[compact_src_idx]
+        compact_text = self._embed_text_input_ids(
+            compact_ids,
+            self.language_model.embed_input_ids,
+            is_multimodal=None,
+        )
+        # Flush the VocabParallelEmbedding all_reduce identically on both TP
+        # ranks before the rank-local merge, so with
+        # TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS=false it is not
+        # fused into rank-divergent graphs.
+        synchronize_tensors([compact_text], wait=False)
+
+        if use_pallas_merge and getattr(self, "use_deepstack", False):
+            num_levels = int(self.deepstack_num_level)
+            vdim = int(self.visual_dim)
+            if (
+                num_levels == 3
+                and window.dtype == torch.bfloat16
+                and compact_text.dtype == torch.bfloat16
+                and int(window.shape[0]) >= 136
+                and (int(window.shape[0]) % 8) == 0
+                and int(window.shape[1]) == vdim * 4
+                and (vdim % 128) == 0
+                and (int(own_local_idx.shape[0]) % 128) == 0
+                and (int(compact_text.shape[0]) % 128) == 0
+            ):
+                from vllm_torchtpu.kernels.flash_attention import (
+                    v6e_vision_backbone_kernels as vbb,
+                )
+
+                own_embeds, ds0, ds1, ds2 = vbb.sp_local_mm_text_merge_v6e(
+                    window, compact_text, own_local_idx, own_text_idx, own_mask
+                )
+                self._sp_local_deepstack = (ds0, ds1, ds2)
+                return own_embeds
+        text_own = compact_text[own_text_idx]
+    else:
+        text_full = self._embed_text_input_ids(
+            input_ids,
+            self.language_model.embed_input_ids,
+            is_multimodal=full_is_mm,
+        )
+        text_own = exchange.own_rows(text_full)
+    vis_own = window[own_local_idx]
+    m = own_mask.unsqueeze(-1)
+    if getattr(self, "use_deepstack", False):
+        num_levels = int(self.deepstack_num_level)
+        vdim = int(self.visual_dim)
+        chunks = torch.split(vis_own, [vdim] * (1 + num_levels), dim=-1)
+        own_embeds = torch.where(m, chunks[0], text_own)
+        zeros = torch.zeros_like(chunks[1])
+        self._sp_local_deepstack = tuple(torch.where(m, c, zeros) for c in chunks[1:])
+    else:
+        own_embeds = torch.where(m, vis_own, text_own)
+        self._sp_local_deepstack = None
+    return own_embeds
+
+
+def _sp_local_qwen3_vl_forward(
+    self,
+    input_ids: torch.Tensor | None,
+    positions: torch.Tensor,
+    intermediate_tensors=None,
+    inputs_embeds: torch.Tensor | None = None,
+    **kwargs: object,
+):
+    from vllm.distributed import get_pp_group
+    from vllm.sequence import IntermediateTensors
+
+    backbone = self.language_model.model
+    sp = getattr(backbone, "sp_prefill_int8", None)
+    full_tokens = int(positions.shape[-1])
+    if (
+        sp is None
+        or not sp.serves(full_tokens)
+        or sp.exchange.world != 2
+        or intermediate_tensors is not None
+        or inputs_embeds is None
+        or not get_pp_group().is_first_rank
+    ):
+        self._sp_local_deepstack = None
+        assert _UPSTREAM_QWEN3_VL_FORWARD is not None
+        return _UPSTREAM_QWEN3_VL_FORWARD(
+            self,
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+            **kwargs,
+        )
+
+    half_tokens = full_tokens // 2
+    staged_local_ds = getattr(self, "_sp_local_deepstack", None)
+    if staged_local_ds is not None and int(inputs_embeds.shape[0]) == half_tokens:
+        self._sp_local_deepstack = None
+        ds_tensors = IntermediateTensors(
+            {f"deepstack_input_embeds_{i}": t for i, t in enumerate(staged_local_ds)}
+        )
+        return backbone(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=None,
+            inputs_embeds=inputs_embeds,
+            deepstack_input_embeds=ds_tensors,
+        )
+
+    # Every other SP-served step (warmup, text-only, no staged deepstack):
+    # shard inputs_embeds and deepstack to [half_tokens, H] with the
+    # device-tensor `sp.exchange.own_rows`. Never slice by a Python-int rank,
+    # so lazy collectives such as the VocabParallelEmbedding all_reduce
+    # compile to identical HLO on both ranks.
+    self._sp_local_deepstack = None
+    sharded_embeds = (
+        inputs_embeds
+        if int(inputs_embeds.shape[0]) == half_tokens
+        else sp.exchange.own_rows(inputs_embeds)
+    )
+    ds_buf = getattr(self, "deepstack_input_embeds", None)
+    has_active_ds = (
+        getattr(self, "deepstack_input_embeds_num_tokens", 0) != 0
+        or getattr(self, "_transient_deepstack", None) is not None
+    )
+    if ds_buf and not has_active_ds:
+        # No active deepstack (profile run, warmup, text-only prefill): build
+        # the [half_tokens, H] zero inputs directly instead of materializing
+        # num_levels x [full_tokens, H] just to slice half of it.
+        n_lv = int(getattr(self, "deepstack_num_level", len(ds_buf)))
+        t0 = ds_buf[0]
+        if half_tokens <= int(t0.size(0)):
+            sharded_ds = IntermediateTensors(
+                {
+                    f"deepstack_input_embeds_{i}": ds_buf[i][:half_tokens]
+                    for i in range(n_lv)
+                }
+            )
+        else:
+            sharded_ds = IntermediateTensors(
+                {
+                    f"deepstack_input_embeds_{i}": torch.zeros(
+                        (half_tokens, int(t0.size(1))),
+                        dtype=t0.dtype,
+                        device=t0.device,
+                    )
+                    for i in range(n_lv)
+                }
+            )
+        return backbone(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=None,
+            inputs_embeds=sharded_embeds,
+            deepstack_input_embeds=sharded_ds,
+        )
+
+    full_ds = self._get_deepstack_input_embeds(full_tokens)
+    try:
+        sharded_ds = None
+        if full_ds is not None:
+            sharded_ds = IntermediateTensors(
+                {
+                    k: (
+                        v if int(v.shape[0]) == half_tokens else sp.exchange.own_rows(v)
+                    )
+                    for k, v in full_ds.tensors.items()
+                }
+            )
+        del full_ds
+        return backbone(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=None,
+            inputs_embeds=sharded_embeds,
+            deepstack_input_embeds=sharded_ds,
+        )
+    finally:
+        self._clear_deepstack_input_embeds(full_tokens)
+
+
+def maybe_patch_qwen3_vl_sp_local_halo(
+    model_config: Optional["ModelConfig"] = None,
+) -> bool | None:
+    """Install the SP-local video embedding merge and deepstack forward."""
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_VIT_SP_LOCAL_HALO:
+        return None
+    if model_config is None or not _has_qwen3_vl_vision(model_config):
+        return False
+    from vllm.model_executor.models import qwen3_vl
+
+    global _UPSTREAM_QWEN3_VL_FORWARD
+    model_cls = qwen3_vl.Qwen3VLForConditionalGeneration
+    if _UPSTREAM_QWEN3_VL_FORWARD is None:
+        _UPSTREAM_QWEN3_VL_FORWARD = model_cls.forward
+        model_cls.forward = _sp_local_qwen3_vl_forward
+        model_cls.embed_input_ids_sp_local = _embed_input_ids_sp_local
+        logger.info(
+            "Applied TPU patch: SP-local video embedding halo merge + deepstack."
+        )
+    return None
+
+
+def maybe_patch_qwen3_vl_zero_deepstack_cache(
+    model_config: Optional["ModelConfig"] = None,
+) -> bool | None:
+    """Cache zero deepstack IntermediateTensors slices on steady decode (T <= 256).
+
+    ``Qwen3VLForConditionalGeneration._get_deepstack_input_embeds`` executes
+    eagerly on every forward pass and creates 3 TPU buffer slices even when
+    ``deepstack_input_embeds_num_tokens == 0``. Reusing cached slices avoids
+    per-step eager TPU slice dispatches during text decode.
+    """
+    import functools
+
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_ZERO_DEEPSTACK_DECODE_CACHE:
+        return None
+    if model_config is None or not _has_qwen3_vl_vision(model_config):
+        return False
+    from vllm.model_executor.models import qwen3_vl
+
+    target_cls = getattr(qwen3_vl, "Qwen3VLForConditionalGeneration", None)
+    if target_cls is None:
+        return False
+    orig_get = getattr(target_cls, "_get_deepstack_input_embeds", None)
+    if orig_get is None:
+        return False
+    if getattr(orig_get, "_tpu_zero_deepstack_cache_patch", False):
+        return None
+
+    @functools.wraps(orig_get)
+    def _cached_get_deepstack_input_embeds(self, num_tokens: int):
+        deepstack = getattr(self, "deepstack_input_embeds", None)
+        if (
+            deepstack
+            and num_tokens <= 256
+            and getattr(self, "deepstack_input_embeds_num_tokens", 0) == 0
+            and num_tokens <= deepstack[0].size(0)
+        ):
+            buf_ids = tuple(id(t) for t in deepstack)
+            if getattr(self, "_tpu_zero_deepstack_buf_ids", None) != buf_ids:
+                self._tpu_zero_deepstack_buf_ids = buf_ids
+                self._tpu_zero_deepstack_cache = {}
+            cached = self._tpu_zero_deepstack_cache.get(num_tokens)
+            if cached is not None:
+                return cached
+            res = orig_get(self, num_tokens)
+            if res is not None:
+                self._tpu_zero_deepstack_cache[num_tokens] = res
+            return res
+        return orig_get(self, num_tokens)
+
+    _cached_get_deepstack_cache_attr = "_tpu_zero_deepstack_cache_patch"
+    setattr(_cached_get_deepstack_input_embeds, _cached_get_deepstack_cache_attr, True)
+    target_cls._get_deepstack_input_embeds = _cached_get_deepstack_input_embeds
+    logger.info(
+        "Applied TPU patch: cached zero _get_deepstack_input_embeds for decode "
+        "(T<=256, TPU_ZERO_DEEPSTACK_DECODE_CACHE=1)."
+    )
+    return None
+
+
+def maybe_patch_qwen3_vl_transient_deepstack(
+    model_config: Optional["ModelConfig"] = None,
+) -> bool | None:
+    """Shrink the persistent Qwen3-VL deepstack buffer to [256, H] per level.
+
+    Upstream ``Qwen3VLForConditionalGeneration.__init__`` allocates
+    ``num_levels x [max_num_batched_tokens, hidden_size]`` on device for
+    CUDA-graph fixed-address staging. XLA does not need fixed addresses, so
+    keep a small zero buffer for decode buckets (T <= 256, compatible with
+    TPU_ZERO_DEEPSTACK_DECODE_CACHE) and hold prefill deepstack embeddings
+    transiently between ``embed_input_ids`` and ``forward``. This frees the
+    HBM for KV cache and drops the copy_/zero_ into the staging buffer.
+    """
+    import functools
+
+    from vllm_torchtpu import envs
+
+    if not envs.TPU_TRANSIENT_DEEPSTACK:
+        return None
+    if model_config is None or not _has_qwen3_vl_vision(model_config):
+        return False
+    from vllm.model_executor.models import qwen3_vl
+    from vllm.sequence import IntermediateTensors
+
+    target_cls = getattr(qwen3_vl, "Qwen3VLForConditionalGeneration", None)
+    if target_cls is None:
+        return False
+    if getattr(target_cls, "_tpu_transient_deepstack_patch", False):
+        return None
+
+    _max_persistent_rows = 256
+    orig_init = target_cls.__init__
+
+    @functools.wraps(orig_init)
+    def _shrunk_init(self, *args, **kwargs):
+        orig_init(self, *args, **kwargs)
+        self._transient_deepstack = None
+        ds_buf = getattr(self, "deepstack_input_embeds", None)
+        if ds_buf and int(ds_buf[0].size(0)) > _max_persistent_rows:
+            t0 = ds_buf[0]
+            old_rows = int(t0.size(0))
+            hidden = int(t0.size(1))
+            n_lv = len(ds_buf)
+            reclaimed_mib = (
+                n_lv * (old_rows - _max_persistent_rows) * hidden * t0.element_size()
+            ) / (1024.0 * 1024.0)
+            self.deepstack_input_embeds = [
+                torch.zeros(
+                    (_max_persistent_rows, hidden),
+                    dtype=t0.dtype,
+                    device=t0.device,
+                )
+                for _ in range(n_lv)
+            ]
+            del ds_buf
+            logger.info(
+                "TPU_TRANSIENT_DEEPSTACK: shrunk persistent deepstack buffer "
+                "[%d -> %d, %d] x %d (~%.1f MiB HBM reclaimed).",
+                old_rows,
+                _max_persistent_rows,
+                hidden,
+                n_lv,
+                reclaimed_mib,
+            )
+
+    def _transient_set_deepstack(self, deepstack_input_embeds: torch.Tensor) -> None:
+        if not getattr(self, "deepstack_input_embeds", None):
+            return
+        num_tokens = int(deepstack_input_embeds.size(1))
+        self._transient_deepstack = [
+            deepstack_input_embeds[idx].contiguous()
+            for idx in range(self.deepstack_num_level)
+        ]
+        self.deepstack_input_embeds_num_tokens = num_tokens
+
+    def _transient_get_deepstack(self, num_tokens: int) -> IntermediateTensors | None:
+        ds_buf = getattr(self, "deepstack_input_embeds", None)
+        if not ds_buf:
+            return None
+        transient = getattr(self, "_transient_deepstack", None)
+        if transient is not None:
+            out: dict[str, torch.Tensor] = {}
+            for idx in range(self.deepstack_num_level):
+                t = transient[idx]
+                cur = int(t.size(0))
+                if cur == num_tokens:
+                    out[f"deepstack_input_embeds_{idx}"] = t
+                elif cur > num_tokens:
+                    out[f"deepstack_input_embeds_{idx}"] = t[:num_tokens]
+                else:
+                    out[f"deepstack_input_embeds_{idx}"] = torch.nn.functional.pad(
+                        t, (0, 0, 0, num_tokens - cur)
+                    )
+            return IntermediateTensors(out)
+        t0 = ds_buf[0]
+        if num_tokens <= int(t0.size(0)):
+            return IntermediateTensors(
+                {
+                    f"deepstack_input_embeds_{idx}": ds_buf[idx][:num_tokens]
+                    for idx in range(self.deepstack_num_level)
+                }
+            )
+        return IntermediateTensors(
+            {
+                f"deepstack_input_embeds_{idx}": torch.zeros(
+                    (num_tokens, int(t0.size(1))),
+                    dtype=t0.dtype,
+                    device=t0.device,
+                )
+                for idx in range(self.deepstack_num_level)
+            }
+        )
+
+    def _transient_clear_deepstack(self, num_tokens: int) -> None:
+        del num_tokens
+        self._transient_deepstack = None
+        self.deepstack_input_embeds_num_tokens = 0
+
+    target_cls.__init__ = _shrunk_init
+    target_cls._set_deepstack_input_embeds = _transient_set_deepstack
+    target_cls._get_deepstack_input_embeds = _transient_get_deepstack
+    target_cls._clear_deepstack_input_embeds = _transient_clear_deepstack
+    target_cls._tpu_transient_deepstack_patch = True
+    logger.info(
+        "Applied TPU patch: transient Qwen3-VL deepstack staging "
+        "(persistent zero buffer capped at 256 rows, TPU_TRANSIENT_DEEPSTACK=1)."
+    )
     return None
