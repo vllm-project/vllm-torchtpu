@@ -7186,6 +7186,25 @@ class TPUModelRunner(GPUModelRunner):
                 if isinstance(self.drafter, DFlash2Proposer)
                 else 0
             ),
+            pcp_streaming=self.pcp_streaming_hbm_reserve_bytes(),
+        )
+
+    def pcp_streaming_hbm_reserve_bytes(self) -> int:
+        """Peak single-layer HBM for skipped interleaved PCP kernels; 0 otherwise."""
+        if (
+            self.pcp_manager is None
+            or not self.pcp_manager.uses_pcp_streaming
+            or not self.num_tokens_paddings
+        ):
+            return 0
+        from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
+            pcp_streaming_hbm_reserve_bytes,
+        )
+
+        return pcp_streaming_hbm_reserve_bytes(
+            self.vllm_config,
+            self.num_tokens_paddings[-1],
+            self.max_num_reqs,
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:

@@ -803,6 +803,7 @@ class TPUWorker(WorkerBase):
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
+        pcp_streaming_hbm_reserve_gb = round(reserves.pcp_streaming / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -815,6 +816,7 @@ class TPUWorker(WorkerBase):
             "routed_experts_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
             "draft_step_hbm_reserve_gb=%rGiB | "
+            "pcp_streaming_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -826,6 +828,7 @@ class TPUWorker(WorkerBase):
             routed_experts_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
             draft_step_hbm_reserve_gb,
+            pcp_streaming_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -846,6 +849,8 @@ class TPUWorker(WorkerBase):
                 fix += ", or turning the megakernel off"
             if reserves.draft_step > 0:
                 fix += ", or lowering num_speculative_tokens or --max-num-seqs"
+            if reserves.pcp_streaming > 0:
+                fix += ", or lowering --max-num-batched-tokens or --max-num-seqs"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
@@ -853,7 +858,8 @@ class TPUWorker(WorkerBase):
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
                 f"{megakernel_hbm_reserve_gb=}GiB, "
-                f"{draft_step_hbm_reserve_gb=}GiB) exceeds "
+                f"{draft_step_hbm_reserve_gb=}GiB, "
+                f"{pcp_streaming_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )

@@ -1103,7 +1103,7 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
         tpu_runner.routed_experts, "hbm_reserve_bytes", lambda *_, **__: 0
     )
 
-    def _reserves(drafter):
+    def _reserves(drafter, pcp_streaming: int = 0):
         runner = SimpleNamespace(
             vllm_config=SimpleNamespace(),
             num_tokens_paddings=[8],
@@ -1112,11 +1112,13 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
             lora_slot_write_hbm_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
+            pcp_streaming_hbm_reserve_bytes=lambda: pcp_streaming,
             drafter=drafter,
         )
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 
     assert _reserves(None).draft_step == 0
+    assert _reserves(None, pcp_streaming=4096).pcp_streaming == 4096
     mock_drafter = MagicMock()
     mock_drafter.draft_step_hbm_bytes.return_value = 999
     assert _reserves(mock_drafter).draft_step == 0

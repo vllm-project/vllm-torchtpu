@@ -1428,8 +1428,3 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
-
-
-def is_env_set(name: str) -> bool:
-    """True when environment variable `name` is present in `os.environ`."""
-    return name in os.environ

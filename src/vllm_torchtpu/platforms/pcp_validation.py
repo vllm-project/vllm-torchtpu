@@ -52,6 +52,19 @@ def pcp_rank0_token_count(
     return (tokens // cycle) * interleave + min(tokens % cycle, interleave)
 
 
+def pcp_max_local_tokens(
+    max_num_batched_tokens: int, max_num_seqs: int, pcp_size: int
+) -> int:
+    """Upper bound on HeadTail per-rank token counts for any schedulable step.
+
+    A rank holds 1/pcp of the prefill tokens, plus up to 2 per prefill from
+    rounding its two chunks up, plus every (replicated) decode.
+    """
+    tokens = int(max_num_batched_tokens)
+    pcp = int(pcp_size)
+    return (tokens + pcp - 1) // pcp + 3 * int(max_num_seqs)
+
+
 def effective_step_token_budget(scheduler_config: Any) -> tuple[str, int]:
     """Return ``(flag_name, tokens)`` for the tighter scheduler step budget."""
     budget = int(scheduler_config.max_num_batched_tokens)
@@ -264,15 +277,9 @@ def validate_pcp_manager_config(
 @dataclass(frozen=True)
 class PcpStaticConfig:
     pcp_size: int
-    interleave_size: int
-    dcp_size: int
     pipeline_parallel_size: int
     async_scheduling: bool
-    speculative_enabled: bool
     speculative_method: str | None
-    num_speculative_tokens: int
-    is_moe: bool
-    expert_parallel: bool
 
     @property
     def enabled(self) -> bool:
@@ -285,38 +292,23 @@ class PcpStaticSupportValidator:
         if vllm_config is None:
             return PcpStaticConfig(
                 pcp_size=1,
-                interleave_size=1,
-                dcp_size=1,
                 pipeline_parallel_size=1,
                 async_scheduling=False,
-                speculative_enabled=False,
                 speculative_method=None,
-                num_speculative_tokens=0,
-                is_moe=False,
-                expert_parallel=False,
             )
 
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         speculative_config = vllm_config.speculative_config
-
-        speculative_method = None
-        num_speculative_tokens = 0
-        if speculative_config is not None:
-            speculative_method = speculative_config.method
-            num_speculative_tokens = speculative_config.num_speculative_tokens
+        speculative_method = (
+            speculative_config.method if speculative_config is not None else None
+        )
 
         return PcpStaticConfig(
             pcp_size=parallel_config.prefill_context_parallel_size,
-            interleave_size=parallel_config.cp_kv_cache_interleave_size,
-            dcp_size=parallel_config.decode_context_parallel_size,
             pipeline_parallel_size=parallel_config.pipeline_parallel_size,
             async_scheduling=bool(scheduler_config.async_scheduling),
-            speculative_enabled=speculative_config is not None,
             speculative_method=speculative_method,
-            num_speculative_tokens=num_speculative_tokens,
-            is_moe=parallel_config.is_moe_model is True,
-            expert_parallel=bool(parallel_config.enable_expert_parallel),
         )
 
     @staticmethod
@@ -325,11 +317,6 @@ class PcpStaticSupportValidator:
         *,
         kv_cache_layout: str,
     ) -> PcpStaticConfig:
-        if envs.is_env_set("USE_TPU_PCP_MANAGER"):
-            raise ValueError(
-                "USE_TPU_PCP_MANAGER has been removed; PcpManager is now always "
-                "used when --prefill-context-parallel-size > 1. Unset it."
-            )
         config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         if not config.enabled:
             return config
