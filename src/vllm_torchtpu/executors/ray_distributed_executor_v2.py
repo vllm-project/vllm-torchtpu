@@ -624,7 +624,6 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 for chip in range(chips_per_host[ip])
             ]
             slicebuilder_addresses = ",".join(sb_addresses)
-            os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = slicebuilder_addresses
             logger.info(
                 "RayDistributedExecutorV2 | "
                 "Constructed TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
@@ -633,8 +632,8 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
         node_rank_by_ip = {ip: rank for rank, ip in enumerate(host_order)}
         num_nodes = len(host_order)
-        master_addr = os.environ.get("MASTER_ADDR") or host_order[0]
         if dp_size > 1:
+            master_addr = host_order[0]
             # Every worker of every DP engine joins one TorchTPU world, so the
             # rendezvous port must be agreed on without a side channel. The
             # slicebuilder ports occupy [base_port, base_port + chips per host)
@@ -644,6 +643,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 base_port + max_chips_per_host
             )
         else:
+            master_addr = os.environ.get("MASTER_ADDR") or host_order[0]
             master_port = os.environ.get("MASTER_PORT") or str(get_open_port())
 
         # The topology describes the whole DP*TP slice, not this engine's
