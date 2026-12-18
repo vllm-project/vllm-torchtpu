@@ -129,7 +129,9 @@ def fused_layer_input(
     """``rms_norm(gate(block_attn_res(blocks, sum(partial), queries)), w)``,
     one ``[T, H]`` per norm weight, in ``partial``'s dtype; rows past
     ``total`` are 0. With one norm weight, ``row_part`` ``(p, n)`` gives only
-    the rows of part ``p`` of ``n`` equal row parts, ``[T / n, H]``.
+    the rows of part ``p`` of ``n`` equal row parts, ``[T / n, H]``; a
+    ``partial`` term may then hold just those rows, as long as the first
+    block (or, with no blocks, the first ``partial`` term) holds all ``T``.
 
     ``partial`` (one or two tensors, summed in fp32) is the last source;
     output ``o`` takes mix ``o``, or mix 0 with one query. ``gates`` holds
@@ -359,13 +361,14 @@ _gated1_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated1", _gated1)
 _gated3_op = pallas.jax_op("pallas::inkling2_mini_attn_res_gated3", _gated3)
 
 
-def _fake_out(p0: torch.Tensor, num_parts: int = 1) -> torch.Tensor:
+def _fake_out(b0: torch.Tensor, num_parts: int = 1) -> torch.Tensor:
     assert isinstance(num_parts, int) and num_parts >= 1, num_parts
-    return p0.new_empty((p0.shape[0] // num_parts, p0.shape[1]))
+    return b0.new_empty((b0.shape[0] // num_parts, b0.shape[1]))
 
 
-# The one-output ops end in the row part (part, num_parts).
-_norm1_op.register_fake(lambda *a: _fake_out(a[4], a[-1]))
-_norm3_op.register_fake(lambda *a: tuple(_fake_out(a[4]) for _ in range(3)))
-_gated1_op.register_fake(lambda *a: _fake_out(a[4], a[-1]))
-_gated3_op.register_fake(lambda *a: tuple(_fake_out(a[4]) for _ in range(3)))
+# The first source holds the step's every row (``fused_layer_input``); the
+# one-output ops end in the row part (part, num_parts).
+_norm1_op.register_fake(lambda *a: _fake_out(a[0], a[-1]))
+_norm3_op.register_fake(lambda *a: tuple(_fake_out(a[0]) for _ in range(3)))
+_gated1_op.register_fake(lambda *a: _fake_out(a[0], a[-1]))
+_gated3_op.register_fake(lambda *a: tuple(_fake_out(a[0]) for _ in range(3)))

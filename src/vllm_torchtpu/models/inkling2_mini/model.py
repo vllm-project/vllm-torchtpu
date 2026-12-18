@@ -111,13 +111,13 @@ def _config(vllm_config: VllmConfig) -> Inkling2LoopTextConfig:
     return config
 
 
-# Steps of at least this many (padded) tokens run the MoE input, the MoE and
-# the MoE-out conv in two row halves, each half with its own all-reduce, so the
-# first half's all-reduce runs while the second half's experts compute. That
-# needs the libtpu flags to offload a half's all-reduce, bf16 [4096, 2304]
-# (18.9 MB), to the SparseCore and to keep the halves' all-reduces apart (XLA
-# otherwise merges them into one that waits for both halves), so without
-# those flags the step runs whole.
+# Steps of at least this many (padded) tokens run in two row halves from the
+# attention output projection through the MoE-out conv, each half's attention
+# output and MoE output with its own all-reduce, so one half's all-reduce runs
+# while the other half computes. That needs the libtpu flags to offload a
+# half's all-reduce, bf16 [4096, 2304] (18.9 MB), to the SparseCore and to
+# keep the halves' all-reduces apart (XLA otherwise merges them into one that
+# waits for both halves), so without those flags the step runs whole.
 ROW_HALVES_MIN_TOKENS = 8192
 
 
@@ -433,8 +433,10 @@ class Inkling2Attention(nn.Module):
         xv: torch.Tensor,
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-    ) -> tuple[torch.Tensor, ConvPlanes | None]:
-        """The attention output and the visit's conv-state planes
+        num_parts: int = 1,
+    ) -> tuple[list[torch.Tensor], ConvPlanes | None]:
+        """The attention output, projected per consecutive row part (each part
+        with its own all-reduce), and the visit's conv-state planes
         (``Inkling2ConvState.conv_pair``)."""
         num_tokens, dtype = xq.shape[0], xq.dtype
         conv_state = caches.conv_state
@@ -469,8 +471,7 @@ class Inkling2Attention(nn.Module):
         out = (out.reshape(num_tokens, -1).float() * torch.sigmoid(gate.float())).to(
             dtype
         )
-        out, _ = self.wo_ud(out)
-        return out, planes
+        return [self.wo_ud(part)[0] for part in out.chunk(num_parts)], planes
 
     def _attend(
         self,
@@ -709,25 +710,30 @@ class Inkling2DecoderLayer(nn.Module):
                     for kind, x, m in zip(MESSAGE_KINDS, inputs, messages, strict=False)
                 ]
             xq, xk, xv = (norm(x, dtype) for norm, x in zip(norms, inputs, strict=True))
+        # Big steps (ROW_HALVES_MIN_TOKENS) run in row halves from the
+        # attention output projection through the MoE-out conv: a half's
+        # all-reduce runs while the other half computes.
+        num_parts = 2 if self.mlp.row_halves and _big_step(h.shape[0]) else 1
         # planes: the visit's conv states, read once by the key/value convs.
-        a, planes = self.attn(xq, xk, xv, None if self.is_local else tau, caches)
-        a = caches.conv_state.conv(
-            a, self.attn_taps, ConvStream.ATTN_OUT, planes=planes
+        a_parts, planes = self.attn(
+            xq, xk, xv, None if self.is_local else tau, caches, num_parts
         )
+        a_parts = caches.conv_state.conv_rows(
+            a_parts, self.attn_taps, ConvStream.ATTN_OUT, planes
+        )
+        a = a_parts[0] if num_parts == 1 else torch.cat(a_parts)
 
         if self.is_block_boundary:
             blocks = [*blocks, h]
-            partial_terms = [a]
+            residual = []
         else:
-            partial_terms = [h, a]
-        partial = functools.reduce(torch.add, (t.float() for t in partial_terms))
-        # The MoE input in row halves on big steps (ROW_HALVES_MIN_TOKENS).
-        num_parts = 2 if self.mlp.row_halves and _big_step(h.shape[0]) else 1
+            residual = [h]
+        partial = functools.reduce(torch.add, (t.float() for t in [*residual, a]))
         if fused:
             mlp_parts = [
                 self._fused_inputs(
                     blocks=blocks,
-                    partial=partial_terms,
+                    partial=[*residual, a_part],
                     queries=self.mlp_query,
                     norms=[self.mlp_norm],
                     num_tokens=num_tokens,
@@ -736,7 +742,7 @@ class Inkling2DecoderLayer(nn.Module):
                     kinds=MESSAGE_KINDS[3:],
                     row_part=(part, num_parts),
                 )[0]
-                for part in range(num_parts)
+                for part, a_part in enumerate(a_parts)
             ]
         else:
             (mlp_x,) = attn_res.block_attn_res(

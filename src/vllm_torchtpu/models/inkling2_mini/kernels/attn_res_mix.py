@@ -312,7 +312,8 @@ def attn_res_mix(
 
     Args:
       blocks: the block states, each ``[T, H]``.
-      partial: one or two ``[T, H]`` summed in fp32 into the last source.
+      partial: one or two ``[T, H]`` summed in fp32 into the last source; with
+        ``row_part``, a term may instead hold only the part's ``T / n`` rows.
       queries: fp32 ``[num_queries, H]``; output ``o`` normalizes mix ``o``
         (or mix 0 when there is one query).
       norm_weights: the ``[H]`` RMSNorm weight of each output.
@@ -323,11 +324,17 @@ def attn_res_mix(
         parts of the step, read from the full sources: outputs are
         ``[T / n, H]``.
     """
-    step_tokens, hidden = partial[0].shape
+    sources = [*blocks, *partial]
+    step_tokens = max(s.shape[0] for s in sources)
+    hidden = partial[0].shape[1]
     part, num_parts = row_part
     num_tokens = step_tokens // num_parts
     if num_tokens * num_parts != step_tokens or not 0 <= part < num_parts:
         raise ValueError(f"Row part {row_part} of {step_tokens} tokens.")
+    if any(t.shape[0] not in (step_tokens, num_tokens) for t in partial) or any(
+        b.shape[0] != step_tokens for b in blocks
+    ):
+        raise ValueError(f"Source rows do not match row part {row_part}.")
     num_queries = queries.shape[0]
     num_outputs = len(norm_weights)
     if num_queries not in (1, num_outputs):
@@ -341,10 +348,16 @@ def attn_res_mix(
         raise ValueError(f"Row part {row_part} does not start on a tile.")
     first_tile = first_row // block_tokens
 
-    def token_map(i, total_ref):
-        # Tiles past the real tokens re-read the last real tile: no DMA.
+    def part_tile(i, total_ref):
+        # Tiles past the part's real tokens re-read its last real tile: no DMA.
         last = jnp.maximum(total_ref[0] - 1, 0) // block_tokens
-        return (first_tile + jnp.minimum(i, last), 0)
+        return jnp.minimum(i, last)
+
+    def token_map(i, total_ref):
+        return (first_tile + part_tile(i, total_ref), 0)
+
+    def part_token_map(i, total_ref):
+        return (part_tile(i, total_ref), 0)
 
     def whole(shape, buffers=2):
         return pl.BlockSpec(
@@ -354,9 +367,10 @@ def attn_res_mix(
         )
 
     tokens = pl.BlockSpec((block_tokens, hidden), token_map)
-    sources = [*blocks, *partial]
+    part_tokens = pl.BlockSpec((block_tokens, hidden), part_token_map)
     inputs = [*sources, queries, *norm_weights]
-    in_specs = [tokens] * len(sources) + [whole(queries.shape)]
+    in_specs = [tokens if s.shape[0] == step_tokens else part_tokens for s in sources]
+    in_specs += [whole(queries.shape)]
     in_specs += [whole((hidden,))] * num_outputs
     scratch = []
     num_msg_blocks = None

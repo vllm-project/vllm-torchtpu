@@ -1077,9 +1077,20 @@ def test_fused_layer_input_row_parts(
 
     halves = [layer_input((part, 2)) for part in range(2)]
     assert all(h.shape == (tokens // 2, hidden) for h in halves)
+    whole = layer_input((0, 1))
     np.testing.assert_array_equal(
-        torch.cat(halves).view(torch.int16).numpy(),
-        layer_input((0, 1)).view(torch.int16).numpy(),
+        torch.cat(halves).view(torch.int16).numpy(), whole.view(torch.int16).numpy()
+    )
+    # The last partial term given as just the part's rows (the attention
+    # output of a row-half step) reads the same rows.
+    last_halves = partial[-1].chunk(2)
+    local_halves = []
+    for part in range(2):
+        partial[-1] = last_halves[part]
+        local_halves.append(layer_input((part, 2)))
+    np.testing.assert_array_equal(
+        torch.cat(local_halves).view(torch.int16).numpy(),
+        whole.view(torch.int16).numpy(),
     )
 
 
@@ -1161,3 +1172,9 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
                 )  # fmt: skip
                 assert [o.shape for o in outs] == [h.shape] * num_outputs
                 assert all(o.dtype == h.dtype for o in outs)
+        # A row part whose last partial term holds only the part's rows.
+        for partial in ([h[: t // 2]], [h, h[: t // 2]]):
+            (out,) = attn_res.fused_layer_input(
+                [h], partial, torch.empty(1, 256), [w], total, 1e-6, None, (1, 2)
+            )
+            assert out.shape == (t // 2, 256)
