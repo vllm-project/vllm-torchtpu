@@ -23,7 +23,8 @@ import jax
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
+from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.compilation import backends as vllm_compilation_backends
 from vllm.config import (
     VllmConfig,
@@ -97,6 +98,7 @@ from vllm_torchtpu.layers.adapter.cp_mla_attention import (
     all_gather_q_nope_pe_heads,
     merge_lse_partials_scatter_heads,
 )
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import DraftDcpAttention
 from vllm_torchtpu.layers.adapter.pcp_kv_gather import is_pcp_kv_gather_metadata
 from vllm_torchtpu.layers.core.attention_interface import (
     attention,
@@ -109,9 +111,6 @@ from vllm_torchtpu.layers.core.attention_interface import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.pcp_workspace import pcp_chunk_pages
 from vllm_torchtpu.layers.core.quantization import quantize_kv
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
@@ -178,7 +177,10 @@ def sparse_mla_sc_gather_ring(vllm_config: VllmConfig | None) -> bool:
 
 
 def _is_fp8_kv_cache_dtype(cache_dtype_str: str) -> bool:
-    return cache_dtype_str.lower().strip() in frozenset(("fp8", "fp8_e4m3", "fp8_e5m2"))
+    """Whether the name's storage dtype is fp8, so K/V are quantized; this
+    covers a name a model directory registered with an fp8 storage dtype."""
+    dtype = TPU_STR_DTYPE_TO_TORCH_DTYPE.get(cache_dtype_str.lower().strip())
+    return dtype in (torch.float8_e4m3fn, torch.float8_e5m2)
 
 
 def _resolve_kv_cache_dtype(cache_dtype: str | torch.dtype) -> torch.dtype:
@@ -332,7 +334,7 @@ def _pallas_rpa_kernel_impl(
                 pool_shape[1],
                 key.shape[1],
                 query.shape[2],
-                pallas.pallas.JAX_TO_TORCH_DTYPE_MAP[kv_cache.dtype],
+                pallas_impl.JAX_TO_TORCH_DTYPE_MAP[kv_cache.dtype],
             )
         native_page_elements = math.prod(native_shape[1:])
         # A padded pool page can span several of this layer's native pages.
@@ -634,6 +636,10 @@ def _pallas_rpa_kernel_batched(
 
 @register_backend(AttentionBackendEnum.FLASH_ATTN)
 class PallasAttentionBackend(AttentionBackend):
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # (for example, custom compressed/paged-window kernels) may set this to
+    # False so TPUModelRunner._refresh_smem_request_caps skips their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",
@@ -913,7 +919,7 @@ class PallasBatchedRPAAttentionBackend(PallasAttentionBackend):
             page_size=block_size,
             actual_num_kv_heads=num_kv_heads,
             actual_head_dim=head_size,
-            kv_dtype=pallas.pallas.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
+            kv_dtype=pallas_impl.TORCH_TO_JAX_DTYPE_MAP[torch_dtype],
             kv_layout=kv_layout,
             chip_version=get_chip_version(),
         )
@@ -1042,6 +1048,18 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        # Set before initialize_kernel() to keep this layer's KV whole on every
+        # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
+        # attends like a non-DCP layer, over pages of block_size * dcp tokens
+        # that line up with the DCP-sharded layers' logical blocks.
+        self.kv_replicated_over_dcp = False
+        # Set by a drafter whose KV is DCP-sharded like the target's
+        # (`enable_sharded_draft_dcp`): the drafter's implementation then
+        # writes the context K/V and attends, and `initialize_kernel` builds
+        # no kernel for the layer. Off by default.
+        self.sharded_draft_dcp: DraftDcpAttention | None = None
+        # KV heads per row of that sharded cache.
+        self.sharded_draft_dcp_kv_heads = 0
         self.rpa_dcp_cache_kernel = None  # CACHE_ONLY pass, returns (out, lse)
         self.rpa_dcp_new_kernel = None  # NEW_TOKENS_ONLY pass, returns (out, lse)
         # Block-major bundled kernel and pre-allocated layer index. Initialized by
@@ -1349,6 +1367,57 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._kernel_config_cache[config_key] = rpa_kernel_impl
         return rpa_kernel_impl
 
+    def enable_sharded_draft_dcp(
+        self,
+        layer: AttentionLayer,
+        *,
+        impl: DraftDcpAttention,
+        dcp: int,
+        dcp_rank: int,
+        kv_head_replicas: int,
+    ) -> None:
+        """Keep this drafter layer's KV DCP-sharded like the target's instead
+        of whole on every rank; ``impl`` writes its context K/V and attends.
+
+        The cache rows hold every KV head of the DCP group
+        (``max(1, dcp // kv_head_replicas)``). The rank is a buffer of
+        `layer`, so every rank traces one program.
+        """
+        if self.num_kv_heads != 1:
+            # The group's rows hold one KV head per `kv_head_replicas` ranks;
+            # several local KV heads per rank would not fit them.
+            raise NotImplementedError(
+                "sharded draft DCP needs one local KV head per rank, got "
+                f"{self.num_kv_heads}"
+            )
+        # Not whole on every rank: the KV is sharded like the target's.
+        self.kv_replicated_over_dcp = False
+        self.sharded_draft_dcp_kv_heads = max(1, dcp // kv_head_replicas)
+        cast(torch.nn.Module, layer).register_buffer(
+            "draft_dcp_rank",
+            torch.tensor([dcp_rank], dtype=torch.int32, device=layer._k_scale.device),
+            persistent=False,
+        )
+        self.sharded_draft_dcp = impl
+
+    def write_sharded_draft_kv(
+        self,
+        layer: AttentionLayer,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetadata,
+    ) -> None:
+        """Write the drafter's context K/V into its DCP-sharded cache."""
+        assert self.sharded_draft_dcp is not None
+        self.sharded_draft_dcp.write(
+            cast(torch.nn.Module, layer),
+            key.view(key.shape[0], self.num_kv_heads, self.head_size),
+            value.view(value.shape[0], self.num_kv_heads, self.head_size),
+            kv_cache,
+            attn_metadata,
+        )
+
     def _run_dcp_forward(
         self,
         layer: AttentionLayer,
@@ -1538,6 +1607,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
         and after the mesh is available via the model wrapper context, but
         before forward().
         """
+        if self.sharded_draft_dcp is not None:
+            # The drafter's implementation writes and attends for this layer
+            # (`enable_sharded_draft_dcp`): no RPA kernel runs for it.
+            return
         q_scale = k_scale = v_scale = None
         if self.kv_cache_quantized_dtype:
             k_scale_value = layer._k_scale_float
@@ -1575,6 +1648,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         dcp_configured = (
             parallel_config is not None
             and getattr(parallel_config, "decode_context_parallel_size", 1) > 1
+            and not self.kv_replicated_over_dcp
         )
         if dcp_configured:
             # The DCP kernels take no causal flag, so a non-causal layer (e.g. a
@@ -1719,6 +1793,24 @@ class PallasAttentionBackendImpl(AttentionImpl):
         key = key.view(k_len, self.num_kv_heads, self.head_size)
         value = value.view(k_len, self.num_kv_heads, self.head_size)
         assert key.shape == value.shape
+        if self.sharded_draft_dcp is not None:
+            # The drafter's implementation reads its sharded cache (rows of
+            # `sharded_draft_dcp_kv_heads` KV heads) itself: it gets q/k/v at
+            # head_size, before the page-width padding below, which is sized
+            # from this layer's own KV heads.
+            outputs = self.sharded_draft_dcp.forward(
+                cast(torch.nn.Module, layer),
+                query,
+                key,
+                value,
+                kv_cache,
+                attn_metadata,
+            )
+            if query_dim == 2:
+                outputs = outputs.reshape(q_len, self.num_heads * self.head_size)
+            if output is not None:
+                output.copy_(outputs)
+            return outputs
 
         # A layer whose head_size is narrower than the page it writes into —
         # a DFlash draft layer sharing the target's unified pool, whose page
@@ -1787,7 +1879,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 output.copy_(outputs)
             return outputs
 
-        use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+        use_pcp_streaming = attn_metadata.use_pcp_streaming
         pcp_configured = (
             parallel_config is not None
             and parallel_config.prefill_context_parallel_size > 1
@@ -1813,7 +1905,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major=self._bm_kernel,
         )
 
-        # TODO (geyuhao) the support of this API is pending discussion.
+        # TODO: the support of this API is pending discussion.
         # This line will only influence performance, not functionality
         # # Mark kv_cache avaliable for donation
         # pallas.set_buffer_donor_(kv_cache, True)
@@ -1866,7 +1958,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # Drop the padding added above so callers see the layer's own width.
         if outputs.shape[-1] > self.head_size:
             outputs = outputs[..., : self.head_size]
-        # TODO (geyuhao) ideally we don't want this
+        # TODO: ideally we don't want this
         if not torch.compiler.is_compiling():
             synchronize_tensors(
                 ctx.kv_cache_bundle if ctx.kv_cache_bundle is not None else kv_cache,
@@ -1911,6 +2003,10 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
 class PallasMLAttentionBackend(AttentionBackend):
     """TPU attention backend utilizing customized Pallas kernels for DeepSeek MLA."""
 
+    # Backends whose kernels do not stage full block tables into TPU RPA SMEM
+    # may set this to False so TPUModelRunner._refresh_smem_request_caps skips
+    # their KV groups.
+    uses_rpa_smem_page_table: bool = True
     supported_kv_cache_dtypes = [
         "auto",
         "bfloat16",
@@ -2114,7 +2210,7 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
     Sizes and allocates the 4-D packed `uint8` indexer K cache in either
     `HEAD_ALONG_SUBLANE` (`(num_blocks, block_size // 4, 4, 256)`, 256 B/token)
     or `SEQ_ALONG_LANE` (`(num_blocks, 33, 4, block_size)`, 132 B/token) layout,
-    decided once via `indexer_kv_layout(block_size)`.
+    decided once via `indexer_kv_layout(block_size, pcp_enabled=...)`.
 
     The page size hooks below delegate to `PallasMLAttentionBackend`. They are
     not the indexer's own page size: `cache_config.block_size` is global across
@@ -2135,7 +2231,12 @@ class VllmTPUDeepseekV32IndexerBackend(DeepseekV32IndexerBackend):
         cache_dtype_str: str | torch.dtype = "auto",
     ) -> tuple[int, ...]:
         del num_kv_heads, cache_dtype_str
-        kv_layout = indexer_kv_layout(block_size)
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
+        )
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        pcp_enabled = isinstance(pcp_size, int) and pcp_size > 1
+        kv_layout = indexer_kv_layout(block_size, pcp_enabled=pcp_enabled)
         return _get_indexer_kv_cache_shape(
             total_num_pages=num_blocks,
             page_size=block_size,
@@ -2248,7 +2349,9 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                 self.dcp_size,
             )
         pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
-        self.pcp_kv_gather = envs.USE_TPU_PCP_MANAGER and self.dcp_size > 1
+        self.pcp_kv_gather = (
+            isinstance(pcp_size, int) and pcp_size > 1 and self.dcp_size > 1
+        )
         self.pcp_size = pcp_size if self.pcp_kv_gather else 1
         if self.dcp_size > 1:
             if self.dcp_interleave_size % kv_cache_utils.WORD_BYTES:

@@ -21,6 +21,7 @@ from vllm.distributed import parallel_state
 from vllm.v1.worker import encoder_cudagraph
 from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 
+from vllm_torchtpu import utils
 from vllm_torchtpu.runner import mm_encoder_manager as mm
 
 
@@ -401,7 +402,9 @@ def coordinated_manager(manager, monkeypatch):
     manager.path_token_budgets = {"default": [4, 8]}
     manager.budget_templates = {"default": manager.budget_templates["global"]}
     manager.config.out_hidden_size = 2
-    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
+    synchronize = Mock()
+    monkeypatch.setattr(mm, "synchronize_tensors", synchronize)
+    monkeypatch.setattr(utils, "synchronize_tensors", synchronize)
     manager.model.get_encoder_cudagraph_item_specs.side_effect = lambda kwargs: [
         EncoderItemSpec(input_size=4 * count, output_tokens=count)
         for count in kwargs["tokens"]
@@ -617,6 +620,7 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.lora_config = None
     runner.vllm_config = runner.device = None
     runner.model = _AudioWarmupModel() if audio_warmup else SimpleNamespace()
+    runner.model_adapter = None
     runner.mm_budget = (
         SimpleNamespace(get_encoder_budget=lambda: mm_budget_tokens)
         if mm_budget_tokens is not None
@@ -625,6 +629,7 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=16)
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner._megakernel = None
     tpu_runner.TPUModelRunner.capture_model(runner)
     if replay:
         encoder_mgr.precompile_vision_encoder.assert_called_once_with(

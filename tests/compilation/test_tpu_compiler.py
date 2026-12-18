@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import contextlib
 import importlib
 import importlib.util
@@ -183,6 +184,65 @@ class TestTpuCompilerCache:
         assert enabled == enabled_block_unit
         assert disabled_fine_unit == disabled
 
+    def test_tpu_hash_covers_shared_features_turned_on(self, monkeypatch):
+        """A feature a model directory turns on can change a graph without
+        changing the config; with every feature at its default the key is
+        the one main computes."""
+        import dataclasses
+
+        from vllm_torchtpu import model_features
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        @dataclasses.dataclass(frozen=True)
+        class Features(model_features.SharedFeatures):
+            graph_feature: bool = False
+            neutral_feature: bool = dataclasses.field(
+                default=False, metadata=model_features.GRAPH_NEUTRAL
+            )
+
+        hashed = []
+        real_dumps = tpu_compiler_module.json.dumps
+
+        def recording_dumps(obj, **kwargs):
+            hashed.append(obj)
+            return real_dumps(obj, **kwargs)
+
+        monkeypatch.setattr(model_features, "SharedFeatures", Features)
+        monkeypatch.setattr(
+            tpu_compiler_module, "json", SimpleNamespace(dumps=recording_dumps)
+        )
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.setattr(model_features, "_current", Features())
+            default = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features, "_current", Features(graph_feature=True)
+            )
+            turned_on = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features, "_current", Features(neutral_feature=True)
+            )
+            neutral_on = compute_tpu_compilation_hash(self._config())
+            monkeypatch.setattr(
+                model_features,
+                "_current",
+                Features(graph_feature=True, neutral_feature=True),
+            )
+            both_on = compute_tpu_compilation_hash(self._config())
+
+        default_factors, turned_on_factors, neutral_factors, both_factors = hashed
+        # All features at their defaults: no key at all, as on main.
+        assert "model_features" not in default_factors
+        assert turned_on_factors["model_features"] == {"graph_feature": True}
+        assert turned_on != default
+        # A graph-neutral feature never enters the key.
+        assert "model_features" not in neutral_factors
+        assert neutral_on == default
+        assert both_factors["model_features"] == {"graph_feature": True}
+        assert both_on == turned_on
+
     def test_tpu_hash_covers_plugin_compile_env(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
@@ -306,6 +366,7 @@ class TestTpuCompilerCache:
             "jax": "1",
             "jaxlib": "1",
             "libtpu": "1",
+            "tokamax": "1",
         }
         with patch(
             "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
@@ -421,22 +482,7 @@ class TestTpuCompilerCache:
             for path in (source_root / "vllm_torchtpu").rglob("*.py")
             if re.search(r"\bjax_op\s*\(", path.read_text())
         }
-        excluded_files = set(tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
-        excluded_dirs = tuple(
-            f"{rel_path}/"
-            for rel_path in tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-        )
-        omni_only = {
-            path
-            for path in custom_op_boundaries
-            if path in excluded_files or path.startswith(excluded_dirs)
-        }
-        assert custom_op_boundaries - omni_only <= hashed
-        assert not {
-            path
-            for path in hashed
-            if path in excluded_files or path.startswith(excluded_dirs)
-        }
+        assert custom_op_boundaries <= hashed
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
@@ -446,6 +492,51 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
             "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
         } <= hashed
+
+    @staticmethod
+    def _graph_neutral_reads(source_root: Path) -> list[str]:
+        """``file:line: field`` for each attribute read of a graph-neutral
+        shared feature in a file whose bytes are in the compile cache key."""
+        from vllm_torchtpu import model_features
+
+        neutral = model_features.graph_neutral_fields()
+        reads = []
+        for path in _iter_runtime_cache_key_files(source_root):
+            rel = path.relative_to(source_root).as_posix()
+            for node in ast.walk(ast.parse(path.read_text(), filename=rel)):
+                if isinstance(node, ast.Attribute) and node.attr in neutral:
+                    reads.append(f"{rel}:{node.lineno}: {node.attr}")
+        return reads
+
+    def test_cache_key_files_read_no_graph_neutral_field(self, tmp_path, monkeypatch):
+        """A graph-neutral field stays out of the key, so no kernel, op or
+        custom-op boundary (the files hashed into the key) may read it: the
+        cache would replay a program built with another value."""
+        import dataclasses
+
+        from vllm_torchtpu import model_features
+
+        source_root = Path(tpu_compiler_module.__file__).resolve().parents[2]
+        assert self._graph_neutral_reads(source_root) == []
+
+        # The guard sees such a read: a model kernel that reads a marked field.
+        @dataclasses.dataclass(frozen=True)
+        class Features(model_features.SharedFeatures):
+            neutral_feature: bool = dataclasses.field(
+                default=False, metadata=model_features.GRAPH_NEUTRAL
+            )
+
+        monkeypatch.setattr(model_features, "SharedFeatures", Features)
+        kernels = tmp_path / "vllm_torchtpu" / "models" / "fake_model" / "kernels"
+        kernels.mkdir(parents=True)
+        (kernels / "k.py").write_text(
+            "from vllm_torchtpu import model_features\n"
+            "\n"
+            "WIDE = model_features.current().neutral_feature\n"
+        )
+        assert self._graph_neutral_reads(tmp_path) == [
+            "vllm_torchtpu/models/fake_model/kernels/k.py:3: neutral_feature"
+        ]
 
     def test_runtime_hash_covers_trace2_overlap_helpers(self) -> None:
         """Hash modules only inlined on Trace 2 of Qwen3.5 overlap warmup."""
@@ -459,34 +550,6 @@ class TestTpuCompilerCache:
             "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
             "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
         } <= hashed
-
-    def test_runtime_hash_excluded_kernels_stay_omni_only(self):
-        """Excluded diffusion kernels must have no caller in hashed code.
-
-        An LLM path importing one would compile it into a cached executable
-        whose key no longer covers the kernel's source.
-        """
-        from vllm_torchtpu.compilation import tpu_compiler
-
-        source_root = Path(tpu_compiler.__file__).resolve().parents[2]
-        excluded_files = set(tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
-        excluded_dirs = tuple(
-            f"{rel_path}/"
-            for rel_path in tpu_compiler._RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-        )
-        importers = {
-            path.relative_to(source_root).as_posix()
-            for path in (source_root / "vllm_torchtpu").rglob("*.py")
-            if not (
-                path.relative_to(source_root).as_posix() in excluded_files
-                or path.relative_to(source_root).as_posix().startswith(excluded_dirs)
-            )
-            and re.search(
-                r"kernels\.diffusion_attention|kernels import diffusion_attention",
-                path.read_text(),
-            )
-        }
-        assert not importers
 
     def test_serving_only_kv_knobs_stay_out_of_the_compile_cache_key(self):
         """Serving-time knobs must stay out of the compile-cache key.
@@ -537,6 +600,7 @@ class TestTpuCompilerCache:
             "TPU_VISIBLE_DEVICE_PATHS",
             "LWS_WORKER_INDEX",
             "LWS_LEADER_ADDRESS",
+            "TPU_WORKER_HOSTNAMES",
         }
 
         assert serving_only <= _TPU_COMPILE_ENV_IGNORED
@@ -974,18 +1038,6 @@ class TestTpuCompilerCache:
         compiler = TpuCompilerAdaptor()
         compiler.initialize_cache(cache_dir="/tmp/test_cache_dir")
         assert compiler.cache_dir == "/tmp/test_cache_dir"
-
-    def test_runtime_hash_excludes_omni_rope(self):
-        """Verify that diffusion/Omni specific paths are excluded from the hash."""
-        from vllm_torchtpu.compilation.tpu_compiler import (
-            _RUNTIME_CACHE_KEY_EXCLUDED_PATHS,
-        )
-
-        assert (
-            "vllm_torchtpu/kernels/diffusion_attention"
-            in _RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-        )
-        assert "vllm_torchtpu/omni/rope.py" in _RUNTIME_CACHE_KEY_EXCLUDED_PATHS
 
     @staticmethod
     def _first_ids_per_compile(monkeypatch, *reservers, compiles=2, count=3):
@@ -1458,9 +1510,11 @@ class TestTpuCompilerCache:
         assert compiled == [0, 1]
         assert replayed == []
 
-    def test_a_marker_for_another_graph_is_ignored(self, tmp_path, monkeypatch):
-        """A marker from a rank that traced a different graph does not cut the
-        wait short: the rank compiling this graph may still save it."""
+    def test_a_rank_tracing_another_graph_claims_the_bucket_at_once(
+        self, tmp_path, monkeypatch
+    ):
+        """A failed marker from another graph does not hold a waiter back:
+        the waiter claims the bucket for its own graph and compiles at once."""
         import time
 
         import torch
@@ -1479,9 +1533,9 @@ class TestTpuCompilerCache:
         compile(a, graph=torch.fx.symbolic_trace(lambda x: x * 3 - 1))
         assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
         start = time.monotonic()
-        with wait_for_peer_artifact(0.3):
+        with wait_for_peer_artifact(30.0):
             compile(b)
-        assert time.monotonic() - start >= 0.3
+        assert time.monotonic() - start < 10.0
         assert compiled == [0, 1]
 
     def test_a_marker_from_an_earlier_run_is_ignored(self, tmp_path, monkeypatch):
@@ -1549,6 +1603,7 @@ class TestTpuCompilerCache:
             raise AssertionError("looked for a peer artifact")
 
         monkeypatch.setattr(TpuCompilerAdaptor, "_peer_paths", no_peer_lookup)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", no_peer_lookup)
         monkeypatch.setattr(TpuCompilerAdaptor, "_link_artifact", no_peer_lookup)
         monkeypatch.setattr(tpu_compiler, "_graph_fingerprint", no_peer_lookup)
 
@@ -1564,17 +1619,16 @@ class TestTpuCompilerCache:
         with open(path, "rb") as f:
             assert pickle.load(f).fingerprint is None
 
-    def test_a_peer_artifact_is_replayed_across_c10d_subgroups(
+    def test_a_peer_artifact_is_replayed_for_another_handle_of_the_same_group(
         self, tmp_path, monkeypatch, group_stand_ins
     ):
-        """Ranks in distinct DP/TP subgroups trace different rank-local c10d
-        group_name strings for the same collective role, yet replay the first
-        rank's compiled artifact."""
+        """Ranks trace different rank-local c10d group_name strings for the
+        same process group, yet replay the first rank's compiled artifact."""
         (a, b), compile, compiled, replayed = self._peer_compilers(
             tmp_path, monkeypatch
         )
         compile(a, _trace_all_reduce_graph("1"))
-        fn, handle = compile(b, _trace_all_reduce_graph("7"))
+        fn, handle = compile(b, _trace_all_reduce_graph("17"))
 
         assert compiled == [0]
         # Each compiling rank also reloads the artifact it saved.
@@ -1583,6 +1637,210 @@ class TestTpuCompilerCache:
         key, path, _ = handle
         assert a.cache_dir is not None
         assert os.path.samefile(path, os.path.join(a.cache_dir, key))
+
+    def test_another_c10d_subgroup_compiles_its_own_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """torch_tpu compiles a group's collective for the group's own
+        devices, so a TP subgroup on other ranks must not replay the artifact
+        of the first one: it fingerprints differently and compiles."""
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        fn, handle = compile(b, _trace_all_reduce_graph("7"))
+
+        assert compiled == [0, 1]
+        # Each compiling rank reloads only the artifact it saved itself.
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-1"]
+        assert fn() == "entry-from-rank-1"
+        key, path, _ = handle
+        assert b.cache_dir is not None
+        assert os.path.samefile(path, os.path.join(b.cache_dir, key))
+
+    def test_a_subgroup_replays_its_own_owner_past_another_subgroups_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """Ranks 1 and 2, of TP subgroup "7", wait while rank 0, of subgroup
+        "1", compiles the bucket: they do not replay rank 0's artifact or wait
+        out the timeout, one of them claims and compiles the bucket for their
+        subgroup, and the other replays that one's artifact."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        results = {}
+
+        def waiter(compiler):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
+                results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+
+        assert compiled[0] == 0 and len(compiled) == 2 and compiled[1] in (1, 2)
+        owner = compiled[1]
+        tag = f"entry-from-rank-{owner}"
+        assert replayed.count("entry-from-rank-0") == 1
+        assert replayed.count(tag) == 2
+        for rank in (1, 2):
+            fn, (key, path, _) = results[rank]
+            assert fn() == tag
+            owner_dir = (b, c)[owner - 1].cache_dir
+            assert owner_dir is not None
+            assert os.path.samefile(path, os.path.join(owner_dir, key))
+
+    def test_subgroup_stops_waiting_when_other_subgroup_and_owner_fail(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """When subgroup "1" leaves a failed marker and subgroup "7"'s claimant
+        also cannot save, subgroup "7" waiters exit via `_owner_failed` instead
+        of waiting until the deadline."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation.tpu_compiler import (
+            TpuCompilerAdaptor,
+            wait_for_peer_artifact,
+        )
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        both_claimed = threading.Event()
+        claim_lock = threading.Lock()
+        claim_count = 0
+        orig_claim = TpuCompilerAdaptor._claim
+
+        def spy_claim(self, key, fingerprint, run_id):
+            nonlocal claim_count
+            owner = orig_claim(self, key, fingerprint, run_id)
+            with claim_lock:
+                claim_count += 1
+                if claim_count == 2:
+                    both_claimed.set()
+            return owner
+
+        def fail_save(self, *args, **kwargs):
+            if self.rank != 0:
+                both_claimed.wait(5.0)
+            return False
+
+        monkeypatch.setattr(TpuCompilerAdaptor, "_claim", spy_claim)
+        monkeypatch.setattr(TpuCompilerAdaptor, "_save_handle", fail_save)
+
+        compile(a, _trace_all_reduce_graph("1"))
+        assert os.path.exists(os.path.join(a.cache_dir, "artifact_bucket.failed"))
+
+        def waiter(compiler):
+            with wait_for_peer_artifact(30.0, run_id="test_run"):
+                compile(compiler, _trace_all_reduce_graph("7"))
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert both_claimed.is_set()
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert sorted(compiled) == [0, 1, 2]
+        assert replayed == []
+
+    def test_prior_run_static_claim_does_not_block_waiting_subgroup(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """A claim under an earlier run_id naming a missing rank does not block
+        a new run: one waiter of subgroup "7" compiles and the other replays."""
+        import threading
+        import time
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
+
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        wrapped7, _ = tpu_compiler._ensure_tuple_output(_trace_all_reduce_graph("7"))
+        fp7 = tpu_compiler._graph_fingerprint(wrapped7)
+        assert fp7 is not None
+        old_dir = tmp_path / "hash" / "peer_claims" / "old_run" / "static" / "backbone"
+        old_dir.mkdir(parents=True)
+        old_claim = old_dir / f"artifact_bucket.{fp7}"
+        old_claim.write_text("rank_9_0")
+
+        results = {}
+
+        def waiter(compiler):
+            with wait_for_peer_artifact(30.0, run_id="new_run"):
+                results[compiler.rank] = compile(compiler, _trace_all_reduce_graph("7"))
+
+        start = time.monotonic()
+        threads = [threading.Thread(target=waiter, args=(r,)) for r in (b, c)]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(30.0)
+        assert time.monotonic() - start < 10.0
+        assert not any(thread.is_alive() for thread in threads)
+        assert compiled[0] == 0 and len(compiled) == 2 and compiled[1] in (1, 2)
+        owner = compiled[1]
+        owner_dir = (b, c)[owner - 1].cache_dir
+        assert owner_dir is not None
+        expected_path = os.path.join(owner_dir, "artifact_bucket")
+        new_claim = (
+            tmp_path
+            / "hash"
+            / "peer_claims"
+            / "new_run"
+            / "static"
+            / "backbone"
+            / f"artifact_bucket.{fp7}"
+        )
+        assert new_claim.read_text() == f"rank_{owner}_0"
+        assert old_claim.read_text() == "rank_9_0"
+        tag = f"entry-from-rank-{owner}"
+        assert replayed.count(tag) == 2
+        for rank in (1, 2):
+            fn, (_, path, _) = results[rank]
+            assert fn() == tag
+            assert os.path.samefile(path, expected_path)
+
+    def test_the_third_rank_replays_the_second_ranks_artifact(
+        self, tmp_path, monkeypatch, group_stand_ins
+    ):
+        """Ranks on groups "1", "7", "7": the third rank does not stop at the
+        first rank's artifact, which is for another subgroup, and replays the
+        second rank's."""
+        (a, b, c), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, n=3
+        )
+        compile(a, _trace_all_reduce_graph("1"))
+        compile(b, _trace_all_reduce_graph("7"))
+        fn, (key, path, _) = compile(c, _trace_all_reduce_graph("7"))
+
+        assert compiled == [0, 1]
+        assert replayed == [
+            "entry-from-rank-0",
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+        ]
+        assert fn() == "entry-from-rank-1"
+        assert b.cache_dir is not None
+        assert os.path.samefile(path, os.path.join(b.cache_dir, key))
 
     def test_replay_from_peer_tries_later_candidates_and_honors_allowed_dirs(
         self, tmp_path, monkeypatch
@@ -1727,6 +1985,158 @@ class TestTpuCompilerCache:
             fp,
         )
         assert not list((tmp_path / "hash" / "rank_0_0" / "backbone").glob("*.tmp"))
+
+    @pytest.mark.parametrize("peer_replay", ["1", None])
+    def test_load_refuses_another_ranks_rank_dependent_artifact(
+        self, tmp_path, monkeypatch, peer_replay
+    ):
+        """A cache written before rank salting can hold rank 0's artifact of
+        a rank-dependent graph hard-linked into rank 1's dir. `load` on rank 1
+        recompiles instead of serving rank 0's shard and overwrites the entry;
+        rank 0 still replays its own artifact."""
+        import pickle
+
+        import torch
+        import torch.distributed as dist
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, b), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay=peer_replay
+        )
+        rank = {"value": 0}
+        monkeypatch.setattr(dist, "is_available", lambda: True)
+        monkeypatch.setattr(dist, "is_initialized", lambda: True)
+        monkeypatch.setattr(dist, "get_rank", lambda: rank["value"])
+
+        _, handle_a = compile(a, torch.fx.symbolic_trace(SP()))
+        key, path_a, was_wrapped = handle_a
+        with open(path_a, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+        assert b.cache_dir is not None
+        os.makedirs(b.cache_dir)
+        path_b = os.path.join(b.cache_dir, key)
+        os.link(path_a, path_b)
+
+        def load(compiler, path):
+            return compiler.load(
+                (key, path, was_wrapped),
+                torch.fx.symbolic_trace(SP()),
+                [],
+                0,
+                Range(start=1, end=4096),
+            )
+
+        rank["value"] = 0
+        assert load(a, path_a)() == "entry-from-rank-0"
+        assert compiled == [0]
+
+        class Rank1Entry:
+            def __call__(self, *args):
+                return (1,)
+
+            def serialize(self):
+                return "entry-from-rank-1"
+
+        rank["value"] = 1
+        b.rank = 1
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._tpu_backend",
+            lambda graph, example_inputs: compiled.append(1) or Rank1Entry(),
+        )
+        replayed.clear()
+        assert load(b, path_b)() == "entry-from-rank-1"
+        assert compiled == [0, 1]
+        # The overwrite replaced rank 1's entry, not the file it shared with
+        # rank 0.
+        assert not os.path.samefile(path_a, path_b)
+
+        # Next start: each rank replays its own entry, nothing compiles.
+        assert load(b, path_b)() == "entry-from-rank-1"
+        rank["value"] = 0
+        assert load(a, path_a)() == "entry-from-rank-0"
+        assert compiled == [0, 1]
+        assert replayed == [
+            "entry-from-rank-1",
+            "entry-from-rank-1",
+            "entry-from-rank-0",
+        ]
+
+    def test_load_recompiles_a_rank_dependent_artifact_without_fingerprint(
+        self, tmp_path, monkeypatch
+    ):
+        """An artifact saved before rank salting carries no fingerprint, so
+        `load` cannot tell whose shard it holds and recompiles it."""
+        import pickle
+
+        import torch
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, _), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay=None
+        )
+        _, (key, path, was_wrapped) = compile(a, torch.fx.symbolic_trace(SP()))
+        # `compile` runs the artifact it just saved; only `load` matters here.
+        replayed.clear()
+        with open(path, "rb") as f:
+            payload = pickle.load(f)
+        payload.fingerprint = None
+        with open(path, "wb") as f:
+            pickle.dump(payload, f)
+
+        a.load(
+            (key, path, was_wrapped),
+            torch.fx.symbolic_trace(SP()),
+            [],
+            0,
+            Range(start=1, end=4096),
+        )
+        assert compiled == [0, 0]
+        # Only the recompiled artifact runs, reloaded after it is overwritten.
+        assert replayed == ["entry-from-rank-0"]
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is not None
+
+    def test_load_replays_a_rank_dependent_graph_without_fingerprint(
+        self, tmp_path, monkeypatch
+    ):
+        """A rank-dependent graph that cannot be fingerprinted (a rooted
+        collective, an unresolved group) is never peer-replayed or stored, so
+        its artifact is this rank's own: `load` replays it on every warm start
+        instead of recompiling each time."""
+        import pickle
+
+        import torch
+        from vllm.config.utils import Range
+
+        from tests.compilation.test_rank_dependent_fingerprint import SP
+
+        (a, _), compile, compiled, replayed = self._peer_compilers(
+            tmp_path, monkeypatch, peer_replay="1"
+        )
+        monkeypatch.setattr(
+            "vllm_torchtpu.compilation.tpu_compiler._graph_fingerprint",
+            lambda graph: None,
+        )
+        _, (key, path, was_wrapped) = compile(a, torch.fx.symbolic_trace(SP()))
+        with open(path, "rb") as f:
+            assert pickle.load(f).fingerprint is None
+        replayed.clear()
+
+        for _ in range(2):
+            out = a.load(
+                (key, path, was_wrapped),
+                torch.fx.symbolic_trace(SP()),
+                [],
+                0,
+                Range(start=1, end=4096),
+            )
+            assert out() == "entry-from-rank-0"
+        assert compiled == [0]
+        assert replayed == ["entry-from-rank-0", "entry-from-rank-0"]
 
 
 class TestTpuArtifactStore:

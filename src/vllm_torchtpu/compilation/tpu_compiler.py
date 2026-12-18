@@ -48,9 +48,12 @@ from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import CompileFactors, Range, hash_config
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.compilation import executable_reload, shape_variants
-from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+from vllm_torchtpu.compilation.graph_fingerprint import (
+    _graph_fingerprint,
+    graph_is_rank_dependent,
+)
 from vllm_torchtpu.distributed.ep_mesh import ep_device_placement_key
 from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
 from vllm_torchtpu.logger import init_logger
@@ -99,8 +102,10 @@ _PEER_POLL_S = 0.5
 # Suffix of the marker a rank leaves next to an artifact it compiled but could
 # not save (save failed, nothing serializable), so the ranks waiting for that
 # artifact stop waiting at once instead of after TPU_PRECOMPILE_PEER_WAIT_S.
-# It holds the graph fingerprint, so only a waiter tracing the same graph
-# stops. Markers older than this process are left over from an earlier run and
+# It holds the graph fingerprint: a marker with the same fingerprint makes a
+# waiter compile at once, and under the static scheduler a marker with another
+# fingerprint sends the waiter to the per-subgroup claim.
+# Markers older than this process are left over from an earlier run and
 # are ignored; one written this run is minutes newer than the process start,
 # so clock skew between the host and a shared cache filesystem does not matter.
 _FAILED_SUFFIX = ".failed"
@@ -112,23 +117,32 @@ _KEYED_RUNNABLES: dict[tuple[str | None, str], Callable[..., Any]] = {}
 
 
 @contextlib.contextmanager
-def wait_for_peer_artifact(timeout_s: float, allowed_dirs: set[str] | None = None):
+def wait_for_peer_artifact(
+    timeout_s: float,
+    allowed_dirs: set[str] | None = None,
+    run_id: str | None = None,
+):
     """Within this block, `compile` waits up to `timeout_s` for another rank
     of this host to save the bucket, and replays it, before compiling it.
 
     If `allowed_dirs` is given (e.g. `{"rank_0_1"}`), only artifacts from those
     rank directories are considered. Outside this block, `compile` still
     replays an artifact a peer has already saved, but does not wait for one.
+    `run_id` scopes static-scheduler subgroup claims under
+    `<cache_hash>/peer_claims/<run_id>/static/`.
     """
     prev_timeout = getattr(_peer_wait, "timeout_s", 0.0)
     prev_allowed = getattr(_peer_wait, "allowed_dirs", None)
+    prev_run_id = getattr(_peer_wait, "run_id", None)
     _peer_wait.timeout_s = timeout_s
     _peer_wait.allowed_dirs = allowed_dirs
+    _peer_wait.run_id = run_id
     try:
         yield
     finally:
         _peer_wait.timeout_s = prev_timeout
         _peer_wait.allowed_dirs = prev_allowed
+        _peer_wait.run_id = prev_run_id
 
 
 def _deserialize_entry(entry: Any) -> Callable[..., Any]:
@@ -185,6 +199,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_RESHARD_PORT_BASE",
     "TPU_RAIDEN_STORE_DISPATCH_PORT_BASE",
     "TPU_WORKER_ID",
+    # Per-deployment host names (e.g. pod DNS); used only to pick this host's
+    # slicebuilder address, so they must not split the shared compile cache.
+    "TPU_WORKER_HOSTNAMES",
     # Host VFIO device node selection; does not change the compiled XLA program.
     "TPU_VISIBLE_DEVICE_PATHS",
     # Pod/host orchestration identity under Kubernetes LeaderWorkerSet; varies
@@ -303,6 +320,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the fused MoE decode op (`pallas::fused_moe_decode`), whose kernel
     # body this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
+    # And the routing MoE op (`pallas::routing_moe`), whose body this module
+    # builds with `jax_op` around tokamax's kernel.
+    "vllm_torchtpu/layers/adapter/routing_moe.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -338,17 +358,6 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
-)
-
-# vLLM-Omni diffusion code, dropped from the hashed set above. Diffusion
-# workers never compile through TpuCompilerAdaptor (OmniTpuPlatform does not
-# support torch inductor and vLLM-Omni skips torch.compile), and nothing
-# outside these paths imports their kernels, so they cannot change a cached
-# executable; hashing them would only invalidate LLM compile caches.
-_RUNTIME_CACHE_KEY_EXCLUDED_PATHS = (
-    "vllm_torchtpu/kernels/diffusion_attention",
-    "vllm_torchtpu/omni/attention.py",
-    "vllm_torchtpu/omni/rope.py",
 )
 
 # Model directories may hold copy-on-write specializations of the reference
@@ -418,7 +427,9 @@ def register_compile_cache_key(
     like `_RUNTIME_CACHE_KEY_PATHS`; a path that is not an existing file or
     directory there raises. `env_factors(vllm_config)` derives from the config
     every setting the model's graphs, kernels and ops read that can change a
-    compiled graph; its values must be JSON-serializable.
+    compiled graph; its values must be JSON-serializable. It leaves out the
+    values that only turn on a `model_features.graph_neutral_fields()` field,
+    as `model_features.compile_key_features()` does for the features.
 
     The registry is per process: call this from runner-side code that runs
     in every process that compiles (worker included) before the first
@@ -484,17 +495,6 @@ def _iter_runtime_cache_key_files(repo_root: Path) -> list[Path]:
                 files_by_relpath[child_relpath] = child
             continue
         logger.warning("[TpuCompilerAdaptor] Cache key source path missing: %s", path)
-
-    excluded_files = set(_RUNTIME_CACHE_KEY_EXCLUDED_PATHS)
-    excluded_dirs = tuple(
-        f"{rel_path}/" for rel_path in _RUNTIME_CACHE_KEY_EXCLUDED_PATHS
-    )
-    for relpath in [
-        key
-        for key in files_by_relpath
-        if key in excluded_files or key.startswith(excluded_dirs)
-    ]:
-        del files_by_relpath[relpath]
 
     if envs.TPU_KERNEL_ITER_MODE:
         for relpath in _reloadable_kernel_relpaths(repo_root):
@@ -576,6 +576,8 @@ def compute_tpu_compilation_hash(
         "jax": importlib_metadata.version("jax"),
         "jaxlib": importlib_metadata.version("jaxlib"),
         "libtpu": get_libtpu_cache_key(),
+        # routing_moe.py exports tokamax's routing MoE kernel into the program.
+        "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
         "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
         # vLLM env vars that pick a different TPU program without changing
@@ -610,6 +612,12 @@ def compute_tpu_compilation_hash(
             else None,
         },
     }
+    # Shared features a model directory turned on (model_features) can change
+    # a graph without changing the config; with none on the key is unchanged.
+    # Graph-neutral features (model_features.GRAPH_NEUTRAL) stay out of it.
+    features = model_features.compile_key_features()
+    if features:
+        factors["model_features"] = features
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
@@ -641,7 +649,7 @@ def compute_tpu_compilation_hash(
     return hash_obj.hexdigest()[:10]
 
 
-# TODO(geyuhao): Switch this cache-key hashing to upstream vllm.ir.util.hash_source
+# TODO: Switch this cache-key hashing to upstream vllm.ir.util.hash_source
 # once our local vLLM checkout exposes that helper.
 def _ensure_tuple_output(graph: fx.GraphModule) -> tuple[fx.GraphModule, bool]:
     """Wrap a graph module to return a tuple if it returns a single tensor.
@@ -1260,8 +1268,10 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _mark_failed(self, key: str, fingerprint: str) -> None:
         """Tell this host's waiting ranks that this rank will not save `key`.
 
-        The marker holds `fingerprint`, so only ranks tracing the same graph
-        stop waiting. Writing it (not just opening it) also refreshes the mtime
+        The marker holds `fingerprint`: a waiter with the same fingerprint
+        compiles at once, and under the static scheduler a marker with another
+        fingerprint sends the waiter to the per-subgroup claim.
+        Writing it (not just opening it) also refreshes the mtime
         of a marker left by an earlier run.
         """
         assert self.cache_dir is not None
@@ -1287,14 +1297,20 @@ class TpuCompilerAdaptor(CompilerInterface):
     def _peer_failed(
         self,
         key: str,
-        fingerprint: str,
+        fingerprint: str | None,
         allowed_dirs: set[str] | None = None,
     ) -> str | None:
-        """A marker another rank tracing this graph left this run for `key`."""
+        """A marker another rank left this run for `key`.
+
+        When `fingerprint` is given, matches only markers written for that
+        graph; when `None`, matches any marker written this run.
+        """
         for path in self._peer_paths(key + _FAILED_SUFFIX, allowed_dirs=allowed_dirs):
             with contextlib.suppress(OSError):
                 if os.path.getmtime(path) < _PROCESS_START:
                     continue
+                if fingerprint is None:
+                    return path
                 with open(path) as f:
                     if f.read() == fingerprint:
                         return path
@@ -1320,39 +1336,57 @@ class TpuCompilerAdaptor(CompilerInterface):
         )
         return False
 
-    def _replay_from_peer(
+    def _claim(self, key: str, fingerprint: str, run_id: str | None) -> str:
+        """Claim compiling `key` for `fingerprint` in this run's claim directory."""
+        assert self.cache_dir is not None
+        mine = os.path.join(self.cache_dir, key)
+        if run_id is None:
+            return mine
+        parsed = self.parse_cache_dir(self.cache_dir)
+        if parsed is None:
+            return mine
+        cache_hash_dir, rank_dir, prefix = parsed
+        from vllm_torchtpu.compilation import peer_replay
+
+        claims_root = os.path.join(cache_hash_dir, "peer_claims")
+        peer_replay._prune_once(claims_root)
+        claim_dir = os.path.join(claims_root, run_id, "static", prefix)
+        try:
+            os.makedirs(claim_dir, exist_ok=True)
+        except OSError as e:
+            logger.warning(
+                "[TpuCompilerAdaptor] Could not claim %s; compiling it here: %s",
+                claim_dir,
+                e,
+            )
+            return mine
+        claim = os.path.join(claim_dir, f"{key}.{fingerprint}")
+        claimed = peer_replay._try_claim(claim, rank_dir)
+        if claimed is not False:
+            return mine
+        owner_dir = peer_replay._read_claim_owner(claim)
+        if not owner_dir:
+            return mine
+        return os.path.join(cache_hash_dir, owner_dir, prefix, key)
+
+    @staticmethod
+    def _owner_failed(owner: str, fingerprint: str) -> bool:
+        """Whether `owner` left a failed marker this run for `fingerprint`."""
+        marker = owner + _FAILED_SUFFIX
+        with contextlib.suppress(OSError):
+            if os.path.getmtime(marker) >= _PROCESS_START:
+                with open(marker) as f:
+                    return f.read() == fingerprint
+        return False
+
+    def _try_replay_paths(
         self,
-        key: str,
+        paths: list[str],
         graph: fx.GraphModule,
         was_wrapped: bool,
         fingerprint: str,
+        seen_inodes: set[tuple[int, int]],
     ) -> tuple[Callable[..., Any], str] | None:
-        """Replay the artifact another rank saved for this bucket.
-
-        Waits for one to appear inside `wait_for_peer_artifact`. Returns the
-        runnable and the peer's path, or None to compile: nothing appeared in
-        time, a rank compiling this graph left a marker saying it will not save
-        it, or what appeared was built from a different graph -- then the ranks
-        do not trace the same program and waiting on would not help.
-        """
-        deadline = time.monotonic() + getattr(_peer_wait, "timeout_s", 0.0)
-        allowed = getattr(_peer_wait, "allowed_dirs", None)
-
-        paths = self._peer_paths(key, allowed_dirs=allowed)
-        while not paths and time.monotonic() < deadline:
-            failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
-            if failed is not None:
-                logger.info(
-                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
-                    "compiling it here instead of waiting",
-                    failed,
-                )
-                return None
-            time.sleep(_PEER_POLL_S)
-            paths = self._peer_paths(key, allowed_dirs=allowed)
-        # Try each peer's artifact, not just the first: with peers in other
-        # process groups, the first path can be one this rank must refuse.
-        seen_inodes: set[tuple[int, int]] = set()
         for path in paths:
             if not self._peer_fingerprint_matches(path, fingerprint):
                 continue
@@ -1368,6 +1402,77 @@ class TpuCompilerAdaptor(CompilerInterface):
                 return compiled_fn, path
             seen_inodes.add(inode)
         return None
+
+    def _replay_from_peer(
+        self,
+        key: str,
+        graph: fx.GraphModule,
+        was_wrapped: bool,
+        fingerprint: str,
+    ) -> tuple[Callable[..., Any], str] | None:
+        """Replay the artifact another rank saved for this bucket.
+
+        Waits for one to appear inside `wait_for_peer_artifact`. Returns the
+        runnable and the peer's path, or None to compile: nothing appeared in
+        time, a rank compiling this graph left a marker saying it will not save
+        it, or what appeared was built from a different graph. Under the static
+        scheduler (`allowed_dirs is None`), when a waiting rank sees only peer
+        artifacts or a failed marker from another subgroup's fingerprint, it
+        elects one owner per `(key, fingerprint)` so only one rank of its
+        subgroup compiles and the others replay it.
+        """
+        timeout_s = getattr(_peer_wait, "timeout_s", 0.0)
+        deadline = time.monotonic() + timeout_s
+        allowed = getattr(_peer_wait, "allowed_dirs", None)
+        seen_inodes: set[tuple[int, int]] = set()
+        peer_failed_other = False
+
+        paths = self._peer_paths(key, allowed_dirs=allowed)
+        while not paths and time.monotonic() < deadline:
+            failed = self._peer_failed(key, fingerprint, allowed_dirs=allowed)
+            if failed is not None:
+                logger.info(
+                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
+                    "compiling it here instead of waiting",
+                    failed,
+                )
+                return None
+            if allowed is None and self._peer_failed(key, None) is not None:
+                peer_failed_other = True
+                break
+            time.sleep(_PEER_POLL_S)
+            paths = self._peer_paths(key, allowed_dirs=allowed)
+        replayed = self._try_replay_paths(
+            paths, graph, was_wrapped, fingerprint, seen_inodes
+        )
+        if (
+            replayed is not None
+            or allowed is not None
+            or (not paths and not peer_failed_other)
+            or timeout_s <= 0.0
+        ):
+            return replayed
+
+        assert self.cache_dir is not None
+        mine = os.path.join(self.cache_dir, key)
+        run_id = getattr(_peer_wait, "run_id", None)
+        owner = self._claim(key, fingerprint, run_id)
+        if owner == mine:
+            return None
+        while not os.path.exists(owner):
+            if self._owner_failed(owner, fingerprint):
+                logger.info(
+                    "[TpuCompilerAdaptor] %s: its owner could not save it; "
+                    "compiling it here instead of waiting",
+                    owner,
+                )
+                return None
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(_PEER_POLL_S)
+        return self._try_replay_paths(
+            [owner], graph, was_wrapped, fingerprint, seen_inodes
+        )
 
     @staticmethod
     def _link_artifact(src: str, dst: str) -> bool:
@@ -1521,12 +1626,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         # a bucket another rank compiled, through the store. With both off,
         # nothing replays another rank's artifact and none records a
         # fingerprint: `load` replays a rank's own artifact without one, and a
-        # peer with replay on refuses it.
+        # peer with replay on refuses it. A rank-dependent graph always
+        # records its rank-salted fingerprint (so its store key differs per
+        # rank too): `load` checks it (see there).
+        caching = compiled_fn is None and save_path is not None
+        peer_replay = caching and envs.TPU_PRECOMPILE_PEER_REPLAY
+        rank_dependent = caching and graph_is_rank_dependent(graph)
         fingerprint = (
             _graph_fingerprint(graph)
-            if compiled_fn is None
-            and save_path is not None
-            and (envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled)
+            if peer_replay or rank_dependent or (caching and self._store_enabled)
             else None
         )
         store_path = (
@@ -1542,10 +1650,14 @@ class TpuCompilerAdaptor(CompilerInterface):
                 stored = self._replay(store_path, graph, was_wrapped, fingerprint)
                 if stored is not None:
                     peer = (stored, store_path)
+            # A rank-dependent graph never matches a peer's artifact (each
+            # peer's fingerprint carries that peer's rank salt): skip the
+            # lookup, which would only log a mismatch per peer.
             if (
                 peer is None
+                and peer_replay
+                and not rank_dependent
                 and fingerprint is not None
-                and envs.TPU_PRECOMPILE_PEER_REPLAY
             ):
                 peer = self._replay_from_peer(key, graph, was_wrapped, fingerprint)
             if peer is not None:
@@ -1596,7 +1708,8 @@ class TpuCompilerAdaptor(CompilerInterface):
 
             # Under peer replay, other ranks of the host may be waiting for this
             # artifact: say so when it will not come, so they compile it now.
-            if fingerprint is not None and envs.TPU_PRECOMPILE_PEER_REPLAY:
+            # No peer waits for a rank-dependent graph's artifact.
+            if peer_replay and not rank_dependent and fingerprint is not None:
                 assert key is not None
                 if handle is None:
                     self._mark_failed(key, fingerprint)
@@ -1649,12 +1762,28 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph = copy.deepcopy(orig_graph)
         graph, was_wrapped = _ensure_tuple_output(graph)
 
-        compiled_fn = self._replay(path, graph, was_wrapped)
+        # A rank-dependent graph's artifact must carry this rank's salted
+        # fingerprint. Caches written before the salt existed may hold a
+        # peer's artifact hard-linked into this rank's dir (an earlier peer
+        # replay), which would compute the peer's shard: such an artifact, or
+        # one with no fingerprint, is recompiled once and overwritten below.
+        # A graph with no fingerprint at all (`_graph_fingerprint` is None:
+        # e.g. a rooted collective) is never peer-replayed or stored, so the
+        # artifact in this rank's dir is its own: replay it as any other.
+        rank_fingerprint = None
+        rank_dependent = graph_is_rank_dependent(graph)
+        if rank_dependent:
+            rank_fingerprint = _graph_fingerprint(graph)
+        compiled_fn = self._replay(path, graph, was_wrapped, rank_fingerprint)
         if compiled_fn is None:
             fingerprint = (
-                _graph_fingerprint(graph)
-                if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
-                else None
+                rank_fingerprint
+                if rank_dependent
+                else (
+                    _graph_fingerprint(graph)
+                    if envs.TPU_PRECOMPILE_PEER_REPLAY or self._store_enabled
+                    else None
+                )
             )
             # Self-heal: overwrite the artifact vLLM will hand us again next
             # run. Without this a single stale entry recompiles forever.
@@ -1734,3 +1863,29 @@ def tpu_compilation_cache_subdir(
     ]
     digest = hashlib.sha256(str(factors).encode()).hexdigest()[:10]
     return os.path.join(base_dir, kind, digest)
+
+
+def agree_all_ranks(ok: bool) -> bool:
+    """True only if every rank that compiles the same graphs passes `ok` (a
+    MIN all-reduce on a CPU group). Lets the ranks fail a rank-dependent
+    compile together.
+
+    That is the world group, or under pipeline parallelism this stage's TP
+    group: the stages compile different graphs (the drafter lives on the last
+    stage only), but every rank of a TP group compiles the same ones."""
+    import torch.distributed as dist
+    from vllm.distributed.parallel_state import (
+        get_pp_group,
+        get_tp_group,
+        get_world_group,
+    )
+
+    if (
+        not (dist.is_available() and dist.is_initialized())
+        or dist.get_world_size() == 1
+    ):
+        return ok
+    group = get_tp_group() if get_pp_group().world_size > 1 else get_world_group()
+    if group.world_size == 1:
+        return ok
+    return bool(utils.min_over_group(int(ok), group.cpu_group))

@@ -79,6 +79,24 @@ def _out_rows(payload: tuple[int, ...], ntok: int) -> int:
     return rows
 
 
+def _lane_regroup(rows: int, lanes: int, out_lanes: int | None) -> tuple[int, int, int]:
+    """(lane_split, rows, lanes) of a typed region read ``out_lanes`` wide
+    instead of at the pool's lane width.
+
+    A narrower width (a divisor of the pool's lanes) splits each row in
+    place; row-major bytes, and so the pool layout, are unchanged.
+    """
+    if out_lanes is None or out_lanes == lanes:
+        return 1, rows, lanes
+    if out_lanes > lanes:
+        raise ValueError(
+            f"typed view of {out_lanes} lanes is wider than the pool's {lanes} lanes"
+        )
+    assert lanes % out_lanes == 0, (lanes, out_lanes)
+    lane_split = lanes // out_lanes
+    return lane_split, rows * lane_split, out_lanes
+
+
 def gather_region(
     pool,
     state_indices,
@@ -107,7 +125,8 @@ def gather_region(
     ``out_lanes`` (a divisor of the pool's lane count) the kernel splits
     lanes in place, so callers reshaping to a narrower-lane state shape
     pay no XLA lane-crossing relayout; the remaining outside reshape is
-    lane-preserving (free).
+    lane-preserving (free). An ``out_lanes`` wider than the pool's lanes
+    raises ``ValueError``.
     """
     if split > 1:
         kernel_bs = pool.shape[1]
@@ -156,17 +175,14 @@ def gather_region(
         # 3-D pool: the block ref is 2-D and the bitcast rescales the
         # token/row dim itself (the old validated sublane convention).
         out_rows = _rescale_rows(g, pool.dtype, out_dtype)
-    lane_split = 1
-    if out_lanes is not None and out_lanes != lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        out_rows *= lane_split
-    o_lanes = lanes // lane_split
+    lane_split, out_rows, o_lanes = _lane_regroup(out_rows, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
         o_ref[...] = typed_ldst.load_typed(
-            pool_ref.at[0], view_dtype=out_dtype, lane_split=lane_split
+            pool_ref.at[0],
+            view_dtype=out_dtype,
+            lane_split=lane_split,
         )[None]
 
     return pl.pallas_call(
@@ -216,18 +232,15 @@ def _gather_window(
     rows_pb = _out_rows(out_payload, block_size)
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, out_dtype)
-    lane_split = 1
-    if out_lanes is not None and out_lanes != lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        rows_pb *= lane_split
-    o_lanes = lanes // lane_split
+    lane_split, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
         for j in range(nblocks):
             o_ref[0, j * rows_pb : (j + 1) * rows_pb, :] = typed_ldst.load_typed(
-                pool_ref.at[kb0 + j], view_dtype=out_dtype, lane_split=lane_split
+                pool_ref.at[kb0 + j],
+                view_dtype=out_dtype,
+                lane_split=lane_split,
             )
 
     return pl.pallas_call(
@@ -267,11 +280,7 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split = 1
-    if v_lanes != lanes:
-        assert lanes % v_lanes == 0, (lanes, v_lanes)
-        lane_split = lanes // v_lanes
-    v_rows_pb = rows_pb * lane_split
+    lane_split, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
     assert vals.shape == (na, nblocks * v_rows_pb, v_lanes), (
         vals.shape,
         nblocks,
@@ -319,7 +328,7 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
 
     pool: (num_blocks, block_size, heads2, lanes) KV dtype (aliased;
     unwritten bytes preserved).
-    vals: (num_reqs, rows, lanes) — the gather_region shape.
+    vals: (num_reqs, rows, out_lanes) — the gather_region shape.
     returns: the updated pool.
     """
     if split > 1:
@@ -358,13 +367,9 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     if not payload and not same_dtype:
         out_rows = _rescale_rows(g, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split = 1
-    if v_lanes != lanes:
-        # Narrow-lane vals (the gather out_lanes shape): merge lanes back
-        # in-kernel; 128-aligned lane concat preserves row-major order.
-        assert lanes % v_lanes == 0, (lanes, v_lanes)
-        lane_split = lanes // v_lanes
-    v_rows = out_rows * lane_split
+    # Vals in the gather out_lanes shape are regrouped back to the pool's
+    # lanes in-kernel, preserving row-major order.
+    lane_split, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
     assert vals.shape == (na, chunks * v_rows, v_lanes), (
         vals.shape,
         chunks * v_rows,
@@ -375,7 +380,11 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     def _kernel(sidx_ref, val_ref, pool_in_ref, pool_out_ref):
         # The output block covers exactly the region chunk and is fully
         # written; the complement is preserved via the HBM alias.
-        typed_ldst.store_typed(pool_out_ref.at[0], val_ref[0], lane_split=lane_split)
+        typed_ldst.store_typed(
+            pool_out_ref.at[0],
+            val_ref[0],
+            lane_split=lane_split,
+        )
 
     return pl.pallas_call(
         _kernel,
