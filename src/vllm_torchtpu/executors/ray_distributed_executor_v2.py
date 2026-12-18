@@ -314,7 +314,9 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
             hosts.append((w_id, node_ip, int(resources[device_str]), node_id))
 
-        needs_sb_host = any(":" in ip for _, ip, _, _ in hosts)
+        needs_sb_host = any(":" in ip for _, ip, _, _ in hosts) and not os.environ.get(
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES"
+        )
         needs_lws_order = (
             len(hosts) > 1 and not has_worker_id and bool(tpu_envs.LWS_LEADER_ADDRESS)
         )
@@ -608,22 +610,30 @@ class RayDistributedExecutorV2(RayExecutorV2):
             offset += chips_per_host[ip]
 
         base_port = tpu_envs.TORCH_TPU_BASE_PORT
-        sb_addresses = [
-            f"{slice_layout.sb_host_by_ip[ip]}:{base_port + chip}"
-            for ip in host_order
-            for chip in range(chips_per_host[ip])
-        ]
-        slicebuilder_addresses = ",".join(sb_addresses)
-        os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = slicebuilder_addresses
-        logger.info(
-            "RayDistributedExecutorV2 | "
-            "Constructed TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
-            slicebuilder_addresses,
-        )
+        if os.environ.get("TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+            slicebuilder_addresses = os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
+            logger.info(
+                "RayDistributedExecutorV2 | "
+                "Preserving pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
+                slicebuilder_addresses,
+            )
+        else:
+            sb_addresses = [
+                f"{slice_layout.sb_host_by_ip[ip]}:{base_port + chip}"
+                for ip in host_order
+                for chip in range(chips_per_host[ip])
+            ]
+            slicebuilder_addresses = ",".join(sb_addresses)
+            os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] = slicebuilder_addresses
+            logger.info(
+                "RayDistributedExecutorV2 | "
+                "Constructed TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
+                slicebuilder_addresses,
+            )
 
         node_rank_by_ip = {ip: rank for rank, ip in enumerate(host_order)}
         num_nodes = len(host_order)
-        master_addr = host_order[0]
+        master_addr = os.environ.get("MASTER_ADDR") or host_order[0]
         if dp_size > 1:
             # Every worker of every DP engine joins one TorchTPU world, so the
             # rendezvous port must be agreed on without a side channel. The
@@ -634,7 +644,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 base_port + max_chips_per_host
             )
         else:
-            master_port = str(get_open_port())
+            master_port = os.environ.get("MASTER_PORT") or str(get_open_port())
 
         # The topology describes the whole DP*TP slice, not this engine's
         # window of it, so it is keyed on slice_world_size.
@@ -742,6 +752,10 @@ class RayDistributedExecutorV2(RayExecutorV2):
                 "TORCH_TPU_XPROF_SESSION_ID": xprof_session_id,
                 "TORCH_TPU_SLICEBUILDER_ADDRESSES": slicebuilder_addresses,
             }
+            if os.environ.get("TPU_CHIPS_PER_HOST_BOUNDS"):
+                worker_env_vars["TPU_CHIPS_PER_HOST_BOUNDS"] = os.environ[
+                    "TPU_CHIPS_PER_HOST_BOUNDS"
+                ]
             if dp_size > 1:
                 # TPUWorker rebuilds MASTER_ADDR/PORT from the DP pair, and
                 # TORCH_TPU_DP_SIZE is what makes get_dp_size() in the worker
