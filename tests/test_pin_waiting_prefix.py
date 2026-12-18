@@ -294,3 +294,53 @@ def test_pin_waiting_frac_env_validation(monkeypatch):
             monkeypatch.setenv(name, bad)
             with pytest.raises(ValueError):
                 getattr(envs, name)
+
+
+def test_idle_no_progress_releases_pins_and_allows_head_admission(monkeypatch):
+    """When idle FCFS head cannot fit because later waiting pins hold blocks,
+    pins release after the no-progress step and stay suppressed until admission."""
+    from types import SimpleNamespace as NS
+
+    from vllm.v1.core.sched.scheduler import Scheduler
+    from vllm.v1.request import RequestStatus
+
+    pool, manager = _setup(n_blocks=100)  # 99 usable
+    head = _request("head", 80 * BS, seed=1)
+    later = _request("later", 30 * BS + 1, seed=2)
+    _cache_and_free(pool, later, 30)
+    head.status = RequestStatus.WAITING
+    later.status = RequestStatus.WAITING
+
+    def fake_orig_schedule(self, *args, **kwargs):
+        if pool.get_num_free_blocks() >= 80:
+            head.status = RequestStatus.RUNNING
+            self.waiting.remove(head)
+            self.running.append(head)
+            return NS(num_scheduled_tokens={"head": 80 * BS})
+        return NS(num_scheduled_tokens={})
+
+    monkeypatch.setattr(Scheduler, "schedule", fake_orig_schedule)
+    monkeypatch.setattr(Scheduler, "_tpu_pin_waiting_patch", False, raising=False)
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_PREFIX", "1")
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_MAX_FRAC", "0.35")
+    monkeypatch.setenv("VLLM_TPU_PIN_WAITING_RESERVE_FRAC", "0.25")
+    pw.patch_pin_waiting_prefix()
+
+    sched = Scheduler.__new__(Scheduler)
+    sched.kv_cache_manager = manager
+    sched.requests = {"head": head, "later": later}
+    sched.waiting = [head, later]
+    sched.running = []
+
+    # Step 1: pins take 30 blocks (69 free < 80 needed), no progress -> releases pins.
+    out1 = sched.schedule()
+    assert out1.num_scheduled_tokens == {}
+    assert pool.get_num_free_blocks() == 99
+    assert sched.__dict__["_tpu_pin_waiting"].blocks == 0
+    assert sched.__dict__["_tpu_pin_waiting"].skip_pin_until_progress is True
+
+    # Step 2: re-pinning is suppressed while idle, so head is admitted.
+    out2 = sched.schedule()
+    assert out2.num_scheduled_tokens == {"head": 80 * BS}
+    assert sched.running == [head]
+    assert sched.__dict__["_tpu_pin_waiting"].skip_pin_until_progress is False

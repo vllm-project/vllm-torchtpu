@@ -53,9 +53,11 @@ class _Pins:
                 "released_reqs",
                 "zero_hit",
                 "over_budget",
+                "stall_released",
             ),
             0,
         )
+        self.skip_pin_until_progress = False
         self.last_log = time.monotonic()
 
     def maybe_log(self) -> None:
@@ -84,9 +86,7 @@ def _waiting(status) -> bool:
 def release_done(pins: _Pins, requests: dict, block_pool) -> None:
     """Give back the pins of requests no longer waiting."""
     done = [
-        r
-        for r in pins.by_req
-        if not (r in requests and _waiting(requests[r].status))
+        r for r in pins.by_req if not (r in requests and _waiting(requests[r].status))
     ]
     for req_id in done:
         blocks = pins.by_req.pop(req_id)
@@ -180,6 +180,28 @@ def pin_new(pins: _Pins, waiting, manager, reserve_frac: float = 0.0) -> None:
         pins.counts["pinned_blocks"] += len(blocks)
 
 
+def _release_on_idle_stall(scheduler, output) -> None:
+    pins = scheduler.__dict__.get("_tpu_pin_waiting")
+    if pins is None or not hasattr(output, "num_scheduled_tokens"):
+        return
+    if output.num_scheduled_tokens:
+        pins.skip_pin_until_progress = False
+        return
+    running = getattr(scheduler, "running", None)
+    if running is None or running or not scheduler.waiting or not pins.by_req:
+        return
+    pool = scheduler.kv_cache_manager.block_pool
+    for blocks in pins.by_req.values():
+        pool.free_blocks(blocks)
+    pins.counts["stall_released"] = pins.counts.get("stall_released", 0) + len(
+        pins.by_req
+    )
+    pins.by_req.clear()
+    pins.blocks = 0
+    pins.tried.clear()
+    pins.skip_pin_until_progress = True
+
+
 def patch_pin_waiting_prefix() -> None:
     """Install the hook. Idempotent; a no-op unless VLLM_TPU_PIN_WAITING_PREFIX
     is set."""
@@ -200,10 +222,20 @@ def patch_pin_waiting_prefix() -> None:
             pins = self.__dict__["_tpu_pin_waiting"] = _Pins(max_frac)
         manager = self.kv_cache_manager
         release_done(pins, self.requests, manager.block_pool)
+        if pins.skip_pin_until_progress:
+            if getattr(self, "running", None):
+                pins.skip_pin_until_progress = False
+            else:
+                pins.maybe_log()
+                out = orig_schedule(self, *args, **kwargs)
+                _release_on_idle_stall(self, out)
+                return out
         keep_reserve(pins, self.waiting, manager.block_pool, reserve_frac)
         pin_new(pins, self.waiting, manager, reserve_frac)
         pins.maybe_log()
-        return orig_schedule(self, *args, **kwargs)
+        out = orig_schedule(self, *args, **kwargs)
+        _release_on_idle_stall(self, out)
+        return out
 
     schedule.__wrapped__ = orig_schedule
     Scheduler.schedule = schedule
