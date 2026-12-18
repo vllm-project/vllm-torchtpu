@@ -90,6 +90,8 @@ class _AttentionCase:
     # Value of the cache rows no request has written: the tails of the
     # requests' last pages and the pages they do not own.
     unwritten: float | None = None
+    # Block-table row length; default one page more than the longest request.
+    pages_per_seq: int | None = None
 
 
 def _run_attention(
@@ -101,7 +103,7 @@ def _run_attention(
     rng = np.random.default_rng(seed)
     bs, kv_heads, heads = case.page_size, case.num_kv_heads, case.num_q_heads
     pages_needed = [math.ceil(r.seq_len / bs) for r in case.reqs]
-    pages_per_seq = max(pages_needed) + 1
+    pages_per_seq = case.pages_per_seq or max(pages_needed) + 1
     num_pages = sum(pages_needed) + 2  # page 0 is the null block
     packing = 4 // jnp.dtype(case.kv_dtype).itemsize
     rows = -(-2 * kv_heads // packing) * packing
@@ -410,6 +412,22 @@ def test_pallas_attention_global_decodes_skip_unwritten_rows(
         attend=_PALLAS,
         decode_width_step=decode_width_step,
         dma_pages=dma_pages,
+    )  # fmt: skip
+
+
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_pallas_attention_decodes_at_block_table_end(window: int | None) -> None:
+    """Decodes whose sequence fills its block-table row, the longest in the
+    table's last row: a window decode's page past its key and a global
+    decode's last page are the row's last entries."""
+    contexts = (5000, 2047, 4991, 8190)
+    _run_attention(
+        _AttentionCase(
+            [Req(c, 1) for c in contexts], 3, 1, page_size=128, window=window,
+            rel_extent=1024, num_tokens=16, max_num_seqs=4,
+            kv_dtype=jnp.float8_e4m3fn, unwritten=float("nan"), pages_per_seq=64,
+        ),
+        attend=_PALLAS,
     )  # fmt: skip
 
 

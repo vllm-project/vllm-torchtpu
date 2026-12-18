@@ -790,17 +790,24 @@ def _kernel(
             # Every page of the block, unbranched. A page that starts past
             # the decode's key (short contexts) lands on the spare page past
             # the block, which nothing reads.
+            num_pages = block_kv // ps
             for p, i in enumerate(group_items(j)):
                 seq, _, _, pos0 = decode_item(i)
-                first_page = _div(first_key(pos0), ps)
                 shift = shift_of(pos0)
-                for page in range(block_kv // ps):
+                table = seq * pps + _div(first_key(pos0), ps)
+                for page in range(num_pages):
+                    # Only the last page can lie past the sequence's pages (a
+                    # context near pps pages), and only a page after the
+                    # first can land past the block (a short context).
+                    index = table + page
+                    if page == num_pages - 1:
+                        index = jnp.minimum(index, (seq + 1) * pps - 1)
+                    row = shift + page * ps
+                    if page:
+                        row = jnp.minimum(row, block_kv)
                     pltpu.make_async_copy(
-                        cache_hbm.at[phys_page(seq, first_page + page)],
-                        dec_buf.at[
-                            gslot * size + p,
-                            pl.ds(jnp.minimum(shift + page * ps, block_kv), ps),
-                        ],
+                        cache_hbm.at[block_tables_ref[index]],
+                        dec_buf.at[gslot * size + p, pl.ds(row, ps)],
                         dec_sems.at[gslot * size + p],
                     ).start()
 
