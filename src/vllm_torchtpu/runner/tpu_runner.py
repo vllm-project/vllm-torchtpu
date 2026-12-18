@@ -6545,9 +6545,7 @@ class TPUModelRunner(GPUModelRunner):
         )
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
         if _seedfix.enabled() and self._seed_plan is not None:
-            _seedfix.overlay_rows(
-                self, self._seed_plan, u, cur_start_idx, cur_end_idx
-            )
+            _seedfix.overlay_rows(self, self._seed_plan, u, cur_start_idx, cur_end_idx)
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -7766,7 +7764,7 @@ class TPUModelRunner(GPUModelRunner):
         # generator's pieces (drawn here, one fixed set per request and step).
         self._seed_plan = (
             _seedfix.build_plan(self, scheduler_output)
-            if self.input_batch.generators
+            if _seedfix.enabled() and self.input_batch.generators
             else None
         )
 
