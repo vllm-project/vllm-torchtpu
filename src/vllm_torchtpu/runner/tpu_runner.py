@@ -9103,6 +9103,9 @@ class TPUModelRunner(GPUModelRunner):
                     else self.scheduler_config.max_num_encoder_input_tokens
                 )
                 if self.encoder_cudagraph_manager is not None:
+                    self.encoder_cudagraph_manager.upload = lambda host: (
+                        stage_h2d_upload(self, host)
+                    )
                     with self._precompile_timed("multimodal vision encoder"):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
                             max_step_tokens=max_step_tokens
