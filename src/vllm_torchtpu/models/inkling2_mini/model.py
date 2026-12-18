@@ -480,7 +480,7 @@ class Inkling2Attention(nn.Module):
         v = rms_norm(v.view(num_tokens, self.num_kv_heads, -1), None, self.eps, dtype)
         sink = _project(self.attn_sink_proj, xq)
 
-        out = self._attend(q, k, v, rel, sink.float(), caches)
+        out = self._attend(q, k, v, rel, sink, caches)
         # Gated per part, so each part's gate stays fused into its projection.
         parts = zip(
             out.reshape(num_tokens, -1).chunk(num_parts),

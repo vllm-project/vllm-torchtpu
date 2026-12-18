@@ -375,6 +375,36 @@ def test_kernel_matches_reference(
         )
 
 
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+@pytest.mark.parametrize("num_tokens", [1024, 32], ids=["wide", "bucket"])
+def test_kernel_bf16_sink(window: int | None, num_tokens: int) -> None:
+    """The bf16 sink the model passes (one aux lane, packed in wide buckets)
+    gives the same outputs and cache as its fp32 cast."""
+    reqs = [Req(5190, 1), Req(900, 1), Req(1500, 9), Req(0, 7)]
+    if num_tokens >= 1024:
+        reqs += [Req(0, 300), Req(1500, 130)]
+    reqs, args = _kernel_case(
+        reqs, heads=3, kv_heads=1, page_size=128, rel_extent=1024,
+        num_tokens=num_tokens, seed=7, split=True, rel_dtype=jnp.bfloat16,
+    )  # fmt: skip
+    sink = args[5].astype(jnp.bfloat16)
+    kwargs = dict(
+        sm_scale=_HEAD_DIM**-0.5,
+        sliding_window=window,
+        interpret=pltpu.InterpretParams(),
+    )
+    outs = [
+        rel_sink_attention.rel_sink_ragged_paged_attention(
+            *args[:5], s, *args[6:], **kwargs
+        )
+        for s in (sink, sink.astype(jnp.float32))
+    ]
+    for got, want in zip(*outs):
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+        )
+
+
 def test_packed_kv_is_the_cache_row_bits() -> None:
     """The packed K/V words are the bits of a cache row [Hkv, 2, D]: k in the
     low half, as the kernels' u32 view of the cache reads it."""
@@ -387,6 +417,36 @@ def test_packed_kv_is_the_cache_row_bits() -> None:
     packed = rel_sink_attention.packed_kv(k, v)
     assert packed.shape == (40, 2, 1, 128) and packed.dtype == jnp.uint32
     np.testing.assert_array_equal(np.asarray(packed[:, :, 0]), np.asarray(words))
+
+
+def test_packed_rows_unpack_bit_for_bit() -> None:
+    """``packed_rows`` words give back the bf16 query and the aux lanes."""
+    rng = np.random.default_rng(0)
+    q = jnp.asarray(rng.standard_normal((40, 3, 128)) * 3, jnp.bfloat16)
+    q = q.at[0, 0, 0].set(jnp.nan).at[1, 0, 0].set(-0.0).at[2, 0, 0].set(jnp.inf)
+    aux = jnp.asarray(rng.standard_normal((40, 3, 128)), jnp.bfloat16)
+    q_out, aux_out = rel_sink_attention._unpack_rows(
+        rel_sink_attention.packed_rows(q, aux.astype(jnp.float32))
+    )
+    for got, want in ((q_out, q), (aux_out, aux)):
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.uint32),
+            np.asarray(want.astype(jnp.float32)).view(np.uint32),
+        )
+
+
+def test_bf16_pieces_sum_exactly() -> None:
+    """fp32 sinks reach the kernels as bf16 pieces that sum back exactly."""
+    rng = np.random.default_rng(0)
+    x = jnp.asarray(rng.standard_normal(4096) * 10.0 ** rng.integers(-6, 6, 4096))
+    x = x.astype(jnp.float32)
+    p0, p1, p2 = rel_sink_attention._bf16_pieces(x)
+    total = (p0.astype(jnp.float32) + p1.astype(jnp.float32)) + p2.astype(jnp.float32)
+    np.testing.assert_array_equal(np.asarray(total), np.asarray(x))
+    (bf16,) = rel_sink_attention._bf16_pieces(x.astype(jnp.bfloat16))
+    assert bf16.dtype == jnp.bfloat16
+    inf = rel_sink_attention._bf16_pieces(jnp.asarray([-jnp.inf], jnp.float32))
+    assert [float(p[0]) for p in inf] == [-np.inf, 0.0, 0.0]
 
 
 @pytest.mark.parametrize(
