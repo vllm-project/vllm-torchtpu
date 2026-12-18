@@ -9259,6 +9259,45 @@ class TestStage3AsyncRegister:
             with pytest.raises(RuntimeError, match="boom"):
                 worker._reap_stage3_registrations({"r1"})
 
+    def test_a_step_with_nothing_to_register_submits_nothing(self):
+        """A producer waiting for its sends runs no-forward steps back to
+        back; one that carries no send and no release creates no executor,
+        queues no task behind a slow registration, keeps the dispatch gate
+        and counts nothing as pending."""
+        worker = self._producer()
+        gate = worker._stage3_register_gate
+        meta = SimpleNamespace(reqs_to_send={}, reqs_to_release={})
+        with patch.object(worker, "_register_stage3_request_blocks") as register:
+            for _ in range(3):
+                worker._submit_stage3_registration(meta)
+        assert worker._stage3_register_executor is None
+        assert worker._stage3_register_futures == []
+        assert worker._stage3_register_gate is gate
+        assert worker._stage3_pending_registrations == {}
+        register.assert_not_called()
+
+    def test_a_step_with_nothing_to_register_still_expires_terminal_sends(self):
+        """The one thing a registration step does without requests, dropping
+        the terminal sends past their expiration time, still happens on such
+        a step, as it does when the registration runs on the model-runner
+        thread."""
+        worker = self._producer()
+        now = time.time()
+        for req_id, expiration_time in (("old", now - 1.0), ("new", now + 3600.0)):
+            worker._stage3_terminal_sends[req_id] = _Stage3RegisteredSend(
+                uuid=1,
+                local_block_ids=(),
+                num_tokens=1,
+                expiration_time=expiration_time,
+            )
+            worker._stage3_reported_sends.add(req_id)
+        worker._submit_stage3_registration(
+            SimpleNamespace(reqs_to_send={}, reqs_to_release={})
+        )
+        assert set(worker._stage3_terminal_sends) == {"new"}
+        assert worker._stage3_reported_sends == {"new"}
+        assert worker._stage3_register_futures == []
+
 
 _CONNECTOR_MODULES = {
     "TPUConnector": _MOD,
