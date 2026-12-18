@@ -193,6 +193,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
     TPU_RAIDEN_INLINE_LOAD: bool = False
+    TPU_RAIDEN_DSV41_SLAB_POOLS: bool = False
     QUANTIZE_ON_LOAD_PREFIXES: list[str] = []
     KDA_MANUAL_STATE_DMA: bool | None = None
     KDA_MANUAL_H0_DMA: bool | None = None
@@ -1386,6 +1387,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),
+    # DeepSeek-V4.1 Stage-3: register one pool per (cache group, storage
+    # family, half block) instead of one per (layer, array), so a page is a
+    # few copies, not one per layer (pool_manifest._dsv41_slab_pools). Needs
+    # the v2 cache (materialize_upstream_kv_cache) with no page across half a
+    # block; admission raises otherwise. Set it alike on producer and
+    # consumer (any DSv4 admission pair): the consumer refuses a request
+    # whose producer disagrees.
+    "TPU_RAIDEN_DSV41_SLAB_POOLS": env_bool(
+        "TPU_RAIDEN_DSV41_SLAB_POOLS", default=False
+    ),
     # Comma-separated dot-bounded module prefix names to quantize to FP8 on load.
     # Examples: QUANTIZE_ON_LOAD_PREFIXES="self_attn,shared_experts,layers.0.mlp"
     "QUANTIZE_ON_LOAD_PREFIXES": lambda: [

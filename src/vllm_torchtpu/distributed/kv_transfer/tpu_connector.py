@@ -795,6 +795,10 @@ def _use_raiden_glm_admission() -> bool:
     )
 
 
+# Stage-3 metadata key the producer sets when it registers DSv4.1 slab pools.
+_SLAB_POOLS_PARAM = "raiden_dsv41_slab_pools"
+
+
 def _use_raiden_dsv4_admission() -> bool:
     return bool(
         tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER and tpu_envs.TPU_RAIDEN_DSV4_ADMISSION
@@ -1739,6 +1743,15 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         tp_size = int(self.vllm_config.parallel_config.tensor_parallel_size)
         dcp_size = int(self.vllm_config.parallel_config.decode_context_parallel_size)
         if _use_raiden_dsv4_admission():
+            # The two sides register differently tagged pools: no page may be
+            # exchanged between them.
+            producer_slabs = bool(params.get(_SLAB_POOLS_PARAM, False))
+            if producer_slabs != bool(tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS):
+                return (
+                    "Stage-3 producer and consumer disagree on "
+                    f"TPU_RAIDEN_DSV41_SLAB_POOLS (producer {producer_slabs}, "
+                    f"consumer {not producer_slabs}); set it alike on both"
+                )
             # DSv4 admission transfers whole requests rank-for-rank: the
             # producer registers one transfer rank per TP rank
             # (src_parallelism == its TP size) and never stripes pages, so
@@ -2582,6 +2595,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             "dst_tp_size": _raiden_dst_shards(),
             "dst_dcp_size": _raiden_dst_dcp_size(self.vllm_config),
         }
+        if _use_raiden_dsv4_admission() and tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS:
+            params[_SLAB_POOLS_PARAM] = True
         self._stage3_finished_sends[request.request_id] = (
             uuid,
             normalized_ids,

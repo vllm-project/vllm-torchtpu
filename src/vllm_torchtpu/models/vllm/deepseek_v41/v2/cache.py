@@ -84,6 +84,11 @@ class MaterializedNativeKVCache:
     native_raw_cache: dict[str, RawCachePool] = field(default_factory=dict)
     native_cache_layouts: dict[str, tuple] = field(default_factory=dict)
     scale_pools: dict[str, RawCachePool] = field(default_factory=dict)
+    # (family, bank, num_banks) of each raw tensor: a family is one unsplit
+    # pool (or its scale companion); the Raiden offset banks of a pool past
+    # one SparseCore bank are banks 0 and 1 of one family. Empty when a
+    # layer's pages span tensors (banks split by block id).
+    raw_banks: tuple[tuple[int, int, int], ...] = ()
     # Attention modules resolved to the CSA2 kernels. Their SWA companions are
     # written in token pairs (`write_swa_word_pool`): tokens 2p and 2p + 1 of
     # a page share four 512-byte word rows, not two 1024-byte token rows.
@@ -256,6 +261,7 @@ def materialize_upstream_kv_cache(
             for pair in cast(list[tuple[torch.Tensor, torch.Tensor]], pool_owners)
             for bank in pair
         ]
+        raw_banks: tuple[tuple[int, int, int], ...] = ()
     else:
         pool_rows = pool_bytes // ROW_BYTES
         if word_rows and envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER:
@@ -273,6 +279,10 @@ def materialize_upstream_kv_cache(
             for _ in range(num_pools)
         ]
         pool_owners = list(raw_tensors)
+        raw_banks = tuple(
+            (0, index, num_pools) if offset_banks else (index, 0, 1)
+            for index in range(num_pools)
+        )
     caches = {}
     native_raw_cache: dict[str, RawCachePool] = {}
     native_cache_layouts = {}
@@ -333,12 +343,19 @@ def materialize_upstream_kv_cache(
             for owner in scale_owners
             for bank in (owner if isinstance(owner, tuple) else (owner,))
         ]
+        if raw_banks:
+            # The scale companions mirror their pools, one family above them.
+            families = 1 + max(family for family, _, _ in raw_banks)
+            raw_banks += tuple(
+                (families + family, bank, banks) for family, bank, banks in raw_banks
+            )
     return MaterializedNativeKVCache(
         kv_caches=caches,
         raw_tensors=raw_tensors,
         native_raw_cache=native_raw_cache,
         native_cache_layouts=native_cache_layouts,
         scale_pools=scale_pools,
+        raw_banks=raw_banks,
         csa2_layers=frozenset(csa2_layers),
         swa_word_layers=frozenset(swa_word_layers),
     )

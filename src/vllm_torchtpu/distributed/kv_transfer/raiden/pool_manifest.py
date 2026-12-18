@@ -1381,6 +1381,9 @@ TAG_DSV41_SWA_PAIRS = "dsv4.swa.pair"
 # `write_swa_word_pool` stores the BF16 rows of tokens 2p and 2p + 1 of a page
 # interleaved in one unit of four 512-byte word rows.
 DSV41_SWA_PAIR_BYTES = 4 * 512
+# One DSv4.1 pool per (cache group, storage family, half block)
+# (see `_dsv41_slab_pools`).
+TAG_DSV41_SLAB = "dsv4.slab"
 DSV4_CSA_COMPRESS_RATIO = 4
 # Halfplane Index-K: records per int32[128] owner row (see
 # vllm_torchtpu.kernels.deepseek_v41.index_key_layout.SLOTS).
@@ -1714,6 +1717,180 @@ def _build_dsv41_pool_manifest(
     materialized: Any,
 ) -> PoolManifest:
     """Builds the Pool Manifest for DeepSeek-V4.1 shared word-row KV pools."""
+    layer_pools, storages = _dsv41_layer_pools(
+        named_kv_caches=named_kv_caches,
+        kv_cache_groups=kv_cache_groups,
+        raw_tensors=raw_tensors,
+        materialized=materialized,
+    )
+    manifest = PoolManifest(
+        binding=BINDING_ALIASED_RAW,
+        storages=storages,
+        pools=(
+            _dsv41_slab_pools(layer_pools, _dsv41_storage_banks(materialized, storages))
+            if tpu_envs.TPU_RAIDEN_DSV41_SLAB_POOLS
+            else layer_pools
+        ),
+    )
+    _check_dsv4_group_block_counts(manifest)
+    manifest.geometry_by_tag()
+    return manifest
+
+
+def _dsv41_storage_banks(
+    materialized: Any, storages: Sequence[Any]
+) -> list[tuple[int, int, int]]:
+    """(family, bank, num_banks) of every manifest storage, from the
+    materialized cache's `raw_banks` (one entry per raw tensor, in the order
+    the manifest indexes them)."""
+    raw_banks = list(getattr(materialized, "raw_banks", None) or ())
+    if len(raw_banks) != len(storages):
+        raise ManifestError(
+            "DSv4.1 slab pools need the bank placement of every storage: "
+            f"{len(raw_banks)} placements for {len(storages)} storages"
+        )
+    return [tuple(int(v) for v in entry) for entry in raw_banks]
+
+
+def _dsv41_slab_pools(
+    layer_pools: Sequence[PoolEntry], storage_banks: Sequence[tuple[int, int, int]]
+) -> list[PoolEntry]:
+    """Folds the pools of each (cache group, family, half block) into one slab.
+
+    Raiden issues one copy per (page, pool); a slab is one pool whose single
+    unit spans the union of a group's pages inside one half of the block, so
+    a page costs one copy per (storage family, half) instead of one per
+    (layer, array).
+
+    The slabs must be identical on producer and consumer, whose KV pools can
+    differ in size: a pool past one SparseCore bank is split into two offset
+    banks, bank b holding bytes [b * half, (b + 1) * half) of every block
+    (`deepseek_v41.v2.cache._raiden_layer_banks`), and a smaller one is not.
+    So every pool is placed in the unsplit block of its storage family
+    (`storage_banks[storage] = (family, bank, num_banks)`) and every slab is
+    cut at half that block, split or not. A slab then has the same members,
+    the same unit and the same tag on both sides; only its storage, offset
+    and stride are local, as for the per-layer pools.
+
+    Writing the whole union on the receiver touches only its own block:
+    cache groups overlay one block-outer buffer from byte 0 and the shared
+    BlockPool gives a block id to one group at a time, so every byte of a
+    block belongs to that block (vLLM `allocate_kv_cache`, layer_split.py).
+    A byte of the union that no layer of the group declares is another
+    group's layout of that same block, dead while this group owns it. A
+    partial tail page ships whole, as packed FP8 Index-K and private SWA
+    pages already do: past the live tokens the receiver's freshly allocated
+    block holds stale bytes anyway, and its kernels write those rows before
+    they read them.
+
+    Args:
+        layer_pools: Per-(layer, array) pools, tagged `<class>.g<group>`.
+        storage_banks: (family, bank, num_banks) of each storage index.
+
+    Returns:
+        One pool per (group, family, half), tagged
+        `dsv4.slab.f<family>.h<half>.g<group>`, in the order they first
+        appear.
+
+    Raises:
+        ManifestError: If a storage has no bank placement or more than two
+            banks, a page crosses the half block, the pools of a slab
+            disagree on block stride, block count, dtype or storage, a page
+            leaves its block, or one storage is paged by block tables of
+            different sizes or strides, so that a slab could cover bytes of
+            another group's block.
+    """
+    members: dict[tuple[int, int, int], list[PoolEntry]] = {}
+    for pool in layer_pools:
+        group = int(pool.tag.rsplit(".g", 1)[1])
+        if not 0 <= pool.storage_index < len(storage_banks):
+            raise ManifestError(
+                f"DSv4.1 slab: storage {pool.storage_index} of {pool.layer_name} "
+                "has no bank placement"
+            )
+        family, bank, num_banks = storage_banks[pool.storage_index]
+        if num_banks not in (1, 2) or not 0 <= bank < num_banks:
+            raise ManifestError(
+                f"DSv4.1 slab: storage {pool.storage_index} is bank {bank} of "
+                f"{num_banks}; slabs cut a block in at most two halves"
+            )
+        block = pool.block_stride_bytes * num_banks
+        half, odd = divmod(block, 2)
+        start = bank * pool.block_stride_bytes + pool.base_offset_bytes
+        end = start + max(region.extent_end_bytes for region in pool.regions)
+        part = start // half if half else 0
+        if odd or end > (part + 1) * half:
+            raise ManifestError(
+                f"DSv4.1 slab: {pool.layer_name} page [{start}, {end}) crosses "
+                f"half of its {block}-byte block"
+            )
+        members.setdefault((group, family, part), []).append(pool)
+    slabs: list[PoolEntry] = []
+    block_geometry: dict[int, set[tuple[int, int]]] = {}
+    for (group, family, part), pools in members.items():
+        names = ",".join(pool.layer_name for pool in pools)
+        geometry = {
+            (
+                pool.storage_index,
+                pool.block_stride_bytes,
+                pool.num_blocks,
+                pool.dtype_tag,
+            )
+            for pool in pools
+        }
+        if len(geometry) != 1:
+            raise ManifestError(
+                f"DSv4.1 pools of group {group}, family {family}, half {part} "
+                f"disagree on (storage, stride, blocks, dtype): {sorted(geometry)} "
+                f"({names})"
+            )
+        ((storage_index, stride, num_blocks, dtype_tag),) = geometry
+        start = min(pool.base_offset_bytes for pool in pools)
+        end = max(
+            pool.base_offset_bytes + region.extent_end_bytes
+            for pool in pools
+            for region in pool.regions
+        )
+        if start < 0 or end > stride:
+            raise ManifestError(
+                f"DSv4.1 slab of group {group} on storage {storage_index} "
+                f"[{start}, {end}) leaves its {stride}-byte block ({names})"
+            )
+        block_geometry.setdefault(storage_index, set()).add((num_blocks, stride))
+        slabs.append(
+            PoolEntry(
+                tag=dsv4_group_tag(f"{TAG_DSV41_SLAB}.f{family}.h{part}", group),
+                layer_name=names,
+                storage_index=storage_index,
+                base_offset_bytes=start,
+                block_stride_bytes=stride,
+                num_blocks=num_blocks,
+                regions=_dsv4_row_region(row_bytes=end - start, num_rows=1),
+                dtype_tag=dtype_tag,
+            )
+        )
+    for storage_index, geometry in block_geometry.items():
+        if len(geometry) != 1:
+            raise ManifestError(
+                f"DSv4.1 storage {storage_index} is paged by block tables of "
+                f"(blocks, stride) {sorted(geometry)}; a slab could cover "
+                "another group's block"
+            )
+    return slabs
+
+
+def _dsv41_layer_pools(
+    *,
+    named_kv_caches: Mapping[str, Any],
+    kv_cache_groups: Sequence[Any],
+    raw_tensors: Sequence[Any],
+    materialized: Any,
+) -> tuple[list[PoolEntry], list[Any]]:
+    """Per-(layer, array) pools of DeepSeek-V4.1, and the storages they use.
+
+    Each pool's region is the page extent its kernels write; the slabs of
+    `_dsv41_slab_pools` are unions of these extents.
+    """
     layouts = getattr(materialized, "native_cache_layouts", None) or {}
     raw_by_layer = getattr(materialized, "native_raw_cache", None) or {}
     rope_pools = getattr(materialized, "rope_pools", None) or {}
@@ -2019,12 +2196,7 @@ def _build_dsv41_pool_manifest(
 
     if not pools:
         raise ManifestError("DSv4.1 admission produced no pool entries")
-    manifest = PoolManifest(
-        binding=BINDING_ALIASED_RAW, storages=storages.storages, pools=pools
-    )
-    _check_dsv4_group_block_counts(manifest)
-    manifest.geometry_by_tag()
-    return manifest
+    return pools, storages.storages
 
 
 def build_dsv4_pool_manifest(
@@ -2040,7 +2212,10 @@ def build_dsv4_pool_manifest(
     state on its own compressed-KV array, both at byte offset 0. Only the
     allocator never giving one block ID to two cache groups keeps them apart,
     and Raiden cannot see that. So a tag names its group, and a byte-span
-    registration always addresses the pages of one block table.
+    registration always addresses the pages of one block table. DeepSeek-V4.1
+    (`dsv41_materialized_kv`) with TPU_RAIDEN_DSV41_SLAB_POOLS folds them into
+    one pool per (cache group, storage family, half block) instead, see
+    `_dsv41_slab_pools`.
 
     DESIGN_DSV4_PD.md defines layer, array, cache group, pool and tag.
     """
