@@ -219,15 +219,25 @@ class AsyncPreResults:
         return self.copy_state.sampled_token_ids_cpu
 
 
-@dataclass(slots=True)
 class TPUModelRunnerOutput(ModelRunnerOutput):
     """`ModelRunnerOutput` carrying TPU-only per-step metadata.
 
     Upstream `ModelRunnerOutput` uses `slots=True` in vLLM v0.35+, so
-    ad-hoc attribute assignment raises `AttributeError`.
+    ad-hoc attribute assignment raises `AttributeError`. Declaring
+    `__slots__` adds the field without re-synthesizing `__init__`.
     """
 
-    other_rank_decoding: bool | None = None
+    __slots__ = ("other_rank_decoding",)
+    other_rank_decoding: bool | None
+
+    def __init__(
+        self,
+        *args: Any,
+        other_rank_decoding: bool | None = None,
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.other_rank_decoding = other_rank_decoding
 
 
 class AsyncTPUModelRunnerOutput(AsyncModelRunnerOutput):
