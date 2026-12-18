@@ -93,8 +93,6 @@ def split_dot(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
 
 # `widen_matmul` widens and contracts the weight this many columns at a time.
 _WIDEN_COLS = 256
-# `widen_matmul`'s head room over the buffers it counts.
-_WIDEN_MARGIN = 2 << 20
 # `widen_norm_matmul` normalizes this many rows at a time (bounding its f32
 # temporaries).
 _NORM_ROWS = 32
@@ -111,25 +109,19 @@ def _widen_est_flops(rows: int, k: int, n: int) -> int:
     return _WIDEN_EST_FIXED_FLOPS + int(_WIDEN_EST_MXU_FACTOR * 2 * rows * k * n)
 
 
-def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
-    """VMEM footprint of `widen_matmul`: the bf16 rows, the weight, the column
-    scales, the bf16 result, and two column blocks' widened weight and f32
-    result."""
-    cols = min(_WIDEN_COLS, n)
-    return (
-        rows * k * 2
-        + k * n
-        + n * 2 * 16
-        + rows * n * 2
-        + 2 * (k * cols * 2 + rows * cols * 4)
-        + _WIDEN_MARGIN
-    )
-
-
 def widen_matmul_scoped_bytes(rows: int, k: int, n: int) -> int:
     """`widen_matmul`'s vmem_limit_bytes: the bf16 result and two column
     blocks' f32 result (`_SCOPED_MARGIN`)."""
     return rows * n * 2 + 2 * rows * min(_WIDEN_COLS, n) * 4 + _SCOPED_MARGIN
+
+
+def widen_matmul_vmem_bytes(rows: int, k: int, n: int) -> int:
+    """VMEM footprint of `widen_matmul`: the bf16 rows, the weight and the
+    column scales, plus its scoped limit (the bf16 result, counted once, two
+    column blocks' f32 result and the margin). The widened column blocks need
+    no VMEM beyond that: the call compiles within it
+    (test_scoped_limits_compile_for_tpu7x)."""
+    return rows * k * 2 + k * n + n * 2 * 16 + widen_matmul_scoped_bytes(rows, k, n)
 
 
 def widen_matmul_applies(rows: int, k: int, n: int) -> bool:

@@ -104,7 +104,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_AR_NORM_QKV_MAX_ROWS: int = 320
     TPU_MINIMAX_M3_FP8_SPLIT_QKV_VMEM: bool = False
     TPU_MINIMAX_M3_FP8_SPLIT_VMEM_LINEARS: str = ""
-    TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-448;o_proj@97-448"
+    TPU_MINIMAX_M3_FP8_WIDEN_LINEARS: str = "qkv_proj@97-512;o_proj@97-512"
     TPU_MINIMAX_M3_INDEXER_COL_LOOKUP: bool = False
     TPU_MINIMAX_M3_SP_MODE: str = "off"
     TPU_MINIMAX_M3_SP_MIN_TOKENS: int = 4096
@@ -1203,10 +1203,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # their inverse RMS and the norm weight). Same math as the XLA ops (the
     # dot may sum in another order). A range inside the split buckets takes
     # them from the split for that linear. Default: qkv_proj and o_proj at the
-    # decode buckets above the split ones up to 448 rows, the largest bucket
-    # whose TP8 qkv_proj call fits the in-kernel norm; "" off.
+    # decode buckets above the split ones up to 512 rows (TP8 qkv_proj with
+    # the in-kernel norm fits up to 512); "" off.
     "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS": env_str(
-        "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", "qkv_proj@97-448;o_proj@97-448"
+        "TPU_MINIMAX_M3_FP8_WIDEN_LINEARS", "qkv_proj@97-512;o_proj@97-512"
     ),
     # MSA indexer decode steps: compose the folded rows' score columns
     # (small_col[row_order]) by a one-hot lookup before the large/small

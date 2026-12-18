@@ -88,7 +88,8 @@ def test_widen_norm_matmul_matches_norm_then_dot(rows, k, n):
     [
         (128, 6144, 1536, True),  # TP8 qkv_proj
         (384, 6144, 1536, True),
-        (512, 6144, 1536, False),
+        (512, 6144, 1536, True),
+        (512, 6144, 3072, False),  # TP8 dense gate_up
         (100, 6144, 1536, False),  # not a whole number of normalization steps
     ],
 )
@@ -192,7 +193,7 @@ def _tpu7x_topology():
         pytest.skip(f"no deviceless tpu7x topology: {e}")
 
 
-@pytest.mark.parametrize("rows", [128, 384])
+@pytest.mark.parametrize("rows", [128, 384, 512])
 def test_widen_kernels_compile_for_tpu7x(rows):
     """Mosaic lowers both kernels deviceless for tpu7x at the TP8 qkv_proj
     shape."""
@@ -216,7 +217,8 @@ def test_widen_kernels_compile_for_tpu7x(rows):
 @pytest.mark.parametrize(
     "rows,k,n",
     [
-        # TP8 shared expert gate_up / down, dense gate_up / down, o_proj, qkv
+        # TP8 shared expert gate_up / down, dense gate_up / down, o_proj, qkv;
+        # TP4 dense down
         (r, k, n)
         for k, n in (
             (6144, 768),
@@ -225,13 +227,14 @@ def test_widen_kernels_compile_for_tpu7x(rows):
             (1536, 6144),
             (1024, 6144),
             (6144, 1536),
+            (3072, 6144),
         )
-        for r in (16, 64, 96, 128, 192, 448, 512)
+        for r in (16, 64, 96, 128, 192, 256, 320, 384, 416, 448, 480, 512)
     ],
 )
 def test_scoped_limits_compile_for_tpu7x(rows, k, n):
-    """Every call the applicability gates admit at these TP8 shapes compiles
-    within its scratch-only VMEM limit (`*_scoped_bytes`)."""
+    """Every call the applicability gates admit at these shapes and rows
+    compiles within its scratch-only VMEM limit (`*_scoped_bytes`)."""
     from jax.sharding import NamedSharding
     from jax.sharding import PartitionSpec as P
 

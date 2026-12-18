@@ -249,7 +249,8 @@ def widen_planned_matmul(
     x: jax.Array, w: jax.Array, w_scale: jax.Array, plan: str
 ) -> jax.Array:
     """``apply``'s bf16 path, ``x @ bf16(w) * w_scale``, through
-    `e4m3_dot.widen_matmul` where `widen_matmul_kernel`. Same bits either way."""
+    `e4m3_dot.widen_matmul` where `widen_matmul_kernel`. Same math either way
+    (the kernel's dot may sum in another order)."""
     k, n = w.shape
     rows = math.prod(x.shape[:-1])
     w_scale = w_scale.astype(x.dtype)
