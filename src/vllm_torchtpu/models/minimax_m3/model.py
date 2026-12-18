@@ -120,7 +120,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
             self._add_norm_rows = get_add_norm_quant_op(eps, res=False)
             self._add_res = get_add_norm_quant_op(eps, rows=False)
             if self.is_moe_layer:
-                self._add_norm_quant_words = get_add_norm_quant_op(eps, words=True)
+                self._add_norm_words = get_add_norm_quant_op(eps, words=True, res=False)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
                     self._add_norm_fp4 = get_add_norm_quant_op(
                         eps, fp4=True, res=False, rows=False
@@ -389,9 +389,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 payload, row_scale = self._add_norm_fp4(shard, update, weight)
                 shard, q, scale = self._add_norm_quant(shard, update, weight)
             else:
-                shard, q, scale, payload = self._add_norm_quant_words(
-                    shard, update, weight
-                )
+                # The gather's words (and the router's rows) first; the
+                # residual (a second pass) runs while the gather lands.
+                q, scale, payload = self._add_norm_words(shard, update, weight)
+                (shard,) = self._add_res(shard, update, weight)
                 row_scale = scale
             local = route(q, scale)
             if local is None:  # declined on the layer's weights: e4m3 rows
