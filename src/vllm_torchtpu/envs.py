@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     TPU_DCP_LSE_MERGE_A2A: bool = False
     TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS: int = 64
     TPU_DCP_RS_OUT_PRECISION: bool = True
+    TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS: int = 128
     TPU_MLA_SPARSE_SPLIT_Q: bool = False
     USE_TPU_PCP_MANAGER: bool = False
     TPU_PCP_KV_WORKSPACE_TOKENS: int = 1048576
@@ -491,6 +492,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Backbone MLA merge: reduce-scatter the weighted outputs in the output's
     # precision (bf16), half f32's bytes. MTP drafter stays f32; 0 = f32.
     "TPU_DCP_RS_OUT_PRECISION": env_bool("TPU_DCP_RS_OUT_PRECISION", default=True),
+    # GQA DCP attention (`cp_attention.forward_with_dcp`), backbone steps of at
+    # most this many tokens: the query-head all-gather and the merge's
+    # exchange run as one-round Pallas remote DMAs within the DCP group
+    # (kernels/collectives), and the merge is local. 0 = XLA's all-gather,
+    # LSE all-gather and reduce-scatter at every size.
+    "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS": env_int(
+        "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS", 128
+    ),
     # Sparse MLA split q (`sparse_ragged_paged_attention(q_pe=...)`): hand
     # q_nope and q_pe to the kernel as separate operands. The kernel joins
     # them in VMEM and its output aliases q_nope (512 wide), instead of the

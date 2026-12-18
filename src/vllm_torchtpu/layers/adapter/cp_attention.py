@@ -25,10 +25,21 @@ import functools
 
 import jax
 import torch
+from jax.sharding import PartitionSpec as P
 from torch.tpu import pallas
+from vllm.compilation import backends as vllm_compilation_backends
 
-from vllm_torchtpu.distributed.dcp import get_dcp_group
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.dcp import (
+    DCP_AXIS_NAME,
+    get_dcp_group,
+    get_or_create_dcp_mesh,
+)
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+from vllm_torchtpu.kernels.collectives.dcp_merge import (
+    dcp_exchange_merge,
+    dcp_gather_heads,
+)
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
 )
@@ -266,6 +277,76 @@ def build_dcp_kernels(
     return cached_cache, cached_new
 
 
+@functools.cache
+def _dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
+    """The (gather_heads, exchange_merge) jax_ops on the full-world DCP mesh,
+    built on first use; see `dcp_gather_heads` and `dcp_exchange_merge`.
+    A process is one DCP rank, so this builds once and the op names are
+    fixed."""
+    mesh = get_or_create_dcp_mesh()
+    rank_local = P(DCP_AXIS_NAME)
+
+    def gather_fn(query: jax.Array) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(dcp_gather_heads, rank=dcp_rank, axis=DCP_AXIS_NAME),
+            mesh=mesh,
+            in_specs=rank_local,
+            out_specs=rank_local,
+            check_vma=False,
+        )(query)
+
+    gather = pallas.jax_op(
+        "pallas::dcp_gather_heads",
+        gather_fn,
+        mesh=mesh,
+        input_partition_specs=(rank_local,),
+        output_partition_specs=(rank_local,),
+    )
+    gather.register_fake(
+        lambda q: q.new_empty((q.shape[0], q.shape[1] * dcp_world_size, q.shape[2]))
+    )
+
+    def merge_fn(
+        ctx_out: jax.Array, ctx_lse: jax.Array, new_out: jax.Array, new_lse: jax.Array
+    ) -> jax.Array:
+        return jax.shard_map(
+            functools.partial(dcp_exchange_merge, rank=dcp_rank, axis=DCP_AXIS_NAME),
+            mesh=mesh,
+            in_specs=(rank_local,) * 4,
+            out_specs=rank_local,
+            check_vma=False,
+        )(ctx_out, ctx_lse, new_out, new_lse)
+
+    merge = pallas.jax_op(
+        "pallas::dcp_exchange_merge",
+        merge_fn,
+        mesh=mesh,
+        input_partition_specs=(rank_local,) * 4,
+        output_partition_specs=(rank_local,),
+    )
+    merge.register_fake(
+        lambda ctx_out, ctx_lse, new_out, new_lse: torch.empty_like(new_out)
+    )
+    return gather, merge
+
+
+def _use_remote_dma_dcp(num_tokens) -> bool:
+    """Whether this step takes `_dcp_remote_dma_ops`
+    (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
+
+    The token count is compared at trace time, so only the backbone, traced
+    per bucket group, may compare it; the MTP drafter is traced once for every
+    bucket and keeps the XLA collectives. `model_tag` is checked first so the
+    drafter never compares it.
+    """
+    limit = envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS
+    return (
+        limit > 0
+        and vllm_compilation_backends.model_tag == "backbone"
+        and num_tokens <= limit
+    )
+
+
 # ---------------------------------------------------------------------------
 # Top-level DCP forward
 # ---------------------------------------------------------------------------
@@ -297,6 +378,10 @@ def forward_with_dcp(
         full local K/V for this step), so this rank's own heads attend
             directly; no gather/combine needed.
 
+    Backbone steps of at most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take
+    the gather and the merge as one-round Pallas remote DMAs instead
+    (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
+    partials and folds the new-token partial into the same local merge.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:
@@ -319,7 +404,12 @@ def forward_with_dcp(
         decode_query_size=decode_query_size,
     )
 
-    query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+    remote_dma = _use_remote_dma_dcp(query.shape[0])
+    if remote_dma:
+        gather_heads, exchange_merge = _dcp_remote_dma_ops(dcp_rank, dcp_world_size)
+        query_across_dcp = gather_heads(query.contiguous())
+    else:
+        query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
 
     shared_args = (
         key,
@@ -335,14 +425,18 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
-    ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True
-    )
+    if remote_dma:
+        new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
+        output = exchange_merge(ctx_output, ctx_lse, new_output, new_lse)
+    else:
+        ctx_output, ctx_lse = cp_lse_ag_out_rs(
+            ctx_output, ctx_lse, dcp_group, return_lse=True
+        )
 
-    new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
+        new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
 
-    output, _ = merge_attn_results(ctx_output, ctx_lse, new_output, new_lse)
-    output = output.to(new_output.dtype)  # f32 ctx_lse promotes the merge
+        output, _ = merge_attn_results(ctx_output, ctx_lse, new_output, new_lse)
+        output = output.to(new_output.dtype)  # f32 ctx_lse promotes the merge
 
     if not torch.compiler.is_compiling():
         synchronize_tensors(kv_cache, wait=False)
