@@ -632,6 +632,9 @@ def _kernel(
         q = q * score_scale
     positions = lengths_ref[:, 0] - 1
     row = jnp.arange(kv_tile, dtype=jnp.int32)
+    vpu_bitset_shift = (
+        31 - lax.broadcasted_iota(jnp.int32, (1, ratio * 32), 1) // ratio
+    )
     count = active_counts_ref[block]
 
     def active_tile(slot):
@@ -1092,7 +1095,7 @@ def _kernel(
         live = query_block // parts
         tile_words = kv_tile // (ratio * 32)
         # Move bit (lane // ratio) of the segment's word to the sign bit.
-        shift = 31 - lax.broadcasted_iota(jnp.int32, (1, ratio * 32), 1) // ratio
+        shift = vpu_bitset_shift
         part_bits = []
         for part in range(parts):
             segments = [
@@ -1848,7 +1851,7 @@ def _block_sparse_gqa_prefill(
     # VLLM_TPU_QSA_PREFILL_VPU: the per-segment bits need one 128-key
     # selection word per lane row (ratio 4); BF16 operands need BF16 queries.
     vpu = vpu_features() if ratio * 32 == 128 and bf16_io else ()
-    if False and (
+    if (
         bound_stab
         and key_norm_bound is not None
         and vpu
