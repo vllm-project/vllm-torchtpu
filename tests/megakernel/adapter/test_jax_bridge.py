@@ -506,4 +506,28 @@ def test_jax_toy_plugin_serves_through_try_forward(
     assert res.step_mix == {"mk_t1_b8": 1}
 
 
+def test_fp4_x2_is_input_only_and_rejects_fp4_outputs() -> None:
+    """Packed `float4_e2m1fn_x2` is accepted as an input (expanded to JAX
+    `float4_e2m1fn`), while returning `float4_e2m1fn` is explicitly rejected."""
+    f4x2 = getattr(torch, "float4_e2m1fn_x2", None)
+    if f4x2 is None:
+        pytest.skip("torch.float4_e2m1fn_x2 not available")
+
+    x = torch.tensor([[0x21, 0x43]], dtype=torch.uint8).view(f4x2)
+    dequant = build_jax_step_op(
+        lambda a: a.astype(jnp.float32),
+        mesh=_mesh(),
+        in_specs=(P(),),
+        out_specs=P(),
+    )
+    out = dequant(x)
+    assert out.shape == (1, 4) and out.dtype == torch.float32
+
+    ident = build_jax_step_op(lambda a: a, mesh=_mesh(), in_specs=(P(),), out_specs=P())
+    with pytest.raises(NotImplementedError, match="input-only"), FakeTensorMode():
+        ident.op([torch.empty((1, 2), dtype=f4x2, device="meta")])
+    with pytest.raises(NotImplementedError, match="input-only"):
+        ident(x)
+
+
 mk_fake_runner = testkit.mk_fake_runner
