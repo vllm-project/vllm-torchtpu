@@ -787,12 +787,9 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 device = [int(x) for x in order.split(",")][binding.local_rank]
                 source = f"VLLM_TPU_DEVICE_ORDER={order}"
             else:
-                # Unset: the chip the binding resolved, which is set when a
-                # slice on part of a v6e host takes its chips in PCI address
-                # order (see tpu_info.py): a single engine's, or the one the
-                # replicas of expert-parallel DP run together. Otherwise chip
-                # r. A dense DP replica's worker sets its own chip, from the
-                # same field (tpu_worker.py).
+                # Unset: the chip the binding resolved, if any (None leaves
+                # chip r). A dense DP replica's worker sets its own chip from
+                # the same field (TPUWorker.init_device).
                 dense_dp = binding.dp_size > 1 and not pc.enable_expert_parallel
                 device = None if dense_dp else binding.chip
                 source = "PCI address order"

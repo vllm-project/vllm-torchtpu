@@ -277,11 +277,11 @@ def get_num_chips() -> int:
 # takes its chip in this order too, though one chip is a slice whichever chip
 # it is: servers that share a host each take a range of positions, and two
 # ranges share no chip only when every server maps a position to its chip the
-# same way. VLLM_TPU_DEVICE_ORDER, when set, is used as given, and so is a chip
-# the environment of a one-rank engine names already (TPU_VISIBLE_CHIPS or
-# TPU_VISIBLE_DEVICES): its worker runs in the engine's own process, so that
-# chip is one the server was started with. This applies on v6e only, the
-# generation the abort is known on; other generations keep chip r.
+# same way. Three things are used as given instead: VLLM_TPU_DEVICE_ORDER when
+# set, a chip the environment of a one-rank engine names already
+# (TpuWorkerBinding.chip_inherited), and a binding the executor assigned
+# (TORCH_TPU_SLICE_*). This applies on v6e only, the generation the abort is
+# known on; other generations keep chip r.
 
 # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4657): this rule
 # works around a libtpu defect, and the fix belongs in libtpu. Delete it (the
@@ -405,9 +405,7 @@ def pci_ordered_device(
     `position` is the chip a worker takes on this host by libtpu's index, and
     `slice_size` the number of this host's chips in the worker's slice. None,
     which leaves the native binding alone, unless the slice has fewer chips
-    than a v6e host and the PCI address order differs from the index order. A
-    slice of one chip is no exception, so that servers at disjoint positions of
-    a host share no chip.
+    than a v6e host and the PCI address order differs from the index order.
     Which workers this applies to is decided by the caller
     (worker/tpu_rank_binding.py). `order` defaults to this host's.
     """
