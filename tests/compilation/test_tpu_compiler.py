@@ -516,6 +516,21 @@ class TestTpuCompilerCache:
         assert len({unplaced, same_a, other}) == 3
         assert len(without_exchange) == 1
 
+    def test_tpu_hash_covers_routing_counts_but_not_their_dir(self):
+        """Counting routes adds buffers and ops to the forward; where the
+        counts are written changes no program."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def counted(value):
+            with patch.dict(os.environ, {"TPU_MOE_ROUTING_COUNTS_DIR": value}):
+                return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            assert counted("/tmp/counts") == counted("/data/counts") != counted("")
+
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler
 

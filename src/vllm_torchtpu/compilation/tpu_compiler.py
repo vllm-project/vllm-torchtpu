@@ -285,6 +285,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     # TPU_MOE_RAGGED_A2A the placed layers pick the exchange's capacities,
     # which compute_tpu_compilation_hash hashes.
     "TPU_EXPERT_PLACEMENT",
+    # Where routing counts are written; whether they are counted is hashed in
+    # compute_tpu_compilation_hash.
+    "TPU_MOE_ROUTING_COUNTS_DIR",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
     "VLLM_TPU_STATIC_POOLER",
@@ -649,6 +652,10 @@ def compute_tpu_compilation_hash(
         placement = expert_placement.current()
         if placement is not None and placement.layers:
             factors["ragged_a2a_placed_layers"] = sorted(placement.layers)
+    # Counting routes adds buffers and ops to the forward; the directory does
+    # not. Without counting the key is unchanged.
+    if envs.TPU_MOE_ROUTING_COUNTS_DIR:
+        factors["moe_routing_counts"] = True
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.
