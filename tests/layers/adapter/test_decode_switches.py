@@ -253,11 +253,12 @@ def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
 
 # The ragged exchange's paths.
 
-EXCHANGE_PATHS = {"a2a_streamed_combine", "a2a_owner_combine"}
+EXCHANGE_PATHS = {"a2a_streamed_combine", "a2a_owner_combine", "a2a_owner_tail"}
 RAGGED_ON = {name: name == ds.RAGGED_A2A for name in ds.PARENTS}
 EXCHANGE_OF_THE_SWITCH = {
     "streamed_combine": True,
     "owner_combine": True,
+    "owner_tail": True,
 }
 
 
@@ -306,16 +307,20 @@ def test_the_streamed_combine_off_reaches_the_op(owner_combine):
 
 def test_the_exchange_keywords_follow_the_layer_not_the_switch():
     plain = ds.exchange_keywords(_exchange(), owner_combine=False)
-    assert plain["owner_combine"] is False
+    assert plain["owner_combine"] is False and plain["owner_tail"] is False
     assert plain["streamed_combine"] is True
+    kw = ds.exchange_keywords(_exchange(["a2a_owner_tail"]), owner_combine=True)
+    assert kw["owner_combine"] is True and kw["owner_tail"] is False
 
 
 def test_without_the_owner_combine_path_the_streamed_combine_serves_the_layer():
     sw = _exchange(["a2a_owner_combine"])
     assert not sw.path("a2a_owner_combine")
+    # The tail is on as a path but acts only on a layer with the owner combine.
+    assert sw.path("a2a_owner_tail")
     assert not ds.owner_combine_layer(sw, _facts())
     kw = ds.exchange_keywords(sw, owner_combine=False)
-    assert kw["owner_combine"] is False
+    assert kw["owner_combine"] is False and kw["owner_tail"] is False
     assert kw["streamed_combine"] is True
 
 
@@ -372,3 +377,4 @@ def test_the_op_and_the_runner_read_one_decision(scaling):
     assert armed is (scaling == 1.0)
     op = ds.exchange_keywords(_exchange(), owner_combine=armed)
     assert op["owner_combine"] is getattr(layer, ds.OWNER_COMBINE_ATTR) is armed
+    assert op["owner_tail"] is armed

@@ -200,6 +200,14 @@ PATHS: tuple[Path, ...] = (
         owner="yinlin09",
         default_when=_OWNER_COMBINE_DEFAULT_WHEN,
     ),
+    Path(
+        "a2a_owner_tail",
+        RAGGED_A2A,
+        "with a2a_owner_combine, the expert kernel's tail sums the owned "
+        "tokens and copies the sums to the engine's TP ranks",
+        owner="yinlin09",
+        default_when=_OWNER_COMBINE_DEFAULT_WHEN,
+    ),
 )
 
 
@@ -262,6 +270,7 @@ def exchange_keywords(sw: Switches, *, owner_combine: bool) -> dict[str, object]
     return dict(
         streamed_combine=sw.path("a2a_streamed_combine"),
         owner_combine=owner_combine,
+        owner_tail=owner_combine and sw.path("a2a_owner_tail"),
     )
 
 

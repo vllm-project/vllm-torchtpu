@@ -1130,6 +1130,7 @@ def fused_moe_scatter(
     me: jax.Array,
     expected: jax.Array,
     extra: tuple[jax.Array, ...] | None = None,
+    tail=None,
     *,
     topk: int,
     activation: str,
@@ -1148,10 +1149,10 @@ def fused_moe_scatter(
     Row `r` of ``hidden_states`` belongs to member ``row_member[r]``; its
     route ``k`` lands at row ``row_dest[r, k]`` of that member's receive
     buffer, unweighted (the owner applies the routing weights). Returns this
-    member's receive buffer, or with ``extra`` the (receive, second receive)
-    pair (see `gmm_v2_mlp_scatter`); ``expected`` counts the rows other members
-    send here. Expert outputs are the ones `fused_moe_func` combines (same
-    permute, same GMM rows).
+    member's receive buffer, with ``extra`` the (receive, second receive) pair,
+    with ``tail`` the engine's owner sums (see `gmm_v2_mlp_scatter`);
+    ``expected`` counts the rows other members send here. Expert outputs are the
+    ones `fused_moe_func` combines (same permute, same GMM rows).
     """
     token_sorted, group_sizes, dest_member, dest_row = scatter_route_plan(
         topk_weights,
@@ -1178,6 +1179,7 @@ def fused_moe_scatter(
         me,
         expected,
         extra,
+        tail=tail,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         num_recv_rows=num_recv_rows,
@@ -1225,6 +1227,7 @@ def fused_moe_scatter_planned(
     me: jax.Array,
     expected: jax.Array,
     extra: tuple[jax.Array, ...] | None = None,
+    tail=None,
     *,
     activation: str,
     rhs_quant_dtype=None,
@@ -1257,6 +1260,7 @@ def fused_moe_scatter_planned(
         me,
         expected,
         extra,
+        tail,
         num_recv_rows=num_recv_rows,
         num_extra_recv_rows=num_extra_recv_rows,
         axis=axis,

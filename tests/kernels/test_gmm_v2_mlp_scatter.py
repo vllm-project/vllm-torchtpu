@@ -341,3 +341,39 @@ def _scatter_args(size_n=1024):
         collective_id=0,
         fuse_act="silu",
     )
+
+
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"axis": DP_AXIS, "num_members": 8}, r"\(DP, TP\) axis pair, got axis='dp'"),
+        ({"num_recv_rows": 64}, r"num_recv_rows = K \* blk = 40, got 64"),
+        ({"num_extra_recv_rows": 8}, r"num_extra_recv_rows = tp \* blk = 16, got 8"),
+    ],
+)
+def test_mlp_scatter_owner_tail_raises_with_the_reason(monkeypatch, change, reason):
+    """The owner tail's receive layout: K route rows and TP shared rows per
+    owned token, over a (DP, TP) pair of axes."""
+    _validation_tpu_info(monkeypatch)
+    topk, blk, dp, tp = 10, 4, 2, 4
+    args = _scatter_args(size_n=2048) | dict(
+        extra=(
+            jnp.zeros((tp * blk, 16, 2048 // 16), jnp.bfloat16),
+            jnp.zeros((tp * blk,), jnp.int32),
+            jnp.zeros((tp * blk,), jnp.int32),
+            jnp.zeros((2,), jnp.int32),
+        ),
+        tail=(
+            jnp.zeros((topk, blk), jnp.int32),
+            jnp.zeros((topk, blk), jnp.int32),
+            jnp.zeros((topk, blk), jnp.int32),
+            jnp.zeros((topk, blk), jnp.float32),
+            jnp.ones((1,), jnp.int32),
+        ),
+        num_recv_rows=topk * blk,
+        num_extra_recv_rows=tp * blk,
+        axis=(DP_AXIS, TP_AXIS),
+        num_members=(dp, tp),
+    )
+    with pytest.raises(ValueError, match=reason):
+        gmm_v2_mlp_scatter(**(args | change))

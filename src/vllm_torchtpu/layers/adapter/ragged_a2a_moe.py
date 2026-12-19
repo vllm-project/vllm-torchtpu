@@ -244,7 +244,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
         "permute threshold %d routed rows (full decode step: %d routed rows) | "
-        "streamed combine %s, owner combine %s",
+        "streamed combine %s, owner combine %s, owner tail %s",
         topk,
         activation,
         mesh.shape[DP_AXIS],
@@ -253,6 +253,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype, shared=False, exchange):
         step_routed_rows,
         "on" if keywords["streamed_combine"] else "off",
         "on" if keywords["owner_combine"] else "off",
+        "on" if keywords["owner_tail"] else "off",
     )
     _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
     return op

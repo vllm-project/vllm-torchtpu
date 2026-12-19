@@ -179,6 +179,23 @@ def test_owner_combine_reaches_the_exchange(monkeypatch, owner_combine, streamed
     assert seen["streamed_combine"] is streamed
 
 
+@pytest.mark.parametrize("owner_tail", [False, True])
+def test_owner_tail_reaches_the_exchange(monkeypatch, owner_tail):
+    off = [] if owner_tail else ["a2a_owner_tail"]
+    seen = _exchange_keywords(monkeypatch, off, owner_combine=True)
+    assert seen["owner_combine"] is True
+    assert seen["owner_tail"] is owner_tail
+
+
+def test_owner_tail_follows_the_layer_owner_combine(monkeypatch):
+    """A layer whose owner combine is not armed gets no owner tail, whatever
+    the switches say."""
+    seen = _exchange_keywords(monkeypatch, owner_combine=False)
+    assert seen["owner_combine"] is False
+    assert seen["owner_tail"] is False
+    assert seen["streamed_combine"] is True
+
+
 # EP rank 3 of the 8 ranks the admission tests run on.
 WORLD, RANK = 8, 3
 

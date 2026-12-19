@@ -1209,7 +1209,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # and the tpu_decode_fast_paths section's off list turns single ones off.
     # Where the layer allows it, each token's owner TP rank sums the expert
     # and shared-expert outputs in f32 and the engine all-gathers the sums, so
-    # the MoE output needs no TP all-reduce. a2a_streamed_combine and
+    # the MoE output needs no TP all-reduce; the expert kernel's tail can do
+    # that sum itself (a2a_owner_tail). a2a_streamed_combine and
     # a2a_owner_combine change the order of a token's output additions (the
     # owner combine also their precision), so the output is not bitwise the
     # all-gather path's.
