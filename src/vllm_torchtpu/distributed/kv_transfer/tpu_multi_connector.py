@@ -136,26 +136,26 @@ class TPUMultiConnector(MultiConnector):
             index = child_index
         return index
 
+    # TODO(https://github.com/vllm-project/vllm/issues/75748): Remove this
+    # fallback once pinned vLLM normalizes None/0 to world_size in
+    # MultiConnector.get_finished_count().
     def get_finished_count(self) -> int | None:
-        """The one report count every child's completions need, else an error.
+        """Return the single completion report count shared by all children.
 
-        The executor's KVOutputAggregator applies a single expected count to
-        finished_sending and finished_recving alike. A child returning None
-        (or 0, the TPU connector's legacy marker) counts on every worker
-        reporting, i.e. the world size. Upstream returns None whenever any
-        child does, which silently imposes the world size on a child that
-        expects fewer reports (its requests would then never finish). Here
-        the children must agree after that normalization; for example, a TP1
-        PP/PCP producer and the Raiden offload connector both expect
-        world-size reports.
+        Normalizes None/0 to world_size; raises ValueError on disagreement.
         """
         world = int(self._vllm_config.parallel_config.world_size)
-        counts = {c.get_finished_count() or world for c in self._connectors}
+        child_counts = [
+            (type(c).__name__, c.get_finished_count() or world)
+            for c in self._connectors
+        ]
+        counts = {count for _, count in child_counts}
         if len(counts) > 1:
+            details = ", ".join(f"{name}={count}" for name, count in child_counts)
             raise ValueError(
                 "TPUMultiConnector children expect different numbers of "
-                f"completion reports per request ({sorted(counts)}, world "
-                f"size {world}); the executor applies one count to all"
+                f"completion reports per request ({details}; world size "
+                f"{world}); the executor applies one count to all"
             )
         count = counts.pop() if counts else None
         return None if count == world else count
