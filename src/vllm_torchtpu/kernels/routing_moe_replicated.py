@@ -49,6 +49,8 @@ from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
 from tokamax._src.ops.experimental.routing_moe.pack import kernel as tk_pack
 
+from vllm_torchtpu.kernels.collectives import staged_tp32
+
 LANES = 128
 # MXU operands above 256 are split in base-256 digits to stay exact in bf16.
 _DIGIT = 256
@@ -399,12 +401,15 @@ def _replicated_moe_local(
     ep_shard_idx: jax.Array,
     *,
     cfg: tk_config.RoutingMoEConfig,
+    gather_layout=None,
 ) -> jax.Array:
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
     and the output reduction's weight records come from one kernel
     (`dispatch_metadata`) instead of ~17 XLA ops, and the output reduction
-    sums only this rank's tokens (`_output_reduce`).
+    sums only this rank's tokens (`_output_reduce`). With `gather_layout`
+    (staged_tp32.layout of the mesh) the output all-gather runs on
+    staged_tp32 instead of XLA's ring.
     """
     num_tokens, topk = topk_ids.shape
     local_experts = w1.shape[0]
@@ -438,6 +443,10 @@ def _replicated_moe_local(
         rows, tokens_per_rank, topk, cfg.plan.combine_plan
     )
     out = _output_reduce(records, rows.data, reduce_cfg)
+    if gather_layout is not None:
+        table, qs = gather_layout
+        row = jnp.asarray(table)[ep_shard_idx[0]]
+        return staged_tp32.all_gather(out, row, qs).reshape(-1, out.shape[1])
     return jax.lax.all_gather(
         out,
         axis_name=cfg.spec.reduction_axis,
@@ -460,9 +469,11 @@ def routing_moe(
     activation: str,
     ep_axis,
     plan: tk_plan.RoutingMoEPlan,
+    gather_layout=None,
 ) -> jax.Array:
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
-    `_replicated_moe_local`: same spec, plan and sharding."""
+    `_replicated_moe_local`: same spec, plan and sharding. gather_layout:
+    see `_replicated_moe_local`."""
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
             row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
@@ -493,7 +504,7 @@ def routing_moe(
     if plan.gmm_plan is not None and plan.gmm_plan.live_group_walk:
         raise ValueError("routing_moe_replicated does not support live_group_walk")
     return jax.shard_map(
-        functools.partial(_replicated_moe_local, cfg=cfg),
+        functools.partial(_replicated_moe_local, cfg=cfg, gather_layout=gather_layout),
         mesh=mesh,
         in_specs=(
             moe_spec.act_pspec,

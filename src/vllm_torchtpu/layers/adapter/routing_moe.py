@@ -338,6 +338,7 @@ def _moe_fn(
                 activation=spec.activation,
                 ep_axis=spec.ep_axis,
                 plan=moe_plan,
+                gather_layout=staged_layout,
             )
         if staged_layout is not None:
             return _replicated_routing_moe_staged(
