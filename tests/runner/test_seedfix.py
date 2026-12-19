@@ -502,3 +502,70 @@ def test_precompile_rejection_sampler_vps_cand_draws(monkeypatch, flag_val):
             assert ("fb", f, 16) in warmed
     else:
         assert "_seedfix_warmed" not in runner.__dict__
+
+
+def test_sample_spec_verify_chunk_skips_model_hook_when_seeded(monkeypatch):
+    from vllm_torchtpu.runner import tpu_runner as tr
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    monkeypatch.setenv(FLAG, "1")
+    hook_calls = 0
+
+    class _Hook:
+        def sample_verify_chunk(self, _runner, _chunk):
+            nonlocal hook_calls
+            hook_calls += 1
+            return torch.zeros((2, 2), dtype=torch.int32)
+
+    monkeypatch.setattr(tr, "model_hooks", lambda _r: _Hook())
+    base_runner, sched = _make_runner([("u0", None, False), ("s1", 42, False)], k=1)
+    plan = sf.build_plan(base_runner, sched)
+    assert plan is not None
+
+    vps_calls = 0
+
+    def _fake_vps(*_args, **_kw):
+        nonlocal vps_calls
+        vps_calls += 1
+        return torch.ones((2, 2), dtype=torch.int32)
+
+    runner = NS(
+        _seed_plan=plan,
+        rejection_sampler=object(),
+        speculative_config=NS(num_speculative_tokens=1),
+        _sample_spec_verify_vps=_fake_vps,
+    )
+    md = NS(draft_token_ids=torch.zeros((2, 1), dtype=torch.int32))
+    # Seeded chunk (row 1 in [0, 2)): must bypass model_hooks and reach runner path.
+    out = TPUModelRunner._sample_spec_verify_chunk(
+        runner,  # type: ignore[arg-type]
+        torch.zeros((2, 16)),
+        md,
+        None,
+        sched,
+        0,
+        2,
+        False,
+        None,
+        vps=True,
+    )
+    assert hook_calls == 0
+    assert vps_calls == 1
+    assert torch.equal(out, torch.ones((2, 2), dtype=torch.int32))
+
+    # Unseeded chunk (no seeded rows in [2, 4)): model_hooks still runs.
+    out2 = TPUModelRunner._sample_spec_verify_chunk(
+        runner,  # type: ignore[arg-type]
+        torch.zeros((2, 16)),
+        md,
+        None,
+        sched,
+        2,
+        4,
+        False,
+        None,
+        vps=True,
+    )
+    assert hook_calls == 1
+    assert vps_calls == 1
+    assert torch.equal(out2, torch.zeros((2, 2), dtype=torch.int32))

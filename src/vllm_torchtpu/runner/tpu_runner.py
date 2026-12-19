@@ -6729,24 +6729,33 @@ class TPUModelRunner(GPUModelRunner):
         may return (tokens, read_offsets).
         """
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
-        owned = model_hooks(self).sample_verify_chunk(
-            self,
-            VerifyChunk(
-                mamba_indices=mamba_indices,
-                num_reqs=chunk_num_reqs,
-                draft_chunk=draft_chunk,
-                logits=logits,
-                md=md,
-                grammar_output=grammar_output,
-                scheduler_output=scheduler_output,
-                cur_start_idx=cur_start_idx,
-                cur_end_idx=cur_end_idx,
-                all_greedy=all_greedy,
-                sampling_generator=sampling_generator,
-                top_tokens=top_tokens,
-                min_toks=min_toks,
-                processors=processors,
-            ),
+        # Skip model-hook sampling when this chunk has seeded requests so the
+        # runner's _seedfix overlay is applied rather than bypassed.
+        has_seeded_chunk = self._seed_plan is not None and bool(
+            self._seed_plan.in_chunk(cur_start_idx, cur_end_idx)
+        )
+        owned = (
+            None
+            if has_seeded_chunk
+            else model_hooks(self).sample_verify_chunk(
+                self,
+                VerifyChunk(
+                    mamba_indices=mamba_indices,
+                    num_reqs=chunk_num_reqs,
+                    draft_chunk=draft_chunk,
+                    logits=logits,
+                    md=md,
+                    grammar_output=grammar_output,
+                    scheduler_output=scheduler_output,
+                    cur_start_idx=cur_start_idx,
+                    cur_end_idx=cur_end_idx,
+                    all_greedy=all_greedy,
+                    sampling_generator=sampling_generator,
+                    top_tokens=top_tokens,
+                    min_toks=min_toks,
+                    processors=processors,
+                ),
+            )
         )
         if owned is not None:
             return owned
