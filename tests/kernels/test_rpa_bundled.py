@@ -598,7 +598,7 @@ def test_bundled_interface_forwards_scale_softcap_causal(mode, kv_layout):
     )
     assert not np.array_equal(np.asarray(out_default), np.asarray(out_b)), (
         "non-default sm_scale/soft_cap produced the default-param output — "
-        "the bundled interface dropped attention parameters"
+        "the block_major=True RPA entry dropped attention parameters"
     )
 
 

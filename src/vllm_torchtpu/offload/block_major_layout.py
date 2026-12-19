@@ -53,7 +53,6 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.kv_cache_materializer import (
-    block_major_layer_indices,
     resolve_block_major_pool_layout,
     resolve_dense_block_major_geometry,
 )
@@ -62,7 +61,6 @@ from vllm_torchtpu.logger import init_logger
 __all__ = [
     "BLOCK_MAJOR_LAYOUT_VERSION",
     "BlockMajorContract",
-    "block_major_layer_indices",
     "resolve_block_major_contract",
 ]
 
