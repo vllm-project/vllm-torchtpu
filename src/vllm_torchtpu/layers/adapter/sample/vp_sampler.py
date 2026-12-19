@@ -38,14 +38,15 @@ from typing import Any
 import torch
 
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
-    PLACEHOLDER_TOKEN_ID,
     TEMPERATURE_EPS,
+    _assemble_selected_tokens,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
     topp_mask,
 )
+from vllm_torchtpu.layers.adapter.sample.vps_rng import layout as _vps_rng_layout
 
 SAMPLING_EPS = 1e-5
 INVALID_TOKEN_ID = -1
@@ -248,8 +249,6 @@ def _vp_reject(
     topk_cutoff: bool = False,
 ) -> torch.Tensor:
     """Rejection sampling on merged candidates with optional per-row override."""
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
 
     draft_token_ids = draft_token_ids.to(torch.int64)
@@ -303,97 +302,16 @@ def _vp_reject(
         accepted = torch.where(use_row, accepted_full, accepted)
         recovered_token_ids = torch.where(use_row, recovered_full, recovered_token_ids)
 
-    batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
-    match_mask = segment_ids.unsqueeze(0) == batch_indices
-    draft_limits = num_draft_tokens.to(group_indices.dtype).unsqueeze(1)
-    valid_slot_mask = torch.any(
-        match_mask & (group_indices.unsqueeze(0) < draft_limits), dim=0
+    return _assemble_selected_tokens(
+        accepted=accepted,
+        recovered_token_ids=recovered_token_ids,
+        draft_token_ids=draft_token_ids,
+        num_draft_tokens=num_draft_tokens,
+        bonus_token_ids=bonus_token_ids,
+        segment_ids=segment_ids,
+        group_indices=group_indices,
+        max_draft_tokens=max_draft_tokens,
     )
-    large_value = total_tokens
-
-    if total_tokens > 0:
-        rejection_indices = torch.where(
-            valid_slot_mask & ~accepted,
-            group_indices,
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-        masked_rejection_indices = torch.where(
-            match_mask,
-            rejection_indices.unsqueeze(0),
-            torch.tensor(large_value, dtype=torch.int32, device=device),
-        )
-        first_rejection_idx_per_segment = torch.min(
-            masked_rejection_indices, dim=1
-        ).values
-    else:
-        first_rejection_idx_per_segment = torch.full(
-            (batch_size,),
-            large_value,
-            dtype=torch.int32,
-            device=device,
-        )
-
-    if total_tokens > 0:
-        safe_segment_ids = segment_ids.clamp(min=0, max=batch_size - 1)
-        first_rejection_idx_broadcast = first_rejection_idx_per_segment[
-            safe_segment_ids
-        ]
-        before_rejection = valid_slot_mask & (
-            group_indices < first_rejection_idx_broadcast
-        )
-        at_rejection = valid_slot_mask & (
-            group_indices == first_rejection_idx_broadcast
-        )
-        main_tokens = torch.where(
-            before_rejection,
-            draft_token_ids.to(torch.int32),
-            torch.where(
-                at_rejection,
-                recovered_token_ids,
-                torch.tensor(PLACEHOLDER_TOKEN_ID, dtype=torch.int32, device=device),
-            ),
-        )
-    else:
-        main_tokens = torch.tensor([], dtype=torch.int32, device=device)
-
-    all_accepted = first_rejection_idx_per_segment == large_value
-    no_draft_tokens = num_draft_tokens == 0
-    should_get_bonus = all_accepted | no_draft_tokens
-
-    selected_tokens = torch.full(
-        (batch_size + 1, max_draft_tokens + 1),
-        PLACEHOLDER_TOKEN_ID,
-        dtype=torch.int32,
-        device=device,
-    )
-
-    segment_ids = segment_ids.to(torch.int64)
-    group_indices = group_indices.to(torch.int64)
-    scatter_segment_ids = torch.where(
-        valid_slot_mask,
-        segment_ids,
-        torch.full_like(segment_ids, batch_size),
-    )
-    scatter_group_indices = torch.where(
-        valid_slot_mask, group_indices, torch.zeros_like(group_indices)
-    )
-    selected_tokens[scatter_segment_ids, scatter_group_indices] = main_tokens
-
-    accepted_count = torch.where(
-        all_accepted,
-        num_draft_tokens,
-        first_rejection_idx_per_segment,
-    ).to(torch.int64)
-
-    batch_range = torch.arange(batch_size, dtype=torch.int64, device=device)
-    bonus_token_at_accepted_count = torch.where(
-        should_get_bonus,
-        bonus_token_ids.to(torch.int32),
-        selected_tokens[batch_range, accepted_count],
-    )
-    selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
-
-    return selected_tokens[:batch_size]
 
 
 _CounterDraws = tuple[
@@ -410,19 +328,15 @@ def _counter_draws(
     """Compute ``(bonus_u_c, accept_u, recover_u_c)`` in-graph at candidate IDs."""
     counter, vocab, at = draws
     nb, nt, na = bonus_ci.shape[0], target_ci.shape[0], draft_token_ids.numel()
-    if (nb + nt) * vocab + na >= (1 << 31):
-        raise ValueError(
-            f"VPS in-graph RNG: ({nb} + {nt}) x {vocab} + {na} draw elements, "
-            "exceeds int32 range"
-        )
+    accept_base, recover_base, _ = _vps_rng_layout(nb, na, nt, vocab)
     dev = bonus_ci.device
     rb = torch.arange(nb, dtype=torch.int32, device=dev).unsqueeze(-1) * vocab
     rt = torch.arange(nt, dtype=torch.int32, device=dev).unsqueeze(-1) * vocab
     bonus_u_c = at(counter, rb + bonus_ci.to(torch.int32))
     accept_u = at(
-        counter, nb * vocab + torch.arange(na, dtype=torch.int32, device=dev)
+        counter, accept_base + torch.arange(na, dtype=torch.int32, device=dev)
     ).view(draft_token_ids.shape)
-    recover_u_c = at(counter, (nb * vocab + na) + rt + target_ci.to(torch.int32))
+    recover_u_c = at(counter, recover_base + rt + target_ci.to(torch.int32))
     return bonus_u_c, accept_u, recover_u_c
 
 
@@ -460,7 +374,13 @@ def vp_verify(
     *,
     topk_cutoff: bool = False,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
-    """Run speculative verification on merged ``[N, TP * KC]`` candidates."""
+    """Run speculative verification on merged ``[N, TP * KC]`` candidates.
+
+    Precondition: active non-greedy rows must satisfy ``1 <= top_k <= kc`` and
+    contain all top-``k`` tokens in the merged candidates (no sentinel tie).
+    Callers that need full-vocabulary fallback for out-of-range ``top_k`` or
+    sentinel ties should use ``vp_verify_fb``.
+    """
     bonus_c = torch.index_select(cand_vals, 0, bonus_logits_indices)
     bonus_ci = torch.index_select(cand_ids, 0, bonus_logits_indices)
     target_c = torch.index_select(cand_vals, 0, target_logits_indices)
@@ -483,6 +403,7 @@ def vp_verify(
         top_p,
         topk_cutoff=topk_cutoff,
     )
+    seg_c = segment_ids.clamp(min=0, max=temperatures.shape[0] - 1)
     next_tokens = _vp_reject(
         draft_token_ids,
         target_c,
@@ -492,9 +413,9 @@ def vp_verify(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        temperatures[segment_ids],
-        top_k[segment_ids],
-        top_p[segment_ids],
+        temperatures[seg_c],
+        top_k[seg_c],
+        top_p[seg_c],
         accept_draw,
         recover_u_c,
         synthetic_conditional_rates,
@@ -633,7 +554,7 @@ def _full_target(
     return acc, torch.where(greedy | ~mass, argmax_t, rec)
 
 
-# VLLM_TPU_HXS_VERIFY_FUSE: `vp_verify_fb`'s glue in fewer gathers, every value
+# verify_fuse: `vp_verify_fb`'s glue in fewer gathers, every value
 # bit for bit. The six candidate-row index_selects become one index_select of
 # the three tensors packed as int32 columns (a row gather copies bits), the
 # per-row parameter gathers become one packed gather per index vector, and the
@@ -649,7 +570,7 @@ def _pack_i32(t: torch.Tensor) -> tuple[torch.Tensor, tuple[Any, ...]]:
     if t.dtype in (torch.int64, torch.uint8, torch.int8, torch.bool):
         # Lengths, top-k values and flags: exact in int32.
         return t2.to(torch.int32), (t.dtype, shape, "cast")
-    raise TypeError(f"VLLM_TPU_HXS_VERIFY_FUSE: cannot pack {t.dtype}")
+    raise TypeError(f"verify_fuse: cannot pack {t.dtype}")
 
 
 def _unpack_i32(p: torch.Tensor, how: tuple[Any, ...], rows: int) -> torch.Tensor:
@@ -776,8 +697,7 @@ def vp_verify_fb(
     """VPS verify with per-row full-vocabulary fallback and optional candidate or
     in-graph counter draws.
 
-    ``verify_fuse`` (VLLM_TPU_HXS_VERIFY_FUSE) packs the glue gathers; the
-    result is the same bit for bit.
+    ``verify_fuse`` packs the glue gathers; the result is the same bit for bit.
 
     Returns ``(next_tokens [B, K + 1] int32, stats [3] int32)`` where ``stats``
     is ``[flagged_rows, covered_rows, uncovered_rows]``.
@@ -886,8 +806,9 @@ def vp_verify_fb(
         p_f = torch.where(isb, top_p[b_idx], top_p_t[t_idx])
         if draws is not None:
             na = draft_token_ids.numel()
+            _, recover_base, _ = _vps_rng_layout(num_bonus, na, num_target, draws[1])
             u_b = _counter_rows(draws, 0, b_idx)
-            u_t = _counter_rows(draws, num_bonus * draws[1] + na, t_idx)
+            u_t = _counter_rows(draws, recover_base, t_idx)
         elif cand_draws:
             assert fb_u is not None and fb_u.shape[0] == fallback_rows
             fb_u_used = fb_u[: order.shape[0]]
@@ -929,14 +850,6 @@ def vp_verify_fb(
     else:
         num_covered = torch.zeros((), dtype=torch.int32, device=device)
 
-    if verify_fuse:
-        temps_s, top_k_s, top_p_s = _packed_take(
-            segment_ids, temperatures, top_k, top_p
-        )
-    else:
-        temps_s = temperatures[segment_ids]
-        top_k_s = top_k[segment_ids]
-        top_p_s = top_p[segment_ids]
     next_tokens = _vp_reject(
         draft_token_ids,
         target_c,
@@ -946,9 +859,9 @@ def vp_verify_fb(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        temps_s,
-        top_k_s,
-        top_p_s,
+        temps_t,
+        top_k_t,
+        top_p_t,
         accept_draw,
         recover_u_c,
         synthetic_conditional_rates,
