@@ -91,10 +91,6 @@ def _stage_without_full_attention(vllm_config: Any) -> str | None:
 # would otherwise be ignored and the pipeline would run differently from what
 # the deployment asked for.
 _REMOVED_PIPELINE_ENVS = {
-    "TPU_PP_HANDOFF": (
-        "the buffered point-to-point hand-off is the only one. Unset it."
-    ),
-    "TPU_PP_RING_DEPTH": "set TPU_PP_HANDOFF_DEPTH instead.",
     "TPU_PP_LAZY_PUSH": (
         "it timed the pushes of the removed lockstep hand-off. Unset it."
     ),
@@ -136,6 +132,12 @@ def _refuse_what_slices_do_not_run(vllm_config: Any) -> None:
             "KV transfer connectors yet, KV offloading included. Drop "
             "--kv-transfer-config and --kv-offloading-size."
         )
+    if envs.TPU_PP_HANDOFF != "buffered":
+        raise NotImplementedError(
+            f"A pipeline over several TPU slices (pp_slices) does not support "
+            f"TPU_PP_HANDOFF={envs.TPU_PP_HANDOFF!r}; only 'buffered' uses the "
+            "cross-slice bridge. Unset TPU_PP_HANDOFF or set it to 'buffered'."
+        )
     if vllm_config.speculative_config is not None:
         # A pipeline drafts only as prefill-only MTP on a KV producer, which
         # needs the KV connector refused above.
@@ -150,10 +152,11 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
 
     Raises NotImplementedError naming the unsupported feature, and
     ValueError for a removed pipeline env var that is still set, a
-    buffered hand-off depth below one or deeper than a device's receive
-    flags allow, or slices (``additional_config["pp_slices"]``) that do not
-    split the stages and hosts into whole slices, which also refuses slices
-    on an engine without a pipeline. Resolves the slices
+    hand-off depth (TPU_PP_HANDOFF_DEPTH for the buffered hand-off,
+    TPU_PP_RING_DEPTH for the ring) below one or deeper than a device's
+    receive flags allow, or slices (``additional_config["pp_slices"]``)
+    that do not split the stages and hosts into whole slices, which also
+    refuses slices on an engine without a pipeline. Resolves the slices
     (``pp_slices.resolve_pipeline_slices``).
     """
     from vllm_torchtpu.distributed.pp_slices import (
@@ -260,19 +263,41 @@ def validate_pipeline_parallel_config(vllm_config: Any) -> None:
         )
     from vllm_torchtpu import envs
 
-    if envs.TPU_PP_HANDOFF_DEPTH < 1:
-        # A stage queues at most this many forwards for the next one; with
-        # none it could hand nothing on.
-        raise ValueError(
-            f"TPU_PP_HANDOFF_DEPTH must be at least 1, got {envs.TPU_PP_HANDOFF_DEPTH}."
-        )
-    # Counts the activations and, for a model whose layers share a top-k
-    # index table, that table; the hand-off checks again with the
-    # tensors the model hands on.
-    from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
+    if envs.TPU_PP_HANDOFF == "buffered":
+        if envs.TPU_PP_HANDOFF_DEPTH < 1:
+            # A stage queues at most this many forwards for the next one; with
+            # none it could hand nothing on.
+            raise ValueError(
+                "TPU_PP_HANDOFF_DEPTH must be at least 1, "
+                f"got {envs.TPU_PP_HANDOFF_DEPTH}."
+            )
+        # Counts the activations and, for a model whose layers share a top-k
+        # index table, that table; the hand-off checks again with the
+        # tensors the model hands on.
+        from vllm_torchtpu.distributed.pp_buffered import check_buffered_receives
 
-    hf_config = vllm_config.model_config.hf_text_config
-    carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
-    check_buffered_receives(
-        parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
-    )
+        hf_config = vllm_config.model_config.hf_text_config
+        carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+        check_buffered_receives(
+            parallel_config.pipeline_parallel_size, envs.TPU_PP_HANDOFF_DEPTH, carried
+        )
+
+    from vllm_torchtpu.distributed.pp_push import ring_handoff
+
+    if ring_handoff():
+        if envs.TPU_PP_RING_DEPTH < 1:
+            # A stage queues at most this many forwards for the next one; with
+            # none it could hand nothing on.
+            raise ValueError(
+                f"TPU_PP_RING_DEPTH must be at least 1, got {envs.TPU_PP_RING_DEPTH}."
+            )
+        # Counts the activations and, for a model whose layers share a top-k
+        # index table, that table; the ring checks again with the tensors
+        # the model hands on.
+        from vllm_torchtpu.distributed.pp_ring import check_ring_receives
+
+        hf_config = vllm_config.model_config.hf_text_config
+        carried = 2 if getattr(hf_config, "index_topk", None) is not None else 1
+        check_ring_receives(
+            parallel_config.pipeline_parallel_size, envs.TPU_PP_RING_DEPTH, carried
+        )
