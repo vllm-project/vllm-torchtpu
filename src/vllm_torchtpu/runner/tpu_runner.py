@@ -8606,16 +8606,15 @@ class TPUModelRunner(GPUModelRunner):
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
         counter = torch.zeros((), dtype=torch.int32).to(self.device)
-        variants = [
-            (0, True, True, False),
-            (0, False, True, False),
-            (0, True, False, False),
-        ]
+        # (topk_candidates, apply_topk_topp, apply_top_k, topp_kernel). The
+        # steps with no request setting top-k are (True, False) and (False,
+        # True); the top-p kernel serves those when armed, and only the steps
+        # whose requests set top-k keep the XLA words.
+        no_top_k = [(0, True, False), (0, False, True)]
+        variants = [(0, True, True, False)]
         if blocks := self._topk_candidate_blocks():
             variants.append((blocks, True, True, False))
-        if self._verify_head_topp:
-            # The top-p kernel's steps: no request sets top-k.
-            variants += [(0, True, False, True), (0, False, True, True)]
+        variants += [(*v, self._verify_head_topp) for v in no_top_k]
         for topk_candidates, apply_topk_topp, apply_top_k, topp_kernel in variants:
             out, _ = random_rejection_sample_keyed_rows(
                 draft_token_ids,
