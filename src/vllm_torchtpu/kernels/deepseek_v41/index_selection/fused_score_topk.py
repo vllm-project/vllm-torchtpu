@@ -174,7 +174,7 @@ def _ring_geometry(
     max_rows = (_FUSED_SCORE_ELEMENTS // capacity) // stride * stride
     if max_rows < 2 * stride:
         return 0, 0, False
-    return stride, min(max_rows, 4 * stride), True
+    return stride, min(max_rows, 8 * stride), True
 
 
 def _selection_and_ring_plan(
