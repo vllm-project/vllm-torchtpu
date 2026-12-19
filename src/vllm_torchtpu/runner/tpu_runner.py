@@ -145,12 +145,10 @@ from vllm_torchtpu.layers.adapter.quantization.unquantized import VllmUnquantize
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
+from vllm_torchtpu.layers.adapter.sample import sampler_math
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
-    SAMPLING_EPS,
-    apply_top_k_top_p,
-    gumbel_noise_from_uniform,
     random_sampler_variants,
     select_topk_candidates,
     should_apply_top_k_top_p,
@@ -11081,12 +11079,6 @@ class TPUModelRunner(GPUModelRunner):
         target_logits = torch.index_select(logits, 0, target_logits_indices)
         return bonus_logits, target_logits
 
-    def _apply_temperature(
-        self, logits: torch.Tensor, temperatures: torch.Tensor
-    ) -> torch.Tensor:
-        safe_temperatures = torch.where(temperatures == 0.0, 1.0, temperatures)
-        return logits / safe_temperatures
-
     @helper_compile("sample_from_logits")
     def sample_from_logits(
         self,
@@ -11103,21 +11095,16 @@ class TPUModelRunner(GPUModelRunner):
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
         """
-        if all_greedy:
-            return torch.argmax(logits, dim=-1, keepdim=True)
-        is_greedy = temperatures <= SAMPLING_EPS
-        scaled_logits = self._apply_temperature(logits, temperatures)
-        if apply_topk_topp:
-            masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
-            )
-        else:
-            # No request sets top-k/top-p: skip the two 32-step vocabulary
-            # bisections (separate graph, warmed in the precompile).
-            masked_logits = scaled_logits
-        noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
-        final_logits = torch.where(is_greedy, logits, noisy_logits)
-        return torch.argmax(final_logits, dim=-1, keepdim=True)
+        return sampler_math.sample_from_logits_impl(
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+        )
 
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
@@ -11140,11 +11127,8 @@ class TPUModelRunner(GPUModelRunner):
         of logprobs as an alternative to having multiple pre-compiled graphs.
         Select the number of logprobs actually demanded by each request on CPU.
         """
-        return token_id_logprobs.gather_logprobs(
-            logits,
-            sampled_tokens,
-            max_logprobs=self.model_config.max_logprobs,
-            include_topk=True,
+        return sampler_math.gather_logprobs_impl(
+            logits, sampled_tokens, self.model_config.max_logprobs
         )
 
     @helper_compile("gather_logprobs_for_token_ids")

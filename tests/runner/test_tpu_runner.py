@@ -29,6 +29,7 @@ from runner_output_test_utils import (
     _blocking_logprobs_lists,
     _sample_tokens_runner,
 )
+from torch.utils._python_dispatch import TorchDispatchMode
 from vllm.config import (
     CacheConfig,
     ModelConfig,
@@ -55,11 +56,13 @@ from vllm.v1.kv_cache_interface import (
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
+from vllm_torchtpu.experimental.export import random_sample
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasMLAttentionBackend,
 )
+from vllm_torchtpu.layers.adapter.sample.sampler_math import apply_temperature
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     apply_top_k_top_p,
     random_sampler_variants,
@@ -4324,7 +4327,6 @@ def test_sample_from_logits_float32_noise_preserves_gumbel_tail():
     """Uniform noise `u` in float32 preserves the upper Gumbel tail above the
     bfloat16 ceiling (-log(-log(1 - 2^-7)) ~= 4.85) when logits are bfloat16."""
     runner = SimpleNamespace()
-    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     sample_fn = TPUModelRunner.sample_from_logits.__wrapped__
 
     logits = torch.tensor([[6.0, 0.0]], dtype=torch.bfloat16)
@@ -4479,7 +4481,6 @@ def test_skipping_topk_topp_is_exact_at_the_default_sampling_params(dtype):
     path; with top-k set, skipping would change them (negative control)."""
     gen = torch.Generator().manual_seed(0)
     runner = SimpleNamespace()
-    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
     sample_fn = TPUModelRunner.sample_from_logits.__wrapped__
     num_reqs, vocab = 16, 4096
     logits = (torch.randn(num_reqs, vocab, generator=gen) * 4).to(dtype)
@@ -4491,7 +4492,7 @@ def test_skipping_topk_topp_is_exact_at_the_default_sampling_params(dtype):
     top_k = torch.zeros((num_reqs, 1), dtype=torch.int32)
     top_p = torch.ones((num_reqs, 1), dtype=torch.float32)
 
-    scaled = runner._apply_temperature(logits, temperatures)
+    scaled = apply_temperature(logits, temperatures)
     assert torch.equal(apply_top_k_top_p(scaled, top_k, top_p, 0), scaled)
     for _ in range(4):
         u = torch.rand((num_reqs, vocab), dtype=torch.float32, generator=gen)
@@ -4511,6 +4512,48 @@ def test_skipping_topk_topp_is_exact_at_the_default_sampling_params(dtype):
     skip = sample_fn(runner, flat_logits, ones, u, top_5, top_p, apply_topk_topp=False)
     assert (flat_logits.float().gather(-1, full.long()) >= fifth).all()
     assert not (flat_logits.float().gather(-1, skip.long()) >= fifth).all()
+
+
+class _DivisionDtypes(TorchDispatchMode):
+    """Records the operand dtypes of each aten.div run under it."""
+
+    def __init__(self):
+        super().__init__()
+        self.seen = []
+
+    def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+        if func.overloadpacket is torch.ops.aten.div:
+            self.seen.append(tuple(arg.dtype for arg in args[:2]))
+        return func(*args, **(kwargs or {}))
+
+
+@pytest.mark.parametrize(
+    "apply_fn",
+    [apply_temperature, random_sample.apply_temperature],
+    ids=["sampler_math", "random_sample"],
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_apply_temperature_divides_in_float32_and_rounds_once(apply_fn, dtype):
+    """The tempered logits are the float32 quotient, rounded once to the
+    logits dtype. Two logits one bfloat16 ulp apart at temperature 1.3
+    (bfloat16 1.296875): 7.8125 / 1.296875 = 6.024... rounds to 6.03125 and
+    7.78125 / 1.296875 is exactly 6.0, so a top_k=1 cut keeps only the
+    first. On CPU a bfloat16 division gives the same values, so the test
+    also checks the division's operand dtype: compiled TPU programs do not
+    all round a bfloat16 division the same way. A zero temperature divides
+    by 1, so the second row comes back unchanged. The exporter's copy in
+    random_sample.py must divide the same way as sampler_math's."""
+    logits = torch.tensor([[7.8125, 7.78125], [7.8125, 7.78125]], dtype=dtype)
+    temperatures = torch.tensor([[1.296875], [0.0]], dtype=dtype)
+    with _DivisionDtypes() as divisions:
+        scaled = apply_fn(logits, temperatures)
+    assert divisions.seen == [(torch.float32, torch.float32)]
+    assert scaled.dtype == dtype
+    assert torch.equal(scaled[1], logits[1])
+    if dtype == torch.bfloat16:
+        assert scaled[0].tolist() == [6.03125, 6.0]
+    else:
+        assert torch.equal(scaled[0], logits[0] / temperatures[0])
 
 
 @pytest.mark.parametrize("async_scheduling", [False, True])
@@ -4572,7 +4615,6 @@ def test_sample_tokens_deferred_logprobs_match_the_blocking_copy(
         runner.input_batch.all_greedy = False
         # A partial prefill: its token is discarded.
         runner.requests["r1"].num_tokens = 2
-        runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
         runner.sample_from_logits_func = (
             TPUModelRunner.sample_from_logits.__wrapped__.__get__(runner)
         )
