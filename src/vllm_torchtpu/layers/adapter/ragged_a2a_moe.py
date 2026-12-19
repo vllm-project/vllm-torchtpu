@@ -31,6 +31,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import decode_switches
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -144,6 +145,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
     op = _OPS.get(key)
     if op is not None:
         return op
+    keywords = decode_switches.exchange_keywords(decode_switches.get())
     mesh = get_dp_tp_mesh()
     # The full-size exchange receives into one region per DP member, sized for
     # all of that member's tokens: the local permute sees the all-gather
@@ -164,6 +166,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
         capacity_factor=envs.TPU_MOE_A2A_CAPACITY,
         route_factor=envs.TPU_MOE_A2A_ROUTE_CAPACITY,
         capacity_row_tile=CAPACITY_ROW_TILE,
+        **keywords,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -195,13 +198,15 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
     _OPS[key] = op
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
-        "permute threshold %d routed rows (full decode step: %d routed rows)",
+        "permute threshold %d routed rows (full decode step: %d routed rows) | "
+        "streamed combine %s",
         topk,
         activation,
         mesh.shape[DP_AXIS],
         mesh.shape[TP_AXIS],
         onehot_threshold,
         step_routed_rows,
+        "on" if keywords["streamed_combine"] else "off",
     )
     _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
     return op

@@ -17,6 +17,8 @@ A path is a change whose only effect is how fast a decode step runs. Each
 belongs to one parent switch, which turns it on; ``TPU_DECODE_FAST_PATHS_OFF``
 (a comma list of path names) turns single paths off again. ``PATHS`` is the one
 list of names, and ``PARENTS`` reads each parent switch from ``envs``.
+The ragged exchange's streamed combine is the exception: it also changes the
+order of the additions that sum a token's outputs.
 
 Imports only ``envs``, so the resolution runs without a device.
 """
@@ -26,6 +28,7 @@ from collections.abc import Callable, Mapping
 
 from vllm_torchtpu import envs
 
+RAGGED_A2A = "TPU_MOE_RAGGED_A2A"
 FAST_PATHS = "TPU_DECODE_FAST_PATHS"
 FAST_PATHS_OFF = "TPU_DECODE_FAST_PATHS_OFF"
 
@@ -42,10 +45,18 @@ class Path:
 
 # Each parent switch, and how to read whether it is on.
 PARENTS: Mapping[str, Callable[[], bool]] = {
+    RAGGED_A2A: lambda: envs.TPU_MOE_RAGGED_A2A,
     FAST_PATHS: lambda: envs.TPU_DECODE_FAST_PATHS,
 }
 
-PATHS: tuple[Path, ...] = ()
+PATHS: tuple[Path, ...] = (
+    Path(
+        "a2a_streamed_combine",
+        RAGGED_A2A,
+        "the fused expert kernel sends each output row to the rank that sent "
+        "its token, which sums them",
+    ),
+)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -90,3 +101,8 @@ def get() -> Switches:
     """The switches of the process environment."""
     parents = {name: read() for name, read in PARENTS.items()}
     return resolve(parents, envs.TPU_DECODE_FAST_PATHS_OFF, PATHS)
+
+
+def exchange_keywords(sw: Switches) -> dict[str, object]:
+    """The keywords ``ragged_a2a_moe`` takes from the switches."""
+    return dict(streamed_combine=sw.path("a2a_streamed_combine"))
