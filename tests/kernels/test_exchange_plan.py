@@ -238,36 +238,41 @@ def test_plan_kernel_sums_route_counters_up_to_the_byte_bound(num_tokens):
 def test_plan_kernel_counts_received_rows_when_routes_exceed_the_rows():
     """Interpret mode: some rank's routes exceed the rows but its rows fit,
     so the exact received-row count decides (no fallback); 32 rows fewer do
-    not fit."""
+    not fit. The rank is the first of 32 and the last of 64."""
     _received_rows_case(interpret=True)
 
 
 def _received_rows_case(interpret):
-    num_members, tp_size, slots_per_rank = 8, 4, 16
-    rng = np.random.default_rng(7)
-    # Every token sends two routes to rank 0: rank 0 sees twice its rows.
-    words = gathered_words(
-        rng, num_members, tp_size, 26, slots_per_rank, routing="uniform"
-    )
-    ids = (np.swapaxes(words, 1, 2) >> 16).copy()
-    ids[:, :, 0], ids[:, :, 1] = 0, 1
-    for k in range(2, TOPK):
-        ids[:, :, k] = np.where(ids[:, :, k] < 2, ids[:, :, k] + 2, ids[:, :, k])
-    words = np.swapaxes((ids.astype(np.int64) << 16) | 7, 1, 2).astype(np.int32)
-    for rows in (num_members * 26, num_members * 26 - 32):
-        common = dict(
-            tp_size=tp_size, slots_per_rank=slots_per_rank, rows=rows, routes=4096
+    # (members, TP size, slots per rank, hot rank): rank 0 of 32 ranks, and
+    # the last of 64 ranks (the second reach word, the high half of its last
+    # field).
+    for num_members, tp_size, slots_per_rank, hot in [(8, 4, 16, 0), (16, 4, 8, 63)]:
+        rng = np.random.default_rng(7)
+        # Every token sends two routes to the hot rank: it sees twice its rows.
+        words = gathered_words(
+            rng, num_members, tp_size, 26, slots_per_rank, routing="uniform"
         )
-        for ep in (0, 5):
-            plan = exchange_plan(
-                jnp.asarray(words),
-                jnp.array([ep], jnp.int32),
-                interpret=interpret,
-                **common,
+        ids = (np.swapaxes(words, 1, 2) >> 16).copy()
+        first = hot * slots_per_rank
+        ids[:, :, 0], ids[:, :, 1] = first, first + 1
+        for k in range(2, TOPK):
+            taken = (ids[:, :, k] == first) | (ids[:, :, k] == first + 1)
+            ids[:, :, k] = np.where(taken, ids[:, :, k] + 2, ids[:, :, k])
+        words = np.swapaxes((ids.astype(np.int64) << 16) | 7, 1, 2).astype(np.int32)
+        for rows in (num_members * 26, num_members * 26 - 32):
+            common = dict(
+                tp_size=tp_size, slots_per_rank=slots_per_rank, rows=rows, routes=4096
             )
-            want = reference(jnp.asarray(words), ep, **common)
-            check(plan, want)
-        assert bool(plan.overflow) == (rows < num_members * 26)
+            for ep in (hot, 5):
+                plan = exchange_plan(
+                    jnp.asarray(words),
+                    jnp.array([ep], jnp.int32),
+                    interpret=interpret,
+                    **common,
+                )
+                want = reference(jnp.asarray(words), ep, **common)
+                check(plan, want)
+            assert bool(plan.overflow) == (rows < num_members * 26)
 
 
 def test_the_plan_kernel_takes_the_served_layouts():
@@ -324,6 +329,7 @@ def test_plan_kernel_sums_route_counters_up_to_the_byte_bound_on_tpu():
 
 @pytest.mark.tpu_test
 def test_plan_kernel_counts_received_rows_when_routes_exceed_the_rows_on_tpu():
-    """Compiled for TPU: the received-row count alone decides the overflow."""
+    """Compiled for TPU: the received-row count alone decides the overflow,
+    at the first of 32 ranks and the last of 64."""
     _require_tpu()
     _received_rows_case(interpret=False)

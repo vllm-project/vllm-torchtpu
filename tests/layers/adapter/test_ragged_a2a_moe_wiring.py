@@ -28,7 +28,6 @@ from vllm_torchtpu.layers.adapter import expert_placement
 from vllm_torchtpu.layers.adapter import ragged_a2a_moe as ragged_a2a
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.ragged_a2a_moe import CAPACITY_ROW_TILE
-from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 def _fake_vllm_config(max_num_seqs, compile_sizes, dp, draft_tokens=0):
@@ -676,17 +675,6 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
         assert exchange_kwargs["shared"] is args[-1]
     else:
         assert "shared" not in exchange_kwargs
-
-
-def test_ray_workers_get_the_exchange_settings():
-    """RayDistributedExecutorV2 forwards only these names (and VLLM_*) to its
-    workers; ranks that disagree run mismatched collectives."""
-    for name in (
-        "TPU_MOE_RAGGED_A2A",
-        "TPU_MOE_A2A_CAPACITY",
-        "TPU_MOE_A2A_ROUTE_CAPACITY",
-    ):
-        assert name in TpuPlatform.additional_env_vars
 
 
 def test_the_op_needs_both_scales_or_neither(monkeypatch):

@@ -869,7 +869,8 @@ def _routes_only_ids(num_tokens, local):
 def test_route_factor_keeps_route_only_overflow_off_the_full_exchange():
     """A step whose rows fit and whose busiest rank's routes pass the row
     factor's route bound: with the route factor it stays on the capacity
-    path; both match the full-size exchange bitwise."""
+    path; both match the full-size exchange bitwise, and the route factor
+    sizes the capacity exchange's routes and its local MoE."""
     devices = _require_eight_tpu_devices()
     mesh = Mesh(np.asarray(devices).reshape(8, 1), (DP_AXIS, TP_AXIS))
     num_tokens, local, topk = 48, 8, 2
@@ -902,14 +903,29 @@ def test_route_factor_keeps_route_only_overflow_off_the_full_exchange():
         )
         assert rows < 8 * num_tokens
         assert _overflow_reference(ids, 1, local, rows, routes) == overflow
-        got = jax.jit(
-            functools.partial(
-                ragged_a2a_moe,
-                capacity_factor=1.25,
-                route_factor=route_factor,
-                **common,
-            )
-        )(*stacked)
+        sizing_spy = mock.patch.object(
+            ram, "_capacity_overflow", wraps=ram._capacity_overflow
+        )
+        local_spy = mock.patch.object(
+            fused_moe_gmm,
+            "onehot_moe_local_routes",
+            wraps=fused_moe_gmm.onehot_moe_local_routes,
+        )
+        # fused_moe_func is jitted: drop its traces so the spy sees this one.
+        fused_moe_func.clear_cache()
+        with sizing_spy as sized, local_spy as local_routes:
+            got = jax.jit(
+                functools.partial(
+                    ragged_a2a_moe,
+                    capacity_factor=1.25,
+                    route_factor=route_factor,
+                    **common,
+                )
+            )(*stacked)
+        fused_moe_func.clear_cache()
+        assert sized.call_args.kwargs["routes"] == routes
+        bounds = [c.kwargs["max_local_routes"] for c in local_routes.call_args_list]
+        assert routes in bounds
         np.testing.assert_array_equal(
             np.asarray(got).view(np.uint16), full.view(np.uint16)
         )

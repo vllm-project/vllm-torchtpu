@@ -743,6 +743,78 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
 
+    def test_window_tile_estimate_counts_its_scratches(self) -> None:
+        """With window_tile, the decode estimate adds its dense conv inputs and
+        conv weights and counts its head states instead of the working state;
+        heads it does not take keep the estimate. At three head groups, an
+        fp32 state and 3-token windows that halves the decode tile."""
+        d_k = d_v = 128
+        kernel_size = 4
+        f32 = jnp.dtype(jnp.float32)
+        bf16 = jnp.dtype(jnp.bfloat16)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            # (n_kq, n_v, window, tile, recurrent state bytes, window_tile fits)
+            cases = [
+                (4, 32, 4, 4, 2, True),
+                (8, 24, 3, 2, 4, True),
+                (2, 8, 4, 4, 4, False),  # 12 qkv rows fill no whole registers
+            ]
+            for n_kq, n_v, window, tile_b, rec_state_bytes, fits in cases:
+                dim = 2 * n_kq * d_k + n_v * d_v
+                off, on = (
+                    tiling.get_vmem_estimate_bytes(
+                        tile_b=tile_b,
+                        chunk_sz=window,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        act_out_bytes=bf16.itemsize,
+                        rec_state_bytes=rec_state_bytes,
+                        num_lanes=num_lanes,
+                        conv_state_dim_size=dim,
+                        is_decode=True,
+                        window_size=window,
+                        window_tile=window_tile,
+                    )
+                    for window_tile in (False, True)
+                )
+                scratch = (tile_b * (window + kernel_size - 1) + kernel_size + 1) * dim
+                with self.subTest(n_kq=n_kq, n_v=n_v):
+                    self.assertEqual(on - off, scratch * 4 if fits else 0)
+
+            n_kq, n_v, window, num_seqs = 8, 24, 3, 24
+            dim = 2 * n_kq * d_k + n_v * d_v
+            tiles = [
+                tiling.get_tile_sizes(
+                    batch_size=num_seqs * window,
+                    num_seqs=num_seqs,
+                    padded_batch_size=num_seqs * window,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    conv_state_dim_size=dim,
+                    act_out_dtype=bf16,
+                    recurrent_state_dtype=f32,
+                    num_lanes=num_lanes,
+                    decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
+                        window
+                    ),
+                    mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
+                    window_size=window,
+                    window_tile=window_tile,
+                )[0]
+                for window_tile in (False, True)
+            ]
+        self.assertEqual(tiles, [4, 2])
+
     def test_two_slot_decode_tile_fits_the_vmem_limit(self) -> None:
         """Dynamic tiling sizes two-slot verify tiles by what they declare:
         three head groups with an fp32 state and 3-token windows (Qwen3.5/3.6

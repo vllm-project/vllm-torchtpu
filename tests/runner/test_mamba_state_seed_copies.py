@@ -1271,6 +1271,40 @@ def test_precompile_mamba_rollback_helpers_skips_spec_seed_ladder_without_plan(
     assert warmed == []
 
 
+def test_precompile_mamba_rollback_helpers_warms_two_slot_seed_codes(monkeypatch):
+    """Two-slot checkpoints: the warm-up compiles the read-code seeding at
+    every bucket length up to the crossing limit, and no seed-row program,
+    which two-slot crossings do not run (`_spec_seed_sources` selects)."""
+    from contextlib import nullcontext
+
+    from vllm_torchtpu.runner import gdn_two_slot, tpu_runner
+
+    seeded, warmed_rows = [], []
+    monkeypatch.setattr(tpu_runner, "_rollback_offsets_seed_compiled", lambda *a: None)
+    monkeypatch.setattr(
+        tpu_runner, "_rollback_offsets_migrate_compiled", lambda *a: None
+    )
+    monkeypatch.setattr(
+        tpu_runner, "_spec_seed_rows_compiled", lambda *a: warmed_rows.append(a)
+    )
+    monkeypatch.setattr(
+        gdn_two_slot,
+        "precompile_seed_codes",
+        lambda offsets, dst: seeded.append(dst.shape[0]),
+    )
+    # The start block and the last-state block of one mamba group.
+    fake, _ = _spec_self(0, window=2)
+    fake._two_slot_ckpts = True
+    fake.mamba_slot_read_offsets = torch.zeros(128, dtype=torch.int32)
+    fake.max_num_reqs = 40
+    fake.kv_cache_config = None
+    fake._precompile_timed = lambda _label: nullcontext()
+    TPUModelRunner._precompile_mamba_rollback_helpers(fake)
+    # 40 crossings of one group pad to 128.
+    assert seeded == [8, 32, 128]
+    assert warmed_rows == []
+
+
 def test_spec_seed_rows_join_groups_on_one_buffer_set(spec_seed_rows_compiled):
     """Feature on: two mamba groups on the same raw buffers are selected by
     one `_spec_seed_copies` call holding both groups' rows, and the eager

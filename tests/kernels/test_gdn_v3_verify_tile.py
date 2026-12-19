@@ -617,9 +617,20 @@ def _check_two_slot_steps(
         step2["read_offsets"] = jnp.asarray(codes)
         # Two-slot windows run window_tile whatever `window_tile` says.
         step4["window_tile"] = "inner_ref" not in knobs
-        pool4, out4 = _pooled_call(pool4, step4, weights, SERVED, recurrent_dtype)
-        step2 = dict(step2, two_slot_ckpts=True, **TWO_SLOT_KNOBS[knobs])
-        pool2, out2 = _pooled_call(pool2, step2, weights, SERVED, recurrent_dtype)
+        marks4 = {"2slot": False, "wt": step4["window_tile"]}
+        pool4, out4 = _pooled_call(
+            pool4, step4, weights, SERVED, recurrent_dtype, marks4
+        )
+        options = TWO_SLOT_KNOBS[knobs]
+        step2 = dict(step2, two_slot_ckpts=True, **options)
+        marks2 = {
+            "2slot": True,
+            "packed": options.get("packed_tokens", False),
+            "and_per_seq": options.get("single_launch", False),
+        }
+        pool2, out2 = _pooled_call(
+            pool2, step2, weights, SERVED, recurrent_dtype, marks2
+        )
         _assert_same(out2, out4, f"{schedule} step {t} outputs")
         drafts = np.where(np.arange(seqs) < windowed, lens - 1, 0)
         # Each window's start block: block 1 when its last token completes

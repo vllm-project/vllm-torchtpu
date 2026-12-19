@@ -90,12 +90,13 @@ class TestAttentionMetadataBuilderPlumbing:
             kv_cache_group_id=kv_cache_group_id,
         )
 
-    def _make_mamba_builder(self, runner, kv_cache_group_id=0):
+    def _make_mamba_builder(self, runner, kv_cache_group_id=0, **spec_options):
         spec = MambaSpec(
             block_size=16,
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
             page_size_padded=16384,
+            **spec_options,
         )
         return AttentionMetadataBuilder(
             kv_cache_spec=spec,
@@ -621,17 +622,28 @@ class TestAttentionMetadataBuilderPlumbing:
                     == meta_plain.mamba_ckpt_indices.dtype
                 )
 
-    def test_two_slot_staged_build_matches_unstaged_build(self):
+    @pytest.mark.parametrize("prefill_ckpts", [False, True])
+    def test_two_slot_staged_build_matches_unstaged_build(self, prefill_ckpts):
         """The batched mamba derivation emits the same two-slot rows and
-        window boundary positions as the per-group build."""
+        window boundary positions as the per-group build, and with prefill
+        checkpoints the same checkpoint block ids after them."""
         num_reqs = 4
+        spec_options = {}
+        offsets = None
+        if prefill_ckpts:
+            spec_options = dict(
+                mamba_cache_mode="align",
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=1,
+            )
+            offsets = torch.full((num_reqs,), 4, dtype=torch.int32)
 
         def make(staged):
             runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
             runner._unified_kv_layout = True
             attn = self._make_builder(runner, kv_cache_group_id=0)
             mambas = [
-                self._make_mamba_builder(runner, kv_cache_group_id=gid)
+                self._make_mamba_builder(runner, kv_cache_group_id=gid, **spec_options)
                 for gid in (1, 2)
             ]
             self._make_attn_groups(runner, [attn] + mambas)
@@ -644,6 +656,7 @@ class TestAttentionMetadataBuilderPlumbing:
                 request_distribution=torch.tensor([4, 4, 4], dtype=torch.int32),
                 mamba_ckpt_window=2,
                 mamba_two_slot_ckpts=True,
+                mamba_prefill_ckpt_offsets=offsets,
                 unified_mamba_state_indices=[],
             )
             runner._attn_metadata_builder_ctx = ctx
@@ -660,7 +673,7 @@ class TestAttentionMetadataBuilderPlumbing:
 
         (staged, pos_staged), (plain, pos_plain) = make(True), make(False)
         assert pos_staged.tolist() == pos_plain.tolist() == [-1, 1, 3, -1]
-        for meta_staged, meta_plain in zip(staged, plain):
+        for gid, meta_staged, meta_plain in zip((1, 2), staged, plain):
             assert meta_plain.mamba_ckpt_indices.shape == (num_reqs, 4)
             assert torch.equal(
                 meta_staged.mamba_ckpt_indices, meta_plain.mamba_ckpt_indices
@@ -668,6 +681,22 @@ class TestAttentionMetadataBuilderPlumbing:
             assert (
                 meta_staged.mamba_ckpt_indices.dtype
                 == meta_plain.mamba_ckpt_indices.dtype
+            )
+            if not prefill_ckpts:
+                assert meta_staged.mamba_prefill_ckpt_indices is None
+                continue
+            # The column before each live row's state block (columns 1, 1
+            # and 2); row 0 is padding. Row r's table is r * 6 + column, plus
+            # 100 * gid.
+            assert meta_plain.mamba_prefill_ckpt_indices.tolist() == [
+                -1,
+                100 * gid + 6,
+                100 * gid + 12,
+                100 * gid + 19,
+            ]
+            assert torch.equal(
+                meta_staged.mamba_prefill_ckpt_indices,
+                meta_plain.mamba_prefill_ckpt_indices,
             )
 
     def test_single_group_fast_path(self):
