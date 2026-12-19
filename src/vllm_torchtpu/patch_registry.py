@@ -261,6 +261,12 @@ PATCHES = (
         ("platform_activation", "model_load"),
         model_config=True,
     ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_5.patch:maybe_patch_qwen3_next_deinterleave_qgate",
+        ("platform_activation", "model_load"),
+        model_config=True,
+        vllm_config=True,
+    ),
 )
 
 _applied: set[str] = set()
