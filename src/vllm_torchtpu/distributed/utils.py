@@ -400,17 +400,11 @@ def _resolve_group_metadata(group_name: str) -> _GroupMetadata:
 
 
 def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
-    """Map a rank-local process-group handle to a canonical token.
+    """Map a rank-local process-group handle to a layout-only canonical token.
 
-    This token encodes the group's layout only; `_graph_fingerprint` adds the
-    closed union of layout-tile ranks reachable from the graph's collective
-    groups (see `closed_process_group_ranks`), so artifacts are shared only
-    within the device set TorchTPU compiles the graph for. When a vLLM
-    `GroupCoordinator` is registered for `group_name` (either by `unique_name`
-    or `device_group.group_name`), its full `group_ranks` partition is encoded
-    directly so wrap-around subgroup layouts (such as `tpu7x` topology-aware
-    PCP/TP meshes) match across all subgroups. Raw `c10d` groups fall back to
-    subgroup size and rank-stride geometry.
+    `_graph_fingerprint` adds `closed_process_group_ranks` separately so
+    artifacts share only within the compiled device set. Full `group_ranks`
+    encoding keeps wrap-around subgroup meshes matching across subgroups.
     """
     meta = _resolve_group_metadata(group_name)
     strides = (
@@ -433,13 +427,8 @@ def _canonicalize_process_group_name(group_name: str, ordinal: int) -> str:
 def closed_process_group_ranks(group_names: Iterable[str]) -> tuple[int, ...]:
     """Sorted world ranks of the smallest closed union of group tiles.
 
-    Starts from the union of each handle's own `ranks` and repeatedly absorbs
-    any sibling tile in `GroupCoordinator.group_ranks` that intersects the set.
-    Handles without a known `group_ranks` layout (such as raw `c10d` groups)
+    Handles without `GroupCoordinator.group_ranks` (such as raw `c10d` groups)
     contribute only their own `ranks`, keeping sharing conservative.
-
-    Raises:
-        ValueError: If any handle does not resolve to a process group.
     """
     metas: list[_GroupMetadata] = []
     closed: set[int] = set()

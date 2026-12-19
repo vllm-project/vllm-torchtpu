@@ -79,17 +79,6 @@ def _trace_all_reduce_graph(group_name: str, reduce_op: str = "sum") -> fx.Graph
     return fx.symbolic_trace(forward)
 
 
-def _trace_two_all_reduce_graph(group_a: str, group_b: str) -> fx.GraphModule:
-    def forward(x: torch.Tensor) -> torch.Tensor:
-        red_a = torch.ops._c10d_functional.all_reduce(x, "sum", group_a)
-        wait_a = torch.ops._c10d_functional.wait_tensor(red_a)
-        red_b = torch.ops._c10d_functional.all_reduce(x, "sum", group_b)
-        wait_b = torch.ops._c10d_functional.wait_tensor(red_b)
-        return wait_a + wait_b
-
-    return fx.symbolic_trace(forward)
-
-
 def _trace_multi_collective_graph(
     tp_group: str,
     ep_group: str,
@@ -195,6 +184,12 @@ def install_group_stand_ins(monkeypatch):
             group_ranks=tp_strided_groups,
             device_group_name="pcp_wrap_c10d_0",
         ),
+        _FakeGroup(unique_name="chain_a:0", ranks=[0, 1], group_ranks=tp_2_groups),
+        _FakeGroup(
+            unique_name="chain_b:0",
+            ranks=[1, 2],
+            group_ranks=[[0], [1, 2], [3, 4], [5], [6, 7]],
+        ),
     ]
     monkeypatch.setattr(
         parallel_state,
@@ -251,8 +246,10 @@ class TestGraphFingerprint:
         assert fp_rank0 is not None
         assert fp_rank0 == _graph_fingerprint(gm_rank0_alias)
         # Raw c10d groups lack `group_ranks`, so distinct rank unions stay apart.
-        assert fp_rank0 != _graph_fingerprint(gm_rank7)
-        assert fp_rank0 != _graph_fingerprint(gm_rank1)
+        fp_rank7 = _graph_fingerprint(gm_rank7)
+        fp_rank1 = _graph_fingerprint(gm_rank1)
+        assert fp_rank7 is not None and fp_rank0 != fp_rank7
+        assert fp_rank1 is not None and fp_rank0 != fp_rank1
         assert gm_rank0.code == code_before
         assert [
             (node.args, dict(node.kwargs)) for node in gm_rank0.graph.nodes
@@ -269,6 +266,7 @@ class TestGraphFingerprint:
         fp_tp_dp_0 = _graph_fingerprint(
             _trace_multi_collective_graph(tp_group="tp:0", ep_group="dp_world:0")
         )
+        assert fp_tp_dp_0 is not None
         assert fp_tp_dp_0 == _graph_fingerprint(
             _trace_multi_collective_graph(tp_group="tp:0", ep_group="dp_world:1")
         )
@@ -286,7 +284,7 @@ class TestGraphFingerprint:
         )
 
     def test_fingerprint_salts_multi_group_subset_by_closed_replica_ranks(
-        self, group_stand_ins, monkeypatch
+        self, group_stand_ins
     ):
         """TP + DP2 splits the 8-rank world into two closed 4-rank replicas
         ({0, 1, 2, 3} and {4, 5, 6, 7}); fingerprints match within each replica
@@ -304,11 +302,11 @@ class TestGraphFingerprint:
             ("tp:3", "dp:3"),
         ]
         replica0_fps = {
-            _graph_fingerprint(_trace_two_all_reduce_graph(tp, dp))
+            _graph_fingerprint(_trace_multi_collective_graph(tp, dp))
             for tp, dp in replica0_pairs
         }
         replica1_fps = {
-            _graph_fingerprint(_trace_two_all_reduce_graph(tp, dp))
+            _graph_fingerprint(_trace_multi_collective_graph(tp, dp))
             for tp, dp in replica1_pairs
         }
         assert len(replica0_fps) == 1 and None not in replica0_fps
@@ -323,26 +321,7 @@ class TestGraphFingerprint:
             closed_process_group_ranks(["tp:0", "unknown_pg"])
 
         # Multi-step transitive closure across interleaved tiles.
-        class _ChainGroup:
-            def __init__(self, name: str, ranks: list[int], layout: list[list[int]]):
-                self.unique_name = name
-                self.ranks = ranks
-                self.world_size = len(ranks)
-                self.group_ranks = layout
-                self.device_group = None
-
-        g_a = _ChainGroup("chain_a:0", [0, 1], [[0, 1], [2, 3], [4, 5], [6, 7]])
-        g_b = _ChainGroup("chain_b:0", [1, 2], [[0], [1, 2], [3, 4], [5], [6, 7]])
-        monkeypatch.setitem(parallel_state._groups, "chain_a:0", weakref.ref(g_a))
-        monkeypatch.setitem(parallel_state._groups, "chain_b:0", weakref.ref(g_b))
-        assert closed_process_group_ranks(["chain_a:0", "chain_b:0"]) == (
-            0,
-            1,
-            2,
-            3,
-            4,
-            5,
-        )
+        assert closed_process_group_ranks(["chain_a:0", "chain_b:0"]) == tuple(range(6))
 
     def test_fingerprint_with_vllm_parallel_state_and_c10d_stand_ins(
         self, group_stand_ins
@@ -705,10 +684,12 @@ def _run_worker(result_dir: Path) -> None:
         traced_fingerprint = _graph_fingerprint(gm_traced)
         assert traced_fingerprint is not None
         subset_fingerprint = _graph_fingerprint(
-            _trace_two_all_reduce_graph(tp2_pg_name, dcp2_pg_name)
+            _trace_multi_collective_graph(tp2_pg_name, dcp2_pg_name)
         )
         world_fingerprint = _graph_fingerprint(
-            _trace_two_all_reduce_graph(pg_name, dp2_pg_name)
+            _trace_multi_collective_graph(
+                pg_name, dp2_pg_name, group_size=SUBGROUP_SIZE
+            )
         )
         assert subset_fingerprint is not None
         assert world_fingerprint is not None
