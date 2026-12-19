@@ -533,6 +533,7 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
 def _stage3_park_fence_event() -> Any:
     """Record a device event behind every program enqueued so far so the next
     send drain can query completion without blocking."""
+    # pyrefly: ignore[missing-attribute]
     event = torch.tpu.Event()
     event.record()
     return event
