@@ -2984,7 +2984,14 @@ def _attention_call(
             if dcp_send is not None
             else interpret
         ),
-        cost_estimate=cost_hint.estimate("attend", num_tokens),
+        # `dcp_send`: the call now carries the merge's transfers; it states the
+        # merge's duration (`msa_dcp_merge_rh.cost_estimate`) so XLA schedules
+        # weight prefetches (the o_proj weight) under it, as under the merge.
+        cost_estimate=(
+            _dcp_send_cost(num_q_heads, num_tokens, head_dim)
+            if dcp_send is not None
+            else cost_hint.estimate("attend", num_tokens)
+        ),
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,
@@ -3002,6 +3009,17 @@ def _attention_call(
         *scale_inputs,
         *(out if aliased else ()),
     )
+
+
+def _dcp_send_cost(num_q_heads, num_tokens, head_dim):
+    """The merge's stated duration, as the merge states it
+    (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_merge_rh
+
+    if not envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE:
+        return None
+    return msa_dcp_merge_rh.cost_estimate(num_q_heads, num_tokens, head_dim)
 
 
 def _dcp_send_shapes(spec, num_q_heads, num_tokens, head_dim, lse_cols):
