@@ -23,9 +23,11 @@ import pytest
 from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
+    DENSE_SP_HIER_RS_KEY,
     EMIT_PLACEMENT_KEY,
     MOE_REMOTE_SCATTER_KEY,
     additional_config_bool,
+    dense_sp_hier_rs_mode,
 )
 
 if TYPE_CHECKING:
@@ -70,3 +72,31 @@ def test_additional_config_bool_accepts_bool(key: str, value: bool) -> None:
 def test_additional_config_bool_rejects_non_bool(key: str, value: object) -> None:
     with pytest.raises(ValueError, match=key):
         additional_config_bool(_config(**{key: value}), key)
+
+
+@pytest.mark.parametrize(
+    "vllm_config",
+    [
+        None,
+        cast("VllmConfig", SimpleNamespace(additional_config=None)),
+        _config(),
+    ],
+    ids=["no_vllm_config", "none_additional_config", "unset"],
+)
+def test_dense_sp_hier_rs_mode_defaults_off(vllm_config: VllmConfig | None) -> None:
+    assert dense_sp_hier_rs_mode(vllm_config) == "off"
+
+
+@pytest.mark.parametrize("value", ["int4", 1, True, None])
+def test_dense_sp_hier_rs_mode_rejects_invalid(value: object) -> None:
+    cfg = _config(**{DENSE_SEQUENCE_PARALLEL_KEY: True, DENSE_SP_HIER_RS_KEY: value})
+    with pytest.raises(ValueError, match=DENSE_SP_HIER_RS_KEY):
+        dense_sp_hier_rs_mode(cfg)
+
+
+@pytest.mark.parametrize("mode", ["bf16", "fp8"])
+def test_dense_sp_hier_rs_mode_requires_dense_sp(mode: str) -> None:
+    with pytest.raises(ValueError, match=DENSE_SEQUENCE_PARALLEL_KEY):
+        dense_sp_hier_rs_mode(_config(**{DENSE_SP_HIER_RS_KEY: mode}))
+    cfg = _config(**{DENSE_SEQUENCE_PARALLEL_KEY: True, DENSE_SP_HIER_RS_KEY: mode})
+    assert dense_sp_hier_rs_mode(cfg) == mode
