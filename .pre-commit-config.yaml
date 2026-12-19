@@ -165,6 +165,14 @@ repos:
     files: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/
     exclude: ^(src/vllm_torchtpu|tests)/models/qwen4_exp/(experimental|alibaba)/
     pass_filenames: false
+  - id: check-pytest-basenames
+    name: Pytest test files must have unique basenames
+    # Ratchet against tools/pytest_basenames_baseline.txt: prevents pytest
+    # import-file-mismatch collection errors across test directories.
+    entry: tools/check_pytest_basenames.py
+    language: script
+    always_run: true
+    pass_filenames: false
   - id: suggestion
     name: Suggestion
     entry: bash -c 'echo "To bypass pre-commit hooks, add --no-verify to git commit."'
