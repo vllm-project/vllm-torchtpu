@@ -97,6 +97,10 @@ VMEM_MARGIN = 6 << 20
 # (bench: 0 at T16, +0.5..2.9 us at T96).
 FUSED_PAIR_MIN_TOKENS = 128
 
+# The slot candidates loop over their 128-row blocks (msa_dcp loop_blocks) from this many folded rows (T64 at 4
+# lanes) instead of pairing unrolled blocks: the same picks, less code.
+CANDIDATES_LOOP_MIN_ROWS = 256
+
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
 
@@ -160,9 +164,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
         interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS)
     assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
+    # From T64 (CANDIDATES_LOOP_MIN_ROWS folded rows) the 128-row blocks run in a loop: their unrolled pair bodies
+    # were 4.2k of the call's 26.4k bundles at T96, code the program loads at every call.
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
                                          local_blocks=1, dcp=g.dcp * lanes,
-                                         depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
+                                         depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+                                         loop_blocks=nrows >= CANDIDATES_LOOP_MIN_ROWS and nrows % 128 == 0)
     assert cp["pos_lanes"] == plan.cand_pos.shape[1], (cp["pos_lanes"], plan.cand_pos.shape)
     idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
         idx.shape, idx.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
