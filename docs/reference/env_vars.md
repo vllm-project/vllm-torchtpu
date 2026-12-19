@@ -47,6 +47,22 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 - Only a compile fills the store (including `load`'s recompile of a stale entry): a `torch_compile_cache` that was already warm when the store was turned on adds no entries.
 - Not caught: an edit to a traced file that changes a value baked into a custom op without changing the graph. Follow-ups: [#3924](https://github.com/vllm-project/vllm-torchtpu/issues/3924). See also [Compilation Cache](../user_guide/compilation_cache.md).
 
+### Qwen4Exp experimental tier: `model_plan` (`additional_config`)
+
+The experimental Qwen3.8-Flash tier (`models/qwen4_exp/experimental`) serves a Qwen4Exp checkpoint under its own architecture name. Select it with both flags:
+
+```bash
+--hf-overrides '{"architectures": ["Qwen4ExpExperimentalForCausalLM"]}'
+--additional-config '{"model_plan": {"profile": "agentx-c32"}}'
+```
+
+- `model_plan` is an object with one optional key, `profile`. `{}` selects the default profile, `agentx-c32`. Any other key, a non-object value or an unknown profile fails at startup. `"model_plan": null` counts as no plan.
+- Profiles: `agentx-c1`, `agentx-c4`, `agentx-c8`, `agentx-c16`, `agentx-c32` and `agentx-c48`. Each one fixes the feature values of one served agentx point (TP8, EP, MTP K=3, 256K context). There is one profile per client concurrency, because the points differ in values that no config field tells apart.
+- Limits: the tier admits only the block128 FP8 checkpoint, BF16 activations and 128-token KV blocks. Startup also fails for pipeline or context parallelism, DBO, EPLB or elastic EP (`experimental/config.py`).
+- With the architecture override and no `model_plan`, startup fails. With a `model_plan` and no override, startup also fails: core qwen4_exp would serve the checkpoint and ignore the plan.
+- The plan is part of the compile cache key.
+- MTP (`--speculative-config '{"method": "mtp", ...}'`): vLLM names core's draft (`Qwen4ExpMTP`) for any Qwen4Exp checkpoint; the tier's config hook renames it to `Qwen4ExpExperimentalMTP`, which runs on the tier's own EAGLE/MTP proposer.
+
 ---
 
 ## 2. Parallelism, Mesh & Scheduling

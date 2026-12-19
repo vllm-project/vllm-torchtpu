@@ -313,47 +313,16 @@ def value(name: str) -> Any:
 
 
 # Shared default-off features (`vllm_torchtpu.model_features`) this model
-# turns on: shared name -> plan feature.
-SHARED_FEATURES: dict[str, str] = {
-    "segment_tokenize": "VLLM_TPU_SEGMENT_TOKENIZE",
-    "reasoning_count_skip_tools": "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS",
-    "kv_coord_tail_scan": "VLLM_TPU_KV_COORD_TAIL_SCAN",
-    "kv_coord_group_replay": "VLLM_TPU_KV_COORD_GROUP_REPLAY",
-    "paw_skip_full": "VLLM_TPU_PAW_SKIP_FULL",
-    "qsa_dcp_fine_prefix": "VLLM_TPU_QSA_DCP_FINE_PREFIX",
-    "qsa_dcp_fine_prefix_seq_tail": "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
-    "split_direct_call": "VLLM_TPU_SPLIT_DIRECT_CALL",
-    "kv_budget_pin_tolerance": "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
-    "envs_freeze": "VLLM_TPU_ENVS_FREEZE",
-    "gil_switch_interval_us": "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
-    # Runner (TPUModelRunner behind SharedFeatures fields).
-    "sampling_params_reuse": "VLLM_TPU_SAMPLING_PARAMS_REUSE",
-    "sampling_params_memo": "VLLM_TPU_SAMPLING_PARAMS_MEMO",
-    "sampling_copies_whole": "VLLM_TPU_SAMPLING_COPIES_WHOLE",
-    "spec_tail_compiled": "VLLM_TPU_SPEC_TAIL_COMPILED",
-    "subst_fresh_ids": "VLLM_TPU_SUBST_FRESH_IDS",
-    "subst_extract_fused": "VLLM_TPU_SUBST_EXTRACT_FUSED",
-    "seed_copies_late": "VLLM_TPU_SEED_COPIES_LATE",
-    "extract_after_forward": "VLLM_TPU_EXTRACT_AFTER_FORWARD",
-    "host_token_lists": "VLLM_TPU_HOST_TOKEN_LISTS",
-    "pinned_token_copy": "VLLM_TPU_PINNED_TOKEN_COPY",
-    "steady_decode_metadata": "VLLM_TPU_STEADY_DECODE_METADATA",
-    "zero_padded_seq_lens": "VLLM_TPU_ZERO_PADDED_SEQ_LENS",
-    "warm_spec_logits_lengths": "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS",
-    "direct_dispatch": "VLLM_TPU_DIRECT_DISPATCH",
-}
+# turns on: shared name -> plan feature. Only `SharedFeatures` fields go here
+# (`model_features.configure` rejects any other name); a field's entry comes
+# with the PR that adds the field.
+SHARED_FEATURES: dict[str, str] = {}
 
-# Shared runner features every Qwen4Exp profile serves (the reference runner
-# had them unconditionally).
+# Shared features every Qwen4Exp profile turns on, with their values; same
+# rule as `SHARED_FEATURES`.
 ALWAYS_SHARED_FEATURES: dict[str, Any] = {
-    # The post-verify read offsets in one program.
-    "fused_read_offset_update": True,
     # Speculative seed-copy sources in one program.
     "spec_seed_rows_compiled": True,
-    # The draft launches before waiting on the previous token copy.
-    "draft_before_prev_copy_wait": True,
-    # Stage timings only with a KV connector to report them.
-    "stage_timing_needs_sink": True,
 }
 
 
