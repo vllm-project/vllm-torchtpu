@@ -13,12 +13,15 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from typing import Protocol, cast
+from typing import TYPE_CHECKING, Protocol, cast
 
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 
 from vllm_torchtpu.logger import init_logger
+
+if TYPE_CHECKING:
+    from vllm.v1.request import Request
 
 logger = init_logger(__name__)
 
@@ -66,6 +69,14 @@ class TPUMultiConnector(MultiConnector):
                 [name for name, ok in capable.items() if not ok],
                 capable,
             )
+
+    def may_load_async(self, request: "Request") -> bool:
+        # Upstream answers True if any child does, and vLLM's default reads
+        # the P/D `do_remote_prefill` flag, so an offloading child would send
+        # Raiden requests to the async KV load queue. Loads started from
+        # that queue are not validated on TPU (see
+        # TPURaidenConnector.may_load_async).
+        return False
 
     def _assign_raiden_telemetry_drain_owner(self) -> None:
         """Leave exactly one child draining the Raiden C++ sample buffer.
