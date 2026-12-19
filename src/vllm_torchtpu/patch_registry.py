@@ -134,7 +134,7 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
-        ("engine_core",),
+        _ENGINE,
     ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.

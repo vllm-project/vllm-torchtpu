@@ -80,8 +80,15 @@ def test_fast_count_matches_the_stock_qwen3_count(monkeypatch, prompt, output):
 
     fast = adapter()
     want = stock(adapter(), output)
+    from vllm.parser.engine.parser_engine import ParserEngine
+
+    def _forbid_single_pass(*args, **kwargs):
+        raise AssertionError("_single_pass_parse should not run on the fast path")
+
+    monkeypatch.setattr(ParserEngine, "_single_pass_parse", _forbid_single_pass)
     assert fast.count_reasoning_tokens(output) == want
     assert fast._counting_parser_engine is not None
+    assert "_tpu_reasoning_reachable" in fast._counting_parser_engine.__dict__
     # Counting again on the same adapter resets the engine first.
     assert fast.count_reasoning_tokens(output) == want
 

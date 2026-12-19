@@ -121,12 +121,12 @@ _COUNTING: dict[type, type] = {}
 
 def _counting_type(base: type) -> type:
     """A subclass of a dict/set type whose mutators bump the owning class's
-    version (``self._q38_bump``)."""
+    version (``self._tpu_twin_bump``)."""
     cls = _COUNTING.get(base)
     if cls is None:
         names = _DICT_MUTATORS if issubclass(base, dict) else _SET_MUTATORS
         ns: dict[str, Any] = (
-            {"__slots__": ("_q38_bump",)} if not hasattr(base, "__dict__") else {}
+            {"__slots__": ("_tpu_twin_bump",)} if not hasattr(base, "__dict__") else {}
         )
 
         def make(name, f):
@@ -137,42 +137,42 @@ def _counting_type(base: type) -> type:
 
                 def w(self, key, value):
                     if key not in self or dict.__getitem__(self, key) is not value:
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, key, value)
             elif name == "pop" and issubclass(base, dict):
 
                 def w(self, key, *default):
                     if key in self:
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, key, *default)
             elif name == "setdefault":
 
                 def w(self, key, *default):
                     if key not in self:
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, key, *default)
             elif name == "add":
 
                 def w(self, item):
                     if item not in self:
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, item)
             elif name == "discard":
 
                 def w(self, item):
                     if item in self:
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, item)
             elif name in ("clear", "popitem"):
 
                 def w(self, *a, **k):
                     if len(self):
-                        self._q38_bump()
+                        self._tpu_twin_bump()
                     return f(self, *a, **k)
             else:
 
                 def w(self, *a, **k):
-                    self._q38_bump()
+                    self._tpu_twin_bump()
                     return f(self, *a, **k)
 
             return w
@@ -180,7 +180,7 @@ def _counting_type(base: type) -> type:
         for name in names:
             if hasattr(base, name):
                 ns[name] = make(name, getattr(base, name))
-        cls = type("Q38Counting" + base.__name__, (base,), ns)
+        cls = type("TwinCounting" + base.__name__, (base,), ns)
         _COUNTING[base] = cls
     return cls
 
@@ -208,7 +208,7 @@ class _Class:
                 new = (
                     cls(v.default_factory, v) if isinstance(v, defaultdict) else cls(v)
                 )
-                new._q38_bump = self._bump
+                new._tpu_twin_bump = self._bump
                 setattr(self.rep, k, new)
             elif isinstance(v, list):
                 self.lists.append(k)
@@ -228,24 +228,21 @@ class TwinCoordinator:
         self.pool = pool
         self.mutations = 0
         for name in _POOL_MUTATORS:
-            fn = getattr(pool, name, None)
-            if fn is not None:
-                setattr(pool, name, self._count(fn))
+            setattr(pool, name, self._count(getattr(pool, name)))
         # Every prefix-cache key change, whichever pool method makes it: full
         # blocks, partial tail entries, copy-on-write moves, evictions. A
         # representative whose call only registered a partial tail changed the
         # pool, so its twins must run.
         self._count_hash_map()
-        reset = getattr(pool, "reset_prefix_cache", None)
-        if reset is not None:  # reset replaces the hash map; wrap the new one
+        reset = pool.reset_prefix_cache
 
-            def reset_and_rewrap(*a, **k):
-                self.mutations += 1
-                r = reset(*a, **k)
-                self._count_hash_map()
-                return r
+        def reset_and_rewrap(*a, **k):
+            self.mutations += 1
+            r = reset(*a, **k)
+            self._count_hash_map()
+            return r
 
-            pool.reset_prefix_cache = reset_and_rewrap
+        pool.reset_prefix_cache = reset_and_rewrap
         classes: dict[Any, list[Any]] = {}
         for m in self.all:
             classes.setdefault(_class_key(m), []).append(m)
@@ -280,14 +277,12 @@ class TwinCoordinator:
         return w
 
     def _count_hash_map(self):
-        hmap = getattr(self.pool, "cached_block_hash_to_block", None)
-        if hmap is None or getattr(hmap, "_q38_counted", False):
+        hmap = self.pool.cached_block_hash_to_block
+        if getattr(hmap, "_tpu_twin_counted", False):
             return
         for name in ("insert", "pop"):
-            fn = getattr(hmap, name, None)
-            if fn is not None:
-                setattr(hmap, name, self._count(fn))
-        hmap._q38_counted = True
+            setattr(hmap, name, self._count(getattr(hmap, name)))
+        hmap._tpu_twin_counted = True
 
     def _sig(self, c: _Class, rid: str):
         m = c.rep
@@ -389,7 +384,7 @@ def install(coordinator: Any) -> TwinCoordinator:
         len(tc.all),
         len(tc.classes),
     )
-    coordinator._q38_twins = tc
+    coordinator._tpu_twins = tc
     return tc
 
 
@@ -400,17 +395,14 @@ def patch_kv_cache_manager_for_twins() -> bool | None:
         return None
     from vllm.v1.core.kv_cache_manager import KVCacheManager
 
-    if getattr(KVCacheManager, "_q38_twin_patch", False):
+    if getattr(KVCacheManager, "_tpu_twin_patch", False):
         return True
     orig_init = KVCacheManager.__init__
 
     def __init__(self, *args, **kwargs):
         orig_init(self, *args, **kwargs)
-        try:
-            install(self.coordinator)
-        except Exception:  # never stop the engine for an optimisation
-            logger.exception("KV twin groups: install failed; continuing without it")
+        install(self.coordinator)
 
     KVCacheManager.__init__ = __init__  # type: ignore[method-assign]
-    KVCacheManager._q38_twin_patch = True
+    KVCacheManager._tpu_twin_patch = True
     return True

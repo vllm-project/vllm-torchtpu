@@ -79,6 +79,11 @@ def count_reasoning_tokens_fast(adapter: Any, token_ids: Sequence[int], orig) ->
         adapter._counting_parser_engine = engine
     if type(engine)._single_pass_parse is not ParserEngine._single_pass_parse:
         # A parser engine with its own single pass may count differently.
+        logger.warning_once(
+            "VLLM_TPU_REASONING_COUNT_FAST: %s overrides _single_pass_parse; "
+            "falling back to stock count_reasoning_tokens",
+            type(engine).__name__,
+        )
         return orig(adapter, token_ids)
     reachable = engine.__dict__.get(_REACHABLE_ATTR)
     if reachable is None:
