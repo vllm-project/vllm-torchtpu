@@ -447,39 +447,6 @@ def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
     runner._unfenced_h2d_sources.append((host, _noop_release))
 
 
-def _acquire_h2d_source(
-    runner: Any,
-    numel: int,
-    dtype: torch.dtype = torch.int32,
-    max_buffers: int = _DEFAULT_MAX_H2D_BUFFERS,
-    *,
-    zero: bool = True,
-) -> torch.Tensor:
-    """Return a 1D CPU buffer of `(numel, dtype)`, recycling one released by
-    `_wait_input_staging_fence` when available."""
-    free = runner._free_h2d_sources.get((numel, dtype))
-    if free:
-        buf = free.pop()
-        if zero:
-            buf.zero_()
-        if id(buf) in runner._registered_h2d_sources:
-            return buf
-    else:
-        alloc = torch.zeros if zero else torch.empty
-        buf = alloc((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
-    if len(runner._registered_h2d_sources) >= max_buffers:
-        for old_key, old_free in list(runner._free_h2d_sources.items()):
-            if old_free:
-                evicted = old_free.pop(0)
-                if not old_free:
-                    del runner._free_h2d_sources[old_key]
-                runner._registered_h2d_sources.discard(id(evicted))
-                break
-    if len(runner._registered_h2d_sources) < max_buffers:
-        runner._registered_h2d_sources.add(id(buf))
-    return buf
-
-
 def zeros_h2d_source(
     runner: Any,
     numel: int,
@@ -496,7 +463,24 @@ def zeros_h2d_source(
     registering the new buffer, bounding both `_registered_h2d_sources` and
     `_free_h2d_sources`.
     """
-    return _acquire_h2d_source(runner, numel, dtype, max_buffers, zero=True)
+    free = runner._free_h2d_sources.get((numel, dtype))
+    if free:
+        buf = free.pop().zero_()
+        if id(buf) in runner._registered_h2d_sources:
+            return buf
+    else:
+        buf = torch.zeros((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
+    if len(runner._registered_h2d_sources) >= max_buffers:
+        for old_key, old_free in list(runner._free_h2d_sources.items()):
+            if old_free:
+                evicted = old_free.pop(0)
+                if not old_free:
+                    del runner._free_h2d_sources[old_key]
+                runner._registered_h2d_sources.discard(id(evicted))
+                break
+    if len(runner._registered_h2d_sources) < max_buffers:
+        runner._registered_h2d_sources.add(id(buf))
+    return buf
 
 
 class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
@@ -780,132 +764,20 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         return metadata
 
 
-# VLLM_TPU_BLOCK_TABLE_STAGE_INC (and its compatibility alias VLLM_TPU_PAM_INCR):
-# with either flag on, the BlockTable patch below records, per BlockTable, the
-# rows each mutation touched (`_q38_dirty`; `_q38_dirty_all` after clear()), so
-# the staged pack can copy just those rows into a fence-tracked pool of pinned
-# host buffers without an extra full-buffer copy.
-# Read at import; tests may set the module globals or call sync_stage_inc_flag().
-_STAGE_INC = bool(envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC or envs.VLLM_TPU_PAM_INCR)
+# VLLM_TPU_BLOCK_TABLE_STAGE_INC: when enabled, BlockTable records the rows
+# each mutation touched so staged packing can copy just those rows into a
+# fence-tracked pool of pinned host buffers without an extra full-buffer copy.
+_STAGE_INC = bool(envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC)
 _STAGE_INC_CHECK = [envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK]
-_STAGE_INC_STATS = {"inc": 0, "full": 0, "rows": 0, "logged": False}
+_STAGE_INC_STATS = {
+    "inc": 0,
+    "full": 0,
+    "pool_full": 0,
+    "rows": 0,
+    "logged": False,
+}
 _INC_LOG_EVERY = 10000
 _INC_MAX_BUFS = 4
-
-
-def sync_stage_inc_flag() -> bool:
-    """Refresh `_STAGE_INC` from environment flags."""
-    global _STAGE_INC
-    _STAGE_INC = bool(envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC or envs.VLLM_TPU_PAM_INCR)
-    return _STAGE_INC
-
-
-def stage_inc_enabled() -> bool:
-    """Whether incremental block-table staging is enabled
-    (`VLLM_TPU_BLOCK_TABLE_STAGE_INC` or its alias `VLLM_TPU_PAM_INCR`)."""
-    return bool(_STAGE_INC)
-
-
-def _mark_row(bt: Any, row: int) -> None:
-    dirty = bt.__dict__.get("_q38_dirty")
-    if dirty is None:
-        dirty = bt._q38_dirty = set()
-    dirty.add(int(row))
-
-
-def _mark_two_rows(bt: Any, row_a: int, row_b: int) -> None:
-    dirty = bt.__dict__.get("_q38_dirty")
-    if dirty is None:
-        dirty = bt._q38_dirty = set()
-    dirty.add(int(row_a))
-    dirty.add(int(row_b))
-
-
-def _patch_block_table_cls_dirty(block_table_cls: Any) -> None:
-    if getattr(block_table_cls, "_q38_dirty_patch", False):
-        return
-
-    orig_append = block_table_cls.append_row
-    orig_add = block_table_cls.add_row
-    orig_clear_row = block_table_cls.clear_row
-    orig_move = block_table_cls.move_row
-    orig_swap = block_table_cls.swap_row
-    orig_clear = block_table_cls.clear
-
-    @functools.wraps(orig_append)
-    def append_row(self, block_ids, row_idx):
-        if block_ids and _STAGE_INC:
-            _mark_row(self, row_idx)
-        return orig_append(self, block_ids, row_idx)
-
-    @functools.wraps(orig_add)
-    def add_row(self, block_ids, row_idx):
-        if _STAGE_INC:
-            _mark_row(self, row_idx)
-        return orig_add(self, block_ids, row_idx)
-
-    @functools.wraps(orig_clear_row)
-    def clear_row(self, row_idx):
-        if _STAGE_INC:
-            _mark_row(self, row_idx)
-        return orig_clear_row(self, row_idx)
-
-    @functools.wraps(orig_move)
-    def move_row(self, src, tgt):
-        if _STAGE_INC:
-            _mark_two_rows(self, src, tgt)
-        return orig_move(self, src, tgt)
-
-    @functools.wraps(orig_swap)
-    def swap_row(self, src, tgt):
-        if _STAGE_INC:
-            _mark_two_rows(self, src, tgt)
-        return orig_swap(self, src, tgt)
-
-    @functools.wraps(orig_clear)
-    def clear(self):
-        if _STAGE_INC:
-            self._q38_dirty_all = True
-        return orig_clear(self)
-
-    block_table_cls.append_row = append_row
-    block_table_cls.add_row = add_row
-    block_table_cls.clear_row = clear_row
-    block_table_cls.move_row = move_row
-    block_table_cls.swap_row = swap_row
-    block_table_cls.clear = clear
-    block_table_cls._q38_dirty_patch = True
-
-
-def _install_block_table_dirty_tracking() -> None:
-    from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
-        BlockTable as VendoredBlockTable,
-    )
-
-    _patch_block_table_cls_dirty(VendoredBlockTable)
-
-
-if _STAGE_INC:
-    _install_block_table_dirty_tracking()
-
-
-def _bt_numpy(bt: Any) -> Any:
-    if hasattr(bt, "get_numpy_array"):
-        return bt.get_numpy_array()
-    return bt.get_cpu_tensor().numpy()
-
-
-def _inc_upload(runner: Any, flat: torch.Tensor) -> torch.Tensor:
-    """Upload a packed pinned host buffer asynchronously.
-
-    When the runner tracks staging fences (`_unfenced_h2d_sources`), `flat` is
-    handed directly to `stage_h2d_upload` without an extra host copy; the
-    caller marks the owning pool buffer `in_flight` until
-    `_wait_input_staging_fence` releases it so later walks pick another buffer.
-    """
-    if hasattr(runner, "_unfenced_h2d_sources"):
-        return stage_h2d_upload(runner, flat)
-    return flat.to(runner.device, non_blocking=True)
 
 
 def _new_inc_buf() -> dict[str, Any]:
@@ -933,12 +805,7 @@ def _inc_state(runner: Any) -> dict[str, Any]:
 def _drain_dirty_into_bufs(entries: Any, bufs: list[dict[str, Any]]) -> None:
     """Drain per-table dirty marks and propagate them to every warm buffer."""
     for _, bt, _ in entries:
-        bt_dict = bt.__dict__
-        d = bt_dict.get("_q38_dirty")
-        dirty_copy = set(d) if d else None
-        if d:
-            d.clear()
-        dirty_all = bool(bt_dict.pop("_q38_dirty_all", False))
+        dirty_copy, dirty_all = bt.drain_dirty_rows()
         if not dirty_all and not dirty_copy:
             continue
         bt_id = id(bt)
@@ -955,8 +822,8 @@ def _drain_dirty_into_bufs(entries: Any, bufs: list[dict[str, Any]]) -> None:
 def _upload_inc_buf(
     runner: Any, buf: dict[str, Any], flat: torch.Tensor
 ) -> torch.Tensor:
-    staged_dev = _inc_upload(runner, flat)
-    unfenced = runner.__dict__.get("_unfenced_h2d_sources")
+    staged_dev = stage_h2d_upload(runner, flat)
+    unfenced = runner._unfenced_h2d_sources
     if unfenced and unfenced[-1][0] is flat:
         orig_cb = unfenced[-1][1]
         buf["in_flight"] = True
@@ -978,9 +845,10 @@ def _record_inc_stats(copied: int) -> None:
         st["logged"] = True
         logger.info(
             "Block-table staging: incremental: %d incremental packs, "
-            "%d full, %d rows copied",
+            "%d full, %d pool-full fallbacks, %d rows copied",
             st["inc"],
             st["full"],
+            st["pool_full"],
             st["rows"],
         )
 
@@ -996,14 +864,16 @@ def _check_against_full(ctx, entries, num_reqs_padded, flat) -> None:
         rows = ref_np[offset : offset + num_reqs_padded * target_num_blocks].reshape(
             num_reqs_padded, target_num_blocks
         )
-        rows[:n] = _bt_numpy(block_table_obj)[start : start + n, :target_num_blocks]
+        rows[:n] = block_table_obj.get_numpy_array()[
+            start : start + n, :target_num_blocks
+        ]
         offset += num_reqs_padded * target_num_blocks
     if not torch.equal(ref, flat):
         bad = int((ref != flat).sum())
         raise RuntimeError(
             f"BT-INC: incremental block-table pack differs from the full pack in "
             f"{bad} entries (a block-table write bypassed BlockTable's methods?); "
-            "unset VLLM_TPU_BLOCK_TABLE_STAGE_INC / VLLM_TPU_PAM_INCR"
+            "unset VLLM_TPU_BLOCK_TABLE_STAGE_INC"
         )
 
 
@@ -1012,10 +882,6 @@ def _pack_and_upload_inc(
     ctx: Any,
     entries: Any,
     num_reqs_padded: int,
-    table_geom: list[tuple[int, int, int]] | None = None,
-    stage_key: Any = None,
-    *,
-    upload_reuse: bool | None = None,
 ) -> torch.Tensor:
     """Row-incremental block-table staging pack using a fence-tracked pool of
     pinned host buffers.
@@ -1025,26 +891,19 @@ def _pack_and_upload_inc(
     incremental handling of `num_reqs` growth/shrink within the same padded
     bucket, and upload skipping when no visible row changed.
     """
-    _install_block_table_dirty_tracking()
-    if table_geom is None:
-        table_geom = []
-        offset = 0
-        for _, _, tnb in entries:
-            table_geom.append((offset, num_reqs_padded, tnb))
-            offset += num_reqs_padded * tnb
-    if upload_reuse is None:
-        upload_reuse = bool(getattr(envs, "VLLM_TPU_BLOCK_TABLE_UPLOAD_REUSE", False))
-
-    pcp_manager = getattr(runner, "pcp_manager", None)
-    uses_pcp = pcp_manager is not None and bool(
-        getattr(pcp_manager, "uses_pcp_metadata", False)
-    )
-    if ctx.position_ids_override is not None or uses_pcp:
+    uses_pcp = runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_metadata
+    if uses_pcp:
+        logger.warning_once(
+            "VLLM_TPU_BLOCK_TABLE_STAGE_INC is disabled for head-tail PCP "
+            "(pcp_manager.uses_pcp_metadata=True); falling back to full pack."
+        )
+        return _pack_and_upload(runner, ctx, entries, num_reqs_padded)
+    if ctx.position_ids_override is not None:
         return _pack_and_upload(runner, ctx, entries, num_reqs_padded)
 
     start, n = ctx.start_index, ctx.num_reqs
     bts = tuple(bt for _, bt, _ in entries)
-    srcs = tuple(_bt_numpy(bt) for bt in bts)
+    srcs = tuple(bt.get_numpy_array() for bt in bts)
     src_ptrs = tuple(s.ctypes.data for s in srcs)
     tnbs = tuple(tnb for _, _, tnb in entries)
     total = num_reqs_padded * sum(tnbs)
@@ -1080,16 +939,8 @@ def _pack_and_upload_inc(
             if _STAGE_INC_CHECK[0] > 0:
                 _STAGE_INC_CHECK[0] -= 1
                 _check_against_full(ctx, entries, num_reqs_padded, last["flat"])
-            staged_dev = last["dev"]
-            if upload_reuse and stage_key is not None:
-                runner._block_table_stage_prev = (
-                    table_geom,
-                    None,
-                    staged_dev,
-                    stage_key,
-                )
             _record_inc_stats(0)
-            return staged_dev
+            return last["dev"]
 
     # Pick a non-in-flight buffer, preferring a warm one matching this geometry.
     buf = None
@@ -1119,6 +970,13 @@ def _pack_and_upload_inc(
             buf = _new_inc_buf()
             bufs.append(buf)
         else:
+            _STAGE_INC_STATS["pool_full"] += 1
+            logger.warning_once(
+                "VLLM_TPU_BLOCK_TABLE_STAGE_INC: all %d/%d pool buffers are "
+                "in flight; falling back to full pack.",
+                len(bufs),
+                _INC_MAX_BUFS,
+            )
             return _pack_and_upload(runner, ctx, entries, num_reqs_padded)
 
     if buf["geom"] == geom and buf["pending"] is not None:
@@ -1152,8 +1010,6 @@ def _pack_and_upload_inc(
         changed = copied > 0 or n != n_b or buf["dev"] is None
         staged_dev = _upload_inc_buf(runner, buf, flat) if changed else buf["dev"]
         st["last"] = buf
-        if upload_reuse and stage_key is not None:
-            runner._block_table_stage_prev = (table_geom, None, staged_dev, stage_key)
         _record_inc_stats(copied)
         return staged_dev
 
@@ -1185,8 +1041,6 @@ def _pack_and_upload_inc(
     )
     staged_dev = _upload_inc_buf(runner, buf, flat)
     st["last"] = buf
-    if upload_reuse and stage_key is not None:
-        runner._block_table_stage_prev = (table_geom, None, staged_dev, stage_key)
     _STAGE_INC_STATS["full"] += 1
     return staged_dev
 
