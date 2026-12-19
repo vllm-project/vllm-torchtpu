@@ -190,8 +190,8 @@ def test_routed_only_column_blocks_are_bitwise_the_whole_call(narrow_x):
 @pytest.mark.parametrize("t,local", [(512, 16), (1024, 16), (4096, 16), (1024, 36)])
 def test_routed_tile_buffers_are_bitwise_double_buffering(t, local, monkeypatch):
     """Tiles issued `_ROUTED_TILE_BUFFERS` - 1 blocks ahead give the bits of
-    double buffering, also with fewer blocks than buffers (t=512: one wide
-    block) and on blocks that take the chunk loop (local=36)."""
+    double buffering, also with fewer blocks than buffers (t=512, 1024: one
+    and two wide blocks) and on blocks that take the chunk loop (local=36)."""
     y, pos, w, valid, gs = _inputs(t, local, 512, 384, seed=t + local)[:5]
     assert K._routed_layout(t, 512, TOPK, local)[1] == K._ROUTED_TILE_BUFFERS > 2
     args = (y, pos, w, valid, gs, None, TOPK, True, False)

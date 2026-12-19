@@ -54,8 +54,8 @@ _FUSED_MAX_CHUNKS = 2
 # uniform EP routing, and more on a rank with more than its share of the
 # routes, so two chunks (32 tiles) would leave most blocks on the loop.
 _WIDE_FUSED_MAX_CHUNKS = 3
-# Tile buffers of the routed-only kernel, where they fit (`_routed_layout`).
-_ROUTED_TILE_BUFFERS = 3
+# Tile buffers of the routed-only kernel, at most (`_routed_layout`).
+_ROUTED_TILE_BUFFERS = 4
 # Shared expert's product computed before the block's tile wait (overlaps the
 # tile DMAs; one more bf16 [TB, H] scratch). TPU_MOE_TC_COMBINE_SHARED_EARLY.
 _SHARED_EARLY = os.environ.get("TPU_MOE_TC_COMBINE_SHARED_EARLY", "0") == "1"
@@ -114,9 +114,9 @@ def _routed_layout(
     buffers fit. Per token, a wider block loads fewer x tiles (each expert's
     range is longer, so its partial edge tiles are shared by more tokens) and
     pays the per-block work (DMA issue, route split, edge masking) half as
-    often. Then _ROUTED_TILE_BUFFERS tile buffers where they fit: a block's
-    tiles are issued that many blocks minus one ahead, which keeps more of
-    them in flight than double buffering does."""
+    often. Then as many tile buffers as fit, up to _ROUTED_TILE_BUFFERS: a
+    block's tiles are issued that many blocks minus one ahead, which keeps
+    more of them in flight than double buffering does."""
     budget = _VMEM_LIMIT_BYTES - 8 * 1024 * 1024
     wide = 2 * TOKEN_BLOCK
     token_block = wide
@@ -127,8 +127,11 @@ def _routed_layout(
     ):
         token_block = TOKEN_BLOCK
     buffers = _ROUTED_TILE_BUFFERS
-    if _routed_vmem_bytes(token_block, hidden, topk, num_experts, buffers) > budget:
-        buffers = 2
+    while (
+        buffers > 2
+        and _routed_vmem_bytes(token_block, hidden, topk, num_experts, buffers) > budget
+    ):
+        buffers -= 1
     return token_block, buffers
 
 
@@ -797,6 +800,9 @@ def _tc_combine(
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=vmem_limit,
+            # Every tile index is `_plan`'s (an expert range of x's padded
+            # rows) and every buffer index stays below its block's count.
+            disable_bounds_checks=True,
         ),
         interpret=interpret,
         name="tc_moe_combine" if shared is None else "tc_moe_combine_shared",
