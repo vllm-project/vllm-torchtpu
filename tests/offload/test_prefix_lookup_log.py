@@ -136,7 +136,8 @@ def test_log_lookup_writes_one_line_per_request(monkeypatch):
     in_tier = {"a4", "a5", "s5"}  # split chain: tail and newest checkpoint in the tier
     manager = NS(
         _sub_hashes=lambda k: [k],
-        _block_status=NS(HOST="H", HOST_AND_HBM="HH"),
+        _block_status=NS(HOST="H", HOST_AND_HBM="HH", SHARED_STORAGE="SS", REMOTE="R"),
+        _enable_global=False,
         _probe=lambda hs: [(h, NS(status="H")) for h in hs if h in in_tier],
     )
     sched = NS(
@@ -519,7 +520,8 @@ def test_is_key_host_resident_delegates_to_host_resident_prefix():
 def test_lookup_log_factor2_partial_subhash_is_miss():
     mgr = NS(
         _sub_hashes=lambda k: [k + b"0", k + b"1"],
-        _block_status=NS(HOST="H", HOST_AND_HBM="HH"),
+        _block_status=NS(HOST="H", HOST_AND_HBM="HH", SHARED_STORAGE="SS", REMOTE="R"),
+        _enable_global=False,
         _probe=lambda hs: [(h, NS(status="H")) for h in hs if h == b"k0"],
     )
     assert not lookup_log.is_key_host_resident(mgr, b"k")
@@ -547,7 +549,8 @@ def test_per_key_probe_survives_gaps_and_zero_pins(monkeypatch):
     )
     mgr = NS(
         _sub_hashes=lambda k: [k],
-        _block_status=NS(HOST="H", HOST_AND_HBM="HH"),
+        _block_status=NS(HOST="H", HOST_AND_HBM="HH", SHARED_STORAGE="SS", REMOTE="R"),
+        _enable_global=False,
         _probe=store.probe,
     )
     attn_spec, state_spec = object.__new__(FullAttentionSpec), object.__new__(MambaSpec)
@@ -622,6 +625,49 @@ def test_real_scheduler_get_num_new_matched_tokens_logs_prefix_lookup(monkeypatc
     assert data["tier_tokens"] == 2 * BS
     assert data["tier_attn"] == 3
     assert data["tier_ckpts"] == [2, 3]
+
+
+def test_real_scheduler_logs_peer_remote_tier_hits(monkeypatch):
+    from tests.offload.test_raiden_store_offload import (
+        FakeBlockStatus,
+        FakeKVCacheStore,
+        FakeRaidenBlockId,
+        _make_hashed_request,
+        _make_real_scheduler,
+        make_global_manager,
+        make_offload_key,
+        sub_hashes,
+    )
+
+    monkeypatch.setenv("VLLM_TPU_PREFIX_LOOKUP_LOG", "1")
+    lines: list[str] = []
+    monkeypatch.setattr(
+        lookup_log, "logger", NS(info=lambda fmt, *a: lines.append(fmt % a))
+    )
+    store = FakeKVCacheStore()
+    manager = make_global_manager(store)
+    sched = _make_real_scheduler(manager, block_size=BS, hybrid=True)
+    req = _make_hashed_request("peer-req", 3 * BS + 1, block_size=BS)
+    sched.on_new_request(req)
+    for g in (0, 1):
+        for i, sh in enumerate(sub_hashes(make_offload_key(req.block_hashes[1], g))):
+            store.global_entries[sh] = FakeRaidenBlockId(
+                raiden_id=object(),
+                host_block_id=100 + g * 10 + i,
+                status=FakeBlockStatus.REMOTE,
+            )
+
+    matched, _ = sched.get_num_new_matched_tokens(req, BS)
+    assert matched == BS
+    prefix_lines = [
+        json.loads(x.split(" ", 1)[1]) for x in lines if x.startswith("prefix-lookup ")
+    ]
+    assert len(prefix_lines) == 1
+    data = prefix_lines[0]
+    assert data["req_id"] == "peer-req"
+    assert data["tier_tokens"] == BS
+    assert data["tier_attn"] == 2
+    assert data["tier_ckpts"] == [2]
 
 
 def test_record_hbm_stores_per_group_presence_and_handles_mismatched_block_size(
