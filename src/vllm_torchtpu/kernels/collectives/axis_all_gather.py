@@ -41,7 +41,9 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.collectives import valid_rows
 
-COLLECTIVE_ID = 7
+# Distinct from staged_tp32's ids (7, 8) and tokamax's routing MoE (0, 1):
+# kernels that share an id share one barrier semaphore.
+COLLECTIVE_ID = 9
 _MESH = pl.DeviceIdType.MESH
 
 
