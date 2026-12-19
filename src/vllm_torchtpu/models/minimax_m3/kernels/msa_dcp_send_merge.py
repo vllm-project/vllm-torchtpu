@@ -58,6 +58,19 @@ DCP = 8
 _LANES = 128
 
 
+def _intervals(name: str, spec: str) -> list[tuple[int, int]]:
+    """`msa_dcp_heads._token_intervals`, separated by ``,`` or ``;`` (a
+    recipe's comma-separated server env list cannot carry a comma)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
+
+    try:
+        return msa_dcp_heads._token_intervals(name, spec.replace(";", ","))
+    except ValueError as err:
+        raise ValueError(
+            f"{name}={spec!r}: want <lo>-<hi>[,|;<lo>-<hi>...] tokens"
+        ) from err
+
+
 def applies(
     num_tokens: int, num_q_heads: int, num_kv_heads: int, head_dim: int, dcp: int
 ) -> bool:
@@ -66,9 +79,8 @@ def applies(
     time): 8 ranks, each KV head's query heads whole head blocks of 128-dim
     heads."""
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
 
-    spans = msa_dcp_heads._token_intervals(ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE)
+    spans = _intervals(ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE)
     local = num_q_heads // dcp
     return (
         dcp == DCP
@@ -90,11 +102,8 @@ def pairs_apply(num_tokens: int) -> bool:
     (`msa_attention_lse.DcpSend.pairs`; TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS
     token intervals, read at trace time)."""
     from vllm_torchtpu import envs
-    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads
 
-    spans = msa_dcp_heads._token_intervals(
-        PAIRS_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS
-    )
+    spans = _intervals(PAIRS_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS)
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 

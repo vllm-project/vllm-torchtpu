@@ -3434,18 +3434,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),
     # MiniMax M3 DCP-attention decode steps (4-bit caches, 8 ranks of 2 head
-    # blocks a KV head) whose token count falls in one of these comma-separated
-    # `<lo>-<hi>` intervals send each finished KV head's head blocks of the
-    # partial to their owners from inside the attention call, under the
-    # attention of the next KV heads (each rank attends its own KV head last),
-    # and merge the received partials in a short call after it
+    # blocks a KV head) whose token count falls in one of these `<lo>-<hi>`
+    # intervals (separated by `,` or `;`) send each finished KV head's head
+    # blocks of the partial to their owners from inside the attention call,
+    # under the attention of the next KV heads (each rank attends its own KV
+    # head last), and merge the received partials in a short call after it
     # (`msa_dcp_send_merge`), instead of a merge call that starts its
-    # transfers after the attention. "" = off.
+    # transfers after the attention. The attention call then states the
+    # merge's duration (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE).
+    # "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE": env_str("TPU_MINIMAX_M3_DCP_SEND_MERGE", ""),
     # Of those steps, the ones whose token count falls in one of these
-    # `<lo>-<hi>` intervals first merge the two cores' partials of a head
-    # block bound for another chip on the chip, and send one merged block a
-    # core: the recursive-halving merge's chip-to-chip bytes instead of twice
+    # `<lo>-<hi>` intervals (`,` or `;`) first merge the two cores' partials
+    # of a head block bound for another chip on the chip, and send one merged
+    # block a core: the recursive-halving merge's chip-to-chip bytes instead of twice
     # as many raw blocks, for steps whose transfers outgrow the attention
     # left to run. "" = none.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS": env_str(

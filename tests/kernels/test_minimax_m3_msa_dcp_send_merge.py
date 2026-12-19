@@ -231,6 +231,12 @@ def test_pairs_apply(monkeypatch):
     from vllm_torchtpu import envs
 
     monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", "16-16;192-512", raising=False
+    )
+    assert msa_dcp_send_merge.pairs_apply(16) and msa_dcp_send_merge.pairs_apply(256)
+    assert not msa_dcp_send_merge.pairs_apply(128)
+
+    monkeypatch.setattr(
         envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", "64-512", raising=False
     )
     assert msa_dcp_send_merge.pairs_apply(128) and not msa_dcp_send_merge.pairs_apply(
