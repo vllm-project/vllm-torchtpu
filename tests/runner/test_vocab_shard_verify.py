@@ -562,7 +562,10 @@ def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkey
     runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
     runner.is_pooling_model = False
     runner._pp_is_last = True
-    runner._is_async_drafter = True
+    runner.speculative_config = SimpleNamespace(
+        use_eagle=lambda: False,
+        method="dflash",
+    )
     runner._shard_head_owner = None
     runner.drafter = dspark
     runner._get_sampling_generator = lambda: None
