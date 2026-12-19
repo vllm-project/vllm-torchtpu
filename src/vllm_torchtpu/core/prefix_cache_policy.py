@@ -156,7 +156,7 @@ def split_stale(
     for block in blocks:
         owned = own.get(block.block_id) if own else None
         is_own = owned is block
-        block_pool = getattr(block, "pool", None)
+        block_pool = block.pool
         if isinstance(block_pool, weakref.ReferenceType):
             block_pool = block_pool()
         foreign = pool is not None and block_pool not in (None, pool)
@@ -166,7 +166,7 @@ def split_stale(
             and block.block_hash is not None
             and not block.is_null
         ):
-            position = getattr(block, "block_hash_num_tokens", None)
+            position = block.block_hash_num_tokens
             if live_from is not None and position is not None and position < live_from:
                 stale.append(block)
                 continue
@@ -185,35 +185,23 @@ def _live_from(manager: Any) -> dict[str, int | None]:
     return manager.__dict__.setdefault("_tpu_live_from", {})
 
 
-def set_hash(block: Any, block_hash: Any, num_tokens: int | None = None) -> None:
-    """Assign a hash to a probe ``KVCacheBlock`` across vLLM API variants."""
-    setter = getattr(block, "set_block_hash", None)
-    if callable(setter):
-        if num_tokens is None:
-            setter(block_hash)
-        else:
-            setter(block_hash, num_tokens=num_tokens)
-    else:
-        block.block_hash = block_hash
-
-
 def queue_contract_ok() -> bool:
     """Verify ``FreeKVCacheBlockQueue`` linked-list contract before patching."""
-    try:
-        from vllm.v1.core.kv_cache_utils import FreeKVCacheBlockQueue, KVCacheBlock
+    from vllm.v1.core.kv_cache_utils import (
+        BlockHashWithGroupId,
+        FreeKVCacheBlockQueue,
+        KVCacheBlock,
+    )
 
-        free, cached, stale = (KVCacheBlock(block_id=i) for i in (1, 2, 3))
-        set_hash(cached, b"cached")
-        set_hash(stale, b"stale")
-        stale.ref_cnt = 1
-        queue = FreeKVCacheBlockQueue([free, cached])
-        if free_evict_first(queue, [stale]) != [stale]:
-            return False
-        order = [queue.popleft() for _ in range(queue.num_free_blocks)]
-        return order == [free, stale, cached]
-    except Exception:  # noqa: BLE001
-        logger.exception("prefix cache policy: free-queue contract check failed")
+    free, cached, stale = (KVCacheBlock(block_id=i) for i in (1, 2, 3))
+    cached.set_block_hash(BlockHashWithGroupId(b"cached"))
+    stale.set_block_hash(BlockHashWithGroupId(b"stale"))
+    stale.ref_cnt = 1
+    queue = FreeKVCacheBlockQueue([free, cached])
+    if free_evict_first(queue, [stale]) != [stale]:
         return False
+    order = [queue.popleft() for _ in range(queue.num_free_blocks)]
+    return order == [free, stale, cached]
 
 
 def _release_with_demote(manager: Any, request_id: str, blocks: list[Any]) -> None:
@@ -247,10 +235,10 @@ def patch_demote_stale_checkpoints() -> None:
     if getattr(MambaManager.cache_blocks, _DEMOTE_FLAG, False):
         return
     if not queue_contract_ok():
-        logger.warning(
-            "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT ignored (free-queue contract)."
+        raise RuntimeError(
+            "VLLM_TPU_PREFIX_DEMOTE_STALE_CHECKPOINT=1 cannot be applied: "
+            "FreeKVCacheBlockQueue does not satisfy the expected linked-list contract."
         )
-        return
 
     original_cache_blocks = MambaManager.cache_blocks
     original_remove_range = MambaManager._remove_blocks_in_range
@@ -266,7 +254,7 @@ def patch_demote_stale_checkpoints() -> None:
         *,
         replay_boundaries: Sequence[int],
     ) -> None:
-        if getattr(self, "mamba_cache_mode", None) != "align":
+        if self.mamba_cache_mode != "align":
             return original_cache_blocks(
                 self,
                 request,
@@ -300,7 +288,7 @@ def patch_demote_stale_checkpoints() -> None:
                 own.setdefault(block.block_id, block)
 
     # Mirrors MambaManager._remove_blocks_in_range in
-    # vllm.v1.core.single_type_kv_cache_manager (vLLM 0.19.x). Cannot wrap the
+    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0). Cannot wrap the
     # upstream method because it calls self.block_pool.free_blocks(removed)
     # inline before returning; identical except release goes through
     # _release_with_demote.
@@ -326,7 +314,7 @@ def patch_demote_stale_checkpoints() -> None:
         self._num_retired_blocks[request_id] = last_block
 
     # Mirrors MambaManager.remove_skipped_blocks in
-    # vllm.v1.core.single_type_kv_cache_manager (vLLM 0.19.x) for
+    # vllm.v1.core.single_type_kv_cache_manager (vLLM v0.34.0) for
     # mamba_cache_mode == "align". Cannot wrap the upstream method because it
     # frees blocks[last] inline; identical except release goes through
     # _release_with_demote.
