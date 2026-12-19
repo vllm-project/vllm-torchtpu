@@ -365,6 +365,77 @@ def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(
     assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 2
 
 
+def test_block_table_stage_inc_fallbacks_and_padded_growth(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """PCP/dummy fallbacks return zeroed buffers without dropping dirty rows,
+    and growing `num_reqs_padded` reallocates the warm pool buffer."""
+    _enable_stage_inc(monkeypatch, check_count=5)
+    bt = _make_bt(max_num_reqs=8, max_num_blocks_per_req=4)
+    bt.add_row([1, 2], 0)
+    bt.add_row([3], 1)
+    entries = [(0, bt, 4)]
+
+    r_incr = _make_runner()
+    r_stock = _make_runner()
+    ctx = _make_ctx(num_reqs=2, start_index=0)
+
+    # Warm the runner at num_reqs_padded=4.
+    got1 = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    want1 = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(got1, want1)
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
+    # Queue a dirty row before exercising both fallback paths.
+    bt.append_row([9], 0)
+
+    # 1. Dummy-run fallback (`position_ids_override` set) returns zeroed buffer.
+    ctx_dummy = _make_ctx(num_reqs=2, start_index=0)
+    ctx_dummy.position_ids_override = torch.zeros(2, dtype=torch.int32)
+    got_dummy = am._pack_and_upload_inc(r_incr, ctx_dummy, entries, num_reqs_padded=4)
+    want_dummy = am._pack_and_upload(r_stock, ctx_dummy, entries, num_reqs_padded=4)
+    assert torch.equal(got_dummy, want_dummy)
+    assert torch.count_nonzero(got_dummy) == 0
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
+    # 2. Head-tail PCP fallback (`uses_pcp_metadata=True`) returns zeroed buffer.
+    r_incr.pcp_manager = SimpleNamespace(uses_pcp_metadata=True)
+    r_stock.pcp_manager = SimpleNamespace(uses_pcp_metadata=True)
+    got_pcp = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    want_pcp = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(got_pcp, want_pcp)
+    assert torch.count_nonzero(got_pcp) == 0
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+    r_incr.pcp_manager = None
+    r_stock.pcp_manager = None
+
+    # Next real step must still see the pending dirty row from before fallbacks.
+    got_real = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    want_real = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(got_real, want_real)
+    assert got_real[:8].tolist() == [1, 2, 9, 0, 3, 0, 0, 0]
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
+    # 3. Growing `num_reqs_padded` from 4 to 8 reallocates the warm buffer.
+    old_t = r_incr._bt_inc_pool["bufs"][0]["t"]
+    assert old_t.numel() == 16
+    bt.add_row([7, 8], 5)
+    ctx_grow = _make_ctx(num_reqs=6, start_index=0)
+    got_grow = am._pack_and_upload_inc(r_incr, ctx_grow, entries, num_reqs_padded=8)
+    want_grow = am._pack_and_upload(r_stock, ctx_grow, entries, num_reqs_padded=8)
+    assert torch.equal(got_grow, want_grow)
+    assert got_grow.numel() == 32
+    new_t = r_incr._bt_inc_pool["bufs"][0]["t"]
+    assert new_t is not old_t
+    assert new_t.numel() == 32
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+
+
 def test_stage_inc_flags_default_off_and_compile_ignored(
     monkeypatch: pytest.MonkeyPatch,
 ):

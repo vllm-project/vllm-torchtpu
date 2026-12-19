@@ -12,8 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Copied from vLLM v0.33.0 vllm/v1/worker/block_table.py,
-# unchanged apart from imports; see vllm_torchtpu/runner/vllm_v1/__init__.py.
+# Copied from vLLM v0.33.0 vllm/v1/worker/block_table.py
+# (see vllm_torchtpu/runner/vllm_v1/__init__.py).
+# TPU-specific changes:
+# - Dirty-row tracking (`_TRACK_DIRTY_ROWS`, `drain_dirty_rows()`) across
+#   mutation methods for `VLLM_TPU_BLOCK_TABLE_STAGE_INC`.
+# - `move_row` clears the source row after copying.
 
 import math
 from dataclasses import dataclass
