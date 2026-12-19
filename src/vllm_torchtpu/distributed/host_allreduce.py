@@ -31,6 +31,7 @@ CPUs keep the gloo path (`memory_order_ok`).
 
 from __future__ import annotations
 
+import ctypes
 import mmap
 import os
 import platform
@@ -116,6 +117,65 @@ def _wait_for(ready, start: float, timeout_s: float, what: str) -> None:
             time.sleep(_SLEEP_S)
 
 
+_INT32_MAX = 2**31 - 1
+_SYS_FUTEX = 202  # x86_64; the protocol already requires x86 (memory_order_ok)
+_FUTEX_WAIT, _FUTEX_WAKE = 0, 1  # shared (not PRIVATE): the word is in /dev/shm
+_FUTEX_WAIT_S = 1e-3
+# Tag of the leaders' exchange, apart from any other point-to-point traffic
+# on the group: a leader keeps a receive posted between steps.
+_EXCHANGE_TAG = 0x5D7A
+
+
+class _Timespec(ctypes.Structure):
+    _fields_ = [("tv_sec", ctypes.c_long), ("tv_nsec", ctypes.c_long)]
+
+
+_libc = ctypes.CDLL(None, use_errno=True)
+
+
+def _futex_wake(addr: int) -> None:
+    _libc.syscall(
+        _SYS_FUTEX, ctypes.c_void_p(addr), _FUTEX_WAKE, _INT32_MAX, None, None, 0
+    )
+
+
+def _wait_on_word(
+    ready,
+    words: np.ndarray,
+    index: int,
+    addr: int,
+    start: float,
+    timeout_s: float,
+    what: str,
+) -> None:
+    """Like `_wait_for`, but past the spin phase blocks in FUTEX_WAIT on
+    `words[index]` (at `addr`) until a writer changes it and wakes the word. A
+    writer makes `ready()` true before it changes the word, so a change that
+    lands between the read of the word and the wait makes the wait return at
+    once; the bounded wait only re-checks the deadline."""
+    deadline = start + timeout_s
+    timespec = _Timespec(0, int(_FUTEX_WAIT_S * 1e9))
+    while True:
+        seen = int(words[index])
+        if ready():
+            return
+        now = time.monotonic()
+        if now > deadline:
+            raise TimeoutError(f"{what} within {timeout_s:.0f} s")
+        if now - start < _SPIN_S:
+            os.sched_yield()
+        else:
+            _libc.syscall(
+                _SYS_FUTEX,
+                ctypes.c_void_p(addr),
+                _FUTEX_WAIT,
+                seen,
+                ctypes.byref(timespec),
+                None,
+                0,
+            )
+
+
 class HostMaxAllReduce:
     """`all_reduce(MAX)` of a fixed-length int64 vector over a one-host group."""
 
@@ -160,6 +220,12 @@ class MultiHostMaxAllReduce:
     group-wide maximum in the block's result row, which the host's other ranks
     read. Only the leaders send anything over the network, once per step.
 
+    The step's cost is the wait of the last rank to arrive, so nothing on its
+    path sleeps on a timer: waiting ranks block on a futex in the block that
+    the rank they wait for wakes, and each leader posts the receive for the
+    next step's exchange once this step's is done, so the last host's leader
+    finds the other hosts' maxima already received.
+
     Rows and the result are double-buffered by step parity. A rank writes step
     g + 2 into its row only after reading result g + 1, which its leader
     published after reading every row of step g + 1, so its row of step g was
@@ -185,12 +251,36 @@ class MultiHostMaxAllReduce:
             dist.get_global_rank(group, n[0]) for n in nodes if n[0] != node[0]
         ]
         self._group = group
-        # [parity, local rank + result row, step + values]
+        # [parity, local rank + result row, step + values], then two int32
+        # futex words: rows published (leader waits), result published.
         shape = (2, self._local_world + 1, 1 + length)
-        nbytes = int(np.prod(shape)) * 8
-        self._mmap = _map_block(group, node[0], nbytes)
+        rows_nbytes = int(np.prod(shape)) * 8
+        self._mmap = _map_block(group, node[0], rows_nbytes + 8)
         self._rows = np.ndarray(shape, dtype=np.int64, buffer=self._mmap)
+        self._words = np.ndarray(
+            (2,), dtype=np.int32, buffer=self._mmap, offset=rows_nbytes
+        )
+        self._arrived_addr = self._words.ctypes.data
+        self._result_addr = self._arrived_addr + 4
         self._step = 0
+        if self._leader:
+            self._sent: list[torch.Tensor] = [
+                torch.empty(length, dtype=torch.int64) for _ in range(2)
+            ]
+            self._sends: list[dist.Work] = []
+            self._received = [
+                [torch.empty(length, dtype=torch.int64) for _ in self._peers]
+                for _ in range(2)
+            ]
+            self._receives = self._post_receives(1)
+
+    def _post_receives(self, step: int) -> list[dist.Work]:
+        # The receives stay posted between steps; at shutdown the last ones
+        # fail unwaited when a peer leader exits, which affects nothing.
+        return [
+            dist.irecv(buf, src=peer, group=self._group, tag=_EXCHANGE_TAG)
+            for buf, peer in zip(self._received[step % 2], self._peers)
+        ]
 
     def __call__(self, values: torch.Tensor) -> torch.Tensor:
         """The element-wise max of `values` over the group, as a new tensor."""
@@ -204,31 +294,45 @@ class MultiHostMaxAllReduce:
         mine[0] = step  # publish after the values
         start = time.monotonic()
         if not self._leader:
-            _wait_for(
+            # A value unique to this rank and step, so the leader's futex wait
+            # returns whenever a row was published after it last looked.
+            self._words[0] = (step * self._local_world + self._local) & _INT32_MAX
+            _futex_wake(self._arrived_addr)
+            _wait_on_word(
                 lambda: result[0] == step,
+                self._words,
+                1,
+                self._result_addr,
                 start,
                 self._timeout_s,
                 f"the host's DP leader did not publish step {step}",
             )
             return torch.from_numpy(result[1:].copy())
-        for r in range(self._local_world):
-            _wait_for(
+        for r in range(1, self._local_world):
+            _wait_on_word(
                 lambda r=r: rows[r, 0] == step,
+                self._words,
+                0,
+                self._arrived_addr,
                 start,
                 self._timeout_s,
                 f"local DP rank {r} did not publish step {step}",
             )
-        host_max = torch.from_numpy(rows[:, 1:].max(axis=0))
-        sends = [
-            dist.isend(host_max, dst=peer, group=self._group) for peer in self._peers
+        for work in self._sends:  # step - 1's, done long ago
+            work.wait()
+        host_max = self._sent[step % 2]
+        np.max(rows[:, 1:], axis=0, out=host_max.numpy())
+        self._sends = [
+            dist.isend(host_max, dst=peer, group=self._group, tag=_EXCHANGE_TAG)
+            for peer in self._peers
         ]
         out = host_max.clone()
-        theirs = torch.empty_like(out)
-        for peer in self._peers:
-            dist.recv(theirs, src=peer, group=self._group)
-            torch.maximum(out, theirs, out=out)
-        for work in sends:
+        for work, theirs in zip(self._receives, self._received[step % 2]):
             work.wait()
+            torch.maximum(out, theirs, out=out)
         result[1:] = out.numpy()
         result[0] = step  # publish after the values
+        self._words[1] = step & _INT32_MAX
+        _futex_wake(self._result_addr)
+        self._receives = self._post_receives(step + 1)
         return out
