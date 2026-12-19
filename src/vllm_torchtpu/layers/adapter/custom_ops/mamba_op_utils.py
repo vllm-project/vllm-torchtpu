@@ -81,7 +81,9 @@ def get_shared_mamba_jax_op(
         which shifts positional indices of subsequent arguments and would
         otherwise misalign ``donate_argnums``.
       - ``wrapped_fn`` must return ``(*updated_donated_states, output)`` in the
-        same order as ``donate_argnums``.
+        same order as ``donate_argnums``, or a bare ``output`` array when
+        ``donate_argnums`` is empty (matching PyTorch's single-Tensor return
+        schema for ``pallas.jax_op``).
     """
     wrapped_sig = inspect.signature(wrapped_fn)
     min_pos = 0
@@ -117,17 +119,19 @@ def get_shared_mamba_jax_op(
             donate_argnums=donate_argnums,
         )
 
-        def _fake_recurrent_op(*args: Any, **_kwargs: Any) -> tuple[torch.Tensor, ...]:
+        def _fake_recurrent_op(*args: Any, **_kwargs: Any) -> Any:
             first_tensor = cast(torch.Tensor, args[0])
             num_tokens = first_tensor.size(0)
-            fake_states = tuple(
-                torch.empty_like(cast(torch.Tensor, args[idx]))
-                for idx in donate_argnums
-            )
             fake_out = torch.empty(
                 (num_tokens, *tail),
                 dtype=first_tensor.dtype,
                 device=first_tensor.device,
+            )
+            if not donate_argnums:
+                return fake_out
+            fake_states = tuple(
+                torch.empty_like(cast(torch.Tensor, args[idx]))
+                for idx in donate_argnums
             )
             return (*fake_states, fake_out)
 
@@ -149,6 +153,8 @@ def get_shared_mamba_jax_op(
                 f"got {len(args)}."
             )
         result = jax_op(*args)
+        if not donate_argnums:
+            return cast(torch.Tensor, result)
         # Plain donation + copy_ writeback (aliased in-place by XLA).
         for out_idx, arg_idx in enumerate(donate_argnums):
             cast(torch.Tensor, args[arg_idx]).copy_(result[out_idx])
