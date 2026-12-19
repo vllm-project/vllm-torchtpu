@@ -122,6 +122,8 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    # Pin cached prefix of waiting requests (inert unless VLLM_TPU_PIN_WAITING_PREFIX).
+    Patch("vllm_torchtpu.core.pin_waiting_prefix:patch_pin_waiting_prefix", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
