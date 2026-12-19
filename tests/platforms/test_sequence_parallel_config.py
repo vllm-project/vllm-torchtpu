@@ -48,7 +48,8 @@ def configure_sp_moe():
         (8, 1, [8, 16, 24, 32, 48, 64, 128, 256], [16, 32, 64, 128, 256]),
         (4, 1, [4, 8, 16, 24, 32, 64], [8, 16, 32, 64]),
         (2, 1, [2, 4, 8, 16, 32], [4, 8, 16, 32]),
-        # DP > 1 topologies retain TP-based compile-size filtering.
+        # _configure_sequence_parallel_moe does not read data_parallel_size;
+        # `dp` only labels the DP > 1 topologies retaining TP compile-size filtering.
         (4, 2, [4, 8, 16, 24, 32, 8192], [8, 16, 32, 8192]),
         (8, 2, [8, 16, 32, 48, 64, 8192], [16, 32, 64, 8192]),
         (4, 4, [4, 8, 16, 32, 8192], [8, 16, 32, 8192]),

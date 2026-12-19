@@ -602,8 +602,14 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
             dp1_step = torch.tensor([0, 0, 1, 1], dtype=t.dtype)
             return torch.cat([t, dp1_step], dim=dim)
 
+    class _FakePcpGroup:
+        world_size = 1
+
     monkeypatch.setattr(
         "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeDpGroup()
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pcp.get_pcp_group", lambda: _FakePcpGroup()
     )
     try:
         mask = token_padding.get_padding_mask_for_tokens(
