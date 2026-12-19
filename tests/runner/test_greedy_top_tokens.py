@@ -438,6 +438,26 @@ def test_resolve_head_owner_requires_exact_head_bias_match():
     assert extra_model.logits_processor is orig_extra
 
 
+def test_resolve_head_owner_accepts_plain_tpu_compute_logits():
+    class _UnprobedTpuLogitsModel(_Owner):
+        def compute_logits(self, hidden_states):
+            # Accessing tensor attributes off hidden_states causes the sentinel
+            # probe to reject this body unless plain_compute_logits = True.
+            _ = hidden_states.shape
+            return self.logits_processor(self.lm_head, hidden_states)
+
+    _UnprobedTpuLogitsModel.compute_logits.__module__ = "vllm_torchtpu.models.fake"
+    unmarked = _UnprobedTpuLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    with pytest.raises(NotImplementedError):
+        greedy_top_tokens.resolve_head_owner(unmarked, False)
+
+    class PlainTpuLogitsModel(_UnprobedTpuLogitsModel):
+        plain_compute_logits = True
+
+    owner = PlainTpuLogitsModel(_shards(torch.zeros(8, 2), 1)[0])
+    assert greedy_top_tokens.resolve_head_owner(owner, False) is owner
+
+
 def _runner(weight, speculative_config=None):
     owner = _Owner(_shards(weight, 1)[0])
     runner = object.__new__(TPUModelRunner)

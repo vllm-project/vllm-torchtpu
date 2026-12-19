@@ -377,6 +377,64 @@ def test_all_greedy_spec_verify_chunk_gathers_no_draft_probs() -> None:
     assert out[:2].tolist() == [[30, 50], [31, 51]]
 
 
+def test_spec_verify_chunk_skips_fused_verify_for_probabilistic_drafter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With ``VLLM_TPU_VERIFY_FUSED=1``, a probabilistic DSpark drafter skips
+    ``_sample_spec_verify_fused`` and uses the separate path that gathers
+    ``draft_probs``; a non-probabilistic drafter still takes the fused path."""
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(envs, "VLLM_TPU_VERIFY_FUSED", True)
+
+    vocab = 128
+    raw_logits = torch.full((4, vocab), -20.0)
+    raw_logits[0, 30] = raw_logits[1, 50] = raw_logits[2, 31] = raw_logits[3, 51] = 10.0
+    tpu_logits = SimpleNamespace(device=SimpleNamespace(type="tpu"))
+    q = torch.full((4, vocab), 1.0 / vocab)
+    q[0] = torch.nn.functional.one_hot(torch.tensor(30), vocab).float()
+    q[1] = torch.nn.functional.one_hot(torch.tensor(31), vocab).float()
+
+    runner = _runner(all_greedy=False, spec_k=1)
+    runner.input_batch.req_ids = ["r0", "r1"]
+    sampler = runner.rejection_sampler
+    runner.rejection_sampler = MagicMock(side_effect=lambda **kw: sampler(**kw))
+    runner.rejection_sampler.synthetic_mode = False
+    fused_sentinel = torch.tensor([[99, 99]])
+    runner._sample_spec_verify_fused = MagicMock(return_value=fused_sentinel)
+    real_gather = runner.spec_gather_bonus_and_target_logits
+    runner.spec_gather_bonus_and_target_logits = lambda _logits, b_idx, t_idx: (
+        real_gather(raw_logits, b_idx, t_idx)
+    )
+    real_rand = torch.rand
+    monkeypatch.setattr(
+        torch,
+        "rand",
+        lambda shape, **kw: real_rand(
+            shape, dtype=kw.get("dtype"), generator=kw.get("generator")
+        ),
+    )
+
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = True
+    drafter.gather_draft_probs = MagicMock(return_value=q)
+    runner.drafter = drafter
+
+    md = _two_request_verify_md((30, 31))
+    out = _verify(runner, tpu_logits, md, 0, 2)
+
+    runner._sample_spec_verify_fused.assert_not_called()
+    drafter.gather_draft_probs.assert_called_once()
+    assert runner.rejection_sampler.call_args.kwargs["draft_probs"] is q
+    assert out[:2].tolist() == [[30, 50], [31, 51]]
+
+    # Positive control: a non-probabilistic drafter takes the fused path.
+    drafter.probabilistic = False
+    out_fused = _verify(runner, tpu_logits, md, 0, 2)
+    runner._sample_spec_verify_fused.assert_called_once()
+    assert out_fused is fused_sentinel
+
+
 # Per-chunk processor hooks (``chunk_processors``).
 
 
