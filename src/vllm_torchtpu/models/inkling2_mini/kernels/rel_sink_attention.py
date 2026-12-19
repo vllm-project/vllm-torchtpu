@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -74,9 +75,10 @@ _WIDE_TOKENS = 1024
 _Q_TILE = 16
 # Output rows a resident call zeros at a time (at most a wide bucket's tokens).
 _O_CHUNK = 512
-# VMEM the resident q and output (both padded) may take; larger buckets keep
-# the row contract.
-_RESIDENT_BYTES = 16 << 20
+# Limits of resident calls (rel_sink_paged_attention): the kernel's whole VMEM
+# scratch, and a KV head's stacked query rows per q block.
+_RESIDENT_VMEM_BYTES = 33 << 20
+_RESIDENT_ROWS = 1536
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
 _PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
@@ -1510,9 +1512,6 @@ def rel_sink_paged_attention(
             f"decode block {block_kv_decode}."
         )
 
-    # q_res and o_res, each padded by a block and two tiles.
-    resident_bytes = 2 * (num_tokens + block_q + 2 * _Q_TILE) * q.shape[1] * head_dim
-    resident_bytes *= k.dtype.itemsize
     geo = _Geometry(
         num_tokens=num_tokens,
         num_q_heads=num_q_heads,
@@ -1540,36 +1539,29 @@ def rel_sink_paged_attention(
         compute_dtype=k.dtype,
         kv_dtype=jnp.float8_e4m3fn if kv_cache.dtype == jnp.float8_e4m3fn else k.dtype,
         bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
-        # The compute-dtype output must round like the caller's cast of fp32.
-        resident=num_tokens >= _WIDE_TOKENS
-        and q.dtype == k.dtype
-        and resident_bytes <= _RESIDENT_BYTES,
+        resident=False,
     )
-    rows_max = align_to(geo.group * block_q, 8)
-    rows_buf = max(block_q, decode_group_big)
-    # Resident calls read q from q_res and write the output to o_res.
-    q_rows_slots = 1 if geo.resident else rows_buf
-    # q_rows staging: a prefill block, or 2 tiles per decode of a group.
-    q_rows_rows = max(block_q, 2 * _Q_TILE * decode_group_big) + _Q_TILE
-    ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
-    if geo.decode_groups:
-        # A page past the block: where short contexts' unused pages land.
-        dec_slots = decode_sets * decode_group_big
-        dec_rows = block_kv_decode + page_size
-        in_slots = max(in_slots, decode_sets)
-    else:
-        # A page past the decode block: where ring decodes' last pages end.
-        ring_rows = max(ring_rows, block_kv_decode + page_size)
-        if geo.ring_decodes:
-            in_slots = max(in_slots, kv_slots)
-    hbm = pl.BlockSpec(memory_space=pl.ANY)
     f32 = jnp.float32
-    grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=4,
-        grid=(1,),
-        in_specs=[hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM), hbm],
-        out_specs=[hbm, hbm],
-        scratch_shapes=[
+
+    def scratch_shapes(geo):
+        rows_max = align_to(geo.group * block_q, 8)
+        rows_buf = max(block_q, decode_group_big)
+        # Resident calls read q from q_res and write the output to o_res.
+        q_rows_slots = 1 if geo.resident else rows_buf
+        # q_rows staging: a prefill block, or 2 tiles per decode of a group.
+        q_rows_rows = max(block_q, 2 * _Q_TILE * decode_group_big) + _Q_TILE
+        ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
+        if geo.decode_groups:
+            # A page past the block: where short contexts' unused pages land.
+            dec_slots = decode_sets * decode_group_big
+            dec_rows = block_kv_decode + page_size
+            in_slots = max(in_slots, decode_sets)
+        else:
+            # A page past the decode block: where ring decodes' last pages end.
+            ring_rows = max(ring_rows, block_kv_decode + page_size)
+            if geo.ring_decodes:
+                in_slots = max(in_slots, kv_slots)
+        return [
             pltpu.VMEM((kv_slots, ring_rows, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((dec_slots, dec_rows, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((in_slots, q_rows_slots, 1, num_q_heads * head_dim), f32),
@@ -1614,7 +1606,32 @@ def rel_sink_paged_attention(
                 f32,
             ),
             pltpu.SemaphoreType.DMA,
-        ],
+        ]
+
+    # q and the output resident in VMEM where the whole scratch stays within a
+    # budget that left the compiler room in the tested geometries, and the
+    # stacked score tiles are no taller than a TP16 global block's.
+    resident = dataclasses.replace(geo, resident=True)
+    vmem_bytes = sum(
+        math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
+        for x in scratch_shapes(resident)
+        if getattr(x, "memory_space", None) == pltpu.VMEM
+    )
+    if (
+        num_tokens >= _WIDE_TOKENS
+        # The compute-dtype output must round like the caller's cast of fp32.
+        and q.dtype == k.dtype
+        and geo.group * block_q <= _RESIDENT_ROWS
+        and vmem_bytes <= _RESIDENT_VMEM_BYTES
+    ):
+        geo = resident
+    hbm = pl.BlockSpec(memory_space=pl.ANY)
+    grid_spec = pltpu.PrefetchScalarGridSpec(
+        num_scalar_prefetch=4,
+        grid=(1,),
+        in_specs=[hbm, hbm, hbm, pl.BlockSpec(memory_space=pltpu.VMEM), hbm],
+        out_specs=[hbm, hbm],
+        scratch_shapes=scratch_shapes(geo),
     )
     out, kv_cache = pl.pallas_call(
         functools.partial(_kernel, geo=geo, interpret=bool(interpret)),
