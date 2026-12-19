@@ -84,6 +84,7 @@ if TYPE_CHECKING:
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
+    TPU_MOE_FUSED_EXPERT_MLP: bool = False
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     TPU_MOE_SINGLE_SORT: bool = True
@@ -780,6 +781,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
+    # Run a MoE layer's gate/up and down grouped matmuls as one kernel
+    # (gmm_v2_mlp) for steps of up to 4,096 routed rows, with the same output
+    # bits as the two gmm_v2 calls; layers and steps it does not take keep the
+    # two kernels and log why once. Off by default: timed only on TPU v7x
+    # decode (fp4 experts at block 256, DP8 x TP4 with EP). Making it the
+    # default needs prefill, decode and mixed A/B on the other generations and
+    # on the existing MoE configs it admits.
+    "TPU_MOE_FUSED_EXPERT_MLP": env_bool("TPU_MOE_FUSED_EXPERT_MLP"),
     # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
     # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
     # shared expert and all-reduce in one Pallas call
