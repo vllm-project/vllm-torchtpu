@@ -667,6 +667,8 @@ def test_prepare_draft_inputs_pcp_mtp_seeds_request_major_then_localizes(
     draft input and gather values cross the chunk-local PCP layout boundary."""
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -736,6 +738,8 @@ def test_prepare_draft_inputs_all_layout_keeps_device_seed_gathers(device, monke
 
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -788,6 +792,8 @@ def test_prepare_draft_inputs_device_seed_pads_to_loop_bucket(device, discard):
     partial prefill seeds from its next prompt token, not its sample."""
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={
@@ -858,6 +864,8 @@ def test_draft_seed_ops_ignore_request_count_and_partial_prefill(seed_source):
     req_ids = [f"r{i}" for i in range(8)]
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=req_ids),
         device=device,
         requests={
@@ -1130,6 +1138,8 @@ def test_prepare_draft_inputs_async_device(device):
     output — matching the host path fed the equivalent num_rejected."""
     proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={},
@@ -1200,6 +1210,8 @@ def test_prepare_draft_inputs_async_device_keeps_padded_width(device, discard):
     token, and the padding rows repeat that token, not its sampled one."""
     proposer = make_proposer(draft_tp=1)
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
         device=device,
         requests={
@@ -1281,6 +1293,8 @@ def test_propose(num_speculative_tokens, chunk_sizes, return_device, device):
     proposer = make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = num_speculative_tokens
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=num_reqs),
         max_num_reqs=16,
         num_reqs_max_model_len=16,
@@ -1522,6 +1536,8 @@ def _lockstep_draft_trace(
     proposer.speculative_config.num_speculative_tokens = K
     proposer._draft_has_moe_cache = True
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=num_real * reqs),
         _dp_target_bucket=bucket,
         _dp_step_max_reqs=reqs,
@@ -1681,7 +1697,8 @@ def test_loop_bucket_follows_dp_step_max_reqs_under_sharded_lockstep():
 
     rep = make_proposer(draft_tp=1, target_tp=2)
     rep.runner = SimpleNamespace(
-        num_tokens_paddings=[16, 32, 64, 128], _dp_lockstep_enabled=lambda: False
+        num_tokens_paddings=[16, 32, 64, 128],
+        _dp_lockstep_enabled=lambda: False,
     )
     assert rep._loop_bucket(1) == 16
     assert rep._loop_bucket(33) == 64
@@ -1699,6 +1716,8 @@ def test_run_dp_dummy_draft_sharded_replays_propose_trace(monkeypatch):
     proposer = make_proposer(draft_tp=2, target_tp=2)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
@@ -1768,6 +1787,8 @@ def test_run_dp_dummy_draft_mtp_replays_no_combine(monkeypatch):
     proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
@@ -1821,6 +1842,8 @@ def test_run_dp_dummy_draft_loop_bucket_below_num_reqs_max_model_len(monkeypatch
     proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
     proposer.speculative_config.num_speculative_tokens = 2
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
         _dp_step_max_reqs=5,
         num_reqs_max_model_len=64,
@@ -1883,6 +1906,8 @@ def test_run_dp_dummy_draft_positions_match_draft_graph_rank(
     proposer = make_proposer(draft_tp=1, target_tp=1, method="qwen3_next_mtp")
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
@@ -1947,6 +1972,8 @@ def test_build_dp_dummy_draft_propagates_legacy_planner_descriptor(kv_cache_conf
         return SimpleNamespace(descriptor=PCP_STREAMING_SEQUENCE_LAYOUT_DESCRIPTOR)
 
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
         num_reqs_max_model_len=16,
@@ -1985,6 +2012,8 @@ def test_build_draft_attn_metadata_loop_cache(device):
     proposer = make_proposer(draft_tp=1)
     proposer._draft_attn_layer_names = {"draft.attn.0"}
     runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         _has_mamba_state=False,
         _unified_kv_layout=False,
         num_reqs_max_model_len=8,
@@ -2706,6 +2735,8 @@ def test_propose_index_share_order_across_two_chunks():
     proposer = make_proposer(draft_tp=1, method="mtp")
     proposer.speculative_config.num_speculative_tokens = K
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=4, req_ids=["r0", "r1", "r2", "r3"]),
         device=device,
         requests={},
@@ -2804,6 +2835,8 @@ def test_propose_index_share_survives_dp_padding_first_pass(monkeypatch):
     proposer.speculative_config.num_speculative_tokens = K
     proposer._draft_has_moe_cache = True
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         input_batch=SimpleNamespace(num_reqs=2, req_ids=["r0", "r1"]),
         device=device,
         num_tokens_paddings=[2, 4, 8],
@@ -3762,6 +3795,8 @@ def test_mtp_draft_borrows_target_head_before_loading_weights(
 def _loop_inputs_proposer():
     proposer = make_proposer(method="mtp")
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         num_reqs_max_model_len=8,
         num_reqs_most_model_len=4,
         device=torch.device("cpu"),
@@ -3798,6 +3833,32 @@ def test_chunk_loop_inputs(use_max_model_len, rejected):
     else:
         assert inputs.rejected_dev.dtype == torch.int32
         assert inputs.rejected_dev.tolist() == [1, 0, 2] + [0] * (knr - 3)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        lambda mp: test_chunk_loop_inputs(True, "tensor"),
+        lambda mp: test_build_draft_attn_metadata_loop_cache(torch.device("cpu")),
+        lambda mp: test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+            "device_seed"
+        ),
+        lambda mp: test_draft_seed_ops_ignore_request_count_and_partial_prefill(
+            "next_tokens_device"
+        ),
+        lambda mp: test_run_dp_dummy_draft_sharded_replays_propose_trace(mp),
+    ],
+    ids=["loop", "loop_metadata", "device_seed", "async_seed", "dp_dummy"],
+)
+def test_draft_inputs_reach_device_without_blocking(scenario, monkeypatch, h2d_copies):
+    """The drafter moves its per-step host-built inputs to the device through
+    `stage_h2d_upload`, so the host does not wait for the device's queued
+    work."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/eagle3.py")
+    scenario(monkeypatch)
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged
 
 
 def test_max_loop_bucket_is_the_padded_max_num_reqs():

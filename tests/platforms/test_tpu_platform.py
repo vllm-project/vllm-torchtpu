@@ -2526,6 +2526,32 @@ def test_tpu_platform_accelerator_methods(monkeypatch):
     assert calls[-1] == ("set_stream", fake_stream)
 
 
+def test_dp_metadata_reaches_device_without_blocking():
+    """The runner's per-forward DP token counts, which it keeps alive and never
+    rewrites, reach the device without blocking, so the host does not wait for
+    the device's queued work before each forward. Other host counts are copied
+    blocking."""
+    from vllm_torchtpu.layers.core.attention_metadata import persistent_h2d_source
+
+    calls = []
+
+    class _HostCounts:
+        device = torch.device("cpu")
+
+        def to(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "device counts"
+
+    for counts in (persistent_h2d_source(_HostCounts()), _HostCounts()):
+        dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=counts)
+        assert TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata) == {}
+        assert dp_metadata.num_tokens_across_dp_cpu == "device counts"
+    assert calls == [
+        (("tpu",), {"non_blocking": True}),
+        (("tpu",), {"non_blocking": False}),
+    ]
+
+
 @pytest.mark.parametrize(
     "parallel, peer_replay, disable_cache, raises",
     [

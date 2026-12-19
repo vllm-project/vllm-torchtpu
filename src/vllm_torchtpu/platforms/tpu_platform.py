@@ -1160,13 +1160,22 @@ class TpuPlatform(Platform):
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. The runner's counts
+        (``_dp_num_tokens_across_dp``) stay alive and unchanged, so they are
+        copied without blocking and the host does not wait for the device's
+        queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                # Lazy: importing vllm_torchtpu.layers loads the model layers,
+                # which need vllm.platforms while it is still loading (a cycle).
+                from vllm_torchtpu.layers.core.attention_metadata import (
+                    is_persistent_h2d_source,
+                )
+
+                tpu_t = t.to("tpu", non_blocking=is_persistent_h2d_source(t))
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:

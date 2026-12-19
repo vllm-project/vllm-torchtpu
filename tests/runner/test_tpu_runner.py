@@ -3827,6 +3827,27 @@ class TestInputStagingFence:
         assert seen == [True]
         assert not megakernel_adapter.is_suppressed(runner)
 
+    @pytest.mark.parametrize("uses_mrope", [False, True])
+    def test_dummy_run_inputs_reach_device_without_blocking(
+        self, monkeypatch, h2d_copies, uses_mrope
+    ):
+        """Idle EP-DP engines run a dummy forward every step: its host-built
+        inputs and logits index reach the device without blocking, so the host
+        does not wait for the device's queued work."""
+        runner = _dummy_run_stand_in(
+            monkeypatch, lambda **kw: (torch.zeros((4, 8)), None)
+        )
+        runner.uses_mrope = uses_mrope
+        runner._has_mamba_state = True
+        runner.mamba_slot_read_offsets = torch.zeros(4, dtype=torch.int32)
+        copies = h2d_copies("vllm_torchtpu/runner/tpu_runner.py")
+        TPUModelRunner._dummy_run(
+            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+        )
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged
+
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
         release the previous run's host sources and fence its own before the
@@ -3841,14 +3862,20 @@ class TestInputStagingFence:
 
         runner = _dummy_run_stand_in(monkeypatch, forward_model)
 
+        held = []
         for dp_lockstep in (False, True, False):
+            left_over = len(runner._unfenced_h2d_sources)
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
-            # Only this run's staged table is still held, by its own fence.
-            assert runner._unfenced_h2d_sources == []
-            assert len(runner._fenced_h2d_sources) == 1
+            # This run's inputs, and an upload left over from the run before,
+            # are held by its own fence; an idle-DP run's logits index,
+            # uploaded after the forward, waits for the next fence.
+            assert len(runner._unfenced_h2d_sources) == int(dp_lockstep)
+            held.append(len(runner._fenced_h2d_sources) - left_over)
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
+        # Each run releases the sources of the run before.
+        assert held[0] == held[2] > 0
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
 
@@ -3870,6 +3897,39 @@ class TestInputStagingFence:
             runner, num_tokens=16, num_reqs=4, num_blocks=4, through_handoff=True
         )
         assert handoff_checked == [16]
+
+    def test_dp_token_counts_are_persistent_host_tensors(self, monkeypatch):
+        """The platform copies the per-forward DP token counts to the device
+        without blocking, so the runner keeps one host tensor per token count
+        and never rewrites it; vLLM's DPMetadata hands that tensor itself to the
+        platform."""
+        from vllm.forward_context import DPMetadata
+
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            is_persistent_h2d_source,
+        )
+
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        runner = SimpleNamespace(
+            _dp_lockstep_enabled=lambda: True,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+            _dp_token_counts={},
+        )
+        counts = TPUModelRunner._dp_num_tokens_across_dp(runner, 8)
+        assert counts.tolist() == [8, 8]
+        assert is_persistent_h2d_source(counts)
+        assert TPUModelRunner._dp_num_tokens_across_dp(runner, 8) is counts
+        other = TPUModelRunner._dp_num_tokens_across_dp(runner, 16)
+        assert other.tolist() == [16, 16] and counts.tolist() == [8, 8]
+        parallel_config = SimpleNamespace(
+            data_parallel_size=2,
+            use_sequence_parallel_moe=False,
+            is_moe_model=True,
+            data_parallel_rank=1,
+        )
+        dp_metadata = DPMetadata.make(parallel_config, 8, counts)
+        assert dp_metadata.num_tokens_across_dp_cpu is counts
+        assert counts.tolist() == [8, 8]
 
 
 class TestAsyncSpecDecodeTokenAccounting:

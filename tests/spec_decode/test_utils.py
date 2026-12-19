@@ -125,17 +125,31 @@ def test_handoff_seed_tokens_replaces_only_rows_with_a_published_send():
             "c": SimpleNamespace(next_prompt_token_id=None),
         }
     )
-    out = utils.handoff_seed_tokens(seed, ["a", "b", "c"], metadata)
+    runner = SimpleNamespace(
+        device=seed.device, _unfenced_h2d_sources=[], _registered_h2d_sources=set()
+    )
+    out = utils.handoff_seed_tokens(runner, seed, ["a", "b", "c"], metadata)
     assert out.tolist() == [7, 22, 33]
     assert seed.tolist() == [11, 22, 33]
     # No metadata, or no send with a token: the seed is returned as is.
-    assert utils.handoff_seed_tokens(seed, ["a"], None) is seed
+    assert utils.handoff_seed_tokens(runner, seed, ["a"], None) is seed
     assert (
         utils.handoff_seed_tokens(
-            seed, ["b"], SimpleNamespace(reqs_to_send={"a": object()})
+            runner, seed, ["b"], SimpleNamespace(reqs_to_send={"a": object()})
         )
         is seed
     )
+
+
+def test_handoff_seed_tokens_reach_device_without_blocking(h2d_copies):
+    """A prefill producer seeds on every publishing step: the rows and tokens
+    reach the device without blocking, so the host does not wait for the
+    device's queued work."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/utils.py")
+    test_handoff_seed_tokens_replaces_only_rows_with_a_published_send()
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged
 
 
 class _SharedHeadLayer(torch.nn.Module):
