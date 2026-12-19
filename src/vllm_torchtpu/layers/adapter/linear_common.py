@@ -1172,7 +1172,7 @@ def _v6e_prequant_gu_q1280_ring_jax(
 ) -> tuple[jax.Array, jax.Array]:
     m, k = x_q.shape
     n_gu = w_gu.shape[1]
-    bm = next((b for b in (384, 256, 128) if b <= m and m % b == 0), 128)
+    bm = next((b for b in (768, 640, 512, 384, 256, 128) if b <= m and m % b == 0), 128)
     logger.info_once(
         "Using v6e split-ring sub_m=128 gu_v8+SwiGLU+q1280 Pallas kernel for "
         "m=%d, k=%d, n_gu=%d with bm=%d, bn_tile=2560.",
@@ -1199,7 +1199,7 @@ def _v6e_prequant_gu_q1280_ring_zs_jax(
     assert m_full % 2 == 0
     m_half = m_full // 2
     n_gu = w_gu.shape[1]
-    bm = next((b for b in (384, 256, 128) if b <= m_half and m_half % b == 0), 128)
+    bm = next((b for b in (768, 640, 512, 384, 256, 128) if b <= m_half and m_half % b == 0), 128)
     logger.info_once(
         "Using v6e zero-slice sub_m=128 gu_v8_zs+SwiGLU+q1280 Pallas kernel for "
         "m_full=%d -> m_half=%d, k=%d, n_gu=%d with bm=%d, bn_tile=2560.",

@@ -548,10 +548,23 @@ def calculate_block_sizes(
         max_bkv_sz=decode_max_bkv_sz,
         keep_full_bq_c=bool(_rpa_envs.TPU_RPAD_FULL_BQ_C),
     )
-    prefill_block_sizes = find_best_block_sizes(
-        prefill_batch_size,
-        max_bkv_sz=prefill_max_bkv_sz,
-    )
+    import os as _os_rpa
+    if (
+        _os_rpa.environ.get("TPU_V6E_RPAM_Q128_K512", "0") == "1"
+        and tpu_info.generation == 6
+        and serve_cfgs.kv_layout == configs.KVLayout.HEAD_ALONG_SUBLANE
+        and jnp.dtype(serve_cfgs.dtype_kv).itemsize == 1
+        and serve_cfgs.page_size == 256
+        and 1024 <= serve_cfgs.total_q_tokens <= 6144
+    ):
+        prefill_block_sizes = configs.BlockSizes(
+            bq_sz=128, bq_c_sz=128, bkv_sz=512, batch_size=2
+        )
+    else:
+        prefill_block_sizes = find_best_block_sizes(
+            prefill_batch_size,
+            max_bkv_sz=prefill_max_bkv_sz,
+        )
 
     return decode_block_sizes, prefill_block_sizes
 

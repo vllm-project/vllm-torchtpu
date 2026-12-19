@@ -289,6 +289,7 @@ class SequenceParallelInt8Prefill(nn.Module):
         self._qk_norm_rope_op = None
         self._fused_qkv_qk_norm_rope_ops = None
         self._fused_qkv_qk_norm_rope_hm_ops = None
+        self._fused_qkv_qk_norm_rope_fp8kv_ops = None
         self._qk_norm_rope_spec = None
         layers_seq = cast("Sequence[Qwen3DecoderLayer]", backbone.layers)
         if (
@@ -329,6 +330,7 @@ class SequenceParallelInt8Prefill(nn.Module):
                 )
                 if uniform_qk:
                     from vllm_torchtpu.kernels.v6e_qk_norm_neox_rope import (
+                        get_v6e_fused_qkv_qk_norm_neox_rope_fp8kv_ops,
                         get_v6e_fused_qkv_qk_norm_neox_rope_headmajor_ops,
                         get_v6e_fused_qkv_qk_norm_neox_rope_zs_ops,
                         get_v6e_qk_norm_neox_rope_op,
@@ -382,6 +384,17 @@ class SequenceParallelInt8Prefill(nn.Module):
                         ):
                             self._fused_qkv_qk_norm_rope_hm_ops = (
                                 get_v6e_fused_qkv_qk_norm_neox_rope_headmajor_ops(
+                                    hidden_qkv0, q_dim0, kv_dim0, 128, eps0
+                                )
+                            )
+                        import os as _os_sp_fp8kv
+                        if (
+                            _os_sp_fp8kv.environ.get("TPU_V6E_QKV_FP8KV", "0") == "1"
+                            and q_dim0 == 4096
+                            and kv_dim0 == 512
+                        ):
+                            self._fused_qkv_qk_norm_rope_fp8kv_ops = (
+                                get_v6e_fused_qkv_qk_norm_neox_rope_fp8kv_ops(
                                     hidden_qkv0, q_dim0, kv_dim0, 128, eps0
                                 )
                             )
@@ -493,6 +506,7 @@ class SequenceParallelInt8Prefill(nn.Module):
             (
                 self._fused_qkv_qk_norm_rope_ops is not None
                 or self._fused_qkv_qk_norm_rope_hm_ops is not None
+                or self._fused_qkv_qk_norm_rope_fp8kv_ops is not None
                 or self._qk_norm_rope_op is not None
             )
             and self._qk_norm_rope_spec is not None
@@ -647,6 +661,42 @@ class SequenceParallelInt8Prefill(nn.Module):
             v_buf,
         )
 
+    def _qkv_qknorm_rope_fused_fp8kv_tp2(
+        self,
+        attn: nn.Module,
+        h_q_own: torch.Tensor,
+        h_s_own: torch.Tensor,
+        rope_tables: tuple[torch.Tensor, torch.Tensor],
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """TP=2 overlapped INT8 AG + fused QKV + QK-Norm + NeoX M-RoPE + FP8 KV pack."""
+        assert self._fused_qkv_qk_norm_rope_fp8kv_ops is not None
+        alloc_op, inplace_zs_op = self._fused_qkv_qk_norm_rope_fp8kv_ops
+        group = self.exchange.group
+        w_qkv = cast(torch.Tensor, attn.qkv_proj.weight)
+        sw_qkv = cast(torch.Tensor, attn.qkv_proj.weight_scale)
+        wq = attn.q_norm.weight
+        wk = attn.k_norm.weight
+        cos_full, sin_full = rope_tables
+        rank = self.exchange.rank
+        ag_q = _all_gather_async(h_q_own, group)
+        ag_s = _all_gather_async(h_s_own.squeeze(-1), group)
+        q_buf, kv_buf = alloc_op(
+            h_q_own, h_s_own, w_qkv, sw_qkv, wq, wk, cos_full, sin_full, rank
+        )
+        return inplace_zs_op(
+            _wait_async(ag_q),
+            _wait_async(ag_s),
+            w_qkv,
+            sw_qkv,
+            wq,
+            wk,
+            cos_full,
+            sin_full,
+            rank,
+            q_buf,
+            kv_buf,
+        )
+
     def _qkv_qknorm_rope_fused_hm_tp2(
         self,
         attn: nn.Module,
@@ -798,7 +848,7 @@ class SequenceParallelInt8Prefill(nn.Module):
         if (
             envs.TPU_V6E_SPLIT_RING_MLP
             and self._use_fused_int8_mlp_tp2(mlp)
-            and m_sp >= 5760
+            and m_sp >= 768 and m_sp % 128 == 0
         ):
             # Split gate_up / down ring: each weight is read twice per layer with
             # a single compiled shape (M=5760), 4 Pallas calls per layer:
@@ -911,6 +961,15 @@ class SequenceParallelInt8Prefill(nn.Module):
             and m_sp * 2 >= 11520
             and getattr(attn.attn.impl, "rpa_kernel_hm", None) is not None
         )
+        use_fp8kv = (
+            (not use_head_major)
+            and use_ring_v2_tp2
+            and rope_tables is not None
+            and self._fused_qkv_qk_norm_rope_fp8kv_ops is not None
+            and m_sp % 128 == 0
+            and getattr(attn.attn.impl, "rpa_kernel_fp8kv", None) is not None
+        )
+        kv_fp8: torch.Tensor | None = None
 
         # 1. Local [M/TP, H] residual + input RMSNorm + INT8 quant, then
         #    AG(int8, 1D f32 scale) + qkv_proj.
@@ -941,6 +1000,11 @@ class SequenceParallelInt8Prefill(nn.Module):
                 q, k, v = self._qkv_qknorm_rope_fused_hm_tp2(
                     attn, h_q_sp, h_s_sp, rope_tables
                 )
+            elif use_fp8kv:
+                assert rope_tables is not None
+                q, kv_fp8 = self._qkv_qknorm_rope_fused_fp8kv_tp2(
+                    attn, h_q_sp, h_s_sp, rope_tables
+                )
             elif use_fused_qkv_rope:
                 assert rope_tables is not None
                 q, k, v = self._qkv_qknorm_rope_fused_tp2(
@@ -960,6 +1024,12 @@ class SequenceParallelInt8Prefill(nn.Module):
                 assert rope_tables is not None
                 h_q_sp, h_s_sp = _quantize_per_row_int8(h_sp)
                 q, k, v = self._qkv_qknorm_rope_fused_hm_tp2(
+                    attn, h_q_sp, h_s_sp, rope_tables
+                )
+            elif use_fp8kv:
+                assert rope_tables is not None
+                h_q_sp, h_s_sp = _quantize_per_row_int8(h_sp)
+                q, kv_fp8 = self._qkv_qknorm_rope_fused_fp8kv_tp2(
                     attn, h_q_sp, h_s_sp, rope_tables
                 )
             elif use_fused_qkv_rope:
@@ -985,6 +1055,11 @@ class SequenceParallelInt8Prefill(nn.Module):
                 q, k, v = self._qkv_qknorm_rope_fused_hm_tp2(
                     attn, h_q_sp, h_s_sp, rope_tables
                 )
+            elif use_fp8kv:
+                assert rope_tables is not None
+                q, kv_fp8 = self._qkv_qknorm_rope_fused_fp8kv_tp2(
+                    attn, h_q_sp, h_s_sp, rope_tables
+                )
             elif use_fused_qkv_rope:
                 assert rope_tables is not None
                 q, k, v = self._qkv_qknorm_rope_fused_tp2(
@@ -1003,6 +1078,12 @@ class SequenceParallelInt8Prefill(nn.Module):
                 assert rope_tables is not None
                 h_q_sp, h_s_sp = _quantize_per_row_int8(h_sp)
                 q, k, v = self._qkv_qknorm_rope_fused_hm_tp2(
+                    attn, h_q_sp, h_s_sp, rope_tables
+                )
+            elif use_fp8kv:
+                assert rope_tables is not None
+                h_q_sp, h_s_sp = _quantize_per_row_int8(h_sp)
+                q, kv_fp8 = self._qkv_qknorm_rope_fused_fp8kv_tp2(
                     attn, h_q_sp, h_s_sp, rope_tables
                 )
             elif use_fused_qkv_rope:
@@ -1024,6 +1105,12 @@ class SequenceParallelInt8Prefill(nn.Module):
             attn_metadata, _, kv_cache, _ = get_attention_context(attn.attn.layer_name)
             attn_out = attn.attn.impl.forward_headmajor(
                 attn.attn, q, k, v, kv_cache, attn_metadata
+            )
+        elif use_fp8kv:
+            assert q is not None and kv_fp8 is not None
+            attn_metadata, _, kv_cache, _ = get_attention_context(attn.attn.layer_name)
+            attn_out = attn.attn.impl.forward_fp8kv(
+                attn.attn, q, kv_fp8, kv_cache, attn_metadata
             )
         else:
             if use_fused_qkv_rope:

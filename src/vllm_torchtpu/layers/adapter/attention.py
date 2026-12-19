@@ -603,6 +603,44 @@ def _pallas_rpa_kernel_batched(
     )
 
 
+def _pallas_rpa_kernel_batched_fp8kv(
+    kv_cache: jax.Array,
+    q_2d: jax.Array,
+    kv_fp8: jax.Array,
+    seq_lens: jax.Array,
+    block_tables: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    *,
+    sm_scale: float,
+    decode_query_size: int = 1,
+    num_heads: int = 32,
+    num_kv_heads: int = 4,
+    head_dim: int = 128,
+) -> tuple[jax.Array, jax.Array]:
+    """Batched-RPA entry accepting 2D bf16 Q and pre-packed fp8 KV (skips KV quant/pack)."""
+    m_tokens = q_2d.shape[0]
+    heads_per_kv = num_heads // num_kv_heads
+    q_hbm = q_2d.reshape(m_tokens, num_kv_heads, heads_per_kv // 2, 2, head_dim).swapaxes(0, 1)
+    q_3d = q_2d.reshape(m_tokens, num_heads, head_dim)
+    kv_dummy = jax.numpy.broadcast_to(jax.numpy.bfloat16(0), (m_tokens, num_kv_heads, head_dim))
+    out_3d, new_kv_cache = ragged_paged_attention_batched(
+        q_3d,
+        kv_dummy,
+        kv_dummy,
+        kv_cache,
+        seq_lens,
+        block_tables,
+        query_start_loc,
+        request_distribution,
+        sm_scale=sm_scale,
+        decode_query_size=decode_query_size,
+        kv_layout=batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE,
+        prepared_inputs=(q_hbm, kv_fp8),
+    )
+    return new_kv_cache, out_3d.reshape(m_tokens, num_heads * head_dim)
+
+
 def _pallas_rpa_kernel_batched_headmajor(
     kv_cache: jax.Array,
     q_hm: jax.Array,
@@ -1036,6 +1074,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         )
         self.rpa_kernel = None
         self.rpa_kernel_hm = None
+        self.rpa_kernel_fp8kv = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
         # mesh from inside Dynamo's fullgraph capture.
@@ -1591,6 +1630,27 @@ class PallasAttentionBackendImpl(AttentionImpl):
             and (v_scale is None or float(v_scale) == 1.0)
         ):
             self.rpa_kernel_hm = self._build_rpa_kernel_hm(q_scale, k_scale, v_scale)
+        import os as _os_attn_fp8kv
+        if (
+            _os_attn_fp8kv.environ.get("TPU_V6E_QKV_FP8KV", "0") == "1"
+            and isinstance(self, PallasBatchedRPAAttentionBackendImpl)
+            and not skip_kv_update
+            and not self._bm_kernel
+            and self._subpage_split == 1
+            and self.kv_layout is batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
+            and self.sliding_window is None
+            and self.logits_soft_cap is None
+            and self.sinks is None
+            and self.use_causal_mask
+            and self.head_size == 128
+            and self.num_kv_heads == 4
+            and self.num_heads == 32
+            and self.kv_cache_quantized_dtype == torch.float8_e4m3fn
+            and (q_scale is None or float(q_scale) == 1.0)
+            and (k_scale is None or float(k_scale) == 1.0)
+            and (v_scale is None or float(v_scale) == 1.0)
+        ):
+            self.rpa_kernel_fp8kv = self._build_rpa_kernel_fp8kv()
 
     def runs_batched_rpa_schedule(self) -> bool:
         return False
@@ -1944,6 +2004,76 @@ class PallasBatchedRPAAttentionBackendImpl(PallasAttentionBackendImpl):
         )
         self._kernel_registry[registry_key] = rpa_kernel_hm_impl
         return rpa_kernel_hm_impl
+
+    def _build_rpa_kernel_fp8kv(self):
+        registry_key = (
+            "pallas::rpa_kernel_batched_fp8kv",
+            self.scale,
+            self.decode_query_size,
+            self.num_heads,
+            self.num_kv_heads,
+            self.head_size,
+        )
+        existing = self._kernel_registry.get(registry_key)
+        if existing is not None:
+            return existing
+        kernel_instance_id = self._allocate_kernel_instance_id()
+        op_name = f"pallas::rpa_kernel_batched_fp8kv_{kernel_instance_id}"
+        wrapped_fn = functools.partial(
+            _pallas_rpa_kernel_batched_fp8kv,
+            sm_scale=self.scale,
+            decode_query_size=self.decode_query_size,
+            num_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_size,
+        )
+        rpa_donate_argnums = None if envs.TPU_KERNEL_ITER_MODE else (0,)
+        op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=rpa_donate_argnums)
+        op.register_fake(
+            lambda kv_cache, q_2d, kv_fp8, *args, **kwargs: (
+                torch.empty_like(kv_cache),
+                torch.empty_like(q_2d),
+            )
+        )
+
+        def impl(kv_cache, *args, **kwargs):
+            new_kv_cache, output = op(kv_cache, *args, **kwargs)
+            kv_cache.copy_(new_kv_cache)
+            return output
+
+        logger.info(
+            "Built TPU v6e pre-packed FP8-KV RPA op %s (decode_query_size=%d).",
+            op_name,
+            self.decode_query_size,
+        )
+        self._kernel_registry[registry_key] = impl
+        return impl
+
+    def forward_fp8kv(
+        self,
+        layer: AttentionLayer,
+        q_2d: torch.Tensor,
+        kv_fp8: torch.Tensor,
+        kv_cache: torch.Tensor,
+        attn_metadata: AttentionMetadata | None,
+    ) -> torch.Tensor:
+        del layer
+        if kv_cache.numel() == 0 or attn_metadata is None:
+            return torch.ones_like(q_2d)
+        assert self.rpa_kernel_fp8kv is not None
+        block_tables = cast(torch.Tensor, attn_metadata.block_tables)
+        outputs = self.rpa_kernel_fp8kv(
+            kv_cache,
+            q_2d,
+            kv_fp8,
+            attn_metadata.seq_lens,
+            block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+        )
+        if not torch.compiler.is_compiling():
+            synchronize_tensors(kv_cache, wait=False)
+        return outputs
 
     def forward_headmajor(
         self,

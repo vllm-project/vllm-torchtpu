@@ -1046,3 +1046,348 @@ def get_v6e_fused_qkv_qk_norm_neox_rope_headmajor_ops(
         )
     )
     return op_alloc, op_inplace_zs
+
+
+def _fused_qkv_qk_norm_rope_fp8kv_body(
+    half_ref,
+    xq_ref,
+    xs_ref,
+    w_ref,
+    sw_ref,
+    wq_ref,
+    wk_ref,
+    cos_ref,
+    sin_ref,
+    p256_ref,
+    q_out_ref,
+    kv_out_ref,
+    *,
+    eps: float,
+    q_dim: int,
+    kv_dim: int,
+    head_dim: int,
+) -> None:
+    del half_ref
+    xq = xq_ref[...]
+    sx = xs_ref[...][0, :, None]
+    sw = sw_ref[...]
+    cos1 = cos_ref[...].astype(jnp.float32)
+    sin1 = sin_ref[...].astype(jnp.float32)
+    cos2 = jnp.concatenate([cos1, cos1], axis=-1)
+    sin2 = jnp.concatenate([sin1, sin1], axis=-1)
+    wq_f32 = wq_ref[...].astype(jnp.float32)
+    wk_f32 = wk_ref[...].astype(jnp.float32)
+    p256 = p256_ref[...]
+    dn = (((1,), (0,)), ((), ()))
+    inv_d = 1.0 / float(head_dim)
+    for g in range(q_dim // 1024):
+        c0 = g * 1024
+        sl_g = slice(c0, c0 + 1024)
+        dot_i32 = jax.lax.dot_general(
+            xq, w_ref[:, sl_g], dn, preferred_element_type=jnp.int32
+        )
+        q_chunk = (dot_i32.astype(jnp.float32) * sx * sw[:, sl_g]).astype(jnp.bfloat16)
+        for pair in range(1024 // (2 * head_dim)):
+            h0 = pair * 2 * head_dim
+            x0 = q_chunk[:, h0 : h0 + head_dim].astype(jnp.float32)
+            inv0 = jax.lax.rsqrt(
+                jnp.sum(jnp.square(x0), axis=-1, keepdims=True) * inv_d + eps
+            )
+            y0 = (x0 * inv0 * wq_f32).astype(jnp.bfloat16)
+            x1 = q_chunk[:, h0 + head_dim : h0 + 2 * head_dim].astype(jnp.float32)
+            inv1 = jax.lax.rsqrt(
+                jnp.sum(jnp.square(x1), axis=-1, keepdims=True) * inv_d + eps
+            )
+            y1 = (x1 * inv1 * wq_f32).astype(jnp.bfloat16)
+            y2 = jnp.concatenate([y0, y1], axis=-1)
+            sw2 = jnp.dot(y2, p256, preferred_element_type=jnp.float32)
+            r2 = (y2.astype(jnp.float32) * cos2 + sw2 * sin2).astype(jnp.bfloat16)
+            q_out_ref[:, c0 + h0 : c0 + h0 + 2 * head_dim] = r2
+    kv_sl = slice(q_dim, q_dim + 2 * kv_dim)
+    dot_kv = jax.lax.dot_general(
+        xq, w_ref[:, kv_sl], dn, preferred_element_type=jnp.int32
+    )
+    kv_chunk = (dot_kv.astype(jnp.float32) * sx * sw[:, kv_sl]).astype(jnp.bfloat16)
+    fp8_max = float(jnp.finfo(jnp.float8_e4m3fn).max)
+    fp8_min = float(jnp.finfo(jnp.float8_e4m3fn).min)
+    for pair in range(kv_dim // (2 * head_dim)):
+        h0 = pair * 2 * head_dim
+        x0 = kv_chunk[:, h0 : h0 + head_dim].astype(jnp.float32)
+        inv0 = jax.lax.rsqrt(
+            jnp.sum(jnp.square(x0), axis=-1, keepdims=True) * inv_d + eps
+        )
+        y0 = (x0 * inv0 * wk_f32).astype(jnp.bfloat16)
+        x1 = kv_chunk[:, h0 + head_dim : h0 + 2 * head_dim].astype(jnp.float32)
+        inv1 = jax.lax.rsqrt(
+            jnp.sum(jnp.square(x1), axis=-1, keepdims=True) * inv_d + eps
+        )
+        y1 = (x1 * inv1 * wk_f32).astype(jnp.bfloat16)
+        y2 = jnp.concatenate([y0, y1], axis=-1)
+        sw2 = jnp.dot(y2, p256, preferred_element_type=jnp.float32)
+        k_r2 = (
+            (y2.astype(jnp.float32) * cos2 + sw2 * sin2)
+            .astype(jnp.bfloat16)
+            .astype(jnp.float32)
+        )
+        v_r2 = kv_chunk[:, kv_dim + h0 : kv_dim + h0 + 2 * head_dim].astype(jnp.float32)
+        kv4 = jnp.stack(
+            [k_r2[:, :head_dim], v_r2[:, :head_dim], k_r2[:, head_dim:], v_r2[:, head_dim:]],
+            axis=1,
+        )
+        kv_out_ref[:, pair, :, :] = jnp.clip(kv4, fp8_min, fp8_max).astype(
+            jnp.float8_e4m3fn
+        )
+
+
+def _fused_qkv_qk_norm_rope_fp8kv_alias(
+    half_ref,
+    xq_ref,
+    xs_ref,
+    w_ref,
+    sw_ref,
+    wq_ref,
+    wk_ref,
+    cos_ref,
+    sin_ref,
+    p256_ref,
+    _q_in_ref,
+    _kv_in_ref,
+    q_out_ref,
+    kv_out_ref,
+    *,
+    eps: float,
+    q_dim: int,
+    kv_dim: int,
+    head_dim: int,
+) -> None:
+    del _q_in_ref, _kv_in_ref
+    _fused_qkv_qk_norm_rope_fp8kv_body(
+        half_ref,
+        xq_ref,
+        xs_ref,
+        w_ref,
+        sw_ref,
+        wq_ref,
+        wk_ref,
+        cos_ref,
+        sin_ref,
+        p256_ref,
+        q_out_ref,
+        kv_out_ref,
+        eps=eps,
+        q_dim=q_dim,
+        kv_dim=kv_dim,
+        head_dim=head_dim,
+    )
+
+
+def _fused_qkv_qk_norm_rope_fp8kv_alloc_jax(
+    xq_half: jax.Array,
+    xs_half: jax.Array,
+    w_qkv: jax.Array,
+    sw_qkv: jax.Array,
+    wq: jax.Array,
+    wk: jax.Array,
+    cos_full: jax.Array,
+    sin_full: jax.Array,
+    rank: jax.Array,
+    *,
+    k_dim: int,
+    q_dim: int,
+    kv_dim: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[jax.Array, jax.Array]:
+    m_half, k_in = xq_half.shape
+    n_total = q_dim + 2 * kv_dim
+    assert k_in == k_dim and w_qkv.shape == (k_dim, n_total)
+    num_kv_pairs = kv_dim // (2 * head_dim)
+    m_full = m_half * 2
+    bm = _pick_bm_qkv(m_half)
+    nb = m_half // bm
+    xs1 = xs_half.astype(jnp.float32).reshape(1, m_half)
+    sw2 = sw_qkv.astype(jnp.float32).reshape(1, n_total)
+    p256 = jnp.asarray(_neox_swap_matrix_256(head_dim), dtype=jnp.bfloat16)
+    return pl.pallas_call(
+        functools.partial(
+            _fused_qkv_qk_norm_rope_fp8kv_body,
+            eps=eps,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            head_dim=head_dim,
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((m_full, q_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((m_full, num_kv_pairs, 4, head_dim), jnp.float8_e4m3fn),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(nb,),
+            in_specs=[
+                pl.BlockSpec((bm, k_dim), lambda i, h: (i, 0)),
+                pl.BlockSpec((1, bm), lambda i, h: (0, i)),
+                pl.BlockSpec((k_dim, n_total), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, n_total), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, head_dim), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, head_dim), lambda i, h: (0, 0)),
+                pl.BlockSpec((bm, head_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((bm, head_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((2 * head_dim, 2 * head_dim), lambda i, h: (0, 0)),
+            ],
+            out_specs=(
+                pl.BlockSpec((bm, q_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((bm, num_kv_pairs, 4, head_dim), lambda i, h: (i + h[0] * nb, 0, 0, 0)),
+            ),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        ),
+        name=f"v6e_qkv_fp8kv_alloc_m{m_full}_k{k_dim}_n{n_total}_b{bm}",
+    )(
+        rank.reshape(1).astype(jnp.int32),
+        xq_half,
+        xs1,
+        w_qkv,
+        sw2,
+        wq.reshape(1, head_dim),
+        wk.reshape(1, head_dim),
+        cos_full,
+        sin_full,
+        p256,
+    )
+
+
+def _fused_qkv_qk_norm_rope_fp8kv_inplace_zs_jax(
+    ag_q: jax.Array,
+    ag_s: jax.Array,
+    w_qkv: jax.Array,
+    sw_qkv: jax.Array,
+    wq: jax.Array,
+    wk: jax.Array,
+    cos_full: jax.Array,
+    sin_full: jax.Array,
+    rank: jax.Array,
+    q_buf: jax.Array,
+    kv_buf: jax.Array,
+    *,
+    k_dim: int,
+    q_dim: int,
+    kv_dim: int,
+    head_dim: int,
+    eps: float,
+) -> tuple[jax.Array, jax.Array]:
+    m_full, k_in = ag_q.shape
+    n_total = q_dim + 2 * kv_dim
+    assert k_in == k_dim and w_qkv.shape == (k_dim, n_total) and m_full % 2 == 0
+    num_kv_pairs = kv_dim // (2 * head_dim)
+    m_half = m_full // 2
+    bm = _pick_bm_qkv(m_half)
+    nb = m_half // bm
+    xs1 = ag_s.astype(jnp.float32).reshape(1, m_full)
+    sw2 = sw_qkv.astype(jnp.float32).reshape(1, n_total)
+    p256 = jnp.asarray(_neox_swap_matrix_256(head_dim), dtype=jnp.bfloat16)
+    peer_rank = jnp.int32(1) - rank.reshape(1).astype(jnp.int32)
+    return pl.pallas_call(
+        functools.partial(
+            _fused_qkv_qk_norm_rope_fp8kv_alias,
+            eps=eps,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            head_dim=head_dim,
+        ),
+        out_shape=(
+            jax.ShapeDtypeStruct((m_full, q_dim), jnp.bfloat16),
+            jax.ShapeDtypeStruct((m_full, num_kv_pairs, 4, head_dim), jnp.float8_e4m3fn),
+        ),
+        grid_spec=pltpu.PrefetchScalarGridSpec(
+            num_scalar_prefetch=1,
+            grid=(nb,),
+            in_specs=[
+                pl.BlockSpec((bm, k_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((1, bm), lambda i, h: (0, i + h[0] * nb)),
+                pl.BlockSpec((k_dim, n_total), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, n_total), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, head_dim), lambda i, h: (0, 0)),
+                pl.BlockSpec((1, head_dim), lambda i, h: (0, 0)),
+                pl.BlockSpec((bm, head_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((bm, head_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((2 * head_dim, 2 * head_dim), lambda i, h: (0, 0)),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            ],
+            out_specs=(
+                pl.BlockSpec((bm, q_dim), lambda i, h: (i + h[0] * nb, 0)),
+                pl.BlockSpec((bm, num_kv_pairs, 4, head_dim), lambda i, h: (i + h[0] * nb, 0, 0, 0)),
+            ),
+        ),
+        input_output_aliases={10: 0, 11: 1},
+        compiler_params=pltpu.CompilerParams(
+            dimension_semantics=("parallel",),
+            vmem_limit_bytes=_VMEM_LIMIT_BYTES,
+        ),
+        name=f"v6e_qkv_fp8kv_inplace_zs_m{m_full}_k{k_dim}_n{n_total}_b{bm}",
+    )(
+        peer_rank,
+        ag_q,
+        xs1,
+        w_qkv,
+        sw2,
+        wq.reshape(1, head_dim),
+        wk.reshape(1, head_dim),
+        cos_full,
+        sin_full,
+        p256,
+        q_buf,
+        kv_buf,
+    )
+
+
+@functools.cache
+def get_v6e_fused_qkv_qk_norm_neox_rope_fp8kv_ops(
+    k_dim: int, q_dim: int, kv_dim: int, head_dim: int, eps: float
+):
+    """Build (alloc_fp8kv, inplace_fp8kv_zs) emitting 2D bf16 Q and packed fp8 KV."""
+    num_kv_pairs = kv_dim // (2 * head_dim)
+    eps_tag = str(eps).replace(".", "p").replace("-", "m")
+    suffix = f"k{k_dim}_q{q_dim}_kv{kv_dim}_d{head_dim}_e{eps_tag}"
+    op_alloc = torch_pallas.jax_op(
+        f"pallas::v6e_qkv_fp8kv_alloc_{suffix}",
+        functools.partial(
+            _fused_qkv_qk_norm_rope_fp8kv_alloc_jax,
+            k_dim=k_dim,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            head_dim=head_dim,
+            eps=eps,
+        ),
+    )
+    op_alloc.register_fake(
+        lambda xq, xs, w_qkv, sw_qkv, wq, wk, cos_full, sin_full, rank: (
+            torch.empty((xq.shape[0] * 2, q_dim), dtype=torch.bfloat16, device=xq.device),
+            torch.empty(
+                (xq.shape[0] * 2, num_kv_pairs, 4, head_dim),
+                dtype=torch.float8_e4m3fn,
+                device=xq.device,
+            ),
+        )
+    )
+    op_inplace_zs = torch_pallas.jax_op(
+        f"pallas::v6e_qkv_fp8kv_inplace_zs_{suffix}",
+        functools.partial(
+            _fused_qkv_qk_norm_rope_fp8kv_inplace_zs_jax,
+            k_dim=k_dim,
+            q_dim=q_dim,
+            kv_dim=kv_dim,
+            head_dim=head_dim,
+            eps=eps,
+        ),
+        donate_argnums=(9, 10),
+    )
+    op_inplace_zs.register_fake(
+        lambda ag_q, ag_s, w_qkv, sw_qkv, wq, wk, cos_full, sin_full, rank, q_buf, kv_buf: (
+            torch.empty_like(q_buf),
+            torch.empty_like(kv_buf),
+        )
+    )
+    return op_alloc, op_inplace_zs
