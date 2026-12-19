@@ -344,6 +344,9 @@ def _plan_effect(field: str, g: Any, ex: mk.ExecSpec) -> Any:
     }.get(field)
 
 
+# Tile settings a flip needs on both sides of the comparison.
+_FLIP_PREREQS: dict[str, dict[str, Any]] = {"hbm_io": {"mb8": 0}}
+
 # WIDE re-checks of flags already flipped at (T=2, B=4): local tiers skip them.
 _SLOW_FLIPS = {"pair_kv-wide", "kv_ering-wide", "gqa_qv-wide"}
 
@@ -367,6 +370,9 @@ def test_exact_tile_fields_reproduce_model_default(
     silently gated off cannot pass vacuously.
     """
     T, B = tb
+    # A flip's own prerequisite, applied to both sides: `hbm_io` needs MB == M
+    # (`mb8=0`), and the profile's MB is the row block.
+    extra = {**_FLIP_PREREQS.get(field, {}), **extra}
     g0, ex0 = _flip_exec(_QWEN35_DEFAULT, T=T, B=B, **extra)
     g1, ex1 = _flip_exec(_QWEN35_DEFAULT, T=T, B=B, **extra, **{field: value})
     assert tile_field(ex1.resolved_tiles, field) != tile_field(
