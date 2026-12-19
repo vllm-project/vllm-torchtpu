@@ -94,6 +94,13 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # Split graphs skip nn.Module.__call__ when no hook could run
+    # (model_features split_direct_call, off by default).
+    # TODO(DRZDONG): torch_tpu issue not filed yet; remove once torch_tpu does it.
+    Patch(
+        "vllm_torchtpu.compilation.split_direct_call:patch_split_direct_call",
+        _ACTIVE,
+    ),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
