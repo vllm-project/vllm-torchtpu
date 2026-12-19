@@ -31,8 +31,8 @@ This module skips everything above the transformed frame:
 * ``VLLM_TPU_FAST_CALL_GUARD_MEMO=1``: on top, remember which entry the guard
   check picked for an argument signature (per tensor: type, shape, stride,
   storage_offset, dtype, device, requires_grad, is_inference, object-identity
-  aliasing; scalars by type and value; other objects by id; closure cells the
-  same way) under a snapshot of the global state, and dispatch later calls
+  aliasing; scalars by type and value; tuples/lists recursively; closure cells
+  the same way) under a snapshot of the global state, and dispatch later calls
   with the same signature to it without running the guards. torch_tpu's
   compiled consumers specialise on storage_offset, so it is in the key. The
   memo is dropped whenever the code object's cache entries change (recompile,
@@ -198,7 +198,7 @@ def _key_into(parts: list, seq: Any, seen: dict) -> bool:
             if not _key_into(parts, a, seen):
                 return False
         else:
-            parts.append(("id", id(a)))
+            return False
     return True
 
 
@@ -229,13 +229,6 @@ def memo_key(
     return tuple(parts)
 
 
-def _guard_parts(gm: Any) -> list[str]:
-    parts = getattr(gm, "code_parts", None)
-    if parts is None:
-        return []
-    return [str(p) for p in parts]
-
-
 def _memo_safe(gm: Any) -> bool:
     parts = getattr(gm, "code_parts", None)
     if parts is None:
@@ -248,10 +241,7 @@ def _entry_count(code: types.CodeType) -> int:
 
 
 def _region_entries(code: types.CodeType, region: int) -> list:
-    getter = getattr(_E, "_get_cache_entries_for_region", None)
-    if getter is not None:
-        return list(getter(code, region))
-    return list(_E._debug_get_cache_entry_list(code))
+    return list(_E._get_cache_entries_for_region(code, region))
 
 
 def _head_code(code: types.CodeType) -> Any:

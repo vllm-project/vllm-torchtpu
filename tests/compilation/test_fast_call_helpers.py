@@ -58,8 +58,17 @@ def h_attr_guard(x: torch.Tensor, box: SimpleNamespace) -> torch.Tensor:
     return x * box.k
 
 
+_EPHEMERAL_TAG: object = None
+
+
 def h_type_guard(x: torch.Tensor, tag: object) -> torch.Tensor:
     return x + (1 if type(tag).__name__ == "TagA" else 2)
+
+
+def h_global_tag_guard(x: torch.Tensor, use_tag: bool) -> torch.Tensor:
+    if use_tag:
+        return x + (1 if type(_EPHEMERAL_TAG).__name__ == "TagA" else 3)
+    return x + 2
 
 
 def _clone(fn):
@@ -161,16 +170,19 @@ def test_guard_memo_hit_recompile_grad_flip_and_reset(
     if memo_mode == "check":
         assert fcc.STATS["memo_check_ok"] >= 1
 
-    # Global-state flip (grad mode) voids memo and triggers slow recompile.
+    # Recompile for a new shape invalidates the old memo via _clear().
+    assert fn._fast_call_state["memo"]
+    x12, y12 = torch.randn(12), torch.randn(12)
+    assert torch.equal(fn(x12, y12, 4), x12 * 4 + y12)
+    assert fn._fast_call_state["memo"] == {}
+
+    # Repopulate memo, then global-state flip (grad mode) voids memo -> slow.
+    assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert fn._fast_call_state["memo"]
     slow_before = fcc.STATS["slow"]
     with torch.no_grad():
         assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
     assert fcc.STATS["slow"] > slow_before
-
-    # Recompile for a new shape invalidates the old memo.
-    x12, y12 = torch.randn(12), torch.randn(12)
-    assert torch.equal(fn(x12, y12, 4), x12 * 4 + y12)
-    assert fn._fast_call_state["memo"] == {}
 
     # torch._dynamo.reset() drops entries so next call goes slow and recompiles.
     compiles_before = COMPILES["n"]
@@ -258,28 +270,72 @@ def test_drop_global_state_reuses_entry_across_grad_mode(
     assert fcc.STATS["fast"] == 1
 
 
-def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_guard_memo_skips_uninterned_objects(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Un-interned objects must not be keyed by id(a) (prevents address reuse)."""
     monkeypatch.setattr(fcc, "_HELPERS", True)
     monkeypatch.setattr(fcc, "_MEMO_MODE", "1")
     fn = _compile(_helper_backend, h_type_guard)
     x = torch.randn(4)
 
-    # Compile an entry holding a guard on a short-lived local class, then drop it.
-    def _compile_ephemeral() -> None:
+    class TagA:
+        pass
+
+    tag_a = TagA()
+    assert fcc.memo_key((x, tag_a)) is None
+    assert torch.equal(fn(x, tag_a), x + 1)
+    assert torch.equal(fn(x, tag_a), x + 1)
+    assert fn._fast_call_state["memo"] == {}
+    assert fcc.STATS["memo_nokey"] >= 1
+
+
+def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    global _EPHEMERAL_TAG
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", "1")
+    fn = _compile(_helper_backend, h_global_tag_guard)
+    x = torch.randn(4)
+
+    # Compile entry 1 guarding on an ephemeral local class via a global, then
+    # compile a live head entry 2 (use_tag=False) after it, populate the memo
+    # for entry 1, and drop TagA while keeping entry 2 alive at the head.
+    def _compile_and_memoize_ephemeral() -> None:
+        global _EPHEMERAL_TAG
+
         class TagA:
             pass
 
-        assert torch.equal(fn(x, TagA()), x + 1)
+        _EPHEMERAL_TAG = TagA()
+        assert torch.equal(fn(x, True), x + 1)
+        # Compile live head entry after TagA so head stays valid when TagA dies.
+        assert torch.equal(fn(x, False), x + 2)
+        # Fast-path hit on entry 1 populates st["memo"] for (x, True).
+        assert torch.equal(fn(x, True), x + 1)
+        assert len(fn._fast_call_state["memo"]) == 1
+        _EPHEMERAL_TAG = None
 
-    _compile_ephemeral()
-    gc.collect()
+    try:
+        _compile_and_memoize_ephemeral()
+        gc.collect()
 
-    class TagB:
-        pass
+        st = fn._fast_call_state
+        # Entry 1 is invalidated (gm.cache_entry is None) while head entry 2
+        # remains live, so _select enters both _memo_lookup and the entries loop.
+        assert any(gm.cache_entry is None for gm, _direct, _safe in st["entries"])
+        assert fcc._head_code(fn.__wrapped__.__code__) is st["head"]
 
-    tag_b = TagB()
-    assert torch.equal(fn(x, tag_b), x + 2)
-    assert fn._fast_call_state["disabled"] == ""
-    fast_before = fcc.STATS["fast"]
-    assert torch.equal(fn(x, tag_b), x + 2)
-    assert fcc.STATS["fast"] == fast_before + 1
+        class TagB:
+            pass
+
+        _EPHEMERAL_TAG = TagB()
+        # Exercises _memo_lookup's cache_entry is None eviction AND _select's
+        # cache_entry is None skip, then recompiles for TagB via slow path.
+        assert torch.equal(fn(x, True), x + 3)
+        assert st["disabled"] == ""
+        fast_before = fcc.STATS["fast"]
+        assert torch.equal(fn(x, False), x + 2)
+        assert torch.equal(fn(x, True), x + 3)
+        assert fcc.STATS["fast"] == fast_before + 2
+    finally:
+        _EPHEMERAL_TAG = None

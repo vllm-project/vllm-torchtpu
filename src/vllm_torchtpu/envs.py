@@ -223,7 +223,6 @@ if TYPE_CHECKING:
     VLLM_TPU_FAST_CALL_HELPERS: bool = False
     TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
     VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
-    VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
 
 
 def env_with_choices(

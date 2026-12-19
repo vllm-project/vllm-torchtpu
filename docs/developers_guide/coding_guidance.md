@@ -213,10 +213,10 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   and commit. The model owners own the copy from then on, including keeping it
   working when the pinned vLLM changes, and the shared original stays unchanged
   for other models. A change that helps other models goes into the shared
-  when a second model needs a copy's changes they merge into the shared
-  original instead of the copy moving next to it (a near-copy); a bug fix in a
-  shared original or in one copy is checked against every copy made from the
-  same source.
+  original, and when a second model needs a copy's changes they merge into the
+  shared original instead of the copy moving next to it (a near-copy); a bug
+  fix in a shared original or in one copy is checked against every copy made
+  from the same source.
 - **R-3.3** Shared logic has a designated home (`layers/core/quantization.py`,
   `layers/core/utils.py`, `utils.py`). When flagging duplication, name the
   exact target file, not just "dedupe".

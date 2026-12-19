@@ -455,6 +455,7 @@ class TestBufferedStepPosting:
             _dp_coordinated_step=lambda *_a, **_kw: (None, 2),
             pcp_manager=None,
             _adaptive_verification=None,
+            _fast_call_step_tick=None,
             _routed_experts=None,
             _readmit_trimmed_drafts=lambda *_a: None,
             _pp_handoff=handoff,
