@@ -34,6 +34,7 @@ from vllm_torchtpu.envs import (
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
+    env_optional_nonnegative_float,
     env_optional_nonnegative_int,
     env_str,
 )
@@ -177,6 +178,27 @@ def test_float_rejects_non_numbers(monkeypatch):
     monkeypatch.setenv(VAR, "soon")
     with pytest.raises(ValueError, match=VAR):
         env_float(VAR, 1.0)()
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_optional_nonnegative_float_reads_none_for_unset_or_empty(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_optional_nonnegative_float(VAR)() is None
+
+
+def test_optional_nonnegative_float_parses_numbers(monkeypatch):
+    monkeypatch.setenv(VAR, "0")
+    assert env_optional_nonnegative_float(VAR)() == 0.0
+    monkeypatch.setenv(VAR, "3.5")
+    assert env_optional_nonnegative_float(VAR)() == 3.5
+
+
+@pytest.mark.parametrize("value", ["soon", "-1", "nan", "inf"])
+def test_optional_nonnegative_float_rejects_others(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_optional_nonnegative_float(VAR)()
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", "auto", "AUTO", " Auto "])
