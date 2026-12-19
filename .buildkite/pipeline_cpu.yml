@@ -33,6 +33,10 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
     SHAPE: "cpu"
     # Without it JAX looks for a TPU.
     JAX_PLATFORMS: "cpu"
+    # Launcher pods only invoke .buildkite/kubernetes/run.sh; workload code
+    # runs inside WORKLOAD_IMAGE, so full git history is unnecessary here.
+    BUILDKITE_GIT_CLONE_FLAGS: "-v --depth=1 --no-tags"
+    BUILDKITE_GIT_FETCH_FLAGS: "-v --prune --depth=1 --no-tags"
 
 x-tests-plugin-defaults: &tests_plugin_defaults
   suite-slug: tpu-ci

@@ -106,6 +106,10 @@ steps:
           TPU_MAX_RUNTIME_SECONDS: "3600"
           TPU_ACCELERATOR_TYPE: "tpu7x"
           ARTIFACTS_DIR: "perf_eval_results"
+          # Launcher pods only invoke .buildkite/kubernetes/run.sh; workload code
+          # runs inside WORKLOAD_IMAGE, so full git history is unnecessary here.
+          BUILDKITE_GIT_CLONE_FLAGS: "-v --depth=1 --no-tags"
+          BUILDKITE_GIT_FETCH_FLAGS: "-v --prune --depth=1 --no-tags"
         plugins:
           - kubernetes:
               podTemplate: tpu-launcher
