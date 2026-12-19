@@ -12,8 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import ast
 import functools
+import inspect
 import re
+import textwrap
 from types import SimpleNamespace
 from unittest.mock import MagicMock, call, patch
 
@@ -24,6 +27,9 @@ import torch
 import vllm.envs as vllm_envs
 from jax.sharding import PartitionSpec
 from vllm.config import DeviceConfig, VllmConfig, set_current_vllm_config
+from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+    QwenGatedDeltaNetAttention,
+)
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.kv_cache_interface import MambaSpec
 
@@ -2161,3 +2167,256 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+def _projection_attention(fused_gated_norm, separate_z):
+    """A GDN layer stand-in with 4 value heads of 16 and mocked projections."""
+    attn = VllmGatedDeltaNetAttention.__new__(VllmGatedDeltaNetAttention)
+    # One key head of 16 and 4 value heads of 16: a local conv dim of 96.
+    attn.num_k_heads = 1
+    attn.num_v_heads = 4
+    attn.head_k_dim = 16
+    attn.head_v_dim = 16
+    attn.value_dim = 64
+    attn.tp_size = 1
+    attn.norm = MagicMock()
+    attn.out_proj = MagicMock()
+    attn._fused_gdn_gated_rms_norm = fused_gated_norm
+    generator = torch.Generator().manual_seed(3)
+    if separate_z:
+        attn.in_proj_qkv = MagicMock(return_value=(torch.randn(3, 96), None))
+        attn.in_proj_z = MagicMock(
+            return_value=(torch.randn(3, 64, generator=generator), None)
+        )
+    else:
+        attn.in_proj_qkvz = MagicMock(
+            return_value=(torch.randn(3, 96 + 64, generator=generator), None)
+        )
+    attn.in_proj_ba = MagicMock(return_value=(torch.randn(3, 8), None))
+    return attn
+
+
+@pytest.mark.parametrize("separate_z", [True, False], ids=["in_proj_z", "qkvz"])
+def test_input_projection_keeps_z_2d_for_the_fused_gated_norm(separate_z):
+    """With the inherited _fused_gdn_gated_rms_norm set, z stays
+    [tokens, local value dim], as upstream keeps it for that hook; without
+    it, z is split into heads as main does. The values are the same."""
+    hidden_states = torch.randn(3, 32)
+    _, z_heads, _, _ = _projection_attention(None, separate_z)._project_inputs(
+        hidden_states
+    )
+    _, z_rows, _, _ = _projection_attention(MagicMock(), separate_z)._project_inputs(
+        hidden_states
+    )
+
+    assert z_heads.shape == (3, 4, 16)
+    assert z_rows.shape == (3, 64)
+    torch.testing.assert_close(z_rows.reshape(3, 4, 16), z_heads, rtol=0, atol=0)
+
+
+def _upstream_gated_norm_keywords() -> set[str]:
+    """The keywords upstream's forward_cuda passes to _fused_gdn_gated_rms_norm
+    in the installed vLLM."""
+    source = textwrap.dedent(inspect.getsource(QwenGatedDeltaNetAttention.forward_cuda))
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "_fused_gdn_gated_rms_norm"
+    ]
+    assert len(calls) == 1
+    (hook_call,) = calls
+    assert not hook_call.args
+    return {keyword.arg for keyword in hook_call.keywords if keyword.arg}
+
+
+@pytest.mark.parametrize("z_shape", [(3, 64), (3, 4, 16)], ids=["z_rows", "z_heads"])
+def test_output_projection_calls_the_fused_gated_norm_then_out_proj(z_shape):
+    """With _fused_gdn_gated_rms_norm set, the output projection calls it with
+    upstream's keywords: the core attention output as x and out, and z, both
+    [tokens, local value dim] whether z comes as rows (input projection) or
+    heads (pooled PCP op); the norm's weight, eps and gating; out_proj; the
+    local head count and size. out_proj runs on what the hook returns, and
+    its output is the layer's; RMSNormGated does not run."""
+    hook_result = torch.randn(3, 64)
+    hook = MagicMock(return_value=hook_result)
+    attn = _projection_attention(hook, separate_z=True)
+    attn.norm.weight = torch.randn(16)
+    attn.norm.eps = 1e-6
+    attn.norm.norm_before_gate = True
+    attn.norm.activation = "silu"
+    attn.out_proj.return_value = (torch.randn(3, 32), None)
+    core_attn_out = torch.randn(3, 64)
+    z = torch.randn(z_shape)
+
+    output = attn._apply_output_projection(core_attn_out, z, 3)
+
+    hook.assert_called_once()
+    assert not hook.call_args.args
+    kwargs = hook.call_args.kwargs
+    assert set(kwargs) == _upstream_gated_norm_keywords()
+    assert kwargs["x"].shape == (3, 64)
+    torch.testing.assert_close(kwargs["x"], core_attn_out, rtol=0, atol=0)
+    assert kwargs["out"] is kwargs["x"]
+    assert kwargs["z"].shape == (3, 64)
+    torch.testing.assert_close(kwargs["z"], z.reshape(3, 64), rtol=0, atol=0)
+    assert kwargs["weight"] is attn.norm.weight
+    assert kwargs["out_proj"] is attn.out_proj
+    assert kwargs["eps"] == 1e-6
+    assert kwargs["num_v_heads"] == 4
+    assert kwargs["head_v_dim"] == 16
+    assert kwargs["norm_before_gate"] is True
+    assert kwargs["activation"] == "silu"
+    attn.out_proj.assert_called_once_with(hook_result)
+    assert output is attn.out_proj.return_value[0]
+    attn.norm.assert_not_called()
+
+
+def test_output_projection_runs_the_norm_and_out_proj_without_the_hook():
+    """Unset (the default), the output projection is main's: RMSNormGated on
+    the heads, then out_proj on the flattened rows."""
+    attn = _projection_attention(None, separate_z=True)
+    attn.norm.return_value = torch.randn(3, 4, 16)
+    attn.out_proj.return_value = (torch.randn(3, 32), None)
+    core_attn_out = torch.randn(3, 64)
+    z = torch.randn(3, 4, 16)
+
+    output = attn._apply_output_projection(core_attn_out, z, 3)
+
+    assert output is attn.out_proj.return_value[0]
+    norm_in, norm_z = attn.norm.call_args.args
+    torch.testing.assert_close(norm_in, core_attn_out.view(3, 4, 16), rtol=0, atol=0)
+    assert norm_z is z
+    (projected,) = attn.out_proj.call_args.args
+    torch.testing.assert_close(
+        projected, attn.norm.return_value.reshape(3, 64), rtol=0, atol=0
+    )
+
+
+def _reference_gated_norm(layer, z_seen):
+    """A reference implementation of the fused gated norm hook for ``layer``,
+    with upstream's keyword-only arguments: RMSNormGated on the heads of x and
+    z, returned as out_proj's [tokens, local value dim] input. Records the
+    rank of each z it gets."""
+
+    def fused_gdn_gated_rms_norm(
+        *,
+        x,
+        z,
+        weight,
+        out,
+        out_proj,
+        eps,
+        num_v_heads,
+        head_v_dim,
+        norm_before_gate,
+        activation,
+    ):
+        z_seen.append(z.ndim)
+        norm = layer.norm
+        assert weight is norm.weight and out_proj is layer.out_proj
+        assert (eps, norm_before_gate, activation) == (
+            norm.eps,
+            norm.norm_before_gate,
+            norm.activation,
+        )
+        assert out is x
+        heads = (x.shape[0], num_v_heads, head_v_dim)
+        return norm(x.view(heads), z.reshape(heads)).reshape(x.shape)
+
+    return fused_gdn_gated_rms_norm
+
+
+def _filled_gdn_attention(make_gdn_attention):
+    """A real GDN layer (32 value heads of 128, BF16) with seeded weights."""
+    attention, _ = make_gdn_attention(1, 0)
+    generator = torch.Generator().manual_seed(11)
+    with torch.no_grad():
+        for parameter in attention.parameters():
+            if parameter.dtype.is_floating_point:
+                values = 0.05 * torch.randn(parameter.shape, generator=generator)
+                parameter.copy_(values.to(parameter.dtype))
+        weight = attention.norm.weight
+        values = 1 + 0.1 * torch.randn(weight.shape, generator=generator)
+        weight.copy_(values.to(weight.dtype))
+    return attention
+
+
+def _bf16(shape, seed):
+    generator = torch.Generator().manual_seed(seed)
+    return torch.randn(shape, generator=generator).to(torch.bfloat16)
+
+
+def test_a_reference_gated_norm_matches_the_unhooked_layer_with_2d_z(
+    make_gdn_attention, monkeypatch
+):
+    """Through the layer's forward (input projection, the core attention op
+    stubbed with a fixed output, output projection): a reference hook that
+    computes RMSNormGated gets z as 2D rows, the layer's out_proj runs on its
+    result, and the output is the unhooked layer's exactly."""
+    attention = _filled_gdn_attention(make_gdn_attention)
+    rows = 5
+    core = _bf16((rows, 32, 128), seed=1)
+    attention.kv_cache = (torch.zeros(1), torch.zeros(1))
+    attention.gdn_op = lambda *args: core
+    metadata = SimpleNamespace(mamba_prefill_ckpt_offsets=None)
+    monkeypatch.setattr(
+        gdn_attention_op,
+        "get_forward_context",
+        lambda: SimpleNamespace(attn_metadata={attention.prefix: metadata}),
+    )
+    monkeypatch.setattr(
+        gdn_attention_op,
+        "extract_mamba_step_metadata",
+        lambda prefix, meta: (None, None, None, None),
+    )
+    monkeypatch.setattr(
+        gdn_attention_op, "is_pcp_streaming_attention_metadata", lambda meta: False
+    )
+    hidden_states = _bf16((rows, 128), seed=2)
+
+    unhooked = attention.forward(hidden_states)
+    z_seen = []
+    attention._fused_gdn_gated_rms_norm = _reference_gated_norm(attention, z_seen)
+    hooked = attention.forward(hidden_states)
+
+    assert z_seen == [2]
+    assert unhooked.shape == (rows, 128)
+    torch.testing.assert_close(hooked, unhooked, rtol=0, atol=0)
+
+
+def test_a_reference_gated_norm_matches_the_unhooked_layer_with_pooled_pcp_z(
+    make_gdn_attention, monkeypatch
+):
+    """Through the pooled PCP forward (the pooled op stubbed with fixed core
+    attention output and 3D z): the layer flattens z, so a reference hook that
+    computes RMSNormGated gets it as 2D rows too, and the output is the
+    unhooked layer's exactly."""
+    attention = _filled_gdn_attention(make_gdn_attention)
+    rows = 5
+    core, z = _bf16((rows, 32, 128), seed=3), _bf16((rows, 32, 128), seed=4)
+    attention.gdn_pooled_pcp_op = lambda hidden_states, *args: (core, z)
+    attention._require_pcp_projection_parameters = lambda: (torch.zeros(1, 1), None)
+    monkeypatch.setattr(
+        gdn_attention_op, "is_pcp_streaming_attention_metadata", lambda meta: True
+    )
+    metadata = SimpleNamespace(
+        mamba_state_indices=torch.tensor([0], dtype=torch.int32),
+        query_start_loc=torch.tensor([0, rows], dtype=torch.int32),
+        request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+        seq_lens=torch.tensor([rows], dtype=torch.int32),
+        mamba_prefill_ckpt_offsets=None,
+        mamba_prefill_ckpt_indices=None,
+    )
+    hidden_states = _bf16((rows, 128), seed=5)
+    pool = torch.zeros(4, 12, 2)
+
+    unhooked = attention._forward_fused_pooled_pcp(hidden_states, pool, metadata)
+    z_seen = []
+    attention._fused_gdn_gated_rms_norm = _reference_gated_norm(attention, z_seen)
+    hooked = attention._forward_fused_pooled_pcp(hidden_states, pool, metadata)
+
+    assert z_seen == [2]
+    assert unhooked.shape == (rows, 128)
+    torch.testing.assert_close(hooked, unhooked, rtol=0, atol=0)
