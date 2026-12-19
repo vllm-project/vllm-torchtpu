@@ -333,109 +333,32 @@ def _kernel(
         page = block_tables_ref[seq * pps + logical_page]
         return jnp.clip(page, 0, g.num_pages - 1)
 
-    # --- 1. K/V write and the work lists ------------------------------------
-    def write_page(r, lp, q_start, q_len, context):
-        """Request ``r``'s rows of this step in its logical page ``lp``."""
-        start = jnp.maximum(context, lp * ps)
-        size = jnp.minimum(context + q_len, (lp + 1) * ps) - start
-        pltpu.make_async_copy(
-            kv_new_hbm.at[pl.ds(q_start + start - context, size)],
-            as_new(cache_hbm).at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
-            write_sem,
-        ).start()
-
-    def per_request(r, carry):
-        """The write of request ``r``'s first page and its list entries, branch
-        free so that consecutive requests' scalar chains overlap; a prefill's
-        later pages and q blocks are ``per_prefill``'s."""
-        written, n_dec, n_pre = carry
+    # --- Work lists -----------------------------------------------------------
+    def list_request(r, carry):
+        """Request ``r``'s list entries, branch free so that consecutive
+        requests' scalar chains overlap."""
+        n_dec, n_pre = carry
         in_batch = r < num_seqs
         r = jnp.minimum(r, g.max_num_seqs - 1)
-        q_start = qsl_ref[r]
-        q_len = jnp.where(in_batch, jnp.maximum(qsl_ref[r + 1] - q_start, 0), 0)
-        context = seq_lens_ref[r] - q_len
-        lp = _div(context, ps)
-        row = context - lp * ps
-        page = phys_page(r, lp)
-
-        @pl.when(q_len > 0)
-        def _():
-            size = jnp.minimum(q_len, ps - row)
-            pltpu.make_async_copy(
-                kv_new_hbm.at[pl.ds(q_start, size)],
-                as_new(cache_hbm).at[page, pl.ds(row, size)],
-                write_sem,
-            ).start()
-
+        q_len = jnp.where(in_batch, jnp.maximum(qsl_ref[r + 1] - qsl_ref[r], 0), 0)
         lists_ref[0, n_dec] = r
         prefills_ref[n_pre] = r
         return (
-            written + q_len,
             n_dec + (q_len == 1).astype(jnp.int32),
             n_pre + (q_len > 1).astype(jnp.int32),
         )
 
-    def per_requests(i, carry):
+    def list_requests(i, carry):
         for u in range(_PROLOGUE_UNROLL):
-            carry = per_request(i * _PROLOGUE_UNROLL + u, carry)
+            carry = list_request(i * _PROLOGUE_UNROLL + u, carry)
         return carry
 
-    written, n_dec, n_prefills = lax.fori_loop(
-        0, _cdiv(num_seqs, _PROLOGUE_UNROLL), per_requests, (jnp.int32(0),) * 3
+    n_dec, n_prefills = lax.fori_loop(
+        0, _cdiv(num_seqs, _PROLOGUE_UNROLL), list_requests, (jnp.int32(0),) * 2
     )
     counters_ref[_N_DEC] = n_dec
 
-    def per_prefill(i, n_pre):
-        """A prefill's later pages, and its q blocks in the prefill list."""
-        r = prefills_ref[i]
-        q_start = qsl_ref[r]
-        q_len = qsl_ref[r + 1] - q_start
-        context = seq_lens_ref[r] - q_len
-
-        def later_page(lp, carry):
-            write_page(r, lp, q_start, q_len, context)
-            return carry
-
-        lax.fori_loop(
-            _div(context, ps) + 1, _div(context + q_len - 1, ps) + 1, later_page, 0
-        )
-
-        def add_q_block(qb, n):
-            lists_ref[1, n] = r
-            lists_ref[2, n] = qb
-            return n + 1
-
-        return lax.fori_loop(0, _cdiv(q_len, g.block_q), add_q_block, n_pre)
-
-    counters_ref[_N_PRE] = lax.fori_loop(0, n_prefills, per_prefill, jnp.int32(0))
-
-    # Padded tokens return zeros.
-    num_pad = T - total
-    chunk = out_buf.shape[1]
-
-    def zero_chunk(i, carry):
-        size = jnp.minimum(chunk, num_pad - i * chunk)
-        pltpu.make_async_copy(
-            out_buf.at[0, pl.ds(0, size)],
-            out_hbm.at[pl.ds(total + i * chunk, size)],
-            out_sems.at[0],
-        ).start()
-        return carry
-
-    lax.fori_loop(0, cdiv(num_pad, chunk), zero_chunk, 0)
-
-    def wait_writes():
-        @pl.when(written > 0)
-        def _():
-            rows = kv_new_hbm.at[pl.ds(0, written)]
-            pltpu.make_async_copy(rows, rows, write_sem).wait()
-
-    @pl.when(num_pad > 0)
-    def _():
-        rows = out_hbm.at[pl.ds(0, num_pad)]
-        pltpu.make_async_copy(rows, rows, out_sems.at[0]).wait()
-
-    # --- 2. Attention -------------------------------------------------------
+    # --- Attention phases (run after the K/V write below) ----------------------
     def first_key(pos0):
         if g.window is None:
             return jnp.int32(0)
@@ -793,7 +716,7 @@ def _kernel(
                 ).start()
                 counters_ref[_OUT_PEND + out_slot] = n
 
-    def run_decode_groups(num_items, block_kv):
+    def run_decode_groups(num_items, block_kv, prime):
         """Single-block decodes, ``decode_group`` at a time with no branch
         between them, so their matmuls and softmaxes overlap; the page copies
         of the next ``decode_sets - 1`` groups are in flight meanwhile. The
@@ -803,7 +726,10 @@ def _kernel(
         the block's last row: row ``r`` then holds distance ``block_kv - 1 -
         r`` for every decode, so the window is the slot's last
         ``group_keys`` rows and one matmul against a fixed ``rel_proj``
-        window gives every decode's bias."""
+        window gives every decode's bias.
+
+        With ``prime``, only issues the first ``decode_sets - 1`` groups'
+        copies (before the K/V writes, which they need not wait for)."""
         size = g.decode_group
         rows, stack = stacker(1)
         sink_col = g.num_q_heads * R
@@ -991,13 +917,15 @@ def _kernel(
                 ).start()
             counters_ref[_OUT_PEND + oslot] = size
 
-        @pl.when(num_items > 0)
-        def _():
-            num_groups = _cdiv(num_items, size)
-            sets = g.decode_sets
+        num_groups = _cdiv(num_items, size)
+        sets = g.decode_sets
+        if prime:
             for k in range(sets - 1):
                 pl.when(k < num_groups)(functools.partial(start_group, k, k))
+            return
 
+        @pl.when(num_items > 0)
+        def _():
             @pl.loop(0, num_groups)
             def _(j):
                 # Group j + sets - 1 issues before group j is waited for, so
@@ -1016,7 +944,7 @@ def _kernel(
                 pl.when(pending > 0)(functools.partial(wait_out, slot, pending))
                 counters_ref[_OUT_PEND + slot] = 0
 
-    def run_ring_decodes(num_items, block_kv):
+    def run_ring_decodes(num_items, block_kv, prime):
         """Global decodes whose block holds their whole sequence, one at a
         time: item ``i``'s q / aux / K|V rows and pages land in ring slot ``i %
         kv_slots``, issued ``kv_slots - 1`` items ahead, its pages shifted so
@@ -1024,7 +952,8 @@ def _kernel(
         multiple holding its context. Row ``r`` of width ``w`` then holds
         distance ``w - 1 - r``: the bias is a fixed ``rel_proj`` window on the
         last rows, the new K/V row a static store (no wait for the writes), and
-        the softmax one pass from the sink."""
+        the softmax one pass from the sink. With ``prime``, only issues the
+        first ``kv_slots - 1`` items' copies (before the K/V writes)."""
         slots, step = g.kv_slots, g.decode_width_step
         rows, stack = stacker(1)
         sink_col = g.num_q_heads * R
@@ -1121,11 +1050,13 @@ def _kernel(
                 outs.append(acc / denom[:, :1])
             return outs
 
-        @pl.when(num_items > 0)
-        def _():
+        if prime:
             for i in range(slots - 1):
                 pl.when(i < num_items)(functools.partial(start, i, i))
+            return
 
+        @pl.when(num_items > 0)
+        def _():
             @pl.loop(0, num_items)
             def _(i):
                 ahead = i + slots - 1
@@ -1171,10 +1102,109 @@ def _kernel(
     # (run_group, run_ring_decodes): their page copies need not wait for the
     # writes.
     if g.decode_groups:
-        run_decode_groups(counters_ref[_N_DEC], g.block_kv_decode)
+        run_decode_groups(n_dec, g.block_kv_decode, prime=True)
+    elif g.ring_decodes:
+        run_ring_decodes(n_dec, g.block_kv_decode, prime=True)
+
+    # --- K/V write, behind the decodes' first page copies ---------------------
+    def write_page(r, lp, q_start, q_len, context):
+        """Request ``r``'s rows of this step in its logical page ``lp``."""
+        start = jnp.maximum(context, lp * ps)
+        size = jnp.minimum(context + q_len, (lp + 1) * ps) - start
+        pltpu.make_async_copy(
+            kv_new_hbm.at[pl.ds(q_start + start - context, size)],
+            as_new(cache_hbm).at[phys_page(r, lp), pl.ds(start - lp * ps, size)],
+            write_sem,
+        ).start()
+
+    def per_request(r, written):
+        """The write of request ``r``'s first page, branch free so that
+        consecutive requests' scalar chains overlap; a prefill's later pages
+        and q blocks are ``per_prefill``'s."""
+        in_batch = r < num_seqs
+        r = jnp.minimum(r, g.max_num_seqs - 1)
+        q_start = qsl_ref[r]
+        q_len = jnp.where(in_batch, jnp.maximum(qsl_ref[r + 1] - q_start, 0), 0)
+        context = seq_lens_ref[r] - q_len
+        lp = _div(context, ps)
+        row = context - lp * ps
+        page = phys_page(r, lp)
+
+        @pl.when(q_len > 0)
+        def _():
+            size = jnp.minimum(q_len, ps - row)
+            pltpu.make_async_copy(
+                kv_new_hbm.at[pl.ds(q_start, size)],
+                as_new(cache_hbm).at[page, pl.ds(row, size)],
+                write_sem,
+            ).start()
+
+        return written + q_len
+
+    def per_requests(i, carry):
+        for u in range(_PROLOGUE_UNROLL):
+            carry = per_request(i * _PROLOGUE_UNROLL + u, carry)
+        return carry
+
+    written = lax.fori_loop(
+        0, _cdiv(num_seqs, _PROLOGUE_UNROLL), per_requests, jnp.int32(0)
+    )
+
+    def per_prefill(i, n_pre):
+        """A prefill's later pages, and its q blocks in the prefill list."""
+        r = prefills_ref[i]
+        q_start = qsl_ref[r]
+        q_len = qsl_ref[r + 1] - q_start
+        context = seq_lens_ref[r] - q_len
+
+        def later_page(lp, carry):
+            write_page(r, lp, q_start, q_len, context)
+            return carry
+
+        lax.fori_loop(
+            _div(context, ps) + 1, _div(context + q_len - 1, ps) + 1, later_page, 0
+        )
+
+        def add_q_block(qb, n):
+            lists_ref[1, n] = r
+            lists_ref[2, n] = qb
+            return n + 1
+
+        return lax.fori_loop(0, _cdiv(q_len, g.block_q), add_q_block, n_pre)
+
+    counters_ref[_N_PRE] = lax.fori_loop(0, n_prefills, per_prefill, jnp.int32(0))
+
+    # Padded tokens return zeros.
+    num_pad = T - total
+    chunk = out_buf.shape[1]
+
+    def zero_chunk(i, carry):
+        size = jnp.minimum(chunk, num_pad - i * chunk)
+        pltpu.make_async_copy(
+            out_buf.at[0, pl.ds(0, size)],
+            out_hbm.at[pl.ds(total + i * chunk, size)],
+            out_sems.at[0],
+        ).start()
+        return carry
+
+    lax.fori_loop(0, cdiv(num_pad, chunk), zero_chunk, 0)
+
+    def wait_writes():
+        @pl.when(written > 0)
+        def _():
+            rows = kv_new_hbm.at[pl.ds(0, written)]
+            pltpu.make_async_copy(rows, rows, write_sem).wait()
+
+    @pl.when(num_pad > 0)
+    def _():
+        rows = out_hbm.at[pl.ds(0, num_pad)]
+        pltpu.make_async_copy(rows, rows, out_sems.at[0]).wait()
+
+    if g.decode_groups:
+        run_decode_groups(n_dec, g.block_kv_decode, prime=False)
         wait_writes()
     elif g.ring_decodes:
-        run_ring_decodes(counters_ref[_N_DEC], g.block_kv_decode)
+        run_ring_decodes(n_dec, g.block_kv_decode, prime=False)
         wait_writes()
     else:  # multi-block decodes read this step's row from its page
         wait_writes()
