@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import functools
 import math
 import os
 import time
@@ -862,6 +863,29 @@ def _chunk_mm_inputs(
 #      and execute_model trace identically.
 #   3. `_dummy_run` exercises every padding bucket so all shapes are AOT-
 #      compiled before the first real request.
+
+
+@functools.singledispatch
+def gather_token_ids(
+    input_batch: Any,
+    req_indices: np.ndarray,
+    positions_np: np.ndarray,
+    out: torch.Tensor,
+) -> None:
+    """Copy each scheduled token's id into ``out``.
+
+    Token ``k`` is at position ``positions_np[k]`` of the request at batch
+    position ``req_indices[k]``. Dispatches on the type of ``input_batch``, so
+    a batch that stores its tokens differently registers its own gather.
+    """
+    # token_indices = positions + req_index * max_model_len
+    token_indices = positions_np + req_indices * input_batch.token_ids_cpu.shape[1]
+    torch.index_select(
+        input_batch.token_ids_cpu_tensor.flatten(),
+        0,
+        torch.from_numpy(token_indices),
+        out=out,
+    )
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -3868,15 +3892,11 @@ class TPUModelRunner(GPUModelRunner):
                     start_index : start_index + num_reqs
                 ],
             )
-            # token_indices = positions + req_index * max_model_len
-            token_indices = (
-                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-            )
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:num_reqs],
+            gather_token_ids(
+                self.input_batch,
+                req_indices,
+                positions_np,
+                self.input_ids_cpu[:num_reqs],
             )
         else:
             # General path: mixed prefill + decode.
@@ -3900,16 +3920,11 @@ class TPUModelRunner(GPUModelRunner):
                 out=positions_np,
             )
 
-            # Get token indices.
-            token_indices = (
-                positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
-            )
-
-            torch.index_select(
-                self.input_batch.token_ids_cpu_tensor.flatten(),
-                0,
-                torch.from_numpy(token_indices),
-                out=self.input_ids_cpu[:total_num_scheduled_tokens],
+            gather_token_ids(
+                self.input_batch,
+                req_indices,
+                positions_np,
+                self.input_ids_cpu[:total_num_scheduled_tokens],
             )
 
         # Prepare the attention metadata.
@@ -10586,8 +10601,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if kernel_block_sizes is None:
             raise ValueError("kernel_block_sizes is required on TPU")
-        super().may_reinitialize_input_batch(kv_cache_config)
-        install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
+        self._reinitialize_block_tables(kv_cache_config, kernel_block_sizes)
         if self.input_batch.block_table:
             self.max_num_blocks_per_req = self.input_batch.block_table[
                 0
@@ -10602,6 +10616,13 @@ class TPUModelRunner(GPUModelRunner):
                     device="cpu",
                 )
         self._refresh_smem_request_caps(kv_cache_config)
+
+    def _reinitialize_block_tables(
+        self, kv_cache_config: KVCacheConfig, kernel_block_sizes: list[int]
+    ) -> None:
+        """Rebuild the block tables for the final KV cache groups."""
+        super().may_reinitialize_input_batch(kv_cache_config)
+        install_kernel_block_tables(self.input_batch.block_table, kernel_block_sizes)
 
     def _token_padding_update(self, num_tokens_padded: int) -> None:
         """Record which of this step's token rows are padding."""
