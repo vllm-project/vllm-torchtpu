@@ -57,12 +57,14 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
     PREFILL_HEIGHT_RUNGS,
     SMALL_DECODE_HEIGHT_RUNGS,
     SMALL_DECODE_PUSH_TOKENS,
+    SMALL_DECODE_ROLL_TOP_RUNG,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
     decode_combine_applies,
     fold_scaled_add,
     fs_combine_chunk,
+    rolled_ffn_fits,
 )
 from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
     build_exchange_rows_tables,
@@ -837,18 +839,23 @@ def fused_ep_moe_push(
         height_rungs_override = int(height_rungs_override)
     tail_barrier = bool(tail_barrier)
     hbm_staging = bool(hbm_staging)
+    roll_top_rung = False
     if t_local <= DECODE_PUSH_TOKENS and capacity == DECODE_HEIGHT_RUNGS[-1]:
         # The decode build: its ladder, and tiles shipped straight from VMEM,
         # since at these sizes the fabric is never the busy resource the
         # staging slab keeps the tile loop off (see the kernel's
         # `hbm_staging`). It also beats the DSpark drafter's own ladder
         # (tuned on its large steps) on the drafter's decode steps.
+        small = t_local <= SMALL_DECODE_PUSH_TOKENS
         height_rungs_override = (
-            SMALL_DECODE_HEIGHT_RUNGS
-            if t_local <= SMALL_DECODE_PUSH_TOKENS
-            else DECODE_HEIGHT_RUNGS
+            SMALL_DECODE_HEIGHT_RUNGS if small else DECODE_HEIGHT_RUNGS
         )
         hbm_staging = False
+        roll_top_rung = (
+            small
+            and SMALL_DECODE_ROLL_TOP_RUNG
+            and rolled_ffn_fits(weight_format, hidden, inter, has_w1_bias)
+        )
     elif (
         prefill_ladder
         and height_rungs_override == 0
@@ -934,6 +941,7 @@ def fused_ep_moe_push(
             push_tokens=t_local,
             sc_prepush=0 if fused else n_pre,
             height_rungs_override=height_rungs_override,
+            roll_top_rung=roll_top_rung,
             tail_barrier=tail_barrier,
             hbm_staging=hbm_staging,
             dispatch_ahead=dispatch_ahead,
@@ -1985,6 +1993,7 @@ def fused_ep_moe_push(
         n_pre,
         tc_exchange,
         height_rungs_override,
+        roll_top_rung,
         tail_barrier,
         bool(onehot_slots),
         hbm_staging,

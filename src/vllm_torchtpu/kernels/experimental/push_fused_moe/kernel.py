@@ -48,6 +48,8 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     COLLECTIVE_ID,
     COMBINE_GROUP,
     COMBINE_TOKENS,
+    DN,
+    FP4_OUTPUT_CHUNK,
     N_PREFETCH,
     N_PUSH_TABLES,
     N_SCALE_TABLES,
@@ -58,6 +60,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     _all_pairs_barrier,
     _and_nonempty,
     _CopyGroup,
+    _intermediate_rows,
     _rows_wait,
     _slot_copy,
     _tile_row_scales,
@@ -101,6 +104,12 @@ DECODE_HEIGHT_RUNGS = (16, 64, 128)
 # need the 64-row body.
 SMALL_DECODE_PUSH_TOKENS = 16
 SMALL_DECODE_HEIGHT_RUNGS = (16, 128)
+# The small decode build's top rung runs with its output-chunk loops rolled
+# (expert_ffn_blockscale_rolled), which keeps the visit loop's overlay below
+# a regular overlay's size; its tiles of 17-128 rows pay the loop overhead.
+# The threshold, the ladder and the rolling were measured on DSv4.1 (g48 +
+# 4 replica slots, fp4); outputs are bit-identical either way.
+SMALL_DECODE_ROLL_TOP_RUNG = True
 # A four-bit prefill-sized build at the same tile height gets one more rung
 # below 64: a 1024-token chunk on eight shards puts ~16 rows on an expert
 # (6 x 1024 / 384), and the 32-row body's block-scale sums and matmul cost
@@ -109,6 +118,135 @@ SMALL_DECODE_HEIGHT_RUNGS = (16, 128)
 # is read). Measured at the served DSv4.1 dims (FP4, 52 slots a shard, EP8);
 # a fourth rung (16, 32, 64, 128) lost more to program size than it saved.
 PREFILL_HEIGHT_RUNGS = (32, 64, 128)
+
+
+def _acc_vm_shape(tile_m, hidden, inter):
+    """expert_ffn_blockscale_rolled's f32 output buffer: one tile of either
+    matmul's output."""
+    return tile_m, max(2 * inter, hidden)
+
+
+def _acc_vm_bytes(tile_m, hidden, inter):
+    rows, cols = _acc_vm_shape(tile_m, hidden, inter)
+    return rows * cols * 4
+
+
+def rolled_ffn_fits(weight_format, hidden, inter, has_w1_bias):
+    """Whether expert_ffn_blockscale_rolled can run this expert: four-bit
+    weights, no W1 bias, and both outputs whole FP4_OUTPUT_CHUNK chunks."""
+    return (
+        weight_format == host.WeightFormat.FP4
+        and not has_w1_bias
+        and not hidden % FP4_OUTPUT_CHUNK
+        and not 2 * inter % FP4_OUTPUT_CHUNK
+    )
+
+
+def expert_ffn_blockscale_rolled(
+    act_q,
+    act_scale,
+    w1_block,
+    w2_block,
+    w1s_block,
+    w2s_block,
+    acc_vm,
+    *,
+    n_blocks1,
+    n_blocks2,
+    inter,
+    hidden,
+    qb,
+    act_fn,
+    logical_intermediate_size,
+    static_starts1=(),
+    static_starts2=(),
+):
+    """v2's expert_ffn_blockscale with its output-chunk loops rolled.
+
+    The same contractions in the same order, so the same bits: each output
+    chunk sums its contraction blocks exactly as the unrolled body does, and
+    only where the chunk lands differs (a store into acc_vm [rows, >= the
+    widest output] f32 instead of a concatenation). The program text holds
+    one chunk body per loop instead of one per chunk. Chunks whose columns
+    start at a `static_starts*` offset are emitted unrolled, with a static
+    offset, so readers that act at a given column (a slab wait, a slab
+    release) see it. w1s_block(b, n_start) / w2s_block(b, n_start) return
+    contraction block b's scales for the chunk's columns, [1, chunk] f32.
+    """
+    chunk = FP4_OUTPUT_CHUNK
+    rows = act_q.shape[0]
+
+    def contract(lhs, rhs_block, scale_block, n_blocks, n_out, static_starts, *, down):
+        def one_chunk(n_start):
+            acc = None
+            for b in range(n_blocks):
+                active_k = qb
+                kw = {}
+                if down and logical_intermediate_size is not None:
+                    active_k = min(qb, logical_intermediate_size - b * qb)
+                    kw = dict(block_rows=active_k)
+                part = lax.dot_general(
+                    lhs[:, b * qb : b * qb + active_k],
+                    rhs_block(b, n_start, width=chunk, **kw),
+                    DN,
+                    preferred_element_type=jnp.float32,
+                )
+                part = part * scale_block(b, n_start)
+                acc = part if acc is None else acc + part
+            acc_vm[:, pl.ds(n_start, chunk)] = acc
+
+        def padded(n_start):
+            return (
+                not down
+                and logical_intermediate_size is not None
+                and (
+                    logical_intermediate_size <= n_start < inter
+                    or inter + logical_intermediate_size <= n_start
+                )
+            )
+
+        run = []
+
+        def flush():
+            if not run:
+                return
+            lo, hi = run[0] // chunk, run[-1] // chunk + 1
+
+            def body(c, carry):
+                one_chunk(pl.multiple_of(c * chunk, chunk))
+                return carry
+
+            lax.fori_loop(lo, hi, body, 0)
+            run.clear()
+
+        for n_start in range(0, n_out, chunk):
+            if padded(n_start):
+                flush()
+                acc_vm[:, pl.ds(n_start, chunk)] = jnp.zeros((rows, chunk), jnp.float32)
+            elif n_start in static_starts:
+                flush()
+                one_chunk(n_start)
+            else:
+                run.append(n_start)
+        flush()
+        return acc_vm[:, pl.ds(0, n_out)]
+
+    acc1 = contract(
+        act_q, w1_block, w1s_block, n_blocks1, 2 * inter, static_starts1, down=False
+    )
+    mid_q, mid_scale = _intermediate_rows(
+        acc1,
+        act_scale,
+        inter,
+        w1s=None,
+        act_fn=act_fn,
+        w1b=None,
+        logical_intermediate_size=logical_intermediate_size,
+    )
+    acc2 = contract(
+        mid_q, w2_block, w2s_block, n_blocks2, hidden, static_starts2, down=True
+    )
+    return acc2, mid_scale
 
 
 def tile_height_rungs(tile_m, override=0):
@@ -177,6 +315,7 @@ def _build_push_moe_kernel(
     pair_tables=None,
     tables_in_hbm=False,
     own_rows_direct=False,
+    roll_top_rung=False,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -322,6 +461,11 @@ def _build_push_moe_kernel(
     # column is read, so the gate columns are contracted while the up half is
     # still landing.
     split_gate_up = rhs_packed4 and trim_gate_up_padding
+    if roll_top_rung and not rolled_ffn_fits(weight_format, hidden, inter, has_w1_bias):
+        raise ValueError(
+            "roll_top_rung needs four-bit weights, no W1 bias and outputs of "
+            f"whole {FP4_OUTPUT_CHUNK}-column chunks"
+        )
 
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
@@ -419,6 +563,12 @@ def _build_push_moe_kernel(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        # The rolled top rung's acc_vm scratch, which the estimate omits.
+        limit=(
+            host.vmem_limit() - _acc_vm_bytes(capacity, hidden, inter)
+            if roll_top_rung
+            else None
+        ),
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -756,6 +906,7 @@ def _build_push_moe_kernel(
         # Per local expert: this shard's own row count, its first row in lhs
         # and its first row in the slab, for the visit positions it pushes.
         own_sm = next(it) if own_direct else None
+        acc_vm = next(it) if roll_top_rung else None
         ls_src = slab_vm if fused_tables else ls_hbm
 
         me = rank_sm[0, 0]
@@ -1005,19 +1156,24 @@ def _build_push_moe_kernel(
             # Each widens one k-block: u32 [qb/8, N] -> fp4 [qb, N] -> fp8.
             packed_rows = rhs_qb // PACK4
 
-            def w1_block(b, n_start, n_end):
+            # A traced n_start (a rolled chunk loop) takes `width` and acts at
+            # no column: the rolled body emits the columns these act at
+            # unrolled (expert_ffn_blockscale_rolled's static_starts).
+            def w1_block(b, n_start, n_end=None, *, width=None):
                 # N.B. b is the contraction-block index.
-                if wait_slab is not None and split_gate_up:
+                width = n_end - n_start if width is None else width
+                static = isinstance(n_start, int)
+                if static and wait_slab is not None and split_gate_up:
                     if n_start in (0, inter):
                         half = int(n_start == inter)
                         wait_slab(functools.partial(w1_copy, half=half), b)
-                elif wait_slab is not None and n_start == 0:
+                elif static and wait_slab is not None and n_start == 0:
                     wait_slab(w1_copy, b)
                 block = pltpu.bitcast(
                     w1_vm[
                         slot,
                         pl.ds(b * packed_rows, packed_rows),
-                        pl.ds(n_start, n_end - n_start),
+                        pl.ds(n_start, width),
                     ],
                     FP4,
                 ).astype(FP8)
@@ -1025,24 +1181,26 @@ def _build_push_moe_kernel(
                 # same VMEM slot. That is only safe after the last read of
                 # the current slab.
                 if (
-                    slab_retired is not None
+                    static
+                    and slab_retired is not None
                     and b == hidden // rhs_qb - 1
-                    and n_end == w1_last_valid_column
+                    and n_start + width == w1_last_valid_column
                 ):
                     slab_retired()
                 return block
 
-            def w2_block(b, n_start, n_end, *, block_rows=None):
+            def w2_block(b, n_start, n_end=None, *, width=None, block_rows=None):
+                width = n_end - n_start if width is None else width
                 active_rows = rhs_qb if block_rows is None else block_rows
                 if not 0 < active_rows <= rhs_qb or active_rows % PACK4:
                     raise ValueError("FP4 block rows must be positive and pack-aligned")
-                if wait_slab is not None and n_start == 0:
+                if isinstance(n_start, int) and wait_slab is not None and n_start == 0:
                     wait_slab(w2_copy, b)
                 return pltpu.bitcast(
                     w2_vm[
                         slot,
                         pl.ds(b * packed_rows, active_rows // PACK4),
-                        pl.ds(n_start, n_end - n_start),
+                        pl.ds(n_start, width),
                     ],
                     FP4,
                 ).astype(FP8)
@@ -1577,20 +1735,51 @@ def _build_push_moe_kernel(
                                 else None
                             ),
                         )
-                        acc2, mid_scale = expert_ffn_blockscale(
-                            act_rows,
-                            act_scales,
-                            w1_block,
-                            w2_block,
-                            w1s_blocks,
-                            w2s_blocks,
-                            qb=rhs_qb,
-                            act_fn=act_fn,
-                            w1b=w1b_row,
-                            logical_intermediate_size=(
-                                effective_inter if trim_gate_up_padding else None
-                            ),
-                        )
+                        if roll_top_rung and full:
+                            acc2, mid_scale = expert_ffn_blockscale_rolled(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                lambda b, n: w1s_vm[
+                                    slot, pl.ds(b, 1), pl.ds(n, FP4_OUTPUT_CHUNK)
+                                ],
+                                lambda b, n: w2s_vm[
+                                    slot, pl.ds(b, 1), pl.ds(n, FP4_OUTPUT_CHUNK)
+                                ],
+                                acc_vm,
+                                n_blocks1=hidden // rhs_qb,
+                                n_blocks2=inter // rhs_qb,
+                                inter=inter,
+                                hidden=hidden,
+                                qb=rhs_qb,
+                                act_fn=act_fn,
+                                logical_intermediate_size=(
+                                    effective_inter if trim_gate_up_padding else None
+                                ),
+                                # Where the slab readers wait and release.
+                                static_starts1=(
+                                    0,
+                                    inter,
+                                    w1_last_valid_column - FP4_OUTPUT_CHUNK,
+                                ),
+                                static_starts2=(0,),
+                            )
+                        else:
+                            acc2, mid_scale = expert_ffn_blockscale(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                w1s_blocks,
+                                w2s_blocks,
+                                qb=rhs_qb,
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                                logical_intermediate_size=(
+                                    effective_inter if trim_gate_up_padding else None
+                                ),
+                            )
                     elif weight_format == host.WeightFormat.INT8:
                         assert w1s_vm is not None
                         w1_chunk, w2_chunk = _int8_chunk_readers(slot)
@@ -2143,6 +2332,8 @@ def _build_push_moe_kernel(
         scratch += [pltpu.SemaphoreType.DMA((2,))]  # tab_sems
     if own_direct:
         scratch += [pltpu.SMEM((3 * g_local,), jnp.int32)]  # own_sm
+    if roll_top_rung:
+        scratch += [pltpu.VMEM(_acc_vm_shape(tile_m, hidden, inter), jnp.float32)]
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
     # two bias tables are there only where the build has them.
@@ -2218,6 +2409,7 @@ def _build_push_moe_kernel(
             f"{'_pt' if fused_tables else ''}"
             f"{'_ht' if tables_in_hbm else ''}"
             f"{'_own' if own_direct else ''}"
+            f"{'_rt' if roll_top_rung else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(

@@ -1085,8 +1085,8 @@ def test_served_dims_decode_ladder_is_bit_exact():
     """A decode-sized step (16 rows a shard) takes the decode ladder and ships
     its tiles from VMEM whatever ladder the caller asks for (the other
     ladders' bits are test_served_dims_program_knobs_are_bit_exact's). Hot
-    experts carry rows from every shard, so the 16-, 64- and 128-row bodies
-    all run."""
+    experts carry rows from every shard, so the 16- and 128-row bodies both
+    run."""
     g_local, rows, topk = 48, 16, 6
     mesh = _mesh()
     e_total = EP * g_local
@@ -1130,10 +1130,12 @@ def test_served_dims_decode_ladder_is_bit_exact():
 
 @pytest.mark.parametrize("rows", [16, 64])
 def test_served_dims_decode_rungs_are_bit_exact(monkeypatch, rows):
-    """The decode build gives the same bits under any decode ladder: a row's
-    arithmetic does not depend on the tile height it runs in. Hot experts
-    carry 17-64 rows (16 rows a shard, the small decode ladder) and 65-128
-    rows (64 rows a shard), so the 64- and 128-row bodies both run."""
+    """The decode build gives the same bits under any decode ladder, its top
+    rung rolled or not: a row's arithmetic does not depend on the tile height
+    it runs in or on where its output chunk lands. Hot experts carry 17-64
+    rows (16 rows a shard) and 65-128 rows (64 rows a shard), so the 64- and
+    128-row bodies both run; the rolled body is the small (16-row) decode
+    build's, so the threshold is raised to cover 64 rows a shard too."""
     from vllm_torchtpu.kernels.experimental.push_fused_moe import layer
 
     g_local, topk = 48, 6
@@ -1164,11 +1166,20 @@ def test_served_dims_decode_rungs_are_bit_exact(monkeypatch, rows):
     )
     want = np.asarray(fused_ep_moe_push(x, *weights, gating, **common))
     assert np.isfinite(want.astype(np.float32)).all()
-    for rungs in ((16, 64, 128), (16, 128), (32, 128), (128,)):
+    for rungs, rolled in (
+        ((16, 128), False),
+        ((16, 64, 128), False),
+        ((32, 128), True),
+        ((128,), True),
+    ):
+        monkeypatch.setattr(layer, "SMALL_DECODE_PUSH_TOKENS", 64)
         monkeypatch.setattr(layer, "SMALL_DECODE_HEIGHT_RUNGS", rungs)
         monkeypatch.setattr(layer, "DECODE_HEIGHT_RUNGS", rungs)
+        monkeypatch.setattr(layer, "SMALL_DECODE_ROLL_TOP_RUNG", rolled)
         got = fused_ep_moe_push(x, *weights, gating, **common)
-        np.testing.assert_array_equal(np.asarray(got), want, err_msg=str(rungs))
+        np.testing.assert_array_equal(
+            np.asarray(got), want, err_msg=f"{rungs} rolled={rolled}"
+        )
     wrong = fused_ep_moe_push(x, *_roll(weights), gating, **common)
     assert _rel(wrong, want) > CONTROL_BOUND
 
