@@ -250,3 +250,31 @@ def test_topp_kernel_matches_xla_words(monkeypatch, synthetic, seed):
     kern = _rows_run(batch, apply_top_k=False, topp_kernel=True)
     for (a, _), (b, _) in zip(xla, kern):
         assert torch.equal(a, b)
+
+
+@pytest.mark.parametrize(
+    "no_top_k,all_greedy,structured,logprobs,applies",
+    [
+        (True, False, False, None, True),
+        (False, False, False, None, False),  # a request sets top-k
+        (True, True, False, None, False),  # the greedy verify
+        (True, False, True, None, False),  # grammar masks
+        (True, False, False, 5, False),  # logprobs need every row
+    ],
+)
+def test_split_head_steps(no_top_k, all_greedy, structured, logprobs, applies):
+    """The steps `_verify_head_split_this_step` hands the split head: the
+    precompile warms its sampler for no-top-k steps only."""
+    runner = SimpleNamespace(
+        _verify_head_split=True,
+        input_batch=SimpleNamespace(
+            no_top_k=no_top_k,
+            all_greedy=all_greedy,
+            max_num_logprobs=logprobs,
+            req_id_to_index={},
+        ),
+        _min_tokens=SimpleNamespace(any_in=lambda reqs: False),
+    )
+    out = SimpleNamespace(has_structured_output_requests=structured)
+    step = tpu_runner.TPUModelRunner._verify_head_split_this_step
+    assert step(runner, out) == applies

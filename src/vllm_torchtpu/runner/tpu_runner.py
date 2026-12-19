@@ -5472,11 +5472,14 @@ class TPUModelRunner(GPUModelRunner):
 
     def _verify_head_split_this_step(self, scheduler_output: "SchedulerOutput") -> bool:
         """Whether this step's non-greedy verify chunks may take
-        `compute_verify_logit_rows`: the keyed verify samples them and nothing
+        `compute_verify_logit_rows`: the keyed verify samples them, nothing
         needs every verify row's full logits (grammar masks, logprobs,
-        min_tokens masks, the greedy verify)."""
+        min_tokens masks, the greedy verify), and no request sets top-k (the
+        split sampler's programs are warmed for those steps only, keeping the
+        precompile's host heap near the gathered path's alone)."""
         return (
             self._verify_head_split
+            and self.input_batch.no_top_k
             and not self.input_batch.all_greedy
             and not scheduler_output.has_structured_output_requests
             and self.input_batch.max_num_logprobs is None
@@ -5531,7 +5534,7 @@ class TPUModelRunner(GPUModelRunner):
             row_shards,
         )
         md.split_bonus_logits = bonus
-        md.split_topp_kernel = self._verify_head_topp and self.input_batch.no_top_k
+        md.split_topp_kernel = self._verify_head_topp
         return target
 
     def _synthetic_verify_logits(
@@ -8582,8 +8585,8 @@ class TPUModelRunner(GPUModelRunner):
         draft_lengths: torch.Tensor,
     ) -> None:
         """TPU_SPEC_VERIFY_ROW_SPLIT_HEAD's head (`compute_verify_logit_rows`,
-        on a decode-only chunk's hidden rows) and its sampler in every variant
-        `_precompile_real_verify_keyed` warms, at one (padded_logits_length,
+        on a decode-only chunk's hidden rows) and its sampler in the variants
+        of the steps it takes (no top-k), at one (padded_logits_length,
         padded_num_reqs) pair. Both hold collectives: the rejection-sampler
         sweep runs unrotated under the row split."""
         assert self.rejection_sampler is not None
@@ -8606,16 +8609,14 @@ class TPUModelRunner(GPUModelRunner):
         top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(self.device)
         top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(self.device)
         counter = torch.zeros((), dtype=torch.int32).to(self.device)
-        # (topk_candidates, apply_topk_topp, apply_top_k, topp_kernel). The
-        # steps with no request setting top-k are (True, False) and (False,
-        # True); the top-p kernel serves those when armed, and only the steps
-        # whose requests set top-k keep the XLA words.
-        no_top_k = [(0, True, False), (0, False, True)]
-        variants = [(0, True, True, False)]
-        if blocks := self._topk_candidate_blocks():
-            variants.append((blocks, True, True, False))
-        variants += [(*v, self._verify_head_topp) for v in no_top_k]
-        for topk_candidates, apply_topk_topp, apply_top_k, topp_kernel in variants:
+        # (topk_candidates, apply_topk_topp, apply_top_k): the steps the split
+        # head takes set no top-k (`_verify_head_split_this_step`), with or
+        # without top-p.
+        topp_kernel = self._verify_head_topp
+        for topk_candidates, apply_topk_topp, apply_top_k in [
+            (0, True, False),
+            (0, False, True),
+        ]:
             out, _ = random_rejection_sample_keyed_rows(
                 draft_token_ids,
                 target,
