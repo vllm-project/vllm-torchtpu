@@ -943,7 +943,8 @@ class TestPreprocInWait:
         preproc_in_wait.WINDOW.clear()
         try:
             # 1. Worker stays blocked while WINDOW is closed; note_wait opens it.
-            monkeypatch.setenv("VLLM_TPU_PREPROC_IN_WAIT", "500")
+            monkeypatch.setenv("VLLM_TPU_PREPROC_IN_WAIT", "60000")
+            budget_before_wake = preproc_in_wait.stats["budget_out"]
             started = threading.Event()
             done = threading.Event()
 
@@ -970,27 +971,34 @@ class TestPreprocInWait:
             assert preproc_in_wait.WINDOW.is_set()
             assert done.wait(timeout=2.0)
             t.join(timeout=2.0)
+            assert preproc_in_wait.stats["budget_out"] == budget_before_wake
 
             preproc_in_wait.note_read(cond)
             assert not preproc_in_wait.WINDOW.is_set()
 
             # wrap_input_queue opens WINDOW during blocking get and clears on return.
-            q: queue.Queue = queue.Queue()
+            q: Any = queue.Queue()
+            orig_get = q.get
+            window_during_get: list[bool] = []
+
+            def _record_get(block: bool = True, timeout: float | None = None) -> Any:
+                window_during_get.append(preproc_in_wait.WINDOW.is_set())
+                return orig_get(block, timeout)
+
+            q.get = _record_get
             preproc_in_wait.wrap_input_queue(q)
             with pytest.raises(queue.Empty):
                 q.get(block=True, timeout=0.001)
+            assert window_during_get == [True]
             assert not preproc_in_wait.WINDOW.is_set()
 
             # 2. When WINDOW stays closed, worker finishes after budget expires.
             monkeypatch.setenv("VLLM_TPU_PREPROC_IN_WAIT", "15")
             budget_before = preproc_in_wait.stats["budget_out"]
-            t0 = time.monotonic()
             t2 = threading.Thread(target=lambda: wrapped(eng, 128))
             t2.start()
             t2.join(timeout=2.0)
-            elapsed_ms = (time.monotonic() - t0) * 1000.0
             assert not t2.is_alive()
-            assert elapsed_ms >= 10.0
             assert preproc_in_wait.stats["budget_out"] == budget_before + 1
         finally:
             preproc_in_wait.WINDOW.clear()
@@ -1015,6 +1023,14 @@ class TestPreprocInWait:
                 MultiModalFeatureSpec(
                     data=None,
                     modality="image",
+                    identifier="img-cross-slice",
+                    mm_position=PlaceholderRange(
+                        offset=preproc_in_wait.CHUNK_TOKENS - 64, length=192
+                    ),
+                ),
+                MultiModalFeatureSpec(
+                    data=None,
+                    modality="image",
                     identifier="img-second-slice",
                     mm_position=PlaceholderRange(
                         offset=preproc_in_wait.CHUNK_TOKENS + 128, length=160
@@ -1022,7 +1038,8 @@ class TestPreprocInWait:
                 ),
             ]
             # Plain long prompt (> CHUNK_TOKENS) and multimodal prompt with items
-            # spanning past the first slice must produce identical block hashes.
+            # crossing and spanning past the first slice must produce identical
+            # block hashes.
             for mm in (None, mm_features):
                 req_ref = Request(
                     request_id="ref",
