@@ -394,7 +394,7 @@ def test_eagle3_propose_returns_bucketed_chunks_when_enabled(monkeypatch):
         aux_hidden_states=None,
         attn_ctx=NS(use_max_model_len=True),
         draft_lengths=None,
-        sequence_layout_plan=NS(aggregate_request_aligned_tensor=lambda t, _mask: t),
+        pcp_draft_layout=None,
     )
     proposer.draft_chunks = [chunk]
     proposer.draft_model = NS(model=NS(use_aux_hidden_state=False))
@@ -408,7 +408,7 @@ def test_eagle3_propose_returns_bucketed_chunks_when_enabled(monkeypatch):
         torch.tensor([[10.0], [20.0], [30.0], [40.0]], device=device),
         torch.zeros((4, 1), device=device),
     )
-    proposer._draft_gather_carries = lambda hidden, positions, last_hidden, idx: (
+    proposer._draft_gather_rows = lambda hidden, positions, last_hidden, idx: (
         hidden[:4],
         positions[:4],
         last_hidden[idx],
