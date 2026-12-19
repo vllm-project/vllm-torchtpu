@@ -154,7 +154,7 @@ def indexed_options(B: int | None = None) -> dict:
     )
 
 
-def main_call_options() -> dict:
+def main_call_options(B: int | None = None) -> dict:
     """Main whole-step call and MK draft step (which passes its own `skip_idle`):
     VLLM_TPU_MK_QSA_XMERGE (one exchange per QSA layer), VLLM_TPU_MK_WHOLE_SKIP_IDLE
     (request loops stop after the last live request) and VLLM_TPU_MK_QSA_UNION_SPLIT
@@ -168,13 +168,25 @@ def main_call_options() -> dict:
         out["skip_idle"] = True
     dcp = main_kv_dcp()
     usplit = envs.VLLM_TPU_MK_QSA_UNION_SPLIT
-    if usplit > dcp and usplit % dcp == 0 and UNION_ATTN:
+    if (
+        usplit > dcp
+        and usplit % dcp == 0
+        and UNION_ATTN
+        and (dcp <= 1 or B is None or B >= UNION_SPLIT_DCP_MIN_ROWS)
+    ):
         out["union_split"] = usplit
     if envs.VLLM_TPU_MK_QSA_EARLY_LOADS:
         out["early_loads"] = True
     if envs.VLLM_TPU_MK_QSA_PAIR_SCORE:
         out["pair_score"] = True
     return out
+
+
+# Under main-KV DCP-2, 4-rank union_split=4 cuts sparse main KV HBM reads in half
+# and pays off strongly at B >= 32 (b64: -321.5 us, b32: -172.5 us in exp-3lyenhrfpt),
+# whereas at B <= 16 the 3-peer ICI exchange and sync jitter outweigh the smaller KV
+# savings (b16: +18.7 us, b8: +23.1 us / aa=3.00%).
+UNION_SPLIT_DCP_MIN_ROWS = 32
 
 
 # Under main-KV DCP-2 the union tile stream across requests stops paying above 48 rows
@@ -501,7 +513,7 @@ def build_wholestep_call(
                     "key_slots": key_slots_for(B, mp),
                     "xreq_prefetch": xreq_prefetch_for(B),
                 },
-                **main_call_options(),
+                **main_call_options(B),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
             dense_fp8=envs.VLLM_TPU_MK_DENSE_FP8,
