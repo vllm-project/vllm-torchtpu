@@ -117,19 +117,38 @@ def test_window_tile_reaches_the_dense_kernel(kernel_kwargs, on):
     assert kernel_kwargs["window_tile"] is on
 
 
-def _verify_jaxpr(n_kq: int = N_KQ, n_v: int = N_V, **keywords) -> str:
-    """The jaxpr of a pooled verify call (one core, 4 sequences of 4-token
-    windows, batched segment only). Traced only, from the unjitted wrapper so
-    that every call runs it: an abstract chip stands in for a device."""
+def _verify_jaxpr(
+    n_kq: int = N_KQ,
+    n_v: int = N_V,
+    recurrent_dtype=jnp.bfloat16,
+    dense: bool = False,
+    **keywords,
+) -> str:
+    """The jaxpr of a verify call (one core, 4 sequences of 4-token windows,
+    batched segment only) on the unified pool, or on dense states. Traced
+    only, from the unjitted wrapper so that every call runs it: an abstract
+    chip stands in for a device."""
     dim = (2 * n_kq + n_v) * D
     seqs, tokens = 4, 16
     sds = jax.ShapeDtypeStruct
     bf16, i32 = jnp.bfloat16, jnp.int32
+    # Pool blocks of 2304 rows hold a bf16 recurrent state and the conv
+    # region; an fp32 state takes twice as many rows.
+    block_rows = 2304 * jnp.dtype(recurrent_dtype).itemsize // 2
+    states = sds((1 + seqs * 4, block_rows, 4, 128), jnp.float8_e4m3fn)
+    ckpts = dict(ckpt_indices=sds((seqs, 4), i32))
+    if dense:
+        states = (
+            sds((1 + seqs * 4, KERNEL_SIZE - 1, dim), jnp.float32),
+            sds((1 + seqs * 4, n_v, D, D), recurrent_dtype),
+        )
+        # Dense spec decoding addresses checkpoints as base slot + position.
+        ckpts = {}
     args = dict(
         qkv=sds((tokens, dim), bf16),
         b=sds((tokens, n_v), bf16),
         a=sds((tokens, n_v), bf16),
-        states=sds((1 + seqs * 4, 2304, 4, 128), jnp.float8_e4m3fn),
+        states=states,
         conv_weight=sds((dim, 1, KERNEL_SIZE), bf16),
         a_log=sds((n_v,), jnp.float32),
         dt_bias=sds((n_v,), jnp.float32),
@@ -138,7 +157,7 @@ def _verify_jaxpr(n_kq: int = N_KQ, n_v: int = N_V, **keywords) -> str:
         distribution=sds((3,), i32),
         seq_lens=sds((seqs,), i32),
         read_offsets=sds((seqs,), i32),
-        ckpt_indices=sds((seqs, 4), i32),
+        **ckpts,
     )
 
     def call(args):
@@ -149,7 +168,7 @@ def _verify_jaxpr(n_kq: int = N_KQ, n_v: int = N_V, **keywords) -> str:
             d_k=D,
             d_v=D,
             kernel_size=KERNEL_SIZE,
-            recurrent_dtype=jnp.dtype(jnp.bfloat16),
+            recurrent_dtype=jnp.dtype(recurrent_dtype),
             conv_dtype=jnp.dtype(jnp.float32),
             num_spec_tokens=3,
             batched_only=True,
@@ -181,6 +200,34 @@ def test_window_tile_names_its_verify_kernel(monkeypatch, n_kq, n_v, fits):
     (on,) = _kernel_names(_verify_jaxpr(n_kq, n_v, window_tile=True))
     assert on == (off + "_wt" if fits else off)
     assert logger.info_once.called is not fits
+
+
+# (layout, kernel name suffix, keywords) of each verify-window kernel on each
+# recurrent window layout it runs on.
+WINDOW_KERNELS = [
+    ("pool", "_wt", dict(window_tile=True)),
+    ("dense", "_wt", dict(window_tile=True)),
+    ("pool", "_wt_pairs", dict(window_tile=True, paired_heads=True)),
+    ("dense", "_wt_pairs", dict(window_tile=True, paired_heads=True)),
+    # Two-slot checkpoints need the unified pool.
+    ("pool", "_wt_2slot", dict(two_slot_ckpts=True)),
+    ("pool", "_wt_2slot_pairs", dict(two_slot_ckpts=True, paired_heads=True)),
+]
+
+
+@pytest.mark.parametrize("recurrent_dtype", [jnp.bfloat16, jnp.float32])
+@pytest.mark.parametrize(("layout", "suffix", "keywords"), WINDOW_KERNELS)
+def test_window_kernels_trace_on_each_state_layout(
+    layout, suffix, keywords, recurrent_dtype
+):
+    """window_tile reads and writes the recurrent windows that inner_kernel's
+    allocations hold, the unified pool's compact window and dense states,
+    of bf16 and fp32 states: tracing alone catches a shape mismatch."""
+    jaxpr = _verify_jaxpr(
+        recurrent_dtype=recurrent_dtype, dense=layout == "dense", **keywords
+    )
+    (name,) = _kernel_names(jaxpr)
+    assert name.endswith("_w4" + suffix)
 
 
 def _cfg(n_kq: int, n_v: int, paired: bool) -> config.GDNConfig:

@@ -550,14 +550,16 @@ TWO_SLOT_SCHEDULES = {
 }
 
 
-# Options of the two-slot calls; "inner_ref" computes the one-block-per-
-# position reference with wrapper.inner_kernel instead of window_tile.
+# Options of the two-slot calls; "inner_ref" options compute the one-block-
+# per-position reference with wrapper.inner_kernel instead of window_tile.
 TWO_SLOT_KNOBS = {
     "plain": {},
     "inner_ref": {},
     "packed": dict(packed_tokens=True),
     "single": dict(single_launch=True),
     "packed_single": dict(packed_tokens=True, single_launch=True),
+    # Every decode path on, as served.
+    "served_inner_ref": dict(packed_tokens=True, single_launch=True, paired_heads=True),
 }
 
 
@@ -614,7 +616,7 @@ def _check_two_slot_steps(
         step2 = dict(step, ckpt_indices=jnp.asarray(ckpt2, jnp.int32))
         step2["read_offsets"] = jnp.asarray(codes)
         # Two-slot windows run window_tile whatever `window_tile` says.
-        step4["window_tile"] = knobs != "inner_ref"
+        step4["window_tile"] = "inner_ref" not in knobs
         pool4, out4 = _pooled_call(pool4, step4, weights, SERVED, recurrent_dtype)
         step2 = dict(step2, two_slot_ckpts=True, **TWO_SLOT_KNOBS[knobs])
         pool2, out2 = _pooled_call(pool2, step2, weights, SERVED, recurrent_dtype)

@@ -77,7 +77,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, config, memory_ref
+from vllm_torchtpu.kernels.gdn.v3 import compute_gdn, config, memory_ref, vmem_ldst
 
 
 def _dense(ref: jax.Ref, cfg: config.GDNConfig) -> jax.Ref:
@@ -89,8 +89,13 @@ def _load_state_head(
     rec_ref: jax.Ref, cfg: config.GDNConfig, idx: int, tile: int, head: int
 ) -> jax.Array:
     """One value head of recurrent state tile `tile` of a slot in FP32,
-    [kq_head_dim, v_head_dim]: the values inner_kernel unpacks for it."""
-    words = rec_ref[idx, tile, head]
+    [kq_head_dim, v_head_dim]: the values inner_kernel unpacks for it, read
+    as uint32 rows from the unified pool's compact window
+    (`vmem_ldst.load_compact_rows`) or from a dense one."""
+    if cfg.is_shared:
+        words = vmem_ldst.load_compact_rows(rec_ref.at[idx, tile, head])
+    else:
+        words = rec_ref[idx, tile, head]
     return pltpu.bitcast(words, cfg.dtypes.recurrent_state).astype(jnp.float32)
 
 
@@ -104,10 +109,12 @@ def _store_state_head(
 ) -> None:
     """Stores one value head of recurrent checkpoint `tile` of a slot,
     rounded to the state dtype and packed into uint32 words like
-    inner_kernel's checkpoints."""
-    rec_ref[idx, tile, head] = pltpu.bitcast(
-        state.astype(cfg.dtypes.recurrent_state), jnp.uint32
-    )
+    inner_kernel's checkpoints, in the window's layout (`_load_state_head`)."""
+    words = pltpu.bitcast(state.astype(cfg.dtypes.recurrent_state), jnp.uint32)
+    if cfg.is_shared:
+        vmem_ldst.store_compact_rows(rec_ref.at[idx, tile, head], words)
+    else:
+        rec_ref[idx, tile, head] = words
 
 
 def _head_groups(cfg: config.GDNConfig, kq_head: int) -> list[tuple[int, ...]]:
@@ -145,6 +152,7 @@ def run(
     # [seq, n, two_slot_conv_rows, 1, 128].
     conv_in_ref: jax.Ref,  # n = 1
     rec_in_ref: jax.Ref,  # [seq, 1, num_v_heads, kq_head_dim // packing, v]
+    # (unified pool, compact: [..., kq_head_dim // packing, v // 128, 1, 128])
     out_slot_ref: jax.Ref,  # [seq, chunk, num_v_heads, v_head_dim]
     conv_out_ref: jax.Ref,  # n = window (two-slot: 3)
     rec_out_ref: jax.Ref,  # [seq, window (two-slot: 3), num_v_heads, ...]
@@ -207,7 +215,9 @@ def run(
 
             @pl.when(fresh)
             def _(idx=idx):
-                rec_in_ref[idx, 0] = jnp.zeros(rec_in_ref.shape[2:], rec_in_ref.dtype)
+                zeros = jnp.zeros((cfg.kq_head_dim, cfg.v_head_dim), jnp.float32)
+                for head in range(nv):
+                    _store_state_head(rec_in_ref, cfg, idx, 0, head, zeros)
 
     # Conv inputs per sequence, dense: the previous taps (zero for a fresh
     # sequence), then the window's tokens.
