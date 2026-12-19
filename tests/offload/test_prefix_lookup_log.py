@@ -613,9 +613,7 @@ def test_real_scheduler_get_num_new_matched_tokens_logs_prefix_lookup(monkeypatc
     matched, _ = sched.get_num_new_matched_tokens(req, BS)
     assert matched == 2 * BS
     prefix_lines = [
-        json.loads(x.split(" ", 1)[1])
-        for x in lines
-        if x.startswith("prefix-lookup ")
+        json.loads(x.split(" ", 1)[1]) for x in lines if x.startswith("prefix-lookup ")
     ]
     assert len(prefix_lines) == 1
     data = prefix_lines[0]
