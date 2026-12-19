@@ -571,9 +571,7 @@ def gdn_rec_kskip(ctx: Any, gp: GDNParams, u: Any, ybuf: Any, slot: Any) -> None
             sb[...] = sb[...] + kc_ * delta[:, None, :]
             out = round_bf16(jnp.sum(sb[...] * qc, axis=1))
             recb[b * vh : (b + 1) * vh] = sb[...].astype(BF16)
-            val = out * lax.rsqrt(
-                jnp.mean(out * out, axis=-1, keepdims=True) + gp.eps
-            )
+            val = out * lax.rsqrt(jnp.mean(out * out, axis=-1, keepdims=True) + gp.eps)
             val = (gnw[None, :] * val.astype(BF16)).astype(F32)
             zz = ybuf[b, QKV : QKV + Z].reshape(vh, VD)
             scr["mix"][b, :Z] = round_bf16(val * gdn_gate_act(gp.gate)(zz)).reshape(Z)
