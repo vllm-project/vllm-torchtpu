@@ -1760,6 +1760,7 @@ class TpuPlatform(Platform):
         )
 
         check_attention_backend_config(vllm_config)
+        cpu_pinning.validate_config(vllm_config)
         apply_default_runai_streamer_memory_limit(vllm_config)
 
         if envs.DP_SCHED_ENABLED and parallel_config.data_parallel_size > 1:

@@ -180,9 +180,21 @@ Sizing:
 
 ## 6. Worker CPU Pinning After Warmup
 
-A tpu7x host has two NUMA nodes, each with half of the chips. `--additional-config '{"tpu_cpu_pinning": true}'` turns on CPU pinning (default `false`). Some model directories turn it on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. A non-bool value fails at startup.
+A tpu7x host has two NUMA nodes, each with half of the chips. CPU pinning is off by default and can be enabled via `--additional-config '{"tpu_cpu_pinning": true}'` (numa mode) or `VLLM_TPU_CPU_PIN` (`off`, `numa`, `slice`, `core`). Some model directories turn `tpu_cpu_pinning` on by default for their architectures; for those, `{"tpu_cpu_pinning": false}` turns it off. Non-bool `tpu_cpu_pinning` or invalid `VLLM_TPU_CPU_*` values fail at startup.
 
-With pinning on, each worker changes the CPU affinity of its threads after warmup, so warmup compiles still use every CPU of the host. Each thread is limited to the CPUs of its chip's NUMA node that it may already use, so a `taskset`, `numactl` or cgroup CPU set is never widened. Memory placement does not change. Each worker logs one line:
+Modes:
+
+- `numa`: limits every thread of each worker to the CPUs of its chip's NUMA node within the process's allowed CPU set (`taskset`, `numactl`, or cgroup cpuset is never widened).
+- `slice`: partitions the node's usable physical cores (with their SMT siblings) into disjoint per-worker slices, leaving the last `VLLM_TPU_CPU_PIN_RESERVE` cores (default `2`) free for the engine core, API server, and kernel. `VLLM_TPU_CPU_PIN_SKIP_CPUS` (e.g. `"0"` or `"0-23"`) omits physical cores containing any listed CPU while keeping slice sizes unchanged.
+- `core`: isolates each worker's step thread on one physical core (first CPU only, SMT sibling idle), pins other worker threads to the node's remaining CPUs (with a background watcher for newly spawned threads), and on local rank 0 keeps ancestor engine/API-server processes off all step cores.
+
+Additional controls:
+
+- `VLLM_TPU_CPU_PIN_ENGINE` (`off`, `reserved`, `reserved:<node>`): requires `VLLM_TPU_CPU_PIN=slice` and a multiprocess executor (unsupported with `uni`); pins EngineCore and API-server processes to the cores left free by worker slices.
+- `VLLM_TPU_CPU_PIN_MIGRATE=1`: moves each pinned worker's private pages to its chip's NUMA node (`migrate_pages`) and prefers that node for the step thread's new allocations (off by default, so memory placement does not change unless set).
+- `VLLM_TPU_CPU_PROBE_S=N` and `VLLM_TPU_CPU_IRQ_DUMP_S=N`: read-only diagnostics logging per-worker thread placement and rank-0 `/proc/interrupts` + `/proc/softirqs` snapshots every `N` seconds (`0` = off).
+
+With pinning on, each worker changes thread affinity after warmup so warmup compiles still use every CPU of the host, and logs one line:
 
 ```text
 CPU pin: rank 0 local_rank 0 node 0 cpus [0, 1, ...] (N threads)

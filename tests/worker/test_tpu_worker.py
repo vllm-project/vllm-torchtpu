@@ -1732,6 +1732,8 @@ def test_failed_pipeline_chunk_profile_is_left_out_of_the_routing_counts(
     [
         ("slice", {}, True, "0", None),
         ("slice", {}, True, "5", "off"),
+        ("slice", {}, False, "0", "slice"),
+        ("core", {}, False, "0", "core"),
         ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
         ("off", {}, False, "5", "off"),
     ],
