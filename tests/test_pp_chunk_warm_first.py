@@ -456,3 +456,21 @@ def test_tier_flag_without_capable_connector_falls_back_to_local_cache():
     assert scheduler._tier is None
     scheduler._order_waiting(now=1.0)
     assert _ids(scheduler.waiting) == ["warm", "cold"]
+
+
+def test_prefix_warmth_lookup_failure_treats_requests_as_cold():
+    class _BrokenCache:
+        def find_longest_cache_hit(self, block_hashes, max_len):
+            raise RuntimeError("cache lookup failed")
+
+    reqs = [_request("first", 100_000, 0.0), _request("second", 100_000, 0.1)]
+    scheduler, _ = _scheduler(reqs)
+    scheduler.kv_cache_manager.coordinator = _BrokenCache()
+    assert scheduler._paw_scoring_broken is False
+    scheduler._order_waiting(now=1.0)
+    assert scheduler._paw_scoring_broken is True
+    assert _ids(scheduler.waiting) == ["first", "second"]
+    assert {rid: scheduler._uncached[rid][0] for rid in scheduler._uncached} == {
+        "first": 100_000,
+        "second": 100_000,
+    }
