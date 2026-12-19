@@ -216,6 +216,10 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_ADMIT_OFF: int = 0
+    VLLM_TPU_DEFER_FIN: bool = False
+    VLLM_TPU_FANIN_LATE: bool = False
+    VLLM_TPU_PREPROC_IN_WAIT: int = 0
 
 
 def env_with_choices(
@@ -1397,6 +1401,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Max remote-KV admissions run during the engine core's token wait between
+    # schedule() passes (0 disables).
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
+    # Defer finished-request KV block frees and Request deallocation from
+    # update_from_output() to the engine core's message-queue waits.
+    "VLLM_TPU_DEFER_FIN": env_bool("VLLM_TPU_DEFER_FIN", default=False),
+    # Read non-output ranks' step RPC replies one call late in
+    # MultiprocExecutor.collective_rpc.
+    "VLLM_TPU_FANIN_LATE": env_bool("VLLM_TPU_FANIN_LATE", default=False),
+    # Max defer budget (ms) to gate EngineCore.preprocess_add_request block
+    # hashing into the engine core's token waits (0 disables).
+    "VLLM_TPU_PREPROC_IN_WAIT": env_nonnegative_int("VLLM_TPU_PREPROC_IN_WAIT", 0),
 }
 
 
