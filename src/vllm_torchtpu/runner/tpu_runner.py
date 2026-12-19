@@ -303,10 +303,15 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.interfaces import SupportsPP
     from vllm.v1.core.sched.output import GrammarOutput, SchedulerOutput
 
-if envs.VLLM_TPU_SAMPLING_COPY_FULL:
-    from vllm_torchtpu.runner import sampling_copy_full as _sampling_copy_full
 
-    _sampling_copy_full.install()
+def _reqvec_batched_arange(
+    num_scheduled_tokens_per_req: np.ndarray, dtype: np.dtype
+) -> np.ndarray:
+    """Vectorized batched arange: e.g. [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]."""
+    n64 = num_scheduled_tokens_per_req.astype(np.int64)
+    return np.arange(int(n64.sum()), dtype=dtype) - np.repeat(
+        np.cumsum(n64) - n64, n64
+    ).astype(dtype)
 
 
 @dataclass
@@ -981,7 +986,7 @@ class TPUModelRunner(GPUModelRunner):
         self._profiler_rank = profiler_rank
         self._profiler_world_size = profiler_world_size
         hostdiet.set_rank(profiler_rank)
-        newreq_refresh.patch_refresh_skip(self)
+        newreq_refresh._register(self)
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         self._pcp_enabled = pcp_config.enabled
         self._mtp_enabled = pcp_config.speculative_method == "mtp"
@@ -4173,10 +4178,9 @@ class TPUModelRunner(GPUModelRunner):
             # E.g., [2, 5, 3] -> [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
             if hostdiet.reqvec_enabled() and num_reqs >= hostdiet.REQVEC_MIN_REQS:
                 hostdiet.count("reqvec_arange")
-                n64 = num_scheduled_tokens_per_req.astype(np.int64)
-                arange = np.arange(
-                    int(n64.sum()), dtype=self.arange_np.dtype
-                ) - np.repeat(np.cumsum(n64) - n64, n64).astype(self.arange_np.dtype)
+                arange = _reqvec_batched_arange(
+                    num_scheduled_tokens_per_req, self.arange_np.dtype
+                )
             else:
                 arange = np.concatenate(
                     [self.arange_np[:n] for n in num_scheduled_tokens_per_req]
@@ -11237,6 +11241,8 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_pending_kv_save_nan_check = None
         if scheduler_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
+        if self.scheduler_config.async_scheduling and gc_worker.is_log_on():
+            gc_worker.step_wait()
         self.maybe_wait_for_kv_save(nan_check)
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:

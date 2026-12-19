@@ -19,6 +19,7 @@ import gc
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 from vllm.sampling_params import SamplingParams
 
@@ -38,6 +39,7 @@ from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_runner import (
     TPUModelRunner,
     _pad_and_stage_substitution_indices,
+    _reqvec_batched_arange,
     _substitute_placeholder_token,
 )
 from vllm_torchtpu.runner.tpu_runner_async_output import (
@@ -160,7 +162,10 @@ class TestHostdiet:
         assert hostdiet._S.counts.get("stage_cpu") == 1
         hostdiet._reset_for_tests()
 
-    def test_reqvec_substitution_and_rejected_index_parity(self, monkeypatch):
+    @pytest.mark.parametrize("packed_sliced", [False, True])
+    def test_reqvec_substitution_and_rejected_index_parity(
+        self, monkeypatch, packed_sliced
+    ):
         hostdiet._reset_for_tests()
         num_reqs = 56
         req_ids = [f"r{i}" for i in range(num_reqs)]
@@ -168,15 +173,24 @@ class TestHostdiet:
         n_sched = np.array([(i % 4) + 1 for i in range(num_reqs)], dtype=np.int32)
         total_toks = int(n_sched.sum())
 
+        if packed_sliced:
+            perm = np.roll(np.arange(total_toks, dtype=np.int32)[::-1], 7)
+            tok_slice = slice(13, total_toks - 17)
+            local_toks = tok_slice.stop - tok_slice.start
+        else:
+            perm = None
+            tok_slice = slice(0, total_toks)
+            local_toks = total_toks
+
         plan = SequenceLayoutPlan(
             descriptor=SequenceLayoutDescriptor(kind=SequenceLayoutKind.ALL),
             global_num_tokens=total_toks,
             global_padded_num_tokens=total_toks + 8,
-            local_num_tokens=total_toks,
-            local_padded_num_tokens=total_toks + 8,
-            token_slice=slice(0, total_toks),
+            local_num_tokens=local_toks,
+            local_padded_num_tokens=local_toks + 8,
+            token_slice=tok_slice,
             logits_indices_cpu=torch.zeros(num_reqs, dtype=torch.int32),
-            _request_major_to_packed_token_indices=None,
+            _request_major_to_packed_token_indices=perm,
         )
         runner = object.__new__(TPUModelRunner)
         runner.input_batch = SimpleNamespace(req_ids=req_ids)
@@ -218,6 +232,25 @@ class TestHostdiet:
         assert np.array_equal(fast_seq, stock_seq)
         assert np.array_equal(fast_pos, stock_pos)
         hostdiet._reset_for_tests()
+
+    def test_reqvec_batched_arange_parity(self):
+        num_reqs = hostdiet.REQVEC_MIN_REQS + 16
+        # Mixed counts including zeros, single-token decode, and multi-token prefill.
+        counts = np.array(
+            [0 if i % 5 == 0 else (i % 7) + 1 for i in range(num_reqs)],
+            dtype=np.int32,
+        )
+        arange_np = np.arange(32, dtype=np.int32)
+        stock = np.concatenate([arange_np[:n] for n in counts])
+        fast = _reqvec_batched_arange(counts, arange_np.dtype)
+        assert fast.dtype == stock.dtype
+        assert np.array_equal(fast, stock)
+
+        zeros = np.zeros(num_reqs, dtype=np.int32)
+        stock_zero = np.concatenate([arange_np[:n] for n in zeros])
+        fast_zero = _reqvec_batched_arange(zeros, arange_np.dtype)
+        assert fast_zero.dtype == stock_zero.dtype
+        assert np.array_equal(fast_zero, stock_zero)
 
     def test_reqvec_modify_prev_results_parity(self, monkeypatch):
         hostdiet._reset_for_tests()

@@ -65,12 +65,11 @@ _S = _State()
 
 
 def _tp_rank() -> int:
-    try:
-        from vllm.distributed import parallel_state
+    from vllm.distributed import parallel_state
 
-        return int(parallel_state.get_tensor_model_parallel_rank())
-    except Exception:
+    if not parallel_state.model_parallel_is_initialized():
         return -1
+    return int(parallel_state.get_tensor_model_parallel_rank())
 
 
 def set_rank(rank: int) -> None:

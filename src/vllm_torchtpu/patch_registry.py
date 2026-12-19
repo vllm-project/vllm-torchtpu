@@ -151,6 +151,8 @@ PATCHES = (
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
     Patch("vllm_torchtpu.runner.kvl_inwait:install_mq_hook", _ACTIVE),
+    Patch("vllm_torchtpu.runner.sampling_copy_full:install", _ACTIVE),
+    Patch("vllm_torchtpu.runner.newreq_refresh:patch_refresh_skip", _ACTIVE),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),

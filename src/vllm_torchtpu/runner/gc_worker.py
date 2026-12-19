@@ -124,14 +124,15 @@ _W = _WorkerGC()
 
 
 def _ranks(worker: Any) -> tuple[int, int, int]:
-    rank = int(getattr(worker, "rank", -1))
-    local_rank = int(getattr(worker, "local_rank", -1))
-    try:
-        from vllm.distributed import parallel_state
+    from vllm.distributed import parallel_state
 
-        tp_rank = int(parallel_state.get_tensor_model_parallel_rank())
-    except Exception:
-        tp_rank = -1
+    rank = int(worker.rank)
+    local_rank = int(worker.local_rank)
+    tp_rank = (
+        int(parallel_state.get_tensor_model_parallel_rank())
+        if parallel_state.model_parallel_is_initialized()
+        else -1
+    )
     return rank, local_rank, tp_rank
 
 
