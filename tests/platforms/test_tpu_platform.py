@@ -2009,17 +2009,17 @@ class TestEcTransferConfigValidation:
             _validate_ec_transfer_config(self._config(**kwargs))
 
     @pytest.mark.parametrize(
-        "kwargs",
+        "ec_connector,ec_role",
         [
-            {"ec_role": "ec_consumer"},
-            {"ec_role": "ec_both"},
-            {"ec_role": "ec_producer"},
-            {"ec_connector": "ECExampleConnector", "ec_role": "ec_producer"},
+            ("OutOfTreeConnector", "ec_consumer"),
+            ("OutOfTreeConnector", "ec_both"),
+            ("ECExampleConnector", "ec_producer"),
         ],
     )
-    def test_every_role_is_rejected_until_the_runner_drives_the_connector(self, kwargs):
-        with pytest.raises(NotImplementedError, match="is not supported on TPU yet"):
-            _validate_ec_transfer_config(self._config(**kwargs))
+    def test_a_supported_config_passes(self, ec_connector, ec_role):
+        _validate_ec_transfer_config(
+            self._config(ec_connector=ec_connector, ec_role=ec_role)
+        )
 
 
 class TestMmEncoderOnlyConfigValidation:

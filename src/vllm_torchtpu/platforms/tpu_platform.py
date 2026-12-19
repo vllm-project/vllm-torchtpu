@@ -751,12 +751,6 @@ def _validate_ec_transfer_config(vllm_config: "VllmConfig") -> None:
             "Encoder-cache transfer (--ec-transfer-config) on TPU does not "
             f"support {'; '.join(rejected)} yet. Change these settings."
         )
-    # TODO: Lift per EC role as TPUModelRunner learns to drive the connector.
-    raise NotImplementedError(
-        "Encoder-cache transfer (--ec-transfer-config) is not supported on "
-        f"TPU yet (ec_role={ec_transfer_config.ec_role!r}): TPUModelRunner "
-        "does not load or publish encoder outputs. Remove --ec-transfer-config."
-    )
 
 
 def _validate_mm_encoder_only_config(vllm_config: "VllmConfig") -> None:
