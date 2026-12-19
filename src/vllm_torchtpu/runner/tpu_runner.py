@@ -7338,7 +7338,12 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
-        self._disable_shard_verify_if_sampling_drafter()
+        if (
+            envs.VLLM_TPU_VERIFY_SHARD_TOPK
+            and self._pp_is_last
+            and not self.is_pooling_model
+        ):
+            self._disable_shard_verify_if_sampling_drafter()
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.

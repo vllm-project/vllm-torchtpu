@@ -520,6 +520,77 @@ def test_disable_shard_verify_if_sampling_drafter(monkeypatch):
     assert len(warnings) == 1
     assert "VLLM_TPU_VERIFY_SHARD_TOPK" in warnings[0]
 
+    # When already disabled (_shard_head_owner is None), no warning is logged.
+    warnings.clear()
+    runner._disable_shard_verify_if_sampling_drafter()
+    assert runner._shard_head_owner is None
+    assert not warnings
+
+
+def test_load_model_disables_shard_verify_after_probabilistic_dspark_load(monkeypatch):
+    from tests.runner.test_model_hooks import patch_load_model_deps
+
+    events: list[str] = []
+    warnings: list[str] = []
+    patch_load_model_deps(monkeypatch, torch.nn.Linear(1, 1), events)
+    monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", False)
+    monkeypatch.setattr(tpu_runner.envs, "VLLM_TPU_VERIFY_SHARD_TOPK", WIDTH)
+    monkeypatch.setattr(
+        tpu_runner,
+        "logger",
+        SimpleNamespace(
+            info=lambda *args, **kwargs: None,
+            warning=lambda msg, *args: warnings.append(msg % args),
+        ),
+    )
+
+    owner = object()
+    dspark = object.__new__(tpu_runner.DSparkProposer)
+    dspark.probabilistic = False
+    dspark.use_confidence_head = False
+
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner.model_config = SimpleNamespace(
+        architecture="ToyShardVerifyForCausalLM", quantization=None
+    )
+    runner.kv_cache_manager = SimpleNamespace()
+    runner.device_config = SimpleNamespace()
+    runner.vllm_config = SimpleNamespace(additional_config={})
+    runner.load_config = None
+    runner.mesh = None
+    runner.lora_config = None
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.is_pooling_model = False
+    runner._pp_is_last = True
+    runner._is_async_drafter = True
+    runner._shard_head_owner = None
+    runner.drafter = dspark
+    runner._get_sampling_generator = lambda: None
+    runner._resolve_bf16_moe_skip_policy = lambda: None
+    runner._prompt_logprobs_unsupported_reason = lambda: None
+    runner._init_token_lookback = lambda: None
+    runner._resolve_shard_head_owner = lambda: owner
+
+    def _load_async_drafter():
+        # _shard_head_owner is resolved before drafter load; DSpark finalizes
+        # probabilistic=True while loading the draft checkpoint.
+        assert runner._shard_head_owner is owner
+        dspark.probabilistic = True
+        events.append("load_drafter")
+
+    runner._load_async_drafter = _load_async_drafter
+    runner._relayout_tables = lambda model: None
+    runner._initialize_pallas_kernels = lambda: None
+    runner._install_model_all_reduce = lambda: None
+    runner._arm_hier_reduce_scatter = lambda: None
+    runner._update_num_xla_graphs = lambda case: None
+
+    tpu_runner.TPUModelRunner.load_model(runner)
+    assert "load_drafter" in events
+    assert runner._shard_head_owner is None
+    assert len(warnings) == 1
+    assert "VLLM_TPU_VERIFY_SHARD_TOPK" in warnings[0]
+
 
 def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkeypatch):
     """Runner wiring in _sample_spec_verify_chunk(..., candidates=True) matches
