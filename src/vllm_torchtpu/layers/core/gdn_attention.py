@@ -17,6 +17,8 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 """
 
 import functools
+import importlib
+from types import ModuleType
 
 import jax
 import jax.numpy as jnp
@@ -36,6 +38,24 @@ from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
+
+
+def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
+    """Return the fused Conv1D-GDN v3 wrapper module named `kernel_module`.
+
+    The GDN layer passes its process's shared feature `gdn_kernel_module`
+    (`model_features.SharedFeatures`) for the dense and pooled ops. It names
+    the shared kernel in `kernels/gdn/v3` unless a model directory turned on
+    its own copy of that kernel for the served configuration; a copy is
+    imported only then. `None` is the shared kernel too: the PCP prefills do
+    not ask and always run `kernels/gdn/v3`
+    (`run_jax_gdn_attention_pcp_tp_prefill`, and
+    `run_jax_gdn_attention_pooled_pcp_prefill`, which calls
+    `run_jax_gdn_attention_pooled_local` with no module).
+    """
+    if kernel_module is None or kernel_module == gdn_v3_wrapper.__name__:
+        return gdn_v3_wrapper
+    return importlib.import_module(kernel_module)
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -73,6 +93,7 @@ def run_jax_gdn_attention(
     kernel_size: int,
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
+    kernel_module: str | None = None,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -106,6 +127,8 @@ def run_jax_gdn_attention(
         d_v: Dimension of value.
         kernel_size: Convolution kernel size.
         mesh: The device mesh for distributed computation.
+        kernel_module: The GDN v3 wrapper module to run, by name
+          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
 
     Returns:
         A tuple containing:
@@ -147,7 +170,7 @@ def run_jax_gdn_attention(
     tp_size = get_mesh_shape_product(mesh, "model")
 
     p_run_jax_gdn_attention_local = functools.partial(
-        gdn_v3_wrapper.fused_conv1d_gdn,
+        gdn_kernel_wrapper(kernel_module).fused_conv1d_gdn,
         n_kq=n_kq // tp_size,
         n_v=n_v // tp_size,
         d_k=d_k,
@@ -848,6 +871,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    kernel_module: str | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -861,7 +885,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_shape = recurrent_state.shape
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
 
-    pool, output = gdn_v3_wrapper.fused_conv1d_gdn(
+    pool, output = gdn_kernel_wrapper(kernel_module).fused_conv1d_gdn(
         mixed_qkv,
         b,
         a,
@@ -917,6 +941,7 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    kernel_module: str | None = None,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -953,6 +978,8 @@ def run_jax_gdn_attention_pooled(
           checkpoint query offsets (0 for none).
         prefill_ckpt_indices: Optional (max_reqs,) int32 destination block IDs
           for prefill checkpoints (-1 for none).
+        kernel_module: The GDN v3 wrapper module to run, by name
+          (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
 
     Returns:
         A tuple containing:
@@ -1026,6 +1053,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        kernel_module=kernel_module,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
