@@ -133,9 +133,7 @@ def _publish_swa_sc(
         buckets=prep.SWA_PACK_TOKENS,
         mode=fusion_mode,
     ):
-        # Four segment-major rows per token mean padding to a quarter block
-        # keeps total row count an exact multiple of lanes * cores.
-        padded = _padded_quarter_block(records.size, lanes, cores)
+        padded = -(-records.size // (lanes * cores)) * (lanes * cores)
         ids, words, masks = prep.swa_word_pool_pack(
             records, values, capacity=effective_capacity, padded=padded
         )
