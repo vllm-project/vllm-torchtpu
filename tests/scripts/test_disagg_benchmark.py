@@ -29,10 +29,7 @@ import pytest
 import yaml
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from command_stubs import (
-    read_calls,  # noqa: E402
-    write_stub,  # noqa: E402
-)
+from command_stubs import read_calls, write_stub
 
 _SCRIPT = (
     pathlib.Path(__file__).resolve().parents[2]
