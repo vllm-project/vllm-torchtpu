@@ -93,6 +93,7 @@ nav:
     - 'Model Directories': developers_guide/model_directories.md
     - 'Model Adapters': developers_guide/model_adapters.md
     - 'Megakernel Plugins': developers_guide/megakernel.md
+    - 'Internal DCP Prefix Hits': developers_guide/internal_dcp_fine_prefix.md
     - 'Type Checking': developers_guide/type_checking.md
     - 'Testing & CI': developers_guide/testing_and_ci.md
     - 'Benchmarking': developers_guide/benchmarking.md

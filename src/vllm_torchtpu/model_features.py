@@ -58,6 +58,26 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Engine core: prefix hits at the hash block inside a group block D times
+    # larger, with vLLM DCP size 1 (core/internal_dcp_fine_prefix.py).
+    # Off by default: only DCP inside a model gives this layout.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): remove once vLLM's
+    # DCP hybrid coordinator hits at the hash unit.
+    # Graph-neutral: only the scheduler reads it; the runner's copy path is unchanged.
+    internal_dcp_fine_prefix: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
+    # With internal_dcp_fine_prefix: at free, also register the hash boundaries
+    # inside the request's last block. Needs a Mamba checkpoint at each of them
+    # (prefix_cache_retention_interval) to raise the hit; at 0 it is metadata only.
+    # Off by default: same layout as internal_dcp_fine_prefix.
+    # TODO(https://github.com/vllm-project/vllm/issues/71725): removed with it.
+    # Graph-neutral, like internal_dcp_fine_prefix.
+    internal_dcp_fine_prefix_seq_tail: bool = dataclasses.field(
+        default=False, metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
