@@ -147,6 +147,13 @@ PATCHES = (
         "vllm_torchtpu.core.spin_wait:patch_spin_until_readable",
         ("engine_core",),
     ),
+    # TODO(vllm-project/vllm#77248): Remove this patch once the pinned vLLM
+    # skips redundant twin-group coordinator work natively.
+    Patch(
+        "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",
+        _ENGINE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

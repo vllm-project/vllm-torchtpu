@@ -79,6 +79,10 @@ STAGE3_PARK_SEND_REGISTRATION_KEY = "tpu_stage3_park_send_registration"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 NEWREQ_BLKARR_KEY = "tpu_newreq_blkarr"
 
+# Opt-in KV twin-group fast path in KVCacheCoordinator (core/kv_twin_groups.py).
+# Host-only scheduling optimization; listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+KV_TWIN_GROUPS_KEY = "tpu_kv_twin_groups"
+
 
 def _additional_config(vllm_config: "VllmConfig | None") -> dict[str, Any] | None:
     if vllm_config is None:
