@@ -55,8 +55,16 @@ def _make_experts(
     w2 = torch.arange(ew * ir * h, dtype=torch.float32).reshape(ew, ir, h)
     if not contiguous:
         w13 = w13.transpose(1, 2)
-    s13 = torch.full((ew, 1, 2 * ir), 0.25, dtype=torch.bfloat16)
-    s2 = torch.full((ew, 1, h), 0.5, dtype=torch.bfloat16)
+    s13 = (
+        torch.arange(1, ew * 2 * ir + 1, dtype=torch.float32)
+        .reshape(ew, 1, 2 * ir)
+        .to(torch.bfloat16)
+    )
+    s2 = (
+        (-torch.arange(1, ew * h + 1, dtype=torch.float32))
+        .reshape(ew, 1, h)
+        .to(torch.bfloat16)
+    )
     ns = SimpleNamespace(w13_weight=w13, w2_weight=w2)
     if use_inv_scales:
         ns.w13_weight_scale_inv = s13
@@ -78,6 +86,20 @@ def test_get_routed_experts_resolves_nested_direct_and_rejects_missing():
 
     with pytest.raises(MegakernelLayoutError, match="cannot locate routed experts"):
         get_routed_experts(SimpleNamespace(experts=SimpleNamespace()))
+
+    # Must not fall through to `mlp` when `.experts` is present without weights.
+    bad_nested = SimpleNamespace(
+        experts=SimpleNamespace(),
+        w13_weight=experts.w13_weight,
+        w2_weight=experts.w2_weight,
+    )
+    with pytest.raises(MegakernelLayoutError, match="cannot locate routed experts"):
+        get_routed_experts(bad_nested)
+
+    # Missing `w2_weight` must also raise `MegakernelLayoutError`.
+    partial = SimpleNamespace(w13_weight=experts.w13_weight)
+    with pytest.raises(MegakernelLayoutError, match="cannot locate routed experts"):
+        get_routed_experts(partial)
 
 
 @pytest.mark.parametrize("stack_e", [False, True], ids=["unstacked_3d", "stacked_4d"])
@@ -113,12 +135,20 @@ def test_pack_expert_views_layer_zero_copy_and_scales(
     assert es_mk.dtype == torch.float32
     assert es_mk.is_contiguous()
     assert tuple(es_mk.shape) == (ew, 1, 2 * ir + h)
-    assert torch.all(es_mk[:, 0, : 2 * ir] == 0.25)
-    assert torch.all(es_mk[:, 0, 2 * ir :] == 0.5)
+    s13_src = (
+        experts.w13_weight_scale_inv if use_inv_scales else experts.w13_weight_scale
+    )
+    s2_src = experts.w2_weight_scale_inv if use_inv_scales else experts.w2_weight_scale
+    expected = (
+        torch.cat([s13_src.reshape(ew, -1), s2_src.reshape(ew, -1)], dim=-1)
+        .unsqueeze(1)
+        .float()
+    )
+    assert torch.equal(es_mk, expected)
 
 
-def test_pack_expert_views_layer_rejects_bad_ew_or_non_contiguous():
-    """Layout mismatches on `EW` or contiguity raise `MegakernelLayoutError`."""
+def test_pack_expert_views_layer_rejects_bad_shapes_contiguity_and_tiles():
+    """Shape, contiguity, and tile-divisibility errors raise `MegakernelLayoutError`."""
     ex = ExecSpec(B=4, T=1, R=2, stack_e=False)
     g = _FakeGeom(h=256, ew=4, ir=128)
 
@@ -126,6 +156,60 @@ def test_pack_expert_views_layer_rejects_bad_ew_or_non_contiguous():
     with pytest.raises(MegakernelLayoutError, match="EW=4"):
         pack_expert_views_layer(wrong_ew, g, ex, tk_e13=128, tk_e2=128)
 
+    # Unflipped contiguous weights `(EW, 2*IR, H)` / `(EW, H, IR)` have the same numel
+    # as flipped weights and must be rejected (use H != 2*IR so shapes differ).
+    g_rect = _FakeGeom(h=256, ew=4, ir=64)
+    unflipped_w13 = _make_experts(ew=4, h=256, ir=64)
+    unflipped_w13.w13_weight = unflipped_w13.w13_weight.transpose(1, 2).contiguous()
+    with pytest.raises(MegakernelLayoutError, match="w13_weight.shape"):
+        pack_expert_views_layer(
+            SimpleNamespace(experts=unflipped_w13), g_rect, ex, tk_e13=128, tk_e2=64
+        )
+
+    unflipped_w2 = _make_experts(ew=4, h=256, ir=128)
+    unflipped_w2.w2_weight = unflipped_w2.w2_weight.transpose(1, 2).contiguous()
+    with pytest.raises(MegakernelLayoutError, match="w2_weight.shape"):
+        pack_expert_views_layer(
+            SimpleNamespace(experts=unflipped_w2), g, ex, tk_e13=128, tk_e2=128
+        )
+
     non_contig = SimpleNamespace(experts=_make_experts(ew=4, contiguous=False))
     with pytest.raises(MegakernelLayoutError, match="must be contiguous"):
         pack_expert_views_layer(non_contig, g, ex, tk_e13=128, tk_e2=128)
+
+    ex_stacked = ExecSpec(B=4, T=1, R=2, stack_e=True)
+    valid = SimpleNamespace(experts=_make_experts(ew=4, h=256, ir=128))
+    for bad_tk in (0, -16, 100):
+        with pytest.raises(MegakernelLayoutError, match="tk_e13"):
+            pack_expert_views_layer(valid, g, ex_stacked, tk_e13=bad_tk, tk_e2=128)
+        with pytest.raises(MegakernelLayoutError, match="tk_e2"):
+            pack_expert_views_layer(valid, g, ex_stacked, tk_e13=128, tk_e2=bad_tk)
+
+
+def test_pack_expert_views_layer_rejects_missing_or_non_per_channel_scales():
+    """Unquantized (missing scales) and block-quantized/transposed scales raise."""
+    ex = ExecSpec(B=4, T=1, R=2, stack_e=False)
+    g = _FakeGeom(h=256, ew=4, ir=128)
+
+    unquantized = SimpleNamespace(
+        w13_weight=torch.zeros((4, 256, 256), dtype=torch.bfloat16),
+        w2_weight=torch.zeros((4, 128, 256), dtype=torch.bfloat16),
+    )
+    with pytest.raises(MegakernelLayoutError, match="missing per-channel scale"):
+        pack_expert_views_layer(
+            SimpleNamespace(experts=unquantized), g, ex, tk_e13=128, tk_e2=128
+        )
+
+    block_quant = _make_experts(ew=4, h=256, ir=128)
+    block_quant.w13_weight_scale_inv = torch.ones((4, 2, 1, 256), dtype=torch.bfloat16)
+    with pytest.raises(MegakernelLayoutError, match="not per-channel"):
+        pack_expert_views_layer(
+            SimpleNamespace(experts=block_quant), g, ex, tk_e13=128, tk_e2=128
+        )
+
+    transposed_scale = _make_experts(ew=4, h=256, ir=128)
+    transposed_scale.w2_weight_scale_inv = torch.ones((256, 4), dtype=torch.bfloat16)
+    with pytest.raises(MegakernelLayoutError, match="not per-channel"):
+        pack_expert_views_layer(
+            SimpleNamespace(experts=transposed_scale), g, ex, tk_e13=128, tk_e2=128
+        )

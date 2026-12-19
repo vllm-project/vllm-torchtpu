@@ -28,18 +28,50 @@ def _need(cond: bool, msg: str) -> None:
         raise MegakernelLayoutError(msg)
 
 
+def _has_expert_weights(mod: Any) -> bool:
+    return hasattr(mod, "w13_weight") and hasattr(mod, "w2_weight")
+
+
 def get_routed_experts(mlp: Any) -> Any:
     """Return the routed-experts module holding `w13_weight` / `w2_weight`."""
     experts = getattr(mlp, "experts", None)
     if experts is not None:
-        routed = getattr(experts, "routed_experts", experts)
-        if hasattr(routed, "w13_weight"):
-            return routed
-    if hasattr(mlp, "w13_weight"):
-        return mlp
+        routed = getattr(experts, "routed_experts", None)
+        target = routed if routed is not None else experts
+    else:
+        target = mlp
+    if _has_expert_weights(target):
+        return target
     raise MegakernelLayoutError(
         f"cannot locate routed experts (w13_weight/w2_weight) on {type(mlp).__name__}"
     )
+
+
+def _extract_per_channel_scale(
+    experts: Any,
+    prefix: str,
+    ew: int,
+    out_dim: int,
+) -> torch.Tensor:
+    raw = getattr(experts, f"{prefix}_weight_scale_inv", None)
+    if raw is None:
+        raw = getattr(experts, f"{prefix}_weight_scale", None)
+    _need(
+        raw is not None,
+        f"experts missing per-channel scale "
+        f"({prefix}_weight_scale_inv / {prefix}_weight_scale)",
+    )
+    assert raw is not None
+    t = raw.data
+    _need(
+        t.ndim >= 2
+        and int(t.shape[0]) == ew
+        and int(t.shape[-1]) == out_dim
+        and int(t.numel()) == ew * out_dim,
+        f"experts {prefix} scale shape {tuple(t.shape)} is not per-channel "
+        f"(expected leading EW={ew}, trailing {out_dim}, numel={ew * out_dim})",
+    )
+    return t.float().reshape(ew, out_dim)
 
 
 def pack_expert_views_layer(
@@ -61,8 +93,13 @@ def pack_expert_views_layer(
     ew = g.EW(ex.R)
     ir = g.IR(ex.R)
     _need(
-        int(w13.shape[0]) == ew,
-        f"experts.w13_weight.shape[0]={w13.shape[0]} != EW={ew}",
+        tuple(w13.shape) == (ew, g.H, 2 * ir),
+        f"experts.w13_weight.shape={tuple(w13.shape)} != "
+        f"({ew}, {g.H}, {2 * ir}) (EW={ew})",
+    )
+    _need(
+        tuple(w2.shape) == (ew, ir, g.H),
+        f"experts.w2_weight.shape={tuple(w2.shape)} != ({ew}, {ir}, {g.H}) (EW={ew})",
     )
     _need(
         w13.is_contiguous() and w2.is_contiguous(),
@@ -73,6 +110,14 @@ def pack_expert_views_layer(
         e13_view = w13
         e2_view = w2
     else:
+        _need(
+            tk_e13 > 0 and g.H % tk_e13 == 0,
+            f"H={g.H} must be a positive multiple of tk_e13={tk_e13}",
+        )
+        _need(
+            tk_e2 > 0 and ir % tk_e2 == 0,
+            f"IR={ir} must be a positive multiple of tk_e2={tk_e2}",
+        )
         t13 = g.H // tk_e13
         t2 = ir // tk_e2
         e13_view = w13.view(ew, t13, tk_e13, 2 * ir)
@@ -82,15 +127,8 @@ def pack_expert_views_layer(
         "expert views must share storage with w13_weight / w2_weight",
     )
 
-    s13_raw = getattr(experts, "w13_weight_scale_inv", None)
-    if s13_raw is None:
-        s13_raw = experts.w13_weight_scale
-    s2_raw = getattr(experts, "w2_weight_scale_inv", None)
-    if s2_raw is None:
-        s2_raw = experts.w2_weight_scale
-
-    s13 = s13_raw.data.float().reshape(ew, 2 * ir)
-    s2 = s2_raw.data.float().reshape(ew, g.H)
+    s13 = _extract_per_channel_scale(experts, "w13", ew, 2 * ir)
+    s2 = _extract_per_channel_scale(experts, "w2", ew, g.H)
     es_cat = torch.cat([s13, s2], dim=-1).contiguous()
     es_mk = es_cat.unsqueeze(1).contiguous()
     return e13_view, e2_view, es_mk
