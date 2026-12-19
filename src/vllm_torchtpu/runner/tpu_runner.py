@@ -165,6 +165,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     retain_h2d_source,
     stage_block_table_uploads,
     stage_h2d_upload,
+    sync_stage_inc_flag,
     zeros_h2d_source,
 )
 from vllm_torchtpu.layers.core.sequence_layout import (
@@ -931,6 +932,7 @@ class TPUModelRunner(GPUModelRunner):
         # wrong scope and fails silently. See `_init_phased_profiling`.
         self._profiler_rank = profiler_rank
         self._profiler_world_size = profiler_world_size
+        sync_stage_inc_flag()
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         self._pcp_enabled = pcp_config.enabled
         self._mtp_enabled = pcp_config.speculative_method == "mtp"
