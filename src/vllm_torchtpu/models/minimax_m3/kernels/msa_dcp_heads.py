@@ -55,6 +55,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_fused4,
     msa_dcp_gather,
     msa_dcp_merge_rh,
+    msa_dcp_send_merge,
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
@@ -621,13 +622,27 @@ def _dcp_attend(
         scale_cache=scale_cache,
         interpret=interpret,
     )
+    num_kv_heads = candidates.shape[1] // (2 * topk)
+    send = (
+        not fold
+        and not merge_a2a
+        and scale_cache is not None
+        and msa_dcp_send_merge.applies(
+            q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
+        )
+    )
+    if send:
+        attend["dcp_send"] = (
+            msa_dcp_send_merge.spec(axis, dcp),
+            msa_dcp_send_merge.rotation(rank, q_all.shape[1], num_kv_heads, dcp),
+        )
     if cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
     ):
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
-        out, lse = msa_dcp.msa_attend_selected_dcp(
+        out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
     else:
@@ -637,8 +652,12 @@ def _dcp_attend(
             )
         else:
             cand_all = jax.lax.all_gather(candidates, axis, axis=0)
-        out, lse = msa_dcp.msa_attend_dcp(
+        out, lse, *sent = msa_dcp.msa_attend_dcp(
             q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
+        )
+    if send:
+        return msa_dcp_send_merge.finish(
+            out, lse, *sent, rank, num_kv_heads=num_kv_heads, interpret=interpret
         )
     return merge_partials(
         out,
