@@ -5252,6 +5252,34 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert source is seen["mask"]
 
 
+@pytest.mark.parametrize(
+    ("tokens", "want"),
+    [
+        ((0, 2), None),  # a decode chunk: no embeddings, no mask upload
+        ((6, 7), None),  # text after the embeddings
+        ((3, 7), (slice(1, 3), slice(3, 7))),
+        ((0, 7), (slice(0, 3), slice(0, 7))),
+        ((3, 5), (slice(1, 2), slice(3, 5))),  # an interior chunk
+    ],
+)
+def test_chunk_mm_inputs_skip_chunks_without_embeddings(tokens, want):
+    """A chunk gets the embeddings and mask of its own tokens, and none when
+    it has no embeddings."""
+    from vllm_torchtpu.runner.tpu_runner import _chunk_mm_inputs
+
+    mask = torch.tensor([False, False, True, False, True, True, False])
+    embeds = torch.arange(6.0).reshape(3, 2)
+    cumsum = np.concatenate([[0], np.cumsum(mask.numpy())])
+    got = _chunk_mm_inputs(embeds, mask, cumsum, *tokens)
+    if want is None:
+        assert got is None
+    else:
+        assert got is not None
+        (chunk_embeds,), chunk_mask = got
+        assert torch.equal(chunk_embeds, embeds[want[0]])
+        assert torch.equal(chunk_mask, mask[want[1]])
+
+
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
     spec = FullAttentionSpec(
