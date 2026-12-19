@@ -233,12 +233,15 @@ def _slice_binding_from_env(
     slice_world = int(env[SLICE_WORLD_SIZE_ENV])
     slice_local_world = int(env[SLICE_LOCAL_WORLD_SIZE_ENV])
 
-    expected_world = world_size * dp_size
+    expected_world = (
+        world_size
+        if parallel_config.distributed_executor_backend == "external_launcher"
+        else world_size * dp_size
+    )
     if slice_world != expected_world:
         raise ValueError(
             f"{SLICE_WORLD_SIZE_ENV}={slice_world} does not match "
-            f"world_size ({world_size}) x data_parallel_size ({dp_size}) "
-            f"= {expected_world}."
+            f"executor world size {expected_world}."
         )
     if not 0 <= slice_rank < slice_world:
         raise ValueError(
@@ -292,6 +295,49 @@ def get_tpu_worker_binding(
 
     rank = int(rank)
     local_rank = int(local_rank)
+    if parallel_config.distributed_executor_backend == "external_launcher":
+        # ExternalLauncher already supplies a DP-global rank and world.
+        dp_size = parallel_config.data_parallel_size
+        dp_rank = parallel_config.data_parallel_index or 0
+        executor_binding = _slice_binding_from_env(
+            env,
+            parallel_config=parallel_config,
+            rank=rank,
+            dp_rank=dp_rank,
+            dp_size=dp_size,
+            pcp_size=pcp_size,
+            local_rank_offset=local_rank_offset,
+        )
+        if executor_binding is not None:
+            if executor_binding.rank != rank:
+                raise ValueError(
+                    "External launcher slice rank differs from worker rank"
+                )
+            return executor_binding
+        local_world = int(
+            env.get("LOCAL_WORLD_SIZE") or world_size // parallel_config.nnodes
+        )
+        if (
+            not 0 <= rank < world_size
+            or not 0 < local_world <= world_size
+            or not 0 <= local_rank < local_world
+        ):
+            raise ValueError("External launcher rank is outside its worker world")
+        return TpuWorkerBinding(
+            rank=rank,
+            local_rank=local_rank_offset + local_rank,
+            world_size=world_size,
+            local_world_size=local_rank_offset + local_world,
+            init_rank=rank,
+            init_world_size=world_size,
+            init_local_rank=local_rank,
+            native_local_rank=local_rank,
+            dp_rank=dp_rank,
+            dp_size=dp_size,
+            local_rank_offset=local_rank_offset,
+            # Hand physical chip pinning to the external launcher.
+            chip=None,
+        )
     if dp_size > 1 and parallel_config.enable_expert_parallel:
         dp_rank = parallel_config.data_parallel_index
         assert dp_rank is not None, (

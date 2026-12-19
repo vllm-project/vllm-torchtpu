@@ -932,3 +932,41 @@ def test_a_rank_of_a_smaller_slice_binds_into_its_slices_world(
     assert (b.rank, b.world_size) == (slice_rank, slice_world)
     assert (b.init_rank, b.init_world_size) == (slice_rank, slice_world)
     assert (b.local_rank, b.local_world_size) == (local_rank, 4)
+
+
+def test_external_launcher_preserves_dp_global_rank_and_world():
+    """ExternalLauncher passes DP-global rank/world without re-multiplying."""
+    pc = _parallel_config(
+        world_size=8,
+        data_parallel_size=2,
+        data_parallel_index=1,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b = binding.get_tpu_worker_binding(
+        pc, rank=4, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b.rank == 4
+    assert b.local_rank == 4
+    assert b.world_size == 8
+    assert b.init_rank == 4
+    assert b.init_world_size == 8
+    assert b.dp_rank == 1
+    assert b.dp_size == 2
+    assert b.chip is None
+    assert not b.chip_inherited
+
+    # Explicit TPU_SLICE_* env vars matching the DP-global world are accepted.
+    b_slice = binding.get_tpu_worker_binding(
+        pc,
+        rank=4,
+        local_rank=4,
+        env={
+            "TPU_SLICE_RANK": "4",
+            "TPU_SLICE_LOCAL_RANK": "4",
+            "TPU_SLICE_WORLD_SIZE": "8",
+            "TPU_SLICE_LOCAL_WORLD_SIZE": "8",
+        },
+    )
+    assert b_slice.rank == 4
+    assert b_slice.world_size == 8
