@@ -30,7 +30,11 @@ Slot ``agentx_point``: the exact feature values of one served agentx point of
 the mixed 256K curve (TP8, EP, MTP K=3): c1, c4, c8, c16 and c32 (the served
 reference config: max_num_seqs 16, 32 at c32, megakernel on) and c48 (max_num_seqs
 32, megakernel off). The points differ in values no config field tells apart
-(c1-c16 share max_num_seqs), so each is a profile.
+(c1-c16 share max_num_seqs), so each is a profile. Departures: c1-c32 leave
+the Mamba tail fold off (`_NO_TAIL_FOLD`), since it breaks prefix-cache hits on
+vLLM 0.34 without the reference's scheduler patch; c32 also pins the microbatch
+overlap off (`_C32_NO_MICROBATCH`), which keeps the served decision: the fold
+was what kept it off there.
 """
 
 import dataclasses
@@ -551,13 +555,33 @@ _C48_ONLY: dict[str, Any] = {
 }
 
 
+# Served at c1-c32, off here: with the fold on (VLLM_TPU_MAMBA_TAIL_FOLD_UNIT
+# 256 under a 512-token Mamba block) every prefix-cache hit restored a GDN /
+# PLE state the step never wrote, at the fold unit and at the block alike: the
+# target answered '!!!...' (token 0) to any prompt that hit the cache, and
+# agentx c8 real acceptance fell to 1.01 (2.2 with the fold or prefix caching
+# off). c32 (main-KV DCP, fold at the block) fell to 1.02 as well. The served
+# reference ran the fold with its own vLLM 0.32 scheduler patch, which this
+# tier does not carry (mamba_tail_fold.py). TODO: turn it back on once the
+# fold's internal checkpoints restore what a miss computes on vLLM 0.34.
+_NO_TAIL_FOLD: dict[str, Any] = {"VLLM_TPU_MAMBA_TAIL_FOLD": False}
+
+# The served c32 point sets VLLM_TPU_SP_MICROBATCH_OVERLAP, but
+# sequence_parallel._decide_microbatch() turned it off under the fold. With the
+# fold off it would turn on, a path the served config never ran, so c32 keeps
+# the served decision (off).
+_C32_NO_MICROBATCH: dict[str, Any] = {"VLLM_TPU_SP_MICROBATCH_OVERLAP": False}
+
+
 VARIANTS: dict[str, dict[str, Variant]] = {
     "agentx_point": {
-        "c1": Variant({**_AGENTX, **_C1_C32, **_C1_ONLY}),
-        "c4": Variant({**_AGENTX, **_C1_C32, **_C4_ONLY}),
-        "c8": Variant({**_AGENTX, **_C1_C32, **_C8_ONLY}),
-        "c16": Variant({**_AGENTX, **_C1_C32, **_C16_ONLY}),
-        "c32": Variant({**_AGENTX, **_C1_C32, **_C32_ONLY}),
+        "c1": Variant({**_AGENTX, **_C1_C32, **_C1_ONLY, **_NO_TAIL_FOLD}),
+        "c4": Variant({**_AGENTX, **_C1_C32, **_C4_ONLY, **_NO_TAIL_FOLD}),
+        "c8": Variant({**_AGENTX, **_C1_C32, **_C8_ONLY, **_NO_TAIL_FOLD}),
+        "c16": Variant({**_AGENTX, **_C1_C32, **_C16_ONLY, **_NO_TAIL_FOLD}),
+        "c32": Variant(
+            {**_AGENTX, **_C1_C32, **_C32_ONLY, **_NO_TAIL_FOLD, **_C32_NO_MICROBATCH}
+        ),
         "c48": Variant({**_AGENTX, **_C48_ONLY}),
     },
 }

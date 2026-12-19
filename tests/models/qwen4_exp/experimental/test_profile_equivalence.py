@@ -11,8 +11,9 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Each agentx profile serves exactly what the served reference computed from
-that concurrency's environment (`served_reference`)."""
+"""Each agentx profile serves what the served reference computed from that
+concurrency's environment (`served_reference`), except the listed departures
+(`NOT_SERVED_AS_REFERENCE`)."""
 
 from types import SimpleNamespace as NS
 
@@ -46,6 +47,23 @@ def test_defaults_are_the_reference_with_nothing_set():
     assert {n: reference_value(n, {}) for n in DEFAULTS} == DEFAULTS
 
 
+# Deliberate departures from the served reference, per point (variants.py
+# says why): the Mamba tail fold corrupts prefix-cache hits on this tier at
+# c1-c32; c32 also sets the microbatch overlap off, as the fold made it serve.
+NOT_SERVED_AS_REFERENCE = {
+    point: {"VLLM_TPU_MAMBA_TAIL_FOLD": False}
+    for point in ("c1", "c4", "c8", "c16", "c32")
+}
+NOT_SERVED_AS_REFERENCE["c32"]["VLLM_TPU_SP_MICROBATCH_OVERLAP"] = False
+
+
+def test_departures_are_departures():
+    """Each listed departure differs from the reference at its point."""
+    for point, values in NOT_SERVED_AS_REFERENCE.items():
+        for name, value in values.items():
+            assert reference_value(name, SERVED_ENV[point], point) != value
+
+
 @pytest.mark.parametrize("point", sorted(SERVED_ENV, key=lambda c: int(c[1:])))
 def test_profile_serves_the_reference_values(point):
     offload = _CPU_OFFLOAD.get(point, True)
@@ -59,6 +77,7 @@ def test_profile_serves_the_reference_values(point):
     )
     env = SERVED_ENV[point]
     want = {name: reference_value(name, env, point) for name in PARSERS}
+    want.update(NOT_SERVED_AS_REFERENCE.get(point, {}))
     got = {name: plan.value(name) for name in PARSERS}
     diff = {n: (got[n], want[n]) for n in PARSERS if got[n] != want[n]}
     assert not diff, f"{point}: feature (plan, reference): {diff}"
@@ -139,3 +158,16 @@ def test_unread_features_are_listed():
     """Every plan feature has a reader, or is listed in AWAITING_READER; a
     listed feature that gains a reader leaves the list."""
     assert _unread_features() == set(AWAITING_READER)
+
+
+@pytest.mark.parametrize("point", sorted(SERVED_ENV, key=lambda c: int(c[1:])))
+def test_profile_keeps_the_served_microbatch_decision(point, monkeypatch):
+    """Every served point ran sequence-parallel attention unsplit: c32 set
+    VLLM_TPU_SP_MICROBATCH_OVERLAP, but the tail fold turned it off there."""
+    from vllm_torchtpu.models.qwen4_exp.experimental import sequence_parallel as sp
+
+    plan.bind(NS(additional_config={"model_plan": {"profile": f"agentx-{point}"}}))
+    # The served LIBTPU_INIT_ARGS offload the reduce-scatter to the SparseCore.
+    monkeypatch.setattr(sp, "sparse_core_collective_offload", lambda: (False, True))
+    monkeypatch.setattr(sp, "_microbatch_blocked", None)
+    assert sp._decide_microbatch() is False
