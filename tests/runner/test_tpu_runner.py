@@ -18,7 +18,7 @@ import inspect
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -1103,6 +1103,7 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     monkeypatch.setattr(
         tpu_runner.routed_experts, "hbm_reserve_bytes", lambda *_, **__: 0
     )
+    monkeypatch.setattr(tpu_runner.mm_encoder_rows, "hbm_reserve_bytes", lambda _: 0)
 
     def _reserves(drafter):
         runner = SimpleNamespace(
@@ -5460,30 +5461,75 @@ class TestLogitsAtDpVocabRows:
             )
 
 
-def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+def _step_embeds(rows, outputs):
+    """`rows` as a step's multimodal embeddings: the tensor (0 outputs), or two
+    row handles splitting them, built by `concat_embeds`, into one encoder
+    output or one each of two."""
+    from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows, concat_embeds
+
+    if not outputs:
+        return rows
+    n, pad = len(rows), torch.full_like(rows, -1.0)
+    # Each output with `rows` at its own offset.
+    sources = [(torch.cat([pad, rows]), n), (torch.cat([rows, pad]), 0)]
+    items = [
+        EncoderRows(sources[i % outputs][0], part + sources[i % outputs][1])
+        for i, part in enumerate(np.array_split(np.arange(n), 2))
+    ]
+    return concat_embeds(items, upload=lambda host: host)
+
+
+def _materialize(embeds):
+    """A step's embeddings as one tensor, gathered as the runner merges them."""
+    if isinstance(embeds, torch.Tensor):
+        return embeds
+    return embeds.gather(len(embeds), len(embeds), upload=lambda host: host)
+
+
+@pytest.mark.parametrize("outputs", [0, 1, 2])
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence(
+    monkeypatch, outputs
+):
     """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
     does not hold the host source of an async copy, so the padded host mask
-    stays registered until the next input-staging fence."""
+    stays registered until the next input-staging fence. Row handles reach
+    the real merge gathered at the token bucket, each output's index staged
+    for upload too."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+    from vllm_torchtpu.runner import mm_encoder_rows
+
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
     runner = object.__new__(TPUModelRunner)
     runner.supports_mm_inputs = True
+    runner.device = torch.device("cpu")
+    runner.max_num_tokens = 16
+    runner._registered_h2d_sources = set()
     runner._unfenced_h2d_sources = []
     seen = {}
 
     def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
         seen["mask"] = is_multimodal
-        return torch.zeros(input_ids.shape[0], 4)
+        embeds = torch.zeros(input_ids.shape[0], 4)
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
 
     runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
     mask = torch.tensor([False, True, True, False, False])
     input_ids = torch.zeros(8, dtype=torch.int32)
-    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+    rows = torch.arange(1.0, 9.0).reshape(2, 4)
+    _, got = runner._get_model_inputs(input_ids, ([_step_embeds(rows, outputs)], mask))
 
     assert seen["mask"].device.type == "cpu"
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
-    [(source, _)] = runner._unfenced_h2d_sources
-    assert source is seen["mask"]
+    assert torch.equal(got[1:3], rows)
+    assert not got[[0, *range(3, 8)]].any()
+    # Each output's row index, then the mask.
+    sources = [source for source, _ in runner._unfenced_h2d_sources]
+    assert len(sources) == outputs + 1 and sources[-1] is seen["mask"]
 
 
+@pytest.mark.parametrize("outputs", [0, 1, 2])
 @pytest.mark.parametrize(
     ("tokens", "want"),
     [
@@ -5494,22 +5540,85 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
         ((3, 5), (slice(1, 2), slice(3, 5))),  # an interior chunk
     ],
 )
-def test_chunk_mm_inputs_skip_chunks_without_embeddings(tokens, want):
+def test_chunk_mm_inputs_skip_chunks_without_embeddings(
+    monkeypatch, tokens, want, outputs
+):
     """A chunk gets the embeddings and mask of its own tokens, and none when
-    it has no embeddings."""
+    it has no embeddings; row handles slice on the host."""
+    from vllm_torchtpu.runner import mm_encoder_rows
     from vllm_torchtpu.runner.tpu_runner import _chunk_mm_inputs
 
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
     mask = torch.tensor([False, False, True, False, True, True, False])
     embeds = torch.arange(6.0).reshape(3, 2)
     cumsum = np.concatenate([[0], np.cumsum(mask.numpy())])
-    got = _chunk_mm_inputs(embeds, mask, cumsum, *tokens)
+    got = _chunk_mm_inputs(_step_embeds(embeds, outputs), mask, cumsum, *tokens)
     if want is None:
         assert got is None
     else:
         assert got is not None
         (chunk_embeds,), chunk_mask = got
-        assert torch.equal(chunk_embeds, embeds[want[0]])
+        assert torch.equal(_materialize(chunk_embeds), embeds[want[0]])
         assert torch.equal(chunk_mask, mask[want[1]])
+
+
+@pytest.mark.parametrize("row_handles", [True, False])
+def test_row_handle_warmup_merges_fit_each_token_bucket(monkeypatch, row_handles):
+    """Warm-up copies items into each smaller output size and merges row
+    handles through the real merge at every encoder budget and token bucket,
+    two outputs only where two placeholders fit, and only where the encoder
+    keeps row handles; each merge ends with the model's warm-up hook."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+    from vllm_torchtpu.runner import mm_encoder_manager, mm_encoder_rows
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    manager = object.__new__(MMEncoderManager)
+    manager.row_handles = row_handles
+    manager.output_rows = {4: 4, 8: 8}
+    manager.upload = lambda host: host
+    manager.config = SimpleNamespace(out_hidden_size=2)
+    manager.dtype = torch.float32
+    merges, gathered = [], []
+    gather = mm_encoder_rows.EncoderEmbeds.gather
+
+    def record_gather(self, *args, **kwargs):
+        gathered.append([part.source.shape[0] for part in self.parts])
+        return gather(self, *args, **kwargs)
+
+    monkeypatch.setattr(mm_encoder_rows.EncoderEmbeds, "gather", record_gather)
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        merges.append((input_ids.shape[0], int(is_multimodal.sum())))
+        embeds = torch.ones(input_ids.shape[0], 2)
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
+
+    runner = object.__new__(TPUModelRunner)
+    runner.encoder_cudagraph_manager = manager
+    finish = Mock()
+    runner.model = SimpleNamespace(
+        embed_input_ids=embed_input_ids, finish_warmup_merge=finish
+    )
+    runner.supports_mm_inputs = True
+    runner.num_tokens_paddings = [1, 8, 16]
+    runner.max_num_tokens = 16
+    runner.device = torch.device("cpu")
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner._wait_input_staging_fence = runner._record_input_staging_fence = Mock()
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
+    copies = Mock()  # `own_rows` flushes each copy alone.
+    monkeypatch.setattr(mm_encoder_manager, "synchronize_tensors", copies)
+    mm_encoder_rows.precompile(runner)
+    per_output = [(1, 1), (8, 1), (16, 1), (8, 2)]
+    assert merges == (per_output * 2 + [(16, 2)] if row_handles else [])
+    # The output rows each merge reads: every budget's own, then the smallest.
+    sources = [[4]] * 3 + [[4, 4]] + [[8]] * 3 + [[8, 8]] + [[4, 4]]
+    assert gathered == (sources if row_handles else [])
+    assert [args for args, _ in finish.call_args_list] == [(n,) for n, _ in merges]
+    shapes = {args[0][0].shape for args, _ in copies.call_args_list}
+    assert shapes == ({(4, 2)} if row_handles else set())
 
 
 @pytest.mark.parametrize("fatal", [False, True])
