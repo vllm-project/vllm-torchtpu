@@ -565,9 +565,11 @@ async def _handle_completions(api: str, request: Request):
         # vLLM sends a request carrying X-data-parallel-rank to that DP rank of
         # the engine. Passed to both hops, so that a client can hold a request
         # to one prefill replica and one decode replica.
-        forwarded = {}
-        if (dp_rank := request.headers.get("X-data-parallel-rank")) is not None:
-            forwarded["X-data-parallel-rank"] = dp_rank
+        forwarded = {
+            name: request.headers[name]
+            for name in ("X-data-parallel-rank", "traceparent", "tracestate")
+            if name in request.headers
+        }
         print(
             f"PERF PROXY req_received req_id={request_id} ts={time.time():.6f}",
             flush=True,

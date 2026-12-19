@@ -12,9 +12,12 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import asyncio
 import importlib.util
 import json
 from pathlib import Path
+
+import httpx
 
 
 def _load_toy_proxy_server():
@@ -105,3 +108,57 @@ def test_replace_prompt_with_rendered_token_ids_rejects_bad_response() -> None:
         assert "token_ids" in str(exc)
     else:
         raise AssertionError("malformed render response should fail")
+
+
+def test_trace_context_reaches_prefill_and_decode(monkeypatch):
+    app = _toy_proxy_server.app
+    traceparent = "00-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-bbbbbbbbbbbbbbbb-01"
+    observed = []
+
+    def upstream(req):
+        observed.append((req.url.host, req.headers))
+        return httpx.Response(200, json={})
+
+    async def send():
+        async with (
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream), base_url="http://prefill"
+            ) as prefill,
+            httpx.AsyncClient(
+                transport=httpx.MockTransport(upstream), base_url="http://decode"
+            ) as decode,
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://proxy"
+            ) as client,
+        ):
+            for name, value in (
+                ("prefill_iterator", iter([0])),
+                ("prefill_clients", [{"client": prefill}]),
+                ("decode_clients", [{"client": decode}]),
+                (
+                    "decode_router",
+                    _toy_proxy_server._DecodeRouter(1, "round_robin", 60),
+                ),
+            ):
+                monkeypatch.setattr(app.state, name, value, raising=False)
+            response = await client.post(
+                "/v1/completions",
+                json={"prompt": "hello"},
+                headers={
+                    "traceparent": traceparent,
+                    "tracestate": "test=one",
+                    "X-data-parallel-rank": "0",
+                    "baggage": "private=1",
+                    "Authorization": "Bearer client-token",
+                },
+            )
+            response.raise_for_status()
+
+    asyncio.run(send())
+    assert [host for host, _ in observed] == ["prefill", "decode"]
+    for _, headers in observed:
+        assert headers["traceparent"] == traceparent
+        assert headers["tracestate"] == "test=one"
+        assert headers["X-data-parallel-rank"] == "0"
+        assert "baggage" not in headers
+        assert headers["Authorization"] != "Bearer client-token"
