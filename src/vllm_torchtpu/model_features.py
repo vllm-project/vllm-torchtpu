@@ -58,6 +58,12 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # API server: prime the first-token detokenizer with a short prompt suffix.
+    # Off by default: checked against one tokenizer family only.
+    # TODO(https://github.com/vllm-project/vllm/issues/71728): remove at vLLM >= 0.35.0.
+    # Graph-neutral: only the API server reads it (detok_prime_suffix.py).
+    detok_prime_suffix: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
