@@ -188,6 +188,34 @@ def resolve_greedy_head_owner(
     return owner
 
 
+def draft_greedy_head_owner(
+    draft_model: torch.nn.Module,
+) -> tuple[torch.nn.Module | None, str | None]:
+    """``(owner, None)`` when a draft model's greedy tokens can come from the
+    per-shard pairs (``greedy_tokens`` in
+    ``layers/adapter/sample/distributed_sampling.py``), or ``(None, reason)``.
+
+    Expert-parallel data parallelism does not refuse it: an idle engine runs
+    each draft step's LM head through the same call
+    (``Eagle3Proposer.run_dp_dummy_draft``). The head must hold exactly the
+    logits' vocabulary, as the pairs mask only the padding that ends a shard;
+    the check reads global sizes, so every rank gives the same answer.
+    """
+    owner, reason = _ineligible_reason(
+        draft_model, dp_lockstep=False, speculative=False
+    )
+    if owner is None:
+        return None, reason
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    vocab = cast(LogitsProcessor, owner.logits_processor).org_vocab_size
+    if head.num_embeddings != head.org_vocab_size or vocab != head.org_vocab_size:
+        return None, (
+            f"lm_head has {head.num_embeddings} rows over a {head.org_vocab_size}-"
+            f"token vocabulary, and the logits keep {vocab} tokens"
+        )
+    return owner, None
+
+
 def head_tp_and_shard_vocab(owner: torch.nn.Module) -> tuple[int, int]:
     """Returns ``(tp_size, shard_vocab)`` from ``owner.lm_head``."""
     head = cast("VocabParallelEmbedding", owner.lm_head)

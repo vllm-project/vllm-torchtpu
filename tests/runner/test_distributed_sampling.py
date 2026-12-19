@@ -31,6 +31,7 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
@@ -1281,6 +1282,7 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
     for fn, args in (
         (distributed_sampling_ops.sample_topk_topp, (h, temps, top_k, top_p, u_tktp)),
         (distributed_sampling_ops.sample_pure_temp, (h, temps, u_temp)),
+        (distributed_sampling_ops.greedy_tokens, (h,)),
     ):
         codes: list[str] = []
         for r in range(tp_size):
@@ -1295,3 +1297,117 @@ def test_spmd_compile_graph_symmetry_across_tp_ranks(monkeypatch, tp_size):
         assert len(codes) == tp_size
         for r in range(1, tp_size):
             assert codes[r] == codes[0]
+
+
+@pytest.mark.parametrize("tp_size", [1, 2, 4, 8])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("case", ["random", "ties", "nan", "negative_inf"])
+@pytest.mark.parametrize(("vocab", "min_shard_rows"), [(1001, 1), (300, 128)])
+def test_greedy_tokens_match_full_vocab_argmax(
+    monkeypatch, tp_size, dtype, case, vocab, min_shard_rows
+):
+    """Every rank's ``greedy_tokens`` is the argmax over the vocabulary of the
+    gathered logits: ties within and across shards go to the lowest id, and
+    the padding that ends the vocabulary (rows of 1e4 in ``_shards``, above
+    every real logit) never wins, nor does a shard of padding only (vocab 300
+    at TP >= 4)."""
+    torch.manual_seed(19)
+    hidden, rows = 16, 9
+    h = torch.randn(rows, hidden).to(dtype)
+    weight = torch.randn(vocab, hidden).to(dtype)
+    if case == "ties":
+        # Integer logits, exact in bf16; the four rows of 3s tie at 48.
+        h = torch.ones(rows, hidden, dtype=dtype)
+        weight = torch.randint(-2, 3, (vocab, hidden)).to(dtype)
+        weight[[3, vocab // 2, vocab - 7, vocab - 1]] = 3.0
+    elif case == "nan":
+        weight[[17, vocab - 30]] = float("nan")
+    elif case == "negative_inf":
+        h = torch.ones(rows, hidden, dtype=dtype)
+        weight.fill_(-float("inf"))
+    owners = [
+        _Owner(shard, vocab)
+        for shard in _shards(weight, tp_size, min_shard_rows=min_shard_rows)
+    ]
+    gathered_logits = torch.cat(
+        [o.logits_processor(o.lm_head, h, None, skip_gather=True) for o in owners],
+        dim=-1,
+    )
+    expected = gathered_logits[:, :vocab].argmax(dim=-1, keepdim=True)
+    if case == "ties":
+        assert expected.eq(3).all()
+
+    outputs = _run_across_ranks(
+        lambda rank: distributed_sampling_ops.greedy_tokens(owners[rank], h),
+        tp_size,
+        monkeypatch,
+    )
+    assert len(outputs) == tp_size
+    for out in outputs:
+        assert out.dtype == torch.int64
+        assert torch.equal(out, expected)
+
+
+def test_draft_greedy_head_owner_admits_tp_heads_over_the_logits_vocab():
+    """A draft's head takes the pairs with no EP-DP lockstep refusal, and only
+    when its rows are exactly the vocabulary its logits keep."""
+    vocab = 300
+
+    def owner(rows=vocab, logits_vocab=vocab, tp_size=2, **head_attrs):
+        head = _shards(torch.zeros(vocab, 8), tp_size, min_shard_rows=1)[0]
+        head.num_embeddings, head.org_vocab_size = rows, vocab
+        for name, value in head_attrs.items():
+            setattr(head, name, value)
+        return _Owner(head, logits_vocab)
+
+    admitted = owner()
+    assert distributed_sampling.draft_greedy_head_owner(admitted) == (admitted, None)
+    for refused, expected_substr in (
+        (owner(rows=vocab + 64), "364 rows over a 300-token vocabulary"),
+        (owner(logits_vocab=vocab - 1), "logits keep 299 tokens"),
+        (owner(tp_size=1), "tp_size <= 1"),
+        (owner(**{dp_vocab_parallel.DP_VOCAB_ATTR: True}), "TPU_DP_VOCAB_PARALLEL"),
+        (owner(parallel_group=object()), "TPU_DP_VOCAB_PARALLEL"),
+    ):
+        got, reason = distributed_sampling.draft_greedy_head_owner(refused)
+        assert got is None
+        assert reason is not None and expected_substr in reason, reason
+
+
+def _shard_pair(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
+    return distributed_sampling_ops._prepare_shard_logits(owner, hidden_states)[2]
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("tp_size", [2, 4])
+def test_greedy_tokens_on_tpu_keep_the_bf16_logits(monkeypatch, device, tp_size):
+    """Compiled on TPU, each rank's pair comes from its bf16 logits, as the
+    gathered logits do: a token whose logit rounds onto a lower id's (48 +
+    1/16 -> 48) loses to it, exact ties go to the lowest id, and the padding
+    that ends the last shard never wins. Ranks run one after another on one
+    device; the gather hands each the others' compiled pairs."""
+    torch._dynamo.reset()
+    vocab, hidden, rows = 1001, 16, 8
+    h = torch.ones(rows, hidden, dtype=torch.bfloat16)
+    weight = torch.randint(-2, 3, (vocab, hidden)).to(torch.bfloat16)
+    weight[[3, vocab // 2, vocab - 1]] = 3.0
+    weight[vocab - 7] = 3.0
+    weight[vocab - 7, 0] = 3.0625  # 48.0625 in fp32, 48 in bf16
+    owners = []
+    for shard in _shards(weight, tp_size, min_shard_rows=1):
+        shard.weight = shard.weight.to(device)
+        owners.append(_Owner(shard, vocab).to(device))
+    h = h.to(device)
+    pairs = [tpu_compile(_shard_pair)(owner, h) for owner in owners]
+    for rank in range(tp_size):
+
+        def gather(t, dim=-1, rank=rank):
+            return torch.cat(
+                [t if r == rank else pairs[r] for r in range(tp_size)], dim=dim
+            )
+
+        monkeypatch.setattr(
+            distributed_sampling_ops, "tensor_model_parallel_all_gather", gather
+        )
+        out = tpu_compile(distributed_sampling_ops.greedy_tokens)(owners[rank], h)
+        assert out.cpu().view(-1).tolist() == [3] * rows, rank
