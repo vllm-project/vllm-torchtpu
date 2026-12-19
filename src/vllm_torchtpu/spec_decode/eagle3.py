@@ -37,6 +37,7 @@ from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
+    stage_h2d_upload,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -723,9 +724,9 @@ class Eagle3Proposer:
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
         qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        request_distribution = torch.tensor(
-            [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
+        query_start_loc = stage_h2d_upload(runner, torch.from_numpy(qsl_np))
+        request_distribution = stage_h2d_upload(
+            runner, torch.tensor([chunk.num_reqs] * 3, dtype=torch.int32)
         )
         return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
 
@@ -1547,7 +1548,7 @@ class Eagle3Proposer:
                     req_state.num_computed_tokens
                     + scheduler_output.num_scheduled_tokens[req_id]
                 )
-        return torch.from_numpy(overrides[rows]).to(runner.device)
+        return stage_h2d_upload(runner, torch.from_numpy(overrides[rows]))
 
     def _prepare_draft_inputs(
         self,
@@ -1659,7 +1660,7 @@ class Eagle3Proposer:
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
                 ]
-                num_draft_dev = torch.from_numpy(num_draft_np).to(runner.device)
+                num_draft_dev = stage_h2d_upload(runner, torch.from_numpy(num_draft_np))
             accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
             num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
             # qsl_end already lives on-device in the chunk's attn context (the
@@ -1688,7 +1689,9 @@ class Eagle3Proposer:
                 # token (after its partial-prefill override, so the duplicate
                 # scatter writes the same value), and report no rejections.
                 # num_reqs enters as a value, not a shape.
-                n_dev = torch.tensor(num_reqs, dtype=torch.int64, device=runner.device)
+                n_dev = stage_h2d_upload(
+                    runner, torch.tensor(num_reqs, dtype=torch.int64)
+                )
                 valid = torch.arange(width, device=runner.device) < n_dev
                 last = (n_dev - 1).view(1)
                 last_token_indices = torch.where(
@@ -1709,11 +1712,11 @@ class Eagle3Proposer:
             # Gathered from the whole device_seed, not the chunk's slice of
             # it, so no op has the chunk's request count as a shape.
             rows = np.minimum(np.arange(p), num_reqs - 1)
-            last_token_indices = torch.from_numpy(last_token_indices_np[rows]).to(
-                runner.device
+            last_token_indices = stage_h2d_upload(
+                runner, torch.from_numpy(last_token_indices_np[rows])
             )
             seed = device_seed.index_select(
-                0, torch.from_numpy(start + rows).to(runner.device)
+                0, stage_h2d_upload(runner, torch.from_numpy(start + rows))
             ).to(torch.int32)
             overrides = self._seed_overrides(
                 scheduler_output, req_ids, start, rows, discard_set
@@ -1868,7 +1871,7 @@ class Eagle3Proposer:
             padded_rej = np.zeros(kernel_num_reqs, dtype=np.int32)
             if num_rejected_np is not None:
                 padded_rej[:num_reqs] = num_rejected_np
-            num_rejected_dev = torch.from_numpy(padded_rej).to(runner.device)
+            num_rejected_dev = stage_h2d_upload(runner, torch.from_numpy(padded_rej))
         seq_lens = seq_lens - num_rejected_dev
         # Pure decode distribution; matches precompile loop-step shape.
         if loop_request_distribution is not None:
@@ -2432,11 +2435,13 @@ class Eagle3Proposer:
             start_index=0,
             use_max_model_len=True,
             seq_lens=torch.ones(num_reqs, dtype=torch.int32, device=runner.device),
-            query_start_loc=torch.from_numpy(qsl_np).to(runner.device),
-            request_distribution=torch.tensor(
-                [actual_num_reqs, actual_num_reqs, actual_num_reqs],
-                dtype=torch.int32,
-                device=runner.device,
+            query_start_loc=stage_h2d_upload(runner, torch.from_numpy(qsl_np)),
+            request_distribution=stage_h2d_upload(
+                runner,
+                torch.tensor(
+                    [actual_num_reqs, actual_num_reqs, actual_num_reqs],
+                    dtype=torch.int32,
+                ),
             ),
             # Fixed positions => the attn-metadata build takes the dummy-safe
             # zeroed-block-table branch (attention_metadata.py) instead of
@@ -2502,11 +2507,14 @@ class Eagle3Proposer:
                 (p, draft_hidden), dtype=dtype, device=runner.device
             ),
             # Loop-step metadata mirrors propose()'s per-chunk loop tensors.
-            loop_query_start_loc=torch.from_numpy(
-                np.minimum(np.arange(num_reqs + 1, dtype=np.int32), loop_num_reqs)
-            ).to(runner.device),
-            loop_request_distribution=torch.tensor(
-                [loop_num_reqs] * 3, dtype=torch.int32, device=runner.device
+            loop_query_start_loc=stage_h2d_upload(
+                runner,
+                torch.from_numpy(
+                    np.minimum(np.arange(num_reqs + 1, dtype=np.int32), loop_num_reqs)
+                ),
+            ),
+            loop_request_distribution=stage_h2d_upload(
+                runner, torch.tensor([loop_num_reqs] * 3, dtype=torch.int32)
             ),
             combine_aux=combine_aux,
             combine_plain=combine_plain,

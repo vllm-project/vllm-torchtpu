@@ -43,6 +43,7 @@ from vllm_torchtpu.layers.adapter.draft_dcp_attention import (
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
+    stage_h2d_upload,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -1042,8 +1043,10 @@ class DFlashProposer:
                 f"its query block size {block_size}"
             )
 
-        input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(runner.device)
-        positions = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+        input_ids = stage_h2d_upload(
+            runner, torch.zeros((num_tokens), dtype=torch.int32)
+        )
+        positions = stage_h2d_upload(runner, torch.zeros(num_tokens, dtype=torch.int32))
 
         # Map actual request count based on block allocations; the guard
         # above makes this >= 1.
@@ -1051,18 +1054,23 @@ class DFlashProposer:
 
         num_tokens_per_req = num_tokens // actual_num_reqs
         query_lens = [num_tokens_per_req] * actual_num_reqs
-        query_start_loc = torch.cumsum(
-            torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
-        ).to(runner.device)
+        query_start_loc = stage_h2d_upload(
+            runner,
+            torch.cumsum(
+                torch.tensor([0] + query_lens, dtype=torch.int32),
+                dim=0,
+                dtype=torch.int32,
+            ),
+        )
 
         seq_lens = (
-            torch.ones((actual_num_reqs,), dtype=torch.int32).to(runner.device)
+            stage_h2d_upload(runner, torch.ones((actual_num_reqs,), dtype=torch.int32))
             * num_tokens_per_req
         )
 
-        request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32
-        ).to(runner.device)
+        request_distribution = stage_h2d_upload(
+            runner, torch.tensor([0, 0, actual_num_reqs], dtype=torch.int32)
+        )
 
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,
