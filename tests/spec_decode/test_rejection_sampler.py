@@ -1211,3 +1211,234 @@ def test_rejection_sampler_greedy_path_ignores_draft_probs(device):
     assert torch.equal(output, expected)
     log.warning_once.assert_called_once()
     assert "ignored" in log.warning_once.call_args.args[0]
+
+
+def _block_sampler(device) -> RejectionSampler:
+    return RejectionSampler(SimpleNamespace(rejection_sample_method="block"), device)
+
+
+def test_block_rejection_default_off_and_rescue(device):
+    """A high-ratio later token (p/q = 2) rescues an earlier low-ratio token
+    (p/q = 0.5) when rejection_sample_method='block'."""
+    std_sampler = RejectionSampler(
+        SimpleNamespace(rejection_sample_method="standard"), device
+    )
+    assert RejectionSampler().block_verify_mode is False
+    assert std_sampler.block_verify_mode is False
+
+    blk_sampler = _block_sampler(device)
+    assert blk_sampler.block_verify_mode is True
+
+    # Slot 0: draft=0, p(0)=0.2, q(0)=0.4 -> r_0=0.5, c_1=0.5.
+    # Slot 1: draft=1, p(1)=0.6, q(1)=0.3 -> r_1=2.0, c_2=min(1, 0.5*2.0)=1.0.
+    p = torch.tensor([[0.2, 0.5, 0.3], [0.2, 0.6, 0.2]], device=device)
+    q = torch.tensor([[0.4, 0.3, 0.3], [0.4, 0.3, 0.3]], device=device)
+    kwargs = dict(
+        draft_token_ids=torch.tensor([0, 1], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+        target_logits=torch.log(p),
+        bonus_token_ids=torch.tensor([2], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        max_draft_tokens=2,
+        temperatures=torch.ones((2, 1), dtype=torch.float32, device=device),
+        top_k=torch.zeros((2, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((2, 1), dtype=torch.float32, device=device),
+        accept_u=torch.tensor([0.9, 0.9], dtype=torch.float32, device=device),
+        recover_u=torch.full((2, 3), 0.5, dtype=torch.float32, device=device),
+        do_sampling=True,
+        draft_probs=q,
+    )
+    # Standard rejects slot 0 (0.9 >= 0.5); residual max(0, p_0 - q_0) = [0, 0.2, 0].
+    assert std_sampler(**kwargs).tolist() == [[1, -1, -1]]
+    # Block accepts both slots (0.9 < c_2 = 1.0) and emits the bonus token.
+    assert blk_sampler(**kwargs).tolist() == [[0, 1, 2]]
+    # Without draft_probs, block_verify_mode falls back to standard one-hot path.
+    no_q = {**kwargs, "draft_probs": None}
+    assert torch.equal(blk_sampler(**no_q), std_sampler(**no_q))
+
+
+def test_block_rejection_backward_stop_and_residual(device):
+    """When the full block is rejected, step j=1 stops with prob
+    a_1 = m_1 / ((1 - c_1) + m_1) and resamples from max(0, c_1 * p_1 - q_1)."""
+    sampler = _block_sampler(device)
+
+    # Slot 0: draft=0, p(0)=0.25, q(0)=0.5 -> c_1=0.5; residual_0=[0, 0, 0.25].
+    # Slot 1: draft=0, p=[0.1, 0.8, 0.1], q=[0.5, 0.1, 0.4] -> c_2=0.1.
+    #   c_1 * p_1 - q_1 = [-0.45, +0.30, -0.35] -> m_1=0.30, d_1=0.5+0.3=0.8,
+    #   a_1 = 0.30 / 0.80 = 0.375; unique positive residual token is 1.
+    p = torch.tensor([[0.25, 0.25, 0.5], [0.1, 0.8, 0.1]], device=device)
+    q = torch.tensor([[0.5, 0.25, 0.25], [0.5, 0.1, 0.4]], device=device)
+    base = dict(
+        draft_token_ids=torch.tensor([0, 0], dtype=torch.int32, device=device),
+        num_draft_tokens=torch.tensor([2], dtype=torch.int32, device=device),
+        target_logits=torch.log(p),
+        bonus_token_ids=torch.tensor([9], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0], dtype=torch.int64, device=device),
+        group_indices=torch.tensor([0, 1], dtype=torch.int64, device=device),
+        max_draft_tokens=2,
+        temperatures=torch.ones((2, 1), dtype=torch.float32, device=device),
+        top_k=torch.zeros((2, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((2, 1), dtype=torch.float32, device=device),
+        recover_u=torch.full((2, 3), 0.5, dtype=torch.float32, device=device),
+        do_sampling=True,
+        draft_probs=q,
+    )
+    # u_1=0.5 >= c_2=0.1 rejects full block; u_0=0.3 < a_1=0.375 stops at j=1.
+    out_stop1 = sampler(**base, accept_u=torch.tensor([0.3, 0.5], device=device))
+    assert out_stop1.tolist() == [[0, 1, -1]]
+    # u_0=0.4 >= a_1=0.375 falls through to j=0 and recovers token 2.
+    out_stop0 = sampler(**base, accept_u=torch.tensor([0.4, 0.5], device=device))
+    assert out_stop0.tolist() == [[2, -1, -1]]
+
+
+def test_block_rejection_mixed_ragged_greedy_zero_q_and_placeholder(device):
+    """Covers ragged lengths, zero-draft request, greedy row, q=0, padded
+    sentinel slot, and a mid-block placeholder (-1) with a_1 = c_1."""
+    sampler = _block_sampler(device)
+
+    # Req 0 (len 2, random): slot 0 valid c_1=0.4, slot 1 placeholder (-1).
+    #   With residual c_1 * p_1, a_1 = 0.4: u_0=0.5 must reject back to j=0
+    #   (whereas an unscaled p_1 residual would give a_1 = 1/1.6 = 0.625).
+    # Req 1 (len 0): gets bonus token 7 at position 0.
+    # Req 2 (len 2, greedy): slot 0 matches argmax 1, slot 1 misses argmax 2.
+    # Req 3 (len 1, random, q(draft)=0): rejects and recovers token 2.
+    # Trailing row 5 is a padded sentinel (segment_id=-1).
+    p = torch.tensor(
+        [
+            [0.2, 0.1, 0.7],  # req 0, slot 0 (draft 0, q=0.5 -> c_1=0.4)
+            [0.1, 0.8, 0.1],  # req 0, slot 1 (placeholder -1)
+            [0.1, 0.8, 0.1],  # req 2, slot 0 (greedy, draft 1)
+            [0.1, 0.1, 0.8],  # req 2, slot 1 (greedy, draft 0 -> recover 2)
+            [0.2, 0.2, 0.6],  # req 3, slot 0 (draft 0, q=0 -> reject, recover 2)
+            [0.3, 0.3, 0.4],  # padding sentinel
+        ],
+        device=device,
+    )
+    q = torch.tensor(
+        [
+            [0.5, 0.1, 0.4],
+            [0.0, 1.0, 0.0],
+            [0.9, 0.05, 0.05],
+            [0.9, 0.05, 0.05],
+            [0.0, 0.8, 0.2],
+            [0.3, 0.3, 0.4],
+        ],
+        device=device,
+    )
+    out = sampler(
+        draft_token_ids=torch.tensor(
+            [0, -1, 1, 0, 0, 0], dtype=torch.int32, device=device
+        ),
+        num_draft_tokens=torch.tensor([2, 0, 2, 1], dtype=torch.int32, device=device),
+        target_logits=torch.log(p),
+        bonus_token_ids=torch.tensor([6, 7, 8, 9], dtype=torch.int32, device=device),
+        segment_ids=torch.tensor([0, 0, 2, 2, 3, -1], dtype=torch.int64, device=device),
+        group_indices=torch.tensor(
+            [0, 1, 0, 1, 0, 0], dtype=torch.int64, device=device
+        ),
+        max_draft_tokens=2,
+        temperatures=torch.tensor(
+            [[1.0], [1.0], [0.0], [0.0], [1.0], [1.0]], device=device
+        ),
+        top_k=torch.zeros((6, 1), dtype=torch.int32, device=device),
+        top_p=torch.ones((6, 1), dtype=torch.float32, device=device),
+        accept_u=torch.tensor([0.5, 0.0, 0.99, 0.0, 0.0, 0.0], device=device),
+        recover_u=torch.full((6, 3), 0.5, dtype=torch.float32, device=device),
+        do_sampling=True,
+        draft_probs=q,
+    )
+    assert out.tolist() == [
+        [2, -1, -1],
+        [7, -1, -1],
+        [1, 2, -1],
+        [2, -1, -1],
+    ]
+
+
+def test_block_rejection_preserves_exact_joint_distribution_and_beats_standard(device):
+    """Empirical check (K=2, V=3, 20k trials) that block verification matches
+    the exact target joint distribution p(y0) * p(y1 | y0) (completing rejected
+    prefixes from p) and achieves strictly higher mean accepted draft count."""
+    rng = np.random.default_rng(1234)
+    p0 = np.array([0.2, 0.5, 0.3], dtype=np.float64)
+    q0 = np.array([0.5, 0.25, 0.25], dtype=np.float64)
+    p1 = np.array(
+        [[0.7, 0.2, 0.1], [0.1, 0.6, 0.3], [0.25, 0.25, 0.5]], dtype=np.float64
+    )
+    q1 = np.array(
+        [[0.25, 0.5, 0.25], [0.4, 0.3, 0.3], [0.5, 0.2, 0.3]], dtype=np.float64
+    )
+    chunk_size = 1_000
+    num_chunks = 20
+    n = chunk_size * num_chunks
+    x0 = rng.choice(3, size=n, p=q0)
+    x1 = np.array([rng.choice(3, p=q1[t]) for t in x0])
+    draft = np.stack([x0, x1], axis=1)
+    p_rows = np.stack([np.broadcast_to(p0, (n, 3)), p1[x0]], axis=1)
+    q_rows = np.stack([np.broadcast_to(q0, (n, 3)), q1[x0]], axis=1)
+    accept_u = rng.random((n, 2), dtype=np.float32)
+    recover_u = rng.random((n, 2, 3), dtype=np.float32)
+
+    # Run in fixed-size chunks so the [B, B*K] segment mask stays small (~8 MB)
+    # and compiles only once per sampler.
+    seg_t = torch.tensor(
+        np.repeat(np.arange(chunk_size, dtype=np.int64), 2), device=device
+    )
+    grp_t = torch.tensor(
+        np.tile(np.array([0, 1], dtype=np.int64), chunk_size), device=device
+    )
+    num_draft_t = torch.full((chunk_size,), 2, dtype=torch.int32, device=device)
+    bonus_t = torch.full((chunk_size,), 2, dtype=torch.int32, device=device)
+    temps_t = torch.ones((2 * chunk_size, 1), dtype=torch.float32, device=device)
+    top_k_t = torch.zeros((2 * chunk_size, 1), dtype=torch.int32, device=device)
+    top_p_t = torch.ones((2 * chunk_size, 1), dtype=torch.float32, device=device)
+
+    std_sampler = RejectionSampler(device=device)
+    blk_sampler = _block_sampler(device)
+
+    std_parts = []
+    blk_parts = []
+    for i in range(num_chunks):
+        sl = slice(i * chunk_size, (i + 1) * chunk_size)
+        kwargs = dict(
+            draft_token_ids=torch.tensor(
+                draft[sl].reshape(-1), dtype=torch.int32, device=device
+            ),
+            num_draft_tokens=num_draft_t,
+            target_logits=torch.tensor(
+                np.log(p_rows[sl].reshape(-1, 3)), dtype=torch.float32, device=device
+            ),
+            bonus_token_ids=bonus_t,
+            segment_ids=seg_t,
+            group_indices=grp_t,
+            max_draft_tokens=2,
+            temperatures=temps_t,
+            top_k=top_k_t,
+            top_p=top_p_t,
+            accept_u=torch.tensor(accept_u[sl].reshape(-1), device=device),
+            recover_u=torch.tensor(recover_u[sl].reshape(-1, 3), device=device),
+            do_sampling=True,
+            draft_probs=torch.tensor(
+                q_rows[sl].reshape(-1, 3), dtype=torch.float32, device=device
+            ),
+        )
+        std_parts.append(std_sampler(**kwargs).cpu().numpy())
+        blk_parts.append(blk_sampler(**kwargs).cpu().numpy())
+    std_out = np.concatenate(std_parts, axis=0)
+    blk_out = np.concatenate(blk_parts, axis=0)
+
+    # Complete rows that stopped at position 0 with y1 ~ p1[y0].
+    y0 = blk_out[:, 0]
+    y1 = blk_out[:, 1].copy()
+    stopped0 = y1 == PLACEHOLDER_TOKEN_ID
+    y1[stopped0] = np.array([rng.choice(3, p=p1[t]) for t in y0[stopped0]])
+    emp = np.zeros((3, 3), dtype=np.float64)
+    np.add.at(emp, (y0, y1), 1.0 / n)
+    exact = p0[:, None] * p1
+    tv = 0.5 * np.abs(emp - exact).sum()
+    assert tv < 0.02, f"joint TV={tv:.4f}, emp={emp}, exact={exact}"
+
+    std_acc = float((std_out != PLACEHOLDER_TOKEN_ID).sum(axis=1).mean()) - 1.0
+    blk_acc = float((blk_out != PLACEHOLDER_TOKEN_ID).sum(axis=1).mean()) - 1.0
+    assert blk_acc > std_acc + 0.05, f"blk_acc={blk_acc:.4f} vs std_acc={std_acc:.4f}"
