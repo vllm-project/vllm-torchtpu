@@ -855,6 +855,7 @@ def run_jax_gdn_attention_pooled_local(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    paired_heads: bool = False,
     two_slot_ckpts: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
@@ -897,6 +898,7 @@ def run_jax_gdn_attention_pooled_local(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        paired_heads=paired_heads,
         two_slot_ckpts=two_slot_ckpts,
     )
     return pool.reshape(pool_shape), output
@@ -932,6 +934,7 @@ def run_jax_gdn_attention_pooled(
     window_tile: bool = False,
     packed_tokens: bool = False,
     single_launch: bool = False,
+    paired_heads: bool = False,
     two_slot_ckpts: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
@@ -975,6 +978,8 @@ def run_jax_gdn_attention_pooled(
           (`fused_conv1d_gdn`).
         single_launch: Run the batched and per-sequence segments in one
           kernel (`fused_conv1d_gdn`).
+        paired_heads: Multiply two value heads per MXU dot in window_tile
+          (`fused_conv1d_gdn`).
         two_slot_ckpts: Two state blocks per request under speculative
           decoding (`fused_conv1d_gdn`); `ckpt_indices` then has four columns
           and `slot_read_offsets` holds read codes.
@@ -1056,6 +1061,7 @@ def run_jax_gdn_attention_pooled(
         window_tile=window_tile,
         packed_tokens=packed_tokens,
         single_launch=single_launch,
+        paired_heads=paired_heads,
         two_slot_ckpts=two_slot_ckpts,
     )
     mapped_fn = jax.shard_map(
