@@ -711,6 +711,7 @@ class AllReduceRing:
             return jnp.concatenate(
                 [s2_recv[slot, 0], s2_recv[slot, 1]], axis=-1
             ).astype(F32)
+
     def unfold(self, tot):
         """Unfold a folded all-reduce output `[PR, PC]` to `[B, H]` (no-op if `WAR`)."""
         cp = self.cp
