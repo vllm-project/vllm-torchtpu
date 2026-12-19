@@ -110,9 +110,9 @@ class GDNTunables:
     conv_stage: bool = False  # Stage fused-path conv taps through VMEM `sb`
     # Head-major recurrence (per-head state update; reassociates the sums)
     gdn_head_major: bool = False
-    # Vectorized conv_step and recurrence across GDN heads (VLLM_TPU_MK_GDN_VEC_REC)
+    # Vectorized conv_step and recurrence across GDN heads
     vec_rec: bool = False
-    # Skip pad requests' recurrence under live_rows == 1 & VER == True (HIX-KERN K8)
+    # Skip pad requests' recurrence compute in verify when live_rows == 1
     kern_rec_skip: bool = False
 
     # `exact`: moving the field keeps hidden states and caches bit-identical

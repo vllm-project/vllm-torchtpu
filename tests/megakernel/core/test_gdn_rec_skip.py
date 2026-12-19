@@ -11,17 +11,18 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for HIX-KERN K8 (`gdn/recurrence.py`)."""
+"""Unit tests for pad-request recurrence skip (`gdn/recurrence.py`)."""
 
 from __future__ import annotations
 
 import dataclasses
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 
 import jax
 import jax.numpy as jnp
 import numpy as np
+import pytest
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -46,7 +47,7 @@ from vllm_torchtpu.megakernel.core.planner import plan
 from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec, SmallField
 
 
-def test_k8_tunable_default_off_and_gate() -> None:
+def test_kern_rec_skip_tunable_default_off_and_gate() -> None:
     tiles_off = Tiles()
     tiles_on = Tiles().with_modules({"gdn": {"kern_rec_skip": True}})
     assert not tiles_off.module("gdn").kern_rec_skip
@@ -57,30 +58,34 @@ def test_k8_tunable_default_off_and_gate() -> None:
         ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_off),
         extra=extra,
     )
-    assert not gdn_rec._k8_rec_skip(ctx_off)
+    assert not gdn_rec._kern_rec_skip_on(ctx_off)
 
     ctx_on = SimpleNamespace(
         ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_on),
         extra=extra,
     )
-    assert gdn_rec._k8_rec_skip(ctx_on)
-    assert gdn_rec._k8_rec_skip(ctx_off, SimpleNamespace(kern_rec_skip=True))
-    assert not gdn_rec._k8_rec_skip(ctx_on, SimpleNamespace(kern_rec_skip=False))
+    assert gdn_rec._kern_rec_skip_on(ctx_on)
+    assert gdn_rec._kern_rec_skip_on(
+        ctx_off, cast(Any, SimpleNamespace(kern_rec_skip=True))
+    )
+    assert not gdn_rec._kern_rec_skip_on(
+        ctx_on, cast(Any, SimpleNamespace(kern_rec_skip=False))
+    )
 
     # Requires live_rows == 1, VER == True, and "live_rows" in ctx.extra.
-    assert not gdn_rec._k8_rec_skip(
+    assert not gdn_rec._kern_rec_skip_on(
         SimpleNamespace(
             ex=SimpleNamespace(live_rows=0, VER=True, resolved_tiles=tiles_on),
             extra=extra,
         )
     )
-    assert not gdn_rec._k8_rec_skip(
+    assert not gdn_rec._kern_rec_skip_on(
         SimpleNamespace(
             ex=SimpleNamespace(live_rows=1, VER=False, resolved_tiles=tiles_on),
             extra=extra,
         )
     )
-    assert not gdn_rec._k8_rec_skip(
+    assert not gdn_rec._kern_rec_skip_on(
         SimpleNamespace(
             ex=SimpleNamespace(live_rows=1, VER=True, resolved_tiles=tiles_on),
             extra={},
@@ -99,16 +104,16 @@ class _FakeGDNStream:
 
 
 def _run_whole_state_verify(
-    live_mask: jnp.ndarray, *, kern_rec_skip: bool
+    live_mask: jnp.ndarray, *, kern_rec_skip: bool, interpret: bool = True
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Run interpreted whole-state verify (GCH=False, T=2, live_rows=1)."""
+    """Run whole-state verify (GCH=False, T=2, live_rows=1)."""
     g = FakeGeometry(
         L=2, att_every=2, H=256, KH=2, VH=2, KD=128, VD=128, NH=4, NKV=2, HD=128
     )
     tiles = dataclasses.replace(TINY_TILES, bank=256 << 10).with_modules(
         {"gdn": {"kern_rec_skip": kern_rec_skip}}
     )
-    ex = ExecSpec(B=6, T=2, R=1, ctx=256, tiles=tiles, live_rows=1, interpret=True)
+    ex = ExecSpec(B=6, T=2, R=1, ctx=256, tiles=tiles, live_rows=1, interpret=interpret)
 
     class _GDNSmallMixer(FakeMixerModule):
         input_norm = None
@@ -124,7 +129,7 @@ def _run_whole_state_verify(
             ]
 
     ms = ModelSpec(
-        "gdn_k8",
+        "gdn_rec_skip",
         config=g,
         layer_type=LayerType("lt", slots=(_GDNSmallMixer(), FakeFFNModule())),
     )
@@ -216,7 +221,7 @@ def _run_whole_state_verify(
             pl.BlockSpec(memory_space=pltpu.HBM),
         ],
         scratch_shapes=[scratch[k] for k in s_names],
-        interpret=pltpu.InterpretParams(),
+        interpret=pltpu.InterpretParams() if interpret else False,
     )
 
     keys = jax.random.split(jax.random.PRNGKey(4742), 5)
@@ -235,22 +240,28 @@ def _run_whole_state_verify(
     return np.asarray(mix_out), np.asarray(rec_out[0])
 
 
-def test_k8_rec_skip_whole_state_verify_matches_skip_off_and_zeros_pad() -> None:
-    """Interpreted whole-state verify (T=2, live/pad/live) matches skip-off on
-    live mix (exact) and checkpoints (<=1 BF16 ULP), matches all-live skip-on
-    bit-for-bit, and zeroes padded request mix."""
+def _assert_whole_state_verify(
+    monkeypatch: pytest.MonkeyPatch, *, interpret: bool
+) -> None:
     live_mask = jnp.array([1, 1, 0, 0, 1, 1], dtype=I32)
     all_live = jnp.ones((6,), dtype=I32)
-    gdn_rec.GDN_KSKIP_TRACES.clear()
-    mix_off, rec_off = _run_whole_state_verify(live_mask, kern_rec_skip=False)
-    assert gdn_rec.GDN_KSKIP_TRACES == []
-    mix_on, rec_on = _run_whole_state_verify(live_mask, kern_rec_skip=True)
-    assert gdn_rec.GDN_KSKIP_TRACES == [(6, 2, 2)]
-    mix_all, rec_all = _run_whole_state_verify(all_live, kern_rec_skip=True)
+    traces: list[tuple[int, int, int]] = []
+    monkeypatch.setattr(gdn_rec, "GDN_KSKIP_TRACES", traces)
+    mix_off, rec_off = _run_whole_state_verify(
+        live_mask, kern_rec_skip=False, interpret=interpret
+    )
+    assert traces == []
+    mix_on, rec_on = _run_whole_state_verify(
+        live_mask, kern_rec_skip=True, interpret=interpret
+    )
+    assert traces == [(6, 2, 2)]
+    mix_all, rec_all = _run_whole_state_verify(
+        all_live, kern_rec_skip=True, interpret=interpret
+    )
 
     # Live sequences 0 (rows 0..1) and 2 (rows 4..5) match skip-off (exact on
-    # mix; <= 2 BF16 ULPs across 2 chained verify steps on rec checkpoints from
-    # XLA CPU reduction order) and match all-live skip-on bit-for-bit.
+    # mix; <= 2 BF16 ULPs across 2 chained verify steps on rec checkpoints) and
+    # match all-live skip-on bit-for-bit.
     for row in (0, 1, 4, 5):
         np.testing.assert_array_equal(mix_on[row], mix_off[row])
         np.testing.assert_array_equal(mix_on[row], mix_all[row])
@@ -259,5 +270,31 @@ def test_k8_rec_skip_whole_state_verify_matches_skip_off_and_zeros_pad() -> None
         on_bits = rec_on[sl].view(np.uint16).astype(np.int32)
         off_bits = rec_off[sl].view(np.uint16).astype(np.int32)
         assert int(np.max(np.abs(on_bits - off_bits))) <= 2
-    # Padded sequence 1 (rows 2..3) mix is zeroed.
+    # Padded sequence 1 (rows 2..3): mix is zeroed and recurrence state is not
+    # updated to match the skip-off recurrence output.
     np.testing.assert_array_equal(mix_on[2:4], np.zeros_like(mix_on[2:4]))
+    assert not np.array_equal(rec_on[4:8], rec_off[4:8])
+
+
+def test_kern_rec_skip_whole_state_verify_matches_skip_off_and_zeros_pad(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Interpreted whole-state verify (T=2, live/pad/live) matches skip-off on
+    live rows, matches all-live skip-on bit-for-bit, zeroes padded mix, and
+    skips padded recurrence updates."""
+    _assert_whole_state_verify(monkeypatch, interpret=True)
+
+
+@pytest.mark.tpu_test
+def test_kern_rec_skip_whole_state_verify_on_tpu(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Run pad-request recurrence skip on TPU (`interpret=False`)."""
+    try:
+        tpu_devs = jax.devices("tpu")
+    except RuntimeError:
+        tpu_devs = []
+    if not tpu_devs:
+        pytest.skip("TPU device required for interpret=False Pallas execution")
+    with jax.default_device(tpu_devs[0]):
+        _assert_whole_state_verify(monkeypatch, interpret=False)
