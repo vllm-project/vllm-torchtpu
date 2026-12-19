@@ -51,21 +51,49 @@ if TYPE_CHECKING:
     from vllm.config import CacheConfig, ModelConfig
 
 _BATCHED_RPA_KV_DTYPES = (torch.bfloat16, torch.float8_e4m3fn)
+# 8-bit KV dtype whose wide heads fold into 128-lane rows; tokamax Batched RPA
+# reads it lane-folded, and it is the only 8-bit dtype that core accepts.
+_FOLDED_KV_DTYPE = torch.float8_e4m3fn
+
+
+def folded_fp8_kv_geometry(
+    *,
+    num_kv_heads: int,
+    head_dim: int,
+    kv_cache_dtype: torch.dtype,
+    kv_layout: KVCacheLayout,
+) -> tuple[int, int] | None:
+    """Returns the per-rank ``(num_kv_heads, head_size)`` of a folded fp8 KV page.
+
+    A 32-bit sublane word holds four 8-bit rows, but a KV head fills only its
+    K and V rows, so an NHD page of one 256-wide head pads to ``(1, 4, 256)``.
+    Folding each head into ``head_dim // 128`` lane rows fills all four slots,
+    ``(1, 4, 128)``, at half the bytes per token (``kv_nhd(fold_lanes=True)``,
+    the page tokamax Batched RPA reads for 8-bit KV). Returns ``None`` (keep
+    the unfolded page) unless the KV cache is ``float8_e4m3fn``, ``head_dim``
+    is a multiple of 128 above 128, and the layout is the LBNHC (NHD) pool
+    Batched RPA reads. Whether a layer registers it is ``kv_fold_geometry``.
+    """
+    if (
+        kv_cache_dtype != _FOLDED_KV_DTYPE
+        or head_dim <= _TPU_LANE_SIZE
+        or head_dim % _TPU_LANE_SIZE != 0
+        or kv_layout is not KVCacheLayout.LBNHC
+    ):
+        return None
+    return num_kv_heads * (head_dim // _TPU_LANE_SIZE), _TPU_LANE_SIZE
 
 
 def _batched_rpa_supported(desc: AttentionDesc) -> bool:
-    """Whether opt-in tokamax Batched RPA matches vLLM's allocated 5D NHD KV pool.
+    """Whether opt-in tokamax Batched RPA matches the 5D NHD KV pool.
 
-    Tokamax folds 8-bit KV caches with head_dim > 128 across sublanes, whereas
-    vLLM allocates an unfolded 5D pool; exclude folded FP8 KV here so planning
-    falls back until the pool allocator matches. Restrict to the tested bf16 /
-    float8_e4m3fn KV dtypes with head_dim % 128 == 0. Physical KV page size is
-    validated against the bound KV cache in ``adapter/dense_attn.py`` because
-    unified-pool block size adjustment runs after model construction.
+    Restricted to the tested bf16 / float8_e4m3fn KV dtypes with
+    head_dim % 128 == 0. Tokamax reads 8-bit KV with head_dim > 128
+    lane-folded; such a layer registers the folded page (``kv_fold_geometry``),
+    so the allocated pool matches. Physical KV page size is validated against
+    the bound KV cache in ``adapter/dense_attn.py`` because unified-pool block
+    size adjustment runs after model construction.
     """
-    is_folded_fp8_kv = (
-        desc.kv_cache_dtype.itemsize == 1 and desc.head_dim > _TPU_LANE_SIZE
-    )
     return (
         desc.batched_rpa
         and not desc.sparse
@@ -73,7 +101,6 @@ def _batched_rpa_supported(desc: AttentionDesc) -> bool:
         and desc.kv_cache_dtype in _BATCHED_RPA_KV_DTYPES
         and desc.head_dim > 0
         and desc.head_dim % _TPU_LANE_SIZE == 0
-        and not is_folded_fp8_kv
     )
 
 
@@ -124,6 +151,20 @@ class AttentionDesc:
             kv_layout=kv_layout,
             sparse=sparse,
             batched_rpa=batched_rpa,
+        )
+
+    @property
+    def folded_kv_geometry(self) -> tuple[int, int] | None:
+        """Folded fp8 ``(num_kv_heads, head_size)`` the KV page would take.
+
+        ``None`` when the KV dtype, head_dim or layout cannot fold. Whether a
+        layer registers it depends on its core: see ``kv_fold_geometry``.
+        """
+        return folded_fp8_kv_geometry(
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            kv_cache_dtype=self.kv_cache_dtype,
+            kv_layout=self.kv_layout,
         )
 
 
@@ -250,3 +291,16 @@ class AttentionPlan:
             f"(qkv_proj={qkv_proj}, core_attn={core_attn}, out_proj={out_proj}, "
             f"sparse={desc.sparse}, kv_layout={desc.kv_layout}, dtype={desc.dtype})."
         )
+
+
+def kv_fold_geometry(
+    desc: AttentionDesc, plan: AttentionPlan
+) -> tuple[int, int] | None:
+    """Folded fp8 ``(num_kv_heads, head_size)`` the layer's KV cache registers.
+
+    Only dense layers on tokamax Batched RPA read the folded page; RPA v3 and
+    the QSA cores read the unfolded one, so every other layer gets None.
+    """
+    if desc.sparse or plan.core_attn is not CoreAttn.BATCHED_RPA:
+        return None
+    return desc.folded_kv_geometry
