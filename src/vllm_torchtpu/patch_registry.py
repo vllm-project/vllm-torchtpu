@@ -163,6 +163,14 @@ PATCHES = (
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
     Patch("vllm_torchtpu.layers.adapter.rotary_embedding", _ACTIVE),
+    # Multimodal inputs: the API server decodes videos and runs the HF
+    # processor; EngineCore and the TP workers copy the pixels.
+    Patch(
+        "vllm_torchtpu.multimodal.video_decode_patch:patch_opencv_one_pass_decode",
+        _ACTIVE,
+    ),
+    Patch("vllm_torchtpu.multimodal.mm_resize_patch:patch_mm_resize_strips", _ACTIVE),
+    Patch("vllm_torchtpu.multimodal.mm_host_copy_patch:patch_mm_host_copies", _ENGINE),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
@@ -210,6 +218,16 @@ PATCHES = (
     ),
     Patch(
         "vllm_torchtpu.models.vllm.qwen3_vl_patch:maybe_patch_qwen3_vl_video_prompt",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.patch:maybe_patch_qwen3_vl_hf_text",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
+        "vllm_torchtpu.models.qwen3_vl.patch:maybe_patch_qwen3_vl_budget_inputs",
         ("platform_activation", "model_load"),
         model_config=True,
     ),

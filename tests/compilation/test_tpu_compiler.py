@@ -486,6 +486,7 @@ class TestTpuCompilerCache:
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
+            "vllm_torchtpu/runner/verify_prefill_stage.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
             "vllm_torchtpu/layers/adapter/fused_moe_decode.py",
@@ -591,6 +592,8 @@ class TestTpuCompilerCache:
             "TPU_LOCAL_RANK_OFFSET",
             "TPU_SHARDED_LOAD_SYNC_EVERY",
             "RUNAI_STREAMER_MEMORY_LIMIT",
+            "OPENCV_FFMPEG_THREADS",
+            "VLLM_TPU_ONE_PASS_VIDEO_DECODE",
             "VLLM_TPU_DEBUG_PCP_LAYOUT",
             "VLLM_TPU_OFFLOAD_SAVE_RETRIES",
             "VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S",

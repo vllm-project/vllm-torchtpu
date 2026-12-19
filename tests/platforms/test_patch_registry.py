@@ -248,6 +248,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
+        "patch_mm_host_copies",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -255,6 +256,8 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert stages["model_load"] == [
         "maybe_patch_qwen3_vl",
         "maybe_patch_qwen3_vl_video_prompt",
+        "maybe_patch_qwen3_vl_hf_text",
+        "maybe_patch_qwen3_vl_budget_inputs",
         "maybe_patch_qwen3_next",
         "maybe_patch_qwen2",
         "maybe_patch_qwen3_5_attn_moe_overlap",
@@ -276,6 +279,8 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert gemma4_dp_encoder_entry.vllm_config is False
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
+    assert "patch_opencv_one_pass_decode" in stages["worker_init"]
+    assert "patch_mm_host_copies" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():

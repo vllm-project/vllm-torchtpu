@@ -1297,6 +1297,8 @@ def _v3(chunk_prefill_size, **kwargs):
     "impls",
     [
         [_v3(5), _v3(5)],
+        # hd64 layers: the RPA v3 entries pass the size to the hd64 kernel.
+        [_v3(5, head_size=64), _v3(5)],
         # The runner rebinds a replicated draft to the local RPA v3 kernel.
         [
             _batched(
@@ -1306,9 +1308,9 @@ def _v3(chunk_prefill_size, **kwargs):
             )
         ],
     ],
-    ids=["v3_sharded", "replicated_local"],
+    ids=["v3_sharded", "hd64", "replicated_local"],
 )
-def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
+def test_draft_forward_takes_prefill_stage(impls):
     proposer = _make_proposer()  # K = 4, so 5 queries per request.
     _set_draft_impls(proposer, impls)
     assert proposer._draft_fixed_length_stage() == "prefill"
@@ -1326,8 +1328,6 @@ def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
         [_v3(6)],
         # One layer without the stage is enough to keep MIXED.
         [_v3(5), _v3(None)],
-        # hd64 layers get no PREFILL stage yet.
-        [_v3(5, head_size=64)],
         [_v3(5, built=False)],
         # A layer that wants DECODE next to one that wants PREFILL.
         [_batched(5), _v3(5)],
@@ -1337,7 +1337,6 @@ def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
         "short_stage",
         "long_stage",
         "one_layer_without",
-        "hd64",
         "no_layer_major_kernel",
         "decode_and_prefill_mix",
     ],

@@ -91,6 +91,7 @@ from vllm.v1.kv_offload.base import (
     CanonicalKVCacheTensor,
     GPULoadStoreSpec,
     OffloadKey,
+    make_offload_key,
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm.v1.outputs import KVConnectorOutput
@@ -370,6 +371,52 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             failed_load_req_ids=failed_load_req_ids,
         )
 
+    def peek_external_prefix_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """Prompt tokens past `num_local_tokens` resident in the host store.
+
+        Side-effect free (see `ExternalPrefixProbe`). Prefix groups only: if
+        any offloaded group has a window (a sliding-window group, or a Mamba
+        group, whose window is one chunk) the estimate is 0, since its hit is a
+        suffix window that this probe does not model. That check runs before
+        the first store probe.
+        """
+        # vLLM >= 0.34 bounds cache reads per request (prefix_cache_hit_limit:
+        # 0 for skip_reading_prefix_cache, the first scored row for prompt
+        # scoring); a bounded request reads no external KV, as upstream
+        # connectors check.
+        if request.skip_reading_external_kv:
+            return 0
+        block_hashes = request.block_hashes
+        limit = max(request.num_tokens - 1, 0)
+        group_configs = [
+            group_config
+            for group_config in self.config.kv_group_configs
+            if not group_config.is_eagle_group
+        ]
+        if any(g.sliding_window_size_in_chunks is not None for g in group_configs):
+            return 0
+        hit_end: int | None = None
+        for group_config in group_configs:
+            tokens_per_chunk = group_config.tokens_per_chunk
+            hashes_per_chunk = group_config.hashes_per_chunk
+            start_chunk = num_local_tokens // tokens_per_chunk
+            keys = [
+                make_offload_key(block_hashes[idx], group_config.group_idx)
+                for idx in range(
+                    (start_chunk + 1) * hashes_per_chunk - 1,
+                    len(block_hashes),
+                    hashes_per_chunk,
+                )
+            ]
+            num_chunks = self._raiden_manager.count_resident_prefix(keys)
+            group_end = (start_chunk + num_chunks) * tokens_per_chunk
+            hit_end = group_end if hit_end is None else min(hit_end, group_end)
+        if hit_end is None:
+            return 0
+        return max(0, min(hit_end, limit) - num_local_tokens)
+
     def update_connector_output(self, connector_output: KVConnectorOutput):
         meta = connector_output.kv_connector_worker_meta
         if isinstance(meta, RaidenOffloadingWorkerMetadata) and meta.fenced_jobs:
@@ -510,6 +557,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self.connector_scheduler is not None:
             return self.connector_scheduler.take_events()
         return []
+
+    def peek_external_prefix_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """`ExternalPrefixProbe`: host-resident prompt tokens past the local hit."""
+        if self.connector_scheduler is None:
+            return 0
+        return self.connector_scheduler.peek_external_prefix_tokens(
+            request, num_local_tokens
+        )
 
     # -- worker-side hooks -------------------------------------------------
     def register_kv_caches(

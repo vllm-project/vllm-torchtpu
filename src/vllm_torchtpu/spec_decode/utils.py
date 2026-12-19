@@ -36,6 +36,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
@@ -63,6 +64,12 @@ def sample_draft_tokens(
     greedy = torch.argmax(logits, dim=-1)
     token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)
     return token_ids, probs
+
+
+def verify_window_len(spec_config: Any) -> int:
+    """Query length of a full speculative verify window: the last accepted
+    token plus K drafts."""
+    return spec_config.num_speculative_tokens + 1
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:
@@ -272,11 +279,10 @@ def maybe_share_embeddings(
         else target_model
     )
     target_lm_model = getattr(target_lm, "model", None)
-    target_embed = (
-        getattr(target_lm_model, "embed_tokens", None)
-        if target_lm_model is not None
-        else None
-    )
+    target_embed = getattr(target_lm_model, "embed_tokens", None)
+    if target_embed is None:
+        # gpt-oss names its input embedding `model.embedding`.
+        target_embed = getattr(target_lm_model, "embedding", None)
 
     if isinstance(target_embed, PPMissingLayer):
         # DeepseekV2-style targets build embed_tokens only on the first PP stage, so
@@ -310,7 +316,8 @@ def maybe_share_embeddings(
     if share_embed:
         if target_embed is None:
             raise RuntimeError(
-                "Draft embedding sharing requires target_lm.model.embed_tokens"
+                "Draft embedding sharing requires target_lm.model.embed_tokens "
+                "(or target_lm.model.embedding)"
             )
         if tp_layout_matches:
             logger.info(
