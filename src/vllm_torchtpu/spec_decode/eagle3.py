@@ -1284,9 +1284,14 @@ class Eagle3Proposer:
                 "VLLM_TPU_DRAFT_TOP_TOKENS: the draft head emits draft-vocabulary "
                 "ids that need draft_id_to_target_id; unset it."
             )
-        owner = greedy_top_tokens.resolve_head_owner(
-            self.draft_model, self.runner._dp_lockstep_enabled()
-        )
+        try:
+            owner = greedy_top_tokens.resolve_head_owner(
+                self.draft_model, self.runner._dp_lockstep_enabled()
+            )
+        except NotImplementedError as exc:
+            raise NotImplementedError(
+                str(exc).replace("TPU_GREEDY_TOP_TOKENS", "VLLM_TPU_DRAFT_TOP_TOKENS")
+            ) from exc
         logger.info(
             "Draft tokens take the vocabulary-parallel argmax "
             "(VLLM_TPU_DRAFT_TOP_TOKENS); the draft logits are not gathered."

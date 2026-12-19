@@ -4973,11 +4973,15 @@ class TPUModelRunner(GPUModelRunner):
                 getattr(cached, "num_computed_tokens", ()) or (),
             ):
                 idx = self.input_batch.req_id_to_index.get(req_id)
-                prompt = (
-                    int(self.input_batch.num_prompt_tokens[idx])
-                    if idx is not None
-                    else None
-                )
+                if idx is not None:
+                    prompt: int | None = int(self.input_batch.num_prompt_tokens[idx])
+                else:
+                    req_state = self.requests.get(req_id)
+                    prompt = (
+                        int(req_state.num_prompt_tokens)
+                        if req_state is not None
+                        else None
+                    )
                 info[req_id] = (int(computed), prompt)
         num_scheduled: dict[str, int] | None = None
         new_spec: dict[str, list[int]] | None = None
@@ -5040,7 +5044,7 @@ class TPUModelRunner(GPUModelRunner):
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
             scheduler_output = self._adaptive_verification.trim(scheduler_output)
-        if getattr(self, "_mtp_prefill_only", False):
+        if self._mtp_prefill_only:
             scheduler_output = self._strip_prefill_only_padding(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
@@ -11564,21 +11568,16 @@ class TPUModelRunner(GPUModelRunner):
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
         """
-        if all_greedy:
-            return torch.argmax(logits, dim=-1, keepdim=True)
-        is_greedy = temperatures <= SAMPLING_EPS
-        scaled_logits = self._apply_temperature(logits, temperatures)
-        if apply_topk_topp:
-            masked_logits = apply_top_k_top_p(
-                scaled_logits, top_k, top_p, topk_candidates
-            )
-        else:
-            # No request sets top-k/top-p: skip the two 32-step vocabulary
-            # bisections (separate graph, warmed in the precompile).
-            masked_logits = scaled_logits
-        noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
-        final_logits = torch.where(is_greedy, logits, noisy_logits)
-        return torch.argmax(final_logits, dim=-1, keepdim=True)
+        return _sample_from_logits_impl(
+            logits,
+            temperatures,
+            u,
+            top_k,
+            top_p,
+            all_greedy=all_greedy,
+            topk_candidates=topk_candidates,
+            apply_topk_topp=apply_topk_topp,
+        )
 
     @helper_compile("spec_logprob_row_tokens")
     def spec_logprob_row_tokens(
