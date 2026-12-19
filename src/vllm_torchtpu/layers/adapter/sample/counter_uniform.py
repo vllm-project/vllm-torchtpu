@@ -42,18 +42,23 @@ def _fmix32(x: torch.Tensor) -> torch.Tensor:
     return x
 
 
+def counter_uniform_at(counter: torch.Tensor, idx: torch.Tensor) -> torch.Tensor:
+    """float32 uniforms in [0, 1) at int32 element indices ``idx`` (any shape)
+    for the draw keyed by ``counter`` (a 0-d int32 tensor)."""
+    k1 = _fmix32(counter * _GOLDEN)
+    k2 = _fmix32(counter ^ _KEY2_SALT)
+    h = _fmix32(_fmix32(idx ^ k1) + k2)
+    return ((h >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
+
+
 def counter_uniform(shape: tuple[int, ...], counter: torch.Tensor) -> torch.Tensor:
     """float32 uniforms in [0, 1) of ``shape`` for one int32 counter value
     (a 0-d tensor)."""
     numel = 1
     for d in shape:
         numel *= d
-    k1 = _fmix32(counter * _GOLDEN)
-    k2 = _fmix32(counter ^ _KEY2_SALT)
     idx = torch.arange(numel, dtype=torch.int32, device=counter.device)
-    h = _fmix32(_fmix32(idx ^ k1) + k2)
-    u = ((h >> 8) & 0xFFFFFF).to(torch.float32) * (1.0 / 16777216.0)
-    return u.view(shape)
+    return counter_uniform_at(counter, idx).view(shape)
 
 
 def initial_counter(seed: int) -> int:

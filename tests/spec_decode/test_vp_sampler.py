@@ -61,7 +61,16 @@ def _reference_verify_full(
 ) -> torch.Tensor:
     bonus_logits = torch.index_select(full_logits, 0, bonus_idx)
     target_logits = torch.index_select(full_logits, 0, target_idx)
-    bonus_tokens = vp_sampler._full_bonus(bonus_logits, temps, bonus_u, top_k, top_p)
+    is_greedy = temps <= top_k_top_p.SAMPLING_EPS
+    safe_temps = torch.where(temps == 0.0, 1.0, temps)
+    masked_bonus = top_k_top_p.apply_top_k_top_p(
+        bonus_logits / safe_temps, top_k, top_p
+    )
+    noisy_bonus = masked_bonus + top_k_top_p.gumbel_noise_from_uniform(bonus_u)
+    bonus_tokens = torch.argmax(
+        torch.where(is_greedy, bonus_logits, noisy_bonus), dim=-1
+    ).to(torch.int32)
+    seg_c = segment_ids.clamp(min=0, max=temps.shape[0] - 1)
     return _random_rejection_sample_ref(
         draft_token_ids,
         target_logits,
@@ -70,9 +79,9 @@ def _reference_verify_full(
         segment_ids,
         group_indices,
         max_draft_tokens,
-        temps[segment_ids],
-        top_k[segment_ids],
-        top_p[segment_ids],
+        temps[seg_c],
+        top_k[seg_c],
+        top_p[seg_c],
         accept_u,
         recover_u,
         synthetic_rates,
@@ -94,11 +103,60 @@ class TestCounterUniformAndVpsRng:
         assert torch.equal(u0, u0_again)
         assert not torch.equal(u0, u1)
 
+    def test_counter_uniform_golden_murmur3_and_uniformity(self):
+        def py_fmix32(x: int) -> int:
+            x &= 0xFFFFFFFF
+            x ^= x >> 16
+            x = (x * 0x85EBCA6B) & 0xFFFFFFFF
+            x ^= x >> 13
+            x = (x * 0xC2B2AE35) & 0xFFFFFFFF
+            x ^= x >> 16
+            return x
+
+        def py_uniform(ctr_val: int, idx: int) -> float:
+            k1 = py_fmix32((ctr_val * 0x9E3779B9) & 0xFFFFFFFF)
+            k2 = py_fmix32((ctr_val ^ 0x5BD1E995) & 0xFFFFFFFF)
+            h = py_fmix32((py_fmix32(idx ^ k1) + k2) & 0xFFFFFFFF)
+            return ((h >> 8) & 0xFFFFFF) * (1.0 / 16777216.0)
+
+        for seed in (0, 42, -123456):
+            ctr_int = counter_uniform.initial_counter(seed)
+            ctr = torch.tensor(ctr_int, dtype=torch.int32)
+            idxs = [0, 1, 7, 1023, 65537]
+            got = counter_uniform.counter_uniform_at(
+                ctr, torch.tensor(idxs, dtype=torch.int32)
+            )
+            expected = torch.tensor(
+                [py_uniform(ctr_int, i) for i in idxs], dtype=torch.float32
+            )
+            assert torch.equal(got, expected)
+
+        # Coarse uniformity check over 100k draws (mean ~ 0.5, 16 equal buckets).
+        n = 100_000
+        u = counter_uniform.counter_uniform(
+            (n,), torch.tensor(counter_uniform.initial_counter(7), dtype=torch.int32)
+        )
+        assert abs(float(u.mean()) - 0.5) < 0.01
+        buckets = torch.bincount((u * 16).to(torch.int64).clamp(max=15), minlength=16)
+        expected_per_bucket = n / 16
+        # ~5-sigma tolerance around expected count (std ~ 76.5).
+        assert torch.all((buckets - expected_per_bucket).abs() < 400)
+
     def test_counter_uniform_at_bitwise_matches_counter_uniform(self):
         ctr = torch.tensor(vps_rng.vps_initial_counter(7), dtype=torch.int32)
         full = counter_uniform.counter_uniform((256,), ctr)
         idx = torch.tensor([[0, 5, 17, 255], [128, 64, 3, 199]], dtype=torch.int32)
         got = vps_rng.counter_uniform_at(ctr, idx)
+        assert torch.equal(got, full[idx.long()])
+
+    def test_counter_uniform_at_torch_compile_fullgraph(self):
+        ctr = torch.tensor(vps_rng.vps_initial_counter(19), dtype=torch.int32)
+        full = counter_uniform.counter_uniform((256,), ctr)
+        idx = torch.tensor([[0, 11, 42, 255], [127, 63, 1, 200]], dtype=torch.int32)
+        compiled_at = torch.compile(
+            vps_rng.counter_uniform_at, backend="eager", fullgraph=True
+        )
+        got = compiled_at(ctr, idx)
         assert torch.equal(got, full[idx.long()])
 
     def test_vps_rng_layout_and_full_draws(self):
@@ -223,7 +281,11 @@ class TestVpVerifyAndFallback:
         )
 
     @pytest.mark.parametrize("topk_cutoff", [False, True])
-    def test_vp_verify_matches_full_reference(self, topk_cutoff):
+    @pytest.mark.parametrize("top_p_active", [1.0, 0.85])
+    @pytest.mark.parametrize("synthetic_mode", [False, True])
+    def test_vp_verify_matches_full_reference(
+        self, topk_cutoff, top_p_active, synthetic_mode
+    ):
         (
             full_logits,
             bonus_idx,
@@ -239,6 +301,10 @@ class TestVpVerifyAndFallback:
             segment_ids,
             group_indices,
         ) = self._make_problem(tp=2, shard=40)
+        top_p = torch.tensor([[1.0], [top_p_active], [1.0]], dtype=torch.float32)
+        synth_rates = (
+            torch.tensor([0.75, 0.35], dtype=torch.float32) if synthetic_mode else None
+        )
         kc, block = 4, 8
         shards = full_logits.chunk(2, dim=-1)
         c_vals, c_ids = zip(
@@ -266,9 +332,9 @@ class TestVpVerifyAndFallback:
             draft_lengths,
             segment_ids,
             group_indices,
-            None,
+            synth_rates,
             2,
-            False,
+            synthetic_mode,
             num_reqs=torch.tensor(2, dtype=torch.int64),
             topk_cutoff=topk_cutoff,
         )
@@ -287,11 +353,17 @@ class TestVpVerifyAndFallback:
             segment_ids,
             group_indices,
             2,
+            synthetic_rates=synth_rates,
+            synthetic_mode=synthetic_mode,
         )
         assert torch.equal(got, ref)
         assert int(offsets[2]) == 0
 
-    def test_vp_verify_fb_handles_out_of_range_topk_and_ingraph_rng_parity(self):
+    @pytest.mark.parametrize("top_p_active", [1.0, 0.85])
+    @pytest.mark.parametrize("synthetic_mode", [False, True])
+    def test_vp_verify_fb_handles_out_of_range_topk_and_ingraph_rng_parity(
+        self, top_p_active, synthetic_mode
+    ):
         (
             full_logits,
             bonus_idx,
@@ -308,8 +380,12 @@ class TestVpVerifyAndFallback:
             group_indices,
         ) = self._make_problem(tp=2, shard=48)
         # Request 1 has top_k=0 (unset -> full vocab -> range fallback).
-        # Request 2 has top_k=4 (in range -> candidates).
+        # Request 2 has top_k=4 (in range -> candidates) with top_p=top_p_active.
         top_k = torch.tensor([[0], [0], [4]], dtype=torch.int32)
+        top_p = torch.tensor([[1.0], [1.0], [top_p_active]], dtype=torch.float32)
+        synth_rates = (
+            torch.tensor([0.75, 0.35], dtype=torch.float32) if synthetic_mode else None
+        )
         kc, block = 4, 8
         num_active = torch.tensor([3], dtype=torch.int32)
 
@@ -358,9 +434,9 @@ class TestVpVerifyAndFallback:
                 draft_lengths,
                 segment_ids,
                 group_indices,
-                None,
+                synth_rates,
                 2,
-                False,
+                synthetic_mode,
                 num_active,
                 fallback_rows=4,
                 cand_draws=False,
@@ -388,6 +464,8 @@ class TestVpVerifyAndFallback:
             segment_ids,
             group_indices,
             2,
+            synthetic_rates=synth_rates,
+            synthetic_mode=synthetic_mode,
         )
         assert torch.equal(got, ref)
         # Request 1 has 1 bonus + 2 target = 3 flagged range rows, all covered.
@@ -420,6 +498,8 @@ class TestVpVerifyAndFallback:
             segment_ids,
             group_indices,
             2,
+            synthetic_rates=synth_rates,
+            synthetic_mode=synthetic_mode,
         )
         assert torch.equal(got_rng, ref_rng)
         assert stats_rng.tolist() == [3, 3, 0]
@@ -526,6 +606,124 @@ class TestVpVerifyAndFallback:
         )
         assert out.shape == (3, 3)
         assert stats.tolist() == [6, 6, 0]
+
+        # Verify output tokens match full-vocab reference with equivalent uniforms:
+        # Flagged rows in priority order are bonus [1, 2], then target [2, 3, 4, 5],
+        # mapped to fb_u[0..5]. Request 0 is greedy so its uniforms are unused.
+        full_bonus_u = torch.full((3, 48), 0.5, dtype=torch.float32)
+        full_recover_u = torch.full((6, 48), 0.5, dtype=torch.float32)
+        full_bonus_u[1] = fb_u[0]
+        full_bonus_u[2] = fb_u[1]
+        for slot, t_row in enumerate((2, 3, 4, 5), start=2):
+            full_recover_u[t_row] = fb_u[slot]
+        ref = _reference_verify_full(
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            full_bonus_u,
+            accept_u,
+            full_recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            2,
+        )
+        assert torch.equal(out, ref)
+
+    @pytest.mark.parametrize("verify_fuse", [False, True])
+    def test_padding_segment_ids_equal_num_bonus_does_not_oob(self, verify_fuse):
+        """Padding slots with segment_ids == num_bonus must not raise IndexError."""
+        (
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+        ) = self._make_problem(tp=1, shard=48)
+        # Mark request 2's target slots as padding with sentinel == num_bonus (3).
+        num_bonus = bonus_idx.shape[0]
+        draft_lengths = torch.tensor([2, 2, 0], dtype=torch.int32)
+        segment_ids = segment_ids.clone()
+        segment_ids[-2:] = num_bonus
+        kc, block = 4, 8
+        ref = _reference_verify_full(
+            full_logits,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            2,
+        )
+        cv, ci = vp_sampler.local_candidates(full_logits, 0, kc=kc, block=block)
+        got_vp = vp_sampler.vp_verify(
+            cv,
+            ci,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            None,
+            2,
+            False,
+        )
+        assert isinstance(got_vp, torch.Tensor)
+        assert torch.equal(got_vp, ref)
+
+        got_fb, stats = vp_sampler.vp_verify_fb(
+            full_logits,
+            0,
+            lambda x: x,
+            bonus_idx,
+            target_idx,
+            temps,
+            top_k,
+            top_p,
+            bonus_u,
+            accept_u,
+            recover_u,
+            draft_token_ids,
+            draft_lengths,
+            segment_ids,
+            group_indices,
+            None,
+            2,
+            False,
+            torch.tensor([num_bonus], dtype=torch.int32),
+            fallback_rows=2,
+            kc=kc,
+            block=block,
+            verify_fuse=verify_fuse,
+        )
+        assert torch.equal(got_fb, ref)
+        assert stats.tolist() == [0, 0, 0]
 
     def test_vp_verify_fb_sentinel_tie_triggers_fallback(self):
         """A tie at the shard's kc-th and (kc+1)-th logits matching the global
@@ -635,7 +833,7 @@ class TestVpVerifyAndFallback:
 
 
 class TestVerifyFuse:
-    """VLLM_TPU_HXS_VERIFY_FUSE: packed glue gathers, bitwise identical."""
+    """verify_fuse: packed glue gathers, bitwise identical."""
 
     @pytest.mark.parametrize("select", [False, True])
     def test_gather_packed_matches_separate_gathers(self, select):
@@ -661,7 +859,7 @@ class TestVerifyFuse:
             assert torch.equal(g.view(torch.uint8), ref.view(torch.uint8))
 
     def test_pack_refuses_unsupported_dtype(self):
-        with pytest.raises(TypeError, match="VLLM_TPU_HXS_VERIFY_FUSE"):
+        with pytest.raises(TypeError, match="verify_fuse"):
             vp_sampler._pack_i32(torch.zeros((2, 2), dtype=torch.float64))
 
     def test_accept_stats_i32_matches_int64_sums(self):
