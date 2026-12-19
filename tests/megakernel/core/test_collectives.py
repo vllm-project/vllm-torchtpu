@@ -488,12 +488,23 @@ def test_allreduce_ring_r1_and_skip_comm():
     assert float(np.max(np.abs(out_skip[0] - host_sum_skip))) <= bound_skip
 
 
-def _check_r8_ar0s_and_unfold_in_process() -> None:
-    """Verify `ar0s_start` + `ar0s_finish` at R=8 (`hier=2, war=1`) and `unfold`."""
-    R, H, B, seed = 8, 1024, 8, 79
-    devs = jax.devices("cpu")[:R]
+def _execute_2layer_2slot_ar0s(
+    *,
+    H: int = 1024,
+    B: int = 8,
+    seed: int = 79,
+    detect_races: bool = False,
+    interpret: bool = True,
+):
+    """Run 2-layer, 2-slot `ar0s_start` + `ar0s_finish` at R=8 (`hier=2, war=1`)."""
+    R = 8
+    backend = "cpu" if interpret else "tpu"
+    devs = jax.devices(backend)
+    assert len(devs) >= R, (
+        f"Expected >= {R} {backend.upper()} devices, found {len(devs)}"
+    )
     tiles = dataclasses.replace(_TINY_TILES, hier=2, rsag=False, war=1, mb8=2)
-    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=True)
+    ex = ExecSpec(B=B, T=1, R=R, ctx=128, tiles=tiles, interpret=interpret)
     cp = collectives.comm_params(ex, tiles, H=H)
     scratch = {
         "res": pltpu.VMEM((ex.MB, H), F32),
@@ -540,12 +551,16 @@ def _check_r8_ar0s_and_unfold_in_process() -> None:
         out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
         scratch_shapes=[scratch[k] for k in s_names],
         compiler_params=pltpu.CompilerParams(collective_id=0),
-        interpret=pltpu.InterpretParams(detect_races=True),
+        interpret=(
+            pltpu.InterpretParams(detect_races=detect_races) if interpret else False
+        ),
     )
+    mesh = Mesh(np.array(devs[:R]), ("tp",))
+    sharding = NamedSharding(mesh, P("tp"))
     step = jax.jit(
         jax.shard_map(
             lambda x0, x1: call(x0[0], x1[0])[None],
-            mesh=Mesh(np.array(devs), ("tp",)),
+            mesh=mesh,
             in_specs=(P("tp"), P("tp")),
             out_specs=P("tp"),
             check_vma=False,
@@ -560,7 +575,24 @@ def _check_r8_ar0s_and_unfold_in_process() -> None:
     if ex.B < ex.MB:
         x0 = x0.at[:, ex.B :].set(F32(77.0))
         x1 = x1.at[:, ex.B :].set(F32(-55.0))
-    out_ar0s = np.asarray(jax.device_get(step(x0, x1)), dtype=np.float64)[:, : ex.B]
+    if not interpret:
+        x0 = jax.device_put(x0, sharding)
+        x1 = jax.device_put(x1, sharding)
+    out = np.asarray(jax.device_get(step(x0, x1)), dtype=np.float64)
+    return (
+        np.asarray(jax.device_get(x0[:, : ex.B]), dtype=np.float64),
+        np.asarray(jax.device_get(x1[:, : ex.B]), dtype=np.float64),
+        out[:, : ex.B],
+        cp,
+    )
+
+
+def _check_r8_ar0s_and_unfold_in_process() -> None:
+    """Verify `ar0s_start` + `ar0s_finish` at R=8 (`hier=2, war=1`) and `unfold`."""
+    R, H, B, seed = 8, 1024, 8, 79
+    _, _, out_ar0s, _ = _execute_2layer_2slot_ar0s(
+        H=H, B=B, seed=seed, detect_races=True, interpret=True
+    )
     assert ipc.races is not None and not ipc.races.races_found
 
     x0_f64, x1_f64, out_ref, _, cp_ref, _ = _execute_2layer_2slot_ring(
@@ -729,6 +761,26 @@ def test_allreduce_ring_ar2d_and_exact_width_r8_on_tpu():
                 f"single_slot={single_slot} rank={r}: "
                 f"max_abs={max_abs:.4e} > bound={bound:.4e}"
             )
+
+
+@pytest.mark.tpu_test
+@pytest.mark.multichip
+def test_allreduce_ring_ar0s_r8_on_tpu():
+    """Compile and execute `ar0s_start` + `ar0s_finish` via Mosaic on 8 TPUs."""
+    devs = jax.devices("tpu")
+    if len(devs) < 8:
+        pytest.skip(f"Requires >= 8 TPU devices, found {len(devs)}")
+    x0_f64, x1_f64, out_f64, cp = _execute_2layer_2slot_ar0s(
+        H=1024, B=8, seed=79, interpret=False
+    )
+    host_sum_f64 = 2.0 * (np.sum(x0_f64, axis=0) + np.sum(x1_f64, axis=0))
+    bound = _bf16_2layer_2slot_bound(x0_f64, x1_f64, _stage_round_count(cp))
+    for r in range(8):
+        max_abs = float(np.max(np.abs(out_f64[r] - host_sum_f64)))
+        assert max_abs <= bound, (
+            f"TPU R=8 hier=2 war=1 ar0s rank={r}: "
+            f"max_abs={max_abs:.4e} > bound={bound:.4e}"
+        )
 
 
 def test_allreduce_ring_wrong_peer_offset_negative_control():
