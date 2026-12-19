@@ -16,7 +16,8 @@
 Two traces of a split backbone can take the same inputs with a SymInt
 placeholder at a different position (FX orders placeholders by first use).
 The hand-over matches SymInts by the Dynamo source of their root symbol and
-permutes the arguments; any other difference still refuses.
+permutes the arguments, or, with a fixed bucket size, binds old SymInts the new
+trace lacks; any other difference still refuses.
 """
 
 import torch
@@ -168,3 +169,35 @@ def test_symint_bucket_plan_binds_plain_root_and_floordiv():
         (old_sig, old_srcs), (new_sig, new_srcs), size=16, old_exprs=old_exprs
     )
     assert plan == [(True, 0), (False, 16), (False, 4)]
+
+
+def test_two_symints_swapped_order_matches_by_source():
+    def _two_symint_graph(order: tuple[str, str]) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        s_a = env.create_symintnode(
+            env.create_symbol(3, source=_size_source("input_ids")), hint=3
+        )
+        s_b = env.create_symintnode(
+            env.create_symbol(7, source=_size_source("positions")), hint=7
+        )
+        sym = {"a": s_a, "b": s_b}
+        g = fx.Graph()
+        x = g.placeholder("x")
+        x.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+        nodes = {}
+        for name in order:
+            node = g.placeholder(name)
+            node.meta["example_value"] = sym[name]
+            nodes[name] = node
+        # Asymmetric combination so swapping (a, b) produces a different result.
+        scaled = g.call_function(torch.mul, (x, nodes["a"]))
+        g.output(g.call_function(torch.add, (scaled, nodes["b"])))
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    first = _two_symint_graph(("a", "b"))
+    second = _two_symint_graph(("b", "a"))
+    adapted = _handed(first, second)
+    assert adapted is not None
+    x = torch.randn(4, 8)
+    assert torch.equal(adapted(x, 7, 3), first(x, 3, 7))
