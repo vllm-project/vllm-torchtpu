@@ -33,9 +33,10 @@ import shutil
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from importlib import metadata as importlib_metadata
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -294,12 +295,39 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
 }
 
-_NATIVE_TPU_COMPILE_ENV_VARS = (
-    "LIBTPU_INIT_ARGS",
-    "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS",
-    "TORCH_TPU_INTERNAL_XLA_OPTIONS",
-    "XLA_FLAGS",
+_CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_-]*)(?:=(.*))?$")
+_UNSAFE_RAW_FLAG_CHARS = frozenset({"'", '"', "\\"})
+_INDIRECT_EXPANSION_FLAGS = frozenset({"flagfile", "fromenv", "tryfromenv"})
+
+# XLA / Abseil flags whose parser accumulates across repeated occurrences
+# instead of replacing the previous value. Set-like pass/undefok lists are
+# idempotent across repeats; map/ordered-list flags preserve entry order so a
+# later re-override (`k=1`, `k=2`, `k=1`) never collapses onto an earlier entry.
+_SET_LIKE_XLA_FLAGS = frozenset(
+    {
+        "--undefok",
+        "--xla_disable_hlo_passes",
+        "--xla_enable_hlo_passes_only",
+    }
 )
+_ORDERED_CUMULATIVE_XLA_FLAGS = frozenset(
+    {
+        "--vmodule",
+        "--xla_backend_extra_options",
+        "--xla_gpu_analytical_latency_estimator_options",
+        "--xla_gpu_disable_async_collectives",
+        "--xla_gpu_hlo_custom_call_allowlist",
+        "--xla_gpu_llvm_ir_file",
+        "--xla_gpu_ptx_compiler_extra_flags",
+        "--xla_gpu_ptx_file",
+        "--xla_gpu_use_symmetric_memory_for_collectives",
+    }
+)
+
+# Matches absl::SimpleAtob (used by torch_tpu's ParseBooleanEnv): exact
+# case-insensitive spellings with no whitespace stripping and no "on"/"off".
+_ABSL_SIMPLE_ATOB_TRUE = frozenset({"1", "t", "true", "y", "yes"})
+_ABSL_SIMPLE_ATOB_FALSE = frozenset({"0", "f", "false", "n", "no"})
 
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
@@ -540,6 +568,115 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
+def _is_incremental_flag_modifier(value: str | None) -> bool:
+    if not value or len(value) < 2:
+        return False
+    if value[0] == "+":
+        return True
+    return value[0] == "-" and (value[1].isalpha() or value[1] == "_")
+
+
+def _normalize_xla_flag_env(raw: str | None) -> str | None:
+    """Canonicalize an XLA/libtpu CLI flag string for cache-key hashing.
+
+    ``env_override`` prepends or appends defaults (reordering tokens relative
+    to explicit user settings), and wrapper launch scripts frequently append
+    ``--flag=new`` overrides after earlier ``--flag=old`` defaults. Only
+    unambiguous whitespace-separated ``--name[=value]`` strings are merged and
+    sorted; inputs containing quotes, backslashes, non-``--`` tokens, indirect
+    flagfiles, or colliding ``--no<name>`` negations keep their token sequence
+    so distinct effective configurations never share a cache key.
+    """
+    if raw is None:
+        return None
+    if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
+        return raw.strip()
+    tokens = raw.split()
+    if not tokens:
+        return None
+
+    parsed_tokens: list[tuple[str, str | None]] = []
+    for token in tokens:
+        match = _CANONICAL_XLA_FLAG_RE.match(token)
+        if match is None:
+            return " ".join(tokens)
+        name, value = match.group(1), match.group(2)
+        if name in _INDIRECT_EXPANSION_FLAGS:
+            return " ".join(tokens)
+        parsed_tokens.append((name, value))
+
+    seen_names = {name for name, _ in parsed_tokens}
+    if any(name.startswith("no") and name[2:] in seen_names for name in seen_names):
+        return " ".join(tokens)
+
+    flags: dict[str, list[str | None]] = {}
+    for name, value in parsed_tokens:
+        flag_key = f"--{name}"
+        if flag_key in _SET_LIKE_XLA_FLAGS:
+            existing = flags.setdefault(flag_key, [])
+            # Keep empty `--flag=` entries verbatim because XLA's pass-filter
+            # validator rejects empty pass names rather than ignoring them.
+            if value and value in existing:
+                continue
+            existing.append(value)
+        elif flag_key in _ORDERED_CUMULATIVE_XLA_FLAGS or _is_incremental_flag_modifier(
+            value
+        ):
+            existing = flags.setdefault(flag_key, [])
+            if existing and existing[-1] == value:
+                continue
+            existing.append(value)
+        else:
+            flags[flag_key] = [value]
+
+    normalized: list[str] = []
+    for flag_key in sorted(flags):
+        for val in flags[flag_key]:
+            if val is None:
+                normalized.append(flag_key)
+            else:
+                normalized.append(f"{flag_key}={val}")
+    return " ".join(normalized)
+
+
+def _normalize_native_bool_env(raw: str | None) -> str | None:
+    """Canonicalize an ``absl::SimpleAtob`` boolean env var."""
+    if raw is None:
+        return None
+    lowered = raw.lower()
+    if lowered in _ABSL_SIMPLE_ATOB_TRUE:
+        return "true"
+    if lowered in _ABSL_SIMPLE_ATOB_FALSE:
+        return "false"
+    return raw
+
+
+def _normalize_raw_env(raw: str | None) -> str | None:
+    return raw
+
+
+# Each native C++ compile env var binds an explicit grammar normalizer so raw
+# spelling variations (shadowed CLI flags, boolean case/0-1 aliases) do not
+# split the compile cache. Keys are serialized with json.dumps(..., sort_keys=True).
+_NATIVE_TPU_COMPILE_ENV_NORMALIZERS: Mapping[
+    str, Callable[[str | None], str | None]
+] = MappingProxyType(
+    {
+        "LIBTPU_INIT_ARGS": _normalize_xla_flag_env,
+        "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_native_bool_env,
+        "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_raw_env,
+        "XLA_FLAGS": _normalize_xla_flag_env,
+    }
+)
+
+
+def _native_tpu_compile_env_factors() -> dict[str, str | None]:
+    return {
+        name: normalize(os.getenv(name))
+        for name, normalize in _NATIVE_TPU_COMPILE_ENV_NORMALIZERS.items()
+    }
+
+
 def _tpu_compile_env_factors() -> dict[str, Any]:
     """Return TorchTPU plugin env values that can affect compilation."""
     factors = {}
@@ -585,7 +722,7 @@ def compute_tpu_compilation_hash(
         # routing_moe.py exports tokamax's routing MoE kernel into the program.
         "tokamax": importlib_metadata.version("tokamax"),
         "env": {**_tpu_compile_env_factors(), **_model_env_factors(vllm_config)},
-        "native_env": {name: os.getenv(name) for name in _NATIVE_TPU_COMPILE_ENV_VARS},
+        "native_env": _native_tpu_compile_env_factors(),
         # vLLM env vars that pick a different TPU program without changing
         # vLLM's config hash. The pooled GDN op compares the raw
         # VLLM_KV_CACHE_LAYOUT with "HND" (`_is_seq_along_lane_pool`), while

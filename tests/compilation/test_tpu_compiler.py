@@ -358,6 +358,161 @@ class TestTpuCompilerCache:
 
         assert first != second
 
+    @pytest.mark.parametrize("env_var", ("LIBTPU_INIT_ARGS", "XLA_FLAGS"))
+    def test_tpu_hash_normalizes_xla_flag_env_overrides_and_order(
+        self, monkeypatch, env_var
+    ):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        def hash_for(value: str | None) -> str:
+            if value is None:
+                monkeypatch.delenv(env_var, raising=False)
+            else:
+                monkeypatch.setenv(env_var, value)
+            return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            unset_hash = hash_for(None)
+            assert hash_for("") == unset_hash
+            assert hash_for("   \n\t  ") == unset_hash
+
+            canonical = hash_for(
+                "--xla_tpu_scoped_vmem_limit_kib=98304 "
+                "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096 "
+                "--xla_tpu_use_dynamic_smem_negotiation=true"
+            )
+            # Shadowed earlier defaults and reordered flags must hit the same cache.
+            shadowed_and_reordered = hash_for(
+                "  --xla_tpu_use_dynamic_smem_negotiation=true\n"
+                "  --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=67108864 "
+                "  --xla_tpu_scoped_vmem_limit_kib=65536 "
+                "  --xla_tpu_scoped_vmem_limit_kib=98304 "
+                "  --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096  "
+            )
+            reversed_override = hash_for(
+                "--xla_tpu_use_dynamic_smem_negotiation=true "
+                "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096 "
+                "--xla_tpu_scoped_vmem_limit_kib=98304 "
+                "--xla_tpu_scoped_vmem_limit_kib=65536"
+            )
+
+        assert shadowed_and_reordered == canonical
+        assert reversed_override != canonical
+
+    def test_normalize_xla_flag_env_edge_cases(self):
+        from vllm_torchtpu.compilation.tpu_compiler import _normalize_xla_flag_env
+
+        # Negative numeric values obey last-write-wins rather than being treated
+        # as incremental enum modifiers.
+        assert _normalize_xla_flag_env("--xla_seed=1 --xla_seed=-1") == "--xla_seed=-1"
+
+        # Bare boolean flags deduplicate and obey last-write-wins overrides,
+        # while colliding --no<name> negations keep their relative order.
+        assert _normalize_xla_flag_env("--xla_foo --xla_foo") == "--xla_foo"
+        assert _normalize_xla_flag_env("--xla_foo --xla_foo=false") == "--xla_foo=false"
+        assert _normalize_xla_flag_env("--xla_foo=false --xla_foo") == "--xla_foo"
+        assert _normalize_xla_flag_env(
+            "--xla_foo --noxla_foo"
+        ) != _normalize_xla_flag_env("--noxla_foo --xla_foo")
+
+        # Set-like XLA pass flags deduplicate exact repeats; map flags and
+        # incremental +/- enum modifiers preserve re-overrides in order.
+        assert _normalize_xla_flag_env(
+            "--xla_disable_hlo_passes=pass_a --xla_disable_hlo_passes=pass_b"
+        ) != _normalize_xla_flag_env("--xla_disable_hlo_passes=pass_b")
+        assert _normalize_xla_flag_env(
+            "--xla_disable_hlo_passes=pass_a --xla_foo=1 "
+            "--xla_disable_hlo_passes=pass_a"
+        ) == _normalize_xla_flag_env("--xla_disable_hlo_passes=pass_a --xla_foo=1")
+        assert _normalize_xla_flag_env(
+            "--xla_gpu_enable_command_buffer=+FUSION "
+            "--xla_gpu_enable_command_buffer=-CUBLAS"
+        ) != _normalize_xla_flag_env("--xla_gpu_enable_command_buffer=-CUBLAS")
+        assert _normalize_xla_flag_env(
+            "--xla_gpu_enable_command_buffer=+FUSION "
+            "--xla_gpu_enable_command_buffer=-FUSION "
+            "--xla_gpu_enable_command_buffer=+FUSION"
+        ) != _normalize_xla_flag_env(
+            "--xla_gpu_enable_command_buffer=+FUSION "
+            "--xla_gpu_enable_command_buffer=-FUSION"
+        )
+        assert _normalize_xla_flag_env(
+            "--xla_backend_extra_options=k=1 "
+            "--xla_backend_extra_options=k=2 "
+            "--xla_backend_extra_options=k=1"
+        ) != _normalize_xla_flag_env(
+            "--xla_backend_extra_options=k=1 --xla_backend_extra_options=k=2"
+        )
+        assert (
+            _normalize_xla_flag_env(
+                "--xla_backend_extra_options=k=1 --xla_backend_extra_options=k=1"
+            )
+            == "--xla_backend_extra_options=k=1"
+        )
+        assert (
+            _normalize_xla_flag_env(
+                "--xla_disable_hlo_passes= --xla_disable_hlo_passes="
+            )
+            == "--xla_disable_hlo_passes= --xla_disable_hlo_passes="
+        )
+
+        # Space-separated tokens, single-dash flags, quotes, and indirect
+        # flagfiles stay untouched rather than risking parser-specific merges.
+        assert (
+            _normalize_xla_flag_env("--xla_bool_flag false") == "--xla_bool_flag false"
+        )
+        assert _normalize_xla_flag_env("--xla_bool_flag false") != (
+            "--xla_bool_flag=false"
+        )
+        assert _normalize_xla_flag_env("-xla_foo=1") == "-xla_foo=1"
+        assert _normalize_xla_flag_env("--xla_foo='4096'") == "--xla_foo='4096'"
+        assert _normalize_xla_flag_env("--xla_foo='4096'") != "--xla_foo=4096"
+        assert (
+            _normalize_xla_flag_env('  --xla_foo="unterminated   --xla_bar=1  ')
+            == '--xla_foo="unterminated   --xla_bar=1'
+        )
+        assert (
+            _normalize_xla_flag_env("--flagfile=/tmp/b --flagfile=/tmp/a")
+            == "--flagfile=/tmp/b --flagfile=/tmp/a"
+        )
+
+    def test_tpu_hash_normalizes_native_bool_env(self, monkeypatch):
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+
+        env_var = "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS"
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            monkeypatch.delenv(env_var, raising=False)
+            unset_hash = compute_tpu_compilation_hash(self._config())
+
+            false_hashes = set()
+            for spelling in ("false", "FALSE", "0", "f", "no", "N"):
+                monkeypatch.setenv(env_var, spelling)
+                false_hashes.add(compute_tpu_compilation_hash(self._config()))
+            assert len(false_hashes) == 1
+            (false_hash,) = false_hashes
+
+            true_hashes = set()
+            for spelling in ("true", "TRUE", "1", "t", "yes", "Y"):
+                monkeypatch.setenv(env_var, spelling)
+                true_hashes.add(compute_tpu_compilation_hash(self._config()))
+            assert len(true_hashes) == 1
+            (true_hash,) = true_hashes
+            assert len({unset_hash, false_hash, true_hash}) == 3
+
+            # Non-SimpleAtob values (empty, whitespace-padded, "off", unknown)
+            # fall back to torch_tpu's default rather than parsing as false/true,
+            # so they must never collide with valid false/true cache keys.
+            for raw in ("", "   ", "off", "  false  ", "maybe"):
+                monkeypatch.setenv(env_var, raw)
+                raw_hash = compute_tpu_compilation_hash(self._config())
+                assert raw_hash not in {unset_hash, false_hash, true_hash}
+
     def test_tpu_hash_covers_compiler_versions(self):
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
