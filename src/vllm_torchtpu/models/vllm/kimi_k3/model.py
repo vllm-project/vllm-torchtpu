@@ -860,17 +860,17 @@ class KimiK3ForConditionalGeneration(
 
     def encoder_cudagraph_forward(
         self,
-        inputs: dict[str, torch.Tensor],
+        values: dict[str, torch.Tensor],
         path: str = "default",
     ) -> torch.Tensor:
-        pixel_values = inputs.pop("pixel_values")
-        merge_gather_idx = inputs.pop("merge_gather_idx")
-        pos_embeds = inputs.pop("pos_embeds")
+        pixel_values = values.pop("pixel_values")
+        merge_gather_idx = values.pop("merge_gather_idx")
+        pos_embeds = values.pop("pos_embeds")
         hidden_states = self.vision_tower.patch_embed(
             pixel_values, None, pos_embeds=pos_embeds
         )
         hidden_states = self.vision_tower.encoder(
-            hidden_states, None, encoder_metadata=inputs
+            hidden_states, None, encoder_metadata=values
         )
         merged = tpool_patch_merger_packed(hidden_states, merge_gather_idx)
         return self.mm_projector(merged)

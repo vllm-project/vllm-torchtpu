@@ -13,7 +13,7 @@
 # limitations under the License.
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec, MLAAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec, MLAAttentionSpec
 
 from vllm_torchtpu.kv_cache_spec_normalizer import normalize_kv_cache_specs_for_tpu
 from vllm_torchtpu.layers.adapter.attention import (
@@ -27,7 +27,7 @@ def test_attention_spec_with_bf16_normalizes_to_fp8_without_inflation():
     # Defect A regression: when input AttentionSpec has dtype=torch.bfloat16 (2 bytes),
     # normalizer must evaluate real_page_size_bytes on the target FP8 dtype (1 byte),
     # avoiding a 2x inflated page_size_padded.
-    bf16_spec = FullAttentionSpec(
+    bf16_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
@@ -83,7 +83,7 @@ def test_mla_attention_spec_with_bf16_normalizes_to_fp8_without_inflation():
 
 
 def test_attention_spec_uses_tpu_dtype_for_fp8_page_size():
-    gpu_spec = FullAttentionSpec(
+    gpu_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
@@ -128,7 +128,7 @@ def test_mamba_spec_is_left_unchanged():
 
 
 def test_hybrid_specs_keep_separate_page_size_by_default():
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
@@ -156,7 +156,7 @@ def test_hybrid_specs_keep_separate_page_size_by_default():
 
 
 def test_hybrid_specs_use_uniform_page_size_when_unified_enabled():
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,
@@ -185,7 +185,7 @@ def test_hybrid_specs_use_uniform_page_size_when_unified_enabled():
 
 
 def test_hybrid_specs_with_smaller_mamba_padded_size_normalizes_safely() -> None:
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=1536,
         num_kv_heads=4,
         head_size=128,
@@ -220,7 +220,7 @@ def test_hybrid_specs_preserve_attention_pallas_padding_workload_a() -> None:
     # Workload A (Qwen 3.5 35B FP8 TP4):
     # Pallas attention kernel requires 786,432 B per page, whereas Mamba unpadded
     # state is 548,864 B. Normalization must preserve the attention Pallas padding.
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=1536,
         num_kv_heads=1,
         head_size=128,
@@ -259,7 +259,7 @@ def test_hybrid_specs_preserve_attention_pallas_padding_workload_a() -> None:
 
 
 def test_hybrid_specs_pad_attention_when_mamba_is_larger() -> None:
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=1536,
         num_kv_heads=1,
         head_size=128,
@@ -346,7 +346,7 @@ def test_exempt_layers_pass_through_untouched_under_unified_layout() -> None:
     )
     assert ds_v4_spec.page_size_padded < ds_v4_spec.real_page_size_bytes
 
-    attention_spec = FullAttentionSpec(
+    attention_spec = AttentionSpec(
         block_size=16,
         num_kv_heads=2,
         head_size=128,

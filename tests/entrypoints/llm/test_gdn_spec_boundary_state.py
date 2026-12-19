@@ -14,13 +14,13 @@
 """The GDN state cached for a decode-filled block under MTP is the state at
 the block's boundary.
 
-With prefix caching in align mode and dense retention, the scheduler hashes
-the state block that boundary T completes once T tokens are confirmed, and a
-prefix hit of T tokens resumes from it. Requests decode across T with MTP;
-the state in each hashed block is then compared with fresh prefills of T - d
-tokens and must be closest to d = 0, and the boundary copies must compile
-nothing after warmup. Dummy weights keep the model small, and the synthetic
-rejection sampler fixes the acceptance pattern.
+With prefix caching, which keeps block-aligned Mamba state, and dense
+retention, the scheduler hashes the state block that boundary T completes once
+T tokens are confirmed, and a prefix hit of T tokens resumes from it.
+Requests decode across T with MTP; the state in each hashed block is then
+compared with fresh prefills of T - d tokens and must be closest to d = 0, and
+the boundary copies must compile nothing after warmup. Dummy weights keep the
+model small, and the synthetic rejection sampler fixes the acceptance pattern.
 
 Run with: pytest tests/entrypoints/llm/test_gdn_spec_boundary_state.py -v
 """
@@ -35,7 +35,7 @@ import numpy as np
 import pytest
 import torch
 from vllm import LLM, SamplingParams
-from vllm.v1.kv_cache_interface import MambaSpec
+from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 
 from vllm_torchtpu.gdn_pool_layout import derive_pooled_gdn_state_layout
 
@@ -95,7 +95,8 @@ def _region_geometry(worker):
     runner = worker.model_runner
     out = {}
     for gid, raws in runner._mamba_copy_plan:
-        spec = runner.kv_cache_config.kv_cache_groups[gid].kv_cache_spec
+        group = runner.kv_cache_config.kv_cache_groups[gid]
+        spec = next(iter(group.kv_cache_specs.values()))
         assert raws[0].element_size() == 2, raws[0].dtype
         ssm_item = torch.empty((), dtype=spec.dtypes[1]).element_size()
         assert ssm_item == 2, spec.dtypes
@@ -149,9 +150,9 @@ def _check_boundary_states(llm: LLM) -> None:
     mamba_gids = [
         g
         for g, group in enumerate(groups)
-        if isinstance(group.kv_cache_spec, MambaSpec)
+        if issubclass(group.manager_config.manager_cls, MambaManager)
     ]
-    block = groups[mamba_gids[0]].kv_cache_spec.block_size
+    block = groups[mamba_gids[0]].block_size
     assert block == BLOCK_SIZE, block
 
     # Mamba blocks as the scheduler hashes them, keyed (salt, gid, column),
@@ -274,7 +275,6 @@ def _run_case(acceptance, async_scheduling, conn) -> None:
             enable_prefix_caching=True,
             # Retain every block's state, decode-filled ones included.
             prefix_cache_retention_interval=None,
-            mamba_cache_mode="align",
             mamba_ssm_cache_dtype="bfloat16",
             async_scheduling=async_scheduling,
             speculative_config={

@@ -83,8 +83,9 @@ supported. An adapter supports:
 - no LoRA,
 - text-only inputs (no multimodal inputs),
 - no speculative decoding, or speculative decoding through the async
-  hidden-state drafter only (`_is_async_drafter`: the `use_eagle()` methods
-  or DFlash), without adaptive verification.
+  hidden-state drafter only (`_is_async_drafter`: the methods in
+  `spec_decode.methods.EAGLE_STYLE_METHODS`, DFlash among them), without
+  adaptive verification.
 
 `_dummy_run` also raises `NotImplementedError` for a decode-shaped profile
 (`profile_decode_query_lens`) or a pipeline hand-off (`through_handoff`).

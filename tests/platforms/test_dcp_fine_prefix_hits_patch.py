@@ -37,13 +37,17 @@ from vllm.utils.hashing import sha256
 from vllm.v1.core import kv_cache_coordinator, kv_cache_utils
 from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
+from vllm.v1.core.single_type_kv_cache_manager import (
+    FullAttentionManager,
+    MambaManager,
+    SlidingWindowManager,
+)
 from vllm.v1.kv_cache_interface import (
+    AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
+    KVCacheGroup,
     MambaSpec,
     MLAAttentionSpec,
-    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
@@ -82,18 +86,21 @@ def patched(monkeypatch):
     _patch_vllm_dcp_fine_prefix_hits()
 
 
-def _mla_spec(dtype=torch.bfloat16, head_size=576):
-    return MLAAttentionSpec(
-        block_size=BLOCK_SIZE, num_kv_heads=1, head_size=head_size, dtype=dtype
+def _mla_layer(dtype=torch.bfloat16, head_size=576):
+    return FullAttentionManager.layer_config(
+        MLAAttentionSpec(
+            block_size=BLOCK_SIZE, num_kv_heads=1, head_size=head_size, dtype=dtype
+        )
     )
 
 
-def _kv_cache_config(*specs, num_blocks=64):
+def _kv_cache_config(*layers, num_blocks=64):
     return KVCacheConfig(
         num_blocks=num_blocks,
         kv_cache_tensors=[],
         kv_cache_groups=[
-            KVCacheGroupSpec([f"layer{i}"], spec) for i, spec in enumerate(specs)
+            KVCacheGroup.from_layers({f"layer{i}": layer})
+            for i, layer in enumerate(layers)
         ],
     )
 
@@ -126,7 +133,7 @@ def _resolve(kv_cache_config, vllm_config):
 
 
 def test_resolve_gated_to_single_group_dcp():
-    mla = _kv_cache_config(_mla_spec())
+    mla = _kv_cache_config(_mla_layer())
     assert _resolve(mla, _stub_config()) == (LOGICAL_BLOCK, UNIT)
     # Opt-in: every unmet condition keeps upstream (hash == scheduler block).
     for config in (
@@ -144,11 +151,13 @@ def test_resolve_gated_to_single_group_dcp():
         LOGICAL_BLOCK,
         LOGICAL_BLOCK,
     )
-    swa = SlidingWindowSpec(
-        block_size=BLOCK_SIZE,
-        num_kv_heads=1,
-        head_size=64,
-        dtype=torch.bfloat16,
+    swa = SlidingWindowManager.layer_config(
+        AttentionSpec(
+            block_size=BLOCK_SIZE,
+            num_kv_heads=1,
+            head_size=64,
+            dtype=torch.bfloat16,
+        ),
         sliding_window=128,
     )
     assert _resolve(_kv_cache_config(swa), _stub_config()) == (
@@ -160,19 +169,21 @@ def test_resolve_gated_to_single_group_dcp():
 
 
 def test_resolve_leaves_multi_group_to_previous_resolver():
-    mamba = MambaSpec(
-        block_size=LOGICAL_BLOCK,
-        shapes=((3, 64),),
-        dtypes=(torch.bfloat16,),
-        mamba_cache_mode="align",
+    mamba = MambaManager.layer_config(
+        MambaSpec(
+            block_size=LOGICAL_BLOCK,
+            shapes=((3, 64),),
+            dtypes=(torch.bfloat16,),
+        ),
+        enable_prefix_caching=True,
     )
-    config = _kv_cache_config(_mla_spec(), mamba)
+    config = _kv_cache_config(_mla_layer(), mamba)
     vllm_config = _stub_config()
     upstream = inspect.unwrap(kv_cache_utils.resolve_kv_cache_block_sizes)
     assert _resolve(config, vllm_config) == upstream(config, vllm_config)
 
 
-def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashes=True):
+def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False):
     """Build a real Scheduler at DCP=16 the way EngineCore does."""
     # opt-125m's 2048 positions are irrelevant: the scheduler never runs it.
     monkeypatch.setenv("VLLM_ALLOW_LONG_MAX_MODEL_LEN", "1")
@@ -181,14 +192,14 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
     )
     speculative_config = None
     if use_mtp:
-        # Stand in for a multi-module MTP drafter (k=3) without loading one.
-        monkeypatch.setattr(SpeculativeConfig, "use_eagle", lambda self: True)
-        monkeypatch.setattr(
-            SpeculativeConfig, "use_multi_module_mtp", lambda self: True
-        )
-        # The scheduler reads the drafter's lookahead and hidden-state use from
-        # its speculator config, so give the ngram one MTP's values.
+        # Stand in for a multi-module MTP drafter (k=3) without loading one:
+        # the scheduler reads the drafter's lookahead, hidden-state use and
+        # lookahead-dependent draft KV from its speculator config, so give the
+        # ngram one MTP's values.
         monkeypatch.setattr(NgramSpeculatorConfig, "uses_target_hidden_states", True)
+        monkeypatch.setattr(
+            NgramSpeculatorConfig, "draft_kv_depends_on_lookahead", True
+        )
         mtp_lookahead = property(lambda self: self.num_speculative_tokens)
         monkeypatch.setattr(
             NgramSpeculatorConfig, "num_lookahead_tokens", mtp_lookahead
@@ -201,7 +212,6 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
             num_speculative_tokens=3,
             prompt_lookup_max=3,
             prompt_lookup_min=1,
-            disable_lookahead_block_hashes=not lookahead_hashes,
         )
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -211,6 +221,7 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
             enable_chunked_prefill=True,
             is_encoder_decoder=False,
             watermark=0.0,
+            async_scheduling=False,
         ),
         model_config=model_config,
         cache_config=CacheConfig(
@@ -225,9 +236,8 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
     )
     vllm_config.parallel_config.decode_context_parallel_size = DCP
     vllm_config.cache_config.prefix_match_unit = prefix_match_unit
-    kv_cache_config = _kv_cache_config(_mla_spec(), num_blocks=64)
+    kv_cache_config = _kv_cache_config(_mla_layer(), num_blocks=64)
     vllm_config.cache_config.num_gpu_blocks = kv_cache_config.num_blocks
-    register_all_kvcache_specs(vllm_config)
     # EngineCore: resolve, then build the scheduler and request hasher.
     scheduler_block_size, hash_block_size = kv_cache_utils.resolve_kv_cache_block_sizes(
         kv_cache_config, vllm_config
@@ -238,7 +248,7 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
         structured_output_manager=StructuredOutputManager(vllm_config),
         block_size=scheduler_block_size,
         hash_block_size=hash_block_size,
-        log_stats=True,
+        collect_stats=True,
     )
     init_none_hash(sha256)
     return scheduler, get_request_block_hasher(
@@ -310,28 +320,9 @@ def test_scheduler_default_keeps_block_granularity(monkeypatch):
     assert not out_b.kv_cache_block_copies
 
 
-def test_scheduler_mtp_drops_one_hash_unit(monkeypatch):
-    scheduler, hasher = _scheduler(
-        monkeypatch, prefix_match_unit=UNIT, use_mtp=True, lookahead_hashes=False
-    )
-    assert scheduler.use_eagle
-    assert scheduler.num_prefill_lookahead == 3
-    assert scheduler.num_hash_lookahead_tokens == 0
-
-    _, new_b, out_b = _schedule_a_then_b(scheduler, hasher)
-
-    # One 256-token hash unit is dropped, not the whole 4096-token block.
-    assert new_b.num_computed_tokens == TAIL_BOUNDARY - UNIT
-    manager = scheduler.kv_cache_manager
-    (a_blocks,) = manager.get_block_ids("a")
-    (b_blocks,) = manager.get_block_ids("b")
-    assert [(c.src_block_id, c.dst_block_id) for c in out_b.kv_cache_block_copies] == [
-        (a_blocks[1], b_blocks[1])
-    ]
-
-
 def test_scheduler_mtp_lookahead_hashes_keep_the_hash_unit(monkeypatch):
     scheduler, hasher = _scheduler(monkeypatch, prefix_match_unit=UNIT, use_mtp=True)
+    assert scheduler.num_prefill_lookahead == 3
     assert scheduler.num_hash_lookahead_tokens == 3
 
     _, new_b, out_b = _schedule_a_then_b(scheduler, hasher)
@@ -344,24 +335,6 @@ def test_scheduler_mtp_lookahead_hashes_keep_the_hash_unit(monkeypatch):
     assert [(c.src_block_id, c.dst_block_id) for c in out_b.kv_cache_block_copies] == [
         (a_blocks[1], b_blocks[1])
     ]
-
-
-def test_coordinator_rejects_unit_below_mtp_lookahead():
-    config = _kv_cache_config(_mla_spec())
-    with pytest.raises(ValueError, match="num_speculative_tokens"):
-        kv_cache_coordinator.UnitaryKVCacheCoordinator(
-            config,
-            max_model_len=8192,
-            max_in_flight_tokens=8192,
-            use_eagle=True,
-            enable_caching=True,
-            enable_kv_cache_events=False,
-            dcp_world_size=DCP,
-            pcp_world_size=1,
-            scheduler_block_size=LOGICAL_BLOCK,
-            hash_block_size=2,
-            num_prefill_lookahead=3,
-        )
 
 
 def test_base_init_accepts_every_unitary_init_parameter():

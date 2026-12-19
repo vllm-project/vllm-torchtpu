@@ -19,7 +19,7 @@ from unittest.mock import MagicMock
 
 import pytest
 import torch
-from vllm.v1.kv_cache_interface import FullAttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec
 
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
@@ -141,7 +141,7 @@ def _metadata_runner(adapter):
     bt.get_cpu_tensor.return_value = torch.arange(16, dtype=torch.int32).view(4, 4)
     runner.input_batch = NS(block_table=[bt])
     builder = AttentionMetadataBuilder(
-        kv_cache_spec=FullAttentionSpec(
+        kv_cache_spec=AttentionSpec(
             block_size=16,
             num_kv_heads=2,
             head_size=128,

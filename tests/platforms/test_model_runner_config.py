@@ -49,7 +49,6 @@ def _config(device="tpu", method=None, pcp=1):
             method=method,
             enable_adaptive_verification=False,
             parallel_drafting=method in ("dflash", "dspark"),
-            use_eagle=lambda: method in ("eagle", "eagle3", "mtp", "dflash", "dspark"),
             draft_lm_head_quantization=None,
             draft_model_config=SimpleNamespace(
                 architectures=["DFlashDraftModel"],

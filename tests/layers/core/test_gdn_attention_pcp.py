@@ -21,14 +21,14 @@ import pytest
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
-from kernels.gdn.v3.gdn_pool_state_utils import (
+
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
     GRANULE,
     WORDS_PER_GRANULE,
     read_states,
     recurrent_granules,
     write_states,
 )
-
 from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.pcp_layout import (
     build_pcp_rank_major_token_order as _build_pcp_rank_major_token_order,
 )

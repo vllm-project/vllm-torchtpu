@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections.abc import Callable
+from functools import partial
 
 import torch
 from torch.nn import Parameter
@@ -20,7 +21,7 @@ from vllm.distributed import (
     split_tensor_along_last_dim,
     tensor_model_parallel_all_reduce,
 )
-from vllm.model_executor.layers.linear import RowParallelLinear
+from vllm.model_executor.layers.linear import RowParallelLinear, apply_flattened
 
 
 def defers_bias(layer: RowParallelLinear) -> bool:
@@ -81,5 +82,9 @@ class TpuRowParallelLinear(RowParallelLinear):
         if not defers_bias(self):
             return super().forward(input_)
         return forward_with_deferred_bias(
-            self, input_, lambda x: self.quant_method.apply(self, x, None)
+            self,
+            input_,
+            lambda x: apply_flattened(
+                partial(self.quant_method.apply, self, bias=None), x
+            ),
         )

@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
     from vllm.v1.attention.backend import AttentionBackend
     from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-    from vllm.v1.kv_cache_interface import KVCacheSpec
+    from vllm.v1.kv_cache_interface import KVCacheLayerConfig
 
 _MIN_CONV_KERNEL_SIZE = 2
 
@@ -619,11 +619,11 @@ class PLEStateCache(nn.Module, MambaBase):
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         return self._state_spec_layer[0].get_state_dtype()
 
-    def get_prefill_checkpoint_alignment(self) -> int | None:
-        return self._state_spec_layer[0].get_prefill_checkpoint_alignment()
+    def get_cache_checkpoint_alignment(self) -> int | None:
+        return self._state_spec_layer[0].get_cache_checkpoint_alignment()
 
-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
-        return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig | None:
+        return self._state_spec_layer[0].get_kv_cache_config(vllm_config)
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self._state_spec_layer[0].get_attn_backend()

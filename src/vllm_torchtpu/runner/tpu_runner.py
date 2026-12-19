@@ -74,10 +74,8 @@ from vllm.v1.attention.backend import AttentionLayer
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
-    KVCacheGroupSpec,
     KVCacheSpec,
     MambaSpec,
-    UniformTypeKVCacheSpecs,
 )
 from vllm.v1.outputs import (
     EMPTY_MODEL_RUNNER_OUTPUT,
@@ -116,6 +114,17 @@ from vllm_torchtpu.gdn_pool_layout import (
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs as rpa_configs
 from vllm_torchtpu.kernels.experimental.batched_rpa import wrapper as rpa_batched
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
+from vllm_torchtpu.kv_cache_compat import (
+    KVCacheGroupEntry,
+    KVCacheLayerEntry,
+    get_mamba_num_prefill_checkpoint_blocks,
+    get_mamba_prefill_checkpoint_alignment,
+    group_block_size,
+    group_layer_page_size_bytes,
+    group_max_num_blocks_per_req,
+    group_representative_spec,
+    is_mamba_entry,
+)
 from vllm_torchtpu.layers.adapter import (
     dp_vocab_parallel,
     expert_placement,
@@ -243,6 +252,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    TPUModelRunnerOutput,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
@@ -261,6 +271,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
 )
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
+from vllm_torchtpu.spec_decode.methods import use_eagle
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
@@ -791,7 +802,7 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
 
 
 def _group_uses_rpa_smem_page_table(
-    vllm_config: VllmConfig, group: KVCacheGroupSpec
+    vllm_config: VllmConfig, group: KVCacheGroupEntry
 ) -> bool:
     """Whether any attention layer in `group` stages full page tables in SMEM.
 
@@ -894,10 +905,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if not self.speculative_config or not self._pp_is_last:
             return False
-        return (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.method == "dflash"
-        )
+        return use_eagle(self.speculative_config)
 
     @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
@@ -1713,7 +1721,7 @@ class TPUModelRunner(GPUModelRunner):
                 self.drafter = _dflash_proposer_cls(archs)(self, self.vllm_config)
             elif self.speculative_config.method == "dspark":
                 self.drafter = DSparkProposer(self, self.vllm_config)
-            elif self.speculative_config.use_eagle():
+            elif use_eagle(self.speculative_config):
                 # A model directory may supply its own proposer for its draft
                 # architecture; none registered builds the shared one.
                 self.drafter = build_draft_proposer(self, self.vllm_config)
@@ -2199,7 +2207,10 @@ class TPUModelRunner(GPUModelRunner):
 
     # KV-cache spec derivation, sizing and allocation live on
     # `self.kv_cache_manager` now; these forward the runner's existing callers.
-    def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
+    def get_kv_cache_layer_configs(self) -> dict[str, KVCacheLayerEntry]:
+        return self.get_kv_cache_spec()
+
+    def get_kv_cache_spec(self) -> dict[str, KVCacheLayerEntry]:
         if self.pcp_manager is not None:
             # After the model is built, before any compile.
             validate_pcp_manager_layers(
@@ -2245,25 +2256,26 @@ class TPUModelRunner(GPUModelRunner):
 
         They must match the engine core's: the hash block and cache-hit
         alignment it resolved into kv_cache_config, the Mamba block at the
-        column stride the metadata builder reads the block table with, the eagle
-        bit including the TPU override, and the lookahead block hashes, which
-        replace the eagle drop.
+        column stride the metadata builder reads the block table with, and the
+        lookahead block hashes.
         """
         self._prefill_ckpt_units = None
         self._prefill_ckpt_offsets_cpu = None
         self._prefill_ckpt_zero_offsets = {}
         if not prefill_checkpoint_enabled(self.vllm_config):
             return
-        specs = [
-            group.kv_cache_spec
+        ckpt_groups = [
+            group
             for group in kv_cache_config.kv_cache_groups
-            if isinstance(group.kv_cache_spec, MambaSpec)
-            and group.kv_cache_spec.num_prefill_checkpoint_blocks > 0
+            if is_mamba_entry(group)
+            and get_mamba_num_prefill_checkpoint_blocks(group) > 0
         ]
-        if not specs:
+        if not ckpt_groups:
             return
-        alignments = {spec.prefill_checkpoint_alignment for spec in specs}
-        block_sizes = {spec.block_size for spec in specs}
+        alignments = {
+            get_mamba_prefill_checkpoint_alignment(group) for group in ckpt_groups
+        }
+        block_sizes = {group_block_size(group) for group in ckpt_groups}
         if len(alignments) != 1 or len(block_sizes) != 1:
             raise ValueError(
                 "Mamba groups with prefill checkpoint blocks must share one "
@@ -2283,19 +2295,13 @@ class TPUModelRunner(GPUModelRunner):
                 f"kv_cache_config; got {hash_block_size=} "
                 f"{cache_hit_alignment_tokens=}."
             )
-        speculative_config = self.vllm_config.speculative_config
-        num_hash_lookahead_tokens = self.vllm_config.num_hash_lookahead_tokens
         units = PrefillCheckpointUnits(
             hash_block_size=hash_block_size,
             cache_hit_alignment_tokens=cache_hit_alignment_tokens,
-            mamba_block_size=specs[0].block_size * get_pcp_group().world_size,
+            mamba_block_size=group_block_size(ckpt_groups[0])
+            * get_pcp_group().world_size,
             alignment=alignment,
-            drop_eagle_block=(
-                speculative_config is not None
-                and speculative_config.use_eagle_block_drop()
-                and not num_hash_lookahead_tokens
-            ),
-            num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+            num_hash_lookahead_tokens=self.vllm_config.num_hash_lookahead_tokens,
         )
         self._prefill_ckpt_units = units
         self._prefill_ckpt_offsets_cpu = torch.zeros(
@@ -2304,12 +2310,11 @@ class TPUModelRunner(GPUModelRunner):
         logger.info(
             "GDN internal prefill checkpoints enabled: hash_block_size=%d "
             "cache_hit_alignment_tokens=%d mamba_block_size=%d alignment=%d "
-            "drop_eagle_block=%s num_hash_lookahead_tokens=%d",
+            "num_hash_lookahead_tokens=%d",
             units.hash_block_size,
             units.cache_hit_alignment_tokens,
             units.mamba_block_size,
             units.alignment,
-            units.drop_eagle_block,
             units.num_hash_lookahead_tokens,
         )
 
@@ -2414,13 +2419,12 @@ class TPUModelRunner(GPUModelRunner):
         """Map each mamba kv-cache group to the raw pool buffers hosting its
         layers, for the per-step state-block seed copies.
 
-        Seed copies only exist in mamba align mode, where the state block
-        follows the request's last token through the block table. In any
-        other mode each request keeps one fixed state block for its whole
-        lifetime, so the plan stays empty and the per-step collector is a
-        no-op.
+        Seed copies only exist with prefix caching, where the state block
+        follows the request's last token through the block table. Without it
+        each request keeps one fixed state block for its whole lifetime, so
+        the plan stays empty and the per-step collector is a no-op.
         """
-        if self.cache_config.mamba_cache_mode != "align":
+        if not self.cache_config.enable_prefix_caching:
             self._mamba_copy_plan = []
             self._mamba_state_block_size = None
             return
@@ -2428,7 +2432,7 @@ class TPUModelRunner(GPUModelRunner):
         state_block_size: int | None = None
         manager_page_bytes: int | None = None
         for gid, group in enumerate(kv_cache_config.kv_cache_groups):
-            if not isinstance(group.kv_cache_spec, MambaSpec):
+            if not is_mamba_entry(group):
                 continue
             raws: list[torch.Tensor] = []
             seen: set[int] = set()
@@ -2439,8 +2443,8 @@ class TPUModelRunner(GPUModelRunner):
                     raws.append(raw)
             if raws:
                 plan.append((gid, raws))
-                state_block_size = group.kv_cache_spec.block_size
-                manager_page_bytes = group.kv_cache_spec.page_size_bytes
+                state_block_size = group_block_size(group)
+                manager_page_bytes = group_layer_page_size_bytes(group)
         self._mamba_state_block_size = state_block_size
         self._mamba_copy_plan = plan
         if bm_pool_layout is not None:
@@ -6862,7 +6866,7 @@ class TPUModelRunner(GPUModelRunner):
                     pooler_output.extend(out)
 
         with self._stage_timing.host_stage("output_assembly"):
-            model_runner_output = ModelRunnerOutput(
+            model_runner_output = TPUModelRunnerOutput(
                 req_ids=req_ids,
                 sampled_token_ids=[],  # Filled in AsyncTPUModelRunnerOutput get_output
                 logprobs=None,  # Filled in AsyncTPUModelRunnerOutput get_output
@@ -6873,10 +6877,9 @@ class TPUModelRunner(GPUModelRunner):
                 ),
                 pooler_output=pooler_output,
                 kv_connector_output=kv_connector_output,
+                # Read by SrptPrefillScheduler.update_from_output.
+                other_rank_decoding=self._dp_step_other_decode,
             )
-            # Read by SrptPrefillScheduler.update_from_output.
-            # pyrefly: ignore[missing-attribute]
-            model_runner_output.other_rank_decoding = self._dp_step_other_decode
 
             async_output = AsyncTPUModelRunnerOutput(
                 model_runner_output=model_runner_output,
@@ -7905,7 +7908,7 @@ class TPUModelRunner(GPUModelRunner):
             if group_id is not None and getattr(self, "kv_cache_config", None):
                 pages_per_seq = attention_block_table_width(
                     self.input_batch.block_table[group_id],
-                    self.kv_cache_config.kv_cache_groups[group_id].kv_cache_spec,
+                    self.kv_cache_config.kv_cache_groups[group_id],
                     self.vllm_config,
                     self.most_model_len,
                 )
@@ -7966,7 +7969,7 @@ class TPUModelRunner(GPUModelRunner):
         block_aligned = (
             self.kv_cache_config is not None
             and self.kv_cache_config.has_mamba_layers
-            and self.cache_config.mamba_cache_mode == "align"
+            and self.cache_config.enable_prefix_caching
         )
         granularity = chunk_granularity(
             self.cache_config.block_size, self.max_num_tokens, block_aligned
@@ -9246,7 +9249,7 @@ class TPUModelRunner(GPUModelRunner):
         # Each group's block-table row length for max_pos, as vLLM sizes it
         # (DCP sharding, Mamba blocks); see _warmup_one_spec_request.
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         max_nblk = sum(group_nblks)
@@ -9973,7 +9976,7 @@ class TPUModelRunner(GPUModelRunner):
         # ranges (_spec_warmup_block_ids), so ids stay disjoint across groups
         # and requests.
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         nblk = sum(group_nblks)
@@ -10057,7 +10060,7 @@ class TPUModelRunner(GPUModelRunner):
                 P_mix = max(P, min(P_mix, self.max_model_len - (1 + K) - 1))
                 mix_pos = min(P_mix + 1 + K, self.max_model_len)
                 mix_nblks = [
-                    g.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, mix_pos)
+                    group_max_num_blocks_per_req(g, self.vllm_config, mix_pos)
                     for g in self.kv_cache_config.kv_cache_groups
                 ]
                 mix_nblk = sum(mix_nblks)
@@ -10159,7 +10162,7 @@ class TPUModelRunner(GPUModelRunner):
         max_pos = min(self.max_model_len, max([P] + decode_ncts) + (1 + K))
         top = int(self.kv_cache_config.num_blocks)
         group_nblks = [
-            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, max_pos)
+            group_max_num_blocks_per_req(group, self.vllm_config, max_pos)
             for group in self.kv_cache_config.kv_cache_groups
         ]
         if top <= sum(group_nblks) + 1:
@@ -10430,23 +10433,18 @@ class TPUModelRunner(GPUModelRunner):
         )
         all_attention_groups = (
             [
-                (gid, group, group.kv_cache_spec)
+                (gid, group)
                 for gid, group in enumerate(groups.kv_cache_groups)
-                if isinstance(
-                    group.kv_cache_spec.first_spec
-                    if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
-                    else group.kv_cache_spec,
-                    AttentionSpec,
-                )
+                if isinstance(group_representative_spec(group), AttentionSpec)
             ]
             if groups is not None
             else []
         )
-        attention_groups: list[tuple[int, KVCacheSpec]] = []
+        attention_groups: list[tuple[int, KVCacheGroupEntry]] = []
         skipped_gids: list[int] = []
-        for gid, group, spec in all_attention_groups:
+        for gid, group in all_attention_groups:
             if _group_uses_rpa_smem_page_table(self.vllm_config, group):
-                attention_groups.append((gid, spec))
+                attention_groups.append((gid, group))
             else:
                 skipped_gids.append(gid)
         all_opted_out = bool(all_attention_groups) and not attention_groups
@@ -10459,18 +10457,18 @@ class TPUModelRunner(GPUModelRunner):
 
         def widest_table(
             model_len: int | None,
-            target_groups: list[tuple[int, KVCacheSpec]] | None = None,
+            target_groups: list[tuple[int, KVCacheGroupEntry]] | None = None,
         ) -> int:
             active_groups = attention_groups if target_groups is None else target_groups
             if active_groups:
                 return max(
                     attention_block_table_width(
                         self.input_batch.block_table[gid],
-                        spec,
+                        group,
                         self.vllm_config,
                         model_len,
                     )
-                    for gid, spec in active_groups
+                    for gid, group in active_groups
                 )
             # Before final specs are available, retain the conservative budget.
             if model_len is None:
@@ -10491,7 +10489,7 @@ class TPUModelRunner(GPUModelRunner):
             if all_opted_out:
                 pages = widest_table(
                     self.most_model_len,
-                    [(gid, spec) for gid, _group, spec in all_attention_groups],
+                    list(all_attention_groups),
                 )
                 self.num_reqs_most_model_len = min(
                     max_num_local_reqs, self.max_num_tokens

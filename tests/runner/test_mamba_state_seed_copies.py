@@ -624,7 +624,8 @@ def test_non_spec_crossing_keeps_the_state_block_source():
 
 def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
     """Run `_build_mamba_copy_plan` on a minimal config; return the split."""
-    from vllm.v1.kv_cache_interface import KVCacheTensor, MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+    from vllm.v1.kv_cache_interface import KVCacheGroup, KVCacheTensor, MambaSpec
 
     spec = MambaSpec(
         shapes=((3, 4), (2, 2)),
@@ -644,12 +645,14 @@ def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
             )
         ],
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=spec, layer_names=["model.layers.0.lin"])
+            KVCacheGroup.from_layers(
+                {"model.layers.0.lin": MambaManager.layer_config(spec)}
+            )
         ],
     )
     raw = torch.zeros(raw_shape, dtype=raw_dtype)
     fake = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         _mamba_copy_plan=None,
         _mamba_state_block_size=None,
         _pool_block_split=1,
@@ -661,13 +664,22 @@ def _copy_plan_split(raw_shape, raw_dtype, manager_tokens, page_bytes):
 
 
 def test_copy_plan_block_major_maps_every_region_to_the_merged_pool():
-    from vllm.v1.kv_cache_interface import FullAttentionSpec, KVCacheTensor, MambaSpec
+    from vllm.v1.core.single_type_kv_cache_manager import (
+        FullAttentionManager,
+        MambaManager,
+    )
+    from vllm.v1.kv_cache_interface import (
+        AttentionSpec,
+        KVCacheGroup,
+        KVCacheTensor,
+        MambaSpec,
+    )
 
     from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 
     page_bytes = 64 * 1024
     num_blocks = 4
-    attn = FullAttentionSpec(
+    attn = AttentionSpec(
         block_size=64,
         num_kv_heads=2,
         head_size=128,
@@ -698,8 +710,12 @@ def test_copy_plan_block_major_maps_every_region_to_the_merged_pool():
             ),
         ],
         kv_cache_groups=[
-            SimpleNamespace(kv_cache_spec=attn, layer_names=["a.0", "a.1"]),
-            SimpleNamespace(kv_cache_spec=mamba, layer_names=["m.0", "m.1"]),
+            KVCacheGroup.from_layers(
+                dict.fromkeys(["a.0", "a.1"], FullAttentionManager.layer_config(attn))
+            ),
+            KVCacheGroup.from_layers(
+                dict.fromkeys(["m.0", "m.1"], MambaManager.layer_config(mamba))
+            ),
         ],
     )
     # Merged pool with 1 row per 64-token manager block
@@ -709,7 +725,7 @@ def test_copy_plan_block_major_maps_every_region_to_the_merged_pool():
         num_blocks=num_blocks, num_pools=2, split=2, pool_index_by_layer={}
     )
     fake = SimpleNamespace(
-        cache_config=SimpleNamespace(mamba_cache_mode="align"),
+        cache_config=SimpleNamespace(enable_prefix_caching=True),
         _mamba_copy_plan=None,
         _mamba_state_block_size=None,
         _pool_block_split=1,
@@ -977,13 +993,13 @@ def test_async_state_seed_keeps_actual_crossing_when_all_drafts_accepted():
 _B = BLOCK_SIZE
 
 
-def _ckpt_units(drop_eagle_block):
+def _ckpt_units(num_hash_lookahead_tokens):
     return PrefillCheckpointUnits(
         hash_block_size=_B,
         cache_hit_alignment_tokens=_B,
         mamba_block_size=_B,
         alignment=64,
-        drop_eagle_block=drop_eagle_block,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
     )
 
 
@@ -996,8 +1012,9 @@ def _ckpt_block(units, row, computed, scheduled):
     return row[(computed + scheduled - 1) // _B - 1]
 
 
-# (steps, drop_eagle_block): each step is (computed, scheduled, worker row
-# after the step's allocation, expected seed pairs, expect a checkpoint).
+# (steps, num_hash_lookahead_tokens): each step is (computed, scheduled, worker
+# row after the step's allocation, expected seed pairs, expect a checkpoint).
+# MTP hashes one lookahead token.
 _CKPT_LAYOUTS = {
     # 8191 tokens in one chunk with MTP: [null, ckpt, state, spec]; the next
     # verify step crosses from the state into the spec column.
@@ -1006,7 +1023,7 @@ _CKPT_LAYOUTS = {
             (0, 2 * _B + 255, [0, 4, 5, 6], [], True),
             (2 * _B + 255, 2, [0, 4, 5, 6], [(5, 6)], False),
         ],
-        True,
+        1,
     ),
     # 22000 tokens as [15360, 22000] with MTP: chunk 2 relocates chunk 1's
     # spec block 8 into its checkpoint column 6.
@@ -1015,7 +1032,7 @@ _CKPT_LAYOUTS = {
             (0, 5 * _B, [0, 0, 0, 6, 7, 8], [], True),
             (5 * _B, 2 * _B + 41, [0, 0, 0, 6, 7, 8, 8, 11, 12], [(7, 11)], True),
         ],
-        True,
+        1,
     ),
     # 19456 tokens as [15360, 19456] without MTP: checkpoint at column 5.
     "two_chunks_no_mtp": (
@@ -1023,7 +1040,7 @@ _CKPT_LAYOUTS = {
             (0, 5 * _B, [0, 0, 0, 6, 7], [], True),
             (5 * _B, _B + 85, [0, 0, 0, 6, 7, 9, 10], [(7, 10)], True),
         ],
-        False,
+        0,
     ),
 }
 
@@ -1031,8 +1048,8 @@ _CKPT_LAYOUTS = {
 @pytest.mark.parametrize("window", [1, 2])
 @pytest.mark.parametrize("layout", sorted(_CKPT_LAYOUTS))
 def test_prefill_checkpoint_block_is_never_a_seed_copy_operand(layout, window):
-    steps, drop_eagle_block = _CKPT_LAYOUTS[layout]
-    units = _ckpt_units(drop_eagle_block)
+    steps, num_hash_lookahead_tokens = _CKPT_LAYOUTS[layout]
+    units = _ckpt_units(num_hash_lookahead_tokens)
     fake, _ = _make_self(
         ["a"],
         [0],

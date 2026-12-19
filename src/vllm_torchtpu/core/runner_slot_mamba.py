@@ -57,16 +57,25 @@ Port of vllm-project/tpu-inference#3736.
 
 import dataclasses
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any, cast
 
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
-from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
-from vllm.v1.kv_cache_interface import KVCacheConfig, KVCacheSpec, MambaSpec
-from vllm.v1.kv_cache_spec_registry import KVCacheSpecRegistry
+from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec, ManagerConfig
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kv_cache_compat import (
+    HAS_KV_CACHE_LAYER_CONFIG,
+    KVCacheGroupEntry,
+    KVCacheLayerEntry,
+    KVCacheSpecRegistry,
+    get_manager_cls,
+    group_representative_spec,
+    is_layer_config,
+    replace_layer_manager_cls,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -93,7 +102,7 @@ class RunnerSlotMambaSpec(MambaSpec):
         # attention blocks only.
         model_config = vllm_config.model_config
         if model_config is not None and model_config.is_attention_free is True:
-            return super().max_memory_usage_bytes(vllm_config)
+            return cast(Any, super()).max_memory_usage_bytes(vllm_config)
         return 0
 
     def max_num_blocks_per_req(self, vllm_config: "VllmConfig", max_len: int) -> int:
@@ -115,15 +124,45 @@ class RunnerSlotMambaManager(MambaManager):
     when a connector is configured.
     """
 
-    def __init__(
-        self, kv_cache_spec: MambaSpec, block_pool: BlockPool, **kwargs
-    ) -> None:
-        super().__init__(kv_cache_spec, block_pool, **kwargs)
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
         logger.info_once(
             "[runner_slot_mamba] GDN/KDA/Mamba-2/Mamba-3 groups take no "
             "scheduler blocks: the runner owns their state slots. "
             "TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0 restores vLLM's accounting."
         )
+
+    @classmethod
+    def max_allocated_blocks_per_request(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+    ) -> int:
+        # A request holds no blocks of this group, so on hybrid models startup
+        # memory checks and max-concurrency estimates count attention blocks
+        # only. On attention-free models every group is a Mamba group, and 0
+        # across all of them makes vLLM's get_max_concurrency_for_kv_cache_config
+        # divide by zero; keep the stock count, as RunnerSlotMambaSpec does.
+        model_config = vllm_config.model_config
+        if model_config is not None and model_config.is_attention_free is True:
+            return super().max_allocated_blocks_per_request(
+                config, block_size, dcp_sharded, vllm_config
+            )
+        return 0
+
+    @classmethod
+    def max_num_blocks_per_req(
+        cls,
+        config: ManagerConfig,
+        block_size: int,
+        dcp_sharded: bool,
+        vllm_config: "VllmConfig",
+        max_len: int,
+    ) -> int:
+        # Keep the single block-table column expected by AttentionMetadata.
+        return 1
 
     def get_num_blocks_to_allocate(
         self,
@@ -176,13 +215,11 @@ def _ineligible_reason(
             "it applies to GDN, KDA, and Mamba-2/Mamba-3 layers only, "
             f"not {spec.mamba_type.name}"
         )
-    # The spec's own mamba_cache_mode is copied from this config. The mode
-    # tracks prefix caching: vLLM sets "align" for hybrid models whenever
-    # caching is on and "none" when it is off (MambaModelConfig), and
-    # TpuPlatform rejects caching on hybrid models off the unified pool.
-    mode = vllm_config.cache_config.mamba_cache_mode
-    if mode != "none":
-        return f"mamba cache mode is {mode!r}, not 'none' (prefix caching)"
+    # Prefix caching keeps Mamba state in scheduler blocks: vLLM caches it
+    # whenever enable_prefix_caching is on, and TpuPlatform rejects caching on
+    # hybrid models off the unified pool.
+    if vllm_config.cache_config.enable_prefix_caching:
+        return "prefix caching is on"
     if vllm_config.speculative_config is not None:
         return "speculative decoding is on"
     if vllm_config.kv_transfer_config is not None:
@@ -190,20 +227,21 @@ def _ineligible_reason(
     return None
 
 
-def maybe_runner_slot_mamba_spec(
-    spec: KVCacheSpec, vllm_config: "VllmConfig", *, runner_owns_slots: bool
-) -> KVCacheSpec:
-    """Returns `spec` as a RunnerSlotMambaSpec when the runner owns its state
-    slots, otherwise `spec` unchanged. TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0 keeps
-    every spec unchanged.
+def maybe_runner_slot_mamba_spec[T: KVCacheLayerEntry](
+    spec: T, vllm_config: "VllmConfig", *, runner_owns_slots: bool
+) -> KVCacheLayerEntry:
+    """Returns `spec` wrapped for RunnerSlotMambaManager when the runner owns
+    its state slots, otherwise `spec` unchanged. TPU_SKIP_MAMBA_SCHEDULER_BLOCKS=0
+    keeps every spec unchanged.
 
     `runner_owns_slots`: the runner indexes GDN, KDA, and Mamba-2/Mamba-3 state
     by its own per-request slot ids (the compact-mamba layout), so the layer's
     scheduler blocks are never read.
     """
-    if not envs.TPU_SKIP_MAMBA_SCHEDULER_BLOCKS or not isinstance(spec, MambaSpec):
+    leaf_spec = unwrap_layer_spec(spec)
+    if not envs.TPU_SKIP_MAMBA_SCHEDULER_BLOCKS or not isinstance(leaf_spec, MambaSpec):
         return spec
-    reason = _ineligible_reason(spec, vllm_config, runner_owns_slots)
+    reason = _ineligible_reason(leaf_spec, vllm_config, runner_owns_slots)
     if reason is not None:
         # Debug only: on by default, so most hybrid deployments (the unified
         # pool included) land here by design.
@@ -212,9 +250,21 @@ def maybe_runner_slot_mamba_spec(
             reason,
         )
         return spec
+    if is_layer_config(spec):
+        return replace_layer_manager_cls(spec, RunnerSlotMambaManager)
     return RunnerSlotMambaSpec(
-        **{f.name: getattr(spec, f.name) for f in dataclasses.fields(spec) if f.init}
+        **{
+            f.name: getattr(leaf_spec, f.name)
+            for f in dataclasses.fields(leaf_spec)
+            if f.init
+        }
     )
+
+
+def _is_runner_slot_group(group: KVCacheGroupEntry) -> bool:
+    if HAS_KV_CACHE_LAYER_CONFIG:
+        return get_manager_cls(group) is RunnerSlotMambaManager
+    return isinstance(group_representative_spec(group), RunnerSlotMambaSpec)
 
 
 def check_runner_slot_groups(
@@ -236,7 +286,7 @@ def check_runner_slot_groups(
     group_ids = [
         gid
         for gid, group in enumerate(kv_cache_config.kv_cache_groups)
-        if isinstance(group.kv_cache_spec, RunnerSlotMambaSpec)
+        if _is_runner_slot_group(group)
     ]
     if group_ids:
         raise RuntimeError(
@@ -253,8 +303,13 @@ def register_runner_slot_mamba_spec() -> None:
 
     Called from TpuPlatform.register_custom_kv_cache_specs, which vLLM runs
     right after registering its built-in specs, in each process that looks a
-    manager up. Registering the same pair again is a no-op.
+    manager up. Registering the same pair again is a no-op. On vLLM builds
+    with RFC #42449 part 2 (`KVCacheLayerConfig`), layers carry `ManagerConfig`
+    directly and no registry exists.
     """
+    if KVCacheSpecRegistry is None:
+        return
+
     KVCacheSpecRegistry.register(
         RunnerSlotMambaSpec, RunnerSlotMambaManager, uniform_type_base_spec=MambaSpec
     )

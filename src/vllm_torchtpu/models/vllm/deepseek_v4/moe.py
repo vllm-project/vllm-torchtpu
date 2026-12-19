@@ -22,7 +22,7 @@ from vllm.distributed import (
     get_tensor_model_parallel_rank,
     get_tensor_model_parallel_world_size,
 )
-from vllm.model_executor.layers.fused_moe import FusedMoEFactory
+from vllm.model_executor.layers.fused_moe import FusedMoEFactory, RoutedScaleMode
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.models.utils import extract_layer_index
 
@@ -118,7 +118,7 @@ class DeepseekV4MoE(nn.Module):
             hash_indices_table=cast(torch.Tensor | None, self.gate.tid2eid),
             swiglu_limit=self.swiglu_limit,
             router_logits_dtype=torch.float32,
-            apply_routed_scale_to_output=True,
+            routed_scale_mode=RoutedScaleMode.OUTPUT,
         )
 
         # The monolithic TPU MoE path never consults the router: MoERunner
