@@ -236,6 +236,13 @@ from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     pcp_streaming_hbm_reserve_bytes,
 )
+from vllm_torchtpu.runner.prompt_tail import (
+    MIN_TOKENS_BELOW_COMPUTED,
+    PromptTail,
+    PromptTailError,
+    WorkerTailStats,
+    check_admissible,
+)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -3303,6 +3310,7 @@ class TPUModelRunner(GPUModelRunner):
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
         self._install_spec_token_room_guard()
+        self._prepare_prompt_tails(scheduler_output)
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained
@@ -3349,6 +3357,85 @@ class TPUModelRunner(GPUModelRunner):
         This waits for the D2H copy of that step."""
         self._modify_prev_results()
         self._pre_async_results = None
+
+    def _prepare_prompt_tails(self, scheduler_output: "SchedulerOutput") -> None:
+        """Accept prompts shipped as ``PromptTail`` (``VLLM_TPU_PD_PROMPT_TAIL``)
+        and validate no admitted or re-entering request reads below its tail."""
+        tail_on = envs.VLLM_TPU_PD_PROMPT_TAIL > 0
+        spec_method = (
+            self.speculative_config.method if self.speculative_config else None
+        )
+        for new_req in scheduler_output.scheduled_new_reqs:
+            if isinstance(new_req.prompt_token_ids, PromptTail):
+                if not tail_on:
+                    raise PromptTailError(
+                        f"request {new_req.req_id} arrived with a "
+                        f"{new_req.prompt_token_ids!r} but this worker's "
+                        "VLLM_TPU_PD_PROMPT_TAIL is 0"
+                    )
+                check_admissible(new_req, new_req.num_computed_tokens, spec_method)
+                if WorkerTailStats.record(new_req.prompt_token_ids):
+                    logger.info(
+                        "PD prompt tail (worker): accepted %d tails, %d prompt "
+                        "tokens not received (latest %r)",
+                        WorkerTailStats.accepted,
+                        WorkerTailStats.tokens_not_received,
+                        new_req.prompt_token_ids,
+                    )
+        if not tail_on:
+            return
+        cached = scheduler_output.scheduled_cached_reqs
+        in_batch = self.input_batch.req_id_to_index
+        resumed = getattr(cached, "resumed_req_ids", ())
+        all_token_ids = getattr(cached, "all_token_ids", None) or {}
+        for i, req_id in enumerate(cached.req_ids):
+            state = self.requests.get(req_id)
+            if state is None or not isinstance(state.prompt_token_ids, PromptTail):
+                continue
+            tail = state.prompt_token_ids
+            if req_id in in_batch and req_id not in resumed:
+                continue
+            if cached.num_computed_tokens[i] - tail.start >= MIN_TOKENS_BELOW_COMPUTED:
+                continue
+            full = all_token_ids.get(req_id)
+            if full is None or len(full) < tail.length:
+                raise PromptTailError(
+                    f"request {req_id} re-enters the batch at num_computed_tokens "
+                    f"{cached.num_computed_tokens[i]}, below its {tail!r}, and "
+                    "the scheduler did not ship its token ids"
+                )
+            state.prompt_token_ids = list(full[: tail.length])
+        self._install_prompt_tail_add_request()
+
+    def _install_prompt_tail_add_request(self) -> None:
+        """Wrap ``InputBatch.add_request`` to stage ``PromptTail`` via a
+        zero-strided full-length view and then copy only ``[start, length)``."""
+        batch = self.input_batch
+        if getattr(batch, "_tpu_prompt_tail_wrapped", False):
+            return
+        orig = batch.add_request
+
+        def tail_add_request(request: Any, *args: Any, **kwargs: Any) -> int:
+            tail = getattr(request, "prompt_token_ids", None)
+            if not isinstance(tail, PromptTail):
+                return orig(request, *args, **kwargs)
+            request.prompt_token_ids = tail.zeros()
+            try:
+                index = orig(request, *args, **kwargs)
+            finally:
+                request.prompt_token_ids = tail
+            batch.token_ids_cpu[index, tail.start : tail.length] = tail.tail
+            builder = getattr(batch, "batch_update_builder", None)
+            added = getattr(builder, "added", None)
+            if added and len(added[-1]) == 4 and added[-1][0] == index:
+                row, params, _prompt, output = added[-1]
+                added[-1] = (row, params, tail, output)
+            return index
+
+        # pyrefly: ignore[bad-assignment]
+        batch.add_request = tail_add_request
+        # pyrefly: ignore[missing-attribute]
+        batch._tpu_prompt_tail_wrapped = True
 
     def _modify_prev_results(self):
         if self._pre_async_results is None:

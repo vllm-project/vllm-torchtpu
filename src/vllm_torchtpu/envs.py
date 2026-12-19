@@ -216,6 +216,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_PD_PROMPT_TAIL: int = 0
 
 
 def env_with_choices(
@@ -1402,6 +1403,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Ship only the trailing W prompt tokens (from num_computed_tokens - W) in
+    # NewRequestData on kv_consumer decode engines (0=off, >=16 to engage).
+    # Host-only.
+    "VLLM_TPU_PD_PROMPT_TAIL": env_nonnegative_int("VLLM_TPU_PD_PROMPT_TAIL", 0),
 }
 
 
