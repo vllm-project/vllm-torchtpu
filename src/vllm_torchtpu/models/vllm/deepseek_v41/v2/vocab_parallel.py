@@ -363,6 +363,29 @@ class VocabParallelHeads:
             hidden, params, state, self._rank_index, *self.lm_weights
         )
 
+    def target_row_samples(
+        self,
+        hidden_states: torch.Tensor,
+        indices: torch.Tensor,
+        row_params: torch.Tensor,
+        draft_token_ids: torch.Tensor,
+        state: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """`target_samples` of ``hidden_states[indices]``, unpadded, as the
+        fused decode program samples them (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD;
+        `TPUModelRunner._target_row_samples` is the padded form): each selected
+        row's token, [rows] int32, and the next draw state. ``row_params`` is
+        [2, rows] int32 per row: its temperature's float32 bits and its slot in
+        ``draft_token_ids`` (-1 for a row with no draft token to skip)."""
+        selected = torch.index_select(hidden_states, 0, indices)
+        slot = row_params[1]
+        excluded = torch.where(
+            slot >= 0, torch.index_select(draft_token_ids, 0, slot.clamp(min=0)), -1
+        )
+        params = torch.stack([row_params[0], excluded], dim=1)
+        tokens, state = self.target_samples(selected, params, state)
+        return tokens[:, 0], state
+
     def enable_dspark(self, markov_head: torch.Tensor, probabilistic: bool) -> None:
         """Slice the DSpark Markov head and build the draft sampler op (the
         sampled one with ``probabilistic``); on a later call (a weight

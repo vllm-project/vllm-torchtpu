@@ -116,3 +116,11 @@ class HostMaxAllReduce:
                 else:
                     time.sleep(_SLEEP_S)
         return torch.from_numpy(rows[:, 1:].max(axis=0))
+
+    def count_positive(self, index: int) -> int:
+        """How many ranks' vectors of this rank's last call had element
+        ``index`` > 0. Valid until this rank's next call: no rank writes that
+        step's rows again before every rank, this one included, has published
+        the next step."""
+        rows = self._rows[self._step % 2]
+        return int(np.count_nonzero(rows[:, 1 + index] > 0))

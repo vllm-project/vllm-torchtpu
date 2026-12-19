@@ -16,7 +16,7 @@ import contextlib
 import copy
 import inspect
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, call, patch
 
 import numpy as np
 import pytest
@@ -48,6 +48,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
 )
 from vllm_torchtpu.kernels.mla import dispatch as mla_dispatch
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackend
+from vllm_torchtpu.layers.adapter.sample.fused_greedy_head import RowTokenIds
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -56,7 +57,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     stage_h2d_upload,
     zeros_h2d_source,
 )
-from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+from vllm_torchtpu.platforms.tpu_platform import FUSED_TARGET_HEAD_KEY, TpuPlatform
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner import utils as runner_utils_module
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -343,6 +344,249 @@ def test_target_row_params_follow_the_verify_rows():
     assert padded[1, 8:].tolist() == [-1] * 8
     assert padded[0, 8:].tolist() == [0] * 8
     assert TPUModelRunner._target_row_params_for(runner, metadata, 1, 3, 16) is padded
+
+
+def _fused_head_runner(*, with_head=True, shard_samples=True, max_reqs=2):
+    """A runner stub whose model's fused encoder-tail + decoder program samples
+    the target rows (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD)."""
+    owner = SimpleNamespace(sizes=frozenset({16}) if with_head else (), samples=None)
+    owner.fused_target_head_sizes = lambda: owner.sizes
+
+    def take():
+        samples, owner.samples = owner.samples, None
+        return samples
+
+    owner.take_fused_target_samples = take
+    heads = SimpleNamespace(fp8=True, supports_target_rows=lambda rows: True)
+    runner = SimpleNamespace(
+        _vocab_parallel_model=SimpleNamespace(vocab_parallel_heads=heads, model=owner),
+        speculative_config=SimpleNamespace(num_speculative_tokens=5),
+        num_tokens_paddings=[16, 32, 64, 128, 144, 256, 512, 1024],
+        max_num_reqs=64,
+        _dp_step_max_reqs=max_reqs,
+        _dp_step_shard_samples=shard_samples,
+        _dp_step_busy_ranks=2,
+        _shard_rng_state=torch.tensor([[7, 3]], dtype=torch.int32),
+        _target_row_params=None,
+        _idle_target_head_inputs={},
+        _fused_verify_inputs=False,
+        _verify_rng_state=torch.tensor([1, 2, 3, 4], dtype=torch.int32),
+        rejection_sampler=SimpleNamespace(
+            synthetic_mode=True, synthetic_conditional_rates=torch.ones(5)
+        ),
+        device="cpu",
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.tensor([1.0, 0.5, 0.0, 0.0])
+        ),
+    )
+    for name in (
+        "_samples_on_slices",
+        "_dp_logits_rows",
+        "_fused_target_head_owner",
+        "_fused_target_head_step",
+        "_target_row_params_for",
+        "_take_fused_target_samples",
+        "_get_shard_rng_state",
+        "_get_verify_rng_state",
+        "_fused_verify_inputs_for",
+        "_idle_target_head_inputs_for",
+    ):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+    return runner, owner
+
+
+def test_fused_target_head_step_is_decided_from_dp_agreed_values():
+    """Every rank of a step hands the fused program its target-head inputs or
+    none does: only the knob, the DP-agreed slice sampling, the busy-rank
+    count from the reduce and the DP-wide head rows equal to the smallest
+    token bucket decide it."""
+    runner, owner = _fused_head_runner()
+    step = TPUModelRunner._fused_target_head_step
+    assert step(runner, 16)  # 2 requests x 6 rows -> 16-row head at bucket 16
+    assert not step(runner, 32)
+    runner._dp_step_max_reqs = 3  # 18 rows -> a 32-row head
+    assert not step(runner, 16)
+    runner._dp_step_max_reqs = 2
+    runner._dp_step_shard_samples = False
+    assert not step(runner, 16)
+    runner._dp_step_shard_samples = True
+    # More busy ranks than the limit, an all-idle step, or no count (a gloo
+    # reduce) keep the separate head program.
+    limit = tpu_runner.envs.TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS
+    for busy in (limit + 1, 0, None):
+        runner._dp_step_busy_ranks = busy
+        assert not step(runner, 16)
+    runner._dp_step_busy_ranks = limit
+    assert step(runner, 16)
+    # Only the smallest token bucket folds, whatever sizes the model offers.
+    owner.sizes = frozenset({16, 32})
+    runner._dp_step_max_reqs = 4  # 24 rows -> a 32-row head
+    assert not step(runner, 32)
+    runner, _ = _fused_head_runner(with_head=False)
+    assert not step(runner, 16)
+    runner._vocab_parallel_model = None
+    assert not step(runner, 16)
+
+
+def test_dp_step_counts_busy_ranks_only_where_the_fused_head_serves():
+    """The step reduce's payload is the base one; the busy-rank count comes
+    from the shared-memory rows, only on slice-sampling steps at a fused head
+    bucket."""
+    owner = SimpleNamespace(fused_target_head_sizes=lambda: frozenset({16}))
+    from vllm_torchtpu.distributed.host_allreduce import HostMaxAllReduce
+
+    reducer = MagicMock(spec=HostMaxAllReduce, side_effect=lambda t: t.clone())
+    reducer.count_positive.return_value = 2
+    runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True,
+        num_tokens_paddings=[16, 32, 2048],
+        _expert_relayout=None,
+        _dp_step_index=0,
+        _dp_step_reduce=reducer,
+        _fused_target_head_owner=lambda: owner,
+    )
+    runner._dp_step_max = lambda t, g: TPUModelRunner._dp_step_max(runner, t, g)
+    runner._count_dp_busy_ranks = TPUModelRunner._count_dp_busy_ranks.__get__(runner)
+    with patch("vllm.distributed.parallel_state.get_dp_group") as group:
+        group.return_value.cpu_group = "cpu-group"
+        TPUModelRunner._dp_coordinated_step(runner, 12, 1, shard_samples=True)
+        assert len(reducer.call_args.args[0]) == 13
+        assert runner._dp_step_busy_ranks == 2
+        reducer.count_positive.assert_called_once_with(0)
+        TPUModelRunner._dp_coordinated_step(runner, 24, 1, shard_samples=True)
+        assert runner._dp_step_busy_ranks is None  # bucket 32: no fused head
+        TPUModelRunner._dp_coordinated_step(runner, 12, 1, shard_samples=False)
+        assert runner._dp_step_busy_ranks is None
+    assert reducer.count_positive.call_count == 1
+
+
+def test_fused_target_head_inputs_are_the_steps_own():
+    """The fused program takes the step's own logits indices, row params,
+    drafts and draw state; a step it does not fold gets none."""
+    runner, _ = _fused_head_runner()
+    metadata = _fused_verify_metadata(16, reqs=16)
+    indices = torch.arange(16, dtype=torch.int32)
+    context = SimpleNamespace(additional_kwargs={})
+    with patch(
+        "vllm_torchtpu.runner.tpu_runner.get_forward_context", return_value=context
+    ):
+        TPUModelRunner._set_fused_target_head(runner, 16, indices, metadata, 0, 2)
+        got_indices, params, drafts, state, *verify = context.additional_kwargs[
+            FUSED_TARGET_HEAD_KEY
+        ]
+        # Fresh views of the row inputs (the stage marks their row dims).
+        assert got_indices is not indices and got_indices._base is indices
+        assert drafts._base is metadata.draft_token_ids
+        assert state is runner._shard_rng_state
+        assert params[1, :12].tolist() == [0, 1, 2, 3, 4, -1, 5, 6, 7, 8, 9, -1]
+        assert params[1, 12:].tolist() == [-1] * 4
+        # 16 padded requests: the verify runs on its own, on zero inputs here.
+        assert not runner._fused_verify_inputs
+        assert [tuple(t.shape) for t in verify[:5]] == [(8,), (16,), (8,), (16,), (16,)]
+        assert not any(t.any() for t in verify)
+        context.additional_kwargs.clear()
+        TPUModelRunner._set_fused_target_head(runner, 32, indices, metadata, 0, 2)
+    assert FUSED_TARGET_HEAD_KEY not in context.additional_kwargs
+
+
+def test_idle_rank_hands_the_fused_head_greedy_zero_rows():
+    runner, _ = _fused_head_runner()
+    context = SimpleNamespace(additional_kwargs={})
+    with patch(
+        "vllm_torchtpu.runner.tpu_runner.get_forward_context", return_value=context
+    ):
+        TPUModelRunner._set_idle_fused_target_head(runner, 16)
+        first = context.additional_kwargs[FUSED_TARGET_HEAD_KEY]
+        TPUModelRunner._set_idle_fused_target_head(runner, 16)
+    inputs = context.additional_kwargs[FUSED_TARGET_HEAD_KEY]
+    indices, params, drafts, state, *verify = inputs
+    assert [t.shape for t in (indices, params, drafts)] == [(16,), (2, 16), (16,)]
+    assert state is runner._shard_rng_state
+    zeros = (indices, params, drafts, *verify)
+    assert not any(t.any() for t in zeros) and len({id(t) for t in zeros}) == 10
+    assert all(a is b for a, b in zip(first, inputs))
+    assert not runner._fused_verify_inputs
+
+
+def test_target_output_takes_the_fused_samples_and_their_draw_state():
+    """A forward whose fused program sampled returns its tokens (cut to the
+    rank's rows) and advances the draw state; no separate head runs."""
+    runner, owner = _fused_head_runner()
+    runner._dp_step_shard_samples = True
+    runner.compute_tokens_vocab_parallel = MagicMock()
+    next_state = torch.tensor([[7, 4]], dtype=torch.int32)
+    selected, verify_state = torch.zeros(8, 6), torch.ones(4)
+    owner.samples = (torch.arange(16), next_state, selected, verify_state)
+    hidden = torch.zeros(16, 8)
+    out = TPUModelRunner._compute_target_output(
+        runner, hidden, torch.arange(16, dtype=torch.int32), None, 0, 2
+    )
+    assert isinstance(out, RowTokenIds)
+    assert out.token_ids.tolist() == list(range(16)) and out.verified is None
+    assert runner._shard_rng_state is next_state
+    runner.compute_tokens_vocab_parallel.assert_not_called()
+    assert owner.samples is None
+    runner._fused_verify_inputs = True
+    owner.samples = (torch.arange(16), next_state, selected, verify_state)
+    out = TPUModelRunner._compute_target_output(
+        runner, hidden, torch.arange(16, dtype=torch.int32), None, 0, 2
+    )
+    assert out.verified == (selected, verify_state)
+
+
+def _fused_verify_metadata(rows, reqs=8):
+    return SimpleNamespace(
+        draft_lengths_cpu=np.array([5, 5], np.int32),
+        draft_token_ids=torch.arange(rows, dtype=torch.int32) + 100,
+        bonus_logits_indices=torch.arange(reqs, dtype=torch.int32),
+        target_logits_indices=torch.arange(rows, dtype=torch.int32),
+        draft_lengths=torch.full((reqs,), 5, dtype=torch.int32),
+        segment_ids=torch.zeros(rows, dtype=torch.int64),
+        group_indices=torch.zeros(rows, dtype=torch.int32),
+    )
+
+
+def test_fused_verify_takes_the_rows_only_when_they_fill_the_bucket():
+    """The fused program verifies a rank's rows when they need no padding
+    (rows == bucket, FUSED_VERIFY_REQS requests) under synthetic acceptance;
+    the verify then reuses the step's own metadata, draw state and rates."""
+    runner, _ = _fused_head_runner()
+    metadata = _fused_verify_metadata(16)
+    context = SimpleNamespace(additional_kwargs={})
+    indices = torch.arange(16, dtype=torch.int32)
+    with patch(
+        "vllm_torchtpu.runner.tpu_runner.get_forward_context", return_value=context
+    ):
+        TPUModelRunner._set_fused_target_head(runner, 16, indices, metadata, 0, 2)
+        verify = context.additional_kwargs[FUSED_TARGET_HEAD_KEY][4:]
+        assert runner._fused_verify_inputs
+        assert verify[0] is metadata.bonus_logits_indices
+        assert verify[3]._base is metadata.segment_ids
+        assert verify[5] is runner._verify_rng_state
+        assert verify[6] is runner.rejection_sampler.synthetic_conditional_rates
+        runner.rejection_sampler.synthetic_mode = False
+        TPUModelRunner._set_fused_target_head(runner, 16, indices, metadata, 0, 2)
+        assert not runner._fused_verify_inputs
+        runner.rejection_sampler.synthetic_mode = True
+        wide = _fused_verify_metadata(16, reqs=16)
+        TPUModelRunner._set_fused_target_head(runner, 16, indices, wide, 0, 2)
+        assert not runner._fused_verify_inputs
+
+
+@pytest.mark.parametrize("with_head", [True, False])
+def test_fused_target_head_is_traced_again_after_the_warmup_retraces(with_head):
+    """A warmup forward per head bucket after the spec-decode warmup, so the
+    fused head stage is traced before the worker freezes the heap."""
+    runner, _ = _fused_head_runner(with_head=with_head)
+    runner._precompile_timed = lambda _label: contextlib.nullcontext()
+    runner.num_reqs_max_model_len = 1
+    runner.max_num_blocks_per_req = 4096
+    runner._dummy_run = MagicMock()
+    TPUModelRunner._warm_fused_target_head(runner)
+    expected = [
+        call(n, 1, 4096, use_max_model_len=True) for n in ([16] if with_head else [])
+    ]
+    assert runner._dummy_run.call_args_list == expected
 
 
 @pytest.mark.parametrize("one_host", [True, False])
@@ -2596,6 +2840,8 @@ class TestInputStagingFence:
             forward_model=forward_model,
             compute_selected_logits=lambda out, idx: out,
             _dp_logits_rows=lambda rows: None,
+            _set_idle_fused_target_head=lambda num_tokens: None,
+            _take_fused_target_samples=lambda rows: None,
         )
         for name in (
             "_build_attention_metadata",
@@ -3680,3 +3926,26 @@ def test_upload_unchanged_reuses_the_device_copy_until_values_change():
     assert _upload_unchanged(runner, "other", values) is not changed
     # Every upload's private host copy stays alive until the staging fence.
     assert len(runner._unfenced_h2d_sources) == 4
+
+
+def test_spec_verify_takes_the_fused_programs_verified_tokens():
+    """Rows the fused decode program already verified skip the verify program
+    and hand on its draw state."""
+    runner = SimpleNamespace(
+        rejection_sampler=MagicMock(synthetic_mode=True),
+        _verify_rng_state=None,
+    )
+    selected, state = torch.zeros(8, 6), torch.ones(4)
+    out = TPUModelRunner._sample_spec_verify_chunk(
+        runner,
+        RowTokenIds(torch.zeros(16), (selected, state)),
+        SimpleNamespace(),
+        None,
+        None,
+        0,
+        2,
+        False,
+        None,
+    )
+    assert out is selected and runner._verify_rng_state is state
+    runner.rejection_sampler.synthetic_from_head_ids.assert_not_called()

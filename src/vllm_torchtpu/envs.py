@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED: bool = False
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
     TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS: int = 64
+    TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD: bool = True
+    TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS: int = 3
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_MASKS_IN_HASH: bool = True
     TPU_DEEPSEEK_V41_ENGRAM_INT32_SLOT_WRITE: bool = True
@@ -506,6 +508,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets must share one trace: the decode paths switch above 64 tokens.
     "TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS": env_int(
         "TPU_DEEPSEEK_V41_CED_FUSED_DECODE_MAX_TOKENS", 64
+    ),
+    # With the FP8 vocab-parallel heads, the encoder-tail + decoder program
+    # at the smallest token bucket also samples and verifies the target rows
+    # on the vocabulary slices, so such a decode step runs no separate
+    # target-head and verify programs. Same tokens.
+    "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD": env_bool(
+        "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD", default=True
+    ),
+    # The fused target head runs on steps with at most this many busy DP
+    # ranks. Served in-boot A/B (DP8, decode-only steps): the fold shortened
+    # the decode period at 1-3 busy ranks; at 4-8 it bought nothing.
+    "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS": env_int(
+        "TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS", 3
     ),
     # Engram n-gram hash on device as one fused program with exact 64-bit
     # arithmetic on uint32 pairs (kernels/engram_hash.py), instead of the

@@ -7,6 +7,7 @@ prefix-cached KV of the replayed tokens untouched; the runner keeps the start
 per request.
 """
 
+from dataclasses import dataclass
 from types import SimpleNamespace
 
 import numpy as np
@@ -342,3 +343,180 @@ def test_plan_ignores_empty_padded_request_slots():
     assert plan.query_start_loc == short.query_start_loc + (7,) * 61
     assert plan.replay_starts == short.replay_starts + (0,) * 61
     assert plan.padded_num_tokens == short.padded_num_tokens == 16
+
+
+@dataclass(frozen=True)
+class _Context:
+    additional_kwargs: dict
+
+
+def _fused_head_owner(with_head=True):
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import DeepseekV41Model
+
+    head_stage = SimpleNamespace(target_heads=object(), verify_draft_tokens=5)
+    owner = SimpleNamespace(
+        encoder_tail_decoder_head_stage=head_stage if with_head else None,
+        _fused_decode_sizes=frozenset({16, 32}),
+        _zero_target_head_inputs={},
+    )
+    for name in (
+        "_fused_target_head_inputs",
+        "_warmup_target_head_inputs",
+        "fused_target_head_sizes",
+        "_fused_target_head_buckets",
+        "set_target_heads",
+    ):
+        setattr(owner, name, getattr(DeepseekV41Model, name).__get__(owner))
+    return owner
+
+
+def test_fused_target_head_serves_the_runner_inputs_only():
+    """A serving step runs the fused head program only with the runner's
+    FUSED_TARGET_HEAD_KEY inputs (else the plain program); warmup compiles it
+    on cached zero rows."""
+    from vllm_torchtpu.platforms.tpu_platform import FUSED_TARGET_HEAD_KEY
+
+    owner = _fused_head_owner()
+    positions = torch.zeros(16, dtype=torch.int64)
+    runner_inputs = (torch.zeros(16), torch.zeros(2, 16), torch.zeros(16), None)
+    context = _Context({FUSED_TARGET_HEAD_KEY: runner_inputs, "x": 1})
+    assert owner._fused_target_head_inputs(context, positions) is runner_inputs
+    with pytest.raises(ValueError):
+        owner._fused_target_head_inputs(context, torch.zeros(32))
+    bare = _Context({"x": 1})
+    assert owner._fused_target_head_inputs(bare, positions) is None
+    zeros = owner._warmup_target_head_inputs(positions)
+    shapes = [
+        (16,),
+        (2, 16),
+        (16,),
+        (1, 2),
+        (8,),
+        (16,),
+        (8,),
+        (16,),
+        (16,),
+        (4,),
+        (5,),
+    ]
+    assert [tuple(t.shape) for t in zeros] == shapes
+    assert zeros[7].dtype == torch.int64 and zeros[10].dtype == torch.float32
+    assert not any(t.any() for t in zeros) and len({id(t) for t in zeros}) == 11
+    assert owner._warmup_target_head_inputs(positions) is zeros
+    plain = _fused_head_owner(with_head=False)
+    with pytest.raises(RuntimeError):
+        plain._fused_target_head_inputs(context, positions)
+
+
+def test_fused_target_head_needs_built_heads_for_every_fused_bucket():
+    owner = _fused_head_owner()
+    stage = owner.encoder_tail_decoder_head_stage
+    stage.target_heads = None
+    assert owner.fused_target_head_sizes() == frozenset()
+    heads = SimpleNamespace(world=8, supports_target_rows=lambda rows: rows <= 32)
+    owner.set_target_heads(heads)
+    assert stage.target_heads is heads
+    # The smallest fused bucket only: one head executable.
+    assert owner.fused_target_head_sizes() == frozenset({16})
+    # Only the head's bucket must be supported.
+    owner = _fused_head_owner()
+    owner._fused_decode_sizes = frozenset({16, 32, 64})
+    owner.set_target_heads(heads)
+    assert owner.fused_target_head_sizes() == frozenset({16})
+    owner = _fused_head_owner()
+    narrow = SimpleNamespace(world=8, supports_target_rows=lambda rows: rows < 16)
+    owner.set_target_heads(narrow)
+    assert owner.encoder_tail_decoder_head_stage is None
+    assert owner.fused_target_head_sizes() == frozenset()
+
+
+def test_target_row_samples_skip_each_rows_draft():
+    """The rows the fused head samples are the selected rows, unpadded; a
+    row's excluded token is its draft slot's token."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.vocab_parallel import (
+        VocabParallelHeads,
+    )
+
+    seen = {}
+
+    def target_samples(selected, params, state):
+        seen.update(selected=selected, params=params)
+        return torch.arange(selected.shape[0], dtype=torch.int32)[
+            :, None
+        ] + 50, state + 1
+
+    heads = SimpleNamespace(target_samples=target_samples)
+    hidden = torch.arange(8, dtype=torch.float32)[:, None].repeat(1, 3)
+    indices = torch.tensor([6, 4, 2], dtype=torch.int32)
+    temperature_bits = torch.tensor([1.0, 0.5, 0.0]).view(torch.int32)
+    row_params = torch.stack([temperature_bits, torch.tensor([1, -1, 0])]).int()
+    drafts = torch.tensor([90, 91, 92], dtype=torch.int32)
+    state = torch.zeros(1, 2, dtype=torch.int32)
+    tokens, next_state = VocabParallelHeads.target_row_samples(
+        heads, hidden, indices, row_params, drafts, state
+    )
+    assert tokens.tolist() == [50, 51, 52] and next_state.tolist() == [[1, 1]]
+    assert seen["selected"][:, 0].tolist() == [6.0, 4.0, 2.0]
+    assert seen["params"][:, 1].tolist() == [91, -1, 90]
+    assert seen["params"][:, 0].tolist() == temperature_bits.tolist()
+
+
+def test_fused_head_program_traces_one_graph_for_every_bucket():
+    """The head's row inputs are stage arguments whose row dims the stage
+    wrapper marks dynamic: one trace with the token count's symbol serves
+    every bucket, nothing specializes it, and each bucket samples its own
+    rows (a forward-context input would bake the first bucket's rows)."""
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.model import (
+        DeepseekV41EncoderTailDecoderHeadStage,
+    )
+    from vllm_torchtpu.models.vllm.deepseek_v41.v2.vocab_parallel import (
+        VocabParallelHeads,
+    )
+    from vllm_torchtpu.platforms.tpu_platform import zero_target_head_inputs
+
+    def target_samples(selected, params, state):
+        return selected[:, :1].to(torch.int32) + params[:, :1], state + 1
+
+    heads = SimpleNamespace(target_samples=target_samples)
+    heads.target_row_samples = lambda *a: VocabParallelHeads.target_row_samples(
+        heads, *a
+    )
+
+    def forward_stage(input_ids, positions, _, embeds, **kwargs):
+        if kwargs["stage"] == "encoder_tail":
+            return embeds + 1, kwargs["encoder_pre_mix"]
+        return embeds * 2
+
+    stage = SimpleNamespace(
+        owner=SimpleNamespace(_forward_stage=forward_stage),
+        target_heads=heads,
+        verify_draft_tokens=5,
+    )
+    forward = DeepseekV41EncoderTailDecoderHeadStage.forward.__get__(stage)
+    graphs = []
+
+    def backend(gm, example_inputs):
+        graphs.append(gm)
+        return gm.forward
+
+    compiled = torch.compile(forward, backend=backend, fullgraph=True)
+    row_dims = {7: 0, 8: 1, 9: 0, 12: 0, 14: 0, 15: 0}
+
+    def call(n):
+        hidden = torch.arange(n * 4, dtype=torch.float32).view(n, 4)
+        tail = [torch.zeros(n, dtype=torch.int64)] * 2 + [hidden] * 5
+        head = list(zero_target_head_inputs(n, 5, "cpu"))
+        head[0] = torch.arange(n, dtype=torch.int32).flip(0)
+        args = [t[:] for t in tail + head]
+        for i in (0, 1, 2, 3, 4, 5, 6):
+            torch._dynamo.mark_dynamic(args[i], 0)
+        for i, dim in row_dims.items():
+            torch._dynamo.mark_dynamic(args[i], dim)
+        return compiled(*args)
+
+    for n in (16, 32, 64):
+        output, tokens, state, selected, verify_state = call(n)
+        assert tokens.shape == (n,) and selected.shape == (8, 6)
+        # Row i samples hidden row n-1-i: (2 * (4 * (n-1-i) + 1)).
+        assert tokens.tolist() == [8 * (n - 1 - i) + 2 for i in range(n)]
+    assert len(graphs) == 1

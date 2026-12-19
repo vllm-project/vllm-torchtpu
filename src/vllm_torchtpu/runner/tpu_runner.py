@@ -83,6 +83,7 @@ from vllm_torchtpu import envs, expert_relayout, gc_policy, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.direct_call import DirectCompiled, direct_compile
+from vllm_torchtpu.distributed import host_allreduce
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
@@ -135,7 +136,12 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
 from vllm_torchtpu.platforms.tpu_block_size_utils import unified_kv_layout_enabled
-from vllm_torchtpu.platforms.tpu_platform import DP_DECODE_ONLY_ROWS_KEY
+from vllm_torchtpu.platforms.tpu_platform import (
+    DP_DECODE_ONLY_ROWS_KEY,
+    FUSED_TARGET_HEAD_KEY,
+    FUSED_VERIFY_REQS,
+    zero_target_head_inputs,
+)
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
@@ -685,6 +691,11 @@ def _find_topk_indices_buffer(model: torch.nn.Module) -> torch.Tensor | None:
     return next(iter(found.values()))
 
 
+# FUSED_TARGET_HEAD_KEY inputs with a row per token (indices, row params,
+# drafts, verify target indices, segment ids, group indices).
+_TARGET_HEAD_ROW_INPUTS = frozenset({0, 1, 2, 5, 7, 8})
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 `@torch.compile(backend="tpu")` subgraphs
@@ -919,6 +930,9 @@ class TPUModelRunner(GPUModelRunner):
         # Whether every rank samples this step's target rows on the vocabulary
         # slices (`_shard_samples_eligible`).
         self._dp_step_shard_samples: bool = False
+        # How many DP ranks schedule tokens this step, where counted
+        # (`_count_dp_busy_ranks`).
+        self._dp_step_busy_ranks: int | None = None
         self._dp_step_has_encoder_inputs = False
         # The DP-wide max of scheduled tokens on a step with no prompt rows on
         # any rank and one forward per rank, else None (DP_DECODE_ONLY_ROWS_KEY).
@@ -1132,6 +1146,10 @@ class TPUModelRunner(GPUModelRunner):
         # This rank's draws for sampling on its vocabulary slice.
         self._shard_rng_state: torch.Tensor | None = None
         self._target_row_params: tuple[tuple, torch.Tensor, torch.Tensor] | None = None
+        # An idle rank's fused target-head inputs by token bucket.
+        self._idle_target_head_inputs: dict[int, tuple[torch.Tensor, ...]] = {}
+        # Whether this forward's fused program verifies the real rows.
+        self._fused_verify_inputs = False
         # JAX Mesh for shard_map ops in TPU kernels. Real DP is vLLM
         # multi-engine DP, so this per-worker mesh only has a model axis.
         self.mesh = self._create_mesh_for_parallelism()
@@ -4082,7 +4100,24 @@ class TPUModelRunner(GPUModelRunner):
         self._dp_step_shard_samples = int(t[10].item()) == -1
         if int(t[12].item()) == 0 and int(t[1].item()) <= 1:
             self._dp_step_decode_only_rows = int(t[0].item())
+        # Counted where the fused target head could run, from the rows the
+        # shared-memory reduce holds (a gloo reduce keeps none: no fold).
+        self._dp_step_busy_ranks = (
+            self._count_dp_busy_ranks(bucket)
+            if self._dp_step_shard_samples and self._dp_step_reduce
+            else None
+        )
         return bucket, int(t[1].item())
+
+    def _count_dp_busy_ranks(self, bucket: int) -> int | None:
+        """How many DP ranks schedule tokens this step when the fused target
+        head serves ``bucket`` (`_fused_target_head_step`), else None."""
+        owner = self._fused_target_head_owner()
+        if owner is None or bucket not in owner.fused_target_head_sizes():
+            return None
+        reducer = self._dp_step_reduce
+        assert isinstance(reducer, host_allreduce.HostMaxAllReduce)
+        return reducer.count_positive(0)
 
     def _execute_dp_mm_encoder(
         self, scheduler_output: "SchedulerOutput | None" = None
@@ -4468,6 +4503,13 @@ class TPUModelRunner(GPUModelRunner):
                 self._stage_timing.stage("main_forward"),
             ):
                 self._set_dp_decode_only_rows()
+                self._set_fused_target_head(
+                    num_tokens_padded,
+                    logits_indices,
+                    spec_decode_metadata,
+                    start_index,
+                    num_reqs,
+                )
                 hidden_states, aux_hidden_states = self.forward_model(
                     input_ids=input_ids,
                     positions=self.position_ids,
@@ -4873,6 +4915,10 @@ class TPUModelRunner(GPUModelRunner):
             assert self.rejection_sampler is not None
             assert grammar_output is None
             assert all_greedy or self.rejection_sampler.synthetic_mode
+        if isinstance(logits, RowTokenIds) and logits.verified is not None:
+            # The fused decode program verified them (_set_fused_target_head).
+            next_tokens, self._verify_rng_state = logits.verified
+            return next_tokens
         if isinstance(logits, RowTokenIds) and self.rejection_sampler.synthetic_mode:
             assert self.speculative_config is not None
             next_tokens, self._verify_rng_state = (
@@ -5992,6 +6038,7 @@ class TPUModelRunner(GPUModelRunner):
                 input_ids, inputs_embeds = self._get_model_inputs(input_ids, None)
             if dp_lockstep and not profiling:
                 self._set_dp_decode_only_rows()
+                self._set_idle_fused_target_head(num_tokens)
             if profiling:
                 # The inputs reach the device before the clock starts.
                 inputs = [t for t in (input_ids, inputs_embeds) if t is not None]
@@ -6030,6 +6077,8 @@ class TPUModelRunner(GPUModelRunner):
                 if dp_rows is None:
                     _idx = torch.zeros(num_reqs, dtype=torch.int32, device=out.device)
                     _ = self.compute_selected_logits(out, _idx)
+                elif self._take_fused_target_samples(dp_rows) is not None:
+                    pass  # The forward sampled (_set_idle_fused_target_head).
                 elif self._dp_step_shard_samples:
                     # Rows at temperature 0: greedy, nothing sampled. Distinct
                     # zero tensors, as precompiled: an alias would recompile.
@@ -7152,6 +7201,32 @@ class TPUModelRunner(GPUModelRunner):
                         self._warm_spec_step_input_pairs(*self._spec_step_warmup)
                     finally:
                         self._spec_step_warmup = None
+            self._warm_fused_target_head()
+
+    def _warm_fused_target_head(self) -> None:
+        """Trace the fused target-head program again after the last warmup
+        retrace.
+
+        A bucket-warmup retrace resets every compiled stage, and the spec-decode
+        warmup never takes the fused head (every rank is busy there). Left
+        untraced, the head stage would be traced at its first serving step,
+        after the worker freezes the heap (gc_policy), and every explicit
+        collection would then walk its objects. One warmup forward per head
+        bucket traces it now; its executables load from the compile cache.
+        """
+        owner = self._fused_target_head_owner()
+        if owner is None:
+            return
+        with self._precompile_timed("fused target head"):
+            for num_tokens in sorted(owner.fused_target_head_sizes()):
+                # Not dp_lockstep: a forward without host metadata takes the
+                # model's warmup branch, which calls the head stage itself.
+                self._dummy_run(
+                    num_tokens,
+                    self.num_reqs_max_model_len,
+                    self.max_num_blocks_per_req,
+                    use_max_model_len=True,
+                )
 
     def _warm_spec_step_input_pairs(self, previous: dict, current: dict) -> None:
         """Compile `_spec_step_inputs` for every pair of a previous step's and a
@@ -8608,6 +8683,9 @@ class TPUModelRunner(GPUModelRunner):
         """`_compute_target_logits`, or, on a step whose ranks all sample on
         the vocabulary slices, each row's token."""
         rows = hidden_states.shape[0] if indices is None else indices.shape[0]
+        folded = self._take_fused_target_samples(rows)
+        if folded is not None:
+            return folded
         dp_rows = self._dp_logits_rows(rows)
         if not self._dp_step_shard_samples or dp_rows is None:
             return self._compute_target_logits(hidden_states, indices)
@@ -8622,6 +8700,139 @@ class TPUModelRunner(GPUModelRunner):
             self._get_shard_rng_state(),
         )
         return RowTokenIds(tokens)
+
+    def _fused_target_head_owner(self):
+        """The model whose encoder-tail + decoder program can sample the
+        target rows (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD), or None."""
+        model = self._vocab_parallel_model
+        owner = getattr(model, "model", None) if model is not None else None
+        sizes = getattr(owner, "fused_target_head_sizes", None)
+        # Only the smallest token bucket folds (`_fused_target_head_step`).
+        return (
+            owner
+            if sizes is not None and self.num_tokens_paddings[0] in sizes()
+            else None
+        )
+
+    def _fused_target_head_step(self, num_tokens: int) -> bool:
+        """Whether every rank hands this step's fused program its target-head
+        inputs at a ``num_tokens`` bucket. Decided from DP-agreed values only:
+        a rank whose fused program samples skips the separate head program,
+        whose collectives would then wait for it forever."""
+        busy = self._dp_step_busy_ranks
+        if busy is None:  # not counted: no fused head at this step's bucket
+            return False
+        owner = self._fused_target_head_owner()
+        return (
+            0 < busy <= envs.TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD_MAX_BUSY_RANKS
+            # At the smallest bucket every busy rank's logits rows (at least
+            # one) pad to the bucket: the head pads none of them.
+            and num_tokens == self.num_tokens_paddings[0]
+            and owner is not None
+            and num_tokens in owner.fused_target_head_sizes()
+            and self._dp_step_shard_samples
+            and self._samples_on_slices()
+            and self._dp_logits_rows(0) == num_tokens
+        )
+
+    def _set_fused_target_head(
+        self,
+        num_tokens: int,
+        logits_indices: torch.Tensor,
+        metadata: SpecDecodeMetadata | None,
+        start_index: int,
+        num_reqs: int,
+    ) -> None:
+        """Publish the inputs `_compute_target_output` would sample this
+        forward's target rows from, and those of their synthetic verify when it
+        can run there (FUSED_TARGET_HEAD_KEY)."""
+        self._fused_verify_inputs = False
+        if not self._fused_target_head_step(num_tokens):
+            return
+        assert metadata is not None, "slice sampling needs drafts on every busy rank"
+        rows = (logits_indices.shape[0], metadata.draft_token_ids.shape[0])
+        assert rows == (num_tokens,) * 2, "a fused head step's rows fill its bucket"
+        verify = self._fused_verify_inputs_for(metadata)
+        if verify is None:
+            verify = self._idle_target_head_inputs_for(num_tokens)[4:]
+        head = (
+            logits_indices,
+            self._target_row_params_for(metadata, start_index, num_reqs, num_tokens),
+            metadata.draft_token_ids,
+            self._get_shard_rng_state(),
+            *verify,
+        )
+        # Fresh views of the inputs with a row per token: the stage wrapper
+        # marks those dims dynamic when it traces, and a mark stays on its
+        # tensor object, while these tensors also reach programs compiled with
+        # static shapes (spec_decode/eagle3.py _static_shape_args). A view
+        # copies nothing; made here, before the forward, it stays off the
+        # Engram hash download -> tail dispatch link.
+        get_forward_context().additional_kwargs[FUSED_TARGET_HEAD_KEY] = tuple(
+            t[:] if i in _TARGET_HEAD_ROW_INPUTS else t for i, t in enumerate(head)
+        )
+
+    def _fused_verify_inputs_for(
+        self, metadata: SpecDecodeMetadata
+    ) -> tuple[torch.Tensor, ...] | None:
+        """The synthetic verify's inputs after the drafts and head tokens, as
+        `_sample_spec_verify_chunk` passes them, when the fused program can
+        take them unpadded; else None (the verify runs on its own)."""
+        sampler = self.rejection_sampler
+        if (
+            sampler is None
+            or not sampler.synthetic_mode
+            or metadata.bonus_logits_indices.shape[0] != FUSED_VERIFY_REQS
+        ):
+            return None
+        self._fused_verify_inputs = True
+        return (
+            metadata.bonus_logits_indices,
+            metadata.target_logits_indices,
+            metadata.draft_lengths,
+            metadata.segment_ids,
+            metadata.group_indices,
+            self._get_verify_rng_state(),
+            sampler.synthetic_conditional_rates,
+        )
+
+    def _idle_target_head_inputs_for(self, num_tokens: int) -> tuple[torch.Tensor, ...]:
+        zeros = self._idle_target_head_inputs.get(num_tokens)
+        if zeros is None:
+            spec = self.speculative_config
+            zeros = zero_target_head_inputs(
+                num_tokens, spec.num_speculative_tokens if spec else 0, self.device
+            )
+            self._idle_target_head_inputs[num_tokens] = zeros
+        return zeros
+
+    def _set_idle_fused_target_head(self, num_tokens: int) -> None:
+        """An idle rank's `_set_fused_target_head`: greedy zero rows."""
+        self._fused_verify_inputs = False
+        if not self._fused_target_head_step(num_tokens):
+            return
+        zeros = self._idle_target_head_inputs_for(num_tokens)
+        get_forward_context().additional_kwargs[FUSED_TARGET_HEAD_KEY] = (
+            *zeros[:3],
+            self._get_shard_rng_state(),
+            *zeros[4:],
+        )
+
+    def _take_fused_target_samples(self, rows: int) -> RowTokenIds | None:
+        """The ``rows`` tokens the forward's fused program sampled from
+        `_set_fused_target_head`'s inputs (advancing the draw state), with
+        their verified tokens when it verified them; or None."""
+        if self._dp_step_busy_ranks is None:  # no fused head this step
+            return None
+        owner = self._fused_target_head_owner()
+        samples = owner.take_fused_target_samples() if owner is not None else None
+        if samples is None:
+            return None
+        tokens, self._shard_rng_state, selected, verify_state = samples
+        assert tokens.shape[0] == rows, "a fused head step's rows fill its bucket"
+        verified = (selected, verify_state) if self._fused_verify_inputs else None
+        self._fused_verify_inputs = False
+        return RowTokenIds(tokens, verified)
 
     def _target_row_params_for(
         self,

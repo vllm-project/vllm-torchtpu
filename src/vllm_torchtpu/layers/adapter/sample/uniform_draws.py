@@ -6,11 +6,25 @@ from torch_tpu._internal import pallas
 
 from vllm_torchtpu.kernels.uniform_draws import initial_state
 from vllm_torchtpu.kernels.uniform_draws import uniform_draws as _jax_uniform_draws
+from vllm_torchtpu.kernels.uniform_draws import (
+    uniform_draws_like as _jax_uniform_draws_like,
+)
 
-__all__ = ["initial_state", "uniform_draws"]
+__all__ = ["initial_state", "uniform_draws", "uniform_draws_like"]
 
 # Registered at import: the op is called from inside compiled programs.
 _op = pallas.jax_op("pallas::uniform_draws", _jax_uniform_draws)
+
+
+_like_op = pallas.jax_op("pallas::uniform_draws_like", _jax_uniform_draws_like)
+
+
+@_like_op.register_fake
+def _fake_uniform_draws_like(state: torch.Tensor, like: torch.Tensor):
+    return (
+        state.new_empty((like.shape[0],), dtype=torch.float32),
+        torch.empty_like(state),
+    )
 
 
 @_op.register_fake
@@ -50,3 +64,15 @@ def uniform_draws(
     if state.device.type != "tpu":
         return _hashed_uniform_draws(state, rows, cols, count)
     return _op(state, rows, cols, count)
+
+
+def uniform_draws_like(
+    state: torch.Tensor, like: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``uniform_draws(state, 0, 0, like.shape[0])``'s [count] uniforms and next
+    state. The count comes from ``like``'s shape, not an int argument, so one
+    op serves a program traced with a dynamic row count at every bucket."""
+    if state.device.type != "tpu":
+        _, vector, state = _hashed_uniform_draws(state, 0, 0, like.shape[0])
+        return vector, state
+    return _like_op(state, like)

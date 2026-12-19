@@ -23,7 +23,10 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     MASKED_LOGIT_VALUE,
     apply_top_k_top_p,
 )
-from vllm_torchtpu.layers.adapter.sample.uniform_draws import uniform_draws
+from vllm_torchtpu.layers.adapter.sample.uniform_draws import (
+    uniform_draws,
+    uniform_draws_like,
+)
 from vllm_torchtpu.layers.core import table_lookup
 
 if TYPE_CHECKING:
@@ -31,6 +34,9 @@ if TYPE_CHECKING:
 
 # Placeholder token ID for rejected tokens
 PLACEHOLDER_TOKEN_ID = -1
+# The fused decode program's first-mismatch index when every draft is accepted
+# (`fused_draw_and_verify_head_ids`): above any group index.
+_NO_MISMATCH = 1 << 30
 # Added to the per-token temperature before dividing the target logits. Greedy
 # rows carry temperature == 0.0, so dividing by this tiny value sharpens their
 # logits into a one-hot at argmax -> deterministic accept/recover for free
@@ -453,6 +459,7 @@ def _greedy_rejection_sample_from_head_ids(
     accept_u: torch.Tensor | None,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    no_mismatch: int | None = None,
 ) -> torch.Tensor:
     return _greedy_rejection_sample_from_token_ids(
         draft_token_ids,
@@ -465,6 +472,7 @@ def _greedy_rejection_sample_from_head_ids(
         accept_u,
         synthetic_conditional_rates,
         synthetic_mode,
+        no_mismatch,
     )
 
 
@@ -480,8 +488,14 @@ def _greedy_rejection_sample_from_token_ids(
     accept_u: torch.Tensor | None,
     synthetic_conditional_rates: torch.Tensor | None,
     synthetic_mode: bool,
+    no_mismatch: int | None = None,
 ) -> torch.Tensor:
-    """Validate greedy drafts after reducing the vocabulary dimension."""
+    """Validate greedy drafts after reducing the vocabulary dimension.
+
+    ``no_mismatch`` replaces the token count as a request's first-mismatch
+    index when every draft is accepted (any value above every group index
+    gives the same outputs): a program traced with a dynamic token count must
+    not build a tensor from it."""
     total_tokens = draft_token_ids.shape[0]
     batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
@@ -500,7 +514,7 @@ def _greedy_rejection_sample_from_token_ids(
     # Large value for positions with no mismatches
     # Create an array where mismatched positions hold their `group_index`
     # and matched positions hold a large value.
-    large_value = total_tokens
+    large_value = total_tokens if no_mismatch is None else no_mismatch
 
     if total_tokens > 0:
         if synthetic_mode:
@@ -1040,5 +1054,39 @@ def _draw_and_verify_head_ids(
         accept_u,
         synthetic_conditional_rates,
         True,
+    )
+    return selected_tokens, rng_state
+
+
+def fused_draw_and_verify_head_ids(
+    draft_token_ids: torch.Tensor,
+    head_token_ids: torch.Tensor,
+    bonus_indices: torch.Tensor,
+    target_indices: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+    rng_state: torch.Tensor,
+    synthetic_conditional_rates: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_draw_and_verify_head_ids` (same draws, same tokens) traced into the
+    fused decode program (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD), whose token
+    count is a dynamic dim: the draw count comes from a tensor's shape and the
+    no-mismatch index is a constant."""
+    accept_u, rng_state = uniform_draws_like(rng_state, draft_token_ids)
+    selected_tokens = _greedy_rejection_sample_from_head_ids(
+        draft_token_ids,
+        head_token_ids,
+        bonus_indices,
+        target_indices,
+        num_draft_tokens,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+        accept_u,
+        synthetic_conditional_rates,
+        True,
+        _NO_MISMATCH,
     )
     return selected_tokens, rng_state

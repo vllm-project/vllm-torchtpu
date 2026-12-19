@@ -33,10 +33,15 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.deepseek_v41_mhc_op im
 )
 from vllm_torchtpu.layers.adapter.fused_moe_ep import mark_split_exchange_moe
 from vllm_torchtpu.layers.adapter.quantization.deepseek_v41 import DeepseekV41MoE
+from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
+    fused_draw_and_verify_head_ids,
+)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.platforms.tpu_platform import (
     DP_DECODE_ONLY_ROWS_KEY,
+    FUSED_TARGET_HEAD_KEY,
     uniform_num_tokens_across_dp,
+    zero_target_head_inputs,
 )
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -619,6 +624,105 @@ class DeepseekV41EncoderTailDecoderStage(_StageBase):
         )
 
 
+@support_torch_compile(
+    dynamic_arg_dims={
+        "input_ids": 0,
+        "positions": 0,
+        "inputs_embeds": 0,
+        "encoder_residual": 0,
+        "encoder_post_mix": 0,
+        "encoder_res_mix": 0,
+        "encoder_pre_mix": 0,
+        # FUSED_TARGET_HEAD_KEY inputs with a row per token.
+        "head_indices": 0,
+        "head_row_params": 1,
+        "head_drafts": 0,
+        "verify_target": 0,
+        "verify_segments": 0,
+        "verify_groups": 0,
+    }
+)
+class DeepseekV41EncoderTailDecoderHeadStage(_StageBase):
+    """``DeepseekV41EncoderTailDecoderStage`` that also samples the target rows
+    on the vocabulary slices and verifies them under synthetic acceptance
+    (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD), so a steady decode step runs no
+    separate target-head and verify programs.
+
+    The head's inputs (FUSED_TARGET_HEAD_KEY, after the hidden states) are
+    forward arguments, so their row dims trace as the token count's dynamic
+    dim and each bucket's program takes its own rows. Returns the decoder's
+    output, the sampled tokens, their next draw state, the verified tokens and
+    the verify's next draw state.
+    """
+
+    # The VocabParallelHeads, set once they are built after the weights load.
+    target_heads: "VocabParallelHeads | None" = None
+    # The speculative tokens per request the verify checks.
+    verify_draft_tokens: int = 0
+
+    def forward(
+        self,
+        input_ids,
+        positions,
+        inputs_embeds,
+        encoder_residual,
+        encoder_post_mix,
+        encoder_res_mix,
+        encoder_pre_mix,
+        head_indices,
+        head_row_params,
+        head_drafts,
+        head_state,
+        verify_bonus,
+        verify_target,
+        verify_lengths,
+        verify_segments,
+        verify_groups,
+        verify_state,
+        verify_rates,
+    ):
+        hidden, pre_mix = self.owner._forward_stage(
+            input_ids,
+            positions,
+            None,
+            inputs_embeds,
+            encoder_pre_mix=encoder_pre_mix,
+            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
+            stage="encoder_tail",
+        )
+        output = self.owner._forward_stage(
+            input_ids,
+            positions,
+            None,
+            hidden,
+            encoder_pre_mix=pre_mix,
+            stage="decoder",
+        )
+        final = output[0] if isinstance(output, (list, tuple)) else output
+        assert self.target_heads is not None
+        # Every rank's rows fill the bucket: nothing to pad.
+        tokens, state = self.target_heads.target_row_samples(
+            final,
+            head_indices,
+            head_row_params,
+            head_drafts,
+            head_state,
+        )
+        selected, verify_state = fused_draw_and_verify_head_ids(
+            head_drafts,
+            tokens,
+            verify_bonus,
+            verify_target,
+            verify_lengths,
+            verify_segments,
+            verify_groups,
+            self.verify_draft_tokens,
+            verify_state,
+            verify_rates,
+        )
+        return output, tokens, state, selected, verify_state
+
+
 def _stages_engram_on_host(layer) -> bool:
     """Whether ``layer``'s Engram rows are prepared on the host each step.
 
@@ -675,6 +779,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     # Token buckets at which DeepseekV41EncoderTailDecoderStage serves steady
     # decode; empty without that stage.
     _fused_decode_sizes: frozenset[int] = frozenset()
+    # What the last forward's fused target head sampled and verified from the
+    # runner's inputs (`take_fused_target_samples`).
+    _fused_target_samples: tuple[torch.Tensor, ...] | None = None
+
+    @cached_property
+    def _zero_target_head_inputs(self) -> dict[int, tuple[torch.Tensor, ...]]:
+        """Warmup FUSED_TARGET_HEAD_KEY inputs by token bucket."""
+        return {}
 
     @cached_property
     def _reserved_engrams(self) -> list:
@@ -1161,6 +1273,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         inputs_embeds=None,
         lookback_token_ids=None,
     ):
+        self._fused_target_samples = None
         if (
             inputs_embeds is None
             and input_ids is not None
@@ -1695,13 +1808,23 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         )
         tail_inputs = (input_ids, positions, hidden, residual, post_mix, res_mix)
         if fusion is not None and fusion.serves:
+            # Every rank picks the same program (the head's collectives need
+            # all of them): the runner hands the head's inputs on DP-agreed
+            # values only (TPUModelRunner._fused_target_head_step).
+            head = self._fused_target_head_inputs(fusion.context, positions)
             # The compile sizes matter here too: a later warmup retrace resets
             # the stage, whose first serving call then traces it again.
             with (
                 override_forward_context(fusion.context),
                 self._fused_decode_compile_sizes(),
             ):
-                output = self.encoder_tail_decoder_stage(*tail_inputs, pre_mix)
+                if head is None:
+                    output = self.encoder_tail_decoder_stage(*tail_inputs, pre_mix)
+                else:
+                    head_stage = self.encoder_tail_decoder_head_stage
+                    assert head_stage is not None  # _fused_target_head_inputs
+                    output, *samples = head_stage(*tail_inputs, pre_mix, *head)
+                    self._fused_target_samples = tuple(samples)
             self._record_engram_consumers(split, self.end_layer, output)
             return output
         output = self.encoder_tail_stage(*tail_inputs, pre_mix)
@@ -1712,7 +1835,94 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 self._fused_decode_compile_sizes(),
             ):
                 self.encoder_tail_decoder_stage(*tail_inputs, pre_mix)
+                head_stage = self.encoder_tail_decoder_head_stage
+                if (
+                    head_stage is not None
+                    and positions.shape[0] in self.fused_target_head_sizes()
+                ):
+                    # Model-owned zeros: no other program takes them.
+                    head_stage(
+                        *tail_inputs,
+                        pre_mix,
+                        *self._warmup_target_head_inputs(positions),
+                    )
         return output
+
+    def set_target_heads(self, heads: "VocabParallelHeads") -> None:
+        """Hand the built vocab-parallel heads to the fused target head."""
+        stage = self.encoder_tail_decoder_head_stage
+        if stage is None:
+            return
+        unsupported = [
+            n
+            for n in self._fused_target_head_buckets()
+            if not heads.supports_target_rows(n)
+        ]
+        if unsupported:
+            # Before any compile: no step then samples in the fused program.
+            self.encoder_tail_decoder_head_stage = None
+            logger.warning(
+                "The fused decode program does not sample the target rows: the "
+                "vocab-parallel head cannot sample %s rows on %d ranks",
+                unsupported,
+                heads.world,
+            )
+            return
+        stage.target_heads = heads
+        logger.info("The fused decode program samples and verifies the target rows")
+
+    def fused_target_head_sizes(self) -> frozenset[int]:
+        """The token buckets at which a steady decode step may sample its
+        target rows in the fused program (`_fused_target_head_inputs`): the
+        smallest fused bucket only, so the head adds one executable. Served
+        DP8 AgentX decode steps with at most three busy ranks run there."""
+        stage = self.encoder_tail_decoder_head_stage
+        if stage is None or stage.target_heads is None:
+            return frozenset()
+        return self._fused_target_head_buckets()
+
+    def _fused_target_head_buckets(self) -> frozenset[int]:
+        return frozenset({min(self._fused_decode_sizes)})
+
+    def _fused_target_head_inputs(
+        self, context, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, ...] | None:
+        """The runner's FUSED_TARGET_HEAD_KEY inputs for this fused step, or
+        None (the plain fused program)."""
+        head = context.additional_kwargs.get(FUSED_TARGET_HEAD_KEY)
+        if head is None:
+            return None
+        if self.encoder_tail_decoder_head_stage is None:
+            raise RuntimeError("fused target head inputs without the fused head")
+        if head[0].shape[0] != positions.shape[0]:
+            raise ValueError(
+                f"fused target head inputs of {head[0].shape[0]} rows at a "
+                f"{positions.shape[0]}-token bucket"
+            )
+        return head
+
+    def _warmup_target_head_inputs(
+        self, positions: torch.Tensor
+    ) -> tuple[torch.Tensor, ...]:
+        """FUSED_TARGET_HEAD_KEY inputs of greedy zero rows at the bucket of
+        ``positions``, to compile the fused head program during warmup."""
+        num_tokens = positions.shape[0]
+        zeros = self._zero_target_head_inputs.get(num_tokens)
+        if zeros is None:
+            stage = self.encoder_tail_decoder_head_stage
+            assert stage is not None
+            zeros = zero_target_head_inputs(
+                num_tokens, stage.verify_draft_tokens, positions.device
+            )
+            self._zero_target_head_inputs[num_tokens] = zeros
+        return zeros
+
+    def take_fused_target_samples(self) -> tuple[torch.Tensor, ...] | None:
+        """The last forward's fused target-head (tokens, next draw state,
+        verified tokens, next verify draw state) of the runner's
+        FUSED_TARGET_HEAD_KEY inputs, once; None when it ran none."""
+        samples, self._fused_target_samples = self._fused_target_samples, None
+        return samples
 
     def _select_engram_first_split_layer(self) -> int | None:
         """Split before the first host Engram when an earlier layer can run."""
@@ -2023,6 +2233,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
         self._ced_enabled, self._ced_boundary = _ced_config(
             vllm_config, warn_prefix_caching=True, fallback_config=self.config
         )
+        # The encoder-tail + decoder program that also samples and verifies
+        # the target rows (TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD), or None.
+        self.encoder_tail_decoder_head_stage: (
+            DeepseekV41EncoderTailDecoderHeadStage | None
+        ) = None
         self._prefix_replay = prefix_replay_enabled(vllm_config)
         if self._ced_enabled:
             # Under CED every MoE layer splits its routing exchange around the
@@ -2152,6 +2367,26 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                     self.encoder_tail_decoder_stage._compile_prefix = (
                         "v41_encoder_tail_decoder"
                     )
+                    # The runner samples on the slices only with FP8 heads
+                    # (TPUModelRunner._samples_on_slices).
+                    if (
+                        envs.TPU_DEEPSEEK_V41_CED_FUSED_TARGET_HEAD
+                        and envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_HEADS
+                        and envs.TPU_DEEPSEEK_V41_VOCAB_PARALLEL_FP8
+                        and spec_cfg is not None
+                    ):
+                        # A second program: the steps that do not fold keep
+                        # the plain one, which runs no head on zero rows.
+                        with set_model_tag("v41_encoder_tail_decoder_head"):
+                            head_stage = DeepseekV41EncoderTailDecoderHeadStage(
+                                owner=self,
+                                vllm_config=vllm_config,
+                                prefix=f"{prefix}.encoder_tail_decoder_head_stage",
+                                compile_tag="v41_encoder_tail_decoder_head",
+                            )
+                        head_stage._compile_prefix = "v41_encoder_tail_decoder_head"
+                        head_stage.verify_draft_tokens = spec_cfg.num_speculative_tokens
+                        self.encoder_tail_decoder_head_stage = head_stage
                     logger.info(
                         "CED steady decode runs the encoder tail and the "
                         "decoder as one program at token buckets %s",
@@ -2282,6 +2517,7 @@ class DeepseekV41ForCausalLM(upstream.DeepseekV41LLMForCausalLM):
                 + "; ".join(reasons)
             )
         self.vocab_parallel_heads = vocab_parallel.build(weight)
+        self.model.set_target_heads(self.vocab_parallel_heads)
 
     def compute_logits_vocab_parallel(
         self, hidden_states: torch.Tensor

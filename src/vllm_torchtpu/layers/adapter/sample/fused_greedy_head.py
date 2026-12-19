@@ -29,6 +29,9 @@ class RowTokenIds:
     greedy rows, or synthetic acceptance."""
 
     token_ids: torch.Tensor
+    # The (selected tokens, next verify draw state) a program that sampled
+    # these rows also verified under synthetic acceptance, or None.
+    verified: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 class FusedGreedyHead:

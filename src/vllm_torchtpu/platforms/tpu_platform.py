@@ -382,6 +382,41 @@ def _num_tokens_across_dp_on_device(
 # of the ranks' scheduled tokens (each rank's rows are all decode rows).
 DP_DECODE_ONLY_ROWS_KEY = "tpu_dp_decode_only_rows"
 
+# Forward-context key, set by the runner on an EP-DP lockstep step whose ranks
+# all sample their target rows on the vocabulary slices at the step's token
+# bucket: the inputs of `vocab_parallel.target_row_samples` after the hidden
+# states (indices, row params, draft token ids, draw state), each padded to the
+# bucket, then those of the synthetic verify of the sampled rows
+# (`rejection_sampler.fused_draw_and_verify_head_ids`: bonus and target indices,
+# draft lengths, segment ids, group indices, its draw state and acceptance
+# rates) for FUSED_VERIFY_REQS padded requests. A forward that runs the fused
+# target head publishes its samples and verified tokens.
+FUSED_TARGET_HEAD_KEY = "tpu_fused_target_head"
+FUSED_VERIFY_REQS = 8
+
+
+def zero_target_head_inputs(
+    num_tokens: int, draft_tokens: int, device
+) -> tuple[torch.Tensor, ...]:
+    """FUSED_TARGET_HEAD_KEY inputs of greedy zero rows and an empty verify at
+    a ``num_tokens`` bucket. Distinct tensors: the program takes each as its own
+    input."""
+    int32 = torch.int32
+    shapes = (
+        ((num_tokens,), int32),  # indices
+        ((2, num_tokens), int32),  # row params
+        ((num_tokens,), int32),  # draft token ids
+        ((1, 2), int32),  # draw state
+        ((FUSED_VERIFY_REQS,), int32),  # bonus indices
+        ((num_tokens,), int32),  # target indices
+        ((FUSED_VERIFY_REQS,), int32),  # draft lengths
+        ((num_tokens,), torch.int64),  # segment ids
+        ((num_tokens,), int32),  # group indices
+        ((4,), int32),  # verify draw state
+        ((draft_tokens,), torch.float32),  # acceptance rates
+    )
+    return tuple(torch.zeros(s, dtype=d, device=device) for s, d in shapes)
+
 
 def uniform_num_tokens_across_dp(like: torch.Tensor, num_tokens: int) -> torch.Tensor:
     """``torch.full_like(like, num_tokens)``; on TPU the cached upload, so a

@@ -1716,7 +1716,9 @@ def test_split_encoder_prepares_hash_free_work_before_tail_staging(monkeypatch):
 
     def fuse_decoder():
         order.append("fusion")
-        return SimpleNamespace(serves=True, context="fused context")
+        return SimpleNamespace(
+            serves=True, context=SimpleNamespace(additional_kwargs={})
+        )
 
     monkeypatch.setattr(
         v2_model, "synchronize_tensors", lambda tensors, wait: order.append("dispatch")

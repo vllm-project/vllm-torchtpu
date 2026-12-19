@@ -46,3 +46,12 @@ def uniform_draws(
     key, matrix = _uniform(key, (rows, cols))
     key, vector = _uniform(key, (count,))
     return matrix, vector, jax.lax.bitcast_convert_type(key, jnp.int32)
+
+
+def uniform_draws_like(
+    state: jax.Array, like: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """``uniform_draws(state, 0, 0, like.shape[0])``'s [count] uniforms and the
+    next state, the count read from ``like``'s shape."""
+    _, vector, state = uniform_draws(state, 0, 0, like.shape[0])
+    return vector, state

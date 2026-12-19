@@ -26,6 +26,7 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import (
     SAMPLING_EPS,
     RejectionSampler,
     _sample_one_row_per_request,
+    fused_draw_and_verify_head_ids,
     gumbel_sample,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
@@ -1370,3 +1371,42 @@ def test_synthetic_head_ids_draw_in_program(device):
     actual, actual_state = sampler.synthetic_from_head_ids(**args, rng_state=state)
     assert torch.equal(actual.cpu(), expected.cpu())
     assert torch.equal(actual_state.cpu(), next_state.cpu())
+
+
+@pytest.mark.parametrize("accept_all", [False, True])
+def test_fused_verify_matches_the_verify_program(device, accept_all):
+    """The fused decode program's verify (count from a tensor's shape, constant
+    no-mismatch index) selects the same tokens and draw state as the verify
+    program, also when every draft is accepted (the index's only reader)."""
+    sampler, chunk = _verify_chunk(device, synthetic=True, filtered=False)
+    if accept_all:
+        sampler.synthetic_conditional_rates = torch.ones_like(
+            sampler.synthetic_conditional_rates
+        )
+    head_ids = torch.arange(12, dtype=torch.int32, device=device) * 5
+    state = torch.from_numpy(uniform_draws.initial_state(4)).to(device)
+    args = dict(
+        draft_token_ids=chunk["draft_token_ids"],
+        num_draft_tokens=chunk["num_draft_tokens"],
+        head_token_ids=head_ids,
+        bonus_indices=chunk["bonus_indices"],
+        target_indices=chunk["target_indices"],
+        segment_ids=chunk["segment_ids"],
+        group_indices=chunk["group_indices"],
+        max_draft_tokens=3,
+    )
+    expected, expected_state = sampler.synthetic_from_head_ids(**args, rng_state=state)
+    actual, actual_state = fused_draw_and_verify_head_ids(
+        args["draft_token_ids"],
+        args["head_token_ids"],
+        args["bonus_indices"],
+        args["target_indices"],
+        args["num_draft_tokens"],
+        args["segment_ids"],
+        args["group_indices"],
+        3,
+        state,
+        sampler.synthetic_conditional_rates,
+    )
+    assert torch.equal(actual.cpu(), expected.cpu())
+    assert torch.equal(actual_state.cpu(), expected_state.cpu())

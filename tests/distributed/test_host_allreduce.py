@@ -27,7 +27,7 @@ def _worker(rank: int, init_file: str, failures) -> None:
         assert usable(group)
         reduce = HostMaxAllReduce(group, LENGTH, timeout_s=60)
         rng = random.Random(rank)
-        sent, got = [], []
+        sent, got, counts = [], [], []
         for _ in range(STEPS):
             values = torch.tensor(
                 [rng.randint(-(10**12), 10**12) for _ in range(LENGTH)],
@@ -37,10 +37,14 @@ def _worker(rank: int, init_file: str, failures) -> None:
                 time.sleep(rng.random() * 2e-3)
             sent.append(values)
             got.append(reduce(values))
+            counts.append(reduce.count_positive(0))
         # Checked once at the end, so the steps above ran without a resync.
         expected = torch.stack(sent)
+        positive = (expected[:, 0] > 0).to(torch.int64)
         dist.all_reduce(expected, op=dist.ReduceOp.MAX, group=group)
         assert torch.equal(torch.stack(got), expected), rank
+        dist.all_reduce(positive, op=dist.ReduceOp.SUM, group=group)
+        assert counts == positive.tolist(), rank
         dist.destroy_process_group()
     except Exception as e:  # reported to the parent, which fails the test
         failures.put(f"rank {rank}: {e!r}")
@@ -58,3 +62,17 @@ def test_host_max_allreduce_matches_gloo(tmp_path):
     )
     assert failures.empty(), failures.get()
     assert not [p for p in os.listdir("/dev/shm") if p.startswith("vllm_tpu_dp_max_")]
+
+
+@pytest.mark.cpu_test
+def test_count_positive_reads_the_last_steps_rows():
+    """Counted on the rows of this rank's last call (its step parity)."""
+    import numpy as np
+
+    reduce = HostMaxAllReduce.__new__(HostMaxAllReduce)
+    reduce._rows = np.zeros((2, 4, 1 + 3), dtype=np.int64)
+    reduce._step = 5
+    reduce._rows[1, :, 1] = [3, 0, 7, -1]  # step 5: parity 1
+    reduce._rows[0, :, 1] = [1, 1, 1, 1]  # step 4 / 6: parity 0
+    assert reduce.count_positive(0) == 2
+    assert reduce.count_positive(1) == 0
