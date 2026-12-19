@@ -99,47 +99,76 @@ def _validate_workload(
     return tuple(reasons)
 
 
-def _out_of_scope_params(
-    slug: str, profile: advisor.ModelProfile, raw_config: dict[str, object]
+def _vision_out_of_scope_params(
+    cfg: dict[str, object], profile: advisor.ModelProfile
 ) -> int:
-    """Compute HuggingFace non-decoder parameter counts excluded from decoder scope.
+    """Compute out-of-scope vision tower and multimodal projector parameters."""
+    vc = cfg.get("vision_config")
+    vtype = str(vc.get("model_type", "")) if isinstance(vc, dict) else ""
+    supported = {"qwen3_5_moe", "qwen4_exp", "deepseek_v41_vision", "clip_vision_model"}
+    if not isinstance(vc, dict) or vtype not in supported:
+        return 0
+    vh, vi = int(vc["hidden_size"]), int(vc["intermediate_size"])
+    vd = int(vc.get("depth") or vc.get("num_hidden_layers") or 0)
+    in_ch = int(vc.get("in_channels", vc.get("num_channels", 3)))
+    mlp_n = 2 if str(vc.get("hidden_act", "")).lower() == "gelu" else 3
+    is_dsv, is_clip = vtype == "deepseek_v41_vision", vtype == "clip_vision_model"
+    pt = int(vc.get("temporal_patch_size", 1 if (is_dsv or is_clip) else 2))
+    ps = int(vc.get("patch_size", 16))
+    total = vd * (4 * vh * vh + mlp_n * vh * vi) + vh * in_ch * pt * ps * ps
+    if is_dsv:
+        ds = int(vc.get("downsample_ratio", 1))
+        return total + vh * ds * ds * profile.hidden_size
+    if is_clip:
+        pd = int(
+            vc.get("projection_dim")
+            or cfg.get("projector_hidden_size")
+            or profile.hidden_size
+        )
+        comp = vc.get("img_token_compression_config")
+        sm = int(comp.get("spatial_merge_size", 1)) if isinstance(comp, dict) else 1
+        tm = int(comp.get("temporal_patch_size", 1)) if isinstance(comp, dict) else 1
+        m_in = vh * sm * sm * tm
+        return total + vh * pd + 2 * m_in * pd + 2 * pd * profile.hidden_size
+    sm = int(vc.get("spatial_merge_size", 2))
+    oh = int(vc.get("out_hidden_size", profile.hidden_size))
+    m_in = vh * sm * sm
+    return total + m_in * m_in + m_in * oh
 
-    Returns:
-        Total parameter count in embeddings, LM head, vision tower, and MTP layers.
-    """
+
+def _out_of_scope_params(
+    profile: advisor.ModelProfile, raw_config: dict[str, object]
+) -> int:
+    """Compute HuggingFace non-decoder parameter counts excluded from decoder scope."""
     cfg = raw_config.get("config", raw_config)
     assert isinstance(cfg, dict)
-    text_config = cfg.get("text_config", cfg)
-    assert isinstance(text_config, dict)
-    vocab_size = int(text_config["vocab_size"])
-    tied = bool(
-        cfg.get("tie_word_embeddings", text_config.get("tie_word_embeddings", False))
-    )
+    tc = cfg.get("text_config", cfg)
+    assert isinstance(tc, dict)
+    vocab_size = int(tc["vocab_size"])
+    tied = bool(cfg.get("tie_word_embeddings", tc.get("tie_word_embeddings", False)))
     extra = vocab_size * profile.hidden_size * (1 if tied else 2)
-    if slug == "qwen3.5-397b" and isinstance(cfg.get("vision_config"), dict):
-        vc = cfg["vision_config"]
-        vh = int(vc["hidden_size"])
-        vi = int(vc["intermediate_size"])
-        vd = int(vc["depth"])
-        in_ch = int(vc.get("in_channels", 3))
-        pt = int(vc.get("temporal_patch_size", 2))
-        ps = int(vc.get("patch_size", 16))
-        sm = int(vc.get("spatial_merge_size", 2))
-        oh = int(vc.get("out_hidden_size", profile.hidden_size))
-        m_in = vh * sm * sm
-        extra += (
-            vd * (4 * vh * vh + 3 * vh * vi)
-            + vh * in_ch * pt * ps * ps
-            + m_in * m_in
-            + m_in * oh
-        )
+    extra += _vision_out_of_scope_params(cfg, profile)
+    ple_ids = tc.get("ple_layer_ids")
+    if isinstance(ple_ids, list) and ple_ids:
+        ple_dim = int(tc.get("ple_embed_dim") or profile.hidden_size)
+        extra += models.compute_ple_table_bytes(tc, len(ple_ids), ple_dim)
+    eng_counts, eng_dim = (
+        tc.get("engram_num_embeddings"),
+        int(tc.get("engram_head_dim") or 0),
+    )
+    if isinstance(eng_counts, list) and eng_dim > 0:
+        extra += sum(int(val) for val in eng_counts) * eng_dim
     mtp_layers = int(
-        text_config.get("mtp_num_hidden_layers")
-        or text_config.get("num_nextn_predict_layers")
-        or 0
+        tc.get("mtp_num_hidden_layers") or tc.get("num_nextn_predict_layers") or 0
     )
     if mtp_layers:
-        per_layer_dec = compute_decoder_param_count(profile) / profile.num_layers
+        dspark_exp = int(tc.get("dspark_n_routed_experts") or 0)
+        mtp_prof = (
+            dataclasses.replace(profile, num_experts=dspark_exp, host_tables=())
+            if dspark_exp > 0
+            else profile
+        )
+        per_layer_dec = compute_decoder_param_count(mtp_prof) / mtp_prof.num_layers
         extra += round(
             mtp_layers * (per_layer_dec + 2 * profile.hidden_size * profile.hidden_size)
         )
@@ -151,20 +180,58 @@ def test_hub_safetensors_param_closure_oracle() -> None:
     hub_data = json.loads(
         (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
-    max_rel_err = 0.001
+    max_rel_err, max_mm_err = 0.001, 1e-4
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
         decoder_params = compute_decoder_param_count(profile)
-        predicted_total = decoder_params + _out_of_scope_params(
-            slug, profile, raw_config
-        )
+        predicted_total = decoder_params + _out_of_scope_params(profile, raw_config)
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
-        assert rel_err < max_rel_err, (
+        assert rel_err < (
+            max_mm_err if slug == "minimax-m3.1-flash" else max_rel_err
+        ), (
             f"{slug}: decoder={decoder_params}, total={predicted_total}, "
             f"hub={safetensors_total}, rel_err={rel_err:.6f}"
         )
+
+
+@pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
+def test_six_presets_dtype_identity_and_cross_role_isolation(preset_slug: str) -> None:
+    """Verify identity dtype overrides are no-ops and single flags stay isolated."""
+    base = models.resolve_model_profile(preset_slug)
+    cur_w, cur_e = (
+        base.weight_dtype.lower(),
+        (base.expert_dtype or base.weight_dtype).lower(),
+    )
+    cur_a, cur_kv, cur_s = (
+        base.act_dtype.lower(),
+        base.kv_dtype.lower(),
+        base.state_dtype.lower(),
+    )
+    id_kw: dict[str, object] = {
+        "weight_dtype": cur_w,
+        "expert_dtype": cur_e,
+        "act_dtype": cur_a,
+        "kv_dtype": cur_kv,
+        "state_dtype": cur_s,
+    }
+    if base.expert_act_dtype:
+        id_kw["expert_act_dtype"] = base.expert_act_dtype.lower()
+    assert models.resolve_model_profile(preset_slug, **id_kw) == base
+    for flag, new_val in (
+        ("weight_dtype", "bf16" if cur_w != "bf16" else "fp8"),
+        ("expert_dtype", "bf16" if cur_e != "bf16" else "fp8"),
+        ("act_dtype", "bf16" if cur_a != "bf16" else "fp8"),
+        ("kv_dtype", "bf16" if cur_kv != "bf16" else "fp8"),
+        ("state_dtype", "fp32" if cur_s != "fp32" else "bf16"),
+    ):
+        upd = models.resolve_model_profile(preset_slug, **{flag: new_val})
+        assert getattr(upd, flag) == new_val
+        assert flag in upd.dtype_source
+        if flag == "act_dtype":
+            assert upd.expert_act_dtype == ""
+            assert upd.weight_dtype == cur_w
 
 
 def _single_layer_profile(

@@ -31,6 +31,7 @@ from tests.megakernel.advisor_test_helpers import (
     ADVISOR_DATA_DIR,
     ROUND_HALF_UNIT_US,
     build_preset_workload,
+    load_all_hf_snapshots,
     make_chip,
     make_profile,
     make_workload,
@@ -389,7 +390,23 @@ def test_all_scopes_satisfy_band_ordering_and_empirical_bracket(
     report = advisor.advise(profile, workload, "tpu7x")
     assert report.ranking_metric == "step_bound_us"
     assert tuple(scope_est.scope for scope_est in report.scopes) == ALL_SCOPES
-    assert all(scope_est.feasible for scope_est in report.scopes)
+    sfx = ", ced_boundary=20" if phase in ("prefill", "mixed") else ""
+    dsv_infeasible = {
+        "layer_group": "Layer groups cross active host-table or CED fusion break",
+        "whole_step": (
+            f"Whole-step fusion bounded by host-table break (layers=[1,14]){sfx}"
+        ),
+    }
+    expected_infeasible = dsv_infeasible if model_slug == "deepseek-v4.1-flash" else {}
+    assert {s.scope for s in report.scopes if not s.feasible} == set(
+        expected_infeasible
+    )
+    for scope_est in report.scopes:
+        if scope_est.scope in expected_infeasible:
+            assert scope_est.reason == expected_infeasible[scope_est.scope]
+            assert "fusion_break" in scope_est.blockers
+        else:
+            assert scope_est.feasible is True
     for scope_est in report.scopes:
         assert (
             scope_est.step_floor_strict_us
@@ -4376,3 +4393,32 @@ def test_tiles_vmem_exceeding_chip_usable_rejected() -> None:
         v6e_spec,
     )
     assert ok_v6e.vmem_budget_mib == pytest.approx(120.0)
+
+
+def test_all_nine_locked_hf_snapshots_parse_and_validate_invariants() -> None:
+    """Verify all 9 locked HF snapshots against preset parity and rejection guards."""
+    snaps = load_all_hf_snapshots()
+    extras = {
+        "kimi-k3.1-pro": (93, 69, 24, 7168, 896, "bf16", "mxfp4", "fp32", True),
+        "qwen3.8-2.4t": (92, 69, 23, 8192, 512, "bf16", "bf16", "bf16", False),
+    }
+    assert set(snaps) == set(models.MODEL_PRESETS) | {"deepseek-v3", *extras}
+    for slug in sorted(models.MODEL_PRESETS):
+        preset = models.MODEL_PRESETS[slug]
+        res = models.model_profile_from_hf_config(snaps[slug]["config"])
+        assert dataclasses.replace(res, dtype_source=preset.dtype_source) == preset
+    dsv3 = snaps["deepseek-v3"]["config"]
+    for fn in (models.parse_hf_config_profile, models.model_profile_from_hf_config):
+        with pytest.raises(models.UnsupportedArchitectureError, match="deepseek_v3"):
+            fn(dsv3)
+    fields = ("num_layers", "num_linear_layers", "num_attention_layers", "hidden_size")
+    dt_fields = ("num_experts", "weight_dtype", "expert_dtype", "state_dtype")
+    for slug, exp in extras.items():
+        parsed = models.parse_hf_config_profile(snaps[slug]["config"], name=slug)
+        got = (
+            *(getattr(parsed, k) for k in fields + dt_fields),
+            models.has_dsa_profile(parsed),
+        )
+        assert got == exp
+        with pytest.raises(models.UnsupportedArchitectureError):
+            models.model_profile_from_hf_config(snaps[slug]["config"])
