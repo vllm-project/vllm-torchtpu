@@ -1590,9 +1590,9 @@ def test_attention_residual_kernel_only_from_min_tokens() -> None:
     16-row tiles; from the threshold on, the fused kernel takes them."""
     torch.manual_seed(0)
     module = _attention_residual_stub(hidden=64, eps=1e-5)
-    ref_prefix = torch.randn(2032, 64, dtype=torch.bfloat16)
-    ref_blocks = torch.randn(2032, 4, 64, dtype=torch.bfloat16)
-    expected_2032 = module(ref_prefix, ref_blocks)
+    ref_prefix = torch.randn(1008, 64, dtype=torch.bfloat16)
+    ref_blocks = torch.randn(1008, 4, 64, dtype=torch.bfloat16)
+    expected_1008 = module(ref_prefix, ref_blocks)
 
     calls: list[int] = []
 
@@ -1604,21 +1604,21 @@ def test_attention_residual_kernel_only_from_min_tokens() -> None:
 
     module._prefill_op = fake_prefill_op
 
-    for n in (16, 32, 64, 128, 256, 512, 1024):
+    for n in (16, 32, 64, 128, 256, 512):
         module(
             torch.randn(n, 64, dtype=torch.bfloat16),
             torch.randn(n, 4, 64, dtype=torch.bfloat16),
         )
-    actual_2032 = module(ref_prefix, ref_blocks)
+    actual_1008 = module(ref_prefix, ref_blocks)
     assert calls == []
-    torch.testing.assert_close(actual_2032, expected_2032)
+    torch.testing.assert_close(actual_1008, expected_1008)
 
-    for n in (2048, 2049, 4096):
+    for n in (1024, 1025, 1360, 2048):
         module(
             torch.randn(n, 64, dtype=torch.bfloat16),
             torch.randn(n, 4, 64, dtype=torch.bfloat16),
         )
-    assert calls == [2048, 4096]
+    assert calls == [1024, 1360, 2048]
 
 
 @pytest.mark.parametrize("backed_size_oblivious", [False, True])
@@ -1656,20 +1656,21 @@ def test_attention_residual_min_tokens_trace_guards(
     # shares the trace of the 16-aligned buckets below the threshold.
     assert unsupported_reason(decode_env, 8) is None
     assert unsupported_reason(decode_env, 16) is None
-    assert unsupported_reason(decode_env, 1024) is None
-    assert unsupported_reason(decode_env, 2032) is None
+    assert unsupported_reason(decode_env, 512) is None
+    assert unsupported_reason(decode_env, 1008) is None
     if backed_size_oblivious:
         # The TPU platform enables size-oblivious shapes when 1 is in
         # compile_sizes so s0 == 1 emits a guard instead of 0/1 specialization.
         assert unsupported_reason(decode_env, 1) is not None
-    assert unsupported_reason(decode_env, 2048) is not None
+    assert unsupported_reason(decode_env, 1024) is not None
 
-    prefill_env = trace_env_for(2048)
-    assert unsupported_reason(prefill_env, 2048) is None
+    prefill_env = trace_env_for(1024)
+    assert unsupported_reason(prefill_env, 1024) is None
+    assert unsupported_reason(prefill_env, 1360) is None
     assert unsupported_reason(prefill_env, 8192) is None
     assert unsupported_reason(prefill_env, 512) is not None
-    assert unsupported_reason(prefill_env, 2032) is not None
-    assert unsupported_reason(prefill_env, 2049) is not None
+    assert unsupported_reason(prefill_env, 1008) is not None
+    assert unsupported_reason(prefill_env, 1025) is not None
 
 
 def test_attention_residual_single_token_trace_is_its_own_bucket() -> None:

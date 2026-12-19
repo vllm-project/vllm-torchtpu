@@ -24,12 +24,13 @@ _TILE_TOKENS = 16
 # Minimum per-rank row count (the padded compile_sizes bucket, or bucket // TP
 # under TPU_K3_SP_PREFILL) from which the fused kernel runs instead of the
 # inline reduction. Measured on TPU v7x only (the generation Kimi-K3 is deployed
-# on, hidden=7168) with 4, 8, 12 and 16 saved blocks. Below 2,048 rows the
-# inline path is faster in most cases: 22 of 28 measured at 16..1024 rows (up
-# to 2.0x) and 28 of 32 at 1152..1920 rows; the kernel is up to 1.3x faster in
-# the rest, at 4 and 16 blocks apart from one tie at 8. From 2,048 rows the
-# kernel is 1.2-2.0x faster at 4, 8 and 16 blocks and 5-10% slower at 12.
-_KERNEL_MIN_TOKENS = 2048
+# on, hidden=7168) with 4, 8, 12 and 16 saved blocks. Below 1,024 rows the
+# inline path is faster in 21 of 24 measured cases at 16..512 rows (by up to
+# 2.0x; the kernel is up to 1.1x faster in the other 3). Keeping >= 1,024 rows
+# on the fused kernel avoids the inline float32 history cast's peak HBM
+# overhead on prefill buckets (e.g. +0.44 GiB at the 1,360-row 1p1d bucket) and
+# wins at 4, 8 and 16 blocks at 1,024 and >= 2,048 rows.
+_KERNEL_MIN_TOKENS = 1024
 
 
 def is_supported_by_attention_residual(tokens: int) -> bool:
