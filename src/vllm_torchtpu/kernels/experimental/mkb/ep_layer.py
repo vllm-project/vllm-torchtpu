@@ -55,14 +55,15 @@ class EpMoe:
 def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_axis, topk=4, routed_scale=2.0,
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
-             hier=None, interpret=False, router_prec="bf16", qkvn_late=None):
+             hier=None, interpret=False, router_prec="bf16", qkvn_late=None, max_bucket=None):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
     p0_ep_numerics.md: logits within ~1e-7, 0 top-k flips in 98K rows). "f32" (HIGHEST) is more exact than served
     and flips near-tie picks (0.6-0.8% of tokens per layer).
     hier: Kernel A's AR form (EpMoe.hier): None (flat), "full" / "ag" (two-level), "rh_bf16" / "rh_i8" / "rh_i8rs"
-    with an optional "@parts" (default 2; tp_all_reduce_rh; int8 modes on T % 64 != 0 run bf16, as served)."""
+    with an optional "@parts" (default 2; tp_all_reduce_rh; int8 modes on T % 64 != 0 run bf16, as served).
+    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket)."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
     mp = mk.padded_rows(t)
@@ -71,7 +72,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
         hier = mk.rh_normalize(hier, mp, h, n)
     geom = epr.EpGeom(t=t, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
-                      refine=int(refine), skip_padded=bool(skip_padded))
+                      refine=int(refine), skip_padded=bool(skip_padded), max_bucket=max_bucket)
     sparts = epr.stream_parts(geom, interpret)
     # MKB_KA_PROBE: localization only, Kernel A's timing probes (mega_moe.kernel.PROBES, e.g. ar_local / shared_off_t)
     # rows / srows / f2 / slots describe the (unused) TP-dense records: any consistent values.

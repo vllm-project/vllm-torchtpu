@@ -59,6 +59,7 @@ class EpGeom:
     scale_pairs: bool = False
     refine: int = 0
     skip_padded: bool = False
+    max_bucket: int | None = None  # the stream's largest entry bucket (gmm_decode_stream.plan); None: from T
 
     @property
     def rows(self):
@@ -75,7 +76,7 @@ def stream_parts(g: EpGeom, interpret=False):
         sd((m, g.h), BF16), sd((g.groups, g.h, 2 * g.f), fp4), sd((g.groups, g.f, g.h), fp4),
         sd((g.groups,), I32), scale_shape(g, g.h, 2 * g.f), scale_shape(g, g.f, g.h),
         sd((1,), I32), fuse_act="swigluoai", out_dtype=BF16, chunk_rows=g.chunk, slots=g.slots,
-        max_group_size=g.t, row_mask=True, parts=True, interpret=interpret)
+        max_group_size=g.t, max_bucket=g.max_bucket, row_mask=True, parts=True, interpret=interpret)
 
 
 def scale_shape(g: EpGeom, k, n):
@@ -310,7 +311,8 @@ def served_reference(ids, weights, h, moves, experts_start, w1, s1, w2, s2, *, g
     xp = jnp.pad(x, ((0, m - g.rows), (0, 0)))
     out, mask = gds.gmm_decode_stream_mlp(
         xp, w1, w2, sizes, s1, s2, jnp.zeros((1,), I32), fuse_act="swigluoai", out_dtype=BF16,
-        chunk_rows=g.chunk, slots=g.slots, max_group_size=g.t, row_mask=True, interpret=interpret)
+        chunk_rows=g.chunk, slots=g.slots, max_group_size=g.t, max_bucket=g.max_bucket, row_mask=True,
+        interpret=interpret)
     out, mask = out[:g.rows], mask[:g.rows]
     outm = jnp.where(mask != 0, out, 0)
     r = (comb @ outm).astype(BF16)
