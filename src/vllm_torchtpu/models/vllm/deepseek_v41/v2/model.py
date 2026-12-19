@@ -1511,6 +1511,11 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                         idx in self.aux_hidden_state_layers and residual is not None
                     ),
                 )
+                if idx + 1 < end_layer and isinstance(
+                    following := self.layers[idx + 1], DeepseekV41DecoderLayer
+                ):
+                    # Between this layer's SWA publish and the next one's.
+                    following.attn.prefetch_candidate_keys(positions)
                 if previous_aux is not None:
                     # idx is the one-based id of the layer whose post this is.
                     if stage_sp:

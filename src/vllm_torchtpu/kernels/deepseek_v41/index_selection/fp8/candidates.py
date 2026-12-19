@@ -52,6 +52,7 @@ def prepare_candidates(
     layout: PackedFP8Layout,
     block: int,
     width: int,
+    overlapped: bool = False,
 ) -> PreparedCandidates:
     """Gather packed FP8 K for candidate unions shared by query groups.
 
@@ -64,6 +65,8 @@ def prepare_candidates(
         layout: Packed cache storage layout.
         block: Tokens per candidate block.
         width: Logical token range upper bound.
+        overlapped: The gather is issued ahead of its consumer, to run under
+            other work (see `gather_candidate_keys`).
 
     Returns:
         PreparedCandidates with gathered K, logical block mappings, query group
@@ -87,6 +90,7 @@ def prepare_candidates(
         metadata.offsets,
         block=min(block, layout.page_size),
         layout=layout,
+        overlapped=overlapped,
     )
     return PreparedCandidates(keys, *metadata[1:])
 
@@ -987,6 +991,7 @@ def gather_candidate_keys(
     *,
     block: int,
     layout: PackedFP8Layout,
+    overlapped: bool = False,
 ) -> jax.Array:
     """Gather compact pages, skipping empty tiles inside SparseCore.
 
@@ -996,6 +1001,10 @@ def gather_candidate_keys(
         offsets: Query boundaries identifying live group rows.
         block: Tokens per physical block, at most layout.page_size.
         layout: Packed cache storage layout.
+        overlapped: Give the call a cost estimate. Without one XLA schedules
+            no independent work between the gather's start and done
+            (deviceless tpu7x compile); a gather issued ahead of its
+            consumer needs that work to hide under.
 
     Returns:
         Packed int32 K of shape [candidate_key_rows(...), PAGE_RECORDS]: equal
@@ -1044,11 +1053,17 @@ def gather_candidate_keys(
     rotate = physical_block_ids.shape[1] % (units * group) == 0
     steps_per_group = max(1, physical_block_ids.shape[1] // (units * group))
     mesh = plsc.VectorSubcoreMesh(core_axis_name="core", subcore_axis_name="subcore")
+    out_shape = (count // per_page * PAGE_ROWS, PAGE_RECORDS)
+    # Bytes: pool rows read and output written, each the output's size.
+    out_bytes = out_shape[0] * out_shape[1] * jnp.dtype(jnp.int32).itemsize
+    cost = (
+        pl.CostEstimate(flops=0, transcendentals=0, bytes_accessed=2 * out_bytes)
+        if overlapped
+        else None
+    )
 
     @pl.kernel(
-        out_type=jax.ShapeDtypeStruct(
-            (count // per_page * PAGE_ROWS, PAGE_RECORDS), jnp.int32
-        ),
+        out_type=jax.ShapeDtypeStruct(out_shape, jnp.int32),
         scratch_types=(
             pltpu.VMEM((meta_steps, group), jnp.int32),
             pltpu.VMEM((meta_steps,), jnp.int32),
@@ -1064,6 +1079,7 @@ def gather_candidate_keys(
             use_tc_tiling_on_sc=False, needs_layout_passes=False
         ),
         mesh=mesh,
+        cost_estimate=cost,
         name="paged_mqa_candidate_gather_direct",
     )
     def kernel(

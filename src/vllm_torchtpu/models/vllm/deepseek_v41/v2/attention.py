@@ -1868,6 +1868,48 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         output.copy_(result.masked_fill(swa_invalid_3d, 0))
         return None
 
+    def prefetch_candidate_keys(self, positions) -> None:
+        """Gather the candidate K this layer's indexer will score, now (decode
+        buckets only; other sizes gather at the indexer as before).
+
+        The gather reads the KV pool that every layer's SWA publish updates in
+        place. Issued by this layer's indexer, it follows this layer's publish
+        and its scorer waits on it at once; issued before this layer runs, it
+        can run on SparseCore under the work in front of it. The publish it
+        then precedes writes SWA rows, never the Index-K pages gathered, so
+        the gathered K is the same. Mirrors the arguments
+        `_select_paged_indices` gives the indexer.
+        """
+        indexer = self.indexer
+        stage_cache = _active_stage_attn_cache
+        metadata = get_forward_context().attn_metadata
+        if (
+            indexer is None
+            or not self.compress_ratio
+            or self._all_indices_fit
+            or indexer.indexer_op.candidate_blocks is None
+            # A layer that publishes Index-K before scoring changes the key.
+            or (self.compressor is not None and not self._ced_global_from_encoder)
+            or stage_cache is None
+            # Split queries do not share gathered candidates (see the caller).
+            or get_tensor_model_parallel_world_size() > 1
+            or not isinstance(metadata, dict)
+            or not self.swa_cache_layer.kv_cache.numel()
+        ):
+            return
+        swa = metadata[self.swa_cache_layer.prefix]
+        requests = _token_requests(swa, positions).clamp(
+            max=_block_table(swa).shape[0] - 1
+        )
+        indexer.indexer_op.prefetch(
+            indexer.k_cache.kv_cache,
+            _block_table(metadata[indexer.k_cache.prefix]),
+            requests,
+            candidates=self.candidate_block_buffer[: positions.shape[0]],
+            score_width=max(1, self._max_model_len // self.compress_ratio),
+            stage_cache=stage_cache,
+        )
+
     def _select_paged_indices(
         self,
         qr,

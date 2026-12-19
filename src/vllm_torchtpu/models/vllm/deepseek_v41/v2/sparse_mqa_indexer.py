@@ -71,3 +71,43 @@ class SparseMQAIndexer(torch.nn.Module):
             candidate_source=self.candidate_source_layer,
             query_start_loc=query_start_loc,
         )
+
+    def prefetch(
+        self,
+        cache: PackedFP8IndexCacheRows,
+        records: torch.Tensor,
+        requests: torch.Tensor,
+        *,
+        candidates: torch.Tensor,
+        score_width: int,
+        stage_cache: dict[Any, Any] | None,
+    ) -> None:
+        """Issue the candidate K gather `forward` will score, ahead of it (at
+        decode buckets, see `indexer_fp8.prefetch_candidate_keys`).
+
+        Takes `forward`'s arguments of the same names; a no-op where `forward`
+        does not score stage-shared candidates.
+        """
+        block_size = max(1, self.candidate_block_size)
+        if not indexer_fp8.reads_prepared_candidates(
+            requests.shape[0],
+            candidates,
+            block_size=block_size,
+            sparse_logits=self.candidate_blocks is not None
+            and not self.candidate_write,
+            score_width=score_width,
+            stage_cache=stage_cache,
+        ):
+            return
+        assert stage_cache is not None
+        indexer_fp8.prefetch_candidate_keys(
+            cache,
+            records,
+            candidates,
+            requests,
+            block_size=block_size,
+            score_width=score_width,
+            stage_cache=stage_cache,
+            source_prefix=self.k_cache.prefix,
+            candidate_source=self.candidate_source_layer,
+        )

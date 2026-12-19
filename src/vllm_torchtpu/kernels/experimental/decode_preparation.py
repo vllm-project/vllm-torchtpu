@@ -46,6 +46,8 @@ CACHE_UNPACK_RECORDS = frozenset({12288, 36864})
 SWA_PACK_TOKENS = frozenset({96, 192, 288})
 # Token counts of the backbone and drafter decode buckets.
 SWA_METADATA_TOKENS = frozenset({40, 48, 80, 96, 160, 192, 288, 384})
+# Backbone decode buckets that gather candidate K a layer ahead of its scorer.
+CANDIDATE_PREFETCH_TOKENS = frozenset({48, 96, 192, 288, 384})
 # (tokens, requests): the region builds token x request matrices.
 MAIN_RECORD_BATCHES = frozenset({(96, 16), (192, 32), (288, 32), (288, 48)})
 # The main-record kernel's one-hot gather costs O(T * requests * columns);

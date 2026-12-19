@@ -3,7 +3,7 @@
 """Packed FP8 indexer: candidate preparation, scoring, selection and op registration."""
 
 import functools
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import jax
 import jax.numpy as jnp
@@ -46,6 +46,7 @@ from vllm_torchtpu.kernels.deepseek_v41.index_selection.fp8.tuned import (
     paged_mqa_query_tile,
     topk_reconstruction_threshold,
 )
+from vllm_torchtpu.kernels.experimental import decode_preparation
 
 from . import indexer_select
 from .indexer_select import (
@@ -62,10 +63,154 @@ _write_op = None
 _read_op = None
 _select_op = None
 _prepare_op = None
+_prefetch_op = None
+_resolve_op = None
 _prepared_select_op = None
 # Keys per block maximum that block top-k reduces on SparseCore for layers
 # without candidate publication: one maximum per half 16-lane vector.
 _BLOCK_TOPK_BLOCK = 8
+
+
+def reads_prepared_candidates(
+    rows: int,
+    candidates: torch.Tensor,
+    *,
+    block_size: int,
+    sparse_logits: bool,
+    score_width: int,
+    stage_cache: dict[Any, Any] | None,
+) -> bool:
+    """Whether the indexer scores stage-shared gathered candidate K."""
+    return (
+        sparse_logits
+        and stage_cache is not None
+        and rows > 0
+        and block_size in (8, 16, 32, 64, 128)
+        and 0 < candidates.shape[1] * block_size < score_width
+    )
+
+
+class _Prefetched(NamedTuple):
+    """`_prefetch_op` outputs: candidate K a decode bucket gathered ahead of
+    its scorer, unread placeholders at other sizes (`_resolve_op`)."""
+
+    arrays: tuple[torch.Tensor, ...]
+
+
+def _candidate_keys_key(
+    cache: "PackedFP8IndexCacheRows",
+    candidates: torch.Tensor,
+    stage_cache: dict[Any, Any],
+    *,
+    block_size: int,
+    score_width: int,
+    source_prefix: str,
+    candidate_source: int | None,
+) -> tuple:
+    assert candidate_source is not None
+    return (
+        "packed_fp8_candidate_keys",
+        source_prefix,
+        stage_cache.get(("candidate_index_version", source_prefix), 0),
+        candidate_source,
+        stage_cache.get(("candidate_publication", candidate_source), 0),
+        # This cache lives within one batch. Hashing its symbolic row count
+        # would force Dynamo to specialize the dynamic token dimension.
+        candidates.shape[1],
+        block_size,
+        score_width,
+        cache.layout,
+    )
+
+
+def prefetch_candidate_keys(
+    cache: "PackedFP8IndexCacheRows",
+    page_table: torch.Tensor,
+    candidates: torch.Tensor,
+    requests: torch.Tensor,
+    *,
+    block_size: int,
+    score_width: int,
+    stage_cache: dict[Any, Any],
+    source_prefix: str,
+    candidate_source: int | None,
+) -> None:
+    """Issue the stage's candidate K gather ahead of its first scorer.
+
+    Only decode buckets gather here (`_prefetch`); at other sizes the
+    scorer's `prepared_candidate_keys` gathers as it would without this call.
+    """
+    key = _candidate_keys_key(
+        cache,
+        candidates,
+        stage_cache,
+        block_size=block_size,
+        score_width=score_width,
+        source_prefix=source_prefix,
+        candidate_source=candidate_source,
+    )
+    if key in stage_cache:
+        return
+    assert _prefetch_op is not None
+    stage_cache[key] = _Prefetched(
+        _prefetch_op(
+            cache.banks,
+            page_table.int(),
+            candidates.int(),
+            requests.int(),
+            cache._layout_args(),
+            block_size,
+            score_width,
+        )
+    )
+
+
+def prepared_candidate_keys(
+    cache: "PackedFP8IndexCacheRows",
+    page_table: torch.Tensor,
+    candidates: torch.Tensor,
+    requests: torch.Tensor,
+    *,
+    block_size: int,
+    score_width: int,
+    stage_cache: dict[Any, Any],
+    source_prefix: str,
+    candidate_source: int | None,
+) -> tuple[torch.Tensor, ...]:
+    """Candidate K gathered once per stage for one candidate publication.
+
+    The first caller of a stage gathers, or takes what
+    `prefetch_candidate_keys` issued; later callers with the same Index-K
+    and publication versions reuse it.
+    """
+    key = _candidate_keys_key(
+        cache,
+        candidates,
+        stage_cache,
+        block_size=block_size,
+        score_width=score_width,
+        source_prefix=source_prefix,
+        candidate_source=candidate_source,
+    )
+    gathered_candidates = stage_cache.get(key)
+    arguments = (
+        cache.banks,
+        page_table.int(),
+        candidates.int(),
+        requests.int(),
+        cache._layout_args(),
+        block_size,
+        score_width,
+    )
+    if isinstance(gathered_candidates, _Prefetched):
+        assert _resolve_op is not None
+        gathered_candidates = _resolve_op(gathered_candidates.arrays, *arguments)
+        stage_cache[key] = gathered_candidates
+    elif gathered_candidates is None:
+        assert _prepare_op is not None
+        gathered_candidates = _prepare_op(*arguments)
+        stage_cache[key] = gathered_candidates
+    return gathered_candidates
 
 
 def paged_fp8_indexer(
@@ -95,40 +240,26 @@ def paged_fp8_indexer(
     (the last may undercount trailing padding rows). None derives them from
     ``requests``, which costs a rows x requests comparison.
     """
-    if (
-        sparse_logits
-        and stage_cache is not None
-        and q.shape[0] > 0
-        and block_size in (8, 16, 32, 64, 128)
-        and 0 < candidates.shape[1] * block_size < score_width
+    if reads_prepared_candidates(
+        q.shape[0],
+        candidates,
+        block_size=block_size,
+        sparse_logits=sparse_logits,
+        score_width=score_width,
+        stage_cache=stage_cache,
     ):
-        assert candidate_source is not None
-        key = (
-            "packed_fp8_candidate_keys",
-            source_prefix,
-            stage_cache.get(("candidate_index_version", source_prefix), 0),
-            candidate_source,
-            stage_cache.get(("candidate_publication", candidate_source), 0),
-            # This cache lives within one batch. Hashing its symbolic row count
-            # would force Dynamo to specialize the dynamic token dimension.
-            candidates.shape[1],
-            block_size,
-            score_width,
-            cache.layout,
+        assert stage_cache is not None
+        gathered_candidates = prepared_candidate_keys(
+            cache,
+            page_table,
+            candidates,
+            requests,
+            block_size=block_size,
+            score_width=score_width,
+            stage_cache=stage_cache,
+            source_prefix=source_prefix,
+            candidate_source=candidate_source,
         )
-        gathered_candidates = stage_cache.get(key)
-        if gathered_candidates is None:
-            assert _prepare_op is not None
-            gathered_candidates = _prepare_op(
-                cache.banks,
-                page_table.int(),
-                candidates.int(),
-                requests.int(),
-                cache._layout_args(),
-                block_size,
-                score_width,
-            )
-            stage_cache[key] = gathered_candidates
         assert _prepared_select_op is not None
         selected = _prepared_select_op(
             q,
@@ -169,7 +300,8 @@ def paged_fp8_indexer(
 
 
 def initialize_fp8_indexer() -> None:
-    global _query_op, _write_op, _read_op, _select_op, _prepare_op, _prepared_select_op
+    global _query_op, _write_op, _read_op, _select_op, _prepare_op
+    global _prefetch_op, _resolve_op, _prepared_select_op
     if _query_op is not None:
         return
 
@@ -254,6 +386,16 @@ def initialize_fp8_indexer() -> None:
     )
     _prepare_op = _register(
         "pallas::dsv41_packed_fp8_prepare_candidates", _prepare, fake_prepare, 4, 3
+    )
+    _prefetch_op = _register(
+        "pallas::dsv41_packed_fp8_prefetch_candidates", _prefetch, fake_prepare, 4, 3
+    )
+    _resolve_op = _register(
+        "pallas::dsv41_packed_fp8_resolve_candidates",
+        _resolve,
+        lambda prefetched, *arguments: fake_prepare(*arguments),
+        5,
+        3,
     )
     _prepared_select_op = _register(
         "pallas::dsv41_packed_fp8_select_prepared",
@@ -923,6 +1065,7 @@ def _prepare(
     layout: tuple[int, ...],
     block: int,
     width: int,
+    overlapped: bool = False,
 ) -> tuple[jax.Array, ...]:
     return tuple(
         prepare_candidates(
@@ -933,8 +1076,52 @@ def _prepare(
             PackedFP8Layout(*layout),
             block,
             width,
+            overlapped=overlapped,
         )
     )
+
+
+def _prefetch_admitted(tokens: int) -> bool:
+    return decode_preparation.admit(
+        "candidate_prefetch",
+        tokens=tokens,
+        buckets=decode_preparation.CANDIDATE_PREFETCH_TOKENS,
+        report=False,
+    )
+
+
+def _prefetch(
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    layout: tuple[int, ...],
+    block: int,
+    width: int,
+) -> tuple[jax.Array, ...]:
+    """`_prepare` ahead of the scorer at decode buckets; elsewhere placeholders
+    `_resolve` never reads, so XLA drops this call."""
+    arguments = (banks, page_table, candidates, requests, layout, block, width)
+    if _prefetch_admitted(candidates.shape[0]):
+        return _prepare(*arguments, overlapped=True)
+    shapes = jax.eval_shape(functools.partial(_prepare, *arguments))
+    return tuple(jnp.zeros(shape.shape, shape.dtype) for shape in shapes)
+
+
+def _resolve(
+    prefetched: tuple[jax.Array, ...],
+    banks: tuple[jax.Array, ...],
+    page_table: jax.Array,
+    candidates: jax.Array,
+    requests: jax.Array,
+    layout: tuple[int, ...],
+    block: int,
+    width: int,
+) -> tuple[jax.Array, ...]:
+    """The prefetched candidate K at decode buckets, else `_prepare` here."""
+    if _prefetch_admitted(candidates.shape[0]):
+        return tuple(prefetched)
+    return _prepare(banks, page_table, candidates, requests, layout, block, width)
 
 
 def _select_from_prepared_candidates(
