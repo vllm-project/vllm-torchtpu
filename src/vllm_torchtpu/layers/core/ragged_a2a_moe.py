@@ -18,14 +18,15 @@ onto every member and reduce-scatters a full-batch partial output back, so the
 bytes each rank moves grow with the group's total token count. Here each
 member sends a token only to the members that host at least one of its
 experts, once per member, and gets back one partial output row per token it
-sent (the streamed combine sends the expert output rows instead; see
-``ragged_a2a_moe_local``).
+sent (the streamed and owner combines send the expert output rows instead;
+see ``ragged_a2a_moe_local``).
 
 Tokens are replicated across the TP ranks of an engine, and each TP rank
 exchanges only with the members of its own DP group (the EP ranks that share
 its TP rank): a token's experts on the other TP ranks are reached by the
 replica that lives there. The sum over TP ranks stays with vLLM's TP
-all-reduce, exactly as after the default reduce-scatter.
+all-reduce, exactly as after the default reduce-scatter, except under the
+owner combine, which sums over TP itself.
 
 The expert computation is unchanged. A receiver keeps every source's tokens in
 that source's token order, so ``fused_moe_func`` sees the routed rows of every
@@ -52,7 +53,8 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.kernels.megablox.exchange_sum import sender_sum
+from vllm_torchtpu.kernels.megablox.exchange_sum import owner_sum, sender_sum
+from vllm_torchtpu.kernels.megablox.gmm_v2 import SCATTER_ROW_SUBLANES
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
     fused_moe_scatter,
@@ -619,6 +621,244 @@ def _streamed_combine(
     )
 
 
+def owner_route_key(ids, *, dp_size, tp_size, local_num_experts):
+    """(valid, key, tp, dp) of each route for the owner-side sum: routes ordered
+    by the TP rank of their expert, then its DP position, then the local
+    expert; ``valid`` false for ids that name no expert of the mesh."""
+    num_ranks = dp_size * tp_size
+    rank = ids // local_num_experts
+    valid = (ids >= 0) & (rank < num_ranks)
+    tp = rank % tp_size
+    dp = rank // tp_size
+    key = (tp * dp_size + dp) * local_num_experts + ids % local_num_experts
+    return valid, key, tp, dp
+
+
+def owner_order(ids, **mesh):
+    """Position of each route among its token's routes in owner-key order
+    (repeated ids by k, invalid ids last, by k): a permutation of 0..K-1 per
+    row."""
+    topk = ids.shape[-1]
+    valid, key, _, _ = owner_route_key(ids, **mesh)
+    k = jnp.arange(topk, dtype=jnp.int32)
+    key = jnp.where(valid, key, (1 << 24) + k)
+    before = (key[..., None, :] < key[..., :, None]) | (
+        (key[..., None, :] == key[..., :, None]) & (k[None, :] < k[:, None])
+    )
+    return before.sum(axis=-1, dtype=jnp.int32)
+
+
+def _owner_routes(topk_ids, topk_weights, *, skip_padded_tokens, dtype, **mesh):
+    """Per owner-order position, each [K, N]: TP rank of the route's expert
+    (``tp_size``: none), its DP position, whether an output comes for it, its
+    weight in f32."""
+    topk = topk_ids.shape[1]
+    tp_size = mesh["tp_size"]
+    valid, _, tp, dp = owner_route_key(topk_ids, **mesh)
+    weights = topk_weights.astype(dtype)
+    weights = jnp.where(jnp.isfinite(weights), weights, 0)
+    sent = valid & (weights != 0) if skip_padded_tokens else valid
+    order = owner_order(topk_ids, **mesh)
+    pick = order[:, :, None] == jnp.arange(topk, dtype=jnp.int32)  # [N, k, j]
+
+    def at(v):
+        return jnp.where(pick, v[:, :, None], 0).sum(axis=1).T
+
+    tp_s = at(jnp.where(valid, tp, tp_size))
+    dp_s = at(dp)
+    sent_s = (pick & sent[:, :, None]).any(axis=1).T
+    weight_s = jnp.where(pick, weights[:, :, None].astype(jnp.float32), 0).sum(axis=1).T
+    return tp_s, dp_s, sent_s, weight_s
+
+
+def owner_sum_kernel(
+    recv, topk_ids, topk_weights, *, skip_padded_tokens, dtype, shared=None, **mesh
+):
+    """This rank's owned tokens' MoE outputs from all their routes, by the
+    `owner_sum` kernel over the routes `_owner_routes` lays out. ``recv``
+    [K * N, 16, H / 16]: route position ``j`` (owner order) of owned token
+    ``i`` at row ``j * N + i``. Per TP rank of the experts: per DP member, its
+    routes summed in f32 in expert order and rounded once; the members summed
+    in f32 and rounded once (the per-rank partial of the returned-partials
+    path); then the TP ranks' partials summed in f32 in rank order and rounded
+    once. With ``shared`` [tp * N, 16, H / 16] (TP rank ``r``'s shared-expert
+    partial of owned token ``i`` at row ``r * N + i``), each TP rank's partial
+    first adds its shared partial with one rounding, as the model adds the two
+    before its TP all-reduce."""
+    num_tokens, topk = topk_ids.shape
+    tp_size = mesh["tp_size"]
+    tp_s, dp_s, sent_s, weight_s = _owner_routes(
+        topk_ids,
+        topk_weights,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=dtype,
+        **mesh,
+    )
+    row_shape = recv.shape[1:]
+    out = owner_sum(
+        tp_s,
+        dp_s,
+        sent_s.astype(jnp.int32),
+        weight_s,
+        recv.reshape(topk, num_tokens, *row_shape),
+        None if shared is None else shared.reshape(tp_size, num_tokens, *row_shape),
+        tp_size=tp_size,
+        dtype=dtype,
+    )
+    return out.reshape(num_tokens, -1)
+
+
+def owner_tp_sum(partial: jax.Array, *, tp_size: int) -> jax.Array:
+    """Sum of the TP ranks' [S, H] partials with the owner ranks' arithmetic:
+    each owner rank gets every rank's rows of its owned tokens (one
+    all-to-all), adds them in f32 in rank order with one rounding, and the
+    engine all-gathers the owned rows. Moves the same bytes as an all-reduce."""
+    num_tokens = partial.shape[0]
+    blk = -(-num_tokens // tp_size)
+    rows = jnp.pad(partial, ((0, blk * tp_size - num_tokens), (0, 0)))
+    rows = jax.lax.all_to_all(
+        rows.reshape(tp_size, blk, -1), TP_AXIS, 0, 0, tiled=False
+    )
+    acc = rows[0].astype(jnp.float32)
+    for r in range(1, tp_size):
+        acc = acc + rows[r].astype(jnp.float32)
+    owned = acc.astype(partial.dtype)
+    return jax.lax.all_gather(owned, TP_AXIS, tiled=True)[:num_tokens]
+
+
+def _owner_combine(
+    received,
+    recv_weights,
+    recv_ids,
+    sender_member,
+    sender_token,
+    dp_pos,
+    fits,
+    *,
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_ids,
+    topk_weights,
+    experts_start,
+    member_index,
+    dp_size,
+    tp_size,
+    topk,
+    activation,
+    rhs_quant_dtype,
+    skip_padded_tokens,
+    max_local_routes,
+    collective_id,
+    shared=None,
+    owner_tail=False,
+):
+    """The expert kernel sends each output row to its token's OWNER rank: TP rank
+    ``t // ceil(S / tp)`` of the token's engine owns token ``t``. The owner sums
+    all of the token's routes (every TP rank's experts) and the engine's TP
+    ranks all-gather the owned rows: the result is already summed over TP.
+    ``owner_tail``: the expert kernel also sums the owned tokens and copies
+    them to the engine's TP ranks in its tail (see `gmm_v2_mlp_scatter`),
+    instead of `owner_sum_kernel` and the all-gather: same sums, same rows."""
+    num_tokens = x.shape[0]
+    local = w1.shape[0]
+    mesh = dict(dp_size=dp_size, tp_size=tp_size, local_num_experts=local)
+    blk = -(-num_tokens // tp_size)
+    ep_rank = experts_start[0] // local
+    my_tp = ep_rank % tp_size
+    me = dp_pos * tp_size + my_tp
+    pad = blk * tp_size - num_tokens
+    ids = jnp.pad(topk_ids, ((0, pad), (0, 0)), constant_values=-1)
+    weights = jnp.pad(topk_weights, ((0, pad), (0, 0)))
+    owned_ids = jax.lax.dynamic_slice_in_dim(ids, my_tp * blk, blk)
+    owned_weights = jax.lax.dynamic_slice_in_dim(weights, my_tp * blk, blk)
+    valid, _, _, _ = owner_route_key(owned_ids, **mesh)
+    w = owned_weights.astype(x.dtype)
+    w = jnp.where(jnp.isfinite(w), w, 0)
+    if skip_padded_tokens:
+        valid = valid & (w != 0)
+    remote = valid & (owned_ids // local != ep_rank)
+    expected = jnp.where(fits, remote.sum(dtype=jnp.int32), 0)
+    extra = None
+    if shared is not None:
+        # This rank's shared-expert partial of every engine token goes to the
+        # token's owner (row my_tp * blk + t % blk there), during the experts.
+        t = jnp.arange(blk * tp_size, dtype=jnp.int32)
+        rows = jnp.pad(shared, ((0, pad), (0, 0)))
+        rows = rows.reshape(blk * tp_size, SCATTER_ROW_SUBLANES, -1)
+        extra = (
+            rows,
+            dp_pos * tp_size + t // blk,
+            my_tp * blk + t % blk,
+            # An overflowing step sends and expects nothing (the caller runs
+            # the full-size exchange).
+            jnp.where(fits, jnp.array([(tp_size - 1) * blk, blk * tp_size]), 0).astype(
+                jnp.int32
+            ),
+        )
+    tail = None
+    if owner_tail:
+        tp_s, dp_s, sent_s, weight_s = _owner_routes(
+            owned_ids,
+            owned_weights,
+            skip_padded_tokens=skip_padded_tokens,
+            dtype=x.dtype,
+            **mesh,
+        )
+        tail = (
+            tp_s,
+            dp_s,
+            sent_s.astype(jnp.int32),
+            weight_s,
+            jnp.asarray(fits, jnp.int32)[None],
+        )
+    dest = sender_member * tp_size + sender_token // blk
+    row_dest = owner_order(recv_ids, **mesh) * blk + (sender_token % blk)[:, None]
+    recv = fused_moe_scatter(
+        received,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        recv_weights,
+        recv_ids,
+        experts_start[0],
+        dest.astype(jnp.int32),
+        row_dest.astype(jnp.int32),
+        jnp.asarray(me, jnp.int32)[None],
+        expected[None],
+        extra,
+        tail,
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        max_local_routes=max_local_routes,
+        num_recv_rows=blk * topk,
+        num_extra_recv_rows=blk * tp_size if shared is not None else 0,
+        axis=(DP_AXIS, TP_AXIS),
+        num_members=(dp_size, tp_size),
+        collective_id=collective_id,
+    )
+    if owner_tail:
+        return recv.reshape(blk * tp_size, -1)[:num_tokens]
+    shared_recv = None
+    if shared is not None:
+        recv, shared_recv = recv
+    owned = owner_sum_kernel(
+        recv,
+        owned_ids,
+        owned_weights,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=x.dtype,
+        shared=shared_recv,
+        **mesh,
+    )
+    return jax.lax.all_gather(owned, TP_AXIS, tiled=True)[:num_tokens]
+
+
 def ragged_a2a_moe_local(
     x: jax.Array,
     w1: jax.Array,
@@ -641,12 +881,16 @@ def ragged_a2a_moe_local(
     route_factor: float = 0.0,
     capacity_row_tile: int = _ROW_TILE,
     streamed_combine: bool = False,
+    owner_combine: bool = False,
+    owner_tail: bool = False,
+    shared: jax.Array | None = None,
 ) -> jax.Array:
     """Per-rank body (inside shard_map over the (dp, tp) mesh).
 
     ``x`` [S, H] and the routing [S, K] are this engine's tokens;
     ``experts_start`` [1] is this rank's first global expert id. Returns this
-    rank's [S, H] sum over its DP group, before the TP all-reduce.
+    rank's [S, H] sum over its DP group, before the TP all-reduce (with
+    ``owner_combine``, after it).
 
     With ``capacity_factor`` > 0 and fewer capacity rows than DP-group tokens,
     the exchange and the local MoE are sized by ``exchange_capacity`` (the
@@ -661,7 +905,19 @@ def ragged_a2a_moe_local(
     with a second exchange. The sum differs from the returned-partials path only
     in the order of a member's f32 accumulation of three or more routes of one
     token (``sender_sum_kernel``).
+
+    With ``owner_combine`` the expert outputs go to their token's owner rank
+    instead (``_owner_combine``) and the result is ALREADY summed over the TP
+    ranks: paths without the fused kernel sum here with the same arithmetic
+    (``owner_tp_sum``).
+    ``shared`` [S, H] (owner mode only): this TP rank's shared-expert partial,
+    added before the TP sum as the model would, so the result is final.
+    ``owner_tail`` (owner mode only): where the fused kernel runs, it also sums
+    the owned tokens and hands them to the engine's TP ranks in its tail,
+    instead of a separate sum kernel and an all-gather (same result).
     """
+    assert shared is None or owner_combine
+    assert not owner_tail or owner_combine
     num_tokens = x.shape[0]
     local_num_experts = w1.shape[0]
     slots = dp_size * num_tokens
@@ -677,7 +933,7 @@ def ragged_a2a_moe_local(
 
     def streamed(recv_rows, max_local_routes, collective_id):
         """None when the exchange's local MoE does not take the fused kernel."""
-        if not streamed_combine or not scatter_moe_supported(
+        if not (streamed_combine or owner_combine) or not scatter_moe_supported(
             jax.ShapeDtypeStruct((recv_rows, x.shape[1]), x.dtype),
             w1,
             w2,
@@ -691,6 +947,29 @@ def ragged_a2a_moe_local(
             rhs_quant_dtype=rhs_quant_dtype,
         ):
             return None
+        if owner_combine:
+            return functools.partial(
+                _owner_combine,
+                x=x,
+                w1=w1,
+                w2=w2,
+                w1_scale=w1_scale,
+                w2_scale=w2_scale,
+                topk_ids=topk_ids,
+                topk_weights=topk_weights,
+                experts_start=experts_start,
+                member_index=member_index,
+                dp_size=dp_size,
+                tp_size=tp_size,
+                topk=topk,
+                activation=activation,
+                rhs_quant_dtype=rhs_quant_dtype,
+                skip_padded_tokens=skip_padded_tokens,
+                max_local_routes=max_local_routes,
+                collective_id=collective_id,
+                shared=shared,
+                owner_tail=owner_tail,
+            )
         return functools.partial(
             _streamed_combine,
             x=x,
@@ -736,10 +1015,19 @@ def ragged_a2a_moe_local(
 
         return run
 
+    def finish(out, reduced):
+        # Owner mode returns TP-summed rows; a path without the fused kernel
+        # returns this rank's partial, summed here as the owner ranks would.
+        if owner_combine and not reduced:
+            if shared is not None:
+                out = out + shared
+            return owner_tp_sum(out, tp_size=tp_size)
+        return out
+
     full_streamed = streamed(slots, slots * topk, FULL_EXCHANGE_COLLECTIVE_ID)
 
     def full():
-        return _full_exchange(
+        out = _full_exchange(
             x,
             w1,
             topk_ids,
@@ -751,6 +1039,7 @@ def ragged_a2a_moe_local(
             moe=moe(slots * topk),
             streamed=full_streamed,
         )
+        return finish(out, full_streamed is not None)
 
     rows, routes = exchange_capacity(
         dp_size=dp_size,
@@ -794,6 +1083,7 @@ def ragged_a2a_moe_local(
         moe=moe(routes),
         streamed=capacity_streamed,
     )
+    out = finish(out, capacity_streamed is not None)
     return jax.lax.cond(overflow, full, lambda: out)
 
 
@@ -818,9 +1108,13 @@ def ragged_a2a_moe(
     route_factor: float = 0.0,
     capacity_row_tile: int = _ROW_TILE,
     streamed_combine: bool = False,
+    owner_combine: bool = False,
+    owner_tail: bool = False,
+    shared: jax.Array | None = None,
 ) -> jax.Array:
     """Global-view entry: every operand is the ranks' local arrays stacked on
-    two leading axes [dp, tp, ...], and so is the result [dp, tp, S, H]."""
+    two leading axes [dp, tp, ...], and so is the result [dp, tp, S, H]
+    (``shared``, the shared-expert partials, likewise)."""
     spec = P(DP_AXIS, TP_AXIS)
     local = functools.partial(
         ragged_a2a_moe_local,
@@ -836,12 +1130,19 @@ def ragged_a2a_moe(
         route_factor=route_factor,
         capacity_row_tile=capacity_row_tile,
         streamed_combine=streamed_combine,
+        owner_combine=owner_combine,
+        owner_tail=owner_tail,
     )
 
     operands = (x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, experts_start)
+    if shared is not None:
+        operands += (shared,)
 
     def body(*args):
-        return local(*(a[0, 0] for a in args))[None, None]
+        args = [a[0, 0] for a in args]
+        if shared is not None:
+            return local(*args[:8], shared=args[8])[None, None]
+        return local(*args)[None, None]
 
     mapped = jax.shard_map(
         body,
