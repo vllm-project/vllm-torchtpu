@@ -20,6 +20,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Any, ClassVar, Literal, cast
 
 import jax
+import jax.numpy as jnp
 import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
@@ -46,7 +47,7 @@ from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheSpec
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 import vllm_torchtpu.kernels.experimental.batched_rpa.wrapper as rpa_batched_wrapper
-from vllm_torchtpu import envs
+from vllm_torchtpu import decode_switches, envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolLayout,
     flat_kernel_ids,
@@ -594,9 +595,40 @@ def _pallas_rpa_kernel_batched(
     decode_query_size: int = 1,
     block_major: bool = False,
     subpage_split: int = 1,
+    verify_window: bool = False,
+    one_query_steps: bool = False,
+    unmasked_interior_blocks: bool = False,
+    static_full_block_copies: bool = False,
+    kv_run_pages: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Batched-RPA Pallas kernel entry — used by
-    `PallasBatchedRPAAttentionBackendImpl`."""
+    `PallasBatchedRPAAttentionBackendImpl`. verify_window computes each verify
+    window in one query chunk per KV block (TPU_BATCHED_RPA_VERIFY_BLOCK);
+    one_query_steps adds the one-query kernel for calls whose sequences all
+    carry one query. unmasked_interior_blocks and static_full_block_copies are
+    passed to the kernel as they are. kv_run_pages, if set, is the number of
+    kernel pages per manager block, which decode steps copy with one DMA
+    (TPU_BATCHED_RPA_KV_PAGE_RUNS)."""
+    rpa_func = (
+        functools.partial(
+            ragged_paged_attention_batched, decode_query_size=decode_query_size
+        )
+        if decode_query_size > 1
+        else ragged_paged_attention_batched
+    )
+    if verify_window and decode_query_size > 1:
+        rpa_func = functools.partial(rpa_func, decode_window=decode_query_size)
+    if one_query_steps and decode_query_size > 1:
+        rpa_func = _with_one_query_steps(rpa_func, decode_query_size)
+    kernel_flags = {
+        "unmasked_interior_blocks": unmasked_interior_blocks,
+        "static_full_block_copies": static_full_block_copies,
+    }
+    kernel_flags = {name: True for name, on in kernel_flags.items() if on}
+    if kernel_flags:
+        rpa_func = functools.partial(rpa_func, **kernel_flags)
+    if kv_run_pages is not None:
+        rpa_func = functools.partial(rpa_func, kv_run_pages=kv_run_pages)
     return _pallas_rpa_kernel_impl(
         kv_cache,
         query,
@@ -613,13 +645,7 @@ def _pallas_rpa_kernel_batched(
         mesh=mesh,
         sliding_window=sliding_window,
         skip_kv_update=skip_kv_update,
-        rpa_func=(
-            functools.partial(
-                ragged_paged_attention_batched, decode_query_size=decode_query_size
-            )
-            if decode_query_size > 1
-            else ragged_paged_attention_batched
-        ),
+        rpa_func=rpa_func,
         sm_scale=sm_scale,
         soft_cap=soft_cap,
         use_causal_mask=use_causal_mask,
@@ -627,6 +653,78 @@ def _pallas_rpa_kernel_batched(
         block_major=block_major,
         subpage_split=subpage_split,
     )
+
+
+def _with_one_query_steps(verify_func, decode_query_size: int):
+    """Run calls whose sequences all carry one query through the one-query kernel.
+
+    MTP draft steps after the first attend one query per sequence but still
+    run the verify-window kernel, which loads and computes the whole window.
+    This wrapper adds the one-query decode kernel at the KV block and
+    sequences per block of the kernel's default verify-window block
+    (`decode_window`) and picks it on device when every live sequence decodes
+    exactly one token. The KV block fixes each row's accumulation order and
+    query rows are independent, so the outputs and KV cache are identical to
+    the verify-window kernel's. Programs with room for full verify windows
+    skip the switch.
+    """
+
+    def call(
+        queries,
+        keys,
+        values,
+        kv_cache,
+        kv_lens,
+        page_indices,
+        cu_q_lens,
+        distribution,
+        **kwargs,
+    ):
+        args = (
+            queries,
+            keys,
+            values,
+            kv_cache,
+            kv_lens,
+            page_indices,
+            cu_q_lens,
+            distribution,
+        )
+        num_seqs = kv_lens.shape[0]
+        if queries.shape[0] >= decode_query_size * num_seqs:
+            return verify_func(*args, **kwargs)
+        q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+        live = jnp.arange(num_seqs) < distribution[2]
+        one_query = (distribution[0] == distribution[2]) & jnp.all(
+            jnp.where(live, q_lens == 1, True)
+        )
+
+        def one_query_call(*a):
+            return ragged_paged_attention_batched(
+                *a, decode_window=decode_query_size, **kwargs
+            )
+
+        return jax.lax.cond(
+            one_query,
+            one_query_call,
+            lambda *a: verify_func(*a, **kwargs),
+            *args,
+        )
+
+    return call
+
+
+def _batched_rpa_options() -> tuple[str, ...]:
+    """Flags of the batched RPA entry that the environment turns on:
+    TPU_BATCHED_RPA_VERIFY_BLOCK and the batched RPA paths of
+    `decode_switches`."""
+    switches = decode_switches.get()
+    flags = {
+        "verify_window": decode_switches.PARENTS[decode_switches.VERIFY_BLOCK](),
+        "unmasked_interior_blocks": switches.path("interior_blocks"),
+        "static_full_block_copies": switches.path("full_block_copies"),
+    }
+    return tuple(name for name, on in flags.items() if on)
 
 
 # ======================================================================================
@@ -957,6 +1055,10 @@ class PallasAttentionBackendImpl(AttentionImpl):
     )
     _kernel_op_prefix: ClassVar[str] = "pallas::rpa_kernel"
     decode_query_size: int = 1
+    # Set on speculative draft layers to also run the one-query decode kernel
+    # for passes in which every sequence carries one query. PCP and DCP
+    # layers ignore it.
+    one_query_steps: bool = False
     # Query tokens per request in RPA v3's fixed-length PREFILL stage. Set by a
     # speculative drafter whose forward holds exactly this many queries per
     # request (DFlash: one draft block). None leaves the stage out of the
@@ -1036,6 +1138,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             isinstance(self, PallasBatchedRPAAttentionBackendImpl)
             and self.kv_layout is batched_rpa_configs.KVLayout.SEQ_ALONG_LANE
         )
+        # Flags of the batched RPA entry that the environment turns on; read
+        # here because compiled forwards must not read the environment.
+        self._batched_rpa_options = _batched_rpa_options()
         self.rpa_kernel = None
         # Populated by initialize_kernel() before torch.compile traces the
         # model. Forward can then reuse the custom op without resolving a PCP
@@ -1073,6 +1178,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self._bm_region: tuple[int, BlockMajorPoolLayout] | None = None
         # Kernel pages per manager block for this layer in a shared 4D pool.
         self._subpage_split = 1
+        # Kernel pages per manager block that decode steps copy with one DMA;
+        # set by `set_kv_run_pages()` (TPU_BATCHED_RPA_KV_PAGE_RUNS).
+        self.kv_run_pages: int | None = None
 
     def set_subpage_split(self, subpage_split: int) -> None:
         """Set how many kernel pages one of this layer's manager blocks spans."""
@@ -1087,6 +1195,27 @@ class PallasAttentionBackendImpl(AttentionImpl):
         """Binds this layer to its region index within the merged block-major pool."""
         assert self._bm_kernel, "kernels were built for per-region pools"
         self._bm_region = (pool_index, layout)
+
+    def set_kv_run_pages(self, runs: int) -> None:
+        """Copies the `runs` kernel pages of each manager block with one DMA.
+
+        The caller has checked that the block table and the pool keep them at
+        consecutive indices. Refuses a layer whose kernel would not copy runs.
+        """
+        missing = []
+        if not self._pool_is_seq_along_lane:
+            missing.append("the batched RPA kernel on SEQ_ALONG_LANE (HND) pages")
+        if self.head_size == 64:
+            missing.append("a head size other than 64 (the hd64 kernel)")
+        if self.sliding_window is not None:
+            missing.append("no sliding window")
+        if self.kv_sharing_target_layer_name is not None:
+            missing.append("a layer that writes its own KV cache")
+        if missing:
+            raise NotImplementedError(
+                "TPU_BATCHED_RPA_KV_PAGE_RUNS=1 needs " + "; ".join(missing)
+            )
+        self.kv_run_pages = runs
 
     @classmethod
     def _allocate_kernel_instance_id(cls) -> int:
@@ -1159,6 +1288,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             # entry, PCP streaming (both in this key) and per-layer constants.
             self._kernel_entry,
             self.chunk_prefill_size,
+            self.one_query_steps,
+            self._batched_rpa_options,
+            self.kv_run_pages,
         )
         existing = self._kernel_config_cache.get(config_key)
         if existing is not None:
@@ -1207,6 +1339,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
             block_major,
             self._subpage_split,
             chunk_prefill_size,
+            self.one_query_steps,
+            self._batched_rpa_options,
+            self.kv_run_pages,
         )
         existing = self._kernel_registry.get(registry_key)
         if existing is not None:
@@ -1246,6 +1381,21 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
             if "decode_query_size" in entry_params:
                 entry_kwargs["decode_query_size"] = self.decode_query_size
+            if self.kv_run_pages is not None:
+                if "kv_run_pages" not in entry_params:
+                    raise NotImplementedError(
+                        "TPU_BATCHED_RPA_KV_PAGE_RUNS=1: "
+                        f"{type(self).__name__} runs kernel "
+                        f"{self._kernel_entry.__name__}, which copies one page "
+                        "per DMA"
+                    )
+                entry_kwargs["kv_run_pages"] = self.kv_run_pages
+            options = [o for o in self._batched_rpa_options if o in entry_params]
+            if self.one_query_steps and "one_query_steps" in entry_params:
+                options.append("one_query_steps")
+            if options:
+                logger.info_once("Batched RPA kernel options: %s", ", ".join(options))
+                entry_kwargs.update(dict.fromkeys(options, True))
             if chunk_prefill_size is not None:
                 entry_kwargs["chunk_prefill_size"] = chunk_prefill_size
             if block_major:

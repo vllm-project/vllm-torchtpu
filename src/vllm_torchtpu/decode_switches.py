@@ -34,6 +34,7 @@ from collections.abc import Callable, Mapping
 from vllm_torchtpu import envs
 
 RAGGED_A2A = "TPU_MOE_RAGGED_A2A"
+VERIFY_BLOCK = "TPU_BATCHED_RPA_VERIFY_BLOCK"
 FAST_PATHS = "TPU_DECODE_FAST_PATHS"
 FAST_PATHS_OFF = "TPU_DECODE_FAST_PATHS_OFF"
 
@@ -57,6 +58,7 @@ class Path:
 # Each parent switch, and how to read whether it is on.
 PARENTS: Mapping[str, Callable[[], bool]] = {
     RAGGED_A2A: lambda: envs.TPU_MOE_RAGGED_A2A,
+    VERIFY_BLOCK: lambda: envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
     FAST_PATHS: lambda: envs.TPU_DECODE_FAST_PATHS,
 }
 
@@ -119,6 +121,23 @@ PATHS: tuple[Path, ...] = (
         RAGGED_A2A,
         "with a2a_owner_combine, the expert kernel's tail sums the owned "
         "tokens and copies the sums to the engine's TP ranks",
+    ),
+    Path(
+        "draft_one_query",
+        VERIFY_BLOCK,
+        "draft passes of one query per sequence run the one-query decode kernel",
+    ),
+    Path(
+        "interior_blocks",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block skip the "
+        "masks and the new-token stitch",
+    ),
+    Path(
+        "full_block_copies",
+        FAST_PATHS,
+        "batched RPA decode steps whose lanes all read a full KV block copy its "
+        "pages with static offsets and sizes (HND layout)",
     ),
 )
 

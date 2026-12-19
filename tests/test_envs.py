@@ -173,3 +173,12 @@ def test_startup_rejects_a_decode_fast_path_without_the_path_it_needs(
 
     with pytest.raises(ValueError, match="a2a_row_gather needs a2a_sorted_plan"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_an_invalid_verify_block(monkeypatch, vllm_config):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", "windows")
+
+    with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
+        TpuPlatform.check_and_update_config(vllm_config)
