@@ -314,6 +314,7 @@ def _batch(*params, max_num_logprobs=None, vocab=VOCAB):
     input_batch = SimpleNamespace(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={},
         num_reqs=len(params),
         req_ids=[*requests, None],
         temperature_cpu_tensor=torch.cat([temps, torch.zeros(1)]),
@@ -335,6 +336,9 @@ def test_step_eligible():
     )
     assert eligible(*_batch(served, SamplingParams(temperature=1.0, top_k=31)), WIDTH)
     assert not eligible(*_batch(served, served, max_num_logprobs=1), WIDTH)
+    batch_lp, reqs_lp = _batch(served, served)
+    batch_lp.logprob_token_ids = {0: [1, 2]}
+    assert not eligible(batch_lp, reqs_lp, WIDTH)
     grammar = SamplingParams(
         temperature=1.0,
         top_k=20,
