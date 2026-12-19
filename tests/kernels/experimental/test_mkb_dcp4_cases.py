@@ -18,7 +18,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.dirname(os.path.a
 _WORKER = os.path.join(os.path.dirname(os.path.abspath(__file__)), "mkb_dcp4_worker.py")
 
 
-def _run(t, arms, pairs=(), sets=(), timeout=3000):
+def _run(t, arms, pairs=(), sets=(), timeout=10800):
     env = dict(os.environ, JAX_PLATFORMS="cpu", XLA_FLAGS="--xla_force_host_platform_device_count=8",
                PYTHONPATH=f"{ROOT}/src")
     res = subprocess.run([sys.executable, _WORKER, str(t), ",".join(arms), ",".join(":".join(p) for p in pairs),
@@ -69,6 +69,8 @@ def test_core_fused4_vs_served_merge_t16():
     _bitwise(r, "served_core", "served_core_nopair")  # the pair loop computes the same tiles
 
 
+# about 1.5 h in interpret mode (25 GB RSS): nightly only
+@pytest.mark.nightly
 def test_chain_arms_t16():
     """The full served chain (norm/rope, K/V gather, write + indexer, attention + merge) and its variants."""
     arms = ("served_heads", "served_heads_nopair", "served_heads_nopair_a2a", "served_heads_earlyq", "fused4_idx")
@@ -88,6 +90,8 @@ def test_chain_arms_t16():
     _bitwise(r, "served_heads", "served_heads_nopair")
 
 
+# about 1.5 h in interpret mode (25 GB RSS): nightly only
+@pytest.mark.nightly
 def test_local_collective_arms_t16():
     """Exposed-comm variants: each collective replaced by a local stand-in is found and replaced (once per layer;
     the RS merge = LSE all-gather + reduce-scatter), the rest of the chain runs as served."""
