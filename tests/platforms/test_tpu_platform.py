@@ -2130,7 +2130,11 @@ def test_engine_core_stage_precedes_original_entrypoint(monkeypatch):
     events = []
     cfg = SimpleNamespace(
         additional_config={},
-        parallel_config=SimpleNamespace(data_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            data_parallel_external_lb=False,
+        ),
         model_config=None,
     )
     monkeypatch.setattr(
