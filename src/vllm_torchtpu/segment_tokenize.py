@@ -54,6 +54,18 @@ an added token could match across ``e``: that needs ``text[p:e]`` to be a
 proper prefix of an added token for some ``p <= s``, which is checked, and
 such an end is not reused. The ids before ``e`` are then those of the same
 pieces, and the rest is split from ``e`` as the full scan would.
+
+Long pieces (``VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS=N``): ``encode_batch``
+spreads pieces over cores, but one piece runs on one core, and agent prompts
+open with one message of tens of thousands of tokens. With N > 0 a new piece
+longer than 2N characters is cut about every N characters, only at a space
+between two ASCII letters, and its cuts are encoded in the same batch. In a
+pre-tokenizer whose word pattern takes an optional leading space and a letter
+run, that space always starts a new pre-token, and pre-tokens are encoded
+independently, so the cuts' ids concatenate to the piece's ids. Only a
+tokenizer whose pre-tokenizer splits by regex qualifies, and the rule is also
+probed against a whole-text encode when the segment tokenizer is built; a
+tokenizer that fails either is refused.
 """
 
 from __future__ import annotations
@@ -76,6 +88,15 @@ logger = init_logger(__name__)
 _MIN_CACHED_CHARS = 64
 
 _FIRST_COMPARED_CHARS = 4096
+# Where a long piece may be cut (see the module docstring).
+_SAFE_CUT = re.compile(r"(?<=[A-Za-z]) (?=[A-Za-z])")
+# Text the cut rule is checked on: words, numbers, punctuation, code, CJK,
+# newlines and runs of spaces around every cut.
+_CUT_PROBE = (
+    "The quick brown fox jumps over 12345 lazy dogs; it's 3.14 o'clock. "
+    "def f(x):\n    return x  +  y  # done\n\n\t\tTab and  double  spaces "
+    "\u6c49\u5b57 mixed with words, URLs like https://a.b/c?d=e and CamelCase. "
+) * 8
 # Texts that differ in the last chars before a position cannot share a prefix
 # up to it; comparing this many first skips most prompts of other conversations.
 _AGREEING_CHARS = 64
@@ -162,6 +183,18 @@ def _prepends_on_first_split_only(backend: Any) -> bool:
         )
 
     return first_only(json.loads(backend.to_str()).get("pre_tokenizer"))
+
+
+def _splits_by_regex(pre_tokenizer: dict | None) -> bool:
+    """Whether a tokenizers pre-tokenizer config contains a regex word split."""
+    if not pre_tokenizer:
+        return False
+    kind = pre_tokenizer.get("type")
+    if kind == "Sequence":
+        return any(_splits_by_regex(p) for p in pre_tokenizer.get("pretokenizers", ()))
+    if kind == "Split":
+        return "Regex" in (pre_tokenizer.get("pattern") or {})
+    return kind == "ByteLevel" and bool(pre_tokenizer.get("use_regex", True))
 
 
 def _overlapping_pair(first: list[str], second: list[str]) -> tuple[str, str] | None:
@@ -288,7 +321,13 @@ class RecentPrompts:
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
-    def __init__(self, backend: Any, max_cached_tokens: int, max_prompts: int = 0):
+    def __init__(
+        self,
+        backend: Any,
+        max_cached_tokens: int,
+        max_prompts: int = 0,
+        chunk_chars: int = 0,
+    ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
         self._backend = copy.deepcopy(backend)
@@ -316,6 +355,65 @@ class SegmentTokenizer:
         self._recent = RecentPrompts(alts, max_prompts) if max_prompts > 0 else None
         self.hits = 0
         self.misses = 0
+        self._chunk_chars = chunk_chars
+        if chunk_chars:
+            self._check_cut_rule()
+
+    @staticmethod
+    def _cuts(piece: str, chunk_chars: int) -> list[str]:
+        """``piece`` cut about every ``chunk_chars`` characters at safe cuts."""
+        if len(piece) <= 2 * chunk_chars:
+            return [piece]
+        parts, start = [], 0
+        while len(piece) - start > 2 * chunk_chars:
+            m = _SAFE_CUT.search(piece, start + chunk_chars)
+            if m is None:
+                break
+            parts.append(piece[start : m.start()])
+            start = m.start()
+        parts.append(piece[start:])
+        return parts
+
+    def _encode(self, pieces: list[str]) -> list[list[int]]:
+        """Ids of each piece, long pieces encoded as their cuts in one batch."""
+        if not self._chunk_chars:
+            encs = self._backend.encode_batch(pieces, add_special_tokens=False)
+            return [list(map(self._ints.__getitem__, enc.ids)) for enc in encs]
+        cuts = [self._cuts(piece, self._chunk_chars) for piece in pieces]
+        encs = iter(
+            self._backend.encode_batch(
+                [part for parts in cuts for part in parts], add_special_tokens=False
+            )
+        )
+        out = []
+        for parts in cuts:
+            ids: list[int] = []
+            for _ in parts:
+                ids.extend(map(self._ints.__getitem__, next(encs).ids))
+            out.append(ids)
+        return out
+
+    def _check_cut_rule(self) -> None:
+        """Refuse a tokenizer whose cuts would not concatenate exactly."""
+        if not _splits_by_regex(
+            json.loads(self._backend.to_str()).get("pre_tokenizer")
+        ):
+            raise ValueError(
+                "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS needs a pre-tokenizer that "
+                "splits by regex (Split, or ByteLevel with use_regex); unset it"
+            )
+        whole = self._backend.encode(_CUT_PROBE, add_special_tokens=False).ids
+        parts = self._cuts(_CUT_PROBE, 16)
+        cut = [
+            tid
+            for enc in self._backend.encode_batch(parts, add_special_tokens=False)
+            for tid in enc.ids
+        ]
+        if len(parts) < 2 or cut != whole:
+            raise ValueError(
+                "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS: this tokenizer does not "
+                "start a pre-token at a space between two letters; unset it"
+            )
 
     @staticmethod
     def eligible(backend: Any) -> str | None:
@@ -394,9 +492,8 @@ class SegmentTokenizer:
                     todo.append(piece)
             self.misses += len(todo)
         if todo:
-            encs = self._backend.encode_batch(todo, add_special_tokens=False)
-            for piece, enc in zip(todo, encs):
-                found[piece] = list(map(self._ints.__getitem__, enc.ids))
+            for piece, ids in zip(todo, self._encode(todo)):
+                found[piece] = ids
             with self._lock:
                 for piece in todo:
                     if len(piece) >= _MIN_CACHED_CHARS:
@@ -439,7 +536,9 @@ _INSTANCES: dict[int, tuple[Any, SegmentTokenizer | None]] = {}
 _INSTANCES_LOCK = threading.Lock()
 
 
-def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0):
+def get_segment_tokenizer(
+    tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0, chunk_chars: int = 0
+):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
         if id(tokenizer) in _INSTANCES:
@@ -453,14 +552,15 @@ def get_segment_tokenizer(tokenizer: Any, max_cached_tokens: int, max_prompts: i
         else:
             reason = SegmentTokenizer.eligible(backend)
         if reason is None:
-            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts)
+            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, chunk_chars)
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
-                "over %d recent prompts).",
+                "over %d recent prompts, long pieces cut every %d chars).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
+                chunk_chars,
             )
         else:
             logger.warning(
@@ -537,12 +637,15 @@ def patch_renderer_segment_tokenize() -> None:
     orig = cls._tokenize_prompt
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
+    chunk_chars = envs.VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
         if kwargs.get("add_special_tokens") or self._wants_offsets(prompt, params):
             return orig(self, prompt, params)
-        seg = get_segment_tokenizer(self.get_tokenizer(), max_cached, max_prompts)
+        seg = get_segment_tokenizer(
+            self.get_tokenizer(), max_cached, max_prompts, chunk_chars
+        )
         if seg is None:
             return orig(self, prompt, params)
         ids = seg.encode(prompt["prompt"])

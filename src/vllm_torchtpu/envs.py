@@ -232,6 +232,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE: bool = False
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
+    VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS: int = 0
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_STREAM_INTERVAL: int | None = None
@@ -1561,6 +1562,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # split and looked up piece by piece.
     "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS": env_nonnegative_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS", 0
+    ),
+    # Cut new prompt pieces longer than twice this many characters into parts
+    # encoded across cores (segment_tokenize.py). 0 encodes each piece whole.
+    "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS": env_nonnegative_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS", 0
     ),
     # API server: prime each request's decode stream with the shortest prompt
     # suffix of 4 to 23 tokens that decodes to whole characters, instead of
