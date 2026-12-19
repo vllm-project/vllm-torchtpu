@@ -778,11 +778,14 @@ class TPUWorker(WorkerBase):
         # profile_run too. vLLM's normal accounting misses those bytes, so
         # subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
+        pp_handoff_hbm_reserve = reserves.pp_handoff
         local_available = budget.available - sum(reserves)
         # A model adapter that owns its cache can report the bytes that cache
         # takes (e.g. sized by profiling on a scratch pool). That number is
         # the adapter's whole KV budget: it already accounts for what the
-        # adapter's configuration needs, so it replaces the measured one.
+        # adapter's configuration needs, so it replaces the measured one
+        # (capped to the measured budget minus reserves when the pipeline
+        # hand-off reserve is nonzero).
         adapter = self.model_runner.model_adapter
         sized = adapter.kv_cache_memory_budget() if adapter is not None else None
         if sized is not None:
@@ -792,6 +795,12 @@ class TPUWorker(WorkerBase):
                 local_available / utils.GBYTES,
             )
             local_available = sized
+            if pp_handoff_hbm_reserve:
+                # The adapter sized its pool from HBM before the hand-off's
+                # buffers exist. The pool may take at most what is left once
+                # they are reserved; a pool already capped below that (e.g. by
+                # QWEN4_EXP_MAX_POOL_BYTES) keeps its size.
+                local_available = min(sized, budget.available - sum(reserves))
         available = utils.min_across_ep_dp(self.parallel_config, local_available)
 
         total_hbm_limit_gb = round(budget.total_limit / utils.GBYTES, 2)

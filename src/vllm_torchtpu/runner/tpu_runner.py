@@ -42,6 +42,7 @@ from packaging import version
 from vllm.config import (
     CUDAGraphMode,
     ParallelConfig,
+    SpeculativeConfig,
     VllmConfig,
     get_layers_from_vllm_config,
     set_current_vllm_config,
@@ -854,6 +855,11 @@ def _chunk_mm_inputs(
     return [mm_embeds[mm_start:mm_end]], is_mm_embed[tok_start:tok_end]
 
 
+def _is_async_spec_method(spec: SpeculativeConfig) -> bool:
+    """Whether ``spec`` uses an async hidden-state drafter."""
+    return bool(spec.use_eagle() or spec.method == "dflash")
+
+
 # Recompilation-avoidance contract:
 #   1. Input prep happens on CPU; H2D via `cpu_tensor.to(xla_device)`.
 #   2. Forward is split into 4 compiled subgraphs (the backbone, then the
@@ -914,10 +920,7 @@ class TPUModelRunner(GPUModelRunner):
         """
         if not self.speculative_config or not self._pp_is_last:
             return False
-        return (
-            self.speculative_config.use_eagle()
-            or self.speculative_config.method == "dflash"
-        )
+        return _is_async_spec_method(self.speculative_config)
 
     @property
     def _fence_spec_kv_under_token_copy(self) -> bool:
@@ -6966,20 +6969,25 @@ class TPUModelRunner(GPUModelRunner):
     def _check_model_adapter_support(self) -> None:
         """Reject configurations the model adapter path does not support.
 
-        Supported: one pipeline stage, no LoRA, text-only inputs, and
+        Supported: one pipeline stage (or multiple stages when the adapter sets
+        `supports_pipeline_parallel = True`), no LoRA, text-only inputs, and
         speculative decoding only through the async (hidden-state) drafter,
-        whose layers the adapter binds with `bind_draft`, without adaptive
-        verification (its decode-shaped profile runs are not supported).
-        A runner subclass must not override `forward_model`: the adapter path
-        calls `_forward_model_with_kwargs` directly, so the override would be
-        skipped (the omni runner's `TPUARModelRunner.forward_model`, say).
+        whose layers the adapter binds with `bind_draft` on the last stage,
+        without adaptive verification (its decode-shaped profile runs are not
+        supported). A runner subclass must not override `forward_model`: the
+        adapter path calls `_forward_model_with_kwargs` directly, so the
+        override would be skipped (the omni runner's
+        `TPUARModelRunner.forward_model`, say).
         """
+        adapter = self.model_adapter
+        supports_pp = adapter is not None and adapter.supports_pipeline_parallel
+        pp_size = self.parallel_config.pipeline_parallel_size
         unsupported = []
         if type(self).forward_model is not TPUModelRunner.forward_model:
             unsupported.append(
                 f"a runner that overrides forward_model ({type(self).__qualname__})"
             )
-        if self.parallel_config.pipeline_parallel_size != 1:
+        if pp_size != 1 and not supports_pp:
             unsupported.append("pipeline parallelism")
         if self.lora_config is not None:
             unsupported.append("LoRA")
@@ -6987,7 +6995,17 @@ class TPUModelRunner(GPUModelRunner):
             unsupported.append("multimodal inputs")
         spec = self.speculative_config
         if spec is not None and not self._is_async_drafter:
-            unsupported.append(f"speculative decoding method {spec.method!r}")
+            # Under PP only the last stage hosts the drafter, so
+            # _is_async_drafter is False on earlier stages even though
+            # speculative_config is set on every stage.
+            non_last_pp_async_spec = (
+                supports_pp
+                and pp_size > 1
+                and not self._pp_is_last
+                and _is_async_spec_method(spec)
+            )
+            if not non_last_pp_async_spec:
+                unsupported.append(f"speculative decoding method {spec.method!r}")
         if spec is not None and spec.enable_adaptive_verification:
             unsupported.append("adaptive verification")
         if unsupported:
@@ -7538,12 +7556,26 @@ class TPUModelRunner(GPUModelRunner):
             # The adapter owns its dummy-run geometry: it lays out the batch
             # from num_tokens and num_reqs against its own cache, so
             # num_blocks and use_max_model_len (which only size the runner's
-            # block tables) are not passed on. Decode-shaped profiles and
-            # pipeline hand-offs are not supported.
-            if through_handoff or profile_decode_query_lens is not None:
+            # block tables) are not passed on. Decode-shaped profiles are not
+            # supported, and pipeline hand-offs require an adapter that opts in
+            # via supports_pipeline_parallel.
+            if profile_decode_query_lens is not None:
                 raise NotImplementedError(
-                    "A model adapter's dummy run supports neither through_handoff "
-                    "nor profile_decode_query_lens"
+                    "A model adapter's dummy run does not support "
+                    "profile_decode_query_lens"
+                )
+            if through_handoff:
+                if not self.model_adapter.supports_pipeline_parallel:
+                    raise NotImplementedError(
+                        "A model adapter's dummy run does not support "
+                        "through_handoff unless supports_pipeline_parallel is True"
+                    )
+                return self.model_adapter.dummy_run(
+                    num_tokens,
+                    num_reqs,
+                    profile_prefix,
+                    dp_lockstep=dp_lockstep,
+                    through_handoff=True,
                 )
             return self.model_adapter.dummy_run(
                 num_tokens, num_reqs, profile_prefix, dp_lockstep=dp_lockstep
