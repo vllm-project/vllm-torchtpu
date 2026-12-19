@@ -60,6 +60,7 @@ from vllm_torchtpu.compilation import compile_options, helper_cache
 from vllm_torchtpu.distributed.pcp_rank_order import pcp_topology_order
 from vllm_torchtpu.distributed.pp_slices import init_slice, pipeline_slices
 from vllm_torchtpu.distributed.tpu_mp_multihost import rendezvous_store
+from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.attention import TPU_STR_DTYPE_TO_TORCH_DTYPE
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_pooling import compute_pooling_kv_cache_cap_bytes
@@ -1139,6 +1140,8 @@ class TPUWorker(WorkerBase):
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
                 cpu_pinning.apply(self.rank, self.local_rank)
+        # After warm-up, whose routes the counts file leaves out.
+        moe_routing_counts.start_writing()
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
@@ -1395,4 +1398,9 @@ class TPUWorker(WorkerBase):
                 if self.model_runner is not None:
                     self.model_runner.close_routed_experts()
             finally:
-                super().shutdown()
+                try:
+                    # The routing counts since their last rewrite
+                    # (TPU_MOE_ROUTING_COUNTS_DIR).
+                    moe_routing_counts.write(final=True)
+                finally:
+                    super().shutdown()
