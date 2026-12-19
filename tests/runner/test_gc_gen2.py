@@ -204,11 +204,13 @@ def test_automatic_gen2_restarts_the_period(fresh, monkeypatch):
     clock.ns += 29 * 10**9
     gc_at_waits._gen2_callback("start", {"generation": 2})
     gc_at_waits._gen2_callback("stop", {"generation": 2, "collected": 0})
-    assert fresh.last_ns == clock.ns
+    gen2_ns = clock.ns
+    assert fresh.last_ns == gen2_ns
+    clock.ns += 10**9
     gc_at_waits._gen2_callback("stop", {"generation": 1, "collected": 0})
-    assert fresh.last_ns == clock.ns
+    assert fresh.last_ns == gen2_ns
     calls = _recording_collect(monkeypatch)
-    clock.ns += 29 * 10**9
+    clock.ns += 28 * 10**9
     cond = _Cond()
     gc_at_waits.at_wait(cond)
     clock.ns += 5 * MS
