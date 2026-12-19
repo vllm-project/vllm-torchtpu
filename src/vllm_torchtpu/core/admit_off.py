@@ -30,12 +30,12 @@ call performs at most one unit of admission work:
   source-fingerprinted against vLLM ``Scheduler``) and moves it to
   ``kv_holding_waiting`` in ``WAITING_FOR_REMOTE_KVS``.
 
-At most ``VLLM_TPU_ADMIT_OFF`` requests (and at most any active KV-load pacing
-cap) are admitted between two ``schedule()`` passes. Any ineligible request or
-failed allocation backs out before its first side effect and is left for
-``schedule()``. Client aborts for requests admitted since the last ``schedule()``
-are held and re-issued right after the next ``schedule()`` returns so the
-connector observes them through the standard in-flight load abort path.
+At most ``VLLM_TPU_ADMIT_OFF`` requests are admitted between two ``schedule()``
+passes. Any ineligible request or failed allocation backs out before its first
+side effect and is left for ``schedule()``. Client aborts for requests admitted
+since the last ``schedule()`` are held and re-issued right after the next
+``schedule()`` returns so the connector observes them through the standard
+in-flight load abort path.
 
 Host-only scheduling optimization; excluded from the compile cache key.
 """
@@ -69,7 +69,6 @@ _MAIN = threading.main_thread()
 _FINGERPRINTS = {
     "Scheduler.schedule": "23dda463b9274de1",
     "Scheduler._get_local_prefix_cache_hit": "e9f4c73e4fb8e2f7",
-    "Scheduler._handle_blocked_waiting_request": "055f08464e564990",
     "Scheduler.finish_requests": "abdb9cb21a55081a",
     "Scheduler._holds_kv_blocks": "75cbfdbf49b09de4",
 }
@@ -83,7 +82,6 @@ _state: dict[str, Any] = {
     "limit": 0,
     "seq": 0,
     "window_n": 0,
-    "charge_due": 0,
     "stalled_seq": -1,
     "in_sched": False,
     "busy": False,
@@ -95,7 +93,6 @@ stats: dict[str, int] = {
     "ineligible": 0,
     "held": 0,
     "reissued": 0,
-    "charged": 0,
     "admit_ns": 0,
     "unwritten_miss": 0,
     "miss_tok": 0,
@@ -161,10 +158,7 @@ def pull_add(q: Any) -> Any:
 
 def _next_candidate_queue(sched: Any) -> Any:
     """Select the next waiting queue (``waiting`` or ``async_kv_waiting``)."""
-    next_q = getattr(sched, "_next_waiting_queue", None)
-    if callable(next_q):
-        return next_q(True)
-    return sched.waiting
+    return sched._next_waiting_queue(True)
 
 
 def ineligible(sched: Any, request: Any) -> str | None:
@@ -198,8 +192,7 @@ def ineligible(sched: Any, request: Any) -> str | None:
         return "holds_blocks"
     if sched.pause_state != PauseState.UNPAUSED:
         return "paused"
-    admits_load = getattr(sched, "_admits_inflight_kv_load", None)
-    if callable(admits_load) and not admits_load():
+    if not sched._admits_inflight_kv_load():
         return "inflight_load_cap"
     if (
         len(sched.running) + sched.num_waiting_for_streaming_input
@@ -304,7 +297,7 @@ def admit_one(sched: Any, request: Any, request_queue: Any = None) -> bool:
     ext_tokens, load_kv_async = connector.get_num_new_matched_tokens(
         request, block_aligned_local
     )
-    if getattr(request, "skip_reading_external_kv", False):
+    if request.skip_reading_external_kv:
         ext_tokens, load_kv_async = 0, False
     if ext_tokens is None:
         return _back_out(request, boundary_before, "ext_none")
@@ -430,7 +423,7 @@ def step_window() -> None:
         if stats["admitted"] == 1 or stats["admitted"] % LOG_EVERY == 0:
             logger.info(
                 "ADMIT_AHEAD ahead=%d pulled=%d backout=%d ineligible=%d "
-                "held=%d reissued=%d charged=%d admit_ms_mean=%.3f "
+                "held=%d reissued=%d admit_ms_mean=%.3f "
                 "unwritten_miss=%d miss_tok=%d wait_tok=%d",
                 stats["admitted"],
                 stats["pulled"],
@@ -438,7 +431,6 @@ def step_window() -> None:
                 stats["ineligible"],
                 stats["held"],
                 stats["reissued"],
-                stats["charged"],
                 stats["admit_ns"] / stats["admitted"] / 1e6,
                 stats["unwritten_miss"],
                 stats["miss_tok"],
@@ -469,13 +461,11 @@ def make_schedule(orig: Any) -> Any:
     def schedule(self: Any, *args: Any, **kwargs: Any) -> Any:
         _state["in_sched"] = True
         _state["seq"] += 1
-        _state["charge_due"] = _state["window_n"]
         _state["window_n"] = 0
         try:
             out = orig(self, *args, **kwargs)
         finally:
             _state["in_sched"] = False
-            _state["charge_due"] = 0
             PENDING.clear()
         if HELD:
             held = list(HELD)
@@ -488,24 +478,6 @@ def make_schedule(orig: Any) -> Any:
     setattr(schedule, _PATCH_FLAG, True)
     schedule.__dict__["__wrapped__"] = orig
     return schedule
-
-
-def make_handle_blocked(orig: Any) -> Any:
-    def _handle_blocked_waiting_request(self: Any, request: Any) -> bool:
-        due = _state["charge_due"]
-        if due:
-            _state["charge_due"] = 0
-            pacing = sys.modules.get("vllm_torchtpu.core.kv_load_pacing")
-            state_key = getattr(pacing, "_STATE", "_tpu_kv_load_pacing")
-            state = self.__dict__.get(state_key)
-            if state and state[0]:
-                state[1] += due
-                stats["charged"] += due
-        return orig(self, request)
-
-    setattr(_handle_blocked_waiting_request, _PATCH_FLAG, True)
-    _handle_blocked_waiting_request.__dict__["__wrapped__"] = orig
-    return _handle_blocked_waiting_request
 
 
 def make_finish_requests(orig: Any) -> Any:
@@ -538,7 +510,6 @@ def engage_reason(engine: Any) -> str | None:
     for name in (
         "schedule",
         "finish_requests",
-        "_handle_blocked_waiting_request",
         "_get_local_prefix_cache_hit",
     ):
         if getattr(type(sched), name) is not getattr(Scheduler, name):
@@ -546,9 +517,9 @@ def engage_reason(engine: Any) -> str | None:
     transfer = sched.vllm_config.kv_transfer_config
     if sched.connector is None or transfer is None or transfer.kv_role != "kv_consumer":
         return "not a KV consumer"
-    if getattr(sched, "defer_async_loads", False):
+    if sched.defer_async_loads:
         return "deferred async KV loads enabled"
-    if getattr(sched, "aux_output_connector", None) is not None:
+    if sched.aux_output_connector is not None:
         return "auxiliary output connector enabled"
     if sched.vllm_config.parallel_config.data_parallel_size != 1:
         return "data parallel engine"
@@ -565,26 +536,6 @@ def engage_reason(engine: Any) -> str | None:
     return None
 
 
-def pacing_cap(sched: Any) -> int:
-    """Return any active KV-load pacing cap on ``sched``, or 0 if none."""
-    pacing = sys.modules.get("vllm_torchtpu.core.kv_load_pacing")
-    if pacing is None:
-        return 0
-    flag = getattr(pacing, "_PATCH_FLAG", "_tpu_kv_load_pacing_patch")
-    cap_fn = getattr(pacing, "_scheduler_cap", None)
-    if not callable(cap_fn):
-        return 0
-    fn: Any = type(sched)._handle_blocked_waiting_request
-    seen: list[Any] = []
-    while fn is not None and fn not in seen:
-        if getattr(fn, flag, False):
-            env_cap = getattr(envs, "VLLM_TPU_KV_LOAD_STARTS_PER_STEP", 0)
-            return int(cap_fn(sched, env_cap))
-        seen.append(fn)
-        fn = getattr(fn, "__wrapped__", None)
-    return 0
-
-
 def attach(engine: Any) -> None:
     """Register the engine core and log the engagement status once."""
     why = engage_reason(engine)
@@ -594,17 +545,13 @@ def attach(engine: Any) -> None:
             why,
         )
         return
-    sched = engine.scheduler
-    lim = limit()
-    pcap = pacing_cap(sched)
-    _state["limit"] = min(lim, pcap) if pcap else lim
+    _state["limit"] = limit()
     _state["engine"] = engine
     logger.info(
         "ADMIT_OFF engaged: remote-KV admissions run in the engine core's token "
-        "wait (up to %d between schedules, after %.1f ms; KV load pacing cap %d)",
+        "wait (up to %d between schedules, after %.1f ms)",
         _state["limit"],
         OPEN_AFTER_NS / 1e6,
-        pcap,
     )
 
 
@@ -634,9 +581,6 @@ def patch_admit_off() -> None:
         )
         return
     Scheduler.schedule = make_schedule(Scheduler.schedule)  # type: ignore[method-assign]
-    Scheduler._handle_blocked_waiting_request = make_handle_blocked(  # type: ignore[method-assign]
-        Scheduler._handle_blocked_waiting_request
-    )
     Scheduler.finish_requests = make_finish_requests(Scheduler.finish_requests)  # type: ignore[method-assign]
 
     orig_wait = SpinCondition.wait

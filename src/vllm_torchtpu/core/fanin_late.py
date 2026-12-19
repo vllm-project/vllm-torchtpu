@@ -114,11 +114,7 @@ def make_collective_rpc() -> Any:
         aggregators = [a for a in (kv_output_aggregator, ec_output_aggregator) if a]
         rank = unique_reply_rank or 0
         output_rank = None if aggregators else unique_reply_rank
-        pp = getattr(
-            getattr(getattr(self, "vllm_config", None), "parallel_config", None),
-            "pipeline_parallel_size",
-            1,
-        )
+        pp = self.vllm_config.parallel_config.pipeline_parallel_size
         late_ok = bool(aggregators) and method in LATE_METHODS and pp == 1
 
         if isinstance(method, str):
@@ -300,11 +296,7 @@ def engaged(executor: Any) -> str:
         )
     if getattr(executor, "kv_output_aggregator", None) is None:
         return "no KV connector aggregator (every step RPC has a single reply)"
-    pp = getattr(
-        getattr(getattr(executor, "vllm_config", None), "parallel_config", None),
-        "pipeline_parallel_size",
-        1,
-    )
+    pp = executor.vllm_config.parallel_config.pipeline_parallel_size
     if pp != 1:
         return f"pipeline parallel size {pp}"
     return ""
