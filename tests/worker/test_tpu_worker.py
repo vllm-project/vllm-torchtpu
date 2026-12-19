@@ -161,6 +161,7 @@ def _init_device_patches():
             side_effect=lambda *_, **__: nullcontext(),
         ),
         patch("vllm_torchtpu.worker.tpu_worker.ensure_model_parallel_initialized"),
+        patch("vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_initialized"),
         patch(
             "vllm_torchtpu.worker.tpu_worker.get_pp_group",
             return_value=SimpleNamespace(is_first_rank=True, is_last_rank=True),
@@ -323,6 +324,42 @@ def test_init_device_brings_a_worker_of_a_later_slice_up_in_its_slices_world(
     init_distributed_environment.assert_not_called()
     # vLLM's groups span the slice's stages, not the whole pipeline's.
     assert ensure_initialized.call_args.kwargs["pipeline_model_parallel_size"] == 2
+
+
+def _single_rank_worker(monkeypatch, vllm_config) -> TPUWorker:
+    """A worker of a TP=1 engine, ready for init_device."""
+    for key in _INIT_DEVICE_ENV_KEYS:
+        monkeypatch.setenv(key, os.environ.get(key, ""))
+        monkeypatch.delenv(key)
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = vllm_config
+    worker.parallel_config = ParallelConfig(tensor_parallel_size=1, numa_bind=False)
+    worker.rank = 0
+    worker.local_rank = 0
+    worker.distributed_init_method = "tcp://127.0.0.1:29500"
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+    return worker
+
+
+def test_init_device_initializes_ec_transfer_before_the_model_runner(monkeypatch):
+    """The model runner binds to the EC connector when it is built."""
+    events: list[str] = []
+    worker = _single_rank_worker(monkeypatch, MagicMock(is_mm_encoder_only=False))
+    worker.model_runner_cls = lambda *_args, **_kwargs: events.append("runner")
+
+    with (
+        _init_device_patches(),
+        # Shadows the helper's patch so the test can read the call.
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_initialized",
+            side_effect=lambda _config: events.append("ec_init"),
+        ),
+    ):
+        worker.init_device()
+
+    assert events == ["ec_init", "runner"]
 
 
 def test_configure_tpu_process_env_sets_world_size_only_for_multiple_ranks(monkeypatch):
@@ -1105,6 +1142,34 @@ def test_shutdown_stops_the_routed_experts_connector():
     capture.close.assert_called_once_with()
 
 
+@pytest.mark.parametrize("failing_step", ["weight_transfer", "routed_experts", "ec"])
+def test_shutdown_runs_every_cleanup_step_when_one_fails(failing_step):
+    worker = TPUWorker.__new__(TPUWorker)
+    engine = MagicMock()
+    worker.weight_transfer_engine = engine
+    worker.model_runner = MagicMock()
+
+    with (
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.ensure_ec_transfer_shutdown"
+        ) as ec_shutdown,
+        patch("vllm.v1.worker.worker_base.WorkerBase.shutdown") as base_shutdown,
+    ):
+        failing = {
+            "weight_transfer": engine.shutdown,
+            "routed_experts": worker.model_runner.close_routed_experts,
+            "ec": ec_shutdown,
+        }[failing_step]
+        failing.side_effect = RuntimeError(f"{failing_step} shutdown failed")
+        with pytest.raises(RuntimeError, match=f"{failing_step} shutdown failed"):
+            worker.shutdown()
+
+    engine.shutdown.assert_called_once_with()
+    worker.model_runner.close_routed_experts.assert_called_once_with()
+    ec_shutdown.assert_called_once_with()
+    base_shutdown.assert_called_once_with()
+
+
 def test_determine_available_memory_profiles_an_unpinned_kv_cache(monkeypatch):
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=utils.GBYTES, peer=0
@@ -1345,6 +1410,40 @@ def test_load_model_patches_loads_releases_then_sets_runtime_threads(
         assert torch.get_num_threads() == runtime_threads
     finally:
         torch.set_num_threads(previous_threads)
+
+
+@pytest.mark.parametrize("has_ec_transfer", [True, False])
+def test_load_model_starts_ec_worker_services_after_the_host_heap_release(
+    has_ec_transfer,
+):
+    events: list[str] = []
+    connector = MagicMock()
+    connector.start_worker_services.side_effect = lambda: events.append("start")
+    worker = SimpleNamespace(
+        model_config=MagicMock(),
+        vllm_config=SimpleNamespace(weight_transfer_config=None),
+        model_runner=MagicMock(),
+    )
+
+    with (
+        patch("vllm_torchtpu.patch_registry.apply"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker._release_free_host_heap",
+            side_effect=lambda: events.append("release"),
+        ),
+        patch("vllm_torchtpu.worker.tpu_worker.set_torch_threads_for_runtime"),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.has_ec_transfer",
+            return_value=has_ec_transfer,
+        ),
+        patch(
+            "vllm_torchtpu.worker.tpu_worker.get_ec_transfer", return_value=connector
+        ),
+    ):
+        TPUWorker.load_model(worker)
+
+    # After the staged weights are returned to the OS.
+    assert events == (["release", "start"] if has_ec_transfer else ["release"])
 
 
 def test_warmup_freezes_heap_and_reports_compilation_time():

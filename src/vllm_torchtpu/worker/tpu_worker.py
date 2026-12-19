@@ -32,6 +32,12 @@ from torch._dynamo.utils import counters as dynamo_counters
 from torch.compiler._cache import CacheArtifactManager
 from torch_tpu._internal.profiler import TpuProfilerConfig
 from vllm.config import VllmConfig, set_current_vllm_config
+from vllm.distributed.ec_transfer import (
+    ensure_ec_transfer_initialized,
+    ensure_ec_transfer_shutdown,
+    get_ec_transfer,
+    has_ec_transfer,
+)
 from vllm.distributed.kv_transfer import (
     ensure_kv_transfer_initialized,
     get_kv_transfer_group,
@@ -675,6 +681,9 @@ class TPUWorker(WorkerBase):
                 init_model_parallel=init_model_parallel,
             )
 
+        # Before the model runner, which binds to the EC connector.
+        ensure_ec_transfer_initialized(self.vllm_config)
+
         pp_group = get_pp_group()
         is_first_rank = pp_group.is_first_rank
         is_last_rank = pp_group.is_last_rank
@@ -1074,6 +1083,9 @@ class TPUWorker(WorkerBase):
         # allocator keeps their pages. Return them before initialize_from_config,
         # where a KV connector may allocate its host store.
         _release_free_host_heap()
+        # After the release too: an EC connector may allocate its host store here.
+        if has_ec_transfer():
+            get_ec_transfer().start_worker_services()
         weight_transfer_config = self.vllm_config.weight_transfer_config
         if weight_transfer_config is not None:
             from vllm.distributed.weight_transfer import WeightTransferEngineFactory
@@ -1395,4 +1407,7 @@ class TPUWorker(WorkerBase):
                 if self.model_runner is not None:
                     self.model_runner.close_routed_experts()
             finally:
-                super().shutdown()
+                try:
+                    ensure_ec_transfer_shutdown()
+                finally:
+                    super().shutdown()
