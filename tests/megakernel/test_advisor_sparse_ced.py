@@ -72,6 +72,7 @@ from vllm_torchtpu.megakernel.advisor.roofline import (
     _owner_stored_tokens_per_record,
     _ScopeContextBuilder,
     _sparse_indexer_proj_params,
+    _StageEvalTarget,
 )
 from vllm_torchtpu.megakernel.core import errors
 
@@ -597,13 +598,17 @@ def test_qsa_tp_replication_and_csa_pp_zero_users() -> None:
         p_with,
         wl_pp2,
         tpu7x,
-        stage_slice=roofline.build_stage_plan(p_with, wl_pp2).stages[0],
+        _StageEvalTarget(
+            stage_slice=roofline.build_stage_plan(p_with, wl_pp2).stages[0]
+        ),
     ).build()
     s0_wo = _ScopeContextBuilder(
         p_without,
         wl_pp2,
         tpu7x,
-        stage_slice=roofline.build_stage_plan(p_without, wl_pp2).stages[0],
+        _StageEvalTarget(
+            stage_slice=roofline.build_stage_plan(p_without, wl_pp2).stages[0]
+        ),
     ).build()
     exp_owner_b = 2048 * (1 * 128 + 32) * float(constants.BF16_BYTES)
     assert s0_w.local_indexer_layers == 0
