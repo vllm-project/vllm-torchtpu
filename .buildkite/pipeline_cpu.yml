@@ -34,6 +34,10 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
     # Without it JAX looks for a TPU.
     JAX_PLATFORMS: "cpu"
 
+# The `if` of the experimental model-folder PR steps; bootstrap.py sets the
+# variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
+x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
+
 x-tests-plugin-defaults: &tests_plugin_defaults
   suite-slug: tpu-ci
   test-runner: pytest
@@ -71,6 +75,25 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              # Experimental model-folder tests run in the step below.
+              test-file-exclude-pattern: "tests/models/*/experimental/**"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # Experimental-tier tests, in pods of their own and soft_fail so a
+      # failure there cannot fail the build; see .buildkite/README.md.
+      - label: "Unit Tests - Experimental Models - CPU (PR)"
+        key: "unit_tests_experimental_models_cpu_pr"
+        <<: *cpu_unit_test_defaults
+        if: *pr_experimental_models
+        soft_fail: true
+        parallelism: 3
+        commands:
+          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip and not nightly' --junit-xml={{resultPath}} {{testExamples}}"
 
       - label: "Unit Tests - CPU (Nightly)"
@@ -87,4 +110,25 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              # Experimental model-folder tests run in the step below.
+              test-file-exclude-pattern: "tests/models/*/experimental/**"
+              test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
+
+      # soft_fail, and left out of nightly_report.sh's verified-pair check.
+      - label: "Unit Tests - Experimental Models - CPU (Nightly)"
+        key: "unit_tests_experimental_models_cpu_nightly"
+        <<: *cpu_unit_test_defaults
+        if: 'build.env("NIGHTLY") == "1"'
+        soft_fail: true
+        # From measured shard times; .buildkite/README.md has the numbers. The
+        # shard with megakernel/test_wholestep.py needs about 210 minutes.
+        timeout_in_minutes: 300
+        parallelism: 6
+        commands:
+          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
+        plugins:
+          - *kube_plugin
+          - tests#v1.0.0:
+              <<: *tests_plugin_defaults
+              test-file-pattern: "tests/models/*/experimental/**/{test_*,*_test}.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
