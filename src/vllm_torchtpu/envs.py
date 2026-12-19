@@ -216,6 +216,19 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_POSTFWD_FUSED: bool = False
+    VLLM_TPU_NEWREQ_REFRESH_SKIP: bool = False
+    VLLM_TPU_LOG_STEP_BUCKETS: int = 0
+    VLLM_TPU_GC_WORKER: int = 0
+    VLLM_TPU_GC_WORKER_LOG: bool = False
+    VLLM_TPU_HD_REQVEC: bool = False
+    VLLM_TPU_HD_STAGE_CPU: bool = False
+    VLLM_TPU_L6_SEED_SPEC: bool = False
+    VLLM_TPU_STAGE_TIMING_OFF: bool = False
+    VLLM_TPU_SERIALIZE_COPY_WAIT: bool = False
+    VLLM_TPU_KVL_INWAIT: bool = False
+    VLLM_TPU_SAMPLING_COPY_FULL: bool = False
+    VLLM_TPU_L6_FENCE_SKIP: bool = False
 
 
 def env_with_choices(
@@ -1402,6 +1415,51 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # Fuse deferred rejected-draft subtraction, placeholder substitution, and
+    # draft-token extraction into one compiled program per chunk.
+    "VLLM_TPU_POSTFWD_FUSED": env_bool("VLLM_TPU_POSTFWD_FUSED", default=False),
+    # Skip the unread sampling-metadata rebuild in the TPU runner's
+    # InputBatch.refresh_metadata (runner/newreq_refresh.py).
+    "VLLM_TPU_NEWREQ_REFRESH_SKIP": env_bool(
+        "VLLM_TPU_NEWREQ_REFRESH_SKIP", default=False
+    ),
+    # Log each rank's cumulative model-step counts by padded token bucket
+    # every N steps (0 disables; runner/step_buckets.py).
+    "VLLM_TPU_LOG_STEP_BUCKETS": env_nonnegative_int("VLLM_TPU_LOG_STEP_BUCKETS", 0),
+    # Worker lockstep generation-2 GC period in steps (0 disables policy).
+    "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Install worker GC counters and periodic stats logging without changing GC
+    # policy.
+    "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),
+    # Vectorize per-request input-preparation, async substitution, and
+    # previous-results commit loops when batch size >= 48.
+    "VLLM_TPU_HD_REQVEC": env_bool("VLLM_TPU_HD_REQVEC", default=False),
+    # Keep CPU samples only in RunnerStageTiming.stage, skipping per-stage
+    # TpuEvent pairs.
+    "VLLM_TPU_HD_STAGE_CPU": env_bool("VLLM_TPU_HD_STAGE_CPU", default=False),
+    # Stage canonical block-edge GDN seed copies speculatively without waiting
+    # on the previous step's sampled-token D2H copy.
+    "VLLM_TPU_L6_SEED_SPEC": env_bool("VLLM_TPU_L6_SEED_SPEC", default=False),
+    # Disable runner stage timing completely (no TpuEvent.record() even with a
+    # KV connector sink).
+    "VLLM_TPU_STAGE_TIMING_OFF": env_bool("VLLM_TPU_STAGE_TIMING_OFF", default=False),
+    # Let only one thread synchronize a sampled-token copy at a time (the
+    # async-output thread and the deferred previous-results wait share one).
+    "VLLM_TPU_SERIALIZE_COPY_WAIT": env_bool(
+        "VLLM_TPU_SERIALIZE_COPY_WAIT", default=False
+    ),
+    # Staged PD consumer: plan landed loads' repacks inside host waits
+    # (token copy, message queue, Stage-3 admission collective) and run the
+    # step's Stage-3 submit pass before deferred repacks. Host-only.
+    "VLLM_TPU_KVL_INWAIT": env_bool("VLLM_TPU_KVL_INWAIT", default=False),
+    # Copy full fixed-length 1-D sampling parameter buffers in InputBatch
+    # instead of [:num_reqs] slices (runner/sampling_copy_full.py).
+    "VLLM_TPU_SAMPLING_COPY_FULL": env_bool(
+        "VLLM_TPU_SAMPLING_COPY_FULL", default=False
+    ),
+    # Skip recording _record_input_staging_fence when no non-blocking H2D
+    # upload occurred since the previous fence site (runner/l6_fskip.py).
+    "VLLM_TPU_L6_FENCE_SKIP": env_bool("VLLM_TPU_L6_FENCE_SKIP", default=False),
 }
 
 
