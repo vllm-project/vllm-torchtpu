@@ -832,6 +832,9 @@ class TpuPlatform(Platform):
         "TPU_MOE_RAGGED_A2A",
         "TPU_MOE_A2A_CAPACITY",
         "TPU_MOE_A2A_ROUTE_CAPACITY",
+        # Every TP rank must take the same verify path: the candidate program
+        # exchanges on a mesh of the group.
+        "TPU_CANDIDATE_SAMPLING",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
@@ -1221,6 +1224,16 @@ class TpuPlatform(Platform):
             )
         # Rejects a bad TPU_DECODE_FAST_PATHS_OFF before any worker starts.
         decode_switches.get()
+        if (
+            envs.TPU_LM_HEAD_HIDDEN_MAJOR
+            and vllm_config.weight_transfer_config is not None
+        ):
+            # In-place updates write the LM head in vLLM's [vocab shard, hidden]
+            # layout.
+            raise ValueError(
+                "TPU_LM_HEAD_HIDDEN_MAJOR does not support in-place weight "
+                "updates (weight_transfer_config). Unset one of them."
+            )
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.

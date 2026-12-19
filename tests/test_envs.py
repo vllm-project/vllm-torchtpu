@@ -182,3 +182,22 @@ def test_startup_rejects_an_invalid_verify_block(monkeypatch, vllm_config):
 
     with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+@pytest.mark.parametrize("weight_transfer", [False, True])
+def test_startup_rejects_hidden_major_lm_head_with_weight_transfer(
+    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config, weight_transfer
+):
+    """In-place weight updates write vLLM's [vocab shard, hidden] LM head."""
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_LM_HEAD_HIDDEN_MAJOR", "1")
+    vllm_config.weight_transfer_config = MagicMock() if weight_transfer else None
+
+    if weight_transfer:
+        with pytest.raises(ValueError, match="TPU_LM_HEAD_HIDDEN_MAJOR"):
+            TpuPlatform.check_and_update_config(vllm_config)
+    else:
+        TpuPlatform.check_and_update_config(vllm_config)

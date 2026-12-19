@@ -841,6 +841,7 @@ def test_runner_sampling_precompile_bypassed_for_pooling(is_pooling):
         get_pcp_planner=lambda: SimpleNamespace(
             uses_selected_logits_hidden_states=True
         ),
+        _candidate_head=None,
     )
     for name in names:
         setattr(runner, name, MagicMock())
