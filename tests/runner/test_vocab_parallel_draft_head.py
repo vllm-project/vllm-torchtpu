@@ -47,6 +47,9 @@ class _Shard(torch.nn.Module):
         self.shard_indices = SimpleNamespace(
             org_vocab_start_index=start, num_org_vocab_padding=num_pad
         )
+        # The whole head's sizes: no added vocabulary.
+        self.org_vocab_size = weight.shape[0] * tp_size - num_pad
+        self.num_embeddings = self.org_vocab_size
         self.quant_method = _Method()
         self._quant_mode = None
 
