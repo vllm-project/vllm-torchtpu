@@ -343,13 +343,16 @@ def test_pallas_attention_model_geometry(window: int | None) -> None:
 
 
 @pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
-def test_pallas_attention_wide_bucket(window: int | None) -> None:
+@pytest.mark.parametrize("heads", [3, 6], ids=["resident", "rows"])
+def test_pallas_attention_wide_bucket(window: int | None, heads: int) -> None:
     """A 1024-token bucket, whose prefill blocks attend head by head, with
-    prefills of several q blocks beside decodes."""
+    prefills of several q blocks beside decodes: with 3 query heads q and the
+    output stay in VMEM, with 6 the blocks' rows are too tall for that and
+    they move as fp32 rows."""
     reqs = [Req(1023, 1), Req(5073, 1), Req(1100, 600), Req(0, 300), Req(2000, 100)]
     _run_attention(
         _AttentionCase(
-            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            reqs, heads, 1, page_size=128, window=window, rel_extent=1024,
             num_tokens=1024, kv_dtype=jnp.float8_e4m3fn,
         ),
         attend=_PALLAS,

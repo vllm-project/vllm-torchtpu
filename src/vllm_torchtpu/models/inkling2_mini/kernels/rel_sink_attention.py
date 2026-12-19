@@ -76,7 +76,11 @@ _Q_TILE = 16
 # Output rows a resident call zeros at a time (at most a wide bucket's tokens).
 _O_CHUNK = 512
 # Limits of resident calls (rel_sink_paged_attention): the kernel's whole VMEM
-# scratch, and a KV head's stacked query rows per q block.
+# scratch (logical bytes of the scratch buffers, without proj_ref) and a KV
+# head's stacked query rows per q block. Empirical, from deviceless tpu7x
+# compiles: the TP16 8192-token layers (about 25 / 31 MB, 1152 / 1536 rows)
+# compile; 6 query heads per rank at 4096 tokens (2304 rows, or 35 MB with 2
+# KV heads) ran out of the 48 MiB scoped VMEM.
 _RESIDENT_VMEM_BYTES = 33 << 20
 _RESIDENT_ROWS = 1536
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
@@ -1615,7 +1619,7 @@ def rel_sink_paged_attention(
     vmem_bytes = sum(
         math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
         for x in scratch_shapes(resident)
-        if getattr(x, "memory_space", None) == pltpu.VMEM
+        if not isinstance(x, pltpu.SemaphoreType) and x.memory_space == pltpu.VMEM
     )
     if (
         num_tokens >= _WIDE_TOKENS
