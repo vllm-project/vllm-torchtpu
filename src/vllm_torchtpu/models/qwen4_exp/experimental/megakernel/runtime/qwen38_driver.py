@@ -35,6 +35,7 @@ from typing import Any
 import torch
 from torch import nn
 
+from vllm_torchtpu.layers.adapter.quantization.unquantized import lm_head_vocab_shard
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel import options as mk_options
 from vllm_torchtpu.models.qwen4_exp.experimental.megakernel.errors import (
@@ -2350,7 +2351,7 @@ class Qwen38SegmentDriver:
             greedy_kind = None
             if self.mtp_greedy:
                 lm, lp = draft.lm_head, draft.logits_processor
-                V = int(lm.weight.shape[0])
+                V = lm_head_vocab_shard(lm)
                 if V * self.mesh.size != int(getattr(lm, "org_vocab_size", 0) or 0):
                     raise ValueError(
                         f"draft lm_head shards {V} x {self.mesh.size} != vocab "
