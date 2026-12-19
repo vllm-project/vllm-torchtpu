@@ -600,7 +600,7 @@ def test_load_model_ends_with_on_load(monkeypatch):
         model_config=NS(architecture=ARCH, quantization=None),
         kv_cache_manager=NS(),
         device_config=NS(),
-        vllm_config=NS(),
+        vllm_config=NS(additional_config={}),
         load_config=None,
         mesh=None,
         lora_config=None,

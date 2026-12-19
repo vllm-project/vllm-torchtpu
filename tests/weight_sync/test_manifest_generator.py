@@ -770,3 +770,19 @@ def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setenv("TPU_EXPERT_PLACEMENT", "round_robin")
     with pytest.raises(NotImplementedError, match="TPU_EXPERT_PLACEMENT"):
         generate_manifest(Qwen2ForCausalLM())
+
+
+def test_tpu_fused_rmsnorm_matches_rmsnorm_manifest_rule() -> None:
+    """OOT `TpuFusedRMSNorm` emits the same replicated norm rule as `RMSNorm`."""
+
+    class TpuFusedRMSNorm(torch.nn.Module):
+        def __init__(self, weight: torch.nn.Parameter) -> None:
+            super().__init__()
+            self.weight = weight
+
+    base = Qwen2ForCausalLM()
+    with_oot = Qwen2ForCausalLM()
+    orig = with_oot.model.layers[0].post_attention_layernorm
+    with_oot.model.layers[0].post_attention_layernorm = TpuFusedRMSNorm(orig.weight)
+
+    assert generate_manifest(with_oot) == generate_manifest(base)

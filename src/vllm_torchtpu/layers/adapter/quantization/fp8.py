@@ -164,6 +164,12 @@ LinearQuantConfig = tuple[str, torch.dtype, int | None, bool]
 # quantized values are the same.
 ATTN_OUT_FENCE_OP_ATTR = "_tpu_attn_out_fence_op"
 
+# Marks an FP8 `gate_up_proj` whose preceding `RMSNorm` was deferred by
+# `layers/adapter/rmsnorm_fp8.arm_norm_and_proj`, and holds the callable that
+# runs `pallas::fused_rmsnorm_fp8_matmul` (falling back to unfused
+# `norm.forward_native` + `quantized_matmul` on non-TPU / non-bf16 inputs).
+FUSED_RMSNORM_FP8_ATTR = "_tpu_fused_rmsnorm_fp8"
+
 
 def _dequantize_fp8_linear(
     weight: torch.Tensor,
@@ -1815,15 +1821,19 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             # Prevent the quantization of activations to FP8 (W8A16).
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:
-            fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
-            if fence is not None:
-                x = fence(x)
-            out = quantized_matmul(
-                x,
-                weight,
-                layer.weight_scale,
-                w8a16_max_rows=self.w8a16_max_rows,
-            )
+            fused_rmsnorm = getattr(layer, FUSED_RMSNORM_FP8_ATTR, None)
+            if fused_rmsnorm is not None:
+                out = fused_rmsnorm(x, weight, layer.weight_scale, self.w8a16_max_rows)
+            else:
+                fence = getattr(layer, ATTN_OUT_FENCE_OP_ATTR, None)
+                if fence is not None:
+                    x = fence(x)
+                out = quantized_matmul(
+                    x,
+                    weight,
+                    layer.weight_scale,
+                    w8a16_max_rows=self.w8a16_max_rows,
+                )
         if bias is not None:
             out = out + bias
         return out
