@@ -704,6 +704,48 @@ def test_validate_config_rejects_uni_executor_and_bad_env(monkeypatch):
         cpu_pinning.validate_config(_cfg("mp"))
 
 
+def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
+    cfg = SimpleNamespace(
+        additional_config={},
+        parallel_config=SimpleNamespace(distributed_executor_backend="mp"),
+    )
+    sysfs = {
+        "/sys/devices/system/node/node0/cpulist": "0-5,112-117",
+        "/sys/devices/system/node/node1/cpulist": "56-61,168-173",
+    }
+    for c in range(6):
+        sib = f"{c},{c + 112}"
+        sysfs[f"/sys/devices/system/cpu/cpu{c}/topology/thread_siblings_list"] = sib
+        sysfs[f"/sys/devices/system/cpu/cpu{c + 112}/topology/thread_siblings_list"] = (
+            sib
+        )
+    node0_cpus = set(range(6)) | set(range(112, 118))
+    node0_peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
+    node1_peers = [(1, f"0000:8{i}:00.0") for i in range(4)]
+
+    monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(cpu_pinning, "_read", lambda p: sysfs[p])
+    monkeypatch.setattr(cpu_pinning, "allowed_cpus", lambda: set(node0_cpus))
+    monkeypatch.setattr(
+        cpu_pinning, "all_chip_devices", lambda: node0_peers + node1_peers
+    )
+    monkeypatch.setattr(
+        cpu_pinning,
+        "node_peers",
+        lambda node: node0_peers if node == 0 else node1_peers,
+    )
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:0")
+    cpu_pinning.validate_config(cfg)
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:1")
+    with pytest.raises(cpu_pinning.SlicePinError, match="node 1 has 0 physical cores"):
+        cpu_pinning.validate_config(cfg)
+
+
 def test_apply_slice_multi_device_and_core_count_check(monkeypatch):
     _node0(monkeypatch, cores=10)
     peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
@@ -891,6 +933,7 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
     from types import ModuleType
 
     pinned: list[tuple[str, set[int]]] = []
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
     monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
     monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
     monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1, 2, 3})

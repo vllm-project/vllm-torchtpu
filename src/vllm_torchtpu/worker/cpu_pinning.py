@@ -624,18 +624,26 @@ def validate_config(vllm_config: "VllmConfig") -> None:
     _ = envs.VLLM_TPU_CPU_IRQ_DUMP_S
     _ = envs.VLLM_TPU_CPU_PROBE_S
     skipped = skip_cpus()
+    engine = _engine_node()
     if pin_mode == "slice":
+        allowed = allowed_cpus()
         nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
         for node in nodes:
+            if (
+                allowed is not None
+                and node != engine
+                and not (node_cpus(node) & allowed)
+            ):
+                continue
             slots = max(1, len(node_peers(node)))
             slice_cores(node, slots, reserve, skip=skipped)
-    if _engine_node() != "off":
+    if engine != "off":
         backend = vllm_config.parallel_config.distributed_executor_backend
         if backend == "uni":
-            engine = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
             raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r} is unsupported with the "
-                "'uni' executor because the worker runs inside EngineCore"
+                f"VLLM_TPU_CPU_PIN_ENGINE={envs.VLLM_TPU_CPU_PIN_ENGINE.strip()!r} "
+                "is unsupported with the 'uni' executor because the worker runs "
+                "inside EngineCore"
             )
 
 
@@ -976,9 +984,7 @@ def patch_engine_core_cpu_pin() -> None:
 
 def patch_api_server_cpu_pin() -> bool | None:
     """Pin each API-server process at FastAPI lifespan startup."""
-    from vllm_torchtpu import envs
-
-    if (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip() in ("", "off"):
+    if _engine_node() == "off":
         return None
     from vllm_torchtpu.platforms.build_app_patch import (
         _BUILD_APP_MODULES,
@@ -988,8 +994,7 @@ def patch_api_server_cpu_pin() -> bool | None:
     if not any(name in sys.modules for name in _BUILD_APP_MODULES):
         return False
     target = engine_target()
-    if target is None:
-        return None
+    assert target is not None
     if not target <= os.sched_getaffinity(0):
         raise SlicePinError(
             f"api_server target {sorted(target)} is not inside the allowed CPUs"
