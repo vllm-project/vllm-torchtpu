@@ -53,7 +53,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.core.pp_chunks import StepCostModel, chunk_pairs, step_limit
-from vllm_torchtpu.core.prefix_aware_scheduler import PrefixAwareScheduler
+from vllm_torchtpu.core.prefix_aware_scheduler import local_prefix_warmth
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -102,12 +102,17 @@ def _started(request: Any) -> bool:
 
 class TpuPipelineChunkScheduler(Scheduler):
     def _prefix_warmth(self, request: Any) -> int:
-        # Prompt tokens of a request in the local prefix cache, counted as the
-        # prefix-aware scheduler counts them; it reads only kv_cache_manager and
-        # the _paw_scoring_broken latch.
-        return PrefixAwareScheduler._prefix_warmth(
-            cast(PrefixAwareScheduler, self), request
-        )
+        """Prompt tokens of ``request`` resident in the local prefix cache."""
+        try:
+            return local_prefix_warmth(self.kv_cache_manager, request)
+        except Exception:
+            if not self._paw_scoring_broken:
+                self._paw_scoring_broken = True
+                logger.exception(
+                    "Pipeline chunk scheduler: warmth scoring failed; "
+                    "treating requests as cold."
+                )
+            return 0
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)

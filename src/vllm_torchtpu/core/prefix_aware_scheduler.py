@@ -45,7 +45,7 @@ Enable with:
 """
 
 from itertools import islice
-from typing import cast
+from typing import Any, cast
 
 from vllm.logger import init_logger
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
@@ -74,6 +74,21 @@ _TIER_NORMAL = 2
 # scheduler steps (`Scheduler.current_step`): the host tier changes slowly, and
 # the window is re-scored every step.
 _EXTERNAL_PROBE_REFRESH_STEPS = 8
+
+
+def local_prefix_warmth(kv_cache_manager: Any, request: Any) -> int:
+    """Prompt tokens of ``request`` resident in the local KV cache."""
+    # Bounded by the request's prefix cache hit limit (0 when it skips
+    # prefix cache reads) and by the last token, which is always recomputed.
+    max_hit = request.get_max_cache_hit_length()
+    if not kv_cache_manager.enable_caching or max_hit <= 0:
+        return 0
+    if request.num_computed_tokens > 0:
+        return request.num_computed_tokens
+    result = kv_cache_manager.coordinator.find_longest_cache_hit(
+        request.block_hashes, max_hit
+    )
+    return int(result[1])
 
 
 class PrefixAwareScheduler(AsyncScheduler):
@@ -112,18 +127,12 @@ class PrefixAwareScheduler(AsyncScheduler):
     def _prefix_warmth(self, request: Request) -> int:
         """Prompt tokens of ``request`` resident in the KV cache."""
         kvm = self.kv_cache_manager
-        # Bounded by the request's prefix cache hit limit (0 when it skips
-        # prefix cache reads) and by the last token, which is always recomputed.
-        max_hit = request.get_max_cache_hit_length()
-        if not kvm.enable_caching or max_hit <= 0:
+        if not kvm.enable_caching or request.get_max_cache_hit_length() <= 0:
             return 0
         if request.num_computed_tokens > 0:
             return request.num_computed_tokens
         try:
-            result = kvm.coordinator.find_longest_cache_hit(
-                request.block_hashes, max_hit
-            )
-            local = int(result[1])
+            local = local_prefix_warmth(kvm, request)
         except Exception:
             if not self._paw_scoring_broken:
                 self._paw_scoring_broken = True
