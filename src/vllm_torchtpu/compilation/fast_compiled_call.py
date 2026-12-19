@@ -617,7 +617,12 @@ def make_hook(base: Any, fast: bool, drop_global_state: bool) -> Any:
             # so the backend still gets no options.
             ckw["options"] = {"guard_filter_fn": _drop_global_state}
         out = base(model, **ckw)
-        if fast and callable(out) and not hasattr(out, "_fast_call_state"):
+        if (
+            fast
+            and out is not model
+            and callable(out)
+            and not hasattr(out, "_fast_call_state")
+        ):
             return _wrap(out, model)
         return out
 
