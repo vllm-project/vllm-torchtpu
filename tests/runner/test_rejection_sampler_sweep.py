@@ -37,6 +37,8 @@ class _Sampler:
 
     synthetic_mode = False
 
+    verify_row_split = None
+
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
 
@@ -67,6 +69,9 @@ def _runner():
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
         _precompile_synthetic_verify_heads=lambda pairs: None,
+        # Keyed RNG and the split verify head are off.
+        _keyed_real_verify=lambda: False,
+        _verify_head_split_fits=lambda *a: False,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
@@ -223,6 +228,9 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         # No row split: these shapes are all in the rotated share.
         _synthetic_rows_split=lambda num_reqs: False,
         _precompile_synthetic_verify_heads=lambda pairs: None,
+        # Keyed RNG and the split verify head are off.
+        _keyed_real_verify=lambda: False,
+        _verify_head_split_fits=lambda *a: False,
     )
     runner.spec_bonus_and_target_logits = functools.partial(
         _recording(TPUModelRunner.spec_bonus_and_target_logits, graphs), None

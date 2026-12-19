@@ -2307,11 +2307,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank that samples them (the head's row-block all-to-all, fused in when
     # TPU_LM_HEAD_STREAM_A2A is armed) instead of an all-gather of every
     # row's full-vocabulary logits followed by the bonus/target row gathers;
-    # the bonus rows are sampled split too. Same tokens.
+    # the bonus rows are sampled split too. Same tokens. Steps where a request
+    # sets top-k keep the gathered path.
     "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD": env_bool(
         "TPU_SPEC_VERIFY_ROW_SPLIT_HEAD", default=True
     ),
-    # With TPU_SPEC_VERIFY_ROW_SPLIT_HEAD, when no request sets top-k: the
+    # With TPU_SPEC_VERIFY_ROW_SPLIT_HEAD (whose steps set no top-k): the
     # dense-row top-p Pallas kernel computes each rank's verify rows (argmax,
     # recovered token, draft probability), 8 rows per call with each row a
     # dense slab in VMEM, instead of XLA's ~35 HBM passes over f32 [rows,

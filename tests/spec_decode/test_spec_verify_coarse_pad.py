@@ -424,6 +424,8 @@ def test_uniform_draw_matches_off_path_stream():
 class _Sampler:
     synthetic_mode = False
 
+    verify_row_split = None
+
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
 
@@ -446,6 +448,9 @@ def _sweep_runner(conc, coarse):
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
         _precompile_synthetic_verify_heads=lambda pairs: None,
+        # Keyed RNG and the split verify head are off.
+        _keyed_real_verify=lambda: False,
+        _verify_head_split_fits=lambda *a: False,
         sample_from_logits_func=lambda *a, **k: torch.zeros((a[0].shape[0], 1)),
     )
     for name in ("_spec_verify_bucket_reachable", "_build_padded_sampling_params",
