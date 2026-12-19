@@ -47,6 +47,7 @@ import math
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
+from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -1651,6 +1652,7 @@ def plan_pairs(
         "q_head_major",
         "identity_table",
         "interpret",
+        "scheduling_group",
     ),
 )
 def msa_sparse_attention_lse_pairs(
@@ -1670,6 +1672,7 @@ def msa_sparse_attention_lse_pairs(
     identity_table: bool = False,
     interpret: bool = False,
     plan: tuple[jax.Array, ...] | None = None,
+    scheduling_group: int | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
@@ -1684,7 +1687,9 @@ def msa_sparse_attention_lse_pairs(
     here). ``identity_table``: the caller guarantees that ``page_table`` maps
     every key to itself; the kernel then reads keys as pages and never
     reads the table (another table gives wrong pages). Needs the max-free
-    softmax (`msa_attention_lse.MAX_FREE_BF16_QUERIES`)."""
+    softmax (`msa_attention_lse.MAX_FREE_BF16_QUERIES`). `scheduling_group`:
+    an XLA scheduling group id the kernel call joins (this function's own
+    call op is inlined without its metadata)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
@@ -1736,6 +1741,7 @@ def msa_sparse_attention_lse_pairs(
             identity_table=identity_table,
             interpret=interpret,
             plan=plan,
+            scheduling_group=scheduling_group,
         )
         return out[:num_heads], lse[:num_heads]
     topk = selected.shape[-1]
@@ -1874,4 +1880,8 @@ def msa_sparse_attention_lse_pairs(
         kv_cache,
         scale_cache,
     )
+    if scheduling_group is not None:
+        out, lse = xla_metadata.set_xla_metadata(
+            (out, lse), _scheduling_group_id=scheduling_group
+        )
     return out[:, :num_tokens], lse[:, :num_tokens]

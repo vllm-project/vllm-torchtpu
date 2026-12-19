@@ -1230,6 +1230,11 @@ def exchange_sc_in_kernel_pages() -> bool:
 EXCHANGE_AHEAD_ENV = "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD"
 
 
+# Scheduling group ids of the exchanges ahead: this plus the layer's indexer
+# group id (`attend_and_merge_indexed`), clear of those ids.
+_AHEAD_GROUP_BASE = 1 << 16
+
+
 def exchange_ahead(num_tokens: int, cache_bytes: int, replicas: int) -> int:
     """TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD (read at trace time via `envs`): the
     percentage of each prefill request's cached blocks (those before its
@@ -1253,6 +1258,10 @@ def exchange_ahead(num_tokens: int, cache_bytes: int, replicas: int) -> int:
         or not exchange_overlap_indexer()
         or not exchange_sc(replicas, exchange_direct(replicas))
         or exchange_sc_in_kernel_pages()
+        # Every call page-major (`msa_prefill_pairs.threshold`, read here
+        # without its log).
+        or not msa_attention_lse.MAX_FREE_BF16_QUERIES
+        or not msa_prefill_pairs.always(envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS)
     ):
         return 0
     return pct
@@ -1940,12 +1949,15 @@ def pairs_or_tiles(
     scale_cache,
     interpret,
     identity_table=False,
+    group=None,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
     selections' 16-token tiles hold more than TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
     times the pages their tokens select (as `msa_dcp._attend_selected`).
-    ``identity_table``: ``page_table`` maps every key to itself."""
+    ``identity_table``: ``page_table`` maps every key to itself. `group` (an
+    XLA scheduling group id, with every call page-major): the page-major
+    kernel joins it."""
     threshold = msa_prefill_pairs.threshold()
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
@@ -1967,11 +1979,14 @@ def pairs_or_tiles(
             identity_table=identity_table,
             interpret=interpret,
             plan=ops[-1],
+            scheduling_group=group,
         )
 
     ops = (q, kv, keys, local, limit, page_table, plan)
     if msa_prefill_pairs.always(threshold):
         return pairs(ops)
+    if group is not None:
+        raise ValueError("a scheduling group needs every call page-major")
     return jax.lax.cond(
         msa_attention_lse.union_inflation(
             keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold, interpret=interpret
@@ -2428,7 +2443,7 @@ def _head_parallel_attend(
         return jnp.where(keep | (logical >= total), pages, -1)
 
     def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
-                     rows_q=None, words=None, out_split=False):
+                     rows_q=None, words=None, out_split=False, group=None):
         # `rows_q`: token-major queries for this round in place of `q` (as
         # the step left it, e.g. after the exchange's barrier).
         # `words` (``(merge, run)``, with ``selected`` None): the row split
@@ -2503,7 +2518,10 @@ def _head_parallel_attend(
                 scale_cache=sc,
                 interpret=interpret,
                 identity_table=True,  # `page_table` above
+                group=group,
             )
+        elif group is not None:
+            raise ValueError("a scheduling group needs the page-major kernel")
         split = replicas > 1 and hp_row_split()
 
         def call(q, keys, local, limit, sent=False):
@@ -2667,6 +2685,7 @@ def _head_parallel_attend(
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
     )
     sc_cores = exchange_sc(replicas, exchange_direct(replicas)) if asynchronous else 0
+    ahead_group = None
     if (cached is not None or ahead is not None) and (
         not sc_cores or exchange_sc_in_kernel_pages() or indexer is None
     ):
@@ -2728,6 +2747,9 @@ def _head_parallel_attend(
             pct, next_kv, next_scales = ahead
             next_pages, next_row0 = msa_fp4.split_scales(next_scales)
             cached_blocks = _ahead_blocks(seq_lens, cu, block_size, dcp, pct)
+            if group is None:
+                raise ValueError("pages exchanged ahead need the layer's group id")
+            ahead_group = _AHEAD_GROUP_BASE + group
             ahead = msa_exchange_sc.exchange_head_pages_sc(
                 pltpu.with_memory_space_constraint(next_kv, pltpu.HBM),
                 pltpu.with_memory_space_constraint(next_pages, pltpu.HBM),
@@ -2740,6 +2762,12 @@ def _head_parallel_attend(
                 scale_row0=next_row0,
                 num_cores=sc_cores,
                 sparse=True,
+            )
+            # XLA starts a SparseCore call just ahead of its first use (here
+            # the op's end): grouped with the first round's page-major
+            # attention kernel, it runs under that kernel.
+            ahead = xla_metadata.set_xla_metadata(
+                ahead, _scheduling_group_id=ahead_group
             )
         if between is not None:
             extra = between(q, candidates)
@@ -2844,6 +2872,7 @@ def _head_parallel_attend(
         deps=() if future is None or extra is None else (extra,),
         words=words,
         out_split=landed,
+        group=ahead_group,
     )
     finish = None
     if epilogue is not None and epilogue[0](acc):

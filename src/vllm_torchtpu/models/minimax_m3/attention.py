@@ -634,7 +634,11 @@ class MiniMaxM3SparseAttention(nn.Module):
     def exchange_ahead_with(self, nxt: "MiniMaxM3SparseAttention") -> None:
         """TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: this layer's attention op takes
         `nxt`'s (the next layer's) caches, to exchange its cached pages."""
-        if self.dcp_size > 1 and self.scale_cache is not None:
+        if (
+            self.dcp_size > 1
+            and self.scale_cache is not None
+            and self.msa_op.exchanges_ahead(self.layer_id)
+        ):
             # Plain references: the modules stay submodules of their layer.
             object.__setattr__(
                 self, "_next_caches", (nxt.kv_cache, nxt.scale_cache)
