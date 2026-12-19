@@ -19,7 +19,7 @@ import argparse
 import json
 import math
 import sys
-from dataclasses import asdict, replace
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
@@ -76,6 +76,7 @@ from .modules import (
 )
 from .occupancy import ExpertActivationModel, parse_activation_spec
 from .report import write_html
+from .schema import dataclass_to_dict
 from .serving import ServingRequest, plan
 from .solver import (
     DISAGG_PAIRS_NOT_EVALUATED_CODE,
@@ -675,8 +676,8 @@ def _resolve_scenario(
 
 
 def _format_pool_axes(pool: PoolMeshPlan) -> str:
-    """Format non-trivial parallelism axes for a pool summary label."""
-    return format_layout_label(
+    """Format non-trivial parallelism axes and residual mode for a pool label."""
+    axes = format_layout_label(
         LayoutAxes(
             tp=pool.tp,
             dp=pool.dp,
@@ -686,6 +687,9 @@ def _format_pool_axes(pool: PoolMeshPlan) -> str:
             kv_split=pool.kv_split,
         )
     )
+    if pool.residual == "sp":
+        return f"{axes} SP"
+    return axes
 
 
 def _write_warnings(warnings: Sequence[str]) -> None:
@@ -1499,7 +1503,9 @@ def _dispatch_plan(
     if dtypes.hf_config_diffs:
         sys.stderr.write(_format_hf_config_diffs(dtypes))
     if args.json:
-        sys.stdout.write(json.dumps([asdict(row_item) for row_item in rows]) + "\n")
+        sys.stdout.write(
+            json.dumps([dataclass_to_dict(row_item) for row_item in rows]) + "\n"
+        )
         return 0
     header = (
         f"{'c':>4}  {'rows':>6}  {'binding':<7}  "
@@ -1558,7 +1564,7 @@ def _dispatch_explain(
     if args.json:
         payload = [
             {
-                **asdict(module_item),
+                **dataclass_to_dict(module_item),
                 "ici_bytes": module_item.ici_bytes,
                 "n_collectives": module_item.n_collectives,
                 "chain_hops": module_item.chain_hops,

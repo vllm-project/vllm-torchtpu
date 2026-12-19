@@ -869,11 +869,21 @@ def emit_ceiling_rows(
             "decode_parallelism": format_parallelism(
                 dataclass_to_dict(point.decode_pool)
             ),
+            "decode_residual": point.decode_pool.residual,
+            "decode_moe_dispatch": point.decode_pool.moe_dispatch,
             "prefill_topology": (
                 point.prefill_pool.topology if point.prefill_pool is not None else None
             ),
             "prefill_parallelism": (
                 format_parallelism(dataclass_to_dict(point.prefill_pool))
+                if point.prefill_pool is not None
+                else None
+            ),
+            "prefill_residual": (
+                point.prefill_pool.residual if point.prefill_pool is not None else None
+            ),
+            "prefill_moe_dispatch": (
+                point.prefill_pool.moe_dispatch
                 if point.prefill_pool is not None
                 else None
             ),

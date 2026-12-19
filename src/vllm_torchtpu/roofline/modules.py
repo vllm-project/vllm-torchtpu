@@ -36,6 +36,7 @@ from .constants import (
     MATMUL_FLOP_PER_MAC,
     NON_GATED_MATMUL_COUNT,
     SPARSE_MLA_SCALE_BYTES,
+    STEP_FLOOR_CACHE_MAXSIZE,
     SUBCHANNEL_BLOCK_K_FLOOR,
     VECTOR_MAX_ELEMENTS_PER_WORD,
     VECTOR_SUB_BYTE_ELEMENTS_PER_WORD,
@@ -327,6 +328,14 @@ def activation_wire_bytes(act: str) -> float:
     raise ValueError(msg)
 
 
+_VALID_KV_MERGE: frozenset[str] = frozenset({"ag_rs", "exchange"})
+_VALID_MOE_MODES: frozenset[str] = frozenset({"tp_slice", "ep"})
+_VALID_MOE_DISPATCH: frozenset[str] = frozenset(
+    {"allreduce", "a2a_push", "ag_ep", "fused_rs"}
+)
+_VALID_RESIDUAL_MODES: frozenset[str] = frozenset({"replicated", "sp"})
+
+
 @dataclass(frozen=True, slots=True)
 class Parallel:
     """Per-sublayer parallelism, collective layout, and rank placement."""
@@ -344,6 +353,59 @@ class Parallel:
     pp: int = 1
     pcp: int = 1
     mesh_axes: tuple[int, int, int, int] | None = None
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Validate string enum fields and precompute frozen Parallel hash."""
+        if self.kv_merge not in _VALID_KV_MERGE:
+            msg = (
+                f"Parallel.kv_merge must be one of {sorted(_VALID_KV_MERGE)}, "
+                f"got {self.kv_merge!r}"
+            )
+            raise ValueError(msg)
+        if self.moe not in _VALID_MOE_MODES:
+            msg = (
+                f"Parallel.moe must be one of {sorted(_VALID_MOE_MODES)}, "
+                f"got {self.moe!r}"
+            )
+            raise ValueError(msg)
+        if self.moe_dispatch not in _VALID_MOE_DISPATCH:
+            msg = (
+                f"Parallel.moe_dispatch must be one of "
+                f"{sorted(_VALID_MOE_DISPATCH)}, got {self.moe_dispatch!r}"
+            )
+            raise ValueError(msg)
+        if self.residual not in _VALID_RESIDUAL_MODES:
+            msg = (
+                f"Parallel.residual must be one of {sorted(_VALID_RESIDUAL_MODES)}, "
+                f"got {self.residual!r}"
+            )
+            raise ValueError(msg)
+        object.__setattr__(
+            self,
+            "_hash",
+            hash(
+                (
+                    self.tp,
+                    self.kv_split,
+                    self.kv_merge,
+                    self.moe,
+                    self.moe_dispatch,
+                    self.residual,
+                    self.ar_algo,
+                    self.ranks_per_chip,
+                    self.dp,
+                    self.ep,
+                    self.pp,
+                    self.pcp,
+                    self.mesh_axes,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        """Return precomputed frozen Parallel hash."""
+        return self._hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -357,6 +419,29 @@ class StepShape:
     prefill_tokens: int = 0
     prefix_hit_rate: float = 0.0
     shared_prefix_tokens: int = 0
+    _hash: int = field(init=False, repr=False, compare=False)
+
+    def __post_init__(self) -> None:
+        """Precompute frozen StepShape hash for repeated cache lookups."""
+        object.__setattr__(
+            self,
+            "_hash",
+            hash(
+                (
+                    self.batch,
+                    self.rows_per_seq,
+                    self.context,
+                    self.state_writes,
+                    self.prefill_tokens,
+                    self.prefix_hit_rate,
+                    self.shared_prefix_tokens,
+                )
+            ),
+        )
+
+    def __hash__(self) -> int:
+        """Return precomputed frozen StepShape hash."""
+        return self._hash
 
 
 @dataclass(frozen=True, slots=True)
@@ -664,6 +749,21 @@ def _repeat_colls(
     return base * count, tuple([(collective, count) for collective in base])
 
 
+def _merge_repeated_colls(
+    groups: tuple[tuple[tuple[Collective, ...], int], ...],
+) -> tuple[tuple[Collective, ...], tuple[tuple[Collective, int], ...]]:
+    """Repeat and merge (collectives, count) groups without duplicate tallies."""
+    flat: list[Collective] = []
+    counts: dict[Collective, int] = {}
+    for base, count in groups:
+        if not base or count <= 0:
+            continue
+        flat.extend(base * count)
+        for collective in base:
+            counts[collective] = counts.get(collective, 0) + count
+    return tuple(flat), tuple(counts.items())
+
+
 @dataclass(frozen=True, slots=True)
 class _StepContext:
     """Internal evaluation context for one forward step."""
@@ -779,14 +879,18 @@ def _dcp_collectives(
             else spec.cached_prefix
         ) / float(max(1, parallel.pcp))
         kv_gather_payload = eff_cached_toks * kv_payload_per_tok
+        merge_q_payload = (
+            float(spec.extra_rows * g * spec.num_q_heads * q_hd) * ACTIVATION_BYTES_BF16
+        )
         merge_out_payload = (
             float(spec.extra_rows * g * spec.num_q_heads * spec.head_dim)
             * ACTIVATION_BYTES_BF16
         )
         merge_lse_payload = float(g * spec.extra_rows * spec.num_q_heads) * FP32_BYTES
-        if kv_gather_payload <= merge_out_payload + merge_lse_payload:
+        if kv_gather_payload <= merge_q_payload + merge_out_payload + merge_lse_payload:
             out.append(_make_coll("dcp_kv_ag", "ag", kv_gather_payload, g, parallel))
         else:
+            out.append(_make_coll("dcp_q_ag", "ag", merge_q_payload, g, parallel))
             out.append(_make_coll("dcp_lse_ag", "ag", merge_lse_payload, g, parallel))
             out.append(_make_coll("dcp_out_rs", "rs", merge_out_payload, g, parallel))
     return out
@@ -1721,7 +1825,10 @@ def _dsa_indexer_score_buckets(
         if (geometry.index_share_for_mtp_iteration and eval_context.rows_per_seq > 1)
         else eval_context.decode_rows
     )
-    dec_pairs = float(dec_rows * eval_context.context) if dec_active else 0.0
+    kv_split_div = float(max(1, parallel.kv_split))
+    dec_pairs = (
+        float(dec_rows * eval_context.context) / kv_split_div if dec_active else 0.0
+    )
     pre_global = eval_context.eff_prefill * parallel.pcp
     pre_active = (
         eval_context.eff_prefill > 0
@@ -1729,7 +1836,7 @@ def _dsa_indexer_score_buckets(
     )
     pre_pairs = (
         _capped_causal_pairs(eval_context.cached_prefix, pre_global, 0)
-        / float(max(1, parallel.pcp))
+        / float(max(1, parallel.pcp * parallel.kv_split))
         if pre_active
         else 0.0
     )
@@ -1742,11 +1849,12 @@ def _dsa_indexer_score_buckets(
         * float(geometry.index_n_heads * geometry.index_head_dim)
         * n_idx_eff
     )
-    strict_heads = max(1, geometry.index_n_heads // max(1, parallel.tp))
+    # Continuous head split: a rank can shard along key/head_dim below 1 whole head.
+    strict_heads = float(geometry.index_n_heads) / float(max(1, parallel.tp))
     strict_flops = (
         total_pairs
         * MATMUL_FLOP_PER_MAC
-        * float(strict_heads * geometry.index_head_dim)
+        * (strict_heads * float(geometry.index_head_dim))
         * n_idx_eff
     )
     bucket = "fp8" if eval_context.chip.fp8_flops > 0.0 else "bf16"
@@ -1770,6 +1878,7 @@ def _dsa_indexer_layer_weight_elems_strict(geometry: ModelGeometry, tp: int) -> 
     if geometry.index_n_heads <= 0 or geometry.index_head_dim <= 0:
         return 0.0
     q_in = geometry.q_lora_rank if geometry.q_lora_rank > 0 else geometry.hidden
+    # Weight projections keep >= 1 head per rank (score FLOPs split sub-head).
     strict_heads = max(1, geometry.index_n_heads // max(1, tp))
     return float(
         q_in * strict_heads * geometry.index_head_dim
@@ -1851,6 +1960,15 @@ def _mla_weights_and_kv(
         if eval_context.eff_prefill > 0
         else 0.0
     )
+    pre_global = eval_context.eff_prefill * parallel.pcp
+    if is_sparse and geometry.index_topk > 0 and eval_context.eff_prefill > 0:
+        sparse_pre_cached_min = min(eval_context.cached_prefix, geometry.index_topk)
+        pre_kv_tokens_min = (
+            float(sparse_pre_cached_min) / cp_div
+            + float(eval_context.eff_prefill) / kv_split_div
+        )
+    else:
+        pre_kv_tokens_min = pre_kv_tokens
     dec_kv_tokens = float(eval_context.batch * att_ctx) * fam_kv_scale / kv_split_div
     c_shared_mla = min(att_ctx, max(0, eval_context.shared_prefix_tokens))
     dec_kv_tokens_min = (
@@ -1861,7 +1979,7 @@ def _mla_weights_and_kv(
         else dec_kv_tokens
     )
     kv_tokens = dec_kv_tokens + pre_kv_tokens
-    kv_tokens_min = dec_kv_tokens_min + pre_kv_tokens
+    kv_tokens_min = dec_kv_tokens_min + pre_kv_tokens_min
     mla_kv_bytes = n_eff * kv_tokens * b_latent_phys
     mla_kv_bytes_min = n_eff * kv_tokens_min * b_latent_min
     if is_sparse and geometry.index_head_dim > 0 and n_idx_eff > 0.0:
@@ -1888,7 +2006,6 @@ def _mla_weights_and_kv(
             )
             mla_kv_bytes += idx_tokens * b_idx_phys
             mla_kv_bytes_min += idx_tokens_min * b_idx_min
-        pre_global = eval_context.eff_prefill * parallel.pcp
         if (
             eval_context.eff_prefill > 0
             and (eval_context.cached_prefix + pre_global) > geometry.index_topk
@@ -2002,35 +2119,53 @@ def _compute_mla_dsa_costs(
                 pre_mha_scores=pre_mha_scores,
             ),
         )
-        mla_colls, mla_ucolls = _repeat_colls(
-            _attn_layer_collectives(
-                _AttnCollSpec(
-                    batch=eval_context.batch,
-                    rows_per_seq=eval_context.rows_per_seq,
-                    hidden=geometry.hidden,
-                    num_q_heads=num_q_heads,
-                    head_dim=kv_lora,
-                    is_full_attention=True,
-                    extra_rows=eval_context.eff_prefill,
-                    block_parallel=geometry.block_parallel,
-                    kv_bytes_per_tok=float(kv_lora + rope_d) * dtypes.kv
-                    + (
-                        float(geometry.index_head_dim) * dtypes.kv
-                        if (
-                            is_sparse
-                            and geometry.index_topk > 0
-                            and geometry.index_head_dim > 0
-                        )
-                        else 0.0
-                    ),
-                    act_bytes=activation_wire_bytes(dtypes.act),
-                    q_head_dim=kv_lora + rope_d,
-                    cached_prefix=eval_context.cached_prefix,
-                ),
-                parallel,
-            ),
-            max(1, round(n_eff)),
+        b_latent_prefix = float(kv_lora + rope_d) * dtypes.kv
+        b_idx_prefix = (
+            float(geometry.index_head_dim) * dtypes.kv
+            if (is_sparse and geometry.index_topk > 0 and geometry.index_head_dim > 0)
+            else 0.0
         )
+        n_total_layers = max(1, round(n_eff))
+        base_coll_spec = _AttnCollSpec(
+            batch=eval_context.batch,
+            rows_per_seq=eval_context.rows_per_seq,
+            hidden=geometry.hidden,
+            num_q_heads=num_q_heads,
+            head_dim=kv_lora,
+            is_full_attention=True,
+            extra_rows=eval_context.eff_prefill,
+            block_parallel=geometry.block_parallel,
+            kv_bytes_per_tok=b_latent_prefix,
+            act_bytes=activation_wire_bytes(dtypes.act),
+            q_head_dim=kv_lora + rope_d,
+            cached_prefix=eval_context.cached_prefix,
+        )
+        if (
+            b_idx_prefix > 0.0
+            and n_idx_eff < n_eff
+            and (parallel.kv_split > 1 or parallel.pcp > 1)
+        ):
+            n_with_idx = min(n_total_layers, max(0, round(n_idx_eff)))
+            n_latent_only = n_total_layers - n_with_idx
+            idx_spec = replace(
+                base_coll_spec, kv_bytes_per_tok=b_latent_prefix + b_idx_prefix
+            )
+            mla_colls, mla_ucolls = _merge_repeated_colls(
+                (
+                    (_attn_layer_collectives(idx_spec, parallel), n_with_idx),
+                    (_attn_layer_collectives(base_coll_spec, parallel), n_latent_only),
+                )
+            )
+        else:
+            full_spec = (
+                replace(base_coll_spec, kv_bytes_per_tok=b_latent_prefix + b_idx_prefix)
+                if b_idx_prefix > 0.0
+                else base_coll_spec
+            )
+            mla_colls, mla_ucolls = _repeat_colls(
+                _attn_layer_collectives(full_spec, parallel),
+                n_total_layers,
+            )
         base_vector_flops = float(
             n_eff
             * (
@@ -3233,32 +3368,209 @@ class PassCostOptions(TypedDict, total=False):
     chip: ChipSpec | None
 
 
-def pass_costs(
+_COMPONENT_CACHE_MAXSIZE = 65536
+
+
+@lru_cache(maxsize=_COMPONENT_CACHE_MAXSIZE)
+def _embed_mod_cached(
+    rows: float,
+    hidden: int,
+    eff_parallel: Parallel,
+) -> ModuleCost:
+    """Build and cache embedding collectives ModuleCost."""
+    emb_colls, emb_ucolls = _repeat_colls(
+        _embed_collectives(rows, hidden, eff_parallel), 1
+    )
+    return ModuleCost(
+        name="embed",
+        hbm_bytes=0.0,
+        fp8_flops=0.0,
+        bf16_flops=0.0,
+        collectives=emb_colls,
+        unique_collectives=emb_ucolls,
+        vector_flops=0.0,
+        strict_vector_flops=0.0,
+    )
+
+
+@lru_cache(maxsize=_COMPONENT_CACHE_MAXSIZE)
+def _moe_mlp_cached(
+    geometry: ModelGeometry,
+    eff_parallel: Parallel,
+    dtypes: Dtypes,
+    step_key: tuple[
+        float,
+        float,
+        int,
+        int | float,
+        int,
+        int,
+        int,
+        int,
+        float,
+        ExpertActivationModel,
+        bool,
+        ChipSpec,
+    ],
+) -> tuple[ModuleCost, ...]:
+    """Compute and cache MoE/MLP ModuleCosts keyed on used _StepContext fields."""
+    (
+        pp_scale,
+        rows,
+        decode_rows,
+        eff_prefill,
+        rows_per_seq,
+        mxu_m_tile,
+        mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8,
+        fp8_to_bf16_ratio,
+        activation_model,
+        unpadded_linear,
+        eff_chip,
+    ) = step_key
+    eval_context = _StepContext(
+        rows=rows,
+        decode_rows=decode_rows,
+        eff_prefill=eff_prefill,
+        cached_prefix=0,
+        pp_scale=pp_scale,
+        context=0,
+        batch=0,
+        rows_per_seq=rows_per_seq,
+        state_writes=0,
+        shared_prefix_tokens=0,
+        mxu_m_tile=mxu_m_tile,
+        mxu_lhs_rows_bf16=mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8=mxu_lhs_rows_fp8,
+        fp8_to_bf16_ratio=fp8_to_bf16_ratio,
+        activation_model=activation_model,
+        unpadded_linear=unpadded_linear,
+        chip=eff_chip,
+    )
+    return tuple(_compute_moe_mlp_costs(geometry, eff_parallel, dtypes, eval_context))
+
+
+@lru_cache(maxsize=_COMPONENT_CACHE_MAXSIZE)
+def _gdn_cached(
+    geometry: ModelGeometry,
+    eff_parallel: Parallel,
+    dtypes: Dtypes,
+    step_key: tuple[float, float, int | float, bool, int, int, int, ChipSpec],
+    n_gdn: int,
+) -> ModuleCost:
+    """Compute and cache GDN ModuleCost keyed on used _StepContext fields."""
+    (
+        pp_scale,
+        rows,
+        eff_prefill,
+        has_cached_prefix,
+        batch,
+        rows_per_seq,
+        state_writes,
+        eff_chip,
+    ) = step_key
+    eval_context = _StepContext(
+        rows=rows,
+        decode_rows=0,
+        eff_prefill=eff_prefill,
+        cached_prefix=1 if has_cached_prefix else 0,
+        pp_scale=pp_scale,
+        context=0,
+        batch=batch,
+        rows_per_seq=rows_per_seq,
+        state_writes=state_writes,
+        shared_prefix_tokens=0,
+        chip=eff_chip,
+    )
+    return _compute_gdn_cost(geometry, eff_parallel, dtypes, eval_context, n_gdn=n_gdn)
+
+
+@lru_cache(maxsize=_COMPONENT_CACHE_MAXSIZE)
+def _kda_cached(
+    geometry: ModelGeometry,
+    eff_parallel: Parallel,
+    dtypes: Dtypes,
+    step_key: tuple[float, float, int | float, bool, int, int, int, ChipSpec],
+    n_kda: int,
+) -> ModuleCost:
+    """Compute and cache KDA ModuleCost keyed on used _StepContext fields."""
+    (
+        pp_scale,
+        rows,
+        eff_prefill,
+        has_cached_prefix,
+        batch,
+        rows_per_seq,
+        state_writes,
+        eff_chip,
+    ) = step_key
+    eval_context = _StepContext(
+        rows=rows,
+        decode_rows=0,
+        eff_prefill=eff_prefill,
+        cached_prefix=1 if has_cached_prefix else 0,
+        pp_scale=pp_scale,
+        context=0,
+        batch=batch,
+        rows_per_seq=rows_per_seq,
+        state_writes=state_writes,
+        shared_prefix_tokens=0,
+        chip=eff_chip,
+    )
+    return _compute_kda_cost(geometry, eff_parallel, dtypes, eval_context, n_kda=n_kda)
+
+
+@lru_cache(maxsize=_COMPONENT_CACHE_MAXSIZE)
+def _tail_non_attn_cached(
+    geometry: ModelGeometry,
+    eff_parallel: Parallel,
+    dtypes: Dtypes,
+    step_key: tuple[float, float, int, int, ChipSpec],
+) -> tuple[ModuleCost, ...]:
+    """Compute and cache PLE, HC low-rank, and LM-head ModuleCosts."""
+    pp_scale, rows, decode_rows, batch, eff_chip = step_key
+    eval_context = _StepContext(
+        rows=rows,
+        decode_rows=decode_rows,
+        eff_prefill=0,
+        cached_prefix=0,
+        pp_scale=pp_scale,
+        context=0,
+        batch=batch,
+        rows_per_seq=0,
+        state_writes=0,
+        shared_prefix_tokens=0,
+        chip=eff_chip,
+    )
+    tail: list[ModuleCost] = []
+    ple = _compute_ple_cost(geometry, eff_parallel, dtypes, eval_context)
+    if ple is not None:
+        tail.append(ple)
+    hc_cost = _compute_hc_lowrank_cost(geometry, eff_parallel, dtypes, eval_context)
+    if hc_cost is not None:
+        tail.append(hc_cost)
+    tail.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
+    return tuple(tail)
+
+
+@lru_cache(maxsize=STEP_FLOOR_CACHE_MAXSIZE)
+def _pass_costs_cached(
     geometry: ModelGeometry,
     parallel: Parallel,
     shape: StepShape,
     dtypes: Dtypes,
-    **options: Unpack[PassCostOptions],
+    resolved_opts: tuple[int, int, int, float, ExpertActivationModel, bool, ChipSpec],
 ) -> tuple[ModuleCost, ...]:
-    """Compute per-module resource work for one decode, prefill, or mixed pass."""
-    mxu_m_tile = options.get("mxu_m_tile", 1)
-    chip = options.get("chip")
-    eff_chip = chip if chip is not None else CHIPS["tpu7x"]
-    raw_lhs_bf16 = options.get("mxu_lhs_rows_bf16")
-    mxu_lhs_rows_bf16 = (
-        eff_chip.mxu_lhs_rows_bf16 if raw_lhs_bf16 is None else raw_lhs_bf16
-    )
-    raw_lhs_fp8 = options.get("mxu_lhs_rows_fp8")
-    mxu_lhs_rows_fp8 = eff_chip.mxu_lhs_rows_fp8 if raw_lhs_fp8 is None else raw_lhs_fp8
-    raw_fp8_ratio = options.get("fp8_to_bf16_ratio")
-    default_fp8_ratio = (
-        eff_chip.fp8_flops / eff_chip.bf16_flops
-        if eff_chip.fp8_flops > 0.0 and eff_chip.bf16_flops > 0.0
-        else 0.0
-    )
-    fp8_to_bf16_ratio = default_fp8_ratio if raw_fp8_ratio is None else raw_fp8_ratio
-    activation_model = options.get("activation_model", _DEFAULT_ACTIVATION_MODEL)
-    unpadded_linear = options.get("unpadded_linear", False)
+    """Cached implementation of pass_costs over resolved scalar/chip option tuples."""
+    (
+        mxu_m_tile,
+        mxu_lhs_rows_bf16,
+        mxu_lhs_rows_fp8,
+        fp8_to_bf16_ratio,
+        activation_model,
+        unpadded_linear,
+        eff_chip,
+    ) = resolved_opts
     eff_ranks = (
         parallel.ranks_per_chip
         if parallel.ranks_per_chip is not None
@@ -3316,65 +3628,132 @@ def pass_costs(
     )
 
     counts = count_layer_types(geometry)
-    emb_colls, emb_ucolls = _repeat_colls(
-        _embed_collectives(rows, geometry.hidden, eff_parallel), 1
-    )
-    out: list[ModuleCost] = [
-        ModuleCost(
-            name="embed",
-            hbm_bytes=0.0,
-            fp8_flops=0.0,
-            bf16_flops=0.0,
-            collectives=emb_colls,
-            unique_collectives=emb_ucolls,
-            vector_flops=0.0,
-            strict_vector_flops=0.0,
-        )
-    ]
-
+    out: list[ModuleCost] = [_embed_mod_cached(rows, geometry.hidden, eff_parallel)]
     if counts.gqa > 0:
         out.append(
             _compute_gqa_cost(geometry, eff_parallel, dtypes, eval_context, counts)
         )
-
     if counts.swa > 0:
         out.append(
             _compute_swa_cost(
                 geometry, eff_parallel, dtypes, eval_context, counts=counts
             )
         )
-
     if counts.mla > 0 or counts.dsa > 0:
         out.extend(
             _compute_mla_dsa_costs(geometry, eff_parallel, dtypes, eval_context, counts)
         )
-
     if counts.gdn > 0:
         out.append(
-            _compute_gdn_cost(
-                geometry, eff_parallel, dtypes, eval_context, n_gdn=counts.gdn
+            _gdn_cached(
+                geometry,
+                eff_parallel,
+                dtypes,
+                (
+                    pp_scale,
+                    rows,
+                    eff_prefill,
+                    cached_prefix > 0,
+                    shape.batch,
+                    shape.rows_per_seq,
+                    shape.state_writes,
+                    eff_chip,
+                ),
+                counts.gdn,
             )
         )
-
     if counts.kda > 0:
         out.append(
-            _compute_kda_cost(
-                geometry, eff_parallel, dtypes, eval_context, n_kda=counts.kda
+            _kda_cached(
+                geometry,
+                eff_parallel,
+                dtypes,
+                (
+                    pp_scale,
+                    rows,
+                    eff_prefill,
+                    cached_prefix > 0,
+                    shape.batch,
+                    shape.rows_per_seq,
+                    shape.state_writes,
+                    eff_chip,
+                ),
+                counts.kda,
             )
         )
-
-    out.extend(_compute_moe_mlp_costs(geometry, eff_parallel, dtypes, eval_context))
-
-    ple = _compute_ple_cost(geometry, eff_parallel, dtypes, eval_context)
-    if ple is not None:
-        out.append(ple)
-    hc_cost = _compute_hc_lowrank_cost(geometry, eff_parallel, dtypes, eval_context)
-    if hc_cost is not None:
-        out.append(hc_cost)
-
-    out.append(_compute_lm_head_cost(geometry, eff_parallel, dtypes, eval_context))
-
+    out.extend(
+        _moe_mlp_cached(
+            geometry,
+            eff_parallel,
+            dtypes,
+            (
+                pp_scale,
+                rows,
+                decode_rows,
+                eff_prefill,
+                shape.rows_per_seq,
+                mxu_m_tile,
+                mxu_lhs_rows_bf16,
+                mxu_lhs_rows_fp8,
+                fp8_to_bf16_ratio,
+                activation_model,
+                unpadded_linear,
+                eff_chip,
+            ),
+        )
+    )
+    out.extend(
+        _tail_non_attn_cached(
+            geometry,
+            eff_parallel,
+            dtypes,
+            (pp_scale, rows, decode_rows, shape.batch, eff_chip),
+        )
+    )
     return tuple(out)
+
+
+def pass_costs(
+    geometry: ModelGeometry,
+    parallel: Parallel,
+    shape: StepShape,
+    dtypes: Dtypes,
+    **options: Unpack[PassCostOptions],
+) -> tuple[ModuleCost, ...]:
+    """Compute per-module resource work for one decode, prefill, or mixed pass."""
+    mxu_m_tile = options.get("mxu_m_tile", 1)
+    chip = options.get("chip")
+    eff_chip = chip if chip is not None else CHIPS["tpu7x"]
+    raw_lhs_bf16 = options.get("mxu_lhs_rows_bf16")
+    default_lhs_bf16 = 1 if mxu_m_tile <= 1 else eff_chip.mxu_lhs_rows_bf16
+    mxu_lhs_rows_bf16 = default_lhs_bf16 if raw_lhs_bf16 is None else raw_lhs_bf16
+    raw_lhs_fp8 = options.get("mxu_lhs_rows_fp8")
+    default_lhs_fp8 = 1 if mxu_m_tile <= 1 else eff_chip.mxu_lhs_rows_fp8
+    mxu_lhs_rows_fp8 = default_lhs_fp8 if raw_lhs_fp8 is None else raw_lhs_fp8
+    raw_fp8_ratio = options.get("fp8_to_bf16_ratio")
+    default_fp8_ratio = (
+        eff_chip.fp8_flops / eff_chip.bf16_flops
+        if eff_chip.fp8_flops > 0.0 and eff_chip.bf16_flops > 0.0
+        else 0.0
+    )
+    fp8_to_bf16_ratio = default_fp8_ratio if raw_fp8_ratio is None else raw_fp8_ratio
+    activation_model = options.get("activation_model", _DEFAULT_ACTIVATION_MODEL)
+    unpadded_linear = options.get("unpadded_linear", False)
+    return _pass_costs_cached(
+        geometry,
+        parallel,
+        shape,
+        dtypes,
+        (
+            mxu_m_tile,
+            mxu_lhs_rows_bf16,
+            mxu_lhs_rows_fp8,
+            fp8_to_bf16_ratio,
+            activation_model,
+            unpadded_linear,
+            eff_chip,
+        ),
+    )
 
 
 @dataclass(frozen=True, slots=True)

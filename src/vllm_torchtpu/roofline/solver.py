@@ -3269,7 +3269,7 @@ def _solve_pp_chunk_optima(
     hit_rate: float,
     bounds: tuple[int, int],
 ) -> tuple[int, StepFloor, float, float]:
-    """Solve cap-monotone PP > 1 TTFT and hard optima over ``[min_chunks, eff_isl]``.
+    """Solve PP > 1 TTFT and hard-floor optima over ``[min_chunks, eff_isl]``.
 
     Args:
         eval_context: Solve context holding chunk evaluation and search caches.
@@ -3340,8 +3340,9 @@ def _prefill_chunk_timing(
     every ``n`` steps per DP replica. With PP 1 there is no fill to hide, so
     the prompt runs as the fewest chunks the cap allows. With PP > 1 a
     cap-independent ladder plus HBM-crossing refinement and exact right-tail
-    branch-and-bound minimizes TTFT and the hard floor over ``[min_chunks, eff_isl]``,
-    so tightening ``chunk_cap`` never lowers TTFT or the hard floor.
+    branch-and-bound minimizes TTFT and hard floor over ``[min_chunks, eff_isl]``
+    and evaluates both TTFT and request rate at the same TTFT-optimal chunk
+    count so each layout emits one reachable ``(TTFT, rate)`` operating point.
 
     Args:
         eval_context: Solve context with the scenario prompt.
@@ -3361,21 +3362,21 @@ def _prefill_chunk_timing(
     )
     pp = max(1, parallel.pp)
     if pp <= 1:
+        best_chunks = min_chunks
         best_floor = _eval_chunk_step_floor_for_count(
             eval_context, topology, parallel, (hit_rate, min_chunks)
         )
-        best_chunks = min_chunks
         best_ttft_s = float(min_chunks) * best_floor.serial_estimate_s
         best_hard_ttft_s = float(min_chunks) * best_floor.hard_floor_s
     else:
         best_chunks, best_floor, best_ttft_s, best_hard_ttft_s = _solve_pp_chunk_optima(
             eval_context, topology, parallel, hit_rate, (min_chunks, eff_isl)
         )
+    best_work_s = float(best_chunks) * best_floor.serial_estimate_s
     return _PrefillTiming(
         ttft_s=best_ttft_s,
         hard_ttft_s=best_hard_ttft_s,
-        rate_per_s=float(max(1, parallel.dp))
-        / max(1e-9, float(best_chunks) * best_floor.serial_estimate_s),
+        rate_per_s=float(max(1, parallel.dp)) / max(1e-9, best_work_s),
         binding=best_floor.binding,
     )
 
@@ -4436,6 +4437,13 @@ def _eval_single_decode_pool_record(
         with_hard=True,
     )
     rate_d = decode_agg.rate_d_cap
+    think_s = eval_context.scenario.think_time_s
+    if think_s is not None:
+        client_rate = float(concurrency) / max(
+            _RATE_FLOOR_EPS,
+            dec_steps * decode_agg.decode_serial_s + think_s,
+        )
+        rate_d = min(rate_d, client_rate)
     decode_binding = decode_agg.binding
     tpot_ms = (
         decode_agg.decode_serial_s
@@ -5635,7 +5643,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.prefill_topology
         ):
             pool_total += (
-                len(_candidate_prefill_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_prefill_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
         if (
@@ -5643,7 +5656,12 @@ def _count_disagg_enumerated(
             or topology.name == eval_context.decode_topology
         ):
             pool_total += (
-                len(_candidate_decode_parallels(eval_context.geometry, topology))
+                sum(
+                    len(_candidate_residual_parallels(eval_context.geometry, par))
+                    for par in _candidate_decode_parallels(
+                        eval_context.geometry, topology
+                    )
+                )
                 * conc_count
             )
     return pool_total
