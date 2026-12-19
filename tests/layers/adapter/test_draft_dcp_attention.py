@@ -344,15 +344,24 @@ def test_load_model_wires_draft_layers_under_dcp(
     assert draft.prepared == ((group, dcp, 4) if dcp > 1 else None)
 
 
-@pytest.mark.parametrize("replicated", [False, True])
-def test_initialize_kernel_skips_dcp_kernels_for_whole_draft_kv(
-    cpu_vllm_config, monkeypatch, replicated
+@pytest.mark.parametrize(
+    ("sliding_window", "replicated", "expected"),
+    [
+        (None, False, ["dcp"]),
+        (None, True, ["plain"]),
+        (64, False, ["plain"]),
+    ],
+)
+def test_initialize_kernel_skips_dcp_kernels_for_whole_kv_layers(
+    cpu_vllm_config, monkeypatch, sliding_window, replicated, expected
 ):
-    """A layer kept whole on every DCP rank builds the plain kernel (which
-    applies its causal flag), not the DCP kernels."""
+    """A layer kept whole on every DCP rank (replicated draft or sliding
+    window) builds the plain kernel (which applies its causal flag), not the
+    DCP kernels."""
     from vllm_torchtpu.layers.adapter import attention as attention_module
 
     impl = _impl()
+    impl.sliding_window = sliding_window
     impl.kv_replicated_over_dcp = replicated
     built = []
     monkeypatch.setattr(
@@ -380,7 +389,7 @@ def test_initialize_kernel_skips_dcp_kernels_for_whole_draft_kv(
         mesh=SimpleNamespace(), vllm_config=vllm_config
     ):
         impl.initialize_kernel(_layer())
-    assert built == (["plain"] if replicated else ["dcp"])
+    assert built == expected
 
 
 @pytest.mark.parametrize("dcp_layout", [False, True])

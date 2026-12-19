@@ -4343,3 +4343,132 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"
     )
+
+
+@pytest.mark.parametrize("dcp", [1, 2])
+def test_sliding_window_spec_dcp_sharded(dcp):
+    """Under DCP > 1, SWA specs set dcp_sharded=False while full stays True."""
+    runner = _build_mock_cpu_runner(block_size=16)
+    runner.vllm_config.parallel_config.decode_context_parallel_size = dcp
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    layers = {
+        "swa.0": _attention_layer_mock(
+            num_kv_heads=2, head_size=128, sliding_window=64
+        ),
+        "full.0": _attention_layer_mock(num_kv_heads=2, head_size=128),
+    }
+    with (
+        patch.object(
+            TpuPlatform,
+            "_find_dense_attention_backend",
+            return_value=PallasAttentionBackend,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+    ):
+        specs = runner.get_kv_cache_spec()
+    assert type(specs["swa.0"]) is SlidingWindowSpec
+    assert specs["swa.0"].dcp_sharded == (dcp == 1)
+    assert type(specs["full.0"]) is FullAttentionSpec
+    assert specs["full.0"].dcp_sharded is True
+
+
+def test_sliding_window_under_dcp_rejects_disabled_hma():
+    """SWA under DCP > 1 requires the hybrid KV cache manager."""
+    runner = _build_mock_cpu_runner(block_size=16)
+    runner.vllm_config.parallel_config.decode_context_parallel_size = 2
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = True
+    layers = {
+        "swa.0": _attention_layer_mock(
+            num_kv_heads=2, head_size=128, sliding_window=64
+        ),
+    }
+    with (
+        patch.object(
+            TpuPlatform,
+            "_find_dense_attention_backend",
+            return_value=PallasAttentionBackend,
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+        pytest.raises(NotImplementedError, match="hybrid KV cache manager"),
+    ):
+        runner.get_kv_cache_spec()
+
+
+def test_heterogeneous_swa_and_full_skip_shared_4d_pool_under_dcp():
+    """Mixed SWA/full native shapes stay separate 5D caches under DCP > 1."""
+    from vllm.v1.core.kv_cache_planning import (
+        get_kv_cache_config_from_groups,
+        get_kv_cache_groups,
+    )
+
+    block_size = 256
+    runner = _build_mock_cpu_runner(
+        block_size=block_size,
+        kv_cache_dtype=torch.float8_e4m3fn,
+        kv_cache_layout="LBNHC",
+    )
+    runner.vllm_config.parallel_config.decode_context_parallel_size = 2
+    runner.scheduler_config.disable_hybrid_kv_cache_manager = False
+    layers = {
+        "full.0": _attention_layer_mock(num_kv_heads=1, head_size=512),
+        "swa.0": _attention_layer_mock(
+            num_kv_heads=4, head_size=256, sliding_window=1024
+        ),
+    }
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.get_layers_from_vllm_config",
+            return_value=layers,
+        ),
+    ):
+        specs = runner.get_kv_cache_spec()
+    full_page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        block_size, 1, 512, torch.float8_e4m3fn
+    )
+    swa_page_bytes = PallasAttentionBackend.get_kv_cache_page_size_bytes(
+        block_size, 4, 256, torch.float8_e4m3fn
+    )
+    page_bytes = full_page_bytes + swa_page_bytes
+    assert specs["full.0"].page_size_bytes == page_bytes
+    assert specs["swa.0"].page_size_bytes == page_bytes
+
+    num_blocks = 4
+    groups = get_kv_cache_groups(runner.vllm_config, specs)
+    config = get_kv_cache_config_from_groups(
+        runner.vllm_config, groups, num_blocks * page_bytes
+    )
+    runner.vllm_config.compilation_config.static_forward_context = {}
+    runner.block_table_cpu = torch.zeros((1, 1), dtype=torch.int32)
+    runner.input_batch = SimpleNamespace(
+        block_table=[
+            SimpleNamespace(
+                max_num_blocks_per_req=num_blocks,
+                get_cpu_tensor=lambda: runner.block_table_cpu,
+            )
+            for _ in groups
+        ]
+    )
+    with (
+        patch.object(
+            TpuPlatform, "_find_non_ssm_backend", return_value=PallasAttentionBackend
+        ),
+        patch("vllm_torchtpu.utils.tpu_bind_kv_cache") as bind,
+        patch(
+            "vllm_torchtpu.runner.kv_cache_manager.has_kv_transfer_group",
+            return_value=False,
+        ),
+    ):
+        runner.initialize_kv_cache(config)
+    caches = bind.call_args.args[0]
+    assert caches["full.0"] is not caches["swa.0"]
+    assert caches["full.0"].ndim == 5
+    assert caches["swa.0"].ndim == 5
