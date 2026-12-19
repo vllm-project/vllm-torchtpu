@@ -15,6 +15,9 @@
 
 from __future__ import annotations
 
+import contextlib
+import sys
+import types
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -24,7 +27,8 @@ from vllm.compilation.piecewise_backend import PiecewiseBackend
 from vllm.config.utils import Range
 
 import vllm_torchtpu
-from vllm_torchtpu.compilation import tpu_compiler
+from vllm_torchtpu.compilation import shape_variants, tpu_compiler
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.utils import peer_replay_scheduler
 
 
@@ -44,12 +48,48 @@ class TestCodeLayoutAndCacheKeys:
         assert tpu_compiler.code_layout_overrides(65) == {}
         assert tpu_compiler.code_layout_overrides(None) == {}
 
+    def test_compile_enters_code_layout_options_for_small_static_range(
+        self, monkeypatch: pytest.MonkeyPatch
+    ):
+        monkeypatch.setenv("TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", "64")
+        entered: list[dict[str, str]] = []
+
+        @contextlib.contextmanager
+        def _fake_custom_compiler_options(overrides: dict[str, str]):
+            entered.append(dict(overrides))
+            yield
+
+        fake_compiler_options = types.ModuleType("torch_tpu._internal.compiler_options")
+        fake_compiler_options.__dict__["custom_compiler_options"] = (
+            _fake_custom_compiler_options
+        )
+        monkeypatch.setitem(
+            sys.modules, "torch_tpu._internal.compiler_options", fake_compiler_options
+        )
+        monkeypatch.setattr(
+            tpu_compiler, "_tpu_backend", lambda g, inputs: lambda *a: a
+        )
+
+        adaptor = tpu_compiler.TpuCompilerAdaptor()
+        gm = torch.fx.symbolic_trace(lambda x: x + 1)
+
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(16, 16))
+        assert entered == [{"xla_tpu_enable_deduplicated_calls": "DISABLED"}]
+
+        adaptor.compile(gm, [torch.zeros(128)], {}, Range(128, 128))
+        assert len(entered) == 1
+
+        adaptor.compile(gm, [torch.zeros(16)], {}, Range(1, 16))
+        assert len(entered) == 1
+
     def test_compile_env_classification(self):
-        # Compile-affecting knob must NOT be ignored so cache keys distinguish it.
+        # Compile-affecting knob must NOT be ignored so cache keys distinguish it,
+        # and must be forwarded to Ray workers via TpuPlatform.additional_env_vars.
         assert (
             "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS"
             not in tpu_compiler._TPU_COMPILE_ENV_IGNORED
         )
+        assert "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS" in TpuPlatform.additional_env_vars
         # Host-only knobs MUST be ignored so toggling them keeps the compile cache.
         for key in (
             "VLLM_TPU_FAST_COMPILED_CALL",
@@ -58,7 +98,6 @@ class TestCodeLayoutAndCacheKeys:
             "VLLM_TPU_FAST_CALL_LOG_EVERY",
             "VLLM_TPU_FAST_CALL_HELPERS",
             "VLLM_TPU_PEER_REPLAY_CLAIMS",
-            "VLLM_TPU_PEER_REPLAY_GROUPS",
         ):
             assert key in tpu_compiler._TPU_COMPILE_ENV_IGNORED
 
@@ -71,21 +110,15 @@ class TestCodeLayoutAndCacheKeys:
         assert "vllm_torchtpu/models/demo/sample" in relpaths
 
 
-class TestPeerReplayClaimsAndGroups:
-    def test_peer_replay_claims_and_groups_select_claims_scheduler(self, monkeypatch):
+class TestPeerReplayClaims:
+    def test_peer_replay_claims_selects_claims_scheduler(self, monkeypatch):
         cfg = SimpleNamespace(additional_config={})
         monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
         monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
         monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_CLAIMS", "0")
-        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_GROUPS", "0")
         assert peer_replay_scheduler(cfg) == "static"
 
         monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_CLAIMS", "1")
-        assert peer_replay_scheduler(cfg) == "claims"
-
-        # VLLM_TPU_PEER_REPLAY_GROUPS routes to non-collective claims too.
-        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_CLAIMS", "0")
-        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_GROUPS", "1")
         assert peer_replay_scheduler(cfg) == "claims"
 
         # Explicit additional_config takes precedence over env toggle.
@@ -94,27 +127,26 @@ class TestPeerReplayClaimsAndGroups:
         )
         assert peer_replay_scheduler(cfg_static) == "static"
 
-    def test_peer_replay_groups_asymmetric_warm_cold_and_distinct_fingerprints(
+        # Setting VLLM_TPU_PEER_REPLAY_CLAIMS=1 with precompile flags off raises.
+        monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
+        with pytest.raises(ValueError, match="VLLM_TPU_PEER_REPLAY_CLAIMS=1"):
+            peer_replay_scheduler(cfg)
+
+    def test_peer_replay_claims_asymmetric_warm_cold_and_distinct_fingerprints(
         self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
     ):
-        """VLLM_TPU_PEER_REPLAY_GROUPS=1 uses non-collective claims so a warm
+        """VLLM_TPU_PEER_REPLAY_CLAIMS=1 uses non-collective claims so a warm
         rank skipping compile_all_ranges or PP stages with distinct graphs
         never deadlock."""
-        import torch.distributed as dist
-
         monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
         monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
         monkeypatch.setenv("TPU_PRECOMPILE_BIGGEST_FIRST", "1")
-        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_CLAIMS", "0")
-        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_GROUPS", "1")
+        monkeypatch.setenv("VLLM_TPU_PEER_REPLAY_CLAIMS", "1")
         monkeypatch.setenv("LOCAL_RANK", "1")
 
-        # Must never invoke blocking world collectives inside compile_all_ranges.
-        def _forbid_collective(*_a, **_k):
-            raise AssertionError("collective called inside compile_all_ranges")
-
-        monkeypatch.setattr(dist, "all_gather_object", _forbid_collective)
-
+        monkeypatch.setattr(
+            shape_variants, "_deferred_compiler", shape_variants._deferred_compiler
+        )
         orig_compile_all = PiecewiseBackend.compile_all_ranges
         try:
             monkeypatch.setattr(

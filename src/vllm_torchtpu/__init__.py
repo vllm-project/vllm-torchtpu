@@ -610,8 +610,6 @@ def _patch_vllm_compile_all_ranges() -> None:
             compile_rotated(pairs, local_rank)
             return
         ranks, slot = host
-        allowed_dirs: set[str] | None = None
-        wait_s = envs.TPU_PRECOMPILE_PEER_WAIT_S
 
         # Biggest first, dealt out in a snake: local rank 0 starts on the
         # biggest range, which takes far longer than the others and so bounds
@@ -635,7 +633,7 @@ def _patch_vllm_compile_all_ranges() -> None:
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
         run_id = get_peer_replay_run_id(pairs[0][0].vllm_config if pairs else None)
-        with wait_for_peer_artifact(wait_s, allowed_dirs=allowed_dirs, run_id=run_id):
+        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S, run_id=run_id):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 

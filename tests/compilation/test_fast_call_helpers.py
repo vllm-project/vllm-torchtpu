@@ -11,8 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU tests for VLLM_TPU_FAST_CALL_HELPERS: the D98 fast compiled call also
-wraps helpers compiled through the helper-cache backend.
+"""CPU tests for fast_compiled_call dispatch, guard memoization, and helpers.
 
 The "tpu" backend cannot run on CPU, so the helper backend here is a marked,
 counting stand-in on ``aot_eager`` (same Dynamo cache entries and guards).
@@ -20,6 +19,7 @@ counting stand-in on ``aot_eager`` (same Dynamo cache entries and guards).
 
 from __future__ import annotations
 
+import gc
 import types
 from types import SimpleNamespace
 
@@ -50,19 +50,32 @@ def h_axpy(x: torch.Tensor, y: torch.Tensor, k: int) -> torch.Tensor:
     return x * k + y
 
 
+def h_kwargs(x: torch.Tensor, scale: int = 2, *, bias: int = 1) -> torch.Tensor:
+    return x * scale + bias
+
+
+def h_attr_guard(x: torch.Tensor, box: SimpleNamespace) -> torch.Tensor:
+    return x * box.k
+
+
+def h_type_guard(x: torch.Tensor, tag: object) -> torch.Tensor:
+    return x + (1 if type(tag).__name__ == "TagA" else 2)
+
+
 def _clone(fn):
     """Same body; its own code object, so its own Dynamo cache."""
     g = types.FunctionType(
         fn.__code__.replace(), fn.__globals__, fn.__name__, fn.__defaults__
     )
+    g.__kwdefaults__ = fn.__kwdefaults__
     g.__module__ = fn.__module__
     g.__qualname__ = fn.__qualname__
     return g
 
 
-def _compile(backend):
-    hook = fcc.make_hook(torch.compile, fast=True, drop_global_state=False)
-    return hook(_clone(h_axpy), backend=backend, fullgraph=True, dynamic=False)
+def _compile(backend, fn=h_axpy, *, drop_global_state: bool = False):
+    hook = fcc.make_hook(torch.compile, fast=True, drop_global_state=drop_global_state)
+    return hook(_clone(fn), backend=backend, fullgraph=True, dynamic=False)
 
 
 @pytest.fixture(autouse=True)
@@ -79,7 +92,7 @@ def _env(monkeypatch: pytest.MonkeyPatch):
 
 
 def test_helper_backend_is_not_wrapped_by_default() -> None:
-    assert not hasattr(_compile(_helper_backend), "_d98_fast_state")
+    assert not hasattr(_compile(_helper_backend), "_fast_call_state")
 
 
 def test_helper_backend_is_wrapped_and_dispatched_directly(
@@ -87,7 +100,7 @@ def test_helper_backend_is_wrapped_and_dispatched_directly(
 ) -> None:
     monkeypatch.setattr(fcc, "_HELPERS", True)
     fn = _compile(_helper_backend)
-    assert hasattr(fn, "_d98_fast_state")
+    assert hasattr(fn, "_fast_call_state")
     x, y = torch.randn(4), torch.randn(4)
     first = fn(x, y, 3)
     second = fn(x, y, 3)
@@ -100,7 +113,7 @@ def test_unmarked_callable_backend_stays_ineligible(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(fcc, "_HELPERS", True)
-    assert not hasattr(_compile(_other_backend), "_d98_fast_state")
+    assert not hasattr(_compile(_other_backend), "_fast_call_state")
 
 
 def test_helper_cache_backends_are_marked() -> None:
@@ -121,3 +134,152 @@ def test_key_is_host_only_and_default_off(monkeypatch: pytest.MonkeyPatch) -> No
     monkeypatch.delenv("VLLM_TPU_FAST_CALL_HELPERS", raising=False)
     assert envs.VLLM_TPU_FAST_CALL_HELPERS is False
     assert "VLLM_TPU_FAST_CALL_HELPERS" in tpu_compiler._TPU_COMPILE_ENV_IGNORED
+
+
+@pytest.mark.parametrize("memo_mode", ["1", "check"])
+def test_guard_memo_hit_recompile_grad_flip_and_reset(
+    monkeypatch: pytest.MonkeyPatch, memo_mode: str
+) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", memo_mode)
+    fn = _compile(_helper_backend)
+
+    x4, y4 = torch.randn(4), torch.randn(4)
+    x8, y8 = torch.randn(8), torch.randn(8)
+
+    # Warm up two shapes (each compiles once -> slow), then fast-store + memo-hit.
+    assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert torch.equal(fn(x8, y8, 3), x8 * 3 + y8)
+    assert COMPILES["n"] == 2
+
+    # First fast call populates memo; second hits memo.
+    assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert fcc.STATS["memo_store"] >= 1
+    hits_before = fcc.STATS["memo_hit"]
+    assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert fcc.STATS["memo_hit"] == hits_before + 1
+    if memo_mode == "check":
+        assert fcc.STATS["memo_check_ok"] >= 1
+
+    # Global-state flip (grad mode) voids memo and triggers slow recompile.
+    slow_before = fcc.STATS["slow"]
+    with torch.no_grad():
+        assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert fcc.STATS["slow"] > slow_before
+
+    # Recompile for a new shape invalidates the old memo.
+    x12, y12 = torch.randn(12), torch.randn(12)
+    assert torch.equal(fn(x12, y12, 4), x12 * 4 + y12)
+    assert fn._fast_call_state["memo"] == {}
+
+    # torch._dynamo.reset() drops entries so next call goes slow and recompiles.
+    compiles_before = COMPILES["n"]
+    torch._dynamo.reset()
+    assert torch.equal(fn(x4, y4, 2), x4 * 2 + y4)
+    assert COMPILES["n"] == compiles_before + 1
+
+
+def test_guard_memo_check_mode_detects_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", "check")
+    fn = _compile(_helper_backend)
+
+    x4, y4 = torch.randn(4), torch.randn(4)
+    x8, y8 = torch.randn(8), torch.randn(8)
+    fn(x4, y4, 2)
+    fn(x8, y8, 3)
+    # Populate memo for (x4, y4, 2).
+    fn(x4, y4, 2)
+    st = fn._fast_call_state
+    assert len(st["memo"]) == 1
+
+    # Deliberately point the memoized key at the other entry's direct fn.
+    key = next(iter(st["memo"]))
+    stored_gm, stored_direct = st["memo"][key]
+    other = next(
+        (gm, direct)
+        for gm, direct, _safe in st["entries"]
+        if direct is not stored_direct
+    )
+    st["memo"][key] = other
+
+    out = fn(x4, y4, 2)
+    assert torch.equal(out, x4 * 2 + y4)
+    assert fcc.STATS["memo_mismatch"] == 1
+
+
+def test_guard_memo_marks_attribute_guard_unsafe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", "1")
+    fn = _compile(_helper_backend, h_attr_guard)
+
+    box = SimpleNamespace(k=2)
+    x = torch.randn(4)
+    assert torch.equal(fn(x, box), x * 2)
+    assert torch.equal(fn(x, box), x * 2)
+    assert fcc.STATS["memo_unsafe"] >= 1
+    assert fn._fast_call_state["memo"] == {}
+
+    box.k = 5
+    assert torch.equal(fn(x, box), x * 5)
+
+
+def test_kwargs_and_defaults_dispatch_fast(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    fn = _compile(_helper_backend, h_kwargs)
+    x = torch.randn(4)
+
+    assert torch.equal(fn(x), x * 2 + 1)
+    assert torch.equal(fn(x), x * 2 + 1)
+    assert fcc.STATS["fast"] == 1
+
+    assert torch.equal(fn(x, scale=3, bias=4), x * 3 + 4)
+    fast_before = fcc.STATS["fast"]
+    assert torch.equal(fn(x, scale=3, bias=4), x * 3 + 4)
+    assert fcc.STATS["fast"] == fast_before + 1
+
+
+def test_drop_global_state_reuses_entry_across_grad_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    fn = _compile(_helper_backend, drop_global_state=True)
+    x, y = torch.randn(4), torch.randn(4)
+
+    assert torch.equal(fn(x, y, 2), x * 2 + y)
+    assert COMPILES["n"] == 1
+    with torch.no_grad():
+        assert torch.equal(fn(x, y, 2), x * 2 + y)
+    assert COMPILES["n"] == 1
+    assert fcc.STATS["fast"] == 1
+
+
+def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", "1")
+    fn = _compile(_helper_backend, h_type_guard)
+    x = torch.randn(4)
+
+    # Compile an entry holding a guard on a short-lived local class, then drop it.
+    def _compile_ephemeral() -> None:
+        class TagA:
+            pass
+
+        assert torch.equal(fn(x, TagA()), x + 1)
+
+    _compile_ephemeral()
+    gc.collect()
+
+    class TagB:
+        pass
+
+    tag_b = TagB()
+    assert torch.equal(fn(x, tag_b), x + 2)
+    assert fn._fast_call_state["disabled"] == ""
+    fast_before = fcc.STATS["fast"]
+    assert torch.equal(fn(x, tag_b), x + 2)
+    assert fcc.STATS["fast"] == fast_before + 1

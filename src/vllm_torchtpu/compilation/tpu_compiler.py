@@ -300,7 +300,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_FAST_CALL_LOG_EVERY",
     "VLLM_TPU_FAST_CALL_HELPERS",
     "VLLM_TPU_PEER_REPLAY_CLAIMS",
-    "VLLM_TPU_PEER_REPLAY_GROUPS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -406,9 +405,9 @@ def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
 
 
 # Sources and settings that model directories add to the compile cache key
-# (`register_compile_cache_key`) beyond the discovered `kernels/`, `ops/` and
-# `adapter/` dirs: other files their graphs depend on, and their own settings, which are
-# not in envs.py.
+# (`register_compile_cache_key`) beyond the discovered `kernels/`, `ops/`,
+# `adapter/`, and `sample/` dirs: other files their graphs depend on, and their
+# own settings, which are not in envs.py.
 _MODEL_CACHE_KEY_PATHS: dict[str, tuple[str, ...]] = {}
 # Per-owner callables that derive, from the VllmConfig, the model settings that
 # can change a compiled graph; their results land under `model:<owner>` in the
@@ -523,8 +522,9 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     pieces (splitting_ops in tpu_platform.py) and are re-lowered from source
     per process / per reload, so their bytes no longer affect the cached
     executables and are dropped from the cache key. Everything else in
-    _RUNTIME_CACHE_KEY_PATHS and in the discovered `models/**/kernels/` and
-    `models/**/ops/` directories (_model_cache_key_relpaths) stays hashed.
+    _RUNTIME_CACHE_KEY_PATHS and in the discovered
+    `models/**/{kernels,ops,adapter,sample}/` directories
+    (_model_cache_key_relpaths) stays hashed.
     """
     from vllm_torchtpu.compilation import kernel_reload
 

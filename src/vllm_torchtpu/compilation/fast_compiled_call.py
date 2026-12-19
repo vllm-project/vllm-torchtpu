@@ -75,7 +75,7 @@ logger = init_logger(__name__)
 ELIGIBLE_BACKENDS: tuple[Any, ...] = ("tpu",)
 # Set on a backend that compiles like "tpu" (helper_cache.backend); such
 # backends are eligible too with VLLM_TPU_FAST_CALL_HELPERS.
-HELPER_BACKEND_ATTR = "_d98_helper_backend"
+HELPER_BACKEND_ATTR = "_fast_call_helper_backend"
 # Only functions defined in these packages are wrapped.
 MODULE_PREFIXES: tuple[str, ...] = ("vllm_torchtpu",)
 
@@ -370,6 +370,11 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
                 if entry.backend is not backend:
                     continue
                 ecode = entry.code
+                if ecode is None:
+                    # Dynamo invalidated this entry (an object one of its
+                    # guards holds by id died): it keeps its place in the list,
+                    # with no code, and is never run again.
+                    continue
                 if (
                     ecode.co_freevars != freevars
                     or ecode.co_argcount != nargs
@@ -380,7 +385,9 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
                 ):
                     st["disabled"] = "transformed code signature differs"
                     logger.info(
-                        "D98 fast call: %s disabled (%s)", st["name"], st["disabled"]
+                        "fast_compiled_call: %s disabled (%s)",
+                        st["name"],
+                        st["disabled"],
                     )
                     return
                 direct = types.FunctionType(
@@ -405,7 +412,7 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         except Exception:  # noqa: BLE001 - fall back to the normal call for good
             _clear()
             st["disabled"] = "refresh error"
-            logger.warning("D98 fast call: %s disabled", st["name"], exc_info=True)
+            logger.warning("fast_compiled_call: %s disabled", st["name"], exc_info=True)
 
     def _memo_reset() -> None:
         st["memo"] = {}
@@ -435,14 +442,20 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         if key is None:
             STATS["memo_nokey"] += 1
             return None
-        hit = st["memo"].get(key)
-        if hit is None:
+        hit_pair = st["memo"].get(key)
+        if hit_pair is None:
+            return None
+        hit_gm, hit = hit_pair
+        if hit_gm.cache_entry is None:
+            st["memo"].pop(key, None)
             return None
         if _MEMO_MODE == "check":
             f_locals = _f_locals(args, kwargs)
             sel = None
             ok = False
             for gm, direct, _safe in st["entries"]:
+                if gm.cache_entry is None:
+                    continue
                 accepted = gm.check(f_locals)
                 if accepted and sel is None:
                     sel = direct
@@ -455,8 +468,8 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
                 if _MISMATCH_LOGGED < _MISMATCH_LOG_LIMIT:
                     _MISMATCH_LOGGED += 1
                     logger.warning(
-                        "D98 guard memo check: memoized entry of %s fails its "
-                        "guards (guard-selected: %s)",
+                        "fast_compiled_call guard memo check: memoized entry of %s "
+                        "fails its guards (guard-selected: %s)",
                         st["name"],
                         "none" if sel is None else "another entry",
                     )
@@ -466,7 +479,9 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         STATS["memo_hit"] += 1
         return hit
 
-    def _memo_store(args: tuple, kwargs: dict, direct: Any, safe: bool) -> None:
+    def _memo_store(
+        args: tuple, kwargs: dict, gm: Any, direct: Any, safe: bool
+    ) -> None:
         if not safe:
             STATS["memo_unsafe"] += 1
             return
@@ -478,7 +493,7 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
             STATS["memo_nokey"] += 1
             return
         if key not in memo:
-            memo[key] = direct
+            memo[key] = (gm, direct)
             STATS["memo_store"] += 1
 
     def _fast(direct: Any, args: tuple, kwargs: dict) -> Any:
@@ -486,7 +501,7 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         st["fast"] += 1
         if not st["logged"]:
             st["logged"] = True
-            logger.info("D98 fast call: first direct dispatch of %s", st["name"])
+            logger.info("fast_compiled_call: first direct dispatch of %s", st["name"])
         return direct(*args, **kwargs)
 
     def _select(args: tuple, kwargs: dict) -> tuple[Any, dict | None]:
@@ -512,10 +527,12 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         if f_locals is None:
             return None, None
         for idx, (gm, direct, safe) in enumerate(entries):
+            if gm.cache_entry is None:
+                continue
             if gm.check(f_locals):
                 if memo_ok:
                     _memo_valid()
-                    _memo_store(args, kwargs, direct, safe)
+                    _memo_store(args, kwargs, gm, direct, safe)
                 if idx:
                     # Copy-on-write MRU update (no in-place mutation of a list
                     # another call may be iterating).
@@ -524,7 +541,7 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         return None, f_locals
 
     @functools.wraps(fn)
-    def d98_fast_compiled(*args: Any, **kwargs: Any) -> Any:
+    def fast_compiled_wrapper(*args: Any, **kwargs: Any) -> Any:
         if st["disabled"]:
             STATS["slow"] += 1
             st["slow"] += 1
@@ -536,7 +553,7 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
         except Exception:  # noqa: BLE001 - never fail a call the normal path runs
             _clear()
             st["disabled"] = "select error"
-            logger.warning("D98 fast call: %s disabled", st["name"], exc_info=True)
+            logger.warning("fast_compiled_call: %s disabled", st["name"], exc_info=True)
             direct, f_locals = None, None
         if direct is not None:
             return _fast(direct, args, kwargs)
@@ -547,20 +564,20 @@ def _wrap(compiled: Any, fn: types.FunctionType) -> Any:
             _refresh(f_locals)
         return out
 
-    d98_fast_compiled._d98_fast_state = st  # type: ignore[attr-defined]
+    fast_compiled_wrapper._fast_call_state = st  # type: ignore[attr-defined]
     # Inside a traced region Dynamo inlines the original function, as it does
     # for the compile_wrapper this replaces.
-    d98_fast_compiled._torchdynamo_inline = getattr(  # type: ignore[attr-defined]
+    fast_compiled_wrapper._torchdynamo_inline = getattr(  # type: ignore[attr-defined]
         compiled, "_torchdynamo_inline", fn
     )
-    d98_fast_compiled._torchdynamo_orig_callable = getattr(  # type: ignore[attr-defined]
+    fast_compiled_wrapper._torchdynamo_orig_callable = getattr(  # type: ignore[attr-defined]
         compiled, "_torchdynamo_orig_callable", fn
     )
-    d98_fast_compiled._torchdynamo_wrapper_id = id(d98_fast_compiled)  # type: ignore[attr-defined]
-    d98_fast_compiled._isolate_recompiles_id = region  # type: ignore[attr-defined]
-    d98_fast_compiled._d98_compiled = compiled  # type: ignore[attr-defined]
+    fast_compiled_wrapper._torchdynamo_wrapper_id = id(fast_compiled_wrapper)  # type: ignore[attr-defined]
+    fast_compiled_wrapper._isolate_recompiles_id = region  # type: ignore[attr-defined]
+    fast_compiled_wrapper._fast_call_compiled = compiled  # type: ignore[attr-defined]
     _WRAPPED.append(st)
-    return d98_fast_compiled
+    return fast_compiled_wrapper
 
 
 def _drop_global_state(entries: Any) -> list[bool]:
@@ -588,13 +605,13 @@ def make_hook(base: Any, fast: bool, drop_global_state: bool) -> Any:
     """A ``torch.compile`` replacement around ``base`` (idempotent result)."""
 
     @functools.wraps(base)
-    def d98_compile(model: Any = None, *args: Any, **kwargs: Any) -> Any:
+    def fast_call_compile(model: Any = None, *args: Any, **kwargs: Any) -> Any:
         if args:
             return base(model, *args, **kwargs)
         if model is None:
 
             def deco(m: Any) -> Any:
-                return d98_compile(m, **kwargs)
+                return fast_call_compile(m, **kwargs)
 
             return deco
         if not _eligible(model, kwargs):
@@ -605,12 +622,12 @@ def make_hook(base: Any, fast: bool, drop_global_state: bool) -> Any:
             # so the backend still gets no options.
             ckw["options"] = {"guard_filter_fn": _drop_global_state}
         out = base(model, **ckw)
-        if fast and callable(out) and not hasattr(out, "_d98_fast_state"):
+        if fast and callable(out) and not hasattr(out, "_fast_call_state"):
             return _wrap(out, model)
         return out
 
-    d98_compile._d98_hook = True  # type: ignore[attr-defined]
-    return d98_compile
+    fast_call_compile._fast_call_hook = True  # type: ignore[attr-defined]
+    return fast_call_compile
 
 
 def install(
@@ -629,7 +646,7 @@ def install(
     if helpers and not _HELPERS:
         _HELPERS = True
         logger.info(
-            "D98 fast compiled call: helper_compile helpers are eligible too "
+            "fast_compiled_call: helper_compile helpers are eligible too "
             "(VLLM_TPU_FAST_CALL_HELPERS)"
         )
     changed = False
@@ -638,7 +655,7 @@ def install(
     # metadata, and spec-decode modules are decorated directly with
     # @torch.compile(backend="tpu", ...) at import time before patch_registry
     # stages run, and Dynamo provides no per-module dispatch extension point.
-    if not getattr(torch.compile, "_d98_hook", False):
+    if not getattr(torch.compile, "_fast_call_hook", False):
         torch.compile = make_hook(torch.compile, fast, drop_global_state)
         changed = True
     # torch_tpu captures torch.compile at import and re-installs its own
@@ -649,14 +666,14 @@ def install(
     if (
         loader is not None
         and base is not None
-        and not getattr(base, "_d98_hook", False)
+        and not getattr(base, "_fast_call_hook", False)
     ):
         # pyrefly: ignore[missing-attribute]
         loader._torch_compile = make_hook(base, fast, drop_global_state)
         changed = True
     if changed or not _INSTALLED:
         logger.info(
-            "D98 fast compiled call installed: fast=%s memo=%s drop_global_state=%s "
+            "fast_compiled_call installed: fast=%s memo=%s drop_global_state=%s "
             "log_every=%d torch_tpu_loader=%s",
             fast,
             _MEMO_MODE or "off",
@@ -693,7 +710,8 @@ def engagement_line() -> str:
         if st["disabled"] and st["slow"]
     )
     line = (
-        f"D98FAST rank={_RANK} steps={_STEPS} fast={s['fast']} slow={s['slow']} "
+        f"FAST_COMPILED_CALL rank={_RANK} steps={_STEPS} fast={s['fast']} "
+        f"slow={s['slow']} "
         f"fast_share={(s['fast'] / tot) if tot else 0.0:.4f} "
         f"memo={_MEMO_MODE or 'off'} memo_hit={s['memo_hit']} "
         f"memo_store={s['memo_store']} memo_check_ok={s['memo_check_ok']} "

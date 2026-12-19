@@ -117,11 +117,12 @@ def peer_replay_scheduler(vllm_config: Any) -> str:
     extra = _additional_config(vllm_config)
     scheduler = None if extra is None else extra.get(PEER_REPLAY_SCHEDULER_KEY)
     if scheduler is None:
-        if (
-            (envs.VLLM_TPU_PEER_REPLAY_CLAIMS or envs.VLLM_TPU_PEER_REPLAY_GROUPS)
-            and envs.TPU_PARALLEL_PRECOMPILE
-            and envs.TPU_PRECOMPILE_PEER_REPLAY
-        ):
+        if envs.VLLM_TPU_PEER_REPLAY_CLAIMS:
+            if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+                raise ValueError(
+                    "VLLM_TPU_PEER_REPLAY_CLAIMS=1 requires "
+                    "TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
+                )
             return "claims"
         return "static"
     if scheduler not in ("static", "claims"):

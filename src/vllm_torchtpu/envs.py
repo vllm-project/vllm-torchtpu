@@ -1425,21 +1425,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # The fast-call options also cover helper_compile helpers (their
     # helper-cache backend compiles like "tpu").
     "VLLM_TPU_FAST_CALL_HELPERS": env_bool("VLLM_TPU_FAST_CALL_HELPERS", default=False),
-    # Disable XLA deduplicated call outlining for static token buckets with
-    # size <= limit (0 disables).
+    # Disable XLA deduplicated call outlining for padded compile_sizes static
+    # token buckets with size <= limit (0 disables; opt-in override tuned per
+    # workload/chip by comparing small-bucket decode step latency).
     "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
         "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
     ),
     # Enable dynamic claim-based peer replay scheduling during parallel
-    # precompile.
+    # precompile (requires TPU_PARALLEL_PRECOMPILE=1 and
+    # TPU_PRECOMPILE_PEER_REPLAY=1).
     "VLLM_TPU_PEER_REPLAY_CLAIMS": env_bool(
         "VLLM_TPU_PEER_REPLAY_CLAIMS", default=False
-    ),
-    # Compatibility alias for VLLM_TPU_PEER_REPLAY_CLAIMS: groups same-host
-    # peers by graph fingerprint via non-collective claim files (safe with
-    # asymmetric warm/cold ranks and uneven PP stages).
-    "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
-        "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
     ),
 }
 
