@@ -205,6 +205,7 @@ from vllm_torchtpu.runner import l4_samp2 as _l4_samp2
 from vllm_torchtpu.runner import l4_vpshost as _l4_vpshost
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
+from vllm_torchtpu.runner import seedfix as _seedfix
 from vllm_torchtpu.runner import utils as runner_utils
 from vllm_torchtpu.runner import vfy_one as _vfy_one
 from vllm_torchtpu.runner.kernel_block_table import install_kernel_block_tables
@@ -2155,6 +2156,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _init_vps_state(self) -> None:
         self._vps_head: vps_wiring.VpsHead | None = None
+        self._seed_plan: _seedfix.SeedPlan | None = None
         self._vps_fb_path = vps_wiring.fallback_path()
         self._vps_fb_max = vps_wiring.fallback_max()
         self._vps_cand_draws = vps_wiring.cand_draws()
@@ -5811,6 +5813,7 @@ class TPUModelRunner(GPUModelRunner):
                         if (
                             spec_decode_metadata is not None
                             and self.input_batch.max_num_logprobs is None
+                            and not (_seedfix.enabled() and self.input_batch.generators)
                         ):
                             # A model may compute its verify logits itself
                             # (e.g. vocab-shard local for its own sampler);
@@ -6504,6 +6507,8 @@ class TPUModelRunner(GPUModelRunner):
             self._sampler_topk_candidates(cur_start_idx, cur_end_idx, grammar_output),
         )
         u = torch.rand_like(logits, dtype=torch.float32, generator=sampling_generator)
+        if _seedfix.enabled() and self._seed_plan is not None:
+            _seedfix.overlay_rows(self, self._seed_plan, u, cur_start_idx, cur_end_idx)
         token_ids = self.sample_from_logits_func(
             logits,
             temperatures,
@@ -6687,24 +6692,35 @@ class TPUModelRunner(GPUModelRunner):
         may return (tokens, read_offsets).
         """
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
-        owned = model_hooks(self).sample_verify_chunk(
-            self,
-            VerifyChunk(
-                mamba_indices=mamba_indices,
-                num_reqs=chunk_num_reqs,
-                draft_chunk=draft_chunk,
-                logits=logits,
-                md=md,
-                grammar_output=grammar_output,
-                scheduler_output=scheduler_output,
-                cur_start_idx=cur_start_idx,
-                cur_end_idx=cur_end_idx,
-                all_greedy=all_greedy,
-                sampling_generator=sampling_generator,
-                top_tokens=top_tokens,
-                min_toks=min_toks,
-                processors=processors,
-            ),
+        # Skip model-hook sampling when this chunk has seeded requests so the
+        # runner's _seedfix overlay is applied rather than bypassed.
+        has_seeded_chunk = (
+            _seedfix.enabled()
+            and self._seed_plan is not None
+            and bool(self._seed_plan.in_chunk(cur_start_idx, cur_end_idx))
+        )
+        owned = (
+            None
+            if has_seeded_chunk
+            else model_hooks(self).sample_verify_chunk(
+                self,
+                VerifyChunk(
+                    mamba_indices=mamba_indices,
+                    num_reqs=chunk_num_reqs,
+                    draft_chunk=draft_chunk,
+                    logits=logits,
+                    md=md,
+                    grammar_output=grammar_output,
+                    scheduler_output=scheduler_output,
+                    cur_start_idx=cur_start_idx,
+                    cur_end_idx=cur_end_idx,
+                    all_greedy=all_greedy,
+                    sampling_generator=sampling_generator,
+                    top_tokens=top_tokens,
+                    min_toks=min_toks,
+                    processors=processors,
+                ),
+            )
         )
         if owned is not None:
             return owned
@@ -6840,6 +6856,16 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
+        if _seedfix.enabled() and self._seed_plan is not None:
+            _seedfix.overlay_targets(
+                self,
+                self._seed_plan,
+                accept_u,
+                recover_u,
+                cur_start_idx,
+                cur_end_idx,
+                md,
+            )
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -6944,6 +6970,24 @@ class TPUModelRunner(GPUModelRunner):
                 device=local_logits.device,
                 generator=sampling_generator,
             )
+            if _seedfix.enabled() and self._seed_plan is not None:
+                _seedfix.overlay_verify(
+                    self,
+                    self._seed_plan,
+                    bonus_u,
+                    accept_u,
+                    recover_u,
+                    cur_start_idx,
+                    cur_end_idx,
+                    md,
+                    self._vps_cand_draws,
+                )
+                self._seed_plan.chunk = (
+                    cur_start_idx,
+                    cur_end_idx,
+                    md,
+                    local_logits.dtype,
+                )
         args = (
             md.bonus_logits_indices,
             md.target_logits_indices,
@@ -7113,6 +7157,8 @@ class TPUModelRunner(GPUModelRunner):
                 device=local_logits.device,
                 generator=sampling_generator,
             )
+            if _seedfix.enabled() and self._seed_plan is not None:
+                _seedfix.overlay_fb(self, self._seed_plan, fb_u, fallback_rows)
         if envs.VLLM_TPU_L4_SAMP_SNAP:
             n_active = self._samp_snap.num_active(self, num_active)
         else:
@@ -7250,12 +7296,15 @@ class TPUModelRunner(GPUModelRunner):
         assert vh is not None
         if not (self._vps_cand_draws and fallback_rows > 0):
             return None
-        return torch.rand(
+        fb_u = torch.rand(
             (fallback_rows, vh.full_vocab),
             dtype=torch.float32,
             device=device,
             generator=sampling_generator,
         )
+        if _seedfix.enabled() and self._seed_plan is not None:
+            _seedfix.overlay_fb(self, self._seed_plan, fb_u, fallback_rows)
+        return fb_u
 
     def _vfy_chain(
         self,
@@ -7521,6 +7570,19 @@ class TPUModelRunner(GPUModelRunner):
                 device=device,
                 generator=sampling_generator,
             )
+            if _seedfix.enabled() and self._seed_plan is not None:
+                _seedfix.overlay_verify(
+                    self,
+                    self._seed_plan,
+                    bonus_u,
+                    accept_u,
+                    recover_u,
+                    cur_start_idx,
+                    cur_end_idx,
+                    md,
+                    self._vps_cand_draws,
+                )
+                self._seed_plan.chunk = (cur_start_idx, cur_end_idx, md, dtype)
         args = (
             md.bonus_logits_indices,
             md.target_logits_indices,
@@ -7651,6 +7713,14 @@ class TPUModelRunner(GPUModelRunner):
 
         # Used to keep rand draws consistent across TP ranks.
         sampling_generator = self._get_sampling_generator()
+        # Seeded sampling overlay (runner/seedfix.py): requests with their own
+        # seed overwrite their slices of the shared draws with their own
+        # generator's pieces (drawn here, one fixed set per request and step).
+        self._seed_plan = (
+            _seedfix.build_plan(self, scheduler_output)
+            if _seedfix.enabled() and self.input_batch.generators
+            else None
+        )
 
         # Hand the per-chunk draft inputs to the drafter.
         if self._is_async_drafter:
@@ -8012,7 +8082,9 @@ class TPUModelRunner(GPUModelRunner):
         # Rewind the generator state as if the token was not sampled.
         for i in discard_sampled_tokens_req_indices:
             generator = self.input_batch.generators.get(i)
-            if generator is not None:
+            # Seeded sampling: with the flag on a partial row drew nothing
+            # (seedfix.build_plan), so there is nothing to rewind.
+            if generator is not None and not _seedfix.enabled():
                 # This relies on cuda-specific torch-internal impl details
                 generator.set_offset(generator.get_offset() - 4)
 
@@ -9834,6 +9906,8 @@ class TPUModelRunner(GPUModelRunner):
                     (num_reqs, 1), dtype=self._hidden_states_dtype
                 ).to(self.device)
                 dummy_u = torch.rand_like(dummy_logits, dtype=torch.float32)
+                # Seeded sampling: warm up the seeded-row overlay of `u`.
+                _seedfix.warm_rows(self, num_reqs, dummy_logits.shape[-1])
                 dummy_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
                 )
@@ -10247,6 +10321,11 @@ class TPUModelRunner(GPUModelRunner):
         # in identical order.
         if not vps_on:
             pairs = _rotate_precompile_sweep(pairs, "rejection_sampler")
+        seed_fb_rows = (
+            vps_wiring.fallback_variants(self._vps_fb_max)
+            if vps_on and _seedfix.enabled() and self._vps_cand_draws
+            else ()
+        )
         with self._precompile_timed("rejection_sampler"):
             # padded_logits_length-shaped inputs, rebuilt when the length
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
@@ -10271,6 +10350,9 @@ class TPUModelRunner(GPUModelRunner):
                     segment_ids,
                     group_indices,
                 ) = token_inputs
+                # Seeded sampling: warm up the overlay's eager programs at
+                # this bucket (no-op with VLLM_TPU_SEEDED_SAMPLING off).
+                _seedfix.warm_bucket(self, num_tokens, num_reqs, seed_fb_rows)
                 # padded_num_reqs-shaped inputs.
                 draft_lengths = torch.zeros(num_reqs, dtype=torch.int32).to(self.device)
                 bonus_logits_indices = torch.zeros(num_reqs, dtype=torch.int32).to(
@@ -10367,6 +10449,7 @@ class TPUModelRunner(GPUModelRunner):
                 else ()
             )
             for num_tokens, num_reqs in full_draft:
+                _seedfix.warm_bucket(self, num_tokens, num_reqs, seed_fb_rows)
                 self._precompile_vps_verify(
                     torch.zeros(
                         (num_tokens, self.vocab_size),
@@ -12931,6 +13014,7 @@ class TPUModelRunner(GPUModelRunner):
         return (
             self._distributed_sampling_owner is not None
             and distributed_sampling.step_eligible(self.input_batch, self.requests)
+            and not (_seedfix.enabled() and bool(self.input_batch.generators))
             and not _step_has_min_tokens_or_rep_pen(self)
             and not (
                 self._thinking_budget
