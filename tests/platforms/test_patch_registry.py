@@ -249,6 +249,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
+        "patch_engine_core_cpu_pin",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
