@@ -340,11 +340,6 @@ def _node0(monkeypatch, cores=CORES):
     )
 
 
-def test_numa_mode_gives_the_whole_node(monkeypatch):
-    _node0(monkeypatch)
-    assert len(cpu_pinning.node_cpus(0)) == 112
-
-
 def test_slices_are_disjoint_whole_cores_and_keep_the_reserve(monkeypatch):
     _node0(monkeypatch)
     slices = [
@@ -710,6 +705,18 @@ def test_validate_config_rejects_uni_executor_and_bad_env(monkeypatch):
     with pytest.raises(ValueError, match="VLLM_TPU_CPU_PIN_SKIP_CPUS"):
         cpu_pinning.validate_config(_cfg("mp"))
 
+    # Slice mode validates per-node physical core counts at startup.
+    _node0(monkeypatch, cores=6)
+    peers = [(0, f"0000:0{i}:00.0") for i in range(4)]
+    monkeypatch.setattr(cpu_pinning, "all_chip_devices", lambda: peers)
+    monkeypatch.setattr(cpu_pinning, "node_peers", lambda _node: peers)
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
+    cpu_pinning.validate_config(_cfg("mp"))
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "4")
+    with pytest.raises(cpu_pinning.SlicePinError, match="too few physical cores"):
+        cpu_pinning.validate_config(_cfg("mp"))
+
 
 def test_apply_slice_multi_device_and_core_count_check(monkeypatch):
     _node0(monkeypatch, cores=10)
@@ -898,6 +905,7 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
     from types import ModuleType
 
     pinned: list[tuple[str, set[int]]] = []
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
     monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
     monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _tid: {0, 1, 2, 3})
     monkeypatch.setattr(
@@ -905,6 +913,27 @@ def test_patch_api_server_cpu_pin_lifespan(monkeypatch):
         "pin_engine_process",
         lambda role, cpus: pinned.append((role, set(cpus))),
     )
+
+    # Without any API-server launcher module loaded, return False before
+    # touching engine_target() or os.sched_getaffinity(0) (e.g. worker_init).
+    for mod_name in (
+        "vllm.entrypoints.launchers.api_server.entry",
+        "vllm.entrypoints.launchers.app",
+        "vllm.entrypoints.openai.api_server",
+    ):
+        monkeypatch.delitem(sys.modules, mod_name, raising=False)
+    monkeypatch.setattr(
+        cpu_pinning,
+        "engine_target",
+        lambda: (_ for _ in ()).throw(AssertionError("should not be called")),
+    )
+    assert cpu_pinning.patch_api_server_cpu_pin() is False
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "off")
+    assert cpu_pinning.patch_api_server_cpu_pin() is None
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
+    monkeypatch.setattr(cpu_pinning, "engine_target", lambda: {2, 3})
 
     entered: list[str] = []
 

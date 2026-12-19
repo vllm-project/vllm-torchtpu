@@ -68,9 +68,10 @@ fight; setting the key to false also turns it off.
 import contextlib
 import glob
 import os
+import sys
 import threading
 import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.tpu_vfio import (
@@ -587,33 +588,51 @@ def enabled(vllm_config: "VllmConfig") -> bool:
     return value
 
 
+def _engine_node() -> int | None | Literal["off"]:
+    """Parse and validate ``VLLM_TPU_CPU_PIN_ENGINE`` against ``VLLM_TPU_CPU_PIN``.
+
+    Returns ``"off"`` when disabled, ``None`` for ``"reserved"`` (all TPU
+    nodes), or the target NUMA node for ``"reserved:<node>"``.
+    """
+    from vllm_torchtpu import envs
+
+    value = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
+    if value in ("", "off"):
+        return "off"
+    if envs.VLLM_TPU_CPU_PIN != "slice":
+        raise SlicePinError(
+            f"VLLM_TPU_CPU_PIN_ENGINE={value!r} needs VLLM_TPU_CPU_PIN=slice "
+            f"(got {envs.VLLM_TPU_CPU_PIN!r})"
+        )
+    if value == "reserved":
+        return None
+    if value.startswith("reserved:") and value[len("reserved:") :].isdigit():
+        return int(value[len("reserved:") :])
+    raise SlicePinError(
+        f"VLLM_TPU_CPU_PIN_ENGINE={value!r}: expected off, reserved or reserved:<node>"
+    )
+
+
 def validate_config(vllm_config: "VllmConfig") -> None:
     """Validate CPU pinning env knobs and executor compatibility at startup."""
     from vllm_torchtpu import envs
 
     enabled(vllm_config)
     pin_mode = envs.VLLM_TPU_CPU_PIN
-    _ = envs.VLLM_TPU_CPU_PIN_RESERVE
+    reserve = envs.VLLM_TPU_CPU_PIN_RESERVE
     _ = envs.VLLM_TPU_CPU_PIN_MIGRATE
     _ = envs.VLLM_TPU_CPU_IRQ_DUMP_S
     _ = envs.VLLM_TPU_CPU_PROBE_S
-    skip_cpus()
-    engine = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
-    if engine not in ("", "off"):
-        if pin_mode != "slice":
-            raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r} needs VLLM_TPU_CPU_PIN=slice "
-                f"(got {pin_mode!r})"
-            )
-        if engine != "reserved" and not (
-            engine.startswith("reserved:") and engine[len("reserved:") :].isdigit()
-        ):
-            raise SlicePinError(
-                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r}: expected off, reserved or "
-                "reserved:<node>"
-            )
+    skipped = skip_cpus()
+    if pin_mode == "slice":
+        nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
+        for node in nodes:
+            slots = max(1, len(node_peers(node)))
+            slice_cores(node, slots, reserve, skip=skipped)
+    if _engine_node() != "off":
         backend = vllm_config.parallel_config.distributed_executor_backend
         if backend == "uni":
+            engine = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
             raise SlicePinError(
                 f"VLLM_TPU_CPU_PIN_ENGINE={engine!r} is unsupported with the "
                 "'uni' executor because the worker runs inside EngineCore"
@@ -687,8 +706,12 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) ->
 
 
 def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
-    """Pin this worker's threads to its chip's node (or a core slice/step core);
-    warns and skips when it cannot."""
+    """Pin this worker's threads to its chip's node (or a core slice/step core).
+
+    Warns and skips when chip topology or CPU affinity is unavailable; raises
+    ``ValueError`` or ``SlicePinError`` on invalid config or insufficient cores
+    in ``slice`` mode.
+    """
     from vllm_torchtpu import envs
 
     global _INITIAL_CPUS
@@ -869,23 +892,9 @@ def engine_target() -> set[int] | None:
     """The reserved CPU set for ``VLLM_TPU_CPU_PIN_ENGINE``, or None when off."""
     from vllm_torchtpu import envs
 
-    value = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
-    if value in ("", "off"):
+    want = _engine_node()
+    if want == "off":
         return None
-    if envs.VLLM_TPU_CPU_PIN != "slice":
-        raise SlicePinError(
-            f"VLLM_TPU_CPU_PIN_ENGINE={value!r} needs VLLM_TPU_CPU_PIN=slice "
-            f"(got {envs.VLLM_TPU_CPU_PIN!r})"
-        )
-    if value == "reserved":
-        want: int | None = None
-    elif value.startswith("reserved:") and value[len("reserved:") :].isdigit():
-        want = int(value[len("reserved:") :])
-    else:
-        raise SlicePinError(
-            f"VLLM_TPU_CPU_PIN_ENGINE={value!r}: expected off, reserved or "
-            "reserved:<node>"
-        )
     nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
     if want is not None and want not in nodes:
         raise SlicePinError(
@@ -967,6 +976,17 @@ def patch_engine_core_cpu_pin() -> None:
 
 def patch_api_server_cpu_pin() -> bool | None:
     """Pin each API-server process at FastAPI lifespan startup."""
+    from vllm_torchtpu import envs
+
+    if (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip() in ("", "off"):
+        return None
+    from vllm_torchtpu.platforms.build_app_patch import (
+        _BUILD_APP_MODULES,
+        wrap_build_app,
+    )
+
+    if not any(name in sys.modules for name in _BUILD_APP_MODULES):
+        return False
     target = engine_target()
     if target is None:
         return None
@@ -974,7 +994,6 @@ def patch_api_server_cpu_pin() -> bool | None:
         raise SlicePinError(
             f"api_server target {sorted(target)} is not inside the allowed CPUs"
         )
-    from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 
     def _with_pin(build_app: Any) -> Any:
         def wrapped(*args: Any, **kwargs: Any) -> Any:
