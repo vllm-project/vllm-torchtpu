@@ -67,8 +67,75 @@ def test_profile_serves_the_reference_values(point):
 
 @pytest.mark.parametrize("point", sorted(SERVED_ENV, key=lambda c: int(c[1:])))
 def test_shared_features_are_served(point):
+    """A profile asks for exactly the mapped shared features, at the served
+    values, plus the always-on ones; nothing else."""
     cfg = NS(additional_config={"model_plan": {"profile": f"agentx-{point}"}})
-    asked = plan.shared_features(cfg)
     env = SERVED_ENV[point]
-    for shared, name in plan.SHARED_FEATURES.items():
-        assert asked[shared] == reference_value(name, env, point), (point, shared)
+    want = {
+        shared: reference_value(name, env, point)
+        for shared, name in plan.SHARED_FEATURES.items()
+    }
+    assert plan.shared_features(cfg) == {**want, **plan.ALWAYS_SHARED_FEATURES}
+
+
+# Features the agentx points set that nothing reads yet: each waits for its
+# SharedFeatures field (whose PR adds the `plan.SHARED_FEATURES` entry) or,
+# for the in-step substitution, the adapter hook it needs. Until then they
+# change nothing.
+AWAITING_READER = frozenset(
+    {
+        "VLLM_TPU_DIRECT_DISPATCH",
+        "VLLM_TPU_ENVS_FREEZE",
+        "VLLM_TPU_EXTRACT_AFTER_FORWARD",
+        "VLLM_TPU_GIL_SWITCH_INTERVAL_US",
+        "VLLM_TPU_HOST_TOKEN_LISTS",
+        "VLLM_TPU_KV_BUDGET_PIN_TOLERANCE",
+        "VLLM_TPU_KV_COORD_GROUP_REPLAY",
+        "VLLM_TPU_KV_COORD_TAIL_SCAN",
+        "VLLM_TPU_PAW_SKIP_FULL",
+        "VLLM_TPU_PINNED_TOKEN_COPY",
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX",
+        "VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL",
+        "VLLM_TPU_REASONING_COUNT_SKIP_TOOLS",
+        "VLLM_TPU_SAMPLING_COPIES_WHOLE",
+        "VLLM_TPU_SAMPLING_PARAMS_MEMO",
+        "VLLM_TPU_SAMPLING_PARAMS_REUSE",
+        "VLLM_TPU_SEED_COPIES_LATE",
+        "VLLM_TPU_SEGMENT_TOKENIZE",
+        "VLLM_TPU_SPEC_TAIL_COMPILED",
+        "VLLM_TPU_SPLIT_DIRECT_CALL",
+        "VLLM_TPU_STEADY_DECODE_METADATA",
+        "VLLM_TPU_SUBST_EXTRACT_FUSED",
+        "VLLM_TPU_SUBST_FRESH_IDS",
+        "VLLM_TPU_SUBST_IN_STEP_INPUTS",
+        "VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS",
+        "VLLM_TPU_ZERO_PADDED_SEQ_LENS",
+    }
+)
+
+
+def _unread_features() -> set[str]:
+    """The plan features no source under `src/vllm_torchtpu` names, apart
+    from the feature tables (`variants.py`) and plan.py; plan.py reads the
+    features of its kernel options and shared-feature maps."""
+    import pathlib
+    import re
+
+    import vllm_torchtpu
+
+    root = pathlib.Path(vllm_torchtpu.__file__).parent
+    skip = {
+        root / "models/qwen4_exp/experimental" / f for f in ("variants.py", "plan.py")
+    }
+    text = "\n".join(p.read_text() for p in root.rglob("*.py") if p not in skip)
+    read = set(re.findall(r"\b[A-Z][A-Z0-9_]+\b", text))
+    for options in plan.KERNEL_OPTIONS.values():
+        read.update(options.values())
+    read.update(plan.SHARED_FEATURES.values())
+    return set(DEFAULTS) - read
+
+
+def test_unread_features_are_listed():
+    """Every plan feature has a reader, or is listed in AWAITING_READER; a
+    listed feature that gains a reader leaves the list."""
+    assert _unread_features() == set(AWAITING_READER)
