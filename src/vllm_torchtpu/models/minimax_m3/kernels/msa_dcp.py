@@ -4376,21 +4376,19 @@ def _attend_selected(
 ) -> tuple[jax.Array, ...]:
     """The attention of `msa_attend_dcp` over a merged selection.
 
-    `dcp_send` ``(DcpSend, rotation)`` (decode steps of 4-bit caches): the
-    call's KV head ``h`` is the group's head ``(h + rotation) % G`` (its
-    query heads and selections rotated to match), and it sends each head
-    block of the partial to its owner rank
+    `dcp_send` ``(DcpSend, order)`` (decode steps of 4-bit caches): the
+    call's KV head ``h`` is the group's head ``order[h]`` (the kernel reads
+    its query heads; the selections are ordered here), and it
+    sends each head block of the partial to its owner rank
     (`msa_attention_lse._attention_call` `dcp_send`); the partial comes back
-    in that rotated head order, the received buffers after it."""
+    in that head order, the received buffers after it."""
     seq_id, pos, valid = tokens
     num_heads = selected.shape[1]
     send = None
     if dcp_send is not None:
-        spec, rotation = dcp_send
-        send = (spec, rotation, rank)
-        q_per_head = q.shape[0 if q_head_major else 1] // num_heads
-        q = _roll_heads(q, rotation * q_per_head, axis=0 if q_head_major else 1)
-        selected = _roll_heads(selected, rotation, axis=1)
+        spec, order = dcp_send
+        send = (spec, order, rank)
+        selected = jnp.take(selected, order, axis=1)
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
@@ -4545,13 +4543,6 @@ def _attend_pairs(
     return tuple(jnp.concatenate(x, axis=0) for x in zip(*outs))
 
 
-def _roll_heads(x: jax.Array, shift, axis: int) -> jax.Array:
-    """``x`` with index ``i`` of `axis` taken from ``(i + shift) % n``, for
-    ``0 <= shift < n``."""
-    n = x.shape[axis]
-    return jax.lax.dynamic_slice_in_dim(jnp.concatenate([x, x], axis=axis), shift, n, axis)
-
-
 def _attend_tiles(
     q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill,
     token_rows=None, dcp_send=None,
@@ -4656,7 +4647,11 @@ def _attend_tiles(
         return msa_attention_lse.msa_sparse_attention_lse_heads(
             q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache,
             **rows,
-            **({} if dcp_send is None else dict(dcp_send=dcp_send[0], send_ids=dcp_send[1:])),
+            **(
+                {}
+                if dcp_send is None
+                else dict(dcp_send=dcp_send[0], send_ids=dcp_send[1:])
+            ),
         )
     if dcp_send is not None:
         raise ValueError("dcp_send: a 4-bit cache of several KV heads")

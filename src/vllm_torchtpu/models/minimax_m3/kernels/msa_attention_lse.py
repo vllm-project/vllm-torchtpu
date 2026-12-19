@@ -734,7 +734,7 @@ def _kernel(
     q_ready=None,
     lse_heads: bool = False,
     heads_per_step: int = 1,
-    head_rotation: int = 0,
+    head_order: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -787,8 +787,8 @@ def _kernel(
     (`_one_call_heads`): a group's cache-row KV head is its tile //
     `tiles_per_head`, not `head_ref[0]`; with `heads_per_step` > 1 a grid
     step's blocks hold that many heads' rows (`_attention_call`). With
-    `head_rotation` (the call's KV head count), that head is rotated by
-    ``head_ref[1]``: the caller's heads come in that rotated order.
+    `head_order`, the call's KV head ``h`` is cache-row head ``head_ref[2 +
+    h]``: the caller's heads come in that order.
 
     With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
     `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
@@ -955,9 +955,7 @@ def _kernel(
 
     def cache_head(h):
         """The cache-row KV head of the call's KV head `h`."""
-        if not head_rotation:
-            return h
-        return jax.lax.rem(h + head_ref[1], head_rotation)
+        return head_ref[2 + h] if head_order else h
 
     def group_head(w):
         if not tiles_per_head:
@@ -2500,10 +2498,15 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
 class DcpSend(NamedTuple):
     """A one-call decode call that also sends each finished head block of
     its partial (and LSE) to the block's owner in a DCP group of `dcp` ranks
-    on mesh axis `axis` (`_attention_call` `dcp_send`)."""
+    on mesh axis `axis` (`_attention_call` `dcp_send`). With `pairs`, ranks
+    ``2c, 2c + 1`` (the two cores of a chip) first merge their partials of a
+    head block bound for another chip (an exchange between the two), and
+    each sends one merged block: the recursive-halving merge's chip-to-chip
+    bytes instead of the raw blocks' twice as many."""
 
     dcp: int
     axis: str
+    pairs: bool = False
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -2573,12 +2576,13 @@ def _attention_call(
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
     (`_packed_work_kernel` `table_rows`); the table is not read.
 
-    `dcp_send` (`DcpSend`; one-call paired decode calls whose grid steps hold
-    whole KV heads; ``head = (0, rotation, rank)``): the call's KV head ``h``
-    is cache-row head ``(h + rotation) % G`` (the caller rotated its q and
-    selections to match), and at the end of each grid step its query heads'
-    head blocks of ``num_q_heads / dcp`` heads go to their owners (rank ``r``
-    owns query heads ``[r, r + 1) * num_q_heads / dcp``) by remote DMA, which
+    `dcp_send` (`DcpSend`; one-call paired decode calls of one KV head a
+    grid step; ``head = (0, rank, order[0], .., order[G - 1])``): the call's
+    KV head ``h`` is cache-row head ``order[h]``, whose query heads it reads
+    (the caller ordered the selections to match), and at the end of each
+    grid step its query heads' head blocks of ``num_q_heads / dcp`` heads go
+    to their owners (rank ``r`` owns query heads ``[r, r + 1) * num_q_heads /
+    dcp``; with `DcpSend.pairs` merged on chip first) by remote DMA, which
     run under the next steps. Two more outputs take the peers' blocks,
     ``recv [dcp, Hl, T, D]`` and ``recv_lse [dcp, Hl, lse_cols]`` (slot = the
     sender; its own slot unwritten), complete when the call returns (its last
@@ -2607,12 +2611,16 @@ def _attention_call(
     def kernel(packed_ref, *refs, **kwargs):
         send = None
         if dcp_send is not None:
+            pair = None
+            if dcp_send.pairs:  # `_dcp_pair_scratch`'s 7 buffers
+                refs, pair = refs[:-7], refs[-7:]
             *refs, recv_sem, recv_lse_sem, send_sem = refs
             at = num_inputs - 1  # the outputs, after every operand but `packed`
-            send = (refs[0 if table_any else 1], refs[at], refs[at + 1], *refs[at + 2:at + 4],
+            head_ref = refs[0 if table_any else 1]
+            send = (head_ref, refs[at], refs[at + 1], *refs[at + 2 : at + 4],
                     recv_sem, recv_lse_sem)
             refs = (*refs[:at + 2], *refs[at + 4:])
-            _dcp_send_begin(*send, dcp_send, interpret, send_sem, **send_kw)
+            _dcp_send_begin(*send, dcp_send, interpret, send_sem, pair=pair, **send_kw)
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2630,7 +2638,10 @@ def _attention_call(
                     heads = pl.ds(step * step_heads, step_heads)
                 else:
                     first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
-                    heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                    head = step // steps_per_head
+                    if dcp_send is not None:
+                        head = refs[1][2 + head]
+                    heads = pl.ds(head * num_heads, num_heads)
                 src = q_hbm.at[heads, pl.ds(first, q_rows)]
                 slot = step % 2
                 return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
@@ -2653,7 +2664,8 @@ def _attention_call(
         )
         if send is not None:
             _dcp_send_blocks(
-                *send, send_sem, dcp_send, interpret, num_steps=num_steps, **send_kw
+                *send, send_sem, dcp_send, interpret, num_steps=num_steps, pair=pair,
+                **send_kw,
             )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
@@ -2686,6 +2698,13 @@ def _attention_call(
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
+
+    def q_block(w, *prefetch):
+        """`dcp_send`: the call's KV head ``w`` reads the query heads of its
+        cache-row head (`head_order`)."""
+        if dcp_send is None:
+            return head_major_block(w, *prefetch)
+        return (prefetch[-2][2 + w], *tile_block(w, *prefetch))
 
     def lse_block(w, *prefetch):  # `lse_unit` / `lse_heads` are set with `pair` below
         if lse_heads:
@@ -2785,9 +2804,12 @@ def _attention_call(
     if dcp_send is not None:
         local = num_q_heads // dcp_send.dcp
         assert tiles_per_head and lse_heads and not aliased, "dcp_send: one-call decode"
-        assert steps_per_head == 1 or heads_per_step > 1, "dcp_send: whole KV heads a step"
+        assert steps_per_head == 1 and heads_per_step == 1, "dcp_send: a KV head a step"
         assert num_q_heads % dcp_send.dcp == 0 and num_heads % local == 0, (
             num_q_heads, num_heads, dcp_send)
+        assert not dcp_send.pairs or (
+            num_heads == 2 * local and num_q_heads // num_heads * 2 == dcp_send.dcp
+        ), "dcp_send pairs: two head blocks a KV head, a KV head a chip"
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (steps_per_head or heads_per_step > 1)
@@ -2799,7 +2821,7 @@ def _attention_call(
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY)
             if q_manual
-            else pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+            else pl.BlockSpec((step_heads, step_rows, head_dim), q_block),
             pl.BlockSpec(
                 (None if heads_per_step == 1 else heads_per_step, step_rows, topk),
                 head_major_block,
@@ -2821,7 +2843,11 @@ def _attention_call(
             ),
             # `dcp_send`: the received blocks stay in HBM until the merge
             # reads them (memory-space assignment must not move them).
-            *((pl.BlockSpec(memory_space=pltpu.HBM),) * 2 if dcp_send is not None else ()),
+            *(
+                (pl.BlockSpec(memory_space=pltpu.HBM),) * 2
+                if dcp_send is not None
+                else ()
+            ),
         ],
         scratch_shapes=[
             # m, l, acc: rows on sublanes for `attend`, lanes for `attend_t`.
@@ -2870,6 +2896,12 @@ def _attention_call(
                 if dcp_send is not None
                 else ()
             ),
+            *(
+                _dcp_pair_scratch(dcp_send, num_q_heads, num_tokens, head_dim, lse_cols,
+                                  heads_per_step)
+                if dcp_send is not None and dcp_send.pairs
+                else ()
+            ),
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -2895,7 +2927,7 @@ def _attention_call(
             lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
-            head_rotation=num_q_heads // num_heads if dcp_send is not None else 0,
+            head_order=dcp_send is not None,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -2986,12 +3018,12 @@ def _dcp_send_each(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                    q_per_head, num_kv_heads):
     """``op(copy)`` on each of grid step `step`'s head-block sends to a peer,
     the o and the lse copy of each block (`_attention_call` `dcp_send`)."""
-    me, rotation = head_ref[2], head_ref[1]
+    me = head_ref[1]
     local = recv.shape[1]
     blocks = q_per_head // local
     parity = jax.lax.rem(step, 2)
     for i in range(heads_per_step):
-        head = jax.lax.rem(step * heads_per_step + i + rotation, num_kv_heads)
+        head = head_ref[2 + step * heads_per_step + i]
         for j in range(blocks):
             owner = head * blocks + j
             rows = pl.ds(i * q_per_head + j * local, local)
@@ -3007,8 +3039,134 @@ def _dcp_send_each(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                     ))
 
 
+def _dcp_pair_scratch(
+    spec, num_q_heads, num_tokens, head_dim, lse_cols, heads_per_step
+):
+    """`DcpSend.pairs` scratch: the sibling's raw blocks, the merged blocks
+    to send (by step parity, head of the step), the merge's weight rows and
+    the copies' semaphores."""
+    local = num_q_heads // spec.dcp
+    block = (2, heads_per_step, local)
+    return (
+        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # sibling's block
+        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # merged, to send
+        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+        pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy received
+    )
+
+
+def _dcp_pair_merge(va, la, vb, lb, out, out_lse, fac_ref, num_tokens):
+    """The LSE merge of two partials of a head block (refs ``[Hl, T, D]``
+    bf16, LSE rows ``[Hl, >= T]`` f32) into ``out`` (normalized, bf16) and
+    its LSE rows: `msa_dcp_merge_rh`'s pairwise merge."""
+    local = out.shape[0]
+    t = num_tokens
+    la, lb = la[...], lb[...]
+    m = jnp.maximum(la, lb)
+    m = jnp.where(m == -jnp.inf, 0.0, m)
+    wa, wb = jnp.exp(la - m), jnp.exp(lb - m)
+    total = wa + wb
+    inv = jnp.where(total > 0, 1.0 / jnp.where(total > 0, total, 1.0), 0.0)
+    fac_ref[:local, :t] = (wa * inv)[:, :t]
+    fac_ref[local:, :t] = (wb * inv)[:, :t]
+    out_lse[...] = m + jnp.log(total)
+    fac = fac_ref[...].T  # [T padded, 2 Hl]: a weight column per (partial, head)
+    for h in range(local):
+        # A zero weight meets a zero partial (a rank that attended nothing for
+        # a token writes zeros), never NaN.
+        o = (va[h].astype(jnp.float32) * fac[:t, h:h + 1]
+             + vb[h].astype(jnp.float32) * fac[:t, local + h:local + h + 1])
+        out[h] = o.astype(out.dtype)
+
+
+def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
+                   recv_lse_sem, send_sem, spec, interpret, pair, *, heads_per_step,
+                   q_per_head, num_kv_heads, mode):
+    """`DcpSend.pairs`: grid step `step`'s copies. ``mode="send"``: per head
+    of the step, the own chip's head sends the sibling its raw block; another
+    chip's head sends the sibling its raw block bound for the sibling's
+    same-index owner, waits for the sibling's, merges the pair and sends the
+    merged block to this rank's same-index owner on that chip.
+    ``mode="retire"``: ``op`` on the step's sends to peers (to wait)."""
+    sib_o, sib_l, mrg_o, mrg_l, fac_ref, sib_send, sib_recv = pair
+    me = head_ref[1]
+    local = recv.shape[1]
+    chip, core = jax.lax.div(me, 2), jax.lax.rem(me, 2)
+    sib = me + 1 - 2 * core
+    parity = jax.lax.rem(step, 2)
+
+    def device(d):
+        return d if interpret else {spec.axis: d}
+
+    def remote(src, dst, ssem, rsem, d):
+        return pltpu.make_async_remote_copy(
+            src, dst, ssem, rsem, device_id=device(d),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    for i in range(heads_per_step):
+        head = head_ref[2 + step * heads_per_step + i]
+        mine = pl.ds(pl.multiple_of(i * q_per_head + core * local, local), local)
+        theirs = pl.ds(
+            pl.multiple_of(i * q_per_head + (1 - core) * local, local), local
+        )
+        own = head == chip
+
+        def raw_to_sib(dst, dst_l, ssem, rsem):
+            return [remote(o_ref.at[theirs], dst, ssem.at[0], rsem[0], sib),
+                    remote(lse_ref.at[theirs], dst_l, ssem.at[1], rsem[1], sib)]
+
+        def to_owner(i=i, head=head):
+            owner = head * 2 + core
+            return [remote(mrg_o.at[parity, i], recv.at[me], send_sem.at[parity, 0],
+                           recv_sem, owner),
+                    remote(mrg_l.at[parity, i], recv_lse.at[me], send_sem.at[parity, 1],
+                           recv_lse_sem, owner)]
+
+        if mode == "retire":
+
+            @pl.when(own)
+            def _own_sent(raw_to_sib=raw_to_sib):
+                for c in raw_to_sib(recv.at[me], recv_lse.at[me], send_sem.at[parity],
+                                    (recv_sem, recv_lse_sem)):
+                    op(c)
+
+            @pl.when(jnp.logical_not(own))
+            def _merged_sent(to_owner=to_owner):
+                for c in to_owner():
+                    op(c)
+
+            continue
+
+        @pl.when(own)
+        def _own(raw_to_sib=raw_to_sib):
+            for c in raw_to_sib(recv.at[me], recv_lse.at[me], send_sem.at[parity],
+                                (recv_sem, recv_lse_sem)):
+                c.start()
+
+        @pl.when(jnp.logical_not(own))
+        def _pair(i=i, mine=mine, raw_to_sib=raw_to_sib, to_owner=to_owner):
+            dst = (sib_o.at[parity, i], sib_l.at[parity, i])
+            sems = (sib_recv.at[parity, i, 0], sib_recv.at[parity, i, 1])
+            raws = raw_to_sib(*dst, sib_send.at[parity, i], sems)
+            for c in raws:
+                c.start()
+            for ref, sem in zip(dst, sems):  # the sibling's block for my owner
+                pltpu.make_async_copy(ref, ref, sem).wait()
+            _dcp_pair_merge(o_ref.at[mine], lse_ref.at[mine], dst[0], dst[1],
+                            mrg_o.at[parity, i], mrg_l.at[parity, i], fac_ref,
+                            o_ref.shape[1])
+            for c in to_owner():
+                c.start()
+            for c in raws:
+                c.wait_send()
+
+
 def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
-                    spec, interpret, send_sem, **kw):
+                    spec, interpret, send_sem, pair=None, **kw):
     """Before a `dcp_send` grid step's body: the call's barrier signals
     (step 0), and the wait for the sends of two steps back, whose source
     buffer this step writes."""
@@ -3018,7 +3176,7 @@ def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse
 
     @pl.when(b == 0)
     def _signal():
-        me = head_ref[2]
+        me = head_ref[1]
         barrier = pltpu.get_barrier_semaphore()
         for k in range(1, spec.dcp):
             peer = jax.lax.rem(me + k, spec.dcp)
@@ -3029,11 +3187,18 @@ def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse
 
     @pl.when(b >= 2)
     def _retire():
-        _dcp_send_each(b - 2, lambda c: c.wait_send(), *refs, **kw)
+        _dcp_sends(b - 2, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+
+
+def _dcp_sends(step, op, refs, pair, kw, mode):
+    if pair is None:
+        _dcp_send_each(step, op, *refs, **kw)
+    else:
+        _dcp_pair_step(step, op, *refs, pair, **kw, mode=mode)
 
 
 def _dcp_send_blocks(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
-                     send_sem, spec, interpret, *, num_steps, **kw):
+                     send_sem, spec, interpret, *, num_steps, pair=None, **kw):
     """After a `dcp_send` grid step's body: its head blocks to their owners
     (once every peer has entered the call: their receive buffers are live);
     the last step waits for every send still running (its source buffers end
@@ -3046,13 +3211,17 @@ def _dcp_send_blocks(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_ls
     def _barrier():
         pl.semaphore_wait(pltpu.get_barrier_semaphore(), spec.dcp - 1)
 
-    _dcp_send_each(b, lambda c: c.start(priority=DCP_SEND_PRIORITY), *refs, **kw)
+    _dcp_sends(b, lambda c: c.start(priority=DCP_SEND_PRIORITY), refs, pair, kw,
+               mode="send")
 
     @pl.when(b == num_steps - 1)
     def _drain():
         for step in ([b - 1] if num_steps > 1 else []) + [b]:
-            _dcp_send_each(step, lambda c: c.wait_send(), *refs, **kw)
-        for _ in range(spec.dcp - 1):  # one block of each peer
+            _dcp_sends(step, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+        # One block of each peer, or (pairs) of the sibling and of each other
+        # chip's same-index core.
+        arrivals = spec.dcp - 1 if pair is None else kw["num_kv_heads"]
+        for _ in range(arrivals):
             pltpu.make_async_copy(recv.at[0], recv.at[0], recv_sem).wait()
             pltpu.make_async_copy(recv_lse.at[0], recv_lse.at[0], recv_lse_sem).wait()
 
@@ -4754,7 +4923,7 @@ def _chunked_call(
     whose table `packed_ids_fit` then take their pages from the work list
     (`_one_call_heads` `table_rows`).
 
-    `dcp_send` ``(DcpSend, rotation, rank)``: the one-call decode call sends
+    `dcp_send` ``(DcpSend, order, rank)``: the one-call decode call sends
     its head blocks to their owners (`_attention_call` `dcp_send`); the
     received buffers and their semaphores follow ``(out, lse)``."""
     if dcp_send is not None:
@@ -5177,6 +5346,7 @@ def _one_call_heads(
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
         if (
             sort_steps
+            and dcp_send is None  # sends a KV head's blocks at its step's end
             and tiles_per_step == tiles
             and _sorted_heads_steps(call, q.shape[0] // num_heads, block_q)
         ):
@@ -5203,11 +5373,11 @@ def _one_call_heads(
     if not isinstance(first_head, int) or first_head:
         raise NotImplementedError("one call serves cache-row KV heads 0..G-1")
     if dcp_send is not None:
-        spec, rotation, rank = dcp_send
+        spec, order, rank = dcp_send
         call = functools.partial(call, dcp_send=spec)
-        heads = jnp.stack(
-            [jnp.int32(0), jnp.asarray(rotation, jnp.int32).reshape(()),
-             jnp.asarray(rank, jnp.int32).reshape(())]
+        heads = jnp.concatenate(
+            [jnp.zeros((1,), jnp.int32), jnp.asarray(rank, jnp.int32).reshape(1),
+             jnp.asarray(order, jnp.int32).reshape(num_heads)]
         )
     out = call(
         q,
@@ -5400,7 +5570,7 @@ def msa_sparse_attention_lse_heads(
     With a 4-bit cache, `scale_cache` ``[pages, R, S]`` holds head ``h``'s K / V
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
     `msa_sparse_attention_lse`; `token_base` and `row_words` as
-    `_chunked_call`'s `token_rows`; `dcp_send` with ``send_ids = (rotation,
+    `_chunked_call`'s `token_rows`; `dcp_send` with ``send_ids = (order,
     rank)`` as `_chunked_call`'s `dcp_send` (its outputs follow ``(out,
     lse)``).
     """

@@ -631,10 +631,17 @@ def _dcp_attend(
             q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
         )
     )
+    pairs = (
+        send
+        and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
+        and msa_dcp_send_merge.pairs_ok(rh_table)
+    )
     if send:
         attend["dcp_send"] = (
-            msa_dcp_send_merge.spec(axis, dcp),
-            msa_dcp_send_merge.rotation(rank, q_all.shape[1], num_kv_heads, dcp),
+            msa_dcp_send_merge.spec(axis, dcp, pairs),
+            msa_dcp_send_merge.head_order(
+                rank, rh_table, q_all.shape[1], num_kv_heads, dcp
+            ),
         )
     if cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
@@ -657,7 +664,8 @@ def _dcp_attend(
         )
     if send:
         return msa_dcp_send_merge.finish(
-            out, lse, *sent, rank, num_kv_heads=num_kv_heads, interpret=interpret
+            out, lse, *sent, rank, num_kv_heads=num_kv_heads, pairs=pairs,
+            interpret=interpret,
         )
     return merge_partials(
         out,

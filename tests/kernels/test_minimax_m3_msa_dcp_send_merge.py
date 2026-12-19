@@ -38,7 +38,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
 N, G, HG, D, TOPK, PAGE = 8, 4, 16, 128, 16, 128
 TPU = jax.devices()[0].platform == "tpu"
 needs_8_tpu = pytest.mark.skipif(
-    not TPU or len(jax.devices()) < N, reason="needs the 8 TensorCores of a tpu7x 2x2x1")
+    not TPU or len(jax.devices()) < N, reason="needs the 8 TensorCores of a tpu7x 2x2x1"
+)
 ROWS = 512  # page keys a request row
 
 
@@ -54,7 +55,7 @@ def _rank_inputs(rng, reqs, pool):
     pools = []
     for r in range(reqs):
         p = np.sort(rng.choice(ROWS, pool, replace=False))
-        table[r * ROWS + p] = perm[r * pool:(r + 1) * pool]
+        table[r * ROWS + p] = perm[r * pool : (r + 1) * pool]
         pools.append(r * ROWS + p)
     for t in range(tokens):
         for h in range(G):
@@ -64,8 +65,12 @@ def _rank_inputs(rng, reqs, pool):
     local = np.array([pools[s][-1] for s in seq], np.int32)
     limit = rng.integers(1, PAGE + 1, tokens).astype(np.int32)
     nib = rng.integers(0, 16, (pages, PAGE, G * 2 * D), dtype=np.uint8)
-    kv = np.asarray(msa_fp4.pack_rows(jnp.asarray(np.where(nib == 8, 0, nib).astype(np.uint8))))
-    sc = rng.uniform(0.01, 0.05, (pages, msa_fp4.scale_rows(G), PAGE)).astype(np.float32)
+    kv = np.asarray(
+        msa_fp4.pack_rows(jnp.asarray(np.where(nib == 8, 0, nib).astype(np.uint8)))
+    )
+    sc = rng.uniform(0.01, 0.05, (pages, msa_fp4.scale_rows(G), PAGE)).astype(
+        np.float32
+    )
     return sel, local, limit, table, kv, sc
 
 
@@ -102,8 +107,16 @@ def _attend(q, sel, local, limit, table, kv, sc, **kw):
     )  # fmt: skip
 
 
+def _table():
+    return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
+
+
 def _run(args, send):
+    """``send``: None (attention, then the one-hop merge), "raw" or "pairs"."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    rh_table = _table()
+    # The served configuration: pairs only where the table pairs a chip's cores.
+    assert send != "pairs" or msa_dcp_send_merge.pairs_ok(rh_table)
     hadamard = jnp.asarray(msa_fp4.hadamard(D).T, jnp.bfloat16)
     tokens = args[0].shape[0]
 
@@ -112,58 +125,114 @@ def _run(args, send):
         if not send:
             out, lse = _attend(q, *ins)
             y = msa_dcp_merge_rh._call_direct(G * HG, tokens, D, "x", not TPU)(
-                rank, out, lse[:, :tokens], hadamard)
+                rank, out, lse[:, :tokens], hadamard
+            )
             return y[None]
-        rotation = msa_dcp_send_merge.rotation(rank[0], G * HG, G, N)
-        spec = msa_dcp_send_merge.spec("x", N)
-        q_rot = msa_dcp._roll_heads(q, rotation * HG, axis=1)
-        sel_rot = msa_dcp._roll_heads(ins[0], rotation, axis=1)
-        out, lse, *sent = _attend(q_rot, sel_rot, *ins[1:],
-                                  dcp_send=spec, send_ids=(rotation, rank[0]))
-        y = msa_dcp_send_merge.finish(out, lse, *sent, rank[0], num_kv_heads=G,
-                                      interpret=not TPU)
+        order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
+        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs")
+        sel_rot = jnp.take(ins[0], order, axis=1)
+        out, lse, *sent = _attend(
+            q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
+        )
+        y = msa_dcp_send_merge.finish(
+            out,
+            lse,
+            *sent,
+            rank[0],
+            num_kv_heads=G,
+            pairs=send == "pairs",
+            interpret=not TPU,
+        )
         return y.reshape(tokens, -1)[None]
 
-    f = jax.jit(jax.shard_map(body, mesh=mesh, in_specs=(P(),) + (P("x"),) * 7,
-                              out_specs=P("x"), check_vma=False))
+    f = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(P(),) + (P("x"),) * 7,
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
     return np.asarray(f(*args, jnp.arange(N, dtype=jnp.int32)).astype(jnp.float32))
 
 
 @needs_8_tpu
-@pytest.mark.parametrize("reqs", [2, 4, 16])
+@pytest.mark.parametrize("reqs", [2, 4, 6, 16, 64])
 def test_send_merge_same_bits(served, reqs):
-    """16 / 32 / 128 tokens: one KV head a grid step (4 steps, sends under
-    the next steps), the bits of the attention and the one-hop merge."""
+    """16 / 32 / 48 / 128 / 512 tokens, one KV head a grid step (sends under
+    the next steps): the bits of the attention and the one-hop merge."""
     args = _inputs(reqs, seed=reqs)
     jax.clear_caches()
-    ref = _run(args, send=False)
-    got = _run(args, send=True)
+    ref = _run(args, send=None)
+    got = _run(args, send="raw")
     assert np.isfinite(got).all()
     np.testing.assert_array_equal(ref, got)
 
 
 @needs_8_tpu
-def test_send_merge_several_heads_a_step(served):
-    """48 tokens: several KV heads a grid step (`decode_heads_per_step`)."""
-    assert msa_attention_lse.decode_heads_per_step(6, G) > 1
-    args = _inputs(6, seed=6)
+@pytest.mark.parametrize("reqs", [2, 16, 64])
+def test_send_merge_pairs_close(served, reqs):
+    """Pairs merge on chip first (a bf16 wire partial, as the recursive-
+    halving merge): within two bf16 roundings of the one-hop merge, every
+    token, and zero where no rank attended."""
+    args = _inputs(reqs, seed=reqs + 1)
     jax.clear_caches()
-    np.testing.assert_array_equal(_run(args, send=False), _run(args, send=True))
+    ref = _run(args, send=None)
+    got = _run(args, send="pairs")
+    assert np.isfinite(got).all()
+    assert ((ref == 0) == (got == 0)).mean() > 0.999
+    err = np.abs(got - ref) / np.maximum(np.abs(ref).max(axis=-1, keepdims=True), 1e-30)
+    assert err.max() < 2 * 2.0**-8, err.max()
 
 
-def test_rotation_ends_with_own_head():
-    for rank in range(N):
-        rot = int(msa_dcp_send_merge.rotation(jnp.int32(rank), G * HG, G, N))
-        assert (G - 1 + rot) % G == rank // 2
+def test_order_ends_with_own_head():
+    table = msa_dcp_merge_rh.layout_table(
+        [
+            type("D", (), dict(coords=((i // 2) % 2, i // 4, 0), core_on_chip=i % 2))
+            for i in range(N)
+        ]
+    )
+    assert msa_dcp_send_merge.pairs_ok(table)
+    for t in (table, None):
+        order = msa_dcp_send_merge.order_table(t, G * HG, G, N)
+        for rank in range(N):
+            assert sorted(order[rank]) == list(range(G))
+            assert order[rank][-1] == rank // 2
+            # Both cores of a chip attend the heads in step (pairs merge them).
+            assert (order[rank] == order[rank ^ 1]).all()
+    # On the 2x2x1 the first head is the diagonal chip's.
+    order = msa_dcp_send_merge.order_table(table, G * HG, G, N)
+    assert order[0][0] == 3 and order[2][0] == 2
 
 
-def test_applies(monkeypatch):
+def test_applies(served):
     from vllm_torchtpu import envs
 
-    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE", "16-32,128-512", raising=False)
+    monkeypatch = served
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE", "16-32,128-512", raising=False
+    )
     assert msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
     assert not msa_dcp_send_merge.applies(64, 64, 4, 128, 8)
     assert msa_dcp_send_merge.applies(512, 64, 4, 128, 8)
     assert not msa_dcp_send_merge.applies(128, 64, 4, 128, 4)
+    assert not msa_dcp_send_merge.applies(1024, 64, 4, 128, 8)  # past one decode call
+    assert not msa_dcp_send_merge.applies(20, 64, 4, 128, 8)  # not whole 8-row tiles
+    monkeypatch.delenv(msa_attention_lse.ONE_CALL_ENV)
+    assert not msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
+    monkeypatch.setenv(msa_attention_lse.ONE_CALL_ENV, "1")
     monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE", "", raising=False)
     assert not msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
+
+
+def test_pairs_apply(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", "64-512", raising=False
+    )
+    assert msa_dcp_send_merge.pairs_apply(128) and not msa_dcp_send_merge.pairs_apply(
+        32
+    )

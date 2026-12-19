@@ -464,6 +464,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
     TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3441,6 +3442,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (`msa_dcp_send_merge`), instead of a merge call that starts its
     # transfers after the attention. "" = off.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE": env_str("TPU_MINIMAX_M3_DCP_SEND_MERGE", ""),
+    # Of those steps, the ones whose token count falls in one of these
+    # `<lo>-<hi>` intervals first merge the two cores' partials of a head
+    # block bound for another chip on the chip, and send one merged block a
+    # core: the recursive-halving merge's chip-to-chip bytes instead of twice
+    # as many raw blocks, for steps whose transfers outgrow the attention
+    # left to run. "" = none.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", ""
+    ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count
     # falls in one of these comma-separated `<lo>-<hi>` intervals send each
