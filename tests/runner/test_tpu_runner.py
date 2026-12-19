@@ -1112,6 +1112,7 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
             lora_slot_write_hbm_bytes=lambda: 0,
             pp_handoff_hbm_reserve_bytes=lambda: 0,
             megakernel_hbm_reserve_bytes=lambda: 0,
+            weight_sync_staging_hbm_bytes=lambda: 0,
             drafter=drafter,
         )
         return TPUModelRunner.post_profile_hbm_reserves(runner)
@@ -5852,3 +5853,34 @@ def test_park_async_spec_source_has_one_length(chunk_reqs):
     assert parked.shape == (bound,) and parked._base is None
     assert torch.equal(parked, full)
     assert parked_rejected.shape == (rows,)
+
+
+def test_weight_sync_staging_hbm_bytes_counts_fp4_experts_only_with_raiden(
+    monkeypatch,
+):
+    """The Raiden weight sync binds uint8 staging copies of the FP4 routed
+    experts after the KV cache is sized, so the budget reserves their bytes,
+    and only when a Raiden weight transfer config is set."""
+    from vllm_torchtpu.weight_sync import manifest_generator
+
+    model = object()
+    seen = []
+
+    def staged_bytes(m):
+        seen.append(m)
+        return 4096
+
+    monkeypatch.setattr(manifest_generator, "staged_fp4_expert_bytes", staged_bytes)
+
+    def _bytes(weight_transfer_config):
+        runner = SimpleNamespace(
+            vllm_config=SimpleNamespace(weight_transfer_config=weight_transfer_config),
+            model=model,
+        )
+        return TPUModelRunner.weight_sync_staging_hbm_bytes(runner)
+
+    assert _bytes(None) == 0
+    assert _bytes(SimpleNamespace(backend="nccl")) == 0
+    assert seen == []
+    assert _bytes(SimpleNamespace(backend="raiden")) == 4096
+    assert seen == [model]

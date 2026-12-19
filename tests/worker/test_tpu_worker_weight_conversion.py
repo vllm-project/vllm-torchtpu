@@ -357,6 +357,20 @@ def test_apply_converted_weights_error_checks(tmp_path: Path) -> None:
             ok_path, manifest_json=m_indiv
         )
 
+    # Routed experts requantized on load (FP8 MoE method) have identity rules
+    # keyed by vLLM names, which only Raiden consumes: refused before anything
+    # is read or installed, with or without a manifest.
+    from tests.weight_sync._fakes import Qwen3_5MoeForCausalLM
+
+    moe = Qwen3_5MoeForCausalLM(tp_size=1, ep_size=1, moe_tp_size=1)
+    experts = moe.get_submodule("model.layers.0.mlp.experts.routed_experts")
+    experts.quant_method = type("VllmFp8MoEMethodTPU", (nn.Module,), {})()
+    moe_worker = _make_worker(moe)
+    with _mock_parallel_state():
+        for manifest_json in (m, None):
+            with pytest.raises(NotImplementedError, match="requantized on load"):
+                moe_worker.apply_converted_weights(ok_path, manifest_json=manifest_json)
+
 
 def test_apply_converted_weights_guards_megakernel_and_syncs_per_param(
     tmp_path: Path,

@@ -803,6 +803,9 @@ class TPUWorker(WorkerBase):
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
         draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
+        weight_sync_staging_hbm_gb = round(
+            reserves.weight_sync_staging / utils.GBYTES, 2
+        )
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -815,6 +818,7 @@ class TPUWorker(WorkerBase):
             "routed_experts_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
             "draft_step_hbm_reserve_gb=%rGiB | "
+            "weight_sync_staging_hbm_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -826,6 +830,7 @@ class TPUWorker(WorkerBase):
             routed_experts_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
             draft_step_hbm_reserve_gb,
+            weight_sync_staging_hbm_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -846,6 +851,8 @@ class TPUWorker(WorkerBase):
                 fix += ", or turning the megakernel off"
             if reserves.draft_step > 0:
                 fix += ", or lowering num_speculative_tokens or --max-num-seqs"
+            if reserves.weight_sync_staging > 0:
+                fix += ", or using more expert parallelism for the FP4 experts"
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
@@ -853,7 +860,8 @@ class TPUWorker(WorkerBase):
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
                 f"{megakernel_hbm_reserve_gb=}GiB, "
-                f"{draft_step_hbm_reserve_gb=}GiB) exceeds "
+                f"{draft_step_hbm_reserve_gb=}GiB, "
+                f"{weight_sync_staging_hbm_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
@@ -1240,11 +1248,25 @@ class TPUWorker(WorkerBase):
         :func:`vllm_torchtpu.weight_sync.weight_installer.install_converted_weights`.
         """
         from vllm_torchtpu.megakernel.adapter import guard_weight_update
+        from vllm_torchtpu.weight_sync.manifest_generator import (
+            has_quantized_experts,
+        )
         from vllm_torchtpu.weight_sync.weight_installer import (
             install_converted_weights,
         )
 
         guard_weight_update(self.model_runner)
+        if has_quantized_experts(self.get_model()):
+            # TODO: HF -> serving conversion for requantized experts. Their
+            # manifest rules are identities keyed by the vLLM name, which only
+            # Raiden (target keys + sharding) consumes.
+            raise NotImplementedError(
+                "apply_converted_weights does not support routed experts "
+                "requantized on load (MOE_REQUANTIZE_WEIGHT_DTYPE fp4/fp8); "
+                "sync them through the Raiden weight transfer engine "
+                "(init_weight_transfer_engine / update_weights)."
+            )
+
         manifest_str = (
             manifest_json
             if manifest_json is not None

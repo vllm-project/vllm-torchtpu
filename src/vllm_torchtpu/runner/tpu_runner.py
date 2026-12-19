@@ -7326,7 +7326,22 @@ class TPUModelRunner(GPUModelRunner):
                 if isinstance(self.drafter, DFlash2Proposer)
                 else 0
             ),
+            weight_sync_staging=self.weight_sync_staging_hbm_bytes(),
         )
+
+    def weight_sync_staging_hbm_bytes(self) -> int:
+        """HBM the Raiden weight sync's FP4 staging buffers take, which the KV
+        cache budget must leave free; 0 without a Raiden weight transfer
+        config. The buffers are allocated when the transfer engine binds,
+        after the KV cache is sized."""
+        weight_transfer_config = self.vllm_config.weight_transfer_config
+        if weight_transfer_config is None or weight_transfer_config.backend != "raiden":
+            return 0
+        from vllm_torchtpu.weight_sync.manifest_generator import (
+            staged_fp4_expert_bytes,
+        )
+
+        return staged_fp4_expert_bytes(self.model)
 
     def megakernel_hbm_reserve_bytes(self) -> int:
         """HBM the megakernel's compiled steps and bind buffers take, which the
