@@ -49,6 +49,14 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kv_cache_compat import (
+    HAS_KV_CACHE_LAYER_CONFIG,
+    KVCacheLayerConfigLike,
+    LayerWithKVCacheConfig,
+    replace_layer_manager_params,
+    replace_layer_spec,
+    unwrap_layer_spec,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -509,7 +517,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             d_k=self.head_k_dim,
             d_v=self.head_v_dim,
         )
-        if prefill_checkpoint_enabled(vllm_config):
+        if not HAS_KV_CACHE_LAYER_CONFIG and prefill_checkpoint_enabled(vllm_config):
             # Gate only on config shared across all processes so every stage and
             # rank declares identical MambaSpecs (required by the scheduler).
             # Alignment is 1 because the GDN v3 kernels can export a checkpoint
@@ -520,6 +528,33 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_checkpoint_alignment=1,
             )
         return spec
+
+    def get_kv_cache_config(
+        self, vllm_config: VllmConfig
+    ) -> KVCacheLayerConfigLike | None:
+        assert isinstance(QwenGatedDeltaNetAttention, LayerWithKVCacheConfig)
+        config = QwenGatedDeltaNetAttention.get_kv_cache_config(self, vllm_config)
+        if config is None:
+            return None
+        spec = unwrap_layer_spec(config)
+        assert isinstance(spec, MambaSpec)
+        localized = _localize_gdn_mamba_spec_for_pcp(
+            spec,
+            _get_pcp_size(vllm_config),
+            num_kq_heads=self.tp_head_geometry.local_num_kq_heads,
+            num_v_heads=self.tp_head_geometry.local_num_v_heads,
+            d_k=self.head_k_dim,
+            d_v=self.head_v_dim,
+        )
+        if localized is not spec:
+            config = cast(KVCacheLayerConfigLike, replace_layer_spec(config, localized))
+        if prefill_checkpoint_enabled(vllm_config):
+            return replace_layer_manager_params(
+                config,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=1,
+            )
+        return config
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()

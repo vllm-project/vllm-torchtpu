@@ -257,3 +257,18 @@ def test_engine_override_is_kept_after_the_profile_run(kind):
 
     executor.collective_rpc.assert_not_called()
     assert executor.vllm_config.cache_config.num_gpu_blocks_override == 1234
+
+
+@pytest.mark.parametrize("kind", ["multiproc", "ray_v2"])
+def test_get_kv_cache_layer_configs_adopts_worker_override(kind):
+    """RFC #42449 path: both executors adopt the minimum worker override on
+    get_kv_cache_layer_configs, matching get_kv_cache_specs."""
+    executor, parent = _executor_and_parent(kind, None, [5312, 5310])
+
+    with patch.object(
+        parent, "get_kv_cache_layer_configs", create=True, return_value=_SPECS
+    ):
+        assert executor.get_kv_cache_layer_configs() is _SPECS
+
+    executor.collective_rpc.assert_called_once_with("get_num_gpu_blocks_override")
+    assert executor.vllm_config.cache_config.num_gpu_blocks_override == 5310

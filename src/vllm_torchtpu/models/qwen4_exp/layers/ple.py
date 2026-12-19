@@ -87,6 +87,10 @@ class _PLEAttnMetadata(Protocol):
     mamba_prefill_ckpt_indices: torch.Tensor | None
 
 
+class _HasKVCacheConfig(Protocol):
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> object: ...
+
+
 @dataclass(frozen=True)
 class PLEInputs:
     """Per-step token inputs for one batch.
@@ -624,6 +628,11 @@ class PLEStateCache(nn.Module, MambaBase):
 
     def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
         return self._state_spec_layer[0].get_kv_cache_spec(vllm_config)
+
+    def get_kv_cache_config(self, vllm_config: VllmConfig) -> object:
+        return cast("_HasKVCacheConfig", self._state_spec_layer[0]).get_kv_cache_config(
+            vllm_config
+        )
 
     def get_attn_backend(self) -> type[AttentionBackend]:
         return self._state_spec_layer[0].get_attn_backend()
