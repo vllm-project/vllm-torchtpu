@@ -181,7 +181,6 @@ def _make_runner(
         _uniform_mamba_layout=False,
         _mamba_num_blocks=None,
         _kv_cache_bundle=None,
-        _kv_cache_bundle_layer_index={},
         _is_async_drafter=False,
         drafter=None,
         use_spmd=False,
@@ -376,6 +375,7 @@ def test_guards_keep_specs_pinned(case: str, monkeypatch: pytest.MonkeyPatch):
         )
     elif case == "block_major_kv":
         monkeypatch.setenv("VLLM_TPU_BLOCK_MAJOR_KV", "1")
+        mgr_kwargs["kv_layout"] = VllmKVCacheLayout.BLNHC
     elif case == "pcp":
         mgr_kwargs["pcp_size"] = 2
     elif case == "dcp":
@@ -396,16 +396,22 @@ def test_guards_keep_specs_pinned(case: str, monkeypatch: pytest.MonkeyPatch):
         layers["mla.0"] = MagicMock(spec=MLAAttention)
 
     mgr = _make_manager(**mgr_kwargs)
-    assert (
-        resolve_subpage_packing_block_size(
-            cast(Any, layers),
-            mgr.runner.vllm_config,
-            mgr.runner.kv_cache_dtype,
-            backend,
-            256,
+    with patch("vllm_torchtpu.kv_cache_spec_normalizer.logger.info_once") as info_once:
+        assert (
+            resolve_subpage_packing_block_size(
+                cast(Any, layers),
+                mgr.runner.vllm_config,
+                mgr.runner.kv_cache_dtype,
+                backend,
+                256,
+            )
+            is None
         )
-        is None
-    )
+    if case == "block_major_kv":
+        reasons = [
+            c.args[1] for c in info_once.call_args_list if "is off because" in c.args[0]
+        ]
+        assert reasons == ["VLLM_TPU_BLOCK_MAJOR_KV=1"]
     if case != "mla_layer":
         specs = _kv_cache_spec(mgr, layers, backend=backend)
         assert mgr.runner._subpage_kernel_block_size is None

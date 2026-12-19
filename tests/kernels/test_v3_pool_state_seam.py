@@ -1028,6 +1028,7 @@ class TestPooledCallerV3:
             d_v=D_V,
             kernel_size=KERNEL_SIZE,
             pool_block_tokens=SPLIT * KBS,
+            seq_along_lane=False,
         )
         new_pool, pooled_out = pooled(recurrent_state=pool)
 
@@ -1120,6 +1121,7 @@ class TestPooledCallerV3:
             d_v=D_V,
             kernel_size=KERNEL_SIZE,
             pool_block_tokens=SPLIT * KBS,
+            seq_along_lane=False,
         )
 
         np.testing.assert_allclose(
@@ -1138,9 +1140,8 @@ class TestPooledCallerV3:
         ],
     )
     def test_caller_matches_dense_with_native_seq_along_lane_pool(
-        self, monkeypatch, page_size, num_kv_heads, kv_packing, head_dim, pool_dtype
+        self, page_size, num_kv_heads, kv_packing, head_dim, pool_dtype
     ):
-        monkeypatch.setenv("VLLM_KV_CACHE_LAYOUT", "HND")
         gdn_attention = pytest.importorskip("vllm_torchtpu.layers.core.gdn_attention")
         n = 4
         pool_idx = jnp.array([1, 2, 3, 4], dtype=jnp.int32)
@@ -1194,6 +1195,7 @@ class TestPooledCallerV3:
             kernel_size=KERNEL_SIZE,
             pool_block_tokens=split * page_size,
             recurrent_state_dtype=jnp.float32,
+            seq_along_lane=True,
         )
         assert new_pool.shape == pool.shape
         np.testing.assert_allclose(
@@ -1233,6 +1235,7 @@ class TestPooledCallerV3:
             kernel_size=KERNEL_SIZE,
             pool_block_tokens=split * page_size,
             recurrent_state_dtype=jnp.float32,
+            seq_along_lane=True,
         )
         assert new_pool2.shape == pool.shape
         np.testing.assert_allclose(

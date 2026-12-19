@@ -459,6 +459,7 @@ def test_raiden_geometry_resolves_the_layout_under_a_config():
     import inspect
     import textwrap
 
+    from vllm_torchtpu import kv_cache_materializer
     from vllm_torchtpu.offload import raiden_store
 
     tree = ast.parse(
@@ -481,11 +482,21 @@ def test_raiden_geometry_resolves_the_layout_under_a_config():
                     f.attr if isinstance(f, ast.Attribute) else getattr(f, "id", None)
                 )
 
-    assert {
-        "get_attn_backend",
-        "select_common_block_size",
-        "get_kv_cache_shape",
-    } <= guarded
+    assert {"get_attn_backend", "attention_backend_page_geometry"} <= guarded
+
+    helper_tree = ast.parse(
+        textwrap.dedent(
+            inspect.getsource(kv_cache_materializer.attention_backend_page_geometry)
+        )
+    )
+    helper_calls = {
+        node.func.attr
+        if isinstance(node.func, ast.Attribute)
+        else getattr(node.func, "id", None)
+        for node in ast.walk(helper_tree)
+        if isinstance(node, ast.Call)
+    }
+    assert {"select_common_block_size", "get_kv_cache_shape"} <= helper_calls
 
 
 def _raiden_attention_page(config, spec, *, use_mla, has_sliding_window):

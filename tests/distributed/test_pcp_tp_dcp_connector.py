@@ -18,14 +18,18 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
+from vllm import envs as vllm_envs
+from vllm.config import CacheConfig
 from vllm.v1.request import RequestStatus
 
+from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer import tpu_connector as tc
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 
 from .raiden_test_utils import FakeTensor
 from .test_tpu_connector import (
+    _block_major_admission_worker,
     _FakeRaidenControllerFacade,
     _make_raiden_scheduler,
     _make_raiden_worker,
@@ -33,7 +37,7 @@ from .test_tpu_connector import (
 
 
 def _environment(monkeypatch, pcp=4, tp=2, dtp=8):
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: True)
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: True)
     monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", str(pcp * tp))
     monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", str(dtp))
     monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "localhost:27000")
@@ -318,7 +322,7 @@ def test_hnd_pd_topology_admission(monkeypatch, producer, pcp, tp, dcp, name):
 @pytest.mark.parametrize("layout,dcp", [("NHD", 8), ("HND", 3)])
 def test_pd_topology_rejects_invalid_layout_or_dcp(monkeypatch, layout, dcp):
     _environment(monkeypatch)
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: layout == "HND")
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: layout == "HND")
     worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0, dp_size=1)
     worker.vllm_config.parallel_config.decode_context_parallel_size = dcp
     with pytest.raises(ValueError):
@@ -441,7 +445,7 @@ def test_pp_pcp_producer_topology_rejects_unsupported_shapes(
     monkeypatch, pp, pcp, tp, hnd
 ):
     worker = _pp_pcp_worker(monkeypatch, pp=pp, pcp=pcp, tp=tp)
-    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda: hnd)
+    monkeypatch.setattr(tc, "_raiden_seq_on_lane_layout", lambda *_: hnd)
     with pytest.raises(ValueError, match=r"pp\{2,4,8\}pcp\{N\}_prefill"):
         worker._raiden_qwen35_admission_topology()
 
@@ -555,3 +559,182 @@ def test_tp32_dcp8_consumer_pulls_every_pp_pcp_unit(monkeypatch):
         f"p-rank{rank}" for rank in range(32)
     ]
     assert len(worker._raiden_destination_work_units()) == 32
+
+
+@pytest.mark.parametrize(
+    ("layout_name", "expected_sol"),
+    [("LBHNC", True), ("BLHNC", True), ("LBNHC", False)],
+)
+def test_raiden_worker_seq_on_lane_reads_cache_config_without_env(
+    monkeypatch, layout_name, expected_sol
+):
+    """All seven TPURaidenConnectorWorker `_raiden_seq_on_lane_layout` call sites
+    must honor `cache_config.kv_cache_layout` when `VLLM_KV_CACHE_LAYOUT` is
+    unset and `_raiden_seq_on_lane_layout` is unpatched."""
+    was_cached = vllm_envs._is_envs_cache_enabled()
+    vllm_envs.disable_envs_cache()
+    try:
+        monkeypatch.delenv("VLLM_KV_CACHE_LAYOUT", raising=False)
+
+        def _set_layout(worker, *, block_size: int):
+            cache_config = CacheConfig(block_size=block_size)
+            cache_config.kv_cache_layout = layout_name
+            worker.vllm_config.cache_config = cache_config
+
+        # 1. register_runner
+        reg_worker = _make_raiden_worker(is_producer=False, tp_size=8, tp_rank=0)
+        _set_layout(reg_worker, block_size=384)
+        seen_seq_on_lane: list[bool] = []
+
+        def fake_validate(vllm_config, *, tp_size_fallback, seq_on_lane):
+            seen_seq_on_lane.append(seq_on_lane)
+            return "TPU_RAIDEN_QWEN35_ADMISSION"
+
+        admit_spy = MagicMock()
+        monkeypatch.setattr(tc, "validate_raiden_pd_config", fake_validate)
+        monkeypatch.setattr(reg_worker, "_admit_raiden_hybrid_kv_cache", admit_spy)
+        reg_worker.register_runner(MagicMock())
+        assert seen_seq_on_lane == [expected_sol]
+        admit_spy.assert_called_once()
+
+        # 2. _admit_raiden_hybrid_kv_cache
+        monkeypatch.setattr(
+            tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
+        )
+        admit_worker, runner = _block_major_admission_worker()
+        _set_layout(admit_worker, block_size=256)
+        if expected_sol:
+            with pytest.raises(NotImplementedError, match="seq-on-lane"):
+                admit_worker._admit_raiden_hybrid_kv_cache(runner)
+        else:
+            sentinel = type("_Built", (Exception,), {})
+
+            def stop_manifest(**_kwargs):
+                raise sentinel
+
+            monkeypatch.setattr(rpm, "build_qwen35_pool_manifest", stop_manifest)
+            with pytest.raises(sentinel):
+                admit_worker._admit_raiden_hybrid_kv_cache(runner)
+
+        # 3. _measure_stage3_layout
+        measure_worker, measure_runner = _block_major_admission_worker()
+        measure_worker.runner = measure_runner
+        _set_layout(measure_worker, block_size=256)
+        manifest_obj = object()
+        sol_mod = "vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane"
+        fp_mod = "vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint"
+        with (
+            patch(
+                f"{sol_mod}.measured_sol_layout_fingerprint",
+                return_value=("sol-fp", {"fa_kv_layout": sol.SOL_LAYOUT_TOKEN}),
+            ) as sol_measure,
+            patch(f"{sol_mod}.sol_fa_page_tokens", return_value=128),
+            patch.object(
+                measure_worker,
+                "_measure_raiden_fa_layout",
+                return_value=("fa-fp", {"kv_layout": "block-major"}),
+            ) as fa_measure,
+            patch(f"{fp_mod}.fa_page_tokens", return_value=256),
+        ):
+            measured = measure_worker._measure_stage3_layout(manifest_obj)
+        if expected_sol:
+            sol_measure.assert_called_once()
+            fa_measure.assert_not_called()
+            assert measured[0] == "sol-fp" and measured[2] == 128
+        else:
+            fa_measure.assert_called_once()
+            sol_measure.assert_not_called()
+            assert measured[0] == "fa-fp" and measured[2] == 256
+
+        # 4. _raiden_qwen35_admission_topology
+        topo_worker = _make_raiden_worker(
+            is_producer=False, tp_size=8, tp_rank=0, dp_size=1
+        )
+        _set_layout(topo_worker, block_size=384)
+        topo_worker.vllm_config.parallel_config.decode_context_parallel_size = 8
+        if expected_sol:
+            assert topo_worker._raiden_qwen35_admission_topology() == "tp8dcp8_decode"
+        else:
+            with pytest.raises(ValueError):
+                topo_worker._raiden_qwen35_admission_topology()
+
+        # 5 & 6. _register_stage3_request_blocks (FA span lowering + GDN granule guard)
+        if expected_sol:
+            monkeypatch.setenv("TPU_RAIDEN_TRANSFER_PARALLELISM", "8")
+            monkeypatch.setenv("TPU_RAIDEN_DST_SHARDS", "8")
+            monkeypatch.setenv("TPU_RAIDEN_CONTROLLER_ADDRESS", "localhost:27000")
+            monkeypatch.setenv("TPU_RAIDEN_ENGINE_ID", "producer")
+            send_worker = _make_raiden_worker(
+                tp_rank=0, tp_size=2, pcp_size=4, block_size=384, interleave_size=128
+            )
+            _set_layout(send_worker, block_size=384)
+            send_worker.vllm_config.kv_transfer_config.kv_connector_extra_config = {
+                "destination_decode_context_parallel_size": 8
+            }
+            send_worker.vllm_config.model_config.hf_config.num_key_value_heads = 1
+            send_worker._raiden_manifest = _manifest(1)
+            send_worker._raiden_layout_fingerprint_payload = {
+                "minor_to_major": [4, 3, 2, 1, 0],
+                "tiles": [[4, 128], [4, 1]],
+                "element_size_in_bits": 8,
+                "fa_kv_layout": sol.SOL_LAYOUT_TOKEN,
+                "fa_kernel_page_tokens": 128,
+            }
+            send_worker._stage3_state_group_count = 1
+            facade = _FakeRaidenControllerFacade()
+            send_worker._raiden_controller_facade = facade
+            send_worker._raiden_controller_address = "localhost:27000"
+            send_worker._raiden_work_unit = SimpleNamespace(job_name="prefill", rank=0)
+            monkeypatch.setattr(send_worker, "_local_raiden_transfer_rank", lambda: 0)
+            meta = tc.TPUConnectorMetadata()
+            meta.reqs_to_send["req"] = tc.SendMeta(
+                uuid=1,
+                local_block_ids=[3],
+                num_tokens=127,
+                expiration_time=1e20,
+                mamba_state_block_ids=[11],
+            )
+            with patch(
+                f"{sol_mod}.lower_fa_spans_sol", wraps=sol.lower_fa_spans_sol
+            ) as sol_lower:
+                send_worker._register_stage3_request_blocks(meta)
+            sol_lower.assert_called_once()
+            assert len(facade.register_request_blocks_calls) == 1
+
+            # Non-SOL payload triggers the seq-on-lane GDN guard at line 4406.
+            send_worker._raiden_layout_fingerprint_payload["fa_kv_layout"] = "NHD"
+            meta_bad = tc.TPUConnectorMetadata()
+            meta_bad.reqs_to_send["req-bad-layout"] = tc.SendMeta(
+                uuid=2,
+                local_block_ids=[3],
+                num_tokens=127,
+                expiration_time=1e20,
+                mamba_state_block_ids=[11],
+            )
+            with pytest.raises(RuntimeError, match="HND layout fingerprint"):
+                send_worker._register_stage3_request_blocks(meta_bad)
+
+        # 7. _stage3_fa_skip_bytes
+        skip_worker = _make_raiden_worker(
+            is_producer=False, tp_rank=0, tp_size=8, block_size=384
+        )
+        _set_layout(skip_worker, block_size=384)
+        skip_worker.vllm_config.parallel_config.decode_context_parallel_size = 8
+        skip_worker._raiden_manifest = _manifest(1)
+        if expected_sol:
+            expected_skip = sol.sol_fa_skip_bytes(
+                384,
+                geometry=sol.sol_fa_geometry_from_manifest(
+                    skip_worker._raiden_manifest
+                ),
+                dst_shards=1,
+            )
+            assert skip_worker._stage3_fa_skip_bytes(384 * 8) == expected_skip
+            with pytest.raises(ValueError, match="whole scheduler blocks"):
+                skip_worker._stage3_fa_skip_bytes(128)
+        else:
+            monkeypatch.setattr(skip_worker, "_stage3_fa_token_bytes", lambda _bs: 512)
+            assert skip_worker._stage3_fa_skip_bytes(128) == 128 * 512
+    finally:
+        if was_cached:
+            vllm_envs.enable_envs_cache()

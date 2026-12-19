@@ -36,6 +36,7 @@ def _impl(
     requested=True,
     kv_sharing_target_layer_name=None,
     block_major=False,
+    dense_bundle=False,
 ):
     # The fields the plain (no PCP, no DCP) initialize_kernel path reads.
     impl = cls.__new__(cls)
@@ -43,6 +44,7 @@ def _impl(
     impl.kv_cache_quantized_dtype = None
     impl.kv_sharing_target_layer_name = kv_sharing_target_layer_name
     impl._bm_kernel = block_major
+    impl._bm_region = (0, SimpleNamespace()) if dense_bundle else None
     impl.sharded_draft_dcp = None
     impl.kv_update_only_requested = requested
     if kernel_entry is not None:
@@ -83,8 +85,9 @@ def test_requested_rpa_v3_layer_builds_the_kv_update_only_kernel(
         _impl(head_size=64),
         _impl(kv_sharing_target_layer_name="layers.0"),
         _impl(block_major=True),
+        _impl(dense_bundle=True),
     ],
-    ids=["not_requested", "batched", "hd64", "kv_sharing", "block_major"],
+    ids=["not_requested", "batched", "hd64", "kv_sharing", "block_major", "dense"],
 )
 def test_other_layers_build_no_kv_update_only_kernel(monkeypatch, impl):
     assert _initialize(monkeypatch, impl) == [False]
