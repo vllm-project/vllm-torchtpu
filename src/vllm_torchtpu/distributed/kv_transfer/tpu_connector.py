@@ -1666,6 +1666,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
 
     def __init__(self, vllm_config: "VllmConfig"):
         super().__init__(vllm_config)
+        # Producer DSv4.1 slab-chunk settings already reported as mismatched.
+        self._stage3_slab_chunk_mismatches: set[str] = set()
         stage3_consumer = not self.is_producer and _use_raiden_stage3_transport()
         self._stage3_prefix_aware_load_enabled = (
             stage3_consumer and _prefix_aware_load_enabled()
@@ -1806,12 +1808,19 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             producer_chunks = _as_int_list(params.get(_SLAB_CHUNK_PARAM))
             consumer_chunks = _stage3_slab_chunk_param(self.vllm_config)
             if producer_chunks != consumer_chunks:
-                return (
+                reason = (
                     "Stage-3 producer and consumer disagree on DSv4.1 slab "
                     "chunks [TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES, max_model_len] "
                     f"(producer {producer_chunks}, consumer {consumer_chunks}); "
                     "set them alike on both"
                 )
+                # A misconfigured pair refuses every load: say so as an error
+                # once per producer setting, besides the per-request warning.
+                seen = self._stage3_slab_chunk_mismatches
+                if str(producer_chunks) not in seen:
+                    seen.add(str(producer_chunks))
+                    logger.error("%s", reason)
+                return reason
             # DSv4 admission transfers whole requests rank-for-rank: the
             # producer registers one transfer rank per TP rank
             # (src_parallelism == its TP size) and never stripes pages, so
