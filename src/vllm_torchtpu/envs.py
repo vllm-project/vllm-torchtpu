@@ -991,7 +991,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # table.
     "TPU_DECODE_FAST_PATHS": env_bool("TPU_DECODE_FAST_PATHS"),
     # Comma-separated names of decode_switches.PATHS to leave off although
-    # their parent switch is on. An unknown name fails startup.
+    # their parent switch is on. An unknown name, or a path left on while a
+    # path it needs is off, fails startup.
     "TPU_DECODE_FAST_PATHS_OFF": env_str("TPU_DECODE_FAST_PATHS_OFF", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
@@ -1163,14 +1164,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Grouped-matmul NVFP4 MoE layers under DP + EP: exchange tokens with a ragged
     # all-to-all inside each DP group (each token once to each member hosting
     # one of its experts) instead of an all-gather and a reduce-scatter.
-    # The exchange's paths are on with it; decode_switches.PATHS lists them
-    # and TPU_DECODE_FAST_PATHS_OFF turns single ones off. Where the layer
-    # allows it, each token's owner TP rank sums the expert and shared-expert
-    # outputs in f32 and the engine all-gathers the sums, so the MoE output
-    # needs no TP all-reduce; the expert kernel's tail can do that sum itself
-    # (a2a_owner_tail). a2a_streamed_combine and a2a_owner_combine change the
-    # order of a token's output additions (the owner combine also their
-    # precision), so the output is not bitwise the all-gather path's.
+    # Unquantized (bf16) layers without expert biases, such as an MTP draft
+    # layer, take the exchange too. The exchange's paths are on with it;
+    # decode_switches.PATHS lists them and TPU_DECODE_FAST_PATHS_OFF turns
+    # single ones off. Where the layer allows it, each token's owner TP rank
+    # sums the expert and shared-expert outputs in f32 and the engine
+    # all-gathers the sums, so the MoE output needs no TP all-reduce; the
+    # expert kernel's tail can do that sum itself (a2a_owner_tail).
+    # a2a_streamed_combine and a2a_owner_combine change the order of a
+    # token's output additions (the owner combine also their precision), and
+    # the unquantized layers' returned partials can round differently, so the
+    # output is not bitwise the all-gather path's.
     "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # TPU_MOE_A2A_CAPACITY and TPU_MOE_A2A_ROUTE_CAPACITY are perf tradeoff
     # dials (R-6.2 case c): the output is bit-identical at any value, since a
