@@ -492,17 +492,22 @@ def _qk_norm(q, k, q_weight, k_weight, positions, rotary_emb):
     )
 
 
-def _qk_norm_rope_case(generator):
+def _qk_norm_rope_case(generator, *, cache_dtype=FP32):
     q, k, q_weight, k_weight = _qk_inputs(generator, 17)
     positions = torch.arange(17) * 3
     max_position = 51
     # Random angles rather than a RoPE schedule, so every channel pair differs.
     angle = torch.randn(max_position, HEAD_DIM // 2, generator=generator)
-    cache = torch.cat((angle.cos(), angle.sin()), -1)
+    cache = torch.cat((angle.cos(), angle.sin()), -1).to(cache_dtype)
     with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
         # Base is unused; cos_sin_cache is replaced below.
         rope = RotaryEmbedding(
-            HEAD_DIM, HEAD_DIM, max_position, 10000.0, is_neox_style=True, dtype=FP32
+            HEAD_DIM,
+            HEAD_DIM,
+            max_position,
+            10000.0,
+            is_neox_style=True,
+            dtype=cache_dtype,
         )
     rope.cos_sin_cache = cache
     q_rotated, k_rotated = RotaryEmbedding.forward_static(
@@ -544,6 +549,7 @@ OP_CASES = {
     "silu_mul": _silu_mul_case,
     "softcap": _softcap_case,
     "qk_norm_rope": _qk_norm_rope_case,
+    "qk_norm_rope_bf16": functools.partial(_qk_norm_rope_case, cache_dtype=BF16),
     "qk_norm_ssmax": _qk_norm_ssmax_case,
     "output_gate": _output_gate_case,
 }
@@ -558,10 +564,14 @@ def _as_tuple(output):
 def test_beam_op_matches_reference(case):
     """Each op matches its fp32 reference and its rounding points, bit-exact."""
     op, args, expected = case(torch.Generator().manual_seed(0))
+    rope = args[-1] if isinstance(args[-1], RotaryEmbedding) else None
+    cache_dtype = rope.cos_sin_cache.dtype if rope is not None else None
     for value, reference in zip(_as_tuple(op(*args)), expected, strict=True):
         assert value.dtype == reference.dtype == BF16
         # Bit-exact: a dropped or extra rounding step changes some elements.
         torch.testing.assert_close(value, reference, rtol=0, atol=0)
+    if rope is not None:
+        assert rope.cos_sin_cache.dtype == cache_dtype
 
 
 @torch.no_grad()
@@ -678,3 +688,94 @@ def test_beam_op_on_tpu_matches_cpu(case):
         # Bit-exact on v7x (libtpu 0.0.50) except qk_norm_rope: TPU's RoPE leaves
         # one-ulp BF16 differences (~4e-6). The headroom is for libtpu changes.
         assert error.item() <= 5e-4
+
+
+@pytest.mark.parametrize("cache_dtype", [FP32, BF16], ids=["fp32", "bf16"])
+@torch.no_grad()
+def test_beam_qk_norm_rope_tier2_in_graph(monkeypatch, cache_dtype):
+    """Tier-2 patched RoPE (no cos_sin_cache) works via forward_native."""
+    import vllm.model_executor.layers.rotary_embedding as rope_mod
+
+    import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+    from vllm_torchtpu import rope_in_graph_flag, rope_patch
+
+    monkeypatch.setattr(rope_mod, "_ROPE_DICT", {})
+    gen = torch.Generator().manual_seed(0)
+    q, k, q_weight, k_weight = _qk_inputs(gen, 17)
+    positions = torch.arange(17, dtype=torch.int32) * 3
+    cfg = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        additional_config={rope_in_graph_flag.KEY: False},
+    )
+    with set_current_vllm_config(cfg):
+        rope = rope_mod.get_rope(
+            HEAD_DIM,
+            max_position=64,
+            is_neox_style=True,
+            rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+            dtype=cache_dtype,
+        )
+    expected = _qk_norm(q, k, q_weight, k_weight, positions, rope)
+
+    assert (
+        rope_patch.patch_in_graph_rotary_embedding(rope, allow_table_recovery=True) == 1
+    )
+    assert not hasattr(rope, "cos_sin_cache")
+    actual = _qk_norm(q, k, q_weight, k_weight, positions, rope)
+    for value, reference in zip(actual, expected, strict=True):
+        assert value.shape == reference.shape and value.dtype == reference.dtype
+        torch.testing.assert_close(value, reference, rtol=0, atol=0)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("cache_dtype", [FP32, BF16], ids=["fp32", "bf16"])
+@torch.no_grad()
+def test_beam_qk_norm_rope_in_graph_on_tpu_matches_cpu(monkeypatch, cache_dtype):
+    """Compiled under fullgraph=True with tpu_rope_in_graph=True, matches CPU."""
+    import torch_tpu  # noqa: F401
+    import vllm.model_executor.layers.rotary_embedding as rope_mod
+
+    import vllm_torchtpu.layers.adapter.rotary_embedding  # noqa: F401
+    from vllm_torchtpu import rope_in_graph, rope_in_graph_flag
+
+    monkeypatch.setattr(rope_mod, "_ROPE_DICT", {})
+    gen = torch.Generator().manual_seed(0)
+    q, k, q_weight, k_weight = _qk_inputs(gen, 17)
+    positions = torch.arange(17, dtype=torch.int32) * 3
+    max_position = 64
+
+    def make_rope(in_graph, device):
+        rope_mod._ROPE_DICT.clear()
+        cfg = VllmConfig(
+            device_config=DeviceConfig("cpu"),
+            additional_config={rope_in_graph_flag.KEY: in_graph},
+        )
+        with set_current_vllm_config(cfg), torch.device(device):
+            return rope_mod.get_rope(
+                HEAD_DIM,
+                max_position=max_position,
+                is_neox_style=True,
+                rope_parameters={"rope_type": "default", "rope_theta": 10000.0},
+                dtype=cache_dtype,
+            )
+
+    cpu_rope = make_rope(False, "cpu")
+    expected = _qk_norm(q, k, q_weight, k_weight, positions, cpu_rope)
+
+    tpu_rope = make_rope(True, "tpu")
+    assert isinstance(tpu_rope.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    tpu_args = tuple(
+        _to_device(t, "tpu") for t in (q, k, q_weight, k_weight, positions)
+    )
+    compiled = torch.compile(
+        lambda q_, k_, qw, kw, pos: _qk_norm(q_, k_, qw, kw, pos, tpu_rope),
+        backend="tpu",
+        fullgraph=True,
+        dynamic=False,
+    )
+    for value, reference in zip(compiled(*tpu_args), expected, strict=True):
+        value = value.cpu()
+        assert value.shape == reference.shape and value.dtype == reference.dtype
+        error = (value.float() - reference.float()).norm() / reference.float().norm()
+        assert error.item() <= 5e-4
+    assert isinstance(tpu_rope.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
