@@ -145,6 +145,7 @@ def test_sparsecore_exchange_split_matches_one_call():
 
 
 def test_exchange_ahead_gating(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H
 
     big = 1 << 30
@@ -152,8 +153,10 @@ def test_exchange_ahead_gating(monkeypatch):
         "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": "1",
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": "1",
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": "2",
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": "0.5",
     }.items():
         monkeypatch.setenv(k, v)
+    monkeypatch.setattr(msa_attention_lse, "MAX_FREE_BF16_QUERIES", True)
     monkeypatch.delenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", raising=False)
     assert H.exchange_ahead(1024, big, 2) == 0  # off by default
     monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", "60")
@@ -164,6 +167,9 @@ def test_exchange_ahead_gating(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2e")
     assert H.exchange_ahead(1024, big, 2) == 0  # no page list to split
     monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2")
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "2")
+    assert H.exchange_ahead(1024, big, 2) == 0  # not every call page-major
+    monkeypatch.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.5")
     monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", "101")
     with pytest.raises(ValueError):
         H.exchange_ahead(1024, big, 2)
@@ -316,6 +322,7 @@ AHEAD_ENVS = {
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": "2",
     "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD": "60",
     "TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS": "1024",
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS": "0.5",
 }
 
 
@@ -327,11 +334,16 @@ def _two_layers_ahead(monkeypatch, dcp=4, g=2):
     from tests.models.minimax_m3 import test_msa_index_reuse_fake_tracing as ft
     from vllm_torchtpu import envs
     from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse
     from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
 
     for k, v in AHEAD_ENVS.items():
         monkeypatch.setenv(k, v)
-        monkeypatch.setattr(envs, k, int(v) if v.isdigit() else v, raising=False)
+        # As envs parses it (the 2-core SparseCore spec stays a string).
+        value = v if k.endswith("_SC") else float(v) if "." in v else int(v)
+        monkeypatch.setattr(envs, k, value, raising=False)
+    # The page-major kernel (which the exchange ahead is grouped with) runs.
+    monkeypatch.setattr(msa_attention_lse, "MAX_FREE_BF16_QUERIES", True)
     shape = dict(ft.SERVED["c64"], dcp=dcp, g=g, pages=4096)
     monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: ft._Group(shape["dcp"]))
     msa_ops.get_msa_dcp_op.cache_clear()

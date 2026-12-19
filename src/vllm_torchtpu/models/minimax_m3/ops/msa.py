@@ -2190,6 +2190,8 @@ def _get_msa_dcp_fp4_op(
             # Only the steps that exchange pages ahead read the next layer's
             # caches; read them on every step, here first (as dcp_lane
             # below), so every trace takes its inputs in one order.
+            # (A word of each, converted and then multiplied by 0: whatever
+            # its bits, dcp_rank keeps its value.)
             touched = [c.reshape(-1)[:1].to(dcp_rank.dtype) for c in next_caches]
             dcp_rank = dcp_rank + sum(touched) * 0
         if dcp_lane is not None:
@@ -2464,7 +2466,13 @@ def _get_msa_dcp_fp4_op(
                 ops, takes_next = layer_ahead_ops[layer_id]
                 indexed, indexed_hm, indexed_hm_qs = ops
                 if layer_id:
-                    ahead_in += _exchanged_ahead.pop(layer_id)
+                    cached = _exchanged_ahead.pop(layer_id, None)
+                    if cached is None:
+                        raise RuntimeError(
+                            f"layer {layer_id - 1} did not exchange layer {layer_id}'s "
+                            "pages ahead: every layer of a step takes the same path"
+                        )
+                    ahead_in += cached
                 if takes_next:
                     if next_caches is None:
                         raise ValueError(f"layer {layer_id} misses the next caches")
@@ -2779,6 +2787,7 @@ def _get_msa_dcp_fp4_op(
 
     op.index_reuse = reuse
     op.prepare_layer = prepare_layer
+    op.exchanges_ahead = lambda layer_id: layer_id in layer_ahead_ops
     return op
 
 
@@ -3509,7 +3518,8 @@ def _get_msa_dcp_heads_indexed_op(
             *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
         )
 
-    # torch_tpu reads the operand types from these annotations.
+    # torch_tpu reads the operand types from these annotations: one
+    # signature per operand list (no *args).
     def _attend_jax(
         dcp_rank: jax.Array,
         q: jax.Array,
