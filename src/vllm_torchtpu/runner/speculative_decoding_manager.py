@@ -21,6 +21,7 @@ import torch
 from vllm.v1.outputs import DraftTokenIds
 
 from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
+from vllm_torchtpu.runner import l6_fskip as _l6_fskip
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
@@ -63,6 +64,7 @@ class SpecDecodeMetadata:
 
     def upload_deferred_draft_token_ids(self, runner: TPUModelRunner) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
+        _l6_fskip.S.n += 1
         return stage_h2d_upload(
             runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
         )
@@ -315,6 +317,8 @@ class SpeculativeDecodingManager:
             draft_token_ids = all_token_ids[logits_indices[target_logits_indices + 1]]
             padded_draft_token_ids = np.zeros(padded_logits_length, dtype=np.int32)
             padded_draft_token_ids[: draft_token_ids.shape[0]] = draft_token_ids
+            if not defer_draft_token_ids:
+                _l6_fskip.S.n += 1
             return SpecDecodeMetadata(
                 draft_token_ids=(
                     None
@@ -427,6 +431,8 @@ class SpeculativeDecodingManager:
         # the upload.
         def upload(host: np.ndarray) -> torch.Tensor:
             return stage_h2d_upload(self.runner, torch.from_numpy(host))
+
+        _l6_fskip.S.n += 1
 
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
