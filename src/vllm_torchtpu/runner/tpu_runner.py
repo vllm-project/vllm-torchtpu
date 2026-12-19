@@ -989,6 +989,8 @@ _PREFILL_ONLY_STRIP = {"requests": 0, "rows": 0}
 def _prefill_only_strip_log_due(requests: int) -> bool:
     """Log the running strip count at powers of two up to 1024, then every 1024."""
     return requests > 0 and (requests & (requests - 1) == 0 or requests % 1024 == 0)
+
+
 class TPUModelRunner(GPUModelRunner):
     drafter: NgramProposer | DFlashProposer | Eagle3Proposer | None
     rejection_sampler: RejectionSampler | None
@@ -9340,6 +9342,7 @@ class TPUModelRunner(GPUModelRunner):
                 apply_topk_topp,
             )
             synchronize_tensors(out)
+
     def _precompile_top_token_verify(
         self,
         num_tokens: int,

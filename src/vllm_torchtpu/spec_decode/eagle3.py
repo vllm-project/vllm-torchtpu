@@ -1343,7 +1343,9 @@ class Eagle3Proposer:
 
     def vfy_seed_spec(self, chunk: DraftChunkInputs, num_reqs: int) -> Any:
         """This chunk's fused seed (runner/vfy_one.VfySeedSpec), or None."""
-        from vllm_torchtpu.runner.vfy_one import VfySeedSpec
+        from vllm_torchtpu.runner.vfy_one import (  # pyrefly: ignore[missing-import]
+            VfySeedSpec,
+        )
 
         if not self.vfy_seed_static() or chunk.draft_lengths is None:
             return None
@@ -1363,7 +1365,9 @@ class Eagle3Proposer:
         num_reqs: int,
     ) -> Any:
         """Steady decode seed spec with zero tensors for VFY-ONE warm-up."""
-        from vllm_torchtpu.runner.vfy_one import VfySeedSpec
+        from vllm_torchtpu.runner.vfy_one import (  # pyrefly: ignore[missing-import]
+            VfySeedSpec,
+        )
 
         if not self.vfy_seed_static():
             return None
@@ -1378,7 +1382,9 @@ class Eagle3Proposer:
 
     def _vfy_seed_take(self, nt: torch.Tensor, fn: Any, args: tuple[Any, ...]) -> Any:
         """Return stashed VFY-ONE seed outputs if tokens/args/versions match."""
-        from vllm_torchtpu.runner import vfy_one
+        from vllm_torchtpu.runner import (  # pyrefly: ignore[missing-module-attribute]
+            vfy_one,
+        )
 
         runner = self.runner
         stash = runner.__dict__.get("_vfy_seed")
