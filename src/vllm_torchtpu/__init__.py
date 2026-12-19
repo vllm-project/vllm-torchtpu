@@ -2266,7 +2266,11 @@ def _patch_vllm_xgrammar_jump_spec() -> None:
                                     skey = sreq.structured_output_key
                                 except Exception:
                                     skey = None
-                        proposer.record_completed(req.output_token_ids, schema_key=skey)
+                        pending = getattr(self, "_tpu_pending_completed", None)
+                        if pending is None:
+                            pending = []
+                            self._tpu_pending_completed = pending
+                        pending.append((tuple(req.output_token_ids), skey))
             return outputs
 
         Scheduler.update_from_output = _patched_update_from_output
@@ -2364,7 +2368,7 @@ def _patch_vllm_xgrammar_jump_spec() -> None:
                 # pyrefly: ignore[missing-import]
                 import xgrammar as xgr
 
-                batch_matcher = xgr.BatchGrammarMatcher(max_threads=4)
+                batch_matcher = xgr.BatchGrammarMatcher(max_threads=20)
             except Exception:
                 batch_matcher = False
             self._tpu_batch_matcher = batch_matcher
@@ -2379,7 +2383,7 @@ def _patch_vllm_xgrammar_jump_spec() -> None:
             self._grammar_bitmask,
             row_offsets,
             batch_matcher=batch_matcher if batch_matcher is not False else None,
-            batch_threshold=32,
+            batch_threshold=8,
         )
         bitmask_tensor = self._grammar_bitmask
         num_masks = len(structured_output_request_ids) * mask_stride
@@ -2388,9 +2392,95 @@ def _patch_vllm_xgrammar_jump_spec() -> None:
         return bitmask_tensor.numpy()
 
     StructuredOutputManager.grammar_bitmask = _patched_grammar_bitmask
+
+    from vllm.v1.engine import EngineCoreRequestType as _ECRType
+    import time as _t_ec
+
+    def _drain_add_requests(self, max_items: int = 32) -> bool:
+        """Drain ready ADD requests into scheduler.waiting; return False if non-ADD seen."""
+        iq = getattr(self, "input_queue", None)
+        if iq is None or not hasattr(self, "_handle_client_request"):
+            return False
+        deferred = getattr(self, "_deferred_inputs", None)
+        drained = 0
+        while drained < max_items and not iq.empty():
+            try:
+                req_type, req_payload = iq.get_nowait()
+            except Exception:
+                break
+            if req_type == _ECRType.ADD:
+                self._handle_client_request(req_type, req_payload)
+            elif deferred is not None:
+                deferred.append((req_type, req_payload))
+                return False
+            else:
+                self._handle_client_request(req_type, req_payload)
+            drained += 1
+        return True
+
+    def _patched_step(self):
+        if not self.scheduler.has_requests():
+            return {}, False
+        scheduler_output = self.scheduler.schedule(self._should_throttle_prefills())
+        future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
+
+        with (
+            self.capture_iteration_details(scheduler_output) as iteration_details,
+            self.log_error_detail(scheduler_output),
+        ):
+            model_output = self._wait_for_output(future)
+            if model_output is None:
+                sample_future = self.model_executor.sample_tokens(
+                    grammar_output, non_block=True
+                )
+                # TPU is executing (~45-220ms). Overlap ALL EngineCore housekeeping:
+                # 1. Drain deferred suffix-trie completions.
+                pending = getattr(self.scheduler, "_tpu_pending_completed", None)
+                if pending:
+                    proposer = getattr(
+                        self.scheduler, "_tpu_xgrammar_jump_proposer", None
+                    )
+                    if proposer is not None:
+                        for tok_ids, skey in pending:
+                            proposer.record_completed(tok_ids, schema_key=skey)
+                    pending.clear()
+                # 2. Continuously drain incoming ADD requests until TPU completes,
+                #    using FutureWrapper.poll() + wait_briefly(iq.queue) for 0ms wakeup!
+                iq = getattr(self, "input_queue", None)
+                can_poll = (
+                    hasattr(sample_future, "poll")
+                    and hasattr(sample_future, "wait_briefly")
+                    and iq is not None
+                    and hasattr(iq, "queue")
+                )
+                if can_poll:
+                    keep_draining = True
+                    while not sample_future.poll():
+                        if keep_draining and not iq.empty():
+                            keep_draining = _drain_add_requests(self, 16)
+                        if not keep_draining:
+                            break
+                        sample_future.wait_briefly(
+                            iq.queue, _t_ec.monotonic() + 0.05
+                        )
+                else:
+                    _drain_add_requests(self, 16)
+                model_output = sample_future.result()
+
+        self._process_aborts_queue()
+        engine_core_outputs = self.scheduler.update_from_output(
+            scheduler_output, model_output
+        )
+        self._attach_iteration_details(engine_core_outputs, iteration_details)
+        self._attach_weight_version(engine_core_outputs)
+        return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
+
+    EngineCore.step = _patched_step
+
     logger.info(
         "Applied TPU patch: zero-IPC xgrammar jump-forward speculative decoding "
-        "+ batched speculative bitmask fill (TPU_XGRAMMAR_JUMP_SPEC=1)."
+        "+ batched speculative bitmask fill + overlapped EngineCore housekeeping (TPU_XGRAMMAR_JUMP_SPEC=1)."
     )
 
 

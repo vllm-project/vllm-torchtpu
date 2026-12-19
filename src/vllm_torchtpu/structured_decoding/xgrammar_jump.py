@@ -69,11 +69,15 @@ class OnlineSuffixTrie:
                         del self._totals[key]
 
     def record_completed(self, token_ids: Sequence[int]) -> None:
-        seq = list(token_ids)
-        if not seq:
+        if not token_ids:
             return
         if len(self._ring) >= self.max_cached_responses:
+            c = getattr(self, "_seen_after_full", 0) + 1
+            self._seen_after_full = c
+            if (c & 15) != 0:
+                return
             self._update_response(self._ring.popleft(), -1)
+        seq = list(token_ids)
         self._ring.append(seq)
         self._update_response(seq, +1)
 
@@ -384,6 +388,16 @@ def fill_spec_bitmasks_batched(
             if not active:
                 break
     finally:
-        for i, cnt in enumerate(accepted):
-            if cnt > 0:
-                matchers[i].rollback(cnt)
+        if batch_matcher is not None:
+            rb_m = [matchers[i] for i, cnt in enumerate(accepted) if cnt > 0]
+            rb_c = [cnt for cnt in accepted if cnt > 0]
+            if rb_m:
+                if len(rb_m) >= batch_threshold:
+                    batch_matcher.batch_rollback(rb_m, rb_c)
+                else:
+                    for m, cnt in zip(rb_m, rb_c):
+                        m.rollback(cnt)
+        else:
+            for i, cnt in enumerate(accepted):
+                if cnt > 0:
+                    matchers[i].rollback(cnt)

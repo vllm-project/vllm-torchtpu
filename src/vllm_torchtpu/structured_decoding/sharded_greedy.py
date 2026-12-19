@@ -62,7 +62,7 @@ _PALLAS_W_KMAJ_ATTR = "_pallas_lm_head_w_i8_kmaj"
 _PALLAS_SCALE_KMAJ_ATTR = "_pallas_lm_head_scale_kmaj"
 _PALLAS_VALID_WORDS_ATTR = "_pallas_lm_head_valid_words"
 _PALLAS_SINGLE_COPY_ATTR = "_pallas_lm_head_single_copy"
-_PALLAS_W8A16_MAX_M = 256
+_PALLAS_W8A16_MAX_M = 768
 
 
 def resolve_sharded_structured_head_owner(
