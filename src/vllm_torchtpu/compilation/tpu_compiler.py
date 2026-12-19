@@ -355,8 +355,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/gdn_pool_layout.py",
     # `PATHS` decides which kernel variant a decode path's setting traces
     # (the batched RPA attention layers, the DP vocab embedding and the GDN
-    # ops resolve it when they are built), and `exchange_keywords` which
-    # exchange paths the ragged all-to-all MoE ops are built with.
+    # ops resolve it when they are built), and `exchange_keywords` and
+    # `arm_owner_combine` which exchange paths the ragged all-to-all MoE ops
+    # are built with.
     "vllm_torchtpu/layers/adapter/decode_switches.py",
     # `resolve_subpage_packing_block_size` decides whether the RPA op is built
     # with a `subpage_split`, which scales its block tables. The packed and

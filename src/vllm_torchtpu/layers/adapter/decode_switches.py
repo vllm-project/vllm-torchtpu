@@ -20,9 +20,9 @@ belongs to one parent switch, which turns it on; the section's ``off`` list
 (path names) turns single paths off again. ``PATHS`` is the one list of
 paths, and ``PARENTS`` reads each parent switch. A path stays off by default
 until its owner has timed what its ``default_when`` names; it then runs by
-default and leaves the table. The ragged exchange's streamed combine is the
-exception: it also changes the order of the additions that sum a token's
-outputs.
+default and leaves the table. The ragged exchange's streamed and owner
+combines are the exception: they also change the order, and the owner
+combine the precision, of the additions that sum a token's outputs.
 
 The section travels in ``VllmConfig.additional_config``, so every process
 that holds the engine's config resolves the same switches. It stays in the
@@ -46,6 +46,11 @@ FAST_PATHS = f"{SECTION}.enabled"
 VERIFY_BLOCK = "TPU_BATCHED_RPA_VERIFY_BLOCK"
 # The parent switch of the ragged all-to-all exchange's paths.
 RAGGED_A2A = "TPU_MOE_RAGGED_A2A"
+
+# Attributes of a routed-experts layer: a callable returning its runner's
+# owner-combine facts, and the owner-combine decision made from them.
+OWNER_FACTS_ATTR = "_tpu_owner_combine_facts"
+OWNER_COMBINE_ATTR = "_tpu_owner_combine"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -84,6 +89,13 @@ PARENTS: Mapping[str, Callable[[DecodeFastPaths], bool]] = {
 _A2A_DEFAULT_WHEN = (
     "a same-rig decode A/B of NVFP4 Qwen3.5 and GLM-5 MoE models under DP + EP "
     "on v7x and v6e shows no step slower with the path on"
+)
+
+# What the owner combine's paths need timed: they reach only layers with a
+# routed scaling factor of 1 (``owner_combine_layer``).
+_OWNER_COMBINE_DEFAULT_WHEN = (
+    "a same-rig decode A/B of NVFP4 Qwen3.5 MoE models under DP + EP on v7x "
+    "and v6e shows no step slower with the path on"
 )
 
 PATHS: tuple[Path, ...] = (
@@ -176,9 +188,17 @@ PATHS: tuple[Path, ...] = (
         "a2a_streamed_combine",
         RAGGED_A2A,
         "the fused expert kernel sends each output row to the rank that sent "
-        "its token, which sums them",
+        "its token, which sums them (unused where the owner combine is on)",
         owner="yinlin09",
         default_when=_A2A_DEFAULT_WHEN,
+    ),
+    Path(
+        "a2a_owner_combine",
+        RAGGED_A2A,
+        "expert outputs go to their token's owner rank, which sums them over "
+        "TP in f32 (the shared expert included)",
+        owner="yinlin09",
+        default_when=_OWNER_COMBINE_DEFAULT_WHEN,
     ),
 )
 
@@ -236,6 +256,47 @@ def get(vllm_config: "VllmConfig | None") -> Switches:
     return resolve(parents, options.off, PATHS)
 
 
-def exchange_keywords(sw: Switches) -> dict[str, object]:
-    """The keywords ``ragged_a2a_moe`` takes from the switches."""
-    return dict(streamed_combine=sw.path("a2a_streamed_combine"))
+def exchange_keywords(sw: Switches, *, owner_combine: bool) -> dict[str, object]:
+    """The keywords ``ragged_a2a_moe`` takes from the switches, for a layer
+    whose owner combine is ``owner_combine`` (see ``owner_combine_layer``)."""
+    return dict(
+        streamed_combine=sw.path("a2a_streamed_combine"),
+        owner_combine=owner_combine,
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerCombineFacts:
+    """What the MoE runner knows of a layer that decides its owner combine."""
+
+    sequence_parallel: bool
+    pcp_size: int
+    skip_final_all_reduce: bool
+    has_output_transform: bool
+    scaling_factor: float
+    zero_expert_router: bool
+
+
+def owner_combine_layer(sw: Switches, facts: OwnerCombineFacts | None) -> bool:
+    """Whether a ragged layer's op returns its tokens summed over TP, shared
+    expert included. The one decision of the op and the MoE runner."""
+    return bool(
+        sw.path("a2a_owner_combine")
+        and facts is not None
+        and not facts.sequence_parallel
+        and facts.pcp_size == 1
+        and not facts.skip_final_all_reduce
+        and not facts.has_output_transform
+        and facts.scaling_factor == 1.0
+        and not facts.zero_expert_router
+    )
+
+
+def arm_owner_combine(layer: object, sw: Switches) -> bool:
+    """Decide ``layer``'s owner combine from ``sw`` (the switches resolved at
+    weight load) and the facts its runner gives now (``OWNER_FACTS_ATTR``),
+    and store it for the op and the runner (``OWNER_COMBINE_ATTR``)."""
+    facts = getattr(layer, OWNER_FACTS_ATTR, None)
+    armed = owner_combine_layer(sw, None if facts is None else facts())
+    setattr(layer, OWNER_COMBINE_ATTR, armed)
+    return armed

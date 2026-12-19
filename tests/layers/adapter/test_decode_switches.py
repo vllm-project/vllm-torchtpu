@@ -253,10 +253,11 @@ def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
 
 # The ragged exchange's paths.
 
-EXCHANGE_PATHS = {"a2a_streamed_combine"}
+EXCHANGE_PATHS = {"a2a_streamed_combine", "a2a_owner_combine"}
 RAGGED_ON = {name: name == ds.RAGGED_A2A for name in ds.PARENTS}
 EXCHANGE_OF_THE_SWITCH = {
     "streamed_combine": True,
+    "owner_combine": True,
 }
 
 
@@ -285,7 +286,7 @@ def test_the_sections_off_list_leaves_an_exchange_path_off(monkeypatch):
 
 
 def test_the_exchange_switch_sets_every_exchange_keyword():
-    kw = ds.exchange_keywords(_exchange())
+    kw = ds.exchange_keywords(_exchange(), owner_combine=True)
     assert kw == EXCHANGE_OF_THE_SWITCH
 
 
@@ -294,6 +295,80 @@ def test_the_off_list_leaves_one_exchange_path_off(path):
     assert _exchange([path]).paths == EXCHANGE_PATHS - {path}
 
 
-def test_the_streamed_combine_off_reaches_the_op():
-    kw = ds.exchange_keywords(_exchange(["a2a_streamed_combine"]))
+@pytest.mark.parametrize("owner_combine", [False, True])
+def test_the_streamed_combine_off_reaches_the_op(owner_combine):
+    kw = ds.exchange_keywords(
+        _exchange(["a2a_streamed_combine"]), owner_combine=owner_combine
+    )
     assert kw["streamed_combine"] is False
+    assert kw["owner_combine"] is owner_combine
+
+
+def test_the_exchange_keywords_follow_the_layer_not_the_switch():
+    plain = ds.exchange_keywords(_exchange(), owner_combine=False)
+    assert plain["owner_combine"] is False
+    assert plain["streamed_combine"] is True
+
+
+def test_without_the_owner_combine_path_the_streamed_combine_serves_the_layer():
+    sw = _exchange(["a2a_owner_combine"])
+    assert not sw.path("a2a_owner_combine")
+    assert not ds.owner_combine_layer(sw, _facts())
+    kw = ds.exchange_keywords(sw, owner_combine=False)
+    assert kw["owner_combine"] is False
+    assert kw["streamed_combine"] is True
+
+
+# The owner combine of a layer.
+
+
+def _facts(**overrides):
+    base = dict(
+        sequence_parallel=False,
+        pcp_size=1,
+        skip_final_all_reduce=False,
+        has_output_transform=False,
+        scaling_factor=1.0,
+        zero_expert_router=False,
+    )
+    return ds.OwnerCombineFacts(**{**base, **overrides})
+
+
+@pytest.mark.parametrize(
+    "overrides,armed",
+    [
+        ({}, True),
+        ({"sequence_parallel": True}, False),
+        ({"pcp_size": 2}, False),
+        ({"skip_final_all_reduce": True}, False),
+        ({"has_output_transform": True}, False),
+        ({"scaling_factor": 2.5}, False),
+        ({"zero_expert_router": True}, False),
+    ],
+)
+def test_the_owner_combine_of_a_layer_follows_the_runner_facts(overrides, armed):
+    assert ds.owner_combine_layer(_exchange(), _facts(**overrides)) is armed
+
+
+def test_the_owner_combine_of_a_layer_needs_the_switches_and_the_facts():
+    assert not ds.owner_combine_layer(_exchange(), None)
+    assert not ds.owner_combine_layer(_exchange(["a2a_owner_combine"]), _facts())
+    off = {name: False for name in ds.PARENTS}
+    assert not ds.owner_combine_layer(ds.resolve(off, [], ds.PATHS), _facts())
+
+
+@pytest.mark.parametrize("scaling", [1.0, 2.5])
+def test_the_op_and_the_runner_read_one_decision(scaling):
+    """The op takes ``owner_combine`` and the runner arms its post-processing
+    from the same attribute, so a layer the runner cannot arm is not summed
+    over TP by the op as well."""
+
+    class Layer:
+        pass
+
+    layer = Layer()
+    setattr(layer, ds.OWNER_FACTS_ATTR, lambda: _facts(scaling_factor=scaling))
+    armed = ds.arm_owner_combine(layer, _exchange())
+    assert armed is (scaling == 1.0)
+    op = ds.exchange_keywords(_exchange(), owner_combine=armed)
+    assert op["owner_combine"] is getattr(layer, ds.OWNER_COMBINE_ATTR) is armed

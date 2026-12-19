@@ -1110,6 +1110,7 @@ def scatter_route_plan(
         "skip_padded_tokens",
         "max_local_routes",
         "num_recv_rows",
+        "num_extra_recv_rows",
         "axis",
         "num_members",
         "collective_id",
@@ -1128,6 +1129,7 @@ def fused_moe_scatter(
     row_dest: jax.Array,
     me: jax.Array,
     expected: jax.Array,
+    extra: tuple[jax.Array, ...] | None = None,
     *,
     topk: int,
     activation: str,
@@ -1135,6 +1137,7 @@ def fused_moe_scatter(
     skip_padded_tokens: bool = False,
     max_local_routes: int,
     num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
     axis,
     num_members,
     collective_id: int,
@@ -1145,9 +1148,10 @@ def fused_moe_scatter(
     Row `r` of ``hidden_states`` belongs to member ``row_member[r]``; its
     route ``k`` lands at row ``row_dest[r, k]`` of that member's receive
     buffer, unweighted (the owner applies the routing weights). Returns this
-    member's receive buffer (see `gmm_v2_mlp_scatter`); ``expected`` counts the
-    rows other members send here. Expert outputs are the ones `fused_moe_func`
-    combines (same permute, same GMM rows).
+    member's receive buffer, or with ``extra`` the (receive, second receive)
+    pair (see `gmm_v2_mlp_scatter`); ``expected`` counts the rows other members
+    send here. Expert outputs are the ones `fused_moe_func` combines (same
+    permute, same GMM rows).
     """
     token_sorted, group_sizes, dest_member, dest_row = scatter_route_plan(
         topk_weights,
@@ -1173,9 +1177,11 @@ def fused_moe_scatter(
         dest_row,
         me,
         expected,
+        extra,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
         num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
         axis=axis,
         num_members=num_members,
         collective_id=collective_id,
@@ -1200,6 +1206,7 @@ def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Arr
         "activation",
         "rhs_quant_dtype",
         "num_recv_rows",
+        "num_extra_recv_rows",
         "axis",
         "num_members",
         "collective_id",
@@ -1217,10 +1224,12 @@ def fused_moe_scatter_planned(
     dest_row: jax.Array,
     me: jax.Array,
     expected: jax.Array,
+    extra: tuple[jax.Array, ...] | None = None,
     *,
     activation: str,
     rhs_quant_dtype=None,
     num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
     axis,
     num_members,
     collective_id: int,
@@ -1247,7 +1256,9 @@ def fused_moe_scatter_planned(
         dest_row,
         me,
         expected,
+        extra,
         num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
         axis=axis,
         num_members=num_members,
         collective_id=collective_id,

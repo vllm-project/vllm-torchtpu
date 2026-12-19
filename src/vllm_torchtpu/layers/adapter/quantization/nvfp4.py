@@ -76,7 +76,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing, token_padding
+from vllm_torchtpu.layers.adapter import decode_switches, moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
     fill_dummy_fp4_experts,
@@ -98,6 +98,7 @@ from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
 from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
     EXCHANGE_ATTR,
+    OWNER_SHARED_OUTPUT_ATTR,
     admit_ragged_a2a,
     prebuild_ragged_a2a_moe,
     ragged_a2a_enabled,
@@ -666,6 +667,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
                 exchange=getattr(layer, EXCHANGE_ATTR),
+                # Set by the MoE runner when the owner combine takes the shared
+                # expert's partial into the routed op.
+                shared_output=getattr(layer, OWNER_SHARED_OUTPUT_ATTR),
+                owner_combine=getattr(layer, decode_switches.OWNER_COMBINE_ATTR),
             )
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,

@@ -53,7 +53,9 @@ def _capture_op_keywords(monkeypatch, mesh_shape, exchange=None):
     op hands ``ragged_a2a_moe``. ``exchange``: the layer's paths (default:
     the switches without a config)."""
     if exchange is None:
-        exchange = ragged_a2a.layer_exchange(decode_switches.get(None))
+        exchange = ragged_a2a.layer_exchange(
+            decode_switches.get(None), owner_combine=False
+        )
     monkeypatch.setattr(
         ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape=mesh_shape)
     )
@@ -80,16 +82,16 @@ def _capture_op_keywords(monkeypatch, mesh_shape, exchange=None):
     return seen
 
 
-def _exchange_keywords(monkeypatch, off=()):
+def _exchange_keywords(monkeypatch, off=(), owner_combine=False):
     """The keywords of an op built with TPU_MOE_RAGGED_A2A=1 and these paths
-    in the section's off list."""
+    in the section's off list, for a layer whose owner combine is
+    ``owner_combine``."""
     monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
     monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
     monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
     sw = decode_switches.get(_section_config({"off": list(off)}))
-    return _capture_op_keywords(
-        monkeypatch, {"dp": 8, "tp": 4}, ragged_a2a.layer_exchange(sw)
-    )
+    exchange = ragged_a2a.layer_exchange(sw, owner_combine=owner_combine)
+    return _capture_op_keywords(monkeypatch, {"dp": 8, "tp": 4}, exchange)
 
 
 @pytest.mark.parametrize(
@@ -167,8 +169,13 @@ def test_op_never_skips_routes_by_weight(monkeypatch, skip):
 
 
 @pytest.mark.parametrize("streamed", [False, True])
-def test_streamed_combine_reaches_the_exchange(monkeypatch, streamed):
-    seen = _exchange_keywords(monkeypatch, [] if streamed else ["a2a_streamed_combine"])
+@pytest.mark.parametrize("owner_combine", [False, True])
+def test_owner_combine_reaches_the_exchange(monkeypatch, owner_combine, streamed):
+    """The op hands the exchange the layer's owner combine, next to the
+    streamed combine the switches give."""
+    off = [] if streamed else ["a2a_streamed_combine"]
+    seen = _exchange_keywords(monkeypatch, off, owner_combine=owner_combine)
+    assert seen["owner_combine"] is owner_combine
     assert seen["streamed_combine"] is streamed
 
 
@@ -238,7 +245,11 @@ def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch):
     assert not ragged_a2a.ragged_a2a_supported(method)
     ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu")
     assert ragged_a2a.ragged_a2a_supported(method)
-    assert [kw["topk"] for kw in built] == [2]
+    assert getattr(layer, ragged_a2a.OWNER_SHARED_OUTPUT_ATTR) is None
+    # No owner-combine facts on the layer: only the plain op.
+    assert getattr(layer, decode_switches.OWNER_COMBINE_ATTR) is False
+    assert [kw["shared"] for kw in built] == [False]
+    assert all(kw["topk"] == 2 for kw in built)
 
 
 @pytest.mark.parametrize("off", [[], ["a2a_streamed_combine"]])
@@ -323,21 +334,42 @@ def test_mesh_refuses_devices_out_of_ep_rank_order(monkeypatch):
         ragged_a2a.get_dp_tp_mesh()
 
 
-def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch):
+@pytest.mark.parametrize("shared", [False, True])
+def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
+    monkeypatch, shared
+):
     """The torch bridge: every operand gains the two unit mesh axes, the ids
     go in as int32 and the first expert as a 1-element vector, and the op's
-    [1, 1, S, H] result comes back as the tokens' [S, H]."""
+    [1, 1, S, H] result comes back as the tokens' [S, H]. With the owner
+    combine's shared-expert partial, the op built is the 9-operand one and
+    hands the partial to the exchange."""
+    monkeypatch.setattr(
+        ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape={"dp": 2, "tp": 4})
+    )
+    monkeypatch.setattr(ragged_a2a, "_OPS", {})
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
     seen = {}
 
-    def _op(*args):
-        seen["args"] = args
-        return args[0] + 1
+    def _ragged_a2a_moe(*args, **kwargs):
+        seen["exchange"] = (args, kwargs)
 
-    def _get_op(**kw):
-        seen["kw"] = kw
-        return _op
+    monkeypatch.setattr(ragged_a2a, "ragged_a2a_moe", _ragged_a2a_moe)
 
-    monkeypatch.setattr(ragged_a2a, "_get_op", _get_op)
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+        def __call__(self, *args):
+            seen["args"] = args
+            seen["body"](*args)
+            return args[0] + 1
+
+    def _jax_op(name, fn, **kwargs):
+        seen["body"] = fn
+        seen["specs"] = kwargs["input_partition_specs"]
+        return _Op()
+
+    monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
     tokens, hidden, topk = 6, 32, 2
     x = torch.randn(tokens, hidden).to(torch.bfloat16)
     w1 = torch.randn(4, hidden, 16)
@@ -346,7 +378,10 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch)
     weights = torch.rand(tokens, topk).to(torch.bfloat16)
     ids = torch.randint(0, 8, (tokens, topk), dtype=torch.int64)
     experts_start = torch.tensor(4, dtype=torch.int32)
-    exchange = (("streamed_combine", True),)
+    shared_output = torch.randn(tokens, hidden) if shared else None
+    exchange = ragged_a2a.layer_exchange(
+        decode_switches.get(None), owner_combine=shared
+    )
     out = ragged_a2a.ragged_a2a_fused_moe_gmm(
         hidden_states=x,
         w1=w1,
@@ -359,17 +394,26 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch)
         topk=topk,
         activation="silu",
         exchange=exchange,
-    )
-    assert seen["kw"] == dict(
-        topk=topk, activation="silu", rhs_quant_dtype=None, exchange=exchange
+        shared_output=shared_output,
+        owner_combine=shared,
     )
     args = seen["args"]
     want = (x, w1, w2, s1, s2, weights, ids, experts_start.reshape(1))
+    if shared:
+        want += (shared_output.to(x.dtype),)
+    assert len(seen["specs"]) == len(want)
     assert [tuple(a.shape) for a in args] == [(1, 1, *t.shape) for t in want]
     for got, t in zip(args, want, strict=True):
         assert torch.equal(got.reshape(t.shape).to(t.dtype), t)
     assert args[6].dtype == torch.int32
     assert out.shape == x.shape and torch.equal(out, x + 1)
+    exchange_args, exchange_kwargs = seen["exchange"]
+    assert len(exchange_args) == 8
+    assert exchange_kwargs["owner_combine"] is shared
+    if shared:
+        assert exchange_kwargs["shared"] is args[8]
+    else:
+        assert "shared" not in exchange_kwargs
 
 
 def test_exchange_settings_are_platform_settings():

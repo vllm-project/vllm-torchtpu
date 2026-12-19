@@ -1207,8 +1207,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # one of its experts) instead of an all-gather and a reduce-scatter.
     # The exchange's paths are on with it; decode_switches.PATHS lists them
     # and the tpu_decode_fast_paths section's off list turns single ones off.
-    # a2a_streamed_combine changes the order of a token's output additions, so
-    # the output is not bitwise the all-gather path's.
+    # Where the layer allows it, each token's owner TP rank sums the expert
+    # and shared-expert outputs in f32 and the engine all-gathers the sums, so
+    # the MoE output needs no TP all-reduce. a2a_streamed_combine and
+    # a2a_owner_combine change the order of a token's output additions (the
+    # owner combine also their precision), so the output is not bitwise the
+    # all-gather path's.
     "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # TPU_MOE_A2A_CAPACITY and TPU_MOE_A2A_ROUTE_CAPACITY are perf tradeoff
     # dials (R-6.2 case c): a step that overflows runs the full-size exchange,

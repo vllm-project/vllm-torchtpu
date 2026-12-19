@@ -23,6 +23,7 @@ import functools
 
 import jax
 import jax.numpy as jnp
+import ml_dtypes
 import numpy as np
 import pytest
 from jax.sharding import Mesh
@@ -43,6 +44,7 @@ from vllm_torchtpu.layers.core.ragged_a2a_moe import (
 HIDDEN = 2048
 INTER = 512
 NUM_EXPERTS = 64
+BF16 = ml_dtypes.bfloat16
 
 
 def _hot_routing(rng, dp_size, num_tokens, num_padded, num_experts, topk, *, drop):
@@ -163,6 +165,14 @@ def test_dropped_padded_rows_keep_the_capacity_exchange(num_real):
         assert not overflow[False]
 
 
+def _tp_sum_f32(a):
+    """[dp, tp, S, H] bf16 -> [dp, S, H]: f32 sum in rank order, one rounding."""
+    acc = a[:, 0].astype(np.float32)
+    for r in range(1, a.shape[1]):
+        acc = acc + a[:, r].astype(np.float32)
+    return acc.astype(BF16)
+
+
 @pytest.mark.timeout(900, method="thread")
 @pytest.mark.multichip
 @pytest.mark.parametrize(
@@ -171,6 +181,8 @@ def test_dropped_padded_rows_keep_the_capacity_exchange(num_real):
         ("partials", 2),
         ("partials", 10),
         ("streamed", 10),
+        ("owner", 2),
+        ("owner", 10),
     ],
 )
 @pytest.mark.parametrize(
@@ -191,11 +203,12 @@ def test_dropped_padded_rows_keep_real_rows(
     factor,
     route_factor,
 ):
-    """Real rows: bitwise the step with the padded rows routed (the streamed sum
-    runs in a fixed per-token order; the returned partials' combine matmul only
-    where no member serves three or more routes of one token). Padded rows:
-    routed output 0. As the op runs it: padded rows unrouted by id -1 alone (no
-    skip by weight)."""
+    """Real rows: bitwise the step with the padded rows routed (the streamed and
+    owner sums run in a fixed per-token order; the returned partials' combine
+    matmul only where no member serves three or more routes of one token).
+    Padded rows: routed output 0 (owner mode: the shared partials' TP sum).
+    As the op runs it: padded rows unrouted by id -1 alone (no skip by
+    weight)."""
     devices = _require_eight_tpu_devices()
     mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
     num_padded = num_tokens // 2
@@ -240,15 +253,22 @@ def test_dropped_padded_rows_keep_real_rows(
         capacity_factor=factor,
         route_factor=route_factor,
         streamed_combine=combine == "streamed",
+        owner_combine=combine == "owner",
     )
+    kwargs = {}
+    if combine == "owner":
+        shared = np.random.default_rng(3).standard_normal(
+            (dp_size, tp_size, num_tokens, HIDDEN)
+        )
+        kwargs["shared"] = jnp.asarray(shared / 8, jnp.bfloat16)
     run = jax.jit(functools.partial(ragged_a2a_moe, **common))
     if combine != "partials":
         # The fused kernel's handling of id -1 rows is what runs, not the
         # partials fallback.
         for args in (hot, dropped):
-            assert "gmm_v2_mlp_scatter" in run.lower(*args).as_text()
-    base = np.asarray(run(*hot))
-    got = np.asarray(run(*dropped))
+            assert "gmm_v2_mlp_scatter" in run.lower(*args, **kwargs).as_text()
+    base = np.asarray(run(*hot, **kwargs))
+    got = np.asarray(run(*dropped, **kwargs))
     assert np.isfinite(got.astype(np.float32)).all()
     real_base, real_got = base[:, :, :num_real], got[:, :, :num_real]
     assert np.abs(real_base.astype(np.float32)).max() > 0
@@ -265,7 +285,13 @@ def test_dropped_padded_rows_keep_real_rows(
             rtol=2**-7,
             atol=1e-6,
         )
-    assert (got[:, :, num_real:].astype(np.float32) == 0).all()
+    padded = got[:, :, num_real:]
+    if combine == "owner":
+        want = _tp_sum_f32(np.asarray(kwargs["shared"]))[:, None, num_real:]
+        want = np.broadcast_to(want, padded.shape)
+        np.testing.assert_array_equal(padded.view(np.uint16), want.view(np.uint16))
+    else:
+        assert (padded.astype(np.float32) == 0).all()
 
 
 @pytest.mark.multichip
