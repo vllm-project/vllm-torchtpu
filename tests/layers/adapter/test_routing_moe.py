@@ -19,7 +19,7 @@ expert relabelling is plain Python.
 """
 
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import jax
 import jax.numpy as jnp
@@ -166,10 +166,37 @@ _GMM_BUDGET = tk_gmm_plan.RoutingGmmPlan(vmem_usage_fraction=0.6)
     ids=["neither", "remote_scatter", "gmm_budget", "both"],
 )
 def test_plan_leaves_unset_choices_to_tokamax(remote_scatter, fraction, want):
-    """RMOE_GMM_VMEM_USAGE_FRACTION reaches routing_gmm's plan; a choice not
-    asked for stays None so tokamax's heuristic makes it."""
-    with patch.object(envs, "RMOE_GMM_VMEM_USAGE_FRACTION", fraction):
-        assert bridge._moe_plan(remote_scatter) == want
+    """A choice not asked for stays None so tokamax's heuristic makes it."""
+    assert bridge._moe_plan(remote_scatter, fraction) == want
+
+
+@pytest.mark.parametrize("fraction", [None, 0.6], ids=["unset", "set"])
+def test_prebuild_hands_the_vmem_fraction_to_the_op(fraction):
+    seen = []
+    with patch.object(envs, "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", fraction):
+        _prebuild(_layer(), build_op=lambda *args, **kw: seen.append(args) or "op")
+    assert seen[0][5] == fraction
+
+
+@pytest.mark.parametrize(
+    "fraction, suffix",
+    [(None, "_sp"), (0.6, "_sp_vmem0p6"), (1e-05, "_sp_vmem1em05")],
+    ids=["unset", "set", "exponent"],
+)
+def test_build_op_puts_the_vmem_fraction_in_the_plan_and_the_name(fraction, suffix):
+    """Ops built with different budgets must not share a name: ops registered
+    under one name share a dispatch entry."""
+    moe_fn = MagicMock(return_value="moe")
+    jax_op = MagicMock()
+    with (
+        patch.object(bridge, "_moe_spec", return_value=MagicMock()),
+        patch.object(bridge, "_moe_fn", moe_fn),
+        patch.object(bridge.pallas, "jax_op", jax_op),
+    ):
+        bridge._build_op.__wrapped__("mesh", "silu", None, False, True, fraction)
+    assert moe_fn.call_args.args[2] == bridge._moe_plan(False, fraction)
+    name = jax_op.call_args.args[0]
+    assert name == f"{bridge.ROUTING_MOE_OP_NAME}_silu_local{suffix}"
 
 
 @pytest.mark.parametrize(
@@ -337,17 +364,24 @@ def _reference_moe(x, weights, ids, w1, w2):
 
 
 @pytest.mark.tpu_test
-@pytest.mark.parametrize("remote_scatter", [True, False], ids=["remote", "local"])
+@pytest.mark.parametrize(
+    "moe_plan",
+    [
+        tk_plan.RoutingMoEPlan(remote_scatter=True),
+        tk_plan.RoutingMoEPlan(remote_scatter=False),
+        bridge._moe_plan(remote_scatter=False, vmem_fraction=0.8),
+    ],
+    ids=["remote", "local", "vmem_0.8"],
+)
 @pytest.mark.parametrize("order", [(0, 1), (1, 0)], ids=["in_order", "swapped"])
 @pytest.mark.parametrize("use_sp", [True, False], ids=["distinct", "replicated"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
-def test_op_body_matches_a_reference(
-    two_devices, use_sp, order, remote_scatter, padded
-):
+def test_op_body_matches_a_reference(two_devices, use_sp, order, moe_plan, padded):
     """The function _build_op exports, on a 2-device EP mesh with operands laid
     out by tokamax's specs, against a float32 reference. Covers both token
     layouts, the relabelling for a mesh that holds the EP ranks out of order,
-    both scatter modes, and padded rows that reach the op with zero weights."""
+    both scatter modes, a lowered routing_gmm VMEM budget, and padded rows
+    that reach the op with zero weights."""
     ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 16
     rng = np.random.default_rng(0)
     w1 = rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
@@ -368,7 +402,6 @@ def test_op_body_matches_a_reference(
     # Mesh index m holds the experts of EP rank order[m].
     held = np.concatenate([np.arange(r * local, (r + 1) * local) for r in order])
     mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
-    moe_plan = tk_plan.RoutingMoEPlan(remote_scatter=remote_scatter)
     spec = bridge._moe_spec(mesh, "silu", use_sp)
 
     def put(a, spec):
