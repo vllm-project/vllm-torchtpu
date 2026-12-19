@@ -80,7 +80,7 @@ def source_sha256(*fns: Any) -> str:
     return h.hexdigest()
 
 
-def _register(runner: Any) -> None:
+def register_runner(runner: Any) -> None:
     live = [ref for ref in _runners if ref() is not None]
     if not any(ref() is runner for ref in live):
         live.append(weakref.ref(runner))
@@ -133,8 +133,8 @@ def make_refresh_metadata(stock: Any) -> Any:
     return refresh_metadata
 
 
-def patch_refresh_skip(runner: Any = None) -> bool:
-    """TPUModelRunner.__init__; a no-op unless VLLM_TPU_NEWREQ_REFRESH_SKIP=1."""
+def patch_refresh_skip() -> bool:
+    """Patch ``InputBatch.refresh_metadata`` when VLLM_TPU_NEWREQ_REFRESH_SKIP=1."""
     if not enabled():
         return False
     from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import InputBatch
@@ -156,6 +156,4 @@ def patch_refresh_skip(runner: Any = None) -> bool:
             "rebuild (stats every %d refreshes)",
             LOG_EVERY,
         )
-    if runner is not None:
-        _register(runner)
     return True

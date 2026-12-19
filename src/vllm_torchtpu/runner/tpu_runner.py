@@ -986,7 +986,7 @@ class TPUModelRunner(GPUModelRunner):
         self._profiler_rank = profiler_rank
         self._profiler_world_size = profiler_world_size
         hostdiet.set_rank(profiler_rank)
-        newreq_refresh._register(self)
+        newreq_refresh.register_runner(self)
         pcp_config = PcpStaticSupportValidator.from_vllm_config(vllm_config)
         self._pcp_enabled = pcp_config.enabled
         self._mtp_enabled = pcp_config.speculative_method == "mtp"
@@ -9557,6 +9557,7 @@ class TPUModelRunner(GPUModelRunner):
             self._megakernel.bind_and_warmup(self)
         if self.enforce_eager:
             model_hooks(self).after_warmup(self)
+            self.warmup_done = True
             return
         if self.lora_config is not None:
             lora_manager = self.lora_manager
@@ -11241,8 +11242,7 @@ class TPUModelRunner(GPUModelRunner):
         self._pp_pending_kv_save_nan_check = None
         if scheduler_output is None:
             return EMPTY_MODEL_RUNNER_OUTPUT
-        if self.scheduler_config.async_scheduling and gc_worker.is_log_on():
-            gc_worker.step_wait()
+        gc_worker.step_wait()
         self.maybe_wait_for_kv_save(nan_check)
         kv_connector_output = self._build_kv_connector_output(scheduler_output)
         if kv_connector_output is None:

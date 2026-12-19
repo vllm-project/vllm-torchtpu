@@ -546,7 +546,8 @@ class TestNewreqRefreshSkip:
         batch = self._batch_with_requests(2, proc := self._Proc())
         runner = type("Runner", (), {})()
         runner.input_batch = batch
-        assert newreq_refresh.patch_refresh_skip(runner) is True
+        assert newreq_refresh.patch_refresh_skip() is True
+        newreq_refresh.register_runner(runner)
         before = batch.sampling_metadata
         batch.refresh_metadata()
         assert batch.sampling_metadata is before

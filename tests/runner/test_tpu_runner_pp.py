@@ -13,6 +13,7 @@
 # limitations under the License.
 """Pipeline-parallel paths of TPUModelRunner."""
 
+import gc
 from contextlib import nullcontext
 from datetime import timedelta
 from types import SimpleNamespace
@@ -33,7 +34,7 @@ from vllm_torchtpu.distributed.pp_buffered import PPBuffered, _flush, hbm_reserv
 from vllm_torchtpu.layers.adapter.custom_ops.mla_attention_op import (
     _TOPK_ROWS_UPDATE_OP,
 )
-from vllm_torchtpu.runner import tpu_runner
+from vllm_torchtpu.runner import gc_worker, tpu_runner
 from vllm_torchtpu.runner.pcp import PcpManager
 from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     InterleavedPcpShardingPlan,
@@ -272,6 +273,40 @@ class TestIntermediateStageSampleTokens:
         runner = _runner(execute_model_state=None, _pp_is_last=True)
 
         assert runner.sample_tokens(None) is None
+
+    def test_intermediate_stage_advances_gc_worker_steps(self, monkeypatch):
+        saved_thresh = gc.get_threshold()
+        gc_worker._reset_for_tests()
+        try:
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER", "0")
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER_LOG", "1")
+            gc_worker.start(
+                SimpleNamespace(
+                    rank=0,
+                    local_rank=0,
+                    scheduler_config=SimpleNamespace(async_scheduling=True),
+                )
+            )
+            runner = _runner(_pp_pending_scheduler_output=object())
+            runner.get_finished_kv_transfers.return_value = (
+                None,
+                None,
+                set(),
+                None,
+                set(),
+                None,
+                None,
+            )
+
+            assert gc_worker._W.steps == 0
+            assert (
+                runner._sample_tokens_pp_intermediate_stage()
+                is EMPTY_MODEL_RUNNER_OUTPUT
+            )
+            assert gc_worker._W.steps == 1
+        finally:
+            gc_worker._reset_for_tests()
+            gc.set_threshold(*saved_thresh)
 
 
 TEMPLATE = {
