@@ -198,7 +198,9 @@ def _combine_arrivals(
     return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
 
 
-def _exchange_layout(t_local, topk, e_total, quantized, per_pair=False):
+def _exchange_layout(
+    t_local, topk, e_total, quantized, per_pair=False, with_expert_ids=False
+):
     """(scale offset, count offset, width) of the flat routing payload.
 
     ONE all-gather carries everything the other shards need to know about
@@ -215,14 +217,25 @@ def _exchange_layout(t_local, topk, e_total, quantized, per_pair=False):
     pairs section carries each pair's token number in expert order instead
     of its expert id, and the scale section one scale per pair, in the same
     order, instead of one per token.
+
+    `with_expert_ids` adds a section for this shard's expert ids at the end
+    of the run-copy form's payload, because that form's pairs section holds
+    token numbers. Without `per_pair` the pairs section already holds the
+    expert ids, so the layout does not change.
     """
     idx = align_up(t_local * topk, HIDDEN_LANE_BLOCK)
     scale_n = t_local * topk if per_pair else t_local
     scale = align_up(scale_n, HIDDEN_LANE_BLOCK) if quantized else 0
-    return idx, idx + scale, idx + scale + e_total
+    width = idx + scale + e_total
+    # Only the run-copy form gets a separate expert-id section. `align_up`
+    # pads the counts so that the section starts lane-block aligned like the
+    # others.
+    if per_pair and with_expert_ids:
+        width = align_up(width, HIDDEN_LANE_BLOCK) + t_local * topk
+    return idx, idx + scale, width
 
 
-def _pack_routing_exchange(pairs, scale_bits, counts, layout):
+def _pack_routing_exchange(pairs, scale_bits, counts, layout, expert_ids=None):
     """The flat i32 payload: pairs [t*K], row-scale bits, counts [E].
 
     The pairs section is each pair's expert id, and the scale section one
@@ -231,10 +244,13 @@ def _pack_routing_exchange(pairs, scale_bits, counts, layout):
     in expert order instead, and the scale section one scale per pair
     [t*K], in the same order.
 
+    If `expert_ids` is passed, it is written at the end of the payload, after
+    the counts.
+
     The router weight stays local: the destination combine applies it in f32
     from its own copy, so the wire never carries it.
     """
-    scale_at, count_at, _ = layout
+    scale_at, count_at, width = layout
     parts = [pairs, jnp.zeros((scale_at - pairs.size,), jnp.int32)]
     if scale_bits is not None:
         parts += [
@@ -242,6 +258,12 @@ def _pack_routing_exchange(pairs, scale_bits, counts, layout):
             jnp.zeros((count_at - scale_at - scale_bits.size,), jnp.int32),
         ]
     parts.append(counts)
+    if expert_ids is not None:
+        ids_at = width - expert_ids.size
+        parts += [
+            jnp.zeros((ids_at - count_at - counts.size,), jnp.int32),
+            expert_ids,
+        ]
     return jnp.concatenate([p for p in parts if p.size])
 
 
@@ -293,6 +315,18 @@ def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
     return mesh_block * g_local + topk_idx % g_local
 
 
+def _relabel_expert_ids_to_ep_rank_order(expert_ids, *, g_local, mesh_ep_ranks):
+    """Maps expert ids from device-mesh order back to EP-rank order. It
+    undoes `_relabel_expert_ids_to_mesh_order`."""
+    if mesh_ep_ranks is None:
+        return expert_ids
+    mesh_block = expert_ids // g_local
+    rank_block = jnp.zeros_like(expert_ids)
+    for mesh_index, ep_rank in enumerate(mesh_ep_ranks):
+        rank_block = jnp.where(mesh_block == mesh_index, jnp.int32(ep_rank), rank_block)
+    return rank_block * g_local + expert_ids % g_local
+
+
 def xla_route_plan(
     exchange,
     local_blocks,
@@ -338,7 +372,8 @@ def xla_route_plan(
     g_local = e_total // ep
     if tables_by_run_copy:
         # [ep, width] sections: expert-sorted token numbers, their scale
-        # bits, the count table. No expert ids arrive; the plan's slab_row
+        # bits, the count table. When the exchange carries expert ids, they
+        # follow the count table. The plan reads no expert ids; its slab_row
         # pass, their only reader, is dead code below, so it gets zeros.
         pair_w, count_at, _ = layout
         run_streams = (
@@ -627,12 +662,20 @@ def fused_ep_moe_v2(
     w1_scales_expert_second_minor=False,
     w2_scales_expert_second_minor=False,
     use_route_kernel=False,
+    return_expert_ids=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
     x [tokens, hidden], w1 [experts, hidden, 2 * inter], w2 [experts,
     inter, hidden] and gating [tokens, experts], all sharded over the mesh
     axis. Returns [tokens, hidden], sharded like x.
+
+    With return_expert_ids, the fused and compute stages return (out,
+    expert_ids). expert_ids is [tokens, topk] i32 and sharded like x. Each
+    row holds the experts the router picked for that row of x, in the order
+    it picked them. Each id is an index into gating's expert axis. A padded
+    row whose router logits the adapter set to NaN gets expert 0. Returning
+    the ids adds no collective. The route stage ignores return_expert_ids.
 
     weight_format names one of the kernel's accepted weight forms and
     decides everything that follows from it. w1_scale and w2_scale are per
@@ -795,6 +838,9 @@ def fused_ep_moe_v2(
         raise ValueError(f"stage must be fused, route or compute; got {stage!r}")
     if (routed is not None) != (stage == "compute"):
         raise ValueError('routed is passed exactly when stage == "compute"')
+    # The route stage ignores return_expert_ids. Turning it off there keeps
+    # one cached route body for both values.
+    returns_ids = bool(return_expert_ids) and stage != "route"
     if gather_positions is not None:
         gather_positions = tuple(int(i) for i in gather_positions)
         if stage != "compute" or tuple(sorted(gather_positions)) != tuple(range(ep)):
@@ -814,6 +860,10 @@ def fused_ep_moe_v2(
         row_alignment=U32_SUBLANE_TILE,
     )
     t_local = token_layout.local_rows
+    # In the fused stage, a shard alone in its replica group routes every row
+    # it was given, so it returns the ids it picked. A shard in a larger group
+    # reads its group's ids from the routing exchange.
+    ids_from_exchange = returns_ids and len(token_layout.groups[0]) > 1
     # agq_min_local_tokens defaults to 1024. Measured, not chosen: +2.80% at
     # t_local 2048 and -0.01 / -7.81 / -1.92 / -1.94% at 1024 / 256 / 64 / 32,
     # because the scatters lose ~90 us of cover to buy a ~129 us hoist and
@@ -917,11 +967,11 @@ def fused_ep_moe_v2(
     # (slab_run_copy_pays, which says why per expert): every shard sends
     # its pairs sorted by expert, each with its token's number and scale, and
     # the receiver copies (expert, source) runs. The plan it reads is the
-    # sharded builder's counts; the expert ids it no longer receives fed only
-    # slab_row, which neither table reads here. Only the fused stage: the
-    # split stages read this shard's expert ids back out of the payload. The
-    # copy holds both streams and both tables in VMEM, so a step past that
-    # budget keeps the sort and the lookup (slab_run_copy_fits).
+    # sharded builder's counts. The expert ids fed only slab_row, which
+    # neither table reads here, so the plan no longer reads them. Only the
+    # fused stage: the split stages read this shard's expert ids back out of
+    # the payload. The copy holds both streams and both tables in VMEM, so a
+    # step past that budget keeps the sort and the lookup (slab_run_copy_fits).
     tables_by_run_copy = bool(
         tables_on_tensorcore
         and form.quantized_activations
@@ -951,7 +1001,12 @@ def fused_ep_moe_v2(
         )
 
     layout = _exchange_layout(
-        t_local, topk, e_total, form.quantized_activations, per_pair=tables_by_run_copy
+        t_local,
+        topk,
+        e_total,
+        form.quantized_activations,
+        per_pair=tables_by_run_copy,
+        with_expert_ids=ids_from_exchange,
     )
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
     # The routing exchange and plan as one TensorCore kernel (route_plan.py):
@@ -1039,6 +1094,7 @@ def fused_ep_moe_v2(
         Returns the router weights [t_local, topk], the flat routing payload
         _pack_routing_exchange builds, and the local pair blocks and their
         histogram the routing plan reads alongside the gathered payload.
+        It also returns which rows route and the ids the router picked.
         The run-copy form's payload numbers the tokens, so it needs `me`.
         """
         scores = _apply_scoring_fn(gate_l, scoring_fn)
@@ -1065,6 +1121,7 @@ def fused_ep_moe_v2(
                 block_rows=select_rows,
                 weight_scores=scores,
             )
+        router_ids = topk_idx
         topk_idx = _relabel_expert_ids_to_mesh_order(
             topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
         )
@@ -1115,14 +1172,22 @@ def fused_ep_moe_v2(
             tokens_s, scales_s = sender_sorted_pairs(
                 local_blocks, me, t_local=t_local, topk=topk, scale_bits=scale_bits_l
             )
+            # The run-copy payload holds token numbers where the default
+            # payload holds expert ids, so the router's ids are appended.
+            # A row with NaN router logits gets expert 0.
+            expert_ids = (
+                jnp.where(row_routes, router_ids, 0).reshape(-1)
+                if ids_from_exchange
+                else None
+            )
             packed = _pack_routing_exchange(
-                tokens_s, scales_s, block_hist.sum(axis=0), layout
+                tokens_s, scales_s, block_hist.sum(axis=0), layout, expert_ids
             )
         else:
             packed = _pack_routing_exchange(
                 local_blocks.reshape(-1), scale_bits_l, block_hist.sum(axis=0), layout
             )
-        return topk_weights, packed, local_blocks, block_hist, row_routes
+        return topk_weights, packed, local_blocks, block_hist, row_routes, router_ids
 
     def expert_ffn_and_combine(
         q_g,
@@ -1234,6 +1299,31 @@ def fused_ep_moe_v2(
             out_dtype,
         )
 
+    def unpack_expert_ids(exchange):
+        """Returns the expert-id section of every shard's payload."""
+        # The ids are the last section of the run-copy payload and the first
+        # section of the default payload.
+        ids_at = layout[-1] - t_local * topk if tables_by_run_copy else 0
+        return lax.slice(exchange, (0, ids_at), (ep, ids_at + t_local * topk))
+
+    def restore_expert_ids(gathered_ids, me):
+        """Returns the expert ids of the rows this shard was given.
+        `gathered_ids` is the expert-id section of every shard's payload."""
+        restored = token_layout.restore_from_gathered(
+            gathered_ids.reshape(ep * t_local, topk), me
+        )
+        # The run-copy payload already holds the router's ids. The default
+        # payload holds them relabeled to mesh order, so they are relabeled
+        # back to EP-rank order here.
+        if tables_by_run_copy:
+            return restored
+        router_ids = _relabel_expert_ids_to_ep_rank_order(
+            restored, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
+        )
+        # select_local sends e_total, which is not an expert's id, for a
+        # row with NaN router logits. That row gets expert 0.
+        return jnp.where(restored < e_total, router_ids, 0)
+
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
         w1s_l, w2s_l, gate_l, hash_l, score_bias_l, bias_it = unpack_operands(
@@ -1241,11 +1331,11 @@ def fused_ep_moe_v2(
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
         q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
-        topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
-            gate_l, hash_l, score_bias_l, row_scale_l, me=rank_l[0, 0]
+        topk_weights, packed, local_blocks, block_hist, row_routes, router_ids = (
+            select_local(gate_l, hash_l, score_bias_l, row_scale_l, me=rank_l[0, 0])
         )
         if route_kernel:
-            planned = build_route_plan(
+            planned, gathered_ids = build_route_plan(
                 ep=ep,
                 e_total=e_total,
                 t_local=t_local,
@@ -1255,8 +1345,9 @@ def fused_ep_moe_v2(
                 shard_stride=ragged_stride,
                 layout=layout,
                 quantized=form.quantized_activations,
+                return_expert_ids=ids_from_exchange,
             )(packed, rank_l)
-            return expert_ffn_and_combine(
+            out = expert_ffn_and_combine(
                 q_g,
                 planned,
                 topk_weights,
@@ -1269,24 +1360,32 @@ def fused_ep_moe_v2(
                 bias_it,
                 x_l.dtype,
             )
-        exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
-            ep, layout[-1]
-        )
-        return compute_local(
-            q_g,
-            exchange,
-            local_blocks,
-            block_hist,
-            topk_weights,
-            row_routes,
-            rank_l,
-            w1_l,
-            w2_l,
-            w1s_l,
-            w2s_l,
-            bias_it,
-            x_l.dtype,
-        )
+        else:
+            exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
+                ep, layout[-1]
+            )
+            gathered_ids = unpack_expert_ids(exchange) if ids_from_exchange else None
+            out = compute_local(
+                q_g,
+                exchange,
+                local_blocks,
+                block_hist,
+                topk_weights,
+                row_routes,
+                rank_l,
+                w1_l,
+                w2_l,
+                w1s_l,
+                w2s_l,
+                bias_it,
+                x_l.dtype,
+            )
+        if not returns_ids:
+            return out
+        if not ids_from_exchange:
+            # A row with NaN router logits gets expert 0.
+            return out, jnp.where(row_routes, router_ids, 0)
+        return out, restore_expert_ids(gathered_ids, rank_l[0, 0])
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
@@ -1325,7 +1424,7 @@ def fused_ep_moe_v2(
         row_routes = jnp.any(
             local_blocks.reshape(t_local, topk) != e_total, axis=-1, keepdims=True
         )
-        return compute_local(
+        out = compute_local(
             q_g,
             exchange,
             local_blocks,
@@ -1340,6 +1439,9 @@ def fused_ep_moe_v2(
             bias_it,
             x_l.dtype,
         )
+        if not returns_ids:
+            return out
+        return out, restore_expert_ids(unpack_expert_ids(exchange), rank_l[0, 0])
 
     # The biases ride the same expert-axis sharding as the weights they
     # belong to, so no shard ever holds a bias for an expert it does not own.
@@ -1420,11 +1522,13 @@ def fused_ep_moe_v2(
         tables_by_run_copy,
         agq_min_local_tokens,
         route_kernel,
+        returns_ids,
     )
+    layer_out_specs = (P(ax), P(ax)) if returns_ids else P(ax)
     body, out_specs = {
-        "fused": (local_fn, P(ax)),
+        "fused": (local_fn, layer_out_specs),
         "route": (route_fn, (P(ax),) * 3),
-        "compute": (compute_fn, P(ax)),
+        "compute": (compute_fn, layer_out_specs),
     }[stage]
     sm = _LAYER_SM_CACHE.get(key)
     if sm is None:

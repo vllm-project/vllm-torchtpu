@@ -274,7 +274,7 @@ def test_layers_capture_cannot_serve_are_refused(monkeypatch, on_host):
     """Fused kernels are armed per layer, so the check runs on the loaded
     model and names each layer it refuses."""
     model = capture_utils.make_moe_model()
-    model[1].picks_experts_in_route = False
+    model[1].captures_routed_experts = False
 
     with pytest.raises(NotImplementedError, match=r"MoE layers \[1\]"):
         _capture(monkeypatch, model)

@@ -1341,7 +1341,7 @@ def test_arm_preserves_shared_experts_and_scaling(monkeypatch, caplog, shared_bf
     assert getattr(qm, bridge.FUSED_MOE_DECODE_OP_ATTR) is _DECODE_UNGATED_OP
     assert getattr(qm, bridge._QM_STATIC_DISPATCH_ATTR) is True
     assert runner._fused_output_is_reduced is False
-    assert runner.picks_experts_in_route is True
+    assert runner.captures_routed_experts is True
     assert built_calls[0][0][5] is False  # shared_gated=False
     # _build_op(mesh, n_ranks, topk, ep, max_tokens, gated, scale, quantized)
     assert built_calls[0][0][7] is (not shared_bf16)
@@ -2175,7 +2175,7 @@ def test_static_dispatch_routed_experts_capture_parity(monkeypatch, gated, ep):
 
     model = SplitCapturedThreeLayerMoE()
     for runner in runners:
-        assert runner.picks_experts_in_route is True
+        assert runner.captures_routed_experts is True
     routed_experts_mod._reject_uncapturable_layers(model)
 
     capturer = TPURoutedExpertsCapturer(
@@ -2392,10 +2392,12 @@ def test_stands_down_when_fused_ep_serves_layer(
         vllm.distributed, "get_tensor_model_parallel_world_size", lambda: n_ranks
     )
     cfg_stub = SimpleNamespace(
-        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048)
+        scheduler_config=SimpleNamespace(max_num_batched_tokens=2048),
+        aux_output_config=SimpleNamespace(enabled=False),
     )
     monkeypatch.setattr(vllm_config, "get_current_vllm_config", lambda: cfg_stub)
     monkeypatch.setattr(adaptive_moe, "get_current_vllm_config", lambda: cfg_stub)
+    monkeypatch.setattr(fused_moe_ep, "get_current_vllm_config", lambda: cfg_stub)
 
     for mod in (fused_moe_ep, adaptive_moe, routing_moe, bridge):
         monkeypatch.setattr(mod, "build_ep_mesh", lambda: mesh)

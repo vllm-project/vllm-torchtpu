@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 import torch
 from torch.utils._python_dispatch import TorchDispatchMode
+from vllm.config import AuxOutputConfig
 from vllm.model_executor.models.deepseek_mtp import DeepSeekMultiTokenPredictor
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
@@ -2022,6 +2023,9 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
         inductor_compile_config={}
     )
     proposer.speculative_config.draft_model_config = SimpleNamespace(runner_type=None)
+    proposer.vllm_config.aux_output_config = AuxOutputConfig(
+        enable_return_routed_experts=True
+    )
     loaded = {}
 
     class _Loader:
@@ -2050,6 +2054,9 @@ def test_load_draft_model_saves_and_wraps_with_draft_config(monkeypatch):
 
     assert proposer.draft_vllm_config is loaded["vllm_config"]
     assert wrapper_configs == [proposer.draft_vllm_config]
+    # Only the target returns routed experts.
+    assert not proposer.draft_vllm_config.aux_output_config.enabled
+    assert proposer.vllm_config.aux_output_config.enabled
 
 
 @pytest.mark.parametrize(

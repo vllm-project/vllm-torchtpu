@@ -42,6 +42,12 @@ from jax import lax
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from tests.kernels.fused_moe.expert_ids_test_utils import (
+    REORDERED_MESH,
+    ROUTING_EXCHANGES,
+    assert_program_runs,
+    pin_routing_exchange,
+)
 from vllm_torchtpu.kernels.fused_moe.v2 import (
     AXIS,
     WeightFormat,
@@ -437,6 +443,9 @@ def test_hash_routing_serves_the_ids_it_was_given():
     The control is the same layer with the ids withheld: if the operand were
     ignored the kernel would fall back to its own top-k, and the two runs
     would agree.
+
+    With return_expert_ids the layer returns the ids it was given, and its
+    output does not change.
     """
     mesh = _mesh()
     w1, w2, w1_scale, w2_scale = _make_weights(
@@ -488,6 +497,20 @@ def test_hash_routing_serves_the_ids_it_was_given():
 
     selected = fused_ep_moe_v2(x, w1, w2, w1_scale, w2_scale, gating, **common)
     assert _relative_l2(selected, want) > ROTATED_CONTROL_FACTOR * error
+
+    out_with_ids, expert_ids = fused_ep_moe_v2(
+        x,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        gating,
+        hash_topk_ids=hash_ids,
+        return_expert_ids=True,
+        **common,
+    )
+    np.testing.assert_array_equal(np.asarray(out_with_ids), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(expert_ids), np.asarray(hash_ids))
 
 
 # Rows each shard's local experts receive, in visit order, and the token
@@ -1555,6 +1578,145 @@ def test_split_stages_with_a_reordered_gather_are_bit_exact(
         **common,
     )
     assert not np.array_equal(np.asarray(wrong), np.asarray(fused))
+
+
+def _router_top_k(gating, topk):
+    """Returns each row's top-k experts in the order the layer picks them.
+    The layer takes the highest softmax score first, and the lower id on a
+    tie."""
+    scores = layer._apply_scoring_fn(jnp.asarray(gating), "softmax")
+    return np.array(lax.top_k(scores, topk)[1])
+
+
+@pytest.mark.parametrize(
+    "mesh_order", [None, REORDERED_MESH], ids=["identity", "reordered"]
+)
+@pytest.mark.parametrize("routing_exchange", ROUTING_EXCHANGES)
+def test_returned_expert_ids_are_the_routers_top_k(
+    monkeypatch, routing_exchange, mesh_order
+):
+    """With return_expert_ids, the layer returns each row's top-k experts as
+    the router picked them, and its output does not change. This holds for
+    the default payload, the route-plan kernel and the run-copy payload, with
+    the EP ranks in mesh order and in a different order. A row whose router
+    logits are NaN gets expert 0. Each shard holds its own rows, so returning
+    the ids leaves every all-gather the same size.
+
+    The run copy is turned on or off for each case, because the chip and the
+    step size would otherwise decide. The test also checks that the compiled
+    program runs the exchange under test and no other, so a fallback cannot
+    pass by accident.
+    """
+    pin_routing_exchange(monkeypatch, routing_exchange)
+    mesh = _mesh()
+    weights = _make_weights(
+        mesh,
+        80,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh,
+        81,
+        tokens=SMALL["tokens"],
+        hidden=SMALL["hidden"],
+        e_total=SMALL["e_total"],
+    )
+    # The adapter sets the router logits of padded rows to NaN.
+    padded_rows = [3, 200]
+    gating = np.array(gating)
+    gating[padded_rows] = np.nan
+    gating = jax.device_put(gating, NamedSharding(mesh, P(AXIS)))
+
+    def run(*args, return_expert_ids=False):
+        return fused_ep_moe_v2(
+            *args,
+            topk=SMALL["topk"],
+            renormalize=True,
+            mesh=mesh,
+            capacity=CAPACITY,
+            weight_format=WeightFormat.FP8,
+            sharded_plan=True,
+            mesh_ep_ranks=mesh_order,
+            use_route_kernel=routing_exchange == "route_kernel",
+            return_expert_ids=return_expert_ids,
+        )
+
+    args = (x, *weights, gating)
+
+    def program(return_expert_ids):
+        fn = jax.jit(lambda *a: run(*a, return_expert_ids=return_expert_ids))
+        return fn.lower(*args).as_text()
+
+    with_ids, without_ids = program(True), program(False)
+    assert_program_runs(with_ids, routing_exchange)
+    all_gathers = re.compile(r'"stablehlo\.all_gather".*?: \((tensor<.*?>)\) -> ')
+    gathered = all_gathers.findall(with_ids)
+    assert gathered, "the all_gather pattern matched nothing in the program"
+    assert gathered == all_gathers.findall(without_ids)
+    out, expert_ids = run(*args, return_expert_ids=True)
+    want = _router_top_k(gating, SMALL["topk"])
+    want[padded_rows] = 0
+    np.testing.assert_array_equal(np.asarray(expert_ids), want)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(run(*args)))
+
+
+def test_compute_stage_returns_the_fused_stages_expert_ids():
+    """The compute stage reads the expert ids from the payload the route stage
+    sent, so running the layer as two stages returns the same ids as running
+    it as one."""
+    mesh = _mesh()
+    weights = _make_weights(
+        mesh,
+        82,
+        hidden=SMALL["hidden"],
+        inter=SMALL["inter"],
+        e_total=SMALL["e_total"],
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(
+        mesh,
+        83,
+        tokens=SMALL["tokens"],
+        hidden=SMALL["hidden"],
+        e_total=SMALL["e_total"],
+    )
+    common = dict(
+        topk=SMALL["topk"],
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP8,
+        sharded_plan=True,
+        # A reordered mesh, so the test fails if the compute stage returns the
+        # ids in mesh order.
+        mesh_ep_ranks=REORDERED_MESH,
+        return_expert_ids=True,
+    )
+    fused = fused_ep_moe_v2(x, *weights, gating, **common)
+    q, router_weights, payload = fused_ep_moe_v2(
+        x, *weights, gating, stage="route", **common
+    )
+    # The caller all-gathers q between the two stages, so every shard has
+    # all shards' rows. Repeating q once per shard builds the same array.
+    q_g = jax.device_put(
+        np.concatenate([np.asarray(q)] * EP), NamedSharding(mesh, P(AXIS))
+    )
+    split = fused_ep_moe_v2(
+        x,
+        *weights,
+        gating,
+        stage="compute",
+        routed=(q_g, router_weights, payload),
+        **common,
+    )
+    for got, want in zip(split, fused, strict=True):
+        np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+    np.testing.assert_array_equal(
+        np.asarray(split[1]), _router_top_k(gating, SMALL["topk"])
+    )
 
 
 @pytest.fixture(scope="module")
