@@ -28,6 +28,9 @@ REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 source "${SCRIPT_DIR}/lib.sh"
 
 VERSION="$(release_version)"
+# Build only from the commit preflight.sh gated (release_revision in lib.sh).
+REVISION="$(release_revision "${REPO_ROOT}")"
+echo "Commit: ${REVISION}"
 # The artifact paths below are relative to the repository root, where
 # build_vllm_torchtpu.sh writes dist/.
 cd "${REPO_ROOT}"

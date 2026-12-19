@@ -21,7 +21,8 @@
 #             meta-data set here, so the images and wheels can't disagree.
 #   commit    the checkout's HEAD (image_revision), not BUILDKITE_COMMIT, which
 #             can read "HEAD". It is gated on CI below and stored in meta-data
-#             (release-revision); the image build fails if its checkout differs.
+#             (release-revision); the image and wheel builds fail if their
+#             checkout differs (release_revision).
 #   CI        CI passed a full nightly-style run of that commit: the
 #             vllm-torchtpu-functional and vllm-torchtpu-performance builds
 #             (which vllm-torchtpu-nightly triggers), or a NIGHTLY=1
