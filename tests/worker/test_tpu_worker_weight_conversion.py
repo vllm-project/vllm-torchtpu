@@ -27,6 +27,7 @@ from safetensors.torch import save_file
 from torch import nn
 
 from tests.weight_sync._fakes import Qwen2ForCausalLM
+from vllm_torchtpu.distributed.sequence_parallel import SequenceParallelLinear
 from vllm_torchtpu.megakernel.adapter import MegakernelUnsupported
 from vllm_torchtpu.weight_sync.weight_conversion import (
     SCHEMA_VERSION,
@@ -392,6 +393,15 @@ def test_apply_converted_weights_guards_megakernel_and_syncs_per_param(
     mk_worker.model_runner._megakernel = SimpleNamespace(serving=True)
     with _mock_parallel_state(), pytest.raises(MegakernelUnsupported):
         mk_worker.apply_converted_weights(weights_path, manifest_json=m)
+    assert torch.equal(model.w1.data, torch.zeros(4, 8, dtype=torch.bfloat16))
+
+    # So do sequence-parallel linears, whose replicas of the other ranks'
+    # shards the update would leave stale.
+    sp_linear = SequenceParallelLinear.__new__(SequenceParallelLinear)
+    nn.Module.__init__(sp_linear)
+    sp_worker = _make_worker(nn.Sequential(model, sp_linear))
+    with _mock_parallel_state(), pytest.raises(NotImplementedError, match="stale"):
+        sp_worker.apply_converted_weights(weights_path, manifest_json=m)
     assert torch.equal(model.w1.data, torch.zeros(4, 8, dtype=torch.bfloat16))
 
     # CPU params do not invoke synchronize_tensors.
