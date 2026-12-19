@@ -108,6 +108,7 @@ if TYPE_CHECKING:
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
+    TPU_USE_TOKAMAX_GDN: bool = False
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
@@ -538,6 +539,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # block boundary. Set it to the same value on every rank and PP stage: the
     # scheduler requires identical MambaSpecs.
     "TPU_GDN_PREFILL_CHECKPOINT": env_bool("TPU_GDN_PREFILL_CHECKPOINT", default=True),
+    # Opt in to tokamax's fused Conv1D + GDN kernel for VllmGatedDeltaNetAttention
+    # layers instead of the in-repo kernels/gdn/v3 implementation. Temporary
+    # migration switch to be removed once tokamax reaches feature parity and
+    # becomes the default. For Qwen GDN architectures, disables internal prefill
+    # checkpoints unless TPU_GDN_PREFILL_CHECKPOINT=1 is explicitly set (which
+    # fails startup) and rejects pooled prefill context parallelism (pcp_size > 1
+    # with the unified KV block pool); KDA models are unaffected. Set it to the
+    # same value on every rank and PP stage. TpuPlatform carries this flag to Ray
+    # workers via additional_env_vars.
+    "TPU_USE_TOKAMAX_GDN": env_bool("TPU_USE_TOKAMAX_GDN", default=False),
     # Register the DeepSeek-V4 / V4.1 tokenizers that honor continue_final_message.
     # Off by default so tokenizer behavior matches stock vLLM; set it to 1 for
     # evals that use prefilled assistant turns (e.g. the DSv4 benchmark configs).
@@ -1444,3 +1455,8 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def is_gdn_prefill_checkpoint_explicit() -> bool:
+    """True when TPU_GDN_PREFILL_CHECKPOINT was explicitly set to a non-empty value."""
+    return bool(os.getenv("TPU_GDN_PREFILL_CHECKPOINT", "").strip())

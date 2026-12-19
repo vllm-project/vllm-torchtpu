@@ -132,3 +132,95 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def _clear_tokamax_gdn_env(monkeypatch):
+    for var in (
+        REMOVED,
+        "TPU_MOE_TOPK_WEIGHTS_FLOAT32",
+        "TPU_GDN_PREFILL_CHECKPOINT",
+        "TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL",
+        "USE_TPU_PCP_MANAGER",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_tokamax_gdn_env_defaults_and_worker_propagation(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_USE_TOKAMAX_GDN", raising=False)
+    assert envs.TPU_USE_TOKAMAX_GDN is False
+    assert "TPU_USE_TOKAMAX_GDN" in TpuPlatform.additional_env_vars
+
+
+def test_startup_rejects_tokamax_gdn_with_explicit_prefill_checkpoint(
+    monkeypatch, vllm_config
+):
+    _clear_tokamax_gdn_env(monkeypatch)
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", "1")
+    vllm_config.model_config.architecture = "Qwen3_5MoeForCausalLM"
+
+    with pytest.raises(ValueError, match="TPU_USE_TOKAMAX_GDN=1"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    ("architecture", "ckpt_value"),
+    [
+        ("Qwen3_5MoeForCausalLM", None),
+        ("Qwen3_5MoeForCausalLM", ""),
+        ("Qwen3_5MoeForCausalLM", "0"),
+        # KDA models keep prefill checkpoints even when both flags are set.
+        ("KimiLinearForCausalLM", "1"),
+    ],
+)
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_startup_accepts_compatible_tokamax_gdn_checkpoint_configs(
+    mock_prepare_env,
+    mock_apply_patches,
+    monkeypatch,
+    vllm_config,
+    architecture,
+    ckpt_value,
+):
+    _clear_tokamax_gdn_env(monkeypatch)
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    if ckpt_value is not None:
+        monkeypatch.setenv("TPU_GDN_PREFILL_CHECKPOINT", ckpt_value)
+    vllm_config.model_config.architecture = architecture
+    vllm_config.model_config.architectures = [architecture]
+
+    TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_tokamax_gdn_with_pooled_pcp(monkeypatch, vllm_config):
+    _clear_tokamax_gdn_env(monkeypatch)
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    vllm_config.parallel_config.prefill_context_parallel_size = 2
+    vllm_config.model_config.architecture = "Qwen3_5MoeForCausalLM"
+
+    with pytest.raises(NotImplementedError, match="TPU_USE_TOKAMAX_GDN=1"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@patch("vllm_torchtpu.patch_registry.apply")
+@patch("vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env")
+def test_startup_accepts_tokamax_gdn_with_separate_cache_pcp(
+    mock_prepare_env, mock_apply_patches, monkeypatch, vllm_config
+):
+    _clear_tokamax_gdn_env(monkeypatch)
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    monkeypatch.setenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", "0")
+    vllm_config.parallel_config.prefill_context_parallel_size = 2
+    vllm_config.parallel_config.decode_context_parallel_size = 1
+    vllm_config.parallel_config.cp_kv_cache_interleave_size = 128
+    vllm_config.parallel_config.is_moe_model = False
+    vllm_config.parallel_config.tensor_parallel_size = 1
+    vllm_config.parallel_config.world_size = 2
+    vllm_config.scheduler_config.async_scheduling = False
+    vllm_config.model_config.architecture = "Qwen3_5MoeForCausalLM"
+    vllm_config.model_config.architectures = ["Qwen3_5MoeForCausalLM"]
+
+    TpuPlatform.check_and_update_config(vllm_config)
