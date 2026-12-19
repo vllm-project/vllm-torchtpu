@@ -402,6 +402,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # MiniMax-M3 sequence parallelism: the fused SP norm op's torch entry and
     # the all-to-all o_proj's JAX bodies (TPU_MINIMAX_M3_SP_*).
     "vllm_torchtpu/models/minimax_m3/ops/sp_norm.py",
+    # The decode add + norm op's torch entry (TPU_MINIMAX_M3_DECODE_ADD_NORM).
+    "vllm_torchtpu/models/minimax_m3/ops/decode_add_norm.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
 )
 

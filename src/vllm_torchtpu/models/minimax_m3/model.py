@@ -59,6 +59,7 @@ from vllm_torchtpu.models.minimax_m3 import (
 from vllm_torchtpu.models.minimax_m3.attention import MiniMaxM3SparseAttention
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention_lse, sp_norm
 from vllm_torchtpu.models.minimax_m3.moe import MiniMaxM3MLP, MiniMaxM3MoE
+from vllm_torchtpu.models.minimax_m3.ops import decode_add_norm
 from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
 from vllm_torchtpu.models.minimax_m3.quant import CT_TO_MODELOPT_EXPERT_SUFFIX
 
@@ -97,6 +98,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self.tp_size = get_tensor_model_parallel_world_size()
         if self.tp_size > 1 and envs.TPU_MINIMAX_M3_SP_FUSED_NORM:
             self._add_norm_quant = get_add_norm_quant_op(config.rms_norm_eps)
+        self._decode_add_norm = None
+        if envs.TPU_MINIMAX_M3_DECODE_ADD_NORM:
+            decode_add_norm.validate_spec()
+            self._decode_add_norm = decode_add_norm.get_decode_add_norm_op(
+                config.rms_norm_eps
+            )
 
     @contextlib.contextmanager
     def _layer_owned_reductions(self) -> Iterator[None]:
@@ -170,7 +177,9 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 hidden_states, residual, self.input_layernorm
             )
         else:
-            hidden_states, residual = self.input_layernorm(hidden_states, residual)
+            hidden_states, residual = self._add_norm(
+                "input_layernorm", hidden_states, residual
+            )
         if attn_rs:
             with self._layer_owned_reductions():
                 return self._attn_rs(positions, hidden_states, residual)
@@ -196,9 +205,29 @@ class MiniMaxM3DecoderLayer(nn.Module):
             hidden_states = self.self_attn(positions, hidden_states)
         else:
             hidden_states = self.self_attn(positions, hidden_states, index_reuse)
-        hidden_states, residual = self.post_attention_layernorm(hidden_states, residual)
+        hidden_states, residual = self._add_norm(
+            "post_attention_layernorm", hidden_states, residual
+        )
         ffn = self.block_sparse_moe if self.is_moe_layer else self.mlp
         return ffn(hidden_states), residual
+
+    def _add_norm(
+        self, name: str, x: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``getattr(self, name)(x, residual)``, as one Pallas pass where
+        TPU_MINIMAX_M3_DECODE_ADD_NORM picks this norm at this step's size.
+        Like `_sp_step`, only inside a warmup trace, where shape_variants gives
+        each side of the token-count branch its own trace."""
+        norm = getattr(self, name)
+        if (
+            self._decode_add_norm is not None
+            and x.dtype == torch.bfloat16
+            and torch.compiler.is_compiling()
+            and shape_variants.aot_cache_tag()
+            and decode_add_norm.applies(name, x.shape[0], x.shape[-1])
+        ):
+            return self._decode_add_norm(x, residual, norm_hoist.gemma_weight(norm))
+        return norm(x, residual)
 
     def forward_residual_ar(
         self,
