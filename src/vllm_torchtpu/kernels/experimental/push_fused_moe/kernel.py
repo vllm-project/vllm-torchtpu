@@ -74,23 +74,34 @@ logger = init_logger(__name__)
 # Two more scalar-prefetch tables than v2: the dispatch segment table and its
 # meta row (host.push_dispatch_segments).
 N_DISPATCH_TABLES = 2
-# Tile heights the FFN body is emitted at (v2's HEIGHT_RUNGS, chosen for
-# this build). Each rung is a full copy of the body in the program text: at
-# the DP16 g25 shape four rungs are 47.0k LLO bundles and two 25.7k, and the
-# larger program costs more than the rows the finer ladder saves (kernel
-# slope at the served g25 / g9 shapes on eight shards: 271 -> 257 and
-# 130 -> 116 us a call, bit-exact).
+# Tile heights the FFN body is emitted at (v2's ladder, chosen for this
+# build). Each rung is a full copy of the body in the program text, so the
+# ladder trades program size for rows computed that no token asked for: at
+# the DP16 g25 shape four equal rungs (47.0k LLO bundles against two rungs'
+# 25.7k) cost more than they saved, while decode visits carry a few tens of
+# rows. At the DSv4.1 DEP16 decode dims (24 local experts, ep8 bench, four
+# layers chained, bit-exact) a quarter/half/whole ladder (32/64/128) in place
+# of halves (64/128) cut the layer from 197.0 to 195.0 us at 96 tokens a shard
+# and from 185.1 to 176.1 us at 48 (j-bccf91b2). The quarter rung is taken
+# only where it is a multiple of MIN_QUARTER_RUNG rows (the smallest
+# measured; tile_m is a power of two).
 HEIGHT_RUNGS = 2
+MIN_QUARTER_RUNG = 32
 
 
 def tile_height_rungs(tile_m, override=0):
-    """v2's equally spaced tile-height ladder at this build's HEIGHT_RUNGS.
+    """The tile-height ladder: quarter, half and whole tile by default, else
+    (with `override`, the rung count the caller chose, or where the quarter is
+    not a multiple of MIN_QUARTER_RUNG rows) v2's equally spaced one.
 
     v2 emits the ladder only where a routed expert is expected to fit in one
     tile (rows_alloc <= ep * g_local * tile_m); this build always emits it,
-    which is what the push dispatch was measured with. `override` (0 = the
-    default HEIGHT_RUNGS) is the rung count the caller chose.
+    which is what the push dispatch was measured with.
     """
+    if not override:
+        quarter = tile_m // 4
+        if quarter * 4 == tile_m and quarter % MIN_QUARTER_RUNG == 0:
+            return (quarter, 2 * quarter, tile_m)
     rungs = override or HEIGHT_RUNGS
     step = tile_m // rungs
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
