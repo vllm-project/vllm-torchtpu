@@ -708,6 +708,9 @@ class Plan:
     # mkb_layout.stats() at call time, the main plan's form)
     spec: Any = None
     moe_offset: int | None = None
+    # TPU_MINIMAX_M3_MK_PLANS_STACKS: (mkb name, mkb_layout group) of the stacks this plan reads in place of the
+    # _XLA_STACK group (an extra full plan: the ws copies' weight rows, its own f32 scale copies); () = _XLA_STACK
+    stack_groups: tuple = ()
 
 
 def pad_tokens() -> int:
@@ -1472,10 +1475,16 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
     if envs.TPU_MINIMAX_M3_MK_ANCHOR_DEDUP:
         n = share_experts_start(layers[first:])
         logger.warning("[mkb] TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: %d MoE layers share one _experts_start", n)
-    stack = () if _SCOPE["spec"] is not None else tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
+    stack_groups = ()
+    if _SCOPE["spec"] is None:
+        stack = tuple(n for n, g in _XLA_STACK.items() if mkb_layout.has(g))
+    else:
+        stack_groups = build_plan_stacks(layers[first:]) if envs.TPU_MINIMAX_M3_MK_PLANS_STACKS else ()
+        stack = tuple(n for n, _ in stack_groups)
+    groups_of = {**_XLA_STACK, **dict(stack_groups)}
     for n in stack:
-        if n in ("o_s", "s1", "s2") and mkb_layout.stack(_XLA_STACK[n]).dtype != torch.float32:
-            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {_XLA_STACK[n]} is not f32")
+        if n in ("o_s", "s1", "s2") and mkb_layout.stack(groups_of[n]).dtype != torch.float32:
+            raise RuntimeError(f"TPU_MINIMAX_M3_MK_BACKBONE: stack {groups_of[n]} is not f32")
     sites, norm_keys = [], {}
     for i in range(first, len(layers)):
         ly = layers[i]
@@ -1506,7 +1515,7 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
             mod = attn.o_proj if n in ("o_w", "o_s") else (
                 ly.block_sparse_moe.shared_experts.gate_up_proj if n in ("w1", "s1")
                 else ly.block_sparse_moe.shared_experts.down_proj)
-            offs.append((n, int(_stack_row(mod, _XLA_STACK[n])) - l0))
+            offs.append((n, int(_stack_row(mod, groups_of[n])) - l0))
         nxt = layers[i + 1] if i + 1 < len(layers) else ly
         noffs, nkeys = _norm_rows(ly, nxt, l0, "full")
         if noffs and any(norm_keys.setdefault(k, v) != v for k, v in nkeys.items()):
@@ -1519,7 +1528,7 @@ def _arm_full(inner: Any, layers: list, armed: Any, world: int, t0: float) -> Pl
                        envs.TPU_MINIMAX_M3_MK_BACKBONE_SEGMENTS, sites[0].idx, sites[-1].idx)
     plan = Plan(first=first, sites=sites, mesh=armed.mesh, axis=armed.mesh.axis_names[0], n=world,
                 mode=mode(), stack=stack, aux=tuple(getattr(inner, "aux_hidden_state_layers", ()) or ()),
-                norm_keys=norm_keys, last=last,
+                norm_keys=norm_keys, last=last, stack_groups=stack_groups,
                 ar_tab=_ar_tab(armed) if any(not mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else (),
                 rh_tab=_ar_tab(armed, 6) if any(mega_moe_kernel_rh(m) for m in moe_ar_map().values()) else ())
     if _SCOPE["spec"] is not None:
@@ -2321,6 +2330,51 @@ def build_small_stacks(mkb_layers: list) -> int:
     return n
 
 
+# TPU_MINIMAX_M3_MK_PLANS_STACKS(_WEIGHTS): the weights an extra full plan reads from the ws plan's MKB-only copies (XLA_STACKS
+# oproj / shared under MODE=ws, the modules' own bf16 / fp8 tensors stacked), and the f32 [L, N] scale copies built for
+# it (the ws copies keep the modules' scale dtype; Kernel A / the MKB layer read f32 scale stacks)
+PLAN_WEIGHT_STACKS = ("o_w", "w1", "w2")
+PLAN_SCALE_STACKS = {"o_s": "pl_oproj_s", "s1": "pl_sh_gu_s", "s2": "pl_sh_dn_s"}
+
+
+def _linear_holder(ly: Any, nm: str) -> Any:
+    """The linear module behind an _XLA_STACK name (o_* o_proj, *1 shared gate_up, *2 shared down)."""
+    if nm in ("o_w", "o_s"):
+        return ly.self_attn.o_proj
+    sh = ly.block_sparse_moe.shared_experts
+    return sh.gate_up_proj if nm in ("w1", "s1") else sh.down_proj
+
+
+def build_plan_stacks(mkb_layers: list, weights: bool | None = None) -> tuple:
+    """TPU_MINIMAX_M3_MK_PLANS_STACKS, an extra full plan's stacks: ((mkb name, group), ...) in _XLA_STACK order. Each
+    scale gets an exact f32 MKB-only copy (row r = mkb_layers[r], the modules keep their scales). With `weights`
+    (default TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS) a weight also goes in when every MKB layer has a row in the ws copy
+    of its group (same tensor values: the copy stacks the module's own weight). Nothing is moved: the served XLA
+    readers and the ws program see the same tensors as before."""
+    from vllm_torchtpu.layers.adapter import mkb_layout
+
+    if weights is None:
+        weights = envs.TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS
+    out = {}
+    for nm in PLAN_WEIGHT_STACKS if weights else ():
+        g = _XLA_STACK[nm]
+        if not mkb_layout.has(g):
+            continue
+        st = mkb_layout.stack(g)
+        mods = [_linear_holder(ly, nm) for ly in mkb_layers]
+        if all(mkb_layout.copy_row(m, g) is not None and tuple(st.shape[1:]) == tuple(m.weight.shape)
+               and st.dtype == m.weight.dtype for m in mods):
+            out[nm] = g
+    for nm, g in PLAN_SCALE_STACKS.items():
+        if not mkb_layout.has(g):
+            mods = [_linear_holder(ly, nm) for ly in mkb_layers]
+            mkb_layout.restack(g, [(m, "weight_scale") for m in mods], copy=True, cast=torch.float32)
+        out[nm] = g
+    stacks = tuple((nm, out[nm]) for nm in _XLA_STACK if nm in out)
+    logger.warning("[mkb] TPU_MINIMAX_M3_MK_PLANS_STACKS: extra plan stacks %s", dict(stacks))
+    return stacks
+
+
 def share_experts_start(mkb_layers: list) -> int:
     """TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: register the first MoE layer's routed-expert ``_experts_start`` (rank *
     slots_total, an int32 scalar) on every layer whose own one has the same dtype, shape, device and value (every
@@ -2359,11 +2413,14 @@ def _router_f32_unread(ly: Any) -> torch.Tensor | None:
 
 
 def _stack_row(mod: Any, group: str) -> int | None:
-    """The module's row in an XLA stack group: a restacked row, else a SMALL_STACKS copy row."""
+    """The module's row in an XLA stack group: a restacked row, else a SMALL_STACKS copy row, else its row in an
+    MKB-only copy (TPU_MINIMAX_M3_MK_PLANS_STACKS: the ws plan's weight copies, the extra plan's f32 scale copies)."""
     from vllm_torchtpu.layers.adapter import mkb_layout
 
     r = mkb_layout.row(mod, group)
-    return mod.__dict__.get(SMALL_ROWS, {}).get(group) if r is None else r
+    if r is None:
+        r = mod.__dict__.get(SMALL_ROWS, {}).get(group)
+    return mkb_layout.copy_row(mod, group) if r is None else r
 
 
 def _f32(mod: Any, nm: str):
@@ -2503,7 +2560,7 @@ def _site_operands(plan: Plan, s: LayerSite, moe_offset: int) -> tuple[dict, dic
         elif nm in _NORM_STACK_MUL:
             stk[nm] = norm_hoist._STACKS[plan.norm_keys[nm]]
         else:
-            stk[nm] = mkb_layout.stack(_XLA_STACK[nm])
+            stk[nm] = mkb_layout.stack(dict(plan.stack_groups).get(nm, _XLA_STACK[nm]))
     return per, stk
 
 

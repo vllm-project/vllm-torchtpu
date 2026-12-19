@@ -57,6 +57,9 @@ _STACKS: dict[str, torch.Tensor] = {}
 _STATS: dict[str, Any] = {"groups": {}, "seconds": 0.0}
 
 ROWS_ATTR = "_mkb_rows"
+# {group: row} of an MKB-only copy (restack copy=True): the module keeps its tensor and gets no ROWS_ATTR row (its XLA
+# readers are unchanged); recorded so a later reader of the copy (TPU_MINIMAX_M3_MK_PLANS_STACKS) can find the row
+COPY_ROWS_ATTR = "_mkb_copy_rows"
 
 Put = Callable[[torch.Tensor, torch.Tensor, int], torch.Tensor]
 
@@ -73,6 +76,12 @@ def has(group: str) -> bool:
 def row(module: Any, group: str) -> int | None:
     """The stack row of ``module`` in ``group``, or None when not stacked."""
     rows = getattr(module, ROWS_ATTR, None)
+    return None if rows is None else rows.get(group)
+
+
+def copy_row(module: Any, group: str) -> int | None:
+    """The row of ``module`` in the MKB-only copy ``group`` (restack copy=True), or None when not copied there."""
+    rows = module.__dict__.get(COPY_ROWS_ATTR)
     return None if rows is None else rows.get(group)
 
 
@@ -194,6 +203,7 @@ def restack(
         piece = getattr(m, a)
         out = put(out, piece if cast is None else piece.to(cast), r)
         if copy:
+            m.__dict__.setdefault(COPY_ROWS_ATTR, {})[group] = r
             continue
         # Drop the module's reference: Parameter, buffer or plain attribute.
         delattr(m, a)
