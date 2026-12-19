@@ -292,6 +292,15 @@ _TPU_COMPILE_ENV_IGNORED = {
     # with the venv prefix or mount path. get_libtpu_cache_key() already
     # identifies the loaded build without its path.
     "TPU_LIBRARY_PATH",
+    # Host-only fast-call and precompile peer-replay orchestration knobs; none
+    # of these affect the compiled device program.
+    "VLLM_TPU_FAST_COMPILED_CALL",
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE",
+    "VLLM_TPU_FAST_CALL_LOG_EVERY",
+    "VLLM_TPU_FAST_CALL_HELPERS",
+    "VLLM_TPU_PEER_REPLAY_CLAIMS",
+    "VLLM_TPU_PEER_REPLAY_GROUPS",
 }
 
 _NATIVE_TPU_COMPILE_ENV_VARS = (
@@ -364,21 +373,22 @@ _RUNTIME_CACHE_KEY_PATHS = (
 )
 
 # Model directories may hold copy-on-write specializations of the reference
-# kernels (`kernels/`) and the custom-op bridges that call them (`ops/` or
-# `adapter/`), e.g. `models/<model>/kernels/` or `models/<model>/adapter/`.
-# All sit behind the same custom-op boundaries as `vllm_torchtpu/kernels`, so
-# they are hashed the same way. They are discovered rather than listed, so a
-# model that adds one is covered without editing this file. Only directories
-# with one of these names are discovered: a custom-op wrapper anywhere else in
-# a model directory is hashed only if it is listed in _RUNTIME_CACHE_KEY_PATHS
-# or registered by the model directory with `register_compile_cache_key`
-# (below), which also adds the model's own settings.
+# kernels (`kernels/`), custom-op bridges (`ops/` or `adapter/`), and model
+# sampling helpers (`sample/`), e.g. `models/<model>/kernels/` or
+# `models/<model>/sample/`. All sit behind the same custom-op boundaries as
+# `vllm_torchtpu/kernels`, so they are hashed the same way. They are discovered
+# rather than listed, so a model that adds one is covered without editing this
+# file. Only directories with one of these names are discovered: a custom-op
+# wrapper anywhere else in a model directory is hashed only if it is listed in
+# _RUNTIME_CACHE_KEY_PATHS or registered by the model directory with
+# `register_compile_cache_key` (below), which also adds the model's own
+# settings.
 _MODEL_KERNELS_ROOT = "vllm_torchtpu/models"
-_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter")
+_MODEL_CACHE_KEY_DIRNAMES = ("kernels", "ops", "adapter", "sample")
 
 
 def _model_cache_key_relpaths(repo_root: Path) -> list[str]:
-    """Repo-relative `kernels/`, `ops/`, and `adapter/` dirs under models."""
+    """Repo-relative `kernels/`, `ops/`, `adapter/`, and `sample/` dirs under models."""
     # TODO: (1) Hash only the served model's directories once a vllm_config ->
     # model-directory mapping exists; today every model's dirs share one key.
     # (2) Keep megakernel folders (e.g. `models/kimi_k3/megakernel/kernels/`,
@@ -707,6 +717,33 @@ def artifact_store_enabled(vllm_config: VllmConfig) -> bool:
     return enabled
 
 
+def code_layout_overrides(size: int | None) -> dict[str, str]:
+    """Return per-bucket XLA code-layout options for ``size``.
+
+    Disables XLA deduplicated call outlining when the static token bucket is at
+    most ``TPU_NO_CODE_FUNCTIONS_MAX_TOKENS`` tokens.
+    """
+    limit = envs.TPU_NO_CODE_FUNCTIONS_MAX_TOKENS
+    if size is None or limit <= 0 or size > limit:
+        return {}
+    return {"xla_tpu_enable_deduplicated_calls": "DISABLED"}
+
+
+def code_layout_options(size: int | None):
+    """Context manager applying ``code_layout_overrides(size)`` during compile."""
+    overrides = code_layout_overrides(size)
+    if not overrides:
+        return contextlib.nullcontext()
+    from torch_tpu._internal.compiler_options import custom_compiler_options
+
+    logger.info(
+        "[TpuCompilerAdaptor] Compiling the %d-token program with %s",
+        size,
+        overrides,
+    )
+    return custom_compiler_options(overrides)
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -876,6 +913,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -915,7 +953,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels import scheduling_groups
 
         scheduling_groups.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        with torch._guards.tracing(tracing_ctx), code_layout_options(size):
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -996,6 +1034,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool]:
         """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
 
@@ -1006,7 +1045,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
-            compiled_fn, entry = self._run_backend(graph, example_inputs)
+            compiled_fn, entry = self._run_backend(graph, example_inputs, size=size)
 
         def save(target_entry: Any | None, target_graph: fx.GraphModule) -> bool:
             assert key is not None and save_path is not None
@@ -1087,7 +1126,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # Recompile from the caller's graph: TpuBackend mutates the graph it
         # compiles, so `graph` is no longer a pristine input.
         fallback_graph, _ = _ensure_tuple_output(copy.deepcopy(orig_graph))
-        compiled_fn, entry = self._run_backend(fallback_graph, example_inputs)
+        compiled_fn, entry = self._run_backend(
+            fallback_graph, example_inputs, size=size
+        )
         if saved:
             assert save_path is not None
             saved = save(entry, fallback_graph)
@@ -1580,6 +1621,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             save_path,
             key,
             label=f"range {compile_range}",
+            size=size,
         )
 
         # Offer this bucket to later traces of the same model, so a graph that
@@ -1598,6 +1640,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1699,6 +1742,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1799,6 +1843,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
             # The save replaced `path` with a new file, so a store entry that
             # was a link to the stale one would still hand out the stale

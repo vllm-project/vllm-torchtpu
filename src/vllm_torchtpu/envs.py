@@ -216,6 +216,14 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_FAST_COMPILED_CALL: bool = False
+    VLLM_TPU_FAST_CALL_GUARD_MEMO: str = ""
+    VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE: bool = False
+    VLLM_TPU_FAST_CALL_LOG_EVERY: int = 200
+    VLLM_TPU_FAST_CALL_HELPERS: bool = False
+    TPU_NO_CODE_FUNCTIONS_MAX_TOKENS: int = 0
+    VLLM_TPU_PEER_REPLAY_CLAIMS: bool = False
+    VLLM_TPU_PEER_REPLAY_GROUPS: bool = False
 
 
 def env_with_choices(
@@ -1394,6 +1402,44 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When unset, rvllm is looked up on PATH.
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
+    ),
+    # Direct cache-entry dispatch for eligible torch.compile(backend="tpu") helpers.
+    "VLLM_TPU_FAST_COMPILED_CALL": env_bool(
+        "VLLM_TPU_FAST_COMPILED_CALL", default=False
+    ),
+    # Memoize fast-call cache entry per argument signature ("", "0", "1", or "check").
+    "VLLM_TPU_FAST_CALL_GUARD_MEMO": env_with_choices(
+        "VLLM_TPU_FAST_CALL_GUARD_MEMO",
+        "",
+        ["", "0", "1", "check", "false", "off", "no"],
+        case_sensitive=False,
+    ),
+    # Compile eligible helpers without Dynamo's GLOBAL_STATE guard.
+    "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE": env_bool(
+        "VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE", default=False
+    ),
+    # Log fast-call engagement every N runner steps (0 = off).
+    "VLLM_TPU_FAST_CALL_LOG_EVERY": env_nonnegative_int(
+        "VLLM_TPU_FAST_CALL_LOG_EVERY", 200
+    ),
+    # The fast-call options also cover helper_compile helpers (their
+    # helper-cache backend compiles like "tpu").
+    "VLLM_TPU_FAST_CALL_HELPERS": env_bool("VLLM_TPU_FAST_CALL_HELPERS", default=False),
+    # Disable XLA deduplicated call outlining for static token buckets with
+    # size <= limit (0 disables).
+    "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS": env_nonnegative_int(
+        "TPU_NO_CODE_FUNCTIONS_MAX_TOKENS", 0
+    ),
+    # Enable dynamic claim-based peer replay scheduling during parallel
+    # precompile.
+    "VLLM_TPU_PEER_REPLAY_CLAIMS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_CLAIMS", default=False
+    ),
+    # Compatibility alias for VLLM_TPU_PEER_REPLAY_CLAIMS: groups same-host
+    # peers by graph fingerprint via non-collective claim files (safe with
+    # asymmetric warm/cold ranks and uneven PP stages).
+    "VLLM_TPU_PEER_REPLAY_GROUPS": env_bool(
+        "VLLM_TPU_PEER_REPLAY_GROUPS", default=False
     ),
 }
 
