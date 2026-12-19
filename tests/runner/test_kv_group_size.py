@@ -120,6 +120,7 @@ def test_patch_is_inert_for_min_default_and_active_for_gcd(monkeypatch):
     orig = kcp._get_kv_cache_groups_uniform_page_size
     monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig)
     monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    monkeypatch.delitem(kcp.__dict__, "_tpu_group_size_rule", raising=False)
     monkeypatch.setattr(
         EngineCore, "_initialize_kv_caches", EngineCore._initialize_kv_caches
     )
@@ -145,6 +146,7 @@ def test_patched_grouper_builds_gcd_strided_groups_on_real_specs(monkeypatch):
     orig = kcp._get_kv_cache_groups_uniform_page_size
     monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig)
     monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    monkeypatch.delitem(kcp.__dict__, "_tpu_group_size_rule", raising=False)
     monkeypatch.setattr(
         EngineCore, "_initialize_kv_caches", EngineCore._initialize_kv_caches
     )
@@ -314,7 +316,7 @@ def test_patch_kv_cache_group_size_hooks_engine_core_initialize_kv_caches(monkey
     assert events == [("hook", cfg), ("orig", cfg)]
 
 
-def test_run_engine_core_with_tpu_patches_applies_model_kv_group_size_rule(
+def test_run_engine_core_with_tpu_patches_does_not_apply_model_kv_group_size_rule(
     monkeypatch,
 ):
     from types import SimpleNamespace
@@ -367,6 +369,7 @@ def test_registered_hook_switches_uniform_page_grouper_gcd_vs_min(monkeypatch):
     orig = kcp._get_kv_cache_groups_uniform_page_size
     monkeypatch.setattr(kcp, "_get_kv_cache_groups_uniform_page_size", orig)
     monkeypatch.setattr(kcp, "_tpu_group_size_patch", False, raising=False)
+    monkeypatch.delitem(kcp.__dict__, "_tpu_group_size_rule", raising=False)
     monkeypatch.setattr(kv_group_size, "_KV_GROUP_SIZE_HOOKS", {})
     monkeypatch.setattr(kv_group_size, "_AUTO_REGISTERED", False)
     monkeypatch.setattr(models_pkg, "MODEL_DIRECTORIES", ())
