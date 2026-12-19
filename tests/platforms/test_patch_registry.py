@@ -246,6 +246,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "_patch_vllm_hybrid_kv_load_failure_recovery",
         "_patch_vllm_abort_on_preemption",
         "_patch_vllm_raiden_pd_completion",
+        "patch_new_request_data_for_prompt_tail",
         "_patch_vllm_same_step_prefix_hits",
         "patch_scheduler",
         "patch_newreq_blkarr",
