@@ -1411,13 +1411,16 @@ def hp_row_split() -> bool:
 
 
 def pairs_or_tiles(
-    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret
+    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret,
+    identity_table=False,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
     selections' 16-token tiles hold more than TPU_MINIMAX_M3_MSA_PREFILL_PAIRS
     times the pages their tokens select (as `msa_dcp._attend_selected`;
-    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: always)."""
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC, or a threshold below 1 that
+    every call exceeds (`msa_prefill_pairs.always`): always).
+    ``identity_table``: ``page_table`` maps every key to itself."""
     from vllm_torchtpu import envs
 
     threshold = msa_prefill_pairs.threshold()
@@ -1429,10 +1432,16 @@ def pairs_or_tiles(
 
     def pairs(ops):
         return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
-            *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
+            *ops,
+            sm_scale=sm_scale,
+            scale_cache=scale_cache,
+            identity_table=identity_table,
+            interpret=interpret,
         )
 
     operands = (q, kv, keys, local, limit, page_table)
+    if msa_prefill_pairs.always(threshold):
+        return pairs(operands)
     if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC:
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC",
@@ -1647,6 +1656,7 @@ def _head_parallel_attend(
                 sm_scale=sm_scale,
                 scale_cache=sc,
                 interpret=interpret,
+                identity_table=True,  # the round's arange page_table
             )
         split = replicas > 1 and hp_row_split()
 

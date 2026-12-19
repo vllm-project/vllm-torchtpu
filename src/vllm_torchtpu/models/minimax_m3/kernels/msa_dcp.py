@@ -2442,8 +2442,8 @@ def _attend_selected(
     if isinstance(q, _PairHeads):
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q",
-            "MSA prefill pairs kernel copies the DCP pair's query heads from "
-            "this rank's and the peer's arrays (no joined query array)",
+            "MSA prefill pairs kernel takes the DCP pair's query heads as "
+            "this rank's and the peer's arrays (joined in its call)",
         )
     pairs = functools.partial(
         _attend_pairs,
@@ -2454,6 +2454,8 @@ def _attend_selected(
         layer=layer,
         scale_share=scale_share,
     )
+    if msa_prefill_pairs.always(threshold):
+        return pairs(q, kv_cache, keys, scale_cache, args)
     if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC:
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC",

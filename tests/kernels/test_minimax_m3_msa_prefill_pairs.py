@@ -180,6 +180,17 @@ def test_narrow_steps_keep_the_tiles(prefill_config):
     np.testing.assert_array_equal(lse, tile_lse)
 
 
+def test_pairs_take_a_step_that_selects_nothing(prefill_config):
+    # Under a threshold below 1 there is no dispatch: the kernel runs.
+    x = _inputs(1, 128, seed=6)
+    x["sel"] = jnp.full_like(x["sel"], -1)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "0.5")
+    jax.clear_caches()
+    out, lse = _attend(x)
+    np.testing.assert_array_equal(out, 0.0)
+    np.testing.assert_array_equal(lse, -np.inf)
+
+
 @pytest.mark.parametrize("threshold", ["1", "1000"])
 def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     """The head-parallel calls' dispatch: page-major past the threshold, the
@@ -266,29 +277,41 @@ def test_head_parallel_pairs_static(prefill_config):
 
 
 def test_pair_plan_orders_pages_and_local_pairs():
-    keys = jnp.asarray([[[5, 2, -1], [2, 7, 5], [5, -1, -1], [-1, -1, -1]]], jnp.int32)
-    local = jnp.asarray([[5, 2, 9, -1]], jnp.int32)
-    limit = jnp.asarray([[3, 7, 1, 0]], jnp.int32)
-    info, starts, page_keys, meta, limits = msa_prefill_pairs._plan(
-        keys, local, limit, key_bound=16, heads=HG
+    # Four tokens of a 128-token chunk select (the rest select nothing).
+    keys = np.full((1, 128, 8), -1, np.int32)
+    keys[0, :3, :3] = [[5, 2, -1], [2, 7, 5], [5, -1, -1]]
+    local = np.full((1, 128), -1, np.int32)
+    local[0, :3] = [5, 2, 9]
+    info, page_keys, blocks, meta = msa_prefill_pairs._plan(
+        jnp.asarray(keys),
+        jnp.asarray(local),
+        key_bound=16,
+        heads=HG,
+        interpret=True,
     )
-    num_pairs, num_segments, num_local = (int(v) for v in meta[0])
+    num_pairs, num_segments, num_local, full_blocks, end = (int(v) for v in meta)
+    turn = msa_prefill_pairs._TURN
     assert (num_pairs, num_segments, num_local) == (6, 5, 2)
-    words = np.asarray(info[0])
-    # Pages 2, 5, 7 (tokens 0; 1, 2; 1), then the local pairs: page 2 token 1,
-    # page 5 token 0.
-    np.testing.assert_array_equal(words[:num_pairs] // HG, [0, 1, 2, 1, 1, 0])
-    # Past the pairs: the dummy token (a whole chunk).
-    np.testing.assert_array_equal(words[num_pairs:], 4 * HG)
-    np.testing.assert_array_equal(
-        np.asarray(starts[0, : num_segments + 1]), [0, 1, 3, 4, 5, 6]
-    )
-    np.testing.assert_array_equal(
-        np.asarray(page_keys[0, :num_segments]), [2, 5, 7, 2, 5]
-    )
-    # A token's visible slots at its first row >> 3; the dummy token's: none.
-    rows = np.arange(5) * HG >> 3
-    np.testing.assert_array_equal(np.asarray(limits[0])[rows], [3, 7, 1, 0, 0])
+    assert (full_blocks, end) == (3, turn + 2)
+    words = np.asarray(info)[: 2 * turn * 16].reshape(-1, 16) // HG
+    # Pages 2, 5, 7 (tokens 0; 1, 2; 1) a block each, then the local pairs a
+    # turn on: page 2 token 1, page 5 token 0. Every other word: the dummy
+    # token (a whole chunk).
+    want = np.full(words.shape, 128)
+    want[0, 0], want[1, :2], want[2, 0] = 0, [1, 2], 1
+    want[turn, 0], want[turn + 1, 0] = 1, 0
+    np.testing.assert_array_equal(words, want)
+    # One block a segment (first pairs 0, 1, 3; 4, 5), the local ones a turn on.
+    words = np.asarray(blocks)
+    np.testing.assert_array_equal(words[:3], [0, 1 | 1 << 16, 3 | 2 << 16])
+    np.testing.assert_array_equal(words[3:turn], 4 | 2 << 16)
+    np.testing.assert_array_equal(words[turn : turn + 2], [4 | 3 << 16, 5 | 4 << 16])
+    np.testing.assert_array_equal(words[turn + 2 : 3 * turn + 1], 6 | 4 << 16)
+    np.testing.assert_array_equal(np.asarray(page_keys[:num_segments]), [2, 5, 7, 2, 5])
+    # A token's visible slots at its first row >> 3.
+    limits = msa_prefill_pairs._limit_rows(jnp.asarray([3, 7, 1], jnp.int32), HG)
+    rows = np.array([0, 1, 2]) * HG >> 3
+    np.testing.assert_array_equal(np.asarray(limits)[rows], [3, 7, 1])
 
 
 def test_pairs_need_max_free(prefill_config):
@@ -343,121 +366,188 @@ def test_pairs_few_query_heads(prefill_config, heads):
     np.testing.assert_array_equal(np.asarray(lse), np.asarray(full_lse)[:heads])
 
 
-@pytest.mark.parametrize(
-    "width,key_bound", [(4096, 1 << 12), (16384, 1 << 17), (4096, 1 << 20)]
-)
-def test_page_starts_one_word_or_two_operands(width, key_bound):
-    """The page starts sorted as one word (index and key fit 31 bits, as served:
-    14 + 17) or as a two-operand sort (they do not) give the same pages in the
-    same order."""
-    rng = np.random.default_rng(7)
-    key = np.sort(rng.integers(0, key_bound, size=(2, width)), axis=1).astype(np.int32)
-    key[:, -101] = key_bound - 1  # the largest key, on the last page
-    new = np.concatenate([np.ones((2, 1), bool), key[:, 1:] != key[:, :-1]], axis=1)
-    new[:, -100:] = False  # pairs past the last page
-    index = jnp.arange(width, dtype=jnp.int32)[None]
-    starts, page_keys = msa_prefill_pairs._page_starts(
-        jnp.asarray(new), index, jnp.asarray(key), key_bound
+@pytest.mark.parametrize("pool", [None, 20])
+def test_pairs_identity_table(prefill_config, pool):
+    """With an identity page table the kernel reads keys as pages and copies
+    runs of consecutive pages at once: the same outputs, bit for bit, as
+    through the table, on runs that are whole, broken by unselected pages
+    (``pool``) and past the last segment."""
+    x = _inputs(1, 384, seed=11, pool=pool)
+    x["table"] = np.arange(PAGES, dtype=np.int32)
+    pos = x["pos"]
+    args = (
+        x["q"],
+        x["kv"],
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        jnp.asarray(x["table"]),
     )
-    for row in range(2):
-        first = np.flatnonzero(new[row])
-        np.testing.assert_array_equal(np.asarray(starts[row, : first.size]), first)
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(*args)
+    out_id, lse_id = attend(*args, identity_table=True)
+    np.testing.assert_array_equal(np.asarray(out_id), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(lse_id), np.asarray(lse))
+    ref_out, ref_lse = _reference(x)
+    np.testing.assert_allclose(
+        np.asarray(out_id.astype(jnp.float32)),
+        ref_out,
+        atol=1e-2 * np.abs(ref_out).max(),
+    )
+    seen = np.isfinite(ref_lse)
+    np.testing.assert_allclose(np.asarray(lse_id)[seen], ref_lse[seen], atol=2e-3)
+
+
+def test_pairs_kv_heads_in_one_call(prefill_config):
+    """Every KV head in one call (``selected [T, G, K]``): each head's rows
+    are its own call's, bit for bit."""
+    x = _inputs(2, 200, seed=7)
+    pos = x["pos"]
+    args = (
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(x["q"], x["kv"], x["sel"], *args)
+    for h in range(2):
+        rows = slice(h * HG, (h + 1) * HG)
+        out_h, lse_h = attend(
+            x["q"][:, rows],
+            x["kv"],
+            x["sel"][:, h],
+            *args,
+            head=h,
+            k_scale_row=2 * h,
+            v_scale_row=2 * h + 1,
+        )
+        np.testing.assert_array_equal(np.asarray(out)[rows], np.asarray(out_h))
+        np.testing.assert_array_equal(np.asarray(lse)[rows], np.asarray(lse_h))
+
+
+def _plan_reference(keys, local_page, key_bound, heads):
+    """`msa_prefill_pairs._plan`'s lists and meta of one chunk, in numpy."""
+    c, k = keys.shape
+    bits, key_bits = (max(1, (v - 1).bit_length()) for v in (c, key_bound))
+    tok = np.arange(c)[:, None]
+    word = ((keys == local_page[:, None]) << key_bits | keys) << bits | tok
+    pairs = np.sort(word[keys >= 0].astype(np.int64))
+    segment = pairs >> bits
+    new = np.concatenate([[True], segment[1:] != segment[:-1]])[: pairs.size]
+    first = np.flatnonzero(new)
+    width = c * k + 1024
+    info = np.full(width, c * heads)
+    info[: pairs.size] = (pairs & ((1 << bits) - 1)) * heads
+    num_local = int(np.sum(segment[first] >> key_bits))
+    full_pages = first.size - num_local
+    ends = np.append(first[1:], pairs.size)
+    turn, ahead = msa_prefill_pairs._TURN, msa_prefill_pairs._AHEAD
+    blocks, lists = [], []
+    for lo, hi in ((0, full_pages), (full_pages, first.size)):
+        for g in range(lo, hi):
+            blocks += [first[g] + j | g << 16 for j in range(0, ends[g] - first[g], 16)]
+        lists.append(len(blocks))
+        pad = first[full_pages] if lo == 0 and full_pages < first.size else pairs.size
+        whole = -(-len(blocks) // turn) * turn + (ahead * turn + 1 if lo else 0)
+        blocks += [pad | (hi - 1) << 16] * (whole - len(blocks))
+    meta = [pairs.size, first.size, num_local, *lists]
+    page_keys = (segment & ((1 << key_bits) - 1))[first]
+    # Block-major tokens: block j's pairs at words [16 j, 16 j + 16), the rest
+    # the dummy token, up to the last turn.
+    starts = np.array(blocks) & 0xFFFF
+    executed = -(-lists[1] // turn) * turn
+    tokens = np.full((executed, 16), c * heads)
+    for j in range(executed):
+        size = starts[j + 1] - starts[j]
+        tokens[j, :size] = info[starts[j] : starts[j] + size]
+    return tokens.reshape(-1), np.array(blocks, np.int32), page_keys, meta
+
+
+@pytest.mark.parametrize(
+    "chunks,tokens,topk,key_bound",
+    [
+        (2, 128, 8, 1 << 6),  # few pages: long segments
+        (1, 384, 16, 1 << 12),  # a padded tile
+        (2, 1024, 16, 1 << 17),  # as served: a full tile, 17-bit keys
+        (1, 1024, 24, 1 << 17),  # two tiles
+        (3, 1024, 16, 1 << 17),  # chunks in the plan's loop, long block lists
+        (1, 1024, 40, 1 << 17),  # four tiles: the long block list's farthest moves
+    ],
+)
+def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
+    """The sorted pairs, page segments and counts of every chunk against a
+    numpy sort, with local pages, padded slots and tokens that select
+    nothing."""
+    rng = np.random.default_rng(tokens + topk)
+    keys = rng.integers(0, key_bound, size=(chunks, tokens, topk)).astype(np.int32)
+    # Distinct keys per token; the token's own page among them for most.
+    keys = np.sort(keys, axis=-1)
+    keys[..., 1:][keys[..., 1:] == keys[..., :-1]] = -1
+    local = np.where(rng.random((chunks, tokens)) < 0.8, keys[..., 0], -1)
+    keys[:, : tokens // 7, topk // 2 :] = -1
+    keys[-1, -tokens // 5 :] = -1
+    words, page_keys, blocks, meta = msa_prefill_pairs._plan(
+        jnp.asarray(keys),
+        jnp.asarray(local),
+        key_bound=key_bound,
+        heads=HG,
+        interpret=True,
+    )
+    width = tokens * topk + 1024
+    padded = msa_prefill_pairs._padded_words(tokens, topk, key_bound)
+    for c in range(chunks):
+        ref_words, ref_blocks, ref_keys, ref_meta = _plan_reference(
+            keys[c], local[c], key_bound, HG
+        )
+        at = slice(c * width, (c + 1) * width)
+        n = msa_prefill_pairs._META
+        assert np.asarray(meta[n * c : n * c + n]).tolist() == ref_meta
         np.testing.assert_array_equal(
-            np.asarray(page_keys[row, : first.size]), key[row, first]
+            np.asarray(words[c * padded : c * padded + ref_words.size]), ref_words
+        )
+        np.testing.assert_array_equal(
+            np.asarray(blocks[at])[: ref_blocks.size], ref_blocks
+        )
+        np.testing.assert_array_equal(
+            np.asarray(page_keys[at])[: ref_meta[1]], ref_keys
         )
 
 
-@pytest.mark.parametrize(
-    "num_heads,num_tokens,q_head_major", [(1, 600, True), (2, 520, False)]
-)
-def test_wide_steps_bit_for_bit(prefill_config, num_heads, num_tokens, q_head_major):
-    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: wider steps (queries and outputs
-    streamed in tiles, a 16-bit pair index) give the default steps' values bit
-    for bit; a step's pages are in more tokens' blocks, so fewer blocks run."""
-    x = _inputs(num_heads, num_tokens, seed=10 + num_heads)
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
-    jax.clear_caches()
-    out, lse = _attend(x, q_head_major)
-    # 128-token default steps (the fixture); 512 tokens wide: several wide
-    # steps plus a short last one.
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", "512")
-    assert msa_prefill_pairs._wide_chunk(HG, num_tokens, TOPK, PAGES) == 512
-    jax.clear_caches()
-    wide_out, wide_lse = _attend(x, q_head_major)
-    np.testing.assert_array_equal(wide_out, out)
-    np.testing.assert_array_equal(wide_lse, lse)
-    ref_out, _ = _reference(x)
-    np.testing.assert_allclose(wide_out, ref_out, atol=1e-2 * np.abs(ref_out).max())
+@pytest.mark.parametrize("heads", [12, 16])
+def test_pairs_planned_ahead(prefill_config, heads):
+    """A plan made ahead (`plan_pairs`, as `pairs_or_tiles` makes it before its
+    branch) gives the same outputs bit for bit, padded head counts included."""
+    x = _inputs(1, 200, seed=7)
+    pos = x["pos"]
+    q = x["q"][:, :heads]
+    args = (
+        x["sel"][:, 0],
+        jnp.asarray(pos // S, jnp.int32),
+        jnp.asarray(pos % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+    attend = functools.partial(
+        msa_prefill_pairs.msa_sparse_attention_lse_pairs,
+        sm_scale=D**-0.5,
+        scale_cache=x["sc"],
+        interpret=True,
+    )
+    out, lse = attend(q, x["kv"], *args)
+    plan = msa_prefill_pairs.plan_pairs(q, *args, interpret=True)
+    planned_out, planned_lse = attend(q, x["kv"], *args, plan=plan)
+    np.testing.assert_array_equal(np.asarray(planned_out), np.asarray(out))
+    np.testing.assert_array_equal(np.asarray(planned_lse), np.asarray(lse))
 
-
-def test_wide_steps_fallback():
-    """Wide steps only where they are wider than the default and their block
-    words fit: otherwise the default steps (0)."""
-    import os
-
-    old = os.environ.get("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK")
-    try:
-        os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = "2048"
-        w = msa_prefill_pairs._wide_chunk
-        assert w(16, 8192, 16, 31318) == 2048
-        assert msa_prefill_pairs._pair_bits(2048 * 16) == 16
-        assert w(16, 8192, 16, 1 << 16) == 0  # pages past a 15-bit field
-        assert w(16, 900, 16, 1000) == 0  # one default step holds the call
-        assert w(32, 8192, 16, 1000) == 1024  # 2,048 at 16 heads: 1,024 at 32
-        os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = "0"
-        assert w(16, 8192, 16, 1000) == 0
-    finally:
-        if old is None:
-            os.environ.pop("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", None)
-        else:
-            os.environ["TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK"] = old
-
-
-@pytest.mark.parametrize(
-    "variant,chunk",
-    [
-        ("24", "0"),
-        ("32", "512"),
-        ("xlukt", "0"),
-        ("12+sumacc", "512"),
-        ("32+xlukt", "0"),
-        ("32+sumacc", "0"),
-        ("32+xlukt+sumacc", "512"),
-    ],
-)
-def test_turn_variants_bit_for_bit(prefill_config, variant, chunk):
-    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: other turn lengths, K^T through
-    the XLU and the separate sum accumulator give the default kernel's values
-    bit for bit, at default and wide steps."""
-    x = _inputs(1, 600, seed=21)
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", chunk)
-    prefill_config.delenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN", raising=False)
-    jax.clear_caches()
-    out, lse = _attend(x, q_head_major=True)
-    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN", variant)
-    jax.clear_caches()
-    var_out, var_lse = _attend(x, q_head_major=True)
-    np.testing.assert_array_equal(var_out, out)
-    np.testing.assert_array_equal(var_lse, lse)
-
-
-def test_turn_variant_parse(monkeypatch):
-    """The turn variant's spelling: parts joined by '+', "" the default."""
-    env = "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN"
-    for value, want in [
-        ("", (msa_prefill_pairs._TURN, False, False)),
-        ("32", (32, False, False)),
-        ("32+xlukt+sumacc", (32, True, True)),
-        ("sumacc+12", (12, False, True)),
-        ("xlukt", (msa_prefill_pairs._TURN, True, False)),
-    ]:
-        monkeypatch.setenv(env, value)
-        assert msa_prefill_pairs._turn_variant() == want
-    for bad in ("0", "32+fast", "x"):
-        monkeypatch.setenv(env, bad)
-        with pytest.raises(ValueError):
-            msa_prefill_pairs._turn_variant()
 
 
 @pytest.mark.parametrize(
@@ -562,34 +652,6 @@ def test_split_queries_bit_for_bit(prefill_config, rank, num_tokens):
     np.testing.assert_array_equal(out, want_out)
     np.testing.assert_array_equal(lse, want_lse)
     assert np.isfinite(want_lse).any() and np.abs(want_out).max() > 0
-
-
-@pytest.mark.parametrize("case", ["token_major", "wide", "few_heads"])
-def test_split_queries_fallback_bit_for_bit(prefill_config, case):
-    """Where the split copy does not apply (token-major queries, wide steps,
-    heads short of the 8-row alignment), the two arrays are joined first:
-    still the joined heads' values bit for bit."""
-    rank = 1
-    num_tokens = 600 if case == "wide" else 300
-    x = _inputs(1, num_tokens, seed=40)
-    q_hm = x["q"].transpose(1, 0, 2)
-    if case == "few_heads":
-        q_hm = q_hm[:4]  # 2 + 2 heads, padded to 8 in the kernel
-    if case == "wide":
-        prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK", "512")
-    own, peer = _split(q_hm, rank)
-    r = jnp.asarray(rank, jnp.int32)
-    jax.clear_caches()
-    if case == "token_major":
-        want = _pairs_call(x, q_hm.transpose(1, 0, 2))
-        got = _pairs_call(
-            x, own.transpose(1, 0, 2), q_peer=peer.transpose(1, 0, 2), rank=r
-        )
-    else:
-        want = _pairs_call(x, q_hm, q_head_major=True)
-        got = _pairs_call(x, own, q_head_major=True, q_peer=peer, rank=r)
-    for g, w in zip(got, want):
-        np.testing.assert_array_equal(g, w)
 
 
 @pytest.mark.parametrize("rank", [0, 1])
