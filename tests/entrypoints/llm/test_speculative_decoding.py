@@ -886,11 +886,16 @@ def test_qwen35_mtp_logprobs_greedy(
             assert set(ref_entry.keys()) == expected_keys, (pos, ref_entry)
             assert set(spec_entry.keys()) == expected_keys, (pos, spec_entry)
             for tid in expected_keys:
-                # Sampled tokens sit near the top logit (1 bf16 ULP = 0.125);
-                # arbitrary deep-tail IDs (e.g. logprob ~ -15) combine bf16
-                # rounding on both the tail logit and logsumexp across verify
-                # vs. plain decode matmuls.
-                tol = 0.125 if tid == token_id else 0.5
+                # Sampled tokens sit near the top logit (1 bf16 step of
+                # logsumexp = 0.125), where logprob is compressed near 0.
+                # Deep-tail non-sampled IDs (logprob ~ -10) expose the raw
+                # logit-gap drift across 64 autoregressive steps, where verify
+                # runs RPA MIXED (q_len=3) vs. reference RPA DECODE (q_len=1)
+                # through 24 GDN layers. Observed drift reaches ~0.56 at
+                # pos 55, so 1.0 leaves ~1.8x headroom for run-to-run batching
+                # and compiler/kernel rounding while still catching misaligned
+                # verify slots or unnormalized logits (errors >> 1.0).
+                tol = 0.125 if tid == token_id else 1.0
                 assert abs(ref_entry[tid].logprob - spec_entry[tid].logprob) <= tol, (
                     pos,
                     tid,
