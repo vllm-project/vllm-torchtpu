@@ -5871,6 +5871,7 @@ class TPUModelRunner(GPUModelRunner):
                         if (
                             spec_decode_metadata is not None
                             and self.input_batch.max_num_logprobs is None
+                            and not (_seedfix.enabled() and self.input_batch.generators)
                         ):
                             # A model may compute its verify logits itself
                             # (e.g. vocab-shard local for its own sampler);
@@ -6731,8 +6732,10 @@ class TPUModelRunner(GPUModelRunner):
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
         # Skip model-hook sampling when this chunk has seeded requests so the
         # runner's _seedfix overlay is applied rather than bypassed.
-        has_seeded_chunk = self._seed_plan is not None and bool(
-            self._seed_plan.in_chunk(cur_start_idx, cur_end_idx)
+        has_seeded_chunk = (
+            _seedfix.enabled()
+            and self._seed_plan is not None
+            and bool(self._seed_plan.in_chunk(cur_start_idx, cur_end_idx))
         )
         owned = (
             None
