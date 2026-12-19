@@ -130,7 +130,7 @@ PATCHES = (
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
     Patch(
         "vllm_torchtpu.core.newreq_blkarr:patch_newreq_blkarr",
-        ("engine_core",),
+        _ENGINE,
     ),
     Patch(
         "vllm_torchtpu.core.kv_twin_groups:patch_kv_cache_manager_for_twins",

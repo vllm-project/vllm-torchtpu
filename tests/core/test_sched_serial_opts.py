@@ -127,7 +127,9 @@ class TestNewreqBlkarr:
             prompt_is_token_ids=None,
             replay_start=0,
         )
-        data = NewRequestData.from_request(req, ([1, 2, 3], [10, 20]))
+        data = NewRequestData.from_request(
+            req, ([1, 2, 3], [10, 20]), req.prompt_token_ids
+        )
         assert isinstance(data.block_ids, newreq_blkarr.PackedBlockIds)
 
         rt = pickle.loads(pickle.dumps(data))
@@ -152,7 +154,7 @@ class TestNewreqBlkarr:
         assert mgbt[1].get_numpy_array()[0, :2].tolist() == [10, 20]
 
         # Empty or non-list containers fall back without wrapping.
-        empty = NewRequestData.from_request(req, ([], []))
+        empty = NewRequestData.from_request(req, ([], []), req.prompt_token_ids)
         assert type(empty.block_ids) is tuple
         non_list = newreq_blkarr.new_request_data(SimpleNamespace(block_ids=((1, 2),)))
         assert type(non_list.block_ids) is tuple
@@ -316,7 +318,7 @@ def test_kv_twin_groups_real_kv_cache_manager(monkeypatch):
             ]
             + [
                 KVCacheGroupSpec(
-                    ["swa_0"],
+                    [f"swa_{i}"],
                     SlidingWindowSpec(
                         block_size=block_size,
                         num_kv_heads=2,
@@ -325,6 +327,7 @@ def test_kv_twin_groups_real_kv_cache_manager(monkeypatch):
                         sliding_window=block_size,
                     ),
                 )
+                for i in range(2)
             ],
         )
         mgr = KVCacheManager(
