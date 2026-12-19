@@ -29,9 +29,11 @@ per layer:
    lane roll of that small window, then a strided roll that moves row ``c``
    by ``c`` (the relative shift of Transformer-XL), all in VMEM.
 
-Queries, relative states with sinks, and the output move as fp32 ``[T, 1, w]``
-rows: a token is then a leading (untiled) dim, so its DMAs may start and end at
-any token, and the ``(1, 128)`` tiles of a one-row minor dim pad nothing.
+Relative states with sinks move as fp32 ``[T, 1, w]`` rows: a token is then a
+leading (untiled) dim, so its DMAs may start and end at any token, and the
+``(1, 128)`` tiles of a one-row minor dim pad nothing. Queries and the output
+move the same way in decode-sized buckets; wider ones hold them in VMEM whole,
+in the compute dtype (``_Geometry.resident``).
 """
 
 from __future__ import annotations
@@ -53,7 +55,9 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
 )
 
 _NEG = float(jnp.finfo(jnp.float32).min)
-# A masked key's bias: exact in bf16, finite, and far below any score.
+# A masked key's bias: exact in bf16, finite, and far below any score. Masked
+# scores keep q.k (no select), so K must be finite on every ring row a near
+# block computes over, as V already must be (zero_ring).
 _MASKED = -(2.0**100)
 _LANES = 128
 # VMEM a global layer's KV ring may take (plus a spare page per slot, where
@@ -260,7 +264,7 @@ def _kernel(
     q_hbm,  # [T, 1, Hq * D] f32, or [T, Hq * D] compute dtype (resident)
     kv_new_hbm,  # packed_kv [T, kv_rows, 1, D] u32 (interpret: merge_kv)
     aux_hbm,  # [T, 1, Hq * R + Hq] f32: rel_states, then sinks
-    proj_ref,  # [R, padded_proj_width] VMEM
+    proj_ref,  # [R + mask_row, padded_proj_width] VMEM
     _cache_in,  # aliased with cache_hbm
     # Outputs.
     out_hbm,  # [T, 1, Hq * D] f32, or [T, Hq * D] compute dtype (resident)
@@ -691,7 +695,9 @@ def _kernel(
                 # XLU work on one head's (one chain over all of a KV head's
                 # query heads leaves every unit idle most of the block).
                 # Decode-sized buckets keep one chain and their programs.
-                by_head = block_q > 1 and g.num_tokens >= _WIDE_TOKENS
+                by_head = (
+                    block_q > 1 and block_q % 8 == 0 and g.num_tokens >= _WIDE_TOKENS
+                )
                 chain_heads = 1 if by_head else group
 
                 def attend_keys(kv_slot, k0, width, near):
