@@ -166,6 +166,17 @@ def _reset_model_features():
     reset()
 
 
+@pytest.fixture(autouse=True)
+def _reset_envs_cache():
+    """`envs.enable_envs_cache` (the worker's warmup with the `envs_freeze`
+    feature on) is process-wide; undo it so kept env values do not reach
+    later tests."""
+    yield
+    envs = sys.modules.get("vllm_torchtpu.envs")
+    if envs is not None:
+        envs.disable_envs_cache()
+
+
 @pytest.fixture
 def raiden_pd_env(monkeypatch):
     """Isolate Raiden P/D env vars and enable GLM admission by default.

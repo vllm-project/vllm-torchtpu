@@ -371,3 +371,47 @@ def test_lws_worker_index_env_parses_optional_nonnegative_int(monkeypatch):
         monkeypatch.setenv("LWS_WORKER_INDEX", bad_value)
         with pytest.raises(ValueError, match="LWS_WORKER_INDEX"):
             _ = envs.LWS_WORKER_INDEX
+
+
+_CACHED = "PYTHON_TRACER_LEVEL"  # an env_int knob
+
+
+def test_reads_parse_every_time_without_the_cache(monkeypatch):
+    monkeypatch.setenv(_CACHED, "3")
+    assert envs.PYTHON_TRACER_LEVEL == 3
+    monkeypatch.setenv(_CACHED, "0")
+    assert envs.PYTHON_TRACER_LEVEL == 0
+    assert _CACHED not in envs.__dict__
+
+
+def test_envs_cache_keeps_the_first_read_lazily(monkeypatch):
+    monkeypatch.setenv(_CACHED, "3")
+    envs.enable_envs_cache()
+    envs.enable_envs_cache()  # idempotent
+    assert _CACHED not in envs.__dict__  # nothing parsed when enabled
+    assert envs.PYTHON_TRACER_LEVEL == 3
+    assert envs.__dict__[_CACHED] == 3
+    monkeypatch.setenv(_CACHED, "0")
+    assert envs.PYTHON_TRACER_LEVEL == 3  # kept
+    with pytest.raises(AttributeError):
+        _ = envs.NOT_AN_ENV_KNOB
+
+
+def test_envs_cache_raises_a_malformed_value_on_read(monkeypatch):
+    monkeypatch.setenv(_CACHED, "x")
+    envs.enable_envs_cache()
+    with pytest.raises(ValueError):
+        _ = envs.PYTHON_TRACER_LEVEL
+    assert _CACHED not in envs.__dict__
+
+
+def test_disable_envs_cache_restores_lazy_reads(monkeypatch):
+    lazy = envs.__dict__["__getattr__"]
+    monkeypatch.setenv(_CACHED, "3")
+    envs.enable_envs_cache()
+    assert envs.PYTHON_TRACER_LEVEL == 3
+    envs.disable_envs_cache()
+    assert envs.__dict__["__getattr__"] is lazy
+    assert _CACHED not in envs.__dict__
+    monkeypatch.setenv(_CACHED, "0")
+    assert envs.PYTHON_TRACER_LEVEL == 0
