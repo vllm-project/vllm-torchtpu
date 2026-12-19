@@ -142,15 +142,26 @@ def start(worker: Any) -> str | None:
         return None
     policy = is_policy_on()
     period = period_steps()
+    scheduler_config = getattr(worker, "scheduler_config", None)
+    if (
+        policy
+        and scheduler_config is not None
+        and not scheduler_config.async_scheduling
+    ):
+        logger.warning(
+            "VLLM_TPU_GC_WORKER=%d requires async_scheduling; leaving GC "
+            "policy unchanged.",
+            period,
+        )
+        policy = False
+        period = 0
     _W.started = True
     _W.policy = policy
     _W.period = period
     _W.rank, _W.local_rank, _W.tp_rank = _ranks(worker)
     if policy:
         gc.freeze()
-        _W.threshold = (
-            getattr(envs, "VLLM_TPU_GC_GEN2_THRESHOLD", 0) or DEFAULT_GEN2_THRESHOLD
-        )
+        _W.threshold = envs.VLLM_TPU_GC_GEN2_THRESHOLD or DEFAULT_GEN2_THRESHOLD
         t0, t1, _ = gc.get_threshold()
         gc.set_threshold(t0, t1, _W.threshold)
     gc.callbacks.append(_callback)

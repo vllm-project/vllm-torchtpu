@@ -162,3 +162,40 @@ def test_engage_reads_experimental_pd_env_flags(monkeypatch):
     line = kvl_inwait.engage(_FakeWorker(staging=_FakeStaging()))
     assert line is not None
     assert "batched_admission=1 landx=1 defer_submit=1" in line
+
+
+def test_install_mq_hook_real_spin_condition_and_step_stats(monkeypatch):
+    import time
+
+    from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
+
+    orig_wait = SpinCondition.wait
+    monkeypatch.setattr(SpinCondition, "wait", orig_wait)
+    monkeypatch.setattr(kvl_inwait, "ENABLED", True)
+
+    staging = _FakeStaging()
+    w = _FakeWorker(staging=staging)
+    kvl_inwait.engage(w)
+    assert getattr(SpinCondition.wait, kvl_inwait._PATCH_FLAG, False) is True
+
+    p1 = (7, [[0]], 16)
+    w._pending_repacks["r1"] = p1
+    kvl_inwait.enqueue("r1")
+
+    cond = object.__new__(SpinCondition)
+    cond.is_reader = True
+    cond.last_read = time.monotonic()
+    cond.busy_loop_s = 10.0
+    cond.wait(timeout_ms=0)
+    assert staging.calls == [(7, [[0]], 16)]
+    assert kvl_inwait._S.planned["mq"] == 1
+
+    # step() prunes stale plans on 64-step boundaries; note_submit_first/log_stats work.
+    w._pending_repacks.clear()
+    kvl_inwait._S.steps = 63
+    kvl_inwait.step()
+    assert kvl_inwait._S.plans == {}
+    kvl_inwait.note_submit_first()
+    stats_line = kvl_inwait.log_stats()
+    assert "submit_first=1" in stats_line
+    assert kvl_inwait.event_pending(None) is False

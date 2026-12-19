@@ -1428,6 +1428,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_LOG_STEP_BUCKETS": env_nonnegative_int("VLLM_TPU_LOG_STEP_BUCKETS", 0),
     # Worker lockstep generation-2 GC period in steps (0 disables policy).
     "VLLM_TPU_GC_WORKER": env_nonnegative_int("VLLM_TPU_GC_WORKER", 0),
+    # Generation-2 GC threshold used when VLLM_TPU_GC_WORKER > 0 (0 uses default 1000).
+    "VLLM_TPU_GC_GEN2_THRESHOLD": env_nonnegative_int("VLLM_TPU_GC_GEN2_THRESHOLD", 0),
     # Install worker GC counters and periodic stats logging without changing GC
     # policy.
     "VLLM_TPU_GC_WORKER_LOG": env_bool("VLLM_TPU_GC_WORKER_LOG", default=False),

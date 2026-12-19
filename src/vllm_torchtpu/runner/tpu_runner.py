@@ -267,8 +267,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
-    subtract_num_rejected_tokens,
-    subtract_substitute_extract,
+    compiled_subtract_substitute_extract,
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
@@ -564,25 +563,6 @@ def _pad_and_stage_substitution_indices(
             runner, torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices)
         ),
     )
-
-
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
-def _postfwd_subst_compiled(
-    *args: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """VLLM_TPU_POSTFWD_FUSED: subtract_substitute_extract as one program."""
-    return subtract_substitute_extract(*args)
-
-
-def _postfwd_subst_fused(
-    *args: torch.Tensor,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Call _postfwd_subst_compiled with mark_dynamic stamps stripped if available."""
-    strip = globals().get("static_shape_args_owned")
-    fn = (
-        strip(_postfwd_subst_compiled) if strip is not None else _postfwd_subst_compiled
-    )
-    return fn(*args)
 
 
 logger = init_logger(__name__)
@@ -3262,14 +3242,9 @@ class TPUModelRunner(GPUModelRunner):
         cached = self.__dict__.get("_postfwd_subst_cache")
         if cached is not None and cached[0] == key:
             return cached[1], cached[2]
-        missing = np.ones(input_len, dtype=bool)
-        missing[cur_np] = False
-        cur = np.concatenate((cur_np, np.flatnonzero(missing).astype(np.int32)))
-        pre = np.pad(
-            pre_np, (0, input_len - len(pre_np)), mode="constant", constant_values=-1
+        cur_dev, pre_dev = _pad_and_stage_substitution_indices(
+            self, input_len, cur_np, pre_np
         )
-        cur_dev = stage_h2d_upload(self, torch.from_numpy(cur))
-        pre_dev = stage_h2d_upload(self, torch.from_numpy(pre))
         self._postfwd_subst_cache = (key, cur_dev, pre_dev)
         return cur_dev, pre_dev
 
@@ -3283,8 +3258,8 @@ class TPUModelRunner(GPUModelRunner):
         spec_decode_metadata: Any,
     ) -> torch.Tensor:
         """Run deferred rejected-draft subtraction, substitution, and draft
-        extraction as one compiled program; fall back to separate calls if
-        unwarmed during serving.
+        extraction as one compiled program; fall back to separate compiled
+        calls if unwarmed during serving.
         """
         num_rejected, seq_idx, pos_idx = pending
         pre = self._pre_async_results
@@ -3292,6 +3267,8 @@ class TPUModelRunner(GPUModelRunner):
             start_index, num_reqs, num_scheduled_tokens_per_req
         )
         args = None
+        key = None
+        warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
         if (
             spec_decode_metadata is not None
             and len(cur_np) > 0
@@ -3316,19 +3293,19 @@ class TPUModelRunner(GPUModelRunner):
                 spec_decode_metadata.target_logits_indices,
             )
             key = tuple((tuple(a.shape), a.dtype) for a in args)
-            warm = self.__dict__.setdefault("_postfwd_warm_keys", set())
             if key not in warm and self.warmup_done:
                 args = None
         stats = self.__dict__.setdefault("_postfwd_stats", [0, 0])
         if args is None:
             stats[1] += 1
-            seq_lens, self.position_ids = subtract_num_rejected_tokens(
+            seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
                 seq_lens, self.position_ids, num_rejected, seq_idx, pos_idx
             )
         else:
             seq_lens, self.position_ids, input_ids, draft_token_ids = (
-                _postfwd_subst_fused(*args)
+                compiled_subtract_substitute_extract(*args)
             )
+            assert key is not None
             warm.add(key)
             stats[0] += 1
             self._postfwd_fused_out = (start_index, input_ids, draft_token_ids)
@@ -3629,8 +3606,6 @@ class TPUModelRunner(GPUModelRunner):
         # Wait even when there is nothing to roll back: every caller drops or
         # replaces these results afterwards, and on non-output TP ranks they can
         # be the only owner of the in-flight D2H copy.
-        if gc_worker.is_log_on():
-            gc_worker.step_wait()
         pre_next_tokens_cpu = self._pre_async_results.wait_for_copy()
         assert pre_next_tokens_cpu is not None
 
@@ -7076,6 +7051,8 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if self.scheduler_config.async_scheduling:
+            if gc_worker.is_log_on():
+                gc_worker.step_wait()
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -9071,10 +9048,10 @@ class TPUModelRunner(GPUModelRunner):
             for num_tokens, chunk_reqs in _rotate_precompile_sweep(
                 subtract, "async_spec_subtract"
             ):
-                if self.uses_mrope:
+                if self.uses_mrope or envs.VLLM_TPU_POSTFWD_FUSED:
                     out = compiled_subtract_num_rejected_tokens(
                         zeros(chunk_reqs),
-                        zeros(3, num_tokens),
+                        zeros(3, num_tokens) if self.uses_mrope else zeros(num_tokens),
                         num_rejected,
                         zeros(chunk_reqs),
                         zeros(num_tokens),

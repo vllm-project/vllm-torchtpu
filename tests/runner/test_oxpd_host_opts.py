@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import threading
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -23,11 +24,14 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.runner import l6_fskip, sampling_copy_full
+from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 
 
 def test_runner_host_flags_default_off_and_compile_ignored(monkeypatch):
     for name in (
+        "VLLM_TPU_GC_GEN2_THRESHOLD",
         "VLLM_TPU_SAMPLING_COPY_FULL",
         "VLLM_TPU_L6_FENCE_SKIP",
         "VLLM_TPU_STAGE_TIMING_OFF",
@@ -119,3 +123,46 @@ def test_l6_fence_skip_off_and_on(monkeypatch):
     assert runner._input_staging_fence is recorded[0]
     assert runner._unfenced_h2d_sources == []
     assert len(runner._fenced_h2d_sources) == 1
+
+
+def test_stage_timing_off_skips_events_and_samples(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_STAGE_TIMING_OFF", "1")
+    monkeypatch.setattr(
+        "vllm_torchtpu.runner.stage_timing.TpuEvent",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("TpuEvent called")),
+    )
+    st = RunnerStageTiming(rank=0)
+    with st.host_stage("prep"):
+        pass
+    with st.stage("forward"):
+        pass
+    assert st.take_samples() == ([], [])
+
+
+def test_serialize_copy_wait_synchronizes_once(monkeypatch):
+    monkeypatch.setenv("VLLM_TPU_SERIALIZE_COPY_WAIT", "1")
+    entered = threading.Event()
+    release = threading.Event()
+    sync_calls = []
+
+    class _FakeEvent:
+        def synchronize(self):
+            sync_calls.append(1)
+            entered.set()
+            release.wait(timeout=2.0)
+
+    state = AsyncTPUCopyState(
+        chunks_cpu=[],
+        chunk_real_lens=[],
+        copy_ready_event=_FakeEvent(),
+    )
+    t1 = threading.Thread(target=state.wait)
+    t2 = threading.Thread(target=state.wait)
+    t1.start()
+    assert entered.wait(timeout=2.0)
+    t2.start()
+    release.set()
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    assert len(sync_calls) == 1
+    assert state.completed is True

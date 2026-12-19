@@ -26,6 +26,7 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.runner import kvl_inwait
 
 if TYPE_CHECKING:
@@ -512,6 +513,46 @@ def subtract_substitute_extract(
         input_ids, logits_indices, target_logits_indices
     )
     return seq_lens, positions, input_ids, draft_token_ids
+
+
+_subtract_substitute_extract_tpu = tpu_compile(subtract_substitute_extract)
+_subtract_substitute_extract_tpu_owned = static_shape_args_owned(
+    _subtract_substitute_extract_tpu
+)
+
+
+def compiled_subtract_substitute_extract(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    cur_input_indices: torch.Tensor,
+    pre_next_tokens_indices: torch.Tensor,
+    next_tokens: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`subtract_substitute_extract`, as one compiled program on TPU."""
+    fn = (
+        _subtract_substitute_extract_tpu_owned
+        if positions.device.type == "tpu"
+        else subtract_substitute_extract
+    )
+    return fn(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+        input_ids,
+        cur_input_indices,
+        pre_next_tokens_indices,
+        next_tokens,
+        logits_indices,
+        target_logits_indices,
+    )
 
 
 def compute_num_rejected(

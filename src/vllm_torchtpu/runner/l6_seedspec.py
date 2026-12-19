@@ -112,11 +112,11 @@ def edge(
     waiting on ``previous.wait_for_copy()``, or False for the stock wait."""
     if not on():
         return False
-    if getattr(previous, "copy_state", None) is None:
+    if previous is None or previous.copy_state is None:
         return False
     if previous_row is None or drafts <= 0:
         return False
-    if getattr(previous, "num_chunks", 1) != 1:
+    if len(previous.copy_state.chunks_cpu) != 1:
         return False
     if runner.mamba_slot_read_offsets is None or runner._mamba_ckpt_window <= 1:
         return False
@@ -153,8 +153,8 @@ def edge(
 
 
 def _resolve_one(runner: Any, req_id: str, p: _Pending) -> None:
-    copy_state = getattr(p.results, "copy_state", None)
-    waited = copy_state is not None and not getattr(copy_state, "completed", False)
+    copy_state = p.results.copy_state
+    waited = copy_state is not None and not copy_state.completed
     t0 = time.perf_counter_ns() if waited else 0
     sampled = p.results.wait_for_copy()
     if waited:
