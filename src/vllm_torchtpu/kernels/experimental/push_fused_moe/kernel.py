@@ -650,6 +650,7 @@ def _build_push_moe_kernel(
                 # The gate and up halves' padded columns past the logical
                 # intermediate are never read (expert_ffn_blockscale skips
                 # them), so only the two live column ranges move.
+                assert w1_up_sems is not None
                 halves = ((0, w1_sems), (inter, w1_up_sems))
                 if half is not None:
                     halves = halves[half : half + 1]

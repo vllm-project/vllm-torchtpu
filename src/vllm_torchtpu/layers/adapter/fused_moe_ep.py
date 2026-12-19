@@ -271,6 +271,7 @@ def _build_op(
             tail_barrier=envs.MOE_FUSED_EP_PUSH_TAIL_BARRIER,
             onehot_slots=envs.MOE_FUSED_EP_PUSH_ONEHOT_SLOTS,
             hbm_staging=envs.MOE_FUSED_EP_PUSH_HBM_STAGING,
+            hbm_staging_min_tokens=envs.MOE_FUSED_EP_PUSH_HBM_STAGING_MIN_TOKENS,
             dispatch_ahead=envs.MOE_FUSED_EP_PUSH_DISPATCH_AHEAD,
             matmul_scale_repeat=envs.MOE_FUSED_EP_PUSH_MATMUL_SCALE_REPEAT,
             exchange_row_gather=envs.MOE_FUSED_EP_PUSH_EXCHANGE_ROW_GATHER,
@@ -290,7 +291,10 @@ def _build_op(
             decode_combine=envs.MOE_FUSED_EP_PUSH_DECODE_COMBINE,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
-            impl_kw.update(sc_prepush=1, height_rungs_override=2)
+            # Tuned on 240-row draft steps, staged at every size.
+            impl_kw.update(
+                sc_prepush=1, height_rungs_override=2, hbm_staging_min_tokens=0
+            )
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
 
