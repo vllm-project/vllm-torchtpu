@@ -255,6 +255,23 @@ def test_default_loader_filters_target_shards_and_matches_unfiltered(
         assert len(seen_target) == 1
         assert sorted(seen_target[0]) == sorted(all_shards)
 
+        # 4. Draft load outside draft_weight_load_context exercises patched
+        # DefaultModelLoader.load_weights and clears _draft_shard_filter_state.
+        seen_no_ctx: list[list[str]] = []
+        draft_no_ctx = _DummyMTPDraft()
+        loader_no_ctx = dl.DefaultModelLoader(LoadConfig())
+        with mock.patch.object(
+            dl,
+            "safetensors_weights_iterator",
+            side_effect=lambda files, *a, **kw: _spy_iter(
+                files, *a, sink=seen_no_ctx, **kw
+            ),
+        ):
+            loader_no_ctx.load_weights(draft_no_ctx, model_cfg)
+        assert len(seen_no_ctx) == 1
+        assert sorted(seen_no_ctx[0]) == sorted(expected_draft_shards)
+        assert getattr(loader_no_ctx, "_draft_shard_filter_state", None) is None
+
 
 @pytest.mark.parametrize("local_expert_ids", [None, {0}])
 def test_runai_loader_filters_draft_shards_both_ep_paths(
@@ -303,16 +320,11 @@ def test_runai_loader_filters_draft_shards_both_ep_paths(
         mock.patch.object(
             rsl, "runai_safetensors_weights_iterator", side_effect=_fake_rsl_iter
         ),
-        draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")),
     ):
-        # Check _prepare_weights path (used by BOTH local_expert_ids=None and ={0}).
-        loader._draft_shard_filter_state = (draft_model, draft_cfg)
-        prep = loader._prepare_weights(str(tmp_path), None)
-        assert sorted(prep) == sorted(expected_draft_shards)
-
-        # Also exercise RunaiModelStreamerLoader.load_weights -> _get_weights_iterator
-        # on both local_expert_ids={0} (_sharded_runai_weights_iterator) and None.
+        # 1. Draft load outside draft_weight_load_context exercises patched
+        # RunaiModelStreamerLoader.load_weights -> _prepare_weights and clears state.
         loader.load_weights(draft_model, draft_cfg)
+        assert getattr(loader, "_draft_shard_filter_state", None) is None
         if local_expert_ids is not None:
             assert sharded_mock.call_count == 1
         else:
@@ -324,22 +336,53 @@ def test_runai_loader_filters_draft_shards_both_ep_paths(
             expected_mtp["mtp.fc_embedding.weight"],
         )
 
-        # Remote GCS model_or_path with local model_config.model still finds the index.
+        # 2. Remote GCS shards with local model_config.model still find the index
+        # through loader.load_weights (state installed and cleared by rsl_load_weights).
         remote_shards = [f"gs://bucket/ckpt/{os.path.basename(p)}" for p in all_shards]
-        with mock.patch.object(
-            rsl, "list_safetensors", side_effect=lambda path: sorted(remote_shards)
-        ):
-            loader._draft_shard_filter_state = (draft_model, draft_cfg)
-            prep_gcs = loader._prepare_weights("gs://bucket/ckpt", None)
-        assert sorted(prep_gcs) == sorted(remote_shards[8:10])
+        seen_remote: list[list[str]] = []
 
-        # Target model keeps all 10 shards through _prepare_weights.
-        loader._draft_shard_filter_state = (
-            _DummyMTPWithOwnHead(),
-            _make_model_config(str(tmp_path), runner_type="generate"),
-        )
-        prep_target = loader._prepare_weights(str(tmp_path), None)
-        assert sorted(prep_target) == sorted(all_shards)
+        def _fake_remote_iter(files, *a, **kw):
+            seen_remote.append(list(files))
+            return iter(())
+
+        with (
+            mock.patch.object(
+                rsl, "list_safetensors", side_effect=lambda path: sorted(remote_shards)
+            ),
+            mock.patch.object(
+                mlp, "_sharded_runai_weights_iterator", side_effect=_fake_remote_iter
+            ),
+            mock.patch.object(
+                rsl, "runai_safetensors_weights_iterator", side_effect=_fake_remote_iter
+            ),
+        ):
+            loader.load_weights(_DummyMTPDraft(), draft_cfg)
+        assert getattr(loader, "_draft_shard_filter_state", None) is None
+        assert len(seen_remote) == 1
+        assert sorted(seen_remote[0]) == sorted(remote_shards[8:10])
+
+        # 3. Target model keeps all 10 shards through loader.load_weights.
+        seen_target_rsl: list[list[str]] = []
+
+        def _fake_target_iter(files, *a, **kw):
+            seen_target_rsl.append(list(files))
+            return iter(())
+
+        with (
+            mock.patch.object(
+                mlp, "_sharded_runai_weights_iterator", side_effect=_fake_target_iter
+            ),
+            mock.patch.object(
+                rsl, "runai_safetensors_weights_iterator", side_effect=_fake_target_iter
+            ),
+        ):
+            loader.load_weights(
+                _DummyMTPWithOwnHead(),
+                _make_model_config(str(tmp_path), runner_type="generate"),
+            )
+        assert getattr(loader, "_draft_shard_filter_state", None) is None
+        assert len(seen_target_rsl) == 1
+        assert sorted(seen_target_rsl[0]) == sorted(all_shards)
 
 
 def test_shared_keys_and_fallbacks(tmp_path: Path):
@@ -355,7 +398,25 @@ def test_shared_keys_and_fallbacks(tmp_path: Path):
             model_or_path=str(tmp_path),
             model=own_head_model,
         )
+        # Model flags alone (has_own_embed_tokens/has_own_lm_head=False) drop 7 & 8.
+        kept_no_own = _filter_draft_safetensors_files(
+            all_shards,
+            hf_folder=str(tmp_path),
+            index_file="model.safetensors.index.json",
+            model_or_path=str(tmp_path),
+            model=_DummyMTPDraft(),
+        )
+        # Model lacking those attributes defaults to keeping embed/lm_head shards.
+        kept_plain_mod = _filter_draft_safetensors_files(
+            all_shards,
+            hf_folder=str(tmp_path),
+            index_file="model.safetensors.index.json",
+            model_or_path=str(tmp_path),
+            model=torch.nn.Module(),
+        )
     assert sorted(kept_unshared) == sorted(all_shards[6:10])
+    assert sorted(kept_no_own) == sorted(all_shards[8:10])
+    assert sorted(kept_plain_mod) == sorted(all_shards[6:10])
 
     # Shared embed/lm_head -> only shards 9 & 10 kept.
     with draft_weight_load_context(shared_keys=("embed_tokens", "lm_head")):
@@ -391,6 +452,57 @@ def test_shared_keys_and_fallbacks(tmp_path: Path):
         )
         == all_shards
     )
+
+    # model.mtp.* key prefix is recognized; unmatched shard paths fall back safely.
+    model_mtp_index = tmp_path / "model_mtp.index.json"
+    model_mtp_index.write_text(
+        json.dumps(
+            {
+                "weight_map": {
+                    "model.mtp.fc.weight": os.path.basename(all_shards[9]),
+                    "model.layers.0.weight": os.path.basename(all_shards[0]),
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    assert _filter_draft_safetensors_files(
+        all_shards,
+        hf_folder=str(tmp_path),
+        index_file="model_mtp.index.json",
+        model_or_path=str(tmp_path),
+        model=_DummyMTPDraft(),
+    ) == [all_shards[9]]
+
+    # Fallback when weight_map matches none of hf_weights_files (`if not kept:`).
+    unmatched_index = tmp_path / "unmatched.index.json"
+    unmatched_index.write_text(
+        json.dumps({"weight_map": {"mtp.fc.weight": "nonexistent.safetensors"}}),
+        encoding="utf-8",
+    )
+    assert (
+        _filter_draft_safetensors_files(
+            all_shards,
+            hf_folder=str(tmp_path),
+            index_file="unmatched.index.json",
+            model_or_path=str(tmp_path),
+            model=_DummyMTPDraft(),
+        )
+        == all_shards
+    )
+
+    # Fallback when all draft keys are excluded by shared_keys (`if not wanted_files:`).
+    with draft_weight_load_context(shared_keys=("fc",)):
+        assert (
+            _filter_draft_safetensors_files(
+                all_shards,
+                hf_folder=str(tmp_path),
+                index_file="model_mtp.index.json",
+                model_or_path=str(tmp_path),
+                model=_DummyMTPDraft(),
+            )
+            == all_shards
+        )
 
     # Fallback when index file is missing or corrupt logs a warning.
     from vllm_torchtpu import model_loader_patches as mlp
