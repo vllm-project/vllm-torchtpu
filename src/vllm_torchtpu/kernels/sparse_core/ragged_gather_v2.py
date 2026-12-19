@@ -217,7 +217,7 @@ def choose_num_row_subchunks(
 
     The output is padded to a multiple of ``base_block_size * subchunks``.
     On TPU v7/v7x (``generation == 7``), outputs of at most 8 base blocks
-    (and exact 9-block multiples, e.g. 4608 rows on v7x) use a single
+    (and exactly 9 base blocks, e.g. 4608 rows on v7x) use a single
     subchunk so EP decode gathers avoid padding past the next base block and
     avoid over-gathering past ``end``. Larger outputs and non-multiples above
     8 base blocks keep ``min(4, num_base_blocks)`` to preserve 4-subchunk

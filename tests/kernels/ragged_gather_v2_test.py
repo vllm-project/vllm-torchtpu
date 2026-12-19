@@ -71,8 +71,8 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
 
     def test_small_outputs_pad_under_one_base_block_and_large_keep_four(self):
         # Outputs in 1..8*base_block use 1 subchunk on v7x, so padding never
-        # reaches a full base block. Above 8*base_block, only exact 9-block
-        # multiples (4608) use 1 subchunk; all other sizes keep 4 subchunks.
+        # reaches a full base block. Above 8*base_block, only exactly 9 base
+        # blocks (4608) use 1 subchunk; all other sizes keep 4 subchunks.
         for out_size in range(1, 8 * _BASE_BLOCK + 1):
             subchunks = choose_num_row_subchunks(out_size, _BASE_BLOCK, generation=7)
             self.assertEqual(subchunks, 1)
@@ -90,7 +90,14 @@ class SubchunkChoiceCpuTest(parameterized.TestCase):
     def test_non_v7x_generations_preserve_min_four_subchunks(
         self, generation, base_block
     ):
-        for out_size in (1, base_block, 3 * base_block, 6 * base_block, 9 * base_block):
+        for out_size in (
+            1,
+            base_block,
+            base_block + 1,
+            3 * base_block,
+            6 * base_block,
+            9 * base_block,
+        ):
             expected = max(1, min(4, -(-out_size // base_block)))
             self.assertEqual(
                 choose_num_row_subchunks(out_size, base_block, generation=generation),
