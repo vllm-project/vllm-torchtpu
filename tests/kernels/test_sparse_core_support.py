@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.sparse_core import ragged_gather_reduce_v3 as v3
 from vllm_torchtpu.kernels.sparse_core import ragged_gather_v2 as ragged_gather_v2_mod
 from vllm_torchtpu.kernels.sparse_core import support
 
@@ -33,7 +34,7 @@ from vllm_torchtpu.kernels.sparse_core import support
         (pltpu.ChipVersion.TPU_7X, True),
         (pltpu.ChipVersion.TPU_V5E, False),  # No SparseCore.
         (pltpu.ChipVersion.TPU_8I, False),  # Not validated.
-        (pltpu.ChipVersion.TPU_8T, False),  # Not validated.
+        (pltpu.ChipVersion.TPU_8T, True),
     ],
 )
 def test_get_sparse_core_info(chip, expected):
@@ -92,3 +93,33 @@ def test_ragged_gather_v2_falls_back_on_unvalidated_chip(monkeypatch):
     )
 
     np.testing.assert_array_equal(np.asarray(out), np.asarray(x)[[3, 1, 7, 0]])
+
+
+@pytest.mark.parametrize(
+    ("chip", "hidden_size", "counts"),
+    [
+        # v7x keeps the split it had before the VMEM check.
+        (pltpu.ChipVersion.TPU_7X, 2048, (2, 16)),
+        (pltpu.ChipVersion.TPU_7X, 4096, (4, 8)),
+        (pltpu.ChipVersion.TPU_7X, 7168, (8, 4)),
+        (pltpu.ChipVersion.TPU_7X, 8192, (8, 4)),
+        # TPU8t subcores have half the VMEM: narrower columns, or no v3.
+        (pltpu.ChipVersion.TPU_8T, 2048, (4, 8)),
+        (pltpu.ChipVersion.TPU_8T, 4096, (8, 4)),
+        (pltpu.ChipVersion.TPU_8T, 7168, None),
+        (pltpu.ChipVersion.TPU_8T, 8192, (16, 2)),
+    ],
+)
+def test_gather_reduce_v3_columns_fit_sparse_core_vmem(chip, hidden_size, counts):
+    """v3 splits the width into columns whose buffers fit one subcore's VMEM,
+    or declines the width (None) so callers fall back."""
+    info = pltpu.get_tpu_info_for_chip(chip, 1)
+    assert v3.partition_counts(hidden_size, info) == counts
+    if counts is None:
+        assert v3.token_block_alignment(hidden_size, info) is None
+        return
+    col_size = hidden_size // counts[0]
+    # FP32 accumulator (64, col), packed BF16 output tiles (2, 8, col), and
+    # the double-buffered indirect gather (2, 16, col), all 32-bit words.
+    subcore_bytes = (64 + 2 * 8 + 2 * 16) * col_size * 4
+    assert subcore_bytes <= info.sparse_core.vmem_capacity_bytes
