@@ -226,6 +226,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
+    VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_STREAM_INTERVAL: int | None = None
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
@@ -1507,6 +1508,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # the whole prompt (detok_prime_suffix.py). Same text out. A rollout
     # switch: remove it and keep the patch on once serving runs confirm it.
     "VLLM_TPU_DETOK_PRIME_SUFFIX": env_bool("VLLM_TPU_DETOK_PRIME_SUFFIX"),
+    # Host CPU split: N whole cores per TPU device, on its NUMA node, for the
+    # TPU worker that drives it; every other vLLM process on the host keeps off
+    # them (worker/cpu_partition.py). 0 leaves placement to the OS scheduler.
+    "VLLM_TPU_WORKER_CPU_CORES": env_nonnegative_int("VLLM_TPU_WORKER_CPU_CORES", 0),
     # API server: stream every N tokens instead of every engine step, as
     # vLLM's --stream-interval does (stream_interval.py). A latency/overhead
     # dial for deployments that configure a server role only through its

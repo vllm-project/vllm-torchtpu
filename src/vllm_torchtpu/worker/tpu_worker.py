@@ -471,6 +471,10 @@ class TPUWorker(WorkerBase):
         )
         # f"hbm={utils.hbm_usage_gb(self.devices)}GiB")
         vllm_utils.report_usage_stats(self.vllm_config)
+        if envs.VLLM_TPU_WORKER_CPU_CORES > 0:
+            from vllm_torchtpu.worker import cpu_partition
+
+            cpu_partition.pin_worker(envs.VLLM_TPU_WORKER_CPU_CORES)
 
     def _reserve_deepseek_v41_scale_companion(self, available: int) -> int:
         if envs.TPU_DEEPSEEK_V41_IMPL != "v2":

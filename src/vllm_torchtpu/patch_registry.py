@@ -134,6 +134,9 @@ PATCHES = (
         "vllm_torchtpu.platforms.tpu_platform:_patch_api_server_kernel_reload_endpoint",
         _ACTIVE,
     ),
+    # Host CPU split (VLLM_TPU_WORKER_CPU_CORES): every process keeps off the
+    # TPU workers' cores; a worker then pins itself to its own in init_device.
+    Patch("vllm_torchtpu.worker.cpu_partition:apply_host_split", _ENGINE),
     # API-server prompt tokenization (VLLM_TPU_SEGMENT_TOKENIZE).
     Patch("vllm_torchtpu.segment_tokenize:patch_renderer_segment_tokenize", _ACTIVE),
     # API-server first-token detokenization (VLLM_TPU_DETOK_PRIME_SUFFIX).
