@@ -1139,6 +1139,7 @@ class TPUWorker(WorkerBase):
                 logger.info("CPU pin skipped: --numa-bind is set")
             else:
                 cpu_pinning.apply(self.rank, self.local_rank)
+        self.model_runner.warmup_done = True
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:
