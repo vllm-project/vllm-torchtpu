@@ -62,6 +62,7 @@ def make_vllm_config(num_experts=512, data_parallel_rank=0):
             fast_moe_cold_start=False, static_forward_context={}
         ),
         aux_output_config=SimpleNamespace(max_bytes=None),
+        kv_transfer_config=None,
         max_concurrent_batches=2,
     )
     return cast(VllmConfig, vllm_config)

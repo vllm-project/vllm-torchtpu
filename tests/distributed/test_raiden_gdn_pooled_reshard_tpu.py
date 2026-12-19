@@ -21,6 +21,10 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.kernels.gdn.v3.gdn_pool_state_utils import (
+    read_states,
+    write_states,
+)
 from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
 from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 from vllm_torchtpu.distributed.kv_transfer.raiden.pool_manifest import RegionSpec
@@ -30,17 +34,6 @@ from vllm_torchtpu.layers.core import gdn_attention
 
 from .test_raiden_fa_layout_calibration_tpu import _apply_xla_tiled_layout
 from .tpu_test_utils import run_in_isolated_process
-
-try:
-    from kernels.gdn.v3.gdn_pool_state_utils import (
-        read_states,
-        write_states,
-    )
-except ImportError:
-    from tests.kernels.gdn.v3.gdn_pool_state_utils import (
-        read_states,
-        write_states,
-    )
 
 pytestmark = pytest.mark.tpu_test
 

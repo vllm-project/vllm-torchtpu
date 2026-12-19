@@ -91,7 +91,10 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     VllmQuantLinearConfig,
 )
-from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
+from vllm_torchtpu.layers.adapter.quantization.fp8 import (
+    _NullInputQuantKernel,
+    resolve_online_fp8,
+)
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
 from vllm_torchtpu.layers.core.quant_methods import NVFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
@@ -606,29 +609,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             )
 
         return fused_moe_gmm(**kwargs)
-
-
-class _NullInputQuantKernel:
-    """Placeholder kernel so upstream create_weights' expose_input_quant_key
-    is a no-op. TPU NVFP4 is W4A16: activations are not pre-quantized, so the
-    layer advertises no input_quant_key."""
-
-    @staticmethod
-    def input_quant_key() -> str | None:
-        return None
-
-    @classmethod
-    def is_supported(
-        cls, compute_capability: int | None = None
-    ) -> tuple[bool, str | None]:
-        return True, None
-
-    @classmethod
-    def can_implement(cls, *args: Any, **kwargs: Any) -> bool:
-        return True
-
-    def __getattr__(self, name: str) -> Any:
-        return None
 
 
 @register_weight_loader_v2_supported_method

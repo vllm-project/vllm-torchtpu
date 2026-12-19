@@ -33,8 +33,8 @@ def _run_state_seam():
     import numpy as np
     from jax.sharding import Mesh, NamedSharding
     from jax.sharding import PartitionSpec as P
-    from kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
 
+    from tests.kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
     from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
     from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 
@@ -153,8 +153,8 @@ def _run_fanout_state_seam():
     os.environ["VLLM_KV_CACHE_LAYOUT"] = "HND"
     import jax.numpy as jnp
     import numpy as np
-    from kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
 
+    from tests.kernels.gdn.v3.gdn_pool_state_utils import read_states, write_states
     from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
     from vllm_torchtpu.distributed.kv_transfer.raiden import seq_on_lane as sol
 

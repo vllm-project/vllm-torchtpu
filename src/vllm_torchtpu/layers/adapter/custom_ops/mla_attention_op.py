@@ -69,7 +69,10 @@ from vllm_torchtpu.layers.adapter.attention import (
     PallasMLAttentionBackendImpl,
     VllmTPUDeepseekV32IndexerBackend,
 )
-from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.dcp_indexer_cache import scatter_indexer_k_rows
@@ -1001,6 +1004,17 @@ class VllmTPUIndexer(Indexer):
         indexer.k_cache.head_dim = (
             indexer.head_dim + indexer.head_dim // indexer.quant_block_size
         )
+        # `init_indexer_wk_weights_proj` aliases `wk`/`weights_proj` into
+        # `wk_weights_proj.weight` (a plain tensor, not a Parameter) and
+        # `fuse_indexer_wk_weights_proj` copies them in vLLM's `[n_out, n_in]`
+        # layout during `process_weights_after_loading`.
+        setattr(indexer.wk_weights_proj, KEEP_VLLM_LAYOUT_ATTR, True)
+        # TODO(vllm-v0.35): Read `indexer.wk` and `indexer.weights_proj`
+        # directly (without a getattr default) once the vLLM pin moves to v0.35.
+        for proj_name in ("wk", "weights_proj"):
+            proj = getattr(indexer, proj_name, None)
+            if proj is not None:
+                setattr(proj, KEEP_VLLM_LAYOUT_ATTR, True)
         return cast("VllmTPUIndexer", indexer)
 
     def _project_k(
