@@ -1016,8 +1016,7 @@ class TPUWorker(WorkerBase):
             # Single DP-EP pairing entry: all target dummy forwards, then all draft
             # dummy forwards, in the runner that owns the state.
             runner._run_dp_idle_pairing(bucket, target_num_chunks)
-        if self.scheduler_config.async_scheduling and gc_worker.is_log_on():
-            gc_worker.step_wait()
+        gc_worker.step_wait()
 
     def profile(
         self,
