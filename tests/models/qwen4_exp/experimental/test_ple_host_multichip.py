@@ -65,6 +65,12 @@ def test_host_ple_compiled_transport_preserves_checkpoint_bits(tp, tmp_path):
                 with contextlib.suppress(ProcessLookupError, PermissionError):
                     os.killpg(child.pid, signal.SIGKILL)
                 child.wait()
+                # Same release wait as test_ple_multichip.py: SIGKILL returns
+                # before the workers let go of the chips. Imported here because
+                # this file also runs as the worker script.
+                from tpu_release import wait_for_tpu_release
+
+                wait_for_tpu_release()
         return code, log_path.read_text(errors="replace"), attempt_dir
 
     code, log_text, attempt_dir = _run_attempt(0)
