@@ -210,8 +210,10 @@ class BlockTableDeltaStager:
             return None
         start, num_reqs = ctx.start_index, ctx.num_reqs
         end = start + num_reqs
-        idx: list[int] = []
-        vals: list[int] = []
+        # Changed (flat index, value) runs in walk order; joined once at the end.
+        idx: list[np.ndarray] = []
+        vals: list[np.ndarray] = []
+        count = 0
         for builder, (_, bt, tnb), st in zip(
             builders, entries, layout.entries, strict=True
         ):
@@ -251,8 +253,9 @@ class BlockTableDeltaStager:
                 rows = full_rows[r]
                 new = expected[r, c]
                 mirror[rows, c] = new
-                idx.extend((st.offset + rows * tnb + c).tolist())
-                vals.extend(new.tolist())
+                idx.append(st.offset + rows * tnb + c)
+                vals.append(new)
+                count += new.size
             for row in app_rows:
                 # Append-only since the snapshot: columns below the snapshot's
                 # block count, and at or past the current one, are unchanged.
@@ -263,9 +266,10 @@ class BlockTableDeltaStager:
                 base = st.offset + row * tnb
                 new_row = source[row, lo:hi]
                 mirror[row, lo:hi] = new_row
-                idx.extend(range(base + lo, base + hi))
-                vals.extend(new_row.tolist())
-            if len(idx) > DELTA_CAPACITY:
+                idx.append(np.arange(base + lo, base + hi))
+                vals.append(new_row)
+                count += hi - lo
+            if count > DELTA_CAPACITY:
                 # The mirror is partially updated; rebuild from scratch.
                 del self._layouts[key]
                 return None
@@ -275,13 +279,12 @@ class BlockTableDeltaStager:
             st.nblocks = nblocks.copy()
             st.mutations = mutations
         self._layouts.move_to_end(key)
-        count = len(idx)
         if count:
             update = np.empty((2, _delta_capacity(count)), dtype=np.int32)
-            update[0, :count] = idx
-            update[1, :count] = vals
-            update[0, count:] = idx[0]
-            update[1, count:] = vals[0]
+            update[0, :count] = np.concatenate(idx)
+            update[1, :count] = np.concatenate(vals)
+            update[0, count:] = update[0, 0]
+            update[1, count:] = update[1, 0]
             update_dev = torch.from_numpy(update).to(layout.dev.device)
             layout.dev = apply_block_table_delta(layout.dev, update_dev)
             self.num_delta += 1
