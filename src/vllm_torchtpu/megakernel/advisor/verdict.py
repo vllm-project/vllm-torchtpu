@@ -19,7 +19,9 @@ from dataclasses import dataclass, replace
 from itertools import groupby
 from math import ceil, gcd
 from types import MappingProxyType
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple, overload
+
+from vllm_torchtpu.megakernel.core import errors
 
 from . import models
 from .chips import ChipSpec, resolve_chip_spec
@@ -44,6 +46,7 @@ from .constants import (
     SUBLAYER_BOUNDARIES_PER_LAYER,
     TFLOPS_DIVISOR,
     XLA_COLLECTIVE_HBM_STAGING_PASSES,
+    canonical_kv_dtype,
 )
 from .models import (
     ModelProfile,
@@ -2412,9 +2415,8 @@ def _recommended_rank_key(
     pp_totals: dict[FusionScope, PipelineScopeTotals] | None = None,
 ) -> tuple[float, float]:
     """Return E2E `(step_floor_us, step_achievable_us)` for the recommended scope."""
-    rec_est = next(
-        (est for est in report.scopes if est.scope == report.recommended_scope),
-        report.scopes[0],
+    rec_est = find_scope_estimate(
+        report.scopes, report.recommended_scope, default=report.scopes[0]
     )
     floor_metric = report.metrics.get("step_floor_us")
     e2e_floor_us = (
@@ -2622,9 +2624,7 @@ def advise(
             if grouped_report.recommended_scope != "per_op"
             else "single_layer"
         )
-        tie_est = next(
-            (item for item in grouped_report.scopes if item.scope == tie_scope), None
-        )
+        tie_est = find_scope_estimate(grouped_report.scopes, tie_scope, default=None)
         prefer_grouped = _prefers_grouped_moe_tie(
             profile_obj,
             chip_spec,
@@ -2799,6 +2799,11 @@ def _assemble_advisor_report_with_totals(
         execution=inputs.effective_workload.effective_execution,
         host_table_hbm_overrides=(
             inputs.effective_workload.effective_host_table_hbm_overrides
+        ),
+        kv_page_size=(
+            inputs.effective_workload.kv_page_size
+            if canonical_kv_dtype(inputs.profile.kv_dtype) == "turboquant_4bit_nc"
+            else None
         ),
         host_table_summary=_build_host_table_summary(inputs),
         measurements_source=format_measurements_source(inputs.measurements_data),
@@ -3315,3 +3320,95 @@ def search_layer_groups(
         beats_per_op=beats_per_op,
         measurements_source=format_measurements_source(measurements_data),
     )
+
+
+@dataclass(frozen=True)
+class WaterfallBars:
+    """5-bar signed attribution decomposition matching the UI waterfall."""
+
+    target_scope: FusionScope
+    baseline_scope: FusionScope
+    compute_delta: float
+    hbm_delta: float
+    comm_delta: float
+    host_head_delta: float
+    overlap_delta: float
+    net_delta: float
+
+
+class _MissingScope:
+    """Sentinel type distinguishing omitted `find_scope_estimate` default."""
+
+
+@overload
+def find_scope_estimate(
+    scopes: AdvisorReport | Sequence[ScopeEstimate],
+    scope_name: FusionScope,
+) -> ScopeEstimate: ...
+
+
+@overload
+def find_scope_estimate[DefaultT](
+    scopes: AdvisorReport | Sequence[ScopeEstimate],
+    scope_name: FusionScope,
+    *,
+    default: DefaultT,
+) -> ScopeEstimate | DefaultT: ...
+
+
+def find_scope_estimate(
+    scopes: AdvisorReport | Sequence[ScopeEstimate],
+    scope_name: FusionScope,
+    *,
+    default: object = _MissingScope,
+) -> object:
+    """Return the `ScopeEstimate` matching `scope_name`, or `default` if given."""
+    items = scopes.scopes if isinstance(scopes, AdvisorReport) else scopes
+    for sc in items:
+        if sc.scope == scope_name:
+            return sc
+    if default is not _MissingScope:
+        return default
+    msg = f"Scope {scope_name!r} missing from AdvisorReport.scopes"
+    raise errors.MegakernelConfigError(msg)
+
+
+def _report_unit_key(report: AdvisorReport) -> tuple[StepFloorKind, int, int]:
+    """Return `(step_floor_kind, pp, microbatches)` matching JS unit checks."""
+    mb = 1 if report.step_floor_kind == "single" else max(1, report.microbatches)
+    return (report.step_floor_kind, report.pp, mb)
+
+
+def compute_waterfall_bars(
+    report: AdvisorReport, baseline_report: AdvisorReport | None = None
+) -> WaterfallBars:
+    """Compute 5-bar signed attribution deltas matching the UI waterfall.
+
+    Compares `report.recommended_scope` against `per_op` within `report`, or
+    against `baseline_report.recommended_scope` when comparing two runs.
+    """
+    if baseline_report is not None:
+        t_unit, b_unit = _report_unit_key(report), _report_unit_key(baseline_report)
+        if t_unit != b_unit:
+            msg = (
+                "Cannot compare reports with incompatible step-floor units: "
+                f"{t_unit!r} vs {b_unit!r}"
+            )
+            raise errors.MegakernelConfigError(msg)
+    t_est = find_scope_estimate(report, report.recommended_scope)
+    b_est = (
+        find_scope_estimate(report, "per_op")
+        if baseline_report is None
+        else find_scope_estimate(baseline_report, baseline_report.recommended_scope)
+    )
+    c_d = round(t_est.compute_us - b_est.compute_us, ROUND_US_DECIMALS)
+    h_d = round(t_est.hbm_us - b_est.hbm_us, ROUND_US_DECIMALS)
+    m_d = round(t_est.comm_us - b_est.comm_us, ROUND_US_DECIMALS)
+    hh_d = round(
+        (t_est.launch_us + t_est.fill_drain_us + t_est.host_head_us)
+        - (b_est.launch_us + b_est.fill_drain_us + b_est.host_head_us),
+        ROUND_US_DECIMALS,
+    )
+    net = round(t_est.step_bound_us - b_est.step_bound_us, ROUND_US_DECIMALS)
+    ov_d = round(net - (c_d + h_d + m_d + hh_d), ROUND_US_DECIMALS)
+    return WaterfallBars(t_est.scope, b_est.scope, c_d, h_d, m_d, hh_d, ov_d, net)

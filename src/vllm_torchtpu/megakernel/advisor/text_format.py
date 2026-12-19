@@ -17,33 +17,54 @@ from __future__ import annotations
 
 import html
 from dataclasses import replace
+from types import MappingProxyType
 from typing import TYPE_CHECKING
 
 from . import chips
 from .constants import (
+    E2E_DELTA_THRESHOLD_US,
     GAIN_BASIS_CALIBRATED_E2E,
     MAX_TABLE_BLOCKERS,
     MIN_PROVENANCE_BAND_LEN,
     MOE_MODE_SHORT_HINTS,
+    PERCENT_SCALE,
     SCOPE_HINTS,
-    STEP_FLOOR_E2E_LABELS,
-    STEP_FLOOR_UNIT_LABELS,
+    TURBOQUANT_DEFAULT_PAGE_SIZE,
+    canonical_kv_dtype,
 )
-from .specs import as_scalar_number
+from .specs import (
+    as_scalar_number,
+    find_reference_regime,
+    recommended_scope_dict,
+    scope_dict_by_name,
+    workload_spec_from_serialized,
+)
+
+STEP_FLOOR_UNIT_LABELS: Mapping[str, str] = MappingProxyType(
+    {"pipeline": "1-stage", "microbatch": "1-microbatch"}
+)
+STEP_FLOOR_E2E_LABELS: Mapping[str, str] = MappingProxyType(
+    {"pipeline": "E2E pipeline", "microbatch": "E2E microbatch"}
+)
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping, Sequence
+    from collections.abc import Mapping
 
     from .specs import (
         AdvisorReport,
         AdvisorSweepReport,
         LayerGroupSearchReport,
+        ProvenanceMetric,
         RegimeEntry,
         ScopeEstimate,
+        StepFloorKind,
     )
 
 __all__ = [
+    "STEP_FLOOR_E2E_LABELS",
+    "STEP_FLOOR_UNIT_LABELS",
     "derated_gain_pct",
+    "e2e_step_floor_info",
     "escape_html",
     "find_reference_regime",
     "format_advisor_summary",
@@ -84,38 +105,43 @@ def escape_html(value: object) -> str:
     return "" if value is None else html.escape(str(value), quote=True)
 
 
-def step_floor_unit_label(step_floor_kind: str) -> str:
+def step_floor_unit_label(step_floor_kind: StepFloorKind) -> str:
     """Return unit label (`1-stage` or `1-microbatch`) for E2E-scaled rows."""
-    return STEP_FLOOR_UNIT_LABELS.get(step_floor_kind, "")
+    return (
+        "" if step_floor_kind == "single" else STEP_FLOOR_UNIT_LABELS[step_floor_kind]
+    )
 
 
-def format_step_floor_suffix(step_floor_kind: str) -> str:
+def format_step_floor_suffix(step_floor_kind: StepFloorKind) -> str:
     """Return parenthesized ` (1-stage)` / ` (1-microbatch)` suffix, or empty string."""
     unit_label = step_floor_unit_label(step_floor_kind)
     return f" ({unit_label})" if unit_label else ""
 
 
-def step_floor_e2e_label(step_floor_kind: str) -> str:
+def step_floor_e2e_label(step_floor_kind: StepFloorKind) -> str:
     """Return `E2E pipeline` or `E2E microbatch` label for scaled rows."""
-    return STEP_FLOOR_E2E_LABELS.get(step_floor_kind, "E2E microbatch")
+    return "" if step_floor_kind == "single" else STEP_FLOOR_E2E_LABELS[step_floor_kind]
 
 
-def find_reference_regime(
-    regimes: Sequence[RegimeEntry],
-    *,
-    preferred_prefixes: Sequence[str] = ("Decode Med",),
-) -> RegimeEntry | None:
-    """Return first regime matching `preferred_prefixes`, a decode row, or row 0."""
-    if not regimes:
-        return None
-    for prefix in preferred_prefixes:
-        for entry in regimes:
-            if entry.label.startswith(prefix):
-                return entry
-    for entry in regimes:
-        if entry.phase == "decode":
-            return entry
-    return regimes[0]
+def e2e_step_floor_info(
+    step_bound_us: float,
+    step_floor_kind: StepFloorKind,
+    metrics: Mapping[str, ProvenanceMetric] | Mapping[str, Mapping[str, object]],
+) -> tuple[bool, float | None, str, str]:
+    """Return `(has_e2e_scaling, e2e_floor_us, e2e_label, unit_suffix)` for a step."""
+    fm = metrics.get("step_floor_us")
+    e2e_us = as_scalar_number(fm["value"]) if fm is not None and "value" in fm else None
+    has_e2e = (
+        step_floor_kind != "single"
+        and e2e_us is not None
+        and e2e_us > step_bound_us + E2E_DELTA_THRESHOLD_US
+    )
+    return (
+        has_e2e,
+        e2e_us,
+        step_floor_e2e_label(step_floor_kind),
+        format_step_floor_suffix(step_floor_kind) if has_e2e else "",
+    )
 
 
 def format_ring_slots(dense_slots: int, expert_slots: int) -> str:
@@ -132,29 +158,24 @@ def gain_basis_label(gain_basis: str) -> str:
     )
 
 
-def recommended_scope_dict(regime_entry: RegimeEntry) -> Mapping[str, object]:
-    """Return serialized scope dict matching `regime_entry.recommended_scope`."""
-    return _scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
-
-
-def _gain_pct_from_us(per_op_us: float, recommended_us: float) -> float:
-    """Return percentage reduction from `per_op_us` to `recommended_us`."""
-    return 100.0 * (per_op_us - recommended_us) / per_op_us if per_op_us > 0.0 else 0.0
+def _gain_pct_from_us(baseline_us: float, target_us: float) -> float:
+    """Compute signed latency gain percent `(baseline - target) / baseline * 100`."""
+    if baseline_us <= 0.0:
+        return 0.0
+    return ((baseline_us - target_us) / baseline_us) * PERCENT_SCALE
 
 
 def derated_gain_pct(regime_entry: RegimeEntry) -> float:
     """Return the recommended scope's derated step gain against `per_op`, in percent."""
-    recommended_us = _mapping_float(
+    rec_us = _mapping_float(
         recommended_scope_dict(regime_entry),
         "step_achievable_us",
         regime_entry.step_achievable_us,
     )
-    per_op_us = _mapping_float(
-        _scope_dict_by_name(regime_entry, "per_op"),
-        "step_achievable_us",
-        recommended_us,
+    po_us = _mapping_float(
+        scope_dict_by_name(regime_entry, "per_op"), "step_achievable_us", rec_us
     )
-    return _gain_pct_from_us(per_op_us, recommended_us)
+    return _gain_pct_from_us(po_us, rec_us)
 
 
 def report_derated_gain_pct(advisor_report: AdvisorReport) -> float:
@@ -397,6 +418,11 @@ def format_advisor_summary(
             or advisor_report.host_table_hbm_overrides
             else ()
         ),
+        *(
+            (f"KV Cache Page Size: {advisor_report.kv_page_size} tokens",)
+            if advisor_report.kv_page_size is not None
+            else ()
+        ),
         (
             f"Recommended: {advisor_report.recommended_scope} "
             f"[moe={advisor_report.recommended_moe_mode}] "
@@ -456,7 +482,7 @@ def format_advisor_summary(
     )
     if step_metric is not None and rec_scope is not None:
         e2e_lo = _mapping_float(step_metric, "value")
-        if e2e_lo > rec_scope.step_bound_us + 0.01:
+        if e2e_lo > rec_scope.step_bound_us + E2E_DELTA_THRESHOLD_US:
             band = step_metric.get("band")
             band_hi = (
                 as_scalar_number(band[1])
@@ -532,19 +558,9 @@ def vector_register_load_cap_line(chip_spec: chips.ChipSpec) -> str:
     )
 
 
-def _scope_dict_by_name(
-    regime_entry: RegimeEntry, scope_name: str
-) -> Mapping[str, object]:
-    """Return the serialized scope mapping matching `scope_name`."""
-    for scope_dict in regime_entry.scopes:
-        if scope_dict.get("scope") == scope_name:
-            return scope_dict
-    return regime_entry.scopes[0] if regime_entry.scopes else {}
-
-
 def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
     """Format peak-floor band and derated achievable triage lines for one regime."""
-    scope_dict = _scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
+    scope_dict = scope_dict_by_name(regime_entry, regime_entry.recommended_scope)
     upper_us = max(regime_entry.step_bound_us, regime_entry.step_upper_us)
     achievable_low_us = _mapping_float(
         scope_dict, "step_achievable_us", regime_entry.step_achievable_us
@@ -553,7 +569,7 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
         scope_dict, "step_achievable_upper_us", regime_entry.step_achievable_upper_us
     )
     per_op_achievable_us = _mapping_float(
-        _scope_dict_by_name(regime_entry, "per_op"),
+        scope_dict_by_name(regime_entry, "per_op"),
         "step_achievable_us",
         achievable_low_us,
     )
@@ -564,7 +580,7 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
     core_ready_note = ""
     if regime_entry.core_ready_scope != regime_entry.recommended_scope:
         core_ready_achievable_us = _mapping_float(
-            _scope_dict_by_name(regime_entry, regime_entry.core_ready_scope),
+            scope_dict_by_name(regime_entry, regime_entry.core_ready_scope),
             "step_achievable_us",
             per_op_achievable_us,
         )
@@ -599,7 +615,7 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
     e2e_lo = _metric_float(
         regime_entry.metrics, "step_floor_us", regime_entry.step_bound_us
     )
-    if e2e_lo > regime_entry.step_bound_us + 0.01:
+    if e2e_lo > regime_entry.step_bound_us + E2E_DELTA_THRESHOLD_US:
         band = step_metric.get("band") if step_metric is not None else None
         band_hi = (
             as_scalar_number(band[1])
@@ -623,11 +639,13 @@ def _format_triage_entry_lines(regime_entry: RegimeEntry) -> list[str]:
         )
         achievable_prefix = ""
         gain_prefix = ""
+    ovr_cell = _format_regime_overrides_cell(regime_entry)
+    ovr_tag = f" [{ovr_cell}]" if ovr_cell != "-" else ""
     triage_lines = [
         (
             f"  * {regime_entry.label}: {floor_label} "
             f"us (bind={regime_entry.binding_unit})"
-            f"{core_tag}{oom_tag}{pool_overflow_tag}{invalid_tag}"
+            f"{core_tag}{ovr_tag}{oom_tag}{pool_overflow_tag}{invalid_tag}"
         ),
         (
             f"    {achievable_prefix}Derated Achievable=[{achievable_low_us:.1f} .. "
@@ -755,6 +773,20 @@ def _format_sweep_header_lines(sweep: AdvisorSweepReport) -> list[str]:
         lines.append(
             "WARNING: Config has no quantization_config block; using default dtype."
         )
+    if (
+        sweep.model_profile is not None
+        and canonical_kv_dtype(sweep.model_profile.kv_dtype) == "turboquant_4bit_nc"
+    ):
+        ref_entry = find_reference_regime(sweep.regimes)
+        raw_page = (
+            ref_entry.workload.get("kv_page_size") if ref_entry is not None else None
+        )
+        kv_page_size = (
+            raw_page
+            if type(raw_page) is int and raw_page > 0
+            else TURBOQUANT_DEFAULT_PAGE_SIZE
+        )
+        lines.append(f"KV Cache Page Size: {kv_page_size} tokens")
     lines.extend(
         [
             f"HBM Footprint: {decode_layout.hbm_used_gb:.2f} / "
@@ -782,6 +814,19 @@ def _format_sweep_header_lines(sweep: AdvisorSweepReport) -> list[str]:
     return lines
 
 
+def _format_regime_overrides_cell(entry: RegimeEntry) -> str:
+    """Format non-default per-row execution mode and host-table overrides."""
+    if not entry.workload:
+        return "-"
+    wl = workload_spec_from_serialized(entry.workload)
+    parts: list[str] = []
+    if wl.effective_execution != "full":
+        parts.append(f"execution={wl.effective_execution}")
+    if wl.effective_host_table_hbm_overrides:
+        parts.append(format_host_table_overrides(wl.effective_host_table_hbm_overrides))
+    return ", ".join(parts) if parts else "-"
+
+
 def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) -> str:
     """Format multi-regime sweep table and tailoring guide for terminal output.
 
@@ -794,19 +839,27 @@ def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) 
     blocker_col_width = max(
         [len("Core Blockers"), *(len(cell) for cell in blocker_cells)]
     )
+    override_cells = [_format_regime_overrides_cell(entry) for entry in sweep.regimes]
+    show_overrides = any(cell != "-" for cell in override_cells)
+    ovr_col_width = (
+        max([len("Overrides"), *(len(cell) for cell in override_cells)])
+        if show_overrides
+        else 0
+    )
+    ovr_hdr = f" | {'Overrides':{ovr_col_width}s}" if show_overrides else ""
     header = (
         f"{'Request Regime':36s} | {'Layout':22s} | {'Tokens':>6s} | "
         f"{'Intensity (FLOP/B)':>18s} | {'Passes':>6s} | {'Scope':12s} | "
         f"{'Core Support':19s} | {'Core-Ready':12s} | {'MoE Mode':15s} | "
         f"{'Peak Floor Band (eta=1.0, us)':>29s} | "
-        f"{'Core Blockers':{blocker_col_width}s}"
+        f"{'Core Blockers':{blocker_col_width}s}{ovr_hdr}"
     )
     scaled_entries = [
         entry
         for entry in sweep.regimes
         if entry.step_floor_kind != "single"
         and _metric_float(entry.metrics, "step_floor_us", entry.step_bound_us)
-        > entry.step_bound_us + 0.01
+        > entry.step_bound_us + E2E_DELTA_THRESHOLD_US
     ]
     scaled_notes: list[str] = []
     if any(entry.step_floor_kind == "pipeline" for entry in scaled_entries):
@@ -837,7 +890,10 @@ def format_regime_table(sweep: AdvisorSweepReport, *, unresolved: bool = False) 
             f"[floor {entry.step_bound_us:7.1f}.."
             f"{max(entry.step_bound_us, entry.step_upper_us):7.1f}] | "
             f"{blocker_cell:{blocker_col_width}s}"
-            for entry, blocker_cell in zip(sweep.regimes, blocker_cells, strict=True)
+            f"{f' | {ovr_cell:{ovr_col_width}s}' if show_overrides else ''}"
+            for entry, blocker_cell, ovr_cell in zip(
+                sweep.regimes, blocker_cells, override_cells, strict=True
+            )
         ),
         "eta is the efficiency factor applied to peak hardware rates; "
         "eta=1.0 means peak rates.",
