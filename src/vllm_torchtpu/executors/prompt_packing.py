@@ -11,12 +11,13 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""New requests' prompts sent to the workers as one buffer.
+"""New requests' prompts and block ids sent to the workers as buffers.
 
 An executor that broadcasts the scheduler output through vLLM's MessageQueue
 (`TpuMultiprocExecutor`, `RayDistributedExecutorV2`) calls
 `enable_prompt_packing` once and `pack_new_request_prompts` on every step; the
 engine core's input thread packs each prompt ahead (`install_prompt_prepack`).
+It calls `pack_new_request_block_ids` on every step too.
 """
 
 import weakref
@@ -116,6 +117,28 @@ def pack_new_request_prompts(scheduler_output: SchedulerOutput) -> None:
         # Deliberately not the declared list[int]: the same ints, sent as one
         # buffer to consumers `_may_pack_prompts` vetted.
         new_req.prompt_token_ids = cast(list[int], packed)
+
+
+def pack_new_request_block_ids(scheduler_output: SchedulerOutput) -> None:
+    """Turn each new request's per-group block-id lists into `array("i")`s.
+
+    A request admitted at a long context carries one id per block in every
+    KV cache group (DeepSeek-V4.1 decode at 128k tokens: 8 groups x 500 ids).
+    The broadcast pickles each id, every worker unpickles it into a new int,
+    and `BlockTable.append_row` writes the row element by element from the
+    list. An `array("i")` pickles as one buffer and copies into the table as
+    one block. The worker's other use, `extend` with the ids of later steps,
+    works on an array alike. The scheduler's own consumers ran in
+    `schedule()`, before this, on the lists. Unlike prompts, no gate: block
+    ids reach no logits processor or other plugin-facing consumer.
+    """
+    for new_req in scheduler_output.scheduled_new_reqs:
+        block_ids = new_req.block_ids
+        if block_ids and isinstance(block_ids[0], list):
+            # Deliberately not the declared lists: the same ids, as buffers.
+            new_req.block_ids = cast(
+                tuple[list[int], ...], tuple(array("i", ids) for ids in block_ids)
+            )
 
 
 def _may_pack_prompts(vllm_config: VllmConfig) -> bool:

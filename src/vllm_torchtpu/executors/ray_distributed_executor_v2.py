@@ -42,6 +42,7 @@ from vllm_torchtpu.distributed.utils import set_node_kv_ip_port
 from vllm_torchtpu.executors.kv_block_override import reconcile_num_gpu_blocks_override
 from vllm_torchtpu.executors.prompt_packing import (
     enable_prompt_packing,
+    pack_new_request_block_ids,
     pack_new_request_prompts,
 )
 from vllm_torchtpu.logger import init_logger
@@ -618,6 +619,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
     def execute_model(self, scheduler_output: SchedulerOutput, non_block: bool = False):
         if self._pack_prompts:
             pack_new_request_prompts(scheduler_output)
+        pack_new_request_block_ids(scheduler_output)
         return super().execute_model(scheduler_output, non_block)
 
     def _initialize_ray_cluster(self) -> None:
