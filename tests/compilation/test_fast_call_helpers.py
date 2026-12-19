@@ -298,8 +298,8 @@ def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
     x = torch.randn(4)
 
     # Compile entry 1 guarding on an ephemeral local class via a global, then
-    # compile a live head entry 2 (use_tag=False) after it, populate the memo
-    # for entry 1, and drop TagA while keeping entry 2 alive at the head.
+    # compile a live head entry 2 (use_tag=False) after it, and drop TagA while
+    # keeping entry 2 alive at the head.
     def _compile_and_memoize_ephemeral() -> None:
         global _EPHEMERAL_TAG
 
@@ -310,9 +310,16 @@ def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.equal(fn(x, True), x + 1)
         # Compile live head entry after TagA so head stays valid when TagA dies.
         assert torch.equal(fn(x, False), x + 2)
-        # Fast-path hit on entry 1 populates st["memo"] for (x, True).
+        # Entry 2 (no global guard) populates memo_gs; entry 1 is memo-unsafe.
+        assert torch.equal(fn(x, False), x + 2)
         assert torch.equal(fn(x, True), x + 1)
-        assert len(fn._fast_call_state["memo"]) == 1
+        st = fn._fast_call_state
+        key = fcc.memo_key((x, True))
+        assert key is not None and key not in st["memo"]
+        # Seed a stale memo entry pointing at entry 1 so _memo_lookup's
+        # cache_entry is None eviction is also exercised after TagA dies.
+        entry1_gm, entry1_direct, _safe = next(e for e in st["entries"] if not e[2])
+        st["memo"][key] = (entry1_gm, entry1_direct)
         _EPHEMERAL_TAG = None
 
     try:
@@ -337,5 +344,36 @@ def test_skips_invalidated_cache_entry(monkeypatch: pytest.MonkeyPatch) -> None:
         assert torch.equal(fn(x, False), x + 2)
         assert torch.equal(fn(x, True), x + 3)
         assert fcc.STATS["fast"] == fast_before + 2
+    finally:
+        _EPHEMERAL_TAG = None
+
+
+def test_guard_memo_marks_global_guard_unsafe(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    global _EPHEMERAL_TAG
+    monkeypatch.setattr(fcc, "_HELPERS", True)
+    monkeypatch.setattr(fcc, "_MEMO_MODE", "1")
+    fn = _compile(_helper_backend, h_global_tag_guard)
+    x = torch.randn(4)
+
+    class TagA:
+        pass
+
+    class TagB:
+        pass
+
+    tag_a = TagA()
+    tag_b = TagB()
+    try:
+        _EPHEMERAL_TAG = tag_a
+        assert torch.equal(fn(x, True), x + 1)
+        assert torch.equal(fn(x, True), x + 1)
+        assert fcc.STATS["memo_unsafe"] >= 1
+        assert fn._fast_call_state["memo"] == {}
+
+        # Rebind the module global while TagA and tag_a remain alive.
+        _EPHEMERAL_TAG = tag_b
+        assert torch.equal(fn(x, True), x + 3)
     finally:
         _EPHEMERAL_TAG = None

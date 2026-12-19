@@ -38,9 +38,10 @@ This module skips everything above the transformed frame:
   memo is dropped whenever the code object's cache entries change (recompile,
   eviction, reset) or the global state differs from its snapshot, and it is
   never used for an entry whose guards read attributes of an argument (a
-  mutable ``self``) or compare storages. ``=check`` runs the real guards on
-  every memo hit, dispatches the guard-selected entry and counts the hits whose
-  memoized entry fails its guards (``memo_mismatch``).
+  mutable ``self``), read module globals (``G[...]``), or compare storages.
+  ``=check`` runs the real guards on every memo hit, dispatches the
+  guard-selected entry and counts the hits whose memoized entry fails its
+  guards (``memo_mismatch``).
 * ``VLLM_TPU_FAST_CALL_DROP_GLOBAL_STATE=1``: compile the eligible helpers with
   a ``guard_filter_fn`` that drops only the GLOBAL_STATE guard (grad mode,
   num_threads, autocast, ...), so warm-up entries are reused when the serving
@@ -87,7 +88,7 @@ STATS: dict[str, int] = {
     "memo_check_ok": 0,
     "memo_mismatch": 0,
     "memo_nokey": 0,  # arguments not memoizable (kwargs, markers, deep seqs)
-    "memo_unsafe": 0,  # entry guards read argument attributes / storages
+    "memo_unsafe": 0,  # entry guards read argument attributes / globals / storages
 }
 _WRAPPED: list[dict[str, Any]] = []
 _MEMO_MODE = ""  # "", "1" or "check"
@@ -102,9 +103,13 @@ _DYN_ATTRS = (
     "_dynamo_strict_unbacked_indices",
     "_dynamo_static_indices",
 )
-# A guard on an attribute of a local (``L['self'].n == 3``) or a storage
-# comparison makes an entry unsafe to memoize on argument signatures.
-_UNSAFE_PART = re.compile(r"L\['[^']*'\](?:\[[^\]]*\])*\.|check_overlapping")
+# A guard on an attribute of a local (``L['self'].n == 3``), a module global
+# (``G['...']``, excluding Dynamo's synthetic ``__builtins_dict_*`` entries),
+# or a storage comparison makes an entry unsafe to memoize on argument
+# signatures.
+_UNSAFE_PART = re.compile(
+    r"L\['[^']*'\](?:\[[^\]]*\])*\.|\bG\[(?!['\"]__builtins_dict_)|check_overlapping"
+)
 
 _INSTALLED = False
 _HELPERS = False
