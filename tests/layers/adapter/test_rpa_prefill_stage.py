@@ -131,6 +131,21 @@ def _prefill_stage_inputs(block, dtype, head_dim, seed=0):
     )
 
 
+def _spy_hd64_chunk_prefill_sizes(monkeypatch):
+    """Record the `chunk_prefill_size` each hd64 RPA call gets, in order."""
+    from vllm_torchtpu.layers.core import attention_interface
+
+    calls = []
+    real_hd64 = attention_interface.ragged_paged_attention_hd64
+
+    def spy_hd64(*args, **kwargs):
+        calls.append(kwargs.get("chunk_prefill_size"))
+        return real_hd64(*args, **kwargs)
+
+    monkeypatch.setattr(attention_interface, "ragged_paged_attention_hd64", spy_hd64)
+    return calls
+
+
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
 @pytest.mark.parametrize("causal", [False, True], ids=["noncausal", "causal"])
@@ -144,18 +159,9 @@ def test_prefill_stage_matches_reference(
     import jax.numpy as jnp
     import numpy as np
 
-    from vllm_torchtpu.layers.core import attention_interface
-
     # hd64 runs the PREFILL segment as MIXED without a chunk_prefill_size, so
     # a right output alone does not show that the stage ran.
-    hd64_calls = []
-    real_hd64 = attention_interface.ragged_paged_attention_hd64
-
-    def spy_hd64(*args, **kwargs):
-        hd64_calls.append(kwargs.get("chunk_prefill_size"))
-        return real_hd64(*args, **kwargs)
-
-    monkeypatch.setattr(attention_interface, "ragged_paged_attention_hd64", spy_hd64)
+    hd64_calls = _spy_hd64_chunk_prefill_sizes(monkeypatch)
 
     dtype = getattr(jnp, dtype_name)
     x = _prefill_stage_inputs(block, dtype, head_dim)
@@ -223,4 +229,65 @@ def test_prefill_stage_matches_reference(
     np.testing.assert_array_equal(
         np.asarray(new_kv.astype(jnp.float32).reshape(ref_kv.shape)),
         np.asarray(ref_kv),
+    )
+
+
+@pytest.mark.tpu_test
+def test_hd64_prefill_stage_matches_mixed_with_sinks_and_sliding_window(
+    monkeypatch,
+):
+    """A gpt-oss target layer (head_dim 64, causal, attention sinks, sliding
+    window) gives the same output and cache for 1 + K token verify windows in
+    the PREFILL stage as in MIXED, the stage they ran in before, bit for bit."""
+    import jax
+    import jax.numpy as jnp
+    import numpy as np
+
+    hd64_calls = _spy_hd64_chunk_prefill_sizes(monkeypatch)
+
+    block, head_dim = 8, 64
+    x = _prefill_stage_inputs(block, jnp.bfloat16, head_dim)
+    sinks = jnp.asarray(
+        np.random.default_rng(1).standard_normal(_Q_HEADS, dtype=np.float32)
+    )
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("model",))
+    num_reqs = len(_KV_LENS)
+
+    def run(chunk_prefill_size, distribution):
+        return attention._pallas_rpa_kernel_default(
+            x["kv_cache"].copy(),
+            x["q"].copy(),
+            x["k"].copy(),
+            x["v"].copy(),
+            x["kv_lens"],
+            x["page_indices"],
+            x["cu_q_lens"],
+            jnp.asarray(distribution, jnp.int32),
+            sinks,
+            None,  # q_scale
+            None,  # k_scale
+            None,  # v_scale
+            mesh=mesh,
+            sliding_window=128,
+            sm_scale=head_dim**-0.5,
+            soft_cap=None,
+            skip_kv_update=False,
+            use_causal_mask=True,
+            chunk_prefill_size=chunk_prefill_size,
+        )
+
+    stage_kv, stage_out = run(block, [0, num_reqs, num_reqs])
+    mixed_kv, mixed_out = run(None, [0, 0, num_reqs])
+
+    assert hd64_calls == [block, None]
+    n = x["num_q"]
+    # Bit-identical: each query row's softmax runs over the same KV blocks in
+    # the same order; only the number of rows per tile differs.
+    np.testing.assert_array_equal(
+        np.asarray(stage_out[:n].astype(jnp.float32)),
+        np.asarray(mixed_out[:n].astype(jnp.float32)),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(stage_kv.astype(jnp.float32)),
+        np.asarray(mixed_kv.astype(jnp.float32)),
     )

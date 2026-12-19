@@ -197,6 +197,7 @@ from vllm_torchtpu.runner import (
     token_id_logprobs,
     token_lookback,
     trace_replay,
+    verify_prefill_stage,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -1715,9 +1716,17 @@ class TPUModelRunner(GPUModelRunner):
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
         # comes from the one helper the DSv4 attention and indexer ops use
         # too, since only ops that implement the static query-length pass may
-        # see rows in that segment; see static_verify_q_len for why.
+        # see rows in that segment; see static_verify_q_len for why. Head_dim
+        # 64 models get it from their kernels' PREFILL stage instead
+        # (verify_prefill_stage).
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
+        # Set by verify_prefill_stage.route: True while _static_verify_q_len
+        # comes from the hd64 kernels' PREFILL stage rather than from the
+        # model's ops; refused once a kernel lacked that stage, so forced
+        # kernel rebuilds do not build it again only to drop it.
+        self._static_verify_from_stage = False
+        self._verify_prefill_stage_refused = False
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -7360,6 +7369,11 @@ class TPUModelRunner(GPUModelRunner):
         )
 
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
+        verify_len = verify_prefill_stage.stage_len(self, layers)
+        # A rebuild drops the stage an earlier build enabled if it no longer
+        # qualifies (the megakernel is created after the first build).
+        restage = verify_len is not None or self._static_verify_from_stage
+        built: list[verify_prefill_stage.BuiltLayer] = []
         initialized_count = 0
         decode_query_sizes = []
         layer_widths = []
@@ -7425,7 +7439,10 @@ class TPUModelRunner(GPUModelRunner):
                             name,
                             _DRAFT_KV_BLOCK_CAP,
                         )
+                    if restage and not is_draft:
+                        impl.chunk_prefill_size = verify_len
                     impl.initialize_kernel(cast(AttentionLayer, attn_layer))
+                    built.append((is_draft, attn_layer, impl))
                     layer_widths.append(
                         (
                             "draft" if is_draft else "target",
@@ -7480,6 +7497,11 @@ class TPUModelRunner(GPUModelRunner):
             if draft_model is not None:
                 _prebuild_module_ops(draft_model)
         self.reorder_batch_threshold = min(decode_query_sizes, default=1)
+        if restage:
+            with set_vllm_model_wrapper_context(
+                mesh=self.mesh, vllm_config=self.vllm_config
+            ):
+                verify_prefill_stage.route(self, verify_len, built)
         # State it, don't infer it: a target-only [4] and an undetected-draft
         # [4] print identically, so the draft count is the only way to tell
         # whether any draft layer was detected.

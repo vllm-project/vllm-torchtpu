@@ -35,6 +35,7 @@ from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
 
+
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
     from vllm.model_executor.models.interfaces import SupportsMultiModal
@@ -43,6 +44,12 @@ if TYPE_CHECKING:
         AttentionMetadataBuilderContext,
     )
     from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
+
+
+def verify_window_len(spec_config: Any) -> int:
+    """Query length of a full speculative verify window: the last accepted
+    token plus K drafts."""
+    return spec_config.num_speculative_tokens + 1
 
 
 def fit_rows(t: torch.Tensor, rows: int, value: int = 0) -> torch.Tensor:

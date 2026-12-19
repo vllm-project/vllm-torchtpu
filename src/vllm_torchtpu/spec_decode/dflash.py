@@ -219,7 +219,10 @@ class DFlashProposer:
 
         The same kernels run the context-KV update on the target's verify
         metadata, whose PREFILL segment holds the 1 + K token static verify
-        windows when the target has them (DeepSeek-V4). Without a stage of
+        windows when the target has them: DeepSeek-V4 from its own ops, or a
+        head_dim 64 target whose kernels all have a PREFILL stage of 1 + K
+        (runner/verify_prefill_stage.py; DFlash's block is 1 + K, so its
+        stage qualifies, and dense DSpark's K block does not). Without a stage of
         exactly that length, RPA v3 skips that segment, and an hd64 kernel
         built with a stage of another length reads it wrong. The verify
         windows would then not reach the draft KV cache correctly, so their
