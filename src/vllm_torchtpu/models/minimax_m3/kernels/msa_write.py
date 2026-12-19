@@ -21,7 +21,7 @@ instead rewrites only the pages that receive rows: per token run
 as 32-bit words, merges the run's rows into their packing slots and copies
 the page back over the aliased cache. One call writes every cache of a layer
 (K/V rows, index keys, scales) per run, with up to `_DEPTH` runs' copies in
-flight.
+flight (`_FP4_DEPTH` for `write_fp4_runs`' own kernel).
 """
 
 import dataclasses
@@ -49,7 +49,7 @@ _ROW_ALIGN = 32
 _LANES = 128
 # Batches `write_fp4_runs` stages whole in VMEM: the bf16 keys, their group
 # words and nibbles and the lane-major scales, ~2 MiB at G = 4 and 512 tokens,
-# beside its 32-page ring (~2.5 MiB).
+# beside its 64-page ring (~5 MiB).
 _FP4_MAX_TOKENS = 512
 
 
@@ -132,7 +132,7 @@ def _kernel(
 
     `prologue()` runs first when there are runs, and ``first_page(i)``, if
     given, is the page of run ``i < _DEPTH`` for the copies started before
-    `stage` (`write_fp4_runs`: its run tables are still in flight then).
+    `stage` (`msa_dcp_owner_write`: its run tables are still in flight then).
 
     Every index is in bounds by construction (run pages are the valid ones
     the run finders keep, slots stay in the page, staging reads in its
@@ -657,8 +657,9 @@ class _Column:
 _GROUP_PAD = _LANES // msa_fp4.TOKENS_PER_WORD
 _LANE_PAD = _LANES
 # Runs whose page copies `write_fp4_runs` keeps in flight: its merge is short,
-# so the copies' latency sets the pace.
-_FP4_DEPTH = 16
+# so the copies' latency sets the pace (T512 decode, 64 runs: 8.1 -> 7.3 us
+# per call from 16 to 32 on one tpu7x TensorCore).
+_FP4_DEPTH = 32
 # `_fp4_run_params` rows.
 _PAGE, _LO, _HI, _NARROW, _FIRST, _GROUP, _SHIFT, _BITS0, _BITS1, _COL = range(10)
 _NUM_PARAMS = 10
@@ -692,9 +693,10 @@ def _slot_bits(row, lo, hi):
 
 def _fp4_run_params(page, lo, hi, tok0, data_rows: int) -> jax.Array:
     """`_fp4_kernel`'s per-run scalars (``[_NUM_PARAMS, R]`` int32), in XLA:
-    page, slots ``[lo, hi)``, whether the run lies in two word rows (then
-    only rows ``first, first + 1`` merge, with nibble bits ``bits0, bits1``),
-    the group word and bit shift of row ``first``'s window, and the lane of
+    page, slots ``[lo, hi)``, whether the run lies in two word rows, the rows
+    ``first, first + 1`` every run merges and their nibble bits ``bits0,
+    bits1`` (a longer run has ``first`` 0 and then merges every row), the
+    group word and bit shift of row ``first``'s window, and the lane of
     ``lanes_t`` holding slot 0's value."""
     packing = msa_fp4.TOKENS_PER_WORD
     base = tok0 - lo  # slot s takes token s + base
@@ -774,7 +776,6 @@ def _fp4_kernel(
         return tables[i * max_runs + r]
 
     def stage():
-        table_copy.wait()
         for c in key_copies:
             c.wait()
         h = _hadamard(width)
@@ -798,7 +799,10 @@ def _fp4_kernel(
                 group0 = _GROUP_PAD + c0 // packing
                 groups[fold, pl.ds(group0, size // packing), :] = words
                 # The same dots with tokens on lanes (H is symmetric): the
-                # scales come out one per lane, with no transpose.
+                # scales come out one per lane, with no transpose. Their bits
+                # match the nibbles' scales because the MXU sums both forms'
+                # products in one order (checked on tpu7x down to sums that
+                # round: elements 2^-20 .. 2^20 within a row).
                 rotated_t = jax.lax.dot_general(
                     h, x, (((1,), (1,)), ((), ())), preferred_element_type=jnp.float32
                 )
@@ -823,7 +827,7 @@ def _fp4_kernel(
         for c in cs:
             c.wait()
 
-    def merge(r, b):
+    def merge(r, b, whole=False):
         lo, hi = param(_LO, r), param(_HI, r)
         first, group = param(_FIRST, r), param(_GROUP, r)
         shift = param(_SHIFT, r).astype(jnp.uint32)
@@ -845,22 +849,18 @@ def _fp4_kernel(
                 old = words[b, :rows, 0, :]
                 words[b, :rows, 0, :] = (old & ~bits) | (new & bits)
 
-        def narrow_rows():
-            for i in range(2):
-                bits = jax.lax.bitcast_convert_type(param(_BITS0 + i, r), jnp.uint32)
-                bits = jnp.full((1, _LANES), bits, jnp.uint32)
-                for words, groups in ((kv_words, kv_groups), (ix_words, ix_groups)):
-                    merge_rows(words, groups, first + i, 1, bits)
-
-        def whole_rows():
+        if whole:
             row = jax.lax.broadcasted_iota(jnp.int32, (data_rows, _LANES), 0)
             bits = _slot_bits(row, lo, hi)
             for words, groups in ((kv_words, kv_groups), (ix_words, ix_groups)):
                 merge_rows(words, groups, first, data_rows, bits)
-
-        narrow = param(_NARROW, r) != 0
-        pl.when(narrow)(narrow_rows)
-        pl.when(jnp.logical_not(narrow))(whole_rows)
+            return
+        # Rows `first, first + 1` (a longer run then merges every row again).
+        for i in range(2):
+            bits = jax.lax.bitcast_convert_type(param(_BITS0 + i, r), jnp.uint32)
+            bits = jnp.full((1, _LANES), bits, jnp.uint32)
+            for words, groups in ((kv_words, kv_groups), (ix_words, ix_groups)):
+                merge_rows(words, groups, first + i, 1, bits)
 
         # The slots' lane values: slot s's at lane s + col of lanes_t.
         col = param(_COL, r)
@@ -901,23 +901,38 @@ def _fp4_kernel(
     for i in range(_FP4_DEPTH):
         pl.when(i < num_runs)(lambda i=i: start(copies(i, i, False, first_pages[i])))
     pl.when(num_runs > 0)(stage)
+    pl.when(num_runs > 0)(table_copy.wait)  # it lands while the keys are staged
 
-    def body(r, carry):
-        b = r % ring
-        wait(copies(b, r, False))
+    def process(runs):
+        """Runs `runs` (one or two): two runs' merges overlap."""
+        for r in runs:
+            wait(copies(r % ring, r, False))
 
-        @pl.when(r >= _FP4_DEPTH)
-        def _():  # the buffer the run `_FP4_DEPTH` ahead copies into
-            prev = r - _FP4_DEPTH
-            wait(copies(prev % ring, prev, True))
+        @pl.when(runs[0] >= _FP4_DEPTH)
+        def _():  # the buffers the runs `_FP4_DEPTH` ahead copy into
+            for r in runs:
+                prev = r - _FP4_DEPTH
+                wait(copies(prev % ring, prev, True))
 
-        merge(r, b)
-        start(copies(b, r, True))
-        nxt = r + _FP4_DEPTH
-        pl.when(nxt < num_runs)(lambda: start(copies(nxt % ring, nxt, False)))
+        for r in runs:
+            merge(r, r % ring)
+        for r in runs:
+            longer = param(_NARROW, r) == 0
+            pl.when(longer)(functools.partial(merge, r, r % ring, whole=True))
+        for r in runs:
+            start(copies(r % ring, r, True))
+        for r in runs:
+            nxt = r + _FP4_DEPTH
+            pl.when(nxt < num_runs)(
+                functools.partial(lambda n: start(copies(n % ring, n, False)), nxt)
+            )
+
+    def pair(i, carry):
+        process((2 * i, 2 * i + 1))
         return carry
 
-    jax.lax.fori_loop(0, num_runs, body, 0)
+    jax.lax.fori_loop(0, num_runs // 2, pair, 0)
+    pl.when(num_runs % 2 == 1)(lambda: process((num_runs - 1,)))
 
     def drain(r, carry):
         wait(copies(r % ring, r, True))
@@ -965,6 +980,11 @@ def write_fp4_runs(
         raise ValueError(
             f"write_fp4_runs takes <= {_FP4_MAX_TOKENS} tokens (a multiple of 16) "
             f"of bf16 {_LANES}-wide heads, got k {k.shape} {k.dtype}"
+        )
+    if index_cache.shape[1] != kv_cache.shape[1] + 1:
+        raise ValueError(
+            f"write_fp4_runs needs an index page of the K/V page's word rows and "
+            f"a scale row, got {index_cache.shape} for {kv_cache.shape}"
         )
     caches = [kv_cache, index_cache, scale_pages]
     inputs = [k.reshape(num_tokens, -1), v.reshape(num_tokens, -1), index_k]

@@ -152,6 +152,46 @@ def test_write_fp4_runs_matches_reference(heads, q_lens, num_tokens, row0):
         )
 
 
+def test_write_fp4_runs_many_runs():
+    """More runs than `write_fp4_runs` keeps copies in flight, twice over (its
+    buffer ring wraps): 1- to 6-token requests (4 KV heads) at random slots,
+    page crossings included, 512 tokens."""
+    heads, num_tokens, pool = 4, 512, 320
+    rng = np.random.default_rng(11)
+    free = list(rng.permutation(pool))
+    pages = np.full(num_tokens, -1, np.int32)
+    pos = np.zeros(num_tokens, np.int32)
+    t = 0
+    while t < num_tokens - 6:
+        first, second = free.pop(), free.pop()
+        start = int(rng.integers(0, PAGE))
+        for j in range(int(rng.integers(1, 7))):
+            pos[t] = start + j
+            pages[t] = first if start + j < PAGE else second
+            t += 1
+    runs = int(np.sum(np.diff(np.concatenate([[-1], pages[:t]])) != 0))
+    assert runs > 2 * msa_write._FP4_DEPTH
+    kv = jnp.asarray(
+        rng.integers(0, 256, (pool, PAGE // 8, 4, 2 * heads * D)), jnp.uint8
+    )
+    idx = jnp.asarray(rng.integers(0, 256, (pool, PAGE // 8 + 1, 4, D)), jnp.uint8)
+    sc = jnp.asarray(
+        rng.uniform(0.0, 1.0, (pool, msa_fp4.SCALE_ROWS, PAGE)), jnp.float32
+    )
+    k = jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
+    v = jnp.asarray(rng.standard_normal((num_tokens, heads, D)), jnp.bfloat16)
+    ik = jnp.asarray(rng.standard_normal((num_tokens, D)), jnp.bfloat16)
+    pages, pos = jnp.asarray(pages), jnp.asarray(pos)
+    got = msa_write.write_fp4_runs(
+        kv, idx, sc, 0, k, v, ik, pages, pos % PAGE, max_runs=runs, interpret=True
+    )
+    want = _reference(kv, idx, sc, k, v, ik, pages, pos)
+    for a, b in zip(got, want):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
+        )
+
+
 def test_write_fp4_runs_without_runs():
     """A call whose tokens all go to another DCP rank (page -1) leaves the caches
     as they were (`write_fp4_runs` skips its run-table copy then)."""
