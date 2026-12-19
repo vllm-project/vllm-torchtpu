@@ -486,6 +486,7 @@ class TestTpuCompilerCache:
         assert {
             "vllm_torchtpu/gdn_pool_layout.py",
             "vllm_torchtpu/kv_cache_spec_normalizer.py",
+            "vllm_torchtpu/runner/verify_prefill_stage.py",
             "vllm_torchtpu/kernels/quantized_matmul/blockwise_kernel.py",
             "vllm_torchtpu/kernels/pool_adapters.py",
             "vllm_torchtpu/layers/adapter/fused_moe_decode.py",

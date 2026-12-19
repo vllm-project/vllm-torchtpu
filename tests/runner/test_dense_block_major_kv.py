@@ -919,10 +919,14 @@ def test_dense_bundle_forward_fails_closed_without_context_bundle(monkeypatch):
         lambda *_a, **_kw: SimpleNamespace(register_fake=lambda _f: None),
     )
 
+    # A kernel built before the bind may carry a kv_update_only variant (the
+    # DFlash/DSpark draft's context K/V store); the bundle does not take it.
+    impl.has_kv_update_only_kernel = True
     with set_vllm_model_wrapper_context(
         mesh=None, vllm_config=vllm_cfg, kv_cache_bundle=bundle
     ):
         impl.bind_block_major_bundle(1, layout_obj, layer)
+    assert not impl.has_kv_update_only_kernel
 
     attn_meta = SimpleNamespace(
         seq_lens=torch.tensor([4], dtype=torch.int32),
@@ -941,6 +945,15 @@ def test_dense_bundle_forward_fails_closed_without_context_bundle(monkeypatch):
         pytest.raises(RuntimeError, match="without kv_cache_bundle"),
     ):
         impl.forward(layer, q, k, v, bundle[:, 1], attn_meta)
+    # Even with the flag set, the mounted bundle rejects kv_update_only.
+    impl.has_kv_update_only_kernel = True
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=None, vllm_config=vllm_cfg, kv_cache_bundle=bundle
+        ),
+        pytest.raises(NotImplementedError, match="bundle does not support"),
+    ):
+        impl.forward(layer, q, k, v, bundle[:, 1], attn_meta, kv_update_only=True)
 
 
 @pytest.mark.parametrize("feature", ["sinks", "kv_sharing"])

@@ -123,6 +123,7 @@ def _capture_kernel(monkeypatch):
         use_pcp_streaming,
         cp_kv_cache_interleave_size,
         block_major=False,
+        kv_update_only=False,
     ):
         captured["build"] = {
             "q_scale": q_scale,
@@ -132,6 +133,7 @@ def _capture_kernel(monkeypatch):
             "use_pcp_streaming": use_pcp_streaming,
             "cp_kv_cache_interleave_size": cp_kv_cache_interleave_size,
             "block_major": block_major,
+            "kv_update_only": kv_update_only,
         }
 
         def fake_kernel(*args):
@@ -269,6 +271,31 @@ def test_forward_keeps_non_pcp_batch_on_disabled_mode(monkeypatch, vllm_config_c
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("kv_update_only", [False, True])
+def test_forward_passes_kv_update_only_to_the_kernel_build(
+    monkeypatch, vllm_config_context, kv_update_only
+):
+    # Not a PCP test (pcp_size=1): it lives here to reuse this file's forward
+    # setup (`_capture_kernel`, `_impl`, `_tensors`, `_metadata`). The cache a
+    # kv_update_only call leaves is the same as a normal call's, so only the
+    # build arguments show whether forward asked for the fast kernel.
+    captured = _capture_kernel(monkeypatch)
+    query, key, value, kv_cache = _tensors()
+    impl = _impl()
+    impl.has_kv_update_only_kernel = True
+
+    with set_vllm_model_wrapper_context(
+        mesh=_mesh(), vllm_config=_vllm_config(pcp_size=1)
+    ):
+        impl.forward(
+            _layer(), query, key, value, kv_cache, _metadata(),
+            kv_update_only=kv_update_only,
+        )  # fmt: skip
+
+    assert captured["build"]["kv_update_only"] is kv_update_only
+
+
+@pytest.mark.tpu_test
 def test_initialize_kernel_prebuilds_streaming_variant_for_native_pcp(
     monkeypatch, vllm_config_context
 ):
@@ -283,6 +310,7 @@ def test_initialize_kernel_prebuilds_streaming_variant_for_native_pcp(
         use_pcp_streaming=False,
         cp_kv_cache_interleave_size=0,
         block_major=False,
+        kv_update_only=False,
     ):
         calls.append((use_pcp_streaming, cp_kv_cache_interleave_size))
         return MagicMock()

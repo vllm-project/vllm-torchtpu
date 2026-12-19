@@ -219,7 +219,10 @@ class DFlashProposer:
 
         The same kernels run the context-KV update on the target's verify
         metadata, whose PREFILL segment holds the 1 + K token static verify
-        windows when the target has them (DeepSeek-V4). Without a stage of
+        windows when the target has them: DeepSeek-V4 from its own ops, or a
+        head_dim 64 target whose kernels all have a PREFILL stage of 1 + K
+        (runner/verify_prefill_stage.py; DFlash's block is 1 + K, so its
+        stage qualifies, and dense DSpark's K block does not). Without a stage of
         exactly that length, RPA v3 skips that segment, and an hd64 kernel
         built with a stage of another length reads it wrong. The verify
         windows would then not reach the draft KV cache correctly, so their
@@ -391,6 +394,7 @@ class DFlashProposer:
                 attn_impl.use_causal_mask = layer_causal_list[i]
                 attn_impl.chunk_prefill_size = prefill_stage_size
                 attn_impl.kv_replicated_over_dcp = dcp > 1
+                attn_impl.kv_update_only_requested = True
                 sharded = (
                     self._draft_dcp_attention(attn_obj, attn_impl, dcp)
                     if dcp > 1
@@ -1287,7 +1291,15 @@ class DFlashProposer:
             kv_cache = attn_obj.kv_cache
             attn_impl = attn_obj.impl
 
-            # Use normal forward pass to run RPA v3 and update KV cache
+            # Write the context K/V through the layer's attention kernel. Where
+            # the kernel has no kv_update_only mode, a normal forward writes the
+            # same cache and its output is discarded.
+            forward_kwargs: dict[str, bool] = {}
+            if (
+                isinstance(attn_impl, PallasAttentionBackendImpl)
+                and attn_impl.has_kv_update_only_kernel
+            ):
+                forward_kwargs["kv_update_only"] = True
             attn_impl.forward(
                 layer=attn_obj,
                 query=roped_q_all[i],
@@ -1295,6 +1307,7 @@ class DFlashProposer:
                 value=all_v[i],
                 kv_cache=kv_cache,
                 attn_metadata=draft_md_tuple[i],
+                **forward_kwargs,
             )
 
         return hidden_states

@@ -14,6 +14,7 @@
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, call
 
+import numpy as np
 import pytest
 import torch
 from torch._dynamo.testing import CompileCounter
@@ -33,12 +34,19 @@ def _make_manager(
     forward=None,
     max_token_budget=None,
     budget_range=(64, 4096),
+    model_cls=Mock,
+    use_dp=False,
 ):
-    model = Mock()
-    model.use_data_parallel = False
+    model = model_cls()
+    # None: no `use_data_parallel`, so `--mm-encoder-tp-mode data` decides.
+    if use_dp is None:
+        del model.use_data_parallel
+    else:
+        model.use_data_parallel = use_dp
     if forward is not None:
         model.encoder_cudagraph_forward = forward
     model.get_encoder_cudagraph_config.return_value = SimpleNamespace(
+        modalities=["image", "video"],
         capture_axes=(),
         padding_logics={},
         paths=paths
@@ -55,7 +63,7 @@ def _make_manager(
             dtype=torch.float32,
             multimodal_config=SimpleNamespace(
                 get_limit_per_prompt=lambda _: 0,
-                mm_encoder_tp_mode="weights",
+                mm_encoder_tp_mode="weights" if use_dp is not None else "data",
                 video_pruning_rate=None,
             ),
         ),
@@ -66,9 +74,17 @@ def _make_manager(
             encoder_cudagraph_max_vision_items_per_batch=2,
             encoder_cudagraph_max_frames_per_batch=0,
         ),
-        parallel_config=SimpleNamespace(tensor_parallel_size=1),
+        parallel_config=SimpleNamespace(
+            tensor_parallel_size=1 if use_dp is False else 2
+        ),
     )
     return mm.MMEncoderManager(config, torch.device("cpu"), model)
+
+
+class _BudgetInputsModel(Mock):
+    """A model with the budget-inputs hook."""
+
+    prepare_encoder_budget_inputs = Mock()
 
 
 @pytest.fixture
@@ -176,6 +192,267 @@ def test_padding_clears_previous_request_and_preserves_defaults(manager):
     torch.testing.assert_close(source, torch.tensor([[1.0, 2.0], [3.0, 4.0]]))
     result = manager._pad_to_template({"pixels": torch.ones(1, 2)}, 4, "global")
     torch.testing.assert_close(result["pixels"][1:], torch.zeros(3, 2))
+
+
+@pytest.mark.parametrize(
+    "spans",
+    [
+        [(0, 5), (5, 11)],
+        [(0, 16)],
+        [(3, 4)],  # past the storage's start, shorter than a chunk
+        [(4, 6), (6, 8)],
+        [(9, 16)],
+        [(2, 4), (7, 10)],  # a gap between the parts
+        [(7, 10), (2, 4)],  # out of storage order, as batch packing gives
+        [(0, 2), (30, 33)],  # one storage, wider than the budget
+    ],
+)
+@pytest.mark.parametrize("one_storage", [True, False])
+def test_host_rows_reach_the_device_at_the_template_shape(spans, one_storage):
+    template = torch.zeros(16, 3, dtype=torch.bfloat16)
+    storage = torch.randn(40, 3)
+    parts = [storage[a:b] if one_storage else storage[a:b].clone() for a, b in spans]
+    rows = torch.cat(parts)
+    uploads = []
+    out = mm.rows_to_device(
+        mm.HostRowSlices(tuple(parts)),
+        template,
+        lambda host: uploads.append(host) or host.clone(),
+    )
+    *chunks, index = uploads
+    assert [chunk.shape for chunk in chunks] == [(8, 3)] * mm.ROW_CHUNKS
+    assert index.shape == (16,)
+    assert all(host.is_contiguous() for host in uploads)
+    assert out.shape == template.shape
+    assert out.dtype == template.dtype
+    torch.testing.assert_close(out[: len(rows)], rows.to(torch.bfloat16))
+    assert not out[len(rows) :].any()
+
+
+@pytest.mark.parametrize("host_batches", [True, False])
+@pytest.mark.parametrize("serving", [True, False], ids=["run", "capture"])
+def test_budget_inputs_reach_the_forward_at_the_template_shape(
+    compile_mock, monkeypatch, host_batches, serving
+):
+    """Warm-up and serving pad the hook's pixels alike, from host slices or a
+    device tensor. Host rows take the chunked upload only with host batches,
+    through the runner's staging only while serving (warm-up waits on it)."""
+    manager = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)}, model_cls=_BudgetInputsModel
+    )
+    manager.takes_host_batches = manager.host_batches = host_batches
+    rows = torch.arange(6.0).reshape(3, 2)
+    on_host = host_batches or not serving  # the warm-up stand-in is on the host
+    manager.model.prepare_encoder_budget_inputs = Mock(
+        return_value={"pixels": mm.HostRowSlices((rows,)) if on_host else rows}
+    )
+    seen = []
+    manager._compiled_budget_forward.side_effect = lambda values, *, path: (
+        seen.append(values["pixels"]) or torch.ones(4, 3)
+    )
+    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
+    manager.upload = Mock(side_effect=torch.clone)  # The runner's staging.
+    rows_to_device = Mock(side_effect=mm.rows_to_device)
+    monkeypatch.setattr(mm, "rows_to_device", rows_to_device)
+    mm_kwargs = {"images": object()}
+    if serving:
+        manager._run_budget_graph(mm_kwargs, 4)
+    else:
+        manager._capture_budget_graph(4)
+    (pixels,) = seen
+    assert pixels.shape == (4, 2)
+    assert torch.equal(pixels[:3], rows)
+    assert not pixels[3:].any()
+    assert rows_to_device.called is host_batches
+    assert manager.upload.called is (serving and host_batches)
+    template = manager.budget_templates["default"][4]
+    hook_args = (
+        (mm_kwargs, template, manager.upload)
+        if serving
+        else (None, template, manager._upload_blocking)
+    )
+    manager.model.prepare_encoder_budget_inputs.assert_called_once_with(*hook_args)
+
+
+def test_warm_up_leaves_the_hooks_host_values_on_the_host(compile_mock, monkeypatch):
+    """Without host batches, warm-up uploads only the stand-in pixels, as vLLM
+    uploads a served batch's; a host value of the hook reaches its host
+    template from the host, as when serving."""
+    manager = _make_manager(
+        lambda budget: {
+            "pixels": torch.zeros(budget, 2, device="meta"),
+            "max_seqlen": torch.tensor(0),
+        },
+        model_cls=_BudgetInputsModel,
+    )
+    manager.device = torch.device("meta")  # The host cannot read it.
+    manager.model.prepare_encoder_budget_inputs = Mock(
+        return_value={
+            "pixels": mm.HostRowSlices((torch.ones(3, 2),)),
+            "max_seqlen": torch.tensor(3),
+        }
+    )
+    seen = []
+    manager._compiled_budget_forward.side_effect = lambda values, *, path: (
+        seen.append(values) or torch.ones(4, 3)
+    )
+    monkeypatch.setattr(mm, "synchronize_tensors", Mock())
+    manager._capture_budget_graph(4)
+    (values,) = seen
+    assert values["pixels"].is_meta
+    assert values["pixels"].shape == (4, 2)
+    assert values["max_seqlen"].item() == 3
+
+
+def test_oversized_host_batch_chunks_on_the_host(compile_mock):
+    """A video past the largest budget is chunked on the host: each chunk's
+    budget graph gets its host rows, as a batch's does. An item no chunk fits
+    runs eagerly on the batch vLLM would upload."""
+    # 4 patches per output token (e.g. spatial_merge_size = 2)
+    manager = _make_manager(
+        lambda budget: {"pixel_values": torch.zeros(budget * 4, 2, device="meta")},
+        budgets=(4, 8),
+        model_cls=_BudgetInputsModel,
+    )
+    manager.device = torch.device("meta")  # The host cannot read it.
+    manager.host_batches = True
+    model = manager.model
+
+    def grid_rows(mm_kwargs):
+        return torch.as_tensor(mm_kwargs["video_grid_thw"]).tolist()
+
+    def get_item_specs(mm_kwargs):
+        return [
+            EncoderItemSpec(input_size=t * h * w, output_tokens=t * (h // 2) * (w // 2))
+            for t, h, w in grid_rows(mm_kwargs)
+        ]
+
+    def select_items(mm_kwargs, indices):
+        # As the Qwen3-VL patch: host pixels stay host slices.
+        pixels, rows = mm_kwargs["pixel_values_videos"], grid_rows(mm_kwargs)
+        if isinstance(pixels, mm.HostRowSlices):
+            parts = pixels.parts
+        else:
+            starts = np.cumsum([0] + [t * h * w for t, h, w in rows])
+            parts = [pixels[starts[i] : starts[i + 1]] for i in range(len(rows))]
+        selected = tuple(parts[i] for i in indices)
+        on_host = isinstance(pixels, mm.HostRowSlices) or pixels.is_cpu
+        return {
+            "pixel_values_videos": (
+                mm.HostRowSlices(selected) if on_host else torch.cat(selected)
+            ),
+            "video_grid_thw": [rows[i] for i in indices],
+        }
+
+    def postprocess(
+        outputs, indices, per_item_out_tokens, dest, clone, batch_mm_kwargs
+    ):
+        offset = 0
+        for idx in indices:
+            n = per_item_out_tokens[idx]
+            dest[idx] = outputs["default"][offset : offset + n]
+            offset += n
+
+    budget_inputs, eager_inputs = [], []
+    model.get_encoder_cudagraph_item_specs.side_effect = get_item_specs
+    model.select_encoder_cudagraph_items.side_effect = select_items
+    model.postprocess_encoder_output.side_effect = postprocess
+    model.prepare_encoder_budget_inputs = Mock(
+        side_effect=lambda mm_kwargs, template, upload: (
+            budget_inputs.append(mm_kwargs["video_grid_thw"])
+            or {"pixel_values": mm_kwargs["pixel_values_videos"]}
+        )
+    )
+
+    def eager(mm_kwargs, *, path):
+        eager_inputs.append(mm_kwargs)
+        return mm_kwargs["pixel_values_videos"].reshape(-1, 4, 2).sum(dim=1)
+
+    model.encoder_eager_forward.side_effect = eager
+    host_rows = []
+    rows_to_device = mm.rows_to_device
+
+    def record_rows(slices, template, upload):
+        host_rows.append(slices.joined())
+        return rows_to_device(slices, template, upload)
+
+    manager._compiled_budget_forward.side_effect = lambda values, *, path: (
+        values["pixel_values"].reshape(-1, 4, 2).sum(dim=1)
+    )
+    # Video 0 (t=5, h=w=4) has 20 output tokens, above the largest budget (8),
+    # so it gets a group of its own; video 1 (t=1) has 4. Video 2 (h=w=8) has
+    # 16 per frame, so no chunk of it fits.
+    grid = torch.tensor([[5, 4, 4], [1, 4, 4], [2, 8, 8]])
+    pixels = torch.arange(224 * 2, dtype=torch.float32).reshape(224, 2)
+    with pytest.MonkeyPatch.context() as patched:
+        patched.setattr(mm, "rows_to_device", record_rows)
+        outputs = manager._execute_local(
+            {"pixel_values_videos": pixels, "video_grid_thw": grid}
+        )
+
+    assert [output.shape for output in outputs] == [(20, 2), (4, 2), (32, 2)]
+    # Video 1 replays once; video 0 in chunks of 2, 2 and 1 temporal patches,
+    # each from its own host rows.
+    assert budget_inputs == [[[1, 4, 4]], [[2, 4, 4]], [[2, 4, 4]], [[1, 4, 4]]]
+    torch.testing.assert_close(
+        torch.cat(host_rows), torch.cat([pixels[80:96], pixels[:80]])
+    )
+    # Video 2 runs eagerly a frame at a time, on the device.
+    assert [kwargs["video_grid_thw"] for kwargs in eager_inputs] == [[[1, 8, 8]]] * 2
+    assert all(kwargs["pixel_values_videos"].is_meta for kwargs in eager_inputs)
+
+
+# Whether the manager takes host batches, the runner has the manager, and the
+# step has a modality the manager does not encode.
+@pytest.mark.parametrize(
+    ("takes", "has_manager", "mixed"),
+    [
+        (True, True, False),
+        (True, True, True),
+        (False, True, False),
+        (True, False, False),
+    ],
+    ids=["host", "mixed", "not_taken", "eager"],
+)
+def test_host_batches_only_for_steps_the_manager_encodes(
+    compile_mock, monkeypatch, takes, has_manager, mixed
+):
+    """The runner's encoder step hands a manager that takes host batches the
+    step's batches on the host. A step with a modality it does not encode, a
+    manager that does not take them, and an eager runner upload as before."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    manager = _make_manager(lambda budget: {"pixels": torch.zeros(budget, 2)})
+    manager.takes_host_batches = takes
+    host = takes and has_manager and not mixed
+    upstream = Mock()
+    monkeypatch.setattr(mm.gpu_model_runner, "group_and_batch_mm_kwargs", upstream)
+    item = {
+        "pixel_values": SimpleNamespace(field=SimpleNamespace(keep_on_cpu=False)),
+        "image_grid_thw": SimpleNamespace(field=SimpleNamespace(keep_on_cpu=True)),
+    }
+    items = [("image", item), *([("audio", {})] if mixed else [])]
+
+    def vllm_encoder_step(runner, scheduler_output):
+        mm.gpu_model_runner.group_and_batch_mm_kwargs(
+            items, device="tpu", pin_memory=True
+        )
+        assert manager.host_batches is host
+
+    vllm_runner = TPUModelRunner.__bases__[0]
+    monkeypatch.setattr(vllm_runner, "_execute_mm_encoder", vllm_encoder_step)
+    runner = object.__new__(TPUModelRunner)
+    runner.encoder_cudagraph_manager = manager if has_manager else None
+    runner.model = Mock()
+    runner.model_config = SimpleNamespace(multimodal_config=None)
+    TPUModelRunner._execute_mm_encoder(runner, None)
+    assert mm.gpu_model_runner.group_and_batch_mm_kwargs is upstream
+    assert not manager.host_batches
+    if host:
+        upstream.assert_called_once_with(items)
+        assert manager.keep_on_cpu == {"image_grid_thw"}
+    else:
+        upstream.assert_called_once_with(items, device="tpu", pin_memory=True)
 
 
 def test_exact_shape_uses_input_without_overwriting_template(manager):
@@ -369,11 +646,18 @@ def test_replay_counts_items_and_passes_padded_values(manager):
     manager.model.encoder_eager_forward.assert_not_called()
 
 
+@pytest.mark.parametrize("host_batches", [False, True])
 @pytest.mark.parametrize("allow_eager_fallback", [True, False])
 def test_replay_failure_uses_original_inputs_for_eager_fallback(
-    manager, allow_eager_fallback
+    manager, allow_eager_fallback, host_batches
 ):
     mm_kwargs = {"images": object()}
+    if host_batches:  # The eager forward takes the batch vLLM would upload.
+        manager.device = torch.device("meta")
+        manager.host_batches, manager.keep_on_cpu = True, {"image_grid_thw"}
+        grid = torch.tensor([[1, 2, 2]])
+        parts = (torch.ones(1, 2), torch.ones(3, 2))
+        mm_kwargs = {"pixel_values": mm.HostRowSlices(parts), "image_grid_thw": grid}
     manager.model.prepare_encoder_cudagraph_replay_buffers.return_value = (
         SimpleNamespace(values={"pixels": torch.ones(2, 2)})
     )
@@ -381,7 +665,12 @@ def test_replay_failure_uses_original_inputs_for_eager_fallback(
     output = torch.ones(2, 3)
 
     def eager(values, *, path):
-        assert values is mm_kwargs
+        if host_batches:
+            assert values["pixel_values"].is_meta
+            assert values["pixel_values"].shape == (4, 2)
+            assert values["image_grid_thw"] is grid
+        else:
+            assert values is mm_kwargs
         assert path == "local"
         assert torch.is_inference_mode_enabled()
         return output
@@ -630,8 +919,15 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
     runner._megakernel = None
+    stage_h2d_upload = Mock()
+    monkeypatch.setattr(tpu_runner, "stage_h2d_upload", stage_h2d_upload)
     tpu_runner.TPUModelRunner.capture_model(runner)
     if replay:
+        # The hook's uploads take the runner's input staging.
+        host = torch.ones(2)
+        assert encoder_mgr.upload(host) is stage_h2d_upload.return_value
+        stage_h2d_upload.assert_called_once_with(runner, host)
+        runner._maybe_enable_host_batches.assert_called_once_with(encoder_mgr)
         encoder_mgr.precompile_vision_encoder.assert_called_once_with(
             max_step_tokens=expected
         )
@@ -640,6 +936,62 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
         runner.model.precompile_audio_encoder.assert_called_once_with(
             max_step_tokens=expected
         )
+
+
+_PATH = SimpleNamespace(min_token_budget=None, allow_zero_tokens=False)
+
+
+def _gate_runner(manager, **config):
+    """A runner whose encoder gates read `config` over a plain single-host one."""
+    from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+    runner = object.__new__(TPUModelRunner)
+    runner.__dict__.update(
+        {
+            "speculative_config": None,
+            "_dp_lockstep_enabled": lambda: False,
+            "is_multimodal_pruning_enabled": False,
+            "requires_sequential_video_encoding": False,
+            "lora_config": None,
+            "mm_budget": SimpleNamespace(encoder_cache_size=64),
+            "vllm_config": manager.vllm_config,
+            "model": manager.model,
+            "dtype": torch.float32,
+            **config,
+        }
+    )
+    return runner
+
+
+@pytest.mark.parametrize(
+    ("model_cls", "runner_config", "manager_kwargs", "host_batches"),
+    [
+        (_BudgetInputsModel, {}, {}, True),
+        (Mock, {}, {}, False),
+        (_BudgetInputsModel, {}, {"use_dp": True}, False),
+        (_BudgetInputsModel, {}, {"use_dp": None}, False),
+        (_BudgetInputsModel, {}, {"paths": dict.fromkeys("ab", _PATH)}, False),
+        (_BudgetInputsModel, {"_dp_lockstep_enabled": lambda: True}, {}, False),
+        (_BudgetInputsModel, {"is_multimodal_pruning_enabled": True}, {}, False),
+        (_BudgetInputsModel, {"requires_sequential_video_encoding": True}, {}, False),
+        (_BudgetInputsModel, {"lora_config": object()}, {}, False),
+        (_BudgetInputsModel, {"mm_budget": None}, {}, False),
+    ],
+)
+def test_host_batches_only_where_batches_run_in_budget_graphs(
+    compile_mock, model_cls, runner_config, manager_kwargs, host_batches
+):
+    """Host batches reach only configs that encode through the budget graphs."""
+    manager = _make_manager(
+        lambda budget: {"pixels": torch.zeros(budget, 2)},
+        model_cls=model_cls,
+        **manager_kwargs,
+    )
+    _gate_runner(manager, **runner_config)._maybe_enable_host_batches(manager)
+    assert manager.use_dp is (
+        manager.vllm_config.parallel_config.tensor_parallel_size > 1
+    )
+    assert manager.takes_host_batches is host_batches
 
 
 @pytest.mark.parametrize("image_limit", [1, 0], ids=["image", "no_image"])

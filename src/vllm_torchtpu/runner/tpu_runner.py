@@ -197,6 +197,7 @@ from vllm_torchtpu.runner import (
     token_id_logprobs,
     token_lookback,
     trace_replay,
+    verify_prefill_stage,
 )
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
@@ -206,6 +207,7 @@ from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.mm_encoder_manager import (
     MMEncoderManager,
     SupportsAudioEncoderWarmup,
+    host_encoder_batches,
     maybe_create_mm_encoder_manager,
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
@@ -832,6 +834,25 @@ def _dflash_proposer_cls(
             "--speculative-config."
         )
     return DFlashProposer
+
+
+def _chunk_mm_inputs(
+    mm_embeds: Any,
+    is_mm_embed: torch.Tensor,
+    mm_cumsum: np.ndarray,
+    tok_start: int,
+    tok_end: int,
+) -> tuple[list, torch.Tensor] | None:
+    """A chunk's multimodal embeddings and mask, for its scheduled tokens
+    [tok_start, tok_end), sliced by a host-side cumsum: no device sync.
+
+    None for a chunk without embeddings (every decode step), which embeds its
+    ids directly: an all-False mask changes no value but costs an upload.
+    """
+    mm_start, mm_end = int(mm_cumsum[tok_start]), int(mm_cumsum[tok_end])
+    if mm_start == mm_end:
+        return None
+    return [mm_embeds[mm_start:mm_end]], is_mm_embed[tok_start:tok_end]
 
 
 # Recompilation-avoidance contract:
@@ -1692,9 +1713,17 @@ class TPUModelRunner(GPUModelRunner):
         # (_reorder_batch_for_rpa, _build_attention_metadata). The length
         # comes from the one helper the DSv4 attention and indexer ops use
         # too, since only ops that implement the static query-length pass may
-        # see rows in that segment; see static_verify_q_len for why.
+        # see rows in that segment; see static_verify_q_len for why. Head_dim
+        # 64 models get it from their kernels' PREFILL stage instead
+        # (verify_prefill_stage).
         self._static_verify_q_len: int | None = static_verify_q_len(self.vllm_config)
         self._num_static_verify_reqs = 0
+        # Set by verify_prefill_stage.route: True while _static_verify_q_len
+        # comes from the hd64 kernels' PREFILL stage rather than from the
+        # model's ops; refused once a kernel lacked that stage, so forced
+        # kernel rebuilds do not build it again only to drop it.
+        self._static_verify_from_stage = False
+        self._verify_prefill_stage_refused = False
         # Drafting and verification happen where sampling happens, on the
         # last pipeline stage; the other stages keep the config for the KV
         # cache spec and the scheduler, and nothing else.
@@ -4466,8 +4495,36 @@ class TPUModelRunner(GPUModelRunner):
             List of multimodal embedding tensors for inputs processed by the
             encoder.
         """
-        with chunked_video_encoding(self.model, self.model_config):
+        with (
+            chunked_video_encoding(self.model, self.model_config),
+            host_encoder_batches(self),
+        ):
             return super()._execute_mm_encoder(scheduler_output)
+
+    def _encoder_outside_budget_graphs(self) -> str | None:
+        """Why this config encodes outside the encoder's budget graphs, or
+        None."""
+        if self._dp_lockstep_enabled():
+            return "DP-coordinated encoding"
+        if (
+            self.is_multimodal_pruning_enabled
+            or self.requires_sequential_video_encoding
+        ):
+            return "the model prunes or encodes videos one by one"
+        if self.lora_config is not None:
+            return "multimodal LoRA"
+        if self.mm_budget is None:
+            return "no encoder cache budget"
+        return None
+
+    def _maybe_enable_host_batches(self, manager: MMEncoderManager) -> None:
+        """Hand the encoder its batches on the host (see `host_encoder_batches`)
+        unless this config encodes outside the budget graphs."""
+        reason = self._encoder_outside_budget_graphs() or manager.enable_host_batches()
+        if reason is None:
+            logger.info("Multimodal encoder takes host batches: pixels in chunks.")
+        else:
+            logger.info("Multimodal encoder uploads pixels per batch: %s.", reason)
 
     def _get_model_inputs(
         self,
@@ -4876,7 +4933,10 @@ class TPUModelRunner(GPUModelRunner):
                     synchronize_tensors()
                 self._execute_mm_encoder(scheduler_output)
                 if has_encoder_inputs:
-                    synchronize_tensors()
+                    # Enqueue the encoder as programs of its own, then prepare
+                    # the LM inputs while it runs rather than with the device
+                    # idle.
+                    synchronize_tensors(wait=False)
 
         step_token_store = (
             self.model_adapter.begin_step() if self.model_adapter is not None else None
@@ -5035,27 +5095,18 @@ class TPUModelRunner(GPUModelRunner):
                 )
             draft_input_ids_src = input_ids
 
-            # Slice the per-chunk multimodal mask/embeddings (the chunk
-            # covers requests [start_index, end_index) in req order). Offsets
-            # come from the host-side cumsum, so no per-chunk device sync.
+            # The chunk covers requests [start_index, end_index) in req order.
             chunk_mm_inputs = None
-            if is_mm_embed_full is not None:
-                assert mm_tok_cumsum is not None
-                tok_start = int(mm_tok_cumsum[start_index])
-                tok_end = int(mm_tok_cumsum[end_index])
-                is_mm_chunk = is_mm_embed_full[tok_start:tok_end]
-                if mm_cumsum_np is not None:
-                    assert mm_embeds_flat is not None
-                    mm_start = int(mm_cumsum_np[tok_start])
-                    mm_cnt = int(mm_cumsum_np[tok_end]) - mm_start
-                    chunk_embeds = (
-                        [mm_embeds_flat[mm_start : mm_start + mm_cnt]]
-                        if mm_cnt > 0
-                        else []
-                    )
-                else:
-                    chunk_embeds = []
-                chunk_mm_inputs = (chunk_embeds, is_mm_chunk)
+            if mm_cumsum_np is not None:
+                assert is_mm_embed_full is not None and mm_tok_cumsum is not None
+                assert mm_embeds_flat is not None
+                chunk_mm_inputs = _chunk_mm_inputs(
+                    mm_embeds_flat,
+                    is_mm_embed_full,
+                    mm_cumsum_np,
+                    int(mm_tok_cumsum[start_index]),
+                    int(mm_tok_cumsum[end_index]),
+                )
 
             self._record_input_staging_fence()
             if self._pp_is_first:
@@ -7315,6 +7366,11 @@ class TPUModelRunner(GPUModelRunner):
         )
 
         layers = get_layers_from_vllm_config(self.vllm_config, AttentionLayerBase)
+        verify_len = verify_prefill_stage.stage_len(self, layers)
+        # A rebuild drops the stage an earlier build enabled if it no longer
+        # qualifies (the megakernel is created after the first build).
+        restage = verify_len is not None or self._static_verify_from_stage
+        built: list[verify_prefill_stage.BuiltLayer] = []
         initialized_count = 0
         decode_query_sizes = []
         layer_widths = []
@@ -7380,7 +7436,10 @@ class TPUModelRunner(GPUModelRunner):
                             name,
                             _DRAFT_KV_BLOCK_CAP,
                         )
+                    if restage and not is_draft:
+                        impl.chunk_prefill_size = verify_len
                     impl.initialize_kernel(cast(AttentionLayer, attn_layer))
+                    built.append((is_draft, attn_layer, impl))
                     layer_widths.append(
                         (
                             "draft" if is_draft else "target",
@@ -7435,6 +7494,11 @@ class TPUModelRunner(GPUModelRunner):
             if draft_model is not None:
                 _prebuild_module_ops(draft_model)
         self.reorder_batch_threshold = min(decode_query_sizes, default=1)
+        if restage:
+            with set_vllm_model_wrapper_context(
+                mesh=self.mesh, vllm_config=self.vllm_config
+            ):
+                verify_prefill_stage.route(self, verify_len, built)
         # State it, don't infer it: a target-only [4] and an undetected-draft
         # [4] print identically, so the draft count is the only way to tell
         # whether any draft layer was detected.
@@ -9100,6 +9164,10 @@ class TPUModelRunner(GPUModelRunner):
                     else self.scheduler_config.max_num_encoder_input_tokens
                 )
                 if self.encoder_cudagraph_manager is not None:
+                    self.encoder_cudagraph_manager.upload = lambda host: (
+                        stage_h2d_upload(self, host)
+                    )
+                    self._maybe_enable_host_batches(self.encoder_cudagraph_manager)
                     with self._precompile_timed("multimodal vision encoder"):
                         self.encoder_cudagraph_manager.precompile_vision_encoder(
                             max_step_tokens=max_step_tokens

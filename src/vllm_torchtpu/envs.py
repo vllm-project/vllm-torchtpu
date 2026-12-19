@@ -1044,9 +1044,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_STREAMIDX_CHUNK_TOKENS"
     ),
     # Score full speculative verify windows (1 + K tokens) in the attention
-    # kernels' static query-length pass instead of the mixed pass. Only takes
-    # effect for models whose ops implement that pass (DeepSeek-V4); 0 keeps
-    # every verify window on the mixed pass.
+    # kernels' static query-length pass instead of the mixed pass. Takes effect
+    # for models whose ops implement that pass (DeepSeek-V4) and for head_dim
+    # 64 models whose every attention kernel has a PREFILL stage of 1 + K
+    # queries (runner/verify_prefill_stage.py); 0 keeps every verify window on
+    # the mixed pass.
     "TPU_SPEC_STATIC_VERIFY": env_bool("TPU_SPEC_STATIC_VERIFY", default=True),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
