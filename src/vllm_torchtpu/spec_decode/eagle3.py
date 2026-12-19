@@ -1515,9 +1515,7 @@ class Eagle3Proposer:
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
         if return_device:
-            if pp_last_async_drafter.enabled() and getattr(
-                runner, "_pp_last_async_output", False
-            ):
+            if pp_last_async_drafter.enabled() and runner._pp_last_async_output:
                 # Under VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, the
                 # prefill-only producer's device drafts only root the copy-gate
                 # fence; nothing reads them. Keep them at the bucketed [p, K]

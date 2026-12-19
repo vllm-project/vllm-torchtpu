@@ -118,6 +118,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _is_async_drafter=method == "mtp",
         _mtp_prefill_only=False,
         _fence_spec_kv_under_token_copy=fence,
+        _copygate_registers_ahead=False,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
         _routed_experts=None,

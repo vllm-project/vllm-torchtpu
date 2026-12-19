@@ -9226,7 +9226,9 @@ class TPUModelRunner(GPUModelRunner):
             scheduler_output.num_scheduled_tokens = {rid: P}
             scheduler_output.total_num_scheduled_tokens = P
             self.execute_model(scheduler_output)
-            self.sample_tokens(None)
+            out = self.sample_tokens(None)
+            if isinstance(out, AsyncTPUModelRunnerOutput):
+                out.get_output()
             self.take_draft_token_ids()
         except Exception:
             attempt_succeeded = False

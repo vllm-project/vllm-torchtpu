@@ -439,6 +439,7 @@ def _make_sample_runner(
         _mtp_prefill_only=False,
         _tp_rank0_mask=None,
         _fence_spec_kv_under_token_copy=False,
+        _copygate_registers_ahead=False,
         _is_dspark_pd_producer=False,
         is_pooling_model=False,
         max_num_reqs=max_num_reqs,
