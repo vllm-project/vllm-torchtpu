@@ -246,3 +246,64 @@ def test_rpa_configs_rejects_unaligned_bkv_sz_both_layouts(kv_layout):
                 jnp.arange(5, dtype=jnp.int32),
                 jnp.array([4, 4, 4], dtype=jnp.int32),
             )
+
+
+@pytest.mark.parametrize(
+    "generation,chip_version,fp8_ops,bf16_ops",
+    [
+        (6, "v6e", 0, 1),
+        (8, "v8t", 6, 1),
+    ],
+)
+def test_calculate_block_sizes_fp8_mode_clamps_flops_ratio(
+    generation, chip_version, fp8_ops, bf16_ops
+):
+    """fp8_mode='prefill' scales prefill compute tiles on FP8 chips and never
+    zeroes the threshold on chips without native FP8 MXU (fp8_ops=0)."""
+    model_cfg = configs.ModelConfigs(
+        num_q_heads=8,
+        num_kv_heads=1,
+        head_dim=256,
+        mask_value=-1e9,
+    )
+    serve_cfg_off = configs.ServingConfigs(
+        num_seqs=8,
+        page_size=128,
+        total_q_tokens=2048,
+        num_page_indices=512,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        fp8_mode="off",
+    )
+    serve_cfg_fp8 = dataclasses.replace(serve_cfg_off, fp8_mode="prefill")
+    serve_cfg_fp8_q = dataclasses.replace(serve_cfg_off, dtype_q=jnp.float8_e4m3fn)
+    vmem_limit = 64 * 1024 * 1024
+    mock_info = _create_mock_tpu_info(
+        generation,
+        chip_version=chip_version,
+        mxu_column_size=128,
+        fp8_ops_per_second=fp8_ops,
+        bf16_ops_per_second=bf16_ops,
+    )
+    with patch("jax.experimental.pallas.tpu.get_tpu_info", return_value=mock_info):
+        dec_off, pre_off = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg_off, vmem_limit
+        )
+        dec_fp8, pre_fp8 = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg_fp8, vmem_limit
+        )
+        _, pre_fp8_q = wrapper.calculate_block_sizes(
+            model_cfg, serve_cfg_fp8_q, vmem_limit
+        )
+    assert dec_fp8 == dec_off
+    assert pre_fp8.bq_sz == pre_off.bq_sz
+    assert pre_fp8.bq_c_sz >= pre_off.bq_c_sz >= 1
+    assert pre_fp8_q.bq_sz >= pre_off.bq_sz
+    assert pre_fp8_q.bq_c_sz >= 1
+    if fp8_ops == 0:
+        assert pre_fp8 == pre_off
+    elif fp8_ops // bf16_ops > 3:
+        # High FP8/BF16 ratio chips must keep compute-tile splitting active
+        # (bq_c_sz < bq_sz) rather than collapsing QK/PV pipelining.
+        assert pre_fp8.bq_c_sz < pre_fp8.bq_sz
