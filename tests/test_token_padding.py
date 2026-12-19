@@ -589,7 +589,7 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
     # DP=2, TP=2, 2 tokens per TP rank -> 4 tokens per DP step -> 8 gathered rows.
     # DP0 valid=3 -> [F, F, F, T]; DP1 valid=2 -> [F, F, T, T].
     dp0_state = token_padding.TokenPaddingState.create(
-        4, "cpu", sequence_parallel_rank=0, sequence_parallel_size=2
+        8, "cpu", sequence_parallel_rank=0, sequence_parallel_size=2
     )
     dp0_state.update(3, 4)
     token_padding.set_padding_state(dp0_state)
@@ -599,6 +599,7 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
 
         @staticmethod
         def all_gather(t, dim=0):
+            assert t.dtype == torch.int8
             dp1_step = torch.tensor([0, 0, 1, 1], dtype=t.dtype)
             return torch.cat([t, dp1_step], dim=dim)
 
