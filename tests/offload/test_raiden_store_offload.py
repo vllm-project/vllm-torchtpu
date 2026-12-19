@@ -5662,15 +5662,12 @@ class TestExternalPrefixProbe(unittest.TestCase):
         return sched
 
     @staticmethod
-    def _group(
-        group_idx=0, sliding=None, eagle=False, tokens_per_chunk=128, hashes_per_chunk=1
-    ):
+    def _group(group_idx=0, sliding=None, tokens_per_chunk=128, hashes_per_chunk=1):
         return SimpleNamespace(
             group_idx=group_idx,
             tokens_per_chunk=tokens_per_chunk,
             hashes_per_chunk=hashes_per_chunk,
             sliding_window_size_in_chunks=sliding,
-            is_eagle_group=eagle,
         )
 
     @staticmethod
@@ -5711,8 +5708,8 @@ class TestExternalPrefixProbe(unittest.TestCase):
             windowed = self._scheduler([self._group(), self._group(1, sliding=window)])
             self.assertEqual(windowed.peek_external_prefix_tokens(req, 0), 0)
             self.assertEqual([c for c in self.store.calls if c.name == "lookup"], [])
-        eagle_only = self._scheduler([self._group(eagle=True)])
-        self.assertEqual(eagle_only.peek_external_prefix_tokens(req, 0), 0)
+        empty = self._scheduler([])
+        self.assertEqual(empty.peek_external_prefix_tokens(req, 0), 0)
         skip = self._request(num_tokens=1000, num_hashes=4, skip=True)
         full = self._scheduler([self._group()])
         self.assertEqual(full.peek_external_prefix_tokens(skip, 0), 0)
