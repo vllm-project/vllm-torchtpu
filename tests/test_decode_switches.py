@@ -312,7 +312,7 @@ def test_the_table_paths_follow_their_parent_variables(monkeypatch, env, paths):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert ds.get().paths == paths
+    assert ds.get().paths - GDN_PATHS == paths
 
 
 def test_the_off_list_leaves_draft_one_query_off(monkeypatch):
@@ -328,3 +328,21 @@ def test_an_invalid_verify_block_refuses_when_the_switches_resolve(monkeypatch, 
     monkeypatch.setenv("TPU_BATCHED_RPA_VERIFY_BLOCK", value)
     with pytest.raises(ValueError, match="TPU_BATCHED_RPA_VERIFY_BLOCK"):
         ds.get()
+
+
+GDN_PATHS = {
+    "gdn_window_tile",
+    "gdn_packed",
+    "gdn_single_launch",
+    "gdn_paired_heads",
+}
+
+
+def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
+    only_fast = {name: name == ds.FAST_PATHS for name in ds.PARENTS}
+    on = ds.resolve(only_fast, "", ds.PATHS).paths
+    assert on >= GDN_PATHS
+    off = {name: False for name in ds.PARENTS}
+    assert not GDN_PATHS & ds.resolve(off, "", ds.PATHS).paths
+    for path in GDN_PATHS:
+        assert ds.resolve(only_fast, path, ds.PATHS).paths == on - {path}

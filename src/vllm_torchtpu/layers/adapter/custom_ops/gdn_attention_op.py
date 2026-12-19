@@ -32,7 +32,7 @@ from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
 from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
 from vllm.v1.kv_cache_interface import KVCacheSpec, MambaSpec
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import decode_switches, envs
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     kernel_view,
@@ -43,12 +43,16 @@ from vllm_torchtpu.distributed.pcp import (
     get_pcp_rank,
     get_pcp_world_size,
 )
-from vllm_torchtpu.gdn_pool_layout import prefill_checkpoint_enabled
+from vllm_torchtpu.gdn_pool_layout import (
+    gdn_two_slot_ckpts,
+    prefill_checkpoint_enabled,
+)
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import projection_scale
 from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.kernels.gdn.v3 import config as gdn_v3_config
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -129,6 +133,7 @@ def gdn_attention_core_tpu(
     d_v: int,
     kernel_size: int,
     num_spec_tokens: int = 0,
+    window_tile: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     # Speculative decoding: vLLM's MambaSpec widens the conv state by
     # `num_spec` columns per slot. The extra columns are unused on TPU
@@ -164,6 +169,7 @@ def gdn_attention_core_tpu(
         kernel_size=kernel_size,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        window_tile=window_tile,
     )
     if state_len > kernel_size - 1:
         # Write the kernel result into the first kernel_size - 1 columns of the
@@ -204,6 +210,11 @@ def gdn_attention_pooled_core_tpu(
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
+    window_tile: bool = False,
+    packed_tokens: bool = False,
+    single_launch: bool = False,
+    paired_heads: bool = False,
+    two_slot_ckpts: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -231,6 +242,11 @@ def gdn_attention_pooled_core_tpu(
         recurrent_state_dtype=recurrent_state_dtype,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        window_tile=window_tile,
+        packed_tokens=packed_tokens,
+        single_launch=single_launch,
+        paired_heads=paired_heads,
+        two_slot_ckpts=two_slot_ckpts,
     )
 
 
@@ -501,6 +517,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         if spec is None:
             return None
         assert isinstance(spec, MambaSpec)
+        if gdn_two_slot_ckpts(spec.num_speculative_blocks):
+            self._check_two_slot_ckpts_fit()
+            # The window's start state and its last state; see
+            # GDNConfig.two_slot_ckpts.
+            spec = dataclasses.replace(spec, num_speculative_blocks=1)
         spec = _localize_gdn_mamba_spec_for_pcp(
             spec,
             _get_pcp_size(vllm_config),
@@ -520,6 +541,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 prefill_checkpoint_alignment=1,
             )
         return spec
+
+    def _check_two_slot_ckpts_fit(self) -> None:
+        """Refuse two-slot checkpoints for GDN heads the kernel cannot run
+        them with (`gdn_v3_config.two_slot_ckpts_fit`)."""
+        geometry = self.tp_head_geometry
+        n_kq, n_v = geometry.local_num_kq_heads, geometry.local_num_v_heads
+        d_k, d_v = self.head_k_dim, self.head_v_dim
+        if not gdn_v3_config.two_slot_ckpts_fit(n_kq, n_v, d_k, d_v):
+            raise ValueError(
+                "TPU_GDN_TWO_SLOT_CKPT=1 needs GDN heads of 128 elements, at "
+                "most 128 value heads per rank and a qkv width per rank that "
+                f"is a multiple of 1024; {self.prefix} has {n_kq} key and "
+                f"{n_v} value heads of {d_k} / {d_v} per rank (qkv width "
+                f"{2 * n_kq * d_k + n_v * d_v})."
+            )
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
@@ -660,6 +696,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             )
         else:
             op_name = f"pallas::gdn_attention_{self.prefix.replace('.', '_')}"
+            # Decode paths (decode_switches) are fixed for the process; the
+            # kernel variant they pick is baked into the op.
+            window_tile = decode_switches.get().path("gdn_window_tile")
             wrapped_fn = functools.partial(
                 gdn_attention_core_tpu,
                 mesh=vllm_context.mesh,
@@ -669,6 +708,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=self.head_v_dim,
                 kernel_size=self.conv_kernel_size,
                 num_spec_tokens=num_spec_tokens,
+                window_tile=window_tile,
             )
             gdn_jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3, 4))
 
@@ -732,6 +772,16 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # the request's state block; rejected drafts are rolled back by
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
         num_spec_tokens = self.num_spec
+        # Decode paths (decode_switches) are fixed for the process; the
+        # kernel variant they pick is baked into the op and its key.
+        switches = decode_switches.get()
+        window_tile = switches.path("gdn_window_tile")
+        packed_tokens = switches.path("gdn_packed")
+        single_launch = switches.path("gdn_single_launch")
+        paired_heads = switches.path("gdn_paired_heads")
+        # Two state blocks per request instead of one per window position;
+        # see get_kv_cache_spec and GDNConfig.two_slot_ckpts.
+        two_slot_ckpts = gdn_two_slot_ckpts(num_spec_tokens)
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -790,6 +840,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 pool_block_tokens=vllm_config.cache_config.block_size,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                window_tile=window_tile,
+                packed_tokens=packed_tokens,
+                single_launch=single_launch,
+                paired_heads=paired_heads,
+                two_slot_ckpts=two_slot_ckpts,
             )
             if not block_major:
                 return result
@@ -813,6 +868,11 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 kernel_size,
                 recurrent_state_dtype,
                 num_spec_tokens,
+                window_tile,
+                packed_tokens,
+                single_launch,
+                paired_heads,
+                two_slot_ckpts,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),

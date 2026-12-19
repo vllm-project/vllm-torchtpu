@@ -48,6 +48,36 @@ class Dtypes:
     conv_state: jnp.dtype
 
 
+def window_tile_fits(
+    dim_size: int, kq_head_dim: int, v_head_dim: int, num_lanes: int
+) -> bool:
+    """Whether window_tile can compute the GDN verify windows of a geometry:
+    heads one lane row wide, and qkv rows (`dim_size / num_lanes`) that fill
+    whole vector registers of 8 rows."""
+    return (
+        kq_head_dim == num_lanes
+        and v_head_dim == num_lanes
+        and dim_size % (8 * num_lanes) == 0
+    )
+
+
+def two_slot_ckpts_fit(
+    num_kq_heads: int,
+    num_v_heads: int,
+    kq_head_dim: int,
+    v_head_dim: int,
+    num_lanes: int = 128,
+) -> bool:
+    """Whether two-slot checkpoints (`GDNConfig.two_slot_ckpts`) support the
+    GDN heads of one core: window_tile computes their verify windows, and
+    each token's b and a fit one lane row each."""
+    dim_size = 2 * num_kq_heads * kq_head_dim + num_v_heads * v_head_dim
+    return (
+        window_tile_fits(dim_size, kq_head_dim, v_head_dim, num_lanes)
+        and num_v_heads <= num_lanes
+    )
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class GDNConfig:
@@ -86,6 +116,56 @@ class GDNConfig:
     num_lanes: int = 128
     # Column width of the target TPU matrix unit (MXU).
     mxu_column_size: int = 256
+    # GDN verify-window tiles run window_tile (`per_head_windows`): one
+    # window position and one value head at a time, with dense activations.
+    # False computes them in wrapper.inner_kernel like every other tile.
+    window_tile: bool = False
+    # The activations arrive as one [tokens, dim_size / num_lanes + 2,
+    # num_lanes] FP32 array: each token's qkv rows, then its b row and its a
+    # row (lanes padded with zeros), which window_tile reads directly. Only
+    # tiles that window_tile computes take it.
+    packed_tokens: bool = False
+    # Speculative decoding with two state blocks per sequence instead of
+    # `window_size`: block 0 of `ckpt_indices[s]` or block 1, picked by the
+    # low bit of the read offset, holds the verify window's start state, and
+    # the other receives the state after the window's last real token. The
+    # offset's remaining bits count the tokens of the previous window that
+    # were accepted but not yet folded into the start state; window_tile
+    # recomputes them (outputs and checkpoints skipped) before the window.
+    # The tokens of each window ride in the start block's conv region, past
+    # the conv state (`two_slot_conv_rows`). A window that completes a mamba
+    # block also leaves the state at that boundary in the block it completes
+    # (`ckpt_indices[s, 2:]`). See `window_tile` and
+    # `memory_ref.StateOutBufferedRef`.
+    two_slot_ckpts: bool = False
+    # window_tile multiplies [k; q] with two value heads of one key head at a
+    # time where `pair_v_heads` allows it: one [kq_head_dim, 2 * v_head_dim]
+    # MXU weight per dot instead of one [kq_head_dim, v_head_dim] weight per
+    # head. Its window loop then selects no whole states either
+    # (`window_tile`).
+    paired_heads: bool = False
+
+    @property
+    def two_slot_tiles(self) -> bool:
+        """Whether this tile writes back two-slot checkpoints."""
+        return self.two_slot_ckpts and self.mode == GDNMode.BATCHED
+
+    @property
+    def num_ckpt_tiles(self) -> int:
+        """State tiles per sequence in a tile's checkpoint window; two-slot
+        verify tiles hold the start state, the last state and the state at a
+        block boundary inside the window."""
+        if self.two_slot_tiles:
+            return 3
+        return self.window_size
+
+    @property
+    def two_slot_conv_rows(self) -> int:
+        """Lane rows of a two-slot conv tile: the conv state, then the conv
+        inputs of the window's first `window_size - 1` tokens, then their b
+        and a rows."""
+        rows = self.dim_size // self.num_lanes
+        return self.prev_kernel_size * rows + (self.window_size - 1) * (rows + 2)
 
     @property
     def pair_v_heads(self) -> bool:
@@ -213,6 +293,16 @@ class GDNConfig:
         # Windows of different sizes compile to different kernels; keep them
         # distinguishable in profiles.
         suffix = f"_w{self.window_size}" if self.window_size > 1 else ""
+        if self.per_head_windows:
+            suffix += "_wt"
+        if self.packed_tokens:
+            suffix += "_packed"
+        if self.two_slot_tiles:
+            suffix += "_2slot"
+        # "_pairs" names the switch: tiles that inner_kernel computes and key
+        # heads whose value heads do not pair keep one head per dot.
+        if self.paired_heads and self.per_head_windows:
+            suffix += "_pairs"
         if self.is_kda and self.gate_lower_bound is not None:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
@@ -259,6 +349,20 @@ class GDNConfig:
     DECODE_TILE_SIZES: ClassVar[tuple[int, ...]] = (16, 8, 4, 2, 1)
     MIXED_TILE_SIZES: ClassVar[tuple[int, ...]] = (128, 64, 32, 16, 8, 4, 2, 1)
 
+    @property
+    def per_head_windows(self) -> bool:
+        """Whether window_tile computes this tile: GDN verify windows with
+        `window_tile` set, whose geometry `window_tile_fits`."""
+        return (
+            self.window_tile
+            and self.mode == GDNMode.BATCHED
+            and self.window_size > 1
+            and not self.is_kda
+            and window_tile_fits(
+                self.dim_size, self.kq_head_dim, self.v_head_dim, self.num_lanes
+            )
+        )
+
     @classmethod
     def get_vmem_limit_bytes(
         cls,
@@ -302,7 +406,46 @@ class GDNConfig:
             carry_conv_scratch = pltpu.VMEM(conv_shape, jnp.float32)
             carry_recurrent_scratch = pltpu.VMEM(recurrent_shape, jnp.float32)
 
+        # window_tile: the state of each head as the window advances, each
+        # sequence's conv inputs (previous taps, then the window's tokens)
+        # and the conv weights and bias, dense.
+        window_scratches = None
+        if self.per_head_windows:
+            rows = self.dim_size // self.num_lanes
+            window_scratches = (
+                pltpu.VMEM(recurrent_shape, jnp.float32),
+                pltpu.VMEM(
+                    (
+                        self.seq_tile_size,
+                        self.chunk_size + self.prev_kernel_size,
+                        rows,
+                        self.num_lanes,
+                    ),
+                    jnp.float32,
+                ),
+                pltpu.VMEM((self.kernel_size + 1, rows, self.num_lanes), jnp.float32),
+            )
+            if self.two_slot_ckpts:
+                # The previous window's conv inputs after the start state's
+                # taps, and its b / a rows.
+                window_scratches += (
+                    pltpu.VMEM(
+                        (
+                            self.seq_tile_size,
+                            self.prev_kernel_size + self.window_size - 1,
+                            rows,
+                            self.num_lanes,
+                        ),
+                        jnp.float32,
+                    ),
+                    pltpu.VMEM(
+                        (self.seq_tile_size, self.window_size - 1, 2, self.num_lanes),
+                        jnp.float32,
+                    ),
+                )
+
         return dict(
             carry_conv_scratch_ref=carry_conv_scratch,
             carry_recurrent_scratch_ref=carry_recurrent_scratch,
+            window_scratch_refs=window_scratches,
         )

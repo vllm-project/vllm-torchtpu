@@ -332,7 +332,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # bodies and exchange settings this module builds with `jax_op`.
     "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py",
     # `exchange_keywords` and `arm_owner_combine` decide which exchange paths
-    # those ops are built with.
+    # those ops are built with, and `PATHS` which kernel variant a decode
+    # path's env setting traces (the GDN ops resolve it when they are built).
     "vllm_torchtpu/decode_switches.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.

@@ -139,6 +139,27 @@ PATHS: tuple[Path, ...] = (
         "batched RPA decode steps whose lanes all read a full KV block copy its "
         "pages with static offsets and sizes (HND layout)",
     ),
+    Path(
+        "gdn_window_tile",
+        FAST_PATHS,
+        "GDN verify windows run one position and one value head at a time",
+    ),
+    Path(
+        "gdn_packed",
+        FAST_PATHS,
+        "pooled GDN verify windows hand qkv, b and a to window_tile as one array",
+    ),
+    Path(
+        "gdn_single_launch",
+        FAST_PATHS,
+        "pooled GDN runs its batched and per-sequence segments in one kernel",
+    ),
+    Path(
+        "gdn_paired_heads",
+        FAST_PATHS,
+        "pooled GDN window_tile multiplies two value heads per MXU dot and "
+        "selects no whole states",
+    ),
 )
 
 

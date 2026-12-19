@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
@@ -29,6 +30,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     metadata,
     tiling,
     vmem_ldst,
+    window_tile,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -53,6 +55,7 @@ def inner_kernel(
     weights_ref: memory_ref.WeightRefs,
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
+    window_scratch_refs: tuple[jax.Ref, ...] | None = None,
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
@@ -79,6 +82,10 @@ def inner_kernel(
             convolution carry.
         carry_recurrent_scratch_ref: Optional VMEM scratch reference for inter-tile
             recurrent state carry.
+        window_scratch_refs: VMEM scratches of window_tile (head states, conv
+            inputs, conv weights) when it computes this tile
+            (`cfg.per_head_windows`). Only these tiles take packed
+            activations (`cfg.packed_tokens`).
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
             pass their global compute-tile index because their surrounding
@@ -87,6 +94,25 @@ def inner_kernel(
 
     if p_id is None:
         p_id = pl.program_id(0)
+
+    if window_scratch_refs is not None:
+        window_tile.run(
+            qkv_slot_ref,
+            b_slot_ref,
+            a_slot_ref,
+            conv_state_in_slot_ref,
+            recurrent_in_slot_ref,
+            out_slot_ref,
+            conv_state_out_slot_ref,
+            recurrent_out_slot_ref,
+            metadata_ref,
+            weights_ref,
+            *window_scratch_refs,
+            cfg=cfg,
+            p_id=p_id,
+        )
+        return
+    assert not cfg.packed_tokens, "packed activations reach only window_tile"
 
     # Prepare states.
     real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
@@ -219,6 +245,12 @@ def inner_kernel(
         carry_recurrent_scratch_ref[...] = new_recurrent_state[:, -1]
 
 
+def _packed_body(tokens_slot_ref: jax.Ref, *refs, cfg: config.GDNConfig):
+    """inner_kernel of a tile whose qkv, b and a rows arrive as one packed
+    tile (`cfg.packed_tokens`)."""
+    inner_kernel(tokens_slot_ref, None, None, *refs, cfg=cfg)
+
+
 def outer_kernel(
     # Inputs.
     metadata_ref: memory_ref.MetadataRef,
@@ -234,6 +266,7 @@ def outer_kernel(
     # Scratches.
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    window_scratch_refs: tuple[jax.Array, ...] | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -277,7 +310,16 @@ def outer_kernel(
         weights_ref,
         carry_conv_scratch_ref,
         carry_recurrent_scratch_ref,
+        window_scratch_refs,
     )
+    if cfg.packed_tokens:
+        # b and a ride in the packed qkv tile.
+        act_allocs, act_refs = (qkv_alloc,), (qkv_ref,)
+        body = functools.partial(_packed_body, cfg=cfg)
+    else:
+        assert b_alloc is not None and a_alloc is not None
+        act_allocs = (qkv_alloc, b_alloc, a_alloc)
+        act_refs = (qkv_ref, b_ref, a_ref)
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
     state_out_args = (conv_state_out_ref, recurrent_state_out_ref)
@@ -286,9 +328,7 @@ def outer_kernel(
         body=body,
         grid=(num_tiles,),
         in_specs=(
-            qkv_alloc.spec,
-            b_alloc.spec,
-            a_alloc.spec,
+            *(alloc.spec for alloc in act_allocs),
             *(alloc.spec for alloc in state_allocs),
         ),
         out_specs=tuple(alloc.spec for alloc in out_allocs),
@@ -296,18 +336,14 @@ def outer_kernel(
 
     @pl.with_scoped(
         allocations=(
-            qkv_alloc,
-            b_alloc,
-            a_alloc,
+            *act_allocs,
             *state_allocs,
             *out_allocs,
         ),
     )
     def _run(allocations):
         pipeline_func(
-            qkv_ref,
-            b_ref,
-            a_ref,
+            *act_refs,
             conv_state_ref,
             recurrent_state_ref,
             out_ref,
@@ -317,6 +353,52 @@ def outer_kernel(
         )
 
     _run()
+
+
+# Token rows (the padded count the program is compiled for) up to which
+# `single_launch` applies: decode and verify programs, which it saves their
+# empty per-sequence launch. Prefill programs keep two calls: there the
+# single launch next to a SparseCore-offloaded all-gather (one above the
+# offload size threshold, which decode programs do not carry) has halted
+# the step, while two calls ran clean.
+_SINGLE_LAUNCH_MAX_ROWS = 256
+
+# One segment's qkv, b and a operands.
+_ActRefs = tuple[jax.Array, jax.Array, jax.Array]
+
+
+def _both_segments_kernel(
+    metadata_refs: tuple[memory_ref.MetadataRef, memory_ref.MetadataRef],
+    act_refs: tuple[_ActRefs, _ActRefs],
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    in_act_ref: jax.Array | None,
+    weights_ref: memory_ref.WeightRefs,
+    out_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    *,
+    cfgs: tuple[config.GDNConfig, config.GDNConfig],
+):
+    """outer_kernel of the batched segment, then of the per-sequence one, each
+    on its own (qkv, b, a) activations, on the same output and states."""
+    for metadata_ref, acts, cfg in zip(metadata_refs, act_refs, cfgs, strict=True):
+
+        def segment(metadata_ref=metadata_ref, acts=acts, cfg=cfg, **scratch_refs):
+            qkv_ref, b_ref, a_ref = acts
+            outer_kernel(
+                metadata_ref,
+                qkv_ref,
+                b_ref,
+                a_ref,
+                states_ref,
+                in_act_ref,
+                weights_ref,
+                out_ref,
+                states_out_ref,
+                **scratch_refs,
+                cfg=cfg,
+            )
+
+        pl.run_scoped(segment, **cfg.get_scratch_shape_dict())
 
 
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
@@ -339,6 +421,11 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "beta_scale",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "window_tile",
+    "packed_tokens",
+    "single_launch",
+    "two_slot_ckpts",
+    "paired_heads",
 )
 
 
@@ -360,7 +447,7 @@ def fused_conv1d_gdn(
     distribution: jax.Array,  # [3]
     seq_lens: jax.Array,  # [num_seqs]
     read_offsets: jax.Array | None = None,  # [num_seqs]
-    ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1]
+    ckpt_indices: jax.Array | None = None,  # [num_seqs, num_spec_tokens + 1 or 4]
     prefill_ckpt_offsets: jax.Array | None = None,  # [num_seqs]
     prefill_ckpt_indices: jax.Array | None = None,  # [num_seqs]
     *,
@@ -384,6 +471,11 @@ def fused_conv1d_gdn(
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
+    window_tile: bool = False,
+    packed_tokens: bool = False,
+    single_launch: bool = False,
+    two_slot_ckpts: bool = False,
+    paired_heads: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -423,7 +515,8 @@ def fused_conv1d_gdn(
             sequences read their initial state from
             `state_indices[s] + read_offsets[s]` and write one checkpoint
             per window position to `state_indices[s] + t`. Required when
-            `num_spec_tokens > 0`.
+            `num_spec_tokens > 0`. With `two_slot_ckpts` it holds read codes
+            instead.
         prefill_ckpt_offsets: Optional [num_seqs] int32. Query token offset
             of each sequence's internal prefill checkpoint (0 for none). When
             0 < offset < query_len and prefill_ckpt_indices is non-negative,
@@ -463,6 +556,30 @@ def fused_conv1d_gdn(
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
+        window_tile: Compute the verify windows with window_tile, one window
+            position and one value head at a time, where the geometry fits
+            (`GDNConfig.per_head_windows`); outputs and state bytes are those
+            of inner_kernel.
+        packed_tokens: Hand qkv, b and a to the batched segment as one [tokens,
+            dim / 128 + 2, 128] array (`GDNConfig.packed_tokens`) where
+            window_tile computes its verify windows, instead of one [tokens,
+            1, width] array each; the per-sequence segment keeps those.
+        single_launch: Run the batched and the per-sequence segments in one
+            kernel instead of two, so a decode or verify step does not launch
+            an empty per-sequence kernel. Programs of more than
+            `_SINGLE_LAUNCH_MAX_ROWS` (256) token rows keep two launches.
+        two_slot_ckpts: Speculative decoding on the unified pool with two
+            state blocks per sequence instead of one per window position;
+            `ckpt_indices` is [num_seqs, 4]: the two blocks, then the block a
+            mamba block boundary inside the window completes and the window
+            position whose state it needs (memory_ref.two_slot_boundary).
+            `read_offsets` packs the start block and the number of tokens to
+            recompute (`GDNConfig.two_slot_ckpts`). window_tile computes these
+            verify windows whatever `window_tile` says.
+        paired_heads: Where window_tile computes the verify windows, multiply
+            [k; q] with two value heads of one key head per MXU dot, and
+            select no whole states in its window loop
+            (`GDNConfig.paired_heads`).
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -546,11 +663,18 @@ def fused_conv1d_gdn(
     if read_offsets is None:
         read_offsets = jnp.zeros_like(state_indices)
     assert read_offsets.shape == (num_seqs,)
+    if two_slot_ckpts:
+        assert is_shared and num_spec_tokens > 0 and ckpt_indices is not None, (
+            "two-slot checkpoints need the unified pool, drafts and ckpt_indices"
+        )
     if ckpt_indices is not None:
         # One source block per checkpoint (vLLM's ssm_state_indices scheme):
         # checkpoint t of sequence s lives at block ckpt_indices[s, t], so
-        # the pool block only ever has to hold a single state.
-        assert ckpt_indices.shape == (num_seqs, num_spec_tokens + 1)
+        # the pool block only ever has to hold a single state. Two-slot rows
+        # are the pair, then a block boundary's block and window position
+        # (memory_ref.MetadataRef.s_idx_to_ckpt_indices).
+        num_ckpts = 4 if two_slot_ckpts else num_spec_tokens + 1
+        assert ckpt_indices.shape == (num_seqs, num_ckpts)
     else:
         # Iniitalize the ckpt_indices to default value.
         spec_offset = jnp.arange(num_spec_tokens + 1).reshape(1, -1)
@@ -681,10 +805,6 @@ def fused_conv1d_gdn(
     b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
     a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))
 
-    qkv = qkv.reshape(padded_batch_size, 1, -1)
-    b = b.reshape(padded_batch_size, 1, -1)
-    a = a.reshape(padded_batch_size, 1, -1)
-
     # TODO: Ensure no reshape is needed and convert to assertion.
     conv_state_shape = None
     recurrent_state_shape = None
@@ -714,11 +834,7 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
-    def call_kernel(
-        in_states: jax.Array | tuple[jax.Array, jax.Array],
-        in_act: jax.Array | None,
-        mode: config.GDNMode,
-    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    def make_cfg(mode: config.GDNMode, packed: bool = False) -> config.GDNConfig:
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
@@ -751,12 +867,71 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
+            # Only window_tile recomputes a two-slot window's pending tokens.
+            window_tile=window_tile or two_slot_ckpts,
+            packed_tokens=packed,
+            two_slot_ckpts=two_slot_ckpts,
+            paired_heads=paired_heads,
         )
+        if window_tile and window_size > 1 and not cfg.per_head_windows:
+            logger.info_once(
+                "window_tile is on, but %s verify windows of n_kq=%d n_v=%d "
+                "d_k=%d d_v=%d run inner_kernel: window_tile takes GDN heads of "
+                "%d lanes whose qkv rows fill whole vector registers.",
+                attention_mode.value.upper(),
+                n_kq,
+                n_v,
+                d_k,
+                d_v,
+                num_lanes,
+            )
+        return cfg
 
-        # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
-        # but will be CSEed by compiler.
-        if mode != config.GDNMode.PER_SEQ:
-            metadata_obj = metadata.compute_batched_seq_metadata(
+    if two_slot_ckpts:
+        # Admission refuses other geometries (`config.two_slot_ckpts_fit`),
+        # and the pool keeps room for the window's tokens past the conv state
+        # (gdn_pool_layout.pooled_gdn_two_slot_conv_bytes).
+        two_slot_cfg = make_cfg(config.GDNMode.BATCHED)
+        assert two_slot_cfg.per_head_windows and aligned_num_v_heads == num_lanes, (
+            "two-slot checkpoints need window_tile support for this geometry"
+        )
+        assert not isinstance(states, tuple)
+        block_rows = math.prod(states.shape[1:]) * states.dtype.itemsize
+        block_rows //= 4 * num_lanes
+        needed_rows = two_slot_cfg.conv_hbm_offset + two_slot_cfg.two_slot_conv_rows
+        if needed_rows > block_rows:
+            raise ValueError(
+                "Two-slot checkpoints keep each verify window's tokens after the "
+                f"conv state: {needed_rows} lane rows per state block, the pool "
+                f"block has {block_rows}."
+            )
+
+    # Packed activations only where window_tile computes the verify windows.
+    packed = (
+        packed_tokens
+        and aligned_num_v_heads == num_lanes
+        and make_cfg(config.GDNMode.BATCHED).per_head_windows
+    )
+    # Each segment's (qkv, b, a) operands: [tokens, 1, width] arrays, or for
+    # packed batched tiles the packed array in all three places.
+    acts: _ActRefs = (
+        qkv.reshape(padded_batch_size, 1, -1),
+        b.reshape(padded_batch_size, 1, -1),
+        a.reshape(padded_batch_size, 1, -1),
+    )
+    batched_acts = acts
+    if packed:
+        tokens = jnp.concat([qkv, b, a], axis=1).reshape(
+            padded_batch_size, -1, num_lanes
+        )
+        batched_acts = (tokens, tokens, tokens)
+
+    def segment_acts(mode: config.GDNMode) -> _ActRefs:
+        return acts if mode == config.GDNMode.PER_SEQ else batched_acts
+
+    def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
+        if cfg.mode != config.GDNMode.PER_SEQ:
+            return metadata.compute_batched_seq_metadata(
                 cfg=cfg,
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
@@ -765,19 +940,76 @@ def fused_conv1d_gdn(
                 end_seq=distribution[0],
                 ckpt_indices=ckpt_indices,
             )
-        else:
-            metadata_obj = metadata.compute_per_seq_metadata(
-                cfg=cfg,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                state_indices=state_indices,
-                read_offsets=read_offsets,
-                start_seq=distribution[0],
-                end_seq=distribution[-1],
-                ckpt_indices=ckpt_indices,
-                prefill_ckpt_offsets=prefill_ckpt_offsets,
-                prefill_ckpt_indices=prefill_ckpt_indices,
-            )
+        return metadata.compute_per_seq_metadata(
+            cfg=cfg,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            read_offsets=read_offsets,
+            start_seq=distribution[0],
+            end_seq=distribution[-1],
+            ckpt_indices=ckpt_indices,
+            prefill_ckpt_offsets=prefill_ckpt_offsets,
+            prefill_ckpt_indices=prefill_ckpt_indices,
+        )
+
+    def call_both(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        # The batched and per-sequence segments in one kernel, one after the
+        # other, each with the configuration, metadata and scratch of its own
+        # call; the per-sequence segment writes into the batched segment's
+        # output as its own call does through the aliased `in_act`.
+        cfgs = (
+            make_cfg(config.GDNMode.BATCHED, packed),
+            make_cfg(config.GDNMode.PER_SEQ),
+        )
+        metas = tuple(make_metadata(cfg) for cfg in cfgs)
+        act_pair = tuple(segment_acts(cfg.mode) for cfg in cfgs)
+        state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
+        state_pos = sum(len(meta) for meta in metas) + 6
+        num_states = len(jax.tree.leaves(in_states))
+        aliases = {state_pos + i: 1 + i for i in range(num_states)}
+        out_shape = cfgs[0].get_out_shape()
+        in_act, in_out_spec = None, None
+        if zero_initialize_out:
+            in_act = out_shape = jnp.zeros_like(out_shape)
+            in_out_spec = hbm_spec
+            aliases[state_pos + num_states] = 0
+        return pl.pallas_call(
+            functools.partial(_both_segments_kernel, cfgs=cfgs),
+            out_shape=(out_shape, in_states),
+            in_specs=(
+                jax.tree.map(lambda _: smem_spec, metas),
+                jax.tree.map(lambda _: hbm_spec, act_pair),
+                state_spec,
+                in_out_spec,
+                weights_spec,
+            ),
+            out_specs=(hbm_spec, state_spec),
+            input_output_aliases=aliases,
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True,
+                vmem_limit_bytes=max(
+                    config.GDNConfig.get_vmem_limit_bytes(cfg.window_size)
+                    for cfg in cfgs
+                ),
+            ),
+            name=f"{cfgs[0].get_kernel_name()}_and_per_seq",
+            metadata=cfgs[0].get_metadata(),
+        )(metas, act_pair, in_states, in_act, weights)
+
+    def call_kernel(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+        in_act: jax.Array | None,
+        mode: config.GDNMode,
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        cfg = make_cfg(mode, packed and mode == config.GDNMode.BATCHED)
+        qkv, b, a = segment_acts(mode)
+
+        # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
+        # but will be CSEed by compiler.
+        metadata_obj = make_metadata(cfg)
 
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
@@ -801,7 +1033,7 @@ def fused_conv1d_gdn(
             in_out_spec = hbm_spec
             input_output_aliases[act_pos] = 0
 
-        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
+        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(cfg.window_size)
 
         return pl.pallas_call(
             functools.partial(outer_kernel, cfg=cfg),
@@ -840,10 +1072,19 @@ def fused_conv1d_gdn(
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     out_act, out_states = None, states
-    if not prefill_only:
-        out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
-    if not batched_only:
-        out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
+    if (
+        single_launch
+        and not (prefill_only or batched_only)
+        and batch_size <= _SINGLE_LAUNCH_MAX_ROWS
+    ):
+        out_act, out_states = call_both(states)
+    else:
+        if not prefill_only:
+            out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
+        if not batched_only:
+            out_act, out_states = call_kernel(
+                out_states, out_act, config.GDNMode.PER_SEQ
+            )
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
     # TODO: Ensure no reshape is needed and convert to assertion.
