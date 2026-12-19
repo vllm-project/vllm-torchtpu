@@ -1279,7 +1279,9 @@ def test_kv_connector_handshake_metadata_raises_while_registration_pending(
 
 def test_warmup_pins_cpus_only_when_the_config_turns_it_on(monkeypatch):
     applied = []
-    monkeypatch.setattr(cpu_pinning, "apply", lambda *args: applied.append(args))
+    monkeypatch.setattr(
+        cpu_pinning, "apply", lambda *args, **_kwargs: applied.append(args)
+    )
 
     def worker(pin, numa_bind=False):
         return _warmup_worker(
@@ -1391,6 +1393,50 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     assert events == (["capture", ("done", runner)] if with_megakernel else ["capture"])
 
 
+@pytest.mark.parametrize(
+    "pin_env, additional_config, numa_bind, probe_s, expected_mode",
+    [
+        ("slice", {}, True, "0", None),
+        ("slice", {}, True, "5", "off"),
+        ("slice", {}, False, "0", "slice"),
+        ("core", {}, False, "0", "core"),
+        ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
+        ("off", {}, False, "5", "off"),
+    ],
+)
+def test_warmup_cpu_pinning_branches(
+    monkeypatch, pin_env, additional_config, numa_bind, probe_s, expected_mode
+):
+    from vllm_torchtpu.worker import cpu_pinning
+
+    if additional_config:
+        additional_config = {cpu_pinning.KEY: True}
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN", pin_env)
+    monkeypatch.setenv("VLLM_TPU_CPU_PROBE_S", probe_s)
+    monkeypatch.setenv("VLLM_TPU_CPU_IRQ_DUMP_S", "0")
+    worker = _warmup_worker(
+        additional_config=additional_config,
+        parallel_config=SimpleNamespace(numa_bind=numa_bind),
+        rank=2,
+        local_rank=1,
+    )
+    applied: list[tuple[int, int, str]] = []
+    with (
+        patch("vllm_torchtpu.worker.tpu_worker.freeze_gc_heap"),
+        patch("vllm_torchtpu.worker.tpu_worker._drop_traced_module_refs"),
+        patch("vllm_torchtpu.worker.tpu_worker.maybe_attach_gc_debug_callback"),
+        patch(
+            "vllm_torchtpu.worker.cpu_pinning.apply",
+            side_effect=lambda r, lr, mode: applied.append((r, lr, mode)),
+        ),
+    ):
+        TPUWorker.compile_or_warm_up_model(worker)
+    if expected_mode is None:
+        assert applied == []
+    else:
+        assert applied == [(2, 1, expected_mode)]
+
+
 def test_precompile_timed_and_execute_dummy_batch_share_dynamo_trace():
     """A graph traced inside _precompile_timed is reused by an idle DP step.
 
@@ -1449,13 +1495,17 @@ _original_engine_run = EngineCoreProc.run_engine_core
 _PARENT_MARKER = "parent_process_only"
 
 
-def _check_engine_patches():
+def _check_engine_patches(stage: str = "engine_core"):
     from vllm.v1.core import kv_cache_utils
     from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.engine import core
 
     assert _PARENT_MARKER not in patch_registry._applied
-    expected = {p.target for p in patch_registry.PATCHES if "engine_core" in p.stages}
+    expected = {
+        p.target
+        for p in patch_registry.PATCHES
+        if "engine_core" in p.stages and stage in p.stages
+    }
     assert expected <= patch_registry._applied
     assert (
         core.resolve_kv_cache_block_sizes is kv_cache_utils.resolve_kv_cache_block_sizes
@@ -1488,7 +1538,7 @@ def _worker_entry(connection):
     )
 
     def before_worker_base(self, **kwargs):
-        _check_engine_patches()
+        _check_engine_patches(stage="worker_init")
         assert (
             "vllm_torchtpu:_patch_vllm_disable_compile_ranges"
             in patch_registry._applied
