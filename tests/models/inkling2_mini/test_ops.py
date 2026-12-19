@@ -32,10 +32,12 @@ from tests.models.inkling2_mini.attention_reference import segment_loop_attentio
 from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.models.inkling2_mini.kernels import (
     attn_res_norm,
+    q_rel_sink,
     rel_sink_attention,
     short_conv,
 )
 from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
+from vllm_torchtpu.models.inkling2_mini.ops import q_rel_sink as q_rel_sink_op
 
 _HEAD_DIM = 128
 _D_REL = 4
@@ -1063,6 +1065,137 @@ def test_attn_res_norm_kernel_tolerance_catches_faults(fault: str) -> None:
         _assert_bf16_close(outs[0], want[0])
 
 
+# --- decode q / relative-state / sink projection ------------------------------
+
+_QRS_DIMS = dict(num_heads=3, head_dim=_HEAD_DIM, d_rel=16)
+_QRS_CLIPS = dict(qk_clip=22.627416997969522, rel_clip=8.0)
+
+
+def _q_rel_sink_inputs(rows: int, with_tau: bool, hidden: int = 4608):
+    """The three projections ([out, in], as checkpointed) and the scales of a
+    model-geometry rank, sized so each clip binds on some rows of some heads:
+    head norms ~ 11 * (1, 2, 3) against qk_clip, ~ 4 * (1, 2, 3) against
+    rel_clip."""
+    rng = np.random.default_rng(rows + with_tau)
+    heads, head_dim, d_rel = _QRS_DIMS.values()
+    x = rng.standard_normal((rows, hidden)) * rng.uniform(0.5, 1.5, (rows, 1))
+    head_scale = np.arange(1.0, heads + 1)[:, None]
+    return dict(
+        x=jnp.asarray(x, jnp.bfloat16),
+        wq=_bf16(rng, (heads * head_dim, hidden), hidden**-0.5),
+        wr=_bf16(rng, (heads * d_rel, hidden), hidden**-0.5),
+        ws=_bf16(rng, (heads, hidden), 4 * hidden**-0.5),
+        q_scale=jnp.asarray(
+            head_scale * rng.uniform(0.7, 1.3, (heads, head_dim)), jnp.bfloat16
+        ),
+        r_scale=jnp.asarray(
+            head_scale * rng.uniform(0.7, 1.3, (heads, d_rel)), jnp.bfloat16
+        ),
+        tau=jnp.asarray(1 + 0.6 * rng.uniform(size=rows), jnp.float32)
+        if with_tau
+        else None,
+    )
+
+
+def _q_rel_sink_stacked(wq, wr, ws, q_scale, r_scale):
+    """The kernel's weight and scale row, as the model stacks them at load."""
+    q_start, rel_start, sink_start, width = q_rel_sink.stacked_columns(
+        *_QRS_DIMS.values()
+    )
+    weight = jnp.zeros((wq.shape[1], width), jnp.bfloat16)
+    scale = jnp.zeros((1, width), jnp.float32)
+    for start, w in ((q_start, wq), (rel_start, wr), (sink_start, ws)):
+        weight = weight.at[:, start : start + w.shape[0]].set(w.T)
+    for start, s in ((q_start, q_scale.reshape(-1)), (rel_start, r_scale.reshape(-1))):
+        scale = scale.at[0, start : start + s.size].set(s.astype(jnp.float32))
+    scale = scale.at[0, sink_start : sink_start + ws.shape[0]].set(1.0)
+    return weight, scale
+
+
+def _q_rel_sink_reference(x, wq, wr, ws, q_scale, r_scale, tau):
+    """float64 q and ``rel | sink`` of ``Inkling2Attention.forward``."""
+    rows = x.shape[0]
+    heads = q_scale.shape[0]
+
+    def clip(v, scale, threshold):
+        v = v.reshape(rows, heads, -1) * _f64(scale)
+        norm = np.sqrt((v * v).sum(-1, keepdims=True))
+        v = v * np.minimum(threshold / (norm + 1e-6), 1.0)
+        return v * (1.0 if tau is None else _f64(tau)[:, None, None])
+
+    x = _f64(x)
+    q = clip(x @ _f64(wq).T, q_scale, _QRS_CLIPS["qk_clip"])
+    rel = clip(x @ _f64(wr).T, r_scale, _QRS_CLIPS["rel_clip"])
+    rel_sink = np.concatenate([rel.reshape(rows, -1), x @ _f64(ws).T], axis=1)
+    return q.reshape(rows, 1, -1), rel_sink[:, None]
+
+
+def _q_rel_sink_kernel(x, wq, wr, ws, q_scale, r_scale, tau):
+    weight, scale = _q_rel_sink_stacked(wq, wr, ws, q_scale, r_scale)
+    return q_rel_sink.q_rel_sink(
+        x,
+        weight,
+        scale,
+        None if tau is None else tau[None],
+        **_QRS_DIMS,
+        **_QRS_CLIPS,
+        interpret=True,
+    )
+
+
+def _assert_rows_close(got: jax.Array, want: np.ndarray) -> None:
+    # Each row's worst error against its largest value: the outputs' bf16
+    # rounding, at most ~2**-8 of the row's largest value.
+    err = np.abs(_f64(got) - want).max(-1) / np.abs(want).max(-1)
+    assert err.max() < 2**-6, err.max()
+
+
+@pytest.mark.parametrize("rows", [16, 32])
+@pytest.mark.parametrize("with_tau", [False, True], ids=["local", "global"])
+def test_q_rel_sink_kernel(rows: int, with_tau: bool) -> None:
+    """The decode projection kernel (interpreted) against the float64 q and
+    ``rel | sink`` of a local and a global layer."""
+    inputs = _q_rel_sink_inputs(rows, with_tau)
+    q, rel_sink = _q_rel_sink_kernel(**inputs)
+    want_q, want_rel_sink = _q_rel_sink_reference(**inputs)
+    assert q.dtype == rel_sink.dtype == jnp.float32
+    assert q.shape == want_q.shape and rel_sink.shape == want_rel_sink.shape
+    _assert_rows_close(q, want_q)
+    _assert_rows_close(rel_sink, want_rel_sink)
+    # rel and sink hold bf16 values, as the attention kernel's bias reads them.
+    np.testing.assert_array_equal(rel_sink, rel_sink.astype(jnp.bfloat16))
+
+
+@pytest.mark.parametrize(
+    "fault", ["unit_q_scale", "rel_heads_shifted", "q_heads_swapped", "no_tau"]
+)
+def test_q_rel_sink_kernel_tolerance_catches_faults(fault: str) -> None:
+    """The tolerance of ``test_q_rel_sink_kernel`` rejects a kernel fed the
+    wrong operands: q without its scale, relative-state heads shifted one
+    lane off, q heads in the wrong order, a global layer without tau."""
+    inputs = _q_rel_sink_inputs(32, with_tau=True)
+    want_q, want_rel_sink = _q_rel_sink_reference(**inputs)
+    if fault == "unit_q_scale":
+        inputs["q_scale"] = jnp.ones_like(inputs["q_scale"])
+    elif fault == "rel_heads_shifted":
+        inputs["wr"] = jnp.roll(inputs["wr"], 1, axis=0)
+    elif fault == "q_heads_swapped":
+        inputs["q_scale"] = inputs["q_scale"][::-1]
+    else:
+        inputs["tau"] = None
+    got = dict(zip(("q", "rel_sink"), _q_rel_sink_kernel(**inputs), strict=True))
+    want = {"q": want_q, "rel_sink": want_rel_sink}
+    targets = {
+        "unit_q_scale": ["q"],
+        "rel_heads_shifted": ["rel_sink"],
+        "q_heads_swapped": ["q"],
+        "no_tau": ["q", "rel_sink"],
+    }[fault]
+    for output in targets:
+        with pytest.raises(AssertionError):
+            _assert_rows_close(got[output], want[output])
+
+
 # --- torch entry points under Dynamo's fake tensors ----------------------------
 
 
@@ -1141,6 +1274,17 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
         )  # fmt: skip
         assert y.shape == shard.shape
         assert y.dtype == shard.dtype
+
+        x = torch.empty(32, 4608, dtype=torch.bfloat16)
+        width = q_rel_sink_op.stacked_columns(3, _HEAD_DIM, _D_REL)[-1]
+        for tau in (None, torch.empty(32)):
+            q, rel_sink = q_rel_sink_op.q_rel_sink(
+                x, torch.empty(4608, width, dtype=torch.bfloat16),
+                torch.empty(width), tau, num_heads=3, head_dim=_HEAD_DIM,
+                d_rel=_D_REL, qk_clip=1.0, rel_clip=1.0,
+            )  # fmt: skip
+            assert (q.shape, q.dtype) == ((32, 1, 3 * _HEAD_DIM), torch.float32)
+            assert rel_sink.shape == (32, 1, 3 * (_D_REL + 1))
 
         h = torch.empty(32, 4608, dtype=torch.bfloat16)
         norm_weight = torch.empty(4608, dtype=torch.bfloat16)

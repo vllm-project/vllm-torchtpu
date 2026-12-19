@@ -53,6 +53,7 @@ import vllm_torchtpu.models.inkling2_mini.quant as quant_mod
 from tests.models.inkling2_mini import reference_checkpoint as ref
 from tests.runner import test_hma_subpage_packing as hma
 from tests.runner.runner_input_test_utils import attention_layer_mock
+from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
 from vllm_torchtpu.models import register_model_directories
 from vllm_torchtpu.models.inkling2_mini.config import TPUInkling2LoopConfig
 from vllm_torchtpu.models.inkling2_mini.hf_config import (
@@ -60,7 +61,13 @@ from vllm_torchtpu.models.inkling2_mini.hf_config import (
     Inkling2LoopTextConfig,
 )
 from vllm_torchtpu.models.inkling2_mini.kernels import attn_res_norm
-from vllm_torchtpu.models.inkling2_mini.ops import attention, attn_res, sconv
+from vllm_torchtpu.models.inkling2_mini.kernels import q_rel_sink as q_rel_sink_kernel
+from vllm_torchtpu.models.inkling2_mini.ops import (
+    attention,
+    attn_res,
+    q_rel_sink,
+    sconv,
+)
 from vllm_torchtpu.models.vllm import register_models
 from vllm_torchtpu.tpu_info import get_chip_version
 
@@ -1180,6 +1187,96 @@ def test_decode_kernel_layer_inputs_match_the_torch_path(tiny_model, monkeypatch
         _assert_matches_transformers(reference, fused)
         cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
         assert cos[:_TIGHT_VISITS].min() > 0.999, cos
+
+
+def _host_q_rel_sink(x, weight, scale, tau, **dims):
+    """``q_rel_sink.q_rel_sink`` on the host: the kernel interpreted, its rows
+    padded (with zeros) to whole 16-row groups."""
+    rows = x.shape[0]
+    pad = -rows % 16
+    taus = [] if tau is None else [jnp.pad(_to_jax(tau), (0, pad))[None]]
+    outs = q_rel_sink_kernel.q_rel_sink(
+        jnp.pad(_to_jax(x), ((0, pad), (0, 0))),
+        _to_jax(weight),
+        _to_jax(scale).reshape(1, -1),
+        *taus,
+        **dims,
+        interpret=True,
+    )
+    return tuple(_to_torch(o[:rows], FP32) for o in outs)
+
+
+def test_decode_q_rel_sink_kernel_matches_the_torch_path(tiny_model, monkeypatch):
+    """The q / rel / sink kernel (interpreted) on its copies of the loaded
+    weights, in every replicated step, matches transformers and the torch path
+    it replaces."""
+    model, reference, run = tiny_model
+    for layer in model.model.layers:
+        attn = layer.attn
+        q_start, rel_start, sink_start, _ = q_rel_sink.stacked_columns(
+            attn.num_heads, attn.head_dim, attn.d_rel
+        )
+        # Stacked by load_weights from [out, in]; again from the processed
+        # [in, out] weights, as after an in-place weight update.
+        for restack in (False, True):
+            if restack:
+                attn.stack_q_rel_sink()
+            for start, proj in (
+                (q_start, attn.wq_du),
+                (rel_start, attn.wr_du),
+                (sink_start, attn.attn_sink_proj),
+            ):
+                weight = proj.weight
+                if not getattr(proj, WEIGHT_FLIPPED_ATTR, False):
+                    weight = weight.t()  # kept [out, in] (the local q weight)
+                stacked = attn.qrs_weight[:, start : start + weight.shape[1]]
+                assert torch.equal(stacked, weight)
+            scale = attn.qrs_scale
+            q_scale = attn.q_scale.flatten().float()
+            assert torch.equal(scale[q_start : q_start + q_scale.numel()], q_scale)
+            assert torch.equal(
+                scale[sink_start : sink_start + attn.num_heads],
+                torch.ones(attn.num_heads),
+            )
+    steps = ([24], [11, 6, 1, 1, 1, 1, 1, 1, 1])
+    torch_path = [run(chunks) for chunks in steps]
+    calls: list[int] = []
+
+    def kernel(*args, **kwargs):
+        calls.append(len(args[0]))
+        return _host_q_rel_sink(*args, **kwargs)
+
+    monkeypatch.setattr(q_rel_sink, "kernel_applies", lambda x, w: True)
+    monkeypatch.setattr(q_rel_sink, "q_rel_sink", kernel)
+    for chunks, expected in zip(steps, torch_path, strict=True):
+        calls.clear()
+        fused = run(chunks)
+        assert calls, "no step ran the kernel"
+        _assert_matches_transformers(reference, fused)
+        # The kernel keeps the projections in fp32 and rounds q and rel once, as
+        # XLA computes the torch path on TPU; on the host the torch path rounds
+        # each projection to bf16 first, so the two drift apart over the visits.
+        cos = _visit_cosines(fused.visit_outputs, expected.visit_outputs)
+        assert cos[:_TIGHT_VISITS].min() > 0.99, cos
+
+
+def test_stacked_q_rel_sink_matches_the_projections(tiny_model):
+    """The XLA projection of the buckets the kernel does not take reads the
+    stacked weights (so every replicated trace takes the same inputs) and
+    gives what the separate projections give."""
+    model, _, _ = tiny_model
+    generator = torch.Generator().manual_seed(0)
+    for layer in model.model.layers:
+        attn = layer.attn
+        x = torch.randn(
+            48, attn.qrs_weight.shape[0], generator=generator, dtype=torch.bfloat16
+        )
+        tau = None if attn.is_local else 1 + torch.rand(48, generator=generator)
+        stacked = attn._q_rel_sink_stacked(x, tau)
+        separate = attn._q_rel_sink_unstacked(x, tau)
+        for got, want in zip(stacked, separate, strict=True):
+            assert got.dtype == want.dtype and got.shape == want.shape
+            torch.testing.assert_close(got.float(), want.float(), rtol=1e-2, atol=1e-2)
 
 
 def test_messages_reach_the_output(tiny_model):

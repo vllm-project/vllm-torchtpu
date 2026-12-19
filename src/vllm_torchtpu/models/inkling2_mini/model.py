@@ -64,6 +64,7 @@ from vllm.model_executor.layers.linear import (
     ColumnParallelLinear,
     ReplicatedLinear,
     RowParallelLinear,
+    UnquantizedLinearMethod,
 )
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import (
@@ -83,7 +84,10 @@ from vllm.v1.attention.backend import AttentionType
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.distributed.collectives import all_to_all
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.adapter.moe_hierarchical import expert_tp_parallel_config
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
 
@@ -96,7 +100,7 @@ from .conv_state import (
     runtime_metadata,
 )
 from .hf_config import Inkling2LoopTextConfig
-from .ops import attention, attn_res
+from .ops import attention, attn_res, q_rel_sink
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
 from .quant import ring_replicated_experts
 
@@ -483,6 +487,21 @@ class Inkling2Attention(nn.Module):
         self.rel_proj_reversed = _parameter(
             (config.d_rel, config.rel_extent), dtype, _load_reversed_columns
         )
+        self.d_rel = config.d_rel
+        # The decode kernel's stacked copies of the (unquantized) q, rel and
+        # sink projections and scales, filled by stack_q_rel_sink.
+        self.register_buffer("qrs_weight", None, persistent=False)
+        self.register_buffer("qrs_scale", None, persistent=False)
+        projections = (self.wq_du, self.wr_du, self.attn_sink_proj)
+        self.stacks_q_rel_sink = all(
+            isinstance(p.quant_method, UnquantizedLinearMethod) for p in projections
+        )
+        if self.stacks_q_rel_sink:
+            width = q_rel_sink.stacked_columns(
+                self.num_heads, self.head_dim, self.d_rel
+            )[-1]
+            self.qrs_weight = torch.zeros(hidden, width, dtype=dtype)
+            self.qrs_scale = torch.zeros(width, dtype=torch.float32)
         kv_channels = self.num_kv_heads * self.head_dim
         taps_loader = (
             head_shard_loader(num_kv_heads, transform=_load_conv_taps)
@@ -511,6 +530,116 @@ class Inkling2Attention(nn.Module):
             if sequence_parallel
             else None
         )
+
+    def stack_q_rel_sink(self) -> None:
+        """Builds the decode kernel's (``ops/q_rel_sink.py``) stacked copies of
+        the live q, rel and sink weights (``[hidden, width]``) and scales
+        (``[width]``: ``q_scale``, ``r_scale``, 1 for the sinks), at the columns
+        ``stacked_columns`` gives. Run after anything writes those parameters:
+        ``load_weights`` does; an in-place weight update must. Each is built
+        whole and contiguous: a buffer the step reads as a view of a larger
+        storage is re-materialized by a separate program on every step."""
+        if not self.stacks_q_rel_sink:
+            return
+        starts = q_rel_sink.stacked_columns(self.num_heads, self.head_dim, self.d_rel)
+        weights, scales = [], []
+        with torch.no_grad():
+            for proj, scale in (
+                (self.wq_du, self.q_scale),
+                (self.wr_du, self.r_scale),
+                (self.attn_sink_proj, None),
+            ):
+                # [out, in] as loaded, [in, out] once the linear method flips it.
+                w = proj.weight
+                w = w if getattr(proj, WEIGHT_FLIPPED_ATTR, False) else w.t()
+                weights.append(w)
+                scales.append(
+                    w.new_ones(w.shape[1], dtype=torch.float32)
+                    if scale is None
+                    else scale.flatten().float()
+                )
+            weight_cols, scale_cols = [], []
+            for start, end, w, s in zip(starts[:3], starts[1:], weights, scales):
+                pad = end - start - w.shape[1]
+                weight_cols += [w, w.new_zeros(w.shape[0], pad)]
+                scale_cols += [s, s.new_zeros(pad)]
+            self.qrs_weight = torch.cat(weight_cols, dim=1).contiguous()
+            self.qrs_scale = torch.cat(scale_cols).contiguous()
+
+    def _q_rel_sink(
+        self, xq: torch.Tensor, tau: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``forward``'s q, rel and sink from the decode kernel. q stays fp32
+        (bf16 values), the dtype the attention kernel reads it in."""
+        num_tokens = xq.shape[0]
+        q, rel_sink = q_rel_sink.q_rel_sink(
+            xq,
+            self.qrs_weight,
+            self.qrs_scale,
+            tau,
+            num_heads=self.num_heads,
+            head_dim=self.head_dim,
+            d_rel=self.d_rel,
+            qk_clip=self.qk_clip,
+            rel_clip=self.rel_clip,
+        )
+        rel_width = self.num_heads * self.d_rel
+        rel = rel_sink[:, 0, :rel_width].view(num_tokens, self.num_heads, -1)
+        return (
+            q.view(num_tokens, self.num_heads, -1),
+            rel.to(xq.dtype),
+            rel_sink[:, 0, rel_width:],
+        )
+
+    def _clipped_q_rel(
+        self,
+        q: torch.Tensor,
+        rel: torch.Tensor,
+        q_scale: torch.Tensor,
+        r_scale: torch.Tensor,
+        tau: torch.Tensor | None,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The l2-clipped (and on global layers tau-scaled) q and rel heads of
+        the projections ``q`` ``[T, H * D]`` and ``rel`` ``[T, H * R]``."""
+        num_tokens, dtype = q.shape[0], q.dtype
+        q = l2_clip(q.view(num_tokens, self.num_heads, -1), self.qk_clip, q_scale)
+        rel = l2_clip(rel.view(num_tokens, self.num_heads, -1), self.rel_clip, r_scale)
+        q, rel = q.to(dtype), rel.to(dtype)
+        if tau is not None:
+            q = (q.float() * tau[:, None, None]).to(dtype)
+            rel = (rel.float() * tau[:, None, None]).to(dtype)
+        return q, rel
+
+    def _q_rel_sink_stacked(
+        self, xq: torch.Tensor, tau: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``forward``'s q, rel and sink from one XLA matmul with the stacked
+        weights, for the buckets the decode kernel does not take."""
+        _, rel_start, sink_start, _ = q_rel_sink.stacked_columns(
+            self.num_heads, self.head_dim, self.d_rel
+        )
+        q_width = self.num_heads * self.head_dim
+        rel_width = self.num_heads * self.d_rel
+        y = torch.matmul(xq, self.qrs_weight)
+        scale = self.qrs_scale
+        q, rel = self._clipped_q_rel(
+            y[:, :q_width],
+            y[:, rel_start : rel_start + rel_width],
+            scale[:q_width].view(self.num_heads, -1),
+            scale[rel_start : rel_start + rel_width].view(self.num_heads, -1),
+            tau,
+        )
+        return q, rel, y[:, sink_start : sink_start + self.num_heads].float()
+
+    def _q_rel_sink_unstacked(
+        self, xq: torch.Tensor, tau: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``forward``'s q, rel and sink from the (quantized) projections."""
+        q, _ = self.wq_du(xq)
+        rel, _ = self.wr_du(xq)
+        q, rel = self._clipped_q_rel(q, rel, self.q_scale, self.r_scale, tau)
+        sink, _ = self.attn_sink_proj(xq)
+        return q, rel, sink.float()
 
     def _dynamic_taps(self, proj: ReplicatedLinear, x: torch.Tensor) -> torch.Tensor:
         taps, _ = proj(x)
@@ -564,16 +693,16 @@ class Inkling2Attention(nn.Module):
         """The attention output of a replicated step, and the conv chain its
         output conv continues."""
         num_tokens, dtype = xq.shape[0], xq.dtype
-        q, _ = self.wq_du(xq)
-        q = l2_clip(q.view(num_tokens, self.num_heads, -1), self.qk_clip, self.q_scale)
-        rel, _ = self.wr_du(xq)
-        rel = l2_clip(
-            rel.view(num_tokens, self.num_heads, -1), self.rel_clip, self.r_scale
-        )
-        q, rel = q.to(dtype), rel.to(dtype)
-        if tau is not None:
-            q = (q.float() * tau[:, None, None]).to(dtype)
-            rel = (rel.float() * tau[:, None, None]).to(dtype)
+        # Every bucket of a replicated step reads the stacked weights: the
+        # decode buckets' executables are handed to the trace that serves the
+        # larger ones (compilation/shape_variants.py), which calls them with
+        # its own inputs, so both traces must take the same ones.
+        if self.qrs_weight is None:
+            q, rel, sink = self._q_rel_sink_unstacked(xq, tau)
+        elif q_rel_sink.kernel_applies(xq, self.qrs_weight):
+            q, rel, sink = self._q_rel_sink(xq, tau)
+        else:
+            q, rel, sink = self._q_rel_sink_stacked(xq, tau)
 
         k, _ = self.wk_dv(xk)
         v, _ = self.wv_dv(xv)
@@ -587,9 +716,8 @@ class Inkling2Attention(nn.Module):
                 dim=1,
             )
         k, v, chain = self._conv_kv(k, v, dyn_taps, caches, chained=True)
-        sink, _ = self.attn_sink_proj(xq)
-
-        out = self._attend(q, k, v, rel, sink.float(), caches)
+        # In q's dtype: fp32 from the kernel, rounded as the bf16 path rounds.
+        out = self._attend(q, k, v, rel, sink, caches).to(dtype)
         gate, _ = self.gate_attn(xq)
         out = (out.reshape(num_tokens, -1).float() * torch.sigmoid(gate.float())).to(
             dtype
@@ -1413,6 +1541,9 @@ class Inkling2LoopForConditionalGeneration(nn.Module, HasInnerState, IsHybrid):
             if (copy := self._row_copy(name)) is not None:
                 default_weight_loader(params[copy], weight)
                 sources.setdefault(copy, set()).add(checkpoint_name)
+        for module in self.modules():
+            if isinstance(module, Inkling2Attention):
+                module.stack_q_rel_sink()
         incomplete = [
             name
             for name in params
