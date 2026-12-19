@@ -167,6 +167,7 @@ def test_pin_all_threads_keeps_each_thread_within_its_own_mask(monkeypatch):
 
 
 def _pin_on_node0(monkeypatch, allowed):
+    monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
     monkeypatch.setattr(cpu_pinning, "my_chip_devices", lambda: [(0, "0000:01:00.0")])
     monkeypatch.setattr(cpu_pinning, "node_cpus", lambda node: set(range(8)))
     monkeypatch.setattr(cpu_pinning.os, "sched_getaffinity", lambda _pid: allowed)
@@ -204,11 +205,12 @@ def test_apply_never_widens_the_allowed_cpus(monkeypatch):
     assert pinned == [{2, 3}]
 
 
+@pytest.mark.parametrize("mode", ["numa", "slice"])
 def test_apply_skips_when_the_node_is_outside_the_allowed_cpus(
-    monkeypatch, capture_pin_logs
+    monkeypatch, capture_pin_logs, mode
 ):
     pinned = _pin_on_node0(monkeypatch, allowed={12, 13})
-    cpu_pinning.apply(rank=5, local_rank=3)
+    cpu_pinning.apply(rank=5, local_rank=3, mode=mode)
     assert pinned == []
     assert any("outside the allowed set" in r.getMessage() for r in capture_pin_logs)
 
@@ -682,6 +684,10 @@ def test_validate_config_rejects_uni_executor_and_bad_env(monkeypatch):
             parallel_config=SimpleNamespace(distributed_executor_backend=backend),
         )
 
+    monkeypatch.setattr(cpu_pinning, "_INITIAL_CPUS", None)
+    monkeypatch.setattr(
+        cpu_pinning, "allowed_cpus", lambda: set(range(6)) | set(range(112, 118))
+    )
     monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
     monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
     monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
@@ -751,6 +757,18 @@ def test_validate_config_skips_disjoint_node_in_restricted_cpuset(monkeypatch):
     monkeypatch.setenv("VLLM_TPU_CPU_PIN", "slice")
     monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
     monkeypatch.delenv("VLLM_TPU_CPU_PIN_SKIP_CPUS", raising=False)
+
+    monkeypatch.delenv("VLLM_TPU_CPU_PIN_ENGINE", raising=False)
+    cpu_pinning.validate_config(cfg)
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "3")
+    with pytest.raises(cpu_pinning.SlicePinError, match="node 0"):
+        cpu_pinning.validate_config(cfg)
+
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_RESERVE", "2")
+    monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved")
+    cpu_pinning.validate_config(cfg)
+    assert cpu_pinning.engine_target() == {4, 5, 116, 117}
 
     monkeypatch.setenv("VLLM_TPU_CPU_PIN_ENGINE", "reserved:0")
     cpu_pinning.validate_config(cfg)

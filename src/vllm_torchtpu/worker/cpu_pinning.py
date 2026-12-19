@@ -241,6 +241,11 @@ def node_cpus(node: int) -> set[int]:
     return set(_parse_cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist")))
 
 
+def _node_allowed(node: int, allowed: set[int] | None) -> bool:
+    """Whether ``node`` overlaps ``allowed`` (or no affinity limit is known)."""
+    return allowed is None or bool(node_cpus(node) & allowed)
+
+
 class SlicePinError(RuntimeError):
     """VLLM_TPU_CPU_PIN=slice refused to pin."""
 
@@ -629,11 +634,7 @@ def validate_config(vllm_config: "VllmConfig") -> None:
         allowed = allowed_cpus()
         nodes = sorted({node for node, _ in all_chip_devices() if node >= 0})
         for node in nodes:
-            if (
-                allowed is not None
-                and node != engine
-                and not (node_cpus(node) & allowed)
-            ):
+            if node != engine and not _node_allowed(node, allowed):
                 continue
             slots = max(1, len(node_peers(node)))
             slice_cores(node, slots, reserve, skip=skipped)
@@ -775,6 +776,16 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
         skipped = skip_cpus() if mode == "slice" else set()
         try:
             if mode == "slice":
+                allowed = allowed_cpus()
+                if not _node_allowed(node, allowed):
+                    logger.warning(
+                        "CPU pin skipped: rank %d: node %d CPUs are outside "
+                        "the allowed set %s",
+                        rank,
+                        node,
+                        sorted(allowed) if allowed is not None else [],
+                    )
+                    return
                 # Slot = this worker's device(s) among the node's peer TPU devices,
                 # so workers sharing a node split its usable cores whatever their
                 # local ranks. When a worker owns multiple devices on the node,
@@ -908,7 +919,11 @@ def engine_target() -> set[int] | None:
         raise SlicePinError(
             f"VLLM_TPU_CPU_PIN_ENGINE: node {want} has no TPU devices ({nodes})"
         )
-    targets = nodes if want is None else [want]
+    if want is None:
+        allowed = allowed_cpus()
+        targets = [n for n in nodes if _node_allowed(n, allowed)] or nodes
+    else:
+        targets = [want]
     if not targets:
         raise SlicePinError("VLLM_TPU_CPU_PIN_ENGINE: no TPU devices on this host")
     reserve = envs.VLLM_TPU_CPU_PIN_RESERVE
