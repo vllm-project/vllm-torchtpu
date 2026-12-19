@@ -80,7 +80,10 @@ def make_proposer(
 ) -> Eagle3Proposer:
     """An `Eagle3Proposer` on a mock runner, without a loaded draft."""
     speculative_config = SimpleNamespace(
-        draft_tensor_parallel_size=draft_tp, method=method, draft_model_config=None
+        draft_tensor_parallel_size=draft_tp,
+        method=method,
+        draft_model_config=None,
+        num_speculative_tokens=1,
     )
     parallel_config = SimpleNamespace(
         tensor_parallel_size=target_tp, pipeline_parallel_size=1

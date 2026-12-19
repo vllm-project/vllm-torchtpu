@@ -348,7 +348,9 @@ def test_the_source_checks_recognize_each_spelling():
 # such a call, so it turns direct dispatch off and every call goes through
 # Dynamo. A change that adds such a site lists it here, so that losing direct
 # dispatch is a decision rather than an accident.
-THROUGH_DYNAMO: list[tuple[str, str]] = []
+THROUGH_DYNAMO: list[tuple[str, str]] = [
+    ("spec_decode.eagle3", "Eagle3Proposer._draft_stack_tokens"),
+]
 
 DISABLED = "direct dispatch disabled"
 
@@ -421,7 +423,10 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "TPUModelRunner.gather_logprobs"),
     ("runner.tpu_runner", "TPUModelRunner.sample_from_logits"),
     ("runner.tpu_runner", "TPUModelRunner.spec_gather_bonus_and_target_logits"),
+    ("spec_decode.eagle3", "Eagle3Proposer._draft_add_delta"),
+    ("spec_decode.eagle3", "Eagle3Proposer._draft_async_prepare_inputs"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_gather_rows"),
+    ("spec_decode.eagle3", "Eagle3Proposer._draft_loop_seq_lens"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_propose_token"),
     ("spec_decode.eagle3", "Eagle3Proposer._draft_seed_input_ids"),
     (

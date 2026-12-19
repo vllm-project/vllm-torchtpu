@@ -11,8 +11,15 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+"""TPU Eagle3 and MTP speculative decoding proposer implementation.
+
+Implements multi-step autoregressive draft token generation, KV cache slot
+mapping, and device-resident greedy/rejection sampling integration.
+"""
+
 from __future__ import annotations
 
+import bisect
 import contextlib
 import copy
 import dataclasses
@@ -31,6 +38,11 @@ from vllm.v1.kv_cache_interface import FullAttentionSpec
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.layers.adapter import (
+    sequence_parallel,
+    small_all_reduce_op,
+    token_padding,
+)
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -38,11 +50,13 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
 )
+from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -76,6 +90,18 @@ def _maybe_pad_dim0(t: torch.Tensor, target_len: int) -> torch.Tensor:
     if t.ndim == 2:
         return torch.nn.functional.pad(t, (0, 0, 0, target_len - n))
     raise ValueError(f"_maybe_pad_dim0: unsupported ndim {t.ndim}, expected 1 or 2")
+
+
+def _pad_dim0_repeat_last(t: torch.Tensor, target_len: int) -> torch.Tensor:
+    """Right-pad dim 0 to `target_len` by repeating the last row.
+
+    Used for scatter index/value pairs, where a repeated (index, value) row is
+    an idempotent re-write. No-op if `target_len <= t.shape[0]`.
+    """
+    n = t.shape[0]
+    if target_len <= n:
+        return t
+    return torch.cat((t, t[-1:].expand(target_len - n, *t.shape[1:])), dim=0)
 
 
 def _maybe_pad_dim1(t: torch.Tensor, target_len: int) -> torch.Tensor:
@@ -206,11 +232,11 @@ class Eagle3Proposer:
     This class is responsible for loading the draft model and generating draft
     tokens based on the target model's outputs.
 
-    Current limitations:
-    - Greedy decoding only (temperature=0). The draft emits argmax tokens, not
-      a probability distribution, so the rejection sampler cannot perform
-      proper non-greedy rejection sampling. Non-greedy requests are rejected
-      at add_request time in tpu_platform.py before reaching this proposer.
+    Current notes:
+    - Greedy and non-greedy requests both run. The draft proposes its argmax
+      token, and the rejection sampler (layers/adapter/sample/rejection_sampler.py)
+      verifies a non-greedy request's drafts against the target distribution,
+      treating each draft as a one-hot proposal.
     - draft_tensor_parallel_size selects the draft's parallelism: 1 runs the
       eagle3/mtp head fully replicated on every TPU worker; target tp runs it
       sharded across the TP group.
@@ -277,6 +303,19 @@ class Eagle3Proposer:
         # >= 2 swap the seq_lens field on the cached objects instead of
         # recomputing it or paying the full upstream builder walk.
         self._draft_md_cache: dict[int, tuple[dict, torch.Tensor, int]] = {}
+        # Loop-step (query_start_loc, request_distribution) per
+        # (kernel_num_reqs, num_reqs, device); both depend only on num_reqs.
+        self._loop_qsl_reqdist_cache: dict[
+            tuple, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
+        # Zero [kernel_num_reqs] rejected counts per (knr, device), for the
+        # post-step-0 bridge on an all-accept sync step.
+        self._zero_rej_dev_cache: dict[tuple, torch.Tensor] = {}
+        # Base copies of RPA's request_distribution for draft step 0, keyed on
+        # the id of the runner's packed slice (_with_base_request_distribution).
+        self._base_request_distribution_cache: dict[
+            int, tuple[torch.Tensor, torch.Tensor]
+        ] = {}
         # DSA MTP IndexShare (GLM-5.2 / DeepSeek-V3.2). Resolved in load_model.
         self._share_mtp_indices = False
         # The distinct topk_indices_buffer tensors of the draft's MTP layers.
@@ -291,6 +330,74 @@ class Eagle3Proposer:
         # load_model; None means the per-step loop.
         self._mtp_fused_loop: torch.nn.Module | None = None
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_max_p: int = 0
+        # Set by propose() around each chunk's _prepare_draft_inputs call: the
+        # loop bucket to pad the step-0 gather indices to (0: none), and
+        # whether the async prep also returns step 1's positions and seq_lens.
+        self._step0_pad_len: int = 0
+        self._prep_step1_inputs: bool = False
+        self._last_prep_step1: tuple[torch.Tensor, torch.Tensor] | None = None
+        # Greedy draft head for greedy top tokens: the head owner that
+        # _init_draft_greedy_head resolves. None: compute_logits + argmax.
+        self._draft_greedy_head_owner: torch.nn.Module | None = None
+        # Whether the draft's MoE layers were admitted to sequence-parallel
+        # MoE (main #1562: the MTP drafter runs under SP like the target).
+        # Resolved in _load_draft_model from the loaded draft's layers.
+        self._draft_sequence_parallel = False
+        # Dedicated TokenPaddingState for separately compiled draft loop models
+        # (_mtp_fused_loop / _mtp_loop_model), so Target + Draft Step 0
+        # (runner._token_padding_state) and Draft Loop Steps 1..K-1 never
+        # ping-pong _last_counts or incur synchronous H2D copies per step.
+        self._loop_token_padding_state: token_padding.TokenPaddingState | None = None
+
+    def _draft_rows_sliced(
+        self, num_tokens: int, step0_gather_indices: torch.Tensor | None = None
+    ) -> bool:
+        """Whether a draft forward over `num_tokens` rows slices them over TP.
+
+        The same predicate as qwen3_next_patch's `_rows_are_sequence_parallel`
+        on a sequence-parallel layer: rows at or above
+        `sequence_parallel.min_rows()` are sliced, except under the MTP step-0
+        post-attention gather, whose rows shrink mid-layer and so always run
+        replicated. The caller records it with `sequence_parallel.set_active`
+        before the compiled forward, so the MoE dispatch / combine agree with
+        the model's own chunking.
+        """
+        return (
+            self._draft_sequence_parallel
+            and step0_gather_indices is None
+            and int(num_tokens) >= sequence_parallel.min_rows()
+        )
+
+    def _get_loop_token_padding_state(self) -> token_padding.TokenPaddingState | None:
+        runner_state = getattr(self.runner, "_token_padding_state", None)
+        if runner_state is None:
+            return None
+        if self._loop_token_padding_state is None:
+            max_tokens = runner_state.local_padding_mask.shape[0]
+            # Written like the runner's: the whole step's mask, from which a
+            # sequence-parallel MoE layer selects its rank's rows.
+            self._loop_token_padding_state = dataclasses.replace(
+                token_padding.TokenPaddingState.create(
+                    max_local_tokens=max_tokens, device=self.runner.device
+                ),
+                sequence_parallel_rank=runner_state.sequence_parallel_rank,
+                sequence_parallel_size=runner_state.sequence_parallel_size,
+            )
+        return self._loop_token_padding_state
+
+    @staticmethod
+    def _draft_valid_tokens(
+        chunk: DraftChunkInputs, step_idx: int, num_tokens_padded: int
+    ) -> int:
+        num_reqs = chunk.num_reqs
+        if step_idx > 0:
+            valid = int(num_reqs)
+        elif num_reqs > 0:
+            valid = int(chunk.query_start_loc_np[num_reqs])
+        else:
+            valid = 0
+        return max(0, min(valid, int(num_tokens_padded)))
 
     @property
     def advance_draft_positions(self) -> bool:
@@ -358,10 +465,9 @@ class Eagle3Proposer:
             self._setup_gemma4_kv_sharing(target_model, target_attn_layer_names)
 
         self._validate_mtp_layer_count()
+        self._init_draft_greedy_head()
         self._init_mtp_index_sharing()
-        if self._share_mtp_indices:
-            self._build_mtp_loop_model()
-        self._build_mtp_fused_loop()
+        self._build_draft_loop_programs()
 
         # IndexShare assumes the draft owns its KV cache and advances
         # positions once per step; cross-model KV sharing freezes them and
@@ -377,6 +483,41 @@ class Eagle3Proposer:
                 "advance per draft step, which cross-model KV sharing "
                 "freezes; the combination is unvalidated."
             )
+
+    def _init_draft_greedy_head(self) -> None:
+        """Resolve the draft's greedy head for TPU_GREEDY_TOP_TOKENS.
+
+        The draft's tokens then come from the vocab-parallel argmax
+        (`LogitsProcessor.get_top_tokens`, patched by greedy_top_tokens), as
+        the target's do. The draft's head runs at the precision it holds. A
+        draft with a draft->target id map, or one the argmax cannot serve,
+        keeps compute_logits + argmax.
+        """
+        self._draft_greedy_head_owner = None
+        draft_model = self.draft_model
+        if (
+            draft_model is None
+            or not envs.TPU_GREEDY_TOP_TOKENS
+            or getattr(draft_model, "draft_id_to_target_id", None) is not None
+        ):
+            return
+        try:
+            owner = greedy_top_tokens.resolve_head_owner(
+                draft_model, self.runner._dp_lockstep_enabled()
+            )
+        except NotImplementedError as e:
+            logger.warning_once(
+                "Draft greedy head not available (%s); the draft keeps "
+                "compute_logits + argmax.",
+                str(e),
+            )
+            return
+        self._draft_greedy_head_owner = owner
+        logger.info(
+            "TPU_GREEDY_TOP_TOKENS enabled for draft proposer (%s, quant=%s).",
+            type(owner).__name__,
+            getattr(owner.lm_head, "_quant_desc", "bf16"),
+        )
 
     def _validate_mtp_layer_count(self) -> None:
         """One nextn layer only: the proposer's per-step wiring assumes it.
@@ -504,6 +645,31 @@ class Eagle3Proposer:
 
         self._share_mtp_indices = True
 
+    def _get_loop_vllm_config(self) -> VllmConfig:
+        """A shallow copy of `draft_vllm_config` whose `compile_sizes` is capped
+        at `max_loop_bucket`, since loop programs (`_mtp_fused_loop` and
+        `_mtp_loop_model`) only ever execute at `p = _loop_bucket(num_reqs) <=
+        max_loop_bucket`."""
+        if not hasattr(self.draft_vllm_config, "compilation_config"):
+            return self.draft_vllm_config
+        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
+
+        max_loop_bucket = _get_padded_token_len(
+            self.runner.num_tokens_paddings, self.runner.max_num_reqs
+        )
+        loop_vllm_config = copy.copy(self.draft_vllm_config)
+        loop_cc = copy.copy(self.draft_vllm_config.compilation_config)
+        if loop_cc.compile_sizes:
+            capped = [
+                s
+                for s in loop_cc.compile_sizes
+                if not isinstance(s, int) or s <= max_loop_bucket
+            ]
+            if capped:
+                loop_cc.compile_sizes = capped
+        loop_vllm_config.compilation_config = loop_cc
+        return loop_vllm_config
+
     def _build_mtp_loop_model(self) -> None:
         """Give IndexShare's draft steps 1+ a compiled program of their own.
 
@@ -533,17 +699,18 @@ class Eagle3Proposer:
                     f"the draft compiles with dynamic dims {dict(draft_dims)} "
                     f"but the loop-step program uses {MTP_DYNAMIC_ARG_DIMS}"
                 )
+            loop_vllm_config = self._get_loop_vllm_config()
             # Built the way _load_draft_model builds the draft: the compile
             # wrapper takes its config from the current one.
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                    mesh=self.runner.mesh, vllm_config=loop_vllm_config
                 ),
-                set_current_vllm_config(self.draft_vllm_config),
+                set_current_vllm_config(loop_vllm_config),
             ):
                 self._mtp_loop_model = MtpLoopStepModel(
-                    vllm_config=self.draft_vllm_config,
+                    vllm_config=loop_vllm_config,
                     prefix="mtp_index_share_loop",
                     mtp=self.draft_model,
                 )
@@ -566,21 +733,77 @@ class Eagle3Proposer:
             len(self._mtp_topk_buffers),
         )
 
+    def _build_mtp_step0_gather_loop_model(self) -> None:
+        """Build a separately compiled loop-step program for steps 1..K-1 when
+        the model patch installs the step-0 post-attention gather and the
+        per-step loop runs (the fused draft loop is off, or declined a chunk),
+        so step 0 traces with `_step0_gather_indices` set while steps 1..K-1
+        trace with `_step0_gather_indices=None` using the draft's own
+        `_dynamic_arg_dims` (e.g. `positions=-1` on Qwen3.5 MRoPE)."""
+        draft_model = self.draft_model
+        if draft_model is None:
+            return
+        draft_dims = getattr(draft_model, "_dynamic_arg_dims", None)
+        if draft_dims is None:
+            return
+        try:
+            from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+                is_step0_post_attn_gather_installed,
+            )
+            from vllm_torchtpu.spec_decode.mtp_loop_model import (
+                build_mtp_loop_step_model,
+            )
+
+            if not is_step0_post_attn_gather_installed(draft_model):
+                return
+            loop_vllm_config = self._get_loop_vllm_config()
+            with (
+                set_model_tag("eagle_head"),
+                set_vllm_model_wrapper_context(
+                    mesh=self.runner.mesh, vllm_config=loop_vllm_config
+                ),
+                set_current_vllm_config(loop_vllm_config),
+            ):
+                self._mtp_loop_model = build_mtp_loop_step_model(
+                    vllm_config=loop_vllm_config,
+                    prefix="mtp_step_loop",
+                    mtp=draft_model,
+                    dynamic_arg_dims=draft_dims,
+                )
+        except Exception:
+            logger.warning(
+                "Could not build separate MTP step-loop model for step-0 gather.",
+                exc_info=True,
+            )
+            self._mtp_loop_model = None
+            return
+        self._mtp_loop_model_warm = False
+        logger.info(
+            "MTP step-0 post-attention gather loop program enabled (`mtp_step_loop`)."
+        )
+
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
         host dispatches once per propose for them instead of twice per step.
         Opt-in with `VLLM_TPU_FUSED_DRAFT_LOOP=1`; off, the per-step loop runs.
+        Not under EP-DP lockstep, where propose always runs the per-step loop,
+        so neither the program nor its warm-up would ever be used.
 
         Only for the plain case: IndexShare restores top-k rows between steps
         on the host, a draft->target id map would need its gather in the
         program, and a cross-model KV-sharing draft (Gemma-4 MTP) keeps
         positions and seq_lens fixed across steps where the program advances
         them.
+
+        The program also proposes step 0's token: propose hands it step 0's
+        hidden carry, and it returns the stacked [p, K] drafts. Its lm-head is
+        the greedy draft head when one is set.
         """
         draft_model = self.draft_model
         if (
             draft_model is None
             or not envs.VLLM_TPU_FUSED_DRAFT_LOOP
+            or self.runner._dp_lockstep_enabled()
             or self.speculative_config.method != "mtp"
             or self._share_mtp_indices
             or not self.advance_draft_positions
@@ -594,21 +817,35 @@ class Eagle3Proposer:
         if K < 2:
             return
         try:
+            from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+                is_step0_post_attn_gather_installed,
+            )
             from vllm_torchtpu.spec_decode.mtp_fused_loop import build_mtp_fused_loop
 
+            step0_gather = (
+                not self._draft_kv_shared
+                and is_step0_post_attn_gather_installed(draft_model)
+            )
+            loop_dims = (
+                {k: v for k, v in draft_dims.items() if k != "hidden_states"}
+                if step0_gather
+                else draft_dims
+            )
+            loop_vllm_config = self._get_loop_vllm_config()
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
+                    mesh=self.runner.mesh, vllm_config=loop_vllm_config
                 ),
-                set_current_vllm_config(self.draft_vllm_config),
+                set_current_vllm_config(loop_vllm_config),
             ):
                 self._mtp_fused_loop = build_mtp_fused_loop(
-                    vllm_config=self.draft_vllm_config,
+                    vllm_config=loop_vllm_config,
                     prefix=f"mtp_fused_loop_k{K}",
                     mtp=draft_model,
                     num_steps=K - 1,
-                    dynamic_arg_dims=draft_dims,
+                    dynamic_arg_dims=loop_dims,
+                    greedy_head_owner=self._draft_greedy_head_owner,
                 )
         except Exception:
             logger.warning(
@@ -617,27 +854,34 @@ class Eagle3Proposer:
                 exc_info=True,
             )
             self._mtp_fused_loop = None
+            self._mtp_fused_loop_max_p = 0
             return
         self._mtp_fused_loop_warm = False
+        self._mtp_fused_loop_max_p = (
+            self._loop_bucket(self.runner.max_num_reqs) if step0_gather else 0
+        )
         logger.info("MTP draft loop steps 1..%d run as one compiled program.", K - 1)
 
     def _run_mtp_fused_loop(
         self,
         chunk: DraftChunkInputs,
-        input_ids: torch.Tensor,
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         num_rejected_np: np.ndarray | None,
         num_rejected_dev: torch.Tensor | None,
         loop_query_start_loc: torch.Tensor,
         loop_request_distribution: torch.Tensor,
-    ) -> tuple[torch.Tensor, ...] | None:
-        """Draft steps 1..K-1 of one chunk in one dispatch.
+        precomputed_seq_lens: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Draft step 0's token and steps 1..K-1 of one chunk in one dispatch.
 
-        `input_ids` is step 0's token and `positions` step 1's. Returns the
-        K-1 tokens, or None when this chunk's metadata doesn't fit the
-        program (the caller then runs the per-step loop).
+        `positions` is step 1's and `hidden_states` is step 0's carry [p, H]
+        (the program proposes step 0's token from it). `precomputed_seq_lens`
+        is step 1's seq_lens when the post-step-0 bridge already built them.
+        Returns the stacked [p, K] tokens, or None when this chunk's metadata
+        doesn't fit the program (the caller then runs the per-step loop).
         """
+        assert self._mtp_fused_loop is not None
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
             step_idx=1,
@@ -646,6 +890,7 @@ class Eagle3Proposer:
             num_rejected_dev=num_rejected_dev,
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
+            precomputed_seq_lens=precomputed_seq_lens,
         )
         # The program bumps seq_lens in place between steps; every draft
         # layer must read that one tensor. It is fresh from the step-1 build
@@ -658,9 +903,28 @@ class Eagle3Proposer:
         assert self._mtp_fused_loop is not None
         self._draft_md_cache.pop(id(chunk), None)
 
-        num_tokens = input_ids.shape[0]
+        num_tokens = int(positions.shape[-1])
+        max_p = self._mtp_fused_loop_max_p
+        if max_p > 0 and hidden_states.shape[0] < max_p:
+            hidden_states = _maybe_pad_dim0(hidden_states, max_p)
+        # Every loop step runs at this one row count, so one decision covers
+        # the program; it must match the draft forward's own row gating.
+        rows_sliced = self._draft_rows_sliced(num_tokens)
+        sequence_parallel.set_active(rows_sliced)
+        loop_padding_state = self._get_loop_token_padding_state()
+        if loop_padding_state is not None:
+            loop_padding_state.update(
+                self._draft_valid_tokens(chunk, 1, num_tokens), num_tokens
+            )
+        max_loop_bucket = self._loop_bucket(self.runner.max_num_reqs)
         with (
             set_model_tag("eagle_head"),
+            token_padding.use_padding_state(loop_padding_state),
+            small_all_reduce_op.force_small_all_reduce(
+                enabled=(
+                    not rows_sliced and max_loop_bucket <= small_all_reduce_op.MAX_ROWS
+                )
+            ),
             set_forward_context(
                 attn_metadata,
                 self.draft_vllm_config,
@@ -677,10 +941,58 @@ class Eagle3Proposer:
                 # again compiled. The repeat rewrites the same KV entries;
                 # seq_lens is put back first because the program advanced it.
                 seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+                self._mtp_fused_loop(None, positions, hidden_states, seq_lens)
                 seq_lens.copy_(seq_lens_step1)
                 self._mtp_fused_loop_warm = True
-            return self._mtp_fused_loop(input_ids, positions, hidden_states, seq_lens)
+            return self._mtp_fused_loop(None, positions, hidden_states, seq_lens)
+
+    def _build_draft_loop_programs(self) -> None:
+        """Build the draft's loop programs at load: IndexShare's loop-step
+        program, the fused loop, and the loop-step program for the steps 1+
+        that the draft's own program, traced with the step-0 post-attention
+        gather, cannot run."""
+        if self._share_mtp_indices:
+            self._build_mtp_loop_model()
+        self._build_mtp_fused_loop()
+        if self._mtp_fused_loop_max_p > 0:
+            self._build_declined_chunk_loop_model()
+        if (
+            self._mtp_fused_loop is None
+            and self._mtp_loop_model is None
+            and self.speculative_config.method == "mtp"
+            and not self._share_mtp_indices
+            and not self._draft_kv_shared
+            and self.speculative_config.num_speculative_tokens > 1
+            and not self._dp_lockstep_sharded()
+        ):
+            # Step 0 traces with the post-attention gather baked in, so the
+            # per-step loop's steps 1..K-1 need a program of their own. Under
+            # EP-DP lockstep the gather stays off (see
+            # _use_mtp_step0_post_attn_gather) and every step runs the draft.
+            self._build_mtp_step0_gather_loop_model()
+
+    def _build_declined_chunk_loop_model(self) -> None:
+        """Give a chunk the fused loop declines a program for steps 1..K-1.
+
+        `_mtp_fused_loop_max_p > 0` means the fused loop runs with the step-0
+        post-attention gather, so the draft's own program is traced with the
+        gather and cannot run steps 1+ (they read no gather indices). Built in
+        load_model, so a draft that cannot have it fails to start instead of
+        failing on its first declined chunk. It compiles on its first call,
+        which only a declined chunk makes: a chunk whose layout is partial
+        (PCP streaming), whose draft returns two hidden states, or whose
+        draft metadata carries more than one seq_lens tensor.
+        """
+        self._build_mtp_step0_gather_loop_model()
+        if self._mtp_loop_model is None:
+            raise NotImplementedError(
+                "MTP fused draft loop: no loop-step program for the steps 1+ "
+                "of a chunk the loop program declines under the step-0 "
+                "post-attention gather (the draft has no _dynamic_arg_dims or "
+                "no step-0 gather installed, or the build raised, which a "
+                "warning above reports). Serve this draft without the fused "
+                "draft loop."
+            )
 
     def _max_loop_bucket(self) -> int:
         """The largest loop bucket p `_loop_bucket` can return."""
@@ -713,26 +1025,40 @@ class Eagle3Proposer:
         if isinstance(num_rejected, torch.Tensor):
             # Async: the count is at the sampler's request-padding width, which
             # can sit above the chunk's kernel_num_reqs; the rows past the
-            # chunk's requests are zeros either way.
-            rejected_dev = _maybe_pad_dim0(num_rejected[:knr], knr)
+            # chunk's requests are zeros either way. Only a wider count is
+            # sliced: a slice reaching a compiled call costs an as_strided
+            # program.
+            if num_rejected.shape[0] > knr:
+                num_rejected = num_rejected[:knr]
+            rejected_dev = _maybe_pad_dim0(num_rejected, knr)
         elif num_rejected is not None and np.any(num_rejected):
             padded_nr = np.zeros(knr, dtype=np.int32)
             padded_nr[: chunk.num_reqs] = num_rejected.astype(np.int32, copy=False)
             rejected_dev = torch.from_numpy(padded_nr).to(runner.device)
-        qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
-        query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        request_distribution = torch.tensor(
-            [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
-        )
-        return _ChunkLoopInputs(rejected_dev, query_start_loc, request_distribution)
+        # Read-only on device, so cached across propose calls.
+        loop_key = (knr, chunk.num_reqs, str(runner.device))
+        cached = self._loop_qsl_reqdist_cache.get(loop_key)
+        if cached is None:
+            qsl_np = np.minimum(np.arange(knr + 1, dtype=np.int32), chunk.num_reqs)
+            cached = (
+                torch.from_numpy(qsl_np).to(runner.device),
+                torch.tensor(
+                    [chunk.num_reqs] * 3, dtype=torch.int32, device=runner.device
+                ),
+            )
+            self._loop_qsl_reqdist_cache[loop_key] = cached
+        return _ChunkLoopInputs(rejected_dev, *cached)
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
 
-        Without IndexShare that is always the draft itself. With it, step 0
-        runs the draft (indexer on) and steps 1+ the loop-step program
-        (indexer off). `skip_topk` is set before every call, but it only
-        matters on each program's first run, when it gets baked in.
+        Without a loop-step program that is always the draft itself. With
+        IndexShare, step 0 runs the draft (indexer on) and steps 1+ the
+        loop-step program (indexer off). `skip_topk` is set before every call,
+        but it only matters on each program's first run, when it gets baked
+        in. Under the MTP step-0 post-attention gather, steps 1+ of the
+        per-step loop (no fused loop, or a chunk the fused loop declines)
+        likewise run their own program, traced without the gather.
         """
         assert self.draft_model is not None
         loop_model = self._mtp_loop_model
@@ -922,6 +1248,10 @@ class Eagle3Proposer:
         draft_tp1_ctx = (
             _force_draft_tp1() if self._draft_replicated else contextlib.nullcontext()
         )
+        # The draft shares the target's parallel config, so under
+        # TPU_MOE_SEQUENCE_PARALLEL=1 its MoE layers are admitted to
+        # sequence-parallel MoE too (main #1562); _forward_draft and the fused
+        # loop then record each step's row form with sequence_parallel.
         self.draft_vllm_config = copy.copy(self.vllm_config)
         if self._draft_replicated and not self._draft_tp_matches_target:
             disable_ep_weight_filter_for_replicated_draft(self.draft_vllm_config)
@@ -956,6 +1286,13 @@ class Eagle3Proposer:
                     vllm_config=self.draft_vllm_config,
                     model_config=draft_model_config,
                 )
+        # The same flag the Qwen3.5 / Qwen3-Next forwards gate their row
+        # slicing on.
+        modules = getattr(self.draft_model, "modules", None)
+        self._draft_sequence_parallel = callable(modules) and any(
+            getattr(m, "use_attn_reduce_scatter_for_moe", False) is True
+            for m in modules()
+        )
 
     def _load_mtp_draft_sharing_head(
         self,
@@ -1174,6 +1511,13 @@ class Eagle3Proposer:
         assert self.draft_model is not None
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
+            owner = self._draft_greedy_head_owner
+            if owner is not None:
+                # Greedy top tokens: the vocab-parallel argmax over the
+                # draft's BF16 head, with the runner's rule for the head's
+                # bias and a LoRA wrapper.
+                tokens = greedy_top_tokens.top_tokens(owner, hidden)
+                return tokens.view(-1).to(torch.int32)
             # No draft->target mapping table. Upstream compute_logits then asserts
             # the head is already target-vocab-width, so plain argmax yields
             # target ids.
@@ -1193,6 +1537,7 @@ class Eagle3Proposer:
         positions: torch.Tensor,
         y: torch.Tensor,
         indices: torch.Tensor,
+        step0_post_attn_gathered: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         # The rows at `indices` of two token-major tensors and of positions,
         # in one compiled region keyed on (T, p): step 0's per-request carries
@@ -1205,11 +1550,56 @@ class Eagle3Proposer:
             if positions.ndim == 2
             else torch.index_select(positions, 0, indices)
         )
+        if step0_post_attn_gathered:
+            # The step-0 forward already gathered its rows after attention.
+            n = indices.shape[0]
+            x_rows = x if x.shape[0] == n else x[:n].clone()
+            y_rows = x_rows if y is x else (y if y.shape[0] == n else y[:n].clone())
+        else:
+            x_rows = torch.index_select(x, 0, indices)
+            y_rows = x_rows if y is x else torch.index_select(y, 0, indices)
         return (
-            torch.index_select(x, 0, indices),
+            x_rows,
             pos_rows,
-            torch.index_select(y, 0, indices),
+            y_rows,
         )
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_post_step0_fused(
+        self,
+        hidden: torch.Tensor,
+        positions: torch.Tensor,
+        indices: torch.Tensor,
+        base_seq_lens: torch.Tensor,
+        num_rejected_dev: torch.Tensor,
+        step0_post_attn_gathered: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        # Fused post-step-0 bridge for the fused MTP loop when last_hidden is
+        # hidden and SequenceLayoutKind is ALL:
+        #   1. Gather hidden_carry [p, H] and pos_carry [p] (or [3, p])
+        #   2. Advance pos_step1 = pos_carry + 1 (if advance_draft_positions)
+        #   3. Compute seq_lens_step1 = base_seq_lens + sl_delta - num_rejected_dev
+        # Step 0's token proposal (lm_head + argmax / get_top_tokens) runs at
+        # the start of _MtpFusedLoop.forward, so this bridge has zero matmuls
+        # or TP collectives.
+        pos_carry = (
+            torch.index_select(positions, 1, indices)
+            if positions.ndim == 2
+            else torch.index_select(positions, 0, indices)
+        )
+        if step0_post_attn_gathered:
+            hidden_carry = (
+                hidden
+                if hidden.shape[0] == indices.shape[0] or self._mtp_fused_loop_max_p > 0
+                else hidden[: indices.shape[0]].clone()
+            )
+        else:
+            hidden_carry = torch.index_select(hidden, 0, indices)
+        pos_step1 = pos_carry + 1 if self.advance_draft_positions else pos_carry
+        sl_delta = 1 if self.advance_draft_positions else 0
+        seq_lens_step1 = base_seq_lens + sl_delta - num_rejected_dev
+        return hidden_carry, pos_step1, seq_lens_step1
 
     @static_shape_args_owned
     @tpu_compile
@@ -1251,6 +1641,153 @@ class Eagle3Proposer:
         return shifted.index_put(
             (last_token_indices,), next_token_ids.to(input_ids.dtype)
         )
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_async_prepare_inputs(
+        self,
+        input_ids: torch.Tensor,
+        next_tokens_device: torch.Tensor,
+        draft_lengths: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        pad_req_idx: torch.Tensor,
+        ov_tokens: torch.Tensor | None = None,
+        step0_pad_len: int = 0,
+        positions: torch.Tensor | None = None,
+        base_seq_lens: torch.Tensor | None = None,
+    ) -> tuple[torch.Tensor, ...]:
+        # Fused on-device async first-pass input prep at bucketed shapes:
+        #   input_ids: [T]
+        #   next_tokens_device: [B, K+1]
+        #   draft_lengths: [B] (rows past num_reqs never reach the rejected
+        #     count, see below)
+        #   query_start_loc: [knr + 1]
+        #   pad_req_idx: [p] (clamped to num_reqs - 1 so the padded tail
+        #     repeats the last valid request idempotently)
+        #   ov_tokens: optional [B] int32 override tokens for partial-prefill
+        #     requests (-1 for non-overridden requests).
+        # One bucketed program computes each request's seed token and its
+        # position from the rejection-sampler output, scatters the seeds into
+        # the shifted input ids, and returns the gather indices and the
+        # rejected counts padded to knr (with positions and seq_lens, also step
+        # 1's positions and seq_lens for the fused loop).
+        B = next_tokens_device.shape[0]
+        knr = query_start_loc.shape[0] - 1
+        eff_b = min(B, knr)
+        nt = next_tokens_device[:eff_b]
+        num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
+        last_valid_col = num_valid - 1
+        next_token_ids_b = (
+            nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(input_ids.dtype)
+        )
+        if ov_tokens is not None:
+            ov_b = ov_tokens[:eff_b].to(input_ids.dtype)
+            next_token_ids_b = torch.where(ov_b >= 0, ov_b, next_token_ids_b)
+        num_draft_dev = draft_lengths[:eff_b].to(torch.int64)
+        accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
+        num_rejected_b = (num_draft_dev - accepted_drafts).to(torch.int32)
+        qsl_end = query_start_loc[1 : eff_b + 1].to(torch.int64)
+        last_token_indices_b = qsl_end - 1 - num_rejected_b.to(torch.int64)
+        # Rows past the last real request (pad_req_idx[-1] == num_reqs - 1)
+        # report no rejections, whatever their draft_lengths rows hold.
+        # num_reqs enters as a value, not a shape.
+        is_real_row = torch.arange(eff_b, device=pad_req_idx.device) <= pad_req_idx[-1]
+        num_rejected_b = torch.where(
+            is_real_row, num_rejected_b, torch.zeros_like(num_rejected_b)
+        )
+
+        gather_indices = torch.index_select(last_token_indices_b, 0, pad_req_idx)
+        seed_token_ids = torch.index_select(next_token_ids_b, 0, pad_req_idx)
+
+        shifted = input_ids
+        if input_ids.shape[0] > 1:
+            shifted = torch.cat((input_ids[1:], input_ids[-1:]), dim=0)
+        draft_input_ids = shifted.index_put((gather_indices,), seed_token_ids)
+
+        num_rejected_out = (
+            torch.nn.functional.pad(num_rejected_b, (0, knr - eff_b))
+            if eff_b < knr
+            else num_rejected_b
+        )
+        if positions is not None and base_seq_lens is not None:
+            pos_carry = (
+                torch.index_select(positions, 1, gather_indices)
+                if positions.ndim == 2
+                else torch.index_select(positions, 0, gather_indices)
+            )
+            pos_step1 = pos_carry + 1 if self.advance_draft_positions else pos_carry
+            sl_delta = 1 if self.advance_draft_positions else 0
+            seq_lens_step1 = base_seq_lens + sl_delta - num_rejected_out
+            if step0_pad_len > 0:
+                step0_gather_indices = _pad_dim0_repeat_last(
+                    gather_indices, step0_pad_len
+                )
+                return (
+                    draft_input_ids,
+                    gather_indices,
+                    num_rejected_out,
+                    step0_gather_indices,
+                    pos_step1,
+                    seq_lens_step1,
+                )
+            return (
+                draft_input_ids,
+                gather_indices,
+                num_rejected_out,
+                pos_step1,
+                seq_lens_step1,
+            )
+        if step0_pad_len > 0:
+            step0_gather_indices = (
+                torch.nn.functional.pad(
+                    gather_indices, (0, step0_pad_len - gather_indices.shape[0])
+                )
+                if step0_pad_len > gather_indices.shape[0]
+                else gather_indices
+            )
+            return (
+                draft_input_ids,
+                gather_indices,
+                num_rejected_out,
+                step0_gather_indices,
+            )
+        return draft_input_ids, gather_indices, num_rejected_out
+
+    def _loop_seq_lens_deltas(self) -> tuple[int, ...]:
+        """Every `seq_lens_delta` a draft loop step passes: step `s` of K
+        moves seq_lens by `s` for a draft that appends a token per step, and
+        by 0 for one that re-reads the target's prefix."""
+        if not self.advance_draft_positions:
+            return (0,)
+        K = self.speculative_config.num_speculative_tokens
+        return tuple(range(1, max(K, 2)))
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_loop_seq_lens(
+        self,
+        base_seq_lens: torch.Tensor,
+        num_rejected_dev: torch.Tensor,
+        delta: int,
+    ) -> torch.Tensor:
+        return base_seq_lens + delta - num_rejected_dev
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_add_delta(
+        self,
+        x: torch.Tensor,
+        delta: int,
+    ) -> torch.Tensor:
+        return x + delta
+
+    @static_shape_args_owned
+    @tpu_compile
+    def _draft_stack_tokens(
+        self,
+        *toks: torch.Tensor,
+    ) -> torch.Tensor:
+        return torch.stack(toks, dim=1)
 
     def propose(
         self,
@@ -1317,9 +1854,24 @@ class Eagle3Proposer:
         rejected_np_per_chunk: list[np.ndarray | None] = []
         uses_aux_hidden_state = self._draft_uses_aux_hidden_state()
         draft_tokens_per_chunk = []
+        is_async = next_tokens_per_chunk is not None
         # IndexShare: each chunk's step-0 top-k rows, saved right after its
         # compaction (see _mtp_compact_and_save).
         saved_topk_per_chunk: list[list[torch.Tensor]] = []
+        # Per chunk, (step-1 positions, step-1 seq_lens, padded rejected
+        # counts) from the post-step-0 bridge, or None without it.
+        precomputed_step1_per_chunk: list[
+            tuple[torch.Tensor, torch.Tensor, torch.Tensor | None] | None
+        ] = []
+        # Per chunk, whether the fused loop program runs its steps: it then
+        # also proposes step 0's token from the hidden carry, which is right
+        # only when the carry is the lm-head input (last_hidden is hidden) and
+        # every rank holds the request's rows (ALL layout).
+        fused_per_chunk: list[bool] = []
+        use_fused_loop = K > 1 and self._mtp_fused_loop is not None
+        # The post-step-0 bridge (_draft_post_step0_fused) replaces the
+        # separate carry / position / seq_lens helpers ahead of the fused loop.
+        can_use_post_step0_fused = use_fused_loop and not self._share_mtp_indices
         for ci, chunk in enumerate(chunks):
             if uses_aux_hidden_state:
                 with set_model_tag("eagle_head"):
@@ -1342,6 +1894,33 @@ class Eagle3Proposer:
                     # MTP: does not use combine_hidden_states
                     target_hidden_states = chunk.hidden_states
 
+            # Decided before _prepare_draft_inputs, which then also emits the
+            # step-0 gather indices padded to the loop bucket (inside the async
+            # prep program, or with the host upload), so no separate pad
+            # program runs between the prep and the step-0 forward.
+            is_all_layout = (
+                getattr(chunk.sequence_layout_plan, "kind", None)
+                is SequenceLayoutKind.ALL
+            )
+            use_step0_gather = self._use_mtp_step0_post_attn_gather(
+                chunk, can_use_post_step0_fused=use_fused_loop
+            )
+            max_loop_p = (
+                self._loop_bucket(runner.max_num_reqs) if use_step0_gather else 0
+            )
+            self._step0_pad_len = max_loop_p
+            self._last_step0_gather_indices = None
+            self._prep_step1_inputs = (
+                is_async
+                and can_use_post_step0_fused
+                and is_all_layout
+                and use_step0_gather
+                and self._mtp_fused_loop_max_p > 0
+                and getattr(chunk.input_ids, "device", None) is not None
+                and chunk.input_ids.device.type == "tpu"
+                and getattr(chunk.attn_ctx, "seq_lens", None) is not None
+            )
+            self._last_prep_step1 = None
             (input_ids, positions, last_token_indices, num_rejected) = (
                 self._prepare_draft_inputs(
                     chunk,
@@ -1357,10 +1936,35 @@ class Eagle3Proposer:
                     device_seed=device_seed,
                 )
             )
+            self._step0_pad_len = 0
+            self._prep_step1_inputs = False
+            cached_step0_gather = self._last_step0_gather_indices
+            self._last_step0_gather_indices = None
+            cached_prep_step1 = self._last_prep_step1
+            self._last_prep_step1 = None
             rejected_per_chunk.append(num_rejected)
             rejected_np_per_chunk.append(
                 None if isinstance(num_rejected, torch.Tensor) else num_rejected
             )
+            if is_all_layout:
+                owner_mask = None
+                safe_gather_indices = last_token_indices
+            else:
+                owner_mask, safe_gather_indices = _step0_gather_indices(
+                    last_token_indices
+                )
+            step0_gather_indices: torch.Tensor | None = None
+            if use_step0_gather:
+                if (
+                    is_all_layout
+                    and cached_step0_gather is not None
+                    and cached_step0_gather.shape[0] == max_loop_p
+                ):
+                    step0_gather_indices = cached_step0_gather
+                else:
+                    step0_gather_indices = _maybe_pad_dim0(
+                        safe_gather_indices, max_loop_p
+                    )
             last_hidden, hidden = self._forward_draft(
                 chunk=chunk,
                 input_ids=input_ids,
@@ -1370,29 +1974,110 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=rejected_np_per_chunk[ci],
                 num_tokens_padded=input_ids.shape[0],
+                step0_gather_indices=step0_gather_indices,
             )
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
             # eager DEFER_AND_FUSE path can't fuse them into per-context programs.
-            owner_mask, safe_gather_indices = _step0_gather_indices(last_token_indices)
             if self._share_mtp_indices:
                 saved_topk_per_chunk.append(
                     self._mtp_compact_and_save(safe_gather_indices)
                 )
-            hidden_carry, positions_carry, last_hidden_carry = self._draft_gather_rows(
-                hidden, positions, last_hidden, safe_gather_indices
-            )
-            last_hidden_carry = (
-                chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
-                    last_hidden_carry, owner_mask
+            fused_chunk = use_fused_loop and is_all_layout and last_hidden is hidden
+            fused_per_chunk.append(fused_chunk)
+            if (
+                fused_chunk
+                and can_use_post_step0_fused
+                and getattr(hidden, "device", None) is not None
+                and hidden.device.type == "tpu"
+            ):
+                knr = (
+                    runner.num_reqs_max_model_len
+                    if chunk.attn_ctx.use_max_model_len
+                    else runner.num_reqs_most_model_len
                 )
-            )
-            hidden_carry_per_chunk.append(hidden_carry)
-            positions_carry_per_chunk.append(positions_carry)
-            with set_model_tag("eagle_head"):
-                draft_tokens_per_chunk.append(
-                    [self._draft_propose_token(last_hidden_carry)]
+                assert knr is not None
+                if (
+                    cached_prep_step1 is not None
+                    and step0_gather_indices is not None
+                    and self._mtp_fused_loop_max_p > 0
+                ):
+                    pos_step1, seq_lens_step1 = cached_prep_step1
+                    hidden_carry = hidden
+                    rej_dev = (
+                        _maybe_pad_dim0(cast("torch.Tensor", num_rejected), knr)
+                        if num_rejected is not None
+                        else None
+                    )
+                else:
+                    p = self._loop_bucket(chunk.num_reqs)
+                    if is_async:
+                        rej_dev = (
+                            _maybe_pad_dim0(cast("torch.Tensor", num_rejected), knr)
+                            if num_rejected is not None
+                            else None
+                        )
+                    elif num_rejected is not None and np.any(num_rejected):
+                        padded_nr = np.zeros(knr, dtype=np.int32)
+                        padded_nr[: chunk.num_reqs] = cast(
+                            "np.ndarray", num_rejected
+                        ).astype(np.int32, copy=False)
+                        rej_dev = torch.from_numpy(padded_nr).to(runner.device)
+                    else:
+                        rej_dev = None
+                    if rej_dev is not None:
+                        rej_dev_for_fused = rej_dev
+                    else:
+                        z_key = (knr, str(runner.device))
+                        rej_dev_for_fused = self._zero_rej_dev_cache.get(z_key)
+                        if rej_dev_for_fused is None:
+                            rej_dev_for_fused = torch.from_numpy(
+                                np.zeros(knr, dtype=np.int32)
+                            ).to(runner.device)
+                            self._zero_rej_dev_cache[z_key] = rej_dev_for_fused
+                    safe_gather_indices_p = _maybe_pad_dim0(safe_gather_indices, p)
+                    with set_model_tag("eagle_head"):
+                        hidden_carry, pos_step1, seq_lens_step1 = (
+                            self._draft_post_step0_fused(
+                                hidden,
+                                positions,
+                                safe_gather_indices_p,
+                                chunk.attn_ctx.seq_lens,
+                                rej_dev_for_fused,
+                                step0_gather_indices is not None,
+                            )
+                        )
+                hidden_carry_per_chunk.append(hidden_carry)
+                positions_carry_per_chunk.append(pos_step1)
+                draft_tokens_per_chunk.append([])
+                precomputed_step1_per_chunk.append((pos_step1, seq_lens_step1, rej_dev))
+            else:
+                gather_args = (
+                    (hidden, positions, last_hidden, safe_gather_indices, True)
+                    if step0_gather_indices is not None
+                    else (hidden, positions, last_hidden, safe_gather_indices)
                 )
+                hidden_carry, positions_carry, last_hidden_carry = (
+                    self._draft_gather_rows(*gather_args)
+                )
+                # owner_mask is None only under the ALL layout, whose default
+                # descriptor returns before reading it.
+                last_hidden_carry = (
+                    chunk.sequence_layout_plan.aggregate_request_aligned_tensor(
+                        last_hidden_carry, cast("torch.Tensor", owner_mask)
+                    )
+                )
+                hidden_carry_per_chunk.append(hidden_carry)
+                positions_carry_per_chunk.append(positions_carry)
+                if fused_chunk:
+                    # The fused loop proposes step 0's token itself.
+                    draft_tokens_per_chunk.append([])
+                else:
+                    with set_model_tag("eagle_head"):
+                        draft_tokens_per_chunk.append(
+                            [self._draft_propose_token(last_hidden_carry)]
+                        )
+                precomputed_step1_per_chunk.append(None)
 
         # EP-DP lockstep: a rank with fewer chunks than the step's coordinated
         # bound pads with dummy chunks. Collectives pair across ranks in
@@ -1426,12 +2111,18 @@ class Eagle3Proposer:
                 else _maybe_pad_dim0(pos, p)
                 for pos, p in zip(positions_carry_per_chunk, padded_nr_per_chunk)
             ]
-            # Built once per chunk for all K - 1 loop steps.
+            # Built once per chunk for all K - 1 loop steps. A chunk whose
+            # post-step-0 bridge already padded its rejected counts reuses them.
             loop_inputs_per_chunk = [
-                self._chunk_loop_inputs(c, nr)
-                for c, nr in zip(chunks, rejected_per_chunk)
+                self._chunk_loop_inputs(c, None if pre is not None else nr)
+                for c, nr, pre in zip(
+                    chunks, rejected_per_chunk, precomputed_step1_per_chunk
+                )
             ]
-            rejected_dev_per_chunk = [li.rejected_dev for li in loop_inputs_per_chunk]
+            rejected_dev_per_chunk = [
+                li.rejected_dev if pre is None else pre[2]
+                for li, pre in zip(loop_inputs_per_chunk, precomputed_step1_per_chunk)
+            ]
             loop_qsl_per_chunk = [li.query_start_loc for li in loop_inputs_per_chunk]
             loop_reqdist_per_chunk = [
                 li.request_distribution for li in loop_inputs_per_chunk
@@ -1442,7 +2133,12 @@ class Eagle3Proposer:
                 and an lm-head + argmax, each its own dispatch."""
                 chunk = chunks[ci]
                 if self.advance_draft_positions:
-                    loop_positions[ci] = loop_positions[ci] + 1
+                    pos = loop_positions[ci]
+                    loop_positions[ci] = (
+                        self._draft_add_delta(pos, 1)
+                        if pos.device.type == "tpu"
+                        else pos + 1
+                    )
                 # Prev step's [p] tokens feed directly — already bucketed.
                 loop_input_ids = draft_tokens_per_chunk[ci][-1]
                 last_hidden, hidden = self._forward_draft(
@@ -1464,26 +2160,61 @@ class Eagle3Proposer:
                     )
                 loop_hidden[ci] = hidden
 
-            if self._mtp_fused_loop is not None and not runner._dp_lockstep_enabled():
-                # Fused: each chunk's steps 1..K-1 in one dispatch. Chunk-major
-                # is fine here: the separate path is step-major only for
-                # IndexShare's shared top-k buffer, which the fused program
-                # never runs with.
+            if use_fused_loop:
+                # Fused: each chunk's step-0 token + steps 1..K-1 in one
+                # dispatch. Chunk-major is fine here: the separate path is
+                # step-major only for IndexShare's shared top-k buffer, which
+                # the fused program never runs with.
                 for ci, chunk in enumerate(chunks):
-                    fused = self._run_mtp_fused_loop(
-                        chunk=chunk,
-                        input_ids=draft_tokens_per_chunk[ci][-1],
-                        positions=loop_positions[ci] + 1,
-                        hidden_states=loop_hidden[ci],
-                        num_rejected_np=rejected_np_per_chunk[ci],
-                        num_rejected_dev=rejected_dev_per_chunk[ci],
-                        loop_query_start_loc=loop_qsl_per_chunk[ci],
-                        loop_request_distribution=loop_reqdist_per_chunk[ci],
-                    )
+                    pre_step1 = precomputed_step1_per_chunk[ci]
+                    fused = None
+                    if fused_per_chunk[ci]:
+                        if pre_step1 is not None:
+                            pos_step1, seq_lens_step1, _ = pre_step1
+                        else:
+                            pos = loop_positions[ci]
+                            pos_step1 = (
+                                self._draft_add_delta(pos, 1)
+                                if pos.device.type == "tpu"
+                                else pos + 1
+                            )
+                            seq_lens_step1 = None
+                        fused = self._run_mtp_fused_loop(
+                            chunk=chunk,
+                            positions=pos_step1,
+                            hidden_states=loop_hidden[ci],
+                            num_rejected_np=rejected_np_per_chunk[ci],
+                            num_rejected_dev=rejected_dev_per_chunk[ci],
+                            loop_query_start_loc=loop_qsl_per_chunk[ci],
+                            loop_request_distribution=loop_reqdist_per_chunk[ci],
+                            precomputed_seq_lens=seq_lens_step1,
+                        )
                     if fused is not None:
-                        draft_tokens_per_chunk[ci].extend(fused)
+                        # The whole [p, K] draft block.
+                        draft_tokens_per_chunk[ci] = [fused]
                         continue
-                    # This chunk's metadata doesn't fit the program.
+                    # This chunk's metadata doesn't fit the program, or its
+                    # step-0 token cannot come from the hidden carry: run the
+                    # steps separately. Under the step-0 gather the carry
+                    # keeps the program's max_p rows (it slices them itself);
+                    # the separate steps run at the chunk's loop bucket.
+                    p_ci = padded_nr_per_chunk[ci]
+                    if loop_hidden[ci].shape[0] > p_ci:
+                        loop_hidden[ci] = loop_hidden[ci][:p_ci]
+                    # Built in load_model whenever the loop runs with the
+                    # step-0 gather (_build_declined_chunk_loop_model).
+                    assert self._mtp_fused_loop_max_p == 0 or (
+                        self._mtp_loop_model is not None
+                    )
+                    if not draft_tokens_per_chunk[ci]:
+                        with set_model_tag("eagle_head"):
+                            draft_tokens_per_chunk[ci].append(
+                                self._draft_propose_token(loop_hidden[ci])
+                            )
+                    if pre_step1 is not None and self.advance_draft_positions:
+                        # The bridge advanced the carry to step 1;
+                        # run_draft_step advances it itself.
+                        loop_positions[ci] = pre_step1[0] - 1
                     for step in range(1, K):
                         run_draft_step(ci, step)
             else:
@@ -1507,12 +2238,23 @@ class Eagle3Proposer:
         # is constant-shape, so no recompile); async keeps the device slice
         # (matches prior behaviour for the substitution source).
         per_chunk_stacked = [
-            torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
+            (
+                toks[0]
+                if len(toks) == 1 and toks[0].ndim == 2
+                else self._draft_stack_tokens(*toks)
+                if toks and toks[0].device.type == "tpu"
+                else torch.stack(toks, dim=1)
+            )
+            for toks in draft_tokens_per_chunk
         ]
         if return_device:
-            return torch.cat(
-                [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
-            )
+            if len(per_chunk_stacked) == 1:
+                out = per_chunk_stacked[0][: chunks[0].num_reqs]
+            else:
+                out = torch.cat(
+                    [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
+                )
+            return out
         result = []
         for s, c in zip(per_chunk_stacked, chunks):
             result.extend(s.cpu().tolist()[: c.num_reqs])
@@ -1584,130 +2326,148 @@ class Eagle3Proposer:
         runner = self.runner
         num_reqs = chunk.num_reqs
         start = chunk.start_index
+        from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 
-        query_start_loc_np = chunk.query_start_loc_np[: num_reqs + 1]
-        orig_num_tokens_per_req = query_start_loc_np[1:] - query_start_loc_np[:-1]
-
-        # Per-request rejection count (chunk's slice of the batch array).
-        if num_rejected_tokens_np is None:
-            num_rejected_np = np.zeros(num_reqs, dtype=np.int32)
-        else:
-            num_rejected_np = num_rejected_tokens_np[start : start + num_reqs].astype(
-                np.int32, copy=False
+        # The async (next_tokens_device) path recomputes last_token_indices and
+        # num_rejected fully on-device below; only compute host arrays when
+        # next_tokens_device is None.
+        if next_tokens_device is None:
+            query_start_loc_np = chunk.query_start_loc_np[: num_reqs + 1]
+            orig_num_tokens_per_req = query_start_loc_np[1:] - query_start_loc_np[:-1]
+            if num_rejected_tokens_np is None:
+                num_rejected_np = np.zeros(num_reqs, dtype=np.int32)
+            else:
+                num_rejected_np = num_rejected_tokens_np[
+                    start : start + num_reqs
+                ].astype(np.int32, copy=False)
+                # Clamp to orig-1, not orig: a request always retains at least
+                # the bonus token, so at most orig-1 drafts can be rejected.
+                num_rejected_np = np.minimum(
+                    num_rejected_np, orig_num_tokens_per_req - 1
+                )
+            last_token_indices_np = (
+                query_start_loc_np[1 : num_reqs + 1].astype(np.int64)
+                - 1
+                - num_rejected_np.astype(np.int64)
             )
-            # Clamp to orig-1, not orig: a request always retains at least the
-            # bonus token, so at most orig-1 drafts can be rejected. Clamping to
-            # orig would let last_token_indices fall to qsl[i]-1 (=-1 for the
-            # first request, wrapping to the last padded row).
-            num_rejected_np = np.minimum(num_rejected_np, orig_num_tokens_per_req - 1)
-
-        # Eagle3 input shift (mirrors vLLM eagle's set_inputs_first_pass), then
-        # patch each request's last accepted slot with next_token below.
-        # E.g. [a1, b1, b2, c1, c2, c3] -> [b1, b2, c1, c2, c3, c3]
-        # The shift bleeds the next request's first token into the previous
-        # request's last slot — those slots are exactly last_token_indices,
-        # overwritten immediately below.
-        # The eagle3 input shift + seed scatter are folded into the compiled
-        # _draft_seed_input_ids helper applied at the scatter sites below (a raw
-        # clone/shift here would be a per-context eager program).
-
-        # Last-token index per request = end of the accepted prefix (where
-        # the bonus token actually lives), not the original last verify slot.
-        last_token_indices_np = (
-            query_start_loc_np[1 : num_reqs + 1].astype(np.int64)
-            - 1
-            - num_rejected_np.astype(np.int64)
-        )
-        # Bucket the seed scatter + the returned gather index to the chunk's loop
-        # bucket p so neither recompiles as num_reqs shrinks (the dominant draft
-        # propose recompile). Pad by repeating the last real entry: the padded
-        # rows re-write request (num_reqs-1)'s seed to its own slot (idempotent),
-        # so draft_input_ids stays correct, and the padded gather tail re-reads a
-        # real row that propose() slices off.
-        p = self._loop_bucket(num_reqs)
 
         discard_set = set(discard_sampled_tokens_req_indices)
-        req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+        p = self._loop_bucket(num_reqs)
         if next_tokens_device is not None:
             # Async path: derive the seed token, the seed *position*
             # (last_token_indices) and the rejected count from the on-device
             # rejection-sampler output instead of the host num_rejected /
             # sampled_token_ids — avoiding a D2H on the critical path.
-            # Every tensor keeps the sampler's padded request width, so the
-            # fused programs are keyed on the request-padding bucket and not
-            # on num_reqs; the rows past num_reqs are masked below.
-            width = next_tokens_device.shape[0]
-            nt = next_tokens_device
-            num_valid = (nt != INVALID_TOKEN_ID).sum(dim=1).clamp(min=1)
-            last_valid_col = num_valid - 1
-            next_token_ids = (
-                nt.gather(1, last_valid_col.unsqueeze(1)).squeeze(1).to(torch.int32)
-            )
-            # Anchor the seed position at qsl_end-1 (like the sync path) using
-            # the REAL per-request draft count.
-            # num_draft is read on-device from the chunk's draft_lengths snapshot
-            # draft_lengths is None for a chunk with no spec metadata.
+            B = next_tokens_device.shape[0]
             if chunk.draft_lengths is not None:
-                num_draft_dev = chunk.draft_lengths[:width].to(torch.int64)
+                draft_lengths_dev = chunk.draft_lengths
             else:
-                num_draft_np = np.zeros(width, dtype=np.int64)
+                req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+                num_draft_np = np.zeros(B, dtype=np.int32)
                 num_draft_np[:num_reqs] = [
                     len(scheduler_output.scheduled_spec_decode_tokens.get(rid, ()))
                     for rid in req_ids
                 ]
-                num_draft_dev = torch.from_numpy(num_draft_np).to(runner.device)
-            accepted_drafts = torch.minimum((num_valid - 1).clamp(min=0), num_draft_dev)
-            num_rejected_out = (num_draft_dev - accepted_drafts).to(torch.int32)
-            # qsl_end already lives on-device in the chunk's attn context (the
-            # same tensor _build_draft_attn_metadata reads at step_idx=0); slice
-            # it instead of a fresh H2D of query_start_loc_np. The upload is
-            # sized by the chunk's request cap, which can sit below the
-            # request-padding bucket; the rows past it take the last end.
-            qsl_end = chunk.attn_ctx.query_start_loc[1 : width + 1].to(torch.int64)
-            if qsl_end.shape[0] < width:
-                qsl_end = torch.cat(
-                    [qsl_end, qsl_end[-1:].expand(width - qsl_end.shape[0])]
+                draft_lengths_dev = stage_h2d_upload(
+                    runner, torch.from_numpy(num_draft_np)
                 )
-            last_token_indices = qsl_end - 1 - num_rejected_out.to(torch.int64)
-            overrides = self._seed_overrides(
+            # Uploaded every step, like the seed overrides below, so the
+            # step's ops do not depend on the request count.
+            pad_req_idx = torch.from_numpy(
+                np.minimum(np.arange(p, dtype=np.int64), num_reqs - 1)
+            ).to(runner.device)
+            ov_tokens_dev = self._seed_overrides(
                 scheduler_output,
-                req_ids,
+                runner.input_batch.req_ids[start : start + num_reqs],
                 start,
-                np.minimum(np.arange(width), num_reqs - 1),
+                np.minimum(np.arange(B), num_reqs - 1),
                 discard_set,
             )
-            next_token_ids = torch.where(
-                overrides != INVALID_TOKEN_ID, overrides, next_token_ids
+            step0_pad_len = self._step0_pad_len
+            prep_step1 = (
+                self._prep_step1_inputs
+                and getattr(chunk.attn_ctx, "seq_lens", None) is not None
             )
-            if width > num_reqs:
-                # Padding rows repeat the last real request's seed position and
-                # token (after its partial-prefill override, so the duplicate
-                # scatter writes the same value), and report no rejections.
-                # num_reqs enters as a value, not a shape.
-                n_dev = torch.tensor(num_reqs, dtype=torch.int64, device=runner.device)
-                valid = torch.arange(width, device=runner.device) < n_dev
-                last = (n_dev - 1).view(1)
-                last_token_indices = torch.where(
-                    valid, last_token_indices, last_token_indices.index_select(0, last)
+            if prep_step1 and step0_pad_len > 0:
+                (
+                    draft_input_ids,
+                    gather_indices,
+                    num_rejected_out,
+                    self._last_step0_gather_indices,
+                    pos_step1,
+                    seq_lens_step1,
+                ) = self._draft_async_prepare_inputs(
+                    chunk.input_ids,
+                    next_tokens_device,
+                    draft_lengths_dev,
+                    chunk.attn_ctx.query_start_loc,
+                    pad_req_idx,
+                    ov_tokens_dev,
+                    step0_pad_len,
+                    chunk.position_ids,
+                    chunk.attn_ctx.seq_lens,
                 )
-                next_token_ids = torch.where(
-                    valid, next_token_ids, next_token_ids.index_select(0, last)
+                self._last_prep_step1 = (pos_step1, seq_lens_step1)
+            elif prep_step1:
+                (
+                    draft_input_ids,
+                    gather_indices,
+                    num_rejected_out,
+                    pos_step1,
+                    seq_lens_step1,
+                ) = self._draft_async_prepare_inputs(
+                    chunk.input_ids,
+                    next_tokens_device,
+                    draft_lengths_dev,
+                    chunk.attn_ctx.query_start_loc,
+                    pad_req_idx,
+                    ov_tokens_dev,
+                    0,
+                    chunk.position_ids,
+                    chunk.attn_ctx.seq_lens,
                 )
-                num_rejected_out = torch.where(
-                    valid, num_rejected_out, torch.zeros_like(num_rejected_out)
+                self._last_prep_step1 = (pos_step1, seq_lens_step1)
+            elif step0_pad_len > 0:
+                (
+                    draft_input_ids,
+                    gather_indices,
+                    num_rejected_out,
+                    self._last_step0_gather_indices,
+                ) = self._draft_async_prepare_inputs(
+                    chunk.input_ids,
+                    next_tokens_device,
+                    draft_lengths_dev,
+                    chunk.attn_ctx.query_start_loc,
+                    pad_req_idx,
+                    ov_tokens_dev,
+                    step0_pad_len,
+                )
+            else:
+                draft_input_ids, gather_indices, num_rejected_out = (
+                    self._draft_async_prepare_inputs(
+                        chunk.input_ids,
+                        next_tokens_device,
+                        draft_lengths_dev,
+                        chunk.attn_ctx.query_start_loc,
+                        pad_req_idx,
+                        ov_tokens_dev,
+                    )
                 )
         elif device_seed is not None:
             # On-device prefill bootstrap: seed from the device sampled tokens
             # (no D2H). num_rejected stays 0 (num_rejected_tokens_np is None ->
             # num_rejected_np is zeros) and last_token_indices = qsl_end-1 (set
             # above) is the last prompt position -- the correct prefill seed.
+            # pyrefly: ignore[unbound-name]
             num_rejected_out = num_rejected_np
             # Gathered from the whole device_seed, not the chunk's slice of
             # it, so no op has the chunk's request count as a shape.
+            req_ids = runner.input_batch.req_ids[start : start + num_reqs]
             rows = np.minimum(np.arange(p), num_reqs - 1)
-            last_token_indices = torch.from_numpy(last_token_indices_np[rows]).to(
-                runner.device
-            )
+            last_token_indices = torch.from_numpy(
+                # pyrefly: ignore[unbound-name]
+                last_token_indices_np[rows]
+            ).to(runner.device)
             seed = device_seed.index_select(
                 0, torch.from_numpy(start + rows).to(runner.device)
             ).to(torch.int32)
@@ -1717,6 +2477,8 @@ class Eagle3Proposer:
             next_token_ids = torch.where(overrides != INVALID_TOKEN_ID, overrides, seed)
         else:
             assert sampled_token_ids is not None
+            req_ids = runner.input_batch.req_ids[start : start + num_reqs]
+            # pyrefly: ignore[unbound-name]
             num_rejected_out = num_rejected_np
             next_token_ids_np = np.zeros(num_reqs, dtype=np.int32)
             for i in range(num_reqs):
@@ -1736,37 +2498,62 @@ class Eagle3Proposer:
                         else []
                     )
                     next_token_ids_np[i] = ids[-1] if ids else 0
-            next_token_ids = torch.from_numpy(next_token_ids_np).to(runner.device)
+        # Bucket the seed scatter + the returned gather index to the chunk's loop
+        # bucket p so neither recompiles as num_reqs shrinks (the dominant draft
+        # propose recompile). Pad by repeating the last real entry: the padded
+        # rows re-write request (num_reqs-1)'s seed to its own slot (idempotent),
+        # so draft_input_ids stays correct, and the padded gather tail re-reads a
+        # real row that propose() slices off.
         if next_tokens_device is None and device_seed is None:
             # Pure sync: build the padded index + values on the host (free H2D,
             # no recompile), then scatter at the constant [p] shape.
+            # pyrefly: ignore[unbound-name]
             lti_p_np = np.full(p, last_token_indices_np[-1], dtype=np.int64)
             lti_p_np[:num_reqs] = last_token_indices_np
             ntids_p_np = np.full(
                 p, next_token_ids_np[-1], dtype=next_token_ids_np.dtype
             )
             ntids_p_np[:num_reqs] = next_token_ids_np
-            last_token_indices = torch.from_numpy(lti_p_np).to(runner.device)
-            next_token_ids = torch.from_numpy(ntids_p_np).to(runner.device)
+            last_token_indices = stage_h2d_upload(runner, torch.from_numpy(lti_p_np))
+            next_token_ids = stage_h2d_upload(runner, torch.from_numpy(ntids_p_np))
             draft_input_ids = self._draft_seed_input_ids(
                 chunk.input_ids, last_token_indices, next_token_ids
             )
             gather_indices = last_token_indices
-        else:
-            # Async: the seed scatter runs at the sampler's padded request
-            # width (bucket-shaped, see above). Bootstrap: it runs at p like
-            # the host-seeded path's. Pad just the async gather index.
+            step0_pad_len = self._step0_pad_len
+            if step0_pad_len > p:
+                s0_lti_np = np.zeros(step0_pad_len, dtype=np.int64)
+                s0_lti_np[:p] = lti_p_np
+                self._last_step0_gather_indices = stage_h2d_upload(
+                    runner, torch.from_numpy(s0_lti_np)
+                )
+            elif step0_pad_len == p:
+                self._last_step0_gather_indices = gather_indices
+        elif device_seed is not None:
+            # Bootstrap: the seed scatter runs at p, like the host-seeded path's.
             draft_input_ids = self._draft_seed_input_ids(
-                chunk.input_ids, last_token_indices, next_token_ids
+                chunk.input_ids,
+                last_token_indices,
+                # pyrefly: ignore[unbound-name]
+                next_token_ids,
             )
-            if next_tokens_device is not None:
-                gather_indices = _maybe_pad_dim0(last_token_indices[:p], p)
-            else:
-                gather_indices = last_token_indices
+            gather_indices = last_token_indices
+            step0_pad_len = self._step0_pad_len
+            if step0_pad_len > p:
+                s0_lti_np = np.zeros(step0_pad_len, dtype=np.int64)
+                # pyrefly: ignore[unbound-name]
+                s0_lti_np[:p] = last_token_indices_np[rows]
+                self._last_step0_gather_indices = stage_h2d_upload(
+                    runner, torch.from_numpy(s0_lti_np)
+                )
+            elif step0_pad_len == p:
+                self._last_step0_gather_indices = gather_indices
 
         draft_input_ids, gather_indices = (
             chunk.sequence_layout_plan.localize_token_tensor_and_gather_indices(
+                # pyrefly: ignore[unbound-name]
                 draft_input_ids,
+                # pyrefly: ignore[unbound-name]
                 gather_indices,
                 num_valid_gathers=num_reqs,
             )
@@ -1811,6 +2598,40 @@ class Eagle3Proposer:
             return None
         return result
 
+    def _with_base_request_distribution(
+        self, md_dict: dict[str, AttentionMetadata]
+    ) -> dict[str, AttentionMetadata]:
+        """Step-0 metadata whose request_distribution is a base device tensor.
+
+        The runner passes RPA's distribution as a slice of one packed [6]
+        upload shared with GDN (see `_combined_request_distribution_cpu`).
+        torch-tpu re-materializes a slice with a tt_jit_execute_as_strided
+        program on every compiled call that takes it, and with the target
+        forward on the megakernel the draft is its first consumer. Draft
+        layers only read the RPA half, so they get a cached copy instead.
+        """
+        cache = self._base_request_distribution_cache
+        replaced: dict[int, AttentionMetadata] = {}
+        result = {}
+        for name, md in md_dict.items():
+            new_md = replaced.get(id(md))
+            if new_md is None:
+                rd = cast("torch.Tensor | None", md.request_distribution)
+                if rd is None or rd.device.type != "tpu":
+                    return md_dict
+                hit = cache.get(id(rd))
+                if hit is None or hit[0] is not rd:
+                    while len(cache) >= 64:
+                        cache.pop(next(iter(cache)))
+                    base = torch.empty(rd.shape, dtype=rd.dtype, device=rd.device)
+                    base.copy_(rd)
+                    hit = (rd, base)
+                    cache[id(rd)] = hit
+                new_md = dataclasses.replace(md, request_distribution=hit[1])
+                replaced[id(md)] = new_md
+            result[name] = new_md
+        return result
+
     def _loop_step_attn_inputs(
         self,
         chunk: DraftChunkInputs,
@@ -1819,9 +2640,14 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None,
         loop_query_start_loc: torch.Tensor | None,
         loop_request_distribution: torch.Tensor | None,
+        precomputed_seq_lens: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """seq_lens, query_start_loc and request_distribution of a loop step
-        (one query per request), padded to the chunk's kernel_num_reqs."""
+        (one query per request), padded to the chunk's kernel_num_reqs.
+
+        `precomputed_seq_lens` is the step's seq_lens already built on device
+        (the post-step-0 bridge builds step 1's); it is used as is.
+        """
         runner = self.runner
         num_reqs = chunk.num_reqs
         kernel_num_reqs = (
@@ -1839,32 +2665,43 @@ class Eagle3Proposer:
             qsl_np = np.arange(kernel_num_reqs + 1, dtype=np.int32)
             qsl_np = np.minimum(qsl_np, num_reqs)
             query_start_loc = torch.from_numpy(qsl_np).to(runner.device)
-        # Full-length ops on the padded [kernel_num_reqs] seq_lens: the tail
-        # [num_reqs:] gets the same delta / a zero subtraction but is ignored
-        # by the kernel (query_start_loc caps queries at num_reqs), so this
-        # stays correct while avoiding a per-num_reqs slice-assign that
-        # recompiles as the batch shrinks. (`+` returns a fresh tensor, so
-        # chunk.attn_ctx.seq_lens is not mutated — no .clone() needed.)
-        seq_lens = chunk.attn_ctx.seq_lens + seq_lens_delta
-        # ALWAYS subtract a (possibly all-zero) num_rejected so this metadata
-        # program is ONE shape — the variant WITH a num_rejected operand —
-        # regardless of whether this step actually had rejections. The spec
-        # warmup's synthetic request is all-accept (dummy logits ->
-        # draft==target -> zero rejections), so it only ever exercised the
-        # add-only branch; the sub-with-num_rejected variant then recompiled
-        # cold on the first real serving rejection (the residual tt_jit_sub at
-        # the first reject step). Subtracting zeros is value-identical to the
-        # add-only path, and building num_rejected via from_numpy().to(device)
-        # keeps it a runtime PARAMETER (matching the real-rejection program),
-        # not a folded constant. num_rejected_dev (async) is already
-        # pre-padded; the tail [num_reqs:] is zeros and ignored by the kernel
-        # (query_start_loc caps queries at num_reqs).
-        if num_rejected_dev is None:
-            padded_rej = np.zeros(kernel_num_reqs, dtype=np.int32)
-            if num_rejected_np is not None:
-                padded_rej[:num_reqs] = num_rejected_np
-            num_rejected_dev = torch.from_numpy(padded_rej).to(runner.device)
-        seq_lens = seq_lens - num_rejected_dev
+        if precomputed_seq_lens is not None:
+            seq_lens = precomputed_seq_lens
+        else:
+            # Full-length ops on the padded [kernel_num_reqs] seq_lens: the
+            # tail [num_reqs:] gets the same delta / a zero subtraction but is
+            # ignored by the kernel (query_start_loc caps queries at
+            # num_reqs), so this stays correct while avoiding a per-num_reqs
+            # slice-assign that recompiles as the batch shrinks. (`+` returns
+            # a fresh tensor, so chunk.attn_ctx.seq_lens is not mutated — no
+            # .clone() needed.)
+            # ALWAYS subtract a (possibly all-zero) num_rejected so this
+            # metadata program is ONE shape — the variant WITH a num_rejected
+            # operand — regardless of whether this step actually had
+            # rejections. The spec warmup's synthetic request is all-accept
+            # (dummy logits -> draft==target -> zero rejections), so it only
+            # ever exercised the add-only branch; the sub-with-num_rejected
+            # variant then recompiled cold on the first real serving rejection
+            # (the residual tt_jit_sub at the first reject step). Subtracting
+            # zeros is value-identical to the add-only path, and building
+            # num_rejected via from_numpy().to(device) keeps it a runtime
+            # PARAMETER (matching the real-rejection program), not a folded
+            # constant. num_rejected_dev (async) is already pre-padded; the
+            # tail [num_reqs:] is zeros and ignored by the kernel
+            # (query_start_loc caps queries at num_reqs).
+            if num_rejected_dev is None:
+                padded_rej = np.zeros(kernel_num_reqs, dtype=np.int32)
+                if num_rejected_np is not None:
+                    padded_rej[:num_reqs] = num_rejected_np
+                num_rejected_dev = torch.from_numpy(padded_rej).to(runner.device)
+            if chunk.attn_ctx.seq_lens.device.type == "tpu":
+                # One compiled region, so the add + sub is not an eager
+                # program re-fused per dispatch context.
+                seq_lens = self._draft_loop_seq_lens(
+                    chunk.attn_ctx.seq_lens, num_rejected_dev, int(seq_lens_delta)
+                )
+            else:
+                seq_lens = chunk.attn_ctx.seq_lens + seq_lens_delta - num_rejected_dev
         # Pure decode distribution; matches precompile loop-step shape.
         if loop_request_distribution is not None:
             request_distribution = loop_request_distribution
@@ -1886,12 +2723,15 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        precomputed_seq_lens: torch.Tensor | None = None,
     ) -> dict:
         """Build draft attention metadata for one chunk.
 
         Uses the chunk's captured ctx (chunk-local seq_lens /
         query_start_loc / request_distribution and the chunk's start_index
         for block-table slicing. num_rejected_np is already the chunk's slice.
+        `precomputed_seq_lens`: a loop step's seq_lens, already built on
+        device (see `_loop_step_attn_inputs`).
         """
         runner = self.runner
         num_reqs = chunk.num_reqs
@@ -1911,7 +2751,12 @@ class Eagle3Proposer:
                 # step and 0 for one that re-reads the target's prefix.
                 if seq_lens_delta == prev_delta:
                     return md_dict
-                new_seq_lens = prev_seq_lens + (seq_lens_delta - prev_delta)
+                step_delta = int(seq_lens_delta - prev_delta)
+                new_seq_lens = (
+                    self._draft_add_delta(prev_seq_lens, step_delta)
+                    if prev_seq_lens.device.type == "tpu"
+                    else prev_seq_lens + step_delta
+                )
                 replaced: dict[int, object] = {}
                 new_md = {}
                 for lname, md in md_dict.items():
@@ -1930,7 +2775,7 @@ class Eagle3Proposer:
         target_md = self._target_draft_attn_metadata(chunk)
         if target_md is not None:
             if step_idx == 0:
-                return target_md
+                return self._with_base_request_distribution(target_md)
             seq_lens, query_start_loc, request_distribution = (
                 self._loop_step_attn_inputs(
                     chunk,
@@ -1939,6 +2784,7 @@ class Eagle3Proposer:
                     num_rejected_dev=num_rejected_dev,
                     loop_query_start_loc=loop_query_start_loc,
                     loop_request_distribution=loop_request_distribution,
+                    precomputed_seq_lens=precomputed_seq_lens,
                 )
             )
             result = _narrow_target_md(
@@ -1982,6 +2828,7 @@ class Eagle3Proposer:
                     num_rejected_dev=num_rejected_dev,
                     loop_query_start_loc=loop_query_start_loc,
                     loop_request_distribution=loop_request_distribution,
+                    precomputed_seq_lens=precomputed_seq_lens,
                 )
             )
             max_query_len = 1
@@ -2052,9 +2899,8 @@ class Eagle3Proposer:
             result = dict(per_layer_attn_metadata)
         else:
             result = {
-                name: md
-                for name, md in per_layer_attn_metadata.items()
-                if name in self._draft_attn_layer_names
+                name: per_layer_attn_metadata[name]
+                for name in self._draft_attn_layer_names
             }
 
         if cacheable:
@@ -2083,6 +2929,47 @@ class Eagle3Proposer:
             last_hidden = hidden = out
         return last_hidden, hidden
 
+    def _use_mtp_step0_post_attn_gather(
+        self,
+        chunk: DraftChunkInputs,
+        *,
+        can_use_post_step0_fused: bool = True,
+    ) -> bool:
+        """Whether this chunk's MTP step 0 runs the post-attention gather.
+
+        Off under EP-DP lockstep: the padding chunks and idle-rank replays
+        (_dp_dummy_draft_step, run_dp_dummy_draft) run the plain step-0
+        forward over the coordinated bucket, and a real chunk whose MoE ran
+        over the gathered loop-bucket rows would enter the cross-DP
+        collectives with a different shape.
+        """
+        if (
+            self.speculative_config.method != "mtp"
+            or self._share_mtp_indices
+            or self._draft_kv_shared
+            or self._dp_lockstep_sharded()
+        ):
+            return False
+        if (
+            getattr(chunk.sequence_layout_plan, "kind", SequenceLayoutKind.ALL)
+            is not SequenceLayoutKind.ALL
+        ):
+            return False
+        K = self.speculative_config.num_speculative_tokens
+        if (
+            K > 1
+            and not can_use_post_step0_fused
+            and self._mtp_loop_model is None
+            and not getattr(self.runner, "enforce_eager", False)
+            and not getattr(self.draft_model, "do_not_compile", True)
+        ):
+            return False
+        from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+            is_step0_post_attn_gather_installed,
+        )
+
+        return is_step0_post_attn_gather_installed(self.draft_model)
+
     def _forward_draft(
         self,
         chunk: DraftChunkInputs,
@@ -2096,6 +2983,7 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        step0_gather_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
@@ -2113,6 +3001,8 @@ class Eagle3Proposer:
             target_hidden_states=target_hidden_states,
             step_idx=step_idx,
             attn_metadata=attn_metadata,
+            chunk=chunk,
+            step0_gather_indices=step0_gather_indices,
         )
 
     def _run_draft_model(
@@ -2122,10 +3012,22 @@ class Eagle3Proposer:
         target_hidden_states: torch.Tensor,
         step_idx: int,
         attn_metadata: dict,
+        *,
+        chunk: DraftChunkInputs,
+        step0_gather_indices: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
         num_tokens = input_ids.shape[0]
+        # Record this step's row form before the compiled forward: the draft
+        # runs under sequence-parallel MoE like the target (main #1562), so
+        # its rows are sliced at or above min_rows and replicated below it or
+        # under the step-0 post-attention gather. The MoE dispatch / combine
+        # read this; a mismatch with the model's own chunking all-reduces
+        # sliced rows (silently wrong output).
+        rows_sliced = self._draft_rows_sliced(num_tokens, step0_gather_indices)
+        sequence_parallel.set_active(rows_sliced)
+        num_valid_tokens = self._draft_valid_tokens(chunk, step_idx, num_tokens)
 
         kwargs: dict[str, torch.Tensor | int] = {
             "input_ids": input_ids,
@@ -2136,8 +3038,53 @@ class Eagle3Proposer:
             kwargs["spec_step_idx"] = step_idx
 
         model = self._draft_model_for_step(step_idx)
+        if model is self._mtp_loop_model:
+            loop_padding_state = self._get_loop_token_padding_state()
+            if loop_padding_state is not None:
+                loop_padding_state.update(num_valid_tokens, num_tokens)
+            padding_ctx = token_padding.use_padding_state(loop_padding_state)
+            force_small_ar = (
+                not rows_sliced
+                and self._max_loop_bucket() <= small_all_reduce_op.MAX_ROWS
+            )
+        else:
+            # The runner writes the whole step's mask; the MoE layer reads
+            # its rank's rows of it, or all of them on a step recorded
+            # replicated above. The step-0 gather runs replicated, over the
+            # gathered rows.
+            if step0_gather_indices is not None:
+                gather_tokens = int(step0_gather_indices.shape[0])
+                gather_valid = max(0, min(int(chunk.num_reqs), gather_tokens))
+                self.runner._token_padding_update(
+                    gather_tokens,
+                    num_valid_tokens=gather_valid,
+                    rows_sliced=False,
+                )
+            else:
+                self.runner._token_padding_update(
+                    num_tokens,
+                    num_valid_tokens=num_valid_tokens,
+                    rows_sliced=rows_sliced,
+                )
+            padding_ctx = contextlib.nullcontext()
+            # A replicated step takes the small all-reduce kernel; a sliced
+            # step keeps main's collectives.
+            force_small_ar = not rows_sliced
+
+        if step0_gather_indices is not None:
+            from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+                step0_post_attn_gather_context,
+            )
+
+            step0_gather_ctx = step0_post_attn_gather_context(step0_gather_indices)
+        else:
+            step0_gather_ctx = contextlib.nullcontext()
+
         with (
             set_model_tag("eagle_head"),
+            padding_ctx,
+            step0_gather_ctx,
+            small_all_reduce_op.force_small_all_reduce(enabled=force_small_ar),
             set_forward_context(
                 attn_metadata,
                 self.draft_vllm_config,
@@ -2258,12 +3205,32 @@ class Eagle3Proposer:
 
     def _loop_bucket(self, num_reqs: int) -> int:
         """Loop-phase token bucket p (carries, lm-head gathers, loop forwards)."""
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
         if self._dp_lockstep_sharded():
             num_reqs = dp_lockstep_num_reqs(runner._dp_step_max_reqs, num_reqs)
-        return _get_padded_token_len(runner.num_tokens_paddings, num_reqs)
+        return self._padded_loop_bucket(num_reqs)
+
+    def _padded_loop_bucket(self, num_reqs: int) -> int:
+        """The loop bucket of num_reqs requests, without a step's DP bound."""
+        runner = self.runner
+        num_reqs = max(num_reqs, runner.num_reqs_paddings[0])
+        paddings = runner.num_tokens_paddings
+        index = bisect.bisect_left(paddings, num_reqs)
+        assert index < len(paddings)
+        return paddings[index]
+
+    def _reachable_loop_buckets(self, num_reqs: int) -> set[int]:
+        """Every loop bucket a chunk of num_reqs requests can take while serving.
+
+        Off EP-DP lockstep that is _loop_bucket(num_reqs). Under lockstep the
+        bucket follows the step's DP-wide largest chunk (_dp_coordinated_step),
+        which can hold any count from num_reqs to max_num_reqs. A warm-up runs
+        before any step has set that bound, so it lists them all.
+        """
+        if not self._dp_lockstep_sharded():
+            return {self._loop_bucket(num_reqs)}
+        top = max(num_reqs, self.runner.max_num_reqs)
+        return {self._padded_loop_bucket(n) for n in range(max(num_reqs, 1), top + 1)}
 
     def _precompile_combine_hidden_states(self) -> None:
         if self.speculative_config.method == "mtp":
@@ -2304,6 +3271,54 @@ class Eagle3Proposer:
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
         )
+        K = self.speculative_config.num_speculative_tokens
+        knr_buckets = {runner.num_reqs_max_model_len}
+        num_reqs_most = getattr(runner, "num_reqs_most_model_len", None)
+        if (
+            getattr(runner, "most_model_len", None) is not None
+            and num_reqs_most is not None
+        ):
+            knr_buckets.add(num_reqs_most)
+        # Every (request bucket, loop bucket) pair serving can reach; under
+        # EP-DP lockstep a chunk's loop bucket follows the step's DP-wide bound.
+        req_loop_pairs = sorted(
+            {
+                (
+                    runner.num_reqs_paddings[
+                        bisect.bisect_left(runner.num_reqs_paddings, r)
+                    ],
+                    p,
+                )
+                for r in range(1, runner.max_num_reqs + 1)
+                for p in self._reachable_loop_buckets(r)
+            }
+            | {
+                (B, p)
+                for B in runner.num_reqs_paddings
+                for p in self._reachable_loop_buckets(B)
+            }
+        )
+        loop_p_buckets = sorted(
+            {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+            | {p for _, p in req_loop_pairs}
+        )
+        from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+            is_step0_post_attn_gather_installed,
+        )
+
+        # With the MTP step-0 post-attn gather, propose() has the async prep
+        # also return the gather indices padded to this loop bucket.
+        step0_pad_warm = (
+            self._loop_bucket(runner.max_num_reqs)
+            if (
+                self.speculative_config.method == "mtp"
+                and not self._share_mtp_indices
+                and not self._draft_kv_shared
+                and not self._dp_lockstep_sharded()
+                and is_step0_post_attn_gather_installed(self.draft_model)
+            )
+            else 0
+        )
         with runner._precompile_timed("drafter seed_input_ids"):
             for T in runner.num_tokens_paddings:
                 for p in idx_sizes:
@@ -2314,6 +3329,92 @@ class Eagle3Proposer:
                     nti = torch.zeros(p, dtype=torch.int32).to(runner.device)
                     out = self._draft_seed_input_ids(ids, lti, nti)
                     synchronize_tensors(out)
+                ids = torch.zeros(T, dtype=torch.int32).to(runner.device)
+                pos_shape = (3, T) if runner.uses_mrope else (T,)
+                pos_t = torch.zeros(pos_shape, dtype=torch.int32).to(runner.device)
+                for B, p in req_loop_pairs:
+                    if B > T or p > T:
+                        continue
+                    nt = torch.zeros((B, K + 1), dtype=torch.int32).to(runner.device)
+                    dl = torch.zeros(B, dtype=torch.int32).to(runner.device)
+                    pad_idx = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                    ov_warm = torch.full(
+                        (B,), -1, dtype=torch.int32, device=runner.device
+                    )
+                    for knr in sorted(knr_buckets):
+                        qsl = torch.ones(knr + 1, dtype=torch.int32).to(runner.device)
+                        if step0_pad_warm > 0:
+                            if self._mtp_fused_loop_max_p > 0:
+                                base_sl = torch.zeros(knr, dtype=torch.int32).to(
+                                    runner.device
+                                )
+                                out_async = self._draft_async_prepare_inputs(
+                                    ids,
+                                    nt,
+                                    dl,
+                                    qsl,
+                                    pad_idx,
+                                    None,
+                                    step0_pad_warm,
+                                    pos_t,
+                                    base_sl,
+                                )
+                                synchronize_tensors(out_async)
+                                out_async_ov = self._draft_async_prepare_inputs(
+                                    ids,
+                                    nt,
+                                    dl,
+                                    qsl,
+                                    pad_idx,
+                                    ov_warm,
+                                    step0_pad_warm,
+                                    pos_t,
+                                    base_sl,
+                                )
+                                synchronize_tensors(out_async_ov)
+                            else:
+                                out_async = self._draft_async_prepare_inputs(
+                                    ids, nt, dl, qsl, pad_idx, None, step0_pad_warm
+                                )
+                                synchronize_tensors(out_async)
+                                out_async_ov = self._draft_async_prepare_inputs(
+                                    ids, nt, dl, qsl, pad_idx, ov_warm, step0_pad_warm
+                                )
+                                synchronize_tensors(out_async_ov)
+                        else:
+                            out_async = self._draft_async_prepare_inputs(
+                                ids, nt, dl, qsl, pad_idx
+                            )
+                            synchronize_tensors(out_async)
+                            out_async_ov = self._draft_async_prepare_inputs(
+                                ids, nt, dl, qsl, pad_idx, ov_warm
+                            )
+                            synchronize_tensors(out_async_ov)
+            for knr in sorted(knr_buckets):
+                base_sl = torch.zeros(knr, dtype=torch.int32).to(runner.device)
+                rej_dev = torch.zeros(knr, dtype=torch.int32).to(runner.device)
+                # The delta is a static argument, one program per value, and a
+                # chunk whose loop metadata is not cached (an EP-DP padding
+                # chunk, or a hybrid model's rebuilt metadata) passes each
+                # step's own delta. Warm every one serving can pass.
+                for sl_delta in self._loop_seq_lens_deltas():
+                    out_sl = self._draft_loop_seq_lens(base_sl, rej_dev, sl_delta)
+                    synchronize_tensors(out_sl)
+                if self.advance_draft_positions and K >= 3:
+                    out_sl_add = self._draft_add_delta(base_sl, 1)
+                    synchronize_tensors(out_sl_add)
+            for p in loop_p_buckets:
+                if self.advance_draft_positions and K >= 2:
+                    pos_shape = (3, p) if runner.uses_mrope else (p,)
+                    pos_p = torch.zeros(pos_shape, dtype=torch.int32).to(runner.device)
+                    out_pos = self._draft_add_delta(pos_p, 1)
+                    synchronize_tensors(out_pos)
+                toks_p = [
+                    torch.zeros(p, dtype=torch.int32).to(runner.device)
+                    for _ in range(K)
+                ]
+                out_stack = self._draft_stack_tokens(*toks_p)
+                synchronize_tensors(out_stack)
 
     def _precompile_compute_logits(self) -> None:
         runner = self.runner
@@ -2327,9 +3428,17 @@ class Eagle3Proposer:
         # hits.) Filtering by <= max_loop_bucket keeps every intermediate bucket
         # the loop can land on, unlike sampling only at num_reqs_paddings points.
         max_loop_bucket = self._max_loop_bucket()
-        all_sizes = set(runner.num_reqs_paddings) | {
-            t for t in runner.num_tokens_paddings if t <= max_loop_bucket
-        }
+        loop_p_buckets = sorted(
+            {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
+        )
+        all_sizes = set(runner.num_reqs_paddings) | set(loop_p_buckets)
+        knr_buckets = {runner.num_reqs_max_model_len}
+        num_reqs_most = getattr(runner, "num_reqs_most_model_len", None)
+        if (
+            getattr(runner, "most_model_len", None) is not None
+            and num_reqs_most is not None
+        ):
+            knr_buckets.add(num_reqs_most)
         with (
             set_model_tag("eagle_head"),
             runner._precompile_timed("drafter compute_logits"),
@@ -2342,6 +3451,67 @@ class Eagle3Proposer:
                 out = self._draft_propose_token(dummy_hidden)
                 synchronize_tensors(out)
                 logger.info("  -- drafter compute_logits n: %d", n)
+            from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+                is_step0_post_attn_gather_installed,
+            )
+
+            step0_post_attn_gather = (
+                self.speculative_config.method == "mtp"
+                and not self._share_mtp_indices
+                and not self._draft_kv_shared
+                and not self._dp_lockstep_sharded()
+                and is_step0_post_attn_gather_installed(self.draft_model)
+            )
+            if self._mtp_fused_loop is not None or step0_post_attn_gather:
+                h_step0_gathered = (
+                    torch.zeros(
+                        (max_loop_bucket, hidden_size),
+                        dtype=runner._hidden_states_dtype,
+                    ).to(runner.device)
+                    if step0_post_attn_gather
+                    else None
+                )
+                for T in runner.num_tokens_paddings:
+                    h_t = (
+                        h_step0_gathered
+                        if h_step0_gathered is not None
+                        else torch.zeros(
+                            (T, hidden_size),
+                            dtype=runner._hidden_states_dtype,
+                        ).to(runner.device)
+                    )
+                    pos_shape = (3, T) if runner.uses_mrope else (T,)
+                    pos_t = torch.zeros(pos_shape, dtype=torch.int32).to(runner.device)
+                    for p in loop_p_buckets:
+                        if p > T:
+                            continue
+                        idx_p = torch.zeros(p, dtype=torch.int64).to(runner.device)
+                        if self._mtp_fused_loop is not None:
+                            for knr in sorted(knr_buckets):
+                                base_sl = torch.zeros(knr, dtype=torch.int32).to(
+                                    runner.device
+                                )
+                                rej_dev = torch.zeros(knr, dtype=torch.int32).to(
+                                    runner.device
+                                )
+                                out_fused = self._draft_post_step0_fused(
+                                    h_t,
+                                    pos_t,
+                                    idx_p,
+                                    base_sl,
+                                    rej_dev,
+                                    step0_post_attn_gather,
+                                )
+                                synchronize_tensors(list(out_fused))
+                        elif step0_post_attn_gather:
+                            out_carries = self._draft_gather_rows(
+                                h_t,
+                                pos_t,
+                                h_t,
+                                idx_p,
+                                True,
+                            )
+                            synchronize_tensors(list(out_carries))
 
     def run_dp_dummy_draft(self, num_chunks: int) -> None:
         """Replay a busy rank's DRAFT collective trace on an idle/padding rank,
