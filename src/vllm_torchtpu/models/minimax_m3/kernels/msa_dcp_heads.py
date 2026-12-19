@@ -1411,7 +1411,17 @@ def hp_row_split() -> bool:
 
 
 def pairs_or_tiles(
-    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret,
+    attend,
+    q,
+    kv,
+    keys,
+    local,
+    limit,
+    page_table,
+    *,
+    sm_scale,
+    scale_cache,
+    interpret,
     identity_table=False,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major

@@ -3443,8 +3443,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MiniMax M3 DCP 2 prefill attention (`msa_dcp.attend_and_merge`): this
     # rank's query heads and the peer's (after the collective permute) reach
-    # the page-major pairs kernel as two arrays, joined in its call; the
-    # tile branch joins them itself. Same bits.
+    # the page-major pairs kernel as two arrays, which its call joins (the
+    # same join the caller does without it: a call-signature convenience
+    # only). Same bits.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q", default=False
     ),
