@@ -453,7 +453,7 @@ def test_apply_top_k_top_p_top_k(device):
 
 
 def test_apply_top_k_top_p_top_k_with_negatives(device):
-    # Regression guard for the bit-pattern binary search sign-bit handling:
+    # Regression guard for the bit-pattern search sign-bit handling:
     # with negative logits present, an incorrect total-order transform keeps the
     # wrong set. Top-3 of {1,3,2,0,-5,7} is {7,3,2} -> keep indices 1,2,5.
     logits = torch.tensor([[1.0, 3.0, 2.0, 0.0, -5.0, 7.0]], device=device)
