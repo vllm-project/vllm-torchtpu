@@ -668,7 +668,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 s_idx_to_ckpt_indices=None,
             )
             cases = [
-                (mode, n_kq, n_v, tile_size, window_size)
+                (mode, n_kq, n_v, tile_size, window_size, {})
                 for mode in (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ)
                 for n_kq, n_v, tile_size, window_size in (
                     (2, 8, 8, 1),
@@ -678,7 +678,12 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 if not (mode == config.GDNMode.PER_SEQ and window_size > 1)
             ]
-            for mode, n_kq, n_v, tile_size, window_size in cases:
+            # Verify tiles that window_tile computes, with its scratches.
+            cases += [
+                (config.GDNMode.BATCHED, 4, 32, 4, 4, dict(window_tile=True)),
+                (config.GDNMode.BATCHED, 8, 24, 4, 3, dict(window_tile=True)),
+            ]
+            for mode, n_kq, n_v, tile_size, window_size, options in cases:
                 dim_size = 2 * n_kq * d_k + n_v * d_v
                 cfg = config.GDNConfig(
                     mode=mode,
@@ -699,7 +704,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     v_head_dim=d_v,
                     attention_mode=config.AttentionMode.GDN,
                     window_size=window_size,
+                    **options,
                 )
+                self.assertEqual(cfg.per_head_windows, bool(options))
                 allocs = memory_ref.create_allocs(
                     metadata_ref=dummy_meta,
                     qkv_ref=f32,
@@ -718,8 +725,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 scratch_bytes = sum(
                     int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
-                    for s in cfg.get_scratch_shape_dict().values()
-                    if s is not None
+                    for s in jax.tree.leaves(cfg.get_scratch_shape_dict())
                 )
                 weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
                 declared = get_vmem_declared_bytes(
@@ -729,6 +735,78 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     num_sublanes=num_sublanes,
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
+
+    def test_window_tile_estimate_counts_its_scratches(self) -> None:
+        """With window_tile, the decode estimate adds its dense conv inputs and
+        conv weights and counts its head states instead of the working state;
+        heads it does not take keep the estimate. At three head groups, an
+        fp32 state and 3-token windows that halves the decode tile."""
+        d_k = d_v = 128
+        kernel_size = 4
+        f32 = jnp.dtype(jnp.float32)
+        bf16 = jnp.dtype(jnp.bfloat16)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            num_lanes = pltpu.get_tpu_info().num_lanes
+            # (n_kq, n_v, window, tile, recurrent state bytes, window_tile fits)
+            cases = [
+                (4, 32, 4, 4, 2, True),
+                (8, 24, 3, 2, 4, True),
+                (2, 8, 4, 4, 4, False),  # 12 qkv rows fill no whole registers
+            ]
+            for n_kq, n_v, window, tile_b, rec_state_bytes, fits in cases:
+                dim = 2 * n_kq * d_k + n_v * d_v
+                off, on = (
+                    tiling.get_vmem_estimate_bytes(
+                        tile_b=tile_b,
+                        chunk_sz=window,
+                        n_kq=n_kq,
+                        n_v=n_v,
+                        d_k=d_k,
+                        d_v=d_v,
+                        kernel_size=kernel_size,
+                        act_out_bytes=bf16.itemsize,
+                        rec_state_bytes=rec_state_bytes,
+                        num_lanes=num_lanes,
+                        conv_state_dim_size=dim,
+                        is_decode=True,
+                        window_size=window,
+                        window_tile=window_tile,
+                    )
+                    for window_tile in (False, True)
+                )
+                scratch = (tile_b * (window + kernel_size - 1) + kernel_size + 1) * dim
+                with self.subTest(n_kq=n_kq, n_v=n_v):
+                    self.assertEqual(on - off, scratch * 4 if fits else 0)
+
+            n_kq, n_v, window, num_seqs = 8, 24, 3, 24
+            dim = 2 * n_kq * d_k + n_v * d_v
+            tiles = [
+                tiling.get_tile_sizes(
+                    batch_size=num_seqs * window,
+                    num_seqs=num_seqs,
+                    padded_batch_size=num_seqs * window,
+                    n_kq=n_kq,
+                    n_v=n_v,
+                    d_k=d_k,
+                    d_v=d_v,
+                    kernel_size=kernel_size,
+                    conv_state_dim_size=dim,
+                    act_out_dtype=bf16,
+                    recurrent_state_dtype=f32,
+                    num_lanes=num_lanes,
+                    decode_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(
+                        window
+                    ),
+                    mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
+                    window_size=window,
+                    window_tile=window_tile,
+                )[0]
+                for window_tile in (False, True)
+            ]
+        self.assertEqual(tiles, [4, 2])
 
 
 class GDNStatePipelineRaceTest(parameterized.TestCase):

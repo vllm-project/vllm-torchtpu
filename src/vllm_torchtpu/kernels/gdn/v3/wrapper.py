@@ -29,6 +29,7 @@ from vllm_torchtpu.kernels.gdn.v3 import (
     metadata,
     tiling,
     vmem_ldst,
+    window_tile,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -53,6 +54,7 @@ def inner_kernel(
     weights_ref: memory_ref.WeightRefs,
     carry_conv_scratch_ref: jax.Ref | None,
     carry_recurrent_scratch_ref: jax.Ref | None,
+    window_scratch_refs: tuple[jax.Ref, ...] | None = None,
     *,
     cfg: config.GDNConfig,
     p_id: jax.Array | None = None,
@@ -79,6 +81,9 @@ def inner_kernel(
             convolution carry.
         carry_recurrent_scratch_ref: Optional VMEM scratch reference for inter-tile
             recurrent state carry.
+        window_scratch_refs: VMEM scratches of window_tile (head states, conv
+            inputs, conv weights) when it computes this tile
+            (`cfg.per_head_windows`).
         cfg: GDN configuration object.
         p_id: Optional explicit tile index. Communication-fused outer kernels
             pass their global compute-tile index because their surrounding
@@ -87,6 +92,24 @@ def inner_kernel(
 
     if p_id is None:
         p_id = pl.program_id(0)
+
+    if window_scratch_refs is not None:
+        window_tile.run(
+            qkv_slot_ref,
+            b_slot_ref,
+            a_slot_ref,
+            conv_state_in_slot_ref,
+            recurrent_in_slot_ref,
+            out_slot_ref,
+            conv_state_out_slot_ref,
+            recurrent_out_slot_ref,
+            metadata_ref,
+            weights_ref,
+            *window_scratch_refs,
+            cfg=cfg,
+            p_id=p_id,
+        )
+        return
 
     # Prepare states.
     real_sizes, prev_conv, prev_recurrent = vmem_ldst.load_and_select_states(
@@ -234,6 +257,7 @@ def outer_kernel(
     # Scratches.
     carry_conv_scratch_ref: jax.Array | None,
     carry_recurrent_scratch_ref: jax.Array | None,
+    window_scratch_refs: tuple[jax.Array, ...] | None = None,
     *,
     cfg: config.GDNConfig,
 ):
@@ -277,6 +301,7 @@ def outer_kernel(
         weights_ref,
         carry_conv_scratch_ref,
         carry_recurrent_scratch_ref,
+        window_scratch_refs,
     )
     state_allocs = (conv_in_alloc, recurrent_in_alloc)
     out_allocs = (out_alloc, conv_out_alloc, recurrent_out_alloc)
@@ -339,6 +364,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "beta_scale",
     "kernel_act_dtype",
     "kernel_conv_weight_dtype",
+    "window_tile",
 )
 
 
@@ -384,6 +410,7 @@ def fused_conv1d_gdn(
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
+    window_tile: bool = False,
 ) -> tuple[jax.Array | tuple[jax.Array, jax.Array], jax.Array]:
     """Perform conv1d and gdn in a single fused kernel.
 
@@ -463,6 +490,10 @@ def fused_conv1d_gdn(
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
             sequences. Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
+        window_tile: Compute the verify windows with window_tile, one window
+            position and one value head at a time, where the geometry fits
+            (`GDNConfig.per_head_windows`); outputs and state bytes are those
+            of inner_kernel.
 
     Returns:
         new_states: The updated state cache, aliased in place, with the same
@@ -629,6 +660,7 @@ def fused_conv1d_gdn(
             window_size=window_size,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            window_tile=window_tile,
         )
         logger.info_once(
             "%s dynamic tiling: num_seqs=%d batch=%d window=%d -> T=%d C=%d",
@@ -751,7 +783,20 @@ def fused_conv1d_gdn(
             is_shared=is_shared,
             num_lanes=num_lanes,
             mxu_column_size=mxu_column_size,
+            window_tile=window_tile,
         )
+        if window_tile and window_size > 1 and not cfg.per_head_windows:
+            logger.info_once(
+                "window_tile is on, but %s verify windows of n_kq=%d n_v=%d "
+                "d_k=%d d_v=%d run inner_kernel: window_tile takes GDN heads of "
+                "%d lanes whose qkv rows fill whole vector registers.",
+                attention_mode.value.upper(),
+                n_kq,
+                n_v,
+                d_k,
+                d_v,
+                num_lanes,
+            )
 
         # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
         # but will be CSEed by compiler.
