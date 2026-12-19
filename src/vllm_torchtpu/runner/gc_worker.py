@@ -194,14 +194,11 @@ def _callback(phase: str, info: dict[str, Any]) -> None:
 
 
 def untrack_new(requests: dict[str, Any], scheduler_output: Any) -> None:
-    """Untrack pure-int token lists of newly admitted or resumed requests."""
+    """Untrack pure-int token lists of newly admitted requests."""
     if not _W.policy:
         return
-    ids = [r.req_id for r in scheduler_output.scheduled_new_reqs]
-    cached = getattr(scheduler_output, "scheduled_cached_reqs", None)
-    ids += list(getattr(cached, "resumed_req_ids", ()) or ())
-    for req_id in ids:
-        state = requests.get(req_id)
+    for req in scheduler_output.scheduled_new_reqs:
+        state = requests.get(req.req_id)
         if state is None:
             continue
         for values in (state.output_token_ids, state.prompt_token_ids):
