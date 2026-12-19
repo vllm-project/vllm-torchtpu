@@ -315,6 +315,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/layers/adapter/pcp_kv_gather.py",
     "vllm_torchtpu/layers/adapter/custom_ops",
     "vllm_torchtpu/layers/adapter/fused_moe.py",
+    # The owned-row embedding lookup (`pallas::dp_vocab_embed_rows`), whose
+    # mesh and body this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/dp_vocab_parallel.py",
     # The fused EP MoE op and the helper that registers it. Both sit behind a
     # torch custom-op boundary Dynamo cannot see through, and the kernel they
     # export is chosen from their source, so an edit here has to invalidate
@@ -344,6 +347,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/pallas_shapes.py",
     # Builds the hierrs_tc reduce-scatter op for the EP MoE combine.
     "vllm_torchtpu/distributed/hier_reduce_scatter.py",
+    # Builds the hierarchical TP4 all-reduce op for the TP group.
+    "vllm_torchtpu/distributed/tp4_all_reduce.py",
     # Inlined only in Trace 2 of Qwen3.5 overlap warmup while Trace 1 pins cache_dir.
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",

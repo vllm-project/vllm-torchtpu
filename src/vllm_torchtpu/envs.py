@@ -119,6 +119,7 @@ if TYPE_CHECKING:
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
+    TPU_TP4_HIER_ALL_REDUCE: bool = False
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
@@ -921,9 +922,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
     "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
-    # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
-    # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # group) instead of the TP group. Needs DP with EP (lockstep DP engines).
+    # Under speculative decoding only the embedding, with an EAGLE or MTP draft
+    # sharded over the TP group (TP > 1) and untied embeddings; ignored with
+    # PP, context parallelism, other speculative decoding, LoRA, pooling or
+    # multimodal models, or TPU_GREEDY_TOP_TOKENS. TPU_DECODE_FAST_PATHS adds
+    # the owned-row lookup (decode path embed_rows, decode_switches.PATHS). See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.
@@ -1013,6 +1017,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE": lambda: (
         float(v) if (v := os.getenv("TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE")) else None
     ),
+    # All-reduces on a TP group of four cores on two chips run through one
+    # Pallas kernel (kernels/collectives/tp4_all_reduce.py) that sums the two
+    # partials on each chip first. Fixed summation order (P0+P1)+(P2+P3), not
+    # XLA's ring order, hence opt-in. Each quarter is reduced in 4 column
+    # blocks; partials above 256 rows, or whose VMEM scratch does not fit, use
+    # XLA. See distributed/tp4_all_reduce.py.
+    "TPU_TP4_HIER_ALL_REDUCE": env_bool("TPU_TP4_HIER_ALL_REDUCE"),
     # Run the whole expert-parallel MoE layer -- top-k, dispatch, both expert
     # matmuls, combine, and the cross-rank transport -- as one SPMD Pallas
     # program, instead of bracketing the per-rank compute with vLLM's

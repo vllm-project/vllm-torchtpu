@@ -312,7 +312,7 @@ def test_the_table_paths_follow_their_parent_variables(monkeypatch, env, paths):
         monkeypatch.delenv(name, raising=False)
     for name, value in env.items():
         monkeypatch.setenv(name, value)
-    assert ds.get().paths - GDN_PATHS == paths
+    assert ds.get().paths - GDN_PATHS - {"embed_rows"} == paths
 
 
 def test_the_off_list_leaves_draft_one_query_off(monkeypatch):
@@ -346,3 +346,24 @@ def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
     assert not GDN_PATHS & ds.resolve(off, "", ds.PATHS).paths
     for path in GDN_PATHS:
         assert ds.resolve(only_fast, path, ds.PATHS).paths == on - {path}
+
+
+@pytest.mark.parametrize(
+    "env, on",
+    [
+        ({"TPU_DECODE_FAST_PATHS": "1"}, True),
+        (
+            {"TPU_DECODE_FAST_PATHS": "1", "TPU_DECODE_FAST_PATHS_OFF": "embed_rows"},
+            False,
+        ),
+        # TPU_DP_VOCAB_PARALLEL alone keeps its reduce-scatter lookup.
+        ({"TPU_DP_VOCAB_PARALLEL": "1"}, False),
+        ({}, False),
+    ],
+)
+def test_fast_paths_turn_on_embed_rows(monkeypatch, env, on):
+    for name in ("TPU_DP_VOCAB_PARALLEL", ds.FAST_PATHS, ds.FAST_PATHS_OFF):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert ds.get().path("embed_rows") is on

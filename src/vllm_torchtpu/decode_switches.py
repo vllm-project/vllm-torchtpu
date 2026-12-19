@@ -160,6 +160,11 @@ PATHS: tuple[Path, ...] = (
         "pooled GDN window_tile multiplies two value heads per MXU dot and "
         "selects no whole states",
     ),
+    Path(
+        "embed_rows",
+        FAST_PATHS,
+        "each rank sends only the embedding rows it owns to their engines",
+    ),
 )
 
 

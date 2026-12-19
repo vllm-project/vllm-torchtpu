@@ -284,6 +284,52 @@ def test_model_all_reduce_compiles_without_a_graph_break(communicator, base_all_
     assert impl.calls == [((0, 1), (8, 128))]
 
 
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        pytest.param(lambda: torch.nn.Linear(1, 1), id="plain_model"),
+        pytest.param(lambda: _Model(None), id="model_supplies_none"),
+    ],
+)
+def test_tp4_hier_all_reduce_installed_under_its_flag(
+    monkeypatch, base_all_reduce, make_model
+):
+    """TPU_TP4_HIER_ALL_REDUCE installs the hierarchical TP4 all-reduce when the
+    model supplies none: a plain model, or one whose get_model_all_reduce()
+    returns None."""
+    from vllm_torchtpu.distributed import tp4_all_reduce
+
+    setups = []
+
+    def setup(impl, model, vllm_config, device):
+        setups.append((model, vllm_config, device))
+        return (0, 1, 2, 3)
+
+    monkeypatch.setattr(tp4_all_reduce.Tp4HierAllReduce, "setup", setup)
+    monkeypatch.delenv("TPU_TP4_HIER_ALL_REDUCE", raising=False)
+    model = make_model()
+    assert not comm.install_model_all_reduce(model, "cfg", "dev")
+    assert setups == []
+    monkeypatch.setenv("TPU_TP4_HIER_ALL_REDUCE", "1")
+    assert comm.install_model_all_reduce(model, "cfg", "dev")
+    assert setups == [(model, "cfg", "dev")]
+    installed = comm._model_all_reduce
+    assert installed is not None
+    assert isinstance(installed.impl, tp4_all_reduce.Tp4HierAllReduce)
+    assert installed.ranks == (0, 1, 2, 3)
+
+
+def test_tp4_hier_all_reduce_refuses_a_model_all_reduce(monkeypatch, base_all_reduce):
+    """Only one implementation serves the TP group: a model that supplies its
+    own all-reduce under TPU_TP4_HIER_ALL_REDUCE fails at load."""
+    monkeypatch.setenv("TPU_TP4_HIER_ALL_REDUCE", "1")
+    impl = _FakeAllReduce()
+    with pytest.raises(NotImplementedError, match="TPU_TP4_HIER_ALL_REDUCE"):
+        comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert impl.setups == []
+    assert comm._model_all_reduce is None
+
+
 def test_load_model_installs_through_the_runner(monkeypatch):
     import inspect
 
