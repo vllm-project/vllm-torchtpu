@@ -249,3 +249,51 @@ def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():
     assert not GDN_PATHS & ds.resolve(off, [], ds.PATHS).paths
     for path in GDN_PATHS:
         assert ds.resolve(only_fast, [path], ds.PATHS).paths == on - {path}
+
+
+# The ragged exchange's paths.
+
+EXCHANGE_PATHS = {"a2a_streamed_combine"}
+RAGGED_ON = {name: name == ds.RAGGED_A2A for name in ds.PARENTS}
+EXCHANGE_OF_THE_SWITCH = {
+    "streamed_combine": True,
+}
+
+
+def _exchange(off=()):
+    return ds.resolve(RAGGED_ON, list(off), ds.PATHS)
+
+
+def test_the_exchange_turns_on_its_own_paths_only():
+    assert _exchange().paths == EXCHANGE_PATHS
+    assert {p.name for p in ds.PATHS if p.parent == ds.RAGGED_A2A} == EXCHANGE_PATHS
+    off = {name: False for name in ds.PARENTS}
+    assert not ds.resolve(off, [], ds.PATHS).paths & EXCHANGE_PATHS
+
+
+@pytest.mark.parametrize("ragged,paths", [("0", set()), ("1", EXCHANGE_PATHS)])
+def test_get_reads_the_exchange_parent_from_its_env_var(monkeypatch, ragged, paths):
+    monkeypatch.setenv(ds.RAGGED_A2A, ragged)
+    assert ds.get(_config()).paths == paths
+    assert ds.get(None).paths == paths
+
+
+def test_the_sections_off_list_leaves_an_exchange_path_off(monkeypatch):
+    monkeypatch.setenv(ds.RAGGED_A2A, "1")
+    sw = ds.get(_config({"off": ["a2a_streamed_combine"]}))
+    assert sw.paths == EXCHANGE_PATHS - {"a2a_streamed_combine"}
+
+
+def test_the_exchange_switch_sets_every_exchange_keyword():
+    kw = ds.exchange_keywords(_exchange())
+    assert kw == EXCHANGE_OF_THE_SWITCH
+
+
+@pytest.mark.parametrize("path", sorted(EXCHANGE_PATHS))
+def test_the_off_list_leaves_one_exchange_path_off(path):
+    assert _exchange([path]).paths == EXCHANGE_PATHS - {path}
+
+
+def test_the_streamed_combine_off_reaches_the_op():
+    kw = ds.exchange_keywords(_exchange(["a2a_streamed_combine"]))
+    assert kw["streamed_combine"] is False

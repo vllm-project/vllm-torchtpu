@@ -97,6 +97,7 @@ from vllm_torchtpu.layers.adapter.quantization.configs import (
 from vllm_torchtpu.layers.adapter.quantization.fp8 import resolve_online_fp8
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import map_online_fp8
 from vllm_torchtpu.layers.adapter.ragged_a2a_moe import (
+    EXCHANGE_ATTR,
     admit_ragged_a2a,
     prebuild_ragged_a2a_moe,
     ragged_a2a_enabled,
@@ -664,6 +665,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 experts_start=layer._experts_start,
                 topk=layer.moe_config.experts_per_token,
                 activation=activation_str,
+                exchange=getattr(layer, EXCHANGE_ATTR),
             )
         kwargs = {
             "topk_weights_float32": self._tpu_topk_weights_float32,

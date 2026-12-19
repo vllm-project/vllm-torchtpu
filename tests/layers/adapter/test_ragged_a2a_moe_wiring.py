@@ -23,6 +23,7 @@ from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import ep_mesh
+from vllm_torchtpu.layers.adapter import decode_switches
 from vllm_torchtpu.layers.adapter import ragged_a2a_moe as ragged_a2a
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.ragged_a2a_moe import CAPACITY_ROW_TILE
@@ -41,9 +42,18 @@ def _fake_vllm_config(max_num_seqs, compile_sizes, dp, draft_tokens=0):
     )
 
 
-def _capture_op_keywords(monkeypatch, mesh_shape):
+def _section_config(section):
+    """A config whose additional_config holds this tpu_decode_fast_paths
+    section."""
+    return SimpleNamespace(additional_config={decode_switches.SECTION: section})
+
+
+def _capture_op_keywords(monkeypatch, mesh_shape, exchange=None):
     """Build one op with the exchange stubbed out; returns the keywords the
-    op hands ``ragged_a2a_moe``."""
+    op hands ``ragged_a2a_moe``. ``exchange``: the layer's paths (default:
+    the switches without a config)."""
+    if exchange is None:
+        exchange = ragged_a2a.layer_exchange(decode_switches.get(None))
     monkeypatch.setattr(
         ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape=mesh_shape)
     )
@@ -64,8 +74,22 @@ def _capture_op_keywords(monkeypatch, mesh_shape):
         return _Op()
 
     monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
-    ragged_a2a._get_op(topk=10, activation="silu", rhs_quant_dtype=None)
+    ragged_a2a._get_op(
+        topk=10, activation="silu", rhs_quant_dtype=None, exchange=exchange
+    )
     return seen
+
+
+def _exchange_keywords(monkeypatch, off=()):
+    """The keywords of an op built with TPU_MOE_RAGGED_A2A=1 and these paths
+    in the section's off list."""
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    sw = decode_switches.get(_section_config({"off": list(off)}))
+    return _capture_op_keywords(
+        monkeypatch, {"dp": 8, "tp": 4}, ragged_a2a.layer_exchange(sw)
+    )
 
 
 @pytest.mark.parametrize(
@@ -142,6 +166,12 @@ def test_op_never_skips_routes_by_weight(monkeypatch, skip):
     assert seen["skip_padded_tokens"] is False
 
 
+@pytest.mark.parametrize("streamed", [False, True])
+def test_streamed_combine_reaches_the_exchange(monkeypatch, streamed):
+    seen = _exchange_keywords(monkeypatch, [] if streamed else ["a2a_streamed_combine"])
+    assert seen["streamed_combine"] is streamed
+
+
 # EP rank 3 of the 8 ranks the admission tests run on.
 WORLD, RANK = 8, 3
 
@@ -209,6 +239,22 @@ def test_prebuild_arms_the_method_and_builds_its_ops(monkeypatch):
     ragged_a2a.prebuild_ragged_a2a_moe(layer, method, activation="silu")
     assert ragged_a2a.ragged_a2a_supported(method)
     assert [kw["topk"] for kw in built] == [2]
+
+
+@pytest.mark.parametrize("off", [[], ["a2a_streamed_combine"]])
+def test_prebuild_records_the_exchange_of_the_current_config(monkeypatch, off):
+    """Weight load resolves the layer's paths from the engine's config, which
+    vLLM sets only while it loads, and records them for the forwards."""
+    cfg = _section_config({"off": off})
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: cfg)
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    built = []
+    monkeypatch.setattr(ragged_a2a, "_get_op", lambda **kw: built.append(kw))
+    layer = _layer()
+    ragged_a2a.prebuild_ragged_a2a_moe(layer, SimpleNamespace(), activation="silu")
+    exchange = getattr(layer, ragged_a2a.EXCHANGE_ATTR)
+    assert [kw["exchange"] for kw in built] == [exchange]
+    assert dict(exchange)["streamed_combine"] is (not off)
 
 
 def _dp2_tp4_layout(monkeypatch, **changes):
@@ -300,6 +346,7 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch)
     weights = torch.rand(tokens, topk).to(torch.bfloat16)
     ids = torch.randint(0, 8, (tokens, topk), dtype=torch.int64)
     experts_start = torch.tensor(4, dtype=torch.int32)
+    exchange = (("streamed_combine", True),)
     out = ragged_a2a.ragged_a2a_fused_moe_gmm(
         hidden_states=x,
         w1=w1,
@@ -311,8 +358,11 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(monkeypatch)
         experts_start=experts_start,
         topk=topk,
         activation="silu",
+        exchange=exchange,
     )
-    assert seen["kw"] == dict(topk=topk, activation="silu", rhs_quant_dtype=None)
+    assert seen["kw"] == dict(
+        topk=topk, activation="silu", rhs_quant_dtype=None, exchange=exchange
+    )
     args = seen["args"]
     want = (x, w1, w2, s1, s2, weights, ids, experts_start.reshape(1))
     assert [tuple(a.shape) for a in args] == [(1, 1, *t.shape) for t in want]

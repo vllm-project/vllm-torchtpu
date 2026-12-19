@@ -20,7 +20,9 @@ belongs to one parent switch, which turns it on; the section's ``off`` list
 (path names) turns single paths off again. ``PATHS`` is the one list of
 paths, and ``PARENTS`` reads each parent switch. A path stays off by default
 until its owner has timed what its ``default_when`` names; it then runs by
-default and leaves the table.
+default and leaves the table. The ragged exchange's streamed combine is the
+exception: it also changes the order of the additions that sum a token's
+outputs.
 
 The section travels in ``VllmConfig.additional_config``, so every process
 that holds the engine's config resolves the same switches. It stays in the
@@ -42,6 +44,8 @@ SECTION = "tpu_decode_fast_paths"
 FAST_PATHS = f"{SECTION}.enabled"
 # Parent switches that are environment variables of their own.
 VERIFY_BLOCK = "TPU_BATCHED_RPA_VERIFY_BLOCK"
+# The parent switch of the ragged all-to-all exchange's paths.
+RAGGED_A2A = "TPU_MOE_RAGGED_A2A"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -71,9 +75,16 @@ class Path:
 
 # Each parent switch, and how to read whether it is on.
 PARENTS: Mapping[str, Callable[[DecodeFastPaths], bool]] = {
+    RAGGED_A2A: lambda _: envs.TPU_MOE_RAGGED_A2A,
     FAST_PATHS: lambda options: options.enabled,
     VERIFY_BLOCK: lambda _: envs.TPU_BATCHED_RPA_VERIFY_BLOCK is not None,
 }
+
+# What the ragged exchange's paths need timed before they run by default.
+_A2A_DEFAULT_WHEN = (
+    "a same-rig decode A/B of NVFP4 Qwen3.5 and GLM-5 MoE models under DP + EP "
+    "on v7x and v6e shows no step slower with the path on"
+)
 
 PATHS: tuple[Path, ...] = (
     Path(
@@ -161,6 +172,14 @@ PATHS: tuple[Path, ...] = (
             "the path on"
         ),
     ),
+    Path(
+        "a2a_streamed_combine",
+        RAGGED_A2A,
+        "the fused expert kernel sends each output row to the rank that sent "
+        "its token, which sums them",
+        owner="yinlin09",
+        default_when=_A2A_DEFAULT_WHEN,
+    ),
 )
 
 
@@ -215,3 +234,8 @@ def get(vllm_config: "VllmConfig | None") -> Switches:
     )
     parents = {name: read(options) for name, read in PARENTS.items()}
     return resolve(parents, options.off, PATHS)
+
+
+def exchange_keywords(sw: Switches) -> dict[str, object]:
+    """The keywords ``ragged_a2a_moe`` takes from the switches."""
+    return dict(streamed_combine=sw.path("a2a_streamed_combine"))

@@ -165,7 +165,14 @@ def test_dropped_padded_rows_keep_the_capacity_exchange(num_real):
 
 @pytest.mark.timeout(900, method="thread")
 @pytest.mark.multichip
-@pytest.mark.parametrize("topk", [2, 10])
+@pytest.mark.parametrize(
+    "combine,topk",
+    [
+        ("partials", 2),
+        ("partials", 10),
+        ("streamed", 10),
+    ],
+)
 @pytest.mark.parametrize(
     "dp_size,tp_size,num_tokens,factor,route_factor",
     [
@@ -176,6 +183,7 @@ def test_dropped_padded_rows_keep_the_capacity_exchange(num_real):
     ],
 )
 def test_dropped_padded_rows_keep_real_rows(
+    combine,
     topk,
     dp_size,
     tp_size,
@@ -183,10 +191,11 @@ def test_dropped_padded_rows_keep_real_rows(
     factor,
     route_factor,
 ):
-    """Real rows: bitwise the step with the padded rows routed where no member
-    serves three or more routes of one token (the returned partials' combine
-    matmul), within rounding elsewhere. Padded rows: routed output 0. As the
-    op runs it: padded rows unrouted by id -1 alone (no skip by weight)."""
+    """Real rows: bitwise the step with the padded rows routed (the streamed sum
+    runs in a fixed per-token order; the returned partials' combine matmul only
+    where no member serves three or more routes of one token). Padded rows:
+    routed output 0. As the op runs it: padded rows unrouted by id -1 alone (no
+    skip by weight)."""
     devices = _require_eight_tpu_devices()
     mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
     num_padded = num_tokens // 2
@@ -230,14 +239,20 @@ def test_dropped_padded_rows_keep_real_rows(
         skip_padded_tokens=False,
         capacity_factor=factor,
         route_factor=route_factor,
+        streamed_combine=combine == "streamed",
     )
     run = jax.jit(functools.partial(ragged_a2a_moe, **common))
+    if combine != "partials":
+        # The fused kernel's handling of id -1 rows is what runs, not the
+        # partials fallback.
+        for args in (hot, dropped):
+            assert "gmm_v2_mlp_scatter" in run.lower(*args).as_text()
     base = np.asarray(run(*hot))
     got = np.asarray(run(*dropped))
     assert np.isfinite(got.astype(np.float32)).all()
     real_base, real_got = base[:, :, :num_real], got[:, :, :num_real]
     assert np.abs(real_base.astype(np.float32)).max() > 0
-    if topk <= 2:
+    if combine != "partials" or topk <= 2:
         np.testing.assert_array_equal(
             real_got.view(np.uint16), real_base.view(np.uint16)
         )

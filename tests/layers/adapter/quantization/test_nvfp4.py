@@ -994,6 +994,8 @@ class TestNvfp4MoEMethod:
         method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
         method._tpu_activation_str = "silu"
         setattr(method, ragged_a2a_moe.RAGGED_A2A_ARMED_ATTR, True)
+        exchange = (("streamed_combine", True),)
+        setattr(layer, ragged_a2a_moe.EXCHANGE_ATTR, exchange)
         assert method.supports_internal_mk
         state = token_padding.TokenPaddingState(
             local_padding_mask=torch.zeros(8, dtype=torch.bool)
@@ -1030,6 +1032,7 @@ class TestNvfp4MoEMethod:
         assert kwargs["experts_start"] is layer._experts_start
         assert kwargs["topk"] == layer.moe_config.experts_per_token
         assert kwargs["activation"] == "silu"
+        assert kwargs["exchange"] is exchange
         if not skip_padded:
             assert torch.equal(kwargs["topk_ids"], topk_ids)
             assert torch.equal(kwargs["topk_weights"], topk_weights)

@@ -1,0 +1,552 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Ragged all-to-all EP exchange whose expert kernel sends the output rows back."""
+
+import functools
+import re
+from types import SimpleNamespace
+
+import jax
+import jax.numpy as jnp
+import ml_dtypes
+import numpy as np
+import pytest
+from jax.sharding import Mesh
+
+from vllm_torchtpu.layers.core import fused_moe_gmm
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    quantize_to_native_fp4_kmajor,
+    resolve_onehot_permute_threshold,
+)
+from vllm_torchtpu.layers.core.ragged_a2a_moe import (
+    CAPACITY_EXCHANGE_COLLECTIVE_ID,
+    DP_AXIS,
+    FULL_EXCHANGE_COLLECTIVE_ID,
+    TP_AXIS,
+    _member_index,
+    _sender_routes,
+    exchange_capacity,
+    ragged_a2a_moe,
+    route_order,
+    sender_sum_kernel,
+)
+
+HIDDEN = 2048
+INTER = 512
+BF16 = ml_dtypes.bfloat16
+# The collective ids of the fused expert kernels in a lowered program.
+SCATTER_KERNEL_ID = re.compile(r"gmm_v2_mlp_scatter-[A-Za-z0-9_\-]*?-c(\d+)\b")
+
+
+def _kernels_in(run, *args, **kwargs):
+    """The text of the jitted ``run``'s lowered program and the collective
+    ids of its fused expert kernels."""
+    text = run.lower(*args, **kwargs).as_text()
+    return text, set(SCATTER_KERNEL_ID.findall(text))
+
+
+def test_route_order_groups_routes_by_member():
+    """A permutation per token: in-group routes first by expert id (members in
+    DP order, each member's experts ascending), then the others in k order."""
+    rng = np.random.default_rng(0)
+    ids = np.stack([rng.choice(64, 10, replace=False) for _ in range(32)])
+    ids[3, 4] = -1
+    in_group = (ids >= 0) & ((ids // 8) % 2 == 0)
+    got = np.asarray(route_order(jnp.asarray(ids, jnp.int32), jnp.asarray(in_group)))
+    for t in range(ids.shape[0]):
+        assert sorted(got[t]) == list(range(10))
+        inside = [k for k in range(10) if in_group[t, k]]
+        outside = [k for k in range(10) if not in_group[t, k]]
+        want = sorted(inside, key=lambda k: ids[t, k]) + outside
+        assert [int(np.argwhere(got[t] == j)[0, 0]) for j in range(10)] == want
+
+
+@pytest.mark.parametrize("fused_expert_mlp", [False, True])
+def test_scatter_admission_does_not_read_the_fused_expert_mlp_switch(
+    monkeypatch, fused_expert_mlp
+):
+    """The streamed combine calls the fused expert kernel itself, so it takes it
+    with or without TPU_MOE_FUSED_EXPERT_MLP (expert_mlp's switch)."""
+    monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", fused_expert_mlp)
+    checked = []
+
+    def mlp_unsupported_reason(rows, *args, **kwargs):
+        checked.append(rows.shape)
+
+    monkeypatch.setattr(fused_moe_gmm, "mlp_unsupported_reason", mlp_unsupported_reason)
+    assert _scatter_moe_supported()
+    assert checked == [(480, HIDDEN)]
+
+
+@pytest.mark.parametrize("refusal", ["owner_output_mode", "dense_expert_kernel"])
+def test_scatter_admission_refuses_steps_fused_moe_func_runs_elsewhere(
+    monkeypatch, refusal
+):
+    """fused_moe_func leaves the local-routes path with TPU_MOE_OWNER_OUTPUT_MODE
+    on, and may take the dense-expert kernel up to its token threshold; the
+    scatter admission refuses both, so the fused kernel's rows stay the ones
+    fused_moe_func computes on overflow steps."""
+    monkeypatch.setattr(
+        fused_moe_gmm, "mlp_unsupported_reason", lambda *args, **kwargs: None
+    )
+    monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    assert _scatter_moe_supported()
+    if refusal == "owner_output_mode":
+        monkeypatch.setenv("TPU_MOE_OWNER_OUTPUT_MODE", "on")
+    else:
+        # The step's token count.
+        monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 96)
+    assert not _scatter_moe_supported()
+
+
+def _scatter_moe_supported(**overrides):
+    """`scatter_moe_supported` for 96 tokens and 480 local routes of four fp4
+    experts with 3-D f32 scales in blocks of 256; ``overrides`` replace
+    arguments."""
+    experts, fp4 = 4, jnp.float4_e2m1fn
+    args = dict(
+        hidden_states=jax.ShapeDtypeStruct((96, HIDDEN), jnp.bfloat16),
+        w1=jax.ShapeDtypeStruct((experts, HIDDEN, 2 * INTER), fp4),
+        w2=jax.ShapeDtypeStruct((experts, INTER, HIDDEN), fp4),
+        w1_scale=jax.ShapeDtypeStruct((experts, HIDDEN // 256, 2 * INTER), jnp.float32),
+        w2_scale=jax.ShapeDtypeStruct((experts, INTER // 256, HIDDEN), jnp.float32),
+        num_routes=960,
+        max_local_routes=480,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=960,
+    )
+    return fused_moe_gmm.scatter_moe_supported(**(args | overrides))
+
+
+def _sds(*shape, dtype=jnp.float4_e2m1fn):
+    return jax.ShapeDtypeStruct(shape, dtype)
+
+
+# One broken condition each, with gmm_v2_mlp's admission stubbed to accept.
+_SCATTER_REFUSALS = {
+    "no w1 scale": dict(w1_scale=None),
+    "no w2 scale": dict(w2_scale=None),
+    "no SparseCore": dict(use_sparse_core=False),
+    "routes past the one-hot bound": dict(onehot_moe_permute_threshold=479),
+    "routes past the row cap": dict(
+        num_routes=8192, max_local_routes=4112, onehot_moe_permute_threshold=8192
+    ),
+    "w1 and w2 dtypes differ": dict(w2=_sds(4, INTER, HIDDEN, dtype=jnp.float8_e4m3fn)),
+    "packed weights": dict(
+        w1=_sds(4, HIDDEN, 2 * INTER, dtype=jnp.uint8),
+        w2=_sds(4, INTER, HIDDEN, dtype=jnp.uint8),
+        rhs_quant_dtype=jnp.float4_e2m1fn,
+    ),
+    "w1 rows other than hidden": dict(w1=_sds(4, HIDDEN // 2, 2 * INTER)),
+    "w2 columns other than hidden": dict(w2=_sds(4, INTER, HIDDEN // 2)),
+    "f32 rows": dict(hidden_states=_sds(96, HIDDEN, dtype=jnp.float32)),
+    "rows of part of a tile": dict(
+        hidden_states=_sds(96, 1024, dtype=jnp.bfloat16),
+        w1=_sds(4, 1024, 2 * INTER),
+        w2=_sds(4, INTER, 1024),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", sorted(_SCATTER_REFUSALS))
+def test_scatter_admission_refuses_each_unsupported_shape(monkeypatch, case):
+    monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    monkeypatch.setattr(
+        fused_moe_gmm, "mlp_unsupported_reason", lambda *args, **kwargs: None
+    )
+    assert _scatter_moe_supported()
+    assert not _scatter_moe_supported(**_SCATTER_REFUSALS[case])
+
+
+@pytest.mark.parametrize(
+    "overrides, supported",
+    [
+        # The 3-D scales gain their unit axis before gmm_v2_mlp's admission.
+        ({}, True),
+        # Block-16 scales apply before the matmul, which gmm_v2_mlp refuses.
+        (
+            dict(
+                w1_scale=_sds(4, HIDDEN // 16, 2 * INTER, dtype=jnp.float32),
+                w2_scale=_sds(4, INTER // 16, HIDDEN, dtype=jnp.float32),
+            ),
+            False,
+        ),
+    ],
+)
+def test_scatter_admission_takes_gmm_v2_mlp_admission(
+    monkeypatch, overrides, supported
+):
+    monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    monkeypatch.setattr(
+        "vllm_torchtpu.kernels.megablox.gmm_v2.pltpu.get_tpu_info",
+        lambda: SimpleNamespace(
+            mxu_column_size=256,
+            num_lanes=128,
+            vmem_capacity_bytes=64 * 1024 * 1024,
+            fp8_ops_per_second=0,
+            int8_ops_per_second=0,
+            get_sublane_tiling=lambda dtype: 8
+            * (32 // jax.dtypes.itemsize_bits(dtype)),
+        ),
+    )
+    assert _scatter_moe_supported(**overrides) is supported
+
+
+def _sender_sum(
+    recv,
+    topk_ids,
+    topk_weights,
+    *,
+    member_index,
+    dp_size,
+    skip_padded_tokens,
+    dtype,
+):
+    """The jnp formulation of `sender_sum_kernel`: this rank's [S, H] sum of
+    the expert outputs its tokens' routes got back.
+
+    ``recv`` [K * S, 16, H / 16] holds route ``j`` of token ``t`` (in
+    ``route_order``) at row ``j * S + t``, unweighted. As the combine of the
+    returned partials: per member, its routes weighted and summed in f32 in its
+    expert order and rounded once to the activation dtype; then the members'
+    partials summed in f32 in DP order and rounded once.
+    """
+    num_tokens, topk = topk_ids.shape
+    member_s, valid_s, weight_s = _sender_routes(
+        topk_ids,
+        topk_weights,
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=dtype,
+    )
+    rows = recv.reshape(topk, num_tokens, *recv.shape[1:])
+    shape = (num_tokens,) + recv.shape[1:]
+    info = jnp.finfo(dtype)
+
+    def round_to(a):
+        # The rounding a returned partial gets in memory. A convert pair to
+        # ``dtype`` and back may be folded away by XLA; reduce_precision is not.
+        return jax.lax.reduce_precision(
+            a, exponent_bits=info.nexp, mantissa_bits=info.nmant
+        )
+
+    bcast = (slice(None),) + (None,) * (len(shape) - 1)
+    acc = jnp.zeros(shape, jnp.float32)
+    out = jnp.zeros(shape, jnp.float32)
+    for j in range(topk):
+        prod = jnp.where(
+            valid_s[j][bcast],
+            weight_s[j][bcast] * rows[j].astype(jnp.float32),
+            0.0,
+        )
+        if j:
+            acc = jnp.where((member_s[j] == member_s[j - 1])[bcast], acc, 0.0)
+        acc = acc + prod
+        end = member_s[j] < dp_size
+        if j + 1 < topk:
+            end = end & (member_s[j + 1] != member_s[j])
+        out = out + jnp.where(end[bcast], round_to(acc), 0.0)
+    return out.astype(dtype).reshape(num_tokens, -1)
+
+
+def _sender_sum_reference(rows, ids, weights, member, dp_size, skip_padded):
+    """Per member: its routes in expert order, products and sums in f32, one
+    bf16 rounding; then the members' partials summed in f32 in DP order."""
+    num_tokens, topk = ids.shape
+    w = weights.astype(BF16).astype(np.float32)
+    w = np.where(np.isfinite(w), w, 0)
+    out = np.zeros((num_tokens, rows.shape[-1]), np.float32)
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for d in range(dp_size):
+            acc = np.zeros(rows.shape[-1], np.float32)
+            hit = False
+            for j in range(topk):
+                k = order.index(j)
+                if member[t, k] != d:
+                    continue
+                hit = True
+                if skip_padded and w[t, k] == 0:
+                    continue
+                acc = acc + np.float32(w[t, k]) * rows[t, j].astype(np.float32)
+            if hit:
+                out[t] = out[t] + acc.astype(BF16).astype(np.float32)
+    return out.astype(BF16)
+
+
+def route_order_np(ids, in_group):
+    keys = [(0, int(ids[k]), k) if in_group[k] else (1, k, k) for k in range(len(ids))]
+    ranked = sorted(range(len(ids)), key=lambda k: keys[k])
+    order = [0] * len(ids)
+    for j, k in enumerate(ranked):
+        order[k] = j
+    return order
+
+
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_sender_sum_matches_reference(skip_padded):
+    dp_size, tp_size, local, num_tokens, topk = 4, 2, 4, 6, 10
+    rng = np.random.default_rng(1)
+    ids = np.stack(
+        [
+            rng.choice(dp_size * tp_size * local, topk, replace=False)
+            for _ in range(num_tokens)
+        ]
+    ).astype(np.int32)
+    weights = rng.uniform(0.01, 1.0, size=ids.shape).astype(np.float32)
+    weights[0, :3] = 0
+    weights[1, 2] = np.nan
+    ep_rank = 2  # DP position 1, TP rank 0
+    member_index = functools.partial(
+        _member_index,
+        ep_rank=jnp.int32(ep_rank),
+        dp_size=dp_size,
+        tp_size=tp_size,
+        local_num_experts=local,
+    )
+    member = np.asarray(member_index(jnp.asarray(ids)))
+    # Zero and NaN weights on routes members of this group serve.
+    in_group = np.argwhere(member < dp_size)
+    weights[tuple(in_group[0])] = 0
+    weights[tuple(in_group[1])] = np.nan
+    w = weights.astype(BF16).astype(np.float32)
+    zero = ~(np.isfinite(w) & (w != 0))
+    rows = (
+        rng.standard_normal((num_tokens, topk, HIDDEN))
+        * np.exp2(rng.integers(-6, 6, size=(num_tokens, topk, 1)))
+    ).astype(BF16)
+    # Slots of routes no member of this group serves, and with skip_padded
+    # those of zero-weight routes, are never written.
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for k in range(topk):
+            if member[t, k] >= dp_size or (skip_padded and zero[t, k]):
+                rows[t, order[k]] = np.nan
+    got = _sender_sum(
+        jnp.asarray(rows.transpose(1, 0, 2)).reshape(
+            topk * num_tokens, 16, HIDDEN // 16
+        ),
+        jnp.asarray(ids),
+        jnp.asarray(weights, jnp.bfloat16),
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded,
+        dtype=jnp.bfloat16,
+    )
+    want = _sender_sum_reference(rows, ids, weights, member, dp_size, skip_padded)
+    np.testing.assert_array_equal(np.asarray(got).view(np.uint16), want.view(np.uint16))
+
+
+def _require_eight_tpu_devices():
+    devices = jax.devices()
+    if devices[0].platform != "tpu" or len(devices) < 8:
+        pytest.skip("needs 8 TPU devices")
+    return devices[:8]
+
+
+def _require_tpu():
+    if jax.default_backend() != "tpu":
+        pytest.fail(f"Expected JAX TPU backend, got {jax.default_backend()}.")
+
+
+def _inputs(num_ranks, tp_size, num_tokens, num_experts, *, topk, skew, seed=0):
+    key = jax.random.key(seed * 1000 + num_ranks * 100 + num_tokens + skew)
+    kx, kl, k1, k2 = jax.random.split(key, 4)
+    engines = num_ranks // tp_size
+    x = (jax.random.normal(kx, (engines, 1, num_tokens, HIDDEN)) / 4).astype(
+        jnp.bfloat16
+    )
+    x = jnp.broadcast_to(x, (engines, tp_size, num_tokens, HIDDEN)).reshape(-1, HIDDEN)
+    logits = jax.random.normal(kl, (engines, 1, num_tokens, num_experts))
+    if skew:
+        local = num_experts // num_ranks
+        owner_dp = (jnp.arange(num_experts) // local) // tp_size
+        logits = logits + jnp.where(owner_dp == 0, 4.0, 0.0)
+    logits = jnp.broadcast_to(logits, (engines, tp_size, num_tokens, num_experts))
+    weights, ids = jax.lax.top_k(jax.nn.softmax(logits.reshape(-1, num_experts)), topk)
+    w1 = jax.random.normal(k1, (num_experts, HIDDEN, 2 * INTER)) / 8
+    w2 = jax.random.normal(k2, (num_experts, INTER, HIDDEN)) / 8
+    w1, s1 = quantize_to_native_fp4_kmajor(w1, 256, pack=False)
+    w2, s2 = quantize_to_native_fp4_kmajor(w2, 256, pack=False)
+    es = jnp.arange(num_ranks, dtype=jnp.int32) * (num_experts // num_ranks)
+    return x, w1, w2, s1, s2, weights.astype(jnp.bfloat16), ids.astype(jnp.int32), es
+
+
+@pytest.mark.timeout(900, method="thread")
+@pytest.mark.multichip
+@pytest.mark.parametrize("factor", [0.0, 0.5, 2.0])
+@pytest.mark.parametrize(
+    "dp_size,tp_size,num_tokens,topk,skew,padded",
+    [
+        (8, 1, 12, 2, False, False),
+        (8, 1, 12, 2, True, False),
+        (8, 1, 24, 10, False, False),
+        (8, 1, 24, 10, False, True),
+        (4, 2, 24, 10, False, False),
+        (4, 2, 24, 2, True, False),
+        (2, 4, 48, 10, False, False),  # dp2 x tp4: full-size exchange
+    ],
+)
+def test_streamed_combine_matches_returned_partials(
+    dp_size, tp_size, num_tokens, topk, skew, padded, factor
+):
+    """Bitwise the returned-partials exchange where no member serves three or
+    more routes of one token (top-2); otherwise the members' f32 sums may round
+    differently in the last place."""
+    devices = _require_eight_tpu_devices()
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    x, w1, w2, s1, s2, weights, ids, es = _inputs(
+        8, tp_size, num_tokens, 64, topk=topk, skew=skew
+    )
+    if padded:
+        weights = weights.reshape(8, num_tokens, topk).at[:, -5:].set(0)
+        weights = weights.reshape(-1, topk)
+    stacked = tuple(
+        a.reshape(dp_size, tp_size, -1, *a.shape[1:])
+        for a in (x, w1, w2, s1, s2, weights, ids, es)
+    )
+    common = dict(
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
+            dp_size * num_tokens * topk
+        ),
+        skip_padded_tokens=padded,
+        capacity_factor=factor,
+    )
+    base = np.asarray(jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked))
+    run = jax.jit(functools.partial(ragged_a2a_moe, streamed_combine=True, **common))
+    # The fused kernel and the sum kernel ran (no fallback to the partials).
+    text, ids_seen = _kernels_in(run, *stacked)
+    assert ids_seen and "ragged_a2a_sender_sum" in text
+    got = np.asarray(run(*stacked))
+    assert np.abs(base.astype(np.float32)).max() > 0
+    assert np.isfinite(got.astype(np.float32)).all()
+    if topk <= 2:
+        np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+    else:
+        b, g = base.astype(np.float32), got.astype(np.float32)
+        differ = (got.view(np.uint16) != base.view(np.uint16)).mean()
+        assert differ < 1e-3, differ
+        np.testing.assert_allclose(g, b, rtol=2**-7, atol=1e-6)
+
+
+@pytest.mark.timeout(900, method="thread")
+@pytest.mark.multichip
+def test_streamed_combine_runs_both_capacity_branches():
+    """One step that fits the capacity buffers, one that overflows them, through
+    the same jitted program (the overflowing step's capacity kernel sends
+    nothing and expects nothing)."""
+    devices = _require_eight_tpu_devices()
+    mesh = Mesh(np.asarray(devices).reshape(4, 2), (DP_AXIS, TP_AXIS))
+    common = dict(
+        mesh=mesh,
+        topk=2,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=resolve_onehot_permute_threshold(4 * 24 * 2),
+        capacity_factor=2.0,
+    )
+    rows, _ = exchange_capacity(
+        dp_size=4,
+        tp_size=2,
+        num_tokens=24,
+        topk=2,
+        local_num_experts=8,
+        factor=2.0,
+        onehot_moe_permute_threshold=common["onehot_moe_permute_threshold"],
+        use_sparse_core=True,
+    )
+    assert rows < 4 * 24
+    base_run = jax.jit(functools.partial(ragged_a2a_moe, **common))
+    streamed_run = jax.jit(
+        functools.partial(ragged_a2a_moe, streamed_combine=True, **common)
+    )
+    args = _inputs(8, 2, 24, 64, topk=2, skew=False)
+    # Both branches run the fused kernel, each on its own collective id.
+    stacked = tuple(a.reshape(4, 2, -1, *a.shape[1:]) for a in args)
+    text, ids_seen = _kernels_in(streamed_run, *stacked)
+    assert ids_seen == {
+        str(FULL_EXCHANGE_COLLECTIVE_ID),
+        str(CAPACITY_EXCHANGE_COLLECTIVE_ID),
+    }
+    assert "ragged_a2a_sender_sum" in text
+    for forced in (False, True):
+        if forced:
+            ids = jnp.broadcast_to(jnp.asarray([0, 1], jnp.int32), args[6].shape)
+            args = args[:6] + (ids, args[7])
+        stacked = tuple(a.reshape(4, 2, -1, *a.shape[1:]) for a in args)
+        base = np.asarray(base_run(*stacked)).view(np.uint16)
+        got = np.asarray(streamed_run(*stacked)).view(np.uint16)
+        np.testing.assert_array_equal(got, base)
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [92, 48, 12, 7])
+@pytest.mark.parametrize("skip_padded", [False, True])
+def test_sender_sum_kernel_matches_reference(num_tokens, skip_padded):
+    """The sending-side sum kernel is bitwise the jnp formulation, with
+    stale NaN rows where no output comes back, which stay out of the sums."""
+    _require_tpu()
+    dp_size, tp_size, local, topk = 8, 4, 16, 10
+    rng = np.random.default_rng(num_tokens)
+    ids = np.stack(
+        [
+            rng.choice(dp_size * tp_size * local, topk, replace=False)
+            for _ in range(num_tokens)
+        ]
+    ).astype(np.int32)
+    weights = rng.uniform(0.01, 1.0, size=ids.shape).astype(np.float32)
+    weights[0, :3] = 0
+    member_index = functools.partial(
+        _member_index,
+        ep_rank=jnp.int32(5),
+        dp_size=dp_size,
+        tp_size=tp_size,
+        local_num_experts=local,
+    )
+    member = np.asarray(member_index(jnp.asarray(ids)))
+    # A zero-weight route a member of this group serves.
+    weights[tuple(np.argwhere(member < dp_size)[0])] = 0
+    rows = (
+        rng.standard_normal((topk * num_tokens, HIDDEN))
+        * np.exp2(rng.integers(-8, 8, size=(topk * num_tokens, 1)))
+    ).astype(BF16)
+    # Rows no output comes back for hold stale NaN.
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for k in range(topk):
+            if member[t, k] >= dp_size or (skip_padded and weights[t, k] == 0):
+                rows[order[k] * num_tokens + t] = np.nan
+    recv = jnp.asarray(rows).reshape(topk * num_tokens, 16, HIDDEN // 16)
+    common = dict(
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded,
+        dtype=jnp.bfloat16,
+    )
+    args = (recv, jnp.asarray(ids), jnp.asarray(weights, jnp.bfloat16))
+    want = jax.jit(functools.partial(_sender_sum, **common))(*args)
+    got = jax.jit(functools.partial(sender_sum_kernel, **common))(*args)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+    assert np.isfinite(np.asarray(got, np.float32)).all()

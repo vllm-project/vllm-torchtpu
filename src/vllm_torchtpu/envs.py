@@ -1205,14 +1205,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Grouped-matmul NVFP4 MoE layers under DP + EP: exchange tokens with a ragged
     # all-to-all inside each DP group (each token once to each member hosting
     # one of its experts) instead of an all-gather and a reduce-scatter.
+    # The exchange's paths are on with it; decode_switches.PATHS lists them
+    # and the tpu_decode_fast_paths section's off list turns single ones off.
+    # a2a_streamed_combine changes the order of a token's output additions, so
+    # the output is not bitwise the all-gather path's.
     "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # TPU_MOE_A2A_CAPACITY and TPU_MOE_A2A_ROUTE_CAPACITY are perf tradeoff
-    # dials (R-6.2 case c): the output is bit-identical at any value, since a
-    # step that overflows runs the full-size exchange; larger values cost HBM,
-    # VMEM and exchange bytes, smaller ones fall back to it more often.
+    # dials (R-6.2 case c): a step that overflows runs the full-size exchange,
+    # with the same result up to the order in which a member adds three or
+    # more routes of one token (where a2a_streamed_combine streams only one of
+    # the two exchanges), and bitwise with that path off. Larger values cost
+    # HBM, VMEM and exchange bytes; smaller ones fall back more often.
     # Ragged all-to-all exchange: size the per-rank token rows and local routes
-    # at this many times their uniform-routing mean (exact: a step that does
-    # not fit runs the full-size exchange). 0 = always full size.
+    # at this many times their uniform-routing mean (a step that does not fit
+    # runs the full-size exchange). 0 = always full size.
     "TPU_MOE_A2A_CAPACITY": env_nonnegative_float("TPU_MOE_A2A_CAPACITY", 2.5),
     # The local routes' factor (0 = TPU_MOE_A2A_CAPACITY): real routing skews
     # routes more than rows. Both factors are capped at 2 where the full-size

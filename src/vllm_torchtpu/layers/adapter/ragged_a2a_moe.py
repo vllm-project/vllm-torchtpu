@@ -32,6 +32,7 @@ from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.mesh_utils import get_pipeline_stage
+from vllm_torchtpu.layers.adapter import decode_switches
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
 )
@@ -49,6 +50,13 @@ logger = init_logger(__name__)
 
 # Set on a quant method whose layer prebuild_ragged_a2a_moe armed.
 RAGGED_A2A_ARMED_ATTR = "_tpu_ragged_a2a_armed"
+# Set on a layer by prebuild_ragged_a2a_moe: the exchange paths of its op
+# (layer_exchange), resolved from the engine's config at weight load. The
+# forwards pass them on: vLLM sets no current config while they run.
+EXCHANGE_ATTR = "_tpu_ragged_a2a_exchange"
+
+# The exchange keywords of a layer's op, as sorted (keyword, value) pairs.
+Exchange = tuple[tuple[str, object], ...]
 
 _MESH = None
 _OPS: dict[tuple, Callable[..., Any]] = {}
@@ -139,11 +147,19 @@ def _routed_rows_per_decode_step(topk: int) -> int:
     return tokens * cfg.parallel_config.data_parallel_size * topk
 
 
-def _get_op(*, topk, activation, rhs_quant_dtype):
-    key = (topk, activation, rhs_quant_dtype)
+def layer_exchange(switches: decode_switches.Switches) -> Exchange:
+    """The keywords a layer's op takes from ``switches``
+    (``decode_switches.exchange_keywords``), as sorted pairs: they key the op
+    cache and pass through the traced forward."""
+    return tuple(sorted(decode_switches.exchange_keywords(switches).items()))
+
+
+def _get_op(*, topk, activation, rhs_quant_dtype, exchange):
+    key = (topk, activation, rhs_quant_dtype, exchange)
     op = _OPS.get(key)
     if op is not None:
         return op
+    keywords = dict(exchange)
     mesh = get_dp_tp_mesh()
     # The full-size exchange receives into one region per DP member, sized for
     # all of that member's tokens: the local permute sees the all-gather
@@ -164,6 +180,7 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
         capacity_factor=envs.TPU_MOE_A2A_CAPACITY,
         route_factor=envs.TPU_MOE_A2A_ROUTE_CAPACITY,
         capacity_row_tile=CAPACITY_ROW_TILE,
+        **keywords,
     )
 
     # torch_tpu infers static argnums from annotations: every operand is jax.Array.
@@ -195,13 +212,15 @@ def _get_op(*, topk, activation, rhs_quant_dtype):
     _OPS[key] = op
     logger.info_once(
         "Ragged A2A MoE armed | topk=%d activation=%s dp=%d tp=%d | one-hot "
-        "permute threshold %d routed rows (full decode step: %d routed rows)",
+        "permute threshold %d routed rows (full decode step: %d routed rows) | "
+        "streamed combine %s",
         topk,
         activation,
         mesh.shape[DP_AXIS],
         mesh.shape[TP_AXIS],
         onehot_threshold,
         step_routed_rows,
+        "on" if keywords["streamed_combine"] else "off",
     )
     _log_capacity(mesh, topk, onehot_threshold, step_routed_rows)
     return op
@@ -319,11 +338,15 @@ def prebuild_ragged_a2a_moe(
 ) -> None:
     """Arm ``quant_method`` for the exchange of ``layer`` (admitted by
     ``admit_ragged_a2a``) and build the mesh and op at weight load, outside
-    the traced forward."""
+    the traced forward. Resolves the layer's exchange paths from the current
+    config, recorded in ``EXCHANGE_ATTR`` for the forwards."""
+    exchange = layer_exchange(decode_switches.get(get_current_vllm_config_or_none()))
+    setattr(layer, EXCHANGE_ATTR, exchange)
     _get_op(
         topk=layer.moe_config.experts_per_token,
         activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        exchange=exchange,
     )
     setattr(quant_method, RAGGED_A2A_ARMED_ATTR, True)
 
@@ -339,11 +362,17 @@ def ragged_a2a_fused_moe_gmm(
     experts_start: torch.Tensor,
     topk: int,
     activation: str,
+    exchange: Exchange,
     rhs_quant_dtype=None,
 ) -> torch.Tensor:
     """``fused_moe_gmm`` with local tokens in and out; the result still needs
-    vLLM's TP all-reduce."""
-    op = _get_op(topk=topk, activation=activation, rhs_quant_dtype=rhs_quant_dtype)
+    vLLM's TP all-reduce. ``exchange``: the layer's ``EXCHANGE_ATTR``."""
+    op = _get_op(
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        exchange=exchange,
+    )
     stacked = (
         hidden_states,
         w1,
