@@ -75,9 +75,8 @@ def register_runtime() -> None:
         "qwen4_exp",
         paths=(
             "vllm_torchtpu/models/qwen4_exp/experimental/pool_layout.py",
-            # The bodies of the custom ops these two build (ops/jax_ops.py).
+            # The body of the custom op built in ops/jax_ops.py.
             "vllm_torchtpu/models/qwen4_exp/experimental/moe_decode.py",
-            "vllm_torchtpu/models/qwen4_exp/experimental/sample/candidate_sampling.py",
         ),
         env_factors=plan.compile_key_factors,
     )

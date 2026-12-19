@@ -113,12 +113,17 @@ def _additional_config(vllm_config: Any) -> dict[str, Any] | None:
 
 
 def peer_replay_scheduler(vllm_config: Any) -> str:
-    """Return the validated `additional_config` peer-replay scheduler."""
+    """Return the validated peer-replay scheduler ('static' or 'claims')."""
     extra = _additional_config(vllm_config)
-    if extra is None or PEER_REPLAY_SCHEDULER_KEY not in extra:
-        return "static"
-    scheduler = extra[PEER_REPLAY_SCHEDULER_KEY]
+    scheduler = None if extra is None else extra.get(PEER_REPLAY_SCHEDULER_KEY)
     if scheduler is None:
+        if envs.VLLM_TPU_PEER_REPLAY_CLAIMS:
+            if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+                raise ValueError(
+                    "VLLM_TPU_PEER_REPLAY_CLAIMS=1 requires "
+                    "TPU_PARALLEL_PRECOMPILE=1 and TPU_PRECOMPILE_PEER_REPLAY=1."
+                )
+            return "claims"
         return "static"
     if scheduler not in ("static", "claims"):
         raise ValueError(

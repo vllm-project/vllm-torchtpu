@@ -42,7 +42,6 @@ def test_register_runtime_registers_runner_extensions():
     assert paths["qwen4_exp"] == (
         folder + "pool_layout.py",
         folder + "moe_decode.py",
-        folder + "sample/candidate_sampling.py",
     )
     block_table_version.assert_called_once_with()
     # The registry calls env_factors(vllm_config).

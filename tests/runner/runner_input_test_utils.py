@@ -97,6 +97,7 @@ def _make_runner(
     runner._pp_is_last = True
     runner._pp_handoff = None
     runner._adaptive_verification = None
+    runner._fast_call_step_tick = None
     runner._routed_experts = None
     runner._dp_vocab_logits = False  # noqa: SLF001 -- runner stub state
     runner._pp_topk_buffer = None  # noqa: SLF001 -- runner stub state

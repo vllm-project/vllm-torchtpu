@@ -540,6 +540,10 @@ def _pad_and_stage_substitution_indices(
     )
 
 
+_fast_compiled_call = None
+if envs.VLLM_TPU_FAST_COMPILED_CALL:
+    from vllm_torchtpu.compilation import fast_compiled_call as _fast_compiled_call
+
 logger = init_logger(__name__)
 
 
@@ -1425,6 +1429,10 @@ class TPUModelRunner(GPUModelRunner):
 
         self._init_phased_profiling()
         self._stage_timing = RunnerStageTiming(profiler_rank)
+        self._fast_call_step_tick = None
+        if _fast_compiled_call is not None:
+            _fast_compiled_call.set_rank(profiler_rank)
+            self._fast_call_step_tick = _fast_compiled_call.step_tick
 
     def _init_token_buckets_and_host_buffers(self, vllm_config: VllmConfig) -> None:
         """Resolves per-rank and global token buckets and pre-sizes CPU staging
@@ -4831,6 +4839,8 @@ class TPUModelRunner(GPUModelRunner):
                 "State error: sample_tokens() must be called "
                 "after execute_model() returns None."
             )
+        if self._fast_call_step_tick is not None:
+            self._fast_call_step_tick()
         if self._adaptive_verification is not None:
             # Before anything reads the step layout, the DP token sync
             # included: the rest of the step runs on the trimmed copy.
