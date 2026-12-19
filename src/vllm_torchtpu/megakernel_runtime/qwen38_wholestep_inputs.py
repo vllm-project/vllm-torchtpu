@@ -76,13 +76,21 @@ def select_stack(xs: list[Any]) -> Any:
     return out
 
 
-def writer_page_lookups(tables: list[tuple[Any, Any, Any]], context: Any, nreq: int,
-                        block: int) -> Any:
+def writer_page_lookups(
+    tables: list[tuple[Any, Any, Any]],
+    context: Any,
+    nreq: int,
+    block: int,
+    *,
+    dcp: tuple[Any, int] | None = None,
+    null_page: int = 0,
+) -> Any:
     """int32 `[3, layers, nreq]`: per layer and request row `q`, the main table's
     entries at block columns `context // block` and the next one, then the compressed
     table's at the column of `context // T * T + T - 1` (the position that completes
     the request's group in a verify window of T = GROUP), each column clamped as a
-    gather clamps it; rows past the runner's are 0. The verify writer's page lookups
+    gather clamps it; rows past the runner's are 0. Under `dcp=(rank, size)`, main
+    pages not owned by `rank` are set to `null_page`. The verify writer's page lookups
     (`qwen38_wholestep_cache._verify_writes`): a one-hot sum over the whole flat tables
     (one nonzero term), so no slice of them is shared with the prep above."""
     n_req = len(context)
@@ -97,8 +105,17 @@ def writer_page_lookups(tables: list[tuple[Any, Any, Any]], context: Any, nreq: 
         return jnp.sum(jnp.where(hit[None], stacked[:, None], 0), axis=2)
 
     mains, comps = [t[1] for t in tables], [t[2] for t in tables]
-    return jnp.stack([lookup(mains, ctx // block), lookup(mains, ctx // block + 1),
-                      lookup(comps, last // block)])
+    b0 = ctx // block
+    b1 = b0 + 1
+    if dcp is not None:
+        rank, size = dcp
+        rk = jnp.asarray(rank, jnp.int32).reshape(())
+        p0 = jnp.where((b0 % size == rk)[None, :], lookup(mains, b0 // size), null_page)
+        p1 = jnp.where((b1 % size == rk)[None, :], lookup(mains, b1 // size), null_page)
+    else:
+        p0 = lookup(mains, b0)
+        p1 = lookup(mains, b1)
+    return jnp.stack([p0, p1, lookup(comps, last // block)])
 
 
 def ring_page_ids(ring_tables: list[Any], n_req: int, rows: int) -> Any:
@@ -130,22 +147,28 @@ def manager_page_table(cktab: Any, mp: int, lp: int, physical: int) -> Any:
     return cktab[..., ::mp] // mp
 
 
-def _layer_batched_tables(pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp,
-                          ring_ids=None):
+def _layer_batched_tables(
+    pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp, ring_ids=None
+):
     """`qsa_step_inputs`' per-layer table and ring prep for all layers at once
     (VLLM_TPU_MK_WHOLE_BATCHED_INPUTS): `[layers, nreq, cols]` page tables and one ring
     read for every layer's requests. Same values as the per-layer loop; 11 ring-read calls
     and ~200 small ops per step become a few (xprof j-30c70bee: ~216 us of the head).
     """
+
     def stacked(i, cols):
-        t = jnp.stack([_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables])
+        t = jnp.stack(
+            [_fit(tab[i].reshape(n_req, -1).astype(jnp.int32), nreq) for tab in tables]
+        )
         return jnp.pad(t, ((0, 0), (0, 0), (0, max(0, cols - t.shape[2]))))[:, :, :cols]
 
     mtab = stacked(1, pages_per_seq)
     cols = -(-n_ck // lp)
     comp = stacked(2, cols)
     # `compressed_kernel_pages` with each layer's slot offset.
-    first = jnp.asarray([[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32)
+    first = jnp.asarray(
+        [[cslot * lp + j for j in range(lp)] for _, cslot in slots], jnp.int32
+    )
     physical = carrier_pages_per_block(pool)
     cktab = comp[..., None] * physical + first[:, None, None, :]
     cktab = cktab.reshape(len(tables), nreq, cols * lp)
@@ -185,6 +208,7 @@ def qsa_step_inputs(
     manager_pages: int = 0,
     ring_ids: Any = None,
     writer_pages: bool = False,
+    dcp: tuple[Any, int] | None = None,
 ) -> dict[str, Any]:
     """`{name: array}` of the stage-C QSA extras for `len(tables)` QSA layers.
 
@@ -265,7 +289,17 @@ def qsa_step_inputs(
             cktab = cktab.reshape(-1, cktab.shape[-1])
     elif envs.VLLM_TPU_MK_WHOLE_BATCHED_INPUTS:
         mtab, cktab, ring, ring_tags = _layer_batched_tables(
-            pool, tables, slots, live, ctx, n_req, nreq, pages_per_seq, n_ck, lp, ring_ids
+            pool,
+            tables,
+            slots,
+            live,
+            ctx,
+            n_req,
+            nreq,
+            pages_per_seq,
+            n_ck,
+            lp,
+            ring_ids,
         )
         if not layer_major_tables:
             mtab = mtab.reshape(-1, mtab.shape[-1])
@@ -296,13 +330,17 @@ def qsa_step_inputs(
                 read_ring_and_tags(pool, ids, RING_ROWS * IDX_DIM, RING_ROWS * 2)
             )
             ring = raws[-1][0].reshape(nreq, RING_ROWS, IDX_DIM)
-            rings.append(jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16))
+            rings.append(
+                jnp.where((ctx > 0)[:, None, None], ring, 0).astype(jnp.bfloat16)
+            )
         stack = jnp.stack if layer_major_tables else jnp.concatenate
         mtab, cktab, ring = stack(mtab), stack(cktab), jnp.concatenate(rings)
         ring_tags = jnp.concatenate([tags for _, tags in raws])
 
     if manager_pages:
-        cktab = manager_page_table(cktab, manager_pages, lp, carrier_pages_per_block(pool))
+        cktab = manager_page_table(
+            cktab, manager_pages, lp, carrier_pages_per_block(pool)
+        )
     if kernel:
         nvis, tail, ctx, rope, rope_rows = (
             fused[k] for k in ("nvis", "tail", "ctx", "rope", "rope_rows")
@@ -321,8 +359,11 @@ def qsa_step_inputs(
     extra = {}
     if writer_pages:
         extra["writer_pages"] = (
-            fused["writer_pages"] if kernel
-            else writer_page_lookups(tables, context, nreq, pool.shape[1])
+            fused["writer_pages"]
+            if (kernel and dcp is None)
+            else writer_page_lookups(
+                tables, context, nreq, pool.shape[1], dcp=dcp, null_page=len(pool)
+            )
         )
     return {
         **extra,

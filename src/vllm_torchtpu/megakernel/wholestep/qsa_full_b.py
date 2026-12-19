@@ -60,7 +60,9 @@ DBG_IQ = (
 )
 DBG_IDS = "qsa_dbg_ids"
 UNION_SLOTS = 3  # attention ring slots with `union_attn`
-NVIS_DIGIT = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_DIGIT", "3"))  # bits per bisection pass
+NVIS_DIGIT = int(
+    os.environ.get("VLLM_TPU_MK_QSA_NVIS_DIGIT", "3")
+)  # bits per bisection pass
 # Timing-only attribution arm of the key stream (tests/megakernel/tpu_bench_wholestep_call.py
 # `--score-arm`; wrong scores): "dma" keeps the copies and waits and stores zero scores,
 # "compute" skips the copies and waits and scores the stale ring. Read at trace time.
@@ -186,7 +188,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
         self.mp, self.ck_lanes = manager_pages, ck_lanes or ck_width
         self.key_slots = int(key_slots)
         assert self.key_slots >= 2, key_slots
-        assert self.key_slots == 2 or (carrier and bounded_chunks and not compressed_dcp), (
+        assert self.key_slots == 2 or (
+            carrier and bounded_chunks and not compressed_dcp
+        ), (
             "a deeper key ring: carrier keys, bounded per-request chunks, no compressed DCP"
         )
         self.n_layers = n_layers
@@ -213,7 +217,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # `compressed_dcp`): the selection rows and the union of each request go out in one
         # all-gather per QSA layer (`_exchange_merged`) instead of two. Both payloads are
         # ready at the same point and copied as int32, so every rank receives the same bytes.
-        self.xmerge = bool(xmerge) and bool(shard_index) and bool(union_attn) and not compressed_dcp
+        self.xmerge = (
+            bool(xmerge)
+            and bool(shard_index)
+            and bool(union_attn)
+            and not compressed_dcp
+        )
         assert not shard_index or per_request_scores, (
             "the sharded indexer selects per request"
         )
@@ -221,12 +230,14 @@ class QSAFullIndexedBlock(QSAFullBlock):
         assert not union_attn or per_request_scores, "the union is built per request"
         self.dcp = max(int(dcp), 1)
         assert self.dcp in (1, 2), dcp
-        assert self.dcp == 1 or union_attn, "main-KV DCP is implemented on the union path"
-        self.union_split = int(union_split) if int(union_split) > 1 else 0
-        assert self.union_split in (0, 2, 4), union_split
-        assert not self.union_split or (union_attn and self.dcp == 1), (
-            "union split: union attention over an unsplit main KV"
+        assert self.dcp == 1 or union_attn, (
+            "main-KV DCP is implemented on the union path"
         )
+        self.union_split = int(union_split) if int(union_split) > self.dcp else 0
+        assert self.union_split in (0, 2, 4), union_split
+        assert not self.union_split or (
+            union_attn and self.union_split % self.dcp == 0
+        ), "union split: union attention over a KV-head rank group divisible by dcp"
         # Ranks whose partial attentions are LSE-combined: the main-KV DCP pair or the split group.
         self.split = self.union_split or self.dcp
         self.compressed_dcp = compressed_dcp
@@ -274,7 +285,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # add nothing, so thresholds, ids and order are unchanged.
         self.select_nvis = bool(int(select_nvis)) and per_request_scores
         # 2: also the union compaction (`qsa_ucompact`) over those rows.
-        self.select_nvis_union = self.select_nvis and int(select_nvis) >= 2 and union_attn
+        self.select_nvis_union = (
+            self.select_nvis and int(select_nvis) >= 2 and union_attn
+        )
         # Parts (VLLM_TPU_MK_QSA_NVIS_PARTS, measurement only): t = thresholds, c = row
         # compaction, u = union compaction.
         parts = os.environ.get("VLLM_TPU_MK_QSA_NVIS_PARTS", "tcu")
@@ -286,9 +299,13 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # chunk loops cost more than the static full scan: exos ctx 100K), the ranged union
         # up to VLLM_TPU_MK_QSA_NVIS_UCUT; larger requests take the original path.
         self.nvis_cut = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_CUT", "16384"))
-        self.nvis_ucut = int(os.environ.get("VLLM_TPU_MK_QSA_NVIS_UCUT", str(max_groups)))
+        self.nvis_ucut = int(
+            os.environ.get("VLLM_TPU_MK_QSA_NVIS_UCUT", str(max_groups))
+        )
         # 3: also the bisection `NVIS_DIGIT` bits per pass (fewer dependent count passes).
-        self.nvis_digit = NVIS_DIGIT if self.select_nvis and int(select_nvis) >= 3 else 1
+        self.nvis_digit = (
+            NVIS_DIGIT if self.select_nvis and int(select_nvis) >= 3 else 1
+        )
         self.nvis_rows = tuple(int(x) for x in nvis_rows)
         # VLLM_TPU_MK_QSA_THR_FAST (default off; exact): the full-scan selection's
         # thresholds skip the id passes unless a tie is truncated (t), stop the value
@@ -296,13 +313,16 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # smallest static row tier {S/2, 3S/4, S} that holds the visible groups, for the
         # thresholds and the row compaction (r). "1" = "ter2" (exos c16 mix best; three
         # tiers' static copies slowed every rank's select at b16); letters pick parts.
-        # VLLM_TPU_MK_QSA_THR_EXIT = "bit,every": first while-loop bit, passes per trip.
-        fast = os.environ.get("VLLM_TPU_MK_QSA_THR_FAST", "0")
+        # VLLM_TPU_MK_THR_EXIT = "bit,every": first while-loop bit, passes per trip.
+        fast = os.environ.get("VLLM_TPU_MK_QSA_THR_FAST", "t")
         fast = "ter2" if fast == "1" else "" if fast == "0" else fast
-        ex_bit, ex_every = (int(x) for x in
-                            os.environ.get("VLLM_TPU_MK_QSA_THR_EXIT", "19,2").split(","))
-        self.thr_kw = dict(tie_skip="t" in fast,
-                           early_exit=(ex_bit, ex_every) if "e" in fast else ())
+        ex_bit, ex_every = (
+            int(x)
+            for x in os.environ.get("VLLM_TPU_MK_QSA_THR_EXIT", "19,2").split(",")
+        )
+        self.thr_kw = dict(
+            tie_skip="t" in fast, early_exit=(ex_bit, ex_every) if "e" in fast else ()
+        )
         # Tiers for the thresholds (h) / the compaction (c) / both (r); "2": tiers S/2, S only
         # (each tier is one more static copy of the scan: code size).
         self.thr_tiers = "r" in fast or "h" in fast
@@ -469,7 +489,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
                             jnp.float8_e4m3fn if self.carrier == "fp8" else BF16,
                         ),
                     ),
-                    ScratchReq("qi_ring_sem", pltpu.SemaphoreType.DMA((self.key_slots,))),
+                    ScratchReq(
+                        "qi_ring_sem", pltpu.SemaphoreType.DMA((self.key_slots,))
+                    ),
                 ]
                 if self.carrier
                 else [ScratchReq("qi_ck", pltpu.VMEM((G, ix.IDX_DIM), BF16))]
@@ -532,8 +554,17 @@ class QSAFullIndexedBlock(QSAFullBlock):
 
     # ------------------------------------------------------------ in kernel
     def _score_request(
-        self, ctx: Any, q: int, qr: jax.Array, base: Any = 0, last: bool = True, row0: Any = None,
-        first: bool | None = None, c_off: Any = 0, issued: Any = False, rng: Any = None,
+        self,
+        ctx: Any,
+        q: int,
+        qr: jax.Array,
+        base: Any = 0,
+        last: bool = True,
+        row0: Any = None,
+        first: bool | None = None,
+        c_off: Any = 0,
+        issued: Any = False,
+        rng: Any = None,
         after: Any = None,
     ) -> None:
         """Scores of request `q`'s `T` rows into `qi_s[q*T : (q+1)*T]` (chunk-major).
@@ -568,7 +599,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
 
         first = (q == 0) if first is None else first
         if self.key_slots > 2:
-            self._score_deep(ctx, q, qr, copies, rows, first, last, c_off, issued, rng, after)
+            self._score_deep(
+                ctx, q, qr, copies, rows, first, last, c_off, issued, rng, after
+            )
             return
         assert rng is None and after is None, "chunk ranges need the deep key ring"
 
@@ -591,7 +624,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
             nv = ctx.extra[NVIS][q * T + T - 1]
             if self.compressed_dcp:
                 nv = self._cdcp_local_nv(ctx, nv, jax.lax.rem(ctx.me, self.dcp))
-            n_q = jnp.clip((nv + CG - 1) // CG, 1, NC // (self.dcp if self.compressed_dcp else 1))
+            n_q = jnp.clip(
+                (nv + CG - 1) // CG, 1, NC // (self.dcp if self.compressed_dcp else 1)
+            )
             c0 = scr["qi_cc"][0]
         else:
             n_q, c0 = NC, q * NC
@@ -625,12 +660,18 @@ class QSAFullIndexedBlock(QSAFullBlock):
         if SCORE_ARM == "compute":  # timing arm: no key copies
             return []
         CH, W, MP = self.chunk_pages, self.ck_lanes, self.mp
-        ring, sems, tab = ctx.scr["qi_ring"], ctx.scr["qi_ring_sem"], self.tables(ctx)[0]
+        ring, sems, tab = (
+            ctx.scr["qi_ring"],
+            ctx.scr["qi_ring_sem"],
+            self.tables(ctx)[0],
+        )
         lanes = pl.ds(0, W)
         if MP:  # one DMA per manager page of MP contiguous kernel pages
             return [
                 pltpu.make_async_copy(
-                    ctx.extra[CK].at[pl.ds(tab[qb, c * (CH // MP) + m] * MP, MP), :, :, lanes],
+                    ctx.extra[CK].at[
+                        pl.ds(tab[qb, c * (CH // MP) + m] * MP, MP), :, :, lanes
+                    ],
                     ring.at[s, pl.ds(m * MP, MP)],
                     sems.at[s],
                 )
@@ -638,7 +679,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
             ]
         return [
             pltpu.make_async_copy(
-                ctx.extra[CK].at[tab[qb, c * CH + p], :, :, lanes], ring.at[s, p], sems.at[s]
+                ctx.extra[CK].at[tab[qb, c * CH + p], :, :, lanes],
+                ring.at[s, p],
+                sems.at[s],
             )
             for p in range(CH)
         ]
@@ -649,8 +692,12 @@ class QSAFullIndexedBlock(QSAFullBlock):
         ring, sems = scr["qi_ring"], scr["qi_ring_sem"]
         CG, W = self.chunk_pages * GPK, self.ck_lanes
         if SCORE_ARM != "compute":
-            # One wait for the whole slot (the page copies add up to its bytes).
-            pltpu.make_async_copy(ring.at[s], ring.at[s], sems.at[s]).wait()
+            # Anchor wait on HBM carrier slice to avoid VMEM->VMEM DMA.
+            pltpu.make_async_copy(
+                ctx.extra[CK].at[pl.ds(0, self.chunk_pages), :, :, pl.ds(0, W)],
+                ring.at[s],
+                sems.at[s],
+            ).wait()
         if SCORE_ARM == "dma":
             scr["qi_s"][rows, col] = jnp.zeros((T, CG // 128, 128), F32)
             return
@@ -668,8 +715,18 @@ class QSAFullIndexedBlock(QSAFullBlock):
         scr["qi_s"][rows, col] = st.reshape(T, CG // 128, 128)
 
     def _score_deep(
-        self, ctx: Any, q: Any, qr: jax.Array, copies: Any, rows: slice, first: Any, last: Any,
-        c_off: Any, issued: Any = False, rng: Any = None, after: Any = None,
+        self,
+        ctx: Any,
+        q: Any,
+        qr: jax.Array,
+        copies: Any,
+        rows: slice,
+        first: Any,
+        last: Any,
+        c_off: Any,
+        issued: Any = False,
+        rng: Any = None,
+        after: Any = None,
     ) -> None:
         """`_score_request`'s key stream through a `key_slots`-slot ring (bounded chunks):
         `key_slots - 1` chunks are in flight while one is scored. Chunk `c` of the rank's
@@ -695,7 +752,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
             for cp in copies(c_lo + c, slot, qq):
                 cp.start()
 
-        for k in range(KS - 1):  # chunks 0..KS-2 (chunk 0 came with the previous request)
+        for k in range(
+            KS - 1
+        ):  # chunks 0..KS-2 (chunk 0 came with the previous request)
             cond = (k < n_q) & jnp.logical_not(issued)
             if k == 0:
                 if isinstance(first, bool):
@@ -709,7 +768,9 @@ class QSAFullIndexedBlock(QSAFullBlock):
             pl.when(c + KS - 1 < n_q)(lambda: start(c + KS - 1))
             if last is not True:
                 # The next request's first chunk, into the slot after this request's last.
-                pl.when((c + 1 == n_q) & jnp.logical_not(last))(lambda: start(0, n_q, q + 1))
+                pl.when((c + 1 == n_q) & jnp.logical_not(last))(
+                    lambda: start(0, n_q, q + 1)
+                )
             self._consume(ctx, qr, jax.lax.rem(c0 + c, KS), rows, c_off + c_lo + c)
             if after is not None:
                 after(c_off + c_lo + c)

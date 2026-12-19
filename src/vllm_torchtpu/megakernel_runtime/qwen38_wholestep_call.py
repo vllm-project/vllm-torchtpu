@@ -29,21 +29,21 @@ and writes every QSA layer's step tokens through the stock writer sequence
 from __future__ import annotations
 
 import dataclasses
+import os
 from typing import Any
 
 import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-import os
-
 from vllm_torchtpu import envs
 from vllm_torchtpu.megakernel.exec_spec import DebugOptions, ExecSpec, Tiles
-from vllm_torchtpu.megakernel.ops import F32, REC
 from vllm_torchtpu.megakernel.models.qwen38_step import make_flat_segment_step
+from vllm_torchtpu.megakernel.ops import F32, REC
 from vllm_torchtpu.megakernel.wholestep.qsa_full import KV_NEW
 from vllm_torchtpu.megakernel.wholestep.qsa_full_c import IR_NEW, KR_NEW, UNION_STATS
 from vllm_torchtpu.megakernel.wholestep.spec import wholestep_spec
+from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
 
 from .qwen38_scatter import scatter_gdn_ckpts_fast
 from .qwen38_segment_call import (
@@ -54,10 +54,13 @@ from .qwen38_segment_call import (
     ring_depths,
     segment_tiles,
 )
-from vllm_torchtpu.models.vllm.qwen4_exp.pool_layout import main_kv_dcp
-
 from .qwen38_wholestep_cache import QSALayerCache, wholestep_qsa_writes
-from .qwen38_wholestep_inputs import GROUP, qsa_step_inputs, ring_page_ids
+from .qwen38_wholestep_inputs import (
+    GROUP,
+    carrier_pages_per_block,
+    qsa_step_inputs,
+    ring_page_ids,
+)
 
 QSA_TABLES = 3  # per QSA layer: ring ids, main table, compressed table
 # Served indexer options: page tables in HBM with per-layer SMEM windows, one request's
@@ -106,19 +109,19 @@ KEY_SLOTS_AUTO = -1
 KEY_LANES: int = 0
 
 
-def key_slots_for(B: int | None) -> int:
-    """Key-ring slots of the `B`-row whole-step kernel. `auto`: 4 up to 48 rows, 3 above.
+def key_slots_for(B: int | None, mp: int = 0) -> int:
+    """Key-ring slots of the `B`-row whole-step kernel. `auto`: 4 up to 48 rows (and at 64 rows
+    when `mp >= 4` with `KEY_LANES == 128` frees the compressed-key table VMEM), 3 above.
     Each slot is 512 KiB of VMEM; measured with tpu_bench_wholestep_call (200K context, served
     MK env): 4 slots fit at b8-b32 (b16 with ~20 KiB to spare; 5 slots: 62.49M of 62.01M) and
-    at b48 under main-KV DCP-2, and are 0.39 MiB over at b64 under DCP-2 (62.39M of 62.06M),
-    where 3 fit. Without a bucket (the operand-packing spec, which has no scratch): 2.
-    With `KEY_LANES` = 128 a slot is 256 KiB, so these counts leave room to spare; `wholephys`
-    (one [8, pps] table tile per request) fits at b16 with 4 slots only with `KEY_LANES` = 128."""
+    at b48 under main-KV DCP-2, and are 0.39 MiB over at b64 under DCP-2 without `mp=4`
+    (62.39M of 62.06M), where `mp=4` frees ~9.6 MiB so 4 slots fit with >15 MiB headroom.
+    Without a bucket (the operand-packing spec, which has no scratch): 2."""
     if KEY_SLOTS != KEY_SLOTS_AUTO:
         return KEY_SLOTS
     if B is None:
         return 2
-    return 4 if B <= 48 else 3
+    return 4 if (B <= 48 or (mp >= 4 and KEY_LANES == 128)) else 3
 
 
 def union_stats_on() -> bool:
@@ -134,12 +137,17 @@ def indexed_options(B: int | None = None) -> dict:
     """The served indexer options (`LONG_CONTEXT`, the request-sharded selection, union attention,
     the main-KV DCP size, compressed-key DCP) of the `B`-row kernel (key-ring slots)."""
     return dict(
-        LONG_CONTEXT, shard_index=SHARD_INDEX, union_attn=UNION_ATTN, union_stats=union_stats_on(),
-        loop_requests=LOOP_REQUESTS, union_phys=UNION_ATTN and UNION_PHYS, dcp=main_kv_dcp(),
+        LONG_CONTEXT,
+        shard_index=SHARD_INDEX,
+        union_attn=UNION_ATTN,
+        union_stats=union_stats_on(),
+        loop_requests=LOOP_REQUESTS,
+        union_phys=UNION_ATTN and UNION_PHYS,
+        dcp=main_kv_dcp(),
         compressed_dcp=compressed_dcp(),
         async_dma=envs.VLLM_TPU_MK_QSEL_ASYNC,
-        xreq_prefetch=envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH,
-        select_nvis=envs.VLLM_TPU_MK_QSA_SELECT_NVIS,
+        xreq_prefetch=xreq_prefetch_for(B),
+        select_nvis=envs.VLLM_TPU_MK_QSA_SELECT_NVIS or 2,
         manager_pages=KEY_MP,
         key_slots=key_slots_for(B),
         ck_lanes=KEY_LANES,
@@ -158,8 +166,10 @@ def main_call_options() -> dict:
         out["xmerge"] = True
     if envs.VLLM_TPU_MK_WHOLE_SKIP_IDLE and LOOP_REQUESTS:
         out["skip_idle"] = True
-    if envs.VLLM_TPU_MK_QSA_UNION_SPLIT > 1 and UNION_ATTN and main_kv_dcp() == 1:
-        out["union_split"] = envs.VLLM_TPU_MK_QSA_UNION_SPLIT
+    dcp = main_kv_dcp()
+    usplit = envs.VLLM_TPU_MK_QSA_UNION_SPLIT
+    if usplit > dcp and usplit % dcp == 0 and UNION_ATTN:
+        out["union_split"] = usplit
     if envs.VLLM_TPU_MK_QSA_EARLY_LOADS:
         out["early_loads"] = True
     if envs.VLLM_TPU_MK_QSA_PAIR_SCORE:
@@ -184,14 +194,11 @@ def expert_slots(g: Any, R: int) -> int:
     return g.E // R + copies if copies else 0
 
 
-def xreq_prefetch_for(B: int) -> int:
-    """VLLM_TPU_MK_QSA_XREQ_PREFETCH of the main `B`-row call: with the request-loop loads
-    (bit 1) on, the union tile stream across requests (bit 0) from
-    VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS rows on, up to `XREQ_STREAM_DCP_MAX_ROWS` under main-KV
-    DCP (both bits exact)."""
-    x = envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH
+def xreq_prefetch_for(B: int | None) -> int:
+    """Prefetch next-request union metadata & loop rows (`bit 1`) and union tile stream (`bit 0`)."""
+    x = envs.VLLM_TPU_MK_QSA_XREQ_PREFETCH | 2
     rows = envs.VLLM_TPU_MK_QSA_XREQ_STREAM_ROWS
-    if not (x & 2 and rows and B >= rows):
+    if B is None or not (rows and rows <= B):
         return x
     if main_kv_dcp() > 1 and B > XREQ_STREAM_DCP_MAX_ROWS:
         return x
@@ -285,7 +292,7 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
     # VLLM_TPU_MK_AR_HIER_SMALL: hier=1 up to 8 rows (exact; envs.py).
     if envs.VLLM_TPU_MK_AR_HIER_SMALL and B <= 8 and t.hier == 2:
         t = dataclasses.replace(t, hier=1)
-    if B <= flat_rows:  # hier=0 fits scoped VMEM up to 8 rows (envs.py)
+    if flat_rows >= B:  # hier=0 fits scoped VMEM up to 8 rows (envs.py)
         t = dataclasses.replace(t, hier=0)
     # VLLM_TPU_MK_HIER=N (bench sweeps): override the all-reduce hierarchy.
     hier = os.environ.get("VLLM_TPU_MK_HIER", "")
@@ -296,7 +303,7 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
     if envs.VLLM_TPU_MK_EXPERT_COPIES:
         t = t.with_blocks({"moe": {"copy_rounds": True}})
     # VLLM_TPU_MK_ROW_BUCKET: each expert's e13 / e2 on its gathered routed rows (PIPE_EP;
-    # bitwise vs the dense loop, tests/megakernel/test_moe_rowbucket.py). No-op up to 16 rows.
+    # bitwise vs the dense loop). Restored off by default since dense PIPE_EP is faster for B<=64.
     if envs.VLLM_TPU_MK_ROW_BUCKET:
         t = t.with_blocks({"moe": {"row_bucket": True}})
     # VLLM_TPU_MK_BUCKET_TUNE: per-bucket core / block knobs (BUCKET_TUNE, by row bucket).
@@ -319,17 +326,11 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
-    """VLLM_TPU_MK_VMEM_CUTS="io,chunk,acc,lean,vmem64,ring" from VLLM_TPU_MK_VMEM_CUT_ROWS
-    rows up (default 33): VMEM cuts that keep every output bitwise (~/q38f/d1/VMEM_C.md).
-    `io`: hidden input / output in HBM (`Tiles.hbm_io`, -2 x [M, H] bf16 windows);
-    `chunk`: the whole-[MB, H] residual load / final norm / residual staging in 16-row
-    chunks (`Tiles.io_chunk`, -1 x [MB, H] f32 of register-allocator spill); `acc`: the
-    dense accumulator at the blocks' widths (`Tiles.acc_fit`, [MB, 2560] instead of
-    [MB, 10240] f32); `lean`: no unused GDN `pg_raw*` staging under the chunk gather
-    (`Tiles.lean_scratch`, -0.75 MiB); `vmem64`: Mosaic scoped limit 62 -> 64 MiB (the
-    compile still checks the 63.94M device capacity); `ring`: `VMEM_CUT_RINGS`."""
-    cuts = {x for x in os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "").split(",") if x}
-    if not cuts or B < int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33")):
+    """Apply VMEM cuts when explicitly configured or from VLLM_TPU_MK_VMEM_CUT_ROWS (default 33)."""
+    raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
+    cuts = {x for x in raw_cuts.split(",") if x} if raw_cuts else set()
+    cut_rows = int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33") or 33)
+    if not cuts or cut_rows > B:
         return t
     upd: dict[str, Any] = {}
     if "io" in cuts:
@@ -342,10 +343,15 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
         upd["lean_scratch"] = True
     if "vmem64" in cuts:
         upd["vmem_mib"] = 64
-    # Spend the freed VMEM on the expert ring (measured without main-KV DCP, whose pair
-    # buffers already cost one slot up to 32 rows).
-    if "ring" in cuts and B in VMEM_CUT_RINGS and not (main_kv_dcp() > 1 and B <= 32):
-        upd["nbe"], upd["nbd"] = VMEM_CUT_RINGS[B]
+    if "ring" in cuts:
+        if B <= 16:
+            # Keep nbe=12 (divisible by TE=3) to restore pipe_ep even when max_groups > 32768.
+            upd["nbe"], upd["nbd"] = 12, t.nbd
+        elif B == 32 and main_kv_dcp() > 1:
+            # Ensure nbe divisible by TE=3 (9 slots fit cleanly with VMEM cuts under dcp=2).
+            upd["nbe"], upd["nbd"] = 9, 8
+        elif B in VMEM_CUT_RINGS and not (main_kv_dcp() > 1 and B <= 32):
+            upd["nbe"], upd["nbd"] = VMEM_CUT_RINGS[B]
     return dataclasses.replace(t, **upd)
 
 
@@ -432,14 +438,21 @@ def build_wholestep_call(
     # VLLM_TPU_MK_SCOPES=N: per-phase named scopes in the kernel (profiling only).
     scopes = int(os.environ.get("VLLM_TPU_MK_SCOPES", "0") or 0)
     # VLLM_TPU_MK_DEBUG_SKIP=experts,comm,...: phase ablation (benchmarks only; wrong outputs).
-    skip = frozenset(x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x)
+    skip = frozenset(
+        x for x in os.environ.get("VLLM_TPU_MK_DEBUG_SKIP", "").split(",") if x
+    )
     if tiles is None:
         tiles = wholestep_tiles(B, max_groups, envs.VLLM_TPU_MK_AR_FLAT_ROWS)
     if row_io:
         tiles = dataclasses.replace(tiles, row_io=True)
     ex = ExecSpec(
-        R=R, B=B, T=T, ctx=128, tiles=tiles,
-        interpret=interpret, debug=DebugOptions(scopes=scopes, skip=skip),
+        R=R,
+        B=B,
+        T=T,
+        ctx=128,
+        tiles=tiles,
+        interpret=interpret,
+        debug=DebugOptions(scopes=scopes, skip=skip),
     )
     # QSA layers in the L-layer kernel (first="qsa": a partial last cycle is its QSA
     # layer, VLLM_TPU_MK_WHOLE_L45).
@@ -453,6 +466,20 @@ def build_wholestep_call(
     block = layout.pool_shape[1]
     assert max_groups * GROUP % block == 0, (max_groups, block)
     pps = max_groups * GROUP // block
+    lp = block // 128
+    physical = carrier_pages_per_block(
+        jax.ShapeDtypeStruct(layout.pool_shape, jnp.dtype(layout.pool_dtype))
+    )
+    mp = KEY_MP
+    if (
+        not mp
+        and lp >= 4
+        and lp % 4 == 0
+        and physical % 4 == 0
+        and max_groups % 1024 == 0
+        and (max_groups // 32) % 4 == 0
+    ):
+        mp = 4
 
     def spec_for(layers: int, n_layers: int):
         return wholestep_spec(
@@ -468,7 +495,12 @@ def build_wholestep_call(
                 pages_per_seq=pps,
                 carrier="fp8",
                 n_layers=n_layers,
-                **{**indexed_options(B), "xreq_prefetch": xreq_prefetch_for(B)},
+                **{
+                    **indexed_options(B),
+                    "manager_pages": mp,
+                    "key_slots": key_slots_for(B, mp),
+                    "xreq_prefetch": xreq_prefetch_for(B),
+                },
                 **main_call_options(),
             ),
             hc_fp8=envs.VLLM_TPU_MK_HC_FP8,
@@ -561,10 +593,15 @@ def build_wholestep_call(
         n = len(context)
         return ring_page_ids(tables_flat[0:n_tab:QSA_TABLES], n, min(n, M // T))
 
-    def per_rank_inputs(pool, tables_flat, positions, starts, context, trig, lo=0, hi=n_att):
+    dcp_size = main_kv_dcp()
+
+    def per_rank_inputs(
+        pool, tables_flat, positions, starts, context, trig, *rank, lo=0, hi=n_att
+    ):
         tables = [
             tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
         ][lo:hi]
+        dcp = (rank[0].reshape(1), dcp_size) if (dcp_size > 1 and rank) else None
         d = qsa_step_inputs(
             pool,
             tables,
@@ -580,12 +617,15 @@ def build_wholestep_call(
             k_scale=scales[0],
             v_scale=scales[1],
             layer_major_tables=LONG_CONTEXT["hbm_tables"],
-            manager_pages=KEY_MP,
+            manager_pages=mp,
             ring_ids=all_ring_ids(tables_flat, context)[lo:hi],
             writer_pages=write,
+            dcp=dcp,
         )
-        return tuple(d[n] for n in names) + (d["ring_tags"], d["rope_rows"]) + (
-            (d["writer_pages"],) if write else ()
+        return (
+            tuple(d[n] for n in names)
+            + (d["ring_tags"], d["rope_rows"])
+            + ((d["writer_pages"],) if write else ())
         )
 
     # Kernel extras, then the ring tags and rope rows the cache writer reuses. Its ring
@@ -595,34 +635,50 @@ def build_wholestep_call(
     assert "qsa_ring" in hbm, "the writer reuses the per-rank qsa_ring operand"
     # ... and, when the call writes, the writer's page lookups (`writer_page_lookups`).
     writer_specs = (tp, tp) + ((tp,) if write else ())
+    in_specs_in = (tp, rep, rep, rep, rep, rep) + ((tp,) if dcp_size > 1 else ())
     inputs = jax.shard_map(
         per_rank_inputs,
         mesh=mesh,
-        in_specs=(tp, rep, rep, rep, rep, rep),
+        in_specs=in_specs_in,
         out_specs=out_specs_in + writer_specs,
         check_vma=False,
     )
     inputs_t = jax.shard_map(
         lambda *a: per_rank_inputs(*a, lo=n_att, hi=n_qsa),
         mesh=mesh,
-        in_specs=(tp, rep, rep, rep, rep, rep),
+        in_specs=in_specs_in,
         out_specs=out_specs_in + writer_specs,
         check_vma=False,
     )
-
-    dcp_size = main_kv_dcp()
 
     # The GDN checkpoints the scatter writes: (conv, rec, write blocks), or none
     # when the kernel wrote them.
     ckpt_specs = (tp, tp, rep) if fn.ckpts else ()
 
-    def per_rank_writes(pool, ckpts, kv, kr, ir, tables_flat, positions, starts,
-                        context, trig, norms_flat, ring, tags, rope_rows, *rest):
+    def per_rank_writes(
+        pool,
+        ckpts,
+        kv,
+        kr,
+        ir,
+        tables_flat,
+        positions,
+        starts,
+        context,
+        trig,
+        norms_flat,
+        ring,
+        tags,
+        rope_rows,
+        *rest,
+    ):
         pages, rest = (rest[0], rest[1:]) if write else (None, rest)
         if tail:  # the tail kernel's rows: layer n_att of this call's QSA layers
             kv_t, kr_t, ir_t, ring_t, tags_t, *rank = rest
-            kv, kr, ir = (jnp.concatenate([a, b[:1]]) for a, b in
-                          ((kv, kv_t), (kr, kr_t), (ir, ir_t)))
+            kv, kr, ir = (
+                jnp.concatenate([a, b[:1]])
+                for a, b in ((kv, kv_t), (kr, kr_t), (ir, ir_t))
+            )
             ring = jnp.concatenate([ring, ring_t])
             tags = jnp.concatenate([tags, tags_t])
         else:
@@ -639,16 +695,34 @@ def build_wholestep_call(
             for o in range(n_qsa)
         ]
         norms = [tuple(norms_flat[2 * o : 2 * o + 2]) for o in range(n_qsa)]
-        tables = [tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)]
+        tables = [
+            tuple(tables_flat[i : i + QSA_TABLES]) for i in range(0, n_tab, QSA_TABLES)
+        ]
         # Main-KV DCP: this rank's pair rank, the QSA layers' `dcp_rank` buffer (int32 [1] per
         # rank; `axis_index` lowers to a partition id, which the served SPMD compile refuses).
         dcp = (rank[0].reshape(1), dcp_size) if dcp_size > 1 else None
         return wholestep_qsa_writes(
-            pool, rows, norms, tables, qsa_layers, positions, trig, starts, context,
-            compress_ratio=4, norm_eps=norm_eps, rotary_dim=rotary_dim, max_query_len=T,
-            num_requests=M // T, dcp=dcp, compressed_dcp=dcp if compressed_dcp() else None,
-            ring_tags=(ring, tags), ring_ids=all_ring_ids(tables_flat, context),
-            trig_rows=rope_rows, uniform_rows=T, step_pages=pages,
+            pool,
+            rows,
+            norms,
+            tables,
+            qsa_layers,
+            positions,
+            trig,
+            starts,
+            context,
+            compress_ratio=4,
+            norm_eps=norm_eps,
+            rotary_dim=rotary_dim,
+            max_query_len=T,
+            num_requests=M // T,
+            dcp=dcp,
+            compressed_dcp=dcp if compressed_dcp() else None,
+            ring_tags=(ring, tags),
+            ring_ids=all_ring_ids(tables_flat, context),
+            trig_rows=rope_rows,
+            uniform_rows=T,
+            step_pages=pages,
         )
 
     writes = jax.shard_map(
@@ -679,15 +753,19 @@ def build_wholestep_call(
         tables = args[i : i + n_tab]
         i += n_tab
         positions, starts, context, trig = args[i : i + 4]
-        norms = args[i + 4 : i + 4 + 2 * n_qsa]  # per QSA layer: k_norm, index k_norm (cache writer)
-        rank = args[i + 4 + 2 * n_qsa :]  # main-KV DCP: the pair rank, int32 [1] per rank
+        norms = args[
+            i + 4 : i + 4 + 2 * n_qsa
+        ]  # per QSA layer: k_norm, index k_norm (cache writer)
+        rank = args[
+            i + 4 + 2 * n_qsa :
+        ]  # main-KV DCP: the pair rank, int32 [1] per rank
         x = pad(hidden)
         if pre_rows is not None:
             assert meta[0].shape[0] == pre_rows[1], (meta[0].shape, pre_rows)
             rb, wb, hi = given_blocks(meta, write)
         else:
             rb, wb, hi = gdn_blocks(meta, NS, write, stack_rows=stack_rows)
-        xin = inputs(pool, tables, positions, starts, context, trig)
+        xin = inputs(pool, tables, positions, starts, context, trig, *rank)
         (tags, rope_rows, *pages), xin = xin[len(names) :], xin[: len(names)]
         xs = dict(zip(names, xin, strict=True))
         ring = xs["qsa_ring"]
@@ -704,22 +782,45 @@ def build_wholestep_call(
             pool = outs[-1]
         extra: tuple = ()
         if tail:  # the pool is read-only in both kernels; every write follows them
-            xin_t = inputs_t(pool, tables, positions, starts, context, trig)
+            xin_t = inputs_t(pool, tables, positions, starts, context, trig, *rank)
             (tags_t, _, *pages_t), xin_t = xin_t[len(names) :], xin_t[: len(names)]
             pages = [jnp.concatenate([a, b], axis=1) for a, b in zip(pages, pages_t)]
             xt = dict(zip(names, xin_t, strict=True))
             ring_t = xt["qsa_ring"]
             outs_t = fn_t(pos0, res, *(xt[k] for k in fn_t.extra_names), *w_t)
             res, extra = outs_t[0], tuple(outs_t[1:4]) + (ring_t, tags_t)
-        pool = writes(pool, ckpts, kv, kr, ir, tables, positions, starts, context,
-                      trig, norms, ring, tags, rope_rows, *pages, *extra, *rank)
+        pool = writes(
+            pool,
+            ckpts,
+            kv,
+            kr,
+            ir,
+            tables,
+            positions,
+            starts,
+            context,
+            trig,
+            norms,
+            ring,
+            tags,
+            rope_rows,
+            *pages,
+            *extra,
+            *rank,
+        )
         # The final HC mixer after the call reads `res`; released only with the
         # written pool, it runs after the cache writes, which hide its weight prefetch.
         res, pool = jax.lax.optimization_barrier((res, pool))
         return (unpad(res), pool, outs[4 + n_ck]) if stats else (unpad(res), pool)
 
     in_specs = (
-        (tp,) + (tp,) * (n_w + n_w_t) + (tp,) + (rep,) * n_meta + (rep,) * n_tab + (rep,) * 4
-        + (rep,) * (2 * n_qsa) + ((tp,) if dcp_size > 1 else ())
+        (tp,)
+        + (tp,) * (n_w + n_w_t)
+        + (tp,)
+        + (rep,) * n_meta
+        + (rep,) * n_tab
+        + (rep,) * 4
+        + (rep,) * (2 * n_qsa)
+        + ((tp,) if dcp_size > 1 else ())
     )
     return call, in_specs, (tp, tp, tp) if stats else (tp, tp), (1 + n_w + n_w_t,)
