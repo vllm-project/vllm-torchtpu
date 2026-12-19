@@ -50,20 +50,24 @@ def _make_experts(
     ir: int = 128,
     use_inv_scales: bool = True,
     contiguous: bool = True,
+    scale_ndim: int = 3,
+    scale_dtype: torch.dtype = torch.bfloat16,
 ) -> SimpleNamespace:
     w13 = torch.arange(ew * h * (2 * ir), dtype=torch.float32).reshape(ew, h, 2 * ir)
     w2 = torch.arange(ew * ir * h, dtype=torch.float32).reshape(ew, ir, h)
     if not contiguous:
         w13 = w13.transpose(1, 2)
+    s13_shape = (ew, *((1,) * (scale_ndim - 2)), 2 * ir)
+    s2_shape = (ew, *((1,) * (scale_ndim - 2)), h)
     s13 = (
         torch.arange(1, ew * 2 * ir + 1, dtype=torch.float32)
-        .reshape(ew, 1, 2 * ir)
-        .to(torch.bfloat16)
+        .reshape(s13_shape)
+        .to(scale_dtype)
     )
     s2 = (
         (-torch.arange(1, ew * h + 1, dtype=torch.float32))
-        .reshape(ew, 1, h)
-        .to(torch.bfloat16)
+        .reshape(s2_shape)
+        .to(scale_dtype)
     )
     ns = SimpleNamespace(w13_weight=w13, w2_weight=w2)
     if use_inv_scales:
@@ -106,13 +110,29 @@ def test_get_routed_experts_resolves_nested_direct_and_rejects_missing():
 @pytest.mark.parametrize(
     "use_inv_scales", [True, False], ids=["scale_inv", "scale_fallback"]
 )
+@pytest.mark.parametrize(
+    ("scale_ndim", "scale_dtype"),
+    [(3, torch.bfloat16), (4, torch.float32)],
+    ids=["3d_bf16", "4d_fp32"],
+)
 def test_pack_expert_views_layer_zero_copy_and_scales(
-    stack_e: bool, use_inv_scales: bool
+    stack_e: bool,
+    use_inv_scales: bool,
+    scale_ndim: int,
+    scale_dtype: torch.dtype,
 ):
     """Verify zero-copy storage pointers and `[EW, 1, 2*IR+H]` scale packing."""
     ew, h, ir = 4, 256, 128
-    tk_e13, tk_e2 = 128, 128
-    experts = _make_experts(ew=ew, h=h, ir=ir, use_inv_scales=use_inv_scales)
+    # Use distinct tile sizes with t13 != t2 and t2 > 1 so swapping tk_e13/tk_e2 fails.
+    tk_e13, tk_e2 = 128, 32
+    experts = _make_experts(
+        ew=ew,
+        h=h,
+        ir=ir,
+        use_inv_scales=use_inv_scales,
+        scale_ndim=scale_ndim,
+        scale_dtype=scale_dtype,
+    )
     mlp = SimpleNamespace(experts=experts)
     g = _FakeGeom(h=h, ew=ew, ir=ir)
     ex = ExecSpec(B=4, T=1, R=2, stack_e=stack_e)
@@ -213,3 +233,16 @@ def test_pack_expert_views_layer_rejects_missing_or_non_per_channel_scales():
         pack_expert_views_layer(
             SimpleNamespace(experts=transposed_scale), g, ex, tk_e13=128, tk_e2=128
         )
+
+    # Same leading EW and total numel, but trailing dim != out_dim (e.g. pre-processed
+    # [EW, out_dim, 1] or split-channel [EW, 2, out_dim // 2]) must be rejected.
+    for attr, bad_shape in (
+        ("w13_weight_scale_inv", (4, 256, 1)),
+        ("w2_weight_scale_inv", (4, 2, 128)),
+    ):
+        bad_trailing = _make_experts(ew=4, h=256, ir=128)
+        setattr(bad_trailing, attr, torch.ones(bad_shape, dtype=torch.float32))
+        with pytest.raises(MegakernelLayoutError, match="not per-channel"):
+            pack_expert_views_layer(
+                SimpleNamespace(experts=bad_trailing), g, ex, tk_e13=128, tk_e2=128
+            )
