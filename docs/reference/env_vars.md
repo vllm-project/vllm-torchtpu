@@ -73,7 +73,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 | `TPU_TOKEN_BUCKET_EXTRA` | `[]` | Comma-separated list of additional token padding bucket sizes to precompile. |
 | `TPU_TOKEN_BUCKET_LINEAR` | `False` | Uses linearly spaced token compilation buckets instead of exponential buckets. |
 | `TPU_DECODE_FAST_PATHS` | `False` | Opt-in. Turns on the decode paths listed in `decode_switches.PATHS` whose parent switch it is: changes whose only effect is how fast a decode step runs. Off until each path is timed on every model and TPU generation that reaches it; a path then runs by default and leaves the table. With Ray DP engines, also list it and `TPU_DECODE_FAST_PATHS_OFF` in `VLLM_RAY_EXTRA_ENV_VARS_TO_COPY`: vLLM copies only `VLLM_` variables and the names listed there to the engine actors. |
-| `TPU_DECODE_FAST_PATHS_OFF` | `""` | Comma-separated names of `decode_switches.PATHS` to leave off although their parent switch is on. An unknown name fails startup, listing each valid name and what it does, and so does a path left on while a path it needs is off (`a2a_row_gather` and `a2a_row_scatter` need `a2a_sorted_plan`, `a2a_send_rows_minor` needs `a2a_row_scatter`). |
+| `TPU_DECODE_FAST_PATHS_OFF` | `""` | Comma-separated names of `decode_switches.PATHS` to leave off although their parent switch is on. An unknown name fails startup, listing each valid name and what it does, and so does a path left on while a path it needs is off (`a2a_row_gather`, `a2a_row_scatter` and `a2a_plan_kernel` need `a2a_sorted_plan`, `a2a_send_rows_minor` needs `a2a_row_scatter`). |
 
 Removed pipeline variables. Startup with pipeline parallelism fails while any of them is set:
 
