@@ -993,14 +993,15 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         was_wrapped: bool,
         fingerprint: str | None,
+        replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], bool]:
-        """Compile `graph`, save its entry to `save_path`, and rebuild its runnable.
+        """Compile `graph`, save its entry to `save_path`, and optionally rebuild.
 
         Returns `(runnable, saved)`. Runs the backend itself rather than taking
         its runnable, so no caller frame keeps the CompileAndLoad executable
-        alive while `_reload_compiled` (or `_replay`) loads the replacement.
-        `orig_graph` is the caller's untouched graph, copied again only if a
-        fallback recompile is needed.
+        alive while `_reload_compiled` (or `_replay` when `replay_after_save`
+        is True) loads the replacement. `orig_graph` is the caller's untouched
+        graph, copied again only if a fallback recompile is needed.
         """
         with executable_reload.track_compilation() as compile_tracker:
             compiled_fn, entry = self._run_backend(graph, example_inputs)
@@ -1021,7 +1022,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         saved = save_path is not None and save(entry, graph)
         if entry is None or not compile_tracker.compiled_now:
             entry = None
-            if saved:
+            if saved and replay_after_save:
                 # Run the artifact just saved, not the in-process compile
                 # result: the latter keeps device tensors alive once it has
                 # run, which a runnable rebuilt from the artifact does not.
@@ -1595,6 +1596,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         *,
         label: str,
         try_local: bool = False,
+        replay_after_save: bool = True,
     ) -> tuple[Callable[..., Any], tuple[str, str, bool] | None]:
         """Compile `graph` or replay a local/peer artifact when `save_path` is set."""
         # aot_autograd (inside TpuBackend) requires tuple outputs. Deep-copied
@@ -1696,6 +1698,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                replay_after_save=replay_after_save,
             )
             handle = (
                 (key, save_path, was_wrapped)
@@ -1820,7 +1823,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         example_inputs: list[Any],
         key: str,
     ) -> Callable[..., Any]:
-        """Compile or replay a graph keyed by `key` (without shape_variants)."""
+        """Compile or replay a graph keyed by `key` (without shape_variants).
+
+        Assumes callers only invoke this path after KV cache sizing is
+        finalized, so a cold compile keeps its in-process runnable instead of
+        replaying the artifact it just saved. The
+        `VLLM_TPU_RELOAD_COMPILED_EXECUTABLE` reload, which evicts Tier-1,
+        still runs after a fresh `CompileAndLoad`.
+        """
         cache_key = (self.cache_dir, key)
         cached = _KEYED_RUNNABLES.get(cache_key)
         if cached is not None:
@@ -1831,6 +1841,10 @@ class TpuCompilerAdaptor(CompilerInterface):
             if self.cache_dir is not None and not self._disable_cache
             else None
         )
+        # Keyed helper graphs compile after KV cache sizing is locked, so
+        # replaying from disk without Tier-1 eviction brings no KV-sizing
+        # benefit and would otherwise keep duplicate Tier-1 and deserialized
+        # host copies plus repeated gc.collect() cycles across helper graphs.
         compiled_fn, _ = self._compile_or_replay(
             graph,
             example_inputs,
@@ -1838,6 +1852,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             key,
             label=key,
             try_local=True,
+            replay_after_save=False,
         )
         _KEYED_RUNNABLES[cache_key] = compiled_fn
         return compiled_fn
