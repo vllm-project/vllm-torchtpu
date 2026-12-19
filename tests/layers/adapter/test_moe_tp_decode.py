@@ -347,6 +347,16 @@ def test_refuses_topk_weights_float32(harness):
     assert "tpu_moe_topk_weights_float32 is set" in harness.logs[-1]
 
 
+def test_refuses_fp8_w8a16(harness):
+    """The kernel quantizes the activations to FP8, so a layer under
+    tpu_moe_fp8_w8a16 keeps gmm_v2's W8A16."""
+    model = harness.model({})
+    model.layers[0].routed_experts.quant_method._tpu_fp8_w8a16 = True
+    assert moe_tp_decode.arm(model) == 0
+    assert not _armed(model.layers[0])
+    assert "tpu_moe_fp8_w8a16 is set" in harness.logs[-1]
+
+
 def test_refuses_without_the_padding_mask(harness, monkeypatch):
     monkeypatch.setitem(vars(envs), "TPU_MOE_SKIP_PADDED_TOKENS", False)
     model = harness.model({})

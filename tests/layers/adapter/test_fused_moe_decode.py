@@ -234,6 +234,20 @@ def test_admission_declines_topk_weights_float32(monkeypatch):
     assert bridge._admit(runner, 2) is None
 
 
+def test_admission_declines_fp8_w8a16(monkeypatch):
+    """The kernel quantizes the activations to FP8; under tpu_moe_fp8_w8a16
+    the layer keeps gmm_v2's W8A16."""
+    import vllm.distributed
+
+    monkeypatch.setattr(
+        vllm.distributed, "get_tensor_model_parallel_world_size", lambda: 2
+    )
+    runner = _glm_runner(DeepseekV2MLP(512, 128))
+    assert bridge._admit(runner, 2) is not None
+    runner._quant_method._tpu_fp8_w8a16 = True
+    assert bridge._admit(runner, 2) is None
+
+
 def test_admission_declines_attention_narrower_than_mesh(monkeypatch):
     """PCP2 (or DP2) at TP1: the EP group spans the mesh, attention does not, so
     MoERunner still runs a collective after the op."""

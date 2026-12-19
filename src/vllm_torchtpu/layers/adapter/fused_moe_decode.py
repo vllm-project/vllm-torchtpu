@@ -519,6 +519,9 @@ def _admit(runner, n_ranks: int) -> tuple[tuple, bool, float] | None:
     if qm._tpu_topk_weights_float32:
         # The kernel rounds the top-k weights to bfloat16.
         return None
+    if qm._tpu_fp8_w8a16:
+        # The kernel quantizes the activations to FP8.
+        return None
     # Stand down when a fused EP or routing MoE kernel serves this layer so
     # runner-level decode dispatch does not run decode ahead of
     # apply_monolithic's kernel path.

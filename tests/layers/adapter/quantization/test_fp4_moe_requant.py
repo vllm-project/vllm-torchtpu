@@ -166,6 +166,38 @@ def test_fp4_online_experts_kmajor_layout(make_fp8_experts, monkeypatch, block):
 
 
 @pytest.mark.cpu_test
+def test_fp4_experts_ignore_fp8_w8a16(make_fp8_experts, monkeypatch):
+    """FP4 experts already keep bf16 activations (W4A16), so
+    additional_config["tpu_moe_fp8_w8a16"] changes nothing for them."""
+    from types import SimpleNamespace
+
+    from vllm_torchtpu.layers.adapter import fused_moe
+
+    monkeypatch.setenv("MOE_REQUANTIZE_WEIGHT_DTYPE", "fp4")
+    monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+    monkeypatch.setattr(
+        fused_moe,
+        "get_current_vllm_config_or_none",
+        lambda: SimpleNamespace(additional_config={"tpu_moe_fp8_w8a16": True}),
+    )
+    _stub_fp4_ops(monkeypatch)
+    _stub_moe_kernel_setup(monkeypatch)
+    prebuilt = []
+    monkeypatch.setattr(
+        fp8_mod, "prebuild_fused_moe_kernel", lambda **kw: prebuilt.append(kw)
+    )
+
+    layer = make_fp8_experts(
+        VllmFp8Config(is_checkpoint_fp8_serialized=False), 256, tp_size=1, tp_rank=0
+    )
+    layer.quant_method.process_weights_after_loading(layer)
+
+    assert layer.w13_weight.dtype == FP4
+    assert layer.quant_method._tpu_fp8_w8a16 is False
+    assert prebuilt[0]["quantize_lhs"] is True
+
+
+@pytest.mark.cpu_test
 def test_fp4_online_experts_refuse_adaptive_fused_moe(make_fp8_experts, monkeypatch):
     """The adaptive fused MoE kernel never falls back to GMM and does not serve
     FP4 on this path, so loading fails instead of silently running GMM, and

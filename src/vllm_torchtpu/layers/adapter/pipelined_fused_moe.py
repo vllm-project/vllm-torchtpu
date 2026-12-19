@@ -211,6 +211,17 @@ def _log_fp4_keeps_bf16_gather(collective_kind: str, parallel_size: int) -> None
     )
 
 
+def _log_w8a16_keeps_bf16_gather(collective_kind: str, parallel_size: int) -> None:
+    """Trace-time note that TPU_MOE_FP8_ALL_GATHER is skipped under W8A16."""
+    logger.info_once(
+        "TPU_MOE_FP8_ALL_GATHER=1 is skipped under additional_config"
+        "['tpu_moe_fp8_w8a16'] (W8A16 keeps bf16 activations): the %s "
+        "all-gather over %d ranks stays bf16.",
+        collective_kind,
+        parallel_size,
+    )
+
+
 def pipelined_fused_moe_gmm(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -230,6 +241,7 @@ def pipelined_fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     is_sequence_parallel: bool = False,
+    quantize_lhs: bool = True,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -271,6 +283,8 @@ def pipelined_fused_moe_gmm(
             after this wrapper's reduce-scatter would already have run.
         is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
             (sequence parallel), in which case collectives run over the EP group.
+        quantize_lhs: False runs FP8 weights as W8A16; the gather then stays
+            bf16 even with TPU_MOE_FP8_ALL_GATHER.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -310,9 +324,16 @@ def pipelined_fused_moe_gmm(
     # activations lose accuracy there, so their gather stays bf16 too.
     fp8_ag_requested = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
     skip_fp8_ag_for_fp4 = fp8_ag_requested and w1.dtype == torch.float4_e2m1fn_x2
-    quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
+    skip_fp8_ag_for_w8a16 = (
+        fp8_ag_requested and not skip_fp8_ag_for_fp4 and not quantize_lhs
+    )
+    quantize_ag = (
+        fp8_ag_requested and not skip_fp8_ag_for_fp4 and not skip_fp8_ag_for_w8a16
+    )
     if skip_fp8_ag_for_fp4:
         _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
+    if skip_fp8_ag_for_w8a16:
+        _log_w8a16_keeps_bf16_gather(collective_kind, parallel_size)
 
     # Gather per-rank padding masks once (encoded as int8 because TPU
     # collectives may not support bool); single-chunk forwards pass it directly
@@ -364,6 +385,7 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=ag_row_info,
+            quantize_lhs=quantize_lhs,
         )
 
         if parallel_size > 1:
@@ -465,6 +487,7 @@ def pipelined_fused_moe_gmm(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             row_info=chunk_row_info,
+            quantize_lhs=quantize_lhs,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

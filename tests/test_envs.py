@@ -86,6 +86,7 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
     [
         "tpu_moe_silu_bf16",
         "tpu_moe_topk_weights_float32",
+        "tpu_moe_fp8_w8a16",
         "tpu_rope_in_graph",
         "tpu_dense_sequence_parallel",
         "tpu_defer_kv_connector_init",
