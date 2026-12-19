@@ -146,6 +146,56 @@ def test_world_reason_accepts_supported_world(monkeypatch):
     assert hrs._unsupported_world_reason(draft_model=False) is None
 
 
+def test_world_reason_accepts_16_device_2x2x2(monkeypatch):
+    ranks = list(range(16))
+    _set_world(
+        monkeypatch,
+        ep=SimpleNamespace(world_size=16, ranks=ranks),
+        world_size=16,
+        dp_ranks=ranks,
+        topology=SimpleNamespace(num_chips=8, cores_per_chip=2),
+    )
+    assert hrs._unsupported_world_reason(draft_model=False) is None
+
+
+def test_world_reason_refuses_mismatched_chip_count(monkeypatch):
+    _set_world(monkeypatch, topology=SimpleNamespace(num_chips=8, cores_per_chip=2))
+    got = hrs._unsupported_world_reason(draft_model=False)
+    assert got is not None and "not 8 of 2" in got
+
+
+def test_16_device_eligibility_and_fp8_vmem_gate():
+    assert (
+        hrs._ineligible_reason(16, torch.zeros(128, 8192, dtype=torch.bfloat16)) is None
+    )
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(4096, 8192, dtype=torch.bfloat16), fp8_comm=True
+        )
+        is None
+    )
+    # 144 is divisible by 16 (9 rows/device) but not 8-row aligned per device.
+    why_rows = hrs._ineligible_reason(16, torch.zeros(144, 8192, dtype=torch.bfloat16))
+    assert why_rows is not None and "row count" in why_rows
+    # hidden=16384 fits in BF16 (and below FP8_MIN_BYTES) but not on the FP8 wire.
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(1024, 16384, dtype=torch.bfloat16), fp8_comm=False
+        )
+        is None
+    )
+    assert (
+        hrs._ineligible_reason(
+            16, torch.zeros(256, 16384, dtype=torch.bfloat16), fp8_comm=True
+        )
+        is None
+    )
+    why_fp8 = hrs._ineligible_reason(
+        16, torch.zeros(1024, 16384, dtype=torch.bfloat16), fp8_comm=True
+    )
+    assert why_fp8 is not None and "hidden size 16384" in why_fp8
+
+
 def test_world_reason_refuses_a_draft_model(monkeypatch):
     _set_world(monkeypatch)
     got = hrs._unsupported_world_reason(draft_model=True)
@@ -343,6 +393,47 @@ def test_fallback_log_compiles_without_a_graph_break(armed):
     )
     assert fn(torch.zeros(64, 2816, dtype=torch.bfloat16)).shape == (8, 2816)
     assert armed.calls == 0
+
+
+@pytest.mark.parametrize("fp8_comm", [False, True])
+def test_16_device_compiles_with_dynamic_shapes(monkeypatch, fp8_comm):
+    ranks = tuple(range(16))
+    group = _Group(ranks=ranks)
+    monkeypatch.setattr(
+        hrs,
+        "_ARMED",
+        hrs._Armed(
+            op=lambda x: x[: x.shape[0] // 16] + 1,
+            ranks=ranks,
+            fp8_comm=fp8_comm,
+        ),
+    )
+    fn = torch.compile(
+        lambda x: hrs.moe_combine_reduce_scatter(group, x),
+        backend="eager",
+        fullgraph=True,
+        dynamic=True,
+    )
+    for rows in (512, 1024, 2048):
+        out = fn(torch.zeros(rows, 8192, dtype=torch.bfloat16))
+        assert out.shape == (rows // 16, 8192)
+        assert out[0, 0].item() == 1.0
+    # Unaligned row count falls back to the group's reduce-scatter without breaking.
+    fb = fn(torch.zeros(144, 8192, dtype=torch.bfloat16))
+    assert fb.shape == (9, 8192)
+    assert fb[0, 0].item() == 0.0
+
+    # Dynamic token dimension with static hidden=16384: BF16 fits, FP8 falls back.
+    fn_row_dyn = torch.compile(
+        lambda x: hrs.moe_combine_reduce_scatter(group, x),
+        backend="eager",
+        fullgraph=True,
+    )
+    x_wide = torch.zeros(1024, 16384, dtype=torch.bfloat16)
+    torch._dynamo.mark_dynamic(x_wide, 0)
+    wide_out = fn_row_dyn(x_wide)
+    assert wide_out.shape == (64, 16384)
+    assert wide_out[0, 0].item() == (0.0 if fp8_comm else 1.0)
 
 
 def test_load_model_arms_through_the_runner(monkeypatch):
