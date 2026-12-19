@@ -66,7 +66,8 @@ class Tiles:
     lazy: bool = True  # Refill module dense slots after their streams
     inplace: bool = False  # Alias state inputs to outputs where supported
     rsag: bool = False  # Two-round reduce-scatter + all-gather
-    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly, 6: 3-level torus R=8/16/32)
+    # All-reduce mode (0: flat/rsag, 1/2: R=8, 3: butterfly,
+    # 6: 3-level torus R=8/16/32)
     hier: int = 0
     war: int = -1  # Unfolded [MR, H] all-reduce payload (-1: auto, 0: off, 1: on)
     mb8: int = 0  # Internal activation row count MB (0: M, 1: max(16, MR), 2: MR)
@@ -78,6 +79,17 @@ class Tiles:
     dense_acc_pair: bool = False  # Unrolled / paired dense matmul accumulation
     dmm_unroll: int = 0  # Max tiles to fully unroll in dmatmul (0: never)
     rel_fetch: bool = False  # Trace-time-decoded dense refills (fetch_rel/flush_rel)
+    # VMEM cuts (large buckets): the hidden input / output stay in HBM (DMA'd through
+    # `scr['xb']`) instead of two [M, H] bf16 VMEM windows.
+    hbm_io: bool = False
+    # > 0: the whole-[MB, H] prologue / epilogue ops (residual load, final norm) run in
+    # row chunks of this many rows (smaller register-allocator spill area).
+    io_chunk: int = 0
+    # The shared dense accumulator `acc` sized to the modules' declared widths only (no
+    # `[MB, H]` floor; a module reading past its declared width fails at trace time).
+    acc_fit: bool = False
+    # Share disjoint SwitchSlot exact-tiled local VMEM scratch onto a single uint8 slab.
+    scratch_alias: bool = False
     # Per-module tunables (registered `Tunables` instances keyed by module name).
     modules: Mapping[str, Any] = TunablesMap()
 
@@ -141,6 +153,10 @@ TILE_NUMERICS: dict[str, NumericsClass] = {
     "dense_acc_pair": "approx",  # paired dense accumulation
     "dmm_unroll": "approx",  # unrolled dense matmul accumulation
     "rel_fetch": "exact",  # trace-time-decoded dense refills (scheduling)
+    "hbm_io": "exact",  # hidden input / output memory space (same values)
+    "io_chunk": "exact",  # row chunking of row-independent ops
+    "acc_fit": "exact",  # `acc` buffer width (same values)
+    "scratch_alias": "exact",  # disjoint SwitchSlot VMEM scratch sharing
 }
 
 
@@ -226,6 +242,9 @@ class ExecSpec:
     # using plain states without page tables; one equal to its own defaults is
     # stored as None). Core execution config never reads it.
     cache: Any = None
+    # Live-row mask mode (`live_rows.py`): 0 off; 1 the kernel takes the
+    # `live_rows` input and modules may skip pad rows' work.
+    live_rows: int = 0
 
     def __post_init__(self) -> None:
         cx = self.cache
