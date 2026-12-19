@@ -423,9 +423,12 @@ class BucketExecutables:
                     size,
                 )
 
+                bound_plan = plan
+
                 def adapted(*args: Any, **kwargs: Any) -> Any:
                     return runnable(
-                        *[args[v] if is_arg else v for is_arg, v in plan], **kwargs
+                        *[args[v] if is_arg else v for is_arg, v in bound_plan],
+                        **kwargs,
                     )
 
                 return adapted

@@ -78,9 +78,7 @@ def _args(graph: fx.GraphModule, x, y, n):
     return [values[node.name] for node in graph.graph.nodes if node.op == "placeholder"]
 
 
-def _handed(
-    first: fx.GraphModule, second: fx.GraphModule, *, size: int | None = None
-):
+def _handed(first: fx.GraphModule, second: fx.GraphModule, *, size: int | None = None):
     session = shape_variants.BucketExecutables()
     session.put(None, KEY, first, first)
     return session.get(None, KEY, second, size=size)
