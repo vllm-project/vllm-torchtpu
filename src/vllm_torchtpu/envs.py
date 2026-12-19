@@ -402,6 +402,7 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
+    TPU_SAMPLER_TOPP_SEARCH_PROBES: int = 0
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -2977,6 +2978,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finally the full-vocabulary bisection. Same threshold up to the float32
     # summation order. Empty (default): the full bisection only.
     "TPU_SAMPLER_TOPP_CANDIDATES": env_str("TPU_SAMPLER_TOPP_CANDIDATES", ""),
+    # Top-p's threshold search on probabilities
+    # (`top_k_top_p._probability_threshold`): 1 skips the bisection steps
+    # whose answer is known (thresholds outside [0, 2), and on bfloat16
+    # probabilities the 16 low bits in one step), 3 also decides two bits per
+    # pass from three thresholds. Same threshold bit for bit. 0 (default):
+    # the 32-step float32 bisection.
+    "TPU_SAMPLER_TOPP_SEARCH_PROBES": lambda: int(
+        env_with_choices("TPU_SAMPLER_TOPP_SEARCH_PROBES", "0", ["0", "1", "3"])()
+    ),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.
