@@ -867,3 +867,41 @@ def test_moe_reference_rename_and_missing_scales_error():
     bad_cores = [[[*reversed(range(r * ER, (r + 1) * ER)), 0, 1] for r in range(R)]]
     with pytest.raises(MegakernelConfigError, match="identity primary expert slots"):
         moe_reference({**ep_params_eplb, "e_cores": bad_cores}, x, g=ep_eplb_g, ex=ex)
+
+
+def test_derive_moe_params_row_bucket_requires_mb_divisible_by_16():
+    """`row_bucket` must be disabled when `MB % 16 != 0` so chunks stay in bounds."""
+    from vllm_torchtpu.megakernel.core import planner
+    from vllm_torchtpu.megakernel.core.modules import MoEModule
+
+    g = FakeGeometry(L=1, att_every=1, H=512, E=128, TOPK=2, I=128, IS=128)
+    tt = MoETunables(pipe=False, pipe_ep=True, row_bucket=True)
+    # ebank=64 KiB: e13 (512x256 fp8, 128 KiB) -> T13=2, e2 (128x512, 64 KiB) -> T2=1.
+    tiles_base = dataclasses.replace(TINY_TILES, ebank=64 << 10, nbe=3, mb8=1)
+    ms = ModelSpec(
+        "rb_gate",
+        config=g,
+        layer_type=LayerType("lt", slots=(MoEModule(moe_tp=False),)),
+    )
+
+    # B=24 with mb8=1 -> MB=24 (not divisible by 16): row_bucket must stay off.
+    ex_24 = ExecSpec(B=24, T=1, R=1, ctx=128, stack_e=True, tiles=tiles_base)
+    assert ex_24.MB == 24
+    mp_24 = derive_moe_params(
+        g, ex_24, planner.plan(ms, ex_24), tt, MoEDebug(), moe_tp=False, e_slots=0
+    )
+    assert mp_24.PIPE_EP and not mp_24.RB
+
+    # B=32 -> MB=32: accepted with 32-row chunks.
+    ex_32 = ExecSpec(B=32, T=1, R=1, ctx=128, stack_e=True, tiles=tiles_base)
+    mp_32 = derive_moe_params(
+        g, ex_32, planner.plan(ms, ex_32), tt, MoEDebug(), moe_tp=False, e_slots=0
+    )
+    assert mp_32.RB and mp_32.rb_chunk == 32
+
+    # B=48 -> MB=48: accepted with 16-row chunks (48 % 16 == 0, 48 % 32 != 0).
+    ex_48 = ExecSpec(B=48, T=1, R=1, ctx=128, stack_e=True, tiles=tiles_base)
+    mp_48 = derive_moe_params(
+        g, ex_48, planner.plan(ms, ex_48), tt, MoEDebug(), moe_tp=False, e_slots=0
+    )
+    assert mp_48.RB and mp_48.rb_chunk == 16

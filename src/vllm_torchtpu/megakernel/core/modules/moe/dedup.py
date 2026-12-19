@@ -22,6 +22,7 @@ import jax.numpy as jnp
 from jax import lax
 from jax.experimental import pallas as pl
 
+from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import I32
 from .context import MoEEmit
 
@@ -74,9 +75,10 @@ def dedup_ecopy(
     n_cp: Any,
 ) -> Any:
     """Hit lists with redundant expert copies; returns this rank's hit count."""
-    ex, mp, scr, sc, me = m.ex, m.mp, m.scr, m.sc, m.me
+    ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, R, WIDE = ex.B, ex.R, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
+    n_rows = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
     if not VEC:
         for r in range(R):
             scr["rload"][r] = jnp.int32(0)
@@ -112,7 +114,7 @@ def dedup_ecopy(
 
         n_tot = jnp.int32(0)
         with sc("route_dedup", 3):
-            if WIDE:
+            if mp.skip_pad or WIDE:
 
                 def row_uniq(b, nt_in):
                     return lax.fori_loop(
@@ -123,7 +125,9 @@ def dedup_ecopy(
                         unroll=True,
                     )
 
-                n_tot = lax.fori_loop(0, B, row_uniq, n_tot, unroll=2)
+                n_tot = lax.fori_loop(
+                    0, n_rows, row_uniq, n_tot, unroll=1 if mp.skip_pad else 2
+                )
             else:
                 for b in range(B):
                     n_tot = lax.fori_loop(
@@ -163,7 +167,7 @@ def dedup_ecopy(
 
         carry = (jnp.int32(0), jnp.int32(0), jnp.int32(0))
         with sc("route_dedup", 3):
-            if WIDE:
+            if mp.skip_pad or WIDE:
 
                 def row_ecopy(b, c_in):
                     return lax.fori_loop(
@@ -174,7 +178,9 @@ def dedup_ecopy(
                         unroll=True,
                     )
 
-                n_hit, n_cp, n_tot = lax.fori_loop(0, B, row_ecopy, carry, unroll=2)
+                n_hit, n_cp, n_tot = lax.fori_loop(
+                    0, n_rows, row_ecopy, carry, unroll=1 if mp.skip_pad else 2
+                )
             else:
                 for b in range(B):
                     carry = lax.fori_loop(
@@ -259,6 +265,9 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
     ctx, ex, mp, scr, sc, me = m.ctx, m.ex, m.mp, m.scr, m.sc, m.me
     B, WIDE = ex.B, ex.WIDE
     ER, TOPK = mp.ER, mp.TOPK
+    live = live_on(ctx)
+    if live:
+        log_moe_live(ex)
 
     def pick(b, k, n):
         e = scr["hits"][b, k]
@@ -267,8 +276,10 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
         new = seen != stamp
         if not mp.moe_tp:
             new = jnp.logical_and(new, lax.div(e, ER) == me)
-        if m.dbg.row_mask:
-            on = ctx.extra["moe_rows"][b] != 0
+        if m.dbg.row_mask or live:
+            # A masked row adds no expert and leaves `seen` unchanged, so the
+            # expert still enters at its first unmasked pick.
+            on = row_live(ctx, b) if live else ctx.extra["moe_rows"][b] != 0
             new = jnp.logical_and(new, on)
             scr["seen"][hi, lo] = jnp.where(on, stamp, seen)
         else:
@@ -277,18 +288,34 @@ def dedup_local(m: MoEEmit, stamp: Any) -> Any:
         return n + jnp.where(new, 1, 0).astype(I32)
 
     n_hit = jnp.int32(0)
+    n_rows = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
     with sc("route_dedup", 3):
-        if WIDE:
+        if mp.skip_pad or WIDE:
 
             def row(b, n):
                 return lax.fori_loop(
                     0, TOPK, functools.partial(pick, b), n, unroll=True
                 )
 
-            n_hit = lax.fori_loop(0, B, row, n_hit, unroll=2)
+            n_hit = lax.fori_loop(0, n_rows, row, n_hit, unroll=1 if mp.skip_pad else 2)
         else:
             for b in range(B):
                 n_hit = lax.fori_loop(
                     0, TOPK, functools.partial(pick, b), n_hit, unroll=True
                 )
+    return n_hit
+
+
+def dedup_local_vec(m: MoEEmit) -> Any:
+    """`dedup_local` from `dedup_rows_vec`: copy first-appearance hits to `elist`.
+
+    `hits` row 0 holds the first-appearance hit list, row 1 lane 0 the count.
+    Only `elist[0:n_hit]` is ever read (every consumer is under `n_hit > 0`).
+    """
+    scr, sc = m.scr, m.sc
+    n_copy = min(m.mp.ER, m.ex.B * m.mp.TOPK)
+    with sc("route_dedup", 3):
+        n_hit = scr["hits"][1, 0]
+        for i in range(n_copy):
+            scr["elist"][i] = scr["hits"][0, i]
     return n_hit
