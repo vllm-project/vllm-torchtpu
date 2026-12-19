@@ -240,6 +240,9 @@ class HbmReserves(NamedTuple):
                        take (allocated at capture_model).
       draft_step:      the transients of a DFlash2 draft step, whose warmup
                        runs only after the KV cache is sized.
+      spec_verify:     what the non-greedy spec-decode verify's float32
+                       uniforms (`recover_u`) take at the longest verify
+                       chunk.
     """
 
     kv_connector: int
@@ -248,6 +251,7 @@ class HbmReserves(NamedTuple):
     routed_experts: int
     megakernel: int = 0
     draft_step: int = 0
+    spec_verify: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:

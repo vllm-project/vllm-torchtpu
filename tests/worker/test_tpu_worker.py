@@ -1090,6 +1090,37 @@ def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
     assert "num_speculative_tokens" in message
 
 
+def test_out_of_memory_error_shows_the_spec_verify_reserve(monkeypatch):
+    """Only the spec-decode verify reserve pushes the budget below zero, so
+    the error must show it and suggest the flags that size it."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        spec_verify=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "spec_verify_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert "num_speculative_tokens" in message
+    assert "turning the megakernel off" not in message
+
+
 def test_shutdown_stops_the_routed_experts_connector():
     """Shutdown closes the connector, whose writer thread would otherwise
     outlive the engine. A worker without capture, or one that failed before

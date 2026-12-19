@@ -7317,6 +7317,7 @@ class TPUModelRunner(GPUModelRunner):
                 if isinstance(self.drafter, DFlash2Proposer)
                 else 0
             ),
+            spec_verify=self.spec_verify_hbm_reserve_bytes(),
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:
@@ -8137,6 +8138,38 @@ class TPUModelRunner(GPUModelRunner):
         max_positions = num_reqs * (k + 1)
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
+    def _max_spec_verify_len(self) -> int:
+        """The longest verify chunk's padded_logits_length.
+
+        A verify chunk samples at most num_reqs * (K + 1) positions, which can
+        exceed max_num_batched_tokens (the largest bucket); logits rows never
+        do, hence the min.
+        """
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        return _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+
+    def spec_verify_hbm_reserve_bytes(self) -> int:
+        """HBM for the non-greedy verify's float32 `recover_u` uniforms,
+        `[padded_logits_length, vocab_size]` at the longest verify chunk.
+
+        `_precompile_rejection_sampler` allocates them for every speculative
+        config, and a sampling verify step builds the same shape, but
+        profile_run never verifies; 0 where no step verifies drafts (no
+        speculative decoding, a pipeline stage before the last, or
+        prefill-only MTP).
+        """
+        if (
+            self.speculative_config is None
+            or not self._pp_is_last
+            or self._mtp_prefill_only
+        ):
+            return 0
+        return self._max_spec_verify_len() * self.vocab_size * torch.float32.itemsize
+
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):
         """Times one AOT bucket precompile pass and runs it under no_grad.
@@ -8665,10 +8698,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         with self._precompile_timed("spec_logprobs"):
             for num_tokens in self.num_tokens_paddings:
                 if num_tokens > max_logits_len:
@@ -8876,17 +8906,7 @@ class TPUModelRunner(GPUModelRunner):
     def _spec_verify_warm_pairs(self) -> list[tuple[int, int]]:
         """The (padded_logits_length, padded_num_reqs) shapes the verify
         warm-up sweeps, in the order the runtime buckets follow."""
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         pairs = []
         for num_tokens in self.num_tokens_paddings:
             if num_tokens > max_logits_len:

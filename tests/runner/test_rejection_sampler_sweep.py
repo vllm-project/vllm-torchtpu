@@ -37,13 +37,14 @@ K = 3
 class _Sampler:
     """Records the (num_tokens, num_reqs) of each warmup call, read off the
     tensors the sweep built for it, and the (topk_candidates,
-    apply_topk_topp) of each non-greedy one."""
+    apply_topk_topp) and `recover_u` of each non-greedy one."""
 
     synthetic_mode = False
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
         self.variants: list[tuple[int, bool]] = []
+        self.recover_u: list[torch.Tensor] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
         self.calls.append((draft_token_ids.shape[0], num_draft_tokens.shape[0]))
@@ -51,6 +52,7 @@ class _Sampler:
             self.variants.append(
                 (kwargs.get("topk_candidates", 0), kwargs.get("apply_topk_topp", True))
             )
+            self.recover_u.append(kwargs["recover_u"])
         return draft_token_ids
 
 
@@ -75,9 +77,14 @@ def _runner():
         # The greedy top-token verify and top-k candidate warmups are off.
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        _pp_is_last=True,
+        _mtp_prefill_only=False,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, runner
     )
     runner._spec_verify_warm_pairs = functools.partial(
         TPUModelRunner._spec_verify_warm_pairs, runner
@@ -148,6 +155,51 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(monkeypatch, blocks)
     assert runner.rejection_sampler.variants == (
         random_sampler_variants(blocks) * len(PAIRS)
     )
+
+
+@pytest.mark.parametrize(
+    ("max_num_reqs", "rows"),
+    [
+        # max_num_reqs * (K + 1) = 256, below the largest bucket (768).
+        (64, 256),
+        # 768 = the largest bucket.
+        (192, 768),
+    ],
+)
+def test_spec_verify_reserve_is_the_largest_warmed_recover_u(
+    monkeypatch, max_num_reqs, rows
+):
+    """profile_run never verifies, so the KV cache budget must leave room for
+    the largest `recover_u` the non-greedy verify warmup allocates."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner.max_num_reqs = max_num_reqs
+    runner.num_reqs_paddings = [
+        n for n in runner.num_reqs_paddings if n <= max_num_reqs
+    ]
+    TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    largest = max(
+        u.numel() * u.element_size() for u in runner.rejection_sampler.recover_u
+    )
+    # The longest verify chunk's rows x vocab_size float32.
+    assert largest == rows * runner.vocab_size * 4
+    assert TPUModelRunner.spec_verify_hbm_reserve_bytes(runner) == largest  # type: ignore[arg-type]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"speculative_config": None},
+        {"_pp_is_last": False},
+        {"_mtp_prefill_only": True},
+    ],
+)
+def test_spec_verify_reserve_is_zero_where_no_step_verifies(change):
+    runner, _ = _runner()
+    for name, value in change.items():
+        setattr(runner, name, value)
+    assert TPUModelRunner.spec_verify_hbm_reserve_bytes(runner) == 0  # type: ignore[arg-type]
 
 
 class _DtypeSampler(_Sampler):
@@ -294,6 +346,9 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
     )
     runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, runner
+    )
+    runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, runner
     )
     runner._spec_verify_warm_pairs = functools.partial(
         TPUModelRunner._spec_verify_warm_pairs, runner
