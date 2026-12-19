@@ -30,7 +30,9 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from vllm.lora.layers import LogitsProcessorWithLoRA
+from vllm.model_executor.layers.logits_processor import LogitsProcessor
 
+from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner import token_id_logprobs
 
@@ -164,6 +166,105 @@ def resolve_head_owner(model: torch.nn.Module, dp_lockstep: bool) -> torch.nn.Mo
     return owner
 
 
+def _sharded_greedy_sd_ineligible_reason(
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    vocab_size: int,
+    *,
+    speculative: bool,
+) -> tuple[torch.nn.Module | None, str | None]:
+    if speculative:
+        return None, "speculative decoding uses the full-logits rejection sampler"
+    if dp_lockstep:
+        return None, "expert-parallel data parallelism is enabled"
+    owner, reason = find_passthrough_head_owner(model)
+    if owner is None:
+        return None, reason
+    processor = owner.logits_processor
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    if (
+        getattr(head, dp_vocab_parallel.DP_VOCAB_ATTR, False)
+        or getattr(head, "parallel_group", None) is not None
+    ):
+        return (
+            None,
+            "lm_head is sharded over a custom or EP group (TPU_DP_VOCAB_PARALLEL)",
+        )
+    if getattr(head.shard_indices, "num_added_elements", None) != 0:
+        return None, "lm_head has added vocabulary elements"
+    if isinstance(processor, LogitsProcessorWithLoRA):
+        return None, "LoRA-wrapped LogitsProcessor requires the full-logits LoRA delta"
+    if type(processor) not in (LogitsProcessor, dp_vocab_parallel.TpuLogitsProcessor):
+        return None, f"unsupported logits processor {type(processor).__name__}"
+    processor = cast(LogitsProcessor, processor)
+    if processor.logits_as_input:
+        return None, "logits_as_input=True requires full logits"
+    if processor.soft_cap is not None and processor.soft_cap <= 0.0:
+        return None, f"non-positive soft_cap={processor.soft_cap}"
+    vocab_start_buf = getattr(head, "org_vocab_start_index", None)
+    num_pad_buf = getattr(head, "num_org_vocab_padding", None)
+    if not isinstance(vocab_start_buf, torch.Tensor) or not isinstance(
+        num_pad_buf, torch.Tensor
+    ):
+        return None, "lm_head shard bounds are not registered as buffers"
+    shard_vocab = int(getattr(head, "num_embeddings_per_partition", 0))
+    if shard_vocab <= 0 or shard_vocab % 32 != 0:
+        return None, f"shard_vocab ({shard_vocab}) is not a positive multiple of 32"
+    padded_start = int(
+        getattr(
+            head.shard_indices,
+            "padded_org_vocab_start_index",
+            head.shard_indices.org_vocab_start_index,
+        )
+    )
+    if padded_start % 32 != 0:
+        return (
+            None,
+            f"padded_org_vocab_start_index ({padded_start}) is not a multiple of 32",
+        )
+    head_org_vocab = getattr(head, "org_vocab_size", None)
+    if head_org_vocab is None or int(head_org_vocab) != vocab_size:
+        return (
+            None,
+            (
+                f"lm_head.org_vocab_size ({head_org_vocab}) "
+                f"!= runner vocab_size ({vocab_size})"
+            ),
+        )
+    if int(processor.org_vocab_size) != vocab_size:
+        return (
+            None,
+            (
+                f"logits_processor.org_vocab_size ({processor.org_vocab_size}) "
+                f"!= runner vocab_size ({vocab_size})"
+            ),
+        )
+    return owner, None
+
+
+def resolve_sharded_greedy_sd_owner(
+    model: torch.nn.Module,
+    dp_lockstep: bool,
+    vocab_size: int,
+    *,
+    speculative: bool = False,
+) -> torch.nn.Module | None:
+    """Resolves the LM head owner for TP-sharded greedy structured decoding,
+    returning ``None`` when ineligible so structured steps fall back cleanly
+    to full-logits masking."""
+    owner, reason = _sharded_greedy_sd_ineligible_reason(
+        model, dp_lockstep, vocab_size, speculative=speculative
+    )
+    if reason is not None:
+        logger.info_once(
+            "TPU_GREEDY_TOP_TOKENS: sharded structured decoding disabled (%s); "
+            "structured steps will gather full logits.",
+            reason,
+        )
+        return None
+    return owner
+
+
 def top_tokens(owner: torch.nn.Module, hidden_states: torch.Tensor) -> torch.Tensor:
     """The greedy token of each row, ``[rows, 1]`` int64 like
     ``torch.argmax(logits, dim=-1, keepdim=True)``."""
@@ -199,8 +300,21 @@ def log_step_path(is_spec_step: bool, req_ids: Sequence[str | None]) -> None:
         )
 
 
+def log_sharded_sd_path(req_ids: Sequence[str | None]) -> None:
+    """Logs once when served traffic takes the sharded structured-output path."""
+    if all(req_id is None or req_id.startswith("__") for req_id in req_ids):
+        return
+    logger.info_once(
+        "TPU_GREEDY_TOP_TOKENS: a structured-output step took the sharded "
+        "vocab-parallel path"
+    )
+
+
 def step_eligible(
-    input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
+    input_batch: InputBatch,
+    requests: Mapping[str, CachedRequestState],
+    *,
+    warn_on_structured_output: bool = True,
 ) -> bool:
     """Whether the step's tokens are fully determined by the top tokens:
     every request greedy, no logprobs and no grammar, which needs the full
@@ -216,9 +330,31 @@ def step_eligible(
             continue
         params = requests[req_id].sampling_params
         if params is not None and params.structured_outputs is not None:
-            logger.warning_once(
-                "TPU_GREEDY_TOP_TOKENS: steps with a structured-output request "
-                "gather the full logits"
-            )
+            if warn_on_structured_output:
+                logger.warning_once(
+                    "TPU_GREEDY_TOP_TOKENS: steps with a structured-output request "
+                    "gather the full logits"
+                )
             return False
     return True
+
+
+def step_eligible_sharded_sd(
+    input_batch: InputBatch, requests: Mapping[str, CachedRequestState]
+) -> bool:
+    """Whether a step is eligible for TP-sharded greedy structured decoding:
+    every request greedy, no logprobs, and at least one request carrying a
+    structured-output grammar."""
+    if (
+        not input_batch.all_greedy
+        or input_batch.max_num_logprobs is not None
+        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    ):
+        return False
+    for req_id in input_batch.req_ids:
+        if req_id is None:
+            continue
+        params = requests[req_id].sampling_params
+        if params is not None and params.structured_outputs is not None:
+            return True
+    return False
