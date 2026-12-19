@@ -995,9 +995,10 @@ def find_passthrough_head_owner(
         return None, f"non-positive logit scale {processor.scale}"
     # VocabParallelEmbedding stores added vocabulary after each shard's
     # padding, but the argmax and the top-32 candidates read a shard as its
-    # original vocabulary and padding only. The count is the whole head's, so
-    # every rank gives the same answer.
-    num_added = getattr(head, "num_added_embeddings", 0)
+    # original vocabulary and padding only. The count is the whole head's
+    # (VocabParallelEmbedding's num_added_embeddings), not this shard's
+    # shard_indices.num_added_elements, so every rank gives the same answer.
+    num_added = head.num_embeddings - head.org_vocab_size
     if num_added > 0:
         return None, f"lm_head has {num_added} added vocabulary rows"
     if not _verify_passthrough_compute_logits(model, module):

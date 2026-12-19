@@ -112,6 +112,8 @@ class _HeadShard(torch.nn.Module):
             if org_vocab_size is None
             else org_vocab_size
         )
+        # No added vocabulary.
+        self.num_embeddings = self.org_vocab_size
         self.quant_method = SimpleNamespace(
             apply=lambda layer, x, bias=None: (
                 x @ layer.weight.T + bias if bias is not None else x @ layer.weight.T
@@ -494,6 +496,46 @@ def test_heads_with_added_vocabulary_keep_the_full_logits():
     assert distributed_sampling.resolve_greedy_head_owner(added, False, greedy) is None
     assert greedy_top_tokens.resolve_head_owner(plain, dp_lockstep=False) is plain
     assert distributed_sampling.resolve_greedy_head_owner(plain, False, greedy) is plain
+
+
+def test_heads_with_added_vocabulary_are_refused_on_every_rank(monkeypatch):
+    """TP 2: 250 tokens padded to 256 and 10 added ones padded to 64 give each
+    rank 128 original rows and 32 added rows. Rank 0 holds all 10 added
+    tokens and rank 1 none, so rank 1's own shard_indices.num_added_elements
+    is 0. Rank 1 must still refuse the head, as rank 0 does, or the ranks
+    would disagree; the same head without the added rows is taken."""
+    vllm_torchtpu._patch_vllm_vocab_parallel_embedding()
+    monkeypatch.delenv("TPU_DP_VOCAB_PARALLEL", raising=False)
+
+    def owner(num_embeddings):
+        module = torch.nn.Module()
+        module.lm_head = vpe.ParallelLMHead(
+            num_embeddings,
+            8,
+            params_dtype=torch.float32,
+            org_num_embeddings=250,
+            padding_size=64,
+        )
+        module.logits_processor = LogitsProcessor(num_embeddings, 250)
+        return module
+
+    greedy = distributed_sampling.VocabParallelSamplingConfig.GREEDY
+    with (
+        patch.object(vpe, "get_tensor_model_parallel_rank", return_value=1),
+        patch.object(vpe, "get_tensor_model_parallel_world_size", return_value=2),
+        set_current_vllm_config(VllmConfig(device_config=DeviceConfig(device="cpu"))),
+    ):
+        added, plain = owner(260), owner(250)
+    assert added.lm_head.tp_size == 2
+    assert added.lm_head.weight.shape[0] == 160
+    assert added.lm_head.shard_indices.num_added_elements == 0
+    with pytest.raises(NotImplementedError, match="10 added vocabulary rows"):
+        greedy_top_tokens.resolve_head_owner(added, dp_lockstep=False)
+    assert distributed_sampling.resolve_greedy_head_owner(added, False, greedy) is None
+    assert distributed_sampling.resolve_head_owner(added, dp_lockstep=False) is None
+    assert greedy_top_tokens.resolve_head_owner(plain, dp_lockstep=False) is plain
+    assert distributed_sampling.resolve_greedy_head_owner(plain, False, greedy) is plain
+    assert distributed_sampling.resolve_head_owner(plain, dp_lockstep=False) is plain
 
 
 def test_resolve_head_owner_accepts_passthrough_tpu_compute_logits():
