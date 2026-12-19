@@ -113,6 +113,10 @@ def _registries():
         mock.patch.dict(model_adapters._FACTORIES),
         mock.patch.dict(model_adapters._SETUPS),
         mock.patch.object(patch_registry, "PATCHES", patch_registry.PATCHES),
+        # A VllmConfig the tier serves runs platform_activation, whose BlockTable
+        # patch would stay on the class for later tests; False also keeps it
+        # out of patch_registry._applied.
+        mock.patch(f"{_EXP}.patch.maybe_patch_block_table_version", return_value=False),
     ):
         register_models()
         pkg.register()
