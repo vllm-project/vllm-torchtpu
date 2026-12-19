@@ -36,6 +36,7 @@ Sums are fp32; data travels in the input dtype.
 """
 
 import functools
+from typing import Any
 
 import jax
 import jax.numpy as jnp
@@ -72,25 +73,32 @@ def _columns(start: jax.Array | int, size: int) -> pl.Slice:
 
 def _kernel(
     x_hbm,
-    o_ref,
-    own,
-    partner_half,
-    chip_sum,
-    landed,
-    reduced,
-    local_sem,
-    swap_sems,
-    scatter_send,
-    scatter_recv,
-    gather_send,
-    gather_recv,
-    return_sems,
-    *,
+    *refs,
     axis_name: str,
     num_chips: int,
     piece_tiles: int,
     starts: list[int],
+    epilogue: Any = None,
 ):
+    num_inputs = 0 if epilogue is None else epilogue.num_inputs
+    epilogue_inputs, refs = refs[:num_inputs], refs[num_inputs:]
+    num_outputs = 0 if epilogue is None else len(epilogue.out_specs())
+    o_ref, epilogue_outputs = refs[0], refs[1 : 1 + num_outputs]
+    (
+        own,
+        partner_half,
+        chip_sum,
+        landed,
+        reduced,
+        local_sem,
+        swap_sems,
+        scatter_send,
+        scatter_recv,
+        gather_send,
+        gather_recv,
+        return_sems,
+        *epilogue_scratch,
+    ) = refs[1 + num_outputs :]
     me = jax.lax.axis_index(axis_name)
     core = me % 2
     chip = me // 2
@@ -98,6 +106,17 @@ def _kernel(
     same_core = [jax.lax.rem(chip + k, num_chips) * 2 + core for k in range(num_chips)]
     half = o_ref.shape[1] // 2
     piece = piece_tiles * _LANES
+    mine = _select(chip, starts) * _LANES
+    stage = None
+    if epilogue is not None:
+        stage = epilogue.bind(
+            epilogue_inputs,
+            epilogue_outputs,
+            epilogue_scratch,
+            core * half + mine,
+            piece,
+        )
+        stage.start()
 
     # A core writes into a peer's buffers only once the peer has entered the
     # call, which the peer signals on the barrier semaphore. The partner
@@ -144,8 +163,9 @@ def _kernel(
         )
         copy.start()
         scatters.append(copy)
-    mine = _select(chip, starts) * _LANES
     landed[0] = chip_sum[:, _columns(mine, piece)]
+    if stage is not None:
+        stage.before_reduce()
     for copy in scatters:
         copy.wait_recv()
     total = landed[jax.lax.rem(chip, num_chips)].astype(jnp.float32)
@@ -153,7 +173,8 @@ def _kernel(
         total += landed[jax.lax.rem(chip - c + num_chips, num_chips)].astype(
             jnp.float32
         )
-    reduced[...] = total.astype(reduced.dtype)
+    total = total.astype(reduced.dtype)
+    reduced[...] = total if stage is None else stage.transform(total)
 
     out_cols = _columns(core * half + mine, piece)
     gathers = []
@@ -168,6 +189,8 @@ def _kernel(
         copy.start()
         gathers.append(copy)
     o_ref[:, out_cols] = reduced[...]
+    if stage is not None:
+        stage.after_gather()
     for copy in gathers:
         copy.wait_recv()
 
@@ -184,6 +207,8 @@ def _kernel(
     for copy in scatters + gathers:
         copy.wait_send()
     back.wait_send()
+    if stage is not None:
+        stage.finish()
 
 
 def supports(num_devices: int, rows: int, hidden: int) -> bool:
@@ -198,6 +223,33 @@ def supports(num_devices: int, rows: int, hidden: int) -> bool:
     )
 
 
+def piece_columns(index: int, num_devices: int, hidden: int) -> tuple[int, int]:
+    """For mesh index ``index``: the first column of the piece it reduces,
+    and the end of the columns from there that no other piece starts in (the
+    pieces' owned columns ``[start, end)`` partition the row)."""
+    num_chips = num_devices // 2
+    half = hidden // 2
+    _, starts = pieces(half // _LANES, num_chips)
+    core, chip = index % 2, index // 2
+    ends = [*starts[1:], half // _LANES]
+    base = core * half
+    return base + starts[chip] * _LANES, base + ends[chip] * _LANES
+
+
+def vmem_bytes(num_devices: int, rows: int, hidden: int, itemsize: int) -> int:
+    """VMEM of a call's output and scratch."""
+    num_chips = num_devices // 2
+    half = hidden // 2
+    piece = piece_width(num_devices, hidden)
+    return (rows * hidden + 3 * rows * half + (num_chips + 1) * rows * piece) * itemsize
+
+
+def piece_width(num_devices: int, hidden: int) -> int:
+    """Columns of the piece each device reduces."""
+    piece_tiles, _ = pieces(hidden // 2 // _LANES, num_devices // 2)
+    return piece_tiles * _LANES
+
+
 def direct_all_reduce_local(
     x: jax.Array,
     *,
@@ -208,6 +260,46 @@ def direct_all_reduce_local(
     """`psum(x, axis_name)` for this device's `x` [rows, hidden]; call it
     inside a shard_map over `axis_name`. Any mesh order is correct; it is
     fastest when mesh index ``2c + b`` is core ``b`` of chip ``c``."""
+    (out,) = _call(
+        x, None, (), axis_name=axis_name, num_devices=num_devices, interpret=interpret
+    )
+    return out
+
+
+def direct_all_reduce_epilogue(
+    x: jax.Array,
+    epilogue: Any,
+    *operands: jax.Array,
+    axis_name: str,
+    num_devices: int,
+    interpret: bool | pltpu.InterpretParams = False,
+) -> tuple[jax.Array, ...]:
+    """`direct_all_reduce_local` that gathers ``epilogue``'s transform of the
+    reduced piece instead of the piece (``kernels/piece_conv.py:PieceConv``):
+    returns the gathered result and the epilogue's outputs. ``epilogue``
+    binds ``operands`` and its outputs and scratch inside the call to an
+    object whose ``start()`` runs first, ``before_reduce()`` while the
+    scatter is in flight, ``transform(piece)`` on the reduced piece,
+    ``after_gather()`` while the gather is in flight and ``finish()`` last."""
+    return _call(
+        x,
+        epilogue,
+        operands,
+        axis_name=axis_name,
+        num_devices=num_devices,
+        interpret=interpret,
+    )
+
+
+def _call(
+    x: jax.Array,
+    epilogue: Any,
+    operands: tuple[jax.Array, ...],
+    *,
+    axis_name: str,
+    num_devices: int,
+    interpret: bool | pltpu.InterpretParams,
+) -> tuple[jax.Array, ...]:
     rows, hidden = x.shape
     if not supports(num_devices, rows, hidden):
         raise ValueError(
@@ -217,17 +309,46 @@ def direct_all_reduce_local(
     half = hidden // 2
     piece_tiles, starts = pieces(half // _LANES, num_chips)
     piece = piece_tiles * _LANES
-    return pl.pallas_call(
+    in_specs, out_specs = (
+        [pl.BlockSpec(memory_space=pl.ANY)],
+        [pl.BlockSpec(memory_space=pltpu.VMEM)],
+    )
+    out_shape = [jax.ShapeDtypeStruct((rows, hidden), x.dtype)]
+    extra_scratch = []
+    if epilogue is not None:
+        assert len(operands) == epilogue.num_inputs
+        in_specs += epilogue.in_specs()
+        out_specs += epilogue.out_specs()
+        out_shape += epilogue.out_shapes(piece, x.dtype)
+        extra_scratch = epilogue.scratch_shapes(rows, piece)
+    cost = None
+    if epilogue is None:
+        # A plain all-reduce keeps its single-array signature.
+        (out_shape,), (out_specs,) = out_shape, out_specs
+    else:
+        # What the call moves, so XLA's scheduler does not take it for free:
+        # the input and output, the swap and return halves, and the scatter
+        # and gather pieces of the other chips.
+        itemsize = x.dtype.itemsize
+        remote = 2 * rows * half + 2 * (num_chips - 1) * rows * piece
+        cost = pl.CostEstimate(
+            flops=epilogue.flops(rows, piece),
+            transcendentals=0,
+            bytes_accessed=2 * rows * hidden * itemsize,
+            remote_bytes_transferred=remote * itemsize,
+        )
+    result = pl.pallas_call(
         functools.partial(
             _kernel,
             axis_name=axis_name,
             num_chips=num_chips,
             piece_tiles=piece_tiles,
             starts=starts,
+            epilogue=epilogue,
         ),
-        out_shape=jax.ShapeDtypeStruct((rows, hidden), x.dtype),
-        in_specs=[pl.BlockSpec(memory_space=pl.ANY)],
-        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        out_shape=out_shape,
+        in_specs=in_specs,
+        out_specs=out_specs,
         scratch_shapes=[
             pltpu.VMEM((rows, half), x.dtype),
             pltpu.VMEM((rows, half), x.dtype),
@@ -241,6 +362,7 @@ def direct_all_reduce_local(
             pltpu.SemaphoreType.DMA((num_chips,)),
             pltpu.SemaphoreType.DMA((num_chips,)),
             pltpu.SemaphoreType.DMA((2,)),
+            *extra_scratch,
         ],
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
@@ -248,5 +370,7 @@ def direct_all_reduce_local(
             skip_device_barrier=True,
         ),
         name="inkling2_direct_all_reduce",
+        cost_estimate=cost,
         interpret=interpret,
-    )(x)
+    )(x, *operands)
+    return (result,) if epilogue is None else tuple(result)

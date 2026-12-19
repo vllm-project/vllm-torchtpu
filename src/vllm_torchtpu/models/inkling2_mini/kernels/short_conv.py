@@ -64,7 +64,7 @@ _MAX_DMA_LANES = 1152
 _SINGLE_BLOCK_TOKENS = 64
 # VMEM the blocks and scratch of one call may take: half the default scoped
 # limit, leaving the rest to the pipeline's own buffers.
-_VMEM_BUDGET_BYTES = 16 * 1024 * 1024
+VMEM_BUDGET_BYTES = 16 * 1024 * 1024
 
 
 def _lane_tile(channels: int) -> int:
@@ -104,7 +104,7 @@ def _takes_decode_path(
         return False
     vmem = _vmem_bytes(block_tokens, block_channels, num_slots, kernel_size)
     vmem += _decode_vmem_bytes(block_tokens, block_channels, num_slots, dyn_width)
-    return vmem + chain_bytes <= _VMEM_BUDGET_BYTES
+    return vmem + chain_bytes <= VMEM_BUDGET_BYTES
 
 
 def _decode_vmem_bytes(
@@ -150,11 +150,11 @@ def _channel_block(
         ]
     for block in blocks:
         if _vmem_bytes(block_tokens, block, num_slots, kernel_size) <= (
-            _VMEM_BUDGET_BYTES
+            VMEM_BUDGET_BYTES
         ):
             return block
     raise ValueError(
-        f"No channel block of {channels} channels fits {_VMEM_BUDGET_BYTES} bytes "
+        f"No channel block of {channels} channels fits {VMEM_BUDGET_BYTES} bytes "
         f"of VMEM at {block_tokens} tokens and {num_slots} state slots; lower "
         "--max-num-seqs."
     )
@@ -223,6 +223,14 @@ class _Chain:
     prefetch_offset: int = 0
     prefetch_channels: int = 0
     defer: bool = False
+    # Streams (their channel offsets) whose slot rows of ``piece_width``
+    # columns from a per-call column (a scalar operand) the call reads for a
+    # conv run elsewhere (``read_pieces`` of ``short_conv_chained``), on any step.
+    piece_offsets: tuple[int, ...] = ()
+    piece_width: int = 0
+    # Also writes given piece rows of the same streams and columns to another
+    # pool (the previous layer's, whose pieces were convolved elsewhere).
+    flush_pieces: bool = False
 
     @property
     def returns_rows(self) -> bool:
@@ -264,7 +272,7 @@ def _kernel(
     # One SMEM operand, unpacked: each scalar prefetch operand is its own
     # copy at the call's start.
     qsl_ref, read_slot_ref, write_slot_ref, total_ref, first_ref, end_ref, fast_ref = (
-        _Scalars(scalars_ref, offset) for offset in scalar_offsets
+        _Scalars(scalars_ref, offset) for offset in scalar_offsets[:7]
     )
     refs = list(refs)
     x_ref = refs.pop(0)
@@ -280,9 +288,18 @@ def _kernel(
         # buffer.
         refs.pop(0)
     flush_ref = refs.pop(0) if chain.flush_channels else None
-    _, y_ref, pool_ref = refs.pop(0), refs.pop(0), refs.pop(0)
+    num_flushed = len(chain.piece_offsets) if chain.flush_pieces else 0
+    flushed_refs = [refs.pop(0) for _ in range(num_flushed)]
+    refs.pop(0)  # the pool: aliased to its output
+    if num_flushed:
+        refs.pop(0)  # the other pool: aliased to its output
+    y_ref, pool_ref = refs.pop(0), refs.pop(0)
     new_rows_ref = refs.pop(0) if chain.returns_rows else None
     prefetch_ref = refs.pop(0) if chain.prefetch_channels else None
+    piece_refs = [refs.pop(0) for _ in chain.piece_offsets]
+    other_pool_ref = refs.pop(0) if num_flushed else None
+    if piece_refs:
+        piece_sems = refs.pop()
     x_ext, override, offsets, shift, staged, slots, sems, chain_sems = refs[:8]
     if new_rows_ref is not None:
         # Aliased to ``rows_ref`` when given: the rows are updated in place.
@@ -341,6 +358,23 @@ def _kernel(
     def start_reads() -> None:
         for copy in slot_copies(to_pool=False):
             copy.start()
+
+    piece_copies = []
+    if piece_refs:
+        piece_column = scalars_ref[scalar_offsets[7]]
+        for i, (offset, ref) in enumerate(zip(chain.piece_offsets, piece_refs)):
+            start = pl.multiple_of(offset + piece_column, _LANES)
+            src = pool_ref.at[:, :, pl.ds(start, chain.piece_width)]
+            piece_copies.append(pltpu.make_async_copy(src, ref, piece_sems.at[i]))
+            if other_pool_ref is not None:
+                dst = other_pool_ref.at[:, :, pl.ds(start, chain.piece_width)]
+                sem = piece_sems.at[len(piece_refs) + i]
+                piece_copies.append(pltpu.make_async_copy(flushed_refs[i], dst, sem))
+
+        @pl.when(ti == 0)
+        def _():
+            for copy in piece_copies:
+                copy.start()
 
     # Only a decode step chains: the other paths read and write their own rows.
     fast = fast_ref[0] == 1
@@ -634,6 +668,8 @@ def _kernel(
         _branch(jnp.logical_not(fast), general)
     else:
         general()
+    for copy in piece_copies:
+        copy.wait()
 
 
 def _blocks(
@@ -791,6 +827,106 @@ def short_conv_chained(
     return y, pool, new_rows, prefetched
 
 
+def reads_pieces(
+    num_tokens: int, channels: int, num_slots: int, kernel_size: int
+) -> bool:
+    """Whether ``short_conv_read_pieces`` serves a call of ``num_tokens``
+    tokens: one block over all channels (the piece rows it moves stay out of
+    VMEM)."""
+    _, num_token_blocks, block_channels = _blocks(
+        num_tokens, channels, num_slots, kernel_size
+    )
+    return num_token_blocks == 1 and block_channels == channels
+
+
+def short_conv_read_pieces(
+    x: jax.Array,
+    pool: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array | None,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    *,
+    chan_offset: int,
+    column: jax.Array,
+    piece_offsets: tuple[int, ...],
+    piece_width: int,
+    flush: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, list[jax.Array], jax.Array | None]:
+    """``short_conv`` (one block: a decode bucket) that also reads, for each
+    stream at ``piece_offsets``, the slot rows ``[K - 1, num_slots,
+    piece_width]`` of its columns from ``column`` (``[1]`` int32, a multiple
+    of 128) on: the carried rows of a conv run on that piece elsewhere
+    (``piece_conv.PieceConv``). With ``flush`` ``(other pool, piece rows)``,
+    it also writes those rows to the same columns of the other pool. Returns
+    ``(y, pool, piece rows, other pool or None)``."""
+    chain = _Chain(
+        piece_offsets=piece_offsets,
+        piece_width=piece_width,
+        flush_pieces=flush is not None,
+    )
+    y, pool, extra = _short_conv(
+        x,
+        pool,
+        taps,
+        dyn_taps,
+        (state_indices, query_start_loc, request_distribution, seq_lens),
+        chan_offset=chan_offset,
+        chain=chain,
+        piece_column=column,
+        flush_pieces=flush,
+        interpret=interpret,
+    )
+    other = None if flush is None else jnp.transpose(extra.pop(), (1, 0, 2))
+    return y, pool, extra, other
+
+
+def _write_pieces_kernel(column_ref, *refs, offsets: tuple[int, ...]):
+    pieces, (_, pool_ref, sems) = refs[: len(offsets)], refs[len(offsets) :]
+    copies = []
+    for i, (offset, piece) in enumerate(zip(offsets, pieces, strict=True)):
+        start = pl.multiple_of(offset + column_ref[0], _LANES)
+        dst = pool_ref.at[:, :, pl.ds(start, piece.shape[2])]
+        copies.append(pltpu.make_async_copy(piece, dst, sems.at[i]))
+    for copy in copies:
+        copy.start()
+    for copy in copies:
+        copy.wait()
+
+
+def write_pieces(
+    pool: jax.Array,
+    column: jax.Array,
+    pieces: tuple[jax.Array, ...],
+    offsets: tuple[int, ...],
+    *,
+    interpret: bool = False,
+) -> jax.Array:
+    """Writes each stream's piece rows ``[K - 1, num_slots, width]`` (the new
+    carried rows of ``short_conv_read_pieces``' pieces) to the pool at the
+    stream's offset plus ``column``; ``pool`` is updated in place when the
+    caller donates it."""
+    pool_t = jnp.transpose(pool, (1, 0, 2))
+    pool_t = pl.pallas_call(
+        functools.partial(_write_pieces_kernel, offsets=offsets),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            *[pl.BlockSpec(memory_space=pl.ANY)] * len(pieces),
+            pl.BlockSpec(memory_space=pl.ANY),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pl.ANY),
+        out_shape=jax.ShapeDtypeStruct(pool_t.shape, pool_t.dtype),
+        scratch_shapes=[pltpu.SemaphoreType.DMA((len(pieces),))],
+        input_output_aliases={1 + len(pieces): 0},
+        interpret=interpret,
+        name="inkling2_short_conv_write_pieces",
+    )(column.astype(jnp.int32).reshape(1), *pieces, pool_t)
+    return jnp.transpose(pool_t, (1, 0, 2))
+
+
 def _short_conv(
     x: jax.Array,
     pool: jax.Array,
@@ -801,6 +937,8 @@ def _short_conv(
     chan_offset: int,
     chain: _Chain,
     chain_operands: tuple[jax.Array, ...] = (),
+    piece_column: jax.Array | None = None,
+    flush_pieces: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, list[jax.Array]]:
     state_indices, query_start_loc, request_distribution, seq_lens = metadata
@@ -874,6 +1012,9 @@ def _short_conv(
     else:
         fast = jnp.zeros((1,), jnp.int32)
     scalars += (fast,)
+    if chain.piece_offsets:
+        assert piece_column is not None
+        scalars += (piece_column.astype(jnp.int32).reshape(1),)
     scalar_offsets = (0, *itertools.accumulate(a.shape[0] for a in scalars[:-1]))
     scalars = jnp.concatenate(scalars)
 
@@ -923,15 +1064,30 @@ def _short_conv(
         # nothing in or out besides the slot rows.
         in_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(in_specs)
         y_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
-    if chain != _Chain() and not (decode_path and y_spec is not block):
+    reads_pieces_only = chain == _Chain(
+        piece_offsets=chain.piece_offsets,
+        piece_width=chain.piece_width,
+        flush_pieces=chain.flush_pieces,
+    )
+    if chain.piece_offsets and y_spec is block:
+        raise ValueError(f"A call of {num_tokens} tokens cannot read pieces.")
+    chains = decode_path and y_spec is not block
+    if chain != _Chain() and not reads_pieces_only and not chains:
         raise ValueError(f"A call of {num_tokens} tokens cannot chain.")
     # The chain's slot rows (this stream's, the previous stream's) in VMEM.
     in_specs += [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(chain_operands)
     operands += chain_operands
+    if flush_pieces is not None:
+        in_specs += [pl.BlockSpec(memory_space=pl.ANY)] * len(flush_pieces[1])
+        operands += flush_pieces[1]
     in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
     # [history, num_slots, D]: a bitcast of the pool's TPU layout.
     operands.append(jnp.transpose(pool, (1, 0, 2)))
     aliases = {len(operands): 1}
+    if flush_pieces is not None:
+        in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
+        operands.append(jnp.transpose(flush_pieces[0], (1, 0, 2)))
+        other_pool_operand = len(operands)
     chain_specs, chain_shapes = [], []
     if chain.returns_rows:
         if chain.rows:
@@ -940,6 +1096,13 @@ def _short_conv(
     if chain.prefetch_channels:
         chain_shapes.append((history, num_slots, chain.prefetch_channels))
     chain_specs = [pl.BlockSpec(memory_space=pltpu.VMEM)] * len(chain_shapes)
+    # Piece rows stay wherever XLA keeps them (``piece_conv.PieceConv``).
+    chain_shapes += [(history, num_slots, chain.piece_width)] * len(chain.piece_offsets)
+    chain_specs += [pl.BlockSpec(memory_space=pl.ANY)] * len(chain.piece_offsets)
+    if flush_pieces is not None:
+        aliases[other_pool_operand] = 2 + len(chain_shapes)
+        chain_shapes.append(operands[other_pool_operand - 1].shape)
+        chain_specs.append(pl.BlockSpec(memory_space=pl.ANY))
 
     num_tap_sets = 1 if dyn_taps is None else 2
     kernel = functools.partial(
@@ -992,6 +1155,15 @@ def _short_conv(
                 pltpu.SemaphoreType.DMA((len(_dma_chunks(block_channels)),)),
                 pltpu.SemaphoreType.DMA((2,)),
                 *decode_scratch,
+                *(
+                    [
+                        pltpu.SemaphoreType.DMA(
+                            ((1 + chain.flush_pieces) * len(chain.piece_offsets),)
+                        )
+                    ]
+                    if chain.piece_offsets
+                    else []
+                ),
             ],
         ),
         out_shape=[

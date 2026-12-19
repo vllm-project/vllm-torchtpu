@@ -15,7 +15,7 @@
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import torch
 from torch import nn
@@ -29,7 +29,8 @@ from vllm.model_executor.layers.mamba.abstract import MambaBase
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
-from vllm_torchtpu.models.inkling2_mini.ops import sconv
+from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
+from vllm_torchtpu.models.inkling2_mini.ops import all_reduce, sconv
 
 
 class ConvStream:
@@ -53,6 +54,27 @@ class ConvChain(NamedTuple):
     rows: torch.Tensor
     flush: torch.Tensor
     flush_stream: int
+
+
+class PieceRows(NamedTuple):
+    """This rank's slot rows of the attention-output and MoE-output streams on
+    its piece of columns (``all_reduce.PieceConvOps``), read by the k|v call."""
+
+    attention: torch.Tensor
+    mlp: torch.Tensor
+
+
+class PendingPieces(NamedTuple):
+    """A layer's new piece rows, not yet in its pool: the next layer's k|v
+    call writes them (``Inkling2ConvState.conv_read_pieces``), the last
+    layer's are written on their own (``write``)."""
+
+    state: Inkling2ConvState
+    column: torch.Tensor
+    rows: PieceRows
+
+    def write(self) -> None:
+        self.state.write_pieces(self.column, self.rows)
 
 
 def conv_state_shape(
@@ -101,6 +123,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
             kv_channels=kv_channels, hidden_size=hidden_size, kernel_size=kernel_size
         )
         self.state_dtype = vllm_config.model_config.dtype
+        self.kernel_size = kernel_size
         self.widths = (kv_channels, kv_channels, hidden_size, hidden_size)
         # The widest call of conv_chained: k|v runs as one call.
         self.chain_width = max(2 * kv_channels, hidden_size)
@@ -196,6 +219,120 @@ class Inkling2ConvState(nn.Module, MambaBase):
             return y, None
         assert new_rows is not None and prefetched is not None
         return y, ConvChain(prefetched, new_rows, stream)
+
+    def has_pool(self) -> bool:
+        """Whether this step has the state pool (not the profile run)."""
+        return (
+            runtime_metadata(self.prefix) is not None
+            and bool(self.kv_cache)
+            and self.kv_cache[0].numel() > 0
+        )
+
+    def metadata(self) -> tuple[torch.Tensor, ...]:
+        """This step's conv metadata, as the piece-conv all-reduces take it."""
+        metadata = runtime_metadata(self.prefix)
+        assert metadata is not None and metadata.mamba_state_indices is not None
+        return (
+            metadata.mamba_state_indices,
+            metadata.query_start_loc,
+            metadata.request_distribution,
+            metadata.seq_lens,
+        )
+
+    def piece_convs(
+        self, num_tokens: Any, dtype: torch.dtype
+    ) -> all_reduce.PieceConvOps | None:
+        """The piece-conv all-reduces where they serve this step's output
+        convs of ``num_tokens`` tokens (``num_tokens`` may be symbolic) and
+        the k|v call can read their piece rows; decided from shapes only."""
+        if not self._keeps_pieces():
+            return None
+        num_slots = int(self.kv_cache[0].shape[0])
+        return all_reduce.piece_conv_ops(num_tokens, dtype, num_slots, self.kernel_size)
+
+    def _keeps_pieces(self) -> bool:
+        """Whether decode steps take the piece-conv all-reduces, so each rank
+        holds only its pieces' state of the output streams (shapes only)."""
+        if not self.has_pool():
+            return False
+        num_slots = int(self.kv_cache[0].shape[0])
+        return all_reduce.piece_convs_for(
+            num_slots, self.kernel_size
+        ) is not None and short_conv.reads_pieces(
+            all_reduce.MAX_ROWS,
+            self.widths[ConvStream.KEY] + self.widths[ConvStream.VALUE],
+            num_slots,
+            self.kernel_size,
+        )
+
+    def _piece_offsets(self) -> tuple[int, int]:
+        return (
+            self.channel_offsets[ConvStream.ATTN_OUT],
+            self.channel_offsets[ConvStream.MLP_OUT],
+        )
+
+    def conv_read_pieces(
+        self,
+        x: torch.Tensor,
+        taps: torch.Tensor,
+        stream: int,
+        column: torch.Tensor,
+        width: int,
+        dyn_taps: torch.Tensor | None = None,
+        flush: PendingPieces | None = None,
+    ) -> tuple[torch.Tensor, PieceRows]:
+        """``conv`` of a decode bucket that also reads this rank's piece rows
+        (columns ``[column, column + width)``) of the output streams, whose
+        convs run inside the all-reduces (``all_reduce.PieceConvOps``), and
+        writes ``flush``'s (the previous layer's new rows) to its pool."""
+        if flush is not None:
+            # The kernel writes them at this layer's piece columns (the
+            # column is the rank's, the same for every layer).
+            assert flush.state._piece_offsets() == self._piece_offsets()
+        state_indices, query_start_loc, request_distribution, seq_lens = self.metadata()
+        y, attention, mlp = sconv.inkling2_short_conv_read_pieces(
+            x,
+            self.kv_cache[0],
+            taps,
+            dyn_taps=dyn_taps,
+            flush=None if flush is None else (flush.state.kv_cache[0], flush.rows),
+            column=column,
+            state_indices=state_indices,
+            query_start_loc=query_start_loc,
+            request_distribution=request_distribution,
+            seq_lens=seq_lens,
+            chan_offset=self.channel_offsets[stream],
+            piece_offsets=self._piece_offsets(),
+            piece_width=width,
+        )
+        return y, PieceRows(attention, mlp)
+
+    def write_pieces(self, column: torch.Tensor, rows: PieceRows) -> None:
+        """Writes this rank's new piece rows of the output streams."""
+        sconv.inkling2_write_pieces(
+            self.kv_cache[0], column, tuple(rows), self._piece_offsets()
+        )
+
+    def sync_pieces(self, owned: torch.Tensor) -> None:
+        """Where the piece-conv all-reduces are installed, each rank holds the
+        output streams' state of its piece only: sums every rank's owned
+        columns (``owned``, int32 ``[start, end)`` of the hidden width) into
+        every pool, before a step that convolves those streams over all
+        columns. An all-reduce of the output streams' pool in every layer of
+        such a step (prefill and mixed steps), also where the pools agree."""
+        if not self._keeps_pieces():
+            return
+        pool = self.kv_cache[0]
+        start = self.channel_offsets[ConvStream.ATTN_OUT]
+        hidden = self.widths[ConvStream.ATTN_OUT]
+        tail = pool[:, :, start:]
+        lane = torch.arange(hidden, dtype=torch.int32, device=pool.device)
+        mine = (lane >= owned[0]) & (lane < owned[1])
+        mine = torch.cat([mine] * (tail.shape[2] // hidden))
+        synced = tensor_model_parallel_all_reduce(
+            torch.where(mine, tail, torch.zeros_like(tail))
+        )
+        pool[:, :, start:].copy_(synced)
 
     def conv_token_shard(
         self,

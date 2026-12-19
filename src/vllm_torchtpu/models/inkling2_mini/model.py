@@ -46,7 +46,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Callable, Iterable, Sequence
-from typing import cast
+from typing import NamedTuple, cast
 
 import torch
 from torch import nn
@@ -96,11 +96,13 @@ from .conv_state import (
     ConvChain,
     ConvStream,
     Inkling2ConvState,
+    PendingPieces,
+    PieceRows,
     conv_state_shape,
     runtime_metadata,
 )
 from .hf_config import Inkling2LoopTextConfig
-from .ops import attention, attn_res, q_rel_sink
+from .ops import all_reduce, attention, attn_res, q_rel_sink
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
 from .quant import ring_replicated_experts
 
@@ -165,6 +167,17 @@ class TokenShard:
         """All-to-all over the ranks: block ``d`` of ``x``'s leading axis goes
         to rank ``d``, block ``r`` of the result came from rank ``r``."""
         return all_to_all(x, get_tp_group())
+
+
+class PieceStep(NamedTuple):
+    """A decode step whose output convs run inside the all-reduces
+    (``all_reduce.PieceConvOps``) on this rank's piece starting at
+    ``column`` (a ``[1]`` int32 tensor); ``pending`` the previous layer's
+    new piece rows, which this layer's k|v call writes."""
+
+    ops: all_reduce.PieceConvOps
+    column: torch.Tensor
+    pending: PendingPieces | None
 
 
 def rms_norm(
@@ -470,10 +483,13 @@ class Inkling2Attention(nn.Module):
         self.wv_dv = _kv_head_linear(
             hidden, num_kv_heads, self.head_dim, quant_config, f"{prefix}.wv_dv"
         )
+        # The ranks' outputs are summed in forward, inside the output conv's
+        # all-reduce on a ``PieceStep``.
         self.wo_ud = RowParallelLinear(
             num_heads * self.head_dim,
             hidden,
             bias=False,
+            reduce_results=False,
             quant_config=quant_config,
             prefix=f"{prefix}.wo_ud",
         )
@@ -652,18 +668,29 @@ class Inkling2Attention(nn.Module):
         dyn_taps: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         chained: bool = False,
-    ) -> tuple[torch.Tensor, torch.Tensor, ConvChain | None]:
+        pieces: PieceStep | None = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, ConvChain | PieceRows | None]:
         """This rank's KV heads ``[T, kv_heads * head_dim]`` of the k / v
         projections -> the attention's k and v ``[T, kv_heads, head_dim]``,
         and with ``chained`` the conv chain the attention-output conv
-        continues."""
+        continues (with ``pieces``, the output streams' piece rows)."""
         num_tokens, dtype = k.shape[0], k.dtype
         # The key and value streams are adjacent in the conv-state pool and
         # their convs are per channel: one call convolves both.
         kv_in = torch.cat([k, v], dim=1)
         taps = torch.cat([self.k_taps, self.v_taps], dim=1)
-        chain = None
-        if chained:
+        chain: ConvChain | PieceRows | None = None
+        if pieces is not None:
+            kv, chain = caches.conv_state.conv_read_pieces(
+                kv_in,
+                taps,
+                ConvStream.KEY,
+                pieces.column,
+                pieces.ops.width,
+                dyn_taps=dyn_taps,
+                flush=pieces.pending,
+            )
+        elif chained:
             kv, chain = caches.conv_state.conv_chained(
                 kv_in,
                 taps,
@@ -689,9 +716,11 @@ class Inkling2Attention(nn.Module):
         xv: torch.Tensor,
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
-    ) -> tuple[torch.Tensor, ConvChain | None]:
+        pieces: PieceStep | None = None,
+    ) -> tuple[torch.Tensor, ConvChain | PieceRows | None]:
         """The attention output of a replicated step, and the conv chain its
-        output conv continues."""
+        output conv continues; on a ``PieceStep``, this rank's partial sum of
+        the output and the output streams' piece rows."""
         num_tokens, dtype = xq.shape[0], xq.dtype
         # Every bucket of a replicated step reads the stacked weights: the
         # decode buckets' executables are handed to the trace that serves the
@@ -715,7 +744,7 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        k, v, chain = self._conv_kv(k, v, dyn_taps, caches, chained=True)
+        k, v, chain = self._conv_kv(k, v, dyn_taps, caches, chained=True, pieces=pieces)
         # In q's dtype: fp32 from the kernel, rounded as the bf16 path rounds.
         out = self._attend(q, k, v, rel, sink, caches).to(dtype)
         gate, _ = self.gate_attn(xq)
@@ -723,6 +752,8 @@ class Inkling2Attention(nn.Module):
             dtype
         )
         out, _ = self.wo_ud(out)
+        if pieces is None:
+            out = tensor_model_parallel_all_reduce(out)
         return out, chain
 
     def forward_token_shard(
@@ -1047,14 +1078,24 @@ class Inkling2DecoderLayer(nn.Module):
         caches: Inkling2VisitCaches,
         messages: Sequence[torch.Tensor] | None = None,
         shard: TokenShard | None = None,
-    ) -> torch.Tensor:
+        piece_layout: torch.Tensor | None = None,
+        pending: PendingPieces | None = None,
+    ) -> tuple[torch.Tensor, PendingPieces | None]:
         """``h`` the layer input, ``blocks`` the completed blocks so far,
         ``messages`` the (q, k, v, mlp) messages of a core layer's pass >= 1.
         With ``shard``, ``h``, ``blocks`` and the result are this rank's token
         shard; attention exchanges rows with the head owners
         (``Inkling2Attention.forward_token_shard``) and the MoE runs on the
-        gathered rows."""
+        gathered rows. ``piece_layout`` is ``Inkling2LoopModel.piece_layout``;
+        on a ``PieceStep`` the layer takes the previous layer's ``pending``
+        piece rows and returns its own beside its output."""
         dtype = h.dtype
+        pieces = self._piece_step(h, caches, shard, piece_layout, pending)
+        if pieces is None:
+            if pending is not None:
+                pending.write()
+            if piece_layout is not None:
+                caches.conv_state.sync_pieces(piece_layout)
         norms = list(self.input_norms.values())
         gates = self.message_gates
         # The fused decode kernel takes a mix and its norms with no gate between.
@@ -1084,7 +1125,13 @@ class Inkling2DecoderLayer(nn.Module):
         if self.is_local:
             tau = None
         chain = None
-        if shard is None:
+        if pieces is not None:
+            a, rows = self.attn(xq, xk, xv, tau, caches, pieces)
+            assert isinstance(rows, PieceRows)
+            a, attention_rows = pieces.ops.attention(
+                a, self.attn_taps, rows.attention, *caches.conv_state.metadata()
+            )
+        elif shard is None:
             a, chain = self.attn(xq, xk, xv, tau, caches)
             a, chain = caches.conv_state.conv_chained(
                 a,
@@ -1118,6 +1165,18 @@ class Inkling2DecoderLayer(nn.Module):
                 assert gates is not None
                 mlp_in = gates["mlp"](mlp_in, messages[3])
             mlp_in = self.mlp_norm(mlp_in, dtype)
+        if pieces is not None:
+            # The MoE-output conv and the residual sum on this rank's piece.
+            residual = last
+            out, mlp_rows = pieces.ops.mlp[len(residual)](
+                self.mlp(mlp_in),
+                self.mlp_taps,
+                rows.mlp,
+                *caches.conv_state.metadata(),
+                *residual,
+            )
+            rows = PieceRows(attention_rows, mlp_rows)
+            return out, PendingPieces(caches.conv_state, pieces.column, rows)
         if shard is None:
             out = tensor_model_parallel_all_reduce(self.mlp(mlp_in))
             out, _ = caches.conv_state.conv_chained(
@@ -1132,7 +1191,24 @@ class Inkling2DecoderLayer(nn.Module):
                 shard.rank,
                 shard.size,
             )
-        return (partial + out.float()).to(dtype)
+        return (partial + out.float()).to(dtype), None
+
+    def _piece_step(
+        self,
+        h: torch.Tensor,
+        caches: Inkling2VisitCaches,
+        shard: TokenShard | None,
+        piece_layout: torch.Tensor | None,
+        pending: PendingPieces | None,
+    ) -> PieceStep | None:
+        """The step's ``PieceStep``, where the piece-conv all-reduces serve a
+        replicated step of ``h``'s shape; decided from shapes only."""
+        if shard is not None or piece_layout is None:
+            return None
+        ops = caches.conv_state.piece_convs(h.shape[0], h.dtype)
+        if ops is None:
+            return None
+        return PieceStep(ops, piece_layout[:1], pending)
 
 
 @support_torch_compile(
@@ -1203,6 +1279,14 @@ class Inkling2LoopModel(nn.Module):
             if config.loop_core_layers
             else None
         )
+        # This rank's piece of the output convs' columns when the piece-conv
+        # all-reduces are installed (``set_piece_layout``): its first column
+        # and the end of the columns it owns. A tensor, as tp_rank.
+        self.register_buffer(
+            "piece_layout",
+            torch.zeros(2, dtype=torch.int32, device=self.output_query.device),
+            persistent=False,
+        )
         if self.sequence_parallel:
             # This rank's index as a tensor: slicing by a Python int would
             # give every rank its own graph.
@@ -1215,6 +1299,11 @@ class Inkling2LoopModel(nn.Module):
                 ),
                 persistent=False,
             )
+
+    def set_piece_layout(self, ops: all_reduce.PieceConvOps) -> None:
+        """Records this rank's piece of ``ops`` (called at load, per rank)."""
+        layout = torch.tensor([ops.column, ops.owned_end], dtype=torch.int32)
+        self.piece_layout.copy_(layout.to(self.piece_layout.device))
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         embeds = self.embed(input_ids)
@@ -1267,6 +1356,7 @@ class Inkling2LoopModel(nn.Module):
             shard = TokenShard(positions.shape[0], self.tp_rank, self.tp_size)
             inputs_embeds = shard.split(inputs_embeds)
         h, blocks = inputs_embeds, []
+        pending: PendingPieces | None = None
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
         for visit, i in enumerate(self.visit_layer_ids):
@@ -1286,10 +1376,21 @@ class Inkling2LoopModel(nn.Module):
                 messages = attn_res.block_attn_res(
                     *message_source, self.message_queries[i - core.start], self.eps
                 )
-            out = layers[i](h, blocks, tau, visits[visit], messages, shard)
+            out, pending = layers[i](
+                h,
+                blocks,
+                tau,
+                visits[visit],
+                messages,
+                shard,
+                self.piece_layout,
+                pending,
+            )
             if layers[i].is_block_boundary:
                 blocks = [*blocks, h]
             h = out
+        if pending is not None:
+            pending.write()
         if attn_res.kernel_applies(h):
             (final,) = attn_res.attn_res_norm_kernel(
                 blocks, [h], self.output_query, [self.norm.weight], self.eps

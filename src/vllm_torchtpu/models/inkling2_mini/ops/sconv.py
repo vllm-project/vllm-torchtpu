@@ -42,6 +42,8 @@ from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 from vllm_torchtpu.models.inkling2_mini.kernels.short_conv import (
     short_conv,
     short_conv_chained,
+    short_conv_read_pieces,
+    write_pieces,
 )
 from vllm_torchtpu.models.inkling2_mini.ops.ragged import token_sequence_ids
 
@@ -633,6 +635,259 @@ def _chain_last_op(
         flush=(flush, flush_offset),
     )
     return pool, y
+
+
+def inkling2_short_conv_read_pieces(
+    x: torch.Tensor,
+    pool: torch.Tensor,
+    taps: torch.Tensor,
+    *,
+    dyn_taps: torch.Tensor | None = None,
+    column: torch.Tensor,
+    state_indices: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    seq_lens: torch.Tensor,
+    chan_offset: int,
+    piece_offsets: tuple[int, int],
+    piece_width: int,
+    flush: tuple[torch.Tensor, tuple[torch.Tensor, ...]] | None = None,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Torch entry of ``short_conv_read_pieces`` for two piece streams:
+    returns ``(y, piece rows of the first, of the second)``; updates ``pool``
+    (and ``flush``'s other pool, given its two piece rows) in place."""
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    args = (column, *metadata, chan_offset, *piece_offsets, piece_width)
+    if flush is not None:
+        other, rows = flush
+        if dyn_taps is None:
+            new_pool, new_other, y, first, second = _read_pieces_flush_op(
+                pool, other, x, taps, *rows, *args
+            )
+        else:
+            new_pool, new_other, y, first, second = _dynamic_read_pieces_flush_op(
+                pool, other, x, taps, dyn_taps, *rows, *args
+            )
+        other.copy_(new_other)
+    elif dyn_taps is None:
+        new_pool, y, first, second = _read_pieces_op(pool, x, taps, *args)
+    else:
+        new_pool, y, first, second = _dynamic_read_pieces_op(
+            pool, x, taps, dyn_taps, *args
+        )
+    pool.copy_(new_pool)
+    return y, first, second
+
+
+def _read_pieces(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array | None,
+    column: jax.Array,
+    metadata: tuple[jax.Array, ...],
+    chan_offset: int,
+    piece_offsets: tuple[int, int],
+    piece_width: int,
+    flush: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
+) -> tuple[jax.Array, ...]:
+    y, pool, pieces, other = short_conv_read_pieces(
+        x,
+        pool,
+        taps,
+        dyn_taps,
+        *metadata,
+        chan_offset=chan_offset,
+        column=column,
+        piece_offsets=piece_offsets,
+        piece_width=piece_width,
+        flush=flush,
+    )
+    return (pool, y, *pieces) if other is None else (pool, other, y, *pieces)
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_read_pieces", donate_argnums=(0,))
+def _read_pieces_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        x,
+        taps,
+        None,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+    )
+
+
+@pallas.jax_op(
+    "pallas::inkling2_mini_dynamic_short_conv_read_pieces", donate_argnums=(0,)
+)
+def _dynamic_read_pieces_op(
+    pool: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        x,
+        taps,
+        dyn_taps,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+    )
+
+
+def _fake_read_pieces(
+    pool: torch.Tensor, x: torch.Tensor, *args: object
+) -> tuple[torch.Tensor, ...]:
+    piece_width = args[-1]
+    assert isinstance(piece_width, int)
+    piece = _slot_rows(pool, piece_width)
+    return torch.empty_like(pool), torch.empty_like(x), piece, torch.empty_like(piece)
+
+
+@pallas.jax_op(
+    "pallas::inkling2_mini_short_conv_read_pieces_flush", donate_argnums=(0, 1)
+)
+def _read_pieces_flush_op(
+    pool: jax.Array,
+    other: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    first_rows: jax.Array,
+    second_rows: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        x,
+        taps,
+        None,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+        flush=(other, (first_rows, second_rows)),
+    )
+
+
+@pallas.jax_op(
+    "pallas::inkling2_mini_dynamic_short_conv_read_pieces_flush",
+    donate_argnums=(0, 1),
+)
+def _dynamic_read_pieces_flush_op(
+    pool: jax.Array,
+    other: jax.Array,
+    x: jax.Array,
+    taps: jax.Array,
+    dyn_taps: jax.Array,
+    first_rows: jax.Array,
+    second_rows: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        x,
+        taps,
+        dyn_taps,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+        flush=(other, (first_rows, second_rows)),
+    )
+
+
+def _fake_read_pieces_flush(
+    pool: torch.Tensor, other: torch.Tensor, x: torch.Tensor, *args: object
+) -> tuple[torch.Tensor, ...]:
+    new_pool, y, first, second = _fake_read_pieces(pool, x, *args)
+    return new_pool, torch.empty_like(other), y, first, second
+
+
+_read_pieces_op.register_fake(_fake_read_pieces)
+_dynamic_read_pieces_op.register_fake(_fake_read_pieces)
+_read_pieces_flush_op.register_fake(_fake_read_pieces_flush)
+_dynamic_read_pieces_flush_op.register_fake(_fake_read_pieces_flush)
+
+
+def inkling2_write_pieces(
+    pool: torch.Tensor,
+    column: torch.Tensor,
+    pieces: tuple[torch.Tensor, torch.Tensor],
+    piece_offsets: tuple[int, int],
+) -> None:
+    """Torch entry of ``write_pieces`` for two piece streams; updates
+    ``pool`` in place."""
+    pool.copy_(_write_pieces_op(pool, column, *pieces, *piece_offsets))
+
+
+@pallas.jax_op("pallas::inkling2_mini_short_conv_write_pieces", donate_argnums=(0,))
+def _write_pieces_op(
+    pool: jax.Array,
+    column: jax.Array,
+    first: jax.Array,
+    second: jax.Array,
+    first_offset: int,
+    second_offset: int,
+) -> jax.Array:
+    return write_pieces(pool, column, (first, second), (first_offset, second_offset))
+
+
+@_write_pieces_op.register_fake
+def _(pool: torch.Tensor, *args: object) -> torch.Tensor:
+    del args
+    return torch.empty_like(pool)
 
 
 def _slot_rows(pool: torch.Tensor, channels: int) -> torch.Tensor:
