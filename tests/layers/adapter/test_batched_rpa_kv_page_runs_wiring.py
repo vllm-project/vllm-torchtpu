@@ -159,32 +159,47 @@ def _batched_impl(**attrs):
 
 
 def _binding(
-    monkeypatch, impls, *, pool_shape=(_NUM_BLOCKS * _RUNS, 1), bm_layout=None
+    monkeypatch,
+    impls,
+    *,
+    pool_shape=(_NUM_BLOCKS * _RUNS, 1),
+    bm_layout=None,
+    mamba=False,
 ):
-    from vllm.v1.kv_cache_interface import FullAttentionSpec
+    """`bind()` runs `bind_kv_page_runs` on one attention group of `impls`
+    (none if empty), after a GDN group when `mamba` is set."""
+    from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+    groups, tables, kernel_pages, caches = [], [], {}, {}
+    if mamba:
+        # State tensors per layer, and a table of whole manager blocks.
+        gdn = "model.layers.0.linear_attn"
+        spec = MambaSpec(block_size=_BLOCK, shapes=((4, 64),), dtypes=(torch.float32,))
+        groups.append(SimpleNamespace(kv_cache_spec=spec, layer_names=[gdn]))
+        tables.append(_block_table(kernel_block_size=_BLOCK))
+        kernel_pages[0] = _BLOCK
+        caches[gdn] = [torch.empty((_NUM_BLOCKS, 4, 64))]
+    if impls:
+        spec = FullAttentionSpec(
+            block_size=_BLOCK, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
+        )
+        kernel_pages[len(groups)] = _PAGE
+        groups.append(SimpleNamespace(kv_cache_spec=spec, layer_names=list(impls)))
+        tables.append(_block_table())
+        caches.update(dict.fromkeys(impls, torch.empty(pool_shape, dtype=torch.uint8)))
     rebuilt = []
     runner = SimpleNamespace(
         vllm_config=None,
-        input_batch=SimpleNamespace(block_table=[_block_table()]),
+        input_batch=SimpleNamespace(block_table=tables),
         _initialize_attention_kernels=lambda force: rebuilt.append(force),
     )
     layers = {name: SimpleNamespace(impl=impl) for name, impl in impls.items()}
     monkeypatch.setattr(page_runs, "get_layers_from_vllm_config", lambda *_: layers)
-    spec = FullAttentionSpec(
-        block_size=_BLOCK, num_kv_heads=1, head_size=256, dtype=torch.bfloat16
-    )
-    config = SimpleNamespace(
-        num_blocks=_NUM_BLOCKS,
-        kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec, layer_names=list(impls))],
-    )
-    pool = torch.empty(pool_shape, dtype=torch.uint8)
-    materialized = SimpleNamespace(
-        bm_pool_layout=bm_layout, kv_caches=dict.fromkeys(impls, pool)
-    )
+    config = SimpleNamespace(num_blocks=_NUM_BLOCKS, kv_cache_groups=groups)
+    materialized = SimpleNamespace(bm_pool_layout=bm_layout, kv_caches=caches)
 
     def bind():
-        page_runs.bind_kv_page_runs(runner, config, {0: _PAGE}, materialized)
+        page_runs.bind_kv_page_runs(runner, config, kernel_pages, materialized)
 
     return bind, rebuilt
 
@@ -199,6 +214,20 @@ def test_binding_hands_every_attention_layer_its_runs(monkeypatch):
     assert [impl.kv_run_pages for impl in impls.values()] == [_RUNS, _RUNS]
     # The custom ops are rebuilt with the runs.
     assert rebuilt == [True]
+
+
+def test_binding_skips_mamba_groups(monkeypatch):
+    # A hybrid pool: the GDN group (gid 0) holds no pages to copy in runs.
+    impl = _batched_impl()
+    bind, rebuilt = _binding(monkeypatch, {"model.layers.3.attn": impl}, mamba=True)
+    bind()
+    assert impl.kv_run_pages == _RUNS
+    assert rebuilt == [True]
+    # Without attention groups there is nothing to copy runs for.
+    bind, rebuilt = _binding(monkeypatch, {}, mamba=True)
+    with pytest.raises(NotImplementedError, match="no attention layer"):
+        bind()
+    assert not rebuilt
 
 
 @pytest.mark.parametrize(
@@ -343,10 +372,12 @@ def test_build_rpa_kernel_binds_kv_run_pages(monkeypatch):
         return FakeOp()
 
     monkeypatch.setattr(adapter.PallasAttentionBackendImpl, "_kernel_registry", {})
+    # One mesh for every layer, as in serving: only the key tells kernels apart.
+    kernel_mesh = (object(), object(), None)
     monkeypatch.setattr(
         adapter.PallasAttentionBackendImpl,
         "_select_kernel_mesh",
-        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+        staticmethod(lambda _mesh, _pcp: kernel_mesh),
     )
     monkeypatch.setattr(adapter.pallas, "jax_op", fake_jax_op)
     mesh = SimpleNamespace(shape={"attn_dp": 1, "expert": 1, "model": 1})
@@ -384,6 +415,14 @@ def test_build_rpa_kernel_binds_kv_run_pages(monkeypatch):
     assert build(runs)["kv_run_pages"] == _RUNS
     # Layers with and without runs get separate kernels.
     assert len(captured) == 2
+    # Runs set after a layer's first build reach its rebuilt kernel, as when
+    # the KV cache setup binds them after load_model built the kernels.
+    with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
+        without = plain._build_rpa_kernel(None, None, None)
+        with_runs = runs._build_rpa_kernel(None, None, None)
+        plain.set_kv_run_pages(_RUNS)
+        assert plain._build_rpa_kernel(None, None, None) is with_runs
+    assert with_runs is not without
 
     def one_page_per_dma(
         *args,

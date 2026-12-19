@@ -251,6 +251,24 @@ def test_256_token_pages(tpu):
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize(("page_size", "block_pages"), [(128, 17), (256, 9)])
+def test_new_tokens_across_a_lane_tile(tpu, page_size, block_pages):
+    # After a 2-token window, the last request's new tokens sit at [126, 130)
+    # of the step's new K/V: its new-token fetch spans two 128-token tiles, and
+    # the second lands in the next window page (its block's 1608 cached tokens
+    # end one tile into a 256-token page).
+    hist = [1000 + 211 * s for s in range(33)]
+    call = _run(
+        histories=hist,
+        q_lens=[2] + [4] * 32,
+        live=33,
+        page_size=page_size,
+        block_pages=block_pages,
+    )
+    _assert_same(call, block_pages)
+
+
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("window", [4, 16])
 def test_two_kv_heads_bf16(tpu, window):
     hist = [5000, 4095, 4096, 300, 9000, 1, 12000, 8191, 2175, 2176]
