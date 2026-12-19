@@ -461,6 +461,52 @@ def generate_block_specs(
 # Define kernels.
 
 
+def unquantized_tile_matmul(
+    tiled_lhs: jax.Array,
+    tiled_rhs: jax.Array,
+    tiled_rhs_ref: RhsRef,
+    *,
+    rhs_qbs: int,
+    scale_after_matmul: bool,
+    acc_dtype: jnp.dtype,
+) -> list[jax.Array]:
+    """Matmul of an unquantized lhs tile, one accumulator per MXU column block.
+
+    ``tiled_lhs`` is [bucket_m, tile_k]. Each [bucket_m, mxu_column_size] block
+    sums the f32 products of its rhs_qbs-row k blocks in acc_dtype; with
+    scale_after_matmul, each k block's product is first multiplied by its rhs
+    scale.
+    """
+    bucket_m, tile_k = tiled_lhs.shape
+    mxu_size = pltpu.get_tpu_info().mxu_column_size
+    rhs_tile_n = tiled_rhs.shape[1]
+    acc_list = []
+    for start_n in range(0, rhs_tile_n, mxu_size):
+        end_n = min(rhs_tile_n, start_n + mxu_size)
+        col_size = end_n - start_n
+
+        acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_dtype)
+        for start_k in range(0, tile_k, rhs_qbs):
+            end_k = min(tile_k, start_k + rhs_qbs)
+
+            block_acc = jnp.matmul(
+                tiled_lhs[:, start_k:end_k],
+                tiled_rhs[start_k:end_k, start_n:end_n],
+                preferred_element_type=jnp.float32,
+            ).astype(acc_dtype)
+
+            if scale_after_matmul:
+                b_id = start_k // rhs_qbs
+                rhs_scale_replicated = tiled_rhs_ref.get_scale(replicate_size=bucket_m)[
+                    b_id, :, start_n : start_n + col_size
+                ]
+                block_acc *= rhs_scale_replicated.astype(acc_dtype)
+
+            acc_n += block_acc
+        acc_list.append(acc_n)
+    return acc_list
+
+
 def inner_kernel(
     # In
     tiled_lhs_ref: jax.Array,
@@ -538,29 +584,14 @@ def inner_kernel(
         acc_list = []
         if not cfgs.lhs_cfgs.should_quantize:
             # Unquantized matmul path.
-            for start_n in range(0, rhs_tile_n, mxu_size):
-                end_n = min(rhs_tile_n, start_n + mxu_size)
-                col_size = end_n - start_n
-
-                acc_n = jnp.zeros((bucket_m, col_size), dtype=acc_ref.dtype)
-                for start_k in range(0, cfgs.tiles.tile_k, rhs_qbs):
-                    end_k = min(cfgs.tiles.tile_k, start_k + rhs_qbs)
-
-                    block_acc = jnp.matmul(
-                        tiled_lhs[:, start_k:end_k],
-                        tiled_rhs[start_k:end_k, start_n:end_n],
-                        preferred_element_type=jnp.float32,
-                    ).astype(acc_ref.dtype)
-
-                    if cfgs.rhs_cfgs.should_dequantize_after_matmul:
-                        b_id = start_k // rhs_qbs
-                        rhs_scale_replicated = tiled_rhs_ref.get_scale(
-                            replicate_size=bucket_m
-                        )[b_id, :, start_n : start_n + col_size]
-                        block_acc *= rhs_scale_replicated.astype(acc_ref.dtype)
-
-                    acc_n += block_acc
-                acc_list.append(acc_n)
+            acc_list = unquantized_tile_matmul(
+                tiled_lhs,
+                tiled_rhs,
+                tiled_rhs_ref,
+                rhs_qbs=rhs_qbs,
+                scale_after_matmul=cfgs.rhs_cfgs.should_dequantize_after_matmul,
+                acc_dtype=acc_ref.dtype,
+            )
         else:
             # Quantized matmul path.
             lhs_q_dtype = cast(jnp.dtype, cfgs.lhs_cfgs.quant_dtype)
@@ -1376,6 +1407,10 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     return ret
 
 
+# gmm_v2's VMEM limit when the caller passes none, as a fraction of capacity.
+DEFAULT_VMEM_LIMIT_FRACTION = 0.9
+
+
 @jax.jit(
     static_argnames=[
         "tile_info",
@@ -1461,7 +1496,9 @@ def gmm_v2(
             group_offset = group_offset[None]
 
     if vmem_limit_bytes is None:
-        vmem_limit_bytes = int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
+        vmem_limit_bytes = int(
+            pltpu.get_tpu_info().vmem_capacity_bytes * DEFAULT_VMEM_LIMIT_FRACTION
+        )
 
     cfgs = make_gmm_configs(
         lhs,
