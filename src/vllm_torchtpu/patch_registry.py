@@ -290,6 +290,26 @@ def _invoke(target: str, **kwargs):
     return None
 
 
+def register_patch(patch: Patch) -> None:
+    """Appends a model directory's patch that shared code may not name.
+
+    A model's experimental tier (`models/<model>/experimental/`) calls it from
+    its `register()`, which runs at plugin load in every process, after the
+    `plugin_load` stage and before the other stages. Registering an equal patch
+    again is a no-op.
+    """
+    global PATCHES
+    if "plugin_load" in patch.stages:
+        raise ValueError(f"{patch.target}: plugin_load runs before register_patch")
+    with _lock:
+        for registered in PATCHES:
+            if registered.target == patch.target:
+                if registered != patch:
+                    raise ValueError(f"{patch.target} is already registered")
+                return
+        PATCHES = (*PATCHES, patch)
+
+
 def apply(
     stage: Stage,
     *,

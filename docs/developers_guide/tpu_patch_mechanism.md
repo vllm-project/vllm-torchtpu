@@ -89,6 +89,11 @@ Patch(
 ),
 ```
 
+Shared code never names a model's `experimental/` code, so an experimental tier
+listed as its own model directory adds its entry from its `register()` with
+`patch_registry.register_patch(Patch(...))` instead. The entry is appended after
+`PATCHES` and cannot use `plugin_load`, which has already run.
+
 ## Completion, retries, and model selection
 
 A callback normally returns `None`, including when it intentionally does nothing
