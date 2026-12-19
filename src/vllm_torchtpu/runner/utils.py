@@ -34,6 +34,7 @@ from vllm_torchtpu.additional_config_flags import (
     PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.distributed import tpu_multiport_dp
+from vllm_torchtpu.frontend_options import SECTION as FRONTEND_OPTIONS_SECTION
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.weight_sync.raiden_worker_sync import (
@@ -83,6 +84,8 @@ TPU_ARTIFACT_STORE_KEY = "tpu_artifact_store"
 # compile cache key.
 # The single-host multi-port DP section only sets the launch topology, under
 # which each engine compiles the same programs as under internal-LB DP.
+# The host-only sections, each imported from the module that reads it, never
+# reach a compiled program either.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
@@ -103,6 +106,7 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
         tpu_multiport_dp.SECTION,
+        FRONTEND_OPTIONS_SECTION,
     }
 )
 
