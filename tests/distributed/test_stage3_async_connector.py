@@ -272,6 +272,7 @@ def test_destination_wait_abort_while_parked_cleanup():
         _, done_recving = w.get_finished({"dA"})
         assert "dA" not in w._stage3_destination_waits
         assert done_recving is not None and "dA" in done_recving
+        _flush_stage3_submits(w)
         assert rig.facade.cancel_request_blocks_if_unclaimed.call_count == 1
 
         # Next step must not re-drive the aborted load even if room opens.
