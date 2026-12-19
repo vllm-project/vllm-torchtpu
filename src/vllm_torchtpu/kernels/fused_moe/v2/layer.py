@@ -27,7 +27,6 @@ from jax import lax
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     HIDDEN_LANE_BLOCK,
     MAX_ROUTING_BLOCK,
-    MIN_GENERATION,
     QB4,
     ROWBLK,
     U32_SUBLANE_TILE,
@@ -594,20 +593,16 @@ def xla_route_plan(
 _LAYER_SM_CACHE = {}
 _LAYER_SM_CACHE_LOCK = threading.Lock()
 
-# Prefill-sized top-k selection uses 512-row pallas_select blocks on TPU v7x+
-# (generation >= MIN_GENERATION, when t_local is a multiple of 512) to halve
-# grid-step overhead while keeping MAX_ROUTING_BLOCK = 256 on earlier chip
-# generations and for downstream pair routing / decode steps.
+# Prefill-sized top-k selection uses 512-row pallas_select blocks on TPU v7x
+# (generation == 7, when t_local is a multiple of 512) to halve grid-step
+# overhead while keeping MAX_ROUTING_BLOCK = 256 on other chip generations and
+# for downstream pair routing / decode steps.
 MAX_SELECT_BLOCK = 512
 
 
 def _select_block_rows(t_local: int, *, generation: int | None = None) -> int:
     """Grid-step row block size for `pallas_select` over `t_local` rows."""
-    cap = (
-        MAX_SELECT_BLOCK
-        if (generation is not None and generation >= MIN_GENERATION)
-        else MAX_ROUTING_BLOCK
-    )
+    cap = MAX_SELECT_BLOCK if generation == 7 else MAX_ROUTING_BLOCK
     select_rows = cap
     while t_local % select_rows:
         select_rows //= 2
