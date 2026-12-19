@@ -26,13 +26,16 @@ the next collective. With ``VLLM_TPU_GC_WORKER=<N>`` enabled:
 * Untracks pure-int ``output_token_ids`` and ``prompt_token_ids`` lists of
   newly admitted requests from CPython's cyclic GC so large token buffers are
   not traversed on every scan.
-* Runs one lockstep ``gc.collect(2)`` every ``N`` steps inside
-  ``_modify_prev_results`` right before ``wait_for_copy()`` on the main thread
-  so all ranks collect on the exact same step and their pauses overlap.
+* Runs one lockstep ``gc.collect(2)`` every ``N`` steps from
+  ``TPUModelRunner.execute_model``'s ``async_scheduling`` branch (just before
+  ``_modify_prev_results()``) on the main thread so all ranks collect on the
+  exact same step and their pauses overlap.
 
-``VLLM_TPU_GC_WORKER_LOG=1`` installs only the GC callback counters and
-periodic per-rank stats lines without modifying GC policy. Host-only; excluded
-from the compile cache key.
+Requires ``scheduler_config.async_scheduling``; under synchronous scheduling,
+``start()`` logs a warning and returns ``None`` without installing callbacks or
+changing GC policy. ``VLLM_TPU_GC_WORKER_LOG=1`` installs only the GC callback
+counters and periodic per-rank stats lines without modifying GC policy.
+Host-only; excluded from the compile cache key.
 """
 
 from __future__ import annotations
@@ -135,26 +138,21 @@ def _ranks(worker: Any) -> tuple[int, int, int]:
 def start(worker: Any) -> str | None:
     """Engage worker GC policy or logging once at the end of warmup.
 
-    Returns the logged engagement line, or ``None`` when both flags are off or
-    already started.
+    Returns the logged engagement line, or ``None`` when both flags are off,
+    already started, or ``async_scheduling`` is disabled.
     """
     if not is_log_on() or _W.started:
         return None
     policy = is_policy_on()
     period = period_steps()
-    scheduler_config = getattr(worker, "scheduler_config", None)
-    if (
-        policy
-        and scheduler_config is not None
-        and not scheduler_config.async_scheduling
-    ):
+    if not worker.scheduler_config.async_scheduling:
         logger.warning(
-            "VLLM_TPU_GC_WORKER=%d requires async_scheduling; leaving GC "
-            "policy unchanged.",
+            "VLLM_TPU_GC_WORKER=%d / VLLM_TPU_GC_WORKER_LOG=%d requires "
+            "async_scheduling; leaving GC policy and callbacks unchanged.",
             period,
+            int(bool(envs.VLLM_TPU_GC_WORKER_LOG)),
         )
-        policy = False
-        period = 0
+        return None
     _W.started = True
     _W.policy = policy
     _W.period = period

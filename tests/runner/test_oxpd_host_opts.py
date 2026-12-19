@@ -156,13 +156,34 @@ def test_serialize_copy_wait_synchronizes_once(monkeypatch):
         chunk_real_lens=[],
         copy_ready_event=_FakeEvent(),
     )
+    t2_waiting = threading.Event()
+    orig_lock = state._wait_lock
+    acquire_count = 0
+
+    class _TrackingLock:
+        def __enter__(self):
+            nonlocal acquire_count
+            acquire_count += 1
+            if acquire_count == 2:
+                t2_waiting.set()
+            orig_lock.acquire()
+            return self
+
+        def __exit__(self, exc_type, exc, tb):
+            orig_lock.release()
+            return False
+
+    state._wait_lock = _TrackingLock()  # type: ignore[assignment]
     t1 = threading.Thread(target=state.wait)
     t2 = threading.Thread(target=state.wait)
     t1.start()
     assert entered.wait(timeout=2.0)
     t2.start()
+    assert t2_waiting.wait(timeout=2.0)
+    assert t2.is_alive()
     release.set()
     t1.join(timeout=2.0)
     t2.join(timeout=2.0)
+    assert not t1.is_alive() and not t2.is_alive()
     assert len(sync_calls) == 1
     assert state.completed is True

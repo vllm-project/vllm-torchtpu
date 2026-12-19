@@ -171,16 +171,30 @@ def test_install_mq_hook_real_spin_condition_and_step_stats(monkeypatch):
 
     orig_wait = SpinCondition.wait
     monkeypatch.setattr(SpinCondition, "wait", orig_wait)
+
+    # Disabled by default: install_mq_hook() is a no-op.
+    kvl_inwait.install_mq_hook()
+    assert SpinCondition.wait is orig_wait
+
     monkeypatch.setattr(kvl_inwait, "ENABLED", True)
+    kvl_inwait.install_mq_hook()
+    patched_wait = SpinCondition.wait
+    assert getattr(patched_wait, kvl_inwait._PATCH_FLAG, False) is True
+    # Second call is idempotent (does not double-wrap).
+    kvl_inwait.install_mq_hook()
+    assert SpinCondition.wait is patched_wait
 
     staging = _FakeStaging()
     w = _FakeWorker(staging=staging)
     kvl_inwait.engage(w)
-    assert getattr(SpinCondition.wait, kvl_inwait._PATCH_FLAG, False) is True
+    assert SpinCondition.wait is patched_wait
 
     p1 = (7, [[0]], 16)
+    p2 = (8, [[1]], 16)
     w._pending_repacks["r1"] = p1
+    w._pending_repacks["r2"] = p2
     kvl_inwait.enqueue("r1")
+    kvl_inwait.enqueue("r2")
 
     cond = object.__new__(SpinCondition)
     cond.is_reader = True
@@ -189,12 +203,13 @@ def test_install_mq_hook_real_spin_condition_and_step_stats(monkeypatch):
     cond.wait(timeout_ms=0)
     assert staging.calls == [(7, [[0]], 16)]
     assert kvl_inwait._S.planned["mq"] == 1
+    assert kvl_inwait.run_units(None, "mq", limit=1) == 1
 
-    # step() prunes stale plans on 64-step boundaries; note_submit_first/log_stats work.
-    w._pending_repacks.clear()
+    # step() prunes stale plans on 64-step boundaries while keeping live ones.
+    del w._pending_repacks["r1"]
     kvl_inwait._S.steps = 63
     kvl_inwait.step()
-    assert kvl_inwait._S.plans == {}
+    assert list(kvl_inwait._S.plans) == ["r2"]
     kvl_inwait.note_submit_first()
     stats_line = kvl_inwait.log_stats()
     assert "submit_first=1" in stats_line

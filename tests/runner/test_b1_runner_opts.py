@@ -68,7 +68,13 @@ class TestGcWorker:
             # LOG-only mode installs counters without changing threshold.
             monkeypatch.setenv("VLLM_TPU_GC_WORKER", "0")
             monkeypatch.setenv("VLLM_TPU_GC_WORKER_LOG", "1")
-            line = gc_worker.start(SimpleNamespace(rank=2, local_rank=2))
+            line = gc_worker.start(
+                SimpleNamespace(
+                    rank=2,
+                    local_rank=2,
+                    scheduler_config=SimpleNamespace(async_scheduling=True),
+                )
+            )
             assert line is not None and "policy=0" in line
             assert gc.get_threshold() == saved_thresh
             gc_worker._reset_for_tests()
@@ -114,16 +120,24 @@ class TestGcWorker:
         saved_thresh = gc.get_threshold()
         gc_worker._reset_for_tests()
         try:
-            monkeypatch.setenv("VLLM_TPU_GC_WORKER", "4")
-            line = gc_worker.start(
-                SimpleNamespace(
-                    rank=0,
-                    local_rank=0,
-                    scheduler_config=SimpleNamespace(async_scheduling=False),
-                )
+            sync_worker = SimpleNamespace(
+                rank=0,
+                local_rank=0,
+                scheduler_config=SimpleNamespace(async_scheduling=False),
             )
-            assert line is not None and "policy=0" in line
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER", "4")
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER_LOG", "0")
+            assert gc_worker.start(sync_worker) is None
             assert gc.get_threshold() == saved_thresh
+            assert gc_worker._callback not in gc.callbacks
+            assert gc_worker._W.started is False
+
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER", "0")
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER_LOG", "1")
+            assert gc_worker.start(sync_worker) is None
+            assert gc.get_threshold() == saved_thresh
+            assert gc_worker._callback not in gc.callbacks
+            assert gc_worker._W.started is False
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)
@@ -347,6 +361,7 @@ class TestPostfwdFused:
         dummy_runner = SimpleNamespace(
             device=torch.device("cpu"),
             _unfenced_h2d_sources=[],
+            _registered_h2d_sources=set(),
         )
         cur_dev, pre_dev = _pad_and_stage_substitution_indices(
             dummy_runner,
@@ -355,39 +370,42 @@ class TestPostfwdFused:
             np.array([1, 3, 5], dtype=np.int32),
         )
 
-        ref_seq, ref_pos = subtract_num_rejected_tokens(
-            seq_lens.clone(), positions.clone(), num_rejected, seq_idx, pos_idx
-        )
-        ref_in = _substitute_placeholder_token(
-            input_ids.clone(), cur_dev, pre_dev, next_tokens
-        )
-        ref_draft = extract_draft_token_ids(
-            ref_in, logits_indices, target_logits_indices
-        )
+        with torch.compiler.set_stance("force_eager"):
+            ref_seq, ref_pos = subtract_num_rejected_tokens(
+                seq_lens.clone(), positions.clone(), num_rejected, seq_idx, pos_idx
+            )
+            ref_in = _substitute_placeholder_token(
+                input_ids.clone(), cur_dev, pre_dev, next_tokens
+            )
+            ref_draft = extract_draft_token_ids(
+                ref_in, logits_indices, target_logits_indices
+            )
 
-        fused_seq, fused_pos, fused_in, fused_draft = subtract_substitute_extract(
-            seq_lens.clone(),
-            positions.clone(),
-            num_rejected,
-            seq_idx,
-            pos_idx,
-            input_ids.clone(),
-            cur_dev,
-            pre_dev,
-            next_tokens,
-            logits_indices,
-            target_logits_indices,
-        )
+            fused_seq, fused_pos, fused_in, fused_draft = subtract_substitute_extract(
+                seq_lens.clone(),
+                positions.clone(),
+                num_rejected,
+                seq_idx,
+                pos_idx,
+                input_ids.clone(),
+                cur_dev,
+                pre_dev,
+                next_tokens,
+                logits_indices,
+                target_logits_indices,
+            )
         assert torch.equal(fused_seq, ref_seq)
         assert torch.equal(fused_pos, ref_pos)
         assert torch.equal(fused_in, ref_in)
         assert torch.equal(fused_draft, ref_draft)
 
-    def test_postfwd_fused_prepare_falls_back_when_unwarmed_after_warmup(self):
+    @staticmethod
+    def _make_postfwd_runner(*, warmup_done: bool):
         runner = object.__new__(TPUModelRunner)
         runner.device = torch.device("cpu")
         runner._unfenced_h2d_sources = []
-        runner.warmup_done = True
+        runner._registered_h2d_sources = set()
+        runner.warmup_done = warmup_done
         runner.input_ids = torch.arange(8, dtype=torch.int32)
         runner.position_ids = torch.arange(8, dtype=torch.int32) + 4
         runner._pre_async_results = SimpleNamespace(
@@ -407,12 +425,35 @@ class TestPostfwdFused:
             torch.tensor([0, 1], dtype=torch.int32),
             torch.tensor([0, 0, 1, 1, -1, -1, -1, -1], dtype=torch.int32),
         )
-        out_seq = runner._postfwd_fused_prepare(
-            seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+        return runner, seq_lens, pending, spec_meta
+
+    def test_postfwd_fused_prepare_falls_back_when_unwarmed_after_warmup(self):
+        runner, seq_lens, pending, spec_meta = self._make_postfwd_runner(
+            warmup_done=True
         )
+        with torch.compiler.set_stance("force_eager"):
+            out_seq = runner._postfwd_fused_prepare(
+                seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+            )
         assert out_seq.tolist() == [9, 18]
         assert "_postfwd_fused_out" not in runner.__dict__
         assert runner._postfwd_stats == [0, 1]
+
+    def test_postfwd_fused_prepare_runs_fused_branch_during_warmup(self):
+        runner, seq_lens, pending, spec_meta = self._make_postfwd_runner(
+            warmup_done=False
+        )
+        with torch.compiler.set_stance("force_eager"):
+            out_seq = runner._postfwd_fused_prepare(
+                seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+            )
+        assert out_seq.tolist() == [9, 18]
+        assert "_postfwd_fused_out" in runner.__dict__
+        start_idx, fused_in, fused_draft = runner._postfwd_fused_out
+        assert start_idx == 0
+        assert fused_in.tolist() == [50, 1, 60, 3, 4, 5, 6, 7]
+        assert fused_draft.tolist() == [1, 3]
+        assert runner._postfwd_stats == [1, 0]
 
 
 class TestNewreqRefreshSkip:
