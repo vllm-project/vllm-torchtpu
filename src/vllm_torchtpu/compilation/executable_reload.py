@@ -13,13 +13,6 @@
 # limitations under the License.
 """torch_tpu private-structure helpers for VLLM_TPU_RELOAD_COMPILED_EXECUTABLE.
 
-Everything here encodes `torch_tpu` internals
-(`CompiledArtifact.compiled_executables`, `TorchTpuCompiledExecutable.release()`,
-`torch.tpu._get_cache_stats()`, `torch.tpu._clear_cache()`), so the reload
-workaround is removed by deleting this file,
-`tests/compilation/test_executable_reload.py`, and its callers in
-`TpuCompilerAdaptor` and `TpuPlatform`.
-
 TODO:
 1. Once `torch_tpu` exposes single-entry eviction on its Tier-1
    `CompilationCache`, replace the process-wide `torch.tpu._clear_cache()`

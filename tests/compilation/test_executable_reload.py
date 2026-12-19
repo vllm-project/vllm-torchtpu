@@ -654,6 +654,11 @@ class TestReloadCompiledExecutable:
             _ReloadBundledEntry(_ReloadLoadable(None), _ReloadLoadable(bw))
         )
         release_entry_executables(_ReloadBundledEntry(_ReloadLoadable(composite)))
+        # Verify the real _SplitCompiledExecutable class passes the override check.
+        real_split = _SplitCompiledExecutable(
+            torch.fx.GraphModule({}, torch.fx.Graph())
+        )
+        release_entry_executables(_ReloadBundledEntry(_ReloadLoadable(real_split)))
 
         assert shared.released and shared.release_calls == 1
         assert composite_leaf.released and composite_leaf.release_calls == 1
