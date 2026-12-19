@@ -55,6 +55,7 @@ class ParallelLMHead(torch.nn.Module):
             requires_grad=False,
         )
         self.tp_size = 1
+        self.num_embeddings = VOCAB
         self.org_vocab_size = VOCAB
         self.org_vocab_size_padded = VOCAB
         self.embedding_dim = HIDDEN
