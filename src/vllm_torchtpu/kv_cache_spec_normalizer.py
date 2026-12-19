@@ -34,6 +34,7 @@ from vllm.v1.kv_cache_interface import (
 from vllm.v1.kv_cache_layout import KVCacheLayout as VllmKVCacheLayout
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.dtype_utils import is_turboquant_kv_cache_dtype
 from vllm_torchtpu.gdn_pool_layout import pooled_gdn_state_dtypes
 from vllm_torchtpu.kv_cache_materializer import (
     can_share_attention_cache,
@@ -370,6 +371,7 @@ def _is_deepseek_v32_indexer_spec(spec: KVCacheSpec) -> bool:
         and not spec.dtype.is_floating_point
         and spec.tokens_per_state == 1
         and spec.cache_dtype_str != "fp8_ds_mla"
+        and not is_turboquant_kv_cache_dtype(spec.cache_dtype_str)
         and getattr(spec, "model_version", None) != "deepseek_v4"
     )
 

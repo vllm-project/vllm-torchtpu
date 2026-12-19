@@ -49,6 +49,9 @@ from vllm_torchtpu.distributed.kv_transfer.connector_names import (
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
     validate_raiden_pd_config,
 )
+from vllm_torchtpu.dtype_utils import (
+    is_turboquant_kv_cache_dtype as _is_turboquant_cache_dtype,
+)
 from vllm_torchtpu.gqa_head_padding import pads_query_heads
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.model_loader_patches import (
@@ -1253,6 +1256,14 @@ class TpuPlatform(Platform):
                 "Pathways is not supported by vllm-torchtpu. "
                 "Unset VLLM_TPU_USING_PATHWAYS."
             )
+        cache_dtype = vllm_config.cache_config.cache_dtype
+        if _is_turboquant_cache_dtype(cache_dtype):
+            from vllm_torchtpu.layers.adapter.turboquant_config import (
+                check_turboquant_sparse_mla_config,
+            )
+
+            check_turboquant_sparse_mla_config(vllm_config)
+
         parallel_config = vllm_config.parallel_config
         scheduler_config = vllm_config.scheduler_config
         # TPU's page geometry and block-size selection depend on layout while
@@ -1894,7 +1905,7 @@ class TpuPlatform(Platform):
         cls, kv_cache_dtype: str, _model_config: ModelConfig
     ) -> bool:
         supported = {"auto", "bfloat16", "fp8", "fp8_e4m3", "fp8_e5m2"}
-        if kv_cache_dtype in supported:
+        if kv_cache_dtype in supported or _is_turboquant_cache_dtype(kv_cache_dtype):
             return True
         # A format a model directory registered for its architectures.
         architectures = None if _model_config is None else _model_config.architectures
