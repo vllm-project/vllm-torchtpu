@@ -53,7 +53,7 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
-from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels import cost_hint, tight_vmem
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -1111,6 +1111,7 @@ def local_candidates(
             **x_params,
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_tokens),
         name="minimax_m3_msa_dcp_candidates",
     )(*operands, *x_operands)
     sent = () if not with_exchange else (picked[1] if exchange is not None else None,)
@@ -1899,6 +1900,7 @@ def decode_candidates_packed(
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_rows),
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), live_blocks, p, scores.reshape(num_rows, num_cols))
 
@@ -2861,6 +2863,7 @@ def send_candidate_words(
             out_shape=jax.ShapeDtypeStruct((num_heads, split, width, part), jnp.int32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
             interpret=interpret,
+            cost_estimate=cost_hint.estimate("send_words", num_tokens),
             name="minimax_m3_msa_dcp_send_words",
         )(candidates.reshape(num_tokens // (split * run), split, run, lanes))
         return out.reshape(num_heads * split, width, part)
@@ -2882,6 +2885,7 @@ def send_candidate_words(
         out_shape=jax.ShapeDtypeStruct((num_heads, split, width, out_part), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("send_words", num_tokens),
         name="minimax_m3_msa_dcp_send_words",
     )(candidates)
     return out.reshape(num_heads * split, width, out_part)

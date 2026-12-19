@@ -162,6 +162,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE: bool = False
+    TPU_PALLAS_COST_HINT: str = ""
+    TPU_PALLAS_COST_HINT_ROWS: str = ""
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
@@ -1635,6 +1637,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE", default=False
     ),
+    # Measured cost estimates for the MiniMax-M3.1 decode Pallas calls: sites
+    # joined by + (or all), and the row range LO-HI they apply to
+    # (kernels/cost_hint.py). Scheduling hints only. Unset: off.
+    "TPU_PALLAS_COST_HINT": env_str("TPU_PALLAS_COST_HINT", ""),
+    "TPU_PALLAS_COST_HINT_ROWS": env_str("TPU_PALLAS_COST_HINT_ROWS", ""),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
     # chip-pairs-first reduce-scatter (kernels/collectives/

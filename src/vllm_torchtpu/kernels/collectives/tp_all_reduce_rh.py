@@ -72,6 +72,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier
 
@@ -434,6 +435,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         in_specs = [vmem]
         out_specs = vmem
         out_shapes = out_shape
+    est = flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize)
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
@@ -449,9 +451,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
             disable_bounds_checks=table is not None,
             disable_semaphore_checks=table is not None,
         ),
-        cost_estimate=(
-            flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
-        ),
+        cost_estimate=cost_hint.estimate("rh_ar", m, est) if estimate else None,
         name=(f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}{'_x' if xchg else ''}"
               f"-m_{m}-h_{h}-p_{parts}"),
     )

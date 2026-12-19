@@ -45,7 +45,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels import cost_hint, tight_vmem
 from vllm_torchtpu.kernels.megablox import gmm_v2 as _gmm
 from vllm_torchtpu.kernels.megablox import scale_pairs
 
@@ -1154,11 +1154,11 @@ def gmm_decode_stream_fold(
         name=f"gmm_decode_stream_fold-g_{g}-t_{num_tokens}-k_{k1}-f_{f}"
         f"-c_{chunk_rows}x{slots}-r_{rcap}-b_{'_'.join(map(str, buckets))}"
         f"{'-o_' + overlap.replace('+', '_') if overlap else ''}",
-        cost_estimate=pl.CostEstimate(
+        cost_estimate=cost_hint.estimate("fold", num_tokens, pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + num_tokens * (k1 + n) * 2,
             transcendentals=0,
-        ),
+        )),
     )(
         group_sizes,
         group_offset,

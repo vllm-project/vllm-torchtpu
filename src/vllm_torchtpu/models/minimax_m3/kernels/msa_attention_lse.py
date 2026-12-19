@@ -31,7 +31,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from vllm_torchtpu.kernels import tight_vmem
+from vllm_torchtpu.kernels import cost_hint, tight_vmem
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
@@ -2867,6 +2867,7 @@ def _attention_call(
             disable_semaphore_checks=True,
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("attend", num_tokens),
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,

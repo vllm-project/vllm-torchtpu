@@ -45,6 +45,7 @@ from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import cost_hint
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -686,7 +687,8 @@ def cand_exchange_applies(
 
 @functools.cache
 def _exchange_merge_call(
-    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool
+    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool,
+    num_tokens: int = 0,
 ):
     """One call of `exchange_selection`'s collectives and merge: ``words
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
@@ -765,6 +767,7 @@ def _exchange_merge_call(
             collective_id=msa_dcp_gather.COLLECTIVE_ID, disable_semaphore_checks=True
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
+        cost_estimate=cost_hint.estimate("exchange", num_tokens),
         name="minimax_m3_msa_dcp_exchange_selection",
     )
 
@@ -807,7 +810,9 @@ def exchange_selection(
     # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
     lanes = -(-part // 128) * 128
     send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
-    call = _exchange_merge_call(dcp, send.shape[1], lanes, topk, axis, interpret)
+    call = _exchange_merge_call(
+        dcp, send.shape[1], lanes, topk, axis, interpret, num_tokens
+    )
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
     picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j
     return (
