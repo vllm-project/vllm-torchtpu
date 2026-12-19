@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
@@ -55,6 +56,10 @@ def _draft_has_moe_layers(draft_model: torch.nn.Module) -> bool:
     if is_mixture_of_experts(draft_model):
         return True
     return any(isinstance(m, MoERunner) for m in draft_model.modules())
+
+
+def _clone(t: torch.Tensor | None) -> torch.Tensor | None:
+    return None if t is None else t.clone()
 
 
 class DFlashProposer:
@@ -127,6 +132,9 @@ class DFlashProposer:
         # Keyed by the chunk's padded request count; the all-zero
         # `draft_lengths` a chunk without spec metadata routes on.
         self._zero_draft_lengths_cache: dict[int, torch.Tensor] = {}
+        # While the runner's spec-decode warmup runs: each distinct chunk shape
+        # `propose` built inputs for (`warm_input_builders`), else None.
+        self._builder_warmup_calls: dict[tuple, tuple] | None = None
 
     @property
     def block_size(self) -> int:
@@ -459,6 +467,97 @@ class DFlashProposer:
 
         return input_ids, positions, seq_lens
 
+    def record_input_builder_calls(self) -> None:
+        """Record the chunk shapes `propose` builds draft inputs for until
+        `warm_input_builders`."""
+        self._builder_warmup_calls = {}
+
+    def stop_recording_input_builder_calls(self) -> None:
+        self._builder_warmup_calls = None
+
+    def _record_builder_call(
+        self,
+        chunk: DraftChunkInputs,
+        next_tokens_device: torch.Tensor | None,
+        device_seed: torch.Tensor | None,
+    ) -> None:
+        tensors = (
+            next_tokens_device,
+            device_seed,
+            chunk.attn_ctx.query_start_loc,
+            chunk.position_ids,
+            chunk.draft_lengths,
+        )
+        key = (
+            chunk.num_reqs,
+            tuple(None if t is None else (tuple(t.shape), t.dtype) for t in tensors),
+        )
+        if key in self._builder_warmup_calls:
+            return
+        # Own copies of every tensor the builders read (only shapes matter): a
+        # later warmup program may donate the step's buffers. The chunk's other
+        # tensors still alias them and must stay unread.
+        ctx = chunk.attn_ctx
+        own = dataclasses.replace(
+            chunk,
+            position_ids=chunk.position_ids.clone(),
+            draft_lengths=_clone(chunk.draft_lengths),
+            attn_ctx=dataclasses.replace(
+                ctx,
+                query_start_loc=ctx.query_start_loc.clone(),
+                request_distribution=ctx.request_distribution.clone(),
+            ),
+        )
+        self._builder_warmup_calls[key] = (
+            own,
+            _clone(next_tokens_device),
+            _clone(device_seed),
+        )
+
+    def warm_input_builders(self) -> None:
+        """Compile the draft input builders for every recorded chunk shape at
+        every larger lockstep draft bucket.
+
+        The builders' programs are keyed by the rank's own chunk shapes and by
+        the DP-wide draft bucket (`_dp_draft_bucket`). The spec-decode warmup
+        runs every rank at one request count, so a lightly loaded rank under a
+        larger DP-wide bucket would compile its program while serving, with
+        every lockstep rank waiting on it."""
+        calls, self._builder_warmup_calls = self._builder_warmup_calls, None
+        if not calls or not self._dp_lockstep_sharded():
+            return
+        runner = self.runner
+        block_size = self.block_size
+        saved = runner._dp_step_max_reqs
+        compiled = 0
+        try:
+            for chunk, next_tokens_device, device_seed in calls.values():
+                runner._dp_step_max_reqs = chunk.num_reqs
+                served = self._dp_draft_bucket()
+                for padded_len in self._draft_token_paddings():
+                    if padded_len <= served:
+                        continue
+                    runner._dp_step_max_reqs = padded_len // block_size
+                    assert self._dp_draft_bucket() == padded_len
+                    # The builders alone: a subclass hook would keep per-step
+                    # state (DSpark's probabilistic chunk) no forward consumes.
+                    out = DFlashProposer._prepare_dflash_inputs(
+                        self,
+                        chunk,
+                        next_tokens_device=next_tokens_device,
+                        device_seed=device_seed,
+                    )
+                    synchronize_tensors(out, wait=True)
+                    compiled += 1
+        finally:
+            runner._dp_step_max_reqs = saved
+        logger.info(
+            "Draft input builders warmed at %d (chunk shape, larger draft "
+            "bucket) pairs over %d chunk shapes",
+            compiled,
+            len(calls),
+        )
+
     def _zero_draft_lengths(self, num_reqs: int) -> torch.Tensor:
         """Cached all-zero `draft_lengths` for a chunk without spec
         metadata, padded like the real tensor so both share one program."""
@@ -625,6 +724,8 @@ class DFlashProposer:
             input_ids, positions, seq_lens = self._prepare_dflash_inputs(
                 chunk, next_tokens_device=next_tokens_device, device_seed=chunk_seed
             )
+            if self._builder_warmup_calls is not None:
+                self._record_builder_call(chunk, next_tokens_device, chunk_seed)
             padded_len = input_ids.shape[0]
             draft_attn_metadata = self._build_draft_attn_metadata(
                 chunk, padded_len, seq_lens

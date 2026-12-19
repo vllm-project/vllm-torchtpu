@@ -7196,11 +7196,20 @@ class TPUModelRunner(GPUModelRunner):
                     # request would otherwise compile new graphs. Warm those
                     # through the real two-phase spec-decode path.
                     self._spec_step_warmup = ({}, {})
+                    drafter = self._async_drafter
+                    builds = isinstance(drafter, DFlashProposer)
+                    if builds:
+                        drafter.record_input_builder_calls()
                     try:
                         self._warmup_spec_decode()
                         self._warm_spec_step_input_pairs(*self._spec_step_warmup)
+                        if builds:
+                            with self._precompile_timed("draft input builders"):
+                                drafter.warm_input_builders()
                     finally:
                         self._spec_step_warmup = None
+                        if builds:
+                            drafter.stop_recording_input_builder_calls()
             self._warm_fused_target_head()
 
     def _warm_fused_target_head(self) -> None:

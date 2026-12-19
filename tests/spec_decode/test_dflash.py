@@ -978,3 +978,153 @@ def test_context_only_prefill_requires_captured_aux_states(chunks):
     with pytest.raises(RuntimeError, match="requires"):
         proposer.prepare_prefill_handoff()
     proposer._update_draft_kv_cache_from_target.assert_not_called()
+
+
+def _builder_warmup_proposer(device, max_reqs: int = 16) -> DFlashProposer:
+    """A lockstep proposer whose draft blocks follow request buckets."""
+    proposer = DFlashProposer.__new__(DFlashProposer)
+    proposer._max_model_len = 9216
+    proposer.mask_token_id = 7777
+    proposer.speculative_config = SimpleNamespace(num_speculative_tokens=5)
+    proposer._draft_replicated = False
+    proposer.draft_model = SimpleNamespace(draft_request_paddings=())
+    proposer._zero_draft_lengths_cache = {}
+    proposer._builder_warmup_calls = None
+    proposer.runner = SimpleNamespace(
+        _dp_lockstep_enabled=lambda: True,
+        _dp_step_max_reqs=1,
+        num_reqs_paddings=[8, 16],
+        num_reqs_max_model_len=max_reqs,
+        num_reqs_most_model_len=None,
+        max_num_reqs=max_reqs,
+    )
+    return proposer
+
+
+def _builder_chunk(device, num_reqs: int, rows: int = 8, k: int = 5):
+    """A verify chunk of `num_reqs` windows of 1 + K tokens at `rows` padded
+    requests, and its next tokens."""
+    from vllm_torchtpu.layers.core.attention_metadata import (
+        AttentionMetadataBuilderContext,
+    )
+
+    tokens = rows * (1 + k)
+    ctx = AttentionMetadataBuilderContext(
+        num_reqs=num_reqs,
+        start_index=0,
+        use_max_model_len=True,
+        seq_lens=torch.zeros(rows, dtype=torch.int32).to(device),
+        query_start_loc=torch.arange(
+            0, (rows + 1) * (1 + k), 1 + k, dtype=torch.int32
+        ).to(device),
+        request_distribution=torch.tensor([0, 0, num_reqs], dtype=torch.int32).to(
+            device
+        ),
+    )
+    chunk = DraftChunkInputs(
+        input_ids=torch.zeros(tokens, dtype=torch.int32).to(device),
+        position_ids=torch.arange(tokens, dtype=torch.int32).to(device),
+        query_start_loc_np=np.arange(0, (rows + 1) * (1 + k), 1 + k),
+        attn_ctx=ctx,
+        start_index=0,
+        num_reqs=num_reqs,
+        aux_hidden_states=[],
+        draft_lengths=torch.full((rows,), k, dtype=torch.int32).to(device),
+    )
+    next_tokens = torch.ones(rows, k + 1, dtype=torch.int32).to(device)
+    return chunk, next_tokens
+
+
+def test_input_builders_warm_every_larger_draft_bucket():
+    """Each recorded chunk shape is rebuilt once per draft bucket above the one
+    it was recorded at (from copies), and the step's DP-wide request count is
+    restored."""
+    proposer = _builder_warmup_proposer("cpu")
+    chunk, next_tokens = _builder_chunk("cpu", num_reqs=1)
+    seen = []
+
+    def prepare(c, next_tokens_device=None, device_seed=None):
+        seen.append(proposer._dp_draft_bucket())
+        assert c is not chunk and c.attn_ctx.query_start_loc is not None
+        assert next_tokens_device is not next_tokens
+        return (torch.zeros(1),)
+
+    proposer.record_input_builder_calls()
+    proposer._record_builder_call(chunk, next_tokens, None)
+    proposer._record_builder_call(chunk, next_tokens, None)  # same shape: once
+    with (
+        mock.patch.object(
+            DFlashProposer,
+            "_prepare_dflash_inputs",
+            lambda self, c, **kw: prepare(c, **kw),
+        ),
+        mock.patch.object(dflash_module, "synchronize_tensors"),
+    ):
+        proposer.warm_input_builders()
+    # Draft buckets 48 and 96 (8 and 16 requests x 6): 1 request drafts at 48.
+    assert seen == [96]
+    assert proposer.runner._dp_step_max_reqs == 1
+    assert proposer._builder_warmup_calls is None
+    proposer.warm_input_builders()  # nothing recorded: nothing to do
+    assert seen == [96]
+
+
+def test_input_builders_warm_without_subclass_step_state():
+    """DSpark's probabilistic `_prepare_dflash_inputs` keeps the chunk for the
+    forward that follows; the warm builds inputs with no forward, so it must
+    not go through that hook."""
+    from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+
+    proposer = _builder_warmup_proposer("cpu")
+    proposer.__class__ = DSparkProposer
+    proposer.sample_from_anchor = True  # K query rows per request: block 5
+    proposer.probabilistic = True
+    proposer._cur_chunk = None
+    chunk, next_tokens = _builder_chunk("cpu", num_reqs=1)
+    proposer.record_input_builder_calls()
+    proposer._record_builder_call(chunk, next_tokens, None)
+    built = []
+    with (
+        mock.patch.object(
+            DFlashProposer,
+            "_prepare_dflash_inputs",
+            lambda self, c, **kw: built.append(c) or (torch.zeros(1),),
+        ),
+        mock.patch.object(dflash_module, "synchronize_tensors"),
+    ):
+        proposer.warm_input_builders()
+    assert len(built) == 1 and proposer._cur_chunk is None
+
+
+def test_input_builders_skip_warming_without_lockstep():
+    proposer = _builder_warmup_proposer("cpu")
+    proposer.runner._dp_lockstep_enabled = lambda: False
+    chunk, next_tokens = _builder_chunk("cpu", num_reqs=1)
+    proposer.record_input_builder_calls()
+    proposer._record_builder_call(chunk, next_tokens, None)
+    with mock.patch.object(DFlashProposer, "_prepare_dflash_inputs") as prepare:
+        proposer.warm_input_builders()
+    prepare.assert_not_called()
+
+
+@pytest.mark.tpu_test
+def test_warmed_input_builder_compiles_nothing_under_a_larger_draft_bucket(device):
+    """A rank with one request under the DP-wide draft bucket of a busier rank
+    runs a program the warmup already compiled."""
+    if device.type != "tpu":
+        pytest.skip("needs the TPU compile cache")
+    proposer = _builder_warmup_proposer(device)
+    chunk, next_tokens = _builder_chunk(device, num_reqs=1)
+    proposer.record_input_builder_calls()
+    proposer._prepare_dflash_inputs(chunk, next_tokens_device=next_tokens)
+    proposer._record_builder_call(chunk, next_tokens, None)
+    proposer.warm_input_builders()
+
+    def programs() -> int:
+        return len(torch.tpu._get_cache_stats().per_entry_stats)
+
+    before = programs()
+    proposer.runner._dp_step_max_reqs = 16  # a busier rank sets the bucket
+    out = proposer._prepare_dflash_inputs(chunk, next_tokens_device=next_tokens)
+    assert out[0].shape == (96,)
+    assert programs() == before, "the larger draft bucket compiled while serving"
