@@ -106,6 +106,51 @@ def test_set_tpu_activation_configures_topk_weights_float32(monkeypatch, enabled
 
 
 @pytest.mark.parametrize("enabled", [False, True])
+def test_set_tpu_activation_configures_fp8_w8a16(monkeypatch, enabled):
+    monkeypatch.setattr(
+        fused_moe,
+        "get_current_vllm_config_or_none",
+        lambda: _vllm_config(tpu_moe_fp8_w8a16=enabled),
+    )
+    layer = SimpleNamespace(activation=_Activation.SILU, moe_config=None)
+    method, other = _Method(), _Method()
+
+    assert method._set_tpu_activation(layer) == "silu"
+    assert method._tpu_fp8_w8a16 is enabled
+    assert other._tpu_fp8_w8a16 is False
+
+
+def test_fused_moe_op_cache_keys_on_quantize_lhs(monkeypatch):
+    """W8A8 and W8A16 are different programs, so each gets its own custom op
+    and the compiled function sees the setting as a static argument."""
+    built = []
+
+    class _Op:
+        def __init__(self, name, fn):
+            self.fn = fn
+            built.append(self)
+
+        def register_fake(self, fake):
+            pass
+
+    monkeypatch.setattr(fused_moe, "_fused_moe_kernel_cache", {})
+    monkeypatch.setattr(fused_moe.pallas, "jax_op", _Op)
+    kwargs = dict(
+        topk=2,
+        activation="silu",
+        use_ep=False,
+        skip_padded_tokens=False,
+        has_row_info=False,
+    )
+    w8a8 = fused_moe._get_fused_moe_custom_op(**kwargs)
+    w8a16 = fused_moe._get_fused_moe_custom_op(**kwargs, quantize_lhs=False)
+
+    assert w8a8 is not w8a16
+    assert fused_moe._get_fused_moe_custom_op(**kwargs, quantize_lhs=True) is w8a8
+    assert [op.fn.keywords["quantize_lhs"] for op in built] == [True, False]
+
+
+@pytest.mark.parametrize("enabled", [False, True])
 def test_mxfp4_methods_resolve_silu_bf16(monkeypatch, enabled):
     monkeypatch.setattr(
         fused_moe,

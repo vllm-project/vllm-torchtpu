@@ -343,7 +343,13 @@ def test_fp8_all_gather_alone_claims_the_collectives():
 
 
 def _run_with_fp8_all_gather(
-    hidden_states, *, group, chunk_size=0, fp8_all_gather=True, w1=None
+    hidden_states,
+    *,
+    group,
+    chunk_size=0,
+    fp8_all_gather=True,
+    w1=None,
+    quantize_lhs=True,
 ):
     """Drive pipelined_fused_moe_gmm with an identity kernel.
 
@@ -389,6 +395,7 @@ def _run_with_fp8_all_gather(
             experts_start=None,
             topk=topk,
             activation="silu",
+            quantize_lhs=quantize_lhs,
         )
     assert out.shape == (seq_len, hidden_dim)
     return out, calls
@@ -535,6 +542,31 @@ def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
         if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
     ]
     assert torch.int8 in [c[2] for c in control.call_log if c[0] == "all_gather"]
+
+
+@pytest.mark.parametrize("chunk_size", [0, 128])
+def test_fp8_all_gather_keeps_bf16_under_w8a16(chunk_size):
+    """DP 4 with FP8 experts under tpu_moe_fp8_w8a16 (quantize_lhs=False): the
+    gather stays bf16 so the activations are not rounded to fp8 on the wire,
+    and every chunk's kernel call gets quantize_lhs=False."""
+    hidden_states = torch.randn(64, 512, dtype=torch.bfloat16)
+    group = _MockCollectiveGroup(world_size=4, rank=0)
+    with patch("vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger") as logger:
+        out, calls = _run_with_fp8_all_gather(
+            hidden_states,
+            group=group,
+            chunk_size=chunk_size,
+            w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
+            quantize_lhs=False,
+        )
+    skips = [
+        c for c in logger.info_once.call_args_list if "tpu_moe_fp8_w8a16" in c.args[0]
+    ]
+    assert len(skips) == 1 and skips[0].args[1:] == ("DP", 4)
+    gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
+    assert torch.int8 not in gathered and gathered[0] is torch.bfloat16
+    assert calls and all(c["quantize_lhs"] is False for c in calls)
+    assert torch.equal(out, hidden_states)
 
 
 class TestMoEForwardPrecisionBranches:
@@ -701,8 +733,9 @@ class TestMoEForwardPrecisionBranches:
             ]
             assert len(row_info_gathers) == 1
 
+    @pytest.mark.parametrize("w8a16", [False, True])
     @pytest.mark.parametrize("pipelined", [False, True])
-    def test_fp8_apply_monolithic_dispatches_with_exact_kwargs(self, pipelined):
+    def test_fp8_apply_monolithic_dispatches_with_exact_kwargs(self, pipelined, w8a16):
         """Verify FP8 apply_monolithic passes identical valid
         kwargs to both branches."""
         layer = MagicMock()
@@ -725,6 +758,7 @@ class TestMoEForwardPrecisionBranches:
         # Exercise GMM dispatch; an unset mock attribute would be truthy.
         method._use_adaptive_fused_moe = False
         method._tpu_activation_str = "silu"
+        method._tpu_fp8_w8a16 = w8a16
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
         topk_weights = torch.ones(4, 2, dtype=torch.bfloat16) * 0.5
@@ -771,6 +805,8 @@ class TestMoEForwardPrecisionBranches:
         bound = inspect.signature(target_fn).bind(**call_kwargs)
         assert bound.arguments["hidden_states"] is x
         assert bound.arguments["w1"] is layer.w13_weight
+        # tpu_moe_fp8_w8a16 keeps bf16 activations (W8A16).
+        assert bound.arguments["quantize_lhs"] is (not w8a16)
 
     @pytest.mark.parametrize("pipelined", [False, True])
     def test_unquantized_apply_monolithic_dispatches_with_exact_kwargs(self, pipelined):

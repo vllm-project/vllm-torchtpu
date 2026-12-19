@@ -255,10 +255,12 @@ def gmm_wrapper(
     fuse_act=None,
     preferred_element_type=None,
     rhs_quant_dtype=None,
+    quantize_lhs=True,
 ):
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
-    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
+    # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act
+    # unless `quantize_lhs` is False (additional_config["tpu_moe_fp8_w8a16"]).
     is_fp4_weight = (
         jnp.issubdtype(rhs.dtype, jnp.floating)
         and jax.dtypes.itemsize_bits(rhs.dtype) == 4
@@ -273,7 +275,7 @@ def gmm_wrapper(
         zero_initialize=zero_initialize,
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
-        maybe_quantize_lhs=not is_fp4_weight,
+        maybe_quantize_lhs=quantize_lhs and not is_fp4_weight,
         rhs_quant_dtype=rhs_quant_dtype,
     )
 
@@ -572,6 +574,7 @@ def moe_gmm(
     use_sparse_core: bool,
     onehot_moe_permute_threshold: int = 0,
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_lhs: bool = True,
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -593,6 +596,7 @@ def moe_gmm(
         zero_initialize=False,
         fuse_act=activation,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_lhs=quantize_lhs,
     )
     packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
     gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
@@ -610,6 +614,7 @@ def moe_gmm(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_lhs=quantize_lhs,
     )
     # The destination-major kernel packs source indices into 20 bits and
     # processes 16-lane SparseCore tiles.
@@ -738,6 +743,7 @@ def moe_gmm_rows(
     num_tokens: int,
     topk: int,
     rhs_quant_dtype: jnp.dtype | None = None,
+    quantize_lhs: bool = True,
 ) -> jax.Array:
     """Run grouped GEMM and return one row per token and selected expert.
 
@@ -758,6 +764,7 @@ def moe_gmm_rows(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_lhs=quantize_lhs,
     )
     gate, up = jnp.split(gate_up, 2, axis=-1)
     activated = (jax.nn.silu(gate.astype(jnp.float32)) * up.astype(jnp.float32)).astype(
@@ -773,6 +780,7 @@ def moe_gmm_rows(
         zero_initialize=False,
         preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_lhs=quantize_lhs,
     )
     rows = jnp.where(valid_mask_flat[:, None], rows[argsort_revert_indices], 0)
     return rows.reshape(num_tokens, topk, rows.shape[-1])
@@ -790,6 +798,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "quantize_lhs",
     ),
 )
 def fused_moe_func(
@@ -813,6 +822,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    quantize_lhs: bool = True,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -836,6 +846,11 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    ``quantize_lhs=False`` keeps the activations in their own dtype for
+    quantized (FP8/INT4) weights, so gmm_v2 runs W8A16 instead of W8A8
+    (additional_config["tpu_moe_fp8_w8a16"]). FP4 weights always keep bf16
+    activations.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -883,10 +898,12 @@ def fused_moe_func(
     # The row-mask filter (``row_info``) is implemented only in the routed
     # path below; BF16 does not reach the dense-expert kernel today (it admits
     # FP8 weights only), and the first condition keeps it that way if that
-    # changes.
+    # changes. The dense-expert kernel always quantizes the activations, so
+    # ``quantize_lhs=False`` keeps the routed GMM.
     if (
         row_info is None
         and not return_rows
+        and quantize_lhs
         and 0 < num_tokens <= _DENSE_EXPERT_THRESHOLD
         and can_use_dense_expert(
             hidden_states,
@@ -942,6 +959,7 @@ def fused_moe_func(
             num_tokens=num_tokens,
             topk=topk,
             rhs_quant_dtype=rhs_quant_dtype,
+            quantize_lhs=quantize_lhs,
         )
         return rows[..., :hidden_size]
     x = moe_gmm(
@@ -964,5 +982,6 @@ def fused_moe_func(
         use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype,
+        quantize_lhs=quantize_lhs,
     )
     return x[:num_tokens, :hidden_size]
