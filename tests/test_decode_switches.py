@@ -102,7 +102,7 @@ def test_get_reads_the_switches_through_envs(monkeypatch, parent, paths):
     assert ds.get().paths == paths
 
 
-GDN_PATHS = {"gdn_window_tile"}
+GDN_PATHS = {"gdn_window_tile", "gdn_packed", "gdn_single_launch"}
 
 
 def test_fast_paths_turn_on_the_gdn_paths_and_the_off_list_leaves_each_off():

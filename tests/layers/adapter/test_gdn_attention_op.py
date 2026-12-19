@@ -105,7 +105,11 @@ def _qwen35_397b_gdn_attn(prefix: str, *, bias: bool = False, tp_size: int = 1):
 
 
 # Decode path name -> kernel keyword of the pooled GDN op.
-_POOLED_GDN_PATHS = {"gdn_window_tile": "window_tile"}
+_POOLED_GDN_PATHS = {
+    "gdn_window_tile": "window_tile",
+    "gdn_packed": "packed_tokens",
+    "gdn_single_launch": "single_launch",
+}
 
 
 def _qwen38_gdn_attn(prefix: str, *, tp_size: int = 1):
@@ -658,8 +662,15 @@ class TestVllmGatedDeltaNetAttention:
         self, monkeypatch, cpu_vllm_config_context
     ):
         """Layers built under other decode paths get another op: each bakes in
-        its own kernel variant."""
+        its own kernel variant. All paths off, all on, then each one off alone
+        get an op each; all on again reuses its op."""
         attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+        settings = [
+            ("0", ""),
+            ("1", ""),
+            *(("1", path) for path in _POOLED_GDN_PATHS),
+            ("1", ""),
+        ]
         with (
             set_vllm_model_wrapper_context(mesh=_mesh(), vllm_config=_vllm_config()),
             patch(
@@ -668,11 +679,12 @@ class TestVllmGatedDeltaNetAttention:
                 side_effect=lambda *args, **kwargs: MagicMock(),
             ) as mock_jax_op,
         ):
-            for fast in ("0", "1", "1"):
+            for fast, off in settings:
                 monkeypatch.setenv("TPU_DECODE_FAST_PATHS", fast)
+                monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", off)
                 attn._build_pooled_gdn_op()
 
-        assert mock_jax_op.call_count == 2
+        assert mock_jax_op.call_count == len(settings) - 1
 
     @pytest.mark.parametrize("fast", ["0", "1"])
     def test_dense_op_bakes_in_the_window_tile_path(self, fast, monkeypatch):
