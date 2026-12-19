@@ -678,6 +678,48 @@ class TestTpuCompilerCache:
         compiler._run_backend(None, [])
         assert firsts == [1, 1]
 
+    def test_run_backend_compiles_under_the_bucket_xla_options(self, monkeypatch):
+        """TPU_XLA_DEDUP_MIN_BUNDLES reaches the compile of the buckets it
+        names, and only those."""
+        import contextlib
+
+        from vllm_torchtpu.compilation import tpu_compiler
+        from vllm_torchtpu.compilation.tpu_compiler import TpuCompilerAdaptor
+
+        active = []
+        seen = []
+
+        @contextlib.contextmanager
+        def fake_options(options):
+            active.append(options)
+            try:
+                yield
+            finally:
+                active.pop()
+
+        def fake_backend(graph, example_inputs):
+            seen.append(dict(active[-1]) if active else None)
+            return lambda *args: args
+
+        monkeypatch.setenv("TPU_XLA_DEDUP_MIN_BUNDLES", "16:512;32-64:1024")
+        monkeypatch.setattr(tpu_compiler, "custom_compiler_options", fake_options)
+        monkeypatch.setattr(tpu_compiler, "_tpu_backend", fake_backend)
+        compiler = TpuCompilerAdaptor()
+        for size in (16, 48, 96, None):
+            compiler._run_backend(None, [], size)
+        key = "xla_tpu_deduplicated_hlo_min_bundle_count"
+        assert seen == [{key: "512"}, {key: "1024"}, None, None]
+
+    @pytest.mark.parametrize(
+        "spec", ["16=512", "64-32:1024", "16:512;", "a:1", "16-64:512;32:1024"]
+    )
+    def test_xla_options_reject_a_malformed_spec(self, monkeypatch, spec):
+        from vllm_torchtpu.compilation.tpu_compiler import xla_compile_options
+
+        monkeypatch.setenv("TPU_XLA_DEDUP_MIN_BUNDLES", spec)
+        with pytest.raises(ValueError, match="TPU_XLA_DEDUP_MIN_BUNDLES"):
+            xla_compile_options(16)
+
     @staticmethod
     def _peer_compilers(tmp_path, monkeypatch, n=2, peer_replay="1"):
         """Compilers for local ranks 0..n-1 of one host, with a fake backend

@@ -164,6 +164,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE: bool = False
     TPU_PALLAS_COST_HINT: str = ""
     TPU_PALLAS_COST_HINT_ROWS: str = ""
+    TPU_XLA_DEDUP_MIN_BUNDLES: str = ""
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
@@ -1644,6 +1645,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/cost_hint.py). Scheduling hints only. Unset: off.
     "TPU_PALLAS_COST_HINT": env_str("TPU_PALLAS_COST_HINT", ""),
     "TPU_PALLAS_COST_HINT_ROWS": env_str("TPU_PALLAS_COST_HINT_ROWS", ""),
+    # Per token bucket, the size in bundles below which XLA inlines an HLO
+    # that appears more than once instead of calling one shared copy
+    # (xla_tpu_deduplicated_hlo_min_bundle_count): `LO-HI:N` entries joined by
+    # `;` (`S:N` for one bucket), applied to the programs compiled for those
+    # buckets (compilation/tpu_compiler.py). Code placement only; same bits.
+    # Unset, or a bucket no entry names: the compiler's default.
+    "TPU_XLA_DEDUP_MIN_BUNDLES": env_str("TPU_XLA_DEDUP_MIN_BUNDLES", ""),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
     # chip-pairs-first reduce-scatter (kernels/collectives/
