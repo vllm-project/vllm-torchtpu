@@ -2275,21 +2275,16 @@ def _validate_token_budget_fits_compile_sizes(vllm_config: VllmConfig) -> None:
         max_num_seqs = int(sc.max_num_seqs)
         min_compile_size = pcp_max_local_tokens(budget, max_num_seqs, pcp)
         largest = max(compile_sizes)
-        if largest >= min_compile_size:
+        limit = max(largest, (largest - 3 * max_num_seqs) * pcp)
+        if budget <= limit:
             return
-        limit = max(0, (largest - 3 * max_num_seqs) * pcp)
-        fix = (
-            f"Set {budget_flag} to at most {limit}, "
-            f"or add a compile size of at least {min_compile_size}."
-            if limit > 0
-            else "Lower --max-num-seqs, "
-            f"or add a compile size of at least {min_compile_size}."
-        )
         raise ValueError(
             f"{budget_flag} ({budget}) exceeds the largest step that fits "
             f"compile_sizes (largest entry {largest}, {pcp} prefill context "
             f"parallel ranks, max_num_seqs {max_num_seqs}: {limit} tokens), so "
-            f"a step could have no compiled size to pad to. {fix}"
+            f"a step could have no compiled size to pad to. Set {budget_flag} "
+            f"to at most {limit}, or add a compile size of at least "
+            f"{min_compile_size}."
         )
     else:
         min_compile_size = pcp_rank0_token_count(budget, pcp, interleave)

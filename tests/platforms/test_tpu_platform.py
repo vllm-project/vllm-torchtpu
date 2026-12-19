@@ -1476,6 +1476,26 @@ class TestTpuPlatform:
         TpuPlatform.check_and_update_config(vllm_config)
         assert 512 in vllm_config.compilation_config.compile_sizes
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_default_compile_sizes_mla_pcp_large_seqs(
+        self, mock_prepare_env, mock_apply_patches, vllm_config
+    ):
+        vllm_config.model_config.use_mla = True
+        vllm_config.model_config.hf_text_config = SimpleNamespace(index_topk=2048)
+        vllm_config.model_config.max_model_len = 8192
+        vllm_config.compilation_config.compile_sizes = None
+        vllm_config.scheduler_config.max_num_batched_tokens = 2048
+        vllm_config.scheduler_config.max_num_seqs = 1024
+        vllm_config.parallel_config.prefill_context_parallel_size = 4
+        vllm_config.parallel_config.decode_context_parallel_size = 4
+        vllm_config.parallel_config.cp_kv_cache_interleave_size = 4
+
+        TpuPlatform.check_and_update_config(vllm_config)
+        assert 2048 in vllm_config.compilation_config.compile_sizes
+
     @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
         [

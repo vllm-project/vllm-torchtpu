@@ -264,7 +264,8 @@ def test_hinted_compile_size_is_the_smallest_that_fits(
     [
         (4096, 16384, 1, 8, 16288, 4120),
         (2500, 10000, 256, 10, 9880, 2530),
-        (10, 16, 1, 8, 0, 28),
+        (10, 16, 1, 8, 10, 16),
+        (512, 2048, 4, 1024, 512, 2048),
         (1, 16385, 1, 0, 4, 4097),
     ],
 )
@@ -277,12 +278,11 @@ def test_mla_pcp_uses_pcp_max_local_tokens_bound(
         check_budget(_budget_config([largest], budget, **kw))
     msg = str(excinfo.value)
     assert f": {limit} tokens)" in msg
-    prefix = (
-        "Lower --max-num-seqs"
-        if limit == 0
-        else f"Set --max-num-batched-tokens to at most {limit}"
-    )
-    assert f"{prefix}, or add a compile size of at least {need}." in msg
+    assert (
+        f"Set --max-num-batched-tokens to at most {limit}, "
+        f"or add a compile size of at least {need}."
+    ) in msg
+    check_budget(_budget_config([largest], limit, **kw))
     check_budget(_budget_config([need], budget, **kw))
     with pytest.raises(ValueError):
         check_budget(_budget_config([need - 1], budget, **kw))
