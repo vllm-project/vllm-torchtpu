@@ -11,9 +11,40 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+from types import SimpleNamespace
+
+import pytest
 import torch
 
+from vllm_torchtpu import model_loader_patches as mlp
 from vllm_torchtpu.model_loader_patches import ExpertParamStager, ExpertWriteTracker
+
+
+def _patch_write_staging(
+    monkeypatch, orig_loader=None, stager_factory=None, after_loading=None
+):
+    """Apply `patch_moe_expert_write_staging` for one test and return the
+    patched `RoutedExperts.weight_loader`. The patch is process-wide; the
+    monkeypatched attributes undo it after the test, so later tests load
+    expert weights through the stock loader."""
+    from vllm.model_executor.layers.fused_moe import RoutedExperts
+    from vllm.model_executor.model_loader import base_loader
+
+    monkeypatch.setattr(
+        RoutedExperts, "weight_loader", orig_loader or RoutedExperts.weight_loader
+    )
+    monkeypatch.setattr(
+        RoutedExperts, "_tpu_expert_staging_patch", False, raising=False
+    )
+    monkeypatch.setattr(
+        base_loader,
+        "process_weights_after_loading",
+        after_loading or base_loader.process_weights_after_loading,
+    )
+    if stager_factory is not None:
+        monkeypatch.setattr(mlp, "ExpertParamStager", stager_factory)
+    mlp.patch_moe_expert_write_staging()
+    return RoutedExperts.weight_loader
 
 
 def test_w13_completes_after_both_shards_of_every_expert():
@@ -126,21 +157,11 @@ def test_flush_all_drops_the_buffers_flushes_left_behind():
 
 
 def test_process_weights_after_loading_resets_stager_for_subsequent_loads(monkeypatch):
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
     from vllm.model_executor.model_loader import base_loader
 
     from vllm_torchtpu import model_loader_patches
 
     monkeypatch.setattr(model_loader_patches, "_MAX_STAGED", 1)
-    monkeypatch.setattr(RoutedExperts, "weight_loader", RoutedExperts.weight_loader)
-    monkeypatch.setattr(
-        RoutedExperts, "_tpu_expert_staging_patch", False, raising=False
-    )
-    monkeypatch.setattr(
-        base_loader,
-        "process_weights_after_loading",
-        lambda model, model_config, target_device: None,
-    )
 
     stagers: list[ExpertParamStager] = []
     real_stager_cls = model_loader_patches.ExpertParamStager
@@ -158,9 +179,12 @@ def test_process_weights_after_loading_resets_stager_for_subsequent_loads(monkey
             logged.append((args[0], args[1]))
         return orig_info(msg, *args, **kwargs)
 
-    monkeypatch.setattr(model_loader_patches, "ExpertParamStager", _make_stager)
     monkeypatch.setattr(model_loader_patches.logger, "info", _record_info)
-    model_loader_patches.patch_moe_expert_write_staging()
+    _patch_write_staging(
+        monkeypatch,
+        stager_factory=_make_stager,
+        after_loading=lambda model, model_config, target_device: None,
+    )
 
     # Load 1: staging `second` evicts `first` early while leaving partial
     # tracker records for both parameters.
@@ -249,23 +273,74 @@ def test_interleaved_parameters_sharing_pooled_buffers_keep_their_experts():
 
 
 def test_the_patched_loader_keeps_the_upstream_loader_attributes(monkeypatch):
-    from vllm.model_executor.layers.fused_moe import RoutedExperts
-    from vllm.model_executor.model_loader import base_loader
-
-    from vllm_torchtpu.model_loader_patches import patch_moe_expert_write_staging
-
-    # The patch is process-wide; undo it after the test so later tests load
-    # expert weights through the stock loader.
-    monkeypatch.setattr(RoutedExperts, "weight_loader", RoutedExperts.weight_loader)
-    monkeypatch.setattr(
-        RoutedExperts, "_tpu_expert_staging_patch", False, raising=False
-    )
-    monkeypatch.setattr(
-        base_loader,
-        "process_weights_after_loading",
-        base_loader.process_weights_after_loading,
-    )
-    patch_moe_expert_write_staging()
-    loader = RoutedExperts.weight_loader
+    loader = _patch_write_staging(monkeypatch)
     assert loader.supports_moe_loading is True
     assert loader.__name__ == "weight_loader"
+
+
+def _ep_layer(local_ids):
+    """A layer under EP: its host lookup takes ints only, like
+    ``_map_global_expert_id_to_local_expert_id`` (TypeError on None)."""
+
+    def lookup(expert_id):
+        if not isinstance(expert_id, int):
+            raise TypeError(f"expert id {expert_id!r}")
+        return local_ids.get(expert_id, -1)
+
+    return SimpleNamespace(_map_global_expert_id_to_local_expert_id=lookup)
+
+
+def _device_param(device_type):
+    return SimpleNamespace(
+        data=SimpleNamespace(device=SimpleNamespace(type=device_type))
+    )
+
+
+@pytest.mark.parametrize("device_type", ["tpu", "cpu"])
+def test_whole_tensor_write_skips_the_expert_lookup_under_ep(monkeypatch, device_type):
+    """gpt_oss MXFP4 writes all experts at once with expert_id=None: no local
+    expert lookup, the direct path writes the device parameter."""
+    calls = []
+
+    def orig_loader(self, param, w, name, shard, expert, return_success=False):
+        calls.append((param, expert))
+        return True
+
+    def no_staging(*args):
+        raise AssertionError("a whole-tensor write must not be staged")
+
+    stager = SimpleNamespace(
+        staging=lambda p: True, host_param=no_staging, written=no_staging
+    )
+    loader = _patch_write_staging(monkeypatch, orig_loader, lambda: stager)
+    param = _device_param(device_type)
+    assert loader(
+        _ep_layer({0: 0}), param, None, "w13", "w13", None, return_success=True
+    )
+    assert calls == [(param, None)]
+
+
+def test_local_expert_write_is_still_staged(monkeypatch):
+    written = []
+    host = object()
+
+    def orig_loader(self, param, w, name, shard, expert, return_success=False):
+        assert param is host
+        return True
+
+    stager = SimpleNamespace(
+        staging=lambda p: True,
+        host_param=lambda p: host,
+        written=lambda p, expert, shard: written.append((expert, shard)),
+    )
+    loader = _patch_write_staging(monkeypatch, orig_loader, lambda: stager)
+    loader(
+        _ep_layer({4: 1}),
+        _device_param("tpu"),
+        None,
+        "w2",
+        "w2",
+        4,
+        return_success=True,
+    )
+    assert written == [(4, "w2")]
