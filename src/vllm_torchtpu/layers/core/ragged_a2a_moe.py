@@ -18,7 +18,8 @@ onto every member and reduce-scatters a full-batch partial output back, so the
 bytes each rank moves grow with the group's total token count. Here each
 member sends a token only to the members that host at least one of its
 experts, once per member, and gets back one partial output row per token it
-sent.
+sent (the streamed combine sends the expert output rows instead; see
+``ragged_a2a_moe_local``).
 
 Tokens are replicated across the TP ranks of an engine, and each TP rank
 exchanges only with the members of its own DP group (the EP ranks that share
@@ -51,7 +52,12 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.layers.core.fused_moe_gmm import fused_moe_func
+from vllm_torchtpu.kernels.megablox.exchange_sum import sender_sum
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    fused_moe_func,
+    fused_moe_scatter,
+    scatter_moe_supported,
+)
 
 DP_AXIS = "dp"
 TP_AXIS = "tp"
@@ -70,6 +76,11 @@ _ONEHOT_FALLBACK_FACTOR = 2.0
 # token count. Larger steps (prefill buckets) run the full-size exchange,
 # whose plan scatters each slot once.
 _MAX_DENSE_PLAN_ELEMENTS = 1 << 24
+# Barrier semaphore ids of the exchange's collective kernels, which run in one
+# program: each differs from the others and from the ids of the other
+# collective kernels the model runs.
+FULL_EXCHANGE_COLLECTIVE_ID = 1
+CAPACITY_EXCHANGE_COLLECTIVE_ID = 2
 
 
 def _member_index(
@@ -228,6 +239,80 @@ def _exclusive_cumsum(a: jax.Array, axis: int) -> jax.Array:
     return jnp.cumsum(a, axis=axis, dtype=jnp.int32) - a
 
 
+def route_order(ids: jax.Array, in_group: jax.Array) -> jax.Array:
+    """Position of each route among its token's routes: the routes to experts of
+    this TP rank's DP group first, by expert id (so grouped by member in DP
+    order, each member's routes in its expert order), then the others.
+
+    ``ids``/``in_group`` [N, K]; returns int32 [N, K], a permutation of 0..K-1
+    per row. Expert and sending ranks compute it from the same routing.
+    """
+    topk = ids.shape[-1]
+    k = jnp.arange(topk, dtype=jnp.int32)
+    key = jnp.where(in_group, ids, (1 << 20) + k)
+    before = (key[..., None, :] < key[..., :, None]) | (
+        (key[..., None, :] == key[..., :, None]) & (k[None, :] < k[:, None])
+    )
+    return before.sum(axis=-1, dtype=jnp.int32)
+
+
+def _sender_routes(
+    topk_ids, topk_weights, *, member_index, dp_size, skip_padded_tokens, dtype
+):
+    """This rank's routes by position in ``route_order``, each [K, S]: the
+    member serving it (``dp_size``: none of this group), whether an output
+    comes back for it, and its routing weight in f32."""
+    topk = topk_ids.shape[1]
+    member = member_index(topk_ids)
+    weights = topk_weights.astype(dtype)
+    weights = jnp.where(jnp.isfinite(weights), weights, 0)
+    valid = member < dp_size
+    if skip_padded_tokens:
+        valid = valid & (weights != 0)
+    order = route_order(topk_ids, member < dp_size)
+    pick = order[:, :, None] == jnp.arange(topk, dtype=jnp.int32)  # [S, k, j]
+    member_s = jnp.where(pick, member[:, :, None], 0).sum(axis=1).T
+    valid_s = (pick & valid[:, :, None]).any(axis=1).T
+    weight_s = jnp.where(pick, weights[:, :, None].astype(jnp.float32), 0).sum(axis=1).T
+    return member_s, valid_s, weight_s
+
+
+def sender_sum_kernel(
+    recv,
+    topk_ids,
+    topk_weights,
+    *,
+    member_index,
+    dp_size,
+    skip_padded_tokens,
+    dtype,
+):
+    """This rank's [S, H] sum of the expert outputs its tokens' routes got
+    back, by the `sender_sum` kernel over the routes `_sender_routes` lays out.
+
+    ``recv`` [K * S, 16, H / 16] holds route ``j`` of token ``t`` (in
+    ``route_order``) at row ``j * S + t``, unweighted.
+    """
+    num_tokens, topk = topk_ids.shape
+    member_s, valid_s, weight_s = _sender_routes(
+        topk_ids,
+        topk_weights,
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=dtype,
+    )
+    out = sender_sum(
+        member_s,
+        valid_s.astype(jnp.int32),
+        weight_s,
+        recv.reshape(topk, num_tokens, *recv.shape[1:]),
+        dp_size=dp_size,
+        dtype=dtype,
+    )
+    return out.reshape(num_tokens, -1)
+
+
 def _full_exchange(
     x,
     w1,
@@ -239,8 +324,12 @@ def _full_exchange(
     tp_size,
     dp_size,
     moe,
+    streamed=None,
 ):
-    """One receive region per DP member, sized for all of its tokens."""
+    """One receive region per DP member, sized for all of its tokens.
+
+    With ``streamed`` (see ``_streamed_combine``), the expert kernel sends the
+    outputs to their senders instead of the return exchange."""
     num_tokens, hidden = x.shape
     local_num_experts = w1.shape[0]
     ep_rank = experts_start[0] // local_num_experts
@@ -295,6 +384,18 @@ def _full_exchange(
         axis_name=DP_AXIS,
     ).reshape(slots, hidden)
 
+    if streamed is not None:
+        sender = jnp.where(source_row < slots, source_row, 0)
+        return streamed(
+            received,
+            recv_weights,
+            recv_ids,
+            sender // num_tokens,
+            sender % num_tokens,
+            dp_pos,
+            jnp.bool_(True),
+        )
+
     partial = moe(received, recv_weights, recv_ids)
 
     # Return path: the rows received from s go back to s, which finds member
@@ -330,6 +431,7 @@ def _capacity_exchange(
     dp_size,
     rows,
     moe,
+    streamed=None,
 ):
     """Send and receive buffers of ``rows`` rows, filled without gaps.
 
@@ -342,6 +444,9 @@ def _capacity_exchange(
     with the empty slots removed. Offsets come from the [D, D] matrix of
     member-to-member token counts, which every member of the DP group derives
     from the gathered routing.
+
+    With ``streamed`` (see ``_streamed_combine``), the expert kernel sends the
+    outputs to their senders instead of the return exchange.
     """
     num_tokens, hidden = x.shape
     local_num_experts = w1.shape[0]
@@ -385,6 +490,9 @@ def _capacity_exchange(
     in_row = jnp.where(need_in, in_row, rows)  # [D, S]
     in_hit = in_row[None] == row[:, None, None]  # [rows, D, S]
     filled = in_hit.any(axis=(1, 2))
+    # The sender of each received row, for the streamed combine.
+    sender_member = jnp.where(in_hit, member[None, :, None], 0).sum(axis=(1, 2))
+    sender_token = jnp.where(in_hit, token[None, None, :], 0).sum(axis=(1, 2))
     if packed_routes is None:
         source = (member[:, None] * num_tokens + token[None, :])[None]
         source_row = jnp.where(
@@ -410,6 +518,11 @@ def _capacity_exchange(
         axis_name=DP_AXIS,
     ).reshape(rows, hidden)
 
+    if streamed is not None:
+        return streamed(
+            received, recv_weights, recv_ids, sender_member, sender_token, dp_pos, fits
+        )
+
     partial = moe(received, recv_weights, recv_ids)
 
     # Every row the sender reads below is written by this exchange, so the
@@ -426,6 +539,84 @@ def _capacity_exchange(
     back = jnp.concatenate([back, jnp.zeros((1, hidden), back.dtype)], axis=0)
     partials = back[out_row.T]  # [D, S, H]; tokens that skipped d read the zero row
     return partials.astype(jnp.float32).sum(axis=0).astype(x.dtype)
+
+
+def _streamed_combine(
+    received,
+    recv_weights,
+    recv_ids,
+    sender_member,
+    sender_token,
+    dp_pos,
+    fits,
+    *,
+    x,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    topk_ids,
+    topk_weights,
+    experts_start,
+    member_index,
+    dp_size,
+    topk,
+    activation,
+    rhs_quant_dtype,
+    skip_padded_tokens,
+    max_local_routes,
+    collective_id,
+):
+    """The expert kernel sends each output row to the rank that sent its token.
+
+    Received row ``r`` came from token ``sender_token[r]`` of member
+    ``sender_member[r]``; its route ``k`` lands at row ``route_order * S +
+    sender_token`` of that member's receive buffer, which holds K rows per token
+    of this rank's engine. ``fits`` false: nothing was dispatched (the caller
+    discards the result), so nothing is expected either.
+    """
+    num_tokens = x.shape[0]
+    member = member_index(topk_ids)
+    weights = topk_weights.astype(x.dtype)
+    weights = jnp.where(jnp.isfinite(weights), weights, 0)
+    remote = (member < dp_size) & (member != dp_pos)
+    if skip_padded_tokens:
+        remote = remote & (weights != 0)
+    expected = jnp.where(fits, remote.sum(dtype=jnp.int32), 0)
+    in_group = member_index(recv_ids) < dp_size
+    row_dest = route_order(recv_ids, in_group) * num_tokens + sender_token[:, None]
+    recv = fused_moe_scatter(
+        received,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        recv_weights,
+        recv_ids,
+        experts_start[0],
+        sender_member.astype(jnp.int32),
+        row_dest.astype(jnp.int32),
+        jnp.asarray(dp_pos, jnp.int32)[None],
+        expected[None],
+        topk=topk,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        skip_padded_tokens=skip_padded_tokens,
+        max_local_routes=max_local_routes,
+        num_recv_rows=num_tokens * topk,
+        axis=DP_AXIS,
+        num_members=dp_size,
+        collective_id=collective_id,
+    )
+    return sender_sum_kernel(
+        recv,
+        topk_ids,
+        topk_weights,
+        member_index=member_index,
+        dp_size=dp_size,
+        skip_padded_tokens=skip_padded_tokens,
+        dtype=x.dtype,
+    )
 
 
 def ragged_a2a_moe_local(
@@ -449,6 +640,7 @@ def ragged_a2a_moe_local(
     capacity_factor: float = 0.0,
     route_factor: float = 0.0,
     capacity_row_tile: int = _ROW_TILE,
+    streamed_combine: bool = False,
 ) -> jax.Array:
     """Per-rank body (inside shard_map over the (dp, tp) mesh).
 
@@ -461,11 +653,63 @@ def ragged_a2a_moe_local(
     routes by ``route_factor`` when it is > 0); a step
     whose routing exceeds those sizes on any rank runs the full-size exchange
     instead. Both give the same result.
+
+    With ``streamed_combine``, an exchange whose local MoE runs the local-routes
+    one-hot path with the fused expert kernel has the kernel DMA each output row
+    to the rank that sent its token while the later experts compute
+    (see ``_streamed_combine``), instead of combining here and returning partials
+    with a second exchange. The sum differs from the returned-partials path only
+    in the order of a member's f32 accumulation of three or more routes of one
+    token (``sender_sum_kernel``).
     """
     num_tokens = x.shape[0]
     local_num_experts = w1.shape[0]
     slots = dp_size * num_tokens
     gathered_ids, read_routes, packed_routes = _gather_routing(topk_ids, topk_weights)
+    ep_rank = experts_start[0] // local_num_experts
+    member_index = functools.partial(
+        _member_index,
+        ep_rank=ep_rank,
+        dp_size=dp_size,
+        tp_size=tp_size,
+        local_num_experts=local_num_experts,
+    )
+
+    def streamed(recv_rows, max_local_routes, collective_id):
+        """None when the exchange's local MoE does not take the fused kernel."""
+        if not streamed_combine or not scatter_moe_supported(
+            jax.ShapeDtypeStruct((recv_rows, x.shape[1]), x.dtype),
+            w1,
+            w2,
+            w1_scale,
+            w2_scale,
+            num_routes=max_local_routes,
+            max_local_routes=max_local_routes,
+            activation=activation,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            rhs_quant_dtype=rhs_quant_dtype,
+        ):
+            return None
+        return functools.partial(
+            _streamed_combine,
+            x=x,
+            w1=w1,
+            w2=w2,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            topk_ids=topk_ids,
+            topk_weights=topk_weights,
+            experts_start=experts_start,
+            member_index=member_index,
+            dp_size=dp_size,
+            topk=topk,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+            max_local_routes=max_local_routes,
+            collective_id=collective_id,
+        )
 
     def moe(max_local_routes):
         def run(received, recv_weights, recv_ids):
@@ -492,6 +736,8 @@ def ragged_a2a_moe_local(
 
         return run
 
+    full_streamed = streamed(slots, slots * topk, FULL_EXCHANGE_COLLECTIVE_ID)
+
     def full():
         return _full_exchange(
             x,
@@ -503,6 +749,7 @@ def ragged_a2a_moe_local(
             tp_size=tp_size,
             dp_size=dp_size,
             moe=moe(slots * topk),
+            streamed=full_streamed,
         )
 
     rows, routes = exchange_capacity(
@@ -531,6 +778,7 @@ def ragged_a2a_moe_local(
     )
     # The capacity exchange runs outside the conditional, so the schedule
     # around it (weight prefetches for the following layers) is unchanged.
+    capacity_streamed = streamed(rows, routes, CAPACITY_EXCHANGE_COLLECTIVE_ID)
     out = _capacity_exchange(
         x,
         w1,
@@ -544,6 +792,7 @@ def ragged_a2a_moe_local(
         dp_size=dp_size,
         rows=rows,
         moe=moe(routes),
+        streamed=capacity_streamed,
     )
     return jax.lax.cond(overflow, full, lambda: out)
 
@@ -568,6 +817,7 @@ def ragged_a2a_moe(
     capacity_factor: float = 0.0,
     route_factor: float = 0.0,
     capacity_row_tile: int = _ROW_TILE,
+    streamed_combine: bool = False,
 ) -> jax.Array:
     """Global-view entry: every operand is the ranks' local arrays stacked on
     two leading axes [dp, tp, ...], and so is the result [dp, tp, S, H]."""
@@ -585,6 +835,7 @@ def ragged_a2a_moe(
         capacity_factor=capacity_factor,
         route_factor=route_factor,
         capacity_row_tile=capacity_row_tile,
+        streamed_combine=streamed_combine,
     )
 
     operands = (x, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids, experts_start)

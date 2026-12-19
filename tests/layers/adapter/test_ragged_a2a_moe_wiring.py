@@ -68,6 +68,16 @@ def _capture_op_keywords(monkeypatch, mesh_shape):
     return seen
 
 
+def _exchange_keywords(monkeypatch, off=""):
+    """The keywords of an op built with TPU_MOE_RAGGED_A2A=1 and these paths
+    off."""
+    monkeypatch.setattr(ragged_a2a, "get_current_vllm_config_or_none", lambda: None)
+    monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", off)
+    return _capture_op_keywords(monkeypatch, {"dp": 8, "tp": 4})
+
+
 @pytest.mark.parametrize(
     "max_num_seqs,compile_sizes,dp,draft_tokens,expected",
     [
@@ -140,6 +150,12 @@ def test_op_never_skips_routes_by_weight(monkeypatch, skip):
     monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
     seen = _capture_op_keywords(monkeypatch, {"dp": 2, "tp": 4})
     assert seen["skip_padded_tokens"] is False
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_streamed_combine_reaches_the_exchange(monkeypatch, streamed):
+    seen = _exchange_keywords(monkeypatch, "" if streamed else "a2a_streamed_combine")
+    assert seen["streamed_combine"] is streamed
 
 
 # EP rank 3 of the 8 ranks the admission tests run on.
