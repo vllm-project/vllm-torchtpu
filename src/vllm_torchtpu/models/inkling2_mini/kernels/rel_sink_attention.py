@@ -66,6 +66,13 @@ _DECODE_BUFFER_BYTES = 16 << 20
 _DECODE_SETS = 3
 # Buckets from which prefill blocks attend head by head (run_phase).
 _WIDE_TOKENS = 1024
+# Rows of a q_res tile boundary (a multiple of every compute dtype's tile).
+_Q_TILE = 16
+# Output rows a resident call zeros at a time (at most a wide bucket's tokens).
+_O_CHUNK = 512
+# VMEM the resident q and output (both padded) may take; larger buckets keep
+# the row contract.
+_RESIDENT_BYTES = 16 << 20
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
 _PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
@@ -104,6 +111,11 @@ class _Geometry:
     # (half the pushes of bf16), the other operand staying in compute_dtype.
     kv_dtype: jnp.dtype
     bias_dtype: jnp.dtype
+    # q and the output as [T, Hq * D] compute-dtype arrays held in VMEM whole
+    # (wide buckets), not [T, 1, Hq * D] fp32 rows in HBM: XLA's relayouts of
+    # q into rows and of the rows back cost more there than the kernel's
+    # copies of the whole arrays.
+    resident: bool
 
     @property
     def group(self) -> int:
@@ -245,13 +257,13 @@ def _kernel(
     block_tables_ref,  # [max_num_seqs * pages_per_seq]
     distribution_ref,  # [3]
     # Inputs.
-    q_hbm,  # [T, 1, Hq * D] f32
+    q_hbm,  # [T, 1, Hq * D] f32, or [T, Hq * D] compute dtype (resident)
     kv_new_hbm,  # packed_kv [T, kv_rows, 1, D] u32 (interpret: merge_kv)
     aux_hbm,  # [T, 1, Hq * R + Hq] f32: rel_states, then sinks
     proj_ref,  # [R, padded_proj_width] VMEM
     _cache_in,  # aliased with cache_hbm
     # Outputs.
-    out_hbm,  # [T, 1, Hq * D] f32
+    out_hbm,  # [T, 1, Hq * D] f32, or [T, Hq * D] compute dtype (resident)
     cache_hbm,  # [pages, page_size, kv_rows, packing, D]
     # Scratch.
     kv_buf,  # [kv_slots, block_kv_ring, kv_rows, packing, D]
@@ -271,6 +283,11 @@ def _kernel(
     in_sems,  # DMA [in_slots, 3]
     out_sems,  # DMA [2]
     write_sem,  # DMA
+    q_res,  # [T + pad, Hq * D] compute dtype: q (resident; else a stub)
+    q_rows_buf,  # [Hq, rows, D] f32: rows of q_res realigned (q_rows)
+    o_res,  # [T + pad, Hq * D] compute dtype: the output (resident; else a stub)
+    o_rows_buf,  # [Hq, rows, D] f32: rows of o_res realigned (put_rows)
+    q_sem,  # DMA
     *,
     geo: _Geometry,
     interpret: bool,
@@ -321,7 +338,11 @@ def _kernel(
             kv_words[: g.kv_slots, :rows] = jnp.zeros((g.kv_slots, rows, D), jnp.uint32)
 
     # The zeros the padded tokens are written from.
-    out_buf[0] = jnp.zeros(out_buf.shape[1:], out_buf.dtype)
+    if g.resident:
+        q_copy = pltpu.make_async_copy(q_hbm, q_res.at[pl.ds(0, T)], q_sem)
+        q_copy.start()
+    if not g.resident:
+        out_buf[0] = jnp.zeros(out_buf.shape[1:], out_buf.dtype)
     for i in range(counters_ref.shape[0]):
         counters_ref[i] = 0
 
@@ -377,9 +398,50 @@ def _kernel(
         n = jnp.minimum(g.block_q, q_len - qb * g.block_q)
         return r, q_start + qb * g.block_q, n, context + qb * g.block_q
 
+    def q_rows(token, rows, first=0):
+        """``[rows, Hq * D]`` fp32 q of tokens ``token ..`` from q_res, via
+        q_rows_buf rows ``first ..``: q_res rows load from a tile boundary,
+        fp32 rows from any row."""
+        tile = pl.multiple_of(_div(token, _Q_TILE) * _Q_TILE, _Q_TILE)
+        x = q_res[pl.ds(tile, rows + _Q_TILE), :]
+        for h in range(g.num_q_heads):
+            q_rows_buf[h, first : first + rows + _Q_TILE] = x[
+                :, h * D : (h + 1) * D
+            ].astype(jnp.float32)
+        return jnp.concatenate(
+            [
+                q_rows_buf[h, pl.ds(first + token - tile, rows)]
+                for h in range(g.num_q_heads)
+            ],
+            axis=1,
+        )
+
+    def put_rows(token, rows, n, outs, first=0):
+        """Stores the first ``n`` of output rows ``outs`` (fp32 ``[rows, D]``
+        per query head) at tokens ``token ..`` of o_res: the tiles holding
+        them pass through o_rows_buf rows ``first ..`` in fp32, where the
+        rows land at any offset, and back."""
+        tile = pl.multiple_of(_div(token, _Q_TILE) * _Q_TILE, _Q_TILE)
+        span = align_to(rows, _Q_TILE) + _Q_TILE
+        x = o_res[pl.ds(tile, span), :]
+        for h in range(g.num_q_heads):
+            o_rows_buf[h, first : first + span] = x[:, h * D : (h + 1) * D].astype(
+                jnp.float32
+            )
+        valid = lax.broadcasted_iota(jnp.int32, (rows, D), 0) < n
+        for h, out in enumerate(outs):
+            dst = o_rows_buf.at[h, pl.ds(first + token - tile, rows)]
+            dst[...] = jnp.where(valid, out, dst[...])
+        o_res[pl.ds(tile, span), :] = jnp.concatenate(
+            [o_rows_buf[h, first : first + span] for h in range(g.num_q_heads)],
+            axis=1,
+        ).astype(o_res.dtype)
+
     def input_copies(token, n, slot, new_row=False):
-        """q and aux rows; with ``new_row``, the token's K/V row too."""
-        srcs = [(q_hbm, q_buf), (aux_hbm, aux_buf)]
+        """q (unless resident) and aux rows; with ``new_row``, the token's
+        K/V row too."""
+        srcs = [] if g.resident else [(q_hbm, q_buf)]
+        srcs.append((aux_hbm, aux_buf))
         if new_row:
             srcs.append((kv_new_hbm, as_new(kv_row_buf)))
         return [
@@ -583,7 +645,10 @@ def _kernel(
                     for c in input_copies(token1, n1, 1 - in_slot):
                         c.start()
 
-                q_all = q_buf[in_slot, :block_q, 0, :]
+                if g.resident:
+                    q_all = q_rows(token, block_q)
+                else:
+                    q_all = q_buf[in_slot, :block_q, 0, :]
                 aux_all = aux_buf[in_slot, :block_q, 0, :]
                 sink_col = g.num_q_heads * R
                 _, _, k_first, _, num_blocks, num_far = item_kv(i)
@@ -697,6 +762,16 @@ def _kernel(
                     lax.fori_loop(0, num_far, far_step, 0)
                     lax.fori_loop(num_far, num_blocks, near_step, 0)
 
+                if g.resident:
+                    outs = []
+                    for kh, hs in enumerate(heads):
+                        out = acc_ref[kh, :rows] / l_ref[kh, :rows, :1]
+                        outs += [
+                            out[j * block_q : (j + 1) * block_q] for j in range(len(hs))
+                        ]
+                    put_rows(token, block_q, n, outs)
+                    return
+
                 out_slot = counters_ref[_OUT_CNT]
                 counters_ref[_OUT_CNT] = 1 - out_slot
                 pending = counters_ref[_OUT_PEND + out_slot]
@@ -747,11 +822,8 @@ def _kernel(
             copies = []
             for p, i in enumerate(group_items(j)):
                 token = decode_item(i)[1]
-                rows = (
-                    (q_hbm, q_buf),
-                    (aux_hbm, aux_buf),
-                    (kv_new_hbm, as_new(kv_row_buf)),
-                )
+                rows = [] if g.resident else [(q_hbm, q_buf)]
+                rows += [(aux_hbm, aux_buf), (kv_new_hbm, as_new(kv_row_buf))]
                 for c, (src, dst) in enumerate(rows):
                     copies.append(
                         pltpu.make_async_copy(
@@ -817,8 +889,11 @@ def _kernel(
             softmax is in flight, instead of waiting on each in turn."""
             work = []
             for p, i in enumerate(items):
-                _, _, _, pos0 = decode_item(i)
-                q_row = q_buf[gslot, pl.ds(p, 1), 0, :]
+                _, token, _, pos0 = decode_item(i)
+                if g.resident:
+                    q_row = q_rows(token, 1, first=p * 2 * _Q_TILE)
+                else:
+                    q_row = q_buf[gslot, pl.ds(p, 1), 0, :]
                 aux_row = aux_buf[gslot, pl.ds(p, 1), 0, :]
                 for kh, hs in enumerate(heads):
                     work.append(
@@ -901,6 +976,17 @@ def _kernel(
                 )
             for p in range(size):
                 put_new_row(gslot, p, gslot * size + p)
+            if g.resident:
+                for p, outs in enumerate(attend_group(items, gslot)):
+                    rows_p = [
+                        o[jj : jj + 1]
+                        for o, hs in zip(outs, heads)
+                        for jj in range(len(hs))
+                    ]
+                    put_rows(
+                        decode_item(items[p])[1], 1, 1, rows_p, first=p * 2 * _Q_TILE
+                    )
+                return
             pending = counters_ref[_OUT_PEND + oslot]
             pl.when(pending > 0)(functools.partial(wait_out, oslot, pending))
             for p, outs in enumerate(attend_group(items, gslot)):
@@ -939,7 +1025,7 @@ def _kernel(
                 run_group(j, lax.rem(j, sets))
 
             # The prefill phase starts from clean output slots.
-            for slot in range(2):
+            for slot in range(0 if g.resident else 2):
                 pending = counters_ref[_OUT_PEND + slot]
                 pl.when(pending > 0)(functools.partial(wait_out, slot, pending))
                 counters_ref[_OUT_PEND + slot] = 0
@@ -994,7 +1080,7 @@ def _kernel(
                 first = full_runs * run + page
                 pl.when(first < num)(functools.partial(copy, first))
 
-        def attend(slot, shift, width):
+        def attend(slot, token, shift, width):
             """Output rows ``[rows, D]`` per KV head of the slot's decode over
             the slot's first ``width`` rows."""
             if interpret:
@@ -1002,7 +1088,7 @@ def _kernel(
             else:
                 n = g.kv_rows
                 kv_words[slot, (width - 1) * n : width * n] = kv_row_words[slot, 0:n]
-            q_row = q_buf[slot, 0:1, 0, :]
+            q_row = q_rows(token, 1) if g.resident else q_buf[slot, 0:1, 0, :]
             aux_row = aux_buf[slot, 0:1, 0, :]
             # Column c of the window is distance nb - 1 - c: the last nb keys.
             nb = min(width, bias_keys)
@@ -1071,10 +1157,20 @@ def _kernel(
                     c.wait()
                 wait_kv(slot)
                 oslot = i & 1
-                pl.when(i >= 2)(functools.partial(wait_out, oslot, 1))
+                if not g.resident:
+                    pl.when(i >= 2)(functools.partial(wait_out, oslot, 1))
 
                 def emit(width):
-                    for hs, out in zip(heads, attend(slot, shift, width)):
+                    outs = attend(slot, token, shift, width)
+                    if g.resident:
+                        rows_i = [
+                            o[j : j + 1]
+                            for o, hs in zip(outs, heads)
+                            for j in range(len(hs))
+                        ]
+                        put_rows(token, 1, 1, rows_i)
+                        return
+                    for hs, out in zip(heads, outs):
                         for j, h in enumerate(hs):
                             out_buf[oslot, 0:1, 0, h * D : (h + 1) * D] = out[j : j + 1]
 
@@ -1084,14 +1180,16 @@ def _kernel(
                         functools.partial(emit, width)
                     )
                     lo = width
-                pltpu.make_async_copy(
-                    out_buf.at[oslot, pl.ds(0, 1)],
-                    out_hbm.at[pl.ds(token, 1)],
-                    out_sems.at[oslot],
-                ).start()
+                if not g.resident:
+                    pltpu.make_async_copy(
+                        out_buf.at[oslot, pl.ds(0, 1)],
+                        out_hbm.at[pl.ds(token, 1)],
+                        out_sems.at[oslot],
+                    ).start()
 
-            for slot in range(2):
-                pl.when(num_items > slot)(functools.partial(wait_out, slot, 1))
+            if not g.resident:
+                for slot in range(2):
+                    pl.when(num_items > slot)(functools.partial(wait_out, slot, 1))
 
     def phase(num_items, item, block_q, block_kv):
         if g.reads_past_copies(block_kv):
@@ -1178,6 +1276,18 @@ def _kernel(
     num_pad = T - total
     chunk = out_buf.shape[1]
 
+    def zero_res_chunk(i, first):
+        """Zeros _O_CHUNK output rows from ``first``, ending at T (before the
+        attention phases, which rewrite the real tokens among them)."""
+        end = align_to(T, _Q_TILE)  # o_res has rows past T to round up to
+        start = pl.multiple_of(
+            jnp.minimum(first + i * _O_CHUNK, end - _O_CHUNK), _Q_TILE
+        )
+        o_res[pl.ds(start, _O_CHUNK), :] = jnp.zeros(
+            (_O_CHUNK, o_res.shape[1]), o_res.dtype
+        )
+        return first
+
     def zero_chunk(i, carry):
         size = jnp.minimum(chunk, num_pad - i * chunk)
         pltpu.make_async_copy(
@@ -1187,7 +1297,11 @@ def _kernel(
         ).start()
         return carry
 
-    lax.fori_loop(0, cdiv(num_pad, chunk), zero_chunk, 0)
+    if g.resident:
+        first = _div(total, _Q_TILE) * _Q_TILE
+        lax.fori_loop(0, _cdiv(T - first, _O_CHUNK), zero_res_chunk, first)
+    else:
+        lax.fori_loop(0, cdiv(num_pad, chunk), zero_chunk, 0)
 
     def wait_writes():
         @pl.when(written > 0)
@@ -1195,11 +1309,15 @@ def _kernel(
             rows = kv_new_hbm.at[pl.ds(0, written)]
             pltpu.make_async_copy(rows, rows, write_sem).wait()
 
-    @pl.when(num_pad > 0)
-    def _():
-        rows = out_hbm.at[pl.ds(0, num_pad)]
-        pltpu.make_async_copy(rows, rows, out_sems.at[0]).wait()
+    if not g.resident:
 
+        @pl.when(num_pad > 0)
+        def _():
+            rows = out_hbm.at[pl.ds(0, num_pad)]
+            pltpu.make_async_copy(rows, rows, out_sems.at[0]).wait()
+
+    if g.resident:
+        q_copy.wait()
     if g.decode_groups:
         run_decode_groups(n_dec, g.block_kv_decode, prime=False)
         wait_writes()
@@ -1210,6 +1328,12 @@ def _kernel(
         wait_writes()
         phase(counters_ref[_N_DEC], decode_item, 1, g.block_kv_decode)
     phase(counters_ref[_N_PRE], prefill_item, g.block_q, g.block_kv_prefill)
+
+    if g.resident:
+        out_copy = pltpu.make_async_copy(o_res.at[pl.ds(0, T)], out_hbm, q_sem)
+        out_copy.start()
+        out_copy.wait()
+        return
 
     for slot in range(2):
         pending = counters_ref[_OUT_PEND + slot]
@@ -1345,6 +1469,9 @@ def rel_sink_paged_attention(
             f"decode block {block_kv_decode}."
         )
 
+    # q_res and o_res, each padded by a block and two tiles.
+    resident_bytes = 2 * (num_tokens + block_q + 2 * _Q_TILE) * q.shape[1] * head_dim
+    resident_bytes *= k.dtype.itemsize
     geo = _Geometry(
         num_tokens=num_tokens,
         num_q_heads=num_q_heads,
@@ -1371,9 +1498,17 @@ def rel_sink_paged_attention(
         compute_dtype=k.dtype,
         kv_dtype=jnp.float8_e4m3fn if kv_cache.dtype == jnp.float8_e4m3fn else k.dtype,
         bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
+        # The compute-dtype output must round like the caller's cast of fp32.
+        resident=num_tokens >= _WIDE_TOKENS
+        and q.dtype == k.dtype
+        and resident_bytes <= _RESIDENT_BYTES,
     )
     rows_max = align_to(geo.group * block_q, 8)
     rows_buf = max(block_q, decode_group)
+    # Resident calls read q from q_res and write the output to o_res.
+    q_rows_slots = 1 if geo.resident else rows_buf
+    # q_rows staging: a prefill block, or 2 tiles per decode of a group.
+    q_rows_rows = max(block_q, 2 * _Q_TILE * decode_group) + _Q_TILE
     ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
     if geo.decode_groups:
         # A page past the block: where short contexts' unused pages land.
@@ -1394,9 +1529,9 @@ def rel_sink_paged_attention(
         scratch_shapes=[
             pltpu.VMEM((kv_slots, ring_rows, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((dec_slots, dec_rows, *kv_cache.shape[2:]), kv_cache.dtype),
-            pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * head_dim), f32),
+            pltpu.VMEM((in_slots, q_rows_slots, 1, num_q_heads * head_dim), f32),
             pltpu.VMEM((in_slots, rows_buf, 1, num_q_heads * (rank + 1)), f32),
-            pltpu.VMEM((2, rows_buf, 1, num_q_heads * head_dim), f32),
+            pltpu.VMEM((2, q_rows_slots, 1, num_q_heads * head_dim), f32),
             pltpu.VMEM((in_slots, decode_group, *kv_cache.shape[2:]), kv_cache.dtype),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
             pltpu.VMEM((num_kv_heads, rows_max, _LANES), f32),
@@ -1409,13 +1544,42 @@ def rel_sink_paged_attention(
             pltpu.SemaphoreType.DMA((in_slots, 3)),
             pltpu.SemaphoreType.DMA((2,)),
             pltpu.SemaphoreType.DMA,
+            pltpu.VMEM(
+                (num_tokens + block_q + 2 * _Q_TILE, num_q_heads * head_dim)
+                if geo.resident
+                else (_Q_TILE, _LANES),
+                geo.compute_dtype,
+            ),
+            pltpu.VMEM(
+                (num_q_heads, q_rows_rows, head_dim)
+                if geo.resident
+                else (1, 8, _LANES),
+                f32,
+            ),
+            pltpu.VMEM(
+                (num_tokens + block_q + 2 * _Q_TILE, num_q_heads * head_dim)
+                if geo.resident
+                else (_Q_TILE, _LANES),
+                geo.compute_dtype,
+            ),
+            pltpu.VMEM(
+                (num_q_heads, q_rows_rows + _Q_TILE, head_dim)
+                if geo.resident
+                else (1, 8, _LANES),
+                f32,
+            ),
+            pltpu.SemaphoreType.DMA,
         ],
     )
     out, kv_cache = pl.pallas_call(
         functools.partial(_kernel, geo=geo, interpret=bool(interpret)),
         grid_spec=grid_spec,
         out_shape=[
-            jax.ShapeDtypeStruct((num_tokens, 1, num_q_heads * head_dim), f32),
+            jax.ShapeDtypeStruct(
+                (num_tokens, num_q_heads * head_dim), geo.compute_dtype
+            )
+            if geo.resident
+            else jax.ShapeDtypeStruct((num_tokens, 1, num_q_heads * head_dim), f32),
             jax.ShapeDtypeStruct(kv_cache.shape, kv_cache.dtype),
         ],
         # Operand 8 (after the 4 scalar-prefetch ones) is the cache.
@@ -1439,7 +1603,9 @@ def rel_sink_paged_attention(
         query_start_loc.astype(jnp.int32),
         block_tables.astype(jnp.int32),
         request_distribution.astype(jnp.int32),
-        q.reshape(num_tokens, 1, -1).astype(f32),
+        q.reshape(num_tokens, -1).astype(geo.compute_dtype)
+        if geo.resident
+        else q.reshape(num_tokens, 1, -1).astype(f32),
         # The interpreter has no ref bitcast; same bytes.
         merge_kv(k.astype(kv_cache.dtype), v.astype(kv_cache.dtype))
         if interpret
