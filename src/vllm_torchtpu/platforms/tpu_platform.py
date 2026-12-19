@@ -1221,6 +1221,7 @@ class TpuPlatform(Platform):
         for key in (
             additional_config_flags.DENSE_SEQUENCE_PARALLEL_KEY,
             additional_config_flags.SEQUENCE_PARALLEL_PREFILL_KEY,
+            additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
             additional_config_flags.MOE_REMOTE_SCATTER_KEY,
             additional_config_flags.ATTN_BATCHED_RPA_KEY,
             additional_config_flags.EMIT_PLACEMENT_KEY,
@@ -1433,6 +1434,7 @@ class TpuPlatform(Platform):
             _configure_sequence_parallel_moe(vllm_config)
         _validate_dense_sequence_parallel(vllm_config)
         _validate_sequence_parallel_prefill(vllm_config)
+        _validate_sequence_parallel_vision(vllm_config)
         _validate_moe_remote_scatter(vllm_config)
         _validate_attn_batched_rpa(vllm_config)
         # After the sequence-parallel filter, which can drop the largest size.
@@ -2181,6 +2183,15 @@ def _validate_sequence_parallel_prefill(vllm_config: VllmConfig) -> None:
             f"{dense_sequence_parallel.MIN_TOKENS_PER_RANK} tokens per rank; "
             f"got {sizes}."
         )
+
+
+def _validate_sequence_parallel_vision(vllm_config: VllmConfig) -> None:
+    """Rejects `tpu_sequence_parallel_vision` on other architectures."""
+    _validate_sequence_parallel_architecture(
+        vllm_config,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_KEY,
+        additional_config_flags.SEQUENCE_PARALLEL_VISION_ARCHITECTURES,
+    )
 
 
 def validate_tensor_sequence_parallel(vllm_config: VllmConfig, key: str) -> None:
