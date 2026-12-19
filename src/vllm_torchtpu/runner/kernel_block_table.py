@@ -38,6 +38,17 @@ from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
 )
 
 
+def kernel_block_ids(block_ids: Sequence[int], blocks_per_kv_block: int) -> np.ndarray:
+    """The kernel block ids of manager ``block_ids``, in order.
+
+    Manager block ``b`` becomes kernel blocks ``b * blocks_per_kv_block ..
+    b * blocks_per_kv_block + blocks_per_kv_block - 1``.
+    """
+    kernel_ids = np.asarray(block_ids, dtype=np.int64)[:, None] * blocks_per_kv_block
+    kernel_ids = kernel_ids + np.arange(blocks_per_kv_block, dtype=np.int64)
+    return kernel_ids.reshape(-1)
+
+
 class KernelBlockTable(BlockTable):
     """A ``BlockTable`` whose rows hold kernel block ids.
 
@@ -79,10 +90,8 @@ class KernelBlockTable(BlockTable):
     def append_row(self, block_ids: list[int], row_idx: int) -> None:
         if not block_ids:
             return
-        split = self.blocks_per_kv_block
-        kernel_ids = np.asarray(block_ids, dtype=np.int64)[:, None] * split
-        kernel_ids = kernel_ids + np.arange(split, dtype=np.int64)
-        super().append_row(kernel_ids.reshape(-1).tolist(), row_idx)
+        kernel_ids = kernel_block_ids(block_ids, self.blocks_per_kv_block)
+        super().append_row(kernel_ids.tolist(), row_idx)
 
 
 def install_kernel_block_tables(
