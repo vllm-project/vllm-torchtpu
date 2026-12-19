@@ -99,6 +99,7 @@ def make_gdn_attention(monkeypatch):
         vllm_config.cache_config.mamba_block_size = 4096
         vllm_config.cache_config.mamba_cache_dtype = "bfloat16"
         vllm_config.cache_config.mamba_ssm_cache_dtype = "float32"
+        vllm_config.cache_config.kv_cache_layout = "LBNHC"
         if quantization != "bf16":
             vllm_config.quant_config = VllmFp8Config(
                 is_checkpoint_fp8_serialized=True,

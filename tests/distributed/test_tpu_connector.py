@@ -41,6 +41,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupSpec,
     MambaSpec,
 )
+from vllm.v1.kv_cache_layout import KVCacheLayout
 from vllm.v1.request import RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
@@ -237,6 +238,7 @@ def _make_vllm_config(
     pcp_size: int = 1,
     interleave_size: int = 1,
     pp_size: int = 1,
+    kv_cache_layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ):
     cfg = MagicMock()
     cfg.speculative_config = None
@@ -247,6 +249,10 @@ def _make_vllm_config(
     cfg.kv_transfer_config.kv_connector_extra_config = {}
     cfg.cache_config.block_size = block_size
     cfg.cache_config.enable_prefix_caching = enable_prefix_caching
+    cfg.cache_config.kv_cache_layout = kv_cache_layout.name
+    cfg.cache_config.get_resolved_kv_cache_layout = lambda: KVCacheLayout[
+        cfg.cache_config.kv_cache_layout
+    ]
     cfg.model_config.max_model_len = 64
     cfg.model_config.architecture = architecture
     cfg.model_config.hf_config = SimpleNamespace(
@@ -299,6 +305,7 @@ def _make_raiden_scheduler(
     pp_size: int = 1,
     architecture: str | None = None,
     send_completion: bool = False,
+    kv_cache_layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ):
     """Construct a TPURaidenConnectorScheduler."""
     cfg = _make_vllm_config(
@@ -311,6 +318,7 @@ def _make_raiden_scheduler(
         tp_size=tp_size,
         pcp_size=pcp_size,
         pp_size=pp_size,
+        kv_cache_layout=kv_cache_layout,
     )
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
@@ -331,6 +339,7 @@ def _make_raiden_worker(
     pp_size: int = 1,
     send_completion: bool = False,
     load_failure_policy: str = "recompute",
+    kv_cache_layout: KVCacheLayout = KVCacheLayout.LBNHC,
 ) -> TPURaidenConnectorWorker:
     cfg = _make_vllm_config(
         is_producer=is_producer,
@@ -342,6 +351,7 @@ def _make_raiden_worker(
         pcp_size=pcp_size,
         interleave_size=interleave_size,
         pp_size=pp_size,
+        kv_cache_layout=kv_cache_layout,
     )
     cfg.additional_config = {"raiden_pd_send_completion": send_completion}
     cfg.kv_transfer_config.kv_connector = "TPURaidenConnector"
@@ -6754,9 +6764,15 @@ class _ManifestBuilt(Exception):
     pass
 
 
-def _block_major_admission_worker():
+def _block_major_admission_worker(kv_cache_layout=KVCacheLayout.LBNHC):
     """A Qwen3.5 producer worker whose runner reports a block-major pool."""
-    worker = _make_raiden_worker(tp_rank=0, tp_size=1, is_producer=True, pcp_size=8)
+    worker = _make_raiden_worker(
+        tp_rank=0,
+        tp_size=1,
+        is_producer=True,
+        pcp_size=8,
+        kv_cache_layout=kv_cache_layout,
+    )
     named, groups, raw_tensors = _synthetic_qwen35_unified_pool_materialization(
         tp_size=1, pcp_size=8
     )
@@ -6807,11 +6823,8 @@ def test_seq_on_lane_manifest_rejects_the_block_major_pool(monkeypatch):
     monkeypatch.setattr(
         tpu_envs, "TPU_RAIDEN_CONTROLLER_ADDRESS", "controller.test:27000"
     )
-    worker, runner = _block_major_admission_worker()
-    with (
-        patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
-        pytest.raises(NotImplementedError, match="seq-on-lane"),
-    ):
+    worker, runner = _block_major_admission_worker(KVCacheLayout.LBHNC)
+    with pytest.raises(NotImplementedError, match="seq-on-lane"):
         worker._admit_raiden_hybrid_kv_cache(runner)
 
 
@@ -6893,8 +6906,8 @@ def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
             hash_indexer=True,
         )
     elif family == "sol":
+        worker.vllm_config.cache_config.kv_cache_layout = "LBHNC"
         with (
-            patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
             patch(
                 f"{sol_mod}.measured_sol_layout_fingerprint",
                 return_value=("fp", payload),

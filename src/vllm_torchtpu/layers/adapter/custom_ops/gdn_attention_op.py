@@ -49,6 +49,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
     GdnHeadGeometry,
     derive_gdn_head_geometry,
 )
+from vllm_torchtpu.layers.adapter.attention import is_seq_along_lane_vllm_config
 from vllm_torchtpu.layers.adapter.custom_ops.mamba_op_utils import (
     extract_mamba_step_metadata,
     get_shared_mamba_jax_op,
@@ -202,6 +203,7 @@ def gdn_attention_pooled_core_tpu(
     d_v: int,
     kernel_size: int,
     pool_block_tokens: int,
+    seq_along_lane_pool: bool,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
 ) -> tuple[jax.Array, jax.Array]:
@@ -228,6 +230,7 @@ def gdn_attention_pooled_core_tpu(
         d_v=d_v,
         kernel_size=kernel_size,
         pool_block_tokens=pool_block_tokens,
+        seq_along_lane_pool=seq_along_lane_pool,
         recurrent_state_dtype=recurrent_state_dtype,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
@@ -788,6 +791,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 # models construct GDN layers before the first
                 # full-attention layer would ever see the adjusted value.
                 pool_block_tokens=vllm_config.cache_config.block_size,
+                seq_along_lane_pool=is_seq_along_lane_vllm_config(vllm_config),
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
             )
@@ -894,6 +898,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=d_v,
                 kernel_size=kernel_size,
                 pool_block_tokens=vllm_config.cache_config.block_size,
+                seq_along_lane_pool=is_seq_along_lane_vllm_config(vllm_config),
                 pcp_size=pcp_size,
                 interleave_size=interleave_size,
                 recurrent_state_dtype=recurrent_state_dtype,
