@@ -1107,6 +1107,11 @@ class TestTpuPlatform:
         monkeypatch.setattr(
             KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
         )
+        monkeypatch.setattr(
+            tpu_platform,
+            "_tpu_kv_connectors_registered",
+            tpu_platform._tpu_kv_connectors_registered,
+        )
         custom_name = "TestRegisteredModelConnector"
         connector_names.register_supported_tpu_kv_connector(
             custom_name,
