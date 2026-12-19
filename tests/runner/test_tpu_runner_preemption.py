@@ -208,6 +208,7 @@ def test_request_skipped_by_zero_token_step_rejoins_with_settled_drafts():
         num_draft_per_req={0: 2},
     )
     runner.execute_model_state = None
+    runner.speculative_config = None
     runner._adaptive_verification = None
     runner.scheduler_config = SimpleNamespace(async_scheduling=True)
     runner.use_async_scheduling = True

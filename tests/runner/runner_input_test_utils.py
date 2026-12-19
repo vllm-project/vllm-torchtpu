@@ -371,6 +371,7 @@ def _make_update_states_runner() -> TPUModelRunner:
     runner._mamba_offset_seeded = set()
     runner._pre_async_results = None
     runner.requests = {}
+    runner.speculative_config = None
     runner._install_spec_token_room_guard = lambda: None
     return runner
 

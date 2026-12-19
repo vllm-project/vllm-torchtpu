@@ -218,9 +218,6 @@ def prepare_prompt_tails(
     """Accept prompts shipped as ``PromptTail`` (``VLLM_TPU_PD_PROMPT_TAIL``)
     and validate no admitted or re-entering request reads below its tail."""
     tail_on = envs.VLLM_TPU_PD_PROMPT_TAIL > 0
-    spec_method = (
-        runner.speculative_config.method if runner.speculative_config else None
-    )
     for new_req in scheduler_output.scheduled_new_reqs:
         if isinstance(new_req.prompt_token_ids, PromptTail):
             if not tail_on:
@@ -229,6 +226,9 @@ def prepare_prompt_tails(
                     f"{new_req.prompt_token_ids!r} but this worker's "
                     "VLLM_TPU_PD_PROMPT_TAIL is 0"
                 )
+            spec_method = (
+                runner.speculative_config.method if runner.speculative_config else None
+            )
             check_admissible(new_req, new_req.num_computed_tokens, spec_method)
             if WorkerTailStats.record(new_req.prompt_token_ids):
                 logger.info(
