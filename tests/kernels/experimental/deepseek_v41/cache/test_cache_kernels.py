@@ -348,14 +348,21 @@ def test_should_handle_multiblock_bursts_partial_merges_all_invalid_and_after() 
     exp = _oracle_write_sub_rows(pool_np, updates_np, slots_np)
     np.testing.assert_array_equal(got, exp)
 
-    # Lock structural data dependency from `after` into pallas_call SMEM operand.
-    for sample_after in (
-        jnp.array([17, -9], dtype=jnp.int32),
-        jnp.array([-2.0, 1.5], dtype=jnp.float8_e4m3fn),
+    # Lock structural data dependency from `after` into pallas_call SMEM operand,
+    # including a leading-zero-padded tensor whose element 0 is a constant 0.
+    for sample_after, wrap_pad in (
+        (jnp.array([17, -9], dtype=jnp.int32), False),
+        (jnp.array([-2.0, 1.5], dtype=jnp.float8_e4m3fn), False),
+        (jnp.array([[1.0, 2.0]], dtype=jnp.bfloat16), True),
     ):
         closed = jax.make_jaxpr(
-            lambda c, u, s, a: write_sub_rows(
-                c, u, s, after=a, page_tokens=page_tokens, interpret=True
+            lambda c, u, s, a, _pad=wrap_pad: write_sub_rows(
+                c,
+                u,
+                s,
+                after=jnp.pad(a, ((1, 0), (0, 0))) if _pad else a,
+                page_tokens=page_tokens,
+                interpret=True,
             )
         )(
             jnp.asarray(pool_np[:6]),
@@ -365,12 +372,16 @@ def test_should_handle_multiblock_bursts_partial_merges_all_invalid_and_after() 
         )
         var_cls = type(closed.jaxpr.invars[3])
         tainted = {closed.jaxpr.invars[3]}
+        barrier_eqns = []
         pallas_eqns = []
         for eqn in closed.jaxpr.eqns:
             if any(isinstance(v, var_cls) and v in tainted for v in eqn.invars):
                 tainted.update(eqn.outvars)
+                if eqn.primitive.name == "optimization_barrier":
+                    barrier_eqns.append(eqn)
             if eqn.primitive.name == "pallas_call":
                 pallas_eqns.append(eqn)
+        assert len(barrier_eqns) == 1
         assert len(pallas_eqns) == 1
         assert pallas_eqns[0].invars[0] in tainted
 
