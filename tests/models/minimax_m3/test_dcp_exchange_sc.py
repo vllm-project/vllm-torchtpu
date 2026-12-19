@@ -100,6 +100,75 @@ _RUN = textwrap.dedent(
 )
 
 
+# The round's slots split into two calls (`sparse`, the second writing into
+# the first's buffers): the same bytes in every live slot as one call.
+_RUN_SPLIT = _RUN.split("    def run(cores")[0] + textwrap.dedent(
+    """
+    def run(live, row0, mask):
+        @jax.jit
+        @functools.partial(jax.shard_map, mesh=mesh, in_specs=(SP, SP, P(), P(), P(), P()),
+                           out_specs=(SP,) * 4, check_vma=False)
+        def f(kv, sc, pages, first, second, live):
+            kw = dict(axis="d", dcp=dcp, replicas=R, head_width=2 * D, scale_row0=row0,
+                      num_cores=1, interpret=True)
+            o, s = X.exchange_head_pages_sc(kv[0], sc[0], pages, live, **kw)
+            a = X.exchange_head_pages_sc(kv[0], sc[0], first, live, sparse=True, **kw)
+            o2, s2 = X.exchange_head_pages_sc(kv[0], sc[0], second, live, sparse=True,
+                                              into=a, **kw)
+            return o[None], s[None], o2[None], s2[None]
+        p = np.asarray(pages)
+        first, second = np.where(mask, -1, p), np.where(mask, p, -1)
+        out = f(kv, sc, pages, rep(first), rep(second), rep(np.array([live], np.int32)))
+        m = np.zeros((R, part), bool)
+        for j in range(R):
+            m[j, : int(np.clip((live - j + R - 1) // R, 0, part))] = True
+        o, s, o2, s2 = (np.asarray(x) for x in out)
+        rows = lambda o: o.transpose(0, 2, 1, 3, 4, 5, 6)[:, :, m]
+        srows = lambda s: s.transpose(0, 2, 1, 3, 4, 5)[:, :, m][..., :2, :]
+        return (rows(o), srows(s)), (rows(o2), srows(s2))
+    logical_of_slot = slot % part * R + slot // part
+    for live, row0 in ((21, 0), (8, 2), (24, 0)):
+        for mask in (logical_of_slot >= live - 3, rng.random(2 * part) < 0.4,
+                     np.zeros(2 * part, bool), np.ones(2 * part, bool)):
+            ref, got = run(live, row0, mask)
+            assert all(np.array_equal(a, b) for a, b in zip(ref, got)), (live, row0, mask)
+    print("EXCHANGE_SPLIT_OK")
+    """
+)
+
+
+def test_sparsecore_exchange_split_matches_one_call():
+    out = subprocess.run(
+        [sys.executable, "-c", _RUN_SPLIT], capture_output=True, text=True, timeout=5400
+    )
+    assert "EXCHANGE_SPLIT_OK" in out.stdout, out.stdout[-3000:] + out.stderr[-6000:]
+
+
+def test_exchange_ahead_gating(monkeypatch):
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H
+
+    big = 1 << 30
+    for k, v in {
+        "TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER": "1",
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": "1",
+        "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": "2",
+    }.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.delenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", raising=False)
+    assert H.exchange_ahead(1024, big, 2) == 0  # off by default
+    monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", "60")
+    assert H.exchange_ahead(1024, big, 2) == 60
+    assert H.exchange_ahead(3072, big, 2) == 60
+    assert H.exchange_ahead(4096, big, 2) == 0  # AHEAD_BELOW_TOKENS (4096)
+    assert H.exchange_ahead(1024, 1 << 20, 2) == 0  # a cache exchanged synchronously
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2e")
+    assert H.exchange_ahead(1024, big, 2) == 0  # no page list to split
+    monkeypatch.setenv("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", "2")
+    monkeypatch.setenv("TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", "101")
+    with pytest.raises(ValueError):
+        H.exchange_ahead(1024, big, 2)
+
+
 def test_sparsecore_exchange_matches_exchange_with_scales():
     out = subprocess.run(
         [sys.executable, "-c", _RUN], capture_output=True, text=True, timeout=5400
@@ -240,3 +309,99 @@ def test_exchange_sc_dynamo_fullgraph(dcp_op, monkeypatch):
         lambda *a: fn(*a) + 1, backend="eager", fullgraph=True
     )(*make_args(num))
     assert out.shape == (num, shape["heads"], ft.HEAD_DIM)
+
+
+AHEAD_ENVS = {
+    **ENVS,
+    "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": "2",
+    "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD": "60",
+    "TPU_MINIMAX_M3_DCP_HEAD_PARALLEL_MIN_TOKENS": "1024",
+}
+
+
+def _two_layers_ahead(monkeypatch, dcp=4, g=2):
+    """Two layers of the DCP4 op with TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: the
+    first exchanges the second's cached pages (caches past the asynchronous
+    exchange's size floor)."""
+    pytest.importorskip("torch_tpu")
+    from tests.models.minimax_m3 import test_msa_index_reuse_fake_tracing as ft
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.distributed import dcp as dcp_mod
+    from vllm_torchtpu.models.minimax_m3.ops import msa as msa_ops
+
+    for k, v in AHEAD_ENVS.items():
+        monkeypatch.setenv(k, v)
+        monkeypatch.setattr(envs, k, int(v) if v.isdigit() else v, raising=False)
+    shape = dict(ft.SERVED["c64"], dcp=dcp, g=g, pages=4096)
+    monkeypatch.setattr(dcp_mod, "get_dcp_group", lambda: ft._Group(shape["dcp"]))
+    msa_ops.get_msa_dcp_op.cache_clear()
+    built = msa_ops.get_msa_dcp_op(
+        ft.SCALE * 3.875, ft.TOPK, 0, 1, shape["dcp"], shape["reps"],
+        fp4=True, decode_rows=4,
+    )  # fmt: skip
+    for layer in range(2):
+        built.prepare_layer(layer, 2, 0)
+    meta = ft._Metadata(
+        *[t.to("meta") for t in ft._meta(shape)], ft._empty((3,), ft.I32).to("meta")
+    )
+    caches = [
+        tuple(c(shape).to("meta") for c in (ft._kv, ft._index, ft._scale))
+        for _ in range(2)
+    ]
+    dcp_rank = ft._empty((1,), ft.I32).to("meta")
+    hadamard = ft._empty((ft.HEAD_DIM, ft.HEAD_DIM), ft.BF16).to("meta")
+
+    def fn(q, k, v, iq, ik):
+        outs = []
+        for layer, (kv, index, scales) in enumerate(caches):
+            nxt = {"next_caches": caches[1][::2]} if layer == 0 else {}
+            out, _ = built(
+                q, k, v, iq, ik, kv, index, meta, dcp_rank=dcp_rank,
+                scale_cache=scales, hadamard=hadamard, layer_id=layer,
+                row_amax=True, **nxt,
+            )  # fmt: skip
+            outs.append(out)
+        return outs[0] + outs[1]
+
+    def make_args(t):
+        return [
+            ft._empty((t, shape["heads"], ft.HEAD_DIM), ft.BF16).to("meta"),
+            ft._empty((t, 1, ft.HEAD_DIM), ft.BF16).to("meta"),
+            ft._empty((t, 1, ft.HEAD_DIM), ft.BF16).to("meta"),
+            ft._empty((t, 1, ft.HEAD_DIM), ft.BF16).to("meta"),
+            ft._empty((t, ft.HEAD_DIM), ft.BF16).to("meta"),
+        ]
+
+    return fn, make_args, msa_ops
+
+
+def test_exchange_ahead_keeps_placeholders_across_buckets(monkeypatch):
+    """A bucket that exchanges ahead (1024 tokens) and one that does not
+    (4096, the exclusive bound) give the region the same inputs in the same
+    order, so shape_variants can hand buckets between their traces."""
+    from tests.utils.placeholder_signature import assert_same_placeholders
+
+    fn, make_args, msa_ops = _two_layers_ahead(monkeypatch)
+    assert_same_placeholders({"ahead": fn}, make_args, num_tokens=(1024, 4096))
+    assert not msa_ops._exchanged_ahead  # every buffer was taken by its layer
+
+
+def test_exchange_ahead_dynamo_fullgraph(monkeypatch):
+    """At 1024 tokens the first layer's op returns the second layer's buffers
+    and the second layer's op takes them (the ahead ops are the ones traced)."""
+    fn, make_args, msa_ops = _two_layers_ahead(monkeypatch)
+    targets = []
+
+    def backend(gm, example_inputs):
+        targets.extend(str(n.target) for n in gm.graph.nodes if n.op == "call_function")
+        return gm
+
+    for num, ahead in ((1024, True), (4096, False)):
+        targets.clear()
+        torch._dynamo.reset()
+        torch.compile(fn, backend=backend, fullgraph=True)(*make_args(num))
+        names = [t for t in targets if "attend_ix" in t]
+        assert len(names) == 2, names
+        assert all(("_a60" in n or "_c60" in n) == ahead for n in names), names
+        assert ("_a60" in names[0] and "_c60" in names[1]) == ahead, names
+    assert not msa_ops._exchanged_ahead

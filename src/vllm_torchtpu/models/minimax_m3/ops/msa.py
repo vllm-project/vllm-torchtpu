@@ -1544,6 +1544,12 @@ def _get_msa_dcp_write_op(
     return op
 
 
+# TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: the page buffers a layer's attention op
+# exchanged for the next layer, by layer id, until that layer's op takes
+# them (within one forward).
+_exchanged_ahead: dict[int, tuple[torch.Tensor, ...]] = {}
+
+
 def _get_msa_dcp_fp4_op(
     sm_scale: float,
     topk: int,
@@ -1949,11 +1955,12 @@ def _get_msa_dcp_fp4_op(
     # TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: head-parallel steps write
     # (write_op) and run the indexer inside the attention op, under the page
     # exchange.
-    def indexed_ops(group=None):
+    def indexed_ops(group=None, cached=0, ahead=0, next_row0=0):
         """The indexer-running head-parallel op, token-major and (K29
         "kvhm") head-major, and the head-major one taking the queries rotated
         and exchanged across the row split (K29 "qsend", else None), with XLA
-        scheduling group `group`."""
+        scheduling group `group` (`cached` / `ahead` / `next_row0`:
+        `_get_msa_dcp_heads_indexed_op`'s)."""
         return tuple(
             _get_msa_dcp_heads_indexed_op(
                 sm_scale,
@@ -1968,6 +1975,9 @@ def _get_msa_dcp_fp4_op(
                 head_major=head_major,
                 scheduling_group=group,
                 q_sent=q_sent,
+                cached=cached,
+                ahead=ahead,
+                next_row0=next_row0,
                 **qr,
             )
             if (not head_major or msa_fp4.k29_glue("kvhm"))
@@ -2041,13 +2051,46 @@ def _get_msa_dcp_fp4_op(
     # restarts for every traced program, while these ops are built once at
     # model init and reused by every bucket's program.
     layer_indexed_ops: dict[int, tuple] = {}
+    # TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: each layer's indexer ops that take
+    # the buffers the previous layer exchanged for it (not on the first
+    # layer) and the next layer's caches, whose exchange they return (not on
+    # the last layer).
+    layer_ahead_ops: dict[int, tuple] = {}
 
-    def prepare_layer(layer_id: int) -> None:
+    def prepare_layer(
+        layer_id: int, num_layers: int | None = None, next_row0: int = 0
+    ) -> None:
+        """`next_row0`: the next layer's first scale row (`scale_row0`)."""
         replicas = kv_head_replicas
-        if indexed_op is not None and msa_dcp_heads.exchange_sc(
+        if indexed_op is None or not msa_dcp_heads.exchange_sc(
             replicas, msa_dcp_heads.exchange_direct(replicas)
         ):
-            layer_indexed_ops[layer_id] = indexed_ops(group=layer_id + 1)
+            return
+        layer_indexed_ops[layer_id] = indexed_ops(group=layer_id + 1)
+        pct = envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD
+        if not pct or num_layers is None:
+            return
+        if msa_dcp_heads.exchange_sc_in_kernel_pages():
+            return
+        logger.info_once(
+            "%s=%d: on head-parallel steps of < %d tokens, each layer's attention "
+            "op exchanges %d%% of the next layer's cached pages; that layer "
+            "exchanges the rest and the step's own pages after its KV write.",
+            msa_dcp_heads.EXCHANGE_AHEAD_ENV,
+            pct,
+            envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS,
+            pct,
+        )
+        last = layer_id + 1 == num_layers
+        layer_ahead_ops[layer_id] = (
+            indexed_ops(
+                group=layer_id + 1,
+                cached=pct if layer_id else 0,
+                ahead=0 if last else pct,
+                next_row0=next_row0,
+            ),
+            not last,
+        )
     split_max = index_split_max_tokens()
     split_score_op = split_merge_op = split_merge_mine_op = None
     if split_max:
@@ -2132,15 +2175,23 @@ def _get_msa_dcp_fp4_op(
         dcp_lane: torch.Tensor | None = None,
         layer_id: int | None = None,
         row_amax: bool = False,
+        next_caches: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         # `row_amax`: a head-parallel step's indexer-running op also returns
         # the output rows' amax (`_get_msa_dcp_heads_indexed_op`): ``(out,
-        # amax)`` then.
+        # amax)`` then. `next_caches`: the next layer's KV and scale caches
+        # (TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD).
         group = get_dcp_group()
         assert group is not None, "DCP group is not initialized"
         indexed, indexed_hm, indexed_hm_qs = layer_indexed_ops.get(
             layer_id, (indexed_op, indexed_hm_op, indexed_hm_qs_op)
         )
+        if next_caches is not None:
+            # Only the steps that exchange pages ahead read the next layer's
+            # caches; read them on every step, here first (as dcp_lane
+            # below), so every trace takes its inputs in one order.
+            touched = [c.reshape(-1)[:1].to(dcp_rank.dtype) for c in next_caches]
+            dcp_rank = dcp_rank + sum(touched) * 0
         if dcp_lane is not None:
             # Only the split scoring reads dcp_lane, and only steps of
             # SPLIT_MIN..SPLIT_MAX rows take it. The warmup's shape-variant
@@ -2402,6 +2453,30 @@ def _get_msa_dcp_fp4_op(
             # Head-parallel step: the writes alone, then the indexer inside
             # the attention op (under the page exchange). The same caches,
             # candidates and output bits as the scoring op's path.
+            ahead_in = ()
+            if layer_id in layer_ahead_ops and msa_dcp_heads.exchange_ahead(
+                q.shape[0],
+                kv_cache.numel() * kv_cache.element_size(),  # this rank's shard
+                kv_head_replicas,
+            ):
+                # TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: this layer's buffers
+                # exchanged by the previous layer, and the next layer's caches.
+                ops, takes_next = layer_ahead_ops[layer_id]
+                indexed, indexed_hm, indexed_hm_qs = ops
+                if layer_id:
+                    ahead_in += _exchanged_ahead.pop(layer_id)
+                if takes_next:
+                    if next_caches is None:
+                        raise ValueError(f"layer {layer_id} misses the next caches")
+                    ahead_in += next_caches
+
+            def attended(out):
+                """The attention op's result (`row_amax`), after the next
+                layer's exchanged buffers it may return are put aside."""
+                if len(out) > 2:
+                    _exchanged_ahead[layer_id + 1] = tuple(out[2:])
+                return out[:2] if row_amax else out[0]
+
             kvq = None
             if write_hm_op is not None:
                 kvq = gather_group_kv_head_major(
@@ -2461,8 +2536,9 @@ def _get_msa_dcp_fp4_op(
                     metadata.block_tables,
                     metadata.query_start_loc,
                     metadata.request_distribution,
+                    *ahead_in,
                 )
-                return out if row_amax else out[0]
+                return attended(out)
             k, v, index_q = gather_group_kv(
                 k, v, index_q, group, dcp, kv_head_replicas, dcp_rank
             )
@@ -2493,8 +2569,9 @@ def _get_msa_dcp_fp4_op(
                 metadata.block_tables,
                 metadata.query_start_loc,
                 metadata.request_distribution,
+                *ahead_in,
             )
-            return out if row_amax else out[0]
+            return attended(out)
         else:
             kvq = None
             if score_hm_op is not None:
@@ -3309,6 +3386,9 @@ def _get_msa_dcp_heads_indexed_op(
     queries_prerotated: bool = False,
     scheduling_group: int | None = None,
     q_sent: bool = False,
+    cached: int = 0,
+    ahead: int = 0,
+    next_row0: int = 0,
 ) -> Callable[..., torch.Tensor]:
     """`_get_msa_dcp_heads_op` that also runs the indexer
     (`msa_dcp_heads.attend_and_merge_indexed`,
@@ -3323,14 +3403,22 @@ def _get_msa_dcp_heads_indexed_op(
     `q_sent` (`head_major`): the queries come rotated and exchanged across
     the row split's replicas (`msa_dcp_heads.rotate_queries_exchange`).
     Returns the attention output and its rows' amax (`attend_and_merge`'s
-    `row_amax`)."""
+    `row_amax`).
+
+    TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD (`msa_dcp_heads.exchange_ahead` steps
+    only): `cached` (its percentage) takes two more operands, the page
+    buffers the previous layer's op exchanged for this layer; `ahead` takes
+    the next layer's KV and scale caches (its first scale row `next_row0`)
+    after those and returns their exchanged buffers after the amax."""
     from jax.sharding import NamedSharding, PartitionSpec
 
     from vllm_torchtpu.distributed.dcp import DCP_AXIS_NAME, get_or_create_dcp_mesh
 
     mesh = get_or_create_dcp_mesh()
     sharded, replicated = PartitionSpec(DCP_AXIS_NAME), PartitionSpec()
-    specs = (sharded,) * 6 + (replicated,) * 4
+    extra_in = 2 * (bool(cached) + bool(ahead))
+    specs = (sharded,) * 6 + (replicated,) * 4 + (sharded,) * extra_in
+    out_specs = (sharded,) * (4 if ahead else 2)
     fn = msa_dcp_heads.attend_and_merge_indexed
     if head_major:
 
@@ -3376,6 +3464,22 @@ def _get_msa_dcp_heads_indexed_op(
                 **kwargs,
             )
 
+    if extra_in:
+        plain = fn
+
+        def fn(*args, **kwargs):
+            # The buffers and the next layer's caches ride last.
+            args = list(args)
+            if ahead:
+                *args, next_kv, next_scales = args
+                if next_row0:
+                    next_scales = msa_fp4.with_row0(next_scales, next_row0)
+                kwargs["ahead"] = (ahead, next_kv, next_scales)
+            if cached:
+                *args, cached_kv, cached_scales = args
+                kwargs["cached"] = (cached, (cached_kv, cached_scales))
+            return plain(*args, **kwargs)
+
     body = jax.shard_map(
         functools.partial(
             _at_scale_row(fn, 3, scale_row0),
@@ -3396,9 +3500,14 @@ def _get_msa_dcp_heads_indexed_op(
         ),
         mesh=mesh,
         in_specs=specs,
-        out_specs=(sharded, sharded),
+        out_specs=out_specs,
         check_vma=False,
     )
+
+    def put(args):
+        return body(
+            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
+        )
 
     # torch_tpu reads the operand types from these annotations.
     def _attend_jax(
@@ -3413,40 +3522,122 @@ def _get_msa_dcp_heads_indexed_op(
         query_start_loc: jax.Array,
         request_distribution: jax.Array,
     ) -> tuple[jax.Array, jax.Array]:
-        args = (
-            dcp_rank,
-            q,
-            kv_cache,
-            scale_cache,
-            index_q,
-            index_cache,
-            seq_lens,
-            block_tables,
-            query_start_loc,
-            request_distribution,
-        )
-        return body(
-            *(jax.device_put(a, NamedSharding(mesh, s)) for a, s in zip(args, specs))
-        )
+        return put(
+            (
+                dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+                block_tables, query_start_loc, request_distribution,
+            )
+        )  # fmt: skip
 
+    def _attend_first_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        index_q: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        next_kv_cache: jax.Array,
+        next_scale_cache: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return put(
+            (
+                dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+                block_tables, query_start_loc, request_distribution, next_kv_cache,
+                next_scale_cache,
+            )
+        )  # fmt: skip
+
+    def _attend_between_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        index_q: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        cached_kv: jax.Array,
+        cached_scales: jax.Array,
+        next_kv_cache: jax.Array,
+        next_scale_cache: jax.Array,
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        return put(
+            (
+                dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+                block_tables, query_start_loc, request_distribution, cached_kv,
+                cached_scales, next_kv_cache, next_scale_cache,
+            )
+        )  # fmt: skip
+
+    def _attend_last_jax(
+        dcp_rank: jax.Array,
+        q: jax.Array,
+        kv_cache: jax.Array,
+        scale_cache: jax.Array,
+        index_q: jax.Array,
+        index_cache: jax.Array,
+        seq_lens: jax.Array,
+        block_tables: jax.Array,
+        query_start_loc: jax.Array,
+        request_distribution: jax.Array,
+        cached_kv: jax.Array,
+        cached_scales: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
+        return put(
+            (
+                dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+                block_tables, query_start_loc, request_distribution, cached_kv,
+                cached_scales,
+            )
+        )  # fmt: skip
+
+    attend_jax = {
+        (False, False): _attend_jax,
+        (False, True): _attend_first_jax,
+        (True, True): _attend_between_jax,
+        (True, False): _attend_last_jax,
+    }[bool(cached), bool(ahead)]
     # pyrefly: ignore[no-matching-overload]
     op = pallas.jax_op(
         f"pallas::minimax_m3_msa_dcp_heads_attend_ix_{suffix}_r{decode_rows}"
         + ("_hm" if head_major else "")
         + ("_qr" if queries_prerotated else "")
         + ("_qs" if q_sent else "")
-        + (f"_sg{scheduling_group}" if scheduling_group is not None else ""),
-        _attend_jax,
+        + (f"_sg{scheduling_group}" if scheduling_group is not None else "")
+        + (f"_c{cached}" if cached else "")
+        + (f"_a{ahead}r{next_row0}" if ahead else ""),
+        attend_jax,
         mesh=mesh,
         input_partition_specs=specs,
-        output_partition_specs=(sharded, sharded),
+        output_partition_specs=out_specs,
     )
-    op.register_fake(
-        lambda dcp_rank, q, *args: (
+
+    def fake(dcp_rank, q, kv_cache, scale_cache, index_q, index_cache, seq_lens,
+             block_tables, *args):  # fmt: skip
+        out = (
             torch.empty_like(q),
             q.new_empty(sp_quant_rows.amax_shape(q.shape[0]), dtype=torch.float32),
         )
-    )
+        if not ahead:
+            return out
+        # This rank's exchanged buffers (op operands and results are
+        # per-rank shards), as `msa_exchange_sc.exchange_head_pages_sc`'s.
+        width = block_tables.numel() // seq_lens.shape[0]
+        part = -(-width * msa_dcp_heads.hp_round_factor() // kv_head_replicas)
+        lead = (kv_head_replicas, dcp, part)
+        head_width = kv_cache.shape[3] * kv_head_replicas // dcp
+        return out + (
+            kv_cache.new_empty((*lead, *kv_cache.shape[1:3], head_width)),
+            scale_cache.new_empty((*lead, *scale_cache.shape[1:])),
+        )
+
+    op.register_fake(fake)
     return op
 
 

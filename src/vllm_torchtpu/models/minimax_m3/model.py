@@ -816,6 +816,9 @@ class MiniMaxM3Model(nn.Module):
             MiniMaxM3DecoderLayer(vllm_config, idx, prefix=f"{prefix}.layers.{idx}")
             for idx in range(config.num_hidden_layers)
         )
+        if envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD:
+            for layer, nxt in zip(self.layers, self.layers[1:]):
+                layer.self_attn.exchange_ahead_with(nxt.self_attn)
         self.norm = GemmaRMSNorm(config.hidden_size, config.rms_norm_eps)
         self.tp_size = get_tensor_model_parallel_world_size()
         self.sp_mode = _sp_mode() if self.tp_size > 1 else "off"

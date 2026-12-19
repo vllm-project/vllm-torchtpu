@@ -314,6 +314,9 @@ class MiniMaxM3SparseAttention(nn.Module):
     live in `kv_cache`, index keys in `index_cache`.
     """
 
+    # The next layer's KV and scale cache modules (`exchange_ahead_with`).
+    _next_caches: tuple[nn.Module, nn.Module] | None = None
+
     def __init__(
         self,
         config: PreTrainedConfig,
@@ -489,7 +492,11 @@ class MiniMaxM3SparseAttention(nn.Module):
             if plan is not None and not self.msa_op.index_reuse:
                 plan = None  # refused by the op's paths (logged there)
             if self.fp4 and layer_id is not None:
-                self.msa_op.prepare_layer(layer_id)
+                share = self._scale_page_share(layer_id + 1)
+                next_row0 = (layer_id + 1) % share * 2 * self.dcp_kv_heads
+                self.msa_op.prepare_layer(
+                    layer_id, config.num_hidden_layers, next_row0
+                )
             # A buffer, not a Python int, so the rank is a graph input and
             # every DCP rank compiles the same program (see get_msa_dcp_op).
             self.register_buffer(
@@ -541,6 +548,15 @@ class MiniMaxM3SparseAttention(nn.Module):
         self.norm_rope_q_op = get_qk_norm_rope_op(
             *rope_config, part="q", e4m3_dcp=e4m3_dcp
         )
+
+    def exchange_ahead_with(self, nxt: "MiniMaxM3SparseAttention") -> None:
+        """TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: this layer's attention op takes
+        `nxt`'s (the next layer's) caches, to exchange its cached pages."""
+        if self.dcp_size > 1 and self.scale_cache is not None:
+            # Plain references: the modules stay submodules of their layer.
+            object.__setattr__(
+                self, "_next_caches", (nxt.kv_cache, nxt.scale_cache)
+            )
 
     def _scale_page_share(self, layer_id: int | None) -> int:
         """Layers per scale page: `msa_fp4.layers_per_scale_page` with
@@ -753,6 +769,10 @@ class MiniMaxM3SparseAttention(nn.Module):
                         extra["row_amax"] = True
                     if self.dcp_lane is not None:
                         extra["dcp_lane"] = self.dcp_lane
+                    if self._next_caches is not None:
+                        extra["next_caches"] = tuple(
+                            c.kv_cache for c in self._next_caches
+                        )
             if (
                 index_reuse is not None
                 and self.index_reuse_full is not None
