@@ -37,6 +37,7 @@ from vllm_torchtpu.envs import (
     env_optional_nonnegative_float,
     env_optional_nonnegative_int,
     env_str,
+    env_wave_stages,
 )
 
 VAR = "TPU_TEST_ONLY_KNOB"
@@ -236,6 +237,33 @@ def test_str_strips_surrounding_whitespace(monkeypatch):
 def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
     monkeypatch.setenv(VAR, "")
     assert env_str(VAR, "fallback")() == ""
+
+
+# ---------------------------------------------------------------------------
+# Wave stages.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, ()),
+        ("", ()),
+        ("2:12000", ((2, 12000),)),
+        (" 1:8000,3:5 ", ((1, 8000), (3, 5))),
+    ],
+)
+def test_wave_stages_parse_integer_pairs(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_wave_stages(VAR)() == expected
+
+
+@pytest.mark.parametrize("value", ["2", "2:x", ":5", "1:8000,", "1:2:3"])
+def test_wave_stages_reject_malformed_pairs(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_wave_stages(VAR)()
 
 
 # ---------------------------------------------------------------------------
