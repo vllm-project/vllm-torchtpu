@@ -1014,9 +1014,13 @@ def _ragged_paged_attention_kernel_loop(
                 # Wait for cur bkv
                 offset, update_sz = wait_fetch_bkv(seq_idx, bkv_idx, bkv_sem_idx)
 
-                # Start updating bkv to kv cache if applicable.
-                # Only needed in last bq loop.
-                @pl.when(jnp.logical_and(update_sz > 0, bq_idx == num_bq - 1))
+                # Start updating bkv to kv cache if applicable, once per bkv: in the
+                # last bq, or under a window in the bq holding its first new token.
+                write_bq_idx = num_bq - 1
+                if sliding_window is not None:
+                    write_bq_idx = (offset - kv_q_gap) // actual_bq_sz
+
+                @pl.when(jnp.logical_and(update_sz > 0, bq_idx == write_bq_idx))
                 def update_cur_bkv_to_cache():
                     start_update_kv_cache(seq_idx, bkv_sem_idx, offset, update_sz)
 
