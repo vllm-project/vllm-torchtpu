@@ -11,18 +11,23 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Reports the engine's parallel configuration as one ``rank_placement`` log line."""
+"""Publishes the engine's parallel configuration: an info gauge and a log line."""
 
 from __future__ import annotations
 
+import functools
 import json
-from dataclasses import asdict, dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import asdict, dataclass, fields
+from typing import TYPE_CHECKING, Any, cast
+
+from prometheus_client import Gauge
 
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
     from vllm.config import ParallelConfig, VllmConfig
+    from vllm.v1.engine.async_llm import AsyncLLM
+    from vllm.v1.engine.core_client import AsyncMPClient
 
 logger = init_logger(__name__)
 
@@ -57,9 +62,30 @@ def parallel_summary(parallel_config: ParallelConfig) -> ParallelSummary:
     )
 
 
-def publish_placement(vllm_config: VllmConfig) -> None:
-    """Logs the report once, from the API server's lifespan startup."""
+# Registered at first use: vLLM's `PrometheusStatLogger` unregisters every
+# `vllm:` collector when the engine client is built, after this module is
+# imported.
+@functools.cache
+def _parallel_config_gauge() -> Gauge:
+    return Gauge(
+        name="vllm:parallel_config_info",
+        documentation="Information of the LLMEngine ParallelConfig",
+        labelnames=["engine", *(field.name for field in fields(ParallelSummary))],
+        # Several API server processes publish the same series; keep one.
+        multiprocess_mode="mostrecent",
+    )
+
+
+def publish_placement(engine_client: AsyncLLM, vllm_config: VllmConfig) -> None:
+    """Publishes the report once, from the API server's lifespan startup."""
     summary = parallel_summary(vllm_config.parallel_config)
+    summary_dict = summary.to_dict()
+    # The tracing decorator on vLLM's client factory hides the client's type.
+    core = cast("AsyncMPClient", engine_client.engine_core)
+    # One series per engine this API server manages, under the data-parallel
+    # rank that vLLM labels its own per-engine metrics with.
+    for engine in core.engine_ranks_managed:
+        _parallel_config_gauge().labels(engine=engine, **summary_dict).set(1)
     logger.info(
-        "rank_placement %s", json.dumps({"parallel": summary.to_dict()}, sort_keys=True)
+        "rank_placement %s", json.dumps({"parallel": summary_dict}, sort_keys=True)
     )
