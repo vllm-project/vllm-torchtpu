@@ -61,6 +61,26 @@ def window_tile_fits(
     )
 
 
+def window_tile_runs(
+    window_tile: bool,
+    window_size: int,
+    attention_mode: AttentionMode,
+    dim_size: int,
+    kq_head_dim: int,
+    v_head_dim: int,
+    num_lanes: int,
+) -> bool:
+    """Whether window_tile computes the tiles of a batched segment: GDN
+    verify windows with `window_tile` set, whose geometry
+    `window_tile_fits`."""
+    return (
+        window_tile
+        and window_size > 1
+        and attention_mode != AttentionMode.KDA
+        and window_tile_fits(dim_size, kq_head_dim, v_head_dim, num_lanes)
+    )
+
+
 def two_slot_ckpts_fit(
     num_kq_heads: int,
     num_v_heads: int,
@@ -351,16 +371,15 @@ class GDNConfig:
 
     @property
     def per_head_windows(self) -> bool:
-        """Whether window_tile computes this tile: GDN verify windows with
-        `window_tile` set, whose geometry `window_tile_fits`."""
-        return (
-            self.window_tile
-            and self.mode == GDNMode.BATCHED
-            and self.window_size > 1
-            and not self.is_kda
-            and window_tile_fits(
-                self.dim_size, self.kq_head_dim, self.v_head_dim, self.num_lanes
-            )
+        """Whether window_tile computes this tile (`window_tile_runs`)."""
+        return self.mode == GDNMode.BATCHED and window_tile_runs(
+            self.window_tile,
+            self.window_size,
+            self.attention_mode,
+            self.dim_size,
+            self.kq_head_dim,
+            self.v_head_dim,
+            self.num_lanes,
         )
 
     @classmethod

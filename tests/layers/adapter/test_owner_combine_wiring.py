@@ -233,3 +233,35 @@ def test_without_owner_combine_the_shared_output_stays_separate():
     torch.testing.assert_close(shared, x * 3.0)
     torch.testing.assert_close(fused, x * 2.0)
     assert runner.routed_experts.seen == [None]
+
+
+@pytest.mark.parametrize("with_shared", [True, False])
+def test_owner_combine_forward_traces_as_one_graph(with_shared):
+    """vLLM compiles the MoE forward with fullgraph=True. The owner-combine
+    forward (the shared partial set on the layer for the routed op and
+    cleared after it, the combine) and the reduced-output answer that skips
+    the TP all-reduce trace without a graph break, with and without shared
+    experts, and give the eager sums."""
+    runner = _forward_runner(owner_combine=True)
+    if not with_shared:
+        runner._shared_experts = None
+
+    def forward(x, logits):
+        out = runner._forward_impl(x, logits, x if with_shared else None)
+        shared, fused = out if with_shared else (None, out)
+        # x2 stands for the TP all-reduce of an output that is not reduced.
+        return shared, fused if runner._fused_output_is_reduced else fused * 2
+
+    x = torch.arange(6.0).reshape(2, 3)
+    torch._dynamo.reset()
+    compiled = torch.compile(forward, backend="eager", fullgraph=True)
+    shared, fused = compiled(x, torch.zeros(2, 4))
+    assert shared is None
+    torch.testing.assert_close(fused, x * 5.0 if with_shared else x * 2.0)
+    routed = runner.routed_experts
+    (seen,) = routed.seen
+    if with_shared:
+        torch.testing.assert_close(seen, x * 3.0)
+    else:
+        assert seen is None
+    assert getattr(routed, ragged_a2a.OWNER_SHARED_OUTPUT_ATTR) is None

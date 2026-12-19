@@ -1784,9 +1784,13 @@ def ragged_a2a_moe_local(
     )
 
     def row_copies(buffer_rows, max_local_routes):
-        """The row copies an exchange whose send and receive buffers hold
-        ``buffer_rows`` rows takes: those whose kernels fit VMEM. The XLA
-        copies left in their place move the same rows."""
+        """The (gather, scatter) row copies of an exchange whose local MoE
+        takes the fused kernel and whose send and receive buffers hold
+        ``buffer_rows`` rows: none without the sorted plan, else those whose
+        kernels fit VMEM. The XLA copies left in their place move the same
+        rows."""
+        if plan is None:
+            return False, False
         hidden = x.shape[1]
         gather = row_gather and gather_rows_fit(
             buffer_rows, -(-max_local_routes // 16) * 16, hidden, x.dtype
@@ -1807,10 +1811,12 @@ def ragged_a2a_moe_local(
     def streamed(
         recv_rows, max_local_routes, collective_id, gathered=False, fp8_combine=False
     ):
-        """None when the exchange's local MoE does not take the fused kernel
-        (``gathered``: the expert kernel computes only the routes a step has,
-        so the one-hot bounds do not apply). ``fp8_combine``: the owner
-        combine's fp8 combine rows, which only the SC dispatch asks for."""
+        """The exchange's combine in the fused kernel, None when its local MoE
+        does not take the fused kernel (``gathered``: the expert kernel
+        computes only the routes a step has, so the one-hot bounds do not
+        apply), and its `row_copies` (none without the fused kernel or with
+        ``gathered``). ``fp8_combine``: the owner combine's fp8 combine rows,
+        which only the SC dispatch asks for."""
         if not (streamed_combine or owner_combine) or not scatter_moe_supported(
             jax.ShapeDtypeStruct((recv_rows, x.shape[1]), x.dtype),
             w1,
@@ -1825,9 +1831,10 @@ def ragged_a2a_moe_local(
             rhs_quant_dtype=rhs_quant_dtype,
             row_gather=gathered,
         ):
-            return None
+            return None, (False, False)
+        copies = (False, False) if gathered else row_copies(recv_rows, max_local_routes)
         # The SC dispatch (``gathered``) brings its own rows.
-        gather = row_gather if gathered else row_copies(recv_rows, max_local_routes)[0]
+        gather = row_gather if gathered else copies[0]
         if owner_combine:
             return functools.partial(
                 _owner_combine,
@@ -1853,7 +1860,7 @@ def ragged_a2a_moe_local(
                 owner_tail=owner_tail,
                 fp8_combine=fp8_combine,
                 stage_slots=scatter_stage_slots,
-            )
+            ), copies
         return functools.partial(
             _streamed_combine,
             x=x,
@@ -1873,7 +1880,7 @@ def ragged_a2a_moe_local(
             max_local_routes=max_local_routes,
             collective_id=collective_id,
             row_gather=gather,
-        )
+        ), copies
 
     # Whether the SC dispatch runs: known before the routing all-gather, which
     # carries the scales of its fp8 rows. It brings its own fp8 rows and route
@@ -1902,7 +1909,7 @@ def ragged_a2a_moe_local(
             local_num_experts=local_num_experts,
         )
     if sc_dispatch and blocker is None:
-        sc_streamed = streamed(
+        sc_streamed, _ = streamed(
             slots,
             slots * topk,
             CAPACITY_EXCHANGE_COLLECTIVE_ID,
@@ -2033,7 +2040,6 @@ def ragged_a2a_moe_local(
             return owner_tp_sum(out, tp_size=tp_size)
         return out
 
-    full_streamed = streamed(slots, slots * topk, FULL_EXCHANGE_COLLECTIVE_ID)
     plan = None
     if sorted_plan and packed_routes is not None:
         if owner_combine:
@@ -2053,9 +2059,12 @@ def ragged_a2a_moe_local(
                 gathered_ids.shape
             )
         plan = (dests, gathered_weights)
+    full_streamed, full_copies = streamed(
+        slots, slots * topk, FULL_EXCHANGE_COLLECTIVE_ID
+    )
 
     def full():
-        gather, scatter = row_copies(slots, slots * topk)
+        gather, scatter = full_copies
         out = _full_exchange(
             x,
             w1,
@@ -2093,7 +2102,9 @@ def ragged_a2a_moe_local(
 
     # The capacity exchange runs outside the conditional, so the schedule
     # around it (weight prefetches for the following layers) is unchanged.
-    capacity_streamed = streamed(rows, routes, CAPACITY_EXCHANGE_COLLECTIVE_ID)
+    capacity_streamed, (gather, scatter) = streamed(
+        rows, routes, CAPACITY_EXCHANGE_COLLECTIVE_ID
+    )
     planned = route_kernel = None
     if plan_kernel and capacity_streamed is not None and plan is not None:
         if exchange_plan_supported(
@@ -2155,7 +2166,6 @@ def ragged_a2a_moe_local(
             rows=rows,
             routes=routes,
         )
-    gather, scatter = row_copies(rows, routes)
     out = _capacity_exchange(
         x,
         w1,

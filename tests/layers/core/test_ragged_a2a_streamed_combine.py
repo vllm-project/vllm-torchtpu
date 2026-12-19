@@ -404,7 +404,8 @@ def test_streamed_combine_runs_both_capacity_branches():
 @pytest.mark.parametrize("num_tokens", [92, 48, 12, 7])
 @pytest.mark.parametrize("skip_padded", [False, True])
 def test_sender_sum_kernel_matches_reference(num_tokens, skip_padded):
-    """The sending-side sum kernel is bitwise the jnp formulation."""
+    """The sending-side sum kernel is bitwise the jnp formulation, with
+    stale NaN rows where no output comes back."""
     _require_tpu()
     dp_size, tp_size, local, topk = 8, 4, 16, 10
     rng = np.random.default_rng(num_tokens)
@@ -423,10 +424,19 @@ def test_sender_sum_kernel_matches_reference(num_tokens, skip_padded):
         tp_size=tp_size,
         local_num_experts=local,
     )
+    member = np.asarray(member_index(jnp.asarray(ids)))
+    # A zero-weight route a member of this group serves.
+    weights[tuple(np.argwhere(member < dp_size)[0])] = 0
     rows = (
         rng.standard_normal((topk * num_tokens, HIDDEN))
         * np.exp2(rng.integers(-8, 8, size=(topk * num_tokens, 1)))
     ).astype(BF16)
+    # Rows no output comes back for hold stale NaN.
+    for t in range(num_tokens):
+        order = route_order_np(ids[t], member[t] < dp_size)
+        for k in range(topk):
+            if member[t, k] >= dp_size or (skip_padded and weights[t, k] == 0):
+                rows[order[k] * num_tokens + t] = np.nan
     recv = jnp.asarray(rows).reshape(topk * num_tokens, 16, HIDDEN // 16)
     common = dict(
         member_index=member_index,

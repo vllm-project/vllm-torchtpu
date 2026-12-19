@@ -22,6 +22,7 @@ import json
 import os
 import subprocess
 import sys
+from unittest import mock
 
 import jax
 import jax.numpy as jnp
@@ -30,6 +31,7 @@ import pytest
 from jax.sharding import Mesh, NamedSharding
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.kernels.collectives import tp4_all_reduce as kernel
 from vllm_torchtpu.kernels.collectives.tp4_all_reduce import (
     supports,
     supports_hidden,
@@ -67,6 +69,7 @@ def _vmem_limit_bytes(interpret):
 
 
 def _run(x, num_blocks, max_rows, interpret, vmem_limit_bytes=None):
+    """The all-reduce of ``x``, and how many kernel calls its trace made."""
     if vmem_limit_bytes is None:
         vmem_limit_bytes = _vmem_limit_bytes(interpret)
     devices = sorted(jax.devices(), key=lambda d: d.id)[:NUM_DEVICES]
@@ -74,20 +77,25 @@ def _run(x, num_blocks, max_rows, interpret, vmem_limit_bytes=None):
     xs = jax.device_put(
         jnp.asarray(x, jnp.bfloat16), NamedSharding(mesh, P("dp", "tp"))
     )
-    out = jax.jit(
-        lambda a: tp4_all_reduce(
-            a,
-            mesh=mesh,
-            dp_axis="dp",
-            tp_axis="tp",
-            num_blocks=num_blocks,
-            max_rows=max_rows,
-            collective_id=0,
-            vmem_limit_bytes=vmem_limit_bytes,
-            interpret=interpret,
-        )
-    )(xs)
-    return np.asarray(jax.device_get(out)).astype(np.float32)
+    # Counts the kernel calls in the trace: the fallback cases' value checks
+    # pass on the kernel's sums too.
+    with mock.patch.object(
+        kernel, "tp4_all_reduce_local", wraps=kernel.tp4_all_reduce_local
+    ) as kernel_spy:
+        out = jax.jit(
+            lambda a: tp4_all_reduce(
+                a,
+                mesh=mesh,
+                dp_axis="dp",
+                tp_axis="tp",
+                num_blocks=num_blocks,
+                max_rows=max_rows,
+                collective_id=0,
+                vmem_limit_bytes=vmem_limit_bytes,
+                interpret=interpret,
+            )
+        )(xs)
+    return np.asarray(jax.device_get(out)).astype(np.float32), kernel_spy.call_count
 
 
 def _results() -> dict:
@@ -97,9 +105,10 @@ def _results() -> dict:
     for rows, hidden, num_blocks in KERNEL_CASES:
         rng = np.random.default_rng(rows + num_blocks)
         x = _bf16(rng.standard_normal((2, 4, rows, hidden)).astype(np.float32))
-        out = _run(x, num_blocks, 256, interpret)
+        out, calls = _run(x, num_blocks, 256, interpret)
         want = np.broadcast_to(_reference(x)[:, None], out.shape)
         results[f"{rows}:{hidden}:{num_blocks}"] = bool(np.array_equal(out, want))
+        results[f"{rows}:{hidden}:{num_blocks}_kernel_calls"] = calls
     # Above max_rows, or scratch above half the VMEM limit: XLA's all-reduce.
     rng = np.random.default_rng(3)
     x = _bf16(rng.standard_normal((2, 4, 32, 2048)).astype(np.float32))
@@ -107,7 +116,8 @@ def _results() -> dict:
         ("rows", 16, None),
         ("vmem", 256, 2 * vmem_scratch_bytes(32, 2048) - 1),
     ):
-        out = _run(x, 4, max_rows, interpret, vmem_limit_bytes)
+        out, calls = _run(x, 4, max_rows, interpret, vmem_limit_bytes)
+        results[f"fallback_{name}_kernel_calls"] = calls
         results[f"fallback_{name}_ranks_equal"] = bool(
             np.array_equal(out, np.broadcast_to(out[:, :1], out.shape))
         )
@@ -151,9 +161,13 @@ def interpreted():
 
 def _check(results):
     for rows, hidden, num_blocks in KERNEL_CASES:
-        assert results[f"{rows}:{hidden}:{num_blocks}"], (rows, hidden, num_blocks)
-    # Every TP rank holds the same sum, within bf16 rounding of the exact one.
+        case = f"{rows}:{hidden}:{num_blocks}"
+        assert results[case], case
+        assert results[f"{case}_kernel_calls"] == 1, case
+    # XLA's all-reduce: every TP rank holds the same sum, within bf16 rounding
+    # of the exact one.
     for name in ("rows", "vmem"):
+        assert results[f"fallback_{name}_kernel_calls"] == 0, name
         assert results[f"fallback_{name}_ranks_equal"], name
         assert results[f"fallback_{name}_max_abs_err"] <= 0.1, name
 

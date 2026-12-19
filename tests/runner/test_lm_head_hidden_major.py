@@ -62,22 +62,26 @@ def _relayout(model):
 
 
 @pytest.mark.parametrize("bias", [False, True])
-def test_hidden_major_head_projects_like_the_vocab_major_head(bias):
+# Serving sets head_dtype to the model dtype, here the weight's.
+@pytest.mark.parametrize("head_dtype", [None, torch.float32])
+def test_hidden_major_head_projects_like_the_vocab_major_head(bias, head_dtype):
     # Small integers: every sum is exact, so any accumulation order agrees.
     weight = torch.randint(-3, 4, (40, 16)).float()
     x = torch.randint(-3, 4, (2, 5, 16)).float()
     b = torch.randint(-3, 4, (40,)).float() if bias else None
     head = _head(weight.clone())
-    want = head.quant_method.apply(head, x, b)
+    processor = _processor(head_dtype)
+    # The projection behind LogitsProcessor._get_logits and get_logits.
+    want = processor._apply_head(head, x, b)
     assert lm_head_vocab_shard(head) == 40
-    changed, pin = _relayout(_model(head))
+    changed, pin = _relayout(_model(head, processor))
     assert changed
     pin.assert_called_once_with()
     assert head.weight.shape == (16, 40)
     assert torch.equal(head.weight, weight.t())
     assert isinstance(head.quant_method, HiddenMajorLMHeadMethod)
     assert lm_head_vocab_shard(head) == 40
-    assert torch.equal(head.quant_method.apply(head, x, b), want)
+    assert torch.equal(processor._apply_head(head, x, b), want)
     with pytest.raises(RuntimeError):
         head.quant_method.embedding(head, torch.tensor([1]))
     # A second pass leaves the stored head alone.

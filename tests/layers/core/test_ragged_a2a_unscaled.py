@@ -38,6 +38,10 @@ from vllm_torchtpu.layers.core.ragged_a2a_moe import (
 HIDDEN = 2048
 INTER = 512
 TOPK = 10
+# Against a reference that rounds to bf16 elsewhere: a few roundings (each at
+# most 2**-8 of the value) of each value and of the largest one, so an output
+# off by part of a route's partial fails.
+TOL = 2**-6
 
 
 def _devices():
@@ -170,7 +174,9 @@ def test_unscaled_matches_the_allgather_path(dp_size, tp_size, num_tokens, skew)
             np.float32
         )
         assert np.isfinite(got).all()
-        np.testing.assert_allclose(got, reference, rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(
+            got, reference, rtol=TOL, atol=TOL * np.abs(reference).max()
+        )
 
 
 @pytest.mark.multichip
@@ -238,7 +244,16 @@ def test_unscaled_owner_combine_sums_over_tp_with_the_shared_partial():
     shared = np.asarray(args[6], np.float32)
     # Rank-major rows: [dp, tp, S, H]; the owner result is the TP sum of the
     # partials plus every TP rank's shared partial, on every TP rank.
-    want = (partial + shared).reshape(dp_size, tp_size, num_tokens, HIDDEN).sum(axis=1)
-    got = owner.reshape(dp_size, tp_size, num_tokens, HIDDEN)
+    by_rank = (partial + shared).reshape(dp_size, tp_size, num_tokens, HIDDEN)
+    routed = partial.reshape(by_rank.shape).sum(axis=1)
+    shared_sum = shared.reshape(by_rank.shape).sum(axis=1)
+    # The routed part on its own: within TOL of its largest value, plus the
+    # bf16 roundings (each at most 2**-8 of the value) of each rank's partial
+    # with its shared partial and of their sum.
+    rounding = 2**-8 * (np.abs(by_rank).sum(axis=1) + np.abs(routed + shared_sum))
+    got = owner.reshape(by_rank.shape)
     for r in range(tp_size):
-        np.testing.assert_allclose(got[:, r], want, rtol=2e-2, atol=2e-2)
+        np.testing.assert_array_less(
+            np.abs(got[:, r] - shared_sum - routed),
+            TOL * np.abs(routed).max() + rounding,
+        )

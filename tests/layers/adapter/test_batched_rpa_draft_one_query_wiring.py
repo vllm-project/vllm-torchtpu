@@ -182,10 +182,12 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
         return FakeOp()
 
     monkeypatch.setattr(PallasAttentionBackendImpl, "_kernel_registry", {})
+    # One mesh for every layer, as in serving: only the key tells kernels apart.
+    kernel_mesh = (object(), object(), None)
     monkeypatch.setattr(
         PallasAttentionBackendImpl,
         "_select_kernel_mesh",
-        staticmethod(lambda _mesh, _pcp: (object(), object(), None)),
+        staticmethod(lambda _mesh, _pcp: kernel_mesh),
     )
     monkeypatch.setattr(
         "vllm_torchtpu.layers.adapter.attention.pallas.jax_op", fake_jax_op
@@ -198,10 +200,12 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     )
     resolve_kv_cache_layout(config, [["LBNHC", "LBHNC"]])
 
-    def bound(one_query_steps):
+    def bound(
+        one_query_steps, impl_cls=PallasBatchedRPAAttentionBackendImpl, entry=None
+    ):
         # The environment's flags resolve when the layer is built.
         with set_current_vllm_config(config):
-            impl = PallasBatchedRPAAttentionBackendImpl(
+            impl = impl_cls(
                 num_heads=2,
                 head_size=128,
                 scale=1.0,
@@ -210,6 +214,10 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
                 sliding_window=None,
                 kv_cache_dtype="bfloat16",
             )
+        if entry is not None:
+            # The runner rebinds replicated tp=1 drafts to the local kernel.
+            impl._kernel_entry = entry
+            impl._kernel_op_prefix = "pallas::rpa_kernel_local"
         impl.decode_query_size = 4
         impl.one_query_steps = one_query_steps
         with set_vllm_model_wrapper_context(mesh=mesh, vllm_config=None):
@@ -235,6 +243,14 @@ def test_build_rpa_kernel_binds_one_query_steps(monkeypatch):
     }
     assert all(keywords[name] is True for name in options)
     assert len(captured) == 3
+    # Entries without these options (RPA v3, and the local kernel of
+    # replicated drafts) get neither.
+    for impl_cls, entry in (
+        (PallasAttentionBackendImpl, None),
+        (PallasBatchedRPAAttentionBackendImpl, adapter._pallas_rpa_kernel_local),
+    ):
+        keywords = bound(True, impl_cls, entry)
+        assert not {*options, "one_query_steps"} & keywords.keys()
 
 
 @pytest.mark.cpu_test

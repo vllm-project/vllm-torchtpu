@@ -188,7 +188,7 @@ def test_dropped_rows_reach_no_member_and_plan_no_route(
         topk,
         drop=False,
     )
-    ids, weights = _hot_routing(
+    ids, _ = _hot_routing(
         np.random.default_rng(5),
         dp_size,
         num_tokens,
@@ -222,6 +222,7 @@ def test_dropped_rows_reach_no_member_and_plan_no_route(
         slots = dp_size * num_tokens
         in_row = jnp.arange(slots, dtype=jnp.int32).reshape(dp_size, num_tokens)
         es = jnp.asarray([ep_rank * local], jnp.int32)
+        # As the op plans it: no weights, so the id -1 alone drops the rows.
         plan = route_plan(
             gathered,
             in_row,
@@ -231,7 +232,7 @@ def test_dropped_rows_reach_no_member_and_plan_no_route(
             local_num_experts=local,
             routes=slots * topk,
             rows=slots,
-            gathered_weights=jnp.asarray(weights, jnp.bfloat16),
+            gathered_weights=None,
         )
         token_sorted, group_sizes, _, _ = (np.asarray(a) for a in plan)
         n = int(group_sizes.sum())

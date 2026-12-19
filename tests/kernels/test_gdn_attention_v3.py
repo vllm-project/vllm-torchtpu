@@ -668,7 +668,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 s_idx_to_ckpt_indices=None,
             )
             cases = [
-                (mode, n_kq, n_v, tile_size, window_size)
+                (mode, n_kq, n_v, tile_size, window_size, {})
                 for mode in (config.GDNMode.BATCHED, config.GDNMode.PER_SEQ)
                 for n_kq, n_v, tile_size, window_size in (
                     (2, 8, 8, 1),
@@ -678,7 +678,19 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 if not (mode == config.GDNMode.PER_SEQ and window_size > 1)
             ]
-            for mode, n_kq, n_v, tile_size, window_size in cases:
+            # Verify tiles that window_tile computes, with its scratches.
+            cases += [
+                (config.GDNMode.BATCHED, 4, 32, 4, 4, dict(window_tile=True)),
+                (config.GDNMode.BATCHED, 8, 24, 4, 3, dict(window_tile=True)),
+            ]
+            # Two-slot verify tiles: conv tiles that also hold the window's
+            # tokens, and window_tile's replay scratches.
+            two_slot = dict(window_tile=True, two_slot_ckpts=True, is_shared=True)
+            cases += [
+                (config.GDNMode.BATCHED, 4, 32, 4, 4, two_slot),
+                (config.GDNMode.BATCHED, 8, 24, 4, 3, two_slot),
+            ]
+            for mode, n_kq, n_v, tile_size, window_size, options in cases:
                 dim_size = 2 * n_kq * d_k + n_v * d_v
                 cfg = config.GDNConfig(
                     mode=mode,
@@ -699,7 +711,9 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     v_head_dim=d_v,
                     attention_mode=config.AttentionMode.GDN,
                     window_size=window_size,
+                    **options,
                 )
+                self.assertEqual(cfg.per_head_windows, bool(options))
                 allocs = memory_ref.create_allocs(
                     metadata_ref=dummy_meta,
                     qkv_ref=f32,
@@ -718,8 +732,7 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                 )
                 scratch_bytes = sum(
                     int(np.prod(s.shape)) * jnp.dtype(s.dtype).itemsize
-                    for s in cfg.get_scratch_shape_dict().values()
-                    if s is not None
+                    for s in jax.tree.leaves(cfg.get_scratch_shape_dict())
                 )
                 weights_bytes = weight_refs_vmem_bytes(cfg, num_lanes, num_sublanes)
                 declared = get_vmem_declared_bytes(
@@ -729,6 +742,74 @@ class GDNAttentionTileSelectionTest(parameterized.TestCase):
                     num_sublanes=num_sublanes,
                 )
                 self.assertEqual(declared, alloc_bytes + scratch_bytes + weights_bytes)
+
+    def test_two_slot_decode_tile_fits_the_vmem_limit(self) -> None:
+        """Dynamic tiling sizes two-slot verify tiles by what they declare:
+        three head groups with an fp32 state and 3-token windows (Qwen3.5/3.6
+        27B at TP2) need 61.7 MB in tiles of 4 sequences, over the limit."""
+        d_k = d_v = 128
+        n_kq, n_v, kernel_size, window, num_seqs = 8, 24, 4, 3, 24
+        dim = 2 * n_kq * d_k + n_v * d_v
+        f32 = jnp.dtype(jnp.float32)
+        bf16 = jnp.dtype(jnp.bfloat16)
+        mesh = AbstractMesh(
+            (), (), (), abstract_device=AbstractDevice("TPU7x", 1, "tpu")
+        )
+        with use_abstract_mesh(mesh):
+            tpu_info = pltpu.get_tpu_info()
+            limit = config.GDNConfig.get_tiling_vmem_limit_bytes(window)
+            decode_tile, _ = tiling.get_tile_sizes(
+                batch_size=num_seqs * window,
+                num_seqs=num_seqs,
+                padded_batch_size=num_seqs * window,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                conv_state_dim_size=dim,
+                act_out_dtype=bf16,
+                recurrent_state_dtype=f32,
+                num_lanes=tpu_info.num_lanes,
+                decode_vmem_limit_bytes=limit,
+                mixed_vmem_limit_bytes=config.GDNConfig.get_tiling_vmem_limit_bytes(),
+                window_size=window,
+                window_tile=True,
+                two_slot_ckpts=True,
+            )
+            declared = {}
+            for tile_size in (decode_tile, 4):
+                cfg = config.GDNConfig(
+                    mode=config.GDNMode.BATCHED,
+                    dtypes=config.Dtypes(
+                        act_in=f32,
+                        act_out=bf16,
+                        compute=f32,
+                        recurrent_state=f32,
+                        conv_state=f32,
+                    ),
+                    batch_size=num_seqs * window,
+                    dim_size=dim,
+                    kernel_size=kernel_size,
+                    tile_size=tile_size,
+                    num_kq_heads=n_kq,
+                    num_v_heads=n_v,
+                    kq_head_dim=d_k,
+                    v_head_dim=d_v,
+                    window_size=window,
+                    is_shared=True,
+                    window_tile=True,
+                    two_slot_ckpts=True,
+                )
+                declared[tile_size] = get_vmem_declared_bytes(
+                    cfg,
+                    conv_state_dim_size=dim,
+                    num_lanes=tpu_info.num_lanes,
+                    num_sublanes=tpu_info.num_sublanes,
+                )
+        self.assertGreater(declared[4], limit)
+        self.assertEqual(decode_tile, 2)
+        self.assertLessEqual(declared[decode_tile], limit)
 
 
 class GDNStatePipelineRaceTest(parameterized.TestCase):

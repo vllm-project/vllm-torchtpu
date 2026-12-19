@@ -1939,9 +1939,11 @@ def _record_expert_mlp_kernels(
     monkeypatch, reason=None, enabled=True, real_admission=False
 ):
     """Replaces both kernels of `expert_mlp`, and its admission check unless
-    `real_admission`, with TPU_MOE_FUSED_EXPERT_MLP as `enabled`."""
+    `real_admission`, with TPU_MOE_FUSED_EXPERT_MLP as `enabled` (None keeps the
+    value read at import)."""
     calls, logs = [], []
-    monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", enabled)
+    if enabled is not None:
+        monkeypatch.setattr(fused_moe_gmm, "_FUSED_EXPERT_MLP", enabled)
 
     def gmm_wrapper(lhs, rhs, *args, fuse_act=None, **kwargs):
         calls.append(("gmm_v2", lhs.shape, fuse_act))
@@ -2014,7 +2016,10 @@ def test_expert_mlp_runs_one_kernel_up_to_the_row_cap(monkeypatch):
 
 
 def test_expert_mlp_keeps_two_kernels_by_default(monkeypatch):
-    calls, logs = _record_expert_mlp_kernels(monkeypatch, enabled=False)
+    monkeypatch.delenv("TPU_MOE_FUSED_EXPERT_MLP", raising=False)
+    assert envs.environment_variables["TPU_MOE_FUSED_EXPERT_MLP"]() is False
+    assert fused_moe_gmm._FUSED_EXPERT_MLP is False
+    calls, logs = _record_expert_mlp_kernels(monkeypatch, enabled=None)
 
     def no_admission(*args, **kwargs):
         raise AssertionError("admission checked with the fused kernel off")

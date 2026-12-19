@@ -711,14 +711,16 @@ def test_mtp_prefill_warmup_fills_every_bucket():
     ]
 
 
+@pytest.mark.parametrize("bucketed", [False, True])
 @pytest.mark.parametrize("candidates", [False, True])
 @pytest.mark.parametrize("async_scheduling", [True, False])
 def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
-    async_scheduling, candidates
+    async_scheduling, candidates, bucketed
 ):
     """Every request size and prompt bucket runs greedy and non-greedy
     requests and, with a candidate head (TPU_CANDIDATE_SAMPLING), non-greedy
-    requests the candidate verify takes (top_k <= MAX_TOP_K)."""
+    requests the candidate verify takes (top_k <= MAX_TOP_K). A bucketed-draft
+    proposer runs its bucket grid's request counts at the shortest prompt."""
     one = MagicMock(return_value=True)
     batch = MagicMock()
     runner = SimpleNamespace(
@@ -737,6 +739,10 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         _warmup_one_spec_request=one,
         _warmup_spec_batch=batch,
     )
+    if bucketed:
+        # A drafter with bucketed drafts (DFlash).
+        runner.drafter = SimpleNamespace(bucketed_drafts=True)
+        runner._spec_warmup_bucket_grid = lambda mixed: [2, 5]
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
         patch.object(
@@ -756,6 +762,14 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         for i, P in enumerate((16, 32, 64, 128, 4096, 8192))
         for arm in arms
     ]
+    if bucketed:
+        # A short decode run with a mixed step per bucket-grid request count.
+        assert batch.call_args_list == [
+            ((R, 16), {"short": True, "mixed": True, **arm})
+            for R in (2, 5)
+            for arm in arms
+        ]
+        return
     # Every request count (async) or the request paddings (sync) at the
     # shortest prompt bucket, then the paddings at the longest one, nr > 1.
     counts = range(2, 33) if async_scheduling else (8, 16, 32)

@@ -722,8 +722,11 @@ def test_paired_heads_match_single_heads(schedule, knobs):
     ref_pool = jnp.array(pool, copy=True)
     for i, spec in enumerate(steps):
         step = dict(_step(60 + i, num_spec, **spec), **PAIRED_KNOBS[knobs])
-        pool, out = _pooled_call(pool, dict(step, paired_heads=True), weights)
-        ref_pool, ref_out = _pooled_call(ref_pool, step, weights)
+        on, pairs = dict(step, paired_heads=True), {"pairs": num_spec > 0}
+        pool, out = _pooled_call(pool, on, weights, marks=pairs)
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
         _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {i}")
 
 
@@ -743,8 +746,10 @@ def test_paired_heads_geometries_match_single_heads(geometry, num_spec):
     for i, spec in enumerate(steps):
         step = dict(_step(29 + i, num_spec, geo=geo, **spec), window_tile=True)
         on = dict(step, paired_heads=True)
-        pool, out = _pooled_call(pool, on, weights, geo, jnp.float32)
-        ref_pool, ref_out = _pooled_call(ref_pool, step, weights, geo, jnp.float32)
+        pool, out = _pooled_call(pool, on, weights, geo, jnp.float32, {"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, geo, jnp.float32, {"pairs": False}
+        )
         _assert_same((out, pool), (ref_out, ref_pool), f"{geometry} step {i}")
 
 
@@ -797,8 +802,11 @@ def _two_slot_paired_steps(pool, schedule, knobs, boundaries, weights, seed, edi
         )
         if edit is not None:
             step = edit(step)
-        pool, out = _pooled_call(pool, dict(step, paired_heads=True), weights)
-        ref_pool, ref_out = _pooled_call(ref_pool, step, weights)
+        on = dict(step, paired_heads=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
         _assert_same((out, pool), (ref_out, ref_pool), f"{schedule} step {t}")
         # The next read codes, as the scheduler sets them.
         drafts = np.where(np.arange(seqs) < windowed, lens - 1, 0)
@@ -965,6 +973,9 @@ def test_paired_heads_special_states(knobs):
     for i, spec in enumerate(steps):
         step = dict(_step(90 + i, num_spec, **spec), **PAIRED_KNOBS[knobs])
         step = _nonfinite_padding_rows(step)
-        pool, out = _pooled_call(pool, dict(step, paired_heads=True), weights)
-        ref_pool, ref_out = _pooled_call(ref_pool, step, weights)
+        on = dict(step, paired_heads=True)
+        pool, out = _pooled_call(pool, on, weights, marks={"pairs": True})
+        ref_pool, ref_out = _pooled_call(
+            ref_pool, step, weights, marks={"pairs": False}
+        )
         _assert_same((out, pool), (ref_out, ref_pool), f"verify_partial step {i}")

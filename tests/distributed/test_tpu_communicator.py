@@ -371,13 +371,13 @@ def test_packed_dispatch_matches_two_gathers(
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(torch.bfloat16)
 
-    monkeypatch.setattr(comm.envs, "TPU_MOE_PACKED_DISPATCH", False, raising=False)
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "0")
     expected = communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
     unpacked_calls = group.all_gather.call_count
     group.all_gather.reset_mock()
-    monkeypatch.setattr(comm.envs, "TPU_MOE_PACKED_DISPATCH", True, raising=False)
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     result = communicator.dispatch_router_logits(
         hidden, logits, is_sequence_parallel=is_sequence_parallel
     )
@@ -421,7 +421,7 @@ def test_packed_dispatch_keeps_two_gathers(
     group.all_gather.side_effect = lambda x, dim: torch.cat(
         [x, _other_rank(x)], dim=dim
     )
-    monkeypatch.setattr(comm.envs, "TPU_MOE_PACKED_DISPATCH", True, raising=False)
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     logs = []
     monkeypatch.setattr(
         comm.logger, "info_once", lambda msg, *args: logs.append(msg % args)
@@ -466,13 +466,11 @@ class _TwoRankGroup:
 def test_packed_dispatch_compiles_without_a_graph_break(
     monkeypatch, communicator, logits_dtype, gathers
 ):
+    """The real flag read and fallback log, traced as vLLM compiles the
+    dispatch."""
     group = _TwoRankGroup()
     monkeypatch.setattr(comm, "get_dp_group", lambda: group)
-    monkeypatch.setattr(comm.envs, "TPU_MOE_PACKED_DISPATCH", True, raising=False)
-    logs = []
-    monkeypatch.setattr(
-        comm.logger, "info_once", lambda msg, *args: logs.append(msg % args)
-    )
+    monkeypatch.setenv("TPU_MOE_PACKED_DISPATCH", "1")
     generator = torch.Generator().manual_seed(0)
     hidden = torch.randn(3, 16, generator=generator).to(torch.bfloat16)
     logits = torch.randn(3, 5, generator=generator).to(logits_dtype)
@@ -491,5 +489,3 @@ def test_packed_dispatch_compiles_without_a_graph_break(
     for actual, reference in zip(result, expected):
         assert actual.dtype == reference.dtype
         assert torch.equal(actual, reference)
-    # The fallback logs its reason while dynamo traces.
-    assert len(logs) == gathers - 1

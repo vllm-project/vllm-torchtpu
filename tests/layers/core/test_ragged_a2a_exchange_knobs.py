@@ -15,6 +15,7 @@
 output bit: each against the same exchange without it."""
 
 import functools
+import re
 
 import jax
 import jax.numpy as jnp
@@ -104,6 +105,18 @@ CASES += [
     for option in ("plan_kernel", "plan_kernel_served")
     for combine in ("owner", "streamed")
 ] + [("plan_kernel_owner_tail", "owner")]
+# The kernel each option adds to the lowered program.
+KERNELS = {
+    "row_gather": "row_copy_gather",
+    "row_scatter": "row_copy_send",
+    "routing_dma": "dma_all_gather",
+}
+# The receive (gather) and send (scatter) buffer rows of the row copy kernels
+# in a lowered program.
+ROW_COPY_ROWS = {
+    "row_gather": re.compile(r"row_copy_gather-p_\d+-r_(\d+)-"),
+    "row_scatter": re.compile(r"row_copy_send-s_\d+-r_(\d+)-"),
+}
 
 
 def _routing(rng, dp_size, num_tokens, num_experts, topk, skew):
@@ -469,10 +482,12 @@ def test_option_keeps_every_output_bit(
         return real_exchange_plan(*args, **plan_kwargs)
 
     monkeypatch.setattr(ram, "exchange_plan", exchange_plan)
-    got = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))(
-        *stacked, **kwargs
-    )
-    got = np.asarray(got)
+    run = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))
+    # The gated kernels are in the program exactly when their option is on.
+    text = run.lower(*stacked, **kwargs).as_text()
+    for flag, kernel in KERNELS.items():
+        assert (kernel in text) == OPTIONS[option].get(flag, False), kernel
+    got = np.asarray(run(*stacked, **kwargs))
     assert np.abs(base.astype(np.float32)).max() > 0
     np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
     # A layout whose capacity rows undercut the group's tokens runs the
@@ -493,6 +508,86 @@ def test_option_keeps_every_output_bit(
     assert bool(planned) == (OPTIONS[option].get("plan_kernel", False) and capacity)
 
 
+@pytest.mark.multichip
+@pytest.mark.parametrize("combine", ["owner", "streamed"])
+@pytest.mark.parametrize(
+    "num_tokens,topk,factor",
+    [
+        (24, 16, 1.0),  # top-16: past the kernel's 4-bit route counters
+        (136, 10, 1.15),  # a prefill bucket: past 128 tokens per member
+    ],
+)
+def test_plan_kernel_leaves_shapes_it_does_not_take_to_xla(
+    monkeypatch, combine, num_tokens, topk, factor
+):
+    """A capacity exchange whose shape the plan kernel does not take is
+    planned by XLA's ops with plan_kernel on (the kernel would refuse it):
+    every output bit of the same options without plan_kernel."""
+    devices = _require_eight_tpu_devices()
+    dp_size, tp_size, route_factor = 8, 1, 1.5
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    threshold = resolve_onehot_permute_threshold(dp_size * num_tokens * topk)
+    rows, _ = exchange_capacity(
+        dp_size=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        local_num_experts=64 // 8,
+        factor=factor,
+        onehot_moe_permute_threshold=threshold,
+        use_sparse_core=True,
+        route_factor=route_factor,
+    )
+    assert rows < dp_size * num_tokens
+    real_supported = ram.exchange_plan_supported
+    shape = dict(
+        num_members=dp_size,
+        tp_size=tp_size,
+        num_tokens=num_tokens,
+        topk=topk,
+        slots_per_rank=64 // 8,
+    )
+    assert not real_supported(**shape)
+    # The kernel's admission, asked where the capacity exchange is planned.
+    asked = []
+
+    def supported(**kwargs):
+        asked.append((kwargs, real_supported(**kwargs)))
+        return asked[-1][1]
+
+    monkeypatch.setattr(ram, "exchange_plan_supported", supported)
+    args = _inputs(8, tp_size, num_tokens, 64, topk=topk, skew=False)
+    stacked = tuple(a.reshape(dp_size, tp_size, -1, *a.shape[1:]) for a in args)
+    common = dict(
+        OPTIONS["send_index_rows_minor_plan_copies"],
+        mesh=mesh,
+        topk=topk,
+        activation="silu",
+        use_sparse_core=True,
+        onehot_moe_permute_threshold=threshold,
+        capacity_factor=factor,
+        route_factor=route_factor,
+        streamed_combine=combine == "streamed",
+        owner_combine=combine == "owner",
+    )
+    kwargs = {}
+    if combine == "owner":
+        rng = np.random.default_rng(3)
+        kwargs["shared"] = jnp.asarray(
+            rng.standard_normal((dp_size, tp_size, num_tokens, HIDDEN)) / 8,
+            jnp.bfloat16,
+        )
+    base = jax.jit(functools.partial(ragged_a2a_moe, **common))(*stacked, **kwargs)
+    assert asked == []
+    got = jax.jit(functools.partial(ragged_a2a_moe, **common, plan_kernel=True))(
+        *stacked, **kwargs
+    )
+    assert asked == [(shape, False)]
+    base, got = np.asarray(base), np.asarray(got)
+    assert np.abs(base.astype(np.float32)).max() > 0
+    np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+
+
 # Zeros, subnormals, infinities, NaNs and the smallest normals. The largest
 # normals would overflow the experts into NaN everywhere; the kernel tests
 # carry them.
@@ -507,21 +602,34 @@ _SPECIALS = np.array(
 @pytest.mark.parametrize("option", ["row_gather", "row_scatter", "row_copy"])
 @pytest.mark.parametrize("combine", ["owner", "streamed"])
 @pytest.mark.parametrize(
-    "dp_size,tp_size,num_tokens,factor,route_factor",
+    "dp_size,tp_size,num_tokens,factor,route_factor,full_fits",
     [
-        (8, 1, 24, 1.15, 1.5),  # capacity exchange
-        (2, 4, 92, 2.5, 3.0),  # full-size exchange
+        (8, 1, 24, 1.15, 1.5, True),  # capacity exchange
+        # Skewed: overflows into the full-size exchange, whose row copies do
+        # not fit VMEM.
+        (8, 1, 24, 1.15, 1.5, False),
+        (2, 4, 92, 2.5, 3.0, True),  # full-size exchange
     ],
 )
 def test_row_copy_keeps_every_output_bit_with_special_values(
-    option, combine, dp_size, tp_size, num_tokens, factor, route_factor
+    monkeypatch,
+    option,
+    combine,
+    dp_size,
+    tp_size,
+    num_tokens,
+    factor,
+    route_factor,
+    full_fits,
 ):
     """The row copies carry zeros, subnormals and non-finite token values the
-    way the one-hot permute does."""
+    way the one-hot permute does. Where the full-size exchange's row copies
+    do not fit VMEM, it copies its rows with XLA while the capacity exchange
+    keeps the kernels, and a step that overflows keeps every bit too."""
     devices = _require_eight_tpu_devices()
     mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
     x, w1, w2, s1, s2, weights, ids, es = _inputs(
-        8, tp_size, num_tokens, 64, topk=10, skew=False
+        8, tp_size, num_tokens, 64, topk=10, skew=not full_fits
     )
     rng = np.random.default_rng(11)
     bits = np.array(x).view(np.uint16)
@@ -557,12 +665,89 @@ def test_row_copy_keeps_every_output_bit_with_special_values(
     base = jax.jit(functools.partial(ragged_a2a_moe, **common, sorted_plan=True))(
         *stacked, **kwargs
     )
-    got = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))(
-        *stacked, **kwargs
-    )
+    run = jax.jit(functools.partial(ragged_a2a_moe, **common, **OPTIONS[option]))
+    if not full_fits:
+        slots = dp_size * num_tokens
+        rows, routes = exchange_capacity(
+            dp_size=dp_size,
+            tp_size=tp_size,
+            num_tokens=num_tokens,
+            topk=10,
+            local_num_experts=64 // 8,
+            factor=factor,
+            onehot_moe_permute_threshold=common["onehot_moe_permute_threshold"],
+            use_sparse_core=True,
+            route_factor=route_factor,
+        )
+        assert rows < slots
+        assert bool(
+            _capacity_overflow(
+                stacked[6][:, 0],
+                tp_size=tp_size,
+                local_num_experts=64 // 8,
+                rows=rows,
+                routes=routes,
+            )
+        )
+        gather_fit, send_fit = ram.gather_rows_fit, ram.send_rows_fit
+        monkeypatch.setattr(
+            ram, "gather_rows_fit", lambda src, *a: src < slots and gather_fit(src, *a)
+        )
+        monkeypatch.setattr(
+            ram,
+            "send_rows_fit",
+            lambda tokens, dst, *a: dst < slots and send_fit(tokens, dst, *a),
+        )
+        # Only the capacity exchange's buffers get the kernels.
+        text = run.lower(*stacked, **kwargs).as_text()
+        for flag, pattern in ROW_COPY_ROWS.items():
+            want = {str(rows)} if OPTIONS[option].get(flag) else set()
+            assert set(pattern.findall(text)) == want, flag
+    got = run(*stacked, **kwargs)
     base, got = np.asarray(base), np.asarray(got)
     assert np.isfinite(base.astype(np.float32)).all()
     np.testing.assert_array_equal(got.view(np.uint16), base.view(np.uint16))
+
+
+@pytest.mark.multichip
+@pytest.mark.parametrize("combine,sorted_plan", [("partials", True), ("owner", False)])
+def test_row_copies_off_the_planned_kernel_path_ask_no_fit(
+    monkeypatch, combine, sorted_plan
+):
+    """The row copies act only where the fused kernel runs on the sorted plan:
+    with the returned partials or without the sorted plan, no exchange asks
+    whether their kernels fit VMEM and the program has none of them."""
+    devices = _require_eight_tpu_devices()
+    dp_size, tp_size, num_tokens, topk = 8, 1, 24, 10
+    mesh = Mesh(np.asarray(devices).reshape(dp_size, tp_size), (DP_AXIS, TP_AXIS))
+    args = _inputs(8, tp_size, num_tokens, 64, topk=topk, skew=False)
+    stacked = tuple(a.reshape(dp_size, tp_size, -1, *a.shape[1:]) for a in args)
+
+    def fit(*_):
+        raise AssertionError("asked whether a row copy fits VMEM")
+
+    monkeypatch.setattr(ram, "gather_rows_fit", fit)
+    monkeypatch.setattr(ram, "send_rows_fit", fit)
+    run = jax.jit(
+        functools.partial(
+            ragged_a2a_moe,
+            mesh=mesh,
+            topk=topk,
+            activation="silu",
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=resolve_onehot_permute_threshold(
+                dp_size * num_tokens * topk
+            ),
+            capacity_factor=1.15,
+            route_factor=1.5,
+            owner_combine=combine == "owner",
+            sorted_plan=sorted_plan,
+            row_gather=True,
+            row_scatter=True,
+        )
+    )
+    text = run.lower(*stacked).as_text()
+    assert "row_copy_gather" not in text and "row_copy_send" not in text
 
 
 @pytest.mark.multichip

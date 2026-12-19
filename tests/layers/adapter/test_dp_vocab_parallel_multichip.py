@@ -141,8 +141,9 @@ def _check(rank: int) -> dict:
     # Path embed_rows: each rank sends the rows it owns to their engines with
     # one ragged all-to-all over DP, up to MAX_TOKENS ids per engine. Bitwise
     # the same rows at TP > 1, and above the bound too. At TP 2 both branches
-    # give the same bits, so above_bound cannot show which one ran; the CPU
-    # test's DP 8 x TP 1 signed-zero cases pin that.
+    # give the same bits, so above_bound cannot show which one ran; the DP 8 x
+    # TP 1 signed-zero cases of tests/layers/core/test_dp_vocab_embedding.py
+    # pin that.
     try:
         lookups = {"at_bound": ids[dp_rank], "above_bound": ids[dp_rank].repeat(2)}
         want_rows = {k: run_embed(v.to("tpu")).cpu() for k, v in lookups.items()}

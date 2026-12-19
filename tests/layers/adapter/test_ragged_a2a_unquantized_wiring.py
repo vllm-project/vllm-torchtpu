@@ -66,13 +66,20 @@ def test_layers_offer_the_exchange_only_when_on(
     assert method.supports_internal_mk is True
 
 
-@pytest.mark.parametrize("ragged", ["1", "0"])
-def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, ragged):
+@pytest.mark.parametrize("case", ["on", "off", "bias", "model_runs_experts"])
+def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, case):
     """With the exchange the layer is admitted before its weights are
     replaced and armed, with the unscaled op, after its experts_start buffer
-    exists; without it nothing is admitted or built."""
-    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", ragged)
+    exists; without it nothing is admitted or built, and a layer that opts
+    out (expert biases, or a model that runs the experts itself) says why."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "0" if case == "off" else "1")
     monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "")
+    logged = []
+    monkeypatch.setattr(
+        unquantized.logger,
+        "info_once",
+        lambda msg, *args, **kwargs: logged.append(msg % args if args else msg),
+    )
 
     class _Experts(SimpleNamespace):
         pass
@@ -100,6 +107,9 @@ def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, 
             experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
         ),
     )
+    if case == "bias":
+        layer.w13_bias = torch.zeros(2, 256, dtype=torch.bfloat16)
+        layer.w2_bias = torch.zeros(2, 128, dtype=torch.bfloat16)
 
     def admit(admitted, method):
         assert admitted is layer and layer.w13_weight is checkpoint_w13
@@ -109,15 +119,23 @@ def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, 
     monkeypatch.setattr(
         ragged_a2a, "_get_op", lambda **kw: calls.append(("op", kw["scaled"]))
     )
-    method = _method()
+    method = _method(has_bias=case == "bias", allow=case != "model_runs_experts")
     method._skip_padded_tokens = False
     method._set_tpu_activation = lambda layer: "silu"
     method.process_weights_after_loading(layer)
     assert layer.w13_weight is not checkpoint_w13
-    if ragged == "0":
+    opted_out = [line for line in logged if line.startswith("TPU_MOE_RAGGED_A2A")]
+    if case != "on":
         assert calls == ["experts_start"]
         assert not ragged_a2a.ragged_a2a_supported(method)
+        reason = {
+            "bias": "with expert biases",
+            "model_runs_experts": "whose model runs the experts itself",
+        }.get(case)
+        assert len(opted_out) == (reason is not None)
+        assert reason is None or reason in opted_out[0]
         return
+    assert opted_out == []
     assert calls == ["admit", "experts_start", ("op", False)]
     assert ragged_a2a.ragged_a2a_supported(method)
     assert method.supports_internal_mk is True

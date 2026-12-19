@@ -753,6 +753,9 @@ def fused_conv1d_gdn(
             window_size=window_size,
             attention_mode=attention_mode,
             num_sublanes=num_sublanes,
+            # Two-slot verify windows run window_tile (`make_cfg`).
+            window_tile=window_tile or two_slot_ckpts,
+            two_slot_ckpts=two_slot_ckpts,
         )
         logger.info_once(
             "%s dynamic tiling: num_seqs=%d batch=%d window=%d -> T=%d C=%d",

@@ -299,17 +299,30 @@ def is_unquantized_tpu_quant_config(
     return quant_config is None or isinstance(quant_config, VllmUnquantizedConfig)
 
 
-def _offers_ragged_a2a(method) -> bool:
-    """Whether the method offers its layer to the ragged all-to-all exchange
-    (TPU_MOE_RAGGED_A2A, under EP, for a layer without expert biases whose
-    model runs it through the method; the path a2a_unquantized)."""
+def _wants_ragged_a2a(method) -> bool:
+    """Whether TPU_MOE_RAGGED_A2A and the path a2a_unquantized put the
+    method's layer, under EP, on the ragged all-to-all exchange."""
     return (
         ragged_a2a_enabled()
-        and method.allow_ragged_a2a
         and method.moe.moe_parallel_config.use_ep
-        and not method.moe.has_bias
         and decode_switches.get().path("a2a_unquantized")
     )
+
+
+def _ragged_a2a_opt_out(method) -> str | None:
+    """Why the method keeps its layer off the ragged all-to-all exchange
+    (expert biases, or a model that runs the experts itself), or None."""
+    if not method.allow_ragged_a2a:
+        return "whose model runs the experts itself"
+    if method.moe.has_bias:
+        return "with expert biases"
+    return None
+
+
+def _offers_ragged_a2a(method) -> bool:
+    """Whether the method offers its layer to the ragged all-to-all exchange:
+    `_wants_ragged_a2a` and no `_ragged_a2a_opt_out`."""
+    return _wants_ragged_a2a(method) and _ragged_a2a_opt_out(method) is None
 
 
 class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMethod):
@@ -378,6 +391,12 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         ragged_a2a = _offers_ragged_a2a(self)
         if ragged_a2a:
             admit_ragged_a2a(layer, self)
+        elif _wants_ragged_a2a(self):
+            logger.info_once(
+                "TPU_MOE_RAGGED_A2A: unquantized MoE layers %s keep vLLM's "
+                "all-gather and reduce-scatter",
+                _ragged_a2a_opt_out(self),
+            )
 
         w13_weight = layer.w13_weight.data
         w2_weight = layer.w2_weight.data

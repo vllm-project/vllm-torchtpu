@@ -23,6 +23,7 @@ import pytest
 from jax.sharding import Mesh
 from jax.sharding import PartitionSpec as P
 
+from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core import ragged_a2a_moe as ram
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -723,7 +724,8 @@ def test_local_routes_bound_above_threshold_matches_sparse_core(
     num_tokens, max_local_routes, threshold
 ):
     """With all routes over the one-hot threshold but the local bound under it,
-    the local-routes path gives the SparseCore path's output bitwise."""
+    the local-routes path runs and gives the SparseCore path's output
+    bitwise."""
     assert max_local_routes <= threshold < num_tokens * TOPK
     devices = _require_eight_tpu_devices()
     num_experts, local = 64, 8
@@ -749,11 +751,24 @@ def test_local_routes_bound_above_threshold_matches_sparse_core(
         onehot_moe_permute_threshold=threshold,
     )
     args = (x, w1[:local], w2[:local], s1[:local], s2[:local], None, None, weights, ids)
+    local_routes = mock.patch.object(
+        fused_moe_gmm,
+        "onehot_moe_local_routes",
+        wraps=fused_moe_gmm.onehot_moe_local_routes,
+    )
     with jax.default_device(devices[0]):
         want = jax.jit(functools.partial(fused_moe_func, **kw))(*args)
-        got = jax.jit(
-            functools.partial(fused_moe_func, max_local_routes=max_local_routes, **kw)
-        )(*args)
+        # fused_moe_func is jitted: drop its traces so the spy sees this one.
+        fused_moe_func.clear_cache()
+        with local_routes as spy:
+            got = jax.jit(
+                functools.partial(
+                    fused_moe_func, max_local_routes=max_local_routes, **kw
+                )
+            )(*args)
+        fused_moe_func.clear_cache()
+    spy.assert_called_once()
+    assert spy.call_args.kwargs["max_local_routes"] == max_local_routes
     want = np.asarray(want)
     assert np.isfinite(want.astype(np.float32)).all()
     assert np.abs(want.astype(np.float32)).max() > 0

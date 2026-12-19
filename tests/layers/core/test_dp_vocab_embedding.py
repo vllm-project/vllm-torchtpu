@@ -154,11 +154,18 @@ def _results(ragged):
                 ids = _engine_ids(per_engine.astype(np.int32), tp_size)
                 want = _reduce_scatter_lookup(ids, table, mesh, vocab)
                 got = _owned_rows(ids, table, mesh, vocab, ragged, tokens)
-                rows_of_ids = np.asarray(table, np.float32)[per_engine]
+                rows_of_ids = np.asarray(table)[per_engine]
+                if tp_size == 1:
+                    # Bitwise: the owned rows keep row 3's -0.0, which the
+                    # reduce-scatter turns into +0.0.
+                    rows_ok = np.array_equal(_bits(got[:, 0]), _bits(rows_of_ids))
+                else:
+                    rows_ok = np.array_equal(
+                        np.asarray(got[:, 0], np.float32),
+                        np.asarray(rows_of_ids, np.float32),
+                    )
                 case = f"{dp_size}x{tp_size}:{dtype}:{tokens}"
-                results[case] = _matches(got, want, tp_size) and bool(
-                    np.array_equal(np.asarray(got[:, 0], np.float32), rows_of_ids)
-                )
+                results[case] = _matches(got, want, tp_size) and bool(rows_ok)
                 # One token above the bound: the reduce-scatter, bitwise.
                 rs = _owned_rows(ids, table, mesh, vocab, ragged, tokens - 1)
                 results[f"{case}:above_bound"] = bool(

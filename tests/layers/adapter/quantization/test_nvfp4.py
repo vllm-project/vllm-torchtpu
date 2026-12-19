@@ -872,12 +872,14 @@ class TestNvfp4MoEMethod:
             assert torch.equal(out, torch.ones(4, 64))
             mock_pipe.assert_called_once()
 
-    @pytest.mark.parametrize("refusal", [None, "adaptive", "fused_ep"])
+    @pytest.mark.parametrize(
+        "refusal", [None, "adaptive", "fused_ep", "model_runs_experts"]
+    )
     def test_process_weights_ragged_a2a_wiring(self, monkeypatch, refusal):
         """With TPU_MOE_RAGGED_A2A the layer is admitted before its weights
         are replaced and armed after its experts_start buffer exists; a fused
         EP kernel that also claims the layer refuses before any weight is
-        replaced."""
+        replaced; a layer whose model runs the experts itself is left out."""
         from vllm_torchtpu.layers.adapter import ragged_a2a_moe
 
         monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
@@ -909,6 +911,8 @@ class TestNvfp4MoEMethod:
             MagicMock(group_size=group_size),
             MagicMock(has_bias=False, is_act_and_mul=True),
         )
+        if refusal == "model_runs_experts":
+            method.allow_fused_ep = False
         calls = []
 
         def admit(admitted, quant_method):
@@ -945,6 +949,13 @@ class TestNvfp4MoEMethod:
                 "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
             ),
         ):
+            if refusal == "model_runs_experts":
+                method.process_weights_after_loading(layer)
+                assert calls == ["experts_start"]
+                assert layer.w13_weight is not checkpoint_w13
+                assert not ragged_a2a_moe.ragged_a2a_supported(method)
+                assert not method.supports_internal_mk
+                return
             if refusal is not None:
                 match = {
                     "adaptive": "MOE_FUSED_EP_KERNEL_IMPL=adaptive",

@@ -669,6 +669,7 @@ def test_bridge_hands_the_op_rank_operands_and_returns_local_tokens(
     assert out.shape == x.shape and torch.equal(out, x + 1)
     exchange_args, exchange_kwargs = seen["exchange"]
     assert len(exchange_args) == 8
+    assert exchange_kwargs["owner_combine"] is shared
     if not scaled:
         assert exchange_args[3] is None and exchange_args[4] is None
     if shared:
