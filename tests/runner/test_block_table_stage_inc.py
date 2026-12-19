@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for high-concurrency runner optimizations."""
+"""CPU unit tests for incremental block-table staging."""
 
 from __future__ import annotations
 
@@ -24,189 +24,134 @@ import torch
 from vllm_torchtpu import envs
 from vllm_torchtpu.compilation import tpu_compiler
 from vllm_torchtpu.layers.core import attention_metadata as am
+from vllm_torchtpu.runner.vllm_v1.worker import block_table as block_table_mod
 from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
     BlockTable,
     SlotMappingMode,
 )
 
 
-class TestPamIncr:
-    def test_pam_incr_and_stage_inc_aliases_work_together(self, monkeypatch):
-        saved = am._STAGE_INC
-        try:
-            monkeypatch.setenv("VLLM_TPU_PAM_INCR", "0")
-            monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_STAGE_INC", "0")
-            assert am.sync_stage_inc_flag() is False
-            assert am.stage_inc_enabled() is False
+def _enable_stage_inc(monkeypatch: pytest.MonkeyPatch, check_count: int = 0) -> None:
+    monkeypatch.setattr(am, "_STAGE_INC", True)
+    monkeypatch.setattr(am, "_STAGE_INC_CHECK", [check_count])
+    monkeypatch.setattr(am, "PIN_MEMORY", False)
+    monkeypatch.setattr(block_table_mod, "_TRACK_DIRTY_ROWS", True)
 
-            monkeypatch.setenv("VLLM_TPU_PAM_INCR", "1")
-            assert am.sync_stage_inc_flag() is True
-            assert am.stage_inc_enabled() is True
 
-            # Setting both flags activates the unified path without conflict.
-            monkeypatch.setenv("VLLM_TPU_BLOCK_TABLE_STAGE_INC", "1")
-            assert am.sync_stage_inc_flag() is True
-            assert am.stage_inc_enabled() is True
-        finally:
-            am._STAGE_INC = saved
+def _make_bt(max_num_reqs: int = 8, max_num_blocks_per_req: int = 6) -> BlockTable:
+    return BlockTable(
+        block_size=16,
+        max_num_reqs=max_num_reqs,
+        max_num_blocks_per_req=max_num_blocks_per_req,
+        max_num_batched_tokens=64,
+        pin_memory=False,
+        device=torch.device("cpu"),
+        cp_kv_cache_interleave_size=1,
+        slot_mapping_mode=SlotMappingMode.NONE,
+    )
 
-    def test_incremental_pack_is_byte_identical_across_mutations(self, monkeypatch):
-        monkeypatch.setattr(am, "_STAGE_INC", True)
-        monkeypatch.setattr(am, "PIN_MEMORY", False)
 
-        def _make_bt():
-            return BlockTable(
-                block_size=16,
-                max_num_reqs=8,
-                max_num_blocks_per_req=6,
-                max_num_batched_tokens=64,
-                pin_memory=False,
-                device=torch.device("cpu"),
-                cp_kv_cache_interleave_size=1,
-                slot_mapping_mode=SlotMappingMode.NONE,
-            )
+def _make_runner() -> SimpleNamespace:
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        pcp_manager=None,
+        _profiler_rank=0,
+        _unfenced_h2d_sources=[],
+        _free_h2d_sources={},
+        _registered_h2d_sources=set(),
+    )
 
-        bt0, bt1 = _make_bt(), _make_bt()
-        entries = [(0, bt0, 6), (1, bt1, 4)]
 
-        def _make_runner():
-            return SimpleNamespace(
-                device=torch.device("cpu"),
-                pcp_manager=None,
-                _profiler_rank=0,
-                _unfenced_h2d_sources=[],
-                _free_h2d_sources={},
-                _registered_h2d_sources=set(),
-            )
+def _make_ctx(num_reqs: int = 2, start_index: int = 0) -> Any:
+    return SimpleNamespace(
+        position_ids_override=None,
+        start_index=start_index,
+        num_reqs=num_reqs,
+        use_max_model_len=False,
+        mamba_state_indices=None,
+        staged_block_tables={},
+        staged_mamba_indices={},
+    )
 
-        r_incr = _make_runner()
-        r_stock = _make_runner()
 
-        def _drain_fence(runner):
-            for _, cb in runner._unfenced_h2d_sources:
-                cb()
-            runner._unfenced_h2d_sources.clear()
+def _drain_fence(runner: SimpleNamespace) -> None:
+    for _, cb in runner._unfenced_h2d_sources:
+        cb()
+    runner._unfenced_h2d_sources.clear()
 
-        def _assert_equal(num_reqs: int, start_index: int = 0, npad: int = 8):
-            ctx = SimpleNamespace(
-                num_reqs=num_reqs,
-                start_index=start_index,
-                position_ids_override=None,
-            )
-            got = am._pack_and_upload_inc(r_incr, ctx, entries, npad)
-            want = am._pack_and_upload(r_stock, ctx, entries, npad)
-            assert torch.equal(got, want)
-            _drain_fence(r_incr)
-            _drain_fence(r_stock)
 
-        stats0 = dict(am._STAGE_INC_STATS)
-        bt0.add_row([1, 2, 3], 0)
-        bt0.add_row([4, 5], 1)
-        bt1.add_row([10, 11], 0)
-        bt1.add_row([12], 1)
-        # First pack fills buffer 0; draining fence lets step 2 go incremental.
-        _assert_equal(num_reqs=2)
-        assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
+@pytest.mark.parametrize("start_index", [0, 2])
+def test_incremental_pack_is_byte_identical_across_mutations(
+    monkeypatch: pytest.MonkeyPatch, start_index: int
+):
+    _enable_stage_inc(monkeypatch)
+    bt0, bt1 = _make_bt(), _make_bt()
+    entries = [(0, bt0, 6), (1, bt1, 4)]
+    r_incr = _make_runner()
+    r_stock = _make_runner()
 
-        # Single-row append -> incremental pack (no extra full pack).
-        bt0.append_row([9], 1)
-        _assert_equal(num_reqs=2)
-        assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
-        assert am._STAGE_INC_STATS["inc"] == stats0["inc"] + 1
-
-        # Grow num_reqs, swap, move, clear_row, shrink num_reqs: all incremental!
-        bt0.add_row([20, 21], 2)
-        bt1.add_row([30, 31], 2)
-        _assert_equal(num_reqs=3)
-        bt0.swap_row(0, 2)
-        bt1.move_row(1, 0)
-        _assert_equal(num_reqs=3)
-        bt0.clear_row(2)
-        _assert_equal(num_reqs=2)
-        assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
-
-        # Subset walk ([bt0]) propagates dirty marks without breaking [bt0, bt1].
-        bt0.append_row([77], 0)
-        ctx_sub = SimpleNamespace(num_reqs=2, start_index=0, position_ids_override=None)
-        got_sub = am._pack_and_upload_inc(r_incr, ctx_sub, [(0, bt0, 6)], 8)
-        want_sub = am._pack_and_upload(r_stock, ctx_sub, [(0, bt0, 6)], 8)
-        assert torch.equal(got_sub, want_sub)
+    def _assert_equal(num_reqs: int, npad: int = 8):
+        ctx = _make_ctx(num_reqs=num_reqs, start_index=start_index)
+        got = am._pack_and_upload_inc(r_incr, ctx, entries, npad)
+        want = am._pack_and_upload(r_stock, ctx, entries, npad)
+        assert torch.equal(got, want)
         _drain_fence(r_incr)
         _drain_fence(r_stock)
-        _assert_equal(num_reqs=2)
 
-        # clear() forces full repack on next walk.
-        full_before_clear = am._STAGE_INC_STATS["full"]
-        bt0.clear()
-        bt1.clear()
-        _assert_equal(num_reqs=2)
-        assert am._STAGE_INC_STATS["full"] == full_before_clear + 1
+    stats0 = dict(am._STAGE_INC_STATS)
+    # Seed rows both below and above start_index to verify index shifting.
+    for r in range(start_index):
+        bt0.add_row([100 + r], r)
+        bt1.add_row([200 + r], r)
+    bt0.add_row([1, 2, 3], start_index)
+    bt0.add_row([4, 5], start_index + 1)
+    bt1.add_row([10, 11], start_index)
+    bt1.add_row([12], start_index + 1)
+    # First pack fills buffer 0; draining fence lets step 2 go incremental.
+    _assert_equal(num_reqs=2)
+    assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
 
-    def test_pam_incr_updates_upload_reuse_cache_when_extra_args_passed(
-        self, monkeypatch
-    ):
-        monkeypatch.setattr(am, "_STAGE_INC", True)
-        monkeypatch.setattr(am, "PIN_MEMORY", False)
-        bt = BlockTable(
-            block_size=16,
-            max_num_reqs=8,
-            max_num_blocks_per_req=6,
-            max_num_batched_tokens=64,
-            pin_memory=False,
-            device=torch.device("cpu"),
-            cp_kv_cache_interleave_size=1,
-            slot_mapping_mode=SlotMappingMode.NONE,
-        )
-        entries = [(0, bt, 6)]
-        table_geom = [(0, 8, 6)]
-        runner = SimpleNamespace(
-            device=torch.device("cpu"),
-            pcp_manager=None,
-            _profiler_rank=0,
-            _unfenced_h2d_sources=[],
-            _free_h2d_sources={},
-            _registered_h2d_sources=set(),
-        )
-        ctx = SimpleNamespace(num_reqs=2, start_index=0, position_ids_override=None)
+    # Single-row append -> incremental pack (no extra full pack).
+    bt0.append_row([9], start_index + 1)
+    if start_index > 0:
+        bt0.append_row([999], 0)
+    _assert_equal(num_reqs=2)
+    assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
+    assert am._STAGE_INC_STATS["inc"] == stats0["inc"] + 1
 
-        bt.add_row([1, 2], 0)
-        bt.add_row([3, 4], 1)
-        k1 = ("k1",)
-        d1 = am._pack_and_upload_inc(
-            runner, ctx, entries, 8, table_geom, k1, upload_reuse=True
-        )
-        assert runner._block_table_stage_prev[0] == table_geom
-        assert runner._block_table_stage_prev[2] is d1
-        assert runner._block_table_stage_prev[3] == k1
-        for _, cb in runner._unfenced_h2d_sources:
-            cb()
-        runner._unfenced_h2d_sources.clear()
+    # Grow num_reqs, swap, move, clear_row, shrink num_reqs: all incremental.
+    bt0.add_row([20, 21], start_index + 2)
+    bt1.add_row([30, 31], start_index + 2)
+    _assert_equal(num_reqs=3)
+    bt0.swap_row(start_index, start_index + 2)
+    bt1.move_row(start_index + 1, start_index)
+    _assert_equal(num_reqs=3)
+    bt0.clear_row(start_index + 2)
+    _assert_equal(num_reqs=2)
+    assert am._STAGE_INC_STATS["full"] == stats0["full"] + 1
 
-        bt.append_row([5], 0)
-        k2 = ("k2",)
-        d2 = am._pack_and_upload_inc(
-            runner, ctx, entries, 8, table_geom, k2, upload_reuse=True
-        )
-        assert runner._block_table_stage_prev[2] is d2
-        assert runner._block_table_stage_prev[3] == k2
-        want = am._pack_and_upload(
-            SimpleNamespace(
-                device=torch.device("cpu"),
-                pcp_manager=None,
-                _unfenced_h2d_sources=[],
-                _free_h2d_sources={},
-                _registered_h2d_sources=set(),
-            ),
-            ctx,
-            entries,
-            8,
-        )
-        assert torch.equal(d2, want)
+    # Subset walk ([bt0]) propagates dirty marks without breaking [bt0, bt1].
+    bt0.append_row([77], start_index)
+    ctx_sub = _make_ctx(num_reqs=2, start_index=start_index)
+    got_sub = am._pack_and_upload_inc(r_incr, ctx_sub, [(0, bt0, 6)], 8)
+    want_sub = am._pack_and_upload(r_stock, ctx_sub, [(0, bt0, 6)], 8)
+    assert torch.equal(got_sub, want_sub)
+    _drain_fence(r_incr)
+    _drain_fence(r_stock)
+    _assert_equal(num_reqs=2)
+
+    # clear() forces full repack on next walk.
+    full_before_clear = am._STAGE_INC_STATS["full"]
+    bt0.clear()
+    bt1.clear()
+    _assert_equal(num_reqs=2)
+    assert am._STAGE_INC_STATS["full"] == full_before_clear + 1
 
 
-def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
-    monkeypatch.setattr(am, "_STAGE_INC", True)
-    monkeypatch.setattr(am, "_STAGE_INC_CHECK", [5])
+def test_block_table_stage_inc_full_incremental_reuse_and_check(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    _enable_stage_inc(monkeypatch, check_count=5)
     uploads: list[torch.Tensor] = []
 
     def fake_upload(runner, flat: torch.Tensor):
@@ -214,24 +159,13 @@ def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
         uploads.append(copy)
         return copy
 
-    monkeypatch.setattr(am, "_inc_upload", fake_upload)
+    monkeypatch.setattr(am, "stage_h2d_upload", fake_upload)
 
-    bt = BlockTable(
-        block_size=16,
-        max_num_reqs=4,
-        max_num_blocks_per_req=4,
-        max_num_batched_tokens=64,
-        pin_memory=False,
-        device=torch.device("cpu"),
-        cp_kv_cache_interleave_size=1,
-    )
+    bt = _make_bt(max_num_reqs=4, max_num_blocks_per_req=4)
     bt.add_row([1, 2], 0)
     bt.add_row([3], 1)
 
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        pcp_manager=None,
-    )
+    runner = _make_runner()
     ctx = SimpleNamespace(
         position_ids_override=None,
         start_index=0,
@@ -239,43 +173,27 @@ def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
     )
     entries = [(0, bt, 4)]
 
-    # 1. First pack: full pack + upload; seeds _block_table_stage_prev on reuse.
-    out1 = am._pack_and_upload_inc(
-        runner, ctx, entries, num_reqs_padded=4, stage_key="k1", upload_reuse=True
-    )
+    # 1. First pack: full pack + upload.
+    out1 = am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
     assert len(uploads) == 1
     assert out1[:8].tolist() == [1, 2, 0, 0, 3, 0, 0, 0]
-    assert runner._block_table_stage_prev[2] is out1
-    assert runner._block_table_stage_prev[3] == "k1"
 
     # 2. No mutations: incremental pack reuses previous device tensor with 0 uploads.
-    out2 = am._pack_and_upload_inc(
-        runner, ctx, entries, num_reqs_padded=4, stage_key="k2", upload_reuse=True
-    )
+    out2 = am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
     assert len(uploads) == 1
     assert out2 is out1
-    assert runner._block_table_stage_prev[3] == "k2"
 
-    # 3. Mutate row 1 via append_row: incremental pack updates only dirty row
-    #    and refreshes _block_table_stage_prev with None host snapshot.
+    # 3. Mutate row 1 via append_row: incremental pack updates only dirty row.
     bt.append_row([4, 5], 1)
-    out3 = am._pack_and_upload_inc(
-        runner, ctx, entries, num_reqs_padded=4, stage_key="k3", upload_reuse=True
-    )
+    out3 = am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
     assert len(uploads) == 2
     assert out3[:8].tolist() == [1, 2, 0, 0, 3, 4, 5, 0]
-    assert runner._block_table_stage_prev[1] is None
-    assert runner._block_table_stage_prev[2] is out3
-    assert runner._block_table_stage_prev[3] == "k3"
 
     # 4. clear() forces full pack fallback.
     bt.clear()
-    out4 = am._pack_and_upload_inc(
-        runner, ctx, entries, num_reqs_padded=4, stage_key="k4", upload_reuse=True
-    )
+    out4 = am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
     assert len(uploads) == 3
     assert out4[:8].tolist() == [0] * 8
-    assert runner._block_table_stage_prev[3] == "k4"
 
     # 5. Bypassing BlockTable methods triggers _STAGE_INC_CHECK failure.
     bt.get_cpu_tensor()[0, 0] = 99
@@ -283,22 +201,102 @@ def test_block_table_stage_inc_full_incremental_reuse_and_check(monkeypatch):
         am._pack_and_upload_inc(runner, ctx, entries, num_reqs_padded=4)
 
 
-def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(monkeypatch):
+def test_block_table_stage_inc_reuses_older_warm_buffer_and_subset_in_flight(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When `last` (buffer B) stays in flight and older warm buffer A is free,
+    buffer A must receive all dirty rows accumulated across intervening steps."""
+    _enable_stage_inc(monkeypatch, check_count=10)
+    bt0, bt1 = (
+        _make_bt(max_num_reqs=4, max_num_blocks_per_req=4),
+        _make_bt(max_num_reqs=4, max_num_blocks_per_req=4),
+    )
+    bt0.add_row([1, 2], 0)
+    bt0.add_row([3], 1)
+    bt1.add_row([10], 0)
+    bt1.add_row([20], 1)
+    entries = [(0, bt0, 4), (1, bt1, 4)]
+
+    r_incr = _make_runner()
+    r_stock = _make_runner()
+    ctx = _make_ctx(num_reqs=2, start_index=0)
+
+    # Step 1: full pack into buffer A (stays in flight).
+    out1 = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(out1, am._pack_and_upload(r_stock, ctx, entries, 4))
+    _drain_fence(r_stock)
+    buf_a, release_a = r_incr._unfenced_h2d_sources[0]
+
+    # Step 2: mutate row 0 while buffer A is in flight -> allocates buffer B (last).
+    bt0.append_row([9], 0)
+    out2 = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(out2, am._pack_and_upload(r_stock, ctx, entries, 4))
+    _drain_fence(r_stock)
+    buf_b, release_b = r_incr._unfenced_h2d_sources[1]
+    assert buf_b.data_ptr() != buf_a.data_ptr()
+
+    # Step 3: release only buffer A (buffer B remains in flight), mutate row 1.
+    # Buffer A must be picked and updated with both step 2's and step 3's dirty rows.
+    release_a()
+    r_incr._unfenced_h2d_sources.pop(0)
+    full_before = am._STAGE_INC_STATS["full"]
+    bt1.append_row([21], 1)
+    out3 = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(out3, am._pack_and_upload(r_stock, ctx, entries, 4))
+    _drain_fence(r_stock)
+    buf_reused_a, release_a2 = r_incr._unfenced_h2d_sources[-1]
+    assert buf_reused_a.data_ptr() == buf_a.data_ptr()
+    assert am._STAGE_INC_STATS["full"] == full_before
+
+    # Step 4: subset walk on [bt0] while buffer A is in flight, then full walk
+    # after releasing buffer B -> buffer B must still see bt0's mutation.
+    bt0.append_row([88], 1)
+    out_sub = am._pack_and_upload_inc(r_incr, ctx, [(0, bt0, 4)], num_reqs_padded=4)
+    assert torch.equal(out_sub, am._pack_and_upload(r_stock, ctx, [(0, bt0, 4)], 4))
+    _drain_fence(r_stock)
+
+    release_b()
+    out4 = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(out4, am._pack_and_upload(r_stock, ctx, entries, 4))
+    _drain_fence(r_stock)
+    release_a2()
+
+
+def test_block_table_stage_inc_pool_exhausted_falls_back(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """When all _INC_MAX_BUFS pool buffers are in flight, falls back to full pack."""
+    _enable_stage_inc(monkeypatch)
+    bt = _make_bt(max_num_reqs=4, max_num_blocks_per_req=8)
+    entries = [(0, bt, 8)]
+    r_incr = _make_runner()
+    r_stock = _make_runner()
+    ctx = _make_ctx(num_reqs=2, start_index=0)
+
+    # Occupy all _INC_MAX_BUFS pool buffers without draining the fence.
+    for step in range(am._INC_MAX_BUFS):
+        bt.append_row([step + 1], 0)
+        got = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+        want = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+        assert torch.equal(got, want)
+        _drain_fence(r_stock)
+
+    pool_full_before = am._STAGE_INC_STATS["pool_full"]
+    bt.append_row([99], 1)
+    got_fb = am._pack_and_upload_inc(r_incr, ctx, entries, num_reqs_padded=4)
+    want_fb = am._pack_and_upload(r_stock, ctx, entries, num_reqs_padded=4)
+    assert torch.equal(got_fb, want_fb)
+    assert am._STAGE_INC_STATS["pool_full"] == pool_full_before + 1
+
+
+def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(
+    monkeypatch: pytest.MonkeyPatch,
+):
     """stage_block_table_uploads routes to _pack_and_upload_inc under _STAGE_INC
     and keeps per-walk H2D host sources distinct from the persistent CPU mirror."""
-    monkeypatch.setattr(am, "_STAGE_INC", True)
-    monkeypatch.setattr(am, "_STAGE_INC_CHECK", [5])
-    monkeypatch.setattr(am, "PIN_MEMORY", False)
+    _enable_stage_inc(monkeypatch, check_count=5)
 
-    bt = BlockTable(
-        block_size=16,
-        max_num_reqs=4,
-        max_num_blocks_per_req=4,
-        max_num_batched_tokens=64,
-        pin_memory=False,
-        device=torch.device("cpu"),
-        cp_kv_cache_interleave_size=1,
-    )
+    bt = _make_bt(max_num_reqs=4, max_num_blocks_per_req=4)
     bt.add_row([10, 11], 0)
     bt.add_row([20], 1)
 
@@ -307,16 +305,10 @@ def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(monkeypatch):
         is_mamba_group=False,
         _block_table_geometry=lambda _ctx: (bt, 4),
     )
-    runner = SimpleNamespace(
-        device=torch.device("cpu"),
-        pcp_manager=None,
-        _unified_kv_layout=False,
-        attn_groups=[[SimpleNamespace(metadata_builders=[builder])]],
-        input_batch=object(),
-        _unfenced_h2d_sources=[],
-        _registered_h2d_sources=set(),
-        _free_h2d_sources={},
-    )
+    runner = _make_runner()
+    runner._unified_kv_layout = False
+    runner.attn_groups = [[SimpleNamespace(metadata_builders=[builder])]]
+    runner.input_batch = object()
 
     stats_before = dict(am._STAGE_INC_STATS)
 
@@ -373,15 +365,15 @@ def test_block_table_stage_inc_stage_uploads_and_fenced_h2d(monkeypatch):
     assert am._STAGE_INC_STATS["inc"] == stats_before["inc"] + 2
 
 
-def test_stage_inc_flags_default_off_and_compile_ignored(monkeypatch):
+def test_stage_inc_flags_default_off_and_compile_ignored(
+    monkeypatch: pytest.MonkeyPatch,
+):
     for name in (
         "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
         "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
-        "VLLM_TPU_PAM_INCR",
     ):
         monkeypatch.delenv(name, raising=False)
         assert name in envs.environment_variables
         assert name in tpu_compiler._TPU_COMPILE_ENV_IGNORED
     assert envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC is False
     assert envs.VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK == 0
-    assert envs.VLLM_TPU_PAM_INCR is False

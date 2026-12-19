@@ -246,7 +246,6 @@ _TPU_COMPILE_ENV_IGNORED = {
     # Host-only incremental block-table staging knobs.
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC",
     "VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK",
-    "VLLM_TPU_PAM_INCR",
     # Startup and host-side knobs: ports, two raiden startup checks, the
     # raiden offload storage tier, offload retry and drain limits, a
     # weight-load sync cadence, a debug log switch, and the local-rank

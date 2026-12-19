@@ -215,7 +215,6 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
-    VLLM_TPU_PAM_INCR: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC: bool = False
     VLLM_TPU_BLOCK_TABLE_STAGE_INC_CHECK: int = 0
 
@@ -1397,9 +1396,6 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
-    # Compatibility alias for VLLM_TPU_BLOCK_TABLE_STAGE_INC (unified
-    # row-incremental block-table staging in attention_metadata.py).
-    "VLLM_TPU_PAM_INCR": env_bool("VLLM_TPU_PAM_INCR", default=False),
     # Incremental block-table staging (layers/core/attention_metadata.py):
     # track dirty rows per BlockTable and pack only mutated rows when geometry
     # is unchanged.
