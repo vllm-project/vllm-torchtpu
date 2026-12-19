@@ -11,19 +11,26 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""fp32-accurate MoE gate for fp32 router weights on TPU.
+"""fp32-accurate MoE gates on TPU.
 
 Upstream ``GateLinear`` has no TPU tier for an fp32 router weight and falls
 back to ``F.linear``, which TorchTPU runs as one bf16 pass, so the router
 effectively uses ``bf16(W)`` and flips some top-k picks. ``TpuGateLinear``
 adds upstream's ROCm bf16x3 design: the weight is split once after loading
 into three bf16 terms that sum back to it exactly.
+
+A bf16 router weight with fp32 logits falls back the same way, to a bf16
+``F.linear`` whose bf16 output is then cast to fp32. With
+``--additional-config '{"tpu_moe_router_fp32_accum": true}'``,
+``TpuGateLinear`` runs it with fp32 operands instead, which accumulates in
+fp32 as upstream's cuBLAS tier does on CUDA.
 """
 
 from typing import cast
 
 import torch
 from torch.nn import Parameter
+from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.fused_moe.router.bf16x3_router_gemm_rocm import (
     split_bf16x3,
 )
@@ -31,6 +38,7 @@ from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
 from vllm.model_executor.layers.linear import UnquantizedLinearMethod
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.moe_reference_parity import get_moe_reference_parity
 from vllm_torchtpu.utils import synchronize_tensors
 
 logger = init_logger(__name__)
@@ -57,6 +65,18 @@ def _bf16x3_router_logits(x: torch.Tensor, weight_split: torch.Tensor) -> torch.
     )
     hi, mid, lo = stacked_logits.split(weight_split.shape[1], dim=-1)
     return hi + mid + lo
+
+
+def _fp32_accumulated_router_logits(
+    x: torch.Tensor, weight: torch.Tensor
+) -> torch.Tensor:
+    """fp32 ``x @ W.T`` from bf16 ``x`` and ``W``.
+
+    bf16 x bf16 products are exact in fp32, so fp32 operands change only the
+    accumulation: one bf16 pass with fp32 output, as the bf16x3 tier's.
+    """
+    assert x.dtype == weight.dtype == torch.bfloat16
+    return torch.nn.functional.linear(x.float(), weight.float())
 
 
 class _TpuGateLinearMethod(UnquantizedLinearMethod):
@@ -98,24 +118,47 @@ class _TpuGateLinearMethod(UnquantizedLinearMethod):
 
 @GateLinear.register_oot
 class TpuGateLinear(GateLinear):
-    """``GateLinear`` with a bf16x3 tier for fp32 router weights.
+    """``GateLinear`` with fp32-accurate tiers for fp32 router logits.
 
-    The weight stays fp32 ``[E, H]``; the split is a non-persistent
-    ``[3, E, H]`` bf16 buffer.
+    An fp32 weight stays fp32 ``[E, H]``; its split is a non-persistent
+    ``[3, E, H]`` bf16 buffer. A bf16 weight needs no split.
     """
 
     allow_tpu_bf16x3_router_gemm: bool
     _bf16x3_weight: torch.Tensor | None
+    _tpu_fp32_accumulated_router_gemm_capable: bool
+    _warn_fp32_accum_non_plain_method: bool
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.allow_tpu_bf16x3_router_gemm = False
         # Exactly the plain method: a TPU or quantized one may change the
         # weight's layout or dtype. Unlike upstream's tiers, VLLM_BATCH_INVARIANT
-        # does not turn this one off: it never picks a kernel by token count.
+        # turns neither TPU tier off: neither picks a kernel by token count.
+        plain_method = type(self.quant_method) is UnquantizedLinearMethod
+        # out_dtype may still be None here (set_out_dtype), so forward checks it
+        # and non-plain-method warnings defer until out_dtype is float32.
+        self._tpu_fp32_accumulated_router_gemm_capable = False
+        self._warn_fp32_accum_non_plain_method = False
+        parity = get_moe_reference_parity(get_current_vllm_config_or_none())
+        if (
+            parity.router_fp32_accum
+            and self.bias is None
+            and self.weight.dtype == torch.bfloat16
+        ):
+            # Full-environment pyrefly types upstream's `bias` as never None
+            # (LinearBase registers a None bias), so it narrows this branch to
+            # Never.
+            if plain_method:
+                # pyrefly: ignore[bad-assignment]
+                self._tpu_fp32_accumulated_router_gemm_capable = True
+            else:
+                # pyrefly: ignore[bad-assignment]
+                self._warn_fp32_accum_non_plain_method = True
+                self._maybe_warn_fp32_accum_non_plain_method()
         if self.bias is not None or self.weight.dtype != torch.float32:
             return
-        if type(self.quant_method) is UnquantizedLinearMethod:
+        if plain_method:
             # Safe: UnquantizedLinearMethod holds no per-layer state.
             # pyrefly: ignore[bad-assignment]
             self.quant_method = _TpuGateLinearMethod()
@@ -126,6 +169,18 @@ class TpuGateLinear(GateLinear):
                 type(self.quant_method).__name__,
             )
 
+    def _maybe_warn_fp32_accum_non_plain_method(self) -> None:
+        if self._warn_fp32_accum_non_plain_method and self.out_dtype == torch.float32:
+            logger.warning_once(
+                "TPU fp32-accumulated router GEMM is off for bf16 router "
+                "gates using %s; they keep upstream GateLinear's precision.",
+                type(self.quant_method).__name__,
+            )
+
+    def set_out_dtype(self, out_dtype: torch.dtype) -> None:
+        super().set_out_dtype(out_dtype)
+        self._maybe_warn_fp32_accum_non_plain_method()
+
     def forward(
         self, x: torch.Tensor
     ) -> torch.Tensor | tuple[torch.Tensor, Parameter | None]:
@@ -134,4 +189,11 @@ class TpuGateLinear(GateLinear):
         if self.allow_tpu_bf16x3_router_gemm and x.dtype == torch.bfloat16:
             weight_split = cast(torch.Tensor, self._bf16x3_weight)
             return self._return(_bf16x3_router_logits(x, weight_split))
+        if (
+            self._tpu_fp32_accumulated_router_gemm_capable
+            and self.out_dtype == torch.float32
+            and x.dtype == torch.bfloat16
+        ):
+            weight = cast(torch.Tensor, self.weight)
+            return self._return(_fp32_accumulated_router_logits(x, weight))
         return super().forward(x)
