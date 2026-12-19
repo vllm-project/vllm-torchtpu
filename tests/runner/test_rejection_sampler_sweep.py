@@ -202,10 +202,11 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
         for _ in variants
     ]
     assert runner.rejection_sampler.draft_probs == expected_q
-    # Only a probabilistic drafter's q gather is warmed, at each shape.
+    # Only a probabilistic drafter's q gather is warmed, once per verify
+    # length.
     if runner.drafter is not None:
         assert runner.drafter.warmed_q_lengths == (
-            [n for n, _ in PAIRS] if probabilistic else []
+            list(dict.fromkeys(n for n, _ in PAIRS)) if probabilistic else []
         )
 
 

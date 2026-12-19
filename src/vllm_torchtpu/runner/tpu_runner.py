@@ -8841,8 +8841,11 @@ class TPUModelRunner(GPUModelRunner):
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
             token_inputs: tuple[torch.Tensor, ...] = ()
+            warm_q: torch.Tensor | None = None
+            drafter = sampling_drafter(self.drafter)
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
+                    warm_q = None
                     token_inputs = (
                         torch.zeros(
                             (num_tokens, self.vocab_size),
@@ -8907,13 +8910,13 @@ class TPUModelRunner(GPUModelRunner):
                 # _precompile_sample_from_logits, and each again with q
                 # (draft_probs) when the drafter samples its drafts. The
                 # drafter gathers q as a verify chunk does, which compiles
-                # that gather at this length too.
+                # that gather at this length too. q depends only on the
+                # length, so it is gathered once per length.
                 warm_draft_probs: list[torch.Tensor | None] = [None]
-                drafter = sampling_drafter(self.drafter)
                 if drafter is not None:
-                    warm_draft_probs.append(
-                        drafter.warmup_draft_probs(segment_ids, group_indices)
-                    )
+                    if warm_q is None:
+                        warm_q = drafter.warmup_draft_probs(segment_ids, group_indices)
+                    warm_draft_probs.append(warm_q)
                 passes = itertools.product(
                     warm_draft_probs,
                     random_sampler_variants(self._topk_candidate_blocks()),

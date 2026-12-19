@@ -705,10 +705,17 @@ def _sv_runner(hooks=None, *, no_top_k=True):
 
 def _sv_sampling_drafter(runner, q):
     """Make `runner`'s drafter sample its drafts, from the distributions q
-    [num_tokens, vocab], which its verify then takes as draft_probs."""
+    [num_tokens, vocab], which its verify then takes as draft_probs. Each q
+    gather's arguments are recorded in `drafter.gathers`."""
     drafter = object.__new__(DSparkProposer)
     drafter.probabilistic = True
-    drafter.gather_draft_probs = lambda *_args: q
+    drafter.gathers = []
+
+    def gather_draft_probs(*args):
+        drafter.gathers.append(args)
+        return q
+
+    drafter.gather_draft_probs = gather_draft_probs
     runner.drafter = drafter
     runner.input_batch.req_ids = ["r0", "r1"]
     return runner
@@ -818,6 +825,13 @@ def test_verify_inputs_carry_q_from_a_sampling_drafter():
         got = _sv_verify(runner, logits, seed=seed)
         assert len(hooks.inputs) == 1 and hooks.inputs[0].draft_probs is q
         assert torch.equal(got, want), seed
+        # q is gathered once, for the chunk's requests and drafts.
+        md = _sv_md()
+        ((req_ids, draft_lengths, segment_ids, group_indices),) = runner.drafter.gathers
+        assert req_ids == ["r0", "r1"]
+        assert list(draft_lengths) == list(md.draft_lengths_cpu)
+        assert torch.equal(segment_ids, md.segment_ids)
+        assert torch.equal(group_indices, md.group_indices)
         one_hot = _sv_verify(_sv_runner(), logits, seed=seed)
         changed += not torch.equal(want, one_hot)
     # Else a verify that dropped q on both sides would pass the loop.
