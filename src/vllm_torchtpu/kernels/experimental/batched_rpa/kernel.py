@@ -83,6 +83,23 @@ def strided_load_bkv(
     )
 
 
+def load_page_major_head(
+    kv_in_vref: jax.Ref,
+    b_idx: int,
+    head: int,
+    *,
+    cfgs: configs.RpaConfigs,
+) -> jax.Array:
+    """One K or V head of a page-major window as (head_dim words, bkv_sz) u32:
+    the block's pages side by side, as the token-major window holds them."""
+    pages = []
+    for page in range(cfgs.bkv_p):
+        page_ref = kv_in_vref.at[b_idx, page, head].bitcast(jnp.uint32)
+        page_ref = page_ref.reshape(-1, cfgs.serve.page_size)
+        pages.append(utils.strided_load(page_ref, 0, page_ref.shape[0], 1))
+    return jnp.concatenate(pages, axis=1)
+
+
 def calculate_and_store_out(
     step_idx: jax.Array,
     schedule_ref: schedule.RpaSchedule,
@@ -662,16 +679,24 @@ def _load_and_compute(
             ks = []
             vs = []
             for kv_head in range(cfgs.model.num_kv_heads):
-                k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
-                v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
+                if cfgs.page_runs:
+                    k_head_u32 = load_page_major_head(
+                        kv_in_vref, b_idx, kv_head * 2, cfgs=cfgs
+                    )
+                    v_head_u32 = load_page_major_head(
+                        kv_in_vref, b_idx, kv_head * 2 + 1, cfgs=cfgs
+                    )
+                else:
+                    k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
+                    v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
 
-                target_shape = (-1, cfgs.kv_vmem_lanes)
-                k_head_ref = k_slice.reshape(target_shape)
-                v_head_ref = v_slice.reshape(target_shape)
+                    target_shape = (-1, cfgs.kv_vmem_lanes)
+                    k_head_ref = k_slice.reshape(target_shape)
+                    v_head_ref = v_slice.reshape(target_shape)
 
-                # Load as uint32 to avoid dtype conversion during strided load
-                k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
+                    # Load as uint32 to avoid dtype conversion during strided load
+                    k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
+                    v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
                 if valid is not None:
                     # HND packs channels of one token together. Mask the words
                     # before unpacking, including any co-located V scale channels.
@@ -850,6 +875,7 @@ def create_allocs(
 ) -> tuple[
     bref_override.BatchingQRef,
     bref_override.KVBufferedRefSeqAlongLane
+    | bref_override.KVBufferedRefPageRuns
     | bref_override.KVBufferedRefHeadAlongSublane,
     bref_override.BatchingORef,
     bref_override.BatchingLSERef | None,
@@ -877,7 +903,9 @@ def create_allocs(
         pipeline_mode=pl.Buffered(buffer_count=out_slots, use_lookahead=False),
     )
 
-    if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+    if cfgs.page_runs:
+        kv_cache_alloc_cls = bref_override.KVBufferedRefPageRuns
+    elif cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
         kv_cache_alloc_cls = bref_override.KVBufferedRefSeqAlongLane
     else:
         kv_cache_alloc_cls = bref_override.KVBufferedRefHeadAlongSublane
@@ -927,6 +955,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     serve = cfgs.serve
     name = f"RPA{cfgs.mode.symbol}-{serve.kv_layout.symbol}-p{serve.page_size}"
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
+    if cfgs.page_runs:
+        name += f"-r{serve.kv_run_pages}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
     if not cfgs.model.causal:
@@ -1112,6 +1142,8 @@ def rpa_kernel(
                     src_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
                     dst_ref=(kv_cache_hbm_ref, new_kv_hbm_ref, schedule_ref),
                 )
+                if isinstance(kv_bound, bref_override.KVBufferedRefPageRuns):
+                    kv_bound = kv_bound.with_kv_cache_lens(kv_cache_lens_ref)
                 q_bound = q_alloc.bind(src_ref=(q_hbm_ref, schedule_ref))
                 o_bound = o_alloc.bind(dst_ref=(o_hbm_ref, schedule_ref))
                 lse_bound = (

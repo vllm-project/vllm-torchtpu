@@ -24,6 +24,38 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.kernels.experimental.batched_rpa import configs
 
 
+def _mod_const(x, divisor: int, bound: int):
+    """`x % divisor` for a traced 0 <= x < bound: multiply and shift, else `lax.rem`."""
+    if divisor & (divisor - 1) == 0:
+        return x & (divisor - 1)
+    for shift in range(1, 31):
+        mult = -(-(1 << shift) // divisor)
+        err = mult * divisor - (1 << shift)
+        # floor(x * mult / 2**shift) == x // divisor while x * err < 2**shift.
+        if (bound - 1) * mult < 1 << 31 and (bound - 1) * err < 1 << shift:
+            return x - ((x * mult) >> shift) * divisor
+    return jax.lax.rem(x, divisor)
+
+
+def _block_page_runs(rel_page, num_valid, cfgs):
+    """(first page, pages) of each run in a block's first `num_valid` cache pages.
+
+    `rel_page` is the block's first page within its sequence. Runs end where a
+    run of `kv_run_pages` pages ends; a block crossing fewer run boundaries
+    gets empty trailing runs.
+    """
+    run_pages = cfgs.serve.kv_run_pages
+    num_pages = cfgs.bkv_p_cache
+    first = run_pages - _mod_const(rel_page, run_pages, cfgs.serve.pages_per_seq)
+    runs = []
+    start = 0
+    for j in range(pl.cdiv(num_pages - 1, run_pages) + 1):
+        size = jnp.minimum(first if j == 0 else run_pages, num_valid - start)
+        runs.append((start, size))
+        start = start + size
+    return runs
+
+
 class _BaseBufferedRef(pltpu.BufferedRef):
     def __post_init__(self):
         # pallas doesn't allow you to set buffer_count > 2 for output refs, so
@@ -337,6 +369,181 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
             flat_src.at[pl.ds(0, wait_lanes), :],
             sem,
         ).wait()
+
+
+@jax.tree_util.register_dataclass
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class KVBufferedRefPageRuns(KVBufferedRefSeqAlongLane):
+    """SEQ_ALONG_LANE decode KV in a page-major window ([b, page] holds one HBM
+    page), so each contiguous run of a block's cache pages lands with one DMA.
+
+    The pages land where the token-major window holds the same tokens, and
+    the same bytes move per step, so the step waits are unchanged.
+    """
+
+    # Cached tokens per sequence, which bound each block's valid cache pages.
+    kv_cache_lens_ref: Any = dataclasses.field(default=None, metadata=dict(static=True))
+
+    def with_kv_cache_lens(self, kv_cache_lens_ref: jax.Ref):
+        return dataclasses.replace(self, kv_cache_lens_ref=kv_cache_lens_ref)
+
+    def copy_in(
+        self,
+        step: int | jax.Array,
+        slot: int | jax.Array,
+        total_steps: int | jax.Array,
+    ):
+        # src_ref: (kv_cache_hbm, new_kv_hbm, schedule_ref)
+        is_no_op, block_idx = _step_guard(step, total_steps)
+        kv_cache_hbm, new_kv_hbm, schedule_ref = self.src_ref
+        assert self.sem_recvs is not None
+        assert self.window_ref is not None
+        copy_runs = functools.partial(
+            self._copy_runs,
+            kv_cache_hbm,
+            new_kv_hbm,
+            schedule_ref,
+            cast(jax.Ref, self.window_ref.at[slot]),
+            self.sem_recvs.at[slot],
+            is_no_op,
+            block_idx,
+        )
+        if not self.cfgs.serve.static_full_block_copies:
+            copy_runs(full_blocks=False)
+            return
+        last = self.cfgs.bkv_p_cache - 1
+        full = jnp.logical_not(is_no_op)
+        for b in range(self.cfgs.batch_size):
+            last_page_sz = schedule_ref.dma_kv_cache[block_idx, b, last, 2]
+            no_new = schedule_ref.dma_kv_new[block_idx, b, 0].fetch_val == 0
+            full &= (last_page_sz == self.cfgs.serve.page_size) & no_new
+        jax.lax.cond(
+            full,
+            functools.partial(copy_runs, full_blocks=True),
+            functools.partial(copy_runs, full_blocks=False),
+        )
+
+    def _copy_runs(
+        self,
+        kv_cache_hbm: jax.Ref,
+        new_kv_hbm: jax.Ref,
+        schedule_ref: Any,
+        vmem_dst: jax.Ref,
+        sem: jax.Ref,
+        is_no_op: jax.Array,
+        block_idx: jax.Array,
+        *,
+        full_blocks: bool,
+    ):
+        cfgs = self.cfgs
+        page_size = cfgs.serve.page_size
+        num_pages = cfgs.bkv_p_cache
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        # The schedule copies a page's cached tokens rounded up to a lane tile:
+        # the whole page, except the block's last valid page when pages are
+        # wider than a tile. That page then gets its own copy of that size.
+        split_last = page_size > num_lanes and not full_blocks
+        for b in range(cfgs.batch_size):
+            k_idx = schedule_ref.k_idx[block_idx, b]
+            if full_blocks:
+                num_valid = num_pages
+            else:
+                # The schedule's valid cache pages: those holding cached tokens.
+                s_idx = schedule_ref.s_idx[block_idx, b]
+                cache_len = self.kv_cache_lens_ref[jnp.maximum(s_idx, 0)]
+                left = jnp.maximum(cache_len - k_idx * cfgs.bkv_sz, 0)
+                num_valid = jnp.minimum(
+                    (left + page_size - 1) >> cfgs.serve.page_size_log2, num_pages
+                )
+                live = (s_idx >= 0) & jnp.logical_not(is_no_op)
+                num_valid = jnp.where(live, num_valid, 0)
+            last = jnp.maximum(num_valid - 1, 0)
+            num_whole = jnp.maximum(num_valid - 1, 0) if split_last else num_valid
+            for start, size in _block_page_runs(k_idx * num_pages, num_whole, cfgs):
+                # An empty run looks up a valid page: its copy moves nothing.
+                hbm_p_idx = schedule_ref.dma_kv_cache[
+                    block_idx, b, jnp.minimum(start, last), 0
+                ]
+                # kv_cache_hbm: (num_pages, num_kv_heads * 2,
+                #     kv_head_dim // packing, packing, page_size)
+                # vmem_dst: (batch_size, kv_vmem_pages, num_kv_heads * 2,
+                #     kv_head_dim // packing, packing, page_size)
+                pltpu.make_async_copy(
+                    kv_cache_hbm.at[pl.ds(hbm_p_idx, size)],
+                    vmem_dst.at[b, pl.ds(start, size)],
+                    sem,
+                ).start()
+            if full_blocks:
+                continue
+            if split_last:
+                hbm_p_idx, _, sz = schedule_ref.get_dma_kv_cache(block_idx, b, last)
+                sz = pl.multiple_of(jnp.where(num_valid > 0, sz, 0), num_lanes)
+                pltpu.make_async_copy(
+                    kv_cache_hbm.at[hbm_p_idx, :, :, :, pl.ds(0, sz)],
+                    vmem_dst.at[b, last, :, :, :, pl.ds(0, sz)],
+                    sem,
+                ).start()
+
+            # Entry 0 carries the one fetch of all new tokens. It spans at most
+            # two lane tiles, so it ends in its first page or the next one.
+            dma_entry = schedule_ref.dma_kv_new[block_idx, b, 0]
+            src_new_off = dma_entry.fetch_hbm[...]
+            dst_vmem_off = dma_entry.fetch_vmem[...]
+            sz = jnp.where(is_no_op, 0, dma_entry.fetch_val)
+            dst_page = dst_vmem_off >> cfgs.serve.page_size_log2
+            dst_off = dst_vmem_off & cfgs.serve.page_size_mask
+            first_sz = jnp.minimum(sz, page_size - dst_off)
+            next_page = jnp.minimum(dst_page + 1, cfgs.kv_vmem_pages - 1)
+            pieces = (
+                (src_new_off, dst_page, pl.multiple_of(dst_off, num_lanes), first_sz),
+                (src_new_off + first_sz, next_page, 0, sz - first_sz),
+            )
+            for src_off, page, off, piece_sz in pieces:
+                src_off = pl.multiple_of(src_off, num_lanes)
+                piece_sz = pl.multiple_of(piece_sz, num_lanes)
+                # new_kv_hbm: (num_kv_heads * 2, kv_head_dim // packing, packing,
+                #     total_new_tokens)
+                pltpu.make_async_copy(
+                    new_kv_hbm.at[:, :, :, pl.ds(src_off, piece_sz)],
+                    vmem_dst.at[b, page, :, :, :, pl.ds(off, piece_sz)],
+                    sem,
+                ).start()
+
+    def copy_out(
+        self,
+        step: int | jax.Array,
+        slot: int | jax.Array,
+        total_steps: int | jax.Array,
+    ):
+        is_no_op, block_idx = _step_guard(step, total_steps)
+        kv_out_ref, _, schedule_ref = self.dst_ref
+        assert self.sem_sends is not None
+        assert self.window_ref is not None
+        sem = self.sem_sends.at[slot]
+        vmem_src = cast(jax.Ref, self.window_ref.at[slot])
+        num_lanes = pltpu.get_tpu_info().num_lanes
+        page_size_log2 = self.cfgs.serve.page_size_log2
+        page_size_mask = self.cfgs.serve.page_size_mask
+        for b in range(self.cfgs.batch_size):
+            do_writeback = schedule_ref.do_writeback[block_idx, b] == 1
+            for i in range(self.cfgs.bkv_p_new):
+                dma_entry = schedule_ref.dma_kv_new[block_idx, b, i]
+                encoded_dst_hbm_off = dma_entry.wb_hbm[...]
+                hbm_p_idx = encoded_dst_hbm_off >> page_size_log2
+                dst_off = pl.multiple_of(
+                    encoded_dst_hbm_off & page_size_mask, num_lanes
+                )
+                # A writeback stays inside one page, in HBM and in the window.
+                src_vmem_off = dma_entry.wb_vmem[...]
+                src_page = src_vmem_off >> page_size_log2
+                src_off = pl.multiple_of(src_vmem_off & page_size_mask, num_lanes)
+                skip = jnp.logical_or(is_no_op, jnp.logical_not(do_writeback))
+                sz = pl.multiple_of(jnp.where(skip, 0, dma_entry.wb_val), num_lanes)
+                pltpu.make_async_copy(
+                    vmem_src.at[b, src_page, :, :, :, pl.ds(src_off, sz)],
+                    kv_out_ref.at[hbm_p_idx, :, :, :, pl.ds(dst_off, sz)],
+                    sem,
+                ).start()
 
 
 @jax.tree_util.register_dataclass
