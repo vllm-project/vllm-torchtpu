@@ -403,6 +403,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
     TPU_SAMPLER_TOPP_SEARCH_PROBES: int = 0
+    TPU_SAMPLER_TOPP_ROW_CHUNK: int = 0
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -2987,6 +2988,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SAMPLER_TOPP_SEARCH_PROBES": lambda: int(
         env_with_choices("TPU_SAMPLER_TOPP_SEARCH_PROBES", "0", ["0", "1", "3"])()
     ),
+    # Top-p's threshold search on blocks of this many rows, one block after
+    # another, each from its own softmax (`top_k_top_p._topp_threshold`), in
+    # every f32 top-p call whose row count is above it and divisible by it
+    # (others search all rows at once): a block's probabilities stay in VMEM
+    # through the search, where at 64 verify rows the f32 probabilities spill
+    # to HBM and every pass re-reads them. Same thresholds while the per-row
+    # reductions keep their order at the block's row count (checked on TPU
+    # for 32-row blocks of 64 rows). 0 (default): all rows at once.
+    "TPU_SAMPLER_TOPP_ROW_CHUNK": env_nonnegative_int("TPU_SAMPLER_TOPP_ROW_CHUNK", 0),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.

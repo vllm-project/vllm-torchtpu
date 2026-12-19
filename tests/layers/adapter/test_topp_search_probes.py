@@ -213,3 +213,62 @@ def test_env_takes_only_known_probe_counts(monkeypatch):
     monkeypatch.setenv("TPU_SAMPLER_TOPP_SEARCH_PROBES", "2")
     with pytest.raises(ValueError):
         _ = envs.TPU_SAMPLER_TOPP_SEARCH_PROBES
+
+
+@pytest.mark.parametrize("probes", [0, 1])
+def test_row_chunks_same_masks(monkeypatch, probes):
+    """TPU_SAMPLER_TOPP_ROW_CHUNK: thresholds searched on blocks of rows give
+    `topp_mask`'s rows."""
+    g = torch.Generator().manual_seed(5)
+    logits = torch.randn(8, 4096, generator=g) * 3
+    p = torch.tensor([0.95, 0.9, 1.0, 0.8, 0.5, 0.99, 0.1, 0.6]).view(8, 1)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_SEARCH_PROBES", probes)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 0)
+    want = sampling.topp_mask(logits, p)
+    for chunk in (2, 4, 8, 16):
+        monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", chunk)
+        got = sampling.topp_mask(logits, p)
+        assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 3)  # does not divide 8
+    got = sampling.topp_mask(logits, p)
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+
+
+def test_row_chunks_only_on_float32(monkeypatch):
+    calls = []
+    real = sampling._rows_threshold
+
+    def spy(probs, p):
+        calls.append(probs.shape[0])
+        return real(probs, p)
+
+    monkeypatch.setattr(sampling, "_rows_threshold", spy)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 4)
+    logits = torch.randn(8, 1024, generator=torch.Generator().manual_seed(2))
+    p = torch.full((8, 1), 0.9)
+    sampling.topp_mask(logits, p)
+    sampling.topp_mask(logits.to(torch.bfloat16), p)
+    assert calls == [4, 4, 8]
+
+
+def test_row_chunks_fenced_loop_traces(monkeypatch):
+    """The TPU path's fence between blocks (here an identity pair) keeps the
+    rows and traces with fullgraph."""
+    fenced = []
+
+    def fence(a, b):
+        fenced.append(1)
+        return a, b
+
+    monkeypatch.setattr(sampling, "_row_chunk_fence", fence)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 0)
+    logits = torch.randn(8, 1024, generator=torch.Generator().manual_seed(4)) * 3
+    p = torch.full((8, 1), 0.9)
+    want = sampling.topp_mask(logits, p)
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPP_ROW_CHUNK", 2)
+    torch._dynamo.reset()
+    fn = torch.compile(sampling.topp_mask, backend="eager", fullgraph=True)
+    got = fn(logits, p)
+    torch._dynamo.reset()
+    assert torch.equal(got.view(torch.int32), want.view(torch.int32))
+    assert len(fenced) == 3

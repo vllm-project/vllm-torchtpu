@@ -6806,6 +6806,13 @@ class TPUModelRunner(GPUModelRunner):
 
             arm_topp_kernel()
 
+        if envs.TPU_SAMPLER_TOPP_ROW_CHUNK:
+            from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
+                arm_topp_row_chunks,
+            )
+
+            arm_topp_row_chunks()
+
         if envs.TPU_SAMPLER_TOP_P_KERNEL:
             from vllm_torchtpu.layers.adapter.sample import top_p_sample
 

@@ -314,8 +314,74 @@ def topp_mask(
     """
     p = p.squeeze(-1)
     probs = torch.softmax(logits, dim=-1)
-    zero_val = torch.zeros_like(probs)
     replace_tensor = torch.full_like(logits, replace_val)
+    threshold = _topp_threshold(logits, probs, p).unsqueeze(-1)
+    return torch.where(probs >= threshold, logits, replace_tensor)
+
+
+def _topp_threshold(
+    logits: torch.Tensor, probs: torch.Tensor, p: torch.Tensor
+) -> torch.Tensor:
+    """`topp_mask`'s threshold per row of ``probs = softmax(logits)``.
+
+    TPU_SAMPLER_TOPP_ROW_CHUNK: over blocks of that many rows when it
+    divides the row count, each from its own softmax (the docstring's
+    microbatching), so a block's probabilities stay in fast memory through
+    the search; at 64 verify rows the f32 probabilities (51 MB) spill to HBM
+    and every search pass re-reads them.
+    A row's softmax and masses are the same reductions at either row count
+    while XLA keeps their per-row order (checked on TPU at 32 vs 64 rows).
+    """
+    from vllm_torchtpu import envs
+
+    chunk = envs.TPU_SAMPLER_TOPP_ROW_CHUNK
+    rows = probs.shape[0]
+    # Equal blocks only: a shorter last block would search at another row
+    # count, which XLA may reduce in another order. f32 only: 64 rows of bf16
+    # probabilities stay in VMEM, and blocks just add a softmax (289 -> 322 us).
+    if (
+        chunk
+        and probs.dim() == 2
+        and probs.dtype == torch.float32
+        and rows > chunk
+        and rows % chunk == 0
+    ):
+        if probs.device.type == "tpu" and _row_chunk_fence is None:
+            raise RuntimeError("TPU_SAMPLER_TOPP_ROW_CHUNK needs arm_topp_row_chunks()")
+        thresholds: list[torch.Tensor] = []
+        for lo in range(0, rows, chunk):
+            src = logits
+            if thresholds and _row_chunk_fence is not None:
+                # One block at a time: XLA would otherwise interleave the
+                # blocks' searches and keep every block's probabilities live.
+                # The fenced threshold replaces the original so the barrier
+                # stays in the graph (torch.cat consumes it).
+                thresholds[-1], src = _row_chunk_fence(thresholds[-1], logits)
+            block = torch.softmax(src[lo : lo + chunk], dim=-1)
+            thresholds.append(_rows_threshold(block, p[lo : lo + chunk]))
+        return torch.cat(thresholds)
+    return _rows_threshold(probs, p)
+
+
+_row_chunk_fence = None
+
+
+def arm_topp_row_chunks() -> None:
+    """Build TPU_SAMPLER_TOPP_ROW_CHUNK's fence op eagerly, before any
+    sampler graph traces (Dynamo cannot build a jax_op inside a trace)."""
+    global _row_chunk_fence
+    if _row_chunk_fence is None:
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_pair_op,
+        )
+
+        _row_chunk_fence = optimization_barrier_pair_op()
+
+
+def _rows_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    from vllm_torchtpu import envs
+
+    zero_val = torch.zeros_like(probs)
 
     def predicate(threshold: torch.Tensor) -> torch.Tensor:
         threshold = threshold.unsqueeze(-1)
@@ -325,17 +391,12 @@ def topp_mask(
         )
         return probability_mass < p
 
-    from vllm_torchtpu import envs
-
     probes = envs.TPU_SAMPLER_TOPP_SEARCH_PROBES
     if _topp_kernel_applies(probs):
-        threshold = _topp_kernel_threshold(probs, p)
-    elif probes:
-        threshold = _probability_threshold(probs, predicate, p, probes)
-    else:
-        threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    threshold = threshold.unsqueeze(-1)
-    return torch.where(probs >= threshold, logits, replace_tensor)
+        return _topp_kernel_threshold(probs, p)
+    if probes:
+        return _probability_threshold(probs, predicate, p, probes)
+    return _float32_bsearch(probs.shape[:-1], predicate, probs.device)
 
 
 _topp_threshold_op = None
