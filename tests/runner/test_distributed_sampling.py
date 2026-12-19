@@ -31,9 +31,14 @@ from vllm.model_executor.layers import logits_processor as lp_module
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
+from vllm_torchtpu.kernels.flash_nucleus import FlashNucleusConfig
 from vllm_torchtpu.layers.adapter import dp_vocab_parallel
 from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
+)
+from vllm_torchtpu.layers.adapter.sample.flash_nucleus import (
+    FlashNucleusHead,
+    FlashNucleusMode,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
@@ -596,6 +601,7 @@ def test_config_enum_validation():
         ("off", Config.OFF),
         ("greedy", Config.GREEDY),
         ("all", Config.ALL),
+        ("flash_nucleus", Config.FLASH_NUCLEUS),
     ):
         cfg = SimpleNamespace(additional_config={VOCAB_PARALLEL_SAMPLING_KEY: raw})
         assert distributed_sampling.get_vocab_parallel_sampling_config(cfg) is expected
@@ -663,6 +669,27 @@ def test_resolve_head_owner_ignores_ineligible_configs_with_warning():
             expected_substr,
             [r.getMessage() for r in records],
         )
+
+
+@pytest.mark.parametrize(
+    ("tp_size", "dp_lockstep", "admitted"),
+    [(1, False, True), (1, True, True), (2, False, True), (2, True, False)],
+)
+def test_flash_nucleus_owner_also_admits_a_single_shard(tp_size, dp_lockstep, admitted):
+    owner = _Owner(_shards(torch.zeros(16, 2), tp_size)[0], 16)
+
+    with _capture_vllm_logs(logging.WARNING) as records:
+        resolved = distributed_sampling.resolve_head_owner(
+            owner, dp_lockstep, config=Config.FLASH_NUCLEUS
+        )
+
+    messages = [r.getMessage() for r in records]
+    if admitted:
+        assert resolved is owner and not messages
+    else:
+        assert resolved is None
+        assert f"{VOCAB_PARALLEL_SAMPLING_KEY}=flash_nucleus" in messages[0]
+        assert "expert-parallel data parallelism" in messages[0]
 
 
 def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
@@ -804,6 +831,8 @@ def test_step_eligible_and_mixed_chunk_routing():
     )
     assert distributed_sampling.step_eligible(ib_k, reqs_k)
     assert distributed_sampling.select_chunk_mode(ib_k, 0, 2, 100000) is Mode.TOPK_TOPP
+    # An all-greedy chunk of a mixed step.
+    assert distributed_sampling.select_chunk_mode(ib_k, 0, 1, 100000) is Mode.TOPK_TOPP
 
     ib_t, _ = _make_batch(
         SamplingParams(temperature=0.0),
@@ -839,6 +868,81 @@ def test_step_eligible_and_mixed_chunk_routing():
 
     ib_wide, _ = _make_batch(SamplingParams(temperature=1.0, top_k=200, top_p=0.95))
     assert distributed_sampling.select_chunk_mode(ib_wide, 0, 1, 100000) is None
+
+
+_GREEDY = SamplingParams(temperature=0.0)
+_PURE_TEMP = SamplingParams(temperature=0.7)
+_MAX_TOP_K = 512
+_CANDIDATES = FlashNucleusMode.CANDIDATES
+
+
+@pytest.mark.parametrize(
+    ("params", "mode"),
+    [
+        ([_GREEDY], _CANDIDATES),
+        ([SamplingParams(temperature=1.0, top_k=64, top_p=0.9)], _CANDIDATES),
+        ([SamplingParams(temperature=1.0, top_k=64)], _CANDIDATES),
+        ([SamplingParams(temperature=1.0, top_p=0.9)], _CANDIDATES),
+        ([_PURE_TEMP], None),
+        ([_GREEDY, _PURE_TEMP], None),
+        ([SamplingParams(temperature=1.0, top_k=64), _PURE_TEMP], None),
+        ([SamplingParams(temperature=1.0, top_k=_MAX_TOP_K)], _CANDIDATES),
+        ([SamplingParams(temperature=1.0, top_k=_MAX_TOP_K + 1)], None),
+        ([_PURE_TEMP, SamplingParams(temperature=1.0, top_k=99999)], None),
+        # top_k does not apply to a greedy row, whatever its value.
+        ([SamplingParams(temperature=0.0, top_k=_MAX_TOP_K + 1)], _CANDIDATES),
+    ],
+)
+def test_select_flash_nucleus_chunk_mode(params, mode):
+    """Full logits when a non-greedy request has neither top-k nor top-p, or
+    a top_k above the limit. An unset top_k, which the batch stores as the
+    vocabulary size, is not a top_k."""
+    input_batch, _ = _make_batch(*params)
+
+    selected = distributed_sampling.select_flash_nucleus_chunk_mode(
+        input_batch, 0, len(params), 100000, _MAX_TOP_K
+    )
+
+    assert selected is mode
+
+
+def test_select_flash_nucleus_chunk_mode_reads_only_its_slice():
+    input_batch, _ = _make_batch(
+        SamplingParams(temperature=1.0, top_k=_MAX_TOP_K + 1),
+        SamplingParams(temperature=1.0, top_k=8),
+        _PURE_TEMP,
+    )
+
+    def select(start, end):
+        return distributed_sampling.select_flash_nucleus_chunk_mode(
+            input_batch, start, end, 100000, _MAX_TOP_K
+        )
+
+    assert select(0, 3) is None
+    assert select(1, 2) is FlashNucleusMode.CANDIDATES
+    assert select(1, 3) is None
+
+
+def test_runner_selects_chunk_modes_for_its_sampler():
+    """With a FlashNucleus head the runner bounds top_k by the head's top-k
+    limit; without one it uses the "all" modes."""
+    runner = object.__new__(TPUModelRunner)
+    runner.vocab_size = 100000
+    runner.input_batch, _ = _make_batch(
+        SamplingParams(temperature=1.0, top_k=80),
+        SamplingParams(temperature=1.0, top_k=81),
+    )
+    runner._flash_nucleus_head = FlashNucleusHead(
+        hidden_dtype=torch.bfloat16,
+        config=FlashNucleusConfig(weight_transposed=False, logit_dtype=np.float32),
+    )
+    assert runner._flash_nucleus_head.max_top_k == 80
+
+    assert runner._select_distributed_chunk_mode(0, 1) is FlashNucleusMode.CANDIDATES
+    assert runner._select_distributed_chunk_mode(0, 2) is None
+
+    runner._flash_nucleus_head = None
+    assert runner._select_distributed_chunk_mode(0, 2) is Mode.TOPK_TOPP
 
 
 def test_runner_distributed_sampling_step_gating():
@@ -1032,6 +1136,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _is_async_drafter=False,
         _greedy_head_owner=None,
         _distributed_sampling_owner=owner,
+        _flash_nucleus_head=None,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
         _min_tokens_batch_state=lambda: {},
@@ -1108,6 +1213,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
         "_distributed_sampling_step_eligible",
+        "_select_distributed_chunk_mode",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
@@ -1208,6 +1314,7 @@ def test_precompile_distributed_sampling_warms_all_subgraphs(monkeypatch):
 
     runner = SimpleNamespace(
         _distributed_sampling_owner=owner,
+        _flash_nucleus_head=None,
         get_pcp_planner=lambda: SimpleNamespace(
             uses_selected_logits_hidden_states=False
         ),
