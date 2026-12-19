@@ -1408,12 +1408,9 @@ class Eagle3Proposer:
         """VLLM_TPU_MTP_DRAFT_PADDING_MASK: the MoE padding mask for a draft
         forward over ``num_rows`` rows of which the first ``num_valid`` are
         real. The next target forward writes its own (_token_padding_update)."""
-        state = token_padding._padding_state
-        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK or state is None:
+        if not envs.VLLM_TPU_MTP_DRAFT_PADDING_MASK:
             return
-        host = torch.zeros(state.local_padding_mask.shape[0], dtype=torch.bool)
-        host[num_valid:num_rows] = True
-        state.local_padding_mask.copy_(host)
+        token_padding.mark_padding(num_valid, num_rows)
 
     @static_shape_args_owned
     @tpu_compile

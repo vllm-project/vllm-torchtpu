@@ -2772,6 +2772,10 @@ class TPUModelRunner(GPUModelRunner):
                 per_raw,
                 window,
             )
+            for raws, srcs_dev, dsts_dev in per_raw_dev.values():
+                src_t = self._pad_dev_to_bucket(torch.cat(srcs_dev))
+                dst_t = self._pad_dev_to_bucket(torch.cat(dsts_dev))
+                self._pending_mamba_state_copies.append((raws, src_t, dst_t))
             return
         if spec_seed and log_offset_pairs:
             # Writes only new checkpoint 0 blocks, which no other crossing
