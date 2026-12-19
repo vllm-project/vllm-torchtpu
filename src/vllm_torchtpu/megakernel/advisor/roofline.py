@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import asdict, dataclass, fields, replace
+from functools import lru_cache
 from math import ceil, gcd
 from types import MappingProxyType
 from typing import TYPE_CHECKING, NamedTuple
@@ -36,7 +37,6 @@ from .constants import (
     DCP_COLLECTIVES_PER_ATTN_LAYER,
     DCP_ELIGIBLE_PHASES,
     DCP_LSE_MERGE_VEC_OPS,
-    DEFAULT_MAX_ICI_SLICE_CORES,
     DENSE_FFN_TILE_CAP,
     DSA_OUTPUT_RESCALE_VEC_OPS,
     DSA_SOFTMAX_VEC_OPS,
@@ -53,12 +53,14 @@ from .constants import (
     INDEXER_RADIX_PASS_VEC_OPS,
     INDEXER_RADIX_PASSES,
     INDEXER_SCALE_VEC_OPS,
+    INT4_INDEX_SCALE_OVERHEAD_BYTES,
     INT4_SCALE_PAGE_BYTES_PER_TOK,
     INT4_SCALE_PAGE_MAX_KV_HEADS,
     KV_ONLY_DTYPES,
     LSE_SCALARS_PER_HEAD,
     MEGACORE_CORES,
     MIN_FIRST_DMA_SLOT_BYTES,
+    MSA_VERIFY_BLOCK_TOKENS,
     MULTI_LAYER_FUSED_SCOPES,
     PER_OP_COLLECTIVE_CALL_FACTOR,
     PER_OP_DSA_KV_ROUNDTRIP_FACTOR,
@@ -83,6 +85,7 @@ from .constants import (
 )
 from .models import (
     HC_POLICIES,
+    SPARSE_ATTN_POLICIES,
     ModelProfile,
     canonicalize_model_name,
     effective_expert_weight_block_k,
@@ -105,6 +108,8 @@ from .specs import (
 )
 from .vmem import (
     ScopeVmemBudget,
+    ced_decoder_rows_for_layer,
+    ced_has_potential_row_reduction,
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
     dsa_query_gather_dim,
@@ -112,8 +117,11 @@ from .vmem import (
     effective_moe_mode_for_scope,
     effective_residual_streams,
     fit_vmem_budget_bytes,
+    local_sparse_index_heads,
+    local_sparse_index_scoring_heads,
     resolve_effective_mesh,
     scope_vmem_and_ops,
+    synthesize_homogeneous_owners,
     validate_advise_inputs,
     wide_dcp_kv_heads_per_rank,
 )
@@ -122,7 +130,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
     from pathlib import Path
 
-    from .specs import CollectiveCall
+    from .constants import SparseCacheReplication
+    from .specs import CollectiveCall, SparseAttnSpec, SparseCacheOwner
 
 
 @dataclass(frozen=True)
@@ -212,15 +221,97 @@ class StageSlice:
     linear_layers: int
     moe_layers: int
     indexer_layers: int
+    ced_encoder_layers: int = 0
+    ced_decoder_layers: int = 0
+    kv_owners: tuple[SparseCacheOwner, ...] = ()
+    index_owners: tuple[SparseCacheOwner, ...] = ()
+    window_layers: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
 class StagePlan:
-    """Contiguous `divmod(L, pp)` stage split with stage 0 as slowest stage."""
+    """Contiguous `divmod(L, pp)` stage split with slowest-stage selection."""
 
     pp: int
     stages: tuple[StageSlice, ...]
     slowest_stage: StageSlice
+
+
+def _stage_slice_owners(
+    owners: tuple[SparseCacheOwner, ...], start: int, end: int
+) -> tuple[SparseCacheOwner, ...]:
+    """Return sparse cache owners active or resident on `[start, end)`."""
+    return tuple(
+        o
+        for o in owners
+        if start <= o.layer < end
+        or not o.users
+        or any(start <= u < end for u in o.users)
+    )
+
+
+def _stage_csa_owner_work(stage: StageSlice) -> float:
+    """Return stage sparse KV and indexer read work weighted by compression."""
+    s, e = stage.start_layer, stage.end_layer
+    return sum(
+        float(sum(1 for u in o.users if s <= u < e) if o.users else 1)
+        / max(1.0, o.record_tokens)
+        for o in (*stage.kv_owners, *stage.index_owners)
+        if not o.users or any(s <= u < e for u in o.users)
+    )
+
+
+def _stage_slowest_key(
+    stage: StageSlice, profile: ModelProfile, workload: WorkloadSpec
+) -> tuple[object, ...]:
+    """Rank PP stage bottleneck precedence across CED and non-uniform CSA splits."""
+    if (
+        workload.effective_execution == "ced"
+        and workload.phase in ("prefill", "mixed")
+        and ced_has_potential_row_reduction(profile)
+    ):
+        return (stage.num_layers, stage.ced_encoder_layers, -stage.stage_index)
+    sp = profile.sparse_attn
+    if sp is not None and (
+        (sp.kind == "csa" and bool(sp.kv_owners or sp.index_owners))
+        or (sp.has_separate_window and bool(sp.window_layers))
+    ):
+        return (
+            stage.num_layers,
+            _stage_csa_owner_work(stage),
+            len(stage.window_layers),
+            -stage.stage_index,
+        )
+    return (stage.num_layers, -stage.stage_index)
+
+
+def _build_stage_slice(
+    stage_idx: int,
+    cur: int,
+    layer_count: int,
+    counts: tuple[int, int, int, int],
+    profile: ModelProfile,
+) -> StageSlice:
+    """Build one `StageSlice` covering `[cur, cur + layer_count)`."""
+    end = cur + layer_count
+    enc = (
+        max(0, min(end, profile.ced_boundary) - cur) if profile.ced_boundary > 0 else 0
+    )
+    sp = profile.sparse_attn
+    return StageSlice(
+        stage_idx,
+        cur,
+        end,
+        layer_count,
+        *counts,
+        ced_encoder_layers=enc,
+        ced_decoder_layers=layer_count - enc,
+        kv_owners=_stage_slice_owners(sp.kv_owners, cur, end) if sp else (),
+        index_owners=_stage_slice_owners(sp.index_owners, cur, end) if sp else (),
+        window_layers=tuple(lyr for lyr in sp.window_layers if cur <= lyr < end)
+        if sp and sp.window_layers
+        else (),
+    )
 
 
 def _split_residual(rem: int, room: list[int]) -> list[int]:
@@ -247,7 +338,7 @@ def _split_residual(rem: int, room: list[int]) -> list[int]:
 
 
 def build_stage_plan(profile: ModelProfile, workload: WorkloadSpec) -> StagePlan:
-    """Partition layers across `pp` stages keeping stage 0 as slowest stage."""
+    """Partition layers across `pp` stages and identify the bottleneck stage."""
     pp, total = max(1, workload.pp), profile.num_layers
     idx_tot = profile.num_indexer_layers if has_dsa_profile(profile) else 0
     base, rem = divmod(total, pp)
@@ -268,15 +359,14 @@ def build_stage_plan(profile: ModelProfile, workload: WorkloadSpec) -> StagePlan
     cur, stages = 0, []
     for i, n in enumerate(caps):
         stages.append(
-            StageSlice(i, cur, cur + n, n, attns[i], lins[i], moes[i], idxs[i])
+            _build_stage_slice(
+                i, cur, n, (attns[i], lins[i], moes[i], idxs[i]), profile
+            )
         )
         cur += n
     st_tuple = tuple(stages)
-    return StagePlan(
-        pp=pp,
-        stages=st_tuple,
-        slowest_stage=max(st_tuple, key=lambda s: (s.num_layers, -s.stage_index)),
-    )
+    slowest = max(st_tuple, key=lambda s: _stage_slowest_key(s, profile, workload))
+    return StagePlan(pp=pp, stages=st_tuple, slowest_stage=slowest)
 
 
 def stage_layer_groups(
@@ -314,39 +404,130 @@ class _LayerParamParts:
     ep_dp: int
 
 
-@dataclass(frozen=True)
-class ScopeContext:
-    """Per-core weight, state, FLOP, collective, and VMEM terms for one workload."""
+@dataclass(frozen=True, slots=True)
+class _WeightParamTotals:
+    """Static parameter counts and weight byte totals for one scope context."""
+
+    base_dense_params: float
+    w_static: float
+    exp_bytes: float
+    experts_local: int
+    hc_matmul_flops: float
+    hc_sinkhorn_vector_ops: float
+    layer_dense_weight_bytes: int
+
+
+@dataclass(frozen=True, slots=True)
+class _KvAndStateBytes:
+    """KV cache resident/read bytes and recurrent state traffic."""
+
+    kv_dtype: str
+    kv_bytes_per_tok: float
+    token_split_divisor: int
+    resident_kv_bytes: float
+    kv_cache_read_bytes: float
+    recurrent_state_rw_bytes: float
+
+
+@dataclass(frozen=True, slots=True)
+class _StepFlops:
+    """Scaled dense, KV, and routed-MoE FLOPs with CED scale factor."""
+
+    flops_dense: float
+    flops_kv: float
+    flops_moe: float
+    ced_scale: float
+    weight_dense_flops_per_tok: float
+    weight_moe_flops_per_tok: float
+
+
+@dataclass(frozen=True, slots=True)
+class _SparseAttnTerms:
+    """Typed sparse-attention and legacy-DSA traffic, resident, and FLOP terms."""
+
+    attn_ctx: float = 0.0
+    indexer_ctx_local: float = 0.0
+    indexer_k_read_bytes: float = 0.0
+    indexer_k_resident_bytes: float = 0.0
+    dsa_kv_gather_bytes: float = 0.0
+    dsa_kv_strict_bytes: float = 0.0
+    dsa_kv_gather_roundtrip_bytes: float = 0.0
+    flops_indexer_score: float = 0.0
+    indexer_query_proj_params: float | None = None
+    indexer_key_weight_proj_params: float | None = None
+    indexer_key_weight_layer_params: float | None = None
+    swa_read_bytes: float = 0.0
+    vec_ops_pre_dsa_extra: float = 0.0
+    vec_ops_dsa: float = 0.0
+    vec_ops_indexer_radix: float = 0.0
+    sparse_kv_ring_bytes_per_tok: float = 0.0
+    window_ring_bytes_per_token: float = 0.0
+    has_sparse_or_dsa: bool = False
+    has_legacy_dsa: bool = False
+    is_sparse_gather: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class _DsaDcpTerms:
+    """Cross-DCP gather transfer duration and hop counts for DSA attention."""
+
+    query_s: float = 0.0
+    query_hops: int = 0
+    post_s: float = 0.0
+    post_hops: int = 0
+    dcp_hops: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class _VmemAndFusionLayout:
+    """Scratch sizes, VMEM budget, staging caps, and fusion group counts."""
 
     vmem_budget: int
     single_layer_dense_staging_bytes: int
     single_layer_expert_staging_bytes: int
-    first_slot_bytes: float
     gqa_scratch: int
     gdn_scratch: int
     ffn_scratch: int
-    layers_local: int
     num_segments: int
     num_layer_groups: int
+    single_call_rows: int
+    per_token_fused_bytes: int
+    row_floor: int
+    per_token_fused_bytes_masked: int = 0
+    per_token_fused_bytes_grouped: int = 0
+
+
+@dataclass(frozen=True)
+class ScopeContext:
+    """Per-core weight, state, FLOP, collective, and VMEM terms for one workload."""
+
+    weights: _WeightParamTotals
+    kv_state: _KvAndStateBytes
+    step_flops: _StepFlops
+    sparse: _SparseAttnTerms
+    dcp_terms: _DsaDcpTerms
+    vmem_layout: _VmemAndFusionLayout
+    first_slot_bytes: float
+    layers_local: int
     local_moe_layers: int
     local_attn_layers: int
     local_linear_layers: int
+    local_indexer_layers: int
     active_tokens: int
-    single_call_rows: int
+    vmem_active_tokens: int
     eff_ctx: int
     batch_local: int
     verify_tokens: int
+    decode_tokens: int
+    real_step_tokens: float
     nh_local: int
     q_dim: int
-    base_dense_params: float
-    per_token_fused_bytes: int
     token_residual_bytes: float
-    w_static: float
-    exp_bytes: float
-    experts_local: int
-    ep_dp: int
     eff_tp: int
-    row_floor: int
+    ep_dp: int
+    eff_pcp: int
+    eff_dcp: int
+    max_ici_cores: int
     num_ar: int
     ar_hops: int
     ar_intra_hops: int
@@ -360,17 +541,10 @@ class ScopeContext:
     pp_stage_time: float
     pcp_ring_time: float
     a2a_time: float
-    flops_dense: float
-    flops_kv: float
-    flops_moe: float
-    weight_dense_flops_per_tok: float
-    weight_moe_flops_per_tok: float
     peak_w: float
     peak_e: float
     peak_attn: float
     bf16_peak: float
-    kv_cache_read_bytes: float
-    recurrent_state_rw_bytes: float
     bw_hbm: float
     hbm_used: float
     no_whole_step: bool
@@ -379,31 +553,155 @@ class ScopeContext:
     chip_spec: ChipSpec
     measured_ar_xla_s: float | None = None
     measured_ar_in_kernel_s: float | None = None
-    local_indexer_layers: int = 0
-    has_dsa: bool = False
-    is_sparse_gather: bool = False
-    indexer_ctx_local: float = 0.0
-    dsa_kv_gather_bytes: float = 0.0
-    dsa_kv_strict_bytes: float = 0.0
-    vec_ops_pre_dsa_extra: float = 0.0
-    vec_ops_dsa: float = 0.0
-    vec_ops_indexer_radix: float = 0.0
-    dcp_query_all_gather_transfer_s: float = 0.0
-    dcp_query_all_gather_hops: int = 0
-    dcp_post_attn_transfer_s: float = 0.0
-    dcp_post_attn_hops: int = 0
-    dcp_hops: int = 0
-    per_token_fused_bytes_masked: int = 0
-    per_token_fused_bytes_grouped: int = 0
-    real_step_tokens: float = 0.0
-    eff_pcp: int = 1
-    eff_dcp: int = 1
-    max_ici_cores: int = DEFAULT_MAX_ICI_SLICE_CORES
     stage_plan: StagePlan | None = None
-    decode_tokens: int = 0
     stage_slice: StageSlice | None = None
     include_pp_handoff: bool = True
     priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS
+
+    @property
+    def base_dense_params(self) -> float:
+        """Static local dense parameter count."""
+        return self.weights.base_dense_params
+
+    @property
+    def w_static(self) -> float:
+        """Static local dense, router, indexer, and HC weight bytes."""
+        return self.weights.w_static
+
+    @property
+    def exp_bytes(self) -> float:
+        """Bytes per local routed expert."""
+        return self.weights.exp_bytes
+
+    @property
+    def experts_local(self) -> int:
+        """Local routed expert count per rank."""
+        return self.weights.experts_local
+
+    @property
+    def kv_cache_read_bytes(self) -> float:
+        """KV cache bytes read per step."""
+        return self.kv_state.kv_cache_read_bytes
+
+    @property
+    def recurrent_state_rw_bytes(self) -> float:
+        """Recurrent state read/write bytes per step."""
+        return self.kv_state.recurrent_state_rw_bytes
+
+    @property
+    def flops_dense(self) -> float:
+        """Total dense step FLOPs."""
+        return self.step_flops.flops_dense
+
+    @property
+    def flops_kv(self) -> float:
+        """Total KV attention FLOPs."""
+        return self.step_flops.flops_kv
+
+    @property
+    def flops_moe(self) -> float:
+        """Total routed MoE step FLOPs."""
+        return self.step_flops.flops_moe
+
+    @property
+    def ced_token_scale(self) -> float:
+        """Layer-averaged CED active-token scale factor."""
+        return self.step_flops.ced_scale
+
+    @property
+    def has_dsa(self) -> bool:
+        """Whether sparse attention or legacy DSA is active."""
+        return self.sparse.has_sparse_or_dsa
+
+    @property
+    def dsa_kv_gather_bytes(self) -> float:
+        """Sparse KV gather bytes read per step."""
+        return self.sparse.dsa_kv_gather_bytes
+
+    @property
+    def vec_ops_pre_dsa_extra(self) -> float:
+        """Extra vector ops in pre-DSA indexer scoring."""
+        return self.sparse.vec_ops_pre_dsa_extra
+
+    @property
+    def vec_ops_dsa(self) -> float:
+        """Scattered DSA vector ops per step."""
+        return self.sparse.vec_ops_dsa
+
+    @property
+    def dcp_hops(self) -> int:
+        """Base DCP hop count."""
+        return self.dcp_terms.dcp_hops
+
+    @property
+    def dcp_query_all_gather_transfer_s(self) -> float:
+        """Query all-gather DCP transfer seconds."""
+        return self.dcp_terms.query_s
+
+    @property
+    def dcp_post_attn_transfer_s(self) -> float:
+        """Post-attention DCP transfer seconds."""
+        return self.dcp_terms.post_s
+
+    @property
+    def vmem_budget(self) -> int:
+        """Usable VMEM byte budget per core."""
+        return self.vmem_layout.vmem_budget
+
+    @property
+    def single_layer_dense_staging_bytes(self) -> int:
+        """Single-layer dense weight staging buffer bytes."""
+        return self.vmem_layout.single_layer_dense_staging_bytes
+
+    @property
+    def single_layer_expert_staging_bytes(self) -> int:
+        """Single-layer expert weight staging buffer bytes."""
+        return self.vmem_layout.single_layer_expert_staging_bytes
+
+    @property
+    def gqa_scratch(self) -> int:
+        """Attention scratchpad bytes per token or core."""
+        return self.vmem_layout.gqa_scratch
+
+    @property
+    def gdn_scratch(self) -> int:
+        """Linear attention scratchpad bytes."""
+        return self.vmem_layout.gdn_scratch
+
+    @property
+    def ffn_scratch(self) -> int:
+        """FFN/MoE scratchpad bytes."""
+        return self.vmem_layout.ffn_scratch
+
+    @property
+    def num_segments(self) -> int:
+        """Segment count when segmenting fused steps."""
+        return self.vmem_layout.num_segments
+
+    @property
+    def num_layer_groups(self) -> int:
+        """Explicit layer group partition count."""
+        return self.vmem_layout.num_layer_groups
+
+    @property
+    def single_call_rows(self) -> int:
+        """Max batch rows allowed per fused call."""
+        return self.vmem_layout.single_call_rows
+
+    @property
+    def per_token_fused_bytes(self) -> int:
+        """Active per-token VMEM bytes."""
+        return self.vmem_layout.per_token_fused_bytes
+
+    @property
+    def per_token_fused_bytes_grouped(self) -> int:
+        """Grouped-mode per-token VMEM bytes."""
+        return self.vmem_layout.per_token_fused_bytes_grouped
+
+    @property
+    def per_token_fused_bytes_masked(self) -> int:
+        """Masked-mode per-token VMEM bytes."""
+        return self.vmem_layout.per_token_fused_bytes_masked
 
 
 @dataclass(frozen=True)
@@ -566,7 +864,7 @@ def _resolve_measured_all_reduce_s(
 
 
 def _experts_hit(
-    tokens_ep: int, top_k: int, num_experts: int, experts_local: int
+    tokens_ep: float, top_k: int, num_experts: int, experts_local: int
 ) -> float:
     """Return expected active experts on one rank under uniform routing."""
     miss = (1.0 - min(1.0, top_k / num_experts)) ** tokens_ep
@@ -574,7 +872,7 @@ def _experts_hit(
 
 
 def experts_hit_busiest(
-    tokens_ep: int,
+    tokens_ep: float,
     top_k: int,
     num_experts: int,
     experts_local: int,
@@ -705,18 +1003,22 @@ def _select_dense_subchannel_branch(
 
 
 def turboquant_slot_bytes(
-    head_dim: int, kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE
+    head_dim: int,
+    kv_page_size: int = TURBOQUANT_DEFAULT_PAGE_SIZE,
+    *,
+    shared_kv_mqa: bool = False,
 ) -> float:
-    """Return packed 4-bit TurboQuant KV bytes per token per KV head."""
+    """Return packed 4-bit TurboQuant KV bytes per token per KV head or shared slot."""
     if kv_page_size not in TURBOQUANT_SUPPORTED_PAGE_SIZES:
         msg = (
             "turboquant_4bit_nc requires kv_page_size in "
             f"{TURBOQUANT_SUPPORTED_PAGE_SIZES}, got {kv_page_size}"
         )
         raise errors.MegakernelConfigError(msg)
-    # Packed 4-bit K + V per token plus 6B metadata header, padded to 8-word sublanes.
+    # Packed 4-bit KV slot plus 6B metadata header, padded to 8-word sublanes.
+    num_vectors = 1 if shared_kv_mqa else 2
     slot_size = (
-        round(2 * head_dim * DTYPE_BYTES["turboquant_4bit_nc"])
+        round(num_vectors * head_dim * DTYPE_BYTES["turboquant_4bit_nc"])
         + TURBOQUANT_HEADER_BYTES
     )
     raw_words = ceil(kv_page_size * slot_size / TURBOQUANT_WORD_BYTES)
@@ -734,32 +1036,85 @@ class KvDtypeSpec:
     hadamard_q_mult: int
     hadamard_kv_mult: int
     bytes_per_token_fn: Callable[[ModelProfile, WorkloadSpec, int, float], float]
+    owner_record_bytes_fn: Callable[
+        [
+            SparseCacheOwner,
+            ModelProfile,
+            WorkloadSpec,
+            tuple[float, float, int, float, bool],
+        ],
+        float,
+    ]
+
+
+def _int4_scale_bytes(local_kv_heads: int) -> int:
+    """Return per-token FP32 scale tile bytes for INT4 KV heads on one rank."""
+    return max(1, ceil(local_kv_heads / INT4_SCALE_PAGE_MAX_KV_HEADS)) * (
+        INT4_SCALE_PAGE_BYTES_PER_TOK
+    )
 
 
 def _turboquant_kv_bytes_per_token(
-    profile: ModelProfile,
-    workload: WorkloadSpec,
-    local_kv_heads: int,
-    _kv_bytes: float,
+    profile: ModelProfile, workload: WorkloadSpec, local_kv_heads: int, _kv_bytes: float
 ) -> float:
     """Return unsplit TurboQuant 4-bit KV bytes per token for `local_kv_heads`."""
+    shared_mqa = profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
     return local_kv_heads * turboquant_slot_bytes(
-        profile.head_dim, workload.kv_page_size
+        profile.head_dim, workload.kv_page_size, shared_kv_mqa=shared_mqa
     )
+
+
+def _turboquant_owner_record_bytes(
+    owner: SparseCacheOwner,
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    layout: tuple[float, float, int, float, bool],
+) -> float:
+    """Return per-record TurboQuant bytes for a KV or FP8 sparse index owner."""
+    _, rep_mult, _, _, is_index = layout
+    if is_index:
+        return (
+            owner.record_elems * DTYPE_BYTES["fp8"] + owner.record_overhead_bytes
+        ) * rep_mult
+    shared_mqa = profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
+    slot_width = profile.head_dim if shared_mqa else (2 * profile.head_dim)
+    slot_bytes = turboquant_slot_bytes(
+        profile.head_dim, workload.kv_page_size, shared_kv_mqa=shared_mqa
+    )
+    return (
+        (owner.record_elems / max(1, slot_width)) * slot_bytes
+        + owner.record_overhead_bytes
+    ) * rep_mult
 
 
 def _int4_kv_bytes_per_token(
-    profile: ModelProfile,
-    _workload: WorkloadSpec,
-    local_kv_heads: int,
-    kv_bytes: float,
+    profile: ModelProfile, _workload: WorkloadSpec, local_kv_heads: int, kv_bytes: float
 ) -> float:
     """Return unsplit packed int4 + scale page bytes per token for `local_kv_heads`."""
-    scale_tiles = max(1, ceil(local_kv_heads / INT4_SCALE_PAGE_MAX_KV_HEADS))
-    return (
-        2.0 * local_kv_heads * profile.head_dim * kv_bytes
-        + scale_tiles * INT4_SCALE_PAGE_BYTES_PER_TOK
+    shared_mqa = profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
+    kv_factor = 1.0 if shared_mqa else 2.0
+    return kv_factor * local_kv_heads * profile.head_dim * kv_bytes + _int4_scale_bytes(
+        local_kv_heads
     )
+
+
+def _int4_owner_record_bytes(
+    owner: SparseCacheOwner,
+    _profile: ModelProfile,
+    _workload: WorkloadSpec,
+    layout: tuple[float, float, int, float, bool],
+) -> float:
+    """Return per-record INT4 bytes including per-token FP32 scale overhead."""
+    kv_bytes, rep_mult, stored_kvh, stored_tokens, is_index = layout
+    if is_index:
+        return (
+            owner.record_elems * kv_bytes
+            + INT4_INDEX_SCALE_OVERHEAD_BYTES * stored_tokens
+            + owner.record_overhead_bytes
+        ) * rep_mult
+    return (
+        owner.record_elems * kv_bytes + owner.record_overhead_bytes
+    ) * rep_mult + _int4_scale_bytes(stored_kvh) * stored_tokens
 
 
 KV_DTYPE_SPECS: MappingProxyType[str, KvDtypeSpec] = MappingProxyType(
@@ -769,12 +1124,14 @@ KV_DTYPE_SPECS: MappingProxyType[str, KvDtypeSpec] = MappingProxyType(
             hadamard_q_mult=1,
             hadamard_kv_mult=1,
             bytes_per_token_fn=_turboquant_kv_bytes_per_token,
+            owner_record_bytes_fn=_turboquant_owner_record_bytes,
         ),
         "int4_per_token_head": KvDtypeSpec(
             canon_dtype="int4_per_token_head",
             hadamard_q_mult=2,
             hadamard_kv_mult=2,
             bytes_per_token_fn=_int4_kv_bytes_per_token,
+            owner_record_bytes_fn=_int4_owner_record_bytes,
         ),
     }
 )
@@ -866,13 +1223,15 @@ def compute_attention_params(
     q_dim = local_attn_heads * head_dim
     hidden = profile.hidden_size
     attn_gate_params = hidden * q_dim if profile.has_attn_output_gate else 0
+    shared_mqa = profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
+    kv_mult = 1 if shared_mqa else 2
     if profile.o_lora_rank > 0 and kv_lora == 0:
         q_projection_params = (
             profile.q_lora_rank * hidden + q_dim * profile.q_lora_rank
             if profile.q_lora_rank > 0
             else q_dim * hidden
         )
-        kv_projection_params = 2 * local_kv_weight_heads * head_dim * hidden
+        kv_projection_params = kv_mult * local_kv_weight_heads * head_dim * hidden
         o_lora_a_params = profile.o_lora_rank * q_dim
         o_lora_b_params = hidden * max(
             1, ceil(profile.o_groups * profile.o_lora_rank / eff_tp)
@@ -900,9 +1259,55 @@ def compute_attention_params(
         + kv_lora * local_attn_heads * (qk_nope + head_dim)
         + attn_gate_params
         if kv_lora
-        else hidden * 2 * (q_dim + local_kv_weight_heads * head_dim) + attn_gate_params
+        else hidden * (2 * q_dim + kv_mult * local_kv_weight_heads * head_dim)
+        + attn_gate_params
     )
     return local_attn_heads, local_kv_heads, q_dim, float(attention_params)
+
+
+def _sparse_indexer_proj_params(
+    sp: SparseAttnSpec,
+    profile: ModelProfile,
+    eff_tp: int,
+    index_layers: int,
+    owner_count: int | None = None,
+) -> tuple[float, float, float]:
+    """Return `(query_per_layer, key_weight_total, key_weight_layer)` params."""
+    if sp.index_heads <= 0 or sp.index_dim <= 0:
+        return 0.0, 0.0, 0.0
+    pol = SPARSE_ATTN_POLICIES[sp.kind]
+    if not pol.requires_explicit_kv_source:
+        if index_layers <= 0:
+            return 0.0, 0.0, 0.0
+        if pol.replicates_index_heads:
+            per_l = float(
+                (sp.index_heads + sp.index_kv_heads)
+                * sp.index_dim
+                * profile.hidden_size
+            )
+            return 0.0, float(index_layers) * per_l, per_l
+        q_h = local_sparse_index_heads(sp, eff_tp)
+        return (
+            float((q_h + sp.index_kv_heads) * sp.index_dim * profile.hidden_size),
+            0.0,
+            0.0,
+        )
+    n_own = len(sp.index_owners) if owner_count is None else owner_count
+    q_p = (
+        float(
+            ceil(sp.index_heads * sp.index_dim / eff_tp)
+            * (profile.q_lora_rank or profile.hidden_size)
+        )
+        if index_layers > 0
+        else 0.0
+    )
+    if n_own <= 0:
+        return q_p, 0.0, 0.0
+    per_o = float(
+        profile.hidden_size
+        * (sp.index_kv_heads * sp.index_dim + local_sparse_index_heads(sp, eff_tp))
+    )
+    return q_p, float(n_own) * per_o, per_o
 
 
 def _compute_layer_parts(
@@ -995,28 +1400,224 @@ def recurrent_state_bytes_per_layer_req(
     ) * state_bytes_per_elem
 
 
-def kv_bytes_per_token(
+@dataclass(frozen=True, slots=True)
+class _ReplicationStrategy:
+    """Rank replication multiplier and stored KV head policy per cache owner."""
+
+    scales_single_head: bool
+    use_kv_group: bool
+    shard_by_tp: bool
+
+
+@lru_cache(maxsize=1)
+def _replication_strategies() -> Mapping[SparseCacheReplication, _ReplicationStrategy]:
+    """Return immutable replication layout policies by `SparseCacheReplication` key."""
+    return MappingProxyType(
+        {
+            "kv_head_group": _ReplicationStrategy(
+                scales_single_head=True, use_kv_group=True, shard_by_tp=False
+            ),
+            "tp_sharded": _ReplicationStrategy(
+                scales_single_head=False, use_kv_group=False, shard_by_tp=True
+            ),
+            "per_rank": _ReplicationStrategy(
+                scales_single_head=False, use_kv_group=False, shard_by_tp=False
+            ),
+        }
+    )
+
+
+def _owner_rank_layout(
+    owner: SparseCacheOwner,
+    profile: ModelProfile,
+    effective_tp_ranks: int,
+    kv_group_heads: int,
+) -> tuple[float, int]:
+    """Return `(replication_multiplier, stored_kv_heads_per_rank)` for `owner`."""
+    strat = _replication_strategies()[owner.replication]
+    if strat.use_kv_group:
+        return float(kv_group_heads), kv_group_heads
+    if strat.shard_by_tp:
+        tp = max(1, effective_tp_ranks)
+        return 1.0 / tp, max(1, ceil(profile.num_kv_heads / tp))
+    return 1.0, profile.num_kv_heads
+
+
+def _owner_stored_tokens_per_record(
+    owner: SparseCacheOwner,
+    profile: ModelProfile,
+    replication_multiplier: float,
+    stored_kv_heads: int,
+    *,
+    is_index: bool,
+) -> float:
+    """Return stored token vector count per `owner` record from `record_elems`."""
+    record_tokens = max(1.0, owner.record_tokens)
+    single_head = _replication_strategies()[owner.replication].scales_single_head
+    per_rank_elems = float(owner.record_elems) * (
+        1.0 if single_head else replication_multiplier
+    )
+    if is_index:
+        sparse = profile.sparse_attn
+        if sparse is not None and sparse.index_dim > 0:
+            heads_in_record = (
+                1
+                if single_head or sparse.index_kv_heads <= 0
+                else sparse.index_kv_heads
+            )
+            elems_per_vec = float(heads_in_record * sparse.index_dim)
+        else:
+            elems_per_vec = float(max(1, profile.index_head_dim or owner.record_elems))
+    elif profile.kv_lora_rank > 0:
+        elems_per_vec = float(max(1, profile.kv_lora_rank + profile.qk_rope_head_dim))
+    else:
+        shared_mqa = (
+            profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
+        )
+        tok_width = profile.head_dim if shared_mqa else (2 * profile.head_dim)
+        heads_in_record = 1 if single_head else max(1, stored_kv_heads)
+        elems_per_vec = float(max(1, heads_in_record * tok_width))
+    return min(record_tokens, max(1.0, per_rank_elems / max(1.0, elems_per_vec)))
+
+
+def sparse_window_layer_count(
+    sparse_attn: SparseAttnSpec,
+    fallback_attn_layers: int,
+    stage: StageSlice | None = None,
+) -> int:
+    """Return active sliding-window layer count for a stage or full model."""
+    if sparse_attn.window_layers:
+        return (
+            len(stage.window_layers)
+            if stage is not None
+            else len(sparse_attn.window_layers)
+        )
+    return fallback_attn_layers if sparse_attn.has_separate_window else 0
+
+
+def owner_record_bytes(
+    owner: SparseCacheOwner,
     profile: ModelProfile,
     workload: WorkloadSpec,
-    local_kv_heads: int,
-    kv_bytes: float,
-    token_split_divisor: int,
+    kv_cfg: tuple[str, float, int, int, bool],
+) -> float:
+    """Return per-record bytes on one rank for a KV or index `SparseCacheOwner`."""
+    kv_dt, kv_b, eff_tp, kv_grp, is_idx = kv_cfg
+    rep_m, s_kvh = _owner_rank_layout(owner, profile, eff_tp, kv_grp)
+    if owner.elem_bytes is not None:
+        return (
+            owner.record_elems * owner.elem_bytes + owner.record_overhead_bytes
+        ) * rep_m
+    tok = _owner_stored_tokens_per_record(owner, profile, rep_m, s_kvh, is_index=is_idx)
+    if (spec := KV_DTYPE_SPECS.get(kv_dt)) is not None:
+        return spec.owner_record_bytes_fn(
+            owner, profile, workload, (kv_b, rep_m, s_kvh, tok, is_idx)
+        )
+    return (owner.record_elems * kv_b + owner.record_overhead_bytes) * rep_m
+
+
+def _count_local_indexer_layers(
+    sparse: SparseAttnSpec, profile: ModelProfile, local_attn: int, stage: StageSlice
+) -> int:
+    """Return active local indexer layer count for sparse attention models."""
+    if sparse.index_heads <= 0 or sparse.index_dim <= 0 or local_attn <= 0:
+        return 0
+    _, idx_owners = synthesize_homogeneous_owners(sparse, profile, local_attn)
+    if sparse.index_owners and any(o.users for o in idx_owners):
+        s, e = stage.start_layer, stage.end_layer
+        return min(
+            local_attn, len({u for o in idx_owners for u in o.users if s <= u < e})
+        )
+    return local_attn if idx_owners else 0
+
+
+def _ced_decoder_token_fractions(
+    profile: ModelProfile,
+    workload: WorkloadSpec,
+    layers_local: int,
+    token_counts: tuple[int, int, int],
+    stage: StageSlice,
+) -> tuple[float, float, int]:
+    """Return `(ced_scale, dec_prefill_rows, vmem_active_tokens)`."""
+    batch_l, pf_chunk, dec_tok = token_counts
+    act = pf_chunk + dec_tok
+    if (
+        workload.effective_execution != "ced"
+        or workload.phase not in ("prefill", "mixed")
+        or act <= 0
+        or layers_local <= 0
+        or not ced_has_potential_row_reduction(profile)
+    ):
+        return 1.0, float(pf_chunk), act
+    enc_l, dec_l = stage.ced_encoder_layers, stage.ced_decoder_layers
+    d_start, d_end = max(stage.start_layer, profile.ced_boundary), stage.end_layer
+    if dec_l <= 0 or d_end <= d_start:
+        return 1.0, float(pf_chunk), act
+    uncached = max(1, round(workload.isl * (1.0 - workload.prefix_hit_rate)))
+    dec_rows = [
+        ced_decoder_rows_for_layer(profile, lyr, uncached)
+        for lyr in range(d_start, d_end)
+    ]
+    dec_pf = float(pf_chunk) * min(
+        1.0, (float(sum(dec_rows)) / len(dec_rows)) / float(uncached)
+    )
+    scale = (float(enc_l) * act + float(dec_l) * (dec_tok + dec_pf)) / float(
+        layers_local * act
+    )
+    if enc_l > 0:
+        return scale, dec_pf, act
+    req_cap = (
+        min(batch_l, max(1, ceil(pf_chunk / uncached)))
+        if workload.phase == "mixed" or workload.chunk_size > 0
+        else max(1, ceil(batch_l / max(1, workload.microbatches or 1)))
+    )
+    return scale, dec_pf, dec_tok + min(pf_chunk, req_cap * max(dec_rows))
+
+
+def kv_bytes_per_token(
+    profile: ModelProfile, workload: WorkloadSpec, local_kvh: int, kv_b: float, div: int
 ) -> tuple[str, float]:
     """Return normalized `kv_dtype` and per-token KV cache bytes per layer."""
-    kv_dtype = canonical_kv_dtype(profile.kv_dtype)
-    if profile.kv_lora_rank == 0 and (spec := KV_DTYPE_SPECS.get(kv_dtype)) is not None:
-        raw_bytes = spec.bytes_per_token_fn(profile, workload, local_kv_heads, kv_bytes)
-        bytes_per_token = raw_bytes * profile.kv_compress_factor / token_split_divisor
-        return kv_dtype, bytes_per_token
-    unscaled_kv_elems = (
+    kv_dt = canonical_kv_dtype(profile.kv_dtype)
+    if profile.kv_lora_rank == 0 and (spec := KV_DTYPE_SPECS.get(kv_dt)) is not None:
+        return kv_dt, spec.bytes_per_token_fn(
+            profile, workload, local_kvh, kv_b
+        ) * profile.kv_compress_factor / div
+    shared_mqa = profile.sparse_attn is not None and profile.sparse_attn.shared_kv_mqa
+    kv_factor = 1.0 if shared_mqa else 2.0
+    elems = (
         (profile.kv_lora_rank + profile.qk_rope_head_dim)
         if profile.kv_lora_rank
-        else 2.0 * local_kv_heads * profile.head_dim
+        else kv_factor * local_kvh * profile.head_dim
     )
-    return (
-        kv_dtype,
-        unscaled_kv_elems * kv_bytes * profile.kv_compress_factor / token_split_divisor,
+    return kv_dt, elems * kv_b * profile.kv_compress_factor / div
+
+
+def _sparse_wire_payload_bytes(
+    profile: ModelProfile, workload: WorkloadSpec, isl: int, kv_dt: str, kv_b: float
+) -> tuple[bool, float]:
+    """Compute `(replaces_dense_kv, sparse_kv_wire_bytes)` for `SparseAttnSpec`."""
+    if (sp := profile.sparse_attn) is None:
+        return False, 0.0
+    kv_o, idx_o = synthesize_homogeneous_owners(
+        sp, profile, profile.num_attention_layers
     )
+    kv_cfg = (kv_dt, kv_b, 1, profile.num_kv_heads, False)
+    idx_cfg = (kv_dt, kv_b, 1, profile.num_kv_heads, True)
+    sp_kv = sum(
+        (isl / max(1.0, o.record_tokens))
+        * owner_record_bytes(o, profile, workload, kv_cfg)
+        for o in kv_o
+    ) + sum(
+        (isl / max(1.0, o.record_tokens))
+        * owner_record_bytes(o, profile, workload, idx_cfg)
+        for o in idx_o
+    )
+    win_l = sparse_window_layer_count(sp, profile.num_attention_layers)
+    sp_kv += win_l * min(isl, sp.window_tokens) * sp.window_bytes_per_token + float(
+        sp.kv_owner_ring_bytes_per_req
+    )
+    return bool(kv_o or sp.has_separate_window), sp_kv
 
 
 def compute_disagg_wire_payload_bytes(
@@ -1027,24 +1628,27 @@ def compute_disagg_wire_payload_bytes(
 ) -> tuple[float, float]:
     """Return `(kv_wire_bytes, state_wire_bytes)` per request for P/D handoff."""
     kv_dtype = canonical_kv_dtype(profile.kv_dtype)
-    kv_bytes = DTYPE_BYTES[kv_dtype]
-    state_bytes = DTYPE_BYTES[profile.state_dtype.lower()]
+    kv_bytes, state_bytes = (
+        DTYPE_BYTES[kv_dtype],
+        DTYPE_BYTES[profile.state_dtype.lower()],
+    )
     workload = WorkloadSpec(kv_page_size=kv_page_size)
-    _, kv_bytes_per_tok = kv_bytes_per_token(
+    _, kv_per_tok = kv_bytes_per_token(
         profile, workload, profile.num_kv_heads, kv_bytes, 1
     )
-    kv_wire = profile.num_attention_layers * isl * kv_bytes_per_tok
+    kv_wire = profile.num_attention_layers * isl * kv_per_tok
     if has_dsa_profile(profile):
         kv_wire += (
             profile.num_indexer_layers
             * isl
             * indexer_record_bytes(profile.index_head_dim)
         )
+    replaces_dense, sparse_wire = _sparse_wire_payload_bytes(
+        profile, workload, isl, kv_dtype, kv_bytes
+    )
+    kv_wire = sparse_wire if replaces_dense else (kv_wire + sparse_wire)
     state_wire = profile.num_linear_layers * recurrent_state_bytes_per_layer_req(
-        profile,
-        profile.linear_value_heads,
-        profile.linear_key_heads,
-        state_bytes,
+        profile, profile.linear_value_heads, profile.linear_key_heads, state_bytes
     )
     return kv_wire, state_wire
 
@@ -1055,52 +1659,41 @@ def compute_dcn_transfer_ms(total_bytes: float, bw_gbps: float) -> float:
 
 
 @dataclass(frozen=True, slots=True)
-class _DsaTerms:
-    """Sparse DSA indexer and KV gather physics terms."""
+class _OpCost:
+    """Additive cache-traffic, FLOP, and vector-op accumulator across owners."""
 
-    attn_ctx: float
-    has_dsa: bool = False
-    is_sparse_gather: bool = False
-    indexer_ctx_local: float = 0.0
-    indexer_k_read_bytes: float = 0.0
-    indexer_k_resident_bytes: float = 0.0
-    dsa_kv_gather_bytes: float = 0.0
-    dsa_kv_strict_bytes: float = 0.0
-    flops_indexer_score: float = 0.0
+    resident_bytes: float = 0.0
+    read_strict_bytes: float = 0.0
+    read_gather_bytes: float = 0.0
+    flops: float = 0.0
     vec_ops_pre_dsa_extra: float = 0.0
     vec_ops_dsa: float = 0.0
     vec_ops_indexer_radix: float = 0.0
 
+    def __add__(self, other: _OpCost) -> _OpCost:
+        """Sum two `_OpCost` contributions componentwise."""
+        return _OpCost(
+            self.resident_bytes + other.resident_bytes,
+            self.read_strict_bytes + other.read_strict_bytes,
+            self.read_gather_bytes + other.read_gather_bytes,
+            self.flops + other.flops,
+            self.vec_ops_pre_dsa_extra + other.vec_ops_pre_dsa_extra,
+            self.vec_ops_dsa + other.vec_ops_dsa,
+            self.vec_ops_indexer_radix + other.vec_ops_indexer_radix,
+        )
+
 
 @dataclass(frozen=True, slots=True)
-class _DsaDcpTerms:
-    """Cross-DCP gather transfer duration and hop counts for DSA attention."""
+class _CedScaleFactors:
+    """Stage-resolved active-token scale factors under CED execution."""
 
-    query_s: float = 0.0
-    query_hops: int = 0
-    post_s: float = 0.0
-    post_hops: int = 0
-    dcp_hops: int = 0
-
-
-@dataclass(frozen=True, slots=True)
-class _VmemAndFusionLayout:
-    """Scratch sizes, VMEM budget, staging caps, and fusion group counts."""
-
-    vmem_budget: int
-    single_layer_dense_staging_bytes: int
-    single_layer_expert_staging_bytes: int
-    first_slot_bytes: float
-    gqa_scratch: int
-    gdn_scratch: int
-    ffn_scratch: int
-    num_segments: int
-    num_layer_groups: int
-    single_call_rows: int
-    per_token_fused_bytes: int
-    row_floor: int
-    per_token_fused_bytes_masked: int = 0
-    per_token_fused_bytes_grouped: int = 0
+    attn: float = 1.0
+    moe: float = 1.0
+    non_moe: float = 1.0
+    indexer_user: float = 1.0
+    indexer_owner: float = 1.0
+    hc_layer: float = 1.0
+    hc_final: float = 1.0
 
 
 class _ScopeContextBuilder:
@@ -1130,31 +1723,27 @@ class _ScopeContextBuilder:
         self.kv_seq_split = max(1, self.kv_split, self.eff_pcp)
         self.include_pp_handoff = include_pp_handoff
         self.stage_plan = build_stage_plan(profile, workload)
-        self.active_stage = stage_slice or self.stage_plan.slowest_stage
+        st = self.active_stage = stage_slice or self.stage_plan.slowest_stage
         self.uncached_isl = max(
             1, round(workload.isl * (1.0 - workload.prefix_hit_rate))
         )
-        uncached_isl = self.uncached_isl
         self.batch_local = ceil(workload.batch / workload.dp)
+        chunk_isl = workload.chunk_size or self.uncached_isl
         self.prefill_tokens_per_req = (
-            workload.chunk_size or self.uncached_isl
-            if workload.phase in ("prefill", "mixed")
-            else 0
+            chunk_isl if workload.phase in ("prefill", "mixed") else 0
         )
-        self.chunk_tokens = ceil(
-            (workload.chunk_size or self.uncached_isl) / self.eff_pcp
-        )
-        self.layers_local = self.active_stage.num_layers
+        self.chunk_tokens = ceil(chunk_isl / self.eff_pcp)
+        self.layers_local = st.num_layers
         self.eff_ctx = workload.context or (
             workload.isl + (0 if workload.phase == "prefill" else workload.osl // 2)
         )
-        spec_tok = workload.spec_tokens
+        s_tok = workload.spec_tokens
         self.verify_tokens = (
-            max(1, spec_tok) + 1
+            max(1, s_tok) + 1
             if workload.phase == "verify"
-            else (spec_tok + 1 if spec_tok > 0 else 1)
+            else (s_tok + 1 if s_tok > 0 else 1)
         )
-        prefill_tokens = (
+        pf_tok = (
             ceil(workload.chunk_size / self.eff_pcp)
             if workload.chunk_size
             else ceil(
@@ -1170,275 +1759,630 @@ class _ScopeContextBuilder:
             * (1 if workload.phase == "decode" else self.verify_tokens)
         )
         self.prefill_rows = (
-            prefill_tokens
+            pf_tok
             if workload.phase == "prefill"
             else (self.chunk_tokens if workload.phase == "mixed" else 0)
         )
         self.active_tokens = self.decode_tokens + self.prefill_rows
-        self.real_step_tokens = (
-            float(
+        self.real_step_tokens = float(
+            (
                 workload.chunk_size
-                or (self.batch_local * uncached_isl)
+                or (self.batch_local * self.uncached_isl)
                 / max(1, workload.microbatches or 1)
             )
             if workload.phase == "prefill"
-            else float(
-                self.decode_tokens
-                + (
-                    workload.chunk_size or uncached_isl
-                    if workload.phase == "mixed"
-                    else 0
-                )
-            )
+            else (self.decode_tokens + (chunk_isl if workload.phase == "mixed" else 0))
         )
         self.kv_read_batches = (
             min(
                 float(self.batch_local),
-                max(
-                    1.0,
-                    (prefill_tokens * self.eff_pcp) / max(1, self.uncached_isl),
-                ),
+                max(1.0, (pf_tok * self.eff_pcp) / max(1, self.uncached_isl)),
             )
             if workload.phase == "prefill"
             else float(self.batch_local)
         )
-        self.local_attn = self.active_stage.attn_layers
-        self.local_moe = self.active_stage.moe_layers
-        self.local_lin = self.active_stage.linear_layers
-        self.local_indexer = self.active_stage.indexer_layers
-        cores_per_chip = chip_spec.cores_per_device * chip_spec.devices_per_chip
-        eff_latent_tp = (
-            workload.latent_proj_tp
-            if workload.latent_proj_tp > 0
-            else (
-                MEGACORE_CORES
-                if cores_per_chip >= MEGACORE_CORES and self.eff_tp >= MEGACORE_CORES
-                else 1
+        self.local_attn, self.local_moe, self.local_lin = (
+            st.attn_layers,
+            st.moe_layers,
+            st.linear_layers,
+        )
+        self.local_indexer = (
+            _count_local_indexer_layers(
+                profile.sparse_attn, profile, self.local_attn, st
             )
+            if profile.sparse_attn is not None
+            else st.indexer_layers
+        )
+        self.ced_scale, self.dec_prefill_rows, self.vmem_active_tokens = (
+            _ced_decoder_token_fractions(
+                profile,
+                workload,
+                self.layers_local,
+                (self.batch_local, self.prefill_rows, self.decode_tokens),
+                st,
+            )
+        )
+        c_chip = chip_spec.cores_per_device * chip_spec.devices_per_chip
+        lat_tp = workload.latent_proj_tp or (
+            MEGACORE_CORES
+            if c_chip >= MEGACORE_CORES and self.eff_tp >= MEGACORE_CORES
+            else 1
         )
         self.parts = _compute_layer_parts(
             profile,
-            (
-                self.eff_tp,
-                self.kv_split,
-                workload.ep,
-                eff_latent_tp,
-                effective_dcp(workload),
-            ),
+            (self.eff_tp, self.kv_split, workload.ep, lat_tp, effective_dcp(workload)),
+        )
+        self.proj_kvh = (
+            max(1, ceil(profile.num_kv_heads / self.eff_tp))
+            if profile.num_kv_heads > 0
+            else self.parts.kvh_local
         )
         self.token_residual_bytes = (
             self.active_tokens * profile.hidden_size * float(BF16_BYTES)
         )
 
-    def _build_dsa_terms(
-        self, kv_bytes_per_elem: float
-    ) -> tuple[_DsaTerms, _DsaDcpTerms]:
-        """Compute DSA sparse traffic, indexer FLOP/vector ops, and DCP exchanges."""
-        profile, workload, parts = self.profile, self.workload, self.parts
-        raw_attn_ctx = (
-            max(0, self.eff_ctx - self.prefill_tokens_per_req)
-            + (self.prefill_tokens_per_req + 1) / 2.0
-            if workload.phase == "prefill" and self.prefill_tokens_per_req > 1
-            else float(self.eff_ctx)
+    def _chunked_active_frac(self, rows_per_req: float, chunk_local: float) -> float:
+        """Return active-chunk fraction for a CED layer needing `rows_per_req`."""
+        return min(
+            1.0,
+            float(ceil(rows_per_req / chunk_local))
+            * chunk_local
+            / float(self.uncached_isl),
         )
-        if not has_dsa_profile(profile):
-            return _DsaTerms(
-                attn_ctx=raw_attn_ctx * profile.kv_compress_factor
-            ), _DsaDcpTerms()
 
-        kv_lora, qk_rope = profile.kv_lora_rank, profile.qk_rope_head_dim
-        dcp = effective_dcp(workload)
-        is_sparse_gather = raw_attn_ctx > profile.index_topk
-        kv_seq_split = max(1, self.kv_split, self.eff_pcp)
-        active_kv_split = max(1, self.kv_split)
-        active_idx_ctx_local = raw_attn_ctx / active_kv_split
-        selected_topk = min(raw_attn_ctx, float(profile.index_topk))
-        active_sel_topk = selected_topk / active_kv_split
-        idx_record_bytes = float(indexer_record_bytes(profile.index_head_dim))
-        indexer_k_read_bytes = (
-            self.local_indexer
-            * self.kv_read_batches
-            * (raw_attn_ctx / kv_seq_split)
-            * idx_record_bytes
+    def _prefill_gather_blocks(self, rows_per_req: float | None = None) -> float:
+        """Return prefill gather block count, optionally for a CED layer row cap."""
+        if self.prefill_rows <= 0 or (rows_per_req is not None and rows_per_req <= 0.0):
+            return 0.0
+        if self.workload.phase != "prefill":
+            if rows_per_req is None:
+                return float(ceil(self.prefill_rows / ATTN_TILE_TOKENS))
+            return float(ceil(rows_per_req / ATTN_TILE_TOKENS)) * (
+                float(self.prefill_rows) / float(self.uncached_isl)
+            )
+        if self.workload.chunk_size <= 0:
+            eff = float(self.uncached_isl if rows_per_req is None else rows_per_req)
+            return float(self.kv_read_batches) * float(
+                ceil(ceil(eff / self.eff_pcp) / ATTN_TILE_TOKENS)
+            )
+        if rows_per_req is None:
+            return max(
+                self.kv_read_batches, float(ceil(self.prefill_rows / ATTN_TILE_TOKENS))
+            )
+        chunk_loc = max(1.0, float(self.prefill_rows) / max(1.0, self.kv_read_batches))
+        return (
+            self.kv_read_batches
+            * float(ceil(min(rows_per_req, chunk_loc) / ATTN_TILE_TOKENS))
+            * self._chunked_active_frac(rows_per_req, chunk_loc)
         )
-        indexer_k_resident_bytes = (
-            self.local_indexer
-            * self.batch_local
-            * (self.eff_ctx / kv_seq_split)
-            * idx_record_bytes
+
+    def _build_sparse_swa_terms(
+        self,
+        sp: SparseAttnSpec,
+        kv_owners: tuple[SparseCacheOwner, ...],
+        proj_kvh: int,
+        pp_frac: float,
+    ) -> tuple[float, float, float, float]:
+        """Return `(swa_res, swa_read, win_ring_per_tok, ring_res)` bytes."""
+        prof, st = self.profile, self.active_stage
+        kv_ss = float(self.kv_seq_split)
+        has_exp = bool(sp.kv_owners or sp.index_owners)
+        win_l = sparse_window_layer_count(sp, self.local_attn, st)
+        kvh_den = max(1, prof.num_kv_heads)
+        swa_s = 1.0 if sp.shared_kv_mqa else (self.parts.kvh_local / kvh_den)
+        w_ring_s = 1.0 if sp.shared_kv_mqa else (proj_kvh / kvh_den)
+        swa_unit = (
+            win_l
+            * (min(self.eff_ctx, sp.window_tokens) / kv_ss)
+            * sp.window_bytes_per_token
+            * swa_s
         )
-        raw_kv_elems = (
-            float(kv_lora + qk_rope)
-            if kv_lora > 0
-            else 2.0 * parts.kvh_local * profile.head_dim
+        w_ring_t = (
+            win_l * sp.window_bytes_per_token * w_ring_s
+            if sp.has_separate_window
+            else 0.0
         )
-        dsa_entry_bytes = (
-            _align_up(kv_lora * kv_bytes_per_elem, HBM_CACHELINE_BYTES)
-            + _align_up(qk_rope * kv_bytes_per_elem, HBM_CACHELINE_BYTES)
-            if kv_lora > 0
-            else _align_up(raw_kv_elems * kv_bytes_per_elem, HBM_CACHELINE_BYTES)
+        comp = [o for o in kv_owners if o.record_tokens > 1.0]
+        ring_pp = (
+            sum(
+                o.record_tokens
+                for o in comp
+                if st.start_layer <= o.layer < st.end_layer
+            )
+            / sum(o.record_tokens for o in comp)
+            if has_exp and comp
+            else pp_frac
         )
-        dsa_kv_strict_bytes = (
-            self.local_attn
-            * self.kv_read_batches
-            * (selected_topk / kv_seq_split)
-            * raw_kv_elems
-            * kv_bytes_per_elem
-            * profile.kv_compress_factor
+        ring_res = (
+            float(self.batch_local * sp.kv_owner_ring_bytes_per_req)
+            * swa_s
+            * ring_pp
+            / kv_ss
         )
-        gather_blocks = float(self.decode_tokens) + (
-            ceil(self.prefill_rows / ATTN_TILE_TOKENS) if self.prefill_rows > 0 else 0
+        return (
+            self.batch_local * swa_unit,
+            self.kv_read_batches * swa_unit,
+            w_ring_t,
+            ring_res,
         )
-        dsa_kv_gather_bytes = (
-            self.local_attn * gather_blocks * active_sel_topk * dsa_entry_bytes
-            if is_sparse_gather
-            else dsa_kv_strict_bytes
-        )
-        flops_indexer_score = (
-            2.0
-            * self.local_indexer
-            * self.active_tokens
-            * profile.index_n_heads
-            * profile.index_head_dim
-            * active_idx_ctx_local
-        )
-        vec_ops_radix = (
+
+    def _build_sparse_vec_ops(
+        self,
+        scanned_local: float,
+        local_idx_heads: int,
+        unpack_ops: float,
+        vec_meta: tuple[float, float, bool],
+    ) -> tuple[float, float, float]:
+        """Return `(vec_ops_pre_dsa_extra, vec_ops_dsa, vec_ops_indexer_radix)`."""
+        attended, active_div, is_gather = vec_meta
+        prof, parts, dcp = self.profile, self.parts, self.eff_dcp
+        has_idx = self.local_indexer > 0
+        vec_rad = (
             INDEXER_RADIX_PASSES
             * INDEXER_RADIX_PASS_VEC_OPS
-            * self.local_indexer
-            * self.active_tokens
-            * active_idx_ctx_local
-            if is_sparse_gather
+            * float(self.active_tokens)
+            * scanned_local
+            if is_gather and has_idx
             else 0.0
         )
-        vec_ops_pre_extra = (
-            INDEXER_HEAD_REDUCE_VEC_OPS * profile.index_n_heads + INDEXER_SCALE_VEC_OPS
-        ) * (
-            self.local_indexer * self.active_tokens * active_idx_ctx_local
-        ) + vec_ops_radix
-        sel_topk_pad = _align_up(active_sel_topk, ATTN_TILE_TOKENS)
-        kv_elem_pad = _align_up(raw_kv_elems, ATTN_TILE_TOKENS)
-        heads_with_dcp = parts.nh_local * dcp
-        dsa_value_dim = kv_lora if kv_lora > 0 else profile.head_dim
-        unpack_ops = (
-            self.local_attn
-            * gather_blocks
-            * DSA_UNPACK_MASK_VEC_OPS
-            * sel_topk_pad
-            * kv_elem_pad
-            if is_sparse_gather
+        vec_pre = (
+            (INDEXER_HEAD_REDUCE_VEC_OPS * local_idx_heads + INDEXER_SCALE_VEC_OPS)
+            * float(self.active_tokens)
+            * scanned_local
+            + vec_rad
+            if has_idx
             else 0.0
         )
-        vec_ops_dsa = unpack_ops + self.local_attn * self.active_tokens * (
-            DSA_SOFTMAX_VEC_OPS * heads_with_dcp * sel_topk_pad
-            + DSA_OUTPUT_RESCALE_VEC_OPS * heads_with_dcp * dsa_value_dim
-            + (
-                DCP_LSE_MERGE_VEC_OPS * dcp * parts.nh_local * dsa_value_dim
-                if dcp > 1
-                else 0.0
+        sel_pad = _align_up(attended / active_div, ATTN_TILE_TOKENS)
+        h_dcp = parts.nh_local * dcp
+        v_dim = prof.kv_lora_rank if prof.kv_lora_rank > 0 else prof.head_dim
+        lse = DCP_LSE_MERGE_VEC_OPS * dcp * parts.nh_local * v_dim if dcp > 1 else 0.0
+        vec_dsa = unpack_ops + float(
+            self.local_attn * self.active_tokens
+        ) * self.ced_scale * (
+            DSA_SOFTMAX_VEC_OPS * h_dcp * sel_pad
+            + DSA_OUTPUT_RESCALE_VEC_OPS * h_dcp * v_dim
+            + lse
+        )
+        return vec_pre, vec_dsa, vec_rad
+
+    def _owner_gather_weights(
+        self,
+        owner: SparseCacheOwner,
+        blocks: tuple[float, float, float],
+        avg_dec_rows: float,
+        *,
+        has_explicit: bool,
+    ) -> tuple[float, float]:
+        """Return `(eff_strict_users, eff_gather_blocks)` for one KV cache owner."""
+        g_blk, d_blk, avg_d_blk = blocks
+        st = self.active_stage
+        chunked_ced = self.workload.phase == "prefill" and self.workload.chunk_size > 0
+        chunk_loc = max(1.0, float(self.prefill_rows) / max(1.0, self.kv_read_batches))
+        if owner.users:
+            users = (
+                tuple(u for u in owner.users if st.start_layer <= u < st.end_layer)
+                if has_explicit
+                else owner.users
             )
+            if self.ced_scale >= 1.0:
+                n = float(len(users))
+                return n, n * g_blk
+            eff_s, eff_g = 0.0, 0.0
+            for u in users:
+                if u < self.profile.ced_boundary:
+                    eff_s += 1.0
+                    eff_g += g_blk
+                    continue
+                rows = float(
+                    ced_decoder_rows_for_layer(self.profile, u, self.uncached_isl)
+                )
+                eff_s += (
+                    self._chunked_active_frac(rows, chunk_loc) if chunked_ced else 1.0
+                )
+                eff_g += d_blk + self._prefill_gather_blocks(rows)
+            return eff_s, eff_g
+        wt = (
+            float(self.layers_local) / max(1, self.profile.num_layers)
+            if has_explicit
+            else 1.0
         )
-        dsa_terms = _DsaTerms(
-            attn_ctx=selected_topk * profile.kv_compress_factor,
-            has_dsa=True,
-            is_sparse_gather=is_sparse_gather,
-            indexer_ctx_local=active_idx_ctx_local,
-            indexer_k_read_bytes=indexer_k_read_bytes,
-            indexer_k_resident_bytes=indexer_k_resident_bytes,
-            dsa_kv_gather_bytes=dsa_kv_gather_bytes,
-            dsa_kv_strict_bytes=dsa_kv_strict_bytes,
-            flops_indexer_score=flops_indexer_score,
-            vec_ops_pre_dsa_extra=vec_ops_pre_extra,
-            vec_ops_dsa=vec_ops_dsa,
-            vec_ops_indexer_radix=vec_ops_radix,
+        if self.ced_scale >= 1.0:
+            return wt, wt * g_blk
+        enc_f = min(
+            1.0, float(self.profile.ced_boundary) / max(1, self.profile.num_layers)
+        )
+        dec_f = (
+            self._chunked_active_frac(avg_dec_rows, chunk_loc) if chunked_ced else 1.0
+        )
+        return wt * (enc_f + (1.0 - enc_f) * dec_f), wt * (
+            enc_f * g_blk + (1.0 - enc_f) * avg_d_blk
+        )
+
+    def _owner_resident_term(
+        self,
+        owner: SparseCacheOwner,
+        cfg: tuple[str, float, int, int, bool],
+        *,
+        has_explicit: bool,
+    ) -> tuple[float, float, float, float]:
+        """Return `(residency_weight, record_bytes, record_tokens, resident_bytes)`."""
+        st = self.active_stage
+        wt = (
+            1.0
+            if not has_explicit or st.start_layer <= owner.layer < st.end_layer
+            else 0.0
+        )
+        rec_b = owner_record_bytes(owner, self.profile, self.workload, cfg)
+        rec_t = max(1.0, owner.record_tokens)
+        res_b = (
+            self.batch_local
+            * ((self.eff_ctx / rec_t) / float(self.kv_seq_split))
+            * rec_b
+            * wt
+        )
+        return wt, rec_b, rec_t, res_b
+
+    def _owner_kv_unpack_ops(
+        self, owner: SparseCacheOwner, eff_g_blk: float, gather_sel: float
+    ) -> float:
+        """Return gather KV unpack and mask vector ops for one sparse KV owner."""
+        if eff_g_blk <= 0.0:
+            return 0.0
+        rep_m, s_kvh = _owner_rank_layout(
+            owner, self.profile, self.eff_tp, self.parts.kvh_local
+        )
+        vecs = _owner_stored_tokens_per_record(
+            owner, self.profile, rep_m, s_kvh, is_index=False
+        )
+        return (
+            eff_g_blk
+            * DSA_UNPACK_MASK_VEC_OPS
+            * _align_up(gather_sel * vecs, ATTN_TILE_TOKENS)
+            * _align_up((owner.record_elems / vecs) * rep_m, ATTN_TILE_TOKENS)
+        )
+
+    def _accumulate_sparse_kv_owners(
+        self,
+        kv_owners: tuple[SparseCacheOwner, ...],
+        kv_cfg: tuple[str, float, int, int, bool],
+        kv_scales: tuple[float, float, int],
+        *,
+        is_gather: bool,
+    ) -> tuple[_OpCost, float]:
+        """Accumulate KV owner `_OpCost` and per-token ring bytes."""
+        attended, dec_blk, proj_kvh = kv_scales
+        avg_dec_rows = (
+            self.dec_prefill_rows * float(self.uncached_isl) / float(self.prefill_rows)
+            if self.prefill_rows > 0
+            else float(self.uncached_isl)
+        )
+        ring_cfg = (kv_cfg[0], kv_cfg[1], kv_cfg[2], proj_kvh, kv_cfg[4])
+        sp = self.profile.sparse_attn
+        has_exp = bool(sp is not None and (sp.kv_owners or sp.index_owners))
+        kv_ss, act_div = float(self.kv_seq_split), float(self.kv_split)
+        blocks = (
+            dec_blk + self._prefill_gather_blocks(),
+            dec_blk,
+            dec_blk + self._prefill_gather_blocks(avg_dec_rows),
+        )
+        kv_cost, kv_ring_tok = _OpCost(), 0.0
+        for owner in kv_owners:
+            wt, rec_b, rec_t, res_b = self._owner_resident_term(
+                owner, kv_cfg, has_explicit=has_exp
+            )
+            kv_ring_tok += (
+                owner_record_bytes(owner, self.profile, self.workload, ring_cfg) / rec_t
+            ) * wt
+            eff_s, eff_g = self._owner_gather_weights(
+                owner, blocks, avg_dec_rows, has_explicit=has_exp
+            )
+            s_read = eff_s * self.kv_read_batches * ((attended / rec_t) / kv_ss) * rec_b
+            g_sel = (attended / rec_t) / act_div
+            g_read = (
+                eff_g * g_sel * _align_up(rec_b, HBM_CACHELINE_BYTES)
+                if is_gather
+                else s_read
+            )
+            unpack = (
+                self._owner_kv_unpack_ops(owner, eff_g, g_sel) if is_gather else 0.0
+            )
+            kv_cost = kv_cost + _OpCost(res_b, s_read, g_read, vec_ops_dsa=unpack)
+        return kv_cost, kv_ring_tok
+
+    def _accumulate_sparse_index_owners(
+        self,
+        sp: SparseAttnSpec,
+        idx_owners: tuple[SparseCacheOwner, ...],
+        idx_cfg: tuple[str, float, int, int, bool],
+        scale_pair: tuple[float, float],
+    ) -> tuple[_OpCost, float]:
+        """Accumulate index owner `_OpCost` and scanned local record count."""
+        unbounded_tok, pp_frac = scale_pair
+        has_exp = bool(sp.kv_owners or sp.index_owners)
+        kv_ss, act_div, st = (
+            float(self.kv_seq_split),
+            float(self.kv_split),
+            self.active_stage,
+        )
+        loc_idx_h = local_sparse_index_scoring_heads(sp, self.eff_tp, self.kv_split)
+        idx_cost, scanned_local = _OpCost(), 0.0
+        for owner in idx_owners:
+            _, rec_b, rec_t, res_b = self._owner_resident_term(
+                owner, idx_cfg, has_explicit=has_exp
+            )
+            scanned = (
+                min(unbounded_tok / rec_t, float(owner.max_scan_records))
+                if owner.max_scan_records is not None
+                else (unbounded_tok / rec_t)
+            )
+            if not owner.users:
+                eff_u = pp_frac if has_exp else 1.0
+                eff_user = eff_u * self.ced_scale
+            else:
+                users = (
+                    tuple(u for u in owner.users if st.start_layer <= u < st.end_layer)
+                    if has_exp
+                    else owner.users
+                )
+                eff_u = float(len(users))
+                eff_user = (
+                    eff_u
+                    if self.ced_scale >= 1.0 or self.active_tokens <= 0
+                    else sum(self._layer_ced_scale(u) for u in users)
+                )
+            read_b = eff_u * self.kv_read_batches * (scanned / kv_ss) * rec_b
+            scan_loc = eff_user * (scanned / act_div)
+            scanned_local += scan_loc
+            idx_cost = idx_cost + _OpCost(
+                res_b,
+                read_b,
+                flops=2.0 * self.active_tokens * loc_idx_h * sp.index_dim * scan_loc,
+            )
+        return idx_cost, scanned_local
+
+    def _build_sparse_attn_terms(
+        self, sp: SparseAttnSpec, kv_bytes_per_elem: float, unbounded_tok: float
+    ) -> _SparseAttnTerms:
+        """Price QSA, CSA2+SWA, and MSA sparse caches, scans, and attended tokens."""
+        prof, wl, parts, st = self.profile, self.workload, self.parts, self.active_stage
+        kv_dt = canonical_kv_dtype(prof.kv_dtype)
+        cap_tok = sp.window_tokens + sp.select_tokens
+        attended = min(unbounded_tok, float(cap_tok)) if cap_tok > 0 else unbounded_tok
+        has_exp = bool(sp.kv_owners or sp.index_owners)
+        pp_frac = float(self.layers_local) / max(1, prof.num_layers) if has_exp else 1.0
+        kv_owners, idx_owners = synthesize_homogeneous_owners(sp, prof, self.local_attn)
+        kv_att = (
+            min(max(0.0, unbounded_tok - sp.window_tokens), float(sp.select_tokens))
+            if sp.has_separate_window
+            else attended
+        )
+        is_gather = (
+            sp.select_tokens > 0 and bool(kv_owners) and unbounded_tok > float(cap_tok)
+        )
+        swa_res, swa_read, win_ring, ring_res = self._build_sparse_swa_terms(
+            sp, kv_owners, self.proj_kvh, pp_frac
+        )
+        dec_blk = (
+            float(self.batch_local * ceil(self.verify_tokens / MSA_VERIFY_BLOCK_TOKENS))
+            if sp.kind == "msa" and wl.phase in ("verify", "mixed")
+            else float(self.decode_tokens)
+        )
+        kv_cost, kv_ring = self._accumulate_sparse_kv_owners(
+            kv_owners,
+            (kv_dt, kv_bytes_per_elem, self.eff_tp, parts.kvh_local, False),
+            (kv_att, dec_blk, self.proj_kvh),
+            is_gather=is_gather,
+        )
+        idx_cost, scan_loc = self._accumulate_sparse_index_owners(
+            sp,
+            idx_owners,
+            (kv_dt, kv_bytes_per_elem, self.eff_tp, parts.kvh_local, True),
+            (unbounded_tok, pp_frac),
+        )
+        total = (
+            kv_cost + idx_cost + _OpCost(swa_res + ring_res, read_gather_bytes=swa_read)
+        )
+        owner_cnt = sum(
+            1 for o in sp.index_owners if st.start_layer <= o.layer < st.end_layer
+        )
+        idx_q_p, idx_k_tot, idx_k_lay = _sparse_indexer_proj_params(
+            sp, prof, self.eff_tp, self.local_indexer, owner_cnt
+        )
+        idx_ctx = scan_loc / self.local_indexer if self.local_indexer > 0 else 0.0
+        vec_pre, vec_dsa, vec_rad = self._build_sparse_vec_ops(
+            scan_loc,
+            local_sparse_index_scoring_heads(sp, self.eff_tp, self.kv_split),
+            total.vec_ops_dsa,
+            (attended, float(self.kv_split), is_gather),
+        )
+        return _SparseAttnTerms(
+            attended,
+            idx_ctx,
+            idx_cost.read_strict_bytes,
+            total.resident_bytes,
+            kv_cost.read_gather_bytes,
+            kv_cost.read_strict_bytes,
+            kv_cost.read_gather_bytes if is_gather else 0.0,
+            total.flops,
+            idx_q_p,
+            idx_k_tot,
+            idx_k_lay,
+            swa_read,
+            vec_pre,
+            vec_dsa,
+            vec_rad,
+            kv_ring,
+            win_ring,
+            has_sparse_or_dsa=True,
+            is_sparse_gather=is_gather,
+        )
+
+    def _build_legacy_dsa_terms(
+        self, kv_b: float, raw_ctx: float
+    ) -> tuple[_SparseAttnTerms, _DsaDcpTerms]:
+        """Compute legacy DSA sparse traffic, indexer FLOP/vector ops, and DCP."""
+        prof, parts, dcp = self.profile, self.parts, self.eff_dcp
+        li, la, act = self.local_indexer, self.local_attn, self.active_tokens
+        kv_l, qk_r = prof.kv_lora_rank, prof.qk_rope_head_dim
+        is_g, kv_ss, act_s = raw_ctx > prof.index_topk, self.kv_seq_split, self.kv_split
+        idx_ctx, sel_topk = raw_ctx / act_s, min(raw_ctx, float(prof.index_topk))
+        act_sel = sel_topk / act_s
+        idx_rb = float(indexer_record_bytes(prof.index_head_dim))
+        idx_res = li * self.batch_local * (self.eff_ctx / kv_ss) * idx_rb
+        idx_read = li * self.kv_read_batches * (raw_ctx / kv_ss) * idx_rb
+        idx_fl = 2.0 * li * act * prof.index_n_heads * prof.index_head_dim * idx_ctx
+        raw_kv = (
+            float(kv_l + qk_r) if kv_l > 0 else 2.0 * parts.kvh_local * prof.head_dim
+        )
+        entry_b = (
+            _align_up(kv_l * kv_b, HBM_CACHELINE_BYTES)
+            + _align_up(qk_r * kv_b, HBM_CACHELINE_BYTES)
+            if kv_l > 0
+            else _align_up(raw_kv * kv_b, HBM_CACHELINE_BYTES)
+        )
+        dsa_str = (
+            la
+            * self.kv_read_batches
+            * (sel_topk / kv_ss)
+            * raw_kv
+            * kv_b
+            * prof.kv_compress_factor
+        )
+        g_blk = float(la) * (float(self.decode_tokens) + self._prefill_gather_blocks())
+        dsa_g = g_blk * act_sel * entry_b if is_g else dsa_str
+        unpack = (
+            g_blk
+            * DSA_UNPACK_MASK_VEC_OPS
+            * _align_up(act_sel, ATTN_TILE_TOKENS)
+            * _align_up(raw_kv, ATTN_TILE_TOKENS)
+            if is_g
+            else 0.0
+        )
+        vec_pre, vec_dsa, vec_rad = self._build_sparse_vec_ops(
+            float(li) * idx_ctx,
+            prof.index_n_heads,
+            unpack,
+            (sel_topk, float(act_s), is_g),
+        )
+        idx_k_tot = li * parts.indexer_key_weight_proj_params
+        idx_k_lay = parts.indexer_key_weight_proj_params if li > 0 else 0.0
+        sp_f = _SparseAttnTerms(
+            sel_topk * prof.kv_compress_factor,
+            idx_ctx,
+            idx_read,
+            idx_res,
+            dsa_g,
+            dsa_str,
+            dsa_g if is_g else 0.0,
+            idx_fl,
+            parts.indexer_query_proj_params,
+            idx_k_tot,
+            idx_k_lay,
+            0.0,
+            vec_pre,
+            vec_dsa,
+            vec_rad,
+            has_sparse_or_dsa=True,
+            has_legacy_dsa=True,
+            is_sparse_gather=is_g,
         )
         if dcp <= 1:
-            return dsa_terms, _DsaDcpTerms()
-        dcp_hops = round(math.log2(dcp))
-        out_merge_dim = kv_lora if kv_lora > 0 else profile.head_dim
-        egress_bw = self.chip_spec.ici_egress_bw_bytes_per_s
-        gather_tokens = self.decode_tokens if self.eff_pcp > 1 else self.active_tokens
-        query_bytes = (
-            self.local_attn
-            * (dcp - 1)
-            * gather_tokens
-            * parts.nh_local
-            * dsa_query_gather_dim(profile)
-            * float(BF16_BYTES)
+            return sp_f, _DsaDcpTerms()
+        hops, egress = round(math.log2(dcp)), self.chip_spec.ici_egress_bw_bytes_per_s
+        m_dim = kv_l if kv_l > 0 else prof.head_dim
+        g_tok = self.decode_tokens if self.eff_pcp > 1 else act
+        nh_tok = (dcp - 1) * g_tok * parts.nh_local
+        q_b = la * nh_tok * dsa_query_gather_dim(prof) * float(BF16_BYTES)
+        idx_cap = min(prof.index_topk, INDEXER_RADIX_PASSES * INDEXER_RADIX_BUCKETS)
+        idx_g = li * (dcp - 1) * g_tok * idx_cap * float(FP32_BYTES) if is_g else 0.0
+        post_b = la * nh_tok * (m_dim * float(BF16_BYTES) + float(FP32_BYTES)) + idx_g
+        return sp_f, _DsaDcpTerms(
+            q_b / egress,
+            la * hops,
+            post_b / egress,
+            (la + (li if is_g else 0)) * hops,
+            hops,
         )
-        post_bytes = self.local_attn * (dcp - 1) * gather_tokens * parts.nh_local * (
-            out_merge_dim * float(BF16_BYTES) + float(FP32_BYTES)
-        ) + (
-            self.local_indexer
-            * (dcp - 1)
-            * gather_tokens
-            * min(profile.index_topk, INDEXER_RADIX_PASSES * INDEXER_RADIX_BUCKETS)
-            * float(FP32_BYTES)
-            if is_sparse_gather
-            else 0.0
+
+    def _build_dsa_terms(
+        self, kv_bytes_per_elem: float
+    ) -> tuple[_SparseAttnTerms, _DsaDcpTerms]:
+        """Compute sparse-attention or legacy-DSA terms and DCP exchanges."""
+        prof, wl, parts = self.profile, self.workload, self.parts
+        raw_ctx = (
+            max(0, self.eff_ctx - self.prefill_tokens_per_req)
+            + (self.prefill_tokens_per_req + 1) / 2.0
+            if wl.phase == "prefill" and self.prefill_tokens_per_req > 1
+            else float(self.eff_ctx)
         )
-        return dsa_terms, _DsaDcpTerms(
-            query_bytes / egress_bw,
-            self.local_attn * dcp_hops,
-            post_bytes / egress_bw,
-            (self.local_attn + (self.local_indexer if is_sparse_gather else 0))
-            * dcp_hops,
-            dcp_hops,
-        )
+        if prof.sparse_attn is not None:
+            sp_t = self._build_sparse_attn_terms(
+                prof.sparse_attn, kv_bytes_per_elem, raw_ctx
+            )
+            dcp = self.eff_dcp
+            hops = (
+                round(math.log2(dcp))
+                if sp_t.is_sparse_gather
+                and self.local_indexer > 0
+                and dcp > 1
+                and (dcp & (dcp - 1)) == 0
+                and wl.phase in DCP_ELIGIBLE_PHASES
+                else 0
+            )
+            return sp_t, _DsaDcpTerms(dcp_hops=hops)
+        if not has_dsa_profile(prof):
+            idx_k_tot = self.local_indexer * parts.indexer_key_weight_proj_params
+            idx_k_lay = (
+                parts.indexer_key_weight_proj_params if self.local_indexer > 0 else 0.0
+            )
+            return _SparseAttnTerms(
+                attn_ctx=raw_ctx * prof.kv_compress_factor,
+                indexer_query_proj_params=parts.indexer_query_proj_params,
+                indexer_key_weight_proj_params=idx_k_tot,
+                indexer_key_weight_layer_params=idx_k_lay,
+            ), _DsaDcpTerms()
+        return self._build_legacy_dsa_terms(kv_bytes_per_elem, raw_ctx)
 
     def _build_vmem_and_fusion_layout(
         self, layer_dense_weight_bytes: int, expert_bytes: float
-    ) -> _VmemAndFusionLayout:
-        """Compute VMEM budget, scratch buffers, staging sizes, and fusion groups."""
-        profile, workload, chip_spec, parts = (
-            self.profile,
-            self.workload,
-            self.chip_spec,
-            self.parts,
-        )
-        kv_lora = profile.kv_lora_rank
-        gqa_scratch = (
-            2 * ATTN_TILE_TOKENS * (FP32_BYTES * max(profile.head_dim, kv_lora))
+    ) -> tuple[_VmemAndFusionLayout, float]:
+        """Compute VMEM budget, scratches, staging caps, fusion groups, and slot 0."""
+        prof, wl, chip, parts = self.profile, self.workload, self.chip_spec, self.parts
+        kv_lora = prof.kv_lora_rank
+        gqa_scr = (
+            2 * ATTN_TILE_TOKENS * (FP32_BYTES * max(prof.head_dim, kv_lora))
             + 2 * ATTN_TILE_TOKENS * ATTN_TILE_TOKENS * FP32_BYTES
             if self.local_attn > 0
             else 0
         )
-        gdn_scratch = (
+        gdn_scr = (
             FP32_BYTES
             * min(parts.vh_local, GDN_STREAMED_HEADS_CAP)
-            * profile.linear_key_dim
-            * profile.linear_value_dim
+            * prof.linear_key_dim
+            * prof.linear_value_dim
             if self.local_lin > 0
             else 0
         )
-        ffn_scratch = (
-            2 * ATTN_TILE_TOKENS * parts.i_exp_local * FP32_BYTES
-            if self.local_moe > 0
-            else (2 * ATTN_TILE_TOKENS * DENSE_FFN_TILE_CAP * FP32_BYTES)
+        ffn_scr = (
+            2
+            * ATTN_TILE_TOKENS
+            * (parts.i_exp_local if self.local_moe > 0 else DENSE_FFN_TILE_CAP)
+            * FP32_BYTES
         )
-        ring_plan = workload.ring_plan or default_double_buffer_ring_plan(
-            workload.dma_buffers
-        )
+        ring_plan = wl.ring_plan or default_double_buffer_ring_plan(wl.dma_buffers)
         vmem_budget = fit_vmem_budget_bytes(
-            tiles=workload.tiles,
+            tiles=wl.tiles,
             ring_plan=ring_plan,
-            chip_spec=chip_spec,
-            vmem_budget_mib=workload.vmem_budget_mib,
-            apply_ring_reserve=bool(workload.vmem_fit_headroom),
+            chip_spec=chip,
+            vmem_budget_mib=wl.vmem_budget_mib,
+            apply_ring_reserve=bool(wl.vmem_fit_headroom),
         )
-        dense_bank = (
-            workload.tiles.bank
-            if workload.tiles is not None
-            else ring_plan.dense_slot_bytes
-        )
-        expert_bank = (
-            workload.tiles.ebank
-            if workload.tiles is not None
-            else ring_plan.expert_slot_bytes
-        )
+        d_bank = wl.tiles.bank if wl.tiles is not None else ring_plan.dense_slot_bytes
+        e_bank = wl.tiles.ebank if wl.tiles is not None else ring_plan.expert_slot_bytes
         first_slot = float(
             min(
-                dense_bank,
+                d_bank,
                 max(
                     MIN_FIRST_DMA_SLOT_BYTES,
                     layer_dense_weight_bytes // FIRST_SLOT_LAYER_WEIGHT_DIVISOR,
@@ -1446,337 +2390,476 @@ class _ScopeContextBuilder:
             )
         )
         num_seg = (
-            ceil(self.layers_local / workload.segment_layers)
-            if 0 < workload.segment_layers < self.layers_local
+            ceil(self.layers_local / wl.segment_layers)
+            if 0 < wl.segment_layers < self.layers_local
             else 1
         )
-        row_limit = (
-            workload.max_rows_per_call if workload.phase in ("decode", "verify") else 0
-        )
-        tok_per_req = (
-            max(1, workload.spec_tokens) + 1 if workload.phase == "verify" else 1
-        )
+        row_lim = wl.max_rows_per_call if wl.phase in ("decode", "verify") else 0
+        tok_req = max(1, wl.spec_tokens) + 1 if wl.phase == "verify" else 1
         eff_exp_dt = (
-            (profile.expert_dtype or profile.weight_dtype)
+            (prof.expert_dtype or prof.weight_dtype)
             if self.local_moe > 0
-            else profile.weight_dtype
+            else prof.weight_dtype
         )
-        bufs = workload.dma_buffers
-        pt_masked = compute_per_token_vmem_bytes(
-            profile, workload, moe_mode_override="masked_on_chip"
+        bufs = wl.dma_buffers
+        pt_m = compute_per_token_vmem_bytes(
+            prof, wl, moe_mode_override="masked_on_chip"
         )["total_per_token_bytes"]
-        pt_grouped = compute_per_token_vmem_bytes(
-            profile, workload, moe_mode_override="grouped_on_chip"
+        pt_g = compute_per_token_vmem_bytes(
+            prof, wl, moe_mode_override="grouped_on_chip"
         )["total_per_token_bytes"]
-        pt_fused = pt_grouped if workload.moe_mode in GROUPED_MOE_MODES else pt_masked
-        return _VmemAndFusionLayout(
+        pt_fused = pt_g if wl.moe_mode in GROUPED_MOE_MODES else pt_m
+        layout = _VmemAndFusionLayout(
             vmem_budget,
-            min(bufs * dense_bank, bufs * layer_dense_weight_bytes),
-            min(bufs * expert_bank, int(bufs * expert_bytes)),
-            first_slot,
-            gqa_scratch,
-            gdn_scratch,
-            ffn_scratch,
+            min(bufs * d_bank, bufs * layer_dense_weight_bytes),
+            min(bufs * e_bank, int(bufs * expert_bytes)),
+            gqa_scr,
+            gdn_scr,
+            ffn_scr,
             num_seg,
-            len(stage_layer_groups(workload.layer_groups, self.active_stage)),
-            (row_limit // tok_per_req) * tok_per_req,
+            len(stage_layer_groups(wl.layer_groups, self.active_stage)),
+            (row_lim // tok_req) * tok_req,
             pt_fused,
-            chip_spec.matmul_row_tile(eff_exp_dt),
-            pt_masked,
-            pt_grouped,
+            chip.matmul_row_tile(eff_exp_dt),
+            pt_m,
+            pt_g,
+        )
+        return layout, first_slot
+
+    def _layer_ced_scale(self, layer_idx: int) -> float:
+        """Return active-token CED fraction for single layer `layer_idx`."""
+        if (
+            self.ced_scale >= 1.0
+            or self.active_tokens <= 0
+            or layer_idx < self.profile.ced_boundary
+        ):
+            return 1.0
+        rows = float(
+            ced_decoder_rows_for_layer(self.profile, layer_idx, self.uncached_isl)
+        )
+        user_pf = float(self.prefill_rows) * min(1.0, rows / float(self.uncached_isl))
+        return (float(self.decode_tokens) + user_pf) / float(self.active_tokens)
+
+    def _build_ced_scale_factors(self) -> _CedScaleFactors:
+        """Resolve all stage CED scale factors in one pass."""
+        if self.ced_scale >= 1.0:
+            return _CedScaleFactors()
+        st, prof, sp = self.active_stage, self.profile, self.profile.sparse_attn
+        s, e = st.start_layer, st.end_layer
+
+        def _mean(idxs: Sequence[int]) -> float:
+            """Return mean `_layer_ced_scale` over `idxs`, or `self.ced_scale`."""
+            return (
+                sum(self._layer_ced_scale(i) for i in idxs) / len(idxs)
+                if idxs
+                else self.ced_scale
+            )
+
+        enc_l, dec_l, lm, lay = (
+            st.ced_encoder_layers,
+            st.ced_decoder_layers,
+            self.local_moe,
+            self.layers_local,
+        )
+        moe_s = self.ced_scale
+        if 0 < lm < lay and enc_l > 0 and dec_l > 0:
+            if "dense_prefix_moe" in prof.layer_families:
+                moe_start = max(s, prof.num_layers - prof.num_moe_layers)
+                enc_moe = min(lm, max(0, (s + enc_l) - moe_start))
+                dec_moe_layers: Sequence[int] = range(max(s + enc_l, moe_start), e)
+            else:
+                enc_moe = max(lm - dec_l, min(enc_l, ceil(lm * enc_l / lay)))
+                dec_moe_layers = range(s + enc_l, e)
+            moe_s = (enc_moe + (lm - enc_moe) * _mean(dec_moe_layers)) / lm
+        non_moe_s = (
+            (lay * self.ced_scale - lm * moe_s) / (lay - lm)
+            if 0 < lm < lay
+            else self.ced_scale
+        )
+        idx_u = idx_o = self.ced_scale
+        if sp is not None and sp.index_owners:
+            idx_u = _mean(
+                sorted({u for o in sp.index_owners for u in o.users if s <= u < e})
+            )
+            if sp.kind == "csa":
+                idx_o = _mean([o.layer for o in sp.index_owners if s <= o.layer < e])
+        hc_fin = (
+            self._layer_ced_scale(prof.num_layers - 1)
+            if e >= prof.num_layers > 0
+            else 1.0
+        )
+        return _CedScaleFactors(
+            self.ced_scale, moe_s, non_moe_s, idx_u, idx_o, self.ced_scale, hc_fin
         )
 
-    def build(
-        self, plan_error: str = "", meas: MeasurementsData | None = None
-    ) -> ScopeContext:
-        """Build immutable `ScopeContext` across physics, VMEM, and collectives."""
-        profile, workload, chip_spec, parts = (
-            self.profile,
-            self.workload,
-            self.chip_spec,
-            self.parts,
-        )
-        w_bytes = DTYPE_BYTES[profile.weight_dtype.lower()]
-        e_bytes = DTYPE_BYTES[(profile.expert_dtype or profile.weight_dtype).lower()]
-        kv_bytes = DTYPE_BYTES[canonical_kv_dtype(profile.kv_dtype)]
-        st_bytes = DTYPE_BYTES[profile.state_dtype.lower()]
-        dsa, dsa_dcp = self._build_dsa_terms(kv_bytes)
-        is_final = self.active_stage.end_layer >= profile.num_layers
-        hc_params, hc_flops, hc_vec = compute_hyper_connection_terms(
-            profile,
+    def _build_weight_and_param_totals(
+        self,
+        dtype_bytes: tuple[float, float],
+        index_query_params: float,
+        index_key_weight_params: tuple[float, float],
+    ) -> _WeightParamTotals:
+        """Compute parameter counts and static weight byte totals."""
+        prof, parts = self.profile, self.parts
+        w_b, e_b = dtype_bytes
+        idx_k_tot, idx_k_lay = index_key_weight_params
+        hc_loc_p, hc_mm, hc_vec = compute_hyper_connection_terms(
+            prof,
             self.layers_local,
             self.eff_tp,
             self.active_tokens,
-            include_final_mixer=is_final,
+            include_final_mixer=self.active_stage.end_layer >= prof.num_layers,
         )
         base_dense = (
             self.local_attn * parts.attn_params
-            + self.local_indexer * parts.indexer_query_proj_params
+            + self.local_indexer * index_query_params
             + self.local_lin * parts.linear_attn_params
             + (self.layers_local - self.local_moe) * parts.dense_ffn_params
             + self.local_moe * (parts.shared_expert_params + parts.latent_proj_params)
         )
         w_static = (
-            base_dense * w_bytes
-            + self.local_moe
-            * profile.hidden_size
-            * profile.num_experts
-            * float(BF16_BYTES)
-            + self.local_indexer
-            * parts.indexer_key_weight_proj_params
-            * float(BF16_BYTES)
-            + hc_params * float(BF16_BYTES)
+            base_dense * w_b
+            + self.local_moe * prof.hidden_size * prof.num_experts * float(BF16_BYTES)
+            + (idx_k_tot + hc_loc_p) * float(BF16_BYTES)
         )
-        exp_bytes = parts.routed_expert_params * e_bytes
-        hc_per_layer = (
-            ceil(hc_params / max(1, self.layers_local)) * float(BF16_BYTES)
-            if hc_params > 0
+        hc_lay_b = (
+            ceil(hc_loc_p / max(1, self.layers_local)) * float(BF16_BYTES)
+            if hc_loc_p > 0
             else 0.0
         )
-        layer_dense_w = int(
-            (
-                max(
-                    parts.attn_params
-                    + (
-                        parts.indexer_query_proj_params
-                        if self.local_indexer > 0
-                        else 0.0
-                    ),
-                    parts.linear_attn_params,
-                )
-                + (
-                    (parts.shared_expert_params + parts.latent_proj_params)
-                    if self.local_moe > 0
-                    else parts.dense_ffn_params
-                )
-            )
-            * w_bytes
-            + (
-                parts.indexer_key_weight_proj_params * float(BF16_BYTES)
-                if self.local_indexer > 0
-                else 0.0
-            )
-            + hc_per_layer
+        ffn_lay = (
+            (parts.shared_expert_params + parts.latent_proj_params)
+            if self.local_moe > 0
+            else parts.dense_ffn_params
         )
-        tok_split = self.kv_seq_split
-        kv_dtype, kv_per_tok = kv_bytes_per_token(
-            profile, workload, parts.kvh_local, kv_bytes, tok_split
+        attn_lay = max(
+            parts.attn_params + (index_query_params if self.local_indexer > 0 else 0.0),
+            parts.linear_attn_params,
         )
-        res_kv = self.local_attn * self.batch_local * self.eff_ctx * kv_per_tok + (
-            dsa.indexer_k_resident_bytes if dsa.has_dsa else 0.0
+        lay_dense_b = int(
+            (attn_lay + ffn_lay) * w_b + idx_k_lay * float(BF16_BYTES) + hc_lay_b
+        )
+        return _WeightParamTotals(
+            base_dense,
+            w_static,
+            parts.routed_expert_params * e_b,
+            parts.experts_local,
+            hc_mm,
+            hc_vec,
+            lay_dense_b,
+        )
+
+    def _build_kv_and_state_bytes(
+        self, kv_b: float, state_b: float, sparse: _SparseAttnTerms
+    ) -> _KvAndStateBytes:
+        """Compute KV cache resident/read bytes and recurrent state traffic."""
+        prof, wl, parts, div = (
+            self.profile,
+            self.workload,
+            self.parts,
+            self.kv_seq_split,
+        )
+        kv_dt, kv_tok = kv_bytes_per_token(prof, wl, parts.kvh_local, kv_b, div)
+        full_res = self.local_attn * self.batch_local * self.eff_ctx * kv_tok
+        full_read = self.local_attn * self.kv_read_batches * self.eff_ctx * kv_tok
+        res_kv = (
+            sparse.indexer_k_resident_bytes
+            if prof.sparse_attn is not None
+            else (
+                full_res + sparse.indexer_k_resident_bytes
+                if sparse.has_legacy_dsa
+                else full_res
+            )
         )
         kv_read = (
-            dsa.indexer_k_read_bytes + dsa.dsa_kv_gather_bytes
-            if dsa.has_dsa
-            else self.local_attn * self.kv_read_batches * self.eff_ctx * kv_per_tok
+            sparse.indexer_k_read_bytes
+            + sparse.dsa_kv_gather_bytes
+            + sparse.swa_read_bytes
+            if sparse.has_sparse_or_dsa
+            else full_read
         )
-        rec_rw = (
+        state_rw = (
             RECURRENT_STATE_RW_PASSES
             * self.local_lin
             * self.batch_local
             * recurrent_state_bytes_per_layer_req(
-                profile, parts.vh_local, parts.kh_local, st_bytes
+                prof, parts.vh_local, parts.kh_local, state_b
             )
         )
-        kv_lora = profile.kv_lora_rank
-        qk_nope = profile.qk_nope_head_dim or profile.head_dim
-        mla_dim = self.decode_tokens * (
-            2 * kv_lora + profile.qk_rope_head_dim
-        ) + self.prefill_rows * (qk_nope + profile.qk_rope_head_dim + profile.head_dim)
-        loc_kv_w_heads = (
-            (
-                max(1, ceil(profile.num_kv_heads / self.eff_tp))
-                if profile.num_kv_heads > 0
-                else 0
-            )
-            if profile.dcp_span == "tp_group"
-            else parts.kvh_local
+        return _KvAndStateBytes(kv_dt, kv_tok, div, res_kv, kv_read, state_rw)
+
+    def _build_step_flops(
+        self,
+        kv_dt: str,
+        sparse: _SparseAttnTerms,
+        idx_p: tuple[float, float],
+        wt: _WeightParamTotals,
+    ) -> _StepFlops:
+        """Compute dense, KV-attention, and MoE FLOPs with single-path CED scaling."""
+        prof, parts = self.profile, self.parts
+        idx_q_p, idx_k_tot = idx_p
+        kv_l, qk_nope = prof.kv_lora_rank, (prof.qk_nope_head_dim or prof.head_dim)
+        mla_d = self.decode_tokens * (
+            2 * kv_l + prof.qk_rope_head_dim
+        ) + self.prefill_rows * (qk_nope + prof.qk_rope_head_dim + prof.head_dim)
+        kvh_tp = (
+            max(1, ceil(prof.num_kv_heads / self.eff_tp))
+            if prof.num_kv_heads > 0
+            else 0
         )
-        flops_kv = 2.0 * self.local_attn * dsa.attn_ctx * (
-            parts.nh_local * mla_dim
-            if kv_lora
-            else 2.0 * self.active_tokens * parts.q_dim
-        ) + compute_hadamard_kv_bf16_flops(
-            kv_dtype,
-            (parts.nh_local, loc_kv_w_heads, profile.head_dim),
+        loc_kv = kvh_tp if prof.dcp_span == "tp_group" else parts.kvh_local
+        sc = self._build_ced_scale_factors()
+        attn_op = (
+            parts.nh_local * mla_d if kv_l else 2.0 * self.active_tokens * parts.q_dim
+        )
+        had_fl = compute_hadamard_kv_bf16_flops(
+            kv_dt,
+            (parts.nh_local, loc_kv, prof.head_dim),
             self.active_tokens,
             self.local_attn,
         )
-        hc_per_tok = (
-            hc_flops / float(self.active_tokens) if self.active_tokens > 0 else 0.0
+        flops_kv = (
+            2.0 * self.local_attn * sparse.attn_ctx * attn_op + had_fl
+        ) * sc.attn
+        hc_tok = (
+            wt.hc_matmul_flops / float(self.active_tokens)
+            if self.active_tokens > 0
+            else 0.0
         )
-        wd_per_tok = (
-            2.0
-            * (
-                base_dense
-                + self.local_moe * profile.hidden_size * profile.num_experts
-                + self.local_indexer * parts.indexer_key_weight_proj_params
-            )
-            + hc_per_tok
+        moe_r_p = prof.hidden_size * prof.num_experts
+        w_dense_tok = (
+            2.0 * (wt.base_dense_params + self.local_moe * moe_r_p + idx_k_tot) + hc_tok
         )
-        flops_dense = (
-            wd_per_tok * self.active_tokens + flops_kv + dsa.flops_indexer_score
-        )
-        wm_per_tok = (
+        w_moe_tok = (
             2.0
             * parts.ep_dp
             * self.local_moe
-            * profile.top_k
+            * prof.top_k
             * parts.routed_expert_params
             * parts.experts_local
-            / profile.num_experts
+            / prof.num_experts
             if parts.experts_local > 0
             else 0.0
         )
-        flops_moe = wm_per_tok * self.active_tokens
-        vmem_layout = self._build_vmem_and_fusion_layout(layer_dense_w, exp_bytes)
-        ar_cost = compute_all_reduce_transfer_cost(
-            self.token_residual_bytes, self.eff_tp, chip_spec
+        eff_dense = (
+            (
+                self.local_attn * parts.attn_params
+                + self.local_lin * parts.linear_attn_params
+            )
+            * sc.attn
+            + max(0, self.layers_local - self.local_moe)
+            * parts.dense_ffn_params
+            * sc.non_moe
+            + self.local_moe
+            * (parts.shared_expert_params + parts.latent_proj_params + moe_r_p)
+            * sc.moe
+            + (self.local_indexer * idx_q_p) * sc.indexer_user
+            + idx_k_tot * sc.indexer_owner
         )
-        ar_hops = round(math.log2(self.eff_tp)) if self.eff_tp > 1 else 0
-        pcp_tokens = (
-            self.active_tokens if workload.phase == "prefill" else self.chunk_tokens
-        )
-        pcp_bytes = (
-            (self.eff_pcp - 1) * pcp_tokens * self.local_attn * kv_per_tok * tok_split
-        )
-        pcp_time = (
-            pcp_bytes / chip_spec.ici_link_bw_bytes_per_s
-            if self.eff_pcp > 1 and self.local_attn > 0
+        hc = prof.hyper_connection
+        hc_fin = (
+            4.0
+            * hc.num_streams
+            * ceil(prof.hidden_size / max(1, self.eff_tp))
+            * hc.lowrank_dim
+            * self.active_tokens
+            if self.active_stage.end_layer >= prof.num_layers
+            and hc
+            and hc.num_streams > 1
+            and hc.kind == "lowrank"
+            and hc.has_final_mixer
             else 0.0
         )
+        flops_dense = (
+            2.0 * eff_dense * self.active_tokens
+            + max(0.0, wt.hc_matmul_flops - hc_fin) * sc.hc_layer
+            + hc_fin * sc.hc_final
+            + flops_kv
+            + sparse.flops_indexer_score
+        )
+        return _StepFlops(
+            flops_dense,
+            flops_kv,
+            w_moe_tok * self.active_tokens * sc.moe,
+            sc.attn,
+            w_dense_tok,
+            w_moe_tok,
+        )
+
+    def _compute_pcp_ring_time(
+        self, sparse: _SparseAttnTerms, kv_state: _KvAndStateBytes
+    ) -> float:
+        """Compute PCP ring-attention ICI transfer seconds."""
+        if self.eff_pcp <= 1 or self.local_attn <= 0:
+            return 0.0
+        prof, wl = self.profile, self.workload
+        ring_tok = (self.eff_pcp - 1) * (
+            self.active_tokens if wl.phase == "prefill" else self.chunk_tokens
+        )
+        if prof.sparse_attn is not None:
+            per_tok = sparse.sparse_kv_ring_bytes_per_tok
+        else:
+            _, ring_kv_b = kv_bytes_per_token(
+                prof,
+                wl,
+                self.proj_kvh,
+                DTYPE_BYTES[kv_state.kv_dtype],
+                kv_state.token_split_divisor,
+            )
+            per_tok = self.local_attn * ring_kv_b * kv_state.token_split_divisor
+        ring_bytes = ring_tok * per_tok
+        if prof.sparse_attn is not None and prof.sparse_attn.has_separate_window:
+            reqs = (
+                self.kv_read_batches
+                if wl.phase == "prefill"
+                else min(
+                    float(self.batch_local),
+                    max(
+                        1.0,
+                        (self.chunk_tokens * self.eff_pcp) / max(1, self.uncached_isl),
+                    ),
+                )
+            )
+            ring_bytes += (
+                min(reqs * prof.sparse_attn.window_tokens, float(ring_tok))
+                * sparse.window_ring_bytes_per_token
+            )
+        return ring_bytes / self.chip_spec.ici_link_bw_bytes_per_s
+
+    def build(
+        self, plan_error: str = "", meas: MeasurementsData | None = None
+    ) -> ScopeContext:
+        """Build immutable `ScopeContext` across physics, VMEM, and collectives."""
+        prof, wl, chip, parts = self.profile, self.workload, self.chip_spec, self.parts
+        wb, eb = (
+            DTYPE_BYTES[prof.weight_dtype.lower()],
+            DTYPE_BYTES[(prof.expert_dtype or prof.weight_dtype).lower()],
+        )
+        kvb, stb = (
+            DTYPE_BYTES[canonical_kv_dtype(prof.kv_dtype)],
+            DTYPE_BYTES[prof.state_dtype.lower()],
+        )
+        sparse, dsa_dcp = self._build_dsa_terms(kvb)
+        idx_q = sparse.indexer_query_proj_params or 0.0
+        idx_k_tot = sparse.indexer_key_weight_proj_params or 0.0
+        idx_k_lay = sparse.indexer_key_weight_layer_params or 0.0
+        weights = self._build_weight_and_param_totals(
+            (wb, eb), idx_q, (idx_k_tot, idx_k_lay)
+        )
+        kv_state = self._build_kv_and_state_bytes(kvb, stb, sparse)
+        step_flops = self._build_step_flops(
+            kv_state.kv_dtype, sparse, (idx_q, idx_k_tot), weights
+        )
+        vmem_layout, first_slot = self._build_vmem_and_fusion_layout(
+            weights.layer_dense_weight_bytes, weights.exp_bytes
+        )
+        trb = self.token_residual_bytes
+        ar = compute_all_reduce_transfer_cost(trb, self.eff_tp, chip)
+        cs = step_flops.ced_scale
+        gap_hi = max(
+            0.0 if wl.op_overhead_us is None else wl.op_overhead_us,
+            self.priors.default_launch_gap_upper_us,
+        )
+        pp_t = (
+            (trb / chip.ici_link_bw_bytes_per_s + chip.collective_latency_s)
+            if wl.pp > 1 and self.include_pp_handoff
+            else 0.0
+        )
+        a2a_t = (
+            2.0
+            * (parts.ep_dp - 1)
+            / parts.ep_dp
+            * min(max(1, prof.top_k), parts.ep_dp)
+            * trb
+            / chip.ici_egress_bw_bytes_per_s
+            * cs
+            if parts.ep_dp > 1
+            else 0.0
+        )
+        hbm_used = (
+            weights.w_static
+            + self.local_moe * parts.experts_local * weights.exp_bytes
+            + kv_state.resident_kv_bytes
+            + kv_state.recurrent_state_rw_bytes / RECURRENT_STATE_RW_PASSES
+        )
+        no_whole = (
+            wl.pp > 1
+            or vmem_layout.num_segments > 1
+            or len(wl.layer_groups) > 1
+            or prof.num_layers == 1
+            or bool(plan_error)
+        )
         return ScopeContext(
-            vmem_budget=vmem_layout.vmem_budget,
-            single_layer_dense_staging_bytes=vmem_layout.single_layer_dense_staging_bytes,
-            single_layer_expert_staging_bytes=vmem_layout.single_layer_expert_staging_bytes,
-            first_slot_bytes=vmem_layout.first_slot_bytes,
-            gqa_scratch=vmem_layout.gqa_scratch,
-            gdn_scratch=vmem_layout.gdn_scratch,
-            ffn_scratch=vmem_layout.ffn_scratch,
-            layers_local=self.layers_local,
-            num_segments=vmem_layout.num_segments,
-            num_layer_groups=vmem_layout.num_layer_groups,
-            local_moe_layers=self.local_moe,
-            local_attn_layers=self.local_attn,
-            local_linear_layers=self.local_lin,
-            active_tokens=self.active_tokens,
-            single_call_rows=vmem_layout.single_call_rows,
-            eff_ctx=self.eff_ctx,
-            batch_local=self.batch_local,
-            verify_tokens=self.verify_tokens,
-            nh_local=parts.nh_local,
-            q_dim=parts.q_dim,
-            base_dense_params=base_dense,
-            per_token_fused_bytes=vmem_layout.per_token_fused_bytes,
-            token_residual_bytes=self.token_residual_bytes,
-            w_static=w_static,
-            exp_bytes=exp_bytes,
-            experts_local=parts.experts_local,
-            ep_dp=parts.ep_dp,
-            eff_tp=self.eff_tp,
-            row_floor=vmem_layout.row_floor,
-            num_ar=profile.ar_slots_per_layer * self.layers_local
-            if self.eff_tp > 1
-            else 0,
-            ar_hops=ar_cost.hop_count,
-            ar_intra_hops=ar_hops,
-            ar_transfer_time_s=ar_cost.transfer_time_s,
-            ar_transfer_strict_s=ar_cost.nominal_volume_bytes
-            / chip_spec.ici_egress_bw_bytes_per_s,
-            ar_base_lat_s=ar_cost.base_latency_s,
-            egress_bw=chip_spec.ici_egress_bw_bytes_per_s,
-            lat_coll=chip_spec.collective_latency_s,
-            lat_coll_upper=(
+            weights,
+            kv_state,
+            step_flops,
+            sparse,
+            dsa_dcp,
+            vmem_layout,
+            first_slot,
+            self.layers_local,
+            self.local_moe,
+            self.local_attn,
+            self.local_lin,
+            self.local_indexer,
+            self.active_tokens,
+            self.vmem_active_tokens,
+            self.eff_ctx,
+            self.batch_local,
+            self.verify_tokens,
+            self.decode_tokens,
+            self.real_step_tokens,
+            parts.nh_local,
+            parts.q_dim,
+            trb,
+            self.eff_tp,
+            parts.ep_dp,
+            self.eff_pcp,
+            self.eff_dcp,
+            self.max_ici_cores,
+            prof.ar_slots_per_layer * self.layers_local if self.eff_tp > 1 else 0,
+            ar.hop_count,
+            round(math.log2(self.eff_tp)) if self.eff_tp > 1 else 0,
+            ar.transfer_time_s * cs,
+            (ar.nominal_volume_bytes / chip.ici_egress_bw_bytes_per_s) * cs,
+            ar.base_latency_s,
+            chip.ici_egress_bw_bytes_per_s,
+            chip.collective_latency_s,
+            (
                 self.priors.collective_latency_us_bracket[1]
                 if self.priors.collective_latency_us_bracket
                 != DEFAULT_COST_MODEL_PRIORS.collective_latency_us_bracket
-                else chip_spec.collective_latency_us_bracket[1]
+                else chip.collective_latency_us_bracket[1]
             )
             * 1e-6,
-            launch_gap_upper_us=max(
-                0.0 if workload.op_overhead_us is None else workload.op_overhead_us,
-                self.priors.default_launch_gap_upper_us,
+            gap_hi,
+            pp_t,
+            self._compute_pcp_ring_time(sparse, kv_state),
+            a2a_t,
+            chip.peak_flops(prof.weight_dtype, prof.act_dtype),
+            chip.peak_flops(
+                prof.expert_dtype or prof.weight_dtype,
+                prof.expert_act_dtype or prof.act_dtype,
             ),
-            pp_stage_time=(
-                self.token_residual_bytes / chip_spec.ici_link_bw_bytes_per_s
-                + chip_spec.collective_latency_s
-                if workload.pp > 1 and self.include_pp_handoff
-                else 0.0
+            chip.peak_flops(
+                "bf16" if kv_state.kv_dtype in KV_ONLY_DTYPES else kv_state.kv_dtype,
+                prof.act_dtype,
             ),
-            pcp_ring_time=pcp_time,
-            a2a_time=(
-                2.0
-                * (parts.ep_dp - 1)
-                / parts.ep_dp
-                * min(max(1, profile.top_k), parts.ep_dp)
-                * self.token_residual_bytes
-                / chip_spec.ici_egress_bw_bytes_per_s
-                if parts.ep_dp > 1
-                else 0.0
+            chip.bf16_flops_per_s,
+            chip.hbm_bw_bytes_per_s,
+            hbm_used,
+            no_whole,
+            prof.act_dtype.lower() not in FP8_DTYPES
+            or kv_state.kv_dtype not in FP8_DTYPES,
+            plan_error,
+            chip,
+            _resolve_measured_all_reduce_s(meas, self.eff_tp, COLLECTIVE_PATH_XLA, trb),
+            _resolve_measured_all_reduce_s(
+                meas, self.eff_tp, COLLECTIVE_PATH_IN_KERNEL, trb
             ),
-            flops_dense=flops_dense,
-            flops_kv=flops_kv,
-            flops_moe=flops_moe,
-            weight_dense_flops_per_tok=wd_per_tok,
-            weight_moe_flops_per_tok=wm_per_tok,
-            peak_w=chip_spec.peak_flops(profile.weight_dtype, profile.act_dtype),
-            peak_e=chip_spec.peak_flops(
-                profile.expert_dtype or profile.weight_dtype,
-                profile.expert_act_dtype or profile.act_dtype,
-            ),
-            peak_attn=chip_spec.peak_flops(
-                "bf16" if kv_dtype in KV_ONLY_DTYPES else kv_dtype, profile.act_dtype
-            ),
-            bf16_peak=chip_spec.bf16_flops_per_s,
-            attn_is_bf16=profile.act_dtype.lower() not in FP8_DTYPES
-            or kv_dtype not in FP8_DTYPES,
-            kv_cache_read_bytes=kv_read,
-            recurrent_state_rw_bytes=rec_rw,
-            bw_hbm=chip_spec.hbm_bw_bytes_per_s,
-            hbm_used=w_static
-            + self.local_moe * parts.experts_local * exp_bytes
-            + res_kv
-            + rec_rw / RECURRENT_STATE_RW_PASSES,
-            no_whole_step=(
-                workload.pp > 1
-                or vmem_layout.num_segments > 1
-                or len(workload.layer_groups) > 1
-                or profile.num_layers == 1
-                or bool(plan_error)
-            ),
-            plan_error=plan_error,
-            chip_spec=chip_spec,
-            measured_ar_xla_s=_resolve_measured_all_reduce_s(
-                meas, self.eff_tp, COLLECTIVE_PATH_XLA, self.token_residual_bytes
-            ),
-            measured_ar_in_kernel_s=_resolve_measured_all_reduce_s(
-                meas, self.eff_tp, COLLECTIVE_PATH_IN_KERNEL, self.token_residual_bytes
-            ),
-            local_indexer_layers=self.local_indexer,
-            has_dsa=dsa.has_dsa,
-            is_sparse_gather=dsa.is_sparse_gather,
-            indexer_ctx_local=dsa.indexer_ctx_local,
-            dsa_kv_gather_bytes=dsa.dsa_kv_gather_bytes,
-            dsa_kv_strict_bytes=dsa.dsa_kv_strict_bytes,
-            vec_ops_pre_dsa_extra=dsa.vec_ops_pre_dsa_extra + hc_vec,
-            vec_ops_dsa=dsa.vec_ops_dsa,
-            vec_ops_indexer_radix=dsa.vec_ops_indexer_radix,
-            dcp_query_all_gather_transfer_s=dsa_dcp.query_s,
-            dcp_query_all_gather_hops=dsa_dcp.query_hops,
-            dcp_post_attn_transfer_s=dsa_dcp.post_s,
-            dcp_post_attn_hops=dsa_dcp.post_hops,
-            dcp_hops=dsa_dcp.dcp_hops,
-            per_token_fused_bytes_masked=vmem_layout.per_token_fused_bytes_masked,
-            per_token_fused_bytes_grouped=vmem_layout.per_token_fused_bytes_grouped,
-            real_step_tokens=self.real_step_tokens,
-            eff_pcp=self.eff_pcp,
-            eff_dcp=self.eff_dcp,
-            max_ici_cores=self.max_ici_cores,
-            stage_plan=self.stage_plan,
-            decode_tokens=self.decode_tokens,
-            stage_slice=self.active_stage,
-            include_pp_handoff=self.include_pp_handoff,
-            priors=self.priors,
+            self.stage_plan,
+            self.active_stage,
+            self.include_pp_handoff,
+            self.priors,
         )
 
 
@@ -1877,6 +2960,7 @@ class _ScopePricer:
             * effective_residual_streams(profile)
             * self.ctx.layers_local
             * self.ctx.token_residual_bytes
+            * self.ctx.ced_token_scale
             if self.tiled
             else 0.0
         )
@@ -1884,9 +2968,12 @@ class _ScopePricer:
             PER_OP_INDEXER_SCORE_ROUNDTRIP_BYTES
             * self.ctx.local_indexer_layers
             * self.ctx.active_tokens
-            * self.ctx.indexer_ctx_local
-            + PER_OP_DSA_KV_ROUNDTRIP_FACTOR * self.ctx.dsa_kv_gather_bytes
-            if scope == "per_op" and self.ctx.has_dsa and self.ctx.is_sparse_gather
+            * self.ctx.sparse.indexer_ctx_local
+            + PER_OP_DSA_KV_ROUNDTRIP_FACTOR
+            * self.ctx.sparse.dsa_kv_gather_roundtrip_bytes
+            if scope == "per_op"
+            and self.ctx.has_dsa
+            and self.ctx.sparse.is_sparse_gather
             else 0.0
         )
         self.act_bytes = max(self.vmem_budget.act_bytes, extra_act) + dsa_per_op_act
@@ -1913,7 +3000,7 @@ class _ScopePricer:
             * self.ctx.dcp_hops
             if scope != "per_op"
             and self.ctx.has_dsa
-            and self.ctx.is_sparse_gather
+            and self.ctx.sparse.is_sparse_gather
             and self.ctx.dcp_hops > 0
             else 0
         )
@@ -1922,11 +3009,17 @@ class _ScopePricer:
         """Return strict lower-bound step weight bytes under balanced routing."""
         if self.ctx.experts_local == 0:
             return self.ctx.w_static
+        t_eff = max(
+            0.0,
+            self.ctx.active_tokens * self.ctx.ced_token_scale * self.ctx.ep_dp,
+        )
+        token_scale = min(1.0, t_eff)
         e_strict = min(
             float(self.ctx.experts_local),
             max(
-                1.0,
+                token_scale,
                 self.profile.top_k
+                * token_scale
                 * self.ctx.experts_local
                 / max(1, self.profile.num_experts),
             ),
@@ -1936,9 +3029,10 @@ class _ScopePricer:
             + self.ctx.local_moe_layers * e_strict * self.ctx.exp_bytes
         )
 
-    def _pass_moe_pad_factor(self, pass_tokens: int, *, grouped: bool) -> float:
+    def _pass_moe_pad_factor(self, pass_tokens: float, *, grouped: bool) -> float:
         """Return MoE matmul padding factor for one pass of `pass_tokens`."""
         experts_local, ep_dp = self.ctx.experts_local, self.ctx.ep_dp
+        row_floor = self.ctx.vmem_layout.row_floor
         if experts_local == 0 or pass_tokens <= 0:
             return 1.0
         tokens_ep = pass_tokens * ep_dp
@@ -1951,8 +3045,8 @@ class _ScopePricer:
         )
         if grouped:
             avg_m = max(1.0, pairs / experts_hit)
-            return ceil(avg_m / self.ctx.row_floor) * self.ctx.row_floor / avg_m
-        padded_tokens_ep = ceil(tokens_ep / self.ctx.row_floor) * self.ctx.row_floor
+            return ceil(avg_m / row_floor) * row_floor / avg_m
+        padded_tokens_ep = ceil(tokens_ep / row_floor) * row_floor
         return max(1.0, (padded_tokens_ep * experts_hit) / pairs)
 
     def _moe_weights_and_padding(
@@ -1964,10 +3058,12 @@ class _ScopePricer:
     ) -> tuple[float, float]:
         """Return step weight bytes read and the MoE matmul padding factor."""
         experts_local, ep_dp = self.ctx.experts_local, self.ctx.ep_dp
+        row_floor = self.ctx.vmem_layout.row_floor
         if experts_local == 0:
             return self.ctx.w_static, 1.0
+        eff_active = self.ctx.active_tokens * self.ctx.ced_token_scale
         hit = _experts_hit(
-            self.ctx.active_tokens * ep_dp,
+            eff_active * ep_dp,
             self.profile.top_k,
             self.profile.num_experts,
             experts_local,
@@ -1978,14 +3074,13 @@ class _ScopePricer:
         if not grouped and n_splits > 1:
             max_rows_ep = self.vmem_budget.max_vmem_tokens * ep_dp
             tot_pad_rows = (
-                ceil(self.ctx.active_tokens * ep_dp / self.ctx.row_floor)
-                * self.ctx.row_floor
-                if max_rows_ep >= self.ctx.row_floor
-                else n_splits * self.ctx.row_floor
+                ceil(eff_active * ep_dp / row_floor) * row_floor
+                if max_rows_ep >= row_floor
+                else n_splits * row_floor
             )
             full_pairs = max(
                 1.0,
-                self.ctx.active_tokens
+                eff_active
                 * ep_dp
                 * self.profile.top_k
                 * experts_local
@@ -1993,11 +3088,19 @@ class _ScopePricer:
             )
             moe_pad = max(1.0, (tot_pad_rows * hit) / full_pairs)
         elif n_splits <= 1 or self.ctx.active_tokens % n_splits == 0:
-            moe_pad = self._pass_moe_pad_factor(tile_tokens, grouped=grouped)
+            moe_pad = self._pass_moe_pad_factor(
+                tile_tokens * self.ctx.ced_token_scale, grouped=grouped
+            )
         else:
             q, r = divmod(self.ctx.active_tokens, n_splits)
-            hi_pad = self._pass_moe_pad_factor(q + 1, grouped=grouped)
-            lo_pad = self._pass_moe_pad_factor(q, grouped=grouped) if q > 0 else 0.0
+            hi_pad = self._pass_moe_pad_factor(
+                (q + 1) * self.ctx.ced_token_scale, grouped=grouped
+            )
+            lo_pad = (
+                self._pass_moe_pad_factor(q * self.ctx.ced_token_scale, grouped=grouped)
+                if q > 0
+                else 0.0
+            )
             moe_pad = (
                 r * (q + 1) * hi_pad + (n_splits - r) * q * lo_pad
             ) / self.ctx.active_tokens
@@ -2007,7 +3110,7 @@ class _ScopePricer:
         """Return busiest-rank to mean routed-expert load imbalance ratio."""
         if self.ctx.experts_local <= 0:
             return 1.0
-        tokens_ep = self.ctx.active_tokens * self.ctx.ep_dp
+        tokens_ep = self.ctx.active_tokens * self.ctx.ced_token_scale * self.ctx.ep_dp
         owner_groups = 1 if self.expert_mode == "tp" else self.workload.ep
         return experts_hit_busiest(
             tokens_ep,
@@ -2028,7 +3131,7 @@ class _ScopePricer:
         chip_spec = ctx.chip_spec
         vec_rate = chip_spec.vector_f32_ops_per_s
         eff_tp = max(1, ctx.eff_tp)
-        tokens = ctx.active_tokens
+        tokens = ctx.active_tokens * ctx.ced_token_scale
         dense_inter = (
             ceil(profile.intermediate_size / eff_tp)
             if profile.intermediate_size > 0
@@ -2051,8 +3154,9 @@ class _ScopePricer:
             * dense_inter
             * (ctx.layers_local - ctx.local_moe_layers)
             + SWIGLU_ACT_VEC_OPS_PER_ELEM * tokens * shared_inter * ctx.local_moe_layers
-            + ctx.vec_ops_pre_dsa_extra
-            + ctx.vec_ops_dsa
+            + ctx.sparse.vec_ops_pre_dsa_extra
+            + ctx.weights.hc_sinkhorn_vector_ops * ctx.ced_token_scale
+            + ctx.sparse.vec_ops_dsa
         )
         return vec_ops_dense, vec_rate
 
@@ -2090,7 +3194,8 @@ class _ScopePricer:
             per_op_call_factor if self.scope == "per_op" and ctx.eff_tp > 1 else 1
         )
         xla_hbm_coll_s = (
-            (2.0 * eff_num_ar * ctx.token_residual_bytes) / ctx.bw_hbm
+            (2.0 * eff_num_ar * ctx.token_residual_bytes * ctx.ced_token_scale)
+            / ctx.bw_hbm
             if not has_measured_ar and self.scope == "per_op" and ctx.eff_tp > 1
             else 0.0
         )
@@ -2098,9 +3203,9 @@ class _ScopePricer:
         step_transfer_s, step_hops, has_dcp = self._non_dsa_dcp_gather_terms(
             step_call_mult
         )
-        if ctx.has_dsa and ctx.dcp_post_attn_hops > 0:
-            step_hops += n_splits * xla_ar_factor * ctx.dcp_post_attn_hops
-            step_transfer_s += ctx.dcp_post_attn_transfer_s
+        if ctx.has_dsa and ctx.dcp_terms.post_hops > 0:
+            step_hops += n_splits * xla_ar_factor * ctx.dcp_terms.post_hops
+            step_transfer_s += ctx.dcp_terms.post_s
             has_dcp = True
         if ctx.eff_pcp > 1 and ctx.local_attn_layers > 0:
             step_hops += (
@@ -2148,7 +3253,7 @@ class _ScopePricer:
         ctx, profile, workload = self.ctx, self.profile, self.workload
         dcp = effective_dcp(workload)
         has_non_dsa_dcp = (
-            not ctx.has_dsa
+            not ctx.sparse.has_legacy_dsa
             and ctx.local_attn_layers > 0
             and dcp > 1
             and (dcp & (dcp - 1)) == 0
@@ -2172,6 +3277,7 @@ class _ScopePricer:
             ctx.local_attn_layers
             * (dcp - 1)
             * gather_tokens
+            * ctx.ced_token_scale
             * ctx.nh_local
             * bytes_per_head_tok
         )
@@ -2247,9 +3353,9 @@ class _ScopePricer:
         eff_vec_rate = (
             VECTOR_MAX_ELEMENTS_PER_WORD * self.vec_rate if is_strict else self.vec_rate
         )
-        vec_pre_dsa = max(0.0, self.vec_ops_dense - self.ctx.vec_ops_dsa)
+        vec_pre_dsa = max(0.0, self.vec_ops_dense - self.ctx.sparse.vec_ops_dsa)
         if is_strict:
-            vec_pre_dsa = max(0.0, vec_pre_dsa - self.ctx.vec_ops_indexer_radix)
+            vec_pre_dsa = max(0.0, vec_pre_dsa - self.ctx.sparse.vec_ops_indexer_radix)
         dense_only_flops = max(0.0, self.ctx.flops_dense - self.ctx.flops_kv)
         t_matmul_pre_fp8 = (dense_only_flops / self.ctx.peak_w) / eta_dense
         t_matmul_pre_bf16 = (
@@ -2268,21 +3374,23 @@ class _ScopePricer:
         t_matmul_dsa = _dense_attn_matmul_s(
             self.ctx, eta_dense, bf16_attn=bf16_attn, kv_only=True
         )
-        vec_dsa_s = (self.ctx.vec_ops_dsa / eff_vec_rate) / eta_dense
+        vec_dsa_s = (self.ctx.sparse.vec_ops_dsa / eff_vec_rate) / eta_dense
         dcp_gather_s = (
             (
-                self.ctx.dcp_query_all_gather_transfer_s
+                self.ctx.dcp_terms.query_s
                 + self.n_splits
                 * xla_ar_factor
-                * self.ctx.dcp_query_all_gather_hops
+                * self.ctx.dcp_terms.query_hops
                 * lat_coll_s
             )
             / eta_ici
-            if self.ctx.dcp_query_all_gather_hops > 0
+            if self.ctx.dcp_terms.query_hops > 0
             else 0.0
         )
         dsa_bytes = (
-            self.ctx.dsa_kv_strict_bytes if is_strict else self.ctx.dsa_kv_gather_bytes
+            self.ctx.sparse.dsa_kv_strict_bytes
+            if is_strict
+            else self.ctx.sparse.dsa_kv_gather_bytes
         )
         dsa_hbm_s = (dsa_bytes / self.ctx.bw_hbm) / eta_hbm
         total_s = max(pre_stage_s, dcp_gather_s) + max(
@@ -2314,6 +3422,7 @@ class _ScopePricer:
             2.0
             * self.ctx.local_moe_layers
             * self.ctx.active_tokens
+            * self.ctx.ced_token_scale
             * (
                 2 * self.profile.num_experts
                 + 3 * self.profile.top_k
@@ -2340,14 +3449,17 @@ class _ScopePricer:
 
     def _dense_subchannel_strategies_s(self, *, strict: bool) -> tuple[float, float]:
         """Return dense weight subchannel dequant Strategy A and B vector seconds."""
-        elems = self.ctx.base_dense_params
+        elems = self.ctx.weights.base_dense_params
         return _subchannel_dequant_strategies_s(
             SubchannelDequantSpec(
                 streamed_elems=elems,
                 block_k=self.profile.weight_block_k,
                 weight_bytes=DTYPE_BYTES[self.profile.weight_dtype.lower()],
             ),
-            SUBCHANNEL_VPU_OPS_PER_BLOCK * self.ctx.active_tokens * elems,
+            SUBCHANNEL_VPU_OPS_PER_BLOCK
+            * self.ctx.active_tokens
+            * self.ctx.ced_token_scale
+            * elems,
             self.vec_rate,
             strict=strict,
         )
@@ -2378,8 +3490,8 @@ class _ScopePricer:
         )
         eff_state = (
             self.eff_state_bytes
-            - self.ctx.dsa_kv_gather_bytes
-            + self.ctx.dsa_kv_strict_bytes
+            - self.ctx.sparse.dsa_kv_gather_bytes
+            + self.ctx.sparse.dsa_kv_strict_bytes
             if is_strict and self.ctx.has_dsa
             else self.eff_state_bytes
         )
@@ -2398,7 +3510,7 @@ class _ScopePricer:
             VECTOR_MAX_ELEMENTS_PER_WORD * self.vec_rate if is_strict else self.vec_rate
         )
         vec_ops_eff = (
-            max(0.0, self.vec_ops_dense - self.ctx.vec_ops_indexer_radix)
+            max(0.0, self.vec_ops_dense - self.ctx.sparse.vec_ops_indexer_radix)
             if is_strict
             else self.vec_ops_dense
         )
@@ -2677,6 +3789,7 @@ def _build_scope_estimate(
         * effective_residual_streams(profile)
         * ctx.layers_local
         * ctx.token_residual_bytes
+        * ctx.ced_token_scale
         - raw.act_bytes
     )
     gap_floor_us = 0.0 if workload.op_overhead_us is None else workload.op_overhead_us
@@ -3112,6 +4225,7 @@ def evaluate_pipeline_stage_totals(
         None for _ in stage0_estimates
     ]
     cache: dict[tuple[object, ...], tuple[ScopeEstimate, ...]] = {}
+    has_slice_spec = profile.sparse_attn is not None or profile.ced_boundary > 0
     for idx, stage in enumerate(stage_plan.stages):
         inc = idx < stage_plan.pp - 1
         key = (
@@ -3120,6 +4234,7 @@ def evaluate_pipeline_stage_totals(
             stage.linear_layers,
             stage.moe_layers,
             stage.indexer_layers,
+            (stage.start_layer, stage.end_layer) if has_slice_spec else (),
             stage_layer_groups(eval_workload.layer_groups, stage),
             inc,
             stage.end_layer >= profile.num_layers,

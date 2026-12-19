@@ -367,7 +367,11 @@ def test_all_scopes_satisfy_band_ordering_and_empirical_bracket(
         (decode_layout.spec_tokens or 3) if phase in ("verify", "mixed") else 0
     )
     chunk_size = 1024 if phase in ("prefill", "mixed") else 0
-    pcp = 2 if phase in ("prefill", "mixed") else 1
+    pcp = (
+        1
+        if decode_layout.effective_execution == "ced"
+        else (2 if phase in ("prefill", "mixed") else 1)
+    )
     workload = build_preset_workload(
         model_slug,
         phase,
@@ -415,7 +419,7 @@ def test_measured_corpus_empirical_bracket() -> None:
         )
         assert report.ranking_metric == "step_bound_us"
         assert report.active_tokens == int(str(point["rows"]))
-        target_scope = scope_by_name(report, point["scope"])
+        target_scope = scope_by_name(report, str(point["scope"]))
         measured_step_us = float(str(point["step_time_us"]))
         assert (
             target_scope.step_floor_strict_us
