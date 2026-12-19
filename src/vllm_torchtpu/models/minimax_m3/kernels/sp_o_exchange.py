@@ -117,6 +117,7 @@ def supported(rows: int, k: int, n: int, blocks: int, quantize: bool = False) ->
 
 def _kernel(
     order_ref,
+    send_ref,
     rank_ref,
     *refs,
     axis,
@@ -129,8 +130,8 @@ def _kernel(
     of ``recv`` (the rows source ``(rank + slot) % E`` sent; slot 0 is this
     rank's own block) by weight block ``order[j]`` (the replicated weight's
     block of that source), once the block is shifted onto the rows' largest
-    scale. The sends go out in the same order, ``window`` in flight, so every
-    rank's step j waits for the block its peer sent j-th.
+    scale. The sends go out in ``send`` order, ``window`` in flight. Both
+    orders are this rank's rows of the ``[E, E]`` tables (flattened).
 
     ``quantize``: ``q_ref`` holds bf16 rows and ``qs_ref`` their scales
     (lane-dense ``[E, R]``); before step 0 the E - 1 blocks to send are
@@ -167,11 +168,11 @@ def _kernel(
     tn = w_ref.shape[2]
     tm = _row_tile(rows)
     me = rank_ref[0]
-    slot = order_ref[j]
+    slot = order_ref[me * blocks + j]
 
     def send(i):
-        # Rank me - order[i] receives this rank's block in its slot order[i].
-        s = order_ref[i]
+        # Rank me - s receives this rank's i-th sent block in its slot s.
+        s = send_ref[me * blocks + i]
         dst = (me + blocks - s) % blocks
         return pltpu.make_async_remote_copy(
             qbuf.at[s - 1] if quantize else q_ref.at[dst],
@@ -228,7 +229,7 @@ def _kernel(
 
         def chunk(n):
             p, part = n // per, n % per
-            s = order_ref[(p + 1) % blocks]
+            s = send_ref[me * blocks + (p + 1) % blocks]
             src = (me + blocks - s) % blocks
             return s, src, pl.multiple_of(part * ch, ch)
 
@@ -381,7 +382,56 @@ def _kernel(
                 send_scales(o).wait_send()
 
 
-@functools.partial(jax.jit, static_argnames=("axis", "order", "window", "interpret"))
+def link_send_order(
+    layout, order: tuple[int, ...] = _ORDER_8
+) -> tuple[tuple[int, ...], ...]:
+    """Per-rank send order (`exchange_o_proj`'s ``send_order``) for 8 ranks on
+    4 chips x 2 cores in a 2x2 grid. ``layout``: per mesh index, ``(chip
+    coords, core on chip)``. Each rank sends first to the chip one step along
+    grid dim 1, then along dim 0, then to the diagonal chip, and to its
+    chip-pair core last; within a class, in the order the receivers multiply
+    the blocks (``order``). On tpu7x 2x2x1 the blocks a rank sent across dim 1
+    after its dim-0 and diagonal ones were overtaken by diagonal traffic
+    routed through that link and landed last, at a step that waits for them."""
+    coords = [tuple(int(x) for x in c) for c, _ in layout]
+    cores = [int(k) for _, k in layout]
+    chips = sorted(set(coords))
+    if len(layout) != 8 or sorted(zip(coords, cores)) != [
+        (c, k) for c in chips for k in (0, 1)
+    ]:
+        raise ValueError(f"not 4 chips x 2 cores: {layout}")
+    dims = [d for d in range(len(chips[0])) if len({c[d] for c in chips}) > 1]
+    if len(dims) != 2:
+        raise ValueError(f"chips not in a 2x2 grid: {chips}")
+    step = {s: i for i, s in enumerate(order)}
+
+    def link(a, b):
+        diff = [d for d in dims if coords[a][d] != coords[b][d]]
+        if not diff:
+            return 3  # chip-pair core
+        return 2 if len(diff) == 2 else (0 if diff[0] == dims[1] else 1)
+
+    return tuple(
+        (0,) + tuple(sorted(range(1, 8), key=lambda s: (link(r, (r - s) % 8), step[s])))
+        for r in range(8)
+    )
+
+
+def _order_table(order, blocks: int) -> tuple[tuple[int, ...], ...]:
+    # One order for every rank, or one per rank (mesh index).
+    if order and not isinstance(order[0], int):
+        table = tuple(tuple(int(x) for x in row) for row in order)
+    else:
+        table = (tuple(int(x) for x in order),) * blocks
+    assert len(table) == blocks, table
+    for row in table:
+        assert sorted(row) == list(range(blocks)) and row[0] == 0, row
+    return table
+
+
+@functools.partial(
+    jax.jit, static_argnames=("axis", "order", "send_order", "window", "interpret")
+)
 def exchange_o_proj(
     q: jax.Array,
     r: jax.Array | None,
@@ -391,7 +441,8 @@ def exchange_o_proj(
     *,
     axis: str,
     q_scale: jax.Array | None = None,
-    order: tuple[int, ...] | None = None,
+    order: tuple[int, ...] | tuple[tuple[int, ...], ...] | None = None,
+    send_order: tuple[int, ...] | tuple[tuple[int, ...], ...] | None = None,
     window: int | None = None,
     scale_table: jax.Array | None = None,
     interpret: bool = False,
@@ -411,7 +462,10 @@ def exchange_o_proj(
     (`sp_quant_rows.scale_table`, with ``q_scale``): ``q_scale`` is the
     rows' amax (bf16 values, ``E * R`` of them, lane-dense) and the kernel
     looks their scales up. ``order``: the slots (0 first) in the order they
-    are sent and multiplied; ``window``: sends in flight (default all)."""
+    are multiplied, one tuple for every rank or one per rank; ``send_order``:
+    the slots in the order this rank sends its blocks to their owners (rank
+    ``rank - slot`` takes slot ``slot``), likewise (default ``order``);
+    ``window``: sends in flight (default all)."""
     blocks, rows, k = q.shape
     n = w.shape[2]
     quantize = q_scale is not None
@@ -424,12 +478,15 @@ def exchange_o_proj(
     assert supported(rows, k, n, blocks, quantize), (q.shape, w.shape)
     if order is None:
         order = _ORDER_8 if blocks == 8 else tuple(range(blocks))
-    order = tuple(order)
-    assert sorted(order) == list(range(blocks)) and order[0] == 0, order
+    order = _order_table(order, blocks)
+    send_order = order if send_order is None else _order_table(send_order, blocks)
     window = blocks - 1 if window is None else window
     assert 1 <= window <= blocks - 1, window
+    # A held send starts at its sender's step, which only waits on blocks
+    # sent in the same order.
+    assert window == blocks - 1 or send_order == order, (window, send_order)
     tn = _TN
-    lane_dense = pl.BlockSpec((blocks, rows), lambda j, c, o, rk: (0, 0))
+    lane_dense = pl.BlockSpec((blocks, rows), lambda j, c, o, so, rk: (0, 0))
     in_specs = [pl.BlockSpec(memory_space=pl.ANY)]
     operands = [q]
     if quantize:
@@ -438,14 +495,14 @@ def exchange_o_proj(
     if lookup:
         table_shape = sp_quant_rows.SCALE_TABLE_SHAPE
         assert scale_table.shape == table_shape and rows % 128 == 0, rows
-        in_specs.append(pl.BlockSpec(table_shape, lambda j, c, o, rk: (0, 0)))
+        in_specs.append(pl.BlockSpec(table_shape, lambda j, c, o, so, rk: (0, 0)))
         operands.append(scale_table)
     if not exchange_scales:
         in_specs.append(lane_dense)
         operands.append(r.reshape(blocks, rows))
     in_specs += [
-        pl.BlockSpec((1, k, tn), lambda j, c, o, rk: (o[j], 0, c)),
-        pl.BlockSpec((1, tn), lambda j, c, o, rk: (0, c)),
+        pl.BlockSpec((1, k, tn), lambda j, c, o, so, rk: (o[rk[0] * blocks + j], 0, c)),
+        pl.BlockSpec((1, tn), lambda j, c, o, so, rk: (0, c)),
     ]
     operands += [w, s.astype(jnp.float32).reshape(1, n)]
     scratch = [
@@ -471,12 +528,12 @@ def exchange_o_proj(
     if lookup:
         scratch.append(pltpu.VMEM((blocks, rows), jnp.float32))
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2,
+        num_scalar_prefetch=3,
         grid=(blocks, n // tn),
         in_specs=in_specs,
         # Written at the last step only: the block index stays put until then.
         out_specs=pl.BlockSpec(
-            (rows, tn), lambda j, c, o, rk: (0, jnp.where(j == blocks - 1, c, 0))
+            (rows, tn), lambda j, c, o, so, rk: (0, jnp.where(j == blocks - 1, c, 0))
         ),
         scratch_shapes=scratch,
     )
@@ -499,7 +556,8 @@ def exchange_o_proj(
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_sp_o_exchange",
     )(
-        jnp.asarray(order, jnp.int32),
+        jnp.asarray(order, jnp.int32).reshape(-1),
+        jnp.asarray(send_order, jnp.int32).reshape(-1),
         jnp.reshape(rank, (1,)).astype(jnp.int32),
         *operands,
     )

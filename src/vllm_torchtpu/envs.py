@@ -118,6 +118,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_QUANT_PALLAS: str = "off"
     TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT: bool = True
+    TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_LINK_ORDER: bool = False
     TPU_MINIMAX_M3_SP_QRS: bool = False
     TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS: int = 2048
     TPU_MINIMAX_M3_SP_QRS_PARTS: int = 2
@@ -1448,6 +1449,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # quantization runs under the transfer. Off: the "2k" pass runs first.
     "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT": env_bool(
         "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_QUANT", default=True
+    ),
+    # With the exchange kernel on 4 chips x 2 cores: each rank sends its
+    # blocks by ICI link (`sp_o_exchange.link_send_order`) instead of in the
+    # order the receivers multiply them; the receivers' order, and so the
+    # output bits, are unchanged.
+    "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_LINK_ORDER": env_bool(
+        "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_LINK_ORDER", default=False
     ),
     # Sequence-parallel row reduce-scatters (TPU_MINIMAX_M3_SP_MODE) of at
     # least TPU_MINIMAX_M3_SP_QRS_MIN_TOKENS rows run qar_reduce_scatter (int8

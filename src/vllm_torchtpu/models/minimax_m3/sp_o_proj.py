@@ -405,6 +405,15 @@ def arm_exchange() -> bool:
     # given amax's up in.
     reps = torch.from_numpy(sp_quant_rows.scale_table_input()).to(_rank().device)
     table = _scale_table_op(reps).cpu().numpy()
+    send_order = None
+    if envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_LINK_ORDER:
+        layout = pallas_all_reduce.device_layout(mesh)
+        send_order = sp_o_exchange.link_send_order(
+            [(d.coords, d.core_on_chip) for d in layout]
+        )
+        logger.info(
+            "TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_LINK_ORDER: send orders %s", send_order
+        )
 
     def body(attn, rank, w, s, amax=None):
         rows = attn.shape[0] // tp
@@ -427,7 +436,15 @@ def arm_exchange() -> bool:
             q = q.reshape(tp, rows, attn.shape[1])
             r = jax.lax.all_to_all(r.reshape(tp, rows, 1), axis, 0, 0)
         return sp_o_exchange.exchange_o_proj(
-            q, r, rank, w, s, axis=axis, q_scale=q_scale, scale_table=scale_table
+            q,
+            r,
+            rank,
+            w,
+            s,
+            axis=axis,
+            q_scale=q_scale,
+            scale_table=scale_table,
+            send_order=send_order,
         )
 
     def over_mesh(fn, n):
