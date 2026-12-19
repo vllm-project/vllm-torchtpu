@@ -1005,7 +1005,8 @@ def _kernel_v3(
 
     `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query_t`'s
     split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
-    in every step after step 0 issues its first page copies. `lead_only`
+    in every step after step 0 issues its first page copies, before it waits
+    for them. `lead_only`
     (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
     (with `tail_loop`, any group's) scores are needed for the first
     `lead_only_rows` query rows only.
@@ -1199,9 +1200,6 @@ def _kernel_v3(
                 )
         if after_initial is not None:
             after_initial()
-        if scale_bcast_ref is not None:
-            wait_pages(group(0)[1], 0)
-            prep_scales(0, group(0)[1], 0)
         if defer:
             entry0 = work_ref[0]
             defer_refs[0][...] = jnp.zeros(defer_refs[0].shape, jnp.float32)
@@ -1211,6 +1209,13 @@ def _kernel_v3(
 
     if prologue is not None:
         prologue()
+    if scale_bcast_ref is not None:
+
+        @pl.when(step == 0)
+        def _():
+            wait_pages(group(0)[1], 0)
+            prep_scales(0, group(0)[1], 0)
+
     base, live = group(step)
     next_base, next_live = ahead_group(step + ahead)
     if defer:
@@ -1621,27 +1626,18 @@ def _kernel_v3_tiles(
     # Scalar prefetch
     work_ref,  # [groups] lead tile << _TILE_SHIFT | page group within the request
     tile_seq_ref,  # [tiles] query row << _ROW_SHIFT | request of each tile
-    block_tables_ref,  # [max_num_seqs * pages_per_seq]
+    # [max_num_seqs * pages_per_seq] block table; with `table_runs`, the first
+    # work items' pages (`first_group_pages`)
+    block_tables_ref,
     seq_pages_ref,  # as `_kernel_v3`'s; per tile: the pages of the lead tile's group
     tile_count_ref,  # [tiles] tiles of the request from each lead tile on (<= tiles)
     q_slot_ref,  # [groups] query buffer of each work item (flips with the lead tile)
     # In
     q_hbm,  # [T, D] the token-ordered query rows, in HBM
     cache_ref,  # [pages, S / p, p, D] index cache, left in HBM
-    # Out
-    o_hbm,  # [P, max_tiles * Bq] in HBM
-    # Scratch
-    buf,
-    sems,
-    obuf,  # [2, G, tiles * Bq] the step's scores, double-buffered
-    osems,  # DMA semaphores [2] of the score copies
-    q_buf,  # [2, 2 tiles * Bq, D] query rows of the lead tile, double-buffered
-    q_sems,  # DMA semaphores [2] of the query copies
-    q_split,  # [2 D, tiles * Bq] fp8 the lead tile's split query rows
-    q_scale,  # [1, tiles * Bq] f32 their row scales
-    scale_bcast,  # [2, chunk, S, 128] bf16 the first chunk's broadcast slot scales
-    *,
+    *refs,  # [table_hbm] (`table_runs`), o_hbm, scratch, [table_ref, table_sems]
     tiles,
+    table_runs=False,
     **options,
 ):
     """`_kernel_v3` scoring up to `tiles` consecutive query tiles of one
@@ -1657,7 +1653,27 @@ def _kernel_v3_tiles(
     are split into fp8 terms once per lead tile, at its first step, for all
     of its page groups' steps. A lead tile without followers (the request's
     last, of an odd count) scores its full page groups (with `tail_loop`,
-    all of them) with its rows only."""
+    all of them) with its rows only.
+
+    `table_runs`: the block table stays in HBM (``table_hbm``) and only the
+    runs the work items read are copied into SMEM (``table_ref``,
+    `_table_run_loader`), behind the first work items' page copies, instead
+    of the whole table as a scalar prefetch before the kernel starts."""
+    if table_runs:
+        table_hbm, o_hbm, *scratch, table_ref, table_sems = refs
+    else:
+        o_hbm, *scratch = refs
+    (
+        buf,
+        sems,
+        obuf,  # [2, G, tiles * Bq] the step's scores, double-buffered
+        osems,  # DMA semaphores [2] of the score copies
+        q_buf,  # [2, 2 tiles * Bq, D] query rows of the lead tile, double-buffered
+        q_sems,  # DMA semaphores [2] of the query copies
+        q_split,  # [2 D, tiles * Bq] fp8 the lead tile's split query rows
+        q_scale,  # [1, tiles * Bq] f32 their row scales
+        scale_bcast,  # [2, chunk, S, 128] bf16 the first chunk's broadcast slot scales
+    ) = scratch
     step, num_steps = pl.program_id(0), pl.num_programs(0)
     pages_per_step = buf.shape[1]
     rows = q_buf.shape[1] // 2
@@ -1724,6 +1740,22 @@ def _kernel_v3_tiles(
         for i, c in enumerate(cps):
             pl.when(i < count)(c.wait)
 
+    table_options = {}
+    if table_runs:
+        load_runs, wait_rest = _table_run_loader(
+            work_ref,
+            tile_seq_ref,
+            table_hbm,
+            table_ref,
+            table_sems,
+            pages_per_seq=page_table_lib.num_keys(table_ref) // options["max_num_seqs"],
+            pages_per_step=pages_per_step,
+            slots=buf.shape[0],
+        )
+        pl.when(step == 1)(wait_rest)
+        table_options = dict(initial_pages=block_tables_ref, after_initial=load_runs)
+        block_tables_ref = table_ref
+
     # This buffer's copies, started two steps ago, before it is overwritten.
     pl.when(step >= 2)(functools.partial(wait, step - 2, parity))
     _kernel_v3(
@@ -1741,6 +1773,7 @@ def _kernel_v3_tiles(
         lead_only=tile_count_ref[work_ref[step] >> _TILE_SHIFT] == 1,
         lead_only_rows=tile_q,
         scale_bcast_ref=scale_bcast,
+        **table_options,
         **options,
     )
     count, cps = copies(step, parity)
@@ -1814,6 +1847,54 @@ def table_runs_fit(table: jax.Array, pages_per_seq: int, pages_per_step: int) ->
     )
 
 
+def _table_run_loader(
+    work_ref,
+    tile_seq_ref,
+    table_hbm,
+    table_ref,
+    table_sems,
+    *,
+    pages_per_seq: int,
+    pages_per_step: int,
+    slots: int,
+):
+    """`load_runs()` (step 0, once the first work items' page copies are
+    issued: starts every work item's table run, waits for the first `slots`
+    items') and `wait_rest()` (step 1: waits for the others), copying each
+    work item's aligned `_TABLE_RUN_WORDS`-word run of `table_hbm` into the
+    same words of the SMEM `table_ref` (`table_runs_fit`)."""
+    num_steps = pl.num_programs(0)
+    run = -(-pages_per_step // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
+    first = jnp.minimum(num_steps, slots)
+
+    def copy(w, sem):
+        entry = work_ref[w]
+        seq = tile_seq_ref[entry >> _TILE_SHIFT] & _SEQ_MASK
+        key = seq * pages_per_seq + (entry & _GROUP_MASK) * pages_per_step
+        n = _TABLE_RUN_WORDS
+        word = pl.multiple_of(page_table_lib.run_start(table_ref, key)[0] // n * n, n)
+        return pltpu.make_async_copy(
+            table_hbm.at[pl.ds(word, run)], table_ref.at[pl.ds(word, run)], sem
+        )
+
+    def wait(count, sem):
+        def body(_, carry):
+            copy(0, sem).wait()
+            return carry
+
+        jax.lax.fori_loop(0, count, body, 0)
+
+    def load_runs():
+        def start(w, carry):
+            copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
+            return carry
+
+        jax.lax.fori_loop(0, num_steps, start, 0)
+        wait(first, table_sems.at[0])
+
+    return load_runs, lambda: wait(num_steps - first, table_sems.at[1])
+
+
 def _kernel_v3_table_runs(
     # Scalar prefetch
     work_ref,
@@ -1843,40 +1924,18 @@ def _kernel_v3_table_runs(
     (`first_group_pages`), then every work item's run, and waits for the
     runs its own copies read; step 1 waits for the rest."""
     slots, pages_per_step = buf.shape[:2]
-    step, num_steps = pl.program_id(0), pl.num_programs(0)
-    pages_per_seq = page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0]
-    run = -(-pages_per_step // _TABLE_RUN_WORDS) * _TABLE_RUN_WORDS
-    first = jnp.minimum(num_steps, slots)
-
-    def copy(w, sem):
-        entry = work_ref[w]
-        seq = tile_seq_ref[entry >> _TILE_SHIFT] & _SEQ_MASK
-        key = seq * pages_per_seq + (entry & _GROUP_MASK) * pages_per_step
-        n = _TABLE_RUN_WORDS
-        word = pl.multiple_of(page_table_lib.run_start(table_ref, key)[0] // n * n, n)
-        return pltpu.make_async_copy(
-            table_hbm.at[pl.ds(word, run)], table_ref.at[pl.ds(word, run)], sem
-        )
-
-    def wait(count, sem):
-        def body(_, carry):
-            copy(0, sem).wait()
-            return carry
-
-        jax.lax.fori_loop(0, count, body, 0)
-
-    def load_runs():
-        def start(w, carry):
-            copy(w, table_sems.at[jnp.where(w < first, 0, 1)]).start()
-            return carry
-
-        jax.lax.fori_loop(0, num_steps, start, 0)
-        wait(first, table_sems.at[0])
-
-    @pl.when(step == 1)
-    def _():
-        wait(num_steps - first, table_sems.at[1])
-
+    step = pl.program_id(0)
+    load_runs, wait_rest = _table_run_loader(
+        work_ref,
+        tile_seq_ref,
+        table_hbm,
+        table_ref,
+        table_sems,
+        pages_per_seq=page_table_lib.num_keys(table_ref) // seq_pages_ref.shape[0],
+        pages_per_step=pages_per_step,
+        slots=slots,
+    )
+    pl.when(step == 1)(wait_rest)
     _kernel_v3(
         work_ref,
         tile_seq_ref,
@@ -2553,10 +2612,19 @@ def _class_scores(
                 raise NotImplementedError(
                     "several tiles per step need the fp8 prefill tiles of folded pages"
                 )
+            # Only the table runs the work items read reach SMEM: the whole
+            # table as a scalar prefetch (128 KiB at 32 requests x 1M tokens
+            # per DCP 8 rank) is copied before the kernel starts (-1.6 to
+            # -2.4 us per call at 1K-8K-token prefill chunks, anvil bench).
+            table_runs = table_runs_fit(table, pages_per_seq, pages_per_step)
             kernel_fn = functools.partial(
-                _kernel_v3_tiles, tiles=tiles_per_step, **v3_options
+                _kernel_v3_tiles,
+                tiles=tiles_per_step,
+                table_runs=table_runs,
+                **v3_options,
             )
-            num_prefetch, in_specs = 6, [pl.BlockSpec(memory_space=pl.ANY)]
+            num_prefetch = 6
+            in_specs = [pl.BlockSpec(memory_space=pl.ANY)] * (2 if table_runs else 1)
             out_specs = pl.BlockSpec(memory_space=pl.ANY)
             q_tokens = index_q[:, 0]
             ring_scratch += [
@@ -2579,6 +2647,30 @@ def _class_scores(
                 q_tokens,
                 index_cache,
             )
+            if table_runs:
+                ring_scratch += [
+                    pltpu.SMEM(table.shape, table.dtype),
+                    pltpu.SemaphoreType.DMA((2,)),
+                ]
+                first_pages = first_group_pages(
+                    block_tables,
+                    work,
+                    tile_info,
+                    pages_per_seq=pages_per_seq,
+                    pages_per_step=pages_per_step,
+                    count=dopt.slots - 1,
+                )
+                operands = (
+                    work,
+                    tile_info,
+                    first_pages,
+                    pages,
+                    tile_count,
+                    q_slot,
+                    q_tokens,
+                    index_cache,
+                    table,
+                )
             # The query rows stay in HBM, in their own dtype: the padded f32
             # copy and XLA staging it into VMEM cost ~17 us per 8K-token
             # layer (j-b32b5f2c), where the kernel copies only its tiles.
@@ -2644,9 +2736,9 @@ def _class_scores(
                 index_cache,
                 table,
             )
-        # Decode tiles copy their table runs; prefill tiles (many work items
-        # per run: groups of 32-64 pages, several tiles per request) and
-        # tables the runs do not fit scalar-prefetch the whole table.
+        # Decode tiles copy their table runs (as the fp8 prefill tiles of
+        # several tiles per step, above); the other prefill tiles and tables
+        # the runs do not fit scalar-prefetch the whole table.
         elif token_major and table_runs_fit(table, pages_per_seq, pages_per_step):
             kernel_fn = functools.partial(_kernel_v3_table_runs, **v3_options)
             num_prefetch, in_specs = 4, [pl.BlockSpec(memory_space=pl.ANY)] * 2
