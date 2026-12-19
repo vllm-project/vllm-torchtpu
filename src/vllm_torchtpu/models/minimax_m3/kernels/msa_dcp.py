@@ -518,8 +518,9 @@ def _slot_candidates_kernel(
 
     ``out_ref [rows, 2 * topk]``: `pack_candidates` of the picks.
 
-    `loop_blocks` (pair 1, whole blocks): the blocks run in a loop rather than unrolled, so the code holds one
-    block's passes (a parent kernel whose code is reloaded at every call). The same picks."""
+    `loop_blocks` (pair 1, whole blocks): the blocks run in a loop rather than
+    unrolled, so the code holds one block's passes (a parent kernel whose code is
+    reloaded at every call). The same picks."""
     rank = rank_ref[0]
     num_cols = scores_hbm.shape[1]
     max_chunks = num_cols // _SLOT_CHUNK
@@ -530,10 +531,16 @@ def _slot_candidates_kernel(
     iota = jax.lax.broadcasted_iota(jnp.int32, (_SLOTS, _SLOT_ROWS), 0)
     out_row = jax.lax.broadcasted_iota(jnp.int32, (topk, _SLOT_ROWS), 0)
 
-    assert not loop_blocks or (pair == 1 and num_rows % _SLOT_ROWS == 0), (pair, num_rows)
+    assert not loop_blocks or (pair == 1 and num_rows % _SLOT_ROWS == 0), (
+        pair,
+        num_rows,
+    )
 
-    def row0_of(b):  # a block's first row (lane): aligned whether b is static or a loop index
-        return b * _SLOT_ROWS if isinstance(b, int) else pl.multiple_of(b * _SLOT_ROWS, _SLOT_ROWS)
+    def row0_of(b):
+        """A block's first row (lane), aligned for a static or a loop index b."""
+        if isinstance(b, int):
+            return b * _SLOT_ROWS
+        return pl.multiple_of(b * _SLOT_ROWS, _SLOT_ROWS)
 
     def lanes_of(b):
         return pl.ds(row0_of(b), _SLOT_ROWS)
@@ -837,7 +844,8 @@ def decode_candidates_parts(
     """`decode_candidates_packed`'s body for a parent kernel (MKB stage.run): kern(rank_smem [1], pos VMEM
     [1, pos_lanes] i32 (lanes past num_rows = -block_size), scores HBM/ANY [num_rows, num_cols],
     out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch.
-    loop_blocks: the blocks in a loop, one at a time (`_slot_candidates_kernel`; pair 1)."""
+    loop_blocks: the blocks in a loop, one at a time (`_slot_candidates_kernel`;
+    pair 1)."""
     num_blocks = -(-num_rows // _SLOT_ROWS)
     pair = 1 if loop_blocks else max(1, min(pair, num_blocks))
     kernel = functools.partial(
