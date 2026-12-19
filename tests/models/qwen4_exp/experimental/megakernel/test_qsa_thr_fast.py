@@ -161,13 +161,18 @@ def test_kernel_thr_fast_bit_identical(monkeypatch, ctx, zero):
         ck_fn=ck_fn,
     )
     set_features(monkeypatch, VLLM_TPU_MK_QSA_THR_FAST="0")
-    base = run()
+    keep = ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids"))
+    # Keep only the compared numpy arrays (drop `d` / JAX buffers before the next run).
+    raw_base = run()
+    base = tuple(raw_base[i] for i, _ in keep)
+    del raw_base
     for fast, exit_ in (("1", "19,2"), ("ter", "30,1"), ("tec2", "19,2")):
         set_features(
             monkeypatch, VLLM_TPU_MK_QSA_THR_FAST=fast, VLLM_TPU_MK_QSA_THR_EXIT=exit_
         )
-        got = run()
-        for i, name in ((0, "residual"), (3, "ck_new"), (4, "ring_new"), (7, "ids")):
+        raw_got = run()
+        for base_arr, (i, name) in zip(base, keep):
             np.testing.assert_array_equal(
-                got[i], base[i], err_msg=f"{name} {fast} {exit_}"
+                raw_got[i], base_arr, err_msg=f"{name} {fast} {exit_}"
             )
+        del raw_got
