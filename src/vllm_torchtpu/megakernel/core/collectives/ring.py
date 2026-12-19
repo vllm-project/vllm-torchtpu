@@ -237,7 +237,7 @@ class AllReduceRing:
             d.wait_recv()
 
     def _allreduce_ar2d(self, slot, val):
-        """E7 2D-torus AR2D all-reduce (`HIER_AR2D`, R=8, AR_C%512==0).
+        """2D-torus AR2D all-reduce (`HIER_AR2D`, R=8, AR_C%512==0).
 
         Uses 1-hop 2D torus links (`me^2` / `me^4`, zero diagonal `me^6`) with
         half the inter-chip ICI traffic of `HIER=2` when `AR_R % 64 == 0`.
@@ -406,7 +406,7 @@ class AllReduceRing:
             return jnp.concatenate([ag_recv[s, 0], ag_recv[s, 1]], axis=-1).astype(F32)
 
     def _allreduce_exact_width(self, slot, val):
-        """E7 exact-width uneven 2-round RS+AG (`HIER_EXACT_WIDTH`, zero padding).
+        """Exact-width uneven 2-round RS+AG (`HIER_EXACT_WIDTH`, zero padding).
 
         Splits `AR_C // 128` lane tiles across `R` ranks (`[384x4, 256x4]` for
         H=2560, R=8), sums in rank order `0..R-1`, and all-gathers exact widths
