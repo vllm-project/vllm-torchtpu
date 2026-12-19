@@ -823,6 +823,8 @@ class TpuPlatform(Platform):
         "TPU_DP_VOCAB_PARALLEL",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
+        "TPU_USE_ROUTING_MOE",
+        "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION",
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
@@ -1213,6 +1215,7 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        _validate_routing_moe_gmm_vmem_fraction(vllm_config)
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.
@@ -2194,6 +2197,31 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
         logger.warning_once(
             "tpu_moe_remote_scatter has no effect on model_type=%s "
             "(only Qwen4Exp and TPU_USE_ROUTING_MOE use it).",
+            model_type,
+        )
+
+
+def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
+    """Parses TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION, so a bad value fails
+    before the weights load, and warns when nothing will read it.
+
+    Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
+    """
+    if envs.TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION is None:
+        return
+    if not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once(
+            "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION has no effect without "
+            "TPU_USE_ROUTING_MOE=1."
+        )
+        return
+    if vllm_config.model_config is None:
+        return
+    model_type = vllm_config.model_config.hf_text_config.model_type
+    if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
+        logger.warning_once(
+            "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION has no effect on "
+            "model_type=%s: Qwen4Exp's routing MoE layers don't read it.",
             model_type,
         )
 

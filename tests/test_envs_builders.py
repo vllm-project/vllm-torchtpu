@@ -34,6 +34,7 @@ from vllm_torchtpu.envs import (
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
+    env_optional_fraction,
     env_optional_nonnegative_int,
     env_str,
 )
@@ -371,3 +372,25 @@ def test_lws_worker_index_env_parses_optional_nonnegative_int(monkeypatch):
         monkeypatch.setenv("LWS_WORKER_INDEX", bad_value)
         with pytest.raises(ValueError, match="LWS_WORKER_INDEX"):
             _ = envs.LWS_WORKER_INDEX
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_optional_fraction_reads_none_when_unset_or_empty(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_optional_fraction(VAR)() is None
+
+
+@pytest.mark.parametrize("value, expected", [("0.6", 0.6), ("1", 1.0)])
+def test_optional_fraction_parses_values_in_range(monkeypatch, value, expected):
+    monkeypatch.setenv(VAR, value)
+    assert env_optional_fraction(VAR)() == expected
+
+
+@pytest.mark.parametrize("value", ["abc", "0", "-0.1", "1.2", "nan", "inf"])
+def test_optional_fraction_rejects_values_outside_the_range(monkeypatch, value):
+    """A budget of 0 or below has no room, one above 1 overshoots the limit it
+    is a fraction of, and nan or inf cannot scale a byte count."""
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_optional_fraction(VAR)()

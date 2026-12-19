@@ -115,6 +115,7 @@ if TYPE_CHECKING:
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
     USE_MOE_FUSED_EP_KERNEL: bool = False
     TPU_USE_ROUTING_MOE: bool = False
+    TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION: float | None = None
     MOE_FUSED_EP_KERNEL_IMPL: str | None = None
     MOE_FUSED_EP_ENABLE_W4A8: bool = False
     MOE_FUSED_EP_KERNEL_MIN_TOKENS: int = 1024
@@ -381,6 +382,26 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
         return value
 
     return _get_nonnegative_float_env
+
+
+def env_optional_fraction(env_name: str) -> Callable[[], float | None]:
+    """Optional fraction knob in (0, 1]; unset or empty reads as ``None``."""
+    parse_float = env_float(env_name, 0.0)
+
+    def _get_optional_fraction_env() -> float | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        fraction = parse_float()
+        # Written so that nan fails too: every comparison with nan is False.
+        if not 0.0 < fraction <= 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be a number "
+                "greater than 0 and at most 1."
+            )
+        return fraction
+
+    return _get_optional_fraction_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -917,6 +938,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Run expert-parallel MoE layers with tokamax's routing_moe kernel
     # (layers/adapter/routing_moe.py). Exclusive with USE_MOE_FUSED_EP_KERNEL.
     "TPU_USE_ROUTING_MOE": env_bool("TPU_USE_ROUTING_MOE"),
+    # Fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of
+    # TPU_USE_ROUTING_MOE layers may use (tokamax
+    # RoutingGmmPlan.vmem_usage_fraction). Unset keeps tokamax's default (0.9).
+    # Lower it (0.8, say) when routing_gmm fails to compile with a VMEM
+    # out-of-memory error. Qwen4Exp's own routing MoE layers ignore it.
+    "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION": env_optional_fraction(
+        "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION"
+    ),
     # Explicit implementation selection also enables fused EP. When unset,
     # preserve the legacy enable flag and v2 behavior. Adaptive owns its
     # admission, automatically supports FP4 and never falls back to GMM.

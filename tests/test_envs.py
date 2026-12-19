@@ -18,6 +18,7 @@ under the recipes that still set the old name and change results they have
 already recorded.
 """
 
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -25,6 +26,7 @@ from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
 from vllm_torchtpu import patch_registry
+from vllm_torchtpu.platforms import tpu_platform
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
@@ -132,3 +134,50 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_a_bad_routing_gmm_vmem_fraction(monkeypatch, vllm_config):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", "1.2")
+
+    with pytest.raises(ValueError, match="TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_routing_moe_knobs_reach_ray_workers():
+    """Ray copies only listed names to remote workers, which build the op."""
+    for name in ("TPU_USE_ROUTING_MOE", "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION"):
+        assert name in TpuPlatform.additional_env_vars
+
+
+@pytest.mark.parametrize(
+    "fraction, routing_moe, model_type, warns",
+    [
+        (None, "0", "qwen3_5_text", False),
+        ("0.8", "1", "qwen3_5_text", False),
+        ("0.8", "0", "qwen3_5_text", True),
+        ("0.8", "1", "qwen4_exp_text", True),
+    ],
+    ids=["unset", "routing_moe", "routing_moe_off", "qwen4_exp"],
+)
+def test_routing_gmm_vmem_fraction_warns_where_nothing_reads_it(
+    monkeypatch, fraction, routing_moe, model_type, warns
+):
+    """Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan."""
+    warn = MagicMock()
+    monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", routing_moe)
+    if fraction is None:
+        monkeypatch.delenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", raising=False)
+    else:
+        monkeypatch.setenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", fraction)
+    model_config = SimpleNamespace(
+        hf_text_config=SimpleNamespace(model_type=model_type)
+    )
+
+    tpu_platform._validate_routing_moe_gmm_vmem_fraction(
+        SimpleNamespace(model_config=model_config)
+    )
+
+    assert warn.called is warns
