@@ -101,10 +101,13 @@ def _started(request: Any) -> bool:
 
 
 class TpuPipelineChunkScheduler(Scheduler):
-    # Prompt tokens of a request in the local prefix cache, counted as the
-    # prefix-aware scheduler counts them; it reads only kv_cache_manager and
-    # the _paw_scoring_broken latch.
-    _prefix_warmth = PrefixAwareScheduler._prefix_warmth
+    def _prefix_warmth(self, request: Any) -> int:
+        # Prompt tokens of a request in the local prefix cache, counted as the
+        # prefix-aware scheduler counts them; it reads only kv_cache_manager and
+        # the _paw_scoring_broken latch.
+        return PrefixAwareScheduler._prefix_warmth(
+            cast(PrefixAwareScheduler, self), request
+        )
 
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
