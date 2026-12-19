@@ -53,6 +53,8 @@ from vllm_torchtpu.kernels.ragged_paged_attention.v3.util import (
 )
 
 _NEG = float(jnp.finfo(jnp.float32).min)
+# A masked key's bias: exact in bf16, finite, and far below any score.
+_MASKED = -(2.0**100)
 _LANES = 128
 # VMEM a global layer's KV ring may take (plus a spare page per slot, where
 # shifted decodes' unused pages land): a context that does not fit runs as
@@ -141,6 +143,13 @@ class _Geometry:
         return self.window is not None and self.single_block(1, self.block_kv_decode)
 
     @property
+    def mask_row(self) -> bool:
+        """Whether ``rel_proj``'s padded table carries a mask row, which a near
+        block's bias matmul picks up through a ones column: windows within
+        the bias extent (every key a near block keeps is in the table)."""
+        return self.window is not None and self.window <= self.rel_extent
+
+    @property
     def ring_decodes(self) -> bool:
         """Whether decodes run one at a time from the ring with their pages
         landed shifted (``run_ring_decodes``): global layers whose decode block
@@ -213,11 +222,18 @@ def packed_kv(k: jax.Array, v: jax.Array, kv_dtype: jnp.dtype) -> jax.Array:
 
 
 def _padded_reversed_proj(reversed_proj: jax.Array, geo: _Geometry) -> jax.Array:
-    """``[R, W]``: column ``y`` is ``rel_proj[:, anchor - y]``, 0 outside;
-    ``reversed_proj`` is ``rel_proj[:, ::-1]``."""
+    """``[R + mask_row, W]``: column ``y`` is ``rel_proj[:, anchor - y]``, 0
+    outside; ``reversed_proj`` is ``rel_proj[:, ::-1]``. With a window, row R
+    is _MASKED at the distances ``anchor - y`` outside it (the future, its
+    end and past) and 0 inside."""
     left = geo.anchor - geo.rel_extent + 1
     right = geo.padded_proj_width - left - geo.rel_extent
-    return jnp.pad(reversed_proj, ((0, 0), (left, right))).astype(geo.bias_dtype)
+    padded = jnp.pad(reversed_proj, ((0, 0), (left, right))).astype(geo.bias_dtype)
+    if not geo.mask_row:
+        return padded
+    dist = geo.anchor - jnp.arange(geo.padded_proj_width)
+    mask = jnp.where((dist >= 0) & (dist < geo.window), 0.0, _MASKED)
+    return jnp.concatenate([padded, mask[None].astype(geo.bias_dtype)], axis=0)
 
 
 def _kernel(
@@ -564,6 +580,9 @@ def _kernel(
         precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
 
         def times_window(lhs):
+            if g.mask_row:
+                ones = jnp.ones((lhs.shape[0], 1), lhs.dtype)
+                lhs = jnp.concatenate([lhs, ones], axis=1)
             return jnp.dot(
                 lhs, window, precision=precision, preferred_element_type=jnp.float32
             )
@@ -659,9 +678,11 @@ def _kernel(
                     m_ref[kh, :rows] = jnp.broadcast_to(sinks, (rows, _LANES))
                     l_ref[kh, :rows] = jnp.ones((rows, _LANES), jnp.float32)
                     acc_ref[kh, :rows] = jnp.zeros((rows, D), jnp.float32)
-                row_pos = pos0 + stack(
-                    [lax.broadcasted_iota(jnp.int32, (block_q, block_kv), 0)] * group
-                )
+                if not (g.mask_row and single_block):
+                    row_pos = pos0 + stack(
+                        [lax.broadcasted_iota(jnp.int32, (block_q, block_kv), 0)]
+                        * group
+                    )
 
                 def kv_step(b, near):
                     kv_slot = counters_ref[_KV_CNT]
@@ -674,12 +695,15 @@ def _kernel(
                 def attend_keys(kv_slot, k0, width, near):
                     """Online-softmax update with the slot's first ``width``
                     keys, from ``k0``."""
-                    key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-                    dist = row_pos[:, :width] - key_pos
-                    mask = (dist >= 0) if near else None
-                    if g.window is not None:
-                        in_window = dist < g.window
-                        mask = in_window if mask is None else mask & in_window
+                    if near and g.mask_row:
+                        mask = None  # in the bias
+                    else:
+                        key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
+                        dist = row_pos[:, :width] - key_pos
+                        mask = (dist >= 0) if near else None
+                        if g.window is not None:
+                            in_window = dist < g.window
+                            mask = in_window if mask is None else mask & in_window
                     for kh in range(g.num_kv_heads):
                         k, v = load_kv(kv_slot, kh, width)
                         s = lax.dot_general(
@@ -868,7 +892,7 @@ def _kernel(
                         )
                     )
             # Column c of the window is distance keys - 1 - c, for every decode.
-            window = proj_ref[:, pl.ds(g.anchor - (keys - 1), keys)]
+            window = proj_ref[:R, pl.ds(g.anchor - (keys - 1), keys)]
             precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
             bias = jnp.dot(
                 jnp.concatenate([stack(w["rels"]) for w in work], axis=0),
@@ -1025,7 +1049,7 @@ def _kernel(
             aux_row = aux_buf[slot, 0:1, 0, :]
             # Column c of the window is distance nb - 1 - c: the last nb keys.
             nb = min(width, bias_keys)
-            window = proj_ref[:, pl.ds(g.anchor - (nb - 1), nb)]
+            window = proj_ref[:R, pl.ds(g.anchor - (nb - 1), nb)]
             precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
             mask = lax.broadcasted_iota(jnp.int32, (rows, width), 1) >= shift
             outs = []
