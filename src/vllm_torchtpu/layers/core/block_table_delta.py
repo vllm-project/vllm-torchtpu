@@ -73,6 +73,9 @@ def _versioned_subclass(base: type) -> type:
     writes columns `[num_blocks_per_row[row], ...)`. So a row whose version
     moved past a snapshot but whose rewrite did not changed only in the
     columns between the snapshot's and the current `num_blocks_per_row`.
+    `_row_extent[row]` bounds the row's nonzero columns: every column at or
+    past it is zero. Mutators only shrink it when they zero the whole row.
+    `_max_extent` bounds every row's.
     """
     cls = _tracked_classes.get(base)
     if cls is not None:
@@ -84,29 +87,52 @@ def _versioned_subclass(base: type) -> type:
             self._row_version[rows] += 1
             self._row_rewrite[rows] = self._row_version[rows]
 
+        def _written(self, row):
+            extent = max(self._row_extent[row], self.num_blocks_per_row[row])
+            self._row_extent[row] = extent
+            self._max_extent = max(self._max_extent, int(extent))
+
+        def _zeroed(self, row, cols):
+            # Columns [0, cols) were zeroed; the row is all zeros if nothing
+            # past them was ever written.
+            if self._row_extent[row] <= cols:
+                self._row_extent[row] = 0
+                self._max_extent = int(self._row_extent.max())
+
         def append_row(self, block_ids, row_idx):
             super().append_row(block_ids, row_idx)
+            self._written(row_idx)
             self._bt_mutations += 1
             self._row_version[row_idx] += 1
 
         def add_row(self, block_ids, row_idx):
             super().add_row(block_ids, row_idx)
+            self._written(row_idx)
             self._rewrote(row_idx)
 
         def clear_row(self, row_idx):
+            cols = self.num_blocks_per_row[row_idx]
             super().clear_row(row_idx)
+            self._zeroed(row_idx, cols)
             self._rewrote(row_idx)
 
         def move_row(self, src, tgt):
+            cols = self.num_blocks_per_row[src]
             super().move_row(src, tgt)
+            self._written(tgt)
+            self._zeroed(src, cols)
             self._rewrote([src, tgt])
 
         def swap_row(self, src, tgt):
             super().swap_row(src, tgt)
+            extent = self._row_extent
+            extent[src], extent[tgt] = extent[tgt], extent[src]
             self._rewrote([src, tgt])
 
         def clear(self):
             super().clear()
+            self._row_extent[:] = 0
+            self._max_extent = 0
             self._rewrote(slice(None))
 
     _Versioned.__name__ = f"Versioned{base.__name__}"
@@ -123,7 +149,15 @@ def ensure_tracked(block_table: Any) -> int:
     """
     token = getattr(block_table, "_bt_delta_token", None)
     if token is None:
-        num_rows = block_table.get_cpu_tensor().shape[0]
+        table = block_table.get_cpu_tensor().numpy()
+        num_rows = table.shape[0]
+        nonzero = table != 0
+        block_table._row_extent = np.where(
+            nonzero.any(axis=1),
+            table.shape[1] - np.argmax(nonzero[:, ::-1], axis=1),
+            0,
+        ).astype(np.int64)
+        block_table._max_extent = int(block_table._row_extent.max(initial=0))
         block_table._row_version = np.zeros(num_rows, dtype=np.int64)
         block_table._row_rewrite = np.zeros(num_rows, dtype=np.int64)
         block_table._bt_mutations = 0
@@ -167,6 +201,7 @@ class _EntryState:
     num_reqs: int  # live rows; rows past this are zeros
     versions: np.ndarray  # source-row versions at upload, length num_reqs
     nblocks: np.ndarray  # source-row num_blocks_per_row at upload
+    max_extent: int  # source table's _max_extent at upload: zeros past it
     mutations: int  # source table's total mutation count at upload
 
 
@@ -250,11 +285,16 @@ class BlockTableDeltaStager:
                 app_rows = changed[~rewritten].tolist()
             if full_rows.size:
                 # Rows rewritten in place, or entering / leaving the live range:
-                # compare their whole active width against the mirror.
-                width = max(active_cols, st.active_cols)
+                # compare their active width against the mirror, up to the
+                # widest nonzero column any row on either side holds.
+                width = min(
+                    max(active_cols, st.active_cols),
+                    max(bt._max_extent, st.max_extent),
+                )
                 expected = np.zeros((full_rows.size, width), dtype=np.int32)
                 live = full_rows < num_reqs
-                expected[live, :active_cols] = source[full_rows[live], :active_cols]
+                cols = min(active_cols, width)
+                expected[live, :cols] = source[full_rows[live], :cols]
                 r, c = np.nonzero(expected != mirror[full_rows, :width])
                 rows = full_rows[r]
                 new = expected[r, c]
@@ -283,6 +323,7 @@ class BlockTableDeltaStager:
             st.num_reqs = num_reqs
             st.versions = versions.copy()
             st.nblocks = nblocks.copy()
+            st.max_extent = bt._max_extent
             st.mutations = mutations
         self._layouts.move_to_end(key)
         if count:
@@ -324,6 +365,7 @@ class BlockTableDeltaStager:
                     num_reqs,
                     bt._row_version[start : start + num_reqs].copy(),
                     bt.num_blocks_per_row[start : start + num_reqs].copy(),
+                    bt._max_extent,
                     bt._bt_mutations,
                 )
             )
