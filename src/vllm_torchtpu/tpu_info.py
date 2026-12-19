@@ -240,6 +240,17 @@ def get_num_cores_per_chip() -> int:
 
 
 def get_num_chips() -> int:
+    num_chips = envs.VLLM_TPU_NUM_CHIPS
+    if num_chips is not None:
+        # scope="process": get_num_chips() also runs during `import vllm`
+        # (_log_tpu_info), before vllm.distributed.parallel_state can import.
+        logger.warning_once(
+            "tpu_info | Using VLLM_TPU_NUM_CHIPS=%d override; skipping "
+            "/dev/accel* and /dev/vfio* device detection.",
+            num_chips,
+            scope="process",
+        )
+        return num_chips
     # Linux DRM accel / NVIDIA >= 570.x drivers expose /dev/accel as a
     # directory (/dev/accel/accel0), whereas TPU nodes expose char devices
     # (/dev/accel0, ...).
