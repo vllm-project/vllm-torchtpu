@@ -331,6 +331,41 @@ def test_softcap_preserves_masked_vocab_padding(monkeypatch):
     assert int(outs_temp[0].max().item()) < vocab
 
 
+def test_head_rows_past_processor_vocab_are_never_sampled(monkeypatch):
+    """A head padded beyond the processor's vocabulary with no shard padding
+    (Inkling2: 201024 rows, 200058 tokens) masks the rows past it, as the
+    full-logits gather drops them."""
+    gen = torch.Generator().manual_seed(7)
+    head_rows, vocab, hidden, tp_size, rows = 512, 300, 8, 2, 64
+    weight = torch.randn(head_rows, hidden, generator=gen, dtype=torch.float32)
+    weight[vocab:] = 1e4
+    shards = _shards(weight, tp_size)
+    assert all(int(s.num_org_vocab_padding) == 0 for s in shards)
+    owners = [
+        distributed_sampling.resolve_head_owner(
+            _Owner(shards[r], vocab, soft_cap=30.0), dp_lockstep=False
+        )
+        for r in range(tp_size)
+    ]
+    hidden_states = torch.rand((rows, hidden), generator=gen, dtype=torch.float32)
+    width = distributed_sampling_ops.rng_width(Mode.PURE_TEMP, tp_size, 256)
+    u = torch.rand((rows, width), generator=gen, dtype=torch.float32)
+    ref_greedy = (hidden_states @ weight[:vocab].T).argmax(dim=-1, keepdim=True)
+    for temp in (0.0, 1.0):
+        temps = torch.full((rows, 1), temp, dtype=torch.float32)
+        outs = _run_across_ranks(
+            lambda r, t=temps: distributed_sampling_ops.sample_pure_temp(
+                owners[r], hidden_states, t, u
+            ),
+            tp_size,
+            monkeypatch,
+        )
+        assert torch.equal(outs[0], outs[1])
+        assert int(outs[0].max()) < vocab
+        if temp == 0.0:
+            assert torch.equal(outs[0], ref_greedy)
+
+
 def test_quantized_transposed_head_weight_and_bias(monkeypatch):
     """Transposed [hidden, shard_vocab] quantized weights and head bias work."""
     gen = torch.Generator().manual_seed(21)

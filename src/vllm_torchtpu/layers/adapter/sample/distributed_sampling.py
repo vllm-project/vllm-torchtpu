@@ -79,14 +79,12 @@ def rng_width(mode: DistributedSamplingMode, tp_size: int, shard_vocab: int) -> 
     raise ValueError(f"rng_width expects TOPK_TOPP or PURE_TEMP, got {mode!r}")
 
 
-def _mask_shard_padding(
-    logits: torch.Tensor, num_padding: torch.Tensor
-) -> torch.Tensor:
-    """Sets trailing ``num_padding`` padding columns of ``logits`` to ``-inf``."""
+def _mask_outside_vocab(logits: torch.Tensor, num_valid: torch.Tensor) -> torch.Tensor:
+    """Sets the columns of ``logits`` at or past ``num_valid`` to ``-inf``."""
     shard_vocab = logits.shape[-1]
     cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
     return torch.where(
-        cols.unsqueeze(0) < shard_vocab - num_padding,
+        cols.unsqueeze(0) < num_valid,
         logits,
         torch.full_like(logits, float("-inf")),
     )
@@ -103,7 +101,13 @@ def _prepare_shard_logits(
     assert logits is not None
     vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
     num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
-    logits = _mask_shard_padding(logits, num_padding)
+    # The full-logits path also drops head rows past the processor's
+    # vocabulary (``LogitsProcessor._get_logits``), which the shard padding
+    # does not cover when the head is padded beyond it.
+    num_valid = torch.minimum(
+        logits.shape[-1] - num_padding, processor.org_vocab_size - vocab_start
+    )
+    logits = _mask_outside_vocab(logits, num_valid)
     shard_max, shard_argmax = torch.max(logits, dim=-1, keepdim=True)
     greedy_pair = torch.cat(
         [
