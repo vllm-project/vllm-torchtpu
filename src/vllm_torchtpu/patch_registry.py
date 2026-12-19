@@ -125,7 +125,7 @@ PATCHES = (
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
-    Patch("vllm_torchtpu.runner.kvl_inwait:install_mq_hook", ("worker_init",)),
+    Patch("vllm_torchtpu.runner.kvl_inwait:install_mq_hook", _ACTIVE),
     Patch(
         "vllm_torchtpu:_patch_vllm_tpu_runner_validation",
         ("pre_register", *_ACTIVE),
