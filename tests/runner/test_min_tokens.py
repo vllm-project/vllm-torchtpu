@@ -587,6 +587,7 @@ def _plain_step_runner(num_output, logits, req_id="r0"):
             pooler_output_list=[],
             top_tokens=False,
             kv_save_nan_check=None,
+            dropped_drafts={},
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,

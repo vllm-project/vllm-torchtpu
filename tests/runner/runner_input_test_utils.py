@@ -70,6 +70,11 @@ def _make_runner(
     runner._pcp_enabled = pcp_size > 1
     runner._mtp_enabled = mtp_enabled
     runner._mtp_prefill_only = mtp_enabled and pcp_size > 1
+    runner._is_dspark_pd_producer = False
+    # execute_model()'s per-step hooks, all off.
+    runner._token_copy_handoff = None
+    runner._guard_eval_skipper = SimpleNamespace(pending=False)
+    runner._lm_head_dump = None
     runner._pp_is_first = True
     runner._pp_is_last = True
     runner._pp_wave = None

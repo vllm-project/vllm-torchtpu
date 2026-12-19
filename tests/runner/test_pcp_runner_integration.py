@@ -68,6 +68,9 @@ def test_execute_model_pcp_mtp_prefill_only_boundary(
     # The fixture already represents the batch after the scheduler update.
     runner._update_states = lambda _: None
     runner._flush_disjoint_async_results = lambda **_: None
+    runner._refuse_past_prompt = lambda out, who: TPUModelRunner._refuse_past_prompt(
+        runner, out, who
+    )
 
     class ForwardBoundaryReached(Exception):
         pass
@@ -82,6 +85,56 @@ def test_execute_model_pcp_mtp_prefill_only_boundary(
     else:
         with pytest.raises(ForwardBoundaryReached):
             TPUModelRunner.execute_model(runner, _scheduler_output(scheduled_tokens))
+
+
+@pytest.mark.parametrize("async_scheduling", [False, True])
+@pytest.mark.parametrize("producer", [False, True])
+def test_execute_model_runs_padded_final_prompt_token_alone(producer, async_scheduling):
+    """vLLM pads a full-prefix-hit request to 1 + K rows of placeholder drafts
+    (pad_spec_decode); a prompt-only runner runs its last prompt token alone
+    instead of refusing the step as a verify past the prompt."""
+    scheduled_tokens = [4, 8]
+    runner = _make_runner(
+        num_computed_tokens=[0, 7],
+        prompt_tokens=[8, 8],
+        scheduled_tokens=scheduled_tokens,
+        token_paddings=[256],
+        mtp_enabled=not producer,
+        pcp_size=1 if producer else 2,
+    )
+    runner._is_dspark_pd_producer = producer
+    runner.execute_model_state = None
+    runner.scheduler_config.async_scheduling = async_scheduling
+    runner._update_states = lambda _: None
+    runner._flush_disjoint_async_results = lambda **_: None
+    runner._refuse_past_prompt = lambda out, who: TPUModelRunner._refuse_past_prompt(
+        runner, out, who
+    )
+    seen = []
+
+    class ForwardBoundaryReached(Exception):
+        pass
+
+    def stop_before_forward(out):
+        seen.append(out)
+        raise ForwardBoundaryReached
+
+    runner._reorder_batch_for_rpa = stop_before_forward
+    out = _scheduler_output(scheduled_tokens)
+    out.scheduled_spec_decode_tokens = {"req1": [-1] * 7}
+    out.num_spec_tokens_to_schedule = 7
+    if producer and not async_scheduling:
+        # A sync producer has no prompt-boundary guard; it is left as it was.
+        with pytest.raises(ForwardBoundaryReached):
+            TPUModelRunner.execute_model(runner, out)
+        assert seen[0] is out
+        return
+    with pytest.raises(ForwardBoundaryReached):
+        TPUModelRunner.execute_model(runner, out)
+    assert seen[0].num_scheduled_tokens == {"req0": 4, "req1": 1}
+    assert seen[0].total_num_scheduled_tokens == 5
+    assert seen[0].scheduled_spec_decode_tokens == {}
+    assert out.num_scheduled_tokens == {"req0": 4, "req1": 8}
 
 
 @pytest.mark.parametrize("bucket", [1, 4])

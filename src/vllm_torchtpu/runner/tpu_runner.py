@@ -187,6 +187,10 @@ from vllm_torchtpu.runner.mm_encoder_manager import (
     maybe_create_mm_encoder_manager,
 )
 from vllm_torchtpu.runner.mm_video_chunking import chunked_video_encoding
+from vllm_torchtpu.runner.prompt_only_steps import (
+    compact_grammar_rows,
+    drop_placeholder_drafts,
+)
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -260,6 +264,9 @@ class ExecuteModelState:
     # (TPU_GREEDY_TOP_TOKENS).
     top_tokens: bool = False
     kv_save_nan_check: KVSaveNanCheck | None = None
+    # Prompt-only runners: placeholder drafts dropped per request this step
+    # (runner/prompt_only_steps.py).
+    dropped_drafts: dict[str, int] = field(default_factory=dict)
 
 
 # Per-step mamba read-offset operations, consolidated into single cached
@@ -4394,6 +4401,13 @@ class TPUModelRunner(GPUModelRunner):
         if self._lm_head_dump is not None:
             # Debug only: the previous step's LM head inputs.
             self._lm_head_dump.save()
+        dropped_drafts: dict[str, int] = {}
+        if self._mtp_prefill_only or (
+            self._is_dspark_pd_producer and self.scheduler_config.async_scheduling
+        ):
+            # Prompt-only: vLLM may pad a full-prefix-hit request with
+            # placeholder drafts; run its prompt token alone.
+            scheduler_output, dropped_drafts = drop_placeholder_drafts(scheduler_output)
         # Update cached state
         self._update_states(scheduler_output)
         if self.scheduler_config.async_scheduling:
@@ -4949,6 +4963,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices_list=mamba_state_indices_list,
             top_tokens=top_tokens,
             kv_save_nan_check=nan_check,
+            dropped_drafts=dropped_drafts,
         )
 
         if self.is_pooling_model:
@@ -6190,6 +6205,9 @@ class TPUModelRunner(GPUModelRunner):
         state = self.execute_model_state
         scheduler_output = state.scheduler_output
         self.execute_model_state = None
+        grammar_output = compact_grammar_rows(
+            grammar_output, scheduler_output, state.dropped_drafts
+        )
         min_toks = self._min_tokens_batch_state()
 
         # Used to keep rand draws consistent across TP ranks.
