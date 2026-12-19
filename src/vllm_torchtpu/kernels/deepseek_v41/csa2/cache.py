@@ -91,7 +91,7 @@ def _subchunks(count: int, cores: int, lanes: int, streams: int, min_steps: int)
     """Lane-wide id groups per subcore and grid step: 512 ids, halved while
     that leaves ``count`` padded and each stream at least ``min_steps`` steps.
 
-    Padding ids are gathered as zero rows and sliced off the output, which
+    Padding ids are written as zero rows and sliced off the output, which
     copies the whole output (a 4 MiB slice for a 16-token gather).
     """
     subchunks = 512 // lanes
@@ -266,6 +266,11 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
     apart, and starts each unit at its own step, so that subcores holding
     alike rows read different records at a time. Neither changes what is
     written where.
+
+    A unit of invalid ids only (the padding rows of a decode bucket or of a
+    final prefill chunk) reads nothing: its rows are written from a VMEM tile
+    of zero rows. Reading a zero row per invalid id cost more than reading
+    real rows.
     """
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -286,6 +291,7 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
     first = row * records.shape[1]
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     zero_rows = 2 * cores * streams * lanes
+    zero_rows_tile = 4 * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
     zero_scales = jnp.zeros((zero_rows,), jnp.float32)
     mesh = plsc.VectorSubcoreMesh(
@@ -307,10 +313,15 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
         scale_buf,
         read_sem,
         write_sem,
+        zero_word_tile,
+        zero_scale_tile,
+        tile_cleared,
     ):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
         split = word_refs[0].shape[0]
         steps = subchunks // streams
+        # Each vector subcore has its own SMEM flag and VMEM zero tile.
+        tile_cleared[0] = 0
 
         def outer(ids):
             base = (core * units + pl.program_id(0)) * subchunks * lanes
@@ -382,9 +393,6 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
                         else:
                             copy.start()
 
-            gather(jnp.int32(0))
-            gather(jnp.int32(1))
-
             def step(index, _):
                 gather(index, wait=True)
 
@@ -397,7 +405,55 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
                 write(index)
                 write(index, wait=True)
 
-            jax.lax.fori_loop(0, steps, step, None)
+            tops = [ids[pl.ds(group * lanes, lanes)] for group in range(subchunks)]
+            while len(tops) > 1:
+                tops = [jnp.maximum(a, b) for a, b in zip(tops[::2], tops[1::2])]
+            empty = plsc.all_reduce_population_count(tops[0] >= 0)[0] == 0
+
+            @pl.when(jnp.logical_not(empty))
+            def gather_unit():
+                gather(jnp.int32(0))
+                gather(jnp.int32(1))
+                jax.lax.fori_loop(0, steps, step, None)
+
+            @pl.when(empty)
+            def zero_unit():
+                # Zero rows come from a VMEM tile, cleared at the call's first
+                # padding unit: SparseCore HBM->HBM copies are slow, and clearing
+                # it up front would delay every call.
+                @pl.when(tile_cleared[0] == 0)
+                def clear_tile():
+                    @pl.loop(0, zero_rows_tile)
+                    def _(r):
+                        for c in range(0, 128, lanes):
+                            zero_word_tile[r, pl.ds(c, lanes)] = jnp.zeros(
+                                (lanes,), jnp.int32
+                            )
+
+                    for r in range(0, zero_rows_tile, lanes):
+                        zero_scale_tile[pl.ds(r, lanes)] = jnp.zeros(
+                            (lanes,), jnp.float32
+                        )
+                    tile_cleared[0] = 1
+
+                def write_zeros(offset, wait):
+                    for kind, (src, dst) in enumerate(
+                        ((zero_word_tile, word_out), (zero_scale_tile, scale_out))
+                    ):
+                        copy = pltpu.make_async_copy(
+                            src,
+                            dst.at[pl.ds(first + base + offset, zero_rows_tile)],
+                            write_sem.at[0, kind],
+                        )
+                        if wait:
+                            copy.wait()
+                        else:
+                            copy.start()
+
+                for wait in (False, True):
+                    pl.loop(0, subchunks * lanes, step=zero_rows_tile)(
+                        functools.partial(write_zeros, wait=wait)
+                    )
 
         pltpu.emit_pipeline(
             outer,
@@ -422,10 +478,14 @@ def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
             pltpu.VMEM((slots, streams, lanes), jnp.float32),
             pltpu.SemaphoreType.DMA((slots, streams)),
             pltpu.SemaphoreType.DMA((slots, streams)),
+            pltpu.VMEM((zero_rows_tile, 128), jnp.int32),
+            pltpu.VMEM((zero_rows_tile,), jnp.float32),
+            pltpu.SMEM((1,), jnp.int32),
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
-            needs_layout_passes=True,
+            # The unit's lane reduction lowers only without the layout passes.
+            needs_layout_passes=False,
             disable_bounds_checks=True,
         ),
         mesh=mesh,

@@ -407,3 +407,35 @@ def test_deep_gather_rows_alike_match_take(sparsecore_device, banked, rows):
         got[0], jnp.where(records[..., None] >= 0, words[safe], 0)
     )
     np.testing.assert_array_equal(got[1], jnp.where(records >= 0, scales[safe], 0))
+
+
+@pytest.mark.parametrize("banked", [False, True])
+@pytest.mark.parametrize(("rows", "live"), [(16, 6), (64, 13), (144, 100), (1024, 366)])
+def test_deep_gather_padding_rows_are_zero(sparsecore_device, banked, rows, live):
+    # Bucket padding rows (all ids invalid) skip their reads and are written
+    # as zero rows, also over an owner's old rows; live rows, including their
+    # own invalid ids, still match the take.
+    rng = np.random.default_rng(19)
+    words, scales = encode_csa2_kv(
+        jnp.asarray(rng.standard_normal((4096, 512)) * 0.2, jnp.bfloat16)
+    )
+    word_banks = (words[:3072], words[3072:]) if banked else words
+    scale_banks = (scales[:3072], scales[3072:]) if banked else scales
+    records = rng.integers(-1, 4096, (rows, 512))
+    records[live:] = -1
+    records = jnp.asarray(records, jnp.int32)
+    safe = jnp.maximum(records, 0)
+    want = (
+        jnp.where(records[..., None] >= 0, words[safe], 0),
+        jnp.where(records >= 0, scales[safe], 0),
+    )
+    got = gather_csa2_kv_sc(word_banks, scale_banks, records, deep=True)
+    for value, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(value, expected)
+    owner = (
+        jnp.asarray(rng.integers(-(2**31), 2**31, (rows, 512, 128), dtype=np.int32)),
+        jnp.asarray(rng.standard_normal((rows, 512)), jnp.float32),
+    )
+    got = gather_csa2_kv_sc(word_banks, scale_banks, records, deep=True, into=owner)
+    for value, expected in zip(got, want, strict=True):
+        np.testing.assert_array_equal(value, expected)
