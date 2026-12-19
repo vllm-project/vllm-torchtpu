@@ -832,16 +832,12 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
     # Before the engine-core patches: some install only for the features the
     # served model directory turns on (model_features).
     model_features.configure(kwargs.get("vllm_config"))
-    patch_registry.apply("engine_core")
-    from vllm_torchtpu.core.pd_prompt_tail import (
-        patch_new_request_data_for_prompt_tail,
-    )
+    patch_registry.apply("engine_core", vllm_config=kwargs.get("vllm_config"))
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
 
     patch_executor_for_pp_buffered(kwargs.get("vllm_config"))
     patch_engine_core_for_pp_chunks(kwargs.get("vllm_config"))
-    patch_new_request_data_for_prompt_tail(kwargs.get("vllm_config"))
 
     from vllm.v1.engine.core import EngineCoreProc
 

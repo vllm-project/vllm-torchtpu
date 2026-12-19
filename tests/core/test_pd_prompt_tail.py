@@ -20,14 +20,15 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from vllm.sampling_params import SamplingParams
 from vllm.v1.core.sched.output import CachedRequestData, NewRequestData
 
 from vllm_torchtpu.core import pd_prompt_tail
-from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.prompt_tail import (
     PromptTail,
     PromptTailError,
     check_admissible,
+    prepare_prompt_tails,
 )
 
 
@@ -38,15 +39,7 @@ def _make_nrd(
     **sp_overrides,
 ) -> NewRequestData:
     prompt = list(range(1000, 1000 + prompt_len))
-    sp_kwargs = {
-        "presence_penalty": 0.0,
-        "frequency_penalty": 0.0,
-        "repetition_penalty": 1.0,
-        "prompt_logprobs": None,
-        "logits_processors": None,
-        **sp_overrides,
-    }
-    sp = SimpleNamespace(**sp_kwargs)
+    sp = SamplingParams(**sp_overrides)
     return NewRequestData(
         req_id="req-1",
         prompt_token_ids=prompt,
@@ -112,8 +105,7 @@ class TestEngineCoreTrimming:
         nrd_pen = _make_nrd(presence_penalty=0.5)
         assert pd_prompt_tail.eligible(nrd_pen) is False
         # thinking_token_budget set
-        nrd_think = _make_nrd()
-        nrd_think.sampling_params.thinking_token_budget = 64
+        nrd_think = _make_nrd(thinking_token_budget=64)
         assert pd_prompt_tail.eligible(nrd_think) is False
         # Resumed request with generated output tokens
         nrd_resumed = _make_nrd(extra_output=3)
@@ -149,7 +141,7 @@ class TestEngineCoreTrimming:
         cls = sched_output.NewRequestData
         orig_from_request = cls.__dict__["from_request"]
         monkeypatch.setattr(cls, "from_request", orig_from_request)
-        monkeypatch.delattr(cls, "_tpu_prompt_tail_patch", raising=False)
+        monkeypatch.setattr(cls, "_tpu_prompt_tail_patch", False, raising=False)
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
 
         cfg = SimpleNamespace(
@@ -167,8 +159,6 @@ class TestEngineCoreTrimming:
 
         # Driving NewRequestData.from_request returns a PromptTail for an
         # eligible request.
-        from vllm.sampling_params import SamplingParams
-
         req = SimpleNamespace(
             request_id="req-wrap",
             prompt_token_ids=list(range(1000, 1200)),
@@ -204,6 +194,17 @@ class TestWorkerPreparationAndStaging:
         with pytest.raises(PromptTailError, match="thinking_token_budget"):
             check_admissible(nrd_ok, 180, "eagle3")
 
+        nrd_replay = _make_nrd(prompt_len=200, num_computed=180)
+        nrd_replay.prompt_token_ids = PromptTail(200, 120, list(range(80)))
+        nrd_replay.replay_start = 4
+        with pytest.raises(PromptTailError, match="replay_start"):
+            check_admissible(nrd_replay, 180, None)
+
+        nrd_resumed = _make_nrd(prompt_len=200, num_computed=180, extra_output=2)
+        nrd_resumed.prompt_token_ids = PromptTail(200, 120, list(range(80)))
+        with pytest.raises(PromptTailError, match="resumed prefill_token_ids"):
+            check_admissible(nrd_resumed, 180, None)
+
     def test_runner_prepare_prompt_tails_and_add_request_wrapper(self, monkeypatch):
         class _FakeBatch:
             def __init__(self):
@@ -228,9 +229,6 @@ class TestWorkerPreparationAndStaging:
             input_batch=batch,
             requests={},
         )
-        runner._install_prompt_tail_add_request = (
-            lambda: tpu_runner.TPUModelRunner._install_prompt_tail_add_request(runner)
-        )
 
         nrd = _make_nrd(prompt_len=200, num_computed=180)
         pd_prompt_tail.tail_new_request_data(nrd, window=64)
@@ -242,11 +240,11 @@ class TestWorkerPreparationAndStaging:
         # Flag off -> worker refuses incoming PromptTail.
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "0")
         with pytest.raises(PromptTailError, match="VLLM_TPU_PD_PROMPT_TAIL is 0"):
-            tpu_runner.TPUModelRunner._prepare_prompt_tails(runner, sched_out)
+            prepare_prompt_tails(runner, sched_out)
 
         # Flag on -> accepts and wraps batch.add_request.
         monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
-        tpu_runner.TPUModelRunner._prepare_prompt_tails(runner, sched_out)
+        prepare_prompt_tails(runner, sched_out)
 
         req_state = SimpleNamespace(
             req_id="req-1",
@@ -259,3 +257,40 @@ class TestWorkerPreparationAndStaging:
         assert isinstance(batch.batch_update_builder.added[-1][2], PromptTail)
         assert np.all(batch.token_ids_cpu[0, :116] == 0)
         assert batch.token_ids_cpu[0, 116:200].tolist() == list(range(1116, 1200))
+
+    @pytest.mark.parametrize("has_all_tokens", [True, False])
+    def test_runner_reentry_recovery_or_error(self, monkeypatch, has_all_tokens):
+        full = list(range(1000, 1205))
+        tail = PromptTail(200, 116, full[116:200])
+        state = SimpleNamespace(req_id="req-reenter", prompt_token_ids=tail)
+        batch = SimpleNamespace(
+            req_id_to_index={},
+            add_request=lambda req: 0,
+            batch_update_builder=SimpleNamespace(added=[]),
+        )
+        runner = SimpleNamespace(
+            speculative_config=None,
+            input_batch=batch,
+            requests={"req-reenter": state},
+        )
+        cached = CachedRequestData(
+            req_ids=["req-reenter"],
+            resumed_req_ids=set(),
+            new_token_ids=[],
+            all_token_ids={"req-reenter": full} if has_all_tokens else {},
+            new_block_ids=[None],
+            num_computed_tokens=[100],
+            num_output_tokens=[0],
+        )
+        sched_out = SimpleNamespace(
+            scheduled_new_reqs=[],
+            scheduled_cached_reqs=cached,
+        )
+
+        monkeypatch.setenv("VLLM_TPU_PD_PROMPT_TAIL", "64")
+        if has_all_tokens:
+            prepare_prompt_tails(runner, sched_out)
+            assert state.prompt_token_ids == full[:200]
+        else:
+            with pytest.raises(PromptTailError, match="re-enters the batch"):
+                prepare_prompt_tails(runner, sched_out)

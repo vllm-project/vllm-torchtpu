@@ -20,9 +20,9 @@ transfer, so workers never compute prompt positions below
 ``prompt_token_ids`` (and ``prefill_token_ids``), which the engine core pickles
 and broadcasts to every worker on admission.
 
-With ``VLLM_TPU_PD_PROMPT_TAIL=W`` (``W >= MIN_WINDOW``) on a ``kv_consumer``
-engine, ``NewRequestData.from_request`` replaces ``prompt_token_ids`` (and
-``prefill_token_ids`` when equal to the prompt) with
+With ``VLLM_TPU_PD_PROMPT_TAIL=W`` (``W >= MIN_TOKENS_BELOW_COMPUTED``) on a
+``kv_consumer`` engine, ``NewRequestData.from_request`` replaces
+``prompt_token_ids`` (and ``prefill_token_ids`` when equal to the prompt) with
 ``PromptTail(length, start, prompt[start:])`` where
 ``start = num_computed_tokens - W``. ``len(PromptTail)`` returns the full
 prompt length and any access below ``start`` raises ``PromptTailError``, so
@@ -30,8 +30,7 @@ unexpected early readers fail loudly instead of silently reading wrong tokens.
 
 Requests that may read earlier prompt positions (prompt embeddings,
 ``prompt_is_token_ids``, multimodal features, resumed output tokens,
-``replay_start``, penalties, prompt logprobs, per-request logits processors,
-or ``thinking_token_budget``)
+``replay_start``, penalties, prompt logprobs, or ``thinking_token_budget``)
 or engines with custom logits processors or ngram drafting keep the full list.
 """
 
@@ -41,13 +40,15 @@ from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.prompt_tail import (
+    MIN_TOKENS_BELOW_COMPUTED,
+    PromptTail,
+    early_prompt_readers,
+)
 
 logger = init_logger(__name__)
 
 _LOG_EVERY = 100
-# Workers refuse a tail starting closer than MIN_TOKENS_BELOW_COMPUTED to
-# num_computed_tokens (runner/prompt_tail.py); enforce the same floor here.
-MIN_WINDOW = 16
 
 
 class _Stats:
@@ -55,42 +56,14 @@ class _Stats:
     tokens = 0
 
 
-def _prompt_tail_cls():
-    from vllm_torchtpu.runner.prompt_tail import PromptTail
-
-    return PromptTail
-
-
 def eligible(nrd: Any) -> bool:
     """Whether workers can serve this ``NewRequestData`` from the prompt tail."""
-    if nrd.prompt_token_ids is None:
+    if nrd.prompt_token_ids is None or nrd.sampling_params is None:
         return False
-    prefill = getattr(nrd, "prefill_token_ids", None)
-    if prefill is not None and len(prefill) != len(nrd.prompt_token_ids):
-        # Resumed request carrying generated output tokens after the prompt.
-        return False
-    if getattr(nrd, "replay_start", 0):
-        return False
-    if getattr(nrd, "prompt_embeds", None) is not None:
-        return False
-    if getattr(nrd, "prompt_is_token_ids", None) is not None:
-        return False
-    if getattr(nrd, "mm_features", None):
-        return False
-    sp = getattr(nrd, "sampling_params", None)
-    if sp is None:
-        return False
-    return not (
-        getattr(sp, "presence_penalty", 0.0) != 0.0
-        or getattr(sp, "frequency_penalty", 0.0) != 0.0
-        or getattr(sp, "repetition_penalty", 1.0) != 1.0
-        or getattr(sp, "prompt_logprobs", None) is not None
-        or getattr(sp, "logits_processors", None)
-        or getattr(sp, "thinking_token_budget", None) is not None
-    )
+    return not early_prompt_readers(nrd)
 
 
-def tail_new_request_data(nrd: Any, window: int, prompt_tail_cls: Any = None) -> Any:
+def tail_new_request_data(nrd: Any, window: int) -> Any:
     """Replace an eligible ``NewRequestData``'s prompt with its ``PromptTail``."""
     if window <= 0 or not eligible(nrd):
         return nrd
@@ -98,13 +71,11 @@ def tail_new_request_data(nrd: Any, window: int, prompt_tail_cls: Any = None) ->
     start = min(int(nrd.num_computed_tokens) - window, len(prompt))
     if start <= 0:
         return nrd
-    cls = prompt_tail_cls or _prompt_tail_cls()
-    tail = cls(len(prompt), start, list(prompt[start:]))
+    tail = PromptTail(len(prompt), start, list(prompt[start:]))
     nrd.prompt_token_ids = tail
-    if hasattr(nrd, "prefill_token_ids"):
-        # Fresh admission: prefill_token_ids equals prompt_token_ids; sharing
-        # the same PromptTail object avoids pickling the full prompt list there.
-        nrd.prefill_token_ids = tail
+    # Fresh admission: prefill_token_ids equals prompt_token_ids; sharing
+    # the same PromptTail object avoids pickling the full prompt list there.
+    nrd.prefill_token_ids = tail
     _Stats.trimmed += 1
     _Stats.tokens += start
     if _Stats.trimmed % _LOG_EVERY == 0:
@@ -117,19 +88,17 @@ def tail_new_request_data(nrd: Any, window: int, prompt_tail_cls: Any = None) ->
 
 
 def _refusal(vllm_config: Any) -> str | None:
-    kv = getattr(vllm_config, "kv_transfer_config", None)
-    if kv is None or getattr(kv, "kv_role", None) != "kv_consumer":
+    if vllm_config is None:
+        return "no vllm_config"
+    kv = vllm_config.kv_transfer_config
+    if kv is None or kv.kv_role != "kv_consumer":
         return "not a kv_consumer engine"
-    mc = getattr(vllm_config, "model_config", None)
-    if mc is not None and getattr(mc, "logits_processors", None):
+    mc = vllm_config.model_config
+    if mc is not None and mc.logits_processors:
         return "custom logits processors are configured"
-    spec = getattr(vllm_config, "speculative_config", None)
-    if spec is not None and getattr(spec, "method", None) == "ngram":
+    spec = vllm_config.speculative_config
+    if spec is not None and spec.method == "ngram":
         return "the ngram speculator reads the prompt"
-    try:
-        _prompt_tail_cls()
-    except ImportError:
-        return "vllm_torchtpu.runner.prompt_tail (the worker half) is missing"
     return None
 
 
@@ -142,9 +111,10 @@ def patch_new_request_data_for_prompt_tail(vllm_config: Any) -> bool:
     window = envs.VLLM_TPU_PD_PROMPT_TAIL
     if window <= 0:
         return False
-    if window < MIN_WINDOW:
+    if window < MIN_TOKENS_BELOW_COMPUTED:
         raise ValueError(
-            f"VLLM_TPU_PD_PROMPT_TAIL must be 0 or >= {MIN_WINDOW}, got {window}."
+            f"VLLM_TPU_PD_PROMPT_TAIL must be 0 or >= {MIN_TOKENS_BELOW_COMPUTED}, "
+            f"got {window}."
         )
     why = _refusal(vllm_config)
     if why is not None:
@@ -156,10 +126,9 @@ def patch_new_request_data_for_prompt_tail(vllm_config: Any) -> bool:
     if getattr(cls, "_tpu_prompt_tail_patch", False):
         return True
     orig = cls.from_request.__func__
-    tail_cls = _prompt_tail_cls()
 
     def from_request(klass, *args: Any, **kwargs: Any) -> Any:
-        return tail_new_request_data(orig(klass, *args, **kwargs), window, tail_cls)
+        return tail_new_request_data(orig(klass, *args, **kwargs), window)
 
     cls.from_request = classmethod(from_request)
     cls._tpu_prompt_tail_patch = True
