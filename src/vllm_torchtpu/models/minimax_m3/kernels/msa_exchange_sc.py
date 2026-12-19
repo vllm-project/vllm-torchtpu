@@ -63,6 +63,8 @@ def exchange_head_pages_sc(
     block_tables: jax.Array | None = None,
     request_base: jax.Array | None = None,
     request_blocks: jax.Array | None = None,
+    sparse: bool = False,
+    into: tuple[jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_dcp_heads.exchange_head_pages` (``direct=False``, scale rows
     riding) on the SparseCore: ``(out [replicas, dcp, part, S / 8, 4,
@@ -80,7 +82,14 @@ def exchange_head_pages_sc(
     request_blocks[q]`` (0 blocks: not in the round), buffer slot ``j *
     part + i`` = logical block ``i * replicas + j`` (`round_pages`). Its
     operands are then ready at the start of the step, ahead of any gather
-    of the block table."""
+    of the block table.
+
+    `sparse` (with a page list): live slots whose page is negative are
+    not moved, so one round's slots can be exchanged in two calls (e.g. the
+    pages cached before the step first, the step's own pages after its
+    write). Every rank must skip the same slots. `into` (``(out,
+    sc_out)``, a previous call's outputs): the moved slots are written into
+    those buffers in place and the others keep their bytes."""
     _, rows, packing, width = kv_cache.shape
     heads = dcp // replicas
     if kv_cache.dtype != jnp.uint8 or width != heads * head_width:
@@ -91,6 +100,8 @@ def exchange_head_pages_sc(
         raise ValueError(f"scale pages {scale_cache.shape} miss K/V rows")
     num_pages = pages.shape[0]
     part = num_pages // replicas
+    if sparse and block_tables is not None:
+        raise ValueError("sparse page lists are given, not built from the block table")
     num_workers = num_cores
     mesh_t = pl.DeviceIdType.MESH
     in_kernel = block_tables is not None
@@ -149,6 +160,28 @@ def exchange_head_pages_sc(
         mine = mine_of[0]
         for j in range(1, replicas):
             mine = jnp.where(replica == j, mine_of[j], mine)
+
+        def moved(j, i):
+            return page_of(j, i) >= 0
+
+        def if_moved(j, i):
+            # Unconditional unless `sparse`: the dense program is unchanged.
+            return pl.when(moved(j, i)) if sparse else lambda body: body()
+
+        # Of those, the slots moved (every slot unless `sparse`).
+        moved_of = mine_of
+        if sparse:
+
+            def count(j):
+                def body(t, n):
+                    return n + moved(j, w + t * num_workers).astype(jnp.int32)
+
+                return lax.fori_loop(0, mine_of[j], body, jnp.int32(0))
+
+            moved_of = [count(j) for j in range(replicas)]
+        moved_mine = moved_of[0]
+        for j in range(1, replicas):
+            moved_mine = jnp.where(replica == j, moved_of[j], moved_mine)
         # Every rank has entered the kernel: its outputs and semaphores exist.
         for d in range(dcp):
             pl.semaphore_signal(ready, 1, device_id={axis: jnp.int32(d)}, device_id_type=mesh_t)
@@ -175,43 +208,52 @@ def exchange_head_pages_sc(
             def first(t, carry, j=j):
                 i = w + t * num_workers
                 page = page_of(j, i)
-                for head in range(heads):
-                    d = head * replicas + j
-                    columns = pl.ds(head * head_width, head_width)
-                    remote(kv_hbm.at[page, :, :, columns], out_ref.at[j, me, i], send, recv, d).start()
-                    remote(sc_hbm.at[page, pl.ds(scale_row0 + 2 * head, 2)],
-                           sco_ref.at[j, me, i, pl.ds(0, 2)], ssend, srecv, d).start()  # fmt: skip
+
+                @if_moved(j, i)
+                def _():
+                    for head in range(heads):
+                        d = head * replicas + j
+                        columns = pl.ds(head * head_width, head_width)
+                        remote(kv_hbm.at[page, :, :, columns], out_ref.at[j, me, i], send, recv, d).start()  # fmt: skip
+                        remote(sc_hbm.at[page, pl.ds(scale_row0 + 2 * head, 2)],
+                               sco_ref.at[j, me, i, pl.ds(0, 2)], ssend, srecv, d).start()  # fmt: skip
+
                 return carry
 
             lax.fori_loop(0, mine_of[j], first, 0)
         # My part from every source rank, then on to the head's other replicas.
-        retire(mine * dcp, recv, srecv)
+        retire(moved_mine * dcp, recv, srecv)
 
         def forward(t, carry):
             i = w + t * num_workers
-            for k in range(1, replicas):
-                peer = me - replica + (replica + k) % replicas
-                for src in range(dcp):
-                    pg = out_ref.at[replica, src, i]
-                    remote(pg, pg, send, fwd, peer).start()
-                    rw = sco_ref.at[replica, src, i, pl.ds(0, 2)]
-                    remote(rw, rw, ssend, sfwd, peer).start()
+
+            @if_moved(replica, i)
+            def _():
+                for k in range(1, replicas):
+                    peer = me - replica + (replica + k) % replicas
+                    for src in range(dcp):
+                        pg = out_ref.at[replica, src, i]
+                        remote(pg, pg, send, fwd, peer).start()
+                        rw = sco_ref.at[replica, src, i, pl.ds(0, 2)]
+                        remote(rw, rw, ssend, sfwd, peer).start()
+
             return carry
 
         lax.fori_loop(0, mine, forward, 0)
-        retire(sum(mine_of) * heads + mine * (replicas - 1) * dcp, send, ssend)
-        retire((sum(mine_of) - mine) * dcp, fwd, sfwd)
+        retire(sum(moved_of) * heads + moved_mine * (replicas - 1) * dcp, send, ssend)
+        retire((sum(moved_of) - moved_mine) * dcp, fwd, sfwd)
 
     dma = pltpu.SemaphoreType.DMA(())
     # Every slot moved twice (first stage and forward), read and written.
     slot_bytes = rows * packing * head_width + 2 * scale_cache.shape[-1] * 4
-    moved = 2 * 2 * replicas * dcp * part * slot_bytes
-    return pl.kernel(
+    moved_bytes = 2 * 2 * replicas * dcp * part * slot_bytes
+    out_type = (
+        jax.ShapeDtypeStruct((replicas, dcp, part, rows, packing, head_width), jnp.uint8),
+        jax.ShapeDtypeStruct((replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32),
+    )
+    call = pl.kernel(
         kernel,
-        out_type=(
-            jax.ShapeDtypeStruct((replicas, dcp, part, rows, packing, head_width), jnp.uint8),
-            jax.ShapeDtypeStruct((replicas, dcp, part, *scale_cache.shape[1:]), jnp.float32),
-        ),
+        out_type=out_type if into is None else (),
         mesh=_scalar_mesh(num_cores),
         scratch_types=(pltpu.SMEM(meta.shape, jnp.int32),)
         + ((pltpu.SMEM((num_pages,), jnp.int32), pltpu.SMEM((chunk,), jnp.int32)) if in_kernel else ())
@@ -220,8 +262,21 @@ def exchange_head_pages_sc(
         # The caches keep the TensorCore tiling: no relayout copy of the cache.
         compiler_params=pltpu.CompilerParams(use_tc_tiling_on_sc=True),
         cost_estimate=pl.CostEstimate(
-            flops=0, transcendentals=0, bytes_accessed=moved, remote_bytes_transferred=moved // 2
+            flops=0,
+            transcendentals=0,
+            bytes_accessed=moved_bytes,
+            remote_bytes_transferred=moved_bytes // 2,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_msa_dcp_exchange_sc",
-    )(meta, *((tables,) if in_kernel else ()), kv_cache, scale_cache)
+    )
+    operands = (meta, *((tables,) if in_kernel else ()), kv_cache, scale_cache)
+    if into is None:
+        return call(*operands)
+    for x, t in zip(into, out_type):
+        if (x.shape, x.dtype) != (t.shape, t.dtype):
+            raise ValueError(f"buffer {x.shape} {x.dtype} is not {t.shape} {t.dtype}")
+    # The buffers enter as refs the kernel writes: aliased in place.
+    refs = tuple(jax.new_ref(x) for x in into)
+    call(*operands, *refs)
+    return tuple(r[...] for r in refs)

@@ -1227,6 +1227,45 @@ def exchange_sc_in_kernel_pages() -> bool:
     return _exchange_sc_spec()[1]
 
 
+EXCHANGE_AHEAD_ENV = "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD"
+
+
+def exchange_ahead(num_tokens: int, cache_bytes: int, replicas: int) -> int:
+    """TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD (read at trace time via `envs`): the
+    percentage of each prefill request's cached blocks (those before its
+    chunk) whose head-parallel page exchange the previous layer's attention
+    op runs on a step of `num_tokens` rows (fewer than
+    TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS), or 0. Needs the
+    SparseCore exchange with a page list on an asynchronous step (see
+    `_head_parallel_attend`). The bound is exclusive: a bucket's trace
+    covers the token counts from its size up to the next bucket's, and an
+    inclusive bound at a bucket size would pin its symbolic size. Runs
+    under Dynamo (no logging here: the op's builder logs the setting)."""
+    from vllm_torchtpu import envs
+
+    pct = int(envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD or 0)
+    if not 0 <= pct <= 100:
+        raise ValueError(f"{EXCHANGE_AHEAD_ENV}={pct}: a percentage")
+    if (
+        not pct
+        or num_tokens >= envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS
+        or cache_bytes < _ASYNC_MIN_CACHE_BYTES
+        or not exchange_overlap_indexer()
+        or not exchange_sc(replicas, exchange_direct(replicas))
+        or exchange_sc_in_kernel_pages()
+    ):
+        return 0
+    return pct
+
+
+def _ahead_blocks(seq_lens, cu_q_lens, block_size, dcp, pct):
+    """Each request's first logical blocks exchanged ahead: `pct` % of the
+    blocks it had cached in full before this step's chunk."""
+    q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
+    cached = (seq_lens - q_lens) // (block_size * dcp)
+    return cached * pct // 100
+
+
 def exchange_head_pages_start(
     kv_cache: jax.Array,
     pages: jax.Array,
@@ -2284,6 +2323,8 @@ def _head_parallel_attend(
     q_sent=False,
     landed=False,
     epilogue=None,
+    cached=None,
+    ahead=None,
 ):
     """Head-major ``[Hl, T, D]`` attention (rotated basis) of the rows of the
     requests in ``hp_req`` over their pages of this rank's KV head; other
@@ -2322,7 +2363,17 @@ def _head_parallel_attend(
     end in ``fn(out, x)`` (``x`` `between`'s result, or None), and its
     result is returned in place of the outputs: XLA moves a 16 MiB cond
     result that stays in VMEM out to HBM and back before its consumer,
-    while the cond's operand is read where the all-to-all wrote it."""
+    while the cond's operand is read where the all-to-all wrote it.
+
+    `ahead` (``(pct, kv_cache, scale_cache)``, the next layer's caches, on
+    a SparseCore exchange with a page list): the first round's exchange of
+    `pct` % of each prefill request's blocks cached before the step
+    (`_ahead_blocks`), from the next layer's caches, runs on the SparseCore
+    behind this layer's exchange, under this layer's indexer and attention;
+    returns ``(result, buffers)`` then. `cached` (``(pct, buffers)``): such
+    buffers of this layer from the previous one; the exchange moves the
+    round's other pages into them (the same bytes in the same slots).
+    `exchange_ahead` gates both."""
     num_tokens, num_q_heads, head_dim = q.shape
     block_size = msa.page_size(kv_cache)
     max_num_seqs = seq_lens.shape[0]
@@ -2356,7 +2407,10 @@ def _head_parallel_attend(
         )
         return csum, in_round, base, total, nxt
 
-    def round_pages(plan, part=part):
+    def round_pages(plan, part=part, cached=None):
+        # `cached` (``(blocks, ahead)``): only each request's first
+        # ``blocks[q]`` blocks when `ahead`, only the others when not; the
+        # other live slots get page -1 (`msa_exchange_sc`'s ``sparse``).
         csum, _, base, total, _ = plan
         num_pages = part * replicas
         # Buffer page b holds logical block l = b % part * replicas + b //
@@ -2366,7 +2420,12 @@ def _head_parallel_attend(
         q_of = jnp.searchsorted(csum, logical, side="right", method="compare_all")
         q_of = jnp.minimum(q_of, max_num_seqs - 1)
         j = jnp.clip(logical - base[q_of], 0, width - 1)
-        return jnp.where(logical < total, block_tables_2d[q_of, j], 0)
+        pages = jnp.where(logical < total, block_tables_2d[q_of, j], 0)
+        if cached is None:
+            return pages
+        blocks, ahead = cached
+        keep = (j < blocks[q_of]) == ahead
+        return jnp.where(keep | (logical >= total), pages, -1)
 
     def attend_round(plan, acc, merge, selected, future=None, deps=(), part=part,
                      rows_q=None, words=None, out_split=False):
@@ -2608,6 +2667,13 @@ def _head_parallel_attend(
         and kv_cache.size * kv_cache.dtype.itemsize >= _ASYNC_MIN_CACHE_BYTES
     )
     sc_cores = exchange_sc(replicas, exchange_direct(replicas)) if asynchronous else 0
+    if (cached is not None or ahead is not None) and (
+        not sc_cores or exchange_sc_in_kernel_pages() or indexer is None
+    ):
+        raise ValueError(
+            "pages exchanged ahead need the asynchronous SparseCore exchange "
+            "with a page list"
+        )
     if sc_cores:
         # The SparseCore issues the copies, as an asynchronous SparseCore
         # call that XLA retires at the first use of its buffers.
@@ -2621,6 +2687,11 @@ def _head_parallel_attend(
                 request_base=plan[2],
                 request_blocks=jnp.where(plan[1], blocks, 0),
             )
+        elif cached is not None:
+            pct, buffers = cached
+            cached_blocks = _ahead_blocks(seq_lens, cu, block_size, dcp, pct)
+            pages = round_pages(plan, cached=(cached_blocks, False))
+            table_kw = dict(sparse=True, into=buffers)
         else:
             pages, table_kw = round_pages(plan), {}
         future = msa_exchange_sc.exchange_head_pages_sc(
@@ -2649,6 +2720,26 @@ def _head_parallel_attend(
                 )
             candidates, cand_keys = fn(
                 *args, scheduling_group_id=group, keys_to=keys_to
+            )
+        if ahead is not None:
+            # XLA starts SparseCore calls in issue order, each once the one
+            # before has its operands: this one right behind the exchange
+            # above, under the indexer and the attention below.
+            pct, next_kv, next_scales = ahead
+            next_pages, next_row0 = msa_fp4.split_scales(next_scales)
+            cached_blocks = _ahead_blocks(seq_lens, cu, block_size, dcp, pct)
+            ahead = msa_exchange_sc.exchange_head_pages_sc(
+                pltpu.with_memory_space_constraint(next_kv, pltpu.HBM),
+                pltpu.with_memory_space_constraint(next_pages, pltpu.HBM),
+                round_pages(plan, cached=(cached_blocks, True)),
+                plan[3].reshape(1),
+                axis=axis,
+                dcp=dcp,
+                replicas=replicas,
+                head_width=head_width,
+                scale_row0=next_row0,
+                num_cores=sc_cores,
+                sparse=True,
             )
         if between is not None:
             extra = between(q, candidates)
@@ -2758,15 +2849,30 @@ def _head_parallel_attend(
     if epilogue is not None and epilogue[0](acc):
         finish = functools.partial(epilogue[1], x=extra)
     acc = more_rounds_from(plan[4], acc, selection, finish)
-    return acc if between is None else (acc, extra)
+    result = acc if between is None else (acc, extra)
+    return result if ahead is None else (result, ahead)
 
 
 def attend_and_merge(*args, row_amax: bool = False, **kwargs):
     """`_attend_and_merge`. `row_amax`: returns ``(out, amax)``, ``amax`` f32
     each row's max |out| (`sp_quant_rows.row_amax` of ``out [T, Hl * D]``;
     o_proj's e4m3 row scales start from it) shaped `sp_quant_rows.amax_shape`,
-    from the unrotation kernel where it runs (`merge_decode_rows_landed`)."""
+    from the unrotation kernel where it runs (`merge_decode_rows_landed`).
+    With `ahead` (and `row_amax`): ``(out, amax, *buffers)``, the buffers
+    retired before either output is available."""
     out = _attend_and_merge(*args, row_amax=row_amax, **kwargs)
+    if kwargs.get("ahead") is None:
+        return _with_row_amax(out, row_amax)
+    if not row_amax:
+        raise ValueError("pages exchanged ahead come with the row amax")
+    out, buffers = out
+    # The next layer's buffers are done before this layer's output is used:
+    # their exchange runs under this layer's attention, not the next layer's.
+    out, buffers = jax.lax.optimization_barrier((_with_row_amax(out, True), buffers))
+    return (*out, *buffers)
+
+
+def _with_row_amax(out, row_amax: bool):
     if isinstance(out, tuple):  # (out, amax) from the unrotation kernel
         rows, amax = out
         if not row_amax or amax.shape != sp_quant_rows.amax_shape(rows.shape[0]):
@@ -2805,6 +2911,8 @@ def _attend_and_merge(
     queries_prerotated: bool = False,
     q_sent: bool = False,
     rh_table: np.ndarray | None = None,
+    cached=None,
+    ahead=None,
 ) -> jax.Array:
     """This rank's (``rank``, ``int32[1]``) attention output ``[T, Hl, D]``
     (unrotated) for its rotated query heads ``q [T, Hl, D]`` and its packed
@@ -2828,7 +2936,10 @@ def _attend_and_merge(
     (`rotate_queries_exchange`).
 
     `rh_table` (`merge_rh_table`): DCP-attention steps merge by
-    `msa_dcp_merge_rh` where `merge_rh_wire` takes them."""
+    `msa_dcp_merge_rh` where `merge_rh_wire` takes them.
+
+    `cached` / `ahead`: `_head_parallel_attend`'s, head-parallel steps with
+    the indexer only; returns ``(out, buffers)`` with `ahead`."""
     num_tokens = q.shape[0]
     q_rotated = msa_fp4.queries_prerotated(queries_prerotated, num_tokens)
     # The rank is an input: torch_tpu's SPMD partitioner refuses the
@@ -2848,6 +2959,11 @@ def _attend_and_merge(
         )
     if q_sent and small:
         raise ValueError(f"exchanged queries on a {num_tokens}-token DCP step")
+    if (cached is not None or ahead is not None) and (small or indexer is None):
+        raise ValueError(
+            f"pages exchanged ahead on a {num_tokens}-token step without the "
+            "head-parallel indexer path"
+        )
     if indexer is not None and small:
         candidates, _ = indexer[0](*indexer[1], scheduling_group_id=None)
         candidates = msa_dcp.candidate_rows(candidates)
@@ -2987,7 +3103,7 @@ def _attend_and_merge(
     if exchange_async() or indexer is not None:
         # The page exchange overlaps the decode rows' attention (and the
         # indexer).
-        hp_out, dcp_out = _head_parallel_attend(
+        hp_out = _head_parallel_attend(
             *hp_args,
             kv_head_replicas=kv_head_replicas,
             between=decode_rows_attend,
@@ -2995,8 +3111,13 @@ def _attend_and_merge(
             q_sent=q_sent,
             landed=landed,
             epilogue=epilogue(),
+            cached=cached,
+            ahead=ahead,
             **common,
         )
+        if ahead is not None:
+            hp_out, ahead = hp_out
+        hp_out, dcp_out = hp_out
     else:
         dcp_out = decode_rows_attend(q, candidates)
         hp_out = _head_parallel_attend(
@@ -3007,10 +3128,14 @@ def _attend_and_merge(
             epilogue=epilogue(dcp_out),
             **common,
         )
+
+    def with_buffers(out):
+        return out if ahead is None else (out, ahead)
+
     if isinstance(hp_out, tuple) or hp_out.ndim == 2:  # the epilogue's rows
         rows_out, amax = hp_out if row_amax else (hp_out, None)
         out = rows_out.reshape(num_tokens, -1, q.shape[-1])
-        return out if amax is None else (out, amax)
+        return with_buffers(out if amax is None else (out, amax))
     num_decode = cu_d[-1]
     if hp_out.ndim == 5:  # landed outputs the unrotation kernel does not take
         hp_out = split_head_major(hp_out)
@@ -3020,7 +3145,9 @@ def _attend_and_merge(
         # token-major rows [T, Hl * D] (o_proj's input layout); the same
         # bits as below.
         out = merge_decode_rows_flat(hp_rows, dcp_out.reshape(rows, -1), src_row, cu_d[-1])
-        return out.reshape(hp_out.shape[1], hp_out.shape[0], hp_out.shape[2])
+        return with_buffers(
+            out.reshape(hp_out.shape[1], hp_out.shape[0], hp_out.shape[2])
+        )
     hp_out = msa_fp4.unrotate_head_major(hp_out)
 
     def decode_prefix(out):
@@ -3036,7 +3163,7 @@ def _attend_and_merge(
         return out.at[dest].set(dcp_out, mode="drop")
 
     prefix = jnp.all((p >= num_decode) | (src_row == p))
-    return jax.lax.cond(prefix, decode_prefix, scatter, hp_out)
+    return with_buffers(jax.lax.cond(prefix, decode_prefix, scatter, hp_out))
 
 
 # Row bytes from which the unrotated rows go straight to HBM (where XLA puts

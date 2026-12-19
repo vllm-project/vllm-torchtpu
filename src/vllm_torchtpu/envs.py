@@ -480,6 +480,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_HP_EXCHANGE_OVERLAP_INDEXER: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES: bool = False
     TPU_MINIMAX_M3_DCP_EXCHANGE_SC: str = ""
+    TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD: int = 0
+    TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS: int = 4096
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_SORT: str = ""
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
@@ -3563,6 +3565,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # itself, so it needs no block-table gather and can start with the step.
     # "" / "0" (default) = unchanged program.
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SC": env_str("TPU_MINIMAX_M3_DCP_EXCHANGE_SC", ""),
+    # SparseCore page exchange with a page list (EXCHANGE_SC without "e"),
+    # under OVERLAP_INDEXER: on head-parallel steps of fewer than
+    # AHEAD_BELOW_TOKENS tokens (an exclusive bound, so a bucket's trace takes
+    # it whole: keep it a bucket size, or Dynamo specializes the bucket below
+    # it), each layer's attention op also exchanges AHEAD percent of each
+    # prefill request's blocks cached before the step from the next layer's
+    # caches, under its own indexer and attention; the next layer exchanges
+    # the rest of its round after its KV write, as before. Same bytes in the
+    # same slots. Where that exchange stops being exposed (~0.2 ms/step at
+    # 4096 tokens, served xprof) is why the default bound is 4096.
+    # 0 (default) = unchanged program.
+    "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD": env_nonnegative_int(
+        "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", 0
+    ),
+    "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD_BELOW_TOKENS", 4096
+    ),
     "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES": env_bool(
         "TPU_MINIMAX_M3_DCP_EXCHANGE_SCALES", default=False
     ),
