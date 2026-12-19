@@ -653,8 +653,15 @@ def stage_block_table_uploads(
             delta_key = stager.layout_key(entries, num_reqs_padded, ctx.start_index)
     staged_dev = None
     if stager is not None and delta_key is not None:
+        # The update rides the input-staging fence like the full upload, so
+        # the host does not wait for its transfer.
         staged_dev = stager.try_stage(
-            delta_key, ctx, entries, entry_builders, num_reqs_padded
+            delta_key,
+            ctx,
+            entries,
+            entry_builders,
+            num_reqs_padded,
+            upload=lambda host: stage_h2d_upload(runner, host),
         )
     verify = staged_dev is not None and envs.TPU_VERIFY_INCREMENTAL_BLOCK_TABLE
 
