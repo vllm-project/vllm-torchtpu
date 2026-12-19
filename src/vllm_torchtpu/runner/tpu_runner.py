@@ -6227,6 +6227,11 @@ class TPUModelRunner(GPUModelRunner):
         may return (tokens, read_offsets).
         """
         mamba_indices, chunk_num_reqs, draft_chunk = chunk_context or (None, 0, None)
+        if candidates:
+            assert grammar_output is None and not all_greedy
+            return self._sample_spec_verify_candidates(
+                logits, md, cur_start_idx, cur_end_idx, sampling_generator
+            )
         owned = model_hooks(self).sample_verify_chunk(
             self,
             VerifyChunk(
@@ -6256,11 +6261,6 @@ class TPUModelRunner(GPUModelRunner):
         target_logits: torch.Tensor | None = None
         target_argmax: torch.Tensor | None = None
         params: _ChunkSamplingParams | None = None
-        if candidates:
-            assert grammar_output is None and not all_greedy
-            return self._sample_spec_verify_candidates(
-                logits, md, cur_start_idx, cur_end_idx, sampling_generator
-            )
         if top_tokens:
             bonus_token_ids, target_argmax = self.spec_bonus_and_target_tokens(
                 logits, md.bonus_logits_indices, md.target_logits_indices
@@ -11456,13 +11456,32 @@ class TPUModelRunner(GPUModelRunner):
             raise NotImplementedError(
                 str(exc).replace("TPU_GREEDY_TOP_TOKENS", "VLLM_TPU_VERIFY_SHARD_TOPK")
             ) from exc
-        if isinstance(cast(Any, owner).logits_processor, LogitsProcessorWithLoRA):
+        processor = cast(Any, owner).logits_processor
+        if isinstance(processor, LogitsProcessorWithLoRA):
             raise NotImplementedError(
                 "VLLM_TPU_VERIFY_SHARD_TOPK is not supported with an lm_head "
                 "LoRA (LogitsProcessorWithLoRA cannot skip the TP gather); "
                 "unset VLLM_TPU_VERIFY_SHARD_TOPK."
             )
+        if getattr(processor, "logits_as_input", False):
+            raise NotImplementedError(
+                "VLLM_TPU_VERIFY_SHARD_TOPK is not supported when "
+                "logits_as_input=True; unset VLLM_TPU_VERIFY_SHARD_TOPK."
+            )
         head = cast(Any, owner).lm_head
+        if head.shard_indices.num_added_elements > 0:
+            raise NotImplementedError(
+                "VLLM_TPU_VERIFY_SHARD_TOPK is not supported with added "
+                "vocabulary elements; unset VLLM_TPU_VERIFY_SHARD_TOPK."
+            )
+        if not isinstance(
+            getattr(head, "org_vocab_start_index", None), torch.Tensor
+        ) or not isinstance(getattr(head, "num_org_vocab_padding", None), torch.Tensor):
+            raise NotImplementedError(
+                "VLLM_TPU_VERIFY_SHARD_TOPK requires lm_head shard bounds to "
+                "be registered as torch.Tensor buffers; unset "
+                "VLLM_TPU_VERIFY_SHARD_TOPK."
+            )
         shard_width = (
             head.num_embeddings_per_partition - head.shard_indices.num_org_vocab_padding
         )
@@ -11529,7 +11548,7 @@ class TPUModelRunner(GPUModelRunner):
             self._shard_topk,
         )
 
-    @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+    @helper_compile("compute_selected_candidates")
     def compute_selected_candidates(
         self, hidden_states: torch.Tensor, indices_do_sample: torch.Tensor
     ) -> torch.Tensor:

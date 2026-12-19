@@ -50,6 +50,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     SAMPLING_EPS,
     gumbel_noise_from_uniform,
 )
+from vllm_torchtpu.runner import token_id_logprobs
 
 if TYPE_CHECKING:
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
@@ -285,7 +286,11 @@ def step_eligible(
     """Whether every request of the step reads only the candidates: greedy or
     1 <= top_k < width, no logprobs, no grammar, and not all greedy (an
     all-greedy step takes the greedy verify)."""
-    if input_batch.all_greedy or input_batch.max_num_logprobs is not None:
+    if (
+        input_batch.all_greedy
+        or input_batch.max_num_logprobs is not None
+        or token_id_logprobs.has_active(input_batch.logprob_token_ids)
+    ):
         return False
     num_reqs = input_batch.num_reqs
     temps = input_batch.temperature_cpu_tensor[:num_reqs]
