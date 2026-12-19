@@ -1128,6 +1128,51 @@ def test_served_dims_decode_ladder_is_bit_exact():
     assert _rel(wrong, want) > CONTROL_BOUND
 
 
+@pytest.mark.parametrize("rows", [16, 64])
+def test_served_dims_decode_rungs_are_bit_exact(monkeypatch, rows):
+    """The decode build gives the same bits under any decode ladder: a row's
+    arithmetic does not depend on the tile height it runs in. Hot experts
+    carry 17-64 rows (16 rows a shard, the small decode ladder) and 65-128
+    rows (64 rows a shard), so the 64- and 128-row bodies both run."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import layer
+
+    g_local, topk = 48, 6
+    mesh = _mesh()
+    e_total = EP * g_local
+    weights = _served_fp4_weights(mesh, 121, e_total=e_total)
+    x, gating = _inputs(
+        mesh, 122, hidden=SERVED_HIDDEN, e_logical=e_total, tokens=EP * rows
+    )
+    gating = gating.at[1::3].set(-jnp.inf)  # padded rows route nowhere
+    bias = np.zeros(e_total, np.float32)
+    bias[np.random.default_rng(123).choice(e_total, 18, replace=False)] = 3.0
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=512,
+        sharded_plan=True,
+        scoring_fn="sqrtsoftplus",
+        score_bias=jax.device_put(bias, NamedSharding(mesh, P())),
+        routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp",
+        logical_intermediate_size=SERVED_LOGICAL_INTER,
+        sc_prepush=2,
+        tc_exchange=True,
+    )
+    want = np.asarray(fused_ep_moe_push(x, *weights, gating, **common))
+    assert np.isfinite(want.astype(np.float32)).all()
+    for rungs in ((16, 64, 128), (16, 128), (32, 128), (128,)):
+        monkeypatch.setattr(layer, "SMALL_DECODE_HEIGHT_RUNGS", rungs)
+        monkeypatch.setattr(layer, "DECODE_HEIGHT_RUNGS", rungs)
+        got = fused_ep_moe_push(x, *weights, gating, **common)
+        np.testing.assert_array_equal(np.asarray(got), want, err_msg=str(rungs))
+    wrong = fused_ep_moe_push(x, *_roll(weights), gating, **common)
+    assert _rel(wrong, want) > CONTROL_BOUND
+
+
 # The MoE-front switches change no arithmetic.
 FRONT_SWITCHES = (
     "matmul_scale_repeat",

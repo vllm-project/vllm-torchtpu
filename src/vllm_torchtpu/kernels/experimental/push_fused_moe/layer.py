@@ -55,6 +55,8 @@ from vllm_torchtpu.kernels.experimental.push_fused_moe.kernel import (
     DECODE_HEIGHT_RUNGS,
     DECODE_PUSH_TOKENS,
     PREFILL_HEIGHT_RUNGS,
+    SMALL_DECODE_HEIGHT_RUNGS,
+    SMALL_DECODE_PUSH_TOKENS,
     build_combine_decode_kernel,
     build_combine_fs_kernel,
     build_push_moe_kernel,
@@ -841,7 +843,11 @@ def fused_ep_moe_push(
         # staging slab keeps the tile loop off (see the kernel's
         # `hbm_staging`). It also beats the DSpark drafter's own ladder
         # (tuned on its large steps) on the drafter's decode steps.
-        height_rungs_override = DECODE_HEIGHT_RUNGS
+        height_rungs_override = (
+            SMALL_DECODE_HEIGHT_RUNGS
+            if t_local <= SMALL_DECODE_PUSH_TOKENS
+            else DECODE_HEIGHT_RUNGS
+        )
         hbm_staging = False
     elif (
         prefill_ladder

@@ -92,6 +92,15 @@ HEIGHT_RUNGS = 2
 # heavier tiles of a full 64-row bucket where they were.
 DECODE_PUSH_TOKENS = 64
 DECODE_HEIGHT_RUNGS = (16, 64, 128)
+# At most SMALL_DECODE_PUSH_TOKENS rows a shard there is no 64 rung. Every
+# rung body sits in the kernel's expert visit loop, which compiles to one
+# instruction overlay: with a third body it is about half of the overlay
+# region, and in a program of these short layers the core often waits for
+# it to load. Tiles of 17-64 rows are rare at this size and run the 128-row
+# body; larger decode builds have the time to load the loop and the rows to
+# need the 64-row body.
+SMALL_DECODE_PUSH_TOKENS = 16
+SMALL_DECODE_HEIGHT_RUNGS = (16, 128)
 # A four-bit prefill-sized build at the same tile height gets one more rung
 # below 64: a 1024-token chunk on eight shards puts ~16 rows on an expert
 # (6 x 1024 / 384), and the 32-row body's block-scale sums and matmul cost
