@@ -232,6 +232,21 @@ def apply_stop_table(
     return masked
 
 
+def mask_min_tokens(
+    logits: torch.Tensor,
+    rows: StateRows,
+    min_toks: MinTokensState,
+) -> torch.Tensor:
+    """Masks the stop tokens of the rows still below min_tokens; ``rows`` as
+    in ``build_stop_table``. Returns ``logits`` when none is."""
+    if not rows:
+        return logits
+    table = build_stop_table(min_toks, rows, logits.shape[0])
+    if table is None:
+        return logits
+    return apply_stop_table(logits, *table)
+
+
 @tpu_compile
 def mask_stop_tokens(logits: torch.Tensor, stop_ids: torch.Tensor) -> torch.Tensor:
     return _mask_stop_tokens(logits, stop_ids)
