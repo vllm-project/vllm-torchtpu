@@ -191,7 +191,8 @@ So the connector drops the dead prefix using the allocator's own formula
 request length and page geometry, which keeps their page lists paired entry for
 entry. Each group carries its own `window_tokens` in `_Stage3TransferGroup`.
 DSv4 wraps its groups in `UniformTypeKVCacheSpecs`, which has no
-`sliding_window`, so `_stage3_group_window_tokens` unwraps it and asks a layer.
+`sliding_window`, so `_stage3_transfer_groups` reads the window with vLLM's
+`get_kv_cache_spec_sliding_window`, which looks inside the wrapper.
 
 ### 4c. The two numbers have to be one number
 
