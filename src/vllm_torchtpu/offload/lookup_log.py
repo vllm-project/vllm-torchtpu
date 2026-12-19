@@ -278,15 +278,13 @@ def is_key_host_resident(manager, key) -> bool:
     subs = list(sub_hashes_fn(key))
     if not subs:
         return False
-    host_statuses = [block_status.HOST, block_status.HOST_AND_HBM]
-    shared_status = getattr(block_status, "SHARED_STORAGE", None)
-    if shared_status is not None:
-        host_statuses.append(shared_status)
-    allow_remote = bool(getattr(manager, "_enable_global", False))
-    if allow_remote:
-        remote_status = getattr(block_status, "REMOTE", None)
-        if remote_status is not None:
-            host_statuses.append(remote_status)
+    host_statuses = [
+        block_status.HOST,
+        block_status.HOST_AND_HBM,
+        block_status.SHARED_STORAGE,
+    ]
+    if manager._enable_global:
+        host_statuses.append(block_status.REMOTE)
         matched = probe_fn(subs, enable_global=True)
     else:
         matched = probe_fn(subs)
