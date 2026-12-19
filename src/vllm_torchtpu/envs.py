@@ -156,6 +156,9 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
+    TPU_MOE_RAGGED_A2A: bool = False
+    TPU_MOE_A2A_CAPACITY: float = 2.5
+    TPU_MOE_A2A_ROUTE_CAPACITY: float = 3.0
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
@@ -760,10 +763,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use one-hot matmuls for MoE permute and unpermute when the routed row
     # count (num_tokens * topk) is <= this threshold. Unset or empty means
     # auto: fused_moe_gmm.resolve_onehot_permute_threshold derives the value
-    # from SparseCore geometry (0 on hosts without SparseCore). 0 keeps every
-    # size on the SparseCore path; a positive value forces that
-    # threshold. The knob and its row-count semantics come from
-    # tpu-inference PR #2674.
+    # from SparseCore geometry and, on layers taking the ragged all-to-all
+    # exchange, the full decode step's routed rows (0 on hosts without
+    # SparseCore). 0 keeps every size on the SparseCore path; a positive
+    # value forces that threshold. The knob and its row-count semantics come
+    # from tpu-inference PR #2674.
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
     # Shard tokens over TP between attention and MoE: attention reduce-scatters
     # instead of all-reducing, the router, shared expert, and experts run on
@@ -901,8 +905,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
     else None,
     # Skip padded tokens from MoE, otherwise they will route like
-    # real tokens and activate experts whose output is thrown away.
-    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # real tokens and activate experts whose output is thrown away. On by
+    # default with TPU_MOE_RAGGED_A2A, whose exchange would otherwise carry the
+    # padded tokens; an explicit 0 or 1 is honored with or without it.
+    "TPU_MOE_SKIP_PADDED_TOKENS": lambda: env_bool(
+        "TPU_MOE_SKIP_PADDED_TOKENS", default=env_bool("TPU_MOE_RAGGED_A2A")()
+    )(),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
@@ -1151,6 +1159,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # When set to 0, chunking and communication pipelining are disabled.
     "TPU_MOE_COLLECTION_CHUNK_SIZE": lambda: int(
         os.getenv("TPU_MOE_COLLECTION_CHUNK_SIZE") or "0"
+    ),
+    # Grouped-matmul NVFP4 MoE layers under DP + EP: exchange tokens with a ragged
+    # all-to-all inside each DP group (each token once to each member hosting
+    # one of its experts) instead of an all-gather and a reduce-scatter.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
+    # TPU_MOE_A2A_CAPACITY and TPU_MOE_A2A_ROUTE_CAPACITY are perf tradeoff
+    # dials (R-6.2 case c): the output is bit-identical at any value, since a
+    # step that overflows runs the full-size exchange; larger values cost HBM,
+    # VMEM and exchange bytes, smaller ones fall back to it more often.
+    # Ragged all-to-all exchange: size the per-rank token rows and local routes
+    # at this many times their uniform-routing mean (exact: a step that does
+    # not fit runs the full-size exchange). 0 = always full size.
+    "TPU_MOE_A2A_CAPACITY": env_nonnegative_float("TPU_MOE_A2A_CAPACITY", 2.5),
+    # The local routes' factor (0 = TPU_MOE_A2A_CAPACITY): real routing skews
+    # routes more than rows. Both factors are capped at 2 where the full-size
+    # exchange stays on the one-hot path (its rerun is cheap there).
+    "TPU_MOE_A2A_ROUTE_CAPACITY": env_nonnegative_float(
+        "TPU_MOE_A2A_ROUTE_CAPACITY", 3.0
     ),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element

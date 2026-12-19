@@ -866,3 +866,167 @@ class TestNvfp4MoEMethod:
             out = method.apply_monolithic(layer, x, router_logits)
             assert torch.equal(out, torch.ones(4, 64))
             mock_pipe.assert_called_once()
+
+    @pytest.mark.parametrize(
+        "refusal", [None, "adaptive", "fused_ep", "model_runs_experts"]
+    )
+    def test_process_weights_ragged_a2a_wiring(self, monkeypatch, refusal):
+        """With TPU_MOE_RAGGED_A2A the layer is admitted before its weights
+        are replaced and armed after its experts_start buffer exists; a fused
+        EP kernel that also claims the layer refuses before any weight is
+        replaced; a layer whose model runs the experts itself is left out."""
+        from vllm_torchtpu.layers.adapter import ragged_a2a_moe
+
+        monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+        if refusal == "adaptive":
+            monkeypatch.setattr(
+                envs, "MOE_FUSED_EP_KERNEL_IMPL", "adaptive", raising=False
+            )
+        layer = FakeRoutedExperts(use_ep=True)
+        E, two_i, H, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer.w13_weight = torch.nn.Parameter(
+            torch.empty(E, two_i, H // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.empty(E, H, inter // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.ones(E, two_i, H // group_size), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.ones(E, H, inter // group_size), requires_grad=False
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(E, 2), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(torch.ones(E), requires_grad=False)
+        checkpoint_w13 = layer.w13_weight
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        if refusal == "model_runs_experts":
+            method.allow_fused_ep = False
+        calls = []
+
+        def admit(admitted, quant_method):
+            assert admitted is layer and quant_method is method
+            assert layer.w13_weight is checkpoint_w13
+            calls.append("admit")
+
+        monkeypatch.setattr(
+            ragged_a2a_moe, "_get_op", lambda **kw: calls.append(("op", kw["topk"]))
+        )
+        if refusal == "fused_ep":
+            # A fused EP op admitted for the layer.
+            monkeypatch.setattr(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4._prebuild_w4a8",
+                lambda *args: (object(), 32),
+            )
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.admit_ragged_a2a",
+                side_effect=admit,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
+                side_effect=lambda t: t,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.validate_linear_ep_placement"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer",
+                side_effect=lambda *a, **k: calls.append("experts_start"),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+        ):
+            if refusal == "model_runs_experts":
+                method.process_weights_after_loading(layer)
+                assert calls == ["experts_start"]
+                assert layer.w13_weight is not checkpoint_w13
+                assert not ragged_a2a_moe.ragged_a2a_supported(method)
+                assert not method.supports_internal_mk
+                return
+            if refusal is not None:
+                match = {
+                    "adaptive": "MOE_FUSED_EP_KERNEL_IMPL=adaptive",
+                    "fused_ep": "USE_MOE_FUSED_EP_KERNEL",
+                }[refusal]
+                with pytest.raises(NotImplementedError, match=match):
+                    method.process_weights_after_loading(layer)
+                assert layer.w13_weight is checkpoint_w13
+                assert not ragged_a2a_moe.ragged_a2a_supported(method)
+                return
+            method.process_weights_after_loading(layer)
+        assert calls == ["admit", "experts_start", ("op", 2)]
+        assert layer.w13_weight is not checkpoint_w13
+        assert ragged_a2a_moe.ragged_a2a_supported(method)
+        assert method.supports_internal_mk
+
+    @pytest.mark.parametrize("skip_padded", [False, True])
+    def test_apply_monolithic_ragged_a2a_drops_padded_routes(
+        self, monkeypatch, skip_padded
+    ):
+        """With TPU_MOE_SKIP_PADDED_TOKENS the ragged all-to-all op gets this
+        rank's padded rows routed nowhere (id -1, weight 0), from the local
+        mask; without it the routing passes unchanged."""
+        from vllm_torchtpu.layers.adapter import ragged_a2a_moe, token_padding
+
+        monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1" if skip_padded else "0")
+        layer = FakeRoutedExperts()
+        layer._experts_start = torch.zeros(4)
+        layer.w13_weight = torch.empty(0)
+        layer.w2_weight = torch.empty(0)
+        layer.w13_weight_scale = torch.empty(0)
+        layer.w2_weight_scale = torch.empty(0)
+        topk_weights = torch.full((4, 2), 0.5)
+        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.int32)
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        method._tpu_activation_str = "silu"
+        setattr(method, ragged_a2a_moe.RAGGED_A2A_ARMED_ATTR, True)
+        assert method.supports_internal_mk
+        state = token_padding.TokenPaddingState(
+            local_padding_mask=torch.zeros(8, dtype=torch.bool)
+        )
+        state.update(2, 4)
+        token_padding.set_padding_state(state)
+
+        def no_gather():
+            raise AssertionError("local routing needs no DP gather")
+
+        try:
+            with (
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                    return_value=(topk_weights, topk_ids),
+                ),
+                patch(
+                    "vllm_torchtpu.layers.adapter.quantization.nvfp4.ragged_a2a_fused_moe_gmm"
+                ) as mock_a2a,
+                patch(
+                    "vllm.distributed.parallel_state.get_dp_group",
+                    side_effect=no_gather,
+                ),
+            ):
+                mock_a2a.return_value = torch.ones(4, 64)
+                method.apply_monolithic(layer, torch.randn(4, 64), torch.randn(4, 4))
+        finally:
+            token_padding.set_padding_state(None)
+        kwargs = mock_a2a.call_args.kwargs
+        assert kwargs["w1"] is layer.w13_weight
+        assert kwargs["w2"] is layer.w2_weight
+        assert kwargs["w1_scale"] is layer.w13_weight_scale
+        assert kwargs["w2_scale"] is layer.w2_weight_scale
+        assert kwargs["experts_start"] is layer._experts_start
+        assert kwargs["topk"] == layer.moe_config.experts_per_token
+        assert kwargs["activation"] == "silu"
+        if not skip_padded:
+            assert torch.equal(kwargs["topk_ids"], topk_ids)
+            assert torch.equal(kwargs["topk_weights"], topk_weights)
+            return
+        assert kwargs["topk_ids"].tolist() == [[0, 1], [1, 2], [-1, -1], [-1, -1]]
+        assert kwargs["topk_weights"].tolist() == [[0.5, 0.5]] * 2 + [[0.0, 0.0]] * 2
