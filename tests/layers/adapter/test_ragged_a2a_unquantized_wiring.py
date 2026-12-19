@@ -1,0 +1,264 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Unquantized (bf16) MoE layers on the ragged all-to-all EP exchange
+(the path a2a_unquantized): which layers claim the exchange, and what the
+forward hands the op."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from vllm_torchtpu import decode_switches
+from vllm_torchtpu.layers.adapter import ragged_a2a_moe as ragged_a2a
+from vllm_torchtpu.layers.adapter import token_padding
+from vllm_torchtpu.layers.adapter.quantization import unquantized
+
+
+def _method(use_ep=True, has_bias=False, allow=True):
+    method = object.__new__(unquantized.VllmUnquantizedFusedMoEMethod)
+    if not allow:
+        method.allow_ragged_a2a = False
+    method.moe = SimpleNamespace(
+        moe_parallel_config=SimpleNamespace(use_ep=use_ep), has_bias=has_bias
+    )
+    method._tpu_activation_str = "silu"
+    return method
+
+
+@pytest.mark.parametrize(
+    "ragged,off,use_ep,has_bias,allow,expected",
+    [
+        ("1", "", True, False, True, True),
+        ("1", "a2a_unquantized", True, False, True, False),
+        ("0", "", True, False, True, False),
+        ("1", "", False, False, True, False),
+        # A layer with expert biases keeps vLLM's exchange.
+        ("1", "", True, True, True, False),
+        # A layer whose model runs the experts itself.
+        ("1", "", True, False, False, False),
+    ],
+)
+def test_layers_offer_the_exchange_only_when_on(
+    monkeypatch, ragged, off, use_ep, has_bias, allow, expected
+):
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", ragged)
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", off)
+    monkeypatch.setattr(
+        unquantized, "enable_pipelined_collective_and_compute", lambda: False
+    )
+    method = _method(use_ep, has_bias, allow)
+    assert unquantized._offers_ragged_a2a(method) is expected
+    # vLLM's all-gather / reduce-scatter pair goes once the layer is armed.
+    assert method.supports_internal_mk is False
+    setattr(method, ragged_a2a.RAGGED_A2A_ARMED_ATTR, True)
+    assert method.supports_internal_mk is True
+
+
+@pytest.mark.parametrize("ragged", ["1", "0"])
+def test_weight_load_admits_first_and_arms_after_the_experts_start(monkeypatch, ragged):
+    """With the exchange the layer is admitted before its weights are
+    replaced and armed, with the unscaled op, after its experts_start buffer
+    exists; without it nothing is admitted or built."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", ragged)
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "")
+
+    class _Experts(SimpleNamespace):
+        pass
+
+    calls = []
+    monkeypatch.setattr(unquantized, "RoutedExperts", _Experts)
+    monkeypatch.setattr(
+        unquantized.moe_routing, "validate_linear_ep_placement", lambda *a, **k: None
+    )
+    monkeypatch.setattr(
+        unquantized.moe_routing,
+        "register_experts_start_buffer",
+        lambda *a, **k: calls.append("experts_start"),
+    )
+    monkeypatch.setattr(unquantized, "prebuild_fused_moe_kernel", lambda **kw: None)
+    checkpoint_w13 = torch.nn.Parameter(
+        torch.zeros(2, 256, 128, dtype=torch.bfloat16), requires_grad=False
+    )
+    layer = _Experts(
+        w13_weight=checkpoint_w13,
+        w2_weight=torch.nn.Parameter(
+            torch.zeros(2, 128, 128, dtype=torch.bfloat16), requires_grad=False
+        ),
+        moe_config=SimpleNamespace(
+            experts_per_token=2, moe_parallel_config=SimpleNamespace(use_ep=True)
+        ),
+    )
+
+    def admit(admitted, method):
+        assert admitted is layer and layer.w13_weight is checkpoint_w13
+        calls.append("admit")
+
+    monkeypatch.setattr(unquantized, "admit_ragged_a2a", admit)
+    monkeypatch.setattr(
+        ragged_a2a, "_get_op", lambda **kw: calls.append(("op", kw["scaled"]))
+    )
+    method = _method()
+    method._skip_padded_tokens = False
+    method._set_tpu_activation = lambda layer: "silu"
+    method.process_weights_after_loading(layer)
+    assert layer.w13_weight is not checkpoint_w13
+    if ragged == "0":
+        assert calls == ["experts_start"]
+        assert not ragged_a2a.ragged_a2a_supported(method)
+        return
+    assert calls == ["admit", "experts_start", ("op", False)]
+    assert ragged_a2a.ragged_a2a_supported(method)
+    assert method.supports_internal_mk is True
+
+
+def test_weight_load_refuses_before_replacing_the_weights(monkeypatch):
+    """A layer the exchange cannot serve (here: no EP) refuses at weight load,
+    naming the reason, while the checkpoint weights are still in place."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "")
+
+    class _Experts(SimpleNamespace):
+        pass
+
+    monkeypatch.setattr(unquantized, "RoutedExperts", _Experts)
+    checkpoint_w13 = torch.nn.Parameter(
+        torch.zeros(2, 256, 128, dtype=torch.bfloat16), requires_grad=False
+    )
+    layer = _Experts(
+        w13_weight=checkpoint_w13,
+        w2_weight=torch.nn.Parameter(
+            torch.zeros(2, 128, 128, dtype=torch.bfloat16), requires_grad=False
+        ),
+        moe_config=SimpleNamespace(
+            experts_per_token=2,
+            is_sequence_parallel=False,
+            pcp_size=1,
+            moe_parallel_config=SimpleNamespace(use_ep=False, tp_size=1),
+        ),
+    )
+    method = _method()
+    method._skip_padded_tokens = False
+    method._set_tpu_activation = lambda layer: "silu"
+    with pytest.raises(NotImplementedError, match="needs expert parallelism"):
+        method.process_weights_after_loading(layer)
+    assert layer.w13_weight is checkpoint_w13
+    assert not ragged_a2a.ragged_a2a_supported(method)
+
+
+@pytest.mark.parametrize("skip_padded", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+@pytest.mark.parametrize("placed", [False, True])
+def test_forward_hands_unscaled_experts_to_the_ragged_op(
+    monkeypatch, shared, skip_padded, placed
+):
+    """With TPU_MOE_SKIP_PADDED_TOKENS the op gets this rank's padded rows
+    routed nowhere (id -1, weight 0); without it the routing passes as is."""
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.setenv("TPU_MOE_SKIP_PADDED_TOKENS", "1" if skip_padded else "0")
+    x = torch.zeros(4, 8)
+    ids = torch.tensor([[0, 1], [1, 0], [0, 1], [1, 0]], dtype=torch.int32)
+    weights = torch.tensor([[0.25, 0.75]] * 4)
+    monkeypatch.setattr(
+        unquantized.moe_routing,
+        "route",
+        lambda layer, x, logits, **kwargs: (weights, ids),
+    )
+    seen = {}
+
+    def ragged(**kwargs):
+        seen.update(kwargs)
+        return "ragged"
+
+    monkeypatch.setattr(unquantized, "ragged_a2a_fused_moe_gmm", ragged)
+    monkeypatch.setattr(
+        unquantized, "fused_moe_gmm", lambda **kwargs: pytest.fail("default path")
+    )
+    shared_output = torch.ones(4, 8) if shared else None
+    layer = SimpleNamespace(
+        w13_weight=torch.zeros(2, 8, 16),
+        w2_weight=torch.zeros(2, 8, 8),
+        _experts_start=torch.zeros((), dtype=torch.int32),
+        moe_config=SimpleNamespace(experts_per_token=2),
+    )
+    setattr(layer, ragged_a2a.OWNER_SHARED_OUTPUT_ATTR, shared_output)
+    setattr(layer, decode_switches.OWNER_COMBINE_ATTR, shared)
+    setattr(layer, ragged_a2a.PLACED_ATTR, placed)
+    method = _method()
+    setattr(method, ragged_a2a.RAGGED_A2A_ARMED_ATTR, True)
+    # The last two of the four rows are padding.
+    state = token_padding.TokenPaddingState(
+        local_padding_mask=torch.zeros(8, dtype=torch.bool)
+    )
+    state.update(2, 4)
+    token_padding.set_padding_state(state)
+    try:
+        out = method._forward_monolithic_tpu(layer, x, torch.zeros(4, 2))
+    finally:
+        token_padding.set_padding_state(None)
+    assert out == "ragged"
+    assert seen["w1_scale"] is None and seen["w2_scale"] is None
+    assert seen["hidden_states"] is x
+    if skip_padded:
+        assert seen["topk_ids"].tolist() == [[0, 1], [1, 0], [-1, -1], [-1, -1]]
+        assert seen["topk_weights"].tolist() == [[0.25, 0.75]] * 2 + [[0, 0]] * 2
+    else:
+        assert seen["topk_ids"] is ids and seen["topk_weights"] is weights
+    # The ragged op never skips routes by weight and takes no such argument.
+    assert "skip_padded_tokens" not in seen
+    assert seen["owner_combine"] is shared
+    assert seen["shared_output"] is shared_output
+    assert seen["placed"] is placed
+
+
+@pytest.mark.parametrize("shared", [False, True])
+def test_unscaled_op_takes_no_scale_operands(monkeypatch, shared):
+    monkeypatch.setattr(ragged_a2a, "_OPS", {})
+    monkeypatch.setattr(
+        ragged_a2a, "get_dp_tp_mesh", lambda: SimpleNamespace(shape={"dp": 2, "tp": 4})
+    )
+    monkeypatch.setattr(ragged_a2a, "_log_capacity", lambda *args: None)
+    monkeypatch.setattr(ragged_a2a, "_routed_rows_per_decode_step", lambda topk: 0)
+    calls = []
+
+    def _ragged_a2a_moe(*args, **kwargs):
+        calls.append((args, kwargs))
+
+    monkeypatch.setattr(ragged_a2a, "ragged_a2a_moe", _ragged_a2a_moe)
+    built = {}
+
+    class _Op:
+        def register_fake(self, fn):
+            pass
+
+    def _jax_op(name, fn, **kwargs):
+        built.update(kwargs)
+        fn(*range(len(kwargs["input_partition_specs"])))
+        return _Op()
+
+    monkeypatch.setattr(ragged_a2a.pallas, "jax_op", _jax_op)
+    ragged_a2a._get_op(
+        topk=10,
+        activation="silu",
+        rhs_quant_dtype=None,
+        local_num_experts=16,
+        shared=shared,
+        scaled=False,
+        owner_combine=shared,
+    )
+    assert len(built["input_partition_specs"]) == 6 + shared
+    ((args, kwargs),) = calls
+    # x, w1, w2, then None scales, then routing and experts_start.
+    assert args == (0, 1, 2, None, None, 3, 4, 5)
+    assert kwargs.get("shared") == (6 if shared else None)

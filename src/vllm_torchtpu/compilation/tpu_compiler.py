@@ -281,7 +281,9 @@ _TPU_COMPILE_ENV_IGNORED = {
     "SC_ALLREDUCE_ALLGATHER_OFFLOAD_MIN_BYTES",
     # A static expert placement permutes expert weights and router tables at
     # load (layers/adapter/expert_placement.py); every program is the unplaced
-    # model's, so a placed server reuses its compile cache.
+    # model's, so a placed server reuses its compile cache, except that with
+    # TPU_MOE_RAGGED_A2A the placed layers pick the exchange's capacities,
+    # which compute_tpu_compilation_hash hashes.
     "TPU_EXPERT_PLACEMENT",
     # Pooling: the static pooler is a separate backend="tpu" helper outside the
     # backbone graph, and the KV cap reaches the hash through num_gpu_blocks.
@@ -326,6 +328,12 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the ragged all-to-all MoE ops (`pallas::ragged_a2a_moe_*`), whose
+    # bodies and exchange settings this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/ragged_a2a_moe.py",
+    # `exchange_keywords` and `arm_owner_combine` decide which exchange paths
+    # those ops are built with.
+    "vllm_torchtpu/decode_switches.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
@@ -621,6 +629,17 @@ def compute_tpu_compilation_hash(
     features = model_features.compile_key_features()
     if features:
         factors["model_features"] = features
+    # The ragged exchange sizes the capacity buffers of the layers a placement
+    # places apart from the others' (ragged_a2a_moe.capacity_factors); without
+    # the exchange or a placement the key is unchanged.
+    if envs.TPU_MOE_RAGGED_A2A:
+        # Deferred: the layers package imports the models, which this module
+        # otherwise avoids.
+        from vllm_torchtpu.layers.adapter import expert_placement
+
+        placement = expert_placement.current()
+        if placement is not None and placement.layers:
+            factors["ragged_a2a_placed_layers"] = sorted(placement.layers)
     if include_kv:
         # TPU AOT graphs embed the KV tensor extent as a literal. Hash the
         # resolved block count, which every rank shares via kv_cache_config.

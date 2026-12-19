@@ -34,8 +34,10 @@ from vllm_torchtpu.envs import (
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
+    env_optional_nonnegative_float,
     env_optional_nonnegative_int,
     env_str,
+    env_wave_stages,
 )
 
 VAR = "TPU_TEST_ONLY_KNOB"
@@ -179,6 +181,27 @@ def test_float_rejects_non_numbers(monkeypatch):
         env_float(VAR, 1.0)()
 
 
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_optional_nonnegative_float_reads_none_for_unset_or_empty(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_optional_nonnegative_float(VAR)() is None
+
+
+def test_optional_nonnegative_float_parses_numbers(monkeypatch):
+    monkeypatch.setenv(VAR, "0")
+    assert env_optional_nonnegative_float(VAR)() == 0.0
+    monkeypatch.setenv(VAR, "3.5")
+    assert env_optional_nonnegative_float(VAR)() == 3.5
+
+
+@pytest.mark.parametrize("value", ["soon", "-1", "nan", "inf"])
+def test_optional_nonnegative_float_rejects_others(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_optional_nonnegative_float(VAR)()
+
+
 @pytest.mark.parametrize("value", [None, "", "  ", "auto", "AUTO", " Auto "])
 def test_int_or_auto_reads_none_for_unset_empty_or_auto(monkeypatch, value):
     if value is not None:
@@ -214,6 +237,33 @@ def test_str_strips_surrounding_whitespace(monkeypatch):
 def test_str_keeps_an_explicit_empty_value_distinct_from_unset(monkeypatch):
     monkeypatch.setenv(VAR, "")
     assert env_str(VAR, "fallback")() == ""
+
+
+# ---------------------------------------------------------------------------
+# Wave stages.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, ()),
+        ("", ()),
+        ("2:12000", ((2, 12000),)),
+        (" 1:8000,3:5 ", ((1, 8000), (3, 5))),
+    ],
+)
+def test_wave_stages_parse_integer_pairs(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_wave_stages(VAR)() == expected
+
+
+@pytest.mark.parametrize("value", ["2", "2:x", ":5", "1:8000,", "1:2:3"])
+def test_wave_stages_reject_malformed_pairs(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_wave_stages(VAR)()
 
 
 # ---------------------------------------------------------------------------

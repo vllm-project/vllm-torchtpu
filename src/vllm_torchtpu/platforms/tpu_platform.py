@@ -34,6 +34,7 @@ from vllm.platforms.interface import Platform, PlatformEnum
 
 from vllm_torchtpu import (
     additional_config_flags,
+    decode_switches,
     envs,
     kv_cache_dtypes,
     model_features,
@@ -826,6 +827,11 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Every EP rank must run the same exchange with the same buffer
+        # sizes, or their collectives no longer match.
+        "TPU_MOE_RAGGED_A2A",
+        "TPU_MOE_A2A_CAPACITY",
+        "TPU_MOE_A2A_ROUTE_CAPACITY",
         "VLLM_TPU_INDEXER_KV_CACHE_MODE",
         "TPU_DCP_INDEXER_A2A_MERGE",
         "TPU_DCP_INDEXER_A2A_MIN_TOKENS",
@@ -1213,6 +1219,8 @@ class TpuPlatform(Platform):
                 "TPU_USE_ROUTING_MOE is exclusive with USE_MOE_FUSED_EP_KERNEL "
                 "and MOE_FUSED_EP_KERNEL_IMPL. Set only one of them."
             )
+        # Rejects a bad TPU_DECODE_FAST_PATHS_OFF before any worker starts.
+        decode_switches.get()
         # Rejects non-bool MoE reference-parity values before any worker starts.
         get_moe_reference_parity(vllm_config)
         # Likewise for non-bool in-graph RoPE, dense SP, or MoE scatter values.

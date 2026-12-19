@@ -84,6 +84,8 @@ if TYPE_CHECKING:
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
+    TPU_MOE_FUSED_EXPERT_MLP: bool = False
+    TPU_MOE_GMM_WEIGHT_LOOKAHEAD: bool = False
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     TPU_MOE_SINGLE_SORT: bool = True
@@ -110,6 +112,7 @@ if TYPE_CHECKING:
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
     TPU_MOE_HIERARCHICAL_EP: bool = False
+    TPU_MOE_PACKED_DISPATCH: bool = False
     TPU_MOE_ROUTER_TOPK: str = "rowmax"
     TPU_MOE_EP_HIER_RS: str = "off"
     TPU_MOE_EP_HIER_RS_FP8_STATIC_SCALE: float | None = None
@@ -123,6 +126,8 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_AGQ_MIN_LOCAL_TOKENS: int = 1024
     TPU_EXPERT_PLACEMENT: str = ""
+    TPU_DECODE_FAST_PATHS: bool = False
+    TPU_DECODE_FAST_PATHS_OFF: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_DSV4_ATTN_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -151,6 +156,15 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
+    TPU_MOE_RAGGED_A2A: bool = False
+    TPU_MOE_A2A_CAPACITY: float | None = None
+    TPU_MOE_A2A_FP8_DISPATCH: bool = False
+    TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MOE_A2A_SC_DISPATCH: bool = False
+    TPU_MOE_A2A_FP8_COMBINE: bool = False
+    TPU_MOE_SC_DISPATCH_STAGE: tuple[tuple[int, int], ...] = ()
+    TPU_MOE_SCATTER_STAGE_SLOTS: int = 3
+    TPU_MOE_A2A_ROUTE_CAPACITY: float | None = None
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
@@ -383,6 +397,20 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
     return _get_nonnegative_float_env
 
 
+def env_optional_nonnegative_float(env_name: str) -> Callable[[], float | None]:
+    """Optional float knob (finite and >= 0 when set; unset or empty reads as
+    ``None``)."""
+    parse_float = env_nonnegative_float(env_name, 0.0)
+
+    def _get_optional_nonnegative_float_env() -> float | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_float()
+
+    return _get_optional_nonnegative_float_env
+
+
 def env_str(env_name: str, default: str) -> Callable[[], str]:
     """String knob with a default, surrounding whitespace stripped."""
 
@@ -393,6 +421,28 @@ def env_str(env_name: str, default: str) -> Callable[[], str]:
         return value.strip()
 
     return _get_str_env
+
+
+def env_wave_stages(env_name: str) -> Callable[[], tuple[tuple[int, int], ...]]:
+    """Comma-separated ``first:value`` integer pairs (empty: none). A malformed
+    pair raises."""
+
+    def _get_wave_stages_env() -> tuple[tuple[int, int], ...]:
+        value = os.getenv(env_name, "").strip()
+        if not value:
+            return ()
+        try:
+            return tuple(
+                (int(first), int(nanos))
+                for first, nanos in (pair.split(":") for pair in value.split(","))
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be comma-separated "
+                "wave:nanoseconds integer pairs, e.g. '1:8000'."
+            ) from exc
+
+    return _get_wave_stages_env
 
 
 def env_optional_bool(env_name: str) -> Callable[[], bool | None]:
@@ -755,10 +805,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use one-hot matmuls for MoE permute and unpermute when the routed row
     # count (num_tokens * topk) is <= this threshold. Unset or empty means
     # auto: fused_moe_gmm.resolve_onehot_permute_threshold derives the value
-    # from SparseCore geometry (0 on hosts without SparseCore). 0 keeps every
-    # size on the SparseCore path; a positive value forces that
-    # threshold. The knob and its row-count semantics come from
-    # tpu-inference PR #2674.
+    # from SparseCore geometry and, on layers taking the ragged all-to-all
+    # exchange, the full decode step's routed rows (0 on hosts without
+    # SparseCore). 0 keeps every size on the SparseCore path; a positive
+    # value forces that threshold. The knob and its row-count semantics come
+    # from tpu-inference PR #2674.
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
     # Shard tokens over TP between attention and MoE: attention reduce-scatters
     # instead of all-reducing, the router, shared expert, and experts run on
@@ -778,6 +829,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
+    # Run a MoE layer's gate/up and down grouped matmuls as one kernel
+    # (gmm_v2_mlp) for steps of up to 4,096 routed rows, with the same output
+    # bits as the two gmm_v2 calls; layers and steps it does not take keep the
+    # two kernels and log why once. Off by default: timed only on TPU v7x
+    # decode (fp4 experts at block 256, DP8 x TP4 with EP). Making it the
+    # default needs prefill, decode and mixed A/B on the other generations and
+    # on the existing MoE configs it admits.
+    "TPU_MOE_FUSED_EXPERT_MLP": env_bool("TPU_MOE_FUSED_EXPERT_MLP"),
+    # The MoE layer's grouped matmuls (gmm_v2) keep two expert-weight buffers
+    # with lookahead instead of three: the next expert's weights load while the
+    # current expert computes, over all of its row tiles (with K split, plain
+    # double buffering). Same results. Off by default: untimed; making it the
+    # default needs prefill, decode and mixed A/B on two TPU generations and
+    # more than one MoE config.
+    "TPU_MOE_GMM_WEIGHT_LOOKAHEAD": env_bool("TPU_MOE_GMM_WEIGHT_LOOKAHEAD"),
     # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
     # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
     # shared expert and all-reduce in one Pallas call
@@ -881,14 +947,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     if (val := os.getenv("VLLM_TPU_MOST_MODEL_LEN")) is not None
     else None,
     # Skip padded tokens from MoE, otherwise they will route like
-    # real tokens and activate experts whose output is thrown away.
-    "TPU_MOE_SKIP_PADDED_TOKENS": env_bool("TPU_MOE_SKIP_PADDED_TOKENS"),
+    # real tokens and activate experts whose output is thrown away. On by
+    # default with TPU_MOE_RAGGED_A2A, whose exchange would otherwise carry the
+    # padded tokens; an explicit 0 or 1 is honored with or without it.
+    "TPU_MOE_SKIP_PADDED_TOKENS": lambda: env_bool(
+        "TPU_MOE_SKIP_PADDED_TOKENS", default=env_bool("TPU_MOE_RAGGED_A2A")()
+    )(),
     # Hierarchical MoE parallelism: expert-parallel between chips,
     # tensor-parallel between the two chiplets of a chip. Off by
     # default; it helps only at low concurrency, where the MoE is
     # weight-bandwidth bound and the per-device expert load is badly
     # imbalanced. See K3_HIERARCHICAL_EP_PLAN.md.
     "TPU_MOE_HIERARCHICAL_EP": env_bool("TPU_MOE_HIERARCHICAL_EP"),
+    # Gather the MoE dispatch's hidden states and router logits in one
+    # all-gather (packed side by side along the last dim) instead of one
+    # all-gather each, when both are 2-D with one dtype; otherwise the two
+    # all-gathers stay and the reason is logged once. Exact: the packing only
+    # moves bytes. Off by default until HLO shows that XLA keeps the two
+    # all-gathers apart without it and a prefill and decode A/B shows a gain.
+    "TPU_MOE_PACKED_DISPATCH": env_bool("TPU_MOE_PACKED_DISPATCH"),
     # MoE router top-k implementation: "rowmax" (default) is the sort-free
     # k-pass selection, "sort" is torch.topk, kept as an escape hatch.
     "TPU_MOE_ROUTER_TOPK": env_with_choices(
@@ -949,6 +1026,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts and the router alike, so every MoE kernel serves it unchanged. A
     # local path or a gs:// URI. Empty: the checkpoint's contiguous blocks.
     "TPU_EXPERT_PLACEMENT": env_str("TPU_EXPERT_PLACEMENT", ""),
+    # Turns on the decode paths whose parent switch it is
+    # (decode_switches.PATHS): changes whose only effect is how fast a decode
+    # step runs. Off until each path is timed on every model and TPU
+    # generation that reaches it; a path then runs by default and leaves the
+    # table.
+    "TPU_DECODE_FAST_PATHS": env_bool("TPU_DECODE_FAST_PATHS"),
+    # Comma-separated names of decode_switches.PATHS to leave off although
+    # their parent switch is on. An unknown name, or a path left on while a
+    # path it needs is off, fails startup.
+    "TPU_DECODE_FAST_PATHS_OFF": env_str("TPU_DECODE_FAST_PATHS_OFF", ""),
     # How many copies of the FFN body fused EP MoE v2 emits, standing in for
     # kernel.HEIGHT_RUNGS. A tile runs the shortest of them that covers its
     # live rows, so one is the ladder off. Zero leaves the choice to the
@@ -1116,6 +1203,74 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_COLLECTION_CHUNK_SIZE": lambda: int(
         os.getenv("TPU_MOE_COLLECTION_CHUNK_SIZE") or "0"
     ),
+    # Grouped-matmul MoE under DP + EP: exchange tokens with a ragged
+    # all-to-all inside each DP group (each token once to each member hosting
+    # one of its experts) instead of an all-gather and a reduce-scatter.
+    # Unquantized (bf16) layers without expert biases, such as an MTP draft
+    # layer, take the exchange too. The exchange's paths are on with it;
+    # decode_switches.PATHS lists them and TPU_DECODE_FAST_PATHS_OFF turns
+    # single ones off. Where the layer allows it, each token's owner TP rank
+    # sums the expert and shared-expert outputs in f32 and the engine
+    # all-gathers the sums, so the MoE output needs no TP all-reduce; the
+    # expert kernel's tail can do that sum itself (a2a_owner_tail).
+    # a2a_streamed_combine and a2a_owner_combine change the order of a
+    # token's output additions (the owner combine also their precision), and
+    # the unquantized layers' returned partials can round differently, so the
+    # output is not bitwise the all-gather path's.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
+    # Ragged all-to-all exchange: size the per-rank token rows and local routes
+    # at this many times their uniform-routing mean (exact: a step that does
+    # not fit runs the full-size exchange). 0 = always full size. Unset = by the
+    # experts per rank: 2.5 from 16 (2 for a layer TPU_EXPERT_PLACEMENT places),
+    # 4 from 8, 7 below (layers.adapter.ragged_a2a_moe.capacity_factors).
+    "TPU_MOE_A2A_CAPACITY": env_optional_nonnegative_float("TPU_MOE_A2A_CAPACITY"),
+    # The local routes' factor (0 = TPU_MOE_A2A_CAPACITY): real routing skews
+    # routes more than rows. Both factors are capped at 2 where the full-size
+    # exchange stays on the one-hot path (its rerun is cheap there). Unset = by
+    # the experts per rank and the layer's placement (see capacity_factors).
+    "TPU_MOE_A2A_ROUTE_CAPACITY": env_optional_nonnegative_float(
+        "TPU_MOE_A2A_ROUTE_CAPACITY"
+    ),
+    # Ragged all-to-all capacity exchange where the SC dispatch is not taken:
+    # send the token rows as fp8 e4m3 with one float32 scale per token
+    # (amax / 448), which travels with the routing all-gather, and dequantize
+    # to bf16 in the row gather. Halves the exchange's bytes; changes the
+    # expert inputs by fp8 rounding. The SC dispatch sends fp8 rows either way.
+    "TPU_MOE_A2A_FP8_DISPATCH": env_bool("TPU_MOE_A2A_FP8_DISPATCH", default=False),
+    # Ragged all-to-all capacity exchange with the plan kernel: order the
+    # local routes (and place the fp8 rows' scales) with one counting-sort
+    # kernel over the gathered routing instead of XLA's sort and scatters.
+    # Same arrays; shortens the work that runs under the all-to-all. The SC
+    # dispatch uses this kernel either way.
+    "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL", default=False),
+    # Ragged all-to-all with the owner combine and the a2a_sorted_plan /
+    # a2a_plan_kernel / a2a_row_gather / a2a_row_scatter paths, sized for the
+    # whole DP group (no full-size fallback), whatever TPU_MOE_A2A_FP8_DISPATCH
+    # and TPU_MOE_ROUTE_PLAN_KERNEL say: a SparseCore kernel sends each route's
+    # fp8 row into its sender's region of the receiver's buffer, planned from
+    # the sender's own routing, so the dispatch starts right after top-k
+    # instead of after the routing all-gather; the route plan kernel maps the
+    # regions to the route order, and the expert kernel computes on each local
+    # expert's rows as they land, instead of the send copy, the all-to-all and
+    # the row gather. Changes the expert inputs by fp8 rounding.
+    # Needs LIBTPU_INIT_ARGS=--xla_mosaic_unsafe_allow_multicore_remote_dma=true.
+    "TPU_MOE_A2A_SC_DISPATCH": env_bool("TPU_MOE_A2A_SC_DISPATCH", default=False),
+    # With TPU_MOE_A2A_SC_DISPATCH (owner combine with the owner tail): the
+    # expert kernel sends each expert output row to its owner as fp8 e4m3 with
+    # one float32 scale (amax / 448) in the same row DMA, and the tail
+    # dequantizes before its f32 sums. 9 KiB instead of 16 KiB per row at
+    # H 8192; changes the route outputs by fp8 rounding. Wherever the SC
+    # dispatch is not taken, the combine stays bf16.
+    "TPU_MOE_A2A_FP8_COMBINE": env_bool("TPU_MOE_A2A_FP8_COMBINE", default=False),
+    # With TPU_MOE_A2A_SC_DISPATCH: comma-separated wave:nanoseconds stages of
+    # the SC dispatch (empty: none). Each member pauses that long before its
+    # first row of that wave or later, so the earlier waves land first.
+    "TPU_MOE_SC_DISPATCH_STAGE": env_wave_stages("TPU_MOE_SC_DISPATCH_STAGE"),
+    # Row stage slots of the ragged all-to-all owner combine's expert kernel
+    # with a2a_sorted_plan (gmm_v2_mlp_scatter's stage_slots, at least 2):
+    # each takes a tile's output rows of VMEM while they leave. Same result;
+    # for A/B runs.
+    "TPU_MOE_SCATTER_STAGE_SLOTS": env_int("TPU_MOE_SCATTER_STAGE_SLOTS", 3),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element
     # instead of two while everything downstream of it is unchanged. Costs one

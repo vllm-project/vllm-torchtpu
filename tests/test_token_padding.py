@@ -579,3 +579,78 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
     finally:
         torch._dynamo.reset()
         token_padding.set_padding_state(None)
+
+
+def test_update_writes_only_changed_counts(monkeypatch):
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    writes = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src, **kwargs):
+        writes.append(src.clone())
+        return real_copy(src, **kwargs)
+
+    monkeypatch.setattr(state.local_padding_mask, "copy_", counting_copy)
+    state.update(3, 6)
+    state.update(3, 6)
+    state.update(1, 4)
+    state.update(3, 6)
+    assert len(writes) == 3
+    # No padded row: the same mask whatever the counts.
+    state.update(6, 6)
+    state.update(2, 2)
+    state.update(4, 3)
+    assert len(writes) == 4
+    state.update(3, 6)
+    assert len(writes) == 5
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 3 + [True] * 3 + [False] * 2
+    )
+
+
+def test_drop_padded_routes_sends_padded_rows_nowhere(monkeypatch):
+    provider = TokenPaddingState(local_padding_mask=torch.zeros(6, dtype=torch.bool))
+    token_padding.set_padding_state(provider)
+
+    class _FakeGroup:
+        world_size = 2
+
+        @staticmethod
+        def all_gather(t, dim=0):
+            raise AssertionError("local rows need no all_gather")
+
+    monkeypatch.setattr(
+        "vllm.distributed.parallel_state.get_dp_group", lambda: _FakeGroup()
+    )
+    ids = torch.arange(12, dtype=torch.int32).reshape(6, 2)
+    weights = torch.tensor([[0.25, 0.75]] * 6, dtype=torch.bfloat16)
+    try:
+        provider.update(3, 6)
+        ids2, w2 = token_padding.drop_padded_routes(ids, weights)
+        assert ids2.dtype == ids.dtype and w2.dtype == weights.dtype
+        assert ids2[:3].tolist() == ids[:3].tolist()
+        assert w2[:3].tolist() == weights[:3].tolist()
+        # Padded rows: unrouted, no weight.
+        assert ids2[3:].tolist() == [[-1, -1]] * 3
+        assert float(w2[3:].abs().sum()) == 0.0
+    finally:
+        token_padding.set_padding_state(None)
+    ids3, w3 = token_padding.drop_padded_routes(ids, weights)
+    assert ids3 is ids and w3 is weights
+
+
+def test_mark_padding_describes_a_draft_forward():
+    """A drafter marks its own rows before it runs; the next target step's
+    mark replaces them."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    token_padding.set_padding_state(state)
+    try:
+        token_padding.mark_padding(5, 8)
+        assert state.get_local_padding_mask(8).tolist() == [False] * 5 + [True] * 3
+        token_padding.mark_padding(2, 6)
+        assert state.get_local_padding_mask(8).tolist() == (
+            [False] * 2 + [True] * 4 + [False] * 2
+        )
+    finally:
+        token_padding.set_padding_state(None)

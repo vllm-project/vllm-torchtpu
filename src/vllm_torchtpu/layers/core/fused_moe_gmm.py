@@ -23,11 +23,20 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert import (
     can_use_dense_expert,
     dense_expert_moe,
 )
-from vllm_torchtpu.kernels.megablox.gmm_v2 import get_packing_factor, gmm_v2
+from vllm_torchtpu.kernels.megablox.gmm_v2 import (
+    DEFAULT_SCATTER_STAGE_SLOTS,
+    get_packing_factor,
+    gmm_v2,
+    gmm_v2_mlp,
+    gmm_v2_mlp_scatter,
+    mlp_unsupported_reason,
+    scatter_rows_supported,
+)
 from vllm_torchtpu.kernels.megablox.moe_onehot_unpermute import (
     blockwise_onehot_unpermute,
     can_use_blockwise_onehot_unpermute,
 )
+from vllm_torchtpu.kernels.megablox.row_copy import gather_rows
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
 )
@@ -62,6 +71,10 @@ def _select_ragged_gather_reduce(version: str):
 ragged_gather_reduce = _select_ragged_gather_reduce(envs.RAGGED_GATHER_REDUCE_VERSION)
 
 _ONEHOT_AUTO_CAP = 512
+# Largest decode step (routed rows) the auto threshold moves to the one-hot
+# path for the ragged all-to-all exchange. The one-hot matmuls grow with
+# tokens x routed rows, so larger steps keep the SparseCore kernels.
+_ONEHOT_DECODE_CAP = 3840
 # Fixed at import, like the other MoE algorithm selectors.
 _DENSE_EXPERT_THRESHOLD = envs.TPU_MOE_DENSE_EXPERT_THRESHOLD
 # Fixed at import: build the MoE permutation from one packed sort.
@@ -87,12 +100,15 @@ _COUNTING_SORT_BLOCK = 512
 _COUNTING_SORT_SCATTER_MAX_ROWS = _COUNTING_SORT_BLOCK
 
 
-def resolve_onehot_permute_threshold() -> int:
+def resolve_onehot_permute_threshold(step_routed_rows: int = 0) -> int:
     """Routed-row count at/below which MoE permute+combine run as TensorCore
     one-hot matmuls instead of the SparseCore gather/reduce kernels.
 
     Auto (env unset/empty/negative) resolves to ``min(SC block rows - 1,
-    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere. An explicit
+    _ONEHOT_AUTO_CAP)`` on SparseCore TPUs and 0 elsewhere, raised to
+    ``step_routed_rows`` (at most ``_ONEHOT_DECODE_CAP``), which the ragged
+    all-to-all exchange passes so its full decode step takes the one-hot path
+    while larger buckets keep the SparseCore kernels. An explicit
     ``ONEHOT_MOE_PERMUTE_THRESHOLD`` wins: 0 disables the one-hot path, a
     positive value forces that threshold.
     """
@@ -105,7 +121,7 @@ def resolve_onehot_permute_threshold() -> int:
     block_rows = sc_info.num_lanes * sc_info.num_cores * sc_info.num_subcores
     threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
 
-    return threshold
+    return max(threshold, min(step_routed_rows, _ONEHOT_DECODE_CAP))
 
 
 def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
@@ -244,6 +260,18 @@ def unpack_packed_fp4_kmajor(w_packed: jax.Array) -> jax.Array:
     )
 
 
+def _is_fp4_weight(rhs: jax.Array) -> bool:
+    return (
+        jnp.issubdtype(rhs.dtype, jnp.floating)
+        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
+    )
+
+
+# Fixed at import, like the other MoE algorithm selectors: the expert GMMs keep
+# two weight buffers with lookahead instead of three (gmm_v2 weight_lookahead).
+_GMM_WEIGHT_LOOKAHEAD = envs.TPU_MOE_GMM_WEIGHT_LOOKAHEAD
+
+
 def gmm_wrapper(
     lhs,
     rhs,
@@ -259,10 +287,7 @@ def gmm_wrapper(
     # fp4 weights: keep bf16 activations. Quantizing activations to fp8 collapses
     # fp4 accuracy (error compounds across MoE layers) with no decode speedup
     # (decode is weight-HBM-bound). fp8/int4 weights keep the default fp8 act.
-    is_fp4_weight = (
-        jnp.issubdtype(rhs.dtype, jnp.floating)
-        and jax.dtypes.itemsize_bits(rhs.dtype) == 4
-    )
+    is_fp4_weight = _is_fp4_weight(rhs)
     return gmm_v2(
         lhs=lhs,
         rhs=rhs,
@@ -274,6 +299,115 @@ def gmm_wrapper(
         fuse_act=fuse_act,
         preferred_element_type=preferred_element_type,
         maybe_quantize_lhs=not is_fp4_weight,
+        rhs_quant_dtype=rhs_quant_dtype,
+        weight_lookahead=_GMM_WEIGHT_LOOKAHEAD,
+    )
+
+
+# Fixed at import, like the other MoE algorithm selectors: run gate/up and down
+# as one kernel (gmm_v2_mlp) where it applies.
+_FUSED_EXPERT_MLP = envs.TPU_MOE_FUSED_EXPERT_MLP
+# Largest routed-row count (static GMM rows) that runs gate/up and down as one
+# kernel; the largest step timed had 3840. Under EP the rows are the DP group's
+# gathered tokens times top-k, so larger decode steps and prefill chunks keep
+# the two kernels.
+_MLP_KERNEL_MAX_ROWS = 4096
+# Row buckets of the planned owner combine's scattering expert kernel below
+# its 64-row tile (see scatter_mlp_buckets; the other callers keep gmm_v2's
+# default): decode steps route ~10 rows to an expert, so a 16-row body covers
+# most tiles.
+_SCATTER_MLP_BUCKETS = (16, 32)
+
+
+def scatter_mlp_buckets(rows_per_expert: float) -> tuple[int, ...]:
+    """Row buckets of the scattering expert kernel for experts that get
+    ``rows_per_expert`` routes on average: the buckets below that are left
+    out. Each bucket compiles a gate/up and a down body; at 128 tokens per
+    member (~27 rows per expert) the 16-row bodies ran rarely and made the
+    tile loop's code an instruction overlay reloaded at every call."""
+    return tuple(
+        b
+        for i, b in enumerate(_SCATTER_MLP_BUCKETS)
+        if b >= rows_per_expert or i + 1 == len(_SCATTER_MLP_BUCKETS)
+    )
+
+
+def expert_mlp(
+    x,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    group_sizes,
+    group_offset,
+    *,
+    activation,
+    rhs_quant_dtype=None,
+):
+    """Gate/up GMM with the fused activation, then the down GMM, per routed row.
+
+    With TPU_MOE_FUSED_EXPERT_MLP, steps of up to _MLP_KERNEL_MAX_ROWS rows run
+    both in one kernel (`gmm_v2_mlp`, same results), which streams every
+    expert's weights once and keeps the activation in VMEM.
+    """
+    maybe_quantize_lhs = not _is_fp4_weight(w1)
+    if _FUSED_EXPERT_MLP:
+        if x.shape[0] > _MLP_KERNEL_MAX_ROWS:
+            reason = f"{x.shape[0]} routed rows exceed {_MLP_KERNEL_MAX_ROWS}"
+        elif w1_bias is not None or w2_bias is not None:
+            reason = "expert biases"
+        elif w1.dtype != w2.dtype:
+            reason = f"w1 dtype {w1.dtype} differs from w2 dtype {w2.dtype}"
+        else:
+            reason = mlp_unsupported_reason(
+                x,
+                w1,
+                w1_scale,
+                w2,
+                w2_scale,
+                group_sizes,
+                fuse_act=activation,
+                maybe_quantize_lhs=maybe_quantize_lhs,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
+        if reason is None:
+            return gmm_v2_mlp(
+                x,
+                w1,
+                w2,
+                group_sizes,
+                w1_scale,
+                w2_scale,
+                group_offset[0],
+                fuse_act=activation,
+                maybe_quantize_lhs=maybe_quantize_lhs,
+                rhs_quant_dtype=rhs_quant_dtype,
+            )
+        logger.info_once("MoE expert MLP runs as two gmm_v2 kernels: %s", reason)
+    gmm1_res = gmm_wrapper(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        fuse_act=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
+    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
+    return gmm_wrapper(
+        gmm1_res,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        zero_initialize=False,
+        preferred_element_type=x.dtype,
         rhs_quant_dtype=rhs_quant_dtype,
     )
 
@@ -371,6 +505,16 @@ def _single_sort_permutation(
     sorted_indices = jnp.bitwise_and(packed, (1 << flat_bits) - 1)
     revert = jnp.zeros_like(pos).at[sorted_indices].set(pos, unique_indices=True)
     return sorted_indices, revert, sorted_indices // topk
+
+
+def _valid_group_sizes(
+    ids: jax.Array, valid: jax.Array, local_num_experts: int
+) -> jax.Array:
+    """Routes per local expert: a one-hot count of the valid flat ``ids``."""
+    counts = jax.nn.one_hot(
+        jnp.where(valid, ids, 0), local_num_experts, dtype=jnp.int32
+    ) * valid[:, None].astype(jnp.int32)
+    return counts.sum(axis=0)
 
 
 def prepare_routed_gmm_inputs(
@@ -485,11 +629,9 @@ def prepare_routed_gmm_inputs(
             )
         else:
             argsort_revert_indices = jnp.argsort(sorted_indices)
-        topk_indices_for_count = jnp.where(valid_mask, topk_indices_flat, 0)
-        group_sizes_local = jax.nn.one_hot(
-            topk_indices_for_count, local_num_experts, dtype=jnp.int32
-        ) * valid_mask[:, None].astype(jnp.int32)
-        group_sizes_local = group_sizes_local.sum(axis=0)
+        group_sizes_local = _valid_group_sizes(
+            topk_indices_flat, valid_mask, local_num_experts
+        )
 
     if token_indices_sorted is None:
         if packable:
@@ -583,32 +725,20 @@ def moe_gmm(
     """
     group_offset = jnp.array([0], dtype=jnp.int32)
 
-    gmm1_res = gmm_wrapper(
+    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
+    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
+
+    gmm2_res = expert_mlp(
         x,
         w1,
         w1_scale,
         w1_bias,
-        group_sizes,
-        group_offset,
-        zero_initialize=False,
-        fuse_act=activation,
-        rhs_quant_dtype=rhs_quant_dtype,
-    )
-    packing_factor = get_packing_factor(w2.dtype, rhs_quant_dtype)
-    gmm1_res = gmm1_res[:, : w2.shape[1] * packing_factor]
-
-    topk_weights = topk_weights_flat.reshape((num_tokens, topk))
-    valid_mask = valid_mask_flat.reshape((num_tokens, topk))
-
-    gmm2_res = gmm_wrapper(
-        gmm1_res,
         w2,
         w2_scale,
         w2_bias,
         group_sizes,
         group_offset,
-        zero_initialize=False,
-        preferred_element_type=x.dtype,
+        activation=activation,
         rhs_quant_dtype=rhs_quant_dtype,
     )
     # The destination-major kernel packs source indices into 20 bits and
@@ -778,6 +908,439 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+def local_expert_routing(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    local_num_experts: int,
+) -> tuple[jax.Array, jax.Array]:
+    """EP routing in local expert ids: a route to another rank's expert gets
+    id -1 and weight 0."""
+    local_ids = topk_ids - experts_start
+    valid = (local_ids >= 0) & (local_ids < local_num_experts)
+    topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
+    topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+    return topk_weights, topk_ids
+
+
+def sort_local_routes(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    local_num_experts: int,
+    max_local_routes: int,
+    skip_padded_tokens: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """The first ``max_local_routes`` flat routes (``token * topk + k``) in
+    expert order, where the one-hot path of ``prepare_routed_gmm_inputs``
+    places them: ``(route_sorted, weights_sorted, valid_sorted, group_sizes)``.
+
+    ``topk_ids`` [S, K] holds local expert ids, -1 for no local expert
+    (``skip_padded_tokens`` also drops zero-weight routes). Valid routes sort
+    first, each expert's in route order; ``valid_sorted`` flags them. One
+    sort orders packed (expert, route) keys and carries the weights, so no
+    gather or inverse permutation is needed.
+    """
+    ids = topk_ids.reshape(-1)
+    weights = topk_weights.reshape(-1)
+    num_routes = ids.shape[0]
+    valid = (ids >= 0) & (weights != 0) if skip_padded_tokens else ids >= 0
+    keys = jnp.where(valid, ids, local_num_experts)
+    route_bits = max(1, (num_routes - 1).bit_length())
+    assert local_num_experts.bit_length() + route_bits < 32
+    route = jnp.arange(num_routes, dtype=jnp.int32)
+    # Keys are unique, so the order is the stable argsort of the expert ids.
+    packed, weights_sorted = jax.lax.sort(
+        (jnp.left_shift(keys, route_bits) | route, weights), num_keys=1
+    )
+    packed = packed[:max_local_routes]
+    weights_sorted = weights_sorted[:max_local_routes]
+    route_sorted = jnp.bitwise_and(packed, (1 << route_bits) - 1)
+    valid_sorted = jnp.right_shift(packed, route_bits) < local_num_experts
+    group_sizes = _valid_group_sizes(ids, valid, local_num_experts)
+    return route_sorted, weights_sorted, valid_sorted, group_sizes
+
+
+def onehot_moe_local_routes(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w1_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2: jax.Array,
+    w2_scale: jax.Array | None,
+    w2_bias: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    *,
+    max_local_routes: int,
+    padded_hidden_size: int,
+    activation: str,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+) -> jax.Array:
+    """One-hot permute, expert GMM and one-hot combine over the first
+    ``max_local_routes`` routes in expert order.
+
+    The caller guarantees that at most ``max_local_routes`` routes are valid
+    (local expert ids, ``topk_ids`` >= 0). Valid routes sort first, so every
+    one of them keeps the position it has in the one-hot path of
+    ``prepare_routed_gmm_inputs`` and ``moe_gmm`` (``sort_local_routes``),
+    and the permuted rows, GMM rows and combine weights are the ones that path
+    computes; the matmuls skip the rows of the invalid routes.
+    """
+    num_tokens = hidden_states.shape[0]
+    topk = topk_ids.shape[1]
+    route_sorted, weights_sorted, valid_sorted, group_sizes = sort_local_routes(
+        topk_weights,
+        topk_ids,
+        local_num_experts=w1.shape[0],
+        max_local_routes=max_local_routes,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    token_sorted = route_sorted // topk
+
+    onehot = jax.nn.one_hot(token_sorted, num_tokens, dtype=hidden_states.dtype)
+    x = onehot @ hidden_states
+    x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - x.shape[1])))
+    group_offset = jnp.array([0], dtype=jnp.int32)
+    gmm2_res = expert_mlp(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        group_offset,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    # Rows past the computed prefix are never written by the GMM.
+    computed = jnp.arange(gmm2_res.shape[0], dtype=jnp.int32) < group_sizes.sum(
+        dtype=jnp.int32
+    )
+    gmm2_res = jnp.where(computed[:, None], gmm2_res, 0)
+    combine = onehot.T.astype(gmm2_res.dtype) * weights_sorted * valid_sorted
+    return (combine @ gmm2_res).astype(x.dtype)
+
+
+def scatter_moe_supported(
+    hidden_states,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    *,
+    num_routes: int,
+    max_local_routes: int,
+    activation: str,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    rhs_quant_dtype=None,
+    row_gather: bool = False,
+) -> bool:
+    """Whether `fused_moe_scatter` takes these static shapes: the EP step runs
+    the local-routes one-hot path of `fused_moe_func` with the fused expert
+    kernel, within `expert_mlp`'s row cap and `gmm_v2_mlp`'s admission.
+    ``row_gather``: the routes' rows come from `gather_rows`, not the one-hot
+    permute, so neither its bound nor the row cap applies (the expert kernel
+    computes only the routes a step has).
+
+    The exchange calls `gmm_v2_mlp_scatter` itself, so this admission does not
+    depend on TPU_MOE_FUSED_EXPERT_MLP, which picks `expert_mlp`'s kernels."""
+    if w1_scale is None or w2_scale is None:
+        return False
+    if w1_scale.ndim == 3:
+        w1_scale = jax.ShapeDtypeStruct(
+            w1_scale.shape[:2] + (1,) + w1_scale.shape[2:], w1_scale.dtype
+        )
+    if w2_scale.ndim == 3:
+        w2_scale = jax.ShapeDtypeStruct(
+            w2_scale.shape[:2] + (1,) + w2_scale.shape[2:], w2_scale.dtype
+        )
+    num_tokens, hidden_size = hidden_states.shape
+    local_routes = min(max_local_routes or num_routes, num_routes)
+    if not (
+        use_sparse_core
+        and (row_gather or local_routes <= onehot_moe_permute_threshold)
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and not (0 < num_tokens <= _DENSE_EXPERT_THRESHOLD)
+        and (row_gather or local_routes <= _MLP_KERNEL_MAX_ROWS)
+        and w1.dtype == w2.dtype
+        and get_packing_factor(w1.dtype, rhs_quant_dtype) == 1
+        and w1.shape[1] == hidden_size
+        and w2.shape[2] == hidden_size
+        and scatter_rows_supported(hidden_states.dtype, hidden_size)
+    ):
+        return False
+    rows = jax.ShapeDtypeStruct((local_routes, hidden_size), hidden_states.dtype)
+    reason = mlp_unsupported_reason(
+        rows,
+        w1,
+        w1_scale,
+        w2,
+        w2_scale,
+        jax.ShapeDtypeStruct((w1.shape[0],), jnp.int32),
+        fuse_act=activation,
+        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    return reason is None
+
+
+def scatter_route_plan(
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    row_member: jax.Array,
+    row_dest: jax.Array,
+    *,
+    local_num_experts: int,
+    topk: int,
+    skip_padded_tokens: bool,
+    max_local_routes: int,
+    dtype,
+):
+    """The local routes of `fused_moe_scatter`'s rows in expert order: per
+    sorted route, its row and destination (member, row), and the routes per
+    local expert. Sorted entries past the local routes are never computed.
+    The routing is masked as `fused_moe_func`'s one-hot EP path masks it and
+    sorted by its `sort_local_routes`, so the rows are the ones it computes."""
+    topk_weights = topk_weights.astype(dtype)
+    topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
+    topk_weights, topk_ids = local_expert_routing(
+        topk_weights, topk_ids, experts_start, local_num_experts
+    )
+    route_sorted, _, _, group_sizes = sort_local_routes(
+        topk_weights,
+        topk_ids,
+        local_num_experts=local_num_experts,
+        max_local_routes=max_local_routes,
+        skip_padded_tokens=skip_padded_tokens,
+    )
+    token_sorted = route_sorted // topk
+    dest_member = row_member[token_sorted]
+    dest_row = row_dest.reshape(-1)[route_sorted]
+    return token_sorted, group_sizes, dest_member, dest_row
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "topk",
+        "activation",
+        "rhs_quant_dtype",
+        "skip_padded_tokens",
+        "max_local_routes",
+        "num_recv_rows",
+        "num_extra_recv_rows",
+        "axis",
+        "num_members",
+        "collective_id",
+    ),
+)
+def fused_moe_scatter(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array,
+    row_member: jax.Array,
+    row_dest: jax.Array,
+    me: jax.Array,
+    expected: jax.Array,
+    extra=None,
+    tail=None,
+    *,
+    topk: int,
+    activation: str,
+    rhs_quant_dtype=None,
+    skip_padded_tokens: bool = False,
+    max_local_routes: int,
+    num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
+    axis,
+    num_members,
+    collective_id: int,
+):
+    """The EP local-routes path of `fused_moe_func` up to the expert outputs,
+    which go to their owners instead of being combined here.
+
+    Row `r` of ``hidden_states`` belongs to member ``row_member[r]``; its
+    route ``k`` lands at row ``row_dest[r, k]`` of that member's receive
+    buffer, unweighted (the owner applies the routing weights). Returns this
+    member's receive buffer (see `gmm_v2_mlp_scatter`); ``expected`` counts the
+    rows other members send here. Expert outputs are the ones `fused_moe_func`
+    combines (same permute, same GMM rows).
+    """
+    token_sorted, group_sizes, dest_member, dest_row = scatter_route_plan(
+        topk_weights,
+        topk_ids,
+        experts_start,
+        row_member,
+        row_dest,
+        local_num_experts=w1.shape[0],
+        topk=topk,
+        skip_padded_tokens=skip_padded_tokens,
+        max_local_routes=max_local_routes,
+        dtype=hidden_states.dtype,
+    )
+    return fused_moe_scatter_planned(
+        hidden_states,
+        w1,
+        w2,
+        w1_scale,
+        w2_scale,
+        token_sorted,
+        group_sizes,
+        dest_member,
+        dest_row,
+        me,
+        expected,
+        extra,
+        tail=tail,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+        num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
+        axis=axis,
+        num_members=num_members,
+        collective_id=collective_id,
+    )
+
+
+def onehot_permute(hidden_states: jax.Array, token_sorted: jax.Array) -> jax.Array:
+    """Rows ``token_sorted`` of ``hidden_states`` (out of range: a zero row)
+    by a one-hot matmul."""
+    num_tokens = hidden_states.shape[0]
+    # As fused_moe_func's one-hot paths: non-finite values stay with their token.
+    hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+    onehot = jax.nn.one_hot(token_sorted, num_tokens, dtype=hidden_states.dtype)
+    return onehot @ hidden_states
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "activation",
+        "rhs_quant_dtype",
+        "num_recv_rows",
+        "num_extra_recv_rows",
+        "axis",
+        "num_members",
+        "collective_id",
+        "row_gather",
+        "fp8_combine",
+        "buckets",
+        "stage_slots",
+    ),
+)
+def fused_moe_scatter_planned(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array,
+    w2_scale: jax.Array,
+    token_sorted: jax.Array,
+    group_sizes: jax.Array,
+    dest_member: jax.Array,
+    dest_row: jax.Array,
+    me: jax.Array,
+    expected: jax.Array,
+    extra=None,
+    src_rows=None,
+    tail=None,
+    row_scale=None,
+    wave_lhs=None,
+    *,
+    activation: str,
+    rhs_quant_dtype=None,
+    num_recv_rows: int,
+    num_extra_recv_rows: int = 0,
+    axis,
+    num_members,
+    collective_id: int,
+    row_gather: bool = False,
+    fp8_combine: bool = False,
+    buckets: tuple[int, ...] | None = None,
+    stage_slots: int = DEFAULT_SCATTER_STAGE_SLOTS,
+):
+    """`fused_moe_scatter` from its route plan (see `scatter_route_plan`):
+    sorted route ``j`` computes row ``token_sorted[j]`` of ``hidden_states``
+    (out of range: a zero row) with the expert its position in
+    ``group_sizes`` names, and its output goes to row ``dest_row[j]`` of
+    member ``dest_member[j]``.
+
+    ``row_gather``: ``hidden_states`` holds whole-tile rows [R, 16, H / 16]
+    and `gather_rows` copies out the computed routes' rows, the same rows
+    the one-hot permute gives; ``src_rows`` [1] (default R) bounds the rows
+    they come from. ``row_scale`` [R] (with ``row_gather``): ``hidden_states``
+    holds fp8 row words [R, 8, H / 32] and row ``r`` stands for bf16
+    ``hidden_states[r] * row_scale[r]`` (see `gather_rows`).
+
+    ``wave_lhs`` = (recv, row_scale_sorted, wave_sems, sentinels, runs): the
+    routes' rows instead land while the expert kernel runs (see
+    `gmm_v2_mlp_scatter`), fp8 row words in runs, sorted route ``j``'s
+    where ``runs`` (`local_route_plan`'s sender regions) puts it, with token
+    scale ``row_scale_sorted[j]``, and ``sentinels[0]`` more rows on the
+    last semaphore; ``hidden_states`` and ``token_sorted`` are not read. The
+    routes are a multiple of 16.
+
+    ``fp8_combine`` (with ``tail``): the output rows travel as fp8 with a
+    float32 scale each (see `gmm_v2_mlp_scatter`). ``stage_slots``: see
+    `gmm_v2_mlp_scatter`."""
+    if w1_scale.ndim == 3:
+        w1_scale = jnp.expand_dims(w1_scale, 2)
+    if w2_scale.ndim == 3:
+        w2_scale = jnp.expand_dims(w2_scale, 2)
+    if wave_lhs is not None:
+        x = None
+    elif row_gather:
+        # The expert kernel takes rows in whole 16-row tiles; it pads the
+        # same way when the routes are not.
+        pad = -token_sorted.shape[0] % 16
+        if pad:
+            token_sorted, dest_member, dest_row = (
+                jnp.pad(a, (0, pad)) for a in (token_sorted, dest_member, dest_row)
+            )
+        if src_rows is None:
+            src_rows = jnp.full((1,), hidden_states.shape[0], jnp.int32)
+        x = gather_rows(hidden_states, token_sorted, group_sizes, src_rows, row_scale)
+    else:
+        x = onehot_permute(hidden_states, token_sorted)
+    return gmm_v2_mlp_scatter(
+        x,
+        w1,
+        w2,
+        group_sizes,
+        w1_scale,
+        w2_scale,
+        jnp.array([0], dtype=jnp.int32),
+        dest_member,
+        dest_row,
+        me,
+        expected,
+        extra,
+        tail,
+        wave_lhs,
+        num_recv_rows=num_recv_rows,
+        num_extra_recv_rows=num_extra_recv_rows,
+        axis=axis,
+        num_members=num_members,
+        collective_id=collective_id,
+        fuse_act=activation,
+        buckets=buckets,
+        maybe_quantize_lhs=not _is_fp4_weight(w1),
+        rhs_quant_dtype=rhs_quant_dtype,
+        fp8_combine=fp8_combine,
+        stage_slots=stage_slots,
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -790,6 +1353,7 @@ def moe_gmm_rows(
         "skip_padded_tokens",
         "topk_weights_float32",
         "return_rows",
+        "max_local_routes",
     ),
 )
 def fused_moe_func(
@@ -813,6 +1377,7 @@ def fused_moe_func(
     skip_padded_tokens: bool = False,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    max_local_routes: int = 0,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -836,6 +1401,10 @@ def fused_moe_func(
     With ``return_rows``, the result is the unweighted expert rows
     [num_tokens, topk, hidden] (see ``moe_gmm_rows``) instead of their
     weighted sum.
+
+    ``max_local_routes`` > 0 promises that at most that many routes hit a local
+    expert: the one-hot EP path then runs as ``onehot_moe_local_routes`` and
+    permutes, multiplies and combines only those rows, with the same results.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -864,7 +1433,23 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
+    num_routes = num_tokens * topk
+    # The local-routes path materializes only the routes it is promised, so
+    # those (not all routes) decide whether its one-hot matmuls are cheap.
+    local_routes = min(max_local_routes, num_routes)
+    local_routes_path = (
+        max_local_routes > 0
+        and use_ep
+        and use_sparse_core
+        and local_routes <= onehot_moe_permute_threshold
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+    )
+    assert not local_routes_path or (row_info is None and not return_rows), (
+        "max_local_routes takes neither row_info nor return_rows"
+    )
+    if (
+        use_ep and use_sparse_core and num_routes <= onehot_moe_permute_threshold
+    ) or local_routes_path:
         # The one-hot permute and unpermute are matmuls across all tokens, and
         # 0 * NaN == NaN: one token with a non-finite hidden state or routing
         # weight would turn every token's output into NaN. Zero those values
@@ -873,10 +1458,9 @@ def fused_moe_func(
         topk_weights = jnp.where(jnp.isfinite(topk_weights), topk_weights, 0)
 
     if use_ep and experts_start is not None:
-        local_ids = topk_ids - experts_start
-        valid = (local_ids >= 0) & (local_ids < w1.shape[0])
-        topk_weights = jnp.where(valid, topk_weights, jnp.zeros_like(topk_weights))
-        topk_ids = jnp.where(valid, local_ids, jnp.full_like(local_ids, -1))
+        topk_weights, topk_ids = local_expert_routing(
+            topk_weights, topk_ids, experts_start, w1.shape[0]
+        )
 
     # Decode services also compile large prefill buckets. Apply the token
     # threshold before kernel admission so those buckets retain routed GMM.
@@ -905,6 +1489,24 @@ def fused_moe_func(
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
+
+    if local_routes_path:
+        return onehot_moe_local_routes(
+            hidden_states,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            max_local_routes=local_routes,
+            padded_hidden_size=padded_hidden_size,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+        )[:num_tokens, :hidden_size]
 
     (
         x,

@@ -16,6 +16,7 @@ import ast
 import contextlib
 import importlib
 import importlib.util
+import json
 import os
 import re
 import weakref
@@ -455,12 +456,14 @@ class TestTpuCompilerCache:
         assert dp1 != dp4
 
     def test_tpu_hash_ignores_the_expert_placement(self):
-        """A placement permutes weights and router tables at load and leaves
-        every program as it was, so a placed server reuses the cache."""
+        """A placement permutes weights and router tables at load and, without
+        the ragged exchange, leaves every program as it was, so a placed
+        server reuses the cache."""
         from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
 
         def placed(value):
-            with patch.dict(os.environ, {"TPU_EXPERT_PLACEMENT": value}):
+            env = {"TPU_EXPERT_PLACEMENT": value, "TPU_MOE_RAGGED_A2A": "0"}
+            with patch.dict(os.environ, env):
                 return compute_tpu_compilation_hash(self._config())
 
         with patch(
@@ -468,6 +471,50 @@ class TestTpuCompilerCache:
             return_value=[],
         ):
             assert placed("") == placed("/tmp/placement.json")
+
+    def test_tpu_hash_keys_the_placed_layers_under_the_ragged_exchange(self, tmp_path):
+        """The ragged exchange sizes a placed layer's capacity buffers apart,
+        so with TPU_MOE_RAGGED_A2A the key follows which layers a placement
+        places, not how it permutes their experts."""
+        from vllm_torchtpu.compilation.tpu_compiler import compute_tpu_compilation_hash
+        from vllm_torchtpu.layers.adapter import expert_placement
+
+        def table(name, layers, ranks):
+            path = tmp_path / name
+            path.write_text(
+                json.dumps(
+                    {
+                        "experts": 4,
+                        "shards": 2,
+                        "layers": {str(layer): ranks for layer in layers},
+                    }
+                )
+            )
+            return str(path)
+
+        tables = [
+            table("a.json", [3, 7], [[0, 1], [2, 3]]),
+            table("b.json", [3, 7], [[3, 1], [2, 0]]),
+            table("c.json", [3, 8], [[0, 1], [2, 3]]),
+        ]
+
+        def key(placement, ragged="1"):
+            env = {"TPU_MOE_RAGGED_A2A": ragged, "TPU_EXPERT_PLACEMENT": placement}
+            with patch.dict(os.environ, env):
+                return compute_tpu_compilation_hash(self._config())
+
+        with patch(
+            "vllm_torchtpu.compilation.tpu_compiler._iter_runtime_cache_key_files",
+            return_value=[],
+        ):
+            try:
+                unplaced, same_a, same_b, other = [key(p) for p in ["", *tables]]
+                without_exchange = {key(p, ragged="0") for p in ["", *tables]}
+            finally:
+                expert_placement.clear_cache()
+        assert same_a == same_b
+        assert len({unplaced, same_a, other}) == 3
+        assert len(without_exchange) == 1
 
     def test_runtime_hash_covers_custom_op_boundaries(self):
         from vllm_torchtpu.compilation import tpu_compiler

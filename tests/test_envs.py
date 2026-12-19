@@ -24,7 +24,7 @@ import pytest
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
-from vllm_torchtpu import patch_registry
+from vllm_torchtpu import envs, patch_registry
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
@@ -131,4 +131,45 @@ def test_startup_rejects_routing_moe_with_fused_ep(
     monkeypatch.setenv(*fused_ep_env)
 
     with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_an_unknown_decode_fast_path(monkeypatch, vllm_config):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "bogus")
+
+    with pytest.raises(ValueError, match="names unknown path"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "env,skip",
+    [
+        ({}, False),
+        ({"TPU_MOE_RAGGED_A2A": "1"}, True),
+        ({"TPU_MOE_SKIP_PADDED_TOKENS": "1"}, True),
+        ({"TPU_MOE_RAGGED_A2A": "1", "TPU_MOE_SKIP_PADDED_TOKENS": "0"}, False),
+        ({"TPU_MOE_RAGGED_A2A": "1", "TPU_MOE_SKIP_PADDED_TOKENS": "1"}, True),
+        ({"TPU_MOE_RAGGED_A2A": "1", "TPU_MOE_SKIP_PADDED_TOKENS": ""}, True),
+        ({"TPU_MOE_SKIP_PADDED_TOKENS": "0"}, False),
+    ],
+)
+def test_padded_tokens_are_skipped_by_default_with_the_exchange(monkeypatch, env, skip):
+    for name in ("TPU_MOE_RAGGED_A2A", "TPU_MOE_SKIP_PADDED_TOKENS"):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert envs.environment_variables["TPU_MOE_SKIP_PADDED_TOKENS"]() is skip
+
+
+def test_startup_rejects_a_decode_fast_path_without_the_path_it_needs(
+    monkeypatch, vllm_config
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_MOE_RAGGED_A2A", "1")
+    monkeypatch.setenv("TPU_DECODE_FAST_PATHS_OFF", "a2a_sorted_plan")
+
+    with pytest.raises(ValueError, match="a2a_row_gather needs a2a_sorted_plan"):
         TpuPlatform.check_and_update_config(vllm_config)
