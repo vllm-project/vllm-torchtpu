@@ -17,8 +17,9 @@ A path is a change whose only effect is how fast a decode step runs. Each
 belongs to one parent switch, which turns it on; ``TPU_DECODE_FAST_PATHS_OFF``
 (a comma list of path names) turns single paths off again. ``PATHS`` is the one
 list of names, and ``PARENTS`` reads each parent switch from ``envs``.
-The ragged exchange's streamed combine is the exception: it also changes the
-order of the additions that sum a token's outputs.
+The ragged exchange's streamed and owner combines are the exception: they
+also change the order, and the owner combine the precision, of the additions
+that sum a token's outputs.
 
 Imports only ``envs``, so the resolution runs without a device.
 """
@@ -31,6 +32,11 @@ from vllm_torchtpu import envs
 RAGGED_A2A = "TPU_MOE_RAGGED_A2A"
 FAST_PATHS = "TPU_DECODE_FAST_PATHS"
 FAST_PATHS_OFF = "TPU_DECODE_FAST_PATHS_OFF"
+
+# Attributes of a routed-experts layer: a callable returning its runner's
+# owner-combine facts, and the owner-combine decision made from them.
+OWNER_FACTS_ATTR = "_tpu_owner_combine_facts"
+OWNER_COMBINE_ATTR = "_tpu_owner_combine"
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,7 +60,19 @@ PATHS: tuple[Path, ...] = (
         "a2a_streamed_combine",
         RAGGED_A2A,
         "the fused expert kernel sends each output row to the rank that sent "
-        "its token, which sums them",
+        "its token, which sums them (unused where the owner combine is on)",
+    ),
+    Path(
+        "a2a_owner_combine",
+        RAGGED_A2A,
+        "expert outputs go to their token's owner rank, which sums them over "
+        "TP in f32 (the shared expert included)",
+    ),
+    Path(
+        "a2a_owner_tail",
+        RAGGED_A2A,
+        "with a2a_owner_combine, the expert kernel's tail sums the owned "
+        "tokens and copies the sums to the engine's TP ranks",
     ),
 )
 
@@ -103,6 +121,50 @@ def get() -> Switches:
     return resolve(parents, envs.TPU_DECODE_FAST_PATHS_OFF, PATHS)
 
 
-def exchange_keywords(sw: Switches) -> dict[str, object]:
-    """The keywords ``ragged_a2a_moe`` takes from the switches."""
-    return dict(streamed_combine=sw.path("a2a_streamed_combine"))
+def exchange_keywords(sw: Switches, *, owner_combine: bool) -> dict[str, object]:
+    """The keywords ``ragged_a2a_moe`` takes from the switches, for a layer
+    whose owner combine is ``owner_combine`` (see ``owner_combine_layer``)."""
+    return dict(
+        streamed_combine=sw.path("a2a_streamed_combine"),
+        owner_combine=owner_combine,
+        owner_tail=owner_combine and sw.path("a2a_owner_tail"),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerCombineFacts:
+    """What the MoE runner knows of a layer that decides its owner combine."""
+
+    sequence_parallel: bool
+    pcp_size: int
+    skip_final_all_reduce: bool
+    has_output_transform: bool
+    scaling_factor: float
+    zero_expert_router: bool
+
+
+def owner_combine_layer(sw: Switches, facts: OwnerCombineFacts | None) -> bool:
+    """Whether a ragged layer's op returns its tokens summed over TP, shared
+    expert included. The one decision of the op and the MoE runner."""
+    return bool(
+        sw.path("a2a_owner_combine")
+        and facts is not None
+        and not facts.sequence_parallel
+        and facts.pcp_size == 1
+        and not facts.skip_final_all_reduce
+        and not facts.has_output_transform
+        and facts.scaling_factor == 1.0
+        and not facts.zero_expert_router
+    )
+
+
+def arm_owner_combine(layer, sw: Switches | None = None) -> bool:
+    """Decide ``layer``'s owner combine from the facts its runner gives now
+    (``OWNER_FACTS_ATTR``) and store it for the op and the runner
+    (``OWNER_COMBINE_ATTR``)."""
+    facts = getattr(layer, OWNER_FACTS_ATTR, None)
+    armed = owner_combine_layer(
+        get() if sw is None else sw, None if facts is None else facts()
+    )
+    setattr(layer, OWNER_COMBINE_ATTR, armed)
+    return armed

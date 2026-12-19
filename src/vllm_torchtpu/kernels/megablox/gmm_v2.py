@@ -1923,6 +1923,35 @@ def mlp_kernel_main(
 
 
 @dataclasses.dataclass(frozen=True)
+class ExtraRowRefs:
+    """Refs of the rows `gmm_v2_mlp_scatter` sends once at entry (its `extra`)."""
+
+    rows: jax.Array  # HBM [num_extra, row_sublanes, L]
+    member: jax.Array  # SMEM int32[num_extra]
+    row: jax.Array  # SMEM int32[num_extra]
+    expected: jax.Array  # SMEM int32[2]: landing here, to send
+    recv: jax.Array  # HBM [num_extra_recv, row_sublanes, L]
+    sems: jax.Array  # DMA[3]: send, local, receive
+    counts: jax.Array  # SMEM int32[2]: remote, local sent
+
+
+@dataclasses.dataclass(frozen=True)
+class OwnerTailRefs:
+    """Refs of `gmm_v2_mlp_scatter`'s owner tail (its `tail`)."""
+
+    tp_rank: jax.Array  # SMEM int32[K, blk]: per owner-order route position
+    dp_pos: jax.Array  # SMEM int32[K, blk]
+    sent: jax.Array  # SMEM int32[K, blk]
+    weight: jax.Array  # SMEM float32[K, blk]
+    fits: jax.Array  # SMEM int32[1]: 0 = the step sends nothing
+    out: jax.Array  # HBM [tp * blk, row_sublanes, L]: every TP rank's sums
+    sems: jax.Array  # DMA[7]: loads x2, stores x2, pushes x2, forwards
+    recv_sems: jax.Array  # DMA[1 + chunks]: peer rows, partner chunks
+    tp_size: int
+    chunk: int  # tokens summed per stage slot
+
+
+@dataclasses.dataclass(frozen=True)
 class ScatterRefs:
     """Refs of `gmm_v2_mlp_scatter`'s row sends (see there)."""
 
@@ -1931,21 +1960,49 @@ class ScatterRefs:
     me: jax.Array  # SMEM int32[1]
     expected: jax.Array  # SMEM int32[1]
     recv: jax.Array  # HBM [num_recv_rows, row_sublanes, size_n / row_sublanes]
-    stage: jax.Array  # VMEM [2, tile_m, row_sublanes, size_n / row_sublanes]
+    stage: jax.Array  # VMEM [2, stage_rows, row_sublanes, size_n / row_sublanes]
     send_sems: jax.Array  # DMA[2]
     local_sems: jax.Array  # DMA[2]
     recv_sem: jax.Array  # DMA[1]
     in_flight: jax.Array  # SMEM int32[4]: rows in flight (remote x2, local x2)
-    axis: str
-    num_members: int
+    axis: str | tuple[str, ...]
+    num_members: int | tuple[int, ...]
+    extra: ExtraRowRefs | None = None
+    tail: OwnerTailRefs | None = None
+
+
+def _axes(axis, num_members):
+    if isinstance(axis, str):
+        return (axis,), (num_members,)
+    return tuple(axis), tuple(num_members)
+
+
+def member_device(index, axis, num_members) -> dict:
+    """Mesh coordinates of member `index`, members numbered row-major over the
+    given axes (other mesh axes keep the caller's coordinate)."""
+    axes, sizes = _axes(axis, num_members)
+    coords = {}
+    for a, n in zip(reversed(axes[1:]), reversed(sizes[1:])):
+        coords[a] = lax.rem(index, n)
+        index = index // n
+    coords[axes[0]] = index
+    return coords
 
 
 def _signal_all(sem, axis, num_members) -> None:
-    for i in range(num_members):
+    axes, sizes = _axes(axis, num_members)
+    total = 1
+    for n in sizes:
+        total *= n
+    for i in range(total):
+        coords, rest = {}, i
+        for a, n in zip(reversed(axes), reversed(sizes)):
+            coords[a] = rest % n
+            rest //= n
         pl.semaphore_signal(
-            sem, 1, device_id={axis: i}, device_id_type=pl.DeviceIdType.MESH
+            sem, 1, device_id=coords, device_id_type=pl.DeviceIdType.MESH
         )
-    pl.semaphore_wait(sem, num_members)
+    pl.semaphore_wait(sem, total)
 
 
 def member_barrier(axis, num_members) -> None:
@@ -1976,6 +2033,268 @@ def wait_rows(sem, ref, rows) -> None:
         return carry
 
     lax.fori_loop(0, (rows + step - 1) // step, body, 0)
+
+
+def owner_token_sum(
+    tp_ref,
+    dp_ref,
+    sent_ref,
+    weight_ref,
+    t,
+    row,
+    shared,
+    *,
+    topk: int,
+    tp_size: int,
+    dtype,
+    row_shape: tuple[int, ...],
+) -> jax.Array:
+    """Owned token ``t``'s MoE output in f32, summed as the ragged EP
+    exchange's owner combine does. Per TP rank of the experts: per DP
+    member, its routes weighted and summed in f32 in expert order and rounded
+    once to ``dtype``; the members summed in f32 and rounded once. Then the TP
+    ranks' partials summed in f32 in rank order; with ``shared``, each rank's
+    partial first adds its shared-expert partial with one rounding.
+
+    The [K, N] SMEM refs hold, per owner-order route position ``j`` of token
+    ``t``: the TP rank of its expert (``tp_size``: none), its DP position,
+    whether an output comes for it, its weight in f32. ``row(j)`` reads route
+    ``j``'s output row and ``shared(r)`` TP rank ``r``'s shared partial (or
+    ``shared`` is None), each of ``row_shape``.
+    """
+    acc_m = jnp.zeros(row_shape, jnp.float32)
+    acc_r = jnp.zeros(row_shape, jnp.float32)
+    out = jnp.zeros(row_shape, jnp.float32)
+    parts = [jnp.zeros(row_shape, jnp.float32) for _ in range(tp_size)]
+    for j in range(topk):
+        r = tp_ref[j, t]
+        d = dp_ref[j, t]
+        x = row(j).astype(jnp.float32)
+        prod = jnp.where(sent_ref[j, t] != 0, weight_ref[j, t] * x, 0.0)
+        if j:
+            new_r = r != tp_ref[j - 1, t]
+            new_m = jnp.logical_or(new_r, d != dp_ref[j - 1, t])
+            acc_r = jnp.where(new_r, 0.0, acc_r)
+            acc_m = jnp.where(new_m, 0.0, acc_m)
+        acc_m = acc_m + prod
+        group = r < tp_size
+        if j + 1 < topk:
+            end_r = tp_ref[j + 1, t] != r
+            end_m = jnp.logical_or(end_r, dp_ref[j + 1, t] != d)
+        else:
+            end_r = end_m = True
+        part = acc_m.astype(dtype).astype(jnp.float32)
+        acc_r = acc_r + jnp.where(jnp.logical_and(group, end_m), part, 0.0)
+        part_r = acc_r.astype(dtype).astype(jnp.float32)
+        if shared is None:
+            out = out + jnp.where(jnp.logical_and(group, end_r), part_r, 0.0)
+        else:
+            done = jnp.logical_and(group, end_r)
+            parts = [
+                jnp.where(jnp.logical_and(done, r == rr), part_r, parts[rr])
+                for rr in range(tp_size)
+            ]
+    if shared is not None:
+        for rr in range(tp_size):
+            x = shared(rr).astype(jnp.float32) + parts[rr]
+            out = out + x.astype(dtype).astype(jnp.float32)
+    return out
+
+
+def _owner_tail(sc: ScatterRefs, tl: OwnerTailRefs) -> None:
+    """`gmm_v2_mlp_scatter`'s owner tail, once every row bound here has landed:
+    sums this member's owned tokens in chunks and copies each summed chunk to
+    its rows of `tl.out` here and on the engine's other TP ranks; returns once
+    its own copies have left and the other ranks' rows have landed."""
+    topk, blk = tl.tp_rank.shape
+    tp, chunk = tl.tp_size, tl.chunk
+    row_shape = sc.recv.shape[1:]
+    dtype = sc.stage.dtype
+    me = sc.me[0]
+    my_tp = lax.rem(me, tp)
+    first = me - my_tp  # this engine's TP rank 0
+    # Route position j of owned token i at row j * blk + i; TP rank r's shared
+    # partial of it at row r * blk + i.
+    recv = sc.recv.reshape(topk, blk, *row_shape)
+    shared = None
+    if sc.extra is not None:
+        shared = sc.extra.recv.reshape(tp, blk, *row_shape)
+    # The row stage is free after the last tile. Per slot, in groups of `chunk`
+    # rows: the chunk's rows of each route position, then of each TP rank's
+    # shared partial, then its sums.
+    groups = sc.stage.reshape(2, sc.stage.shape[1] // chunk, chunk, *row_shape)
+    sums = topk + (0 if shared is None else tp)
+    nfull, rest = divmod(blk, chunk)
+    chunks = [(c * chunk, chunk) for c in range(nfull)]
+    if rest:
+        chunks.append((nfull * chunk, rest))
+    forward_sem = tl.sems.at[6]
+    peer_sem = tl.recv_sems.at[0]
+
+    def device(member):
+        return member_device(member, sc.axis, sc.num_members)
+
+    if tp == 4:
+        # Ranks 2k and 2k + 1 are the two cores of chip k: each chunk crosses
+        # to the other chip once, to the partner, which forwards what lands to
+        # the chip's other core.
+        other_core = first + my_tp + 1 - 2 * lax.rem(my_tp, 2)
+        partner_tp = lax.rem(my_tp + 2, 4)
+
+        def pushes(c):
+            return (
+                (first + partner_tp, tl.recv_sems.at[1 + c]),
+                (other_core, peer_sem),
+            )
+
+        expected = 2 * blk  # the other core's rows and its forward of its partner's
+    else:
+        peers = [first + lax.rem(my_tp + k, tp) for k in range(1, tp)]
+
+        def pushes(c):
+            del c
+            return tuple((p, peer_sem) for p in peers)
+
+        expected = (tp - 1) * blk
+
+    def loads(c0, n, slot):
+        sem = tl.sems.at[slot]
+        cps = [
+            pltpu.make_async_copy(
+                recv.at[:, pl.ds(c0, n)],
+                groups.at[slot, pl.ds(0, topk), pl.ds(0, n)],
+                sem,
+            )
+        ]
+        if shared is not None:
+            cps.append(
+                pltpu.make_async_copy(
+                    shared.at[:, pl.ds(c0, n)],
+                    groups.at[slot, pl.ds(topk, tp), pl.ds(0, n)],
+                    sem,
+                )
+            )
+        return cps
+
+    def copies(c, c0, n, slot):
+        src = groups.at[slot, sums, pl.ds(0, n)]
+        dst = tl.out.at[pl.ds(my_tp * blk + c0, n)]
+        out = [pltpu.make_async_copy(src, dst, tl.sems.at[2 + slot])]
+        for member, recv_sem in pushes(c):
+            out.append(
+                pltpu.make_async_remote_copy(
+                    src,
+                    dst,
+                    tl.sems.at[4 + slot],
+                    recv_sem,
+                    device_id=device(member),
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+            )
+        return out
+
+    def wait_copies(c, c0, n, slot):
+        local, *remote = copies(c, c0, n, slot)
+        local.wait()
+        for d in remote:
+            d.wait_send()
+
+    def compute(c0, n, slot):
+        for i in range(n):
+            out = owner_token_sum(
+                tl.tp_rank,
+                tl.dp_pos,
+                tl.sent,
+                tl.weight,
+                c0 + i,
+                lambda j, i=i: groups[slot, j, i],
+                None if shared is None else (lambda r, i=i: groups[slot, topk + r, i]),
+                topk=topk,
+                tp_size=tp,
+                dtype=dtype,
+                row_shape=row_shape,
+            )
+            groups[slot, sums, i] = out.astype(dtype)
+
+    @pl.when(tl.fits[0] != 0)
+    def _():
+        with jax.named_scope("tail_sum"):
+            for cp in loads(*chunks[0], 0):
+                cp.start()
+
+            def body(c, carry):
+                slot = lax.rem(c, 2)
+                # The next chunk's rows load while this one is summed.
+                if nfull > 1:
+
+                    @pl.when(c + 1 < nfull)
+                    def _():
+                        for cp in loads((c + 1) * chunk, chunk, 1 - slot):
+                            cp.start()
+
+                if rest:
+
+                    @pl.when(c + 1 == nfull)
+                    def _():
+                        for cp in loads(nfull * chunk, rest, 1 - slot):
+                            cp.start()
+
+                for cp in loads(c * chunk, chunk, slot):
+                    cp.wait()
+
+                @pl.when(c >= 2)
+                def _():
+                    # The sums of chunk c - 2 have left this slot.
+                    wait_copies(c - 2, (c - 2) * chunk, chunk, slot)
+
+                compute(c * chunk, chunk, slot)
+                for d in copies(c, c * chunk, chunk, slot):
+                    d.start()
+                return carry
+
+            if nfull:
+                lax.fori_loop(0, nfull, body, 0)
+            if rest:
+                slot = nfull % 2
+                for cp in loads(nfull * chunk, rest, slot):
+                    cp.wait()
+                if nfull >= 2:
+                    wait_copies(nfull - 2, (nfull - 2) * chunk, chunk, slot)
+                compute(nfull * chunk, rest, slot)
+                for d in copies(nfull, nfull * chunk, rest, slot):
+                    d.start()
+        if tp == 4:
+            with jax.named_scope("tail_peers"):
+                # Only after this rank's own chunks are out, so a rank that
+                # forwards never holds back rows another rank waits for.
+                def forward(c, c0, n):
+                    rows = tl.out.at[pl.ds(partner_tp * blk + c0, n)]
+                    wait_rows(tl.recv_sems.at[1 + c], tl.out, n)
+                    pltpu.make_async_remote_copy(
+                        rows,
+                        rows,
+                        forward_sem,
+                        peer_sem,
+                        device_id=device(other_core),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+                def forward_full(c, carry):
+                    forward(c, c * chunk, chunk)
+                    return carry
+
+                if nfull:
+                    lax.fori_loop(0, nfull, forward_full, 0)
+                if rest:
+                    forward(nfull, nfull * chunk, rest)
+        with jax.named_scope("tail_push"):
+            for c in range(max(0, len(chunks) - 2), len(chunks)):
+                wait_copies(c, *chunks[c], c % 2)
+            if tp == 4:
+                wait_rows(forward_sem, tl.out, blk)
+        if tp > 1:
+            with jax.named_scope("tail_peers"):
+                wait_rows(peer_sem, tl.out, expected)
 
 
 def _mlp_kernel(
@@ -2099,6 +2418,41 @@ def _mlp_kernel(
         )
         return jnp.concatenate(acc_list, axis=1)
 
+    def send_extra_rows(sc: ScatterRefs, ex: ExtraRowRefs):
+        """Send every `extra` row to its member's second receive buffer now;
+        the transfers overlap the expert compute."""
+        me = sc.me[0]
+
+        def send(i, counts):
+            member = ex.member[i]
+            src = ex.rows.at[pl.ds(i, 1)]
+            dst = ex.recv.at[pl.ds(ex.row[i], 1)]
+            is_local = member == me
+
+            @pl.when(is_local)
+            def _():
+                pltpu.make_async_copy(src, dst, ex.sems.at[1]).start()
+
+            @pl.when(jnp.logical_not(is_local))
+            def _():
+                pltpu.make_async_remote_copy(
+                    src,
+                    dst,
+                    ex.sems.at[0],
+                    ex.sems.at[2],
+                    device_id=member_device(member, sc.axis, sc.num_members),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+            local = is_local.astype(jnp.int32)
+            return counts[0] + 1 - local, counts[1] + local
+
+        remote, local = lax.fori_loop(
+            0, ex.expected[1], send, (jnp.int32(0), jnp.int32(0))
+        )
+        ex.counts[0] = remote
+        ex.counts[1] = local
+
     def send_tile_rows(slot, m_offset, m_start_local, m_end_local):
         """Send the tile's rows from stage `slot`: row `i` of the block is row
         `m_offset + i` of lhs, bound for row `dest_row` of member
@@ -2125,7 +2479,7 @@ def _mlp_kernel(
                     dst,
                     sc.send_sems.at[slot],
                     sc.recv_sem.at[0],
-                    device_id={sc.axis: member},
+                    device_id=member_device(member, sc.axis, sc.num_members),
                     device_id_type=pl.DeviceIdType.MESH,
                 ).start()
 
@@ -2293,6 +2647,8 @@ def _mlp_kernel(
     lhs_spec = pl.BlockSpec((bounded, sub, size_k), index_maps.lhs_index_map)
     lhs_in = lhs_ref.reshape(-1, sub, lhs_ref.shape[-1])
     if scatter is not None:
+        if scatter.extra is not None:
+            send_extra_rows(scatter, scatter.extra)
         pipeline_fn = pltpu.emit_pipeline(body, grid=(num_gm,), in_specs=(lhs_spec,))
         pipeline_fn(lhs_in)
         # Every row sent from here has left, and every row bound here has landed.
@@ -2300,6 +2656,13 @@ def _mlp_kernel(
             wait_rows(scatter.send_sems.at[i], scatter.recv, scatter.in_flight[i])
             wait_rows(scatter.local_sems.at[i], scatter.recv, scatter.in_flight[2 + i])
         wait_rows(scatter.recv_sem.at[0], scatter.recv, scatter.expected[0])
+        ex = scatter.extra
+        if ex is not None:
+            wait_rows(ex.sems.at[0], ex.recv, ex.counts[0])
+            wait_rows(ex.sems.at[1], ex.recv, ex.counts[1])
+            wait_rows(ex.sems.at[2], ex.recv, ex.expected[0])
+        if scatter.tail is not None:
+            _owner_tail(scatter, scatter.tail)
         return
     out_spec = pl.BlockSpec((bounded, sub, size_n), index_maps.out_index_map)
     pipeline_fn = pltpu.emit_pipeline(
@@ -2520,9 +2883,17 @@ def gmm_v2_mlp(
     )(group_sizes, group_offset, lhs, w1, w1_scale, w2, w2_scale)[:size_m, :size_n]
 
 
-def mlp_scatter_kernel_main(*refs, cfgs: MlpConfigs, axis, num_members):
+def mlp_scatter_kernel_main(
+    *refs,
+    cfgs: MlpConfigs,
+    axis,
+    num_members,
+    extra: bool,
+    tail: tuple[int, int] | None = None,
+):
     """Entry point of `gmm_v2_mlp_scatter` (refs: scalar prefetch, inputs,
-    outputs, scratch)."""
+    outputs, scratch; the `extra` ones present when `extra`, the owner tail's
+    when `tail` = (TP ranks, tokens per chunk))."""
     refs = list(refs)
 
     def take(n):
@@ -2531,8 +2902,13 @@ def mlp_scatter_kernel_main(*refs, cfgs: MlpConfigs, axis, num_members):
         return out
 
     group_sizes, group_offset, dest_member, dest_row, me, expected = take(6)
+    extra_prefetch = take(3) if extra else []
+    tail_prefetch = take(5) if tail else []
     lhs, w1, s1, w2, s2 = take(5)
+    extra_inputs = take(1) if extra else []
     recv = take(1)[0]
+    extra_outputs = take(1) if extra else []
+    tail_outputs = take(1) if tail else []
     (
         w1_gate_slots,
         w1_up_slots,
@@ -2550,7 +2926,40 @@ def mlp_scatter_kernel_main(*refs, cfgs: MlpConfigs, axis, num_members):
         recv_sem,
         in_flight_ref,
     ) = take(15)
+    extra_scratch = take(2) if extra else []
+    tail_scratch = take(2) if tail else []
     assert not refs
+    extra_refs = None
+    if extra:
+        extra_member, extra_row, extra_expected = extra_prefetch
+        (extra_rows,) = extra_inputs
+        (extra_recv,) = extra_outputs
+        extra_sems, extra_counts = extra_scratch
+        extra_refs = ExtraRowRefs(
+            rows=extra_rows,
+            member=extra_member,
+            row=extra_row,
+            expected=extra_expected,
+            recv=extra_recv,
+            sems=extra_sems,
+            counts=extra_counts,
+        )
+    tail_refs = None
+    if tail:
+        tp_rank, dp_pos, sent, weight, fits = tail_prefetch
+        tail_sems, tail_recv_sems = tail_scratch
+        tail_refs = OwnerTailRefs(
+            tp_rank=tp_rank,
+            dp_pos=dp_pos,
+            sent=sent,
+            weight=weight,
+            fits=fits,
+            out=tail_outputs[0],
+            sems=tail_sems,
+            recv_sems=tail_recv_sems,
+            tp_size=tail[0],
+            chunk=tail[1],
+        )
     _mlp_kernel(
         group_sizes,
         group_offset,
@@ -2585,6 +2994,8 @@ def mlp_scatter_kernel_main(*refs, cfgs: MlpConfigs, axis, num_members):
             in_flight=in_flight_ref,
             axis=axis,
             num_members=num_members,
+            extra=extra_refs,
+            tail=tail_refs,
         ),
     )
 
@@ -2603,6 +3014,7 @@ def scatter_rows_supported(dtype, size_n: int) -> bool:
 @jax.jit(
     static_argnames=[
         "num_recv_rows",
+        "num_extra_recv_rows",
         "axis",
         "num_members",
         "collective_id",
@@ -2627,10 +3039,13 @@ def gmm_v2_mlp_scatter(
     dest_row: jax.Array,  # int32[size_m]
     me: jax.Array,  # int32[1]
     expected: jax.Array,  # int32[1]
+    extra: tuple[jax.Array, ...] | None = None,
+    tail: tuple[jax.Array, ...] | None = None,
     *,
     num_recv_rows: int,
-    axis: str,
-    num_members: int,
+    num_extra_recv_rows: int = 0,
+    axis: str | tuple[str, ...],
+    num_members: int | tuple[int, ...],
     collective_id: int,
     fuse_act: str,
     num_parts: int = 2,
@@ -2639,11 +3054,12 @@ def gmm_v2_mlp_scatter(
     vmem_limit_bytes: int | None = None,
     maybe_quantize_lhs: bool = True,
     rhs_quant_dtype: jnp.dtype | None = None,
-) -> jax.Array:
+) -> jax.Array | tuple[jax.Array, jax.Array]:
     """`gmm_v2_mlp` whose output rows go to their owners as they are computed.
 
     A collective kernel over the `num_members` members of mesh axis `axis`
-    (other mesh axes keep the caller's coordinate). Output row `j` (a routed
+    (other mesh axes keep the caller's coordinate), or over the members of
+    several axes given as tuples, numbered row-major. Output row `j` (a routed
     row of lhs) is sent to row `dest_row[j]` of member `dest_member[j]`'s
     receive buffer as soon as its tile's down projection is done, while the
     following experts compute; rows for this member (`me`) are local copies.
@@ -2651,6 +3067,26 @@ def gmm_v2_mlp_scatter(
     once its own rows have left and `expected` rows sent by the other members
     have landed. Rows nobody writes keep stale data. Row values are the ones
     `gmm_v2_mlp` returns.
+
+    `extra` = (rows [n, 16, size_n / 16], member [n], row [n], expected [2]):
+    the first `expected[1]` rows are sent once at entry to row `row` of member
+    `member`'s second receive buffer `[num_extra_recv_rows, ...]`, overlapping
+    the expert compute; `expected[0]` rows land here. Then the result is
+    (receive, second receive).
+
+    `tail` = (tp_rank, dp_pos, sent, weight, fits): the owner combine's tail,
+    with the members given over a (DP, TP) pair of axes, an engine's TP ranks
+    along the second. The [K, blk] arrays describe this member's owned tokens
+    as `owner_token_sum` reads them; route position `j` of owned token `i`
+    lands at receive row `j * blk + i` and TP rank `r`'s shared partial of it
+    (with `extra`) at second-receive row `r * blk + i`. Once every row bound
+    here has landed, the kernel sums its owned tokens a few at a time and
+    copies each summed chunk to its rows of the result on every TP rank of
+    its engine (at 4 TP ranks, ranks 2k and 2k + 1 being the cores of one
+    chip, a chunk crosses to the other chip once and is forwarded there).
+    Then the result is the engine's sums `[tp * blk, 16, size_n / 16]`, owned
+    block by owned block, returned once this member's copies have left and
+    the other ranks' blocks have landed. `fits[0]` = 0: no sums, no copies.
     """
 
     reason = _mlp_argument_reason(w1_scale, w2_scale, fuse_act)
@@ -2705,6 +3141,37 @@ def gmm_v2_mlp_scatter(
     nb1 = w1_scale.shape[1]
     nb2 = w2_scale.shape[1]
 
+    tail_cfg = None
+    stage_rows = cfgs.tile_m
+    if tail is not None:
+        tp_size = num_members[-1] if isinstance(num_members, tuple) else 0
+        topk, blk = tail[0].shape
+        if not isinstance(axis, tuple) or len(axis) != 2:
+            raise ValueError(
+                f"gmm_v2_mlp_scatter's owner tail needs a (DP, TP) axis pair, "
+                f"got axis={axis!r}"
+            )
+        if num_recv_rows != topk * blk:
+            raise ValueError(
+                f"gmm_v2_mlp_scatter's owner tail needs num_recv_rows = K * blk "
+                f"= {topk * blk}, got {num_recv_rows}"
+            )
+        if extra is not None and num_extra_recv_rows != tp_size * blk:
+            raise ValueError(
+                f"gmm_v2_mlp_scatter's owner tail needs num_extra_recv_rows = "
+                f"tp * blk = {tp_size * blk}, got {num_extra_recv_rows}"
+            )
+        # A stage slot holds a chunk's K route rows, shared rows and sums per
+        # token (grown past a tile only where one token's rows do not fit).
+        per_token = topk + (0 if extra is None else tp_size) + 1
+        chunk = next(
+            c
+            for c in (4, 2, 1)
+            if per_token * c <= max(cfgs.tile_m, per_token) and cfgs.tile_m % c == 0
+        )
+        stage_rows = max(cfgs.tile_m, per_token * chunk)
+        tail_cfg = (tp_size, chunk)
+
     max_num_gm = dims.size_group + pl.cdiv(dims.size_m, cfgs.tile_m) - 1
     scratch_shapes = [
         pltpu.VMEM((num_parts, dims.size_k, part), w1.dtype),
@@ -2720,12 +3187,14 @@ def gmm_v2_mlp_scatter(
         ),
         pltpu.SMEM((1,), jnp.int32),
         pltpu.SemaphoreType.DMA((num_parts + 1,)),
-        pltpu.VMEM((2, cfgs.tile_m, row_sub, size_n // row_sub), lhs.dtype),
+        pltpu.VMEM((2, stage_rows, row_sub, size_n // row_sub), lhs.dtype),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((2,)),
         pltpu.SemaphoreType.DMA((1,)),
         pltpu.SMEM((4,), jnp.int32),
     ]
+    if extra is not None:
+        scratch_shapes += [pltpu.SemaphoreType.DMA((3,)), pltpu.SMEM((2,), jnp.int32)]
     cost_up = get_cost_estimate(up)
     cost_down = get_cost_estimate(down)
     cost = pl.CostEstimate(
@@ -2742,19 +3211,46 @@ def gmm_v2_mlp_scatter(
     recv_shape = pltpu.HBM((num_recv_rows, row_sub, size_n // row_sub), lhs.dtype)
     prefetch = [group_sizes, group_offset, dest_member, dest_row, me, expected]
     inputs = [lhs, w1, w1_scale, w2, w2_scale]
-    # The receive buffer is pinned to HBM: other members write into it.
-    return pl.pallas_call(
+    out_shape = recv_shape
+    out_specs = hbm
+    if extra is not None:
+        extra_rows, extra_member, extra_row, extra_expected = extra
+        prefetch += [extra_member, extra_row, extra_expected]
+        inputs += [pltpu.with_memory_space_constraint(extra_rows, pltpu.HBM)]
+        out_shape = (
+            recv_shape,
+            pltpu.HBM((num_extra_recv_rows,) + extra_rows.shape[1:], extra_rows.dtype),
+        )
+        out_specs = (hbm, hbm)
+        name += "-x"
+    if tail is not None and tail_cfg is not None:
+        tp_size, chunk = tail_cfg
+        blk = tail[0].shape[1]
+        prefetch += list(tail)
+        result = pltpu.HBM((tp_size * blk, row_sub, size_n // row_sub), lhs.dtype)
+        out_shape = (out_shape, result) if extra is None else (*out_shape, result)
+        out_specs = (hbm,) * len(out_shape)
+        scratch_shapes += [
+            pltpu.SemaphoreType.DMA((7,)),
+            pltpu.SemaphoreType.DMA((1 + pl.cdiv(blk, chunk),)),
+        ]
+        name += "-t"
+    # The receive buffers and the owner tail's result are pinned to HBM: other
+    # members write into them.
+    out = pl.pallas_call(
         functools.partial(
             mlp_scatter_kernel_main,
             cfgs=cfgs,
             axis=axis,
             num_members=num_members,
+            extra=extra is not None,
+            tail=tail_cfg,
         ),
-        out_shape=recv_shape,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=len(prefetch),
             in_specs=[hbm] * len(inputs),
-            out_specs=hbm,
+            out_specs=out_specs,
             scratch_shapes=scratch_shapes,
         ),
         compiler_params=pltpu.CompilerParams(
@@ -2765,3 +3261,4 @@ def gmm_v2_mlp_scatter(
         name=name,
         cost_estimate=cost,
     )(*prefetch, *inputs)
+    return out if tail is None else out[-1]
