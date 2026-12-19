@@ -47,7 +47,14 @@ warmest-first admission, each step this scheduler:
   horizon gates only whether to hold, not the priced bins below). At most
   ``VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S`` of steps in a row are deferred this way,
   and none while a pending prefill arrived more than
-  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set).
+  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set). A request already
+  past its target is no longer protected, unless it is less than
+  ``VLLM_TPU_PREFILL_TPOT_LATE_S`` past it: then it holds prefill, so a
+  request decoding near the target rate is not abandoned to a train of long
+  chunks after its first stall. When priced, such a hold step runs only whole
+  remaining prefills of up to ``VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS``
+  tokens in total (0: none). Without ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S``,
+  ``VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S`` is then the only bound on such holds.
   With ``VLLM_TPU_PREFILL_TPOT_PRICED`` such a step is not decode-only when a
   shorter step fits: it runs, in the scheduler's order
   (running chunks, then the waiting window, each shortest first), the whole
@@ -308,6 +315,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.max_starved_steps = envs.VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS
         self.tpot_target_s = envs.VLLM_TPU_PREFILL_TPOT_TARGET_MS / 1e3
         self.tpot_band = parse_tpot_band(envs.VLLM_TPU_PREFILL_TPOT_BAND)
+        self.tpot_late_s = envs.VLLM_TPU_PREFILL_TPOT_LATE_S
+        self.tpot_late_fit_tokens = envs.VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
@@ -386,8 +395,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self._tokens_per_step = 1.0
         # Start of the current run of steps deferred by the TPOT target.
         self._held_since: float | None = None
-        # Smallest positive TPOT slack of a decoding request at the last check.
+        # Smallest positive TPOT slack of a decoding request at the last check,
+        # and whether a request inside VLLM_TPU_PREFILL_TPOT_LATE_S held.
         self._slack_s = float("inf")
+        self._late_hold = False
         # Priced hold: step time by prefill-token bin, the prefill tokens this
         # step may carry (None: no limit) and how many it has taken.
         self._bin_s: dict[int, float] = {}
@@ -874,9 +885,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         decode_s = self._step_s.get(_DECODE)
         long_s = self._step_s.get(_LONG)
         self._slack_s = float("inf")
+        self._late_hold = False
         if decode_s is None or long_s is None:
             return False
         target_s = self._tpot_target_for(len(decoders))
+        late_s = getattr(self, "tpot_late_s", 0.0)
         for r in decoders:
             t0 = self._decode_t0.get(r.request_id)
             if t0 is None or r.max_tokens <= 1:
@@ -886,21 +899,31 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
             projected_s = now - t0 + steps_left * decode_s
             slack_s = target_s * (r.max_tokens - 1) - projected_s
-            # A request already past the target is not protected: holding
-            # prefill for it cannot bring it back under.
+            # A request already past the target is not protected (holding
+            # prefill for it cannot bring it back under) unless it is less
+            # than late_s past it: then it holds (see _fit_tokens).
             if slack_s > 0:
                 self._slack_s = min(self._slack_s, slack_s)
-        return self._slack_s < self.hold_horizon * (long_s - decode_s)
+            elif slack_s > -late_s:
+                self._late_hold = True
+        return self._late_hold or (
+            self._slack_s < self.hold_horizon * (long_s - decode_s)
+        )
 
     def _fit_tokens(self) -> int:
-        """Largest prefill-token bin whose measured step fits the slack."""
+        """Largest prefill-token bin whose measured step fits the slack; a late
+        request's hold caps it at VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS."""
         decode_s = self._step_s[_DECODE]
+        late_fit = getattr(self, "tpot_late_fit_tokens", 0)
+        late = getattr(self, "_late_hold", False)
+        if late and self._slack_s == float("inf"):
+            return late_fit
         fit = 0
         for tokens in _FIT_BINS:
             step_s = self._bin_s.get(tokens)
             if step_s is not None and step_s - decode_s < self._slack_s:
                 fit = tokens
-        return fit
+        return min(fit, late_fit) if late else fit
 
     def _plan_reserve(self, prefilling: list[Request]) -> dict[str, int]:
         """Order RUNNING and size each prefill chunk's reserve for the

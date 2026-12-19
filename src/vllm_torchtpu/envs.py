@@ -432,6 +432,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
     VLLM_TPU_PREFILL_SRPT: bool = False
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
     VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
@@ -3160,6 +3162,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ago, which bounds how long holds starve a prompt's TTFT. 0 turns it off.
     "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
+    ),
+    # PrefillSpacingScheduler: a decoding request up to this many seconds past
+    # its TPOT budget still holds prefill under VLLM_TPU_PREFILL_TPOT_TARGET_MS
+    # (priced by VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS, not by its slack). 0:
+    # only requests that can still meet the target are protected.
+    "VLLM_TPU_PREFILL_TPOT_LATE_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_LATE_S", 0.0
+    ),
+    # PrefillSpacingScheduler, with VLLM_TPU_PREFILL_TPOT_PRICED: a hold step
+    # kept by a request inside VLLM_TPU_PREFILL_TPOT_LATE_S still runs whole
+    # remaining prefills of up to this many tokens in total. 0: decode-only.
+    "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS", 0
     ),
     # PrefillSpacingScheduler: order the waiting window and the running prefill
     # chunks by one aged shortest-remaining key, uncached prompt tokens left
