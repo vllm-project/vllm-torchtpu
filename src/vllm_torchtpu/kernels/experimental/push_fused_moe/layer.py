@@ -382,6 +382,7 @@ def fused_ep_moe_push(
     tail_barrier=True,
     onehot_slots=False,
     hbm_staging=False,
+    hbm_staging_min_tokens=0,
     dispatch_ahead=1,
     matmul_scale_repeat=False,
     exchange_row_gather=False,
@@ -422,7 +423,8 @@ def fused_ep_moe_push(
     `tail_barrier=False` drops the kernel's closing all-pairs barrier (see
     kernel._build_push_moe_kernel), `onehot_slots` maps the layout's
     slots without gathers (see `_to_slots`), `hbm_staging` ships result
-    tiles through the HBM contribution slab and `dispatch_ahead` is how many
+    tiles through the HBM contribution slab (on steps of at least
+    `hbm_staging_min_tokens` tokens a shard) and `dispatch_ahead` is how many
     visit positions the TensorCore's dispatch pushes run ahead of its compute
     (see the kernel), `matmul_scale_repeat` builds the scale slab's per-pair
     activation scales with `_repeat_bits` instead of jnp.repeat, and
@@ -677,7 +679,7 @@ def fused_ep_moe_push(
     # A tuple of ints: hashable for the build cache and the jit key below.
     height_rungs_ladder = tuple(int(h) for h in height_rungs_ladder)
     tail_barrier = bool(tail_barrier)
-    hbm_staging = bool(hbm_staging)
+    hbm_staging = bool(hbm_staging) and t_local >= int(hbm_staging_min_tokens)
     # Every window past the last visit position issues the same program.
     dispatch_ahead = min(int(dispatch_ahead), g_local)
     kfn = build_push_moe_kernel(
