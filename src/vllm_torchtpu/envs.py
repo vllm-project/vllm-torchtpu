@@ -3445,7 +3445,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
     # output slot with a max over the candidate (lane) axis instead of over
     # a middle axis. Same values; avoids a slow XLA layout at some row counts.
-    # MiniMax M3 DCP prefill attention (`msa_dcp._attend_selected`): with
+    # MiniMax M3 DCP prefill attention (`msa_dcp._attend_selected`, and the
+    # head-parallel calls of `msa_dcp_heads.pairs_or_tiles`): with
     # TPU_MINIMAX_M3_MSA_PREFILL_PAIRS on, run the page-major pairs kernel
     # directly (no union-inflation test, no conditional, no tile branch in the
     # program). Same kernel and outputs as a threshold every step exceeds.

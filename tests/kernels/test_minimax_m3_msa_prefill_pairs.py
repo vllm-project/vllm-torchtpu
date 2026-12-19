@@ -225,6 +225,46 @@ def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     np.testing.assert_allclose(np.asarray(lse)[seen], ref_lse[seen], atol=2e-3)
 
 
+def test_head_parallel_pairs_static(prefill_config):
+    """TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: the head-parallel calls take
+    the page-major kernel even where the threshold would keep the tiles, with
+    the outputs of a threshold every call exceeds."""
+    x = _inputs(1, 200, seed=5)
+    args = (
+        x["q"],
+        x["kv"],
+        x["sel"][:, 0],
+        jnp.asarray(x["pos"] // S, jnp.int32),
+        jnp.asarray(x["pos"] % S + 1, jnp.int32),
+        x["block_tables"][0],
+    )
+
+    traced = []
+
+    def tiles(q, *_):
+        # Zeros of the tile kernel's shapes: never taken at threshold 1.
+        traced.append(True)
+        return (
+            jnp.zeros((HG, q.shape[0], D), q.dtype),
+            jnp.zeros((HG, q.shape[0]), jnp.float32),
+        )
+
+    def run(threshold, static):
+        prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", threshold)
+        prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC", static)
+        jax.clear_caches()
+        out, lse = msa_dcp_heads.pairs_or_tiles(
+            tiles, *args, sm_scale=D**-0.5, scale_cache=x["sc"], interpret=True
+        )
+        return np.asarray(out.astype(jnp.float32)), np.asarray(lse)
+
+    static_out, static_lse = run("1000", "1")
+    assert not traced
+    cond_out, cond_lse = run("1", "0")
+    np.testing.assert_array_equal(static_out, cond_out)
+    np.testing.assert_array_equal(static_lse, cond_lse)
+
+
 def test_pair_plan_orders_pages_and_local_pairs():
     keys = jnp.asarray([[[5, 2, -1], [2, 7, 5], [5, -1, -1], [-1, -1, -1]]], jnp.int32)
     local = jnp.asarray([[5, 2, 9, -1]], jnp.int32)
