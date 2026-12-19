@@ -63,6 +63,8 @@ logger = init_logger(__name__)
 ROPE_ROWS_SPARSE_CORE_MIN = 1024
 
 _active_stage_attn_cache: dict[Any, Any] | None = None
+# CSA2 SWA group metadata of the stages of one program (program_swa_scope).
+_active_program_swa: list[Any] | None = None
 
 
 @contextlib.contextmanager
@@ -76,6 +78,53 @@ def stage_attention_cache_scope():
             yield
     finally:
         _active_stage_attn_cache = prev
+
+
+@contextlib.contextmanager
+def program_swa_scope():
+    """Share CSA2 SWA group metadata across the stages of one program.
+
+    The fused encoder-tail + decoder program runs its decoder under the
+    encoder's attention metadata: the decoder's SWA metadata then differs
+    from the encoder's only in the minimum-visible column, so it is derived
+    instead of prepared again.
+    """
+    global _active_program_swa
+    prev = _active_program_swa
+    _active_program_swa = []
+    try:
+        yield
+    finally:
+        _active_program_swa = prev
+
+
+def _program_swa_tables(key, tables, starts, positions, minimum, prepare):
+    """``prepare()``'s (metadata [G, R, 2 + C], bounds, records [G, T], plan)
+    for SWA group ``tables``, or an earlier stage's of this program with
+    ``minimum`` as column 1: it is the only column the minimum enters.
+
+    Stages match by the identity of the traced tables, starts and positions:
+    a stage that rebuilds one of them prepares its own metadata again."""
+    shared = _active_program_swa
+    for entry in shared or ():
+        entry_key, entry_tables, entry_starts, entry_positions, prepared = entry
+        if (
+            entry_key == key
+            and entry_starts is starts
+            and entry_positions is positions
+            and len(entry_tables) == len(tables)
+            and all(a is b for a, b in zip(entry_tables, tables))
+        ):
+            batched, bounds, records, plan = prepared
+            column = minimum.to(batched.dtype).expand(batched.shape[0], -1)
+            batched = torch.cat(
+                (batched[..., :1], column[..., None], batched[..., 2:]), dim=-1
+            )
+            return batched, bounds, records, plan
+    prepared = prepare()
+    if shared is not None:
+        shared.append((key, tuple(tables), starts, positions, prepared))
+    return prepared
 
 
 def sparse_attention(q, kv, sink, indices, scale):
@@ -1332,18 +1381,34 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 # group's table, so later layers of other groups also hit.
                 tables = _swa_group_tables(metadata, swa_table.shape)
                 if len(tables) > 1 and any(t is swa.block_tables for t in tables):
-                    batched, bounds, records = csa2_adapter.prepare_swa_tables(
-                        tuple(tables),
+
+                    def prepare():
+                        batched, bounds, records = csa2_adapter.prepare_swa_tables(
+                            tuple(tables),
+                            swa.query_start_loc,
+                            positions,
+                            minimum,
+                            swa_cache,
+                            non_causal,
+                        )
+                        # One plan program for every group's records, too.
+                        plan = (
+                            csa2_adapter.swa_publish_plan_for(records)
+                            if records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS
+                            else None
+                        )
+                        return batched, bounds, records, plan
+
+                    batched, bounds, records, plan = _program_swa_tables(
+                        meta_key[1:4],
+                        tables,
                         swa.query_start_loc,
                         positions,
                         minimum,
-                        swa_cache,
-                        non_causal,
+                        prepare,
                     )
                     group_records = [records[g] for g in range(len(tables))]
-                    if records.shape[1] <= paged_swa.SWA_PLAN_MAX_TOKENS:
-                        # One plan program for every group's records, too.
-                        plan = csa2_adapter.swa_publish_plan_for(records)
+                    if plan is not None:
                         stage_cache.setdefault("csa2_swa_plan", []).extend(
                             (r, (plan, g)) for g, r in enumerate(group_records)
                         )

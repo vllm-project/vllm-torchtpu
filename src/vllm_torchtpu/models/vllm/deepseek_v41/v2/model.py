@@ -64,6 +64,7 @@ from .attention import (
     DeepseekV41Attention,
     _block_table,
     _cache_slots,
+    program_swa_scope,
     stage_attention_cache_scope,
 )
 from .attention_kernels import initialize_paged_attention
@@ -605,23 +606,24 @@ class DeepseekV41EncoderTailDecoderStage(_StageBase):
         encoder_res_mix,
         encoder_pre_mix,
     ):
-        hidden, pre_mix = self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            inputs_embeds,
-            encoder_pre_mix=encoder_pre_mix,
-            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
-            stage="encoder_tail",
-        )
-        return self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            hidden,
-            encoder_pre_mix=pre_mix,
-            stage="decoder",
-        )
+        with program_swa_scope():
+            hidden, pre_mix = self.owner._forward_stage(
+                input_ids,
+                positions,
+                None,
+                inputs_embeds,
+                encoder_pre_mix=encoder_pre_mix,
+                encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
+                stage="encoder_tail",
+            )
+            return self.owner._forward_stage(
+                input_ids,
+                positions,
+                None,
+                hidden,
+                encoder_pre_mix=pre_mix,
+                stage="decoder",
+            )
 
 
 @support_torch_compile(
@@ -681,23 +683,24 @@ class DeepseekV41EncoderTailDecoderHeadStage(_StageBase):
         verify_state,
         verify_rates,
     ):
-        hidden, pre_mix = self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            inputs_embeds,
-            encoder_pre_mix=encoder_pre_mix,
-            encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
-            stage="encoder_tail",
-        )
-        output = self.owner._forward_stage(
-            input_ids,
-            positions,
-            None,
-            hidden,
-            encoder_pre_mix=pre_mix,
-            stage="decoder",
-        )
+        with program_swa_scope():
+            hidden, pre_mix = self.owner._forward_stage(
+                input_ids,
+                positions,
+                None,
+                inputs_embeds,
+                encoder_pre_mix=encoder_pre_mix,
+                encoder_carry=(encoder_residual, encoder_post_mix, encoder_res_mix),
+                stage="encoder_tail",
+            )
+            output = self.owner._forward_stage(
+                input_ids,
+                positions,
+                None,
+                hidden,
+                encoder_pre_mix=pre_mix,
+                stage="decoder",
+            )
         final = output[0] if isinstance(output, (list, tuple)) else output
         assert self.target_heads is not None
         # Every rank's rows fill the bucket: nothing to pad.

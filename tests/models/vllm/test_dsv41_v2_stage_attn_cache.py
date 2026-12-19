@@ -461,6 +461,83 @@ def test_swa_metadata_flat_table_matches_2d(seed):
         np.testing.assert_array_equal(np.asarray(got), np.asarray(ref))
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_program_swa_tables_derives_a_later_stage_minimum(seed):
+    """A later stage of one program (the fused decoder) reuses the earlier
+    stage's SWA group metadata with its own minimum, equal to preparing it."""
+    from vllm_torchtpu.kernels.deepseek_v41.csa2.swa_metadata import (
+        prepare_swa_metadata_tables,
+    )
+
+    page, width, groups = 64, 256, 3
+    rng = np.random.default_rng(seed)
+    requests = int(rng.integers(1, 9))
+    tables = [
+        torch.from_numpy(
+            rng.permutation(np.arange(1, 1 + requests * width)).astype(np.int32)
+        )
+        for _ in range(groups)
+    ]
+    queries = rng.integers(0, 7, requests)
+    queries[0] = max(queries[0], 1)
+    starts = torch.from_numpy(
+        np.concatenate(([0], np.cumsum(queries))).astype(np.int32)
+    )
+    positions = np.zeros(int(starts[-1]) + int(rng.integers(0, 5)), np.int32)
+    for r in range(requests):
+        first = int(rng.integers(0, width * page - 16))
+        positions[starts[r] : starts[r + 1]] = first + np.arange(queries[r])
+    positions = torch.from_numpy(positions)
+    calls = []
+
+    def prepare_with(minimum):
+        def prepare():
+            calls.append(minimum)
+            out = prepare_swa_metadata_tables(
+                tuple(jnp.asarray(t.numpy()) for t in tables),
+                jnp.asarray(starts.numpy()),
+                jnp.asarray(positions.numpy()),
+                jnp.asarray(minimum.numpy()),
+                page_size=page,
+                page_stride=page * 8,
+                row_offset=0,
+                interpret=True,
+            )
+            return (*(torch.from_numpy(np.asarray(x)) for x in out), None)
+
+        return prepare
+
+    encoder_min = torch.zeros(requests, dtype=torch.int32)
+    decoder_min = torch.from_numpy(rng.integers(1, 64, requests).astype(np.int64))
+    key = (page, page * 8, False)
+    with v2_attn.program_swa_scope():
+        v2_attn._program_swa_tables(
+            key, tables, starts, positions, encoder_min, prepare_with(encoder_min)
+        )
+        got = v2_attn._program_swa_tables(
+            key, tables, starts, positions, decoder_min, prepare_with(decoder_min)
+        )
+        assert len(calls) == 1
+        # Other positions: prepared again.
+        v2_attn._program_swa_tables(
+            key,
+            tables,
+            starts,
+            positions.clone(),
+            decoder_min,
+            prepare_with(decoder_min),
+        )
+        assert len(calls) == 2
+    want = prepare_with(decoder_min)()
+    for a, b in zip(got[:3], want[:3], strict=True):
+        assert a.dtype == b.dtype and torch.equal(a, b)
+    # Outside a program scope nothing is shared.
+    v2_attn._program_swa_tables(
+        key, tables, starts, positions, decoder_min, prepare_with(decoder_min)
+    )
+    assert len(calls) == 4
+
+
 def test_swa_group_tables_dedupes_by_object_and_shape():
     a, b = torch.zeros(12, dtype=torch.int32), torch.ones(12, dtype=torch.int32)
     other = torch.zeros(20, dtype=torch.int32)
