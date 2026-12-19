@@ -11568,15 +11568,16 @@ class TPUModelRunner(GPUModelRunner):
         Sample with xla-friendly function. This function is to be traced
         separately from `forward` for lighter compilation overhead.
         """
+        if all_greedy:
+            return torch.argmax(logits, dim=-1, keepdim=True)
         return _sample_from_logits_impl(
             logits,
             temperatures,
             u,
             top_k,
             top_p,
-            all_greedy=all_greedy,
-            topk_candidates=topk_candidates,
-            apply_topk_topp=apply_topk_topp,
+            topk_candidates,
+            apply_topk_topp,
         )
 
     @helper_compile("spec_logprob_row_tokens")
