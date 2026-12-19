@@ -94,6 +94,8 @@ def apply_model_kv_group_size_rule(vllm_config: Any) -> None:
         import vllm.v1.core.kv_cache_planning as kcp
 
         kcp.__dict__["_tpu_group_size_rule"] = res
+        if res != "min":
+            _install_kcp_grouper_patch(kcp, res)
 
 
 def kv_cache_group_size(bucket_sizes: list[int], rule: str = "gcd") -> int:
@@ -199,6 +201,25 @@ def _patch_engine_core_kv_group_size() -> None:
     EngineCore._initialize_kv_caches = _initialize_kv_caches
 
 
+def _install_kcp_grouper_patch(kcp: Any, rule: str) -> None:
+    """Install (or update) the uniform-page grouper patch on ``kcp``."""
+    from vllm_torchtpu.logger import init_logger
+
+    if (
+        getattr(kcp, "_tpu_group_size_patch", False)
+        and kcp.__dict__.get("_tpu_group_size_rule") == rule
+    ):
+        return
+
+    def _get_kv_cache_groups_uniform_page_size(kv_cache_spec):
+        return get_kv_cache_groups_uniform_page_size(kv_cache_spec, rule)
+
+    kcp._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
+    kcp.__dict__["_tpu_group_size_patch"] = True
+    kcp.__dict__["_tpu_group_size_rule"] = rule
+    init_logger(__name__).info("Applied TPU patch: KV cache group size rule %s", rule)
+
+
 def patch_kv_cache_group_size() -> None:
     """Size uniform-page KV cache groups by ``TPU_KV_CACHE_GROUP_SIZE_RULE``.
 
@@ -209,7 +230,6 @@ def patch_kv_cache_group_size() -> None:
     import vllm.v1.core.kv_cache_planning as kcp
 
     from vllm_torchtpu import envs
-    from vllm_torchtpu.logger import init_logger
 
     _patch_engine_core_kv_group_size()
 
@@ -219,10 +239,4 @@ def patch_kv_cache_group_size() -> None:
     if rule == "min":
         return
 
-    def _get_kv_cache_groups_uniform_page_size(kv_cache_spec):
-        return get_kv_cache_groups_uniform_page_size(kv_cache_spec, rule)
-
-    kcp._get_kv_cache_groups_uniform_page_size = _get_kv_cache_groups_uniform_page_size
-    kcp.__dict__["_tpu_group_size_patch"] = True
-    kcp.__dict__["_tpu_group_size_rule"] = rule
-    init_logger(__name__).info("Applied TPU patch: KV cache group size rule %s", rule)
+    _install_kcp_grouper_patch(kcp, rule)

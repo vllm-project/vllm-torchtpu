@@ -1341,15 +1341,23 @@ class KVCacheManager:
             if isinstance(spec, MambaSpec):
                 spec = dataclasses.replace(spec, page_size_padded=None)
             bucket_specs[name] = spec
-        bucket_sizes = (
-            [len(b) for b in kv_cache_layer_buckets(bucket_specs)]
-            if all_real_specs and bucket_specs
-            else [num_attn, num_mamba]
-        )
-        group_size = kv_cache_group_size(bucket_sizes, rule)
-
-        num_attn_groups = (num_attn + group_size - 1) // group_size
-        num_mamba_groups = (num_mamba + group_size - 1) // group_size
+        if all_real_specs and bucket_specs:
+            buckets = kv_cache_layer_buckets(bucket_specs)
+            group_size = kv_cache_group_size([len(b) for b in buckets], rule)
+            num_attn_groups = sum(
+                (len(b) + group_size - 1) // group_size
+                for b in buckets
+                if not isinstance(bucket_specs[b[0]], MambaSpec)
+            )
+            num_mamba_groups = sum(
+                (len(b) + group_size - 1) // group_size
+                for b in buckets
+                if isinstance(bucket_specs[b[0]], MambaSpec)
+            )
+        else:
+            group_size = kv_cache_group_size([num_attn, num_mamba], rule)
+            num_attn_groups = (num_attn + group_size - 1) // group_size
+            num_mamba_groups = (num_mamba + group_size - 1) // group_size
 
         uniform_page_size_bytes = (
             num_attn_groups * attn_page_size_bytes
