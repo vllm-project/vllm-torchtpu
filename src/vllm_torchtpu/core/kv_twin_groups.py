@@ -39,6 +39,7 @@ diverges.
 
 from __future__ import annotations
 
+import functools
 from typing import Any
 
 from vllm_torchtpu.logger import init_logger
@@ -271,11 +272,11 @@ class TwinCoordinator:
         self.ran = 0
 
     def _count(self, fn):
+        @functools.wraps(fn)
         def w(*a, **k):
             self.mutations += 1
             return fn(*a, **k)
 
-        w.__wrapped__ = fn
         return w
 
     def _count_hash_map(self):
@@ -375,7 +376,7 @@ class TwinCoordinator:
             "allocate_new_blocks", request_id, (request_id,) + args, kwargs
         ):
             out[self.index[id(c.rep)]] = rep_res
-            if ran:
+            if ran and twin_res is not None:
                 for m, r in zip(c.twins, twin_res):
                     out[self.index[id(m)]] = r
         return tuple(out)
