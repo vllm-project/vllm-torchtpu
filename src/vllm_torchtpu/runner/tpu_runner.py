@@ -9227,7 +9227,7 @@ class TPUModelRunner(GPUModelRunner):
                         draft_probs=draft_probs,
                     )
                     synchronize_tensors(out)
-                if envs.VLLM_TPU_VERIFY_FUSED:
+                if envs.VLLM_TPU_VERIFY_FUSED and drafter is None:
                     self._precompile_verify_fused(
                         dummy_logits,
                         bonus_logits_indices,
