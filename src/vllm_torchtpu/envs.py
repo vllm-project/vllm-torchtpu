@@ -3584,8 +3584,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefill request's blocks cached before the step from the next layer's
     # caches, under its own indexer and attention; the next layer exchanges
     # the rest of its round after its KV write, as before. Same bytes in the
-    # same slots. Where that exchange stops being exposed (~0.2 ms/step at
-    # 4096 tokens, served xprof) is why the default bound is 4096.
+    # same slots. Needs every call page-major (MSA_PREFILL_PAIRS in (0, 1)):
+    # the exchange runs under that kernel. Where the exchange stops being
+    # exposed (~0.2 ms/step at 4096 tokens, served xprof) is why the default
+    # bound is 4096.
     # 0 (default) = unchanged program.
     "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD": env_nonnegative_int(
         "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", 0

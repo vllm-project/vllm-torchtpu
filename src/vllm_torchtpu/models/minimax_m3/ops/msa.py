@@ -38,6 +38,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_owner_write,
     msa_fp4,
     msa_indexer,
+    msa_prefill_pairs,
     msa_write,
     sp_quant_rows,
 )
@@ -2071,6 +2072,13 @@ def _get_msa_dcp_fp4_op(
         if not pct or num_layers is None:
             return
         if msa_dcp_heads.exchange_sc_in_kernel_pages():
+            return
+        if not msa_prefill_pairs.always(envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS):
+            logger.warning_once(
+                "%s refused: it needs every MSA prefill call page-major "
+                "(TPU_MINIMAX_M3_MSA_PREFILL_PAIRS in (0, 1)).",
+                msa_dcp_heads.EXCHANGE_AHEAD_ENV,
+            )
             return
         logger.info_once(
             "%s=%d: on head-parallel steps of < %d tokens, each layer's attention "
