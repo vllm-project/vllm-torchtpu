@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import attention_layer_mock
+from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -1927,6 +1927,82 @@ class TestTPURunner:
         )
         assert self.runner.mrope_positions.np.dtype == np.int32
 
+    @pytest.mark.parametrize(
+        ("pp_is_last", "runner_type", "expect_tracker"),
+        [
+            (True, "generate", True),
+            (False, "generate", False),
+            (True, "pooling", False),
+        ],
+    )
+    def test_thinking_budget_tracker_init_guard(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        pp_is_last: bool,
+        runner_type: str,
+        expect_tracker: bool,
+    ):
+        """TPUModelRunner.__init__ builds ThinkingBudgetTracker only on the
+        last PP stage of a non-pooling model."""
+        from vllm_torchtpu.runner.thinking_budget_tracker import (
+            ThinkingBudgetTracker,
+        )
+        from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
+            InputBatch as GPUInputBatch,
+        )
+
+        self.runner.dtype = torch.bfloat16
+        self.runner.parallel_config = self.runner.vllm_config.parallel_config
+        self.runner.uses_mrope = False
+        self.runner.supports_mm_inputs = False
+        self.runner.vllm_config.compilation_config.compile_sizes = [16, 2048]
+        self.runner._make_buffer = GPUModelRunner._make_buffer.__get__(self.runner)
+        self.runner.input_batch = SimpleNamespace()
+        self.runner._thinking_budget = None
+        monkeypatch.setattr(self.runner.model_config, "runner_type", runner_type)
+        # Restore the class-level monkeypatch made by __init__ for pooling models.
+        monkeypatch.setattr(
+            GPUInputBatch,
+            "get_pooling_metadata",
+            GPUInputBatch.get_pooling_metadata,
+        )
+        for name in (
+            "_init_token_buckets_and_host_buffers",
+            "_backbone_token_paddings",
+        ):
+            setattr(
+                self.runner, name, getattr(TPUModelRunner, name).__get__(self.runner)
+            )
+
+        with (
+            patch.object(GPUModelRunner, "__init__", return_value=None),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner._torch_tpu_wrapper",
+                side_effect=lambda: contextlib.nullcontext(),
+            ),
+            patch("vllm_torchtpu.runner.tpu_runner._validate_libtpu_version"),
+            patch(
+                "vllm_torchtpu.runner.tpu_runner.pp_rank_flags",
+                return_value=(True, pp_is_last),
+            ),
+            patch("vllm_torchtpu.runner.tpu_pooling.install_tpu_pooling_patches"),
+            patch.object(
+                TPUModelRunner, "_create_mesh_for_parallelism", return_value=MagicMock()
+            ),
+        ):
+            TPUModelRunner.__init__(
+                self.runner,
+                self.runner.vllm_config,
+                self.mock_device,
+                profiler_rank=0,
+                profiler_world_size=1,
+            )
+
+        if expect_tracker:
+            assert isinstance(self.runner._thinking_budget, ThinkingBudgetTracker)
+        else:
+            assert self.runner._thinking_budget is None
+
 
 class TestAttentionMetadataBuilder:
     """Direct tests for AttentionMetadataBuilder.build, exercising the
@@ -3292,21 +3368,6 @@ class TestBuildAttentionMetadataForLayers:
         group.metadata_builders[0].build.assert_not_called()
 
 
-class _FakeTpuEvent:
-    instances: list["_FakeTpuEvent"] = []
-
-    def __init__(self):
-        self.recorded = False
-        self.synchronized = 0
-        _FakeTpuEvent.instances.append(self)
-
-    def record(self):
-        self.recorded = True
-
-    def synchronize(self):
-        self.synchronized += 1
-
-
 def _dummy_run_stand_in(monkeypatch, forward_model):
     """A runner stand-in that `TPUModelRunner._dummy_run` can drive on CPU:
     attention metadata and input staging run for real, the forward is
@@ -3355,6 +3416,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _registered_h2d_sources=set(),
         _token_padding_state=None,
         _needs_host_schedule=False,
+        _token_lookback=None,
         pcp_manager=None,
         sequence_layout_planner=SimpleNamespace(
             prepare_dummy=lambda **kw: SimpleNamespace(
@@ -5190,6 +5252,34 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
     assert source is seen["mask"]
 
 
+@pytest.mark.parametrize(
+    ("tokens", "want"),
+    [
+        ((0, 2), None),  # a decode chunk: no embeddings, no mask upload
+        ((6, 7), None),  # text after the embeddings
+        ((3, 7), (slice(1, 3), slice(3, 7))),
+        ((0, 7), (slice(0, 3), slice(0, 7))),
+        ((3, 5), (slice(1, 2), slice(3, 5))),  # an interior chunk
+    ],
+)
+def test_chunk_mm_inputs_skip_chunks_without_embeddings(tokens, want):
+    """A chunk gets the embeddings and mask of its own tokens, and none when
+    it has no embeddings."""
+    from vllm_torchtpu.runner.tpu_runner import _chunk_mm_inputs
+
+    mask = torch.tensor([False, False, True, False, True, True, False])
+    embeds = torch.arange(6.0).reshape(3, 2)
+    cumsum = np.concatenate([[0], np.cumsum(mask.numpy())])
+    got = _chunk_mm_inputs(embeds, mask, cumsum, *tokens)
+    if want is None:
+        assert got is None
+    else:
+        assert got is not None
+        (chunk_embeds,), chunk_mask = got
+        assert torch.equal(chunk_embeds, embeds[want[0]])
+        assert torch.equal(chunk_mask, mask[want[1]])
+
+
 @pytest.mark.parametrize("fatal", [False, True])
 def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
     spec = FullAttentionSpec(
@@ -5361,6 +5451,7 @@ def _glue_runner(
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
+        _token_lookback=None,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
     # padded to a token bucket.

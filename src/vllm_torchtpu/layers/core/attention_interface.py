@@ -442,9 +442,11 @@ def sharded_ragged_paged_attention(
 ):
     """Shards along KV heads.
 
-    `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
-    requests in [distribution[0], distribution[1]); each must hold exactly that
-    many query tokens. RPA v3 skips those requests when it is None.
+    `chunk_prefill_size` enables the fixed-length PREFILL stage of RPA v3 (and
+    of the hd64 kernel for head_dim 64) for the requests in [distribution[0],
+    distribution[1]); each must hold exactly that many query tokens. When it
+    is None, RPA v3 skips those requests and the hd64 kernel runs them as
+    MIXED.
     """
 
     qkv_spec = P(None, "model", None)
@@ -470,12 +472,6 @@ def sharded_ragged_paged_attention(
     out_specs = (qkv_spec, kv_cache_spec)
 
     if use_hd64:
-        if chunk_prefill_size is not None:
-            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
-            # chunk_prefill_size through to it.
-            raise NotImplementedError(
-                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
-            )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
             ragged_paged_attention_hd64, strict_sliding_window=True
