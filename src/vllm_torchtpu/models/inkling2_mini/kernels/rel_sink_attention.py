@@ -106,7 +106,7 @@ class _Geometry:
     block_kv_decode: int
     kv_slots: int
     decode_group: int
-    decode_group_big: int
+    decode_group_big: int  # the first, larger window decode groups
     decode_sets: int
     decode_width_step: int
     dma_pages: int
@@ -799,10 +799,10 @@ def _kernel(
                 counters_ref[_OUT_PEND + out_slot] = n
 
     def run_decode_groups(num_items, block_kv, prime):
-        """Single-block decodes, ``decode_group`` at a time with no branch
-        between them, so their matmuls and softmaxes overlap; the page copies
-        of the next ``decode_sets - 1`` groups are in flight meanwhile. The
-        last group repeats its last item.
+        """Single-block decodes, a group at a time with no branch between
+        them, so their matmuls and softmaxes overlap; the page copies of the
+        next ``decode_sets - 1`` groups are in flight meanwhile. The last
+        group repeats its last item.
 
         A decode's pages land in its slot shifted so that its own key is
         the block's last row: row ``r`` then holds distance ``block_kv - 1 -
@@ -1375,8 +1375,9 @@ def default_block_sizes(
     covers its whole window (a decode row's keys; a 384-query block's), a
     global decode reads its context in one block and computes the smallest
     multiple of ``decode_width_step`` keys that holds it. Both prefetch two
-    KV blocks ahead; local layers run decodes four at a time, global ones one
-    at a time (a larger block computes faster alone)."""
+    KV blocks ahead; local layers run decodes four at a time (eight at a time
+    first in decode buckets: ``decode_group_big``), global ones one at a time
+    (a larger block computes faster alone)."""
     if sliding_window is None:
         block_q, block_kv_prefill, kv_slots = 512, align_to(1024, page_size), 3
         decode_group = 1  # unused: global decodes run one at a time
@@ -1474,6 +1475,8 @@ def rel_sink_paged_attention(
     block_kv_decode = defaults[2] if block_kv_decode is None else block_kv_decode
     kv_slots = defaults[3] if kv_slots is None else kv_slots
     decode_group = defaults[4] if decode_group is None else decode_group
+    if decode_group_big is None and sliding_window is None:
+        decode_group_big = decode_group  # unused: no decode groups
     if decode_group_big is None:
         # Twice the group where the window decodes' buffers have room, in
         # decode-sized buckets that can hold more than two such groups
