@@ -413,6 +413,8 @@ DISPATCHED_DIRECTLY = [
     ("runner.tpu_runner", "_update_read_offsets_verify_compiled"),
     ("runner.tpu_runner", "_stack_mamba_groups_tuple_compiled"),
     ("runner.tpu_runner", "_substitute_and_extract_draft_token_ids"),
+    ("runner.tpu_runner", "_fused_greedy_verify_from_logits"),
+    ("runner.tpu_runner", "_fused_greedy_verify_from_top_tokens"),
     ("runner.tpu_runner_async_output", "_compiled_pad_non_spec_next_tokens"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_logits"),
     ("runner.tpu_runner", "TPUModelRunner.compute_selected_top_tokens"),

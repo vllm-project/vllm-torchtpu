@@ -346,6 +346,11 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # K3 custom-op registration, sharding, and Attention Residual bridges.
     "vllm_torchtpu/models/vllm/kimi_k3/collective_ops.py",
     "vllm_torchtpu/models/vllm/kimi_k3/layers.py",
+    # Registers the pallas::*_fused_max and pallas::w8a8_fused_topk32*_v2 jax
+    # ops (behind a torch custom-op boundary) that get_top_tokens and the
+    # packed top-k candidates run inside the AOT-cached fused MTP draft loop
+    # (spec_decode/mtp_fused_loop.py).
+    "vllm_torchtpu/runner/greedy_top_tokens.py",
     # The megakernel's torch bridge registers its step with torch_tpu's `jax_op`.
     "vllm_torchtpu/megakernel/adapter/jax_bridge.py",
 )

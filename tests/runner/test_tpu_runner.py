@@ -164,6 +164,73 @@ def test_spec_warmup_request_counts_blocks_in_block_table_units(
     assert len(block_ids) <= spec.max_num_blocks_per_req(config, 40960)
 
 
+@pytest.mark.parametrize(
+    ("candidates", "distributed", "top_k"),
+    [(40, False, 32), (0, False, 0), (40, True, 0)],
+    ids=["packed", "no_candidates", "distributed_sampling"],
+)
+def test_sampled_spec_warmups_set_top_k_for_the_packed_candidates(
+    monkeypatch, candidates, distributed, top_k
+):
+    """Sampled warm-up requests (one request, and the batch with its mixed
+    prefills) set top_k = 32 where eligible sampled steps take the packed
+    candidates, so topk_candidates_step_eligible admits the warm-up steps;
+    elsewhere they keep vLLM's default top_k = 0."""
+    from vllm_torchtpu.runner import greedy_top_tokens
+
+    monkeypatch.setattr(tpu_runner.envs, "TPU_GREEDY_TOP_TOKENS", True)
+    monkeypatch.setattr(tpu_runner.envs, "TPU_SAMPLER_TOPK_CANDIDATES", candidates)
+    monkeypatch.setattr(
+        greedy_top_tokens, "topk_candidates_supported", lambda owner: True
+    )
+    spec = FullAttentionSpec(
+        block_size=16, num_kv_heads=1, head_size=128, dtype=torch.bfloat16
+    )
+    new_reqs: list = []
+    runner = SimpleNamespace(
+        max_model_len=256,
+        max_num_tokens=256,
+        max_num_reqs=tpu_runner.MIN_NUM_SEQS,
+        scheduler_config=SimpleNamespace(max_num_seqs=4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=3),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=4096, kv_cache_groups=[SimpleNamespace(kv_cache_spec=spec)]
+        ),
+        vllm_config=SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=1)
+        ),
+        execute_model=lambda so: new_reqs.extend(so.scheduled_new_reqs),
+        sample_tokens=lambda _: None,
+        take_draft_token_ids=lambda: None,
+        _warmup_spec_decode_cleanup=lambda rids: True,
+        requests=_warmup_requests(),
+        _greedy_head_owner=object(),
+        _distributed_sampling_owner=object() if distributed else None,
+    )
+    runner._spec_warmup_top_k = lambda: TPUModelRunner._spec_warmup_top_k(runner)
+
+    assert TPUModelRunner._warmup_one_spec_request(runner, 16, idx=0, greedy=False)
+    TPUModelRunner._warmup_spec_batch(
+        runner, 2, 16, greedy=False, short=True, mixed=True
+    )
+
+    # One request, two decoders, then one and two mixed prefill requests.
+    assert len(new_reqs) == 6
+    assert {r.sampling_params.temperature for r in new_reqs} == {1.0}
+    assert {r.sampling_params.top_k for r in new_reqs} == {top_k}
+    requests = {r.req_id: r for r in new_reqs}
+    input_batch = SimpleNamespace(
+        all_greedy=False,
+        max_num_logprobs=None,
+        logprob_token_ids={},
+        req_ids=list(requests),
+        req_id_to_index={r: i for i, r in enumerate(requests)},
+    )
+    assert greedy_top_tokens.topk_candidates_step_eligible(input_batch, requests) is (
+        top_k == 32
+    )
+
+
 def test_spec_warmup_request_verifies_k_drafts_under_dynamic_schedule():
     """Each warmup decode step verifies the K drafts the step before proposed,
     also when a dynamic speculative decoding schedule cuts host drafts."""
@@ -4562,6 +4629,8 @@ def _precompile_runner(
         _topk_candidate_blocks=lambda: topk_candidate_blocks(
             candidate_blocks, _VOCAB_SIZE
         ),
+        # The packed top-k candidate warmup is off.
+        _greedy_head_owner=None,
         _precompile_timed=lambda _name: contextlib.nullcontext(),
         sample_from_logits_func=_recording_sampler(record),
         speculative_config=speculative_config,
@@ -5250,6 +5319,12 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         _sampling_generator=None,
     )
     runner._get_sampling_generator = spy_get_sampling_generator.__get__(runner)
+    runner._sampler_draws_in_graph = TPUModelRunner._sampler_draws_in_graph.__get__(
+        runner
+    )
+    runner._seed_sampling_generators = TPUModelRunner._seed_sampling_generators.__get__(
+        runner
+    )
 
     with pytest.raises(_StopAfterModelLoad):
         TPUModelRunner.load_model(runner)
@@ -5258,6 +5333,134 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+
+
+class _NoopPrivateStep:
+    """A private runner method the stand-in below does not set: calling it
+    does nothing. It is falsy, so a private flag the stand-in does not set
+    reads as off."""
+
+    def __call__(self, *_args, **_kwargs):
+        return None
+
+    def __bool__(self):
+        return False
+
+
+class _LoadAndCaptureRunner(SimpleNamespace):
+    """A runner for load_model and capture_model whose private methods and
+    flags, unless set, are falsy no-ops."""
+
+    def __getattr__(self, name):
+        if name.startswith("_") and not name.startswith("__"):
+            return _NoopPrivateStep()
+        raise AttributeError(name)
+
+
+def test_capture_model_reseeds_load_models_generators_in_place(monkeypatch):
+    """With the candidate samplers' in-graph draws on, the warmup draws from
+    the dedicated generator and the device's default one, and serving starts
+    from the seeded state again. capture_model re-seeds both in place, after
+    a device sync, so Step 0's sample_tokens, which runs while
+    _prepare_inputs' uploads are in flight, neither allocates a generator
+    (THPGenerator_pynew) nor seeds one: it takes load_model's generator as
+    it is."""
+    from vllm_torchtpu.runner import tpu_runner as tpu_runner_mod
+
+    events: list[str] = []
+    real_device = torch.device
+    real_generator = torch.Generator
+
+    class _DeviceGenerator:
+        """The dedicated generator: records its creation and its seeds."""
+
+        def __init__(self, device=None):
+            events.append("THPGenerator_pynew")
+            self.gen = real_generator()
+
+        def manual_seed(self, seed):
+            events.append(f"manual_seed({seed})")
+            self.gen.manual_seed(seed)
+            return self
+
+    class _DefaultGenerator:
+        def manual_seed(self, seed):
+            events.append(f"default.manual_seed({seed})")
+
+    class _StopAfterModelLoad(RuntimeError):
+        pass
+
+    def stop_after_model_load(_vllm_config):
+        events.append("get_tpu_quantization_config")
+        raise _StopAfterModelLoad
+
+    # CPU-only CI runs without torch_tpu registering the "tpu" device backend.
+    monkeypatch.setattr(
+        torch,
+        "device",
+        lambda dev, *args, **kwargs: (
+            real_device("cpu") if dev == "tpu" else real_device(dev, *args, **kwargs)
+        ),
+    )
+    monkeypatch.setattr(torch, "Generator", _DeviceGenerator)
+    monkeypatch.setattr(
+        torch,
+        "tpu",
+        SimpleNamespace(default_generators=[_DefaultGenerator()]),
+        raising=False,
+    )
+    monkeypatch.setattr(
+        tpu_runner_mod, "get_tpu_quantization_config", stop_after_model_load
+    )
+    monkeypatch.setattr(
+        tpu_runner_mod, "maybe_create_mm_encoder_manager", lambda *_a, **_k: None
+    )
+
+    runner = _LoadAndCaptureRunner(
+        device_config=SimpleNamespace(device=real_device("cpu")),
+        device=real_device("cpu"),
+        vllm_config=SimpleNamespace(device_config=None, quant_config=None),
+        model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        kv_cache_manager=SimpleNamespace(),
+        is_pooling_model=False,
+        _sampling_generator=None,
+        _megakernel=None,
+        parallel_config=SimpleNamespace(pipeline_parallel_size=1),
+        _pp_handoff=None,
+        enforce_eager=False,
+        lora_config=None,
+        maybe_setup_dummy_loras=lambda _config: contextlib.nullcontext(),
+        _precompile_timed=lambda _label: contextlib.nullcontext(),
+        model=None,
+        _sampler_draws_in_graph=lambda: True,
+        _sync_device=lambda: events.append("sync"),
+    )
+    for name in ("_get_sampling_generator", "_seed_sampling_generators"):
+        setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
+
+    with pytest.raises(_StopAfterModelLoad):
+        TPUModelRunner.load_model(runner)
+    assert events == [
+        "THPGenerator_pynew",
+        "manual_seed(42)",
+        "default.manual_seed(42)",
+        "get_tpu_quantization_config",
+    ]
+    gen = runner._sampling_generator
+    seeded_state = real_generator().manual_seed(42).get_state()
+    torch.rand(4, generator=gen.gen)  # the warmup's draws
+    assert not torch.equal(gen.gen.get_state(), seeded_state)
+
+    events.clear()
+    TPUModelRunner.capture_model(runner)
+    assert events == ["sync", "manual_seed(42)", "default.manual_seed(42)"]
+    assert runner._sampling_generator is gen
+    assert torch.equal(gen.gen.get_state(), seeded_state)
+
+    # Step 0's sample_tokens.
+    events.clear()
+    assert TPUModelRunner._get_sampling_generator(runner) is gen
+    assert events == []
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
@@ -5717,6 +5920,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         _warmup_spec_decode_cleanup=lambda rids: True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _spec_warmup_top_k=lambda: 0,
     )
     runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
         runner

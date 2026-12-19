@@ -295,6 +295,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     )
     assert gemma4_patch_entry.vllm_config is True
     assert "patch_moe_expert_write_staging" in stages["worker_init"]
+    assert "patch_logits_processor_heads" in stages["worker_init"]
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
 
 

@@ -53,6 +53,8 @@ def test_owned_alias_reaches_an_in_place_program():
 # not through a copy of it. Changes that add such programs extend this list.
 OWNED_ARG_PROGRAMS = [
     ("runner.tpu_runner", "_substitute_and_extract_draft_token_ids"),
+    ("runner.tpu_runner", "_fused_greedy_verify_from_logits"),
+    ("runner.tpu_runner", "_fused_greedy_verify_from_top_tokens"),
     ("runner.tpu_runner_async_output", "_compiled_pad_non_spec_next_tokens"),
 ]
 

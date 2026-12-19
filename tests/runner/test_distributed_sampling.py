@@ -62,6 +62,10 @@ class _HeadShard(torch.nn.Module):
         shard_vocab = weight.shape[0]
         self.num_embeddings_per_partition = shard_vocab
         self.tp_size = tp_size
+        # The whole head's sizes; a shard with added elements stands in for a
+        # head with that many added tokens.
+        self.org_vocab_size = shard_vocab * tp_size - num_pad
+        self.num_embeddings = self.org_vocab_size + num_added
         self.weight = weight.T.contiguous() if transposed else weight
         self.bias = bias
         self.shard_indices = SimpleNamespace(
@@ -1081,6 +1085,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_any_decode",
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
+        "_topk_candidates_this_step",
         "_distributed_sampling_step_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
