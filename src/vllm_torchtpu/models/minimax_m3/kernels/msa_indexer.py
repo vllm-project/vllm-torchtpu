@@ -1005,9 +1005,9 @@ def _kernel_v3(
 
     `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query_t`'s
     split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
-    in every step after step 0 issues its first page copies, before it waits
-    for them. `lead_only`
-    (with `row_scale_ref` and `dyn_slot`, a traced bool): a full group's
+    in every step, at step 0 after it issues its first page copies and before
+    it waits for them. `lead_only` (with `row_scale_ref` and `dyn_slot`, a
+    traced bool): a full group's
     (with `tail_loop`, any group's) scores are needed for the first
     `lead_only_rows` query rows only.
 
@@ -2614,8 +2614,8 @@ def _class_scores(
                 )
             # Only the table runs the work items read reach SMEM: the whole
             # table as a scalar prefetch (128 KiB at 32 requests x 1M tokens
-            # per DCP 8 rank) is copied before the kernel starts (-1.6 to
-            # -2.4 us per call at 1K-8K-token prefill chunks, anvil bench).
+            # per DCP 8 rank) is copied before the kernel starts (~2 us per
+            # call at 1K-8K-token prefill chunks, anvil bench).
             table_runs = table_runs_fit(table, pages_per_seq, pages_per_step)
             kernel_fn = functools.partial(
                 _kernel_v3_tiles,
