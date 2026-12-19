@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from __future__ import annotations
 
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, cast
 
@@ -14,6 +15,10 @@ from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+
+
+# Batch layouts whose spec-decode metadata get_spec_decode_metadata keeps.
+_META_CACHE_SIZE = 16
 
 
 @dataclass
@@ -65,11 +70,13 @@ class SpeculativeDecodingManager:
         # tensors are pure functions of (num_draft_tokens,
         # cu_num_scheduled_tokens, padded_num_reqs), which repeat every decode
         # step at steady state. Only draft_token_ids carries per-step values.
-        self._meta_cache_key: tuple | None = None
-        self._meta_cache: SpecDecodeMetadata | None = None
-        # (logits_indices, target_logits_indices, padded_logits_length) from
-        # the cached build — needed to re-extract draft_token_ids on a hit.
-        self._meta_cache_np: tuple[np.ndarray, np.ndarray, int] | None = None
+        # Each entry keeps (logits_indices, target_logits_indices,
+        # padded_logits_length) to re-extract draft_token_ids on a hit. When a
+        # request joins or leaves, the batch moves to a layout it mostly had a
+        # few steps before, so the last _META_CACHE_SIZE layouts are kept.
+        self._meta_cache: OrderedDict[
+            tuple, tuple[SpecDecodeMetadata, tuple[np.ndarray, np.ndarray, int]]
+        ] = OrderedDict()
 
     def take_draft_token_ids(self) -> DraftTokenIds | None:
         if self._staged_draft_copy is not None:
@@ -266,12 +273,11 @@ class SpeculativeDecodingManager:
             cu_num_scheduled_tokens.tobytes(),
             padded_num_reqs,
         )
-        if cache_key == self._meta_cache_key:
-            assert self._meta_cache is not None
-            assert self._meta_cache_np is not None
-            logits_indices, target_logits_indices, padded_logits_length = (
-                self._meta_cache_np
-            )
+        cached = self._meta_cache.get(cache_key)
+        if cached is not None:
+            self._meta_cache.move_to_end(cache_key)
+            cached_meta, cached_np = cached
+            logits_indices, target_logits_indices, padded_logits_length = cached_np
             # draft_token_ids depends on this step's input_ids_cpu content —
             # always re-extracted and re-transferred.
             all_token_ids = self.runner.input_ids_cpu.numpy()
@@ -282,13 +288,13 @@ class SpeculativeDecodingManager:
                 draft_token_ids=torch.from_numpy(padded_draft_token_ids).to(
                     self.runner.device, non_blocking=True
                 ),
-                draft_lengths=self._meta_cache.draft_lengths,
-                draft_lengths_cpu=self._meta_cache.draft_lengths_cpu,
-                target_logits_indices=self._meta_cache.target_logits_indices,
-                bonus_logits_indices=self._meta_cache.bonus_logits_indices,
-                final_logits_indices=self._meta_cache.final_logits_indices,
-                segment_ids=self._meta_cache.segment_ids,
-                group_indices=self._meta_cache.group_indices,
+                draft_lengths=cached_meta.draft_lengths,
+                draft_lengths_cpu=cached_meta.draft_lengths_cpu,
+                target_logits_indices=cached_meta.target_logits_indices,
+                bonus_logits_indices=cached_meta.bonus_logits_indices,
+                final_logits_indices=cached_meta.final_logits_indices,
+                segment_ids=cached_meta.segment_ids,
+                group_indices=cached_meta.group_indices,
             )
 
         # [num_reqs]
@@ -408,11 +414,10 @@ class SpeculativeDecodingManager:
         # draft_lengths_cpu aliases the caller's array; copy so a later caller
         # mutation can't diverge the cache from its key.
         metadata.draft_lengths_cpu = num_draft_tokens.copy()
-        self._meta_cache_key = cache_key
-        self._meta_cache = metadata
-        self._meta_cache_np = (
-            logits_indices,
-            target_logits_indices,
-            padded_logits_length,
+        self._meta_cache[cache_key] = (
+            metadata,
+            (logits_indices, target_logits_indices, padded_logits_length),
         )
+        if len(self._meta_cache) > _META_CACHE_SIZE:
+            self._meta_cache.popitem(last=False)
         return metadata
