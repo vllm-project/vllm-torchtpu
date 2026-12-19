@@ -30,6 +30,7 @@ from torch.tpu import pallas
 from vllm.compilation import backends as vllm_compilation_backends
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import graph_fingerprint
 from vllm_torchtpu.distributed.dcp import (
     DCP_AXIS_NAME,
     get_dcp_group,
@@ -198,6 +199,10 @@ def _build_dcp_kernel_op(op_name: str, fn):
     return kernel_impl
 
 
+# Schema-name prefix of the RPA pass ops `build_dcp_kernels` registers.
+_RPA_DCP_OP_PREFIX = "pallas::rpa_dcp_"
+
+
 def build_dcp_kernels(
     sliding_window: int | None,
     sm_scale: float,
@@ -219,6 +224,10 @@ def build_dcp_kernels(
         ``kernel(kv_cache, query, key, value, seq_lens, block_tables,
                  query_start_loc, request_distribution, q_scale, k_scale,
                  v_scale) -> (output [T,H,D], lse [T,H])``
+
+    Both ops hold `cp_rank` as a constant under per-process instance names,
+    so graphs calling them are marked rank-dependent (see
+    `build_dcp_remote_dma_ops`).
     """
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
@@ -242,6 +251,9 @@ def build_dcp_kernels(
     cached_new = _DCP_KERNEL_REGISTRY.get(new_key)
     if cached_cache is not None and cached_new is not None:
         return cached_cache, cached_new
+    # Only on a build (initialize_kernel, before tracing): the traced call above
+    # stays a registry lookup.
+    graph_fingerprint.mark_rank_dependent(_RPA_DCP_OP_PREFIX)
 
     if cached_cache is None:
         fn = functools.partial(
@@ -256,7 +268,7 @@ def build_dcp_kernels(
             decode_query_size=decode_query_size,
         )
         cached_cache = _DCP_KERNEL_REGISTRY[cache_key] = _build_dcp_kernel_op(
-            f"pallas::rpa_dcp_cache_{_alloc_instance_id()}", fn
+            f"{_RPA_DCP_OP_PREFIX}cache_{_alloc_instance_id()}", fn
         )
 
     if cached_new is None:
@@ -272,10 +284,15 @@ def build_dcp_kernels(
             decode_query_size=decode_query_size,
         )
         cached_new = _DCP_KERNEL_REGISTRY[new_key] = _build_dcp_kernel_op(
-            f"pallas::rpa_dcp_new_{_alloc_instance_id()}", fn
+            f"{_RPA_DCP_OP_PREFIX}new_{_alloc_instance_id()}", fn
         )
 
     return cached_cache, cached_new
+
+
+# The remote-DMA ops `build_dcp_remote_dma_ops` registers.
+_GATHER_HEADS_OP = "pallas::dcp_gather_heads"
+_EXCHANGE_MERGE_OP = "pallas::dcp_exchange_merge"
 
 
 @functools.cache
@@ -284,12 +301,19 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
     see `dcp_gather_heads` and `dcp_exchange_merge`. Build them before
     torch.compile traces the model (the mesh cannot be built while tracing).
     A process is one DCP rank, so this builds once and the op names are
-    fixed."""
+    fixed.
+
+    Each op's program holds this rank's DCP index as a constant under a name
+    every rank shares, so a graph calling one is marked rank-dependent: no
+    rank may replay a peer's artifact of it (TPU_PRECOMPILE_PEER_REPLAY, the
+    artifact store), which would target the peer's DMA partners."""
+    for op_name in (_GATHER_HEADS_OP, _EXCHANGE_MERGE_OP):
+        graph_fingerprint.mark_rank_dependent(op_name)
     mesh = get_or_create_dcp_mesh()
     rank_local = P(DCP_AXIS_NAME)
     replicated = P()
     gather = pallas.jax_op(
-        "pallas::dcp_gather_heads",
+        _GATHER_HEADS_OP,
         sharded_gather_heads(mesh, dcp_rank, DCP_AXIS_NAME),
         mesh=mesh,
         input_partition_specs=(rank_local, replicated),
@@ -301,7 +325,7 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
         )
     )
     merge = pallas.jax_op(
-        "pallas::dcp_exchange_merge",
+        _EXCHANGE_MERGE_OP,
         sharded_exchange_merge(mesh, dcp_rank, DCP_AXIS_NAME),
         mesh=mesh,
         input_partition_specs=(*(rank_local,) * 4, replicated),

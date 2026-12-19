@@ -200,3 +200,56 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_remote_dma_ops_are_rank_dependent(monkeypatch):
+    """The remote-DMA ops bake the rank's DCP index into their program under a
+    name every rank shares: building them marks them rank-dependent, so no rank
+    replays a peer's compiled artifact of a graph that calls them."""
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    names = []
+
+    def jax_op(name, fn, **kwargs):
+        names.append(name)
+        return SimpleNamespace(register_fake=lambda fake: None)
+
+    monkeypatch.setattr(graph_fingerprint, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
+    monkeypatch.setattr(cp_attention, "get_or_create_dcp_mesh", lambda: object())
+    monkeypatch.setattr(cp_attention.pallas, "jax_op", jax_op)
+    monkeypatch.setattr(cp_attention, "sharded_gather_heads", lambda *a: None)
+    monkeypatch.setattr(cp_attention, "sharded_exchange_merge", lambda *a: None)
+    cp_attention.build_dcp_remote_dma_ops.cache_clear()
+    try:
+        cp_attention.build_dcp_remote_dma_ops(3, 8)
+    finally:
+        cp_attention.build_dcp_remote_dma_ops.cache_clear()
+
+    assert names == ["pallas::dcp_gather_heads", "pallas::dcp_exchange_merge"]
+    assert all(graph_fingerprint._schema_is_rank_dependent(n) for n in names)
+
+
+def test_rpa_dcp_ops_are_rank_dependent(monkeypatch):
+    """The DCP RPA passes hold the rank as a constant under per-process
+    instance names: building them marks them rank-dependent too."""
+    from vllm_torchtpu.compilation import graph_fingerprint
+
+    monkeypatch.setattr(graph_fingerprint, "_RANK_DEPENDENT_SCHEMA_PREFIXES", set())
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", lambda name, fn: name)
+    names = cp_attention.build_dcp_kernels(
+        sliding_window=None,
+        sm_scale=0.0625,
+        logits_soft_cap=None,
+        q_scale=None,
+        k_scale=None,
+        v_scale=None,
+        cp_group_size=2,
+        cp_rank=1,
+    )
+
+    assert [n.rsplit("_", 1)[0] for n in names] == [
+        "pallas::rpa_dcp_cache",
+        "pallas::rpa_dcp_new",
+    ]
+    assert all(graph_fingerprint._schema_is_rank_dependent(n) for n in names)
