@@ -186,6 +186,8 @@ def _run_gdn_pallas_case(
     gpr: bool = False,
     conv_dtype: Any = F32,
     vec_rec: bool = False,
+    KH: int = 2,
+    VH: int = 4,
     interpret: bool = True,
 ) -> None:
     tiles = dataclasses.replace(
@@ -195,8 +197,8 @@ def _run_gdn_pallas_case(
         L=2 if gpr else 1,
         att_every=2 if gpr else 1,
         H=512,
-        KH=2,
-        VH=4,
+        KH=KH,
+        VH=VH,
         KD=128,
         VD=128,
         NH=2,
@@ -530,7 +532,7 @@ def _run_gdn_pallas_case(
         )
     np.testing.assert_allclose(
         mix_out[:B].astype(F32),
-        ref_out.astype(F32),
+        ref_out[:, : gp.Z].astype(F32),
         rtol=bf16_2ulp,
         atol=1e-2,
     )
@@ -1078,16 +1080,18 @@ def test_gdn_rec_in_recb_multilayer_no_deadlock():
 
 
 @pytest.mark.parametrize(
-    ("T", "B", "chunked", "head_major", "gdn_bufs"),
+    ("T", "B", "chunked", "head_major", "gdn_bufs", "KH", "VH"),
     [
-        (1, 8, False, False, 1),
-        (1, 16, True, False, 2),
-        (1, 16, True, True, 2),
-        (4, 8, False, False, 1),
-        (4, 8, True, False, 2),
-        (4, 16, True, False, 2),
-        (4, 16, True, True, 2),
-        (4, 20, True, False, 3),
+        (1, 8, False, False, 1, 2, 4),
+        (1, 16, True, False, 2, 2, 4),
+        (1, 16, True, True, 2, 2, 4),
+        (4, 8, False, False, 1, 2, 4),
+        (4, 8, True, False, 2, 2, 4),
+        (4, 16, True, False, 2, 2, 4),
+        (4, 16, True, True, 2, 2, 4),
+        (2, 16, True, True, 2, 2, 4),
+        (4, 8, True, True, 2, 1, 2),
+        (4, 20, True, False, 3, 2, 4),
     ],
     ids=[
         "vec_rec_t1_whole",
@@ -1097,11 +1101,13 @@ def test_gdn_rec_in_recb_multilayer_no_deadlock():
         "vec_rec_t4_chunked_ns2",
         "vec_rec_t4_chunked",
         "vec_rec_t4_chunked_head_major",
+        "vec_rec_t2_chunked_head_major_vh_gt_t",
+        "vec_rec_t4_chunked_head_major_t_gt_vh",
         "vec_rec_t4_chunked_tail",
     ],
 )
 def test_gdn_vec_rec_matches_reference(
-    T: int, B: int, chunked: bool, head_major: bool, gdn_bufs: int
+    T: int, B: int, chunked: bool, head_major: bool, gdn_bufs: int, KH: int, VH: int
 ):
     """Verify `GDNTunables.vec_rec=True` matches `gdn_reference` across paths."""
     _run_gdn_pallas_case(
@@ -1111,25 +1117,40 @@ def test_gdn_vec_rec_matches_reference(
         head_major=head_major,
         gdn_bufs=gdn_bufs,
         vec_rec=True,
+        KH=KH,
+        VH=VH,
         interpret=True,
     )
 
 
 @pytest.mark.tpu_test
 @pytest.mark.parametrize(
-    ("T", "B", "chunked", "head_major", "gdn_bufs", "gpr", "conv_dtype", "vec_rec"),
+    (
+        "T",
+        "B",
+        "chunked",
+        "head_major",
+        "gdn_bufs",
+        "gpr",
+        "conv_dtype",
+        "vec_rec",
+        "KH",
+        "VH",
+    ),
     [
-        (1, 4, False, False, 1, False, F32, False),
-        (4, 4, False, False, 1, False, F32, False),
-        (1, 16, True, False, 2, False, F32, False),
-        (4, 8, True, True, 2, False, F32, False),
-        (4, 16, True, False, 2, False, F32, False),
-        (4, 16, True, False, 2, True, BF16, False),
-        (4, 16, True, False, 2, True, F32, False),
-        (1, 8, False, False, 1, False, F32, True),
-        (4, 8, False, False, 1, False, F32, True),
-        (4, 16, True, False, 2, False, F32, True),
-        (4, 16, True, True, 2, False, F32, True),
+        (1, 4, False, False, 1, False, F32, False, 2, 4),
+        (4, 4, False, False, 1, False, F32, False, 2, 4),
+        (1, 16, True, False, 2, False, F32, False, 2, 4),
+        (4, 8, True, True, 2, False, F32, False, 2, 4),
+        (4, 16, True, False, 2, False, F32, False, 2, 4),
+        (4, 16, True, False, 2, True, BF16, False, 2, 4),
+        (4, 16, True, False, 2, True, F32, False, 2, 4),
+        (1, 8, False, False, 1, False, F32, True, 2, 4),
+        (4, 8, False, False, 1, False, F32, True, 2, 4),
+        (4, 16, True, False, 2, False, F32, True, 2, 4),
+        (4, 16, True, True, 2, False, F32, True, 2, 4),
+        (2, 16, True, True, 2, False, F32, True, 2, 4),
+        (4, 8, True, True, 2, False, F32, True, 1, 2),
     ],
     ids=[
         "tpu_decode_t1_rec",
@@ -1143,6 +1164,8 @@ def test_gdn_vec_rec_matches_reference(
         "tpu_vec_rec_t4_whole",
         "tpu_vec_rec_t4_chunked",
         "tpu_vec_rec_t4_chunked_head_major",
+        "tpu_vec_rec_t2_chunked_head_major_vh_gt_t",
+        "tpu_vec_rec_t4_chunked_head_major_t_gt_vh",
     ],
 )
 def test_gdn_pallas_core_on_tpu(
@@ -1154,6 +1177,8 @@ def test_gdn_pallas_core_on_tpu(
     gpr: bool,
     conv_dtype: Any,
     vec_rec: bool,
+    KH: int,
+    VH: int,
 ):
     """Run GDN Pallas conv and recurrence paths on TPU (`interpret=False`)."""
     try:
@@ -1172,5 +1197,7 @@ def test_gdn_pallas_core_on_tpu(
             gpr=gpr,
             conv_dtype=conv_dtype,
             vec_rec=vec_rec,
+            KH=KH,
+            VH=VH,
             interpret=False,
         )

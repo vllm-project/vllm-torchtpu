@@ -35,7 +35,11 @@ from tests.megakernel.core.megakernel_fakes import (
 )
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec, Tiles
 from vllm_torchtpu.megakernel.core.modules.gdn import recurrence as gdn_rec
-from vllm_torchtpu.megakernel.core.modules.gdn.conv import conv_step, gdn_in
+from vllm_torchtpu.megakernel.core.modules.gdn.conv import (
+    conv_out_src,
+    conv_step,
+    gdn_in,
+)
 from vllm_torchtpu.megakernel.core.modules.gdn.params import GDNTunables, derive_params
 from vllm_torchtpu.megakernel.core.modules.gdn.states import (
     gdn_init_logical_states,
@@ -197,6 +201,11 @@ def _run_whole_state_verify(
             scr["recb"], rec_out_ref.at[o], scr["st_sem"].at[3]
         )
         rec_out_cp.start()
+        pltpu.make_async_copy(
+            conv_out_src(ctx, gp),
+            conv_out_ref.at[o],
+            scr["st_sem"].at[2],
+        ).wait()
         rec_out_cp.wait()
         mix_out_ref[...] = scr["mix"][...]
 
