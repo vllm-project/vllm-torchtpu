@@ -149,17 +149,20 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups, cost=False)
     it = iter(refs)
     a_ref = next(it)  # router: bf16 rows [T, H]; else f32 router logits [T, E]
     g_ref = next(it) if router else None
-    b_ref, pad_ref, mv_hbm = next(it), next(it), next(it)
+    b_ref, pad_ref, mv_vmem = next(it), next(it), next(it)
     st_ref = next(it) if groups else None
     # Outputs: the fold plan (group sizes, revert rows, weights, valid count)
     # with ``groups``, else the [T, K] weights and slots.
     plan_refs = tuple(next(it) for _ in range(4)) if groups else ()
     w_ref, ids_ref = (None, None) if groups else (next(it), next(it))
-    ld_ref, mv_ref, mv_sem = next(it), next(it), next(it)
-    # The moves table reaches SMEM while the router runs (an SMEM operand is
-    # copied in before the body starts).
-    mv_copy = pltpu.make_async_copy(mv_hbm, mv_ref, mv_sem)
-    mv_copy.start()
+    ld_ref, mv_ref = next(it), next(it)
+    # The moves table reaches SMEM one entry at a time, a lane rotate and a
+    # push to the scalar core each (unrolled, so the cost grows with the
+    # table; it runs beside the router's matmul): a DMA of it into SMEM, even
+    # started first, held the call ~0.8 us longer on tpu7x at EP8.
+    mv = mv_vmem[...]
+    for i in range(mv_ref.shape[0]):
+        mv_ref[i] = mv[0, i]
 
     t = a_ref.shape[0]
     n = b_ref.shape[1]
@@ -224,7 +227,6 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups, cost=False)
         for r in range(r0, min(ep, r0 + per)):
             place = jnp.where(lane // local == r, float(1 << bits * (r - r0)), place)
         fields.append(jnp.sum(weight * place).astype(jnp.int32))
-    mv_copy.wait()
     # Each move's expert weight, `wbits` bits per move.
     wbits = wmax.bit_length()
     wper = 24 // wbits
@@ -412,9 +414,9 @@ def route_select(
     args += [
         bias.astype(jnp.float32).reshape(1, n),
         padding.astype(jnp.int32).reshape(1, t),
-        moves.astype(jnp.int32),
+        moves.astype(jnp.int32).reshape(1, -1),
     ]
-    in_specs += [vmem, vmem, pl.BlockSpec(memory_space=pl.ANY)]
+    in_specs += [vmem, vmem, vmem]
     if fold:
         assert experts_start is not None
         args.append(jnp.reshape(experts_start, (1,)).astype(jnp.int32))
@@ -434,7 +436,6 @@ def route_select(
     scratch = [
         pltpu.SMEM((ep,), jnp.int32),
         pltpu.SMEM(moves.shape, jnp.int32),
-        pltpu.SemaphoreType.DMA(()),
     ]
     out = pl.pallas_call(
         functools.partial(
