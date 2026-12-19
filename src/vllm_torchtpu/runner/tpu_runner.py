@@ -11504,6 +11504,7 @@ class TPUModelRunner(GPUModelRunner):
     def _shard_candidates_this_step(self) -> bool:
         return (
             self._shard_head_owner is not None
+            and sampling_drafter(self.drafter) is None
             and vocab_shard_verify.step_eligible(
                 self.input_batch, self.requests, self._shard_topk
             )

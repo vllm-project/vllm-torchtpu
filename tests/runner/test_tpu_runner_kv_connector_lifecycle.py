@@ -88,6 +88,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
             mamba_boundary_plans=None,
             pooler_output_list=[],
             top_tokens=False,
+            candidate_chunks=[],
             distributed_sampling_modes=[],
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],

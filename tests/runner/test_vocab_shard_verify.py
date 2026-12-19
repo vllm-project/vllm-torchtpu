@@ -468,12 +468,21 @@ def test_shard_candidates_this_step_excludes_processors():
     runner = object.__new__(tpu_runner.TPUModelRunner)
     runner._shard_head_owner = object()
     runner._shard_topk = WIDTH
+    runner.drafter = None
     runner.input_batch = input_batch
     runner.requests = requests
     runner._min_tokens = SimpleNamespace(any_in=lambda ids: False)
     runner._repetition_penalty = SimpleNamespace(active=lambda batch: False)
     runner._thinking_budget = None
     assert runner._shard_candidates_this_step()
+
+    dspark = object.__new__(tpu_runner.DSparkProposer)
+    dspark.probabilistic = False
+    runner.drafter = dspark
+    assert runner._shard_candidates_this_step()
+    dspark.probabilistic = True
+    assert not runner._shard_candidates_this_step()
+    runner.drafter = None
 
     runner._min_tokens = SimpleNamespace(any_in=lambda ids: True)
     assert not runner._shard_candidates_this_step()
