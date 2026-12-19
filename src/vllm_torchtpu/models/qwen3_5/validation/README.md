@@ -212,7 +212,8 @@ decode leg replaces the point's synthetic acceptance length with real
 rejection sampling. `arms` differ in `additional_config` and
 in the serve arguments `arm_serve_args_override` lists for each arm, applied
 over the legs': the changes that add the FP8 trade-off settings add them to
-`tradeoffs_on`, and the bf16 GDN SSM state (`--mamba-ssm-cache-dtype
+`tradeoffs_on` and set them off again in `tradeoffs_off`, since the point
+legs run them on, and the bf16 GDN SSM state (`--mamba-ssm-cache-dtype
 bfloat16`, which every point leg passes) is on in `tradeoffs_on` only.
 `references` are earlier gates at the same layout (GSM8K strict-match, 1,319
 samples, thinking on), with the tree each ran described in words.

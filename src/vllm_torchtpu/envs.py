@@ -92,7 +92,7 @@ if TYPE_CHECKING:
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
     TPU_KERNEL_RELOAD_MODULES: str = ""
-    TPU_GREEDY_TOP_TOKENS: bool = False
+    TPU_GREEDY_TOP_TOKENS: bool | None = None
     TPU_DP_VOCAB_PARALLEL: bool = False
     DP_SCHED_ENABLED: bool = False
     MLA_XPOSE_N_TILE_SIZE: int = 160
@@ -201,8 +201,8 @@ if TYPE_CHECKING:
     DEBUG_TPU_LOCAL_RANK_OFFSET: int = 0
     TORCH_TPU_BASE_PORT: int = 8070
     TORCH_TPU_MP_RENDEZVOUS_PORT: int | None = None
-    VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool = False
-    VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
+    VLLM_TPU_FAST_TOKEN_SUBSTITUTION: bool | None = None
+    VLLM_TPU_FUSED_DRAFT_LOOP: bool | None = None
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     VLLM_TPU_STATIC_POOLER: bool = True
@@ -830,17 +830,21 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_KERNEL_RELOAD_MODULES": lambda: os.getenv("TPU_KERNEL_RELOAD_MODULES", ""),
     # Greedy steps without logprobs or grammar take the vocabulary-parallel
     # argmax (runner/greedy_top_tokens.py) instead of gathering the logits.
-    # With TPU_SAMPLER_TOPK_CANDIDATES above 0 as well, a sampled step whose
+    # Unset (None), the tpu_draft_path section decides
+    # (spec_decode/draft_path_options.py); off by default.
+    # With greedy top tokens on (this key, or the section when unset) and
+    # TPU_SAMPLER_TOPK_CANDIDATES above 0, a sampled step whose
     # requests all have 1 <= top_k <= 32 and no logprobs, grammar, penalties,
     # min_p or bad words samples from each TP rank's exact top-32 logits
     # (the packed candidates) instead of the candidate blocks; the full gate
     # is TPUModelRunner._topk_candidates_this_step. That top_k bound does not
     # depend on the value of TPU_SAMPLER_TOPK_CANDIDATES.
-    "TPU_GREEDY_TOP_TOKENS": env_bool("TPU_GREEDY_TOP_TOKENS"),
+    "TPU_GREEDY_TOP_TOKENS": env_optional_bool("TPU_GREEDY_TOP_TOKENS"),
     # Shard the input embedding and lm_head over every DP x TP rank (the EP
     # group) instead of the TP group. Needs DP with EP (lockstep DP engines);
     # ignored with PP, context parallelism, speculative decoding, LoRA, pooling
-    # or multimodal models, or TPU_GREEDY_TOP_TOKENS. See
+    # or multimodal models, or greedy top tokens (TPU_GREEDY_TOP_TOKENS, or
+    # tpu_draft_path.greedy_top_tokens with the key unset). See
     # layers/adapter/dp_vocab_parallel.py.
     "TPU_DP_VOCAB_PARALLEL": env_bool("TPU_DP_VOCAB_PARALLEL"),
     # Enable TpuDpScheduler.
@@ -1319,15 +1323,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Enables the runner's steady-decode upload fast paths: direct device
     # slicing and cached index uploads in _apply_async_token_substitution,
     # and cached request-distribution uploads in _prepare_inputs.
-    "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_bool("VLLM_TPU_FAST_TOKEN_SUBSTITUTION"),
+    # Unset (None), the tpu_draft_path section decides; off by default.
+    "VLLM_TPU_FAST_TOKEN_SUBSTITUTION": env_optional_bool(
+        "VLLM_TPU_FAST_TOKEN_SUBSTITUTION"
+    ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
-    # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
+    # (spec_decode/mtp_fused_loop.py) instead of one program per step. Unset
+    # (None), the tpu_draft_path section decides; off by default.
     # TODO: support the two cases that still take the per-step loop:
     #   - GLM-5.2 / Gemma-4 MTP: IndexShare's per-chunk top-k restore, and a
     #     KV-sharing draft's fixed positions and seq_lens.
     #   - EP-DP lockstep: run_dp_dummy_draft only replays the per-step
     #     collective trace.
-    "VLLM_TPU_FUSED_DRAFT_LOOP": env_bool("VLLM_TPU_FUSED_DRAFT_LOOP"),
+    "VLLM_TPU_FUSED_DRAFT_LOOP": env_optional_bool("VLLM_TPU_FUSED_DRAFT_LOOP"),
     # Non-greedy sampling filters the vocab to this many 128-logit blocks,
     # ranked by block max, before running top-k (and any subsequent top-p).
     # 0 searches the full vocab. Used only when every active request has

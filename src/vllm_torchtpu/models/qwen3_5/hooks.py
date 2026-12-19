@@ -20,9 +20,9 @@ architectures in ``settings.ARCHITECTURES``, so vLLM calls it from
 Qwen3.5 checks and validates ``additional_config["qwen3_5"]``. Engines of
 other architectures get none of this.
 
-It sets no serving default, so every Qwen3.5 engine keeps main's values. A
-default measured for this model is added here by the change that measured
-it, and fills only a value the user left unset.
+A default measured for this model is added here by the change that
+measured it, and fills only a value the user left unset
+(:func:`apply_serving_defaults`); every other value keeps main's.
 
 - The fused q/k norm + rope (setting ``fused_qk_norm_rope``): when the
   setting is unset, on exactly the validation entries' legs
@@ -32,6 +32,13 @@ it, and fills only a value the user left unset.
   ``fused_gdn_norm_quant``): when the setting is unset, on exactly the
   validation entries' legs and off on every other engine and on any engine
   with LoRA.
+
+- The MTP draft path (``additional_config["tpu_draft_path"]``,
+  ``spec_decode/draft_path_options.py``): greedy top tokens, fast token
+  substitution and the fused MTP draft loop, for an MTP draft of the
+  Qwen3.5-397B-A17B checkpoint shape on TPU7x (:func:`mtp_draft_path`),
+  written into the keys of the section the user left unset. The condition
+  reads only the checkpoint shape and the chip, not the role or the layout.
 
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
@@ -49,6 +56,7 @@ from vllm.model_executor.models.config import Qwen3_5ForConditionalGenerationCon
 from vllm_torchtpu import tpu_info
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.qwen3_5 import settings
+from vllm_torchtpu.spec_decode import draft_path_options
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -62,6 +70,24 @@ _CALIBRATED_SHAPE = {"num_experts": 512, "hidden_size": 4096, "num_hidden_layers
 _CALIBRATED_CHIP = pltpu.ChipVersion.TPU_7X
 
 
+def _calibrated_chip_known() -> bool | None:
+    """Whether this host's TPU chip is the calibrated one (TPU7x), read from
+    the accelerator type without claiming the chips; None when the type is
+    unset or not recognized."""
+    try:
+        chip = tpu_info.parse_chip_version(tpu_info.get_tpu_type() or "")
+    except ValueError:
+        return None
+    return chip == _CALIBRATED_CHIP
+
+
+def _has_calibrated_shape(model_config) -> bool:
+    """Whether the checkpoint has the calibrated shape (Qwen3.5-397B-A17B's
+    text config), whatever the device."""
+    text = getattr(model_config, "hf_text_config", None)
+    return all(getattr(text, k, None) == v for k, v in _CALIBRATED_SHAPE.items())
+
+
 def _is_calibrated(model_config) -> bool:
     """Whether the defaults were measured for this checkpoint and device:
     the calibrated checkpoint shape on a TPU7x device. Any other shape, a
@@ -71,15 +97,7 @@ def _is_calibrated(model_config) -> bool:
     read without claiming the chips. An unset or unrecognized type is not
     TPU7x: ``parse_chip_version`` raises for it, where ``get_chip_version``
     would fall back to TPU7x."""
-    text = getattr(model_config, "hf_text_config", None)
-    for key, value in _CALIBRATED_SHAPE.items():
-        if getattr(text, key, None) != value:
-            return False
-    try:
-        chip = tpu_info.parse_chip_version(tpu_info.get_tpu_type() or "")
-    except ValueError:
-        return False
-    return chip == _CALIBRATED_CHIP
+    return _has_calibrated_shape(model_config) and bool(_calibrated_chip_known())
 
 
 # The (tensor, decode context) parallel sizes of the validation entries'
@@ -141,6 +159,29 @@ def _fused_kernel_on(
             setting,
         )
     return False
+
+
+def mtp_draft_path(vllm_config: VllmConfig) -> bool:
+    """Whether the engine takes Qwen3.5's draft-path defaults: a Qwen3.5
+    target with an MTP draft, of the checkpoint shape and on the device they
+    were validated on (:func:`_is_calibrated`)."""
+    spec = vllm_config.speculative_config
+    model_config = vllm_config.model_config
+    if (
+        spec is None
+        or spec.method != "mtp"
+        or not settings.is_qwen3_5(model_config)
+        or not _has_calibrated_shape(model_config)
+    ):
+        return False
+    on_chip = _calibrated_chip_known()
+    if on_chip is None:
+        logger.warning_once(
+            "Qwen3.5 MTP: this checkpoint's draft-path defaults were validated "
+            "on TPU7x, but this host's TPU chip is unknown (is "
+            "TPU_ACCELERATOR_TYPE set?), so they stay off."
+        )
+    return bool(on_chip)
 
 
 def fused_qk_norm_rope(vllm_config: VllmConfig, log: bool = True) -> bool:
@@ -282,6 +323,62 @@ def maybe_install_fused_gdn_norm_quant(model_config) -> bool | None:
     return None
 
 
+# The draft-path programs an MTP draft of the calibrated checkpoint runs by
+# default (spec_decode/draft_path_options.py).
+_MTP_DRAFT_PATH_DEFAULTS = {
+    "fast_token_substitution": True,
+    "fused_draft_loop": True,
+    "greedy_top_tokens": True,
+}
+
+
+def _refuse_conflicting_target_head_settings(vllm_config: VllmConfig) -> None:
+    """The setting ``quantize_target_lm_head`` and the section's key of that
+    name, when the user set both, must agree: the setting only fills the key,
+    so a disagreeing key would otherwise win without a word.
+
+    Raises:
+      ValueError: both are set and differ.
+    """
+    additional = vllm_config.additional_config
+    if not isinstance(additional, dict):
+        return
+    setting = additional.get(settings.SECTION)
+    section = additional.get(draft_path_options.SECTION)
+    key = "quantize_target_lm_head"
+    if (
+        isinstance(setting, dict)
+        and isinstance(section, dict)
+        and key in setting
+        and key in section
+        and setting[key] != section[key]
+    ):
+        raise ValueError(
+            f"additional_config[{settings.SECTION!r}][{key!r}] is "
+            f"{setting[key]!r} but additional_config"
+            f"[{draft_path_options.SECTION!r}][{key!r}] is {section[key]!r}; "
+            "set one of them, or the same value in both."
+        )
+
+
+def apply_serving_defaults(vllm_config: VllmConfig) -> None:
+    """Write the Qwen3.5 serving defaults into the keys the user left unset
+    in ``tpu_draft_path``: the draft-path programs where
+    :func:`mtp_draft_path` holds, and the setting
+    ``quantize_target_lm_head`` as the runner's field of that name. Runs when
+    the engine's config is built, before it is hashed and sent to the
+    workers, so every process reads the same section.
+
+    Raises:
+      ValueError: the setting and the section's key disagree.
+    """
+    _refuse_conflicting_target_head_settings(vllm_config)
+    if mtp_draft_path(vllm_config):
+        draft_path_options.fill_unset(vllm_config, _MTP_DRAFT_PATH_DEFAULTS)
+    if settings.get(vllm_config).quantize_target_lm_head:
+        draft_path_options.fill_unset(vllm_config, {"quantize_target_lm_head": True})
+
+
 class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):
     """vLLM's Qwen3.5 checks and the Qwen3.5 settings."""
 
@@ -294,3 +391,4 @@ class TPUQwen35MoeConfig(Qwen3_5ForConditionalGenerationConfig):
         _refuse_fused_gdn_norm_quant_with_lora(
             vllm_config, qwen3_5_settings.fused_gdn_norm_quant
         )
+        apply_serving_defaults(vllm_config)

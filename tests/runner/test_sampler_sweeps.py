@@ -89,6 +89,7 @@ def _runner(seen, speculative=False):
         ),
         _mtp_prefill_only=False,
         _greedy_head_owner=None,
+        _draft_path_greedy_top_tokens=False,
         _thinking_budget=ThinkingBudgetTracker(
             _reasoning_config(), max_num_reqs=PADDINGS[-1], device=torch.device("cpu")
         ),

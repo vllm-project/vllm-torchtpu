@@ -65,7 +65,6 @@ def _mesh(ep=EP, platform="tpu", device_kind="TPU7x"):
 @pytest.fixture
 def groups(monkeypatch):
     # An engine without a drafter: the row threshold follows the model alone.
-    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
 
     def set_layout(dp, tp):
         monkeypatch.setattr(

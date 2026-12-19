@@ -36,6 +36,7 @@ from vllm.model_executor.model_loader import get_model_loader
 from vllm.v1.kv_cache_interface import FullAttentionSpec
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.layers.adapter import (
@@ -62,6 +63,8 @@ from vllm_torchtpu.spec_decode.utils import (
     _force_draft_tp1,
     disable_ep_weight_filter_for_replicated_draft,
     dp_lockstep_num_reqs,
+    fused_draft_loop_enabled,
+    greedy_top_tokens_enabled,
     iter_mtp_shared_heads,
     maybe_share_embeddings,
     maybe_share_lm_head,
@@ -378,6 +381,73 @@ class Eagle3Proposer:
             and int(num_tokens) >= sequence_parallel.min_rows()
         )
 
+    def draft_form_varies_with_rows(self) -> bool:
+        """Whether the draft's forward slices some token buckets over TP and
+        keeps others replicated (sequence-parallel MoE under a row threshold),
+        so its compiled program needs one trace per side of `min_rows`
+        (`shape_variants.warmup()` with retraces)."""
+        return self._draft_sequence_parallel and sequence_parallel.min_rows() > 0
+
+    def draft_needs_per_bucket_traces(self) -> bool:
+        """Whether the draft's compiled forward branches on its token count,
+        so its first trace takes one trace per side in shape_variants.warmup():
+        its sequence-parallel MoE slices some buckets and keeps others
+        replicated (draft_form_varies_with_rows), or its step-0 post-attention
+        gather runs on 4 or 8 rows at the small buckets
+        (qwen3_next_patch._step0_effective_gather_indices)."""
+        if self.draft_form_varies_with_rows():
+            return True
+        from vllm_torchtpu.models.vllm.qwen3_next_patch import (
+            is_step0_post_attn_gather_installed,
+        )
+
+        return (
+            is_step0_post_attn_gather_installed(self.draft_model)
+            and self._padded_loop_bucket(self.runner.max_num_reqs) > 4
+        )
+
+    def _loop_rows_sliced(self) -> bool:
+        """The one row form of the loop programs at every loop bucket: sliced
+        when even the smallest loop bucket reaches `min_rows`, else replicated,
+        which is correct at any row count."""
+        return self._draft_sequence_parallel and self._draft_rows_sliced(
+            self._padded_loop_bucket(1)
+        )
+
+    def _loop_program_rows_sliced(self, program: Any, num_tokens: int) -> bool:
+        """The row form a loop program runs `num_tokens` rows in.
+
+        A compiled loop program has its one trace's form (`_loop_rows_sliced`).
+        One that runs uncompiled (`do_not_compile`, as under `enforce_eager`)
+        is not traced, so the model's row gating slices by the row count
+        itself, as a draft forward does (`_draft_rows_sliced`).
+        """
+        if getattr(program, "do_not_compile", False):
+            return self._draft_rows_sliced(num_tokens)
+        return self._loop_rows_sliced()
+
+    def _trace_loop_program(
+        self, program: Callable[..., Any], *args: Any, **kwargs: Any
+    ) -> None:
+        """Trace a loop program once, outside the warm-up's per-side traces,
+        so no loop bucket waits for a retrace that never comes."""
+        if (
+            self._draft_sequence_parallel
+            and not getattr(program, "do_not_compile", False)
+            and not self._loop_rows_sliced()
+            and self._draft_rows_sliced(self._max_loop_bucket())
+        ):
+            logger.warning_once(
+                "MTP draft loop programs run with replicated rows at every loop "
+                "bucket, including those at or above the sequence-parallel row "
+                "threshold (%d): they are traced once for all loop buckets "
+                "(largest %d), and replicated rows are correct at any count.",
+                sequence_parallel.min_rows(),
+                self._max_loop_bucket(),
+            )
+        with shape_variants.outside_warmup():
+            program(*args, **kwargs)
+
     def _get_loop_token_padding_state(self) -> token_padding.TokenPaddingState | None:
         runner_state = getattr(self.runner, "_token_padding_state", None)
         if runner_state is None:
@@ -494,26 +564,30 @@ class Eagle3Proposer:
             )
 
     def _init_draft_greedy_head(self) -> None:
-        """Resolve the draft's greedy head for TPU_GREEDY_TOP_TOKENS.
+        """Resolve the draft's greedy head (greedy_top_tokens_enabled).
 
         The draft's tokens then come from the vocab-parallel argmax
         (`LogitsProcessor.get_top_tokens`, patched by greedy_top_tokens), as
-        the target's do. The draft's head runs at the precision it holds. A
-        draft with a draft->target id map, or one the argmax cannot serve,
-        keeps compute_logits + argmax.
+        the target's do. The draft's head runs at the precision it holds
+        (the checkpoint's BF16 for a head bound from the target, which the
+        runner quantizes for the target only, after this). A draft with a
+        draft->target id map, or one the argmax cannot serve, keeps
+        compute_logits + argmax.
         """
         self._draft_greedy_head_owner = None
         draft_model = self.draft_model
         if (
             draft_model is None
-            or not envs.TPU_GREEDY_TOP_TOKENS
+            or not greedy_top_tokens_enabled(self.vllm_config)
             or getattr(draft_model, "draft_id_to_target_id", None) is not None
         ):
             return
         try:
-            owner = greedy_top_tokens.resolve_head_owner(
-                draft_model, self.runner._dp_lockstep_enabled()
-            )
+            # Resolved as off EP-DP lockstep even under it: the draft's argmax
+            # runs in _draft_propose_token on busy engines and in an idle
+            # engine's run_dp_dummy_draft alike, so every rank emits the same
+            # collectives in the same order, whatever the sampling params.
+            owner = greedy_top_tokens.resolve_head_owner(draft_model, False)
         except NotImplementedError as e:
             logger.warning_once(
                 "Draft greedy head not available (%s); the draft keeps "
@@ -521,9 +595,24 @@ class Eagle3Proposer:
                 str(e),
             )
             return
+        if self._dp_lockstep_sharded() and not self._draft_replicated:
+            # EP-DP lockstep, TP-sharded draft: every rank runs every draft
+            # pass at the same loop bucket, so the BF16 head is split over the
+            # whole DP x TP group. The draft then holds the split head in
+            # place of the one it sliced, so that one lives only as long as
+            # the target holds it.
+            base_head = cast(torch.nn.Module, owner.lm_head)
+            owner = greedy_top_tokens.vocab_parallel_draft_owner(owner)
+            if owner.lm_head is not base_head:
+                greedy_top_tokens.rebind_submodule(
+                    draft_model, base_head, cast(torch.nn.Module, owner.lm_head)
+                )
         self._draft_greedy_head_owner = owner
         logger.info(
-            "TPU_GREEDY_TOP_TOKENS enabled for draft proposer (%s, quant=%s).",
+            "Greedy draft head on (%s): %s, quant=%s.",
+            "TPU_GREEDY_TOP_TOKENS"
+            if envs.TPU_GREEDY_TOP_TOKENS is not None
+            else "tpu_draft_path.greedy_top_tokens",
             type(owner).__name__,
             getattr(owner.lm_head, "_quant_desc", "bf16"),
         )
@@ -794,9 +883,11 @@ class Eagle3Proposer:
     def _build_mtp_fused_loop(self) -> None:
         """Compile an MTP draft's loop steps 1..K-1 as one program, so the
         host dispatches once per propose for them instead of twice per step.
-        Opt-in with `VLLM_TPU_FUSED_DRAFT_LOOP=1`; off, the per-step loop runs.
-        Not under EP-DP lockstep, where propose always runs the per-step loop,
-        so neither the program nor its warm-up would ever be used.
+        On where VLLM_TPU_FUSED_DRAFT_LOOP turns it on or, with the key
+        unset, where a model-provided draft-path rule holds
+        (fused_draft_loop_enabled); off, the per-step loop runs. Not under
+        EP-DP lockstep, where propose always runs the per-step loop, so
+        neither the program nor its warm-up would ever be used.
 
         Only for the plain case: IndexShare restores top-k rows between steps
         on the host, a draft->target id map would need its gather in the
@@ -811,8 +902,11 @@ class Eagle3Proposer:
         draft_model = self.draft_model
         if (
             draft_model is None
-            or not envs.VLLM_TPU_FUSED_DRAFT_LOOP
-            or self.runner._dp_lockstep_enabled()
+            or not fused_draft_loop_enabled(
+                self.vllm_config,
+                draft_kv_shared=self._draft_kv_shared,
+                dp_lockstep=self.runner._dp_lockstep_enabled(),
+            )
             or self.speculative_config.method != "mtp"
             or self._share_mtp_indices
             or not self.advance_draft_positions
@@ -916,9 +1010,9 @@ class Eagle3Proposer:
         max_p = self._mtp_fused_loop_max_p
         if max_p > 0 and hidden_states.shape[0] < max_p:
             hidden_states = _maybe_pad_dim0(hidden_states, max_p)
-        # Every loop step runs at this one row count, so one decision covers
-        # the program; it must match the draft forward's own row gating.
-        rows_sliced = self._draft_rows_sliced(num_tokens)
+        # A compiled loop program has one row form for every loop bucket;
+        # record it for the MoE dispatch / combine and the padding mask.
+        rows_sliced = self._loop_program_rows_sliced(self._mtp_fused_loop, num_tokens)
         sequence_parallel.set_active(rows_sliced)
         loop_padding_state = self._get_loop_token_padding_state()
         if loop_padding_state is not None:
@@ -950,7 +1044,9 @@ class Eagle3Proposer:
                 # again compiled. The repeat rewrites the same KV entries;
                 # seq_lens is put back first because the program advanced it.
                 seq_lens_step1 = seq_lens.clone()
-                self._mtp_fused_loop(None, positions, hidden_states, seq_lens)
+                self._trace_loop_program(
+                    self._mtp_fused_loop, None, positions, hidden_states, seq_lens
+                )
                 seq_lens.copy_(seq_lens_step1)
                 self._mtp_fused_loop_warm = True
             return self._mtp_fused_loop(None, positions, hidden_states, seq_lens)
@@ -1733,7 +1829,6 @@ class Eagle3Proposer:
                 )
                 return (
                     draft_input_ids,
-                    gather_indices,
                     num_rejected_out,
                     step0_gather_indices,
                     pos_step1,
@@ -2412,7 +2507,6 @@ class Eagle3Proposer:
             if prep_step1 and step0_pad_len > 0:
                 (
                     draft_input_ids,
-                    gather_indices,
                     num_rejected_out,
                     self._last_step0_gather_indices,
                     pos_step1,
@@ -2428,6 +2522,7 @@ class Eagle3Proposer:
                     chunk.position_ids,
                     chunk.attn_ctx.seq_lens,
                 )
+                gather_indices = self._last_step0_gather_indices
                 self._last_prep_step1 = (pos_step1, seq_lens_step1)
             elif prep_step1:
                 (
@@ -3040,13 +3135,19 @@ class Eagle3Proposer:
         """Run draft step `step_idx`'s program under `attn_metadata`; returns
         `(last_hidden, hidden)`."""
         num_tokens = input_ids.shape[0]
+        model = self._draft_model_for_step(step_idx)
         # Record this step's row form before the compiled forward: the draft
         # runs under sequence-parallel MoE like the target (main #1562), so
         # its rows are sliced at or above min_rows and replicated below it or
-        # under the step-0 post-attention gather. The MoE dispatch / combine
-        # read this; a mismatch with the model's own chunking all-reduces
-        # sliced rows (silently wrong output).
-        rows_sliced = self._draft_rows_sliced(num_tokens, step0_gather_indices)
+        # under the step-0 post-attention gather; a compiled loop-step program
+        # keeps its one form (_loop_program_rows_sliced). The MoE dispatch /
+        # combine read this; a mismatch with the model's own chunking
+        # all-reduces sliced rows (silently wrong output).
+        rows_sliced = (
+            self._loop_program_rows_sliced(model, num_tokens)
+            if model is self._mtp_loop_model
+            else self._draft_rows_sliced(num_tokens, step0_gather_indices)
+        )
         sequence_parallel.set_active(rows_sliced)
         num_valid_tokens = self._draft_valid_tokens(chunk, step_idx, num_tokens)
 
@@ -3058,7 +3159,6 @@ class Eagle3Proposer:
         if self.speculative_config.method == "mtp":
             kwargs["spec_step_idx"] = step_idx
 
-        model = self._draft_model_for_step(step_idx)
         if model is self._mtp_loop_model:
             loop_padding_state = self._get_loop_token_padding_state()
             if loop_padding_state is not None:
@@ -3125,7 +3225,7 @@ class Eagle3Proposer:
                 # reject, so run the step once more now that it's compiled.
                 # The repeat writes the same KV entries again, and a loop step
                 # only reads the top-k table.
-                model(**kwargs)
+                self._trace_loop_program(model, **kwargs)
                 self._mtp_loop_model_warm = True
             out = model(**kwargs)
 
@@ -3464,7 +3564,7 @@ class Eagle3Proposer:
             set_model_tag("eagle_head"),
             runner._precompile_timed("drafter compute_logits"),
         ):
-            for n in all_sizes:
+            for n in sorted(all_sizes):
                 dummy_hidden = torch.zeros(
                     (n, hidden_size),
                     dtype=runner._hidden_states_dtype,

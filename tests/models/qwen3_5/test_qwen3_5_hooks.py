@@ -115,6 +115,7 @@ def _vllm_config(
             )
         ),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, scheduler_cls=None),
+        speculative_config=None,
         parallel_config=SimpleNamespace(
             tensor_parallel_size=tp,
             data_parallel_size=dp,

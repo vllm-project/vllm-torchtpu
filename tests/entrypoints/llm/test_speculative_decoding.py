@@ -962,6 +962,127 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
+# The draft-path programs Qwen3.5-397B-A17B's MTP draft runs by default on
+# TPU7x (spec_decode/draft_path_options.py). The keys force them on any model,
+# so the smaller Qwen3.5 checkpoints exercise the same code.
+_DRAFT_PATH_KEYS = (
+    "TPU_GREEDY_TOP_TOKENS",
+    "VLLM_TPU_FAST_TOKEN_SUBSTITUTION",
+    "VLLM_TPU_FUSED_DRAFT_LOOP",
+)
+
+
+def _draft_path_state(self) -> tuple[bool, bool, bool]:
+    """This worker's armed draft-path programs: (fused draft loop, greedy draft
+    head, fast token substitution)."""
+    runner = self.model_runner
+    drafter = runner.drafter
+    return (
+        drafter._mtp_fused_loop is not None,
+        drafter._draft_greedy_head_owner is not None,
+        bool(runner._fast_token_substitution),
+    )
+
+
+def _draft_path_arms(
+    monkeypatch, model_name, speculative_config, kwargs, prompts, sp, check_arm
+):
+    """The texts with the draft-path programs off (keys 0) and on (keys 1).
+    `check_arm(engine, on)` runs in each arm after generation and asserts
+    which programs that arm ran, so a program that fell back to the per-step
+    path, or to compute_logits + argmax, fails the test instead of matching
+    the off arm."""
+    texts = {}
+    for value in ("0", "1"):
+        with monkeypatch.context() as mp:
+            # collective_rpc ships a Python function to the TPU workers.
+            mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+            for key in _DRAFT_PATH_KEYS:
+                mp.setenv(key, value)
+            with _engine(model_name, speculative_config, kwargs) as engine:
+                texts[value] = engine.generate(prompts, sp)
+                check_arm(engine, value == "1")
+    return texts["0"], texts["1"]
+
+
+def _check_in_process_arm(engine, on: bool) -> None:
+    """Every worker armed all three programs in the on arm, and none of them
+    in the off arm."""
+    states = engine.collective_rpc(_draft_path_state)
+    assert states and all(state == (on, on, on) for state in states), states
+
+
+def _check_served_dp_arm(engine, on: bool) -> None:
+    """The served engines have no collective_rpc, so the server log shows the
+    greedy draft head (its start-up line), that in the on arm the head is the
+    one split over the DP x TP group (a head kept per TP group would log the
+    first line too), and that the fused loop stays off under EP-DP lockstep.
+    Fast token substitution leaves no log line; the in-process test checks
+    it."""
+    log = _read_log(engine.log_path)
+    assert ("Greedy draft head on (TPU_GREEDY_TOP_TOKENS)" in log) is on
+    assert ("Vocab-parallel draft head: draft lm_head over DP" in log) is on
+    assert "keeping the per-TP-group draft head" not in log
+    assert "run as one compiled program" not in log
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_draft_path_programs_keep_greedy_tokens(
+    monkeypatch: pytest.MonkeyPatch, sampling_config: SamplingParams
+):
+    """Greedy top tokens, fast token substitution and the fused MTP draft loop
+    give Qwen3.5 MTP's greedy tokens exactly as the programs off do, with K=2
+    so the fused loop runs a loop step."""
+    prompts = get_mtp_test_prompts()
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": _get_tensor_parallel_size(),
+        "async_scheduling": True,
+        **QWEN35_KWARGS,
+    }
+    off, on = _draft_path_arms(
+        monkeypatch,
+        QWEN35_MTP_MODEL,
+        _qwen35_mtp_speculative_config(num_speculative_tokens=2),
+        kwargs,
+        prompts,
+        sampling_config,
+        _check_in_process_arm,
+    )
+    _assert_no_spec_divergence(prompts, off, on)
+
+
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_dp_draft_path_programs_keep_greedy_tokens(
+    monkeypatch: pytest.MonkeyPatch, sampling_config: SamplingParams
+):
+    """The same under EP-DP lockstep with a TP2 draft, where the draft's greedy
+    head splits over the DP x TP group and the draft loop stays per step."""
+    _require_chips_for_dp(tp_size=2)
+    prompts = get_mtp_test_prompts()
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "async_scheduling": True,
+        **_qwen35_dp_kwargs(),
+        "tensor_parallel_size": 2,
+    }
+    off, on = _draft_path_arms(
+        monkeypatch,
+        QWEN35_MTP_DP_MODEL,
+        _qwen35_mtp_speculative_config(num_speculative_tokens=2),
+        kwargs,
+        prompts,
+        sampling_config,
+        _check_served_dp_arm,
+    )
+    _assert_no_spec_divergence(prompts, off, on)
+
+
 def _test_performance_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,

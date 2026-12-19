@@ -537,3 +537,17 @@ def test_decode_legs_run_their_state_size_under_hnd(point, ssm_dtype, expected):
         kv_cache_layout="LBHNC",
     )
     assert block == expected
+
+
+@pytest.mark.parametrize("path", GATES, ids=lambda p: p.stem)
+def test_gate_arms_switch_the_fp8_target_lm_head(path):
+    """The point legs quantize the target LM head, and an arm's
+    additional_config merges over them, so the off arm sets it off again."""
+    arms = _load(path)["arms"]
+
+    def quantized(arm):
+        section = arms[arm]["additional_config"].get(settings.SECTION, {})
+        return section.get("quantize_target_lm_head")
+
+    assert quantized("tradeoffs_on") is True
+    assert quantized("tradeoffs_off") is False

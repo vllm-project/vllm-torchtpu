@@ -43,6 +43,7 @@ from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.sampling_params import StructuredOutputsParams
 
 import vllm_torchtpu
+from tests.runner.greedy_top_tokens_test_utils import set_greedy_top_tokens
 from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampler
 from vllm_torchtpu.lora.torch_punica_tpu import PunicaWrapperTPU
 from vllm_torchtpu.runner import (
@@ -358,6 +359,33 @@ def test_target_head_stays_stock_under_ep_dp_with_a_tp_head():
     assert greedy_top_tokens.target_head_dp_mode(True, 8) == "stock"
 
 
+def test_draft_head_resolves_under_ep_dp_lockstep(monkeypatch):
+    """DP4 x TP2: the draft's argmax program is the same on busy and idle
+    engines, so the proposer resolves its head owner as off lockstep, where
+    the target's would refuse."""
+    from vllm_torchtpu.spec_decode import eagle3
+
+    owner = _Owner(_shards(torch.zeros(8, 2), 2)[0])
+    seen = []
+
+    def resolve(model, dp_lockstep):
+        seen.append(dp_lockstep)
+        return owner
+
+    set_greedy_top_tokens(monkeypatch)
+    monkeypatch.setattr(greedy_top_tokens, "resolve_head_owner", resolve)
+    proposer = SimpleNamespace(
+        draft_model=SimpleNamespace(draft_id_to_target_id=None),
+        vllm_config=SimpleNamespace(),
+        runner=SimpleNamespace(_dp_lockstep_enabled=lambda: True),
+        _dp_lockstep_sharded=lambda: False,
+        _draft_replicated=True,
+    )
+    eagle3.Eagle3Proposer._init_draft_greedy_head(proposer)
+    assert seen == [False]
+    assert proposer._draft_greedy_head_owner is owner
+
+
 def test_resolve_head_owner_finds_the_nested_language_model():
     owner = _Owner(_shards(torch.zeros(8, 2), 2)[0])
     model = torch.nn.Module()
@@ -589,6 +617,7 @@ def _runner(weight, speculative_config=None):
     runner.is_pooling_model = False
     runner.model = SimpleNamespace(compute_logits=lambda h: h @ weight.T)
     runner._greedy_head_owner = owner
+    runner._draft_path_greedy_top_tokens = False
     # Main's distributed sampling off, as by default.
     runner._distributed_sampling_owner = None
     runner.speculative_config = speculative_config
@@ -647,7 +676,7 @@ def test_runner_topk_candidates_step_choice(monkeypatch):
     # A head owner from main's tpu_vocab_parallel_sampling alone: main samples
     # those steps from the full logits, and so does this step.
     monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", False)
-    assert tpu_runner._packed_candidates_owner(runner._greedy_head_owner) is None
+    assert tpu_runner._packed_candidates_owner(runner._greedy_head_owner, False) is None
     assert not runner._topk_candidates_this_step()
     monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", True)
     assert runner._topk_candidates_this_step()
@@ -754,6 +783,7 @@ def test_packed_sampler_is_warmed_only_where_steps_can_take_it(monkeypatch):
         sample_from_packed_candidates=lambda *a: packed.append(a[0].shape),
         speculative_config=None,
         _greedy_head_owner=_Owner(_shards(torch.zeros(8, 2), 1)[0]),
+        _draft_path_greedy_top_tokens=False,
         _distributed_sampling_owner=None,
     )
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a: None)
@@ -771,6 +801,76 @@ def test_packed_sampler_is_warmed_only_where_steps_can_take_it(monkeypatch):
     runner._distributed_sampling_owner = None
     TPUModelRunner._precompile_sample_from_logits(runner)
     assert packed == [(4, 2 * greedy_top_tokens.LOCAL_TOPK_CANDIDATES)]
+
+
+def test_the_packed_candidates_follow_the_draft_path_section_without_the_env_key(
+    monkeypatch,
+):
+    """p08's decode leg: the Qwen3.5 default turns
+    tpu_draft_path.greedy_top_tokens on, TPU_SAMPLER_TOPK_CANDIDATES is 40 and
+    TPU_GREEDY_TOP_TOKENS is unset. The steps then take the packed candidates
+    and both candidate warmups run, as with the key at 1; a set key still
+    wins, and with the section off and the key unset nothing changes."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.spec_decode import draft_path_options
+
+    if "TPU_GREEDY_TOP_TOKENS" in vars(envs):
+        monkeypatch.delattr(envs, "TPU_GREEDY_TOP_TOKENS")
+    monkeypatch.delenv("TPU_GREEDY_TOP_TOKENS", raising=False)
+    assert envs.TPU_GREEDY_TOP_TOKENS is None
+    monkeypatch.setattr(envs, "TPU_SAMPLER_TOPK_CANDIDATES", 40)
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *_a: None)
+    section_on = SimpleNamespace(
+        additional_config={"tpu_draft_path": {"greedy_top_tokens": True}}
+    )
+
+    sampled = SamplingParams(temperature=0.6, top_k=20)
+    runner = _runner(torch.zeros(8, 2))
+    runner.input_batch, runner.requests = _batch(sampled)
+    runner._draft_path_greedy_top_tokens = draft_path_options.get(
+        section_on
+    ).greedy_top_tokens
+    assert runner._topk_candidates_this_step()
+
+    heads = []
+    runner.compute_selected_topk_candidates = lambda *args: heads.append(args)
+    runner.model_config = SimpleNamespace(get_hidden_size=lambda: 2)
+    runner.num_tokens_paddings = [16]
+    runner._selected_logits_lengths = lambda _num_tokens: [8]
+    runner._hidden_states_dtype = torch.float32
+    runner.device = torch.device("cpu")
+    runner._precompile_timed = lambda _name: contextlib.nullcontext()
+    runner.get_pcp_planner = lambda: SimpleNamespace(
+        uses_selected_logits_hidden_states=False
+    )
+    TPUModelRunner._precompile_compute_topk_candidates(runner)
+    assert len(heads) == 1
+
+    packed = []
+    sampler = SimpleNamespace(
+        num_reqs_paddings=[4],
+        _hidden_states_dtype=torch.float32,
+        device=torch.device("cpu"),
+        _dummy_logits=lambda n: torch.zeros((n, 8)),
+        _topk_candidate_blocks=lambda: 0,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+        sample_from_logits_func=lambda *_a, **_k: torch.zeros(1),
+        sample_from_packed_candidates=lambda *a: packed.append(a[0].shape),
+        speculative_config=None,
+        _greedy_head_owner=runner._greedy_head_owner,
+        _draft_path_greedy_top_tokens=True,
+        _distributed_sampling_owner=None,
+    )
+    TPUModelRunner._precompile_sample_from_logits(sampler)
+    assert packed == [(4, 2 * greedy_top_tokens.LOCAL_TOPK_CANDIDATES)]
+
+    # A set key wins over the section.
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", False)
+    assert not runner._topk_candidates_this_step()
+    # The section off and the key unset: off, as on main.
+    monkeypatch.setattr(envs, "TPU_GREEDY_TOP_TOKENS", None)
+    runner._draft_path_greedy_top_tokens = False
+    assert not runner._topk_candidates_this_step()
 
 
 def test_the_candidate_block_verify_takes_some_but_not_all_of_the_vocabulary():
@@ -1253,6 +1353,7 @@ def _serving_compiles(monkeypatch, pcp, family, drafter):
         selected, from_hidden = compiled(selected_name), compiled(from_hidden_name)
         runner = SimpleNamespace(
             _greedy_head_owner=owner,
+            _draft_path_greedy_top_tokens=False,
             model_config=SimpleNamespace(get_hidden_size=lambda: 16),
             num_tokens_paddings=[8, 16],
             num_reqs_paddings=[4, 8],
@@ -1284,7 +1385,7 @@ def _serving_compiles(monkeypatch, pcp, family, drafter):
         runner._spec_verify_bucket_reachable = lambda n, r: (
             TPUModelRunner._spec_verify_bucket_reachable(runner, n, r)
         )
-        monkeypatch.setattr(tpu_runner, "_packed_candidates_owner", lambda o: o)
+        monkeypatch.setattr(tpu_runner, "_packed_candidates_owner", lambda o, _on: o)
         monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
         getattr(TPUModelRunner, warm_name)(runner)
         warmed = len(compiles)

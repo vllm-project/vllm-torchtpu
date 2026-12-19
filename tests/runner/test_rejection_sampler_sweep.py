@@ -74,6 +74,7 @@ def _runner():
         _precompile_timed=lambda name: contextlib.nullcontext(),
         # The greedy top-token verify and top-k candidate warmups are off.
         _greedy_head_owner=None,
+        _draft_path_greedy_top_tokens=False,
         _topk_candidate_blocks=lambda: 0,
     )
     runner._spec_verify_bucket_reachable = functools.partial(
@@ -282,6 +283,7 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
         vocab_size=2 * CANDIDATE_BLOCK if optional_paths else 16,
         _greedy_head_owner=object() if optional_paths else None,
+        _draft_path_greedy_top_tokens=False,
         _hidden_states_dtype=torch.float32,
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),

@@ -46,9 +46,6 @@ def configure_sp_moe():
 def _restore_the_drafter_record(monkeypatch):
     """_configure_sequence_parallel_moe records whether a drafter runs; keep
     that record from leaking into later tests."""
-    from vllm_torchtpu.layers.adapter import sequence_parallel
-
-    monkeypatch.setattr(sequence_parallel, "_HAS_DRAFTER", False)
 
 
 @pytest.fixture
@@ -261,39 +258,35 @@ def test_sequence_parallel_admits_mtp(configure_sp_moe):
     assert vllm_config.compilation_config.compile_sizes == [16, 32, 64]
 
 
-def test_with_an_mtp_drafter_buckets_keep_mains_rule_until_the_draft_form_is_recorded(
+def test_with_an_mtp_drafter_buckets_keep_the_layouts_threshold(
     configure_sp_moe, monkeypatch
 ):
-    """With an MTP drafter and no record of each draft forward's form, every
-    bucket must split as on main (threshold 0); with the record the layout's
-    threshold keeps the small replicated buckets."""
+    """The MTP proposer records each draft forward's form, so with an MTP
+    drafter the layout's threshold keeps the small replicated buckets."""
     from vllm_torchtpu.layers.adapter import sequence_parallel
 
     monkeypatch.setattr(sequence_parallel, "_FOLLOWS_STEP_FORM", True)
     monkeypatch.setitem(sequence_parallel._MIN_ROWS_BY_LAYOUT, (4, 2), 64)
-
-    def configure(records):
-        monkeypatch.setattr(sequence_parallel, "DRAFT_RECORDS_STEP_FORM", records)
-        vllm_config = SimpleNamespace(
-            parallel_config=SimpleNamespace(
-                use_sequence_parallel_moe=True,
-                data_parallel_size=4,
-                tensor_parallel_size=2,
-                pipeline_parallel_size=1,
-                prefill_context_parallel_size=1,
-            ),
-            model_config=SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"]),
-            compilation_config=SimpleNamespace(compile_sizes=[8, 24, 48, 72, 96, 1024]),
-            speculative_config=SimpleNamespace(method="mtp"),
-        )
-        configure_sp_moe(vllm_config)
-        return vllm_config.compilation_config.compile_sizes
-
-    assert configure(records=False) == [8, 48, 96, 1024]
-    assert configure(records=True) == [8, 24, 48, 96, 1024]
+    vllm_config = SimpleNamespace(
+        parallel_config=SimpleNamespace(
+            use_sequence_parallel_moe=True,
+            data_parallel_size=4,
+            tensor_parallel_size=2,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+        ),
+        model_config=SimpleNamespace(architectures=["Qwen3_5MoeForCausalLM"]),
+        compilation_config=SimpleNamespace(compile_sizes=[8, 24, 48, 72, 96, 1024]),
+        speculative_config=SimpleNamespace(method="mtp"),
+    )
+    configure_sp_moe(vllm_config)
+    assert vllm_config.compilation_config.compile_sizes == [8, 24, 48, 96, 1024]
 
 
-@pytest.mark.parametrize("method", ["eagle", "ngram"])
+# Every method but mtp fails the platform's MTP-only check, eagle and eagle3
+# too, though their Eagle3Proposer also records each draft forward's row form
+# (sequence_parallel.gates_rows).
+@pytest.mark.parametrize("method", ["eagle", "eagle3", "ngram", "dflash", "dspark"])
 def test_sequence_parallel_rejects_non_mtp_speculative(configure_sp_moe, method):
     parallel_config = SimpleNamespace(
         use_sequence_parallel_moe=True,

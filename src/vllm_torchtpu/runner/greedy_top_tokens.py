@@ -42,7 +42,9 @@ samples and verifies over the ``32 * tp_size`` candidates.
 
 from __future__ import annotations
 
+import copy
 from collections.abc import Mapping, Sequence
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -469,22 +471,15 @@ def tpu_get_top_tokens(
         top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
         return top_tokens.squeeze(-1).to(torch.int64)
 
-    logits = self._apply_head(lm_head, hidden_states, embedding_bias)
-    if self.soft_cap is not None:
-        logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
-    if self.scale != 1.0:
-        logits = logits * self.scale
-
     pad_buf: Any = getattr(lm_head, "num_org_vocab_padding", None)
-    if isinstance(pad_buf, torch.Tensor) and _has_vocab_padding(lm_head):
-        shard_vocab = logits.shape[-1]
-        col_idx = torch.arange(shard_vocab, device=logits.device, dtype=torch.int32)
-        valid_cols = shard_vocab - pad_buf.to(device=logits.device, dtype=torch.int32)
-        logits = logits.masked_fill((col_idx >= valid_cols).unsqueeze(0), -float("inf"))
-    else:
-        num_pad = lm_head.shard_indices.num_org_vocab_padding
-        if num_pad > 0:
-            logits[..., -num_pad:] = -float("inf")
+    logits = _masked_shard_logits(
+        self,
+        lm_head,
+        hidden_states,
+        embedding_bias,
+        rank_uniform_mask=isinstance(pad_buf, torch.Tensor)
+        and _has_vocab_padding(lm_head),
+    )
 
     vocab_start = getattr(
         lm_head,
@@ -501,6 +496,55 @@ def tpu_get_top_tokens(
             local_max_indices = local_max_indices + vocab_start
         return local_max_indices.to(torch.int64)
 
+    local_pair = _logits_local_pair(logits, vocab_start)
+    rows = hidden_states.shape[0]
+    gathered = lp_module.tensor_model_parallel_all_gather(local_pair, dim=0)
+    if gathered.shape[0] == tp_size * rows:
+        gathered = gathered.view(tp_size, rows, 2).transpose(0, 1)
+    else:
+        gathered = gathered.view(rows, tp_size, 2)
+    max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
+    top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
+    return top_tokens.squeeze(-1).to(torch.int64)
+
+
+def _masked_shard_logits(
+    processor: LogitsProcessor,
+    lm_head: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    embedding_bias: torch.Tensor | None,
+    *,
+    rank_uniform_mask: bool,
+) -> torch.Tensor:
+    """This rank's logits over its vocabulary shard, soft-capped and scaled as
+    the processor does, with the padding columns at -inf. A rank-uniform mask
+    reads the head's ``num_org_vocab_padding`` buffer, so every rank compiles
+    one program."""
+    logits = processor._apply_head(
+        cast("VocabParallelEmbedding", lm_head), hidden_states, embedding_bias
+    )
+    if processor.soft_cap is not None:
+        logits = torch.tanh(logits / processor.soft_cap) * processor.soft_cap
+    if processor.scale != 1.0:
+        logits = logits * processor.scale
+    if rank_uniform_mask:
+        pad_buf = cast("torch.Tensor", lm_head.num_org_vocab_padding)
+        shard_vocab = logits.shape[-1]
+        col_idx = torch.arange(shard_vocab, device=logits.device, dtype=torch.int32)
+        valid_cols = shard_vocab - pad_buf.to(device=logits.device, dtype=torch.int32)
+        logits = logits.masked_fill((col_idx >= valid_cols).unsqueeze(0), -float("inf"))
+    else:
+        num_pad = cast(
+            "VocabParallelEmbedding", lm_head
+        ).shard_indices.num_org_vocab_padding
+        if num_pad > 0:
+            logits[..., -num_pad:] = -float("inf")
+    return logits
+
+
+def _logits_local_pair(logits: torch.Tensor, vocab_start: Any) -> torch.Tensor:
+    """``[rows, 2]`` float32: each row's largest logit of this shard and its
+    token id (the shard's index plus ``vocab_start``, an int or a tensor)."""
     local_max_vals, local_max_indices = logits.max(dim=-1)
     local_indices_i32 = local_max_indices.to(torch.int32)
     if isinstance(vocab_start, torch.Tensor):
@@ -511,16 +555,7 @@ def tpu_get_top_tokens(
         global_indices = local_indices_i32 + int(vocab_start)
     else:
         global_indices = local_indices_i32
-    local_pair = torch.stack([local_max_vals.float(), global_indices.float()], dim=-1)
-    rows = hidden_states.shape[0]
-    gathered = lp_module.tensor_model_parallel_all_gather(local_pair, dim=0)
-    if gathered.shape[0] == tp_size * rows:
-        gathered = gathered.view(tp_size, rows, 2).transpose(0, 1)
-    else:
-        gathered = gathered.view(rows, tp_size, 2)
-    max_rank_idx = gathered[:, :, 0].argmax(dim=-1, keepdim=True)
-    top_tokens = gathered[:, :, 1].gather(dim=-1, index=max_rank_idx)
-    return top_tokens.squeeze(-1).to(torch.int64)
+    return torch.stack([local_max_vals.float(), global_indices.float()], dim=-1)
 
 
 def _extract_local_topk32_torch(
@@ -890,6 +925,320 @@ def quantize_lm_head(
     return head
 
 
+class _VocabParallelDraftProcessor:
+    """The draft's logits processor in front of a ``_VocabParallelDraftHead``:
+    its ``get_top_tokens`` takes the argmax over the DP x TP vocabulary slices
+    with the shared ``processor``'s head, soft cap and scale."""
+
+    def __init__(self, processor: LogitsProcessor) -> None:
+        self.processor = processor
+
+    def get_top_tokens(
+        self,
+        lm_head: torch.nn.Module,
+        hidden_states: torch.Tensor,
+        embedding_bias: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        return _vocab_parallel_draft_top_tokens(
+            self.processor, lm_head, hidden_states, embedding_bias
+        )
+
+
+class _DraftHeadOwnerProxy(torch.nn.Module):
+    """Owner proxy pairing the vocab-parallel draft head with its processor
+    (``_VocabParallelDraftProcessor``)."""
+
+    def __init__(
+        self, logits_processor: LogitsProcessor, lm_head: torch.nn.Module
+    ) -> None:
+        super().__init__()
+        self.logits_processor = _VocabParallelDraftProcessor(logits_processor)
+        self.lm_head = lm_head
+
+
+def _materialize(tensor: torch.Tensor) -> None:
+    """Run the deferred graph that produces a TPU tensor now
+    (synchronize_tensors); other devices compute eagerly."""
+    if tensor.device.type == "tpu":
+        from vllm_torchtpu.utils import synchronize_tensors
+
+        synchronize_tensors([tensor])
+
+
+class _VocabParallelDraftHead(torch.nn.Module):
+    """The draft's BF16 greedy head split into ``dp * tp`` vocabulary slices,
+    one per EP rank (DP rank ``d`` of TP rank ``t`` holds slice
+    ``t * dp + d``). Every rank must run each pass at the same row count, as
+    under EP-DP lockstep; rank-specific values are buffers, so all ranks
+    compile one program."""
+
+    def __init__(
+        self,
+        base_head: torch.nn.Module,
+        dp_rank: int,
+        dp_size: int,
+        tp_size: int,
+    ) -> None:
+        super().__init__()
+        weight = cast("torch.Tensor", base_head.weight)
+        shard_vocab = int(weight.shape[0])
+        if shard_vocab % dp_size:
+            raise ValueError(
+                f"TP shard of {shard_vocab} rows does not split into {dp_size} "
+                "equal DP slices"
+            )
+        n = shard_vocab // dp_size
+        si: Any = base_head.shard_indices
+        shard_pad = int(si.num_org_vocab_padding)
+        valid = max(0, min(n, shard_vocab - shard_pad - dp_rank * n))
+        start = int(si.org_vocab_start_index) + dp_rank * n
+        self.weight = torch.nn.Parameter(
+            weight.detach()[dp_rank * n : (dp_rank + 1) * n].clone(),
+            requires_grad=False,
+        )
+        # Materialize the slice now, as quantize_lm_head does its weights: a
+        # deferred clone would keep the whole source head alive past its
+        # release, into the KV cache's memory profile.
+        _materialize(self.weight)
+        self.quant_method = base_head.quant_method
+        self.tp_size = tp_size
+        self.dp_size = dp_size
+        self.num_slices = dp_size * tp_size
+        self.shard_indices = SimpleNamespace(
+            org_vocab_start_index=start, num_org_vocab_padding=n - valid
+        )
+        device = weight.device
+        self.register_buffer(
+            "org_vocab_start_index",
+            torch.tensor(start, dtype=torch.int32, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "num_org_vocab_padding",
+            torch.tensor(n - valid, dtype=torch.int32, device=device),
+            persistent=False,
+        )
+        self.register_buffer(
+            "vp_dp_rank",
+            torch.tensor([dp_rank], dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        # Pairs arrive in EP-group order (rank dp * tp_size + tp, checked in
+        # vocab_parallel_draft_owner); slice k belongs to tp = k // dp_size,
+        # dp = k % dp_size. perm[k] is that rank's position in the gather.
+        perm = [(k % dp_size) * tp_size + k // dp_size for k in range(self.num_slices)]
+        self.register_buffer(
+            "vp_slice_order",
+            torch.tensor(perm, dtype=torch.int64, device=device),
+            persistent=False,
+        )
+        self._quant_mode = None
+        self._quant_group_size = None
+        self._quant_desc = "bf16"
+
+
+def _vocab_parallel_draft_top_tokens(
+    processor: LogitsProcessor,
+    lm_head: Any,
+    hidden_states: torch.Tensor,
+    embedding_bias: torch.Tensor | None,
+) -> torch.Tensor:
+    """``tpu_get_top_tokens`` for a ``_VocabParallelDraftHead``: the same
+    logits, mask and local max as its BF16 fallback path, over all DP
+    engines' rows and this rank's vocabulary slice."""
+    from vllm.distributed.parallel_state import get_dp_group, get_ep_group
+
+    dp_size = int(lm_head.dp_size)
+    num_slices = int(lm_head.num_slices)
+    rows = hidden_states.shape[0]
+    all_rows = get_dp_group().all_gather(hidden_states, dim=0)
+    logits = _masked_shard_logits(
+        processor, lm_head, all_rows, embedding_bias, rank_uniform_mask=True
+    )
+    # [dp * rows, 2]
+    local_pair = _logits_local_pair(logits, lm_head.org_vocab_start_index)
+    gathered = get_ep_group().all_gather(local_pair, dim=0)
+    gathered = gathered.view(num_slices, dp_size, rows, 2)
+    gathered = gathered.index_select(0, lm_head.vp_slice_order)
+    mine = gathered.index_select(1, lm_head.vp_dp_rank).squeeze(1)  # [slices, rows, 2]
+    max_slice = mine[:, :, 0].argmax(dim=0, keepdim=True)
+    top_tokens = mine[:, :, 1].gather(dim=0, index=max_slice)
+    return top_tokens.squeeze(0).to(torch.int64)
+
+
+def vocab_parallel_draft_owner(owner: torch.nn.Module) -> torch.nn.Module:
+    """``owner`` with its BF16 head replaced by a ``_VocabParallelDraftHead``
+    when the DP / EP / TP group sizes allow it (EP group = DP x TP, TP shard
+    divisible by DP) and the head has no bias and no LoRA logits processor;
+    ``owner`` unchanged otherwise. The EP group must order
+    its ranks ``dp * tp_size + tp``, or it raises. The caller decides that the
+    draft runs under EP-DP lockstep with a TP-sharded head."""
+    from vllm.distributed.parallel_state import (
+        get_dp_group,
+        get_ep_group,
+        get_tp_group,
+    )
+
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    weight: Any = getattr(head, "weight", None)
+    if (
+        getattr(head, "_quant_mode", None) is not None
+        or not isinstance(weight, torch.Tensor)
+        or weight.dtype != torch.bfloat16
+    ):
+        return owner
+    dp, ep, tp = get_dp_group(), get_ep_group(), get_tp_group()
+    dp_size, tp_size = int(dp.world_size), int(tp.world_size)
+    reason = None
+    if isinstance(owner.logits_processor, LogitsProcessorWithLoRA):
+        # top_tokens keeps the lm_head LoRA delta only for the LoRA processor
+        # itself; the slices' processor would reach the base layer's head.
+        reason = "the lm_head has a LoRA logits processor"
+    elif getattr(head, "bias", None) is not None:
+        # The slices carry the weight only; top_tokens passes the head's bias,
+        # which the per-TP-group head applies and the slices would drop.
+        reason = "the head has a bias"
+    elif dp_size <= 1:
+        reason = "a single DP engine"
+    elif int(head.tp_size) != tp_size:
+        reason = f"head tp_size {head.tp_size} != TP group {tp_size}"
+    elif int(ep.world_size) != dp_size * tp_size:
+        reason = f"EP group {ep.world_size} != DP {dp_size} x TP {tp_size}"
+    elif weight.shape[0] % dp_size:
+        reason = f"TP shard of {weight.shape[0]} rows not divisible by DP {dp_size}"
+    if reason is not None:
+        logger.warning(
+            "Vocab-parallel draft head: keeping the per-TP-group draft head (%s).",
+            reason,
+        )
+        return owner
+    # The checks above read group sizes, the same on every rank, so every rank
+    # keeps or replaces its head alike. This one reads the rank's own place in
+    # the EP group: under an EP order other than DP-major it could hold on
+    # some ranks (rank (0, 0) always does) and not on others, and the head's
+    # DP and EP collectives would run on part of the group. vLLM builds the EP
+    # group DP-major (initialize_model_parallel), so refuse anything else.
+    from vllm_torchtpu.utils import ep_rank
+
+    if int(ep.rank_in_group) != ep_rank(
+        dp_rank=int(dp.rank_in_group), tp_rank=int(tp.rank_in_group), tp_size=tp_size
+    ):
+        raise NotImplementedError(
+            f"Vocab-parallel draft head: EP rank {ep.rank_in_group} != DP rank "
+            f"{dp.rank_in_group} x {tp_size} + TP rank {tp.rank_in_group}. It "
+            "needs the EP group in DP-major order (rank dp * tp_size + tp), as "
+            "vLLM's initialize_model_parallel builds it."
+        )
+    vp_head = _VocabParallelDraftHead(head, int(dp.rank_in_group), dp_size, tp_size)
+    logger.info(
+        "Vocab-parallel draft head: draft lm_head over DP%d x TP%d "
+        "= %d slices; this rank: vocab [%d, %d), weight %s %s (was %s per TP "
+        "group). Same BF16 logits; ties to the lowest token id.",
+        dp_size,
+        tp_size,
+        dp_size * tp_size,
+        vp_head.shard_indices.org_vocab_start_index,
+        vp_head.shard_indices.org_vocab_start_index + vp_head.weight.shape[0],
+        tuple(vp_head.weight.shape),
+        str(vp_head.weight.dtype).replace("torch.", ""),
+        tuple(weight.shape),
+    )
+    return _DraftHeadOwnerProxy(
+        cast("LogitsProcessor", owner.logits_processor), vp_head
+    )
+
+
+def _module_copy(head: torch.nn.Module) -> torch.nn.Module:
+    """A shallow copy of ``head`` with its own parameter, buffer and submodule
+    tables: changing the copy's tables (``quantize_lm_head(...,
+    in_place=True)`` drops its weight) leaves ``head`` as it is. The tensors
+    are shared, so the copy costs no memory until one of them is replaced."""
+    copied = copy.copy(head)
+    state = copied.__dict__
+    for table in ("_parameters", "_buffers", "_modules"):
+        if table in state:
+            state[table] = type(state[table])(state[table])
+    if "_non_persistent_buffers_set" in state:
+        state["_non_persistent_buffers_set"] = set(state["_non_persistent_buffers_set"])
+    return copied
+
+
+def quantize_target_lm_head(target_model: torch.nn.Module) -> torch.nn.Module | None:
+    """Bind a W8A8 FP8 copy of the target's LM head to the target alone.
+
+    A draft that bound the target's head when it loaded (or sliced it) keeps
+    the BF16 module; when nothing else holds it, its weight is freed with it.
+    Returns the new head, or None when the target's head is not a
+    ``ParallelLMHead`` with a BF16 weight of its own (another stage's
+    placeholder, an adapter-wrapped head, a head tied to the embedding or
+    already quantized) or the kernel refuses its shape.
+    """
+    from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
+
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    target_lm = (
+        cast(Any, target_model).get_language_model()
+        if hasattr(target_model, "get_language_model")
+        else target_model
+    )
+    head = getattr(target_lm, "lm_head", None)
+    weight: Any = getattr(head, "weight", None)
+    embed = getattr(getattr(target_lm, "model", None), "embed_tokens", None)
+    # A head a quantization method already processed (QUANTIZE_ON_LOAD_PREFIXES
+    # gives an LM head VllmFp8LinearMethodTPU) keeps _quant_mode None but holds
+    # a transposed FP8 weight and its scale; quantizing it again would read
+    # those bytes as the head's rows.
+    if (
+        not isinstance(head, ParallelLMHead)
+        or not isinstance(weight, torch.Tensor)
+        or weight.dtype != torch.bfloat16
+        or getattr(head, "_quant_mode", None) is not None
+        or hasattr(head, "weight_scale")
+        or hasattr(head, "weight_scale_inv")
+        or getattr(head, WEIGHT_FLIPPED_ATTR, False)
+        or getattr(embed, "weight", None) is weight
+    ):
+        logger.warning(
+            "quantize_target_lm_head: the target's lm_head (%s) has no BF16 "
+            "weight of its own to quantize; it keeps its precision.",
+            type(head).__name__,
+        )
+        return None
+    quantized = quantize_lm_head(_module_copy(head), mode="fp8", in_place=True)
+    if getattr(quantized, "_quant_mode", None) != "fp8":
+        return None
+    target_lm.lm_head = quantized
+    return quantized
+
+
+def rebind_submodule(
+    root: torch.nn.Module, old: torch.nn.Module, new: torch.nn.Module
+) -> int:
+    """Replace every child reference to ``old`` in ``root``'s module tree with
+    ``new``; returns how many were replaced."""
+    holders = [
+        (module, name)
+        for module in root.modules()
+        for name, child in module.named_children()
+        if child is old
+    ]
+    for module, name in holders:
+        setattr(module, name, new)
+    return len(holders)
+
+
+def head_precision(head: object) -> str:
+    """``bf16`` / ``w8a8`` / ``w4a8_g<N>``: the precision a head computes in."""
+    desc = getattr(head, "_quant_desc", None)
+    if desc:
+        return str(desc)
+    weight: Any = getattr(head, "weight", None)
+    if isinstance(weight, torch.Tensor):
+        return str(weight.dtype).replace("torch.", "").replace("bfloat16", "bf16")
+    return "unknown"
+
+
 def target_head_dp_mode(dp_lockstep: bool, tp_size: int) -> str:
     """How the target's LM head is served under TPU_GREEDY_TOP_TOKENS.
 
@@ -901,7 +1250,9 @@ def target_head_dp_mode(dp_lockstep: bool, tp_size: int) -> str:
     always replay the stock one; collectives pair across ranks in emission
     order, so the target stays on the stock path there. The draft is not
     affected: its tokens are always a greedy argmax, and an idle engine's
-    dummy draft runs the same ``_draft_propose_token`` program.
+    dummy draft runs the same ``_draft_propose_token`` program, so the
+    draft's head owner is resolved as off lockstep
+    (``Eagle3Proposer._init_draft_greedy_head``).
     """
     if dp_lockstep and tp_size > 1:
         return "stock"

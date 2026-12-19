@@ -71,6 +71,7 @@ from vllm_torchtpu.platforms.tpu_block_size_utils import (
     update_tpu_block_size_and_slot_config,
 )
 from vllm_torchtpu.runner import runner_options
+from vllm_torchtpu.spec_decode import draft_path_options
 from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
 )
@@ -1214,6 +1215,7 @@ class TpuPlatform(Platform):
         _validate_peer_replay_config(vllm_config)
         collectives_options.validate(vllm_config)
         runner_options.validate(vllm_config)
+        draft_path_options.validate(vllm_config)
         helper_cache.helper_compile_cache_enabled(vllm_config)
         _validate_artifact_store_config(vllm_config)
         # A malformed tpu_compile section fails here, where the config is first
@@ -2112,9 +2114,6 @@ def _configure_sequence_parallel_moe(vllm_config: VllmConfig) -> None:
     # vllm.platforms while it is still loading (a cycle).
     from vllm_torchtpu.layers.adapter import sequence_parallel
 
-    # Before the threshold: with a drafter it stays at main's 0 until the
-    # proposer records each draft forward's form (sequence_parallel.gates_rows).
-    sequence_parallel.set_has_drafter(vllm_config.speculative_config is not None)
     # The engine's layout, not this process's groups: none exist yet here.
     min_rows = sequence_parallel.min_rows(parallel_config)
     original = [int(s) for s in cc.compile_sizes]

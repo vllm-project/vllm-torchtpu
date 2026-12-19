@@ -266,6 +266,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 )
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
+from vllm_torchtpu.spec_decode import draft_path_options, warmup_buckets
 from vllm_torchtpu.spec_decode.adaptive_verification import (
     AdaptiveVerificationManager,
     StepCostTable,
@@ -280,7 +281,9 @@ from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
+    fast_token_substitution_enabled,
     fit_rows,
+    greedy_top_tokens_enabled,
     handoff_seed_tokens,
 )
 from vllm_torchtpu.structured_decoding import StructuredDecodingManager
@@ -1562,9 +1565,20 @@ class TPUModelRunner(GPUModelRunner):
         self.sliding_window = self.model_config.get_sliding_window()
         self.block_size = cache_config.block_size
         self.most_model_len = envs.VLLM_TPU_MOST_MODEL_LEN
-        self._fast_token_substitution: bool = bool(
-            envs.VLLM_TPU_FAST_TOKEN_SUBSTITUTION
+        self._fast_token_substitution: bool = fast_token_substitution_enabled(
+            vllm_config
         )
+        # tpu_draft_path.greedy_top_tokens, read once; the packed-candidate
+        # gate takes it where TPU_GREEDY_TOP_TOKENS is unset.
+        self._draft_path_greedy_top_tokens: bool = draft_path_options.get(
+            vllm_config
+        ).greedy_top_tokens
+        if vllm_config.speculative_config is not None:
+            logger.info(
+                "Draft-path options for this engine: %s (a set env key overrides "
+                "its option).",
+                draft_path_options.get(vllm_config),
+            )
         # Sync max_num_blocks_per_req with the underlying GPUInputBatch's
         # block_table capacity if already created during super().__init__().
         # This ensures that calculations derived from max_num_blocks_per_req
@@ -1763,9 +1777,6 @@ class TPUModelRunner(GPUModelRunner):
 
         self.speculative_config = self.vllm_config.speculative_config
         speculative_config = self.speculative_config
-        # Before the model loads: the sequence-parallel row threshold depends
-        # on whether a drafter runs (sequence_parallel.gates_rows).
-        sequence_parallel.set_has_drafter(speculative_config is not None)
         # The producer populates draft context KV without generating proposals.
         self._is_dspark_pd_producer = bool(
             transfer_config is not None
@@ -8313,7 +8324,7 @@ class TPUModelRunner(GPUModelRunner):
             self.vllm_config
         )
         if self._pp_is_last and not self.is_pooling_model:
-            if envs.TPU_GREEDY_TOP_TOKENS:
+            if greedy_top_tokens_enabled(self.vllm_config):
                 if (
                     greedy_top_tokens.target_head_dp_mode(
                         self._dp_lockstep_enabled(),
@@ -8326,7 +8337,7 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 else:
                     logger.info(
-                        "TPU_GREEDY_TOP_TOKENS under expert-parallel data "
+                        "Greedy top tokens under expert-parallel data "
                         "parallelism with a tensor-parallel LM head: the target "
                         "keeps full logits (the program idle engines replay); "
                         "the draft head keeps the vocab-parallel argmax."
@@ -8384,6 +8395,14 @@ class TPUModelRunner(GPUModelRunner):
                         dtype=torch.float32,
                         device=self.device,
                     )
+
+        # After the drafter has bound (or sliced) the target's LM head: the
+        # target computes with a W8A8 FP8 copy, the draft keeps the BF16 head.
+        if (
+            draft_path_options.get(self.vllm_config).quantize_target_lm_head
+            and self._pp_is_last
+        ):
+            self._quantize_target_lm_head()
 
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
@@ -8461,6 +8480,35 @@ class TPUModelRunner(GPUModelRunner):
         # precompile case read.
         self._update_num_xla_graphs("load_model")
         model_hooks(self).on_load(self)
+
+    def _quantize_target_lm_head(self) -> None:
+        """Bind a W8A8 FP8 copy of the target's LM head to the target
+        (``tpu_draft_path.quantize_target_lm_head``). Runs after the drafter
+        loads, so a draft that bound the target's BF16 head keeps it; with no
+        draft holding it, the BF16 head is freed."""
+        draft_model = (
+            self._async_drafter.draft_model if self._is_async_drafter else None
+        )
+        bf16_head = getattr(
+            cast(Any, self.model).get_language_model()
+            if hasattr(self.model, "get_language_model")
+            else self.model,
+            "lm_head",
+            None,
+        )
+        quantized = greedy_top_tokens.quantize_target_lm_head(self.model)
+        if quantized is None:
+            return
+        draft_holds_bf16 = draft_model is not None and any(
+            module is bf16_head for module in draft_model.modules()
+        )
+        logger.info(
+            "Target lm_head: %s; the draft %s.",
+            greedy_top_tokens.head_precision(quantized),
+            "keeps the BF16 head it bound"
+            if draft_holds_bf16
+            else "does not hold the BF16 head, which is freed",
+        )
 
     def _install_model_all_reduce(self) -> None:
         """Off unless the model supplies its own all-reduce
@@ -9450,7 +9498,10 @@ class TPUModelRunner(GPUModelRunner):
         main's distributed sampling samples the steps
         (`_topk_candidates_this_step`)."""
         if (
-            _packed_candidates_owner(self._greedy_head_owner) is None
+            _packed_candidates_owner(
+                self._greedy_head_owner, self._draft_path_greedy_top_tokens
+            )
+            is None
             or self._distributed_sampling_owner is not None
         ):
             return
@@ -9696,7 +9747,9 @@ class TPUModelRunner(GPUModelRunner):
                 # The packed sampler, where steps can sample from packed
                 # candidates (`_topk_candidates_this_step`): not where main's
                 # distributed sampling samples them.
-                packed_owner = _packed_candidates_owner(self._greedy_head_owner)
+                packed_owner = _packed_candidates_owner(
+                    self._greedy_head_owner, self._draft_path_greedy_top_tokens
+                )
                 if (
                     packed_owner is not None
                     and self._distributed_sampling_owner is None
@@ -10312,7 +10365,9 @@ class TPUModelRunner(GPUModelRunner):
                         self.rejection_sampler.synthetic_mode,
                     )
                     synchronize_tensors(out)
-                packed_owner = _packed_candidates_owner(self._greedy_head_owner)
+                packed_owner = _packed_candidates_owner(
+                    self._greedy_head_owner, self._draft_path_greedy_top_tokens
+                )
                 if warm_fused and packed_owner is not None:
                     num_packed_cand = greedy_top_tokens.num_packed_candidates(
                         packed_owner
@@ -10753,25 +10808,56 @@ class TPUModelRunner(GPUModelRunner):
         Under a pipeline every stage runs the synthetic prefills, since the
         last stage's forward takes its input from the hand-off, and there is
         no retry: a stage retrying alone would leave the others waiting.
+        A draft whose form varies with its rows gets one trace per side. A
+        side only steps of several prompts reach (token buckets above
+        max_model_len) refuses the start (`_check_draft_buckets_built`). This
+        warm-up runs only with context parallelism or a pipeline
+        (`_prefill_only_mtp`); without either, the engine runs the spec-decode
+        warm-up, which builds such a bucket with a first pass of several
+        prompts.
         """
         if not envs.SPEC_WARMUP:
+            if not self.enforce_eager:
+                self._require_draft_traces_per_side("SPEC_WARMUP=0")
             return
         if self.enforce_eager or self.speculative_config is None:
             return
-        pcp = max(1, int(self.parallel_config.prefill_context_parallel_size))
         longest = min(
             self.max_model_len, int(self.scheduler_config.max_num_batched_tokens)
         )
+        cp_split = self._cp_split()
         prompt_lens = sorted(
-            {min(int(bucket) * pcp, longest) for bucket in self.num_tokens_paddings}
+            {
+                warmup_buckets.longest_prompt_for_rank_bucket(
+                    int(bucket), longest, *cp_split
+                )
+                for bucket in self.num_tokens_paddings
+            }
         )
         n0 = self.num_xla_graphs
         pipeline = self.parallel_config.pipeline_parallel_size > 1
+        drafter = self.drafter
+        per_side = (
+            isinstance(drafter, Eagle3Proposer)
+            and drafter.draft_model is not None
+            and drafter.draft_form_varies_with_rows()
+        )
         with (
             _suspend_kv_transfer_group(),
             self._precompile_timed("MTP real prefill warmup"),
+            (
+                shape_variants.warmup() if per_side else contextlib.nullcontext()
+            ) as buckets,
         ):
             for P in prompt_lens:
+                # The draft runs at the step's per-rank token bucket.
+                if buckets is not None and buckets.needs_retrace(
+                    _get_padded_token_len(
+                        self.num_tokens_paddings,
+                        warmup_buckets.rank_step_tokens(P, *cp_split),
+                    )
+                ):
+                    self._retrace_eagle_draft()
                 if pipeline:
                     if not self._warmup_one_mtp_prefill(P):
                         raise RuntimeError(
@@ -10786,6 +10872,8 @@ class TPUModelRunner(GPUModelRunner):
                             "refusing to start a producer whose first live "
                             "proposal would hit the same failure"
                         )
+            if buckets is not None:
+                self._check_draft_buckets_built(buckets)
         logger.info(
             "MTP prefill warmup at P=%s compiled %d graphs",
             prompt_lens,
@@ -11261,13 +11349,19 @@ class TPUModelRunner(GPUModelRunner):
         (step N reads the AsyncPreResults parked by step N-1).
 
         Bounded + value-insensitive: only shapes matter, so token/position VALUES
-        are irrelevant. Wrapped so a failure degrades to "no warmup" (the first
-        request just pays the bounded recompiles, as before) rather than breaking
-        serving, unless the model's `ModelHooks.warmup_failure_is_fatal` says
-        that failure is fatal: then it is re-raised after the synthetic
-        requests are torn down.
+        are irrelevant. A failed synthetic step is logged and skipped after
+        the one-request sweep's single retry (the first live step of that
+        shape then pays its compiles), unless the model's
+        `ModelHooks.warmup_failure_is_fatal` says that failure is fatal: then
+        it is re-raised after the synthetic requests are torn down. The start
+        is also refused when the MTP draft is left with a reachable token
+        bucket no trace built (_check_draft_buckets_built), or its first pass
+        above max_model_len fails twice: a live step would hit a raising
+        bucket or the other side's graph.
         """
         if not envs.SPEC_WARMUP:
+            if not self.enforce_eager:
+                self._require_draft_traces_per_side("SPEC_WARMUP=0")
             return  # escape hatch / A-B toggle
         if self.enforce_eager:
             return
@@ -11288,29 +11382,94 @@ class TPUModelRunner(GPUModelRunner):
             # (1) First-pass / first-decode shapes depend on the prompt length:
             # sweep one synthetic request per prompt-token bucket at nr=1. Each
             # runs the REAL two-phase propose+verify+sampling dispatch, so
-            # torch-tpu emits the same fused programs serving will hit.
-            for i, P in enumerate(self.num_tokens_paddings):
-                # A single request's prompt can't exceed max_model_len; skip
-                # token buckets above it (they only arise as batched totals,
-                # covered by the num_reqs sweep below). Without this, a P >
-                # max_model_len synthetic prompt overflows token_ids_cpu
-                # (shape [.., max_model_len]) when max_num_batched_tokens >
-                # max_model_len, e.g. small max_model_len configs.
-                if int(P) > self.max_model_len:
-                    continue
-                # Greedy and non-greedy (do_sampling=True) verify+sample are
-                # DISTINCT fused programs, so sweep both at every prompt bucket.
-                for greedy in (True, False):
-                    if not self._warmup_one_spec_request(
-                        int(P), idx=i, quiet=True, greedy=greedy
-                    ):
-                        # First attempt cold-compiles the draft forward; a
+            # torch-tpu emits the same fused programs serving will hit. A
+            # draft whose forward branches on its token count
+            # (Eagle3Proposer.draft_needs_per_bucket_traces) runs the sweep in
+            # shape_variants.warmup(): a bucket the draft's current trace
+            # refused gets a retrace. Any other draft traces as outside a
+            # warm-up. The loop programs keep one trace
+            # (Eagle3Proposer._trace_loop_program).
+            assert self.speculative_config is not None
+            drafter = self.drafter
+            per_bucket = (
+                isinstance(drafter, Eagle3Proposer)
+                and drafter.draft_model is not None
+                and drafter.draft_needs_per_bucket_traces()
+            )
+            with (
+                shape_variants.warmup() if per_bucket else contextlib.nullcontext()
+            ) as buckets:
+                for i, P in warmup_buckets.prompt_buckets(
+                    self.num_tokens_paddings,
+                    self.speculative_config.num_speculative_tokens,
+                    self.max_model_len,
+                ):
+                    if int(P) > self.max_model_len:
+                        if buckets is None:
+                            continue
+                        # A single request's prompt can't exceed max_model_len
+                        # (its prompt would overflow token_ids_cpu), so only a
+                        # batched step reaches this bucket. Run the draft's
+                        # first pass there only if no trace has built it.
+                        total = warmup_buckets.step_total(
+                            P,
+                            self.num_tokens_paddings,
+                            int(self.scheduler_config.max_num_batched_tokens),
+                            int(self.scheduler_config.max_num_seqs),
+                            self.max_model_len,
+                        )
+                        if buckets.needs_retrace(P) and total is not None:
+                            self._retrace_eagle_draft()
+                            # The first attempt cold-compiles the retraced
+                            # draft, which can fail once as in the sweep
+                            # below; retry once. A second failure refuses the
+                            # start: the retrace dropped the refusals and the
+                            # draft's trace, so going on would leave the
+                            # draft to one trace after the window, with one
+                            # form for every bucket.
+                            if not self._warmup_spec_first_pass(
+                                total, idx=i, quiet=True
+                            ) and not self._warmup_spec_first_pass(total, idx=i):
+                                raise RuntimeError(
+                                    "spec-decode warmup could not run the MTP "
+                                    f"draft's first pass of {total} tokens for "
+                                    f"token bucket {P} (above max_model_len="
+                                    f"{self.max_model_len}) after retracing the "
+                                    "draft (see the warning or error above); "
+                                    "refusing to start a server whose draft "
+                                    "would serve that bucket with the other "
+                                    "side's graph"
+                                )
+                        continue
+                    retraced = buckets is not None and buckets.needs_retrace(P)
+                    if retraced:
+                        self._retrace_eagle_draft()
+                    # Greedy and non-greedy (do_sampling=True) verify+sample are
+                    # DISTINCT fused programs, so sweep both at every prompt bucket.
+                    for greedy in (True, False):
+                        # The first attempt cold-compiles the draft forward; a
                         # SymInt from that cold compile can leak into the
-                        # dynamic=False gather wrapper on the first bucket. Retry
-                        # once now that the forward is compiled and returns
-                        # concrete-shaped tensors (this attempt logs loudly if it
-                        # also fails).
-                        self._warmup_one_spec_request(int(P), idx=i, greedy=greedy)
+                        # dynamic=False gather wrapper on the first bucket, so
+                        # it is retried once (the retry logs loudly if it also
+                        # fails).
+                        if self._warmup_one_spec_request(
+                            P, idx=i, quiet=True, greedy=greedy
+                        ) or self._warmup_one_spec_request(P, idx=i, greedy=greedy):
+                            continue
+                        if retraced:
+                            # The retrace dropped the bucket's refusal, so
+                            # _check_draft_buckets_built cannot see it: the
+                            # draft would serve it with one trace for every
+                            # bucket.
+                            raise RuntimeError(
+                                "spec-decode warmup could not run the MTP draft "
+                                f"at token bucket {P} after retracing the draft "
+                                "(see the warning or error above); refusing to "
+                                "start a server whose draft would serve that "
+                                "bucket with the other side's graph"
+                            )
+                if buckets is not None:
+                    self._check_draft_buckets_built(buckets)
             # (2) Batched spec steps. A bucketed-draft proposer depends on no
             # exact request count, so one count per program-bucket combination
             # (`_spec_warmup_bucket_grid`), each with a short decode run and a
@@ -11356,6 +11515,170 @@ class TPUModelRunner(GPUModelRunner):
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=True)
                         self._warmup_spec_batch(R, prompt_buckets[-1], greedy=False)
         logger.info("spec-decode warmup compiled %d graphs", self.num_xla_graphs - n0)
+
+    def _cp_split(self) -> tuple[int, int]:
+        """(prefill_context_parallel_size, cp_kv_cache_interleave_size): how
+        the sequence layout planner splits a step over the context-parallel
+        ranks (spec_decode/warmup_buckets.py). The PCP manager refuses
+        speculative decoding (validate_pcp_manager_config), so a drafter's
+        warm-up never meets it."""
+        assert self.pcp_manager is None
+        parallel = self.parallel_config
+        return (
+            max(1, int(parallel.prefill_context_parallel_size)),
+            int(parallel.cp_kv_cache_interleave_size),
+        )
+
+    def _retrace_eagle_draft(self) -> None:
+        """Give the MTP/EAGLE draft a fresh trace inside shape_variants.warmup()
+        (see shape_variants.retrace); other drafters compile apart."""
+        drafter = self.drafter
+        if isinstance(drafter, Eagle3Proposer) and drafter.draft_model is not None:
+            shape_variants.retrace(drafter.draft_model, drafter.draft_vllm_config)
+
+    def _check_draft_buckets_built(
+        self, buckets: shape_variants.BucketExecutables
+    ) -> None:
+        """Refuse to start when the draft's warm-up left a token bucket some
+        live step reaches to a trace that never came (it would fail that
+        step); a bucket no step reaches is only reported."""
+        if not buckets.refused:
+            return
+        budget = int(self.scheduler_config.max_num_batched_tokens)
+        max_rank_tokens = warmup_buckets.rank_step_tokens(budget, *self._cp_split())
+        unreachable = sorted(
+            b
+            for b in buckets.refused
+            if not warmup_buckets.draft_bucket_reachable(
+                b,
+                max_rank_tokens,
+                self.num_tokens_paddings,
+                budget,
+                int(self.scheduler_config.max_num_seqs),
+                self.max_model_len,
+            )
+        )
+        if unreachable:
+            logger.warning(
+                "MTP draft token buckets %s stay uncompiled: no step reaches them "
+                "(a step puts at most %d tokens on this rank, of "
+                "max_num_batched_tokens=%d, and holds at most max_num_seqs=%d "
+                "prompts of max_model_len - 1 = %d tokens).",
+                unreachable,
+                max_rank_tokens,
+                self.scheduler_config.max_num_batched_tokens,
+                self.scheduler_config.max_num_seqs,
+                self.max_model_len - 1,
+            )
+        left = sorted(set(buckets.refused) - set(unreachable))
+        if not left:
+            return
+        if int(self.parallel_config.prefill_context_parallel_size) > 1:
+            cause = (
+                "The context-parallel warm-up runs one prompt per bucket, of at "
+                f"most max_model_len={self.max_model_len} tokens, and a step "
+                "of several prompts reaches these buckets with up to "
+                "max_num_batched_tokens="
+                f"{self.scheduler_config.max_num_batched_tokens} tokens: raise "
+                "max_model_len to max_num_batched_tokens."
+            )
+        else:
+            cause = "Their failed synthetic steps are logged above."
+        raise shape_variants.ShapeSpecializationError(
+            f"the MTP draft's warm-up left token buckets {left} uncompiled: no "
+            f"synthetic step built them. {cause}"
+        )
+
+    def _require_draft_traces_per_side(self, reason: str) -> None:
+        """Refuse a start that would trace the MTP draft once, at its first
+        live step, when its sequence-parallel MoE slices token buckets at or
+        above min_rows and keeps smaller ones replicated: one trace would bake
+        one form into every bucket, while each step records its own form for
+        the MoE dispatch and the padding mask."""
+        drafter = self.drafter
+        if (
+            isinstance(drafter, Eagle3Proposer)
+            and drafter.draft_model is not None
+            and drafter.draft_form_varies_with_rows()
+        ):
+            raise NotImplementedError(
+                f"{reason} leaves the MTP draft to be traced once, at its first "
+                "live step, but its sequence-parallel MoE slices token buckets "
+                f"of {sequence_parallel.min_rows()} rows or more and keeps "
+                "smaller ones replicated, which takes one trace per side (the "
+                "spec-decode warm-up's shape_variants ladder). Keep "
+                "SPEC_WARMUP=1, or serve with TPU_MOE_SEQUENCE_PARALLEL=0."
+            )
+
+    def _warmup_spec_first_pass(
+        self, total: int, idx: int, quiet: bool = False
+    ) -> bool:
+        """Run one synthetic prefill step of `total` tokens through target
+        sampling and the draft's first pass, split over the fewest requests
+        whose prompts fit max_model_len: a token bucket above max_model_len is
+        reached only by a batched step. Returns True on success. With `quiet`
+        a failure is logged as a warning for the caller's one retry, as in
+        _warmup_one_spec_request."""
+        from vllm.sampling_params import SamplingParams
+        from vllm.v1.core.sched.output import NewRequestData, SchedulerOutput
+
+        assert self.kv_cache_config is not None
+        cap = self.max_model_len - 1
+        lens = [cap] * (total // cap) + ([total % cap] if total % cap else [])
+        group_nblks = [
+            group.kv_cache_spec.max_num_blocks_per_req(self.vllm_config, cap + 1)
+            for group in self.kv_cache_config.kv_cache_groups
+        ]
+        # A request's groups take back-to-back ranges (_spec_warmup_block_ids),
+        # so ids stay disjoint across groups and requests.
+        nblk = sum(group_nblks)
+        if int(self.kv_cache_config.num_blocks) <= len(lens) * nblk + 1:
+            logger.warning(
+                "skip spec-decode warmup first pass of %d tokens: not enough kv blocks",
+                total,
+            )
+            return False
+        rids = [f"__spec_warmup_fp{idx}_{j}__" for j in range(len(lens))]
+        try:
+            # Disjoint low block ranges from block 1, as _warmup_spec_batch.
+            reqs = [
+                NewRequestData(
+                    req_id=rid,
+                    prompt_token_ids=[0] * n,
+                    prefill_token_ids=[0] * n,
+                    mm_features=[],
+                    sampling_params=SamplingParams(temperature=0.0),
+                    pooling_params=None,
+                    block_ids=_spec_warmup_block_ids(group_nblks, 1 + j * nblk),
+                    num_computed_tokens=0,
+                    lora_request=None,
+                )
+                for j, (rid, n) in enumerate(zip(rids, lens))
+            ]
+            so = SchedulerOutput.make_empty()
+            so.scheduled_new_reqs = reqs
+            so.num_scheduled_tokens = dict(zip(rids, lens))
+            so.total_num_scheduled_tokens = total
+            assert self.execute_model(so) is None
+            self.sample_tokens(None)
+            self.take_draft_token_ids()
+        except Exception:
+            if quiet:
+                logger.warning(
+                    "spec-decode warmup first pass of %d tokens: first attempt "
+                    "failed; retrying. Under DP/EP this can desynchronize ranks "
+                    "— if startup hangs after this line, that is the cause.",
+                    total,
+                    exc_info=True,
+                )
+            else:
+                logger.exception(
+                    "spec-decode warmup first pass of %d tokens failed", total
+                )
+            return False
+        finally:
+            self._warmup_spec_decode_cleanup(rids)
+        return True
 
     def _spec_warmup_bucket_grid(self, mixed: bool) -> list[int]:
         """Request counts to warm: the first count at which any program bucket
@@ -11923,7 +12246,10 @@ class TPUModelRunner(GPUModelRunner):
         top-k), so the warm-up runs the sampler a request without top-k runs.
         """
         if (
-            _packed_candidates_owner(self._greedy_head_owner) is not None
+            _packed_candidates_owner(
+                self._greedy_head_owner, self._draft_path_greedy_top_tokens
+            )
+            is not None
             and self._distributed_sampling_owner is None
         ):
             return greedy_top_tokens.LOCAL_TOPK_CANDIDATES
@@ -12713,7 +13039,10 @@ class TPUModelRunner(GPUModelRunner):
         # Main's distributed sampling, when the engine runs it, samples the
         # step instead.
         return (
-            _packed_candidates_owner(self._greedy_head_owner) is not None
+            _packed_candidates_owner(
+                self._greedy_head_owner, self._draft_path_greedy_top_tokens
+            )
+            is not None
             and self._distributed_sampling_owner is None
             and greedy_top_tokens.topk_candidates_step_eligible(
                 self.input_batch, self.requests
@@ -12988,17 +13317,24 @@ def _get_padded_num_reqs_with_upper_limit(x: int, upper_limit: int) -> int:
     return min(res, upper_limit)
 
 
-def _packed_candidates_owner(owner: torch.nn.Module | None) -> torch.nn.Module | None:
+def _packed_candidates_owner(
+    owner: torch.nn.Module | None, draft_path_greedy_top_tokens: bool
+) -> torch.nn.Module | None:
     """`owner` when the engine's steps can sample from packed top-k candidates
-    (TPU_GREEDY_TOP_TOKENS and the candidate option are on and the head gives
-    them, so not under an lm_head LoRA), else None. The serving gate and the
-    warmups of the candidate programs share it. Main's
-    tpu_vocab_parallel_sampling also sets the greedy head owner, and samples
-    from the full logits there, so without TPU_GREEDY_TOP_TOKENS no step takes
-    the candidates."""
+    (greedy top tokens and the candidate option are on and the head gives
+    them, so not under an lm_head LoRA), else None. Greedy top tokens is
+    TPU_GREEDY_TOP_TOKENS when it is set, else `draft_path_greedy_top_tokens`
+    (the engine's tpu_draft_path.greedy_top_tokens), as for the head owner
+    (greedy_top_tokens_enabled). The serving gate and the warmups of the
+    candidate programs share it. Main's tpu_vocab_parallel_sampling also sets
+    the greedy head owner, and samples from the full logits there, so without
+    greedy top tokens no step takes the candidates."""
+    greedy_top_tokens_on = envs.TPU_GREEDY_TOP_TOKENS
+    if greedy_top_tokens_on is None:
+        greedy_top_tokens_on = draft_path_greedy_top_tokens
     if (
         owner is None
-        or not envs.TPU_GREEDY_TOP_TOKENS
+        or not greedy_top_tokens_on
         or envs.TPU_SAMPLER_TOPK_CANDIDATES <= 0
         or not greedy_top_tokens.topk_candidates_supported(owner)
     ):

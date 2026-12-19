@@ -1009,6 +1009,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         phase_based_profiler=None,
         _is_async_drafter=False,
         _greedy_head_owner=None,
+        _draft_path_greedy_top_tokens=False,
         _distributed_sampling_owner=owner,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),

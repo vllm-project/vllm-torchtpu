@@ -49,6 +49,11 @@ SECTION = "qwen3_5"
 # released Qwen3.5-397B-A17B checkpoints declare.
 ARCHITECTURES = frozenset({"Qwen3_5MoeForConditionalGeneration"})
 
+# Field metadata key of a setting measured only for Qwen3.5-397B-A17B's
+# checkpoint shape on TPU7x (hooks._is_calibrated). ``get`` refuses such a
+# setting set away from its default on any other engine.
+MEASURED_ONLY = "measured_only"
+
 
 @dataclasses.dataclass(frozen=True)
 class Qwen35Settings:
@@ -77,6 +82,16 @@ class Qwen35Settings:
     validation entries' legs and off elsewhere (``hooks.fused_qk_norm_rope``).
     ``true`` turns it on for any Qwen3.5 engine; a layer the kernel cannot
     compute keeps the eager path and says why. ``false`` turns it off."""
+
+    quantize_target_lm_head: bool = dataclasses.field(
+        default=False, metadata={MEASURED_ONLY: True}
+    )
+    """The target computes its logits with a W8A8 FP8 copy of its LM head,
+    while the MTP draft keeps the checkpoint's BF16 head (the config hook sets
+    the runner's ``tpu_draft_path.quantize_target_lm_head``). Off by default:
+    it is a quality/speed trade-off, measured in the trade-offs-on validation
+    arms, and only for Qwen3.5-397B-A17B's checkpoint shape on TPU7x
+    (MEASURED_ONLY)."""
 
 
 def _field_types() -> dict[str, Any]:
@@ -176,6 +191,29 @@ def _section(vllm_config: VllmConfig) -> Any:
     return None
 
 
+def _check_measured_only(vllm_config: VllmConfig, result: Qwen35Settings) -> None:
+    """Raise on a MEASURED_ONLY setting set away from its default on an engine
+    other than the one it was measured on."""
+    names = [
+        f.name
+        for f in dataclasses.fields(result)
+        if f.metadata.get(MEASURED_ONLY) and getattr(result, f.name) != f.default
+    ]
+    if not names:
+        return
+    # Lazy: hooks imports this module.
+    from vllm_torchtpu.models.qwen3_5 import hooks
+
+    if hooks._is_calibrated(vllm_config.model_config):
+        return
+    raise NotImplementedError(
+        f"additional_config[{SECTION!r}] {names} were measured only for "
+        "Qwen3.5-397B-A17B's checkpoint shape on TPU7x (this engine's "
+        "checkpoint or TPU chip differs, or the chip cannot be read: is "
+        "TPU_ACCELERATOR_TYPE set?). Remove them here."
+    )
+
+
 def get(vllm_config: VllmConfig) -> Qwen35Settings:
     """The Qwen3.5 settings of this engine.
 
@@ -185,7 +223,9 @@ def get(vllm_config: VllmConfig) -> Qwen35Settings:
     """
     raw = _section(vllm_config)
     if is_qwen3_5(vllm_config.model_config):
-        return parse(raw)
+        result = parse(raw)
+        _check_measured_only(vllm_config, result)
+        return result
     if raw is not None:
         arch = (
             vllm_config.model_config.architecture
