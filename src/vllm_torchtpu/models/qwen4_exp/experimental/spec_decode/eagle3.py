@@ -3060,7 +3060,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # positions so the block-table build uses the zeroed-table branch
             # instead of slicing the real (idle-rank) block table.
             position_ids_override=chunk.attn_ctx.position_ids_override,
-            sequence_layout_descriptor=(chunk.attn_ctx.sequence_layout_descriptor),
+            use_pcp_streaming=chunk.attn_ctx.use_pcp_streaming,
         )
         try:
             slot_mappings = runner.empty_slot_mappings
@@ -3522,9 +3522,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
 
         actual_num_reqs = min(bucket, num_reqs)
         qsl_np = np.arange(num_reqs + 1, dtype=np.int32)
-        sequence_layout_descriptor = self._dp_dummy_sequence_layout_descriptor(
-            bucket=bucket, num_reqs=num_reqs
-        )
         attn_ctx = AttentionMetadataBuilderContext(
             num_reqs=num_reqs,
             start_index=0,
@@ -3541,7 +3538,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
             # slicing the real block table, which on an idle rank is shorter
             # than num_reqs and would fail to broadcast.
             position_ids_override=token_positions,
-            sequence_layout_descriptor=sequence_layout_descriptor,
+            use_pcp_streaming=(
+                runner.pcp_manager is not None and runner.pcp_manager.uses_pcp_streaming
+            ),
         )
         chunk = DraftChunkInputs(
             input_ids=input_ids,

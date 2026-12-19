@@ -83,7 +83,9 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
   --port 8400 \
   --tensor-parallel-size 4 \
   --prefill-context-parallel-size 2 \
+  --cp-kv-cache-interleave-size 256 \
   --enable-expert-parallel \
+  --language-model-only \
   --kv-cache-dtype fp8 \
   --block-size 256 \
   --attention-backend CUSTOM \

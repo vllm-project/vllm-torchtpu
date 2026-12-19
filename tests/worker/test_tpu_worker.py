@@ -1090,6 +1090,33 @@ def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
     assert "num_speculative_tokens" in message
 
 
+def test_pcp_streaming_reserve_is_subtracted_logged_and_shown_on_oom(monkeypatch):
+    """The interleaved PCP streaming reserve reduces available HBM and is logged."""
+    from tests.utils.logging import captured_report
+
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=7 * utils.GBYTES, peer=0
+    )
+
+    def mk(gb, routed=0):
+        return utils.HbmReserves(0, 0, 0, routed, pcp_streaming=gb * utils.GBYTES)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(1)
+    with captured_report() as logs:
+        assert worker.determine_available_memory() == 6 * utils.GBYTES
+    assert any("pcp_streaming_hbm_reserve_gb=1.0GiB" in msg for msg in logs)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8)
+    with pytest.raises(ValueError, match="pcp_streaming_hbm_reserve_gb=8.0GiB") as err:
+        worker.determine_available_memory()
+    assert "--max-num-batched-tokens" in str(err.value)
+
+    worker.model_runner.post_profile_hbm_reserves.return_value = mk(8, utils.GBYTES)
+    with pytest.raises(ValueError) as both_err:
+        worker.determine_available_memory()
+    assert str(both_err.value).count("--max-num-batched-tokens or --max-num-seqs") == 1
+
+
 def test_shutdown_stops_the_routed_experts_connector():
     """Shutdown closes the connector, whose writer thread would otherwise
     outlive the engine. A worker without capture, or one that failed before

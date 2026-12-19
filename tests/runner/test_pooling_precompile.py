@@ -838,9 +838,7 @@ def test_runner_sampling_precompile_bypassed_for_pooling(is_pooling):
     runner = SimpleNamespace(
         is_pooling_model=is_pooling,
         _pp_is_last=True,
-        get_pcp_planner=lambda: SimpleNamespace(
-            uses_selected_logits_hidden_states=True
-        ),
+        pcp_manager=SimpleNamespace(uses_selected_logits_hidden_states=True),
     )
     for name in names:
         setattr(runner, name, MagicMock())
@@ -907,7 +905,7 @@ def test_runner_pool_chunk_gates_chunked_last(use_static):
     hidden = _padded_hidden([6, 4], 16)
 
     out = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, hidden, 0, 2, 16, 8, None, None
+        runner, sched, hidden, 0, 2, 16, 8, None
     )
     if use_static:
         assert isinstance(out, StaticPoolerChunkOutput)
@@ -933,7 +931,7 @@ def test_runner_pool_chunk_stages_static_pool_uploads():
     )
 
     out = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, _padded_hidden([6, 4], 16), 0, 2, 16, 8, None, None
+        runner, sched, _padded_hidden([6, 4], 16), 0, 2, 16, 8, None
     )
 
     assert isinstance(out, StaticPoolerChunkOutput)
@@ -967,7 +965,7 @@ def _pool_eager_chunk(monkeypatch, pooling_type, device):
     hidden_on_device = hidden.to(device)
 
     rows = runner_mod.TPUModelRunner._pool_chunk(
-        runner, sched, hidden_on_device, 0, 2, 16, 8, None, None
+        runner, sched, hidden_on_device, 0, 2, 16, 8, None
     )
 
     staged = [host for host, _ in runner._unfenced_h2d_sources]

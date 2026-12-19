@@ -240,6 +240,9 @@ class HbmReserves(NamedTuple):
                        take (allocated at capture_model).
       draft_step:      the transients of a DFlash2 draft step, whose warmup
                        runs only after the KV cache is sized.
+      pcp_streaming:   peak single-layer scratch buffers for interleaved PCP
+                       streamed attention and GDN kernels, which profile_run
+                       skips on an empty KV cache.
     """
 
     kv_connector: int
@@ -248,6 +251,7 @@ class HbmReserves(NamedTuple):
     routed_experts: int
     megakernel: int = 0
     draft_step: int = 0
+    pcp_streaming: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -462,10 +466,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
 class HostScheduleModel:
     """Mixin for models that read ``AttentionMetadata.host_schedule``.
 
-    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
-    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
-    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
-    subclasses ``HostScheduleModel``.
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on non-PCP
+    steps (and all-zero snapshots on idle ``dp_lockstep`` non-PCP dummy
+    runs) only when the loaded model subclasses ``HostScheduleModel``.
     """
 
 
