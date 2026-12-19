@@ -374,12 +374,15 @@ def _write_schedule_to_hbm(
     flat_smem = jax.tree_util.tree_leaves(schedule_smem)
     dma_list = []
     for h, s in zip(flat_hbm, flat_smem):
+        if s.shape[0] == 0:
+            continue
         element_size = s.shape[0] // cfgs.max_steps_ub
         if h.shape[0] > 1:
             if scalars_only:
                 continue
             write_size = num_steps * element_size
             write_size = utils.align_to(write_size, 128)
+            write_size = jnp.minimum(write_size, s.shape[0])
             output_offset = hbm_offset_aligned * element_size
         else:
             write_size = h.shape[0]
@@ -505,6 +508,7 @@ def flush_to_hbm(
     cfgs: configs.RpaConfigs,
 ):
     last_step = utils.align_to(count, cfgs.batch_size)
+    num_active_steps = last_step // cfgs.batch_size
 
     @pl.loop(count, last_step)
     @jax.named_scope("mask_out_steps")
@@ -512,12 +516,12 @@ def flush_to_hbm(
         step, b_idx = divmod(idx, cfgs.batch_size)
         _mask_out_steps(step, b_idx=b_idx, schedule_smem=schedule)
 
-    _compute_waits(schedule, 0, last_step // cfgs.batch_size, cfgs=cfgs)
+    _compute_waits(schedule, 0, num_active_steps, cfgs=cfgs)
     _write_schedule_to_hbm(
         schedule,
         schedule_hbm_ref,
         hbm_offset,
-        cfgs.max_steps_ub,
+        num_active_steps,
         dma_sem,
         cfgs=cfgs,
     )
@@ -748,7 +752,11 @@ class BaseMetadataComputer:
         return self.advance_carry(carry)
 
     def advance_carry(self, carry: LoopCarry) -> LoopCarry:
-        new_count = carry.count + 1
+        # Once the HBM schedule is full, drop the steps past it (bounds checks
+        # are off downstream): count stays 0, so no chunk is flushed past the
+        # schedule, and the last flush writes only the scalars.
+        capacity = self.cfgs.max_schedule_size_multiplier * self.cfgs.max_steps_ub
+        new_count = jnp.where(carry.hbm_offset < capacity, carry.count + 1, 0)
         return jax.lax.cond(
             new_count < self.cfgs.max_steps_ub * self.cfgs.batch_size,
             lambda c: c,
@@ -968,6 +976,9 @@ def rpa_metadata_schedule_kernel(
     )
     count = loop_carry.count
     hbm_offset = loop_carry.hbm_offset
+    # Steps past the HBM schedule were dropped (advance_carry): count is 0
+    # once it is full, so steps stops at its capacity, and every chunk below
+    # it is full, so rpa_kernel reads exactly what was written.
     steps = pl.cdiv(count, cfgs.batch_size) + hbm_offset
     schedule_ref.actual_steps[0] = steps
 
