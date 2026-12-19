@@ -529,6 +529,7 @@ def _make_sample_runner(
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
+        TPUModelRunner._gather_spec_draft_probs,
         TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,

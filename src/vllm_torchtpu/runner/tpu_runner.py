@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import itertools
 import math
 import os
 import time
@@ -261,7 +262,7 @@ from vllm_torchtpu.spec_decode.dflash2_architectures import (
     CANDIDATE_HEAD_DRAFT_ARCHITECTURES,
     DFLASH2_DRAFT_ARCHITECTURES,
 )
-from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer, sampling_drafter
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 from vllm_torchtpu.spec_decode.proposer_registry import build_draft_proposer
 from vllm_torchtpu.spec_decode.utils import (
@@ -6296,7 +6297,7 @@ class TPUModelRunner(GPUModelRunner):
                 device=logits.device,
                 generator=sampling_generator,
             )
-        temperatures = top_k = top_p = recover_u = None
+        temperatures = top_k = top_p = recover_u = draft_probs = None
         topk_candidates = 0
         apply_topk_topp = True
         if do_sampling:
@@ -6309,6 +6310,9 @@ class TPUModelRunner(GPUModelRunner):
             recover_u = torch.rand_like(
                 target_logits, dtype=torch.float32, generator=sampling_generator
             )
+            # Greedy verification ignores q, so an all-greedy chunk after a
+            # probabilistic draft step skips the upload and full-vocab gather.
+            draft_probs = self._gather_spec_draft_probs(md, cur_start_idx, cur_end_idx)
         next_tokens = self.rejection_sampler(
             draft_token_ids=draft_token_ids,
             num_draft_tokens=md.draft_lengths,
@@ -6326,10 +6330,27 @@ class TPUModelRunner(GPUModelRunner):
             topk_candidates=topk_candidates,
             target_argmax=target_argmax,
             apply_topk_topp=apply_topk_topp,
+            draft_probs=draft_probs,
         )
         for proc in processors:
             proc.finish(next_tokens)
         return next_tokens
+
+    def _gather_spec_draft_probs(
+        self, md: SpecDecodeMetadata, cur_start_idx: int, cur_end_idx: int
+    ) -> torch.Tensor | None:
+        """The distribution each of this chunk's draft tokens was sampled
+        from, `[padded_logits_length, vocab]`, when the drafter sampled
+        probabilistically (DSparkProposer.gather_draft_probs). None, which
+        the sampler verifies as one-hot, for greedy drafting and for a
+        sampling drafter's chunk with a request that has no q row."""
+        drafter = sampling_drafter(self.drafter)
+        if drafter is None:
+            return None
+        req_ids = self.input_batch.req_ids[cur_start_idx:cur_end_idx]
+        return drafter.gather_draft_probs(
+            req_ids, md.draft_lengths_cpu, md.segment_ids, md.group_indices
+        )
 
     @torch.no_grad()
     def sample_tokens(
@@ -7326,6 +7347,11 @@ class TPUModelRunner(GPUModelRunner):
                 if isinstance(self.drafter, DFlash2Proposer)
                 else 0
             ),
+            draft_probs=(
+                self.drafter.probabilistic_hbm_reserve_bytes()
+                if isinstance(self.drafter, DSparkProposer)
+                else 0
+            ),
         )
 
     def megakernel_hbm_reserve_bytes(self) -> int:
@@ -8159,6 +8185,20 @@ class TPUModelRunner(GPUModelRunner):
         max_positions = num_reqs * (k + 1)
         return prev_num_reqs < num_tokens and prev_num_tokens < max_positions
 
+    def _max_spec_verify_len(self) -> int:
+        """The longest verify chunk's padded_logits_length.
+
+        A verify chunk samples at most num_reqs * (K + 1) positions, which can
+        exceed max_num_batched_tokens (the largest bucket); logits rows never
+        do, hence the min.
+        """
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        return _get_padded_token_len(
+            self.num_tokens_paddings,
+            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
+        )
+
     @contextlib.contextmanager
     def _precompile_timed(self, name: str):
         """Times one AOT bucket precompile pass and runs it under no_grad.
@@ -8687,10 +8727,7 @@ class TPUModelRunner(GPUModelRunner):
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
         widths = token_id_logprobs.static_widths(self.model_config.max_logprobs)
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         with self._precompile_timed("spec_logprobs"):
             for num_tokens in self.num_tokens_paddings:
                 if num_tokens > max_logits_len:
@@ -8804,8 +8841,11 @@ class TPUModelRunner(GPUModelRunner):
             # changes; dtypes mirror get_spec_decode_metadata so the graph is
             # byte-identical.
             token_inputs: tuple[torch.Tensor, ...] = ()
+            warm_q: torch.Tensor | None = None
+            drafter = sampling_drafter(self.drafter)
             for num_tokens, num_reqs in pairs:
                 if not token_inputs or token_inputs[0].shape[0] != num_tokens:
+                    warm_q = None
                     token_inputs = (
                         torch.zeros(
                             (num_tokens, self.vocab_size),
@@ -8867,10 +8907,21 @@ class TPUModelRunner(GPUModelRunner):
                     dtype=torch.float32,
                 ).to(self.device)
                 # Each graph the random path picks from, as in
-                # _precompile_sample_from_logits.
-                for topk_candidates, apply_topk_topp in random_sampler_variants(
-                    self._topk_candidate_blocks()
-                ):
+                # _precompile_sample_from_logits, and each again with q
+                # (draft_probs) when the drafter samples its drafts. The
+                # drafter gathers q as a verify chunk does, which compiles
+                # that gather at this length too. q depends only on the
+                # length, so it is gathered once per length.
+                warm_draft_probs: list[torch.Tensor | None] = [None]
+                if drafter is not None:
+                    if warm_q is None:
+                        warm_q = drafter.warmup_draft_probs(segment_ids, group_indices)
+                    warm_draft_probs.append(warm_q)
+                passes = itertools.product(
+                    warm_draft_probs,
+                    random_sampler_variants(self._topk_candidate_blocks()),
+                )
+                for draft_probs, (topk_candidates, apply_topk_topp) in passes:
                     out = self.rejection_sampler(
                         draft_token_ids=draft_token_ids,
                         num_draft_tokens=draft_lengths,
@@ -8887,6 +8938,7 @@ class TPUModelRunner(GPUModelRunner):
                         do_sampling=True,
                         topk_candidates=topk_candidates,
                         apply_topk_topp=apply_topk_topp,
+                        draft_probs=draft_probs,
                     )
                     synchronize_tensors(out)
                 logger.info(
@@ -8898,17 +8950,7 @@ class TPUModelRunner(GPUModelRunner):
     def _spec_verify_warm_pairs(self) -> list[tuple[int, int]]:
         """The (padded_logits_length, padded_num_reqs) shapes the verify
         warm-up sweeps, in the order the runtime buckets follow."""
-        assert self.speculative_config is not None
-        k = self.speculative_config.num_speculative_tokens
-        # The verify chunk samples at most num_reqs*(K+1) positions; bound the
-        # padded_logits_length sweep to the bucket that covers the full batch.
-        # Use min here because num_reqs*(K+1) can exceed max_num_batched_tokens
-        # (which is the largest bucket), and logits rows never exceed the largest
-        # bucket.
-        max_logits_len = _get_padded_token_len(
-            self.num_tokens_paddings,
-            min(self.max_num_reqs * (k + 1), self.num_tokens_paddings[-1]),
-        )
+        max_logits_len = self._max_spec_verify_len()
         pairs = []
         for num_tokens in self.num_tokens_paddings:
             if num_tokens > max_logits_len:

@@ -240,6 +240,10 @@ class HbmReserves(NamedTuple):
                        take (allocated at capture_model).
       draft_step:      the transients of a DFlash2 draft step, whose warmup
                        runs only after the KV cache is sized.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
     """
 
     kv_connector: int
@@ -248,6 +252,7 @@ class HbmReserves(NamedTuple):
     routed_experts: int
     megakernel: int = 0
     draft_step: int = 0
+    draft_probs: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:

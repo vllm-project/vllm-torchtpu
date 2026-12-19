@@ -30,6 +30,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.models.utils import PPMissingLayer
 
+from vllm_torchtpu.layers.adapter.sample.top_k_top_p import gumbel_noise_from_uniform
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -44,6 +45,25 @@ if TYPE_CHECKING:
         AttentionMetadataBuilderContext,
     )
     from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
+
+
+def sample_draft_tokens(
+    logits: torch.Tensor,
+    temperatures: torch.Tensor,
+    uniform: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Samples a token per row of `logits` `[rows, vocab]` at `temperatures`
+    (`[rows]` or `[rows, 1]`; 0 takes the argmax) and returns it with q,
+    softmax(logits / T) float32: no top-k/top-p, so q is the exact proposal."""
+    temps = temperatures.reshape(-1, 1).to(torch.float32)
+    is_greedy = temps <= 0
+    scaled = logits.to(torch.float32) / torch.where(is_greedy, 1.0, temps)
+    probs = torch.softmax(scaled, dim=-1)
+    # Gumbel-max in logit space: argmax(scaled - log(-log u)) ~ softmax(scaled).
+    sampled = torch.argmax(scaled + gumbel_noise_from_uniform(uniform), dim=-1)
+    greedy = torch.argmax(logits, dim=-1)
+    token_ids = torch.where(is_greedy.squeeze(-1), greedy, sampled)
+    return token_ids, probs
 
 
 def verify_window_len(spec_config: Any) -> int:
