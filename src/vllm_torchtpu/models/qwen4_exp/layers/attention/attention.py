@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, cast
 
 import torch
 from torch import nn
+from vllm.config import get_current_vllm_config_or_none
 from vllm.distributed import get_tensor_model_parallel_world_size
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.attention import Attention
@@ -34,6 +35,7 @@ from vllm_torchtpu.models.qwen4_exp.adapter.dense_attn import (
 from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
     StepAttnMetadata,
     read_num_valid_tokens,
+    read_qsa_compact_cache,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     AttentionDesc,
@@ -41,16 +43,25 @@ from vllm_torchtpu.models.qwen4_exp.layers.attention.plan import (
     CoreAttn,
     OutProj,
     QKVProj,
+    TokamaxQsaRuntime,
+    _tokamax_qsa_static_supported,
+    _tokamax_qsa_supported,
 )
 from vllm_torchtpu.models.qwen4_exp.layers.attention.qsa import (
+    DEFAULT_PREFILL_GROUP_SIZE,
     Qwen4ExpQSA,
     dense_max_model_len,
+    qsa_rope_params,
 )
 
 if TYPE_CHECKING:
     from transformers import Qwen4ExpTextConfig
     from vllm.config import CacheConfig, ModelConfig
     from vllm.model_executor.layers.quantization.base_config import QuantizationConfig
+
+    from vllm_torchtpu.models.qwen4_exp.layers.attention.metadata import (
+        QsaCompactCache,
+    )
 
 
 class Qwen4ExpAttention(nn.Module):
@@ -67,6 +78,7 @@ class Qwen4ExpAttention(nn.Module):
         reduce_results: bool = True,
         attn_batched_rpa: bool = False,
         core_attn: CoreAttn | None = None,
+        qsa_prefill_group_size: int = DEFAULT_PREFILL_GROUP_SIZE,
     ) -> None:
         super().__init__()
         self.num_heads, self.num_kv_heads = _tp_head_counts(config)
@@ -114,6 +126,9 @@ class Qwen4ExpAttention(nn.Module):
 
         # Resolve the 3-step plan once; forward() only matches on self.plan.
         self.dense_max_model_len = dense_max_model_len(config)
+        vllm_config = get_current_vllm_config_or_none()
+        spec_config = None if vllm_config is None else vllm_config.speculative_config
+        qsa_rope = qsa_rope_params(config, self.head_dim)
         self.desc = AttentionDesc.from_configs(
             num_heads=self.num_heads,
             num_kv_heads=self.num_kv_heads,
@@ -122,7 +137,21 @@ class Qwen4ExpAttention(nn.Module):
             model_config=model_config,
             cache_config=cache_config,
             batched_rpa=attn_batched_rpa,
+            compress_ratio=config.indexer_compress_ratio or 0,
+            rope_1d_unscaled=qsa_rope is not None,
+            rope_dim=0 if qsa_rope is None else qsa_rope[0],
+            index_head_dim=config.indexer_head_dim or 0,
+            num_speculative_tokens=(
+                0 if spec_config is None else spec_config.num_speculative_tokens
+            ),
         )
+        # Static layer default for tokamax QSA grouped prefill; a step may
+        # override it via QsaCompactCache. Never derived from tensor shapes.
+        if qsa_prefill_group_size < 1:
+            raise ValueError(
+                f"qsa_prefill_group_size must be >= 1, got {qsa_prefill_group_size}."
+            )
+        self.qsa_prefill_group_size = qsa_prefill_group_size
         self.plan = AttentionPlan.resolve(self.desc, core_attn=core_attn)
         if self.plan.core_attn is CoreAttn.BATCHED_RPA:
             # Register the tokamax custom op outside torch.compile tracing.
@@ -151,6 +180,8 @@ class Qwen4ExpAttention(nn.Module):
                 cache_config=cache_config,
                 quant_config=quant_config,
                 prefix=prefix,
+                use_tokamax=_tokamax_qsa_static_supported(self.desc),
+                default_prefill_group_size=qsa_prefill_group_size,
             )
             if self.plan.core_attn is CoreAttn.QSA
             else None
@@ -238,6 +269,61 @@ class Qwen4ExpAttention(nn.Module):
             v_scale=v_scale,
         )
 
+    def _static_kv_scales(
+        self, kv_cache: torch.Tensor
+    ) -> tuple[float | None, float | None]:
+        """Python-float K/V scales for an 8-bit pool, (None, None) otherwise."""
+        if kv_cache.element_size() != 1:
+            return None, None
+        # Upstream vLLM stores static KV scales on private float attrs.
+        k_scale = float(cast("float", self.attn._k_scale_float))  # noqa: SLF001
+        # Same private-attribute access for the value scale.
+        v_scale = float(cast("float", self.attn._v_scale_float))  # noqa: SLF001
+        return k_scale, v_scale
+
+    def _run_tokamax_qsa(
+        self,
+        hidden_states: torch.Tensor,
+        q: torch.Tensor,
+        kv: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
+    ) -> torch.Tensor | None:
+        """Output of the tokamax QSA core, or None for the plain-XLA path.
+
+        Runs only when the op is loaded and a producer published this layer's
+        compact caches. tokamax writes the main KV pool itself, so ``self.attn``
+        is never called here; it only holds the cache spec, layer name and KV
+        scales.
+        """
+        indexer = self.indexer
+        if indexer is None or indexer.tokamax_op is None:
+            return None
+        cache = read_qsa_compact_cache(indexer.prefix)
+        if cache is None:
+            return None
+        main_pool = self.attn.kv_cache
+        if main_pool.numel() == 0:
+            # Profiling/warmup before the KV cache is bound.
+            return torch.zeros_like(q)
+        if not _tokamax_qsa_supported(
+            self.desc, _tokamax_qsa_runtime(main_pool, cache)
+        ):
+            return None
+        attn_metadata = get_forward_context().attn_metadata
+        assert isinstance(attn_metadata, dict)
+        metadata = cast("StepAttnMetadata", attn_metadata[self.attn.layer_name])
+        k_scale, v_scale = self._static_kv_scales(main_pool)
+        return indexer.forward_tokamax(
+            q=q,
+            kv=kv,
+            hidden_states=hidden_states,
+            main_pool=main_pool,
+            metadata=metadata,
+            cache=cache,
+            k_scale=k_scale,
+            v_scale=v_scale,
+            prefill_group_size=cache.prefill_group_size,
+        )
+
     def _core_attn(
         self,
         positions: torch.Tensor,
@@ -256,6 +342,9 @@ class Qwen4ExpAttention(nn.Module):
                 return self._run_batched_rpa(q, k, v)
             case CoreAttn.QSA:
                 assert self.indexer is not None
+                tokamax_out = self._run_tokamax_qsa(hidden_states, q, kv)
+                if tokamax_out is not None:
+                    return tokamax_out
                 main_pool = self.attn.kv_cache
                 if main_pool.numel() > 0:
                     attn_metadata = get_forward_context().attn_metadata
@@ -292,6 +381,29 @@ class Qwen4ExpAttention(nn.Module):
                 return out
             case OutProj.FUSED:
                 raise NotImplementedError("OutProj.FUSED is wired in a follow-up PR.")
+
+
+def _dim(tensor: torch.Tensor, axis: int) -> int:
+    """``tensor.shape[axis]``, or 0 when the tensor has too few dims."""
+    return int(tensor.shape[axis]) if tensor.ndim > axis else 0
+
+
+def _tokamax_qsa_runtime(
+    main_pool: torch.Tensor, cache: QsaCompactCache
+) -> TokamaxQsaRuntime:
+    """Pool facts of one step for ``_tokamax_qsa_supported``."""
+    return TokamaxQsaRuntime(
+        op_available=True,
+        has_compact_cache=True,
+        main_pool_dtype=main_pool.dtype,
+        main_pages=_dim(main_pool, 0),
+        page_size=_dim(main_pool, 1),
+        pool_lane_dim=int(main_pool.shape[-1]),
+        index_pages=_dim(cache.index_pool, 0),
+        index_blocks_per_page=2 * _dim(cache.index_pool, 1),
+        shared_index_tables=cache.index_block_tables is None,
+        ring_size=_dim(cache.raw_ring, 1),
+    )
 
 
 def _tp_head_counts(config: Qwen4ExpTextConfig) -> tuple[int, int]:
