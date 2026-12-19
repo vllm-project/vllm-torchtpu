@@ -55,6 +55,22 @@ def _model(n_dense=3, n_moe=6):
 
 def test_flag_off_by_default():
     assert envs.TPU_MINIMAX_M3_MK_PLANS_STACKS is False
+    assert envs.TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS is False
+
+
+def test_default_is_scales_only():
+    """mb3b: the scale stacks win, the weight stacks lose; without PLANS_STACKS_WEIGHTS the ws weight copies stay
+    unused even when they would qualify, and the modules keep their weights as per-layer operands."""
+    layers = _model()
+    _ws_copies(layers)
+    assert dict(mb.build_plan_stacks(layers[3:])) == {"o_s": "pl_oproj_s", "s1": "pl_sh_gu_s", "s2": "pl_sh_dn_s"}
+
+
+def test_weights_flag_adds_weight_stacks(monkeypatch):
+    layers = _model()
+    _ws_copies(layers)
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS", True, raising=False)
+    assert set(dict(mb.build_plan_stacks(layers[3:]))) == {"o_w", "o_s", "w1", "s1", "w2", "s2"}
 
 
 def test_copy_rows_recorded_only_for_copies():
@@ -73,7 +89,7 @@ def test_plan_stacks_rows_are_the_modules_tensors():
               for i, ly in enumerate(layers) if ly.is_moe_layer for nm in ("o_w", "w1", "w2")}
     _ws_copies(layers)
     first = 3
-    stacks = dict(mb.build_plan_stacks(layers[first:]))
+    stacks = dict(mb.build_plan_stacks(layers[first:], weights=True))
     assert stacks == {"o_w": "oproj_w", "o_s": "pl_oproj_s", "w1": "sh_gu_w", "s1": "pl_sh_gu_s",
                       "w2": "sh_dn_w", "s2": "pl_sh_dn_s"}
     for nm in ("o_s", "s1", "s2"):
@@ -96,7 +112,7 @@ def test_offsets_map_l0_to_the_rows():
     layers = _model()
     _ws_copies(layers)
     first = 3
-    stacks = dict(mb.build_plan_stacks(layers[first:]))
+    stacks = dict(mb.build_plan_stacks(layers[first:], weights=True))
     for i, ly in enumerate(layers[first:], start=first):
         l0 = i - first  # RESTACK Kernel A row form (ka_row): MoE index
         for nm, g in stacks.items():
@@ -108,7 +124,7 @@ def test_offsets_map_l0_to_the_rows():
 
 def test_no_ws_copy_scales_only():
     layers = _model()
-    stacks = dict(mb.build_plan_stacks(layers[3:]))
+    stacks = dict(mb.build_plan_stacks(layers[3:], weights=True))
     assert set(stacks) == {"o_s", "s1", "s2"}
 
 
@@ -117,14 +133,14 @@ def test_weight_copy_of_another_dtype_is_not_used():
     moe = [ly for ly in layers if ly.is_moe_layer]
     mkb_layout.restack("oproj_w", [(ly.self_attn.o_proj, "weight") for ly in layers], copy=True, cast=torch.float32)
     mkb_layout.restack_linears("sh_gu", [ly.block_sparse_moe.shared_experts.gate_up_proj for ly in moe], copy=True)
-    stacks = dict(mb.build_plan_stacks(layers[3:]))
+    stacks = dict(mb.build_plan_stacks(layers[3:], weights=True))
     assert "o_w" not in stacks and stacks["w1"] == "sh_gu_w" and "w2" not in stacks
 
 
 def test_weight_copy_missing_a_layer_is_not_used():
     layers = _model()
     mkb_layout.restack_linears("oproj", [ly.self_attn.o_proj for ly in layers[:-1]], copy=True)
-    assert "o_w" not in dict(mb.build_plan_stacks(layers[3:]))
+    assert "o_w" not in dict(mb.build_plan_stacks(layers[3:], weights=True))
 
 
 def test_stack_row_precedence():

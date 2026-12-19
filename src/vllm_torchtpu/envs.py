@@ -571,6 +571,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MK_SMALL_STACKS: bool = False
     TPU_MINIMAX_M3_MK_ANCHOR_DEDUP: bool = False
     TPU_MINIMAX_M3_MK_PLANS_STACKS: bool = False
+    TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_ONEHOP: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_RH_Q1_GROUP_ROWS: int = 0
@@ -4176,10 +4177,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # router weight of a layer whose bf16 router copy is what every trace reads.
     "TPU_MINIMAX_M3_MK_ANCHOR_DEDUP": env_bool("TPU_MINIMAX_M3_MK_ANCHOR_DEDUP", default=False),
     # MKB: a MODE=full extra plan (TPU_MINIMAX_M3_MK_BACKBONE_PLANS) next to a MODE=ws main plan reads its o_proj /
-    # shared gate_up / shared down weights at the layer row of the ws plan's MKB-only weight copies (XLA_STACKS) and
-    # their scales from exact f32 [L, N] copies built for it, instead of one per-layer operand each (c16 T8 mb3:
-    # stacks -98..-196 us per step). Off: the extra plan takes each layer's own tensors.
+    # shared gate_up / shared down scales from exact f32 [L, N] copies built for it instead of one per-layer operand
+    # each (c16 T8 mb3b: -119 us per step). Off: the extra plan takes each layer's own tensors.
     "TPU_MINIMAX_M3_MK_PLANS_STACKS": env_bool("TPU_MINIMAX_M3_MK_PLANS_STACKS", default=False),
+    # With TPU_MINIMAX_M3_MK_PLANS_STACKS: the extra plan also reads the weights at the layer row of the ws plan's
+    # MKB-only weight copies (XLA_STACKS). c16 T8 mb3b: +33 us against scales only (weights alone +57 us).
+    "TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS": env_bool("TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS", default=False),
     # Profiling only: each stage of the RH all-reduce kernels (barrier, reduce-scatter levels, all-gather, drain) in
     # its own named scope (Mosaic trace regions with libtpu --xla_enable_custom_call_region_trace=true).
     "TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES": env_bool("TPU_TP_PALLAS_ALL_REDUCE_RH_SCOPES", default=False),

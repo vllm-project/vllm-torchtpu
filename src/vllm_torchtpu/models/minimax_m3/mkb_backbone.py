@@ -2330,7 +2330,7 @@ def build_small_stacks(mkb_layers: list) -> int:
     return n
 
 
-# TPU_MINIMAX_M3_MK_PLANS_STACKS: the weights an extra full plan reads from the ws plan's MKB-only copies (XLA_STACKS
+# TPU_MINIMAX_M3_MK_PLANS_STACKS(_WEIGHTS): the weights an extra full plan reads from the ws plan's MKB-only copies (XLA_STACKS
 # oproj / shared under MODE=ws, the modules' own bf16 / fp8 tensors stacked), and the f32 [L, N] scale copies built for
 # it (the ws copies keep the modules' scale dtype; Kernel A / the MKB layer read f32 scale stacks)
 PLAN_WEIGHT_STACKS = ("o_w", "w1", "w2")
@@ -2345,15 +2345,18 @@ def _linear_holder(ly: Any, nm: str) -> Any:
     return sh.gate_up_proj if nm in ("w1", "s1") else sh.down_proj
 
 
-def build_plan_stacks(mkb_layers: list) -> tuple:
-    """TPU_MINIMAX_M3_MK_PLANS_STACKS, an extra full plan's stacks: ((mkb name, group), ...) in _XLA_STACK order. A
-    weight goes in when every MKB layer has a row in the ws copy of its group (same tensor values: the copy stacks the
-    module's own weight); each scale gets an exact f32 MKB-only copy (row r = mkb_layers[r], the modules keep their
-    scales). Nothing is moved: the served XLA readers and the ws program see the same tensors as before."""
+def build_plan_stacks(mkb_layers: list, weights: bool | None = None) -> tuple:
+    """TPU_MINIMAX_M3_MK_PLANS_STACKS, an extra full plan's stacks: ((mkb name, group), ...) in _XLA_STACK order. Each
+    scale gets an exact f32 MKB-only copy (row r = mkb_layers[r], the modules keep their scales). With `weights`
+    (default TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS) a weight also goes in when every MKB layer has a row in the ws copy
+    of its group (same tensor values: the copy stacks the module's own weight). Nothing is moved: the served XLA
+    readers and the ws program see the same tensors as before."""
     from vllm_torchtpu.layers.adapter import mkb_layout
 
+    if weights is None:
+        weights = envs.TPU_MINIMAX_M3_MK_PLANS_STACKS_WEIGHTS
     out = {}
-    for nm in PLAN_WEIGHT_STACKS:
+    for nm in PLAN_WEIGHT_STACKS if weights else ():
         g = _XLA_STACK[nm]
         if not mkb_layout.has(g):
             continue
