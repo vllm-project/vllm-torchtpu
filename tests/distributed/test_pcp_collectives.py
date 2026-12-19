@@ -33,6 +33,7 @@ def isolated_caches(monkeypatch):
     monkeypatch.setattr(mesh_utils, "_LAYOUT_CACHE", {})
     # Each axis keeps its own mesh cache; mesh_utils holds only the layout.
     monkeypatch.setattr(pcp, "_MESH_CACHE", {})
+    monkeypatch.setattr(pcp, "_WHOLE_STEP_PCP_ARCHS", set())
 
 
 @pytest.mark.parametrize(
@@ -406,3 +407,37 @@ def test_pcp_tp_mesh_rejects_wrong_tp_rank_order(monkeypatch):
     with pytest.raises(RuntimeError, match="TP group coordinates"):
         pcp.get_or_create_pcp_mesh(tp_axis_name="tp")
     native.assert_not_called()
+
+
+def test_whole_step_pcp_registry_controls_pcp_splits_tokens():
+    whole_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="WholeStepTestArch")
+    )
+    other_cfg = SimpleNamespace(
+        model_config=SimpleNamespace(architecture="StandardTestArch")
+    )
+    no_model_cfg = SimpleNamespace(model_config=None)
+    assert pcp.pcp_splits_tokens(whole_cfg) is True
+    assert pcp.pcp_splits_tokens(other_cfg) is True
+    assert pcp.pcp_splits_tokens(no_model_cfg) is True
+
+    pcp.register_whole_step_pcp_architectures("WholeStepTestArch")
+    assert pcp.pcp_splits_tokens(whole_cfg) is False
+    assert pcp.pcp_splits_tokens(other_cfg) is True
+    assert pcp.pcp_splits_tokens(no_model_cfg) is True
+
+
+@pytest.mark.parametrize(
+    ("args", "exc_type"),
+    [
+        ((), ValueError),
+        (("",), ValueError),
+        (("WholeStepTestArch", ""), ValueError),
+        ((("WholeStepTestArch",),), TypeError),
+    ],
+    ids=["empty_call", "empty_str", "partial_empty_str", "tuple_arg"],
+)
+def test_register_whole_step_pcp_architectures_validates_inputs(args, exc_type):
+    with pytest.raises(exc_type):
+        pcp.register_whole_step_pcp_architectures(*args)
+    assert not pcp._WHOLE_STEP_PCP_ARCHS
