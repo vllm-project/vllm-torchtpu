@@ -1395,6 +1395,7 @@ class Eagle3Proposer:
         stash = runner.__dict__.get("_vfy_seed")
         if stash is None:
             return None
+        vfy: Any = runner.__dict__.get("_vfy")
         spec, tokens, outs, vers = stash
         ok = tokens is nt and (
             (fn is spec.fn and vfy_one.same_args(args, spec.args))
@@ -1404,19 +1405,19 @@ class Eagle3Proposer:
             )
         )
         if not ok:
-            if runner._vfy is not None:
-                runner._vfy.note("seed_miss")
+            if vfy is not None:
+                vfy.note("seed_miss")
             return None
         if (
             vers is None
             or vfy_one.versions((tokens, *spec.args, *spec.base_args)) != vers
         ):
-            if runner._vfy is not None:
-                runner._vfy.note("seed_written")
+            if vfy is not None:
+                vfy.note("seed_written")
             return None
         runner.__dict__.pop("_vfy_seed")
-        if runner._vfy is not None:
-            runner._vfy.note("seed_taken")
+        if vfy is not None:
+            vfy.note("seed_taken")
         return outs
 
     def _vfy_seed_or_run(self, nt: torch.Tensor, args: tuple[Any, ...]) -> Any:

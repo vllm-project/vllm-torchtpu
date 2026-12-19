@@ -6434,6 +6434,7 @@ class TPUModelRunner(GPUModelRunner):
             and grammar_output is None
             and not min_toks
             and not processors
+            and sampling_drafter(self.drafter) is None
             and logits.device.type == "tpu"
         ):
             return self._sample_spec_verify_fused(
