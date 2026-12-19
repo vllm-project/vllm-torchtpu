@@ -46,6 +46,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     COLLECTIVE_ID,
     COMBINE_GROUP,
     COMBINE_TOKENS,
+    FP4_OUTPUT_CHUNK,
     N_PREFETCH,
     N_PUSH_TABLES,
     N_SCALE_TABLES,
@@ -95,6 +96,21 @@ def tile_height_rungs(tile_m, override=0):
     if rungs < 2 or step % ROWBLK or step * rungs != tile_m:
         return (tile_m,)
     return tuple(range(step, tile_m + 1, step))
+
+
+class _CopyPair:
+    """Two async copies started and waited as one."""
+
+    def __init__(self, first, second):
+        self.copies = (first, second)
+
+    def start(self, **kw):
+        for c in self.copies:
+            c.start(**kw)
+
+    def wait(self):
+        for c in self.copies:
+            c.wait()
 
 
 def _entry_barrier_first_phase(ep):
@@ -238,6 +254,9 @@ def _build_push_moe_kernel(
         )
     # This is the last N column read, not the end of the physical allocation.
     w1_last_valid_column = inter + effective_inter
+    # w1_copy moves only the live columns, so no output chunk the FFN reads
+    # may straddle the logical size.
+    assert not trim_gate_up_padding or effective_inter % FP4_OUTPUT_CHUNK == 0
 
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
@@ -607,6 +626,21 @@ def _build_push_moe_kernel(
 
         def w1_copy(expert, slot):
             """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if rhs_packed4 and trim_gate_up_padding:
+                # The gate and up halves' padded columns past the logical
+                # intermediate are never read (expert_ffn_blockscale skips
+                # them), so only the two live column ranges move, on the
+                # slot's one semaphore: a wait on the pair waits both.
+                return _CopyPair(
+                    *(
+                        pltpu.make_async_copy(
+                            w1_hbm.at[expert, :, pl.ds(c0, effective_inter)],
+                            w1_vm.at[slot, :, pl.ds(c0, effective_inter)],
+                            w1_sems.at[slot],
+                        )
+                        for c0 in (0, inter)
+                    )
+                )
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
