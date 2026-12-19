@@ -152,10 +152,20 @@ def supported_shared(
     return vmem <= _SHARED_VMEM_LIMIT_BYTES - 6 * 1024 * 1024
 
 
-def _plan(pos, valid, group_sizes, num_tokens: int, topk: int, token_block: int):
+def _plan(
+    pos,
+    valid,
+    group_sizes,
+    num_tokens: int,
+    topk: int,
+    token_block: int,
+    slot_major: bool = False,
+):
     """Per block: the x tiles to load (in buffer order) and their count, and
     each route's row in the block's buffer (-1: not a local route), flat in
-    route order as [nb, token_block * topk // 128, 128]: lane-dense blocks."""
+    route order as [nb, token_block * topk // 128, 128]: lane-dense blocks;
+    ``slot_major``: [nb, topk, token_block] (slot j of every token in row j).
+    """
     num_experts = group_sizes.shape[0]
     nb = num_tokens // token_block
     ends = jnp.cumsum(group_sizes)
@@ -194,11 +204,43 @@ def _plan(pos, valid, group_sizes, num_tokens: int, topk: int, token_block: int)
     route_shift = jnp.sum(jnp.where(hit, shift[:, None, :], 0), axis=2)
     row = route_shift + pos.reshape(nb, -1)
     row = jnp.where(valid.reshape(nb, -1), row, -1)
+    if slot_major:
+        # Buffer rows are < 2**14 (`shapes_supported`): two bf16-exact halves.
+        biased = row.reshape(-1) + 1  # -1 (no local route) -> 0
+        halves = [
+            (biased >> 7).astype(jnp.bfloat16),
+            (biased & 127).astype(jnp.bfloat16),
+        ]
+        hi, lo = (_slot_major(h, topk, token_block) for h in halves)
+        row = (hi * 128 + lo).astype(jnp.int32) - 1
+    else:
+        row = row.reshape(nb, -1, 128)
     return (
         tiles.reshape(-1).astype(jnp.int32),
         total.astype(jnp.int32),
-        row.reshape(nb, -1, 128).astype(jnp.int32),
+        row.astype(jnp.int32),
     )
+
+
+def _slot_major(v, topk: int, token_block: int):
+    """Token-major routes [T * topk] (bf16 values) as f32 [T / token_block,
+    topk, token_block]: slot j of every token in row j.
+
+    A transpose of the [T, topk] view lowers to relayout copies of an array
+    whose minor dimension pads `topk` to 128 lanes (~4 us each at T=8192);
+    an exact 0/1 permutation matmul per 128 tokens (lane-dense [T / 128,
+    128 * topk] rows) and a transpose of major dimensions do the same."""
+    width = 128 * topk
+    src = lax.broadcasted_iota(jnp.int32, (width, width), 0)
+    dst = lax.broadcasted_iota(jnp.int32, (width, width), 1)
+    # Route (m, j) of a 128-token group: source lane m * topk + j, column j * 128 + m.
+    perm = (dst == (src % topk) * 128 + src // topk).astype(jnp.bfloat16)
+    out = jnp.dot(
+        v.reshape(-1, width), perm, preferred_element_type=jnp.float32
+    )  # [T / 128, topk * 128]
+    nb = v.shape[0] // (topk * token_block)
+    out = out.reshape(nb, token_block // 128, topk, 128).transpose(0, 2, 1, 3)
+    return out.reshape(nb, topk, token_block)
 
 
 def _bf16_parts(v):
@@ -256,8 +298,8 @@ def _kernel(
     tiles_ref,  # SMEM [nb * maxt]
     count_ref,  # SMEM [nb]
     valid_rows_ref,  # SMEM [1]: rows of x the GMM wrote
-    row_ref,  # VMEM [TB * k // 128, 128]: the block's routes, token-major
-    w_ref,  # VMEM [TB * k // 128, 128]
+    row_ref,  # VMEM [k, TB]: the block's routes, slot-major
+    w_ref,  # VMEM [k, TB]
     x_hbm,  # ANY [Mx, H]
     *rest,
     maxt: int,
@@ -278,8 +320,18 @@ def _kernel(
         # VMEM [Ks, H] in the weight's own (fp8) dtype, converted once.
         *rest, ws_stage = rest
     if shared and early:
-        (act_ref, ws_hbm, wscale_ref, out_ref, buf, acc, sems, ws_vmem, ws_sem,
-         sbuf) = rest
+        (
+            act_ref,
+            ws_hbm,
+            wscale_ref,
+            out_ref,
+            buf,
+            acc,
+            sems,
+            ws_vmem,
+            ws_sem,
+            sbuf,
+        ) = rest
     elif shared:
         # act_ref VMEM [TB, Ks]; ws_hbm ANY [Ks, H] bf16; wscale_ref VMEM [1, H]
         act_ref, ws_hbm, wscale_ref, out_ref, buf, acc, sems, ws_vmem, ws_sem = rest
@@ -424,29 +476,26 @@ def _kernel(
     # One MXU product per chunk of buffer rows against the block's weight
     # matrix for that chunk (at most `topk` nonzeros per token row).
     p_dtype = jnp.bfloat16 if w_ref.dtype == jnp.bfloat16 else jnp.float32
-    lane = lax.broadcasted_iota(jnp.int32, (1, _CHUNK_ROWS), 1)
-    route_rows, route_w = _routes_by_slot(row_ref[...], w_ref[...], topk)
-    groups = row_ref.shape[0]
-    per_group = route_rows[0].shape[0]
+    route_rows = row_ref[...]
+    route_w = w_ref[...]  # finite (`_tc_combine` drops non-finite weights)
+    buffer_row = lax.broadcasted_iota(jnp.int32, (_CHUNK_ROWS, 1), 0)
 
     def weights_of(c):
-        # Token t = per_group * g + m: group g's rows, built from column g.
-        # bf16 weights build the one-hot in bf16, half the vregs of f32: row
+        # Built transposed, [chunk rows, tokens]: the routes are slot-major
+        # with tokens on lanes, so each token's row and weight reach every
+        # buffer row by a sublane broadcast; one transpose then gives the
+        # [tokens, chunk rows] matrix. bf16 weights build it in bf16: row
         # offsets in [0, 256) are exact in bf16, the others round to values
         # outside it, and the weights are bf16 values.
         bf = p_dtype == jnp.bfloat16
-        cmp_lane = lane.astype(jnp.bfloat16) if bf else lane
-        parts = []
-        for g in range(groups):
-            p = jnp.zeros((per_group, _CHUNK_ROWS), p_dtype)
-            for j in range(topk):
-                local = route_rows[j][:, g : g + 1] - c * _CHUNK_ROWS
-                wj = route_w[j][:, g : g + 1].astype(p_dtype)
-                if bf:
-                    local = local.astype(jnp.bfloat16)
-                p = jnp.where(local == cmp_lane, wj, p)
-            parts.append(p)
-        return jnp.concatenate(parts, axis=0)
+        cmp_row = buffer_row.astype(jnp.bfloat16) if bf else buffer_row
+        pt = jnp.zeros((_CHUNK_ROWS, route_rows.shape[1]), p_dtype)
+        for j in range(topk):
+            local = route_rows[j : j + 1, :] - c * _CHUNK_ROWS
+            if bf:
+                local = local.astype(jnp.bfloat16)
+            pt = jnp.where(local == cmp_row, route_w[j : j + 1, :].astype(p_dtype), pt)
+        return pt.T
 
     def rows_of(c, cols=slice(None), masked=False):
         start = pl.multiple_of(c * _CHUNK_ROWS, _CHUNK_ROWS)
@@ -553,7 +602,7 @@ def tc_combine(
     group; `pos`, `weights`, `valid` are flat [T * topk] in token-major order.
     The tokens may be any whole-block run of a step's tokens (a row piece:
     `pos` still indexes the step's `x`). A non-finite weight drops its route
-    in the kernel (the gather fallback would give its token NaN).
+    (the gather fallback would give its token NaN).
 
     ``fallback=False`` drops the gather fallback for rows out of token order
     (a caller whose routes come from a stable sort by expert never takes
@@ -660,18 +709,27 @@ def _tc_combine(
     nb = num_tokens // token_block
     maxt = max_tiles(token_block, topk, num_experts)
     tiles, counts, rows = _plan(
-        pos.astype(jnp.int32), valid, group_sizes, num_tokens, topk, token_block
+        pos.astype(jnp.int32),
+        valid,
+        group_sizes,
+        num_tokens,
+        topk,
+        token_block,
+        slot_major=True,
     )
     if x.shape[0] % TILE_ROWS:
         x = jnp.pad(x, ((0, TILE_ROWS - x.shape[0] % TILE_ROWS), (0, 0)))
     valid_rows = jnp.sum(group_sizes, dtype=jnp.int32)[None]
-    w = weights.reshape(nb, -1, 128)
-    if w.dtype != jnp.bfloat16:
-        w = w.astype(jnp.float32)
-    groups = token_block * topk // 128
+    w = weights if weights.dtype == jnp.bfloat16 else weights.astype(jnp.float32)
+    # A non-finite weight drops its route; zeroed before the permutation
+    # matmul, where 0 * NaN would reach every token of its 128-token group.
+    w = jnp.where(jnp.isfinite(w), w, jnp.zeros_like(w))
+    w = sum(_slot_major(part, topk, token_block) for part in _bf16_parts(w))
+    if weights.dtype == jnp.bfloat16:
+        w = w.astype(jnp.bfloat16)
     in_specs = [
-        pl.BlockSpec((None, groups, 128), lambda b, *_: (b, 0, 0)),
-        pl.BlockSpec((None, groups, 128), lambda b, *_: (b, 0, 0)),
+        pl.BlockSpec((None, topk, token_block), lambda b, *_: (b, 0, 0)),
+        pl.BlockSpec((None, topk, token_block), lambda b, *_: (b, 0, 0)),
         pl.BlockSpec(memory_space=pl.ANY),
     ]
     scratch = [

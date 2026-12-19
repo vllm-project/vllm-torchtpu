@@ -104,7 +104,16 @@ def test_shared_combine_fallback_matches_kernel():
         (act, ws.astype(jnp.bfloat16), scale.reshape(1, -1), 2.0),
     )
     got = K.tc_combine_shared(
-        y, pos, w, valid, gs, act, ws, scale, topk=TOPK, routed_scale=2.0,
+        y,
+        pos,
+        w,
+        valid,
+        gs,
+        act,
+        ws,
+        scale,
+        topk=TOPK,
+        routed_scale=2.0,
         interpret=True,
     )
     np.testing.assert_allclose(
@@ -239,8 +248,8 @@ def _routes(t, local, h, topk, seed):
 @pytest.mark.parametrize("topk", [1, 2, 8])
 @pytest.mark.parametrize("w_dtype", [jnp.float32, jnp.bfloat16])
 def test_route_split_topk_and_weight_dtype(topk, w_dtype):
-    """The lane-dense route split for other top-k and for f32 weights (split
-    into exact bf16 terms) against the plain gather combine."""
+    """The slot-major routes for other top-k and for f32 weights against the
+    plain gather combine."""
     y, pos, w, valid, gs = _routes(512, 16, 512, topk, seed=topk)
     w = w.astype(w_dtype)
     got = K.tc_combine(y, pos, w, valid, gs, topk=topk, interpret=True)
