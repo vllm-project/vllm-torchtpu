@@ -57,12 +57,13 @@ def pcp_max_local_tokens(
 ) -> int:
     """Upper bound on HeadTail per-rank token counts for any schedulable step.
 
-    A rank holds 1/pcp of the prefill tokens, plus up to 2 per prefill from
-    rounding its two chunks up and 1 per replicated decode (each bounded by
-    ``max_num_seqs``, giving a conservative ``3 * max_num_seqs``).
+    A rank holds disjoint sub-intervals of each request's tokens (so at most
+    ``max_num_batched_tokens`` total), and at most 1/pcp of the prefill tokens
+    plus up to 2 per prefill from rounding its two chunks up and 1 per
+    replicated decode (conservatively ``3 * max_num_seqs``).
     """
     tokens, pcp = int(max_num_batched_tokens), int(pcp_size)
-    return (tokens + pcp - 1) // pcp + 3 * int(max_num_seqs)
+    return min(tokens, (tokens + pcp - 1) // pcp + 3 * int(max_num_seqs))
 
 
 def effective_step_token_budget(scheduler_config: Any) -> tuple[str, int]:

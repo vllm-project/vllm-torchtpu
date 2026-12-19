@@ -1265,10 +1265,10 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
     assert pcp_streaming_hbm_reserve_bytes(_vllm_config(pcp_size=1), 512, 8) == 0
 
     impl = object.__new__(PallasAttentionBackendImpl)
-    impl.num_heads, impl.num_kv_heads, impl.head_size = 16, 1, 256
+    impl.num_heads, impl.num_kv_heads, impl.head_size = 4, 1, 256
     impl.kv_cache_quantized_dtype = torch.float8_e4m3fn
     attn = SimpleNamespace(impl=impl)
-    expected_rpa = 512 * (16 * (2 * ONLINE_STATE_PADDED_LANES + 256) * 4 + 4 * 2 * 256)
+    expected_rpa = 512 * (4 * (2 * ONLINE_STATE_PADDED_LANES + 256) * 4 + 4 * 2 * 256)
     gdn_layers: dict = {}
     monkeypatch.setattr(
         "vllm.config.get_layers_from_vllm_config",
@@ -1289,19 +1289,25 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
         get_state_dtype=lambda: (torch.float32, torch.bfloat16),
     )
     gdn_layers["gdn"] = gdn
-    monkeypatch.setattr(
-        "vllm_torchtpu.gdn_pool_layout.unified_kv_layout_enabled_for_architecture",
-        lambda _a: True,
-    )
     tp_dim, tp_v_dim = 2 * 8 * 128 + 32 * 128, 32 * 128
     state_per_seq = 8 * 128 * 128 * 2 + 3 * (tp_dim // 4) * 4
-    base_gdn = 512 * (tp_dim + 3 * tp_v_dim) * 2
-    for ckpt, mult in ((False, 1), (True, 2)):
+    for unified, ckpt, mult in ((False, False, 0), (True, False, 1), (True, True, 2)):
+        monkeypatch.setattr(
+            "vllm_torchtpu.gdn_pool_layout.unified_kv_layout_enabled_for_architecture",
+            lambda _a, unified=unified: unified,
+        )
         monkeypatch.setattr(
             "vllm_torchtpu.gdn_pool_layout.prefill_checkpoint_enabled",
             lambda _c, ckpt=ckpt: ckpt,
         )
-        got = TPUModelRunner.pcp_streaming_hbm_reserve_bytes(
-            mk_runner(streaming, [256, 512], n=256)
+        v_mult = 3 if unified else 2
+        expected_gdn = (
+            512 * (tp_dim + v_mult * tp_v_dim) * 2 + mult * 256 * state_per_seq
         )
-        assert got == max(expected_rpa, base_gdn + mult * 256 * state_per_seq)
+        assert expected_gdn > expected_rpa
+        assert (
+            TPUModelRunner.pcp_streaming_hbm_reserve_bytes(
+                mk_runner(streaming, [256, 512], n=256)
+            )
+            == expected_gdn
+        )

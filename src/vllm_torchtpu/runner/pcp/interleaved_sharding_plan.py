@@ -596,7 +596,9 @@ def pcp_streaming_hbm_reserve_bytes(
     )
 
     dtype = model_config.dtype
-    act_bytes = dtype.itemsize if isinstance(dtype, torch.dtype) else 2
+    act_bytes = (
+        dtype.itemsize if isinstance(dtype, torch.dtype) else torch.bfloat16.itemsize
+    )
     fp32 = torch.float32.itemsize
     peak_bytes = 0
 
