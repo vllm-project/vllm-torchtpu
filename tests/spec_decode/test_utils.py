@@ -81,6 +81,40 @@ def test_draft_needing_target_embed_raises_when_it_is_on_another_pp_stage(
         )
 
 
+@pytest.mark.parametrize("tp_layout_matches", [True, False])
+def test_draft_shares_a_gpt_oss_target_embedding(monkeypatch, tp_layout_matches):
+    # gpt-oss keeps its input embedding at `model.embedding`.
+    target_embed = object()
+    target = SimpleNamespace(model=SimpleNamespace(embedding=target_embed))
+    draft = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None), has_own_embed_tokens=False
+    )
+    populated = []
+    monkeypatch.setattr(
+        utils,
+        "populate_draft_embed_from_target",
+        lambda d, embed: populated.append((d, embed)),
+    )
+
+    utils.maybe_share_embeddings(draft, target, tp_layout_matches=tp_layout_matches)
+
+    if tp_layout_matches:
+        assert draft.model.embed_tokens is target_embed
+        assert populated == []
+    else:
+        assert populated == [(draft, target_embed)]
+
+
+def test_draft_sharing_raises_when_the_target_has_no_embedding():
+    target = SimpleNamespace(model=SimpleNamespace())
+    draft = SimpleNamespace(
+        model=SimpleNamespace(embed_tokens=None), has_own_embed_tokens=False
+    )
+
+    with pytest.raises(RuntimeError, match="or target_lm.model.embedding"):
+        utils.maybe_share_embeddings(draft, target, tp_layout_matches=True)
+
+
 def test_handoff_seed_tokens_replaces_only_rows_with_a_published_send():
     from types import SimpleNamespace
 

@@ -219,7 +219,7 @@ def test_registered_warmup_failure_hook_runs_at_its_call_site(
 
 def _forward_runner(hooks):
     model = MagicMock(return_value=torch.ones(2, 3))
-    runner = NS(model=model, model_hooks=hooks, _megakernel=None)
+    runner = NS(model=model, model_hooks=hooks, _megakernel=None, _token_lookback=None)
     runner._forward_model_with_kwargs = (
         TPUModelRunner._forward_model_with_kwargs.__get__(runner)
     )
@@ -526,9 +526,10 @@ def test_initialize_kv_cache_calls_on_kv_cache_config(monkeypatch):
     ]
 
 
-def test_load_model_ends_with_on_load(monkeypatch):
-    """A registered `on_load` runs through `TPUModelRunner.load_model`, once
-    the model is loaded and every later step of `load_model` has run."""
+def patch_load_model_deps(
+    monkeypatch, model, events, *, skip_padded_tokens: bool = False
+) -> None:
+    """Stub external dependencies so `TPUModelRunner.load_model` runs on CPU."""
     import contextlib
 
     from vllm_torchtpu import model_loader_patches, rope_in_graph_flag
@@ -539,15 +540,6 @@ def test_load_model_ends_with_on_load(monkeypatch):
     )
     from vllm_torchtpu.runner import distributed_sampling
 
-    events = []
-    model = torch.nn.Linear(1, 1)
-
-    class _LoadRecorder(_Recorder):
-        def on_load(self, runner):
-            assert runner.model is model
-            events.append("on_load")
-
-    register_model_adapter([ARCH], _LoadRecorder)
     nullctx = lambda *a, **k: contextlib.nullcontext()  # noqa: E731
     real_device = torch.device
     monkeypatch.setattr(
@@ -582,10 +574,27 @@ def test_load_model_ends_with_on_load(monkeypatch):
         "TPU_ROPE_CACHE_ROW_MAJOR",
         "TPU_MOE_HASH_TABLE_ROW_MAJOR",
         "FUSED_MOE_DECODE_KERNEL",
-        "TPU_MOE_SKIP_PADDED_TOKENS",
         "USE_MOE_TP_DECODE_KERNEL",
     ):
         monkeypatch.setattr(tpu_runner.envs, flag, False)
+    monkeypatch.setattr(
+        tpu_runner.envs, "TPU_MOE_SKIP_PADDED_TOKENS", skip_padded_tokens
+    )
+
+
+def test_load_model_ends_with_on_load(monkeypatch):
+    """A registered `on_load` runs through `TPUModelRunner.load_model`, once
+    the model is loaded and every later step of `load_model` has run."""
+    events = []
+    model = torch.nn.Linear(1, 1)
+
+    class _LoadRecorder(_Recorder):
+        def on_load(self, runner):
+            assert runner.model is model
+            events.append("on_load")
+
+    register_model_adapter([ARCH], _LoadRecorder)
+    patch_load_model_deps(monkeypatch, model, events)
 
     runner = NS(
         model_config=NS(architecture=ARCH, quantization=None),
@@ -602,6 +611,7 @@ def test_load_model_ends_with_on_load(monkeypatch):
         _resolve_bf16_moe_skip_policy=lambda: None,
         _prompt_logprobs_unsupported_reason=lambda: None,
         _resolve_static_pooler=lambda: events.append("pooler"),
+        _init_token_lookback=lambda: None,
         _initialize_pallas_kernels=lambda: events.append("kernels"),
         _install_model_all_reduce=lambda: events.append("all_reduce"),
         _arm_hier_reduce_scatter=lambda: events.append("hier_rs"),
@@ -684,6 +694,8 @@ def _sv_runner(hooks=None, *, no_top_k=True):
     runner.sample_from_logits_func = runner.sample_from_logits
     runner._sampler_topk_candidates = lambda *_args: 0
     runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
     runner._hidden_states_dtype = torch.bfloat16
     return runner
 

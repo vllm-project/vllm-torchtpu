@@ -192,6 +192,19 @@ def make_node_identity_probe() -> Callable[..., tuple[int | None, str | None]]:
                 if _resolves(candidate):
                     return worker_idx, candidate
 
+        # TPU_WORKER_HOSTNAMES lists every host's peer-resolvable name in host
+        # order; prefer this host's entry over its local FQDN, which may only
+        # resolve on this host.
+        hostnames = _os.getenv("TPU_WORKER_HOSTNAMES", "").split(",")
+        try:
+            worker_id = int((_os.getenv("TPU_WORKER_ID") or "").strip())
+        except ValueError:
+            worker_id = -1
+        if 0 <= worker_id < len(hostnames):
+            candidate = hostnames[worker_id].strip()
+            if candidate and _resolves(candidate):
+                return worker_idx, candidate
+
         for candidate in (_socket.getfqdn(), _socket.gethostname()):
             if _resolves(candidate):
                 return worker_idx, candidate
@@ -215,8 +228,9 @@ def resolve_local_slicebuilder_host(local_ip: str) -> str:
 
     IPv4 literals pass through unchanged. IPv6 literals are replaced by a
     forward-resolvable, non-loopback hostname known to this host (LWS pod DNS
-    from ``LWS_LEADER_ADDRESS`` + ``LWS_WORKER_INDEX``, local FQDN/hostname, or
-    reverse DNS PTR).
+    from ``LWS_LEADER_ADDRESS`` + ``LWS_WORKER_INDEX``, this host's
+    ``TPU_WORKER_HOSTNAMES`` entry at ``TPU_WORKER_ID``, local FQDN/hostname,
+    or reverse DNS PTR).
     """
     if ":" not in local_ip:
         return local_ip
@@ -234,7 +248,8 @@ def resolve_local_slicebuilder_host(local_ip: str) -> str:
     raise RuntimeError(
         f"Failed to resolve local IPv6 slicebuilder host for {local_ip!r} to a "
         "forward-resolvable, non-loopback DNS hostname via LWS_LEADER_ADDRESS "
-        f"({leader_address!r}), local hostname/FQDN, or reverse DNS."
+        f"({leader_address!r}), TPU_WORKER_HOSTNAMES[TPU_WORKER_ID], local "
+        "hostname/FQDN, or reverse DNS."
     )
 
 

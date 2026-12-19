@@ -316,6 +316,23 @@ class RecorderTest(unittest.TestCase):
         self.assertIn(f"#tests\t{self.tests_dir}{os.sep}", body)
         self.assertIn(f"{self.tests_dir / 'helper_mod.py'}\thelper_fn\t1", body)
 
+    def test_tests_root_env_fallback_ignores_site_packages_tests(self) -> None:
+        site = self.root / "venv" / "lib" / "site-packages"
+        (site / "tests").mkdir(parents=True)
+        (site / "tests" / "__init__.py").write_text("", encoding="utf-8")
+        self._run(
+            "import tests, fakepkg, helper_mod\n"
+            "fakepkg.entered()\nhelper_mod.helper_fn()",
+            PYTHONPATH=os.pathsep.join([str(site), self.env["PYTHONPATH"]]),
+            FNREC_PACKAGE="fakepkg",
+            FNREC_OUT=str(self.out),
+            FNREC_ROOT=str(self.pkg),
+            FNREC_TESTS_ROOT=str(self.tests_dir),
+        )
+        body = self._record_body()
+        self.assertIn(f"#tests\t{self.tests_dir}{os.sep}", body)
+        self.assertIn(f"{self.tests_dir / 'helper_mod.py'}\thelper_fn\t1", body)
+
     @unittest.skipUnless(
         "fork" in multiprocessing.get_all_start_methods(), "needs the fork start method"
     )

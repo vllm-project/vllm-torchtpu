@@ -1121,15 +1121,17 @@ def _build_capturing_prefill_stage(monkeypatch, impl):
     return registered
 
 
+@pytest.mark.parametrize("head_size", [128, 64], ids=["hd128", "hd64"])
 @pytest.mark.parametrize(
     "kernel_entry", [None, _pallas_rpa_kernel_local], ids=["v3_sharded", "v3_local"]
 )
 def test_build_rpa_kernel_binds_the_prefill_stage(
-    monkeypatch, cpu_vllm_config_context, kernel_entry
+    monkeypatch, cpu_vllm_config_context, kernel_entry, head_size
 ):
     # DFlash routes rows to the PREFILL stage when `fixed_length_stage` says
-    # so; the kernel must be bound with that same size, or RPA v3 skips them.
-    impl = _impl()
+    # so; the kernel must be bound with that same size, or it does not run
+    # them in that stage.
+    impl = _impl(head_size=head_size)
     if kernel_entry is not None:
         impl._kernel_entry = kernel_entry
     impl.chunk_prefill_size = 16
@@ -1142,15 +1144,10 @@ def test_build_rpa_kernel_binds_the_prefill_stage(
     assert impl.fixed_length_stage(5) is None
 
 
-@pytest.mark.parametrize(
-    "make_impl",
-    [_batched_impl, lambda: _impl(head_size=64)],
-    ids=["batched", "hd64"],
-)
-def test_build_rpa_kernel_binds_no_prefill_stage_without_support(
-    monkeypatch, cpu_vllm_config_context, make_impl
+def test_build_rpa_kernel_binds_no_prefill_stage_on_batched_rpa(
+    monkeypatch, cpu_vllm_config_context
 ):
-    impl = make_impl()
+    impl = _batched_impl()
     impl.chunk_prefill_size = 16
     _reset_kernel_registry(monkeypatch)
 

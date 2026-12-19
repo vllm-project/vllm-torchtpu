@@ -28,6 +28,9 @@ from vllm_torchtpu.layers.adapter.sample.rejection_sampler import RejectionSampl
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.layers.core.sequence_layout import create_sequence_layout_planner
 from vllm_torchtpu.runner import bounded_replay, min_tokens, repetition_penalty
+from vllm_torchtpu.runner.speculative_decoding_manager import (
+    SpeculativeDecodingManager,
+)
 from vllm_torchtpu.runner.thinking_budget_tracker import ThinkingBudgetTracker
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import CachedRequestState
@@ -217,8 +220,12 @@ def _make_runner(
     runner._collect_mamba_state_seed_copies = (
         TPUModelRunner._collect_mamba_state_seed_copies.__get__(runner)
     )
+    runner._stage_seq_lens_positions = TPUModelRunner._stage_seq_lens_positions.__get__(
+        runner
+    )
     runner._bounded_replay = bounded_replay.BoundedReplayTracker()
     runner._needs_host_schedule = False
+    runner._token_lookback = None
     runner._prepare_async_token_substitution_indices = lambda *_args, **_kwargs: (
         np.array([], dtype=np.int32),
         np.array([], dtype=np.int32),
@@ -312,12 +319,44 @@ def _make_runner(
     return runner
 
 
+class _FakeTpuEvent:
+    """Minimal stand-in for `torch.tpu.Event` tracking record/synchronize."""
+
+    instances: list["_FakeTpuEvent"] = []
+
+    def __init__(self) -> None:
+        self.recorded = False
+        self.synchronized = 0
+        _FakeTpuEvent.instances.append(self)
+
+    def record(self) -> None:
+        self.recorded = True
+
+    def synchronize(self) -> None:
+        self.synchronized += 1
+
+
 def _fake_tpu_events(monkeypatch):
     """Stand in for `torch.tpu.Event` so a CPU test can record the staging fence."""
     event = SimpleNamespace(record=lambda: None, synchronize=lambda: None)
     monkeypatch.setattr(
         torch, "tpu", SimpleNamespace(Event=lambda: event), raising=False
     )
+
+
+def _make_update_states_runner() -> TPUModelRunner:
+    """Minimal TPUModelRunner shell for exercising `_update_states` directly."""
+    runner = object.__new__(TPUModelRunner)
+    runner._min_tokens = min_tokens.MinTokensTracker()
+    runner._bounded_replay = bounded_replay.BoundedReplayTracker()
+    runner._mamba_state_pos = {}
+    runner._mamba_slot_by_req_id = {}
+    runner._free_mamba_slots = []
+    runner._mamba_offset_seeded = set()
+    runner._pre_async_results = None
+    runner.requests = {}
+    runner._install_spec_token_room_guard = lambda: None
+    return runner
 
 
 def _scheduler_output(scheduled_tokens):
@@ -328,6 +367,20 @@ def _scheduler_output(scheduled_tokens):
         },
         scheduled_spec_decode_tokens={},
         scheduled_encoder_inputs={},
+    )
+
+
+def _substitution_runner(fast, next_tokens=(101, 102, 103, 104)):
+    """Stand-in runner for `TPUModelRunner._apply_async_token_substitution`:
+    the previous step's `next_tokens` on CPU and empty input-staging lists."""
+    return SimpleNamespace(
+        _fast_token_substitution=fast,
+        device=torch.device("cpu"),
+        _pre_async_results=SimpleNamespace(
+            next_tokens_tpu=torch.tensor(next_tokens, dtype=torch.int64)
+        ),
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
 
 
@@ -463,6 +516,7 @@ def _make_sample_runner(
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
         TPUModelRunner._modify_prev_results,
+        TPUModelRunner._settle_in_flight_outputs,
         TPUModelRunner._settle_prev_async_results,
         TPUModelRunner._update_placeholder,
         TPUModelRunner._sync_replicated_drafts_across_tp,
@@ -520,3 +574,18 @@ def attention_layer_mock(backend=PallasAttentionBackend, **attrs):
         for name, value in {**defaults, **attrs}.items():
             setattr(layer, name, value)
     return layer
+
+
+def _fresh_metadata_manager(device, input_ids, num_tokens_paddings=(8, 16, 32, 64)):
+    """A `SpeculativeDecodingManager` on a mock runner that has every field
+    `get_spec_decode_metadata` reads, including the staging lists of
+    `stage_h2d_upload`. `input_ids` becomes the runner's `input_ids_cpu`;
+    `arange_np` covers the largest of the `num_tokens_paddings` buckets."""
+    mock_runner = MagicMock()
+    mock_runner.device = device
+    mock_runner.arange_np = np.arange(num_tokens_paddings[-1] + 1, dtype=np.int32)
+    mock_runner.num_tokens_paddings = list(num_tokens_paddings)
+    mock_runner.input_ids_cpu = input_ids
+    mock_runner._unfenced_h2d_sources = []
+    mock_runner._registered_h2d_sources = set()
+    return SpeculativeDecodingManager(mock_runner)

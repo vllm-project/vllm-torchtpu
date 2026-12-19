@@ -167,13 +167,19 @@ def _overlap_forward(
     num_tokens = positions.shape[-1]
     mlp: Any = self.mlp
     tp_size: int = mlp.tp_size
+    layer_any: Any = self
     fp8_overlap = _is_sharded_residual_active(self, num_tokens)
     is_first_layer = residual is None
 
     if is_first_layer:
-        if fp8_overlap:
+        if layer_any.uses_sharded_residual:
             # Unify input_ids.shape[0] and positions.shape[-1] in ShapeEnv so
             # layer 0's reduce-scatter matches subsequent narrows to num_tokens.
+            # Done in every backbone trace, not only the FP8 one: the check
+            # changes the backbone subgraph's inputs, and the warmup can only
+            # hand a bucket between traces whose inputs match.
+            # TODO(#4420): once the hand-over ignores SymInt order,
+            # this no longer has to run in every trace.
             torch_check(
                 hidden_states.shape[0] == num_tokens,
                 lambda: "hidden_states and positions token counts must match",
@@ -195,7 +201,6 @@ def _overlap_forward(
     if self.layer_scale:
         attn = attn * (self.attn_layer_scale.to(attn.dtype)[0] + 1)
 
-    layer_any: Any = self
     if layer_any.uses_sharded_residual:
         overlap = fp8_overlap
     else:
