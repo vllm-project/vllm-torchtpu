@@ -25,7 +25,8 @@ holding experts / shards of them (24 above), and every expert appears exactly
 once. Placement only moves
 experts between ranks; it never replicates one, so every rank keeps the
 checkpoint's expert count and memory. Layers that are not listed keep the
-checkpoint's contiguous blocks.
+checkpoint's contiguous blocks. vllm_torchtpu.tools.build_expert_placement
+builds a table from routing counts.
 
 A placed layer is renumbered at load: expert `ranks[r][j]` becomes expert
 `r * (experts / shards) + j`, its SLOT.
