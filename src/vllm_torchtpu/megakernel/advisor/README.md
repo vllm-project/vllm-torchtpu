@@ -54,7 +54,7 @@ Run `python -m vllm_torchtpu.megakernel.advisor serve --help` for workbench serv
 | `--spec-tokens` / `--layer-groups` | Speculative draft token count (`verify` / `mixed`) and comma-separated `layer_group` sizes. |
 | `--output-tok-s` / `--mean-tpot-ms` | Derive active decoding sequences `B = output_tok_s * (mean_tpot_ms / 1000)`. |
 | `--tp` / `--ep` / `--dp` / `--pp` / `--dcp` / `--pcp` | Explicit 6-axis parallelism mesh degrees (`--tp` auto-selected if omitted). |
-| `--kv-split` / `--dma-buffers` / `--moe-mode` | KV head split factor, DMA staging buffer slots (`2` or `3`), and MoE dispatch mode (`masked_on_chip`, `grouped_on_chip`, `grouped_in_hbm`, `dense_mlp`). |
+| `--kv-split` / `--kv-page-size` / `--dma-buffers` / `--moe-mode` | KV head split factor, 4-bit KV cache page size in tokens (`64` default), DMA staging buffer slots (`2` or `3`), and MoE dispatch mode (`masked_on_chip`, `grouped_on_chip`, `grouped_in_hbm`, `dense_mlp`). |
 | `--no-vmem-alias` / `--vmem-fit-headroom` / `--vmem-budget-mib` | Disable VMEM scratchpad aliasing, require core fit headroom, or override VMEM MiB budget. |
 | `--hbm-utilization-cap` | Serving HBM pool headroom fraction (`HBM_UTILIZATION_CAP = 0.92` default). Physical OOM (`hbm_fits=False`) triggers only above `1.00x` HBM; exceeding the pool cap sets `hbm_pool_overflow=True`. |
 | `--measurements` | Path to an `advisor.measurements.v1` JSON file, or `bundled`/`auto` for `tpu7x` priors. |

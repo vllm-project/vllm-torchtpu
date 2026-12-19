@@ -18,6 +18,7 @@ from __future__ import annotations
 import gzip
 import importlib
 import json
+import logging
 import math
 import statistics
 import sys
@@ -308,6 +309,9 @@ class CalibrationSourceMeta(TypedDict, total=False):
     step_unit: str
 
 
+logger = logging.getLogger(__name__)
+
+
 class CalibrationPayload(TypedDict, total=False):
     """Schema `advisor.measurements.v1` JSON payload returned by `calibrate_trace`."""
 
@@ -318,6 +322,7 @@ class CalibrationPayload(TypedDict, total=False):
     step_coverage: StepCoverageSummary
     step_time_us: QuantileSummary
     host_head_us: QuantileSummary
+    warnings: list[str]
 
 
 @dataclass(frozen=True, slots=True)
@@ -331,6 +336,7 @@ class _StepWindow:
     active_tokens: int | None = None
     eligible_tokens: int | None = None
     host_head_us: float | None = None
+    step_num: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -468,6 +474,9 @@ def _build_step_window(
 ) -> _StepWindow:
     """Construct a `_StepWindow` from microsecond timing and event metadata."""
     phase_raw = args.get("phase")
+    step_num = _int_or_none(args.get("step_num"))
+    if step_num is None:
+        step_num = _int_or_none(args.get("step"))
     return _StepWindow(
         start_us=start_us,
         end_us=start_us + duration_us,
@@ -479,6 +488,7 @@ def _build_step_window(
         ),
         active_tokens=_int_or_none(args.get("active_tokens")),
         eligible_tokens=_int_or_none(args.get("fused_eligible_tokens")),
+        step_num=step_num,
     )
 
 
@@ -491,21 +501,24 @@ def _build_compute_event(
 ) -> _ComputeEvent:
     """Construct a `_ComputeEvent` from microsecond timing and event metadata."""
     group_size_raw = _int_or_none(args.get("group_size"))
-    raw_bytes = args.get("bytes")
-    if raw_bytes is None:
-        raw_bytes = args.get("byte_size")
+    raw_bytes = None
+    for byte_key in (
+        "bytes",
+        "byte_size",
+        "bytes_accessed",
+        "tensor_bytes",
+        "all_reduce_bytes",
+    ):
+        if (candidate := args.get(byte_key)) is not None:
+            raw_bytes = candidate
+            break
     return _ComputeEvent(
         rank_key=rank_key,
         start_us=start_us,
         end_us=start_us + duration_us,
         duration_us=duration_us,
         collective_op=_classify_collective(name),
-        group_size=(
-            group_size_raw
-            if group_size_raw is not None
-            and group_size_raw >= MIN_COLLECTIVE_GROUP_SIZE
-            else None
-        ),
+        group_size=group_size_raw,
         byte_size=max(0, _int_or_none(raw_bytes) or 0),
     )
 
@@ -563,6 +576,101 @@ def _shift_host_items_for_rank[ItemT: (_StepWindow, _ModuleWindow)](
     return propagated
 
 
+def _items_overlap(
+    lhs_start: float, lhs_end: float, rhs_start: float, rhs_end: float
+) -> bool:
+    """Return True when two microsecond intervals overlap positively."""
+    return min(lhs_end, rhs_end) > max(lhs_start, rhs_start)
+
+
+def _is_duplicate_host_item[ItemT: (_StepWindow, _ModuleWindow)](
+    candidate: ItemT,
+    existing: Sequence[ItemT],
+) -> bool:
+    """Return True when `candidate` from another host duplicates an accepted item."""
+    for kept in existing:
+        if (
+            type(candidate) is _StepWindow
+            and type(kept) is _StepWindow
+            and candidate.phase == kept.phase
+            and (
+                (
+                    candidate.step_num is not None
+                    and kept.step_num is not None
+                    and candidate.step_num == kept.step_num
+                )
+                or _items_overlap(
+                    candidate.start_us, candidate.end_us, kept.start_us, kept.end_us
+                )
+            )
+        ):
+            return True
+        if (
+            type(candidate) is _ModuleWindow
+            and type(kept) is _ModuleWindow
+            and candidate.program_name == kept.program_name
+            and _items_overlap(
+                candidate.start_us, candidate.end_us, kept.start_us, kept.end_us
+            )
+        ):
+            return True
+    return False
+
+
+def _count_covered_events[ItemT: (_StepWindow, _ModuleWindow)](
+    items: Sequence[ItemT],
+    dev_events: Sequence[_ComputeEvent],
+) -> int:
+    """Return how many `dev_events` midpoints fall inside any span of `items`."""
+    covered = 0
+    for event in dev_events:
+        midpoint = event.start_us + 0.5 * event.duration_us
+        if any(item.start_us <= midpoint <= item.end_us for item in items):
+            covered += 1
+    return covered
+
+
+def _select_host_items_for_rank[ItemT: (_StepWindow, _ModuleWindow)](
+    host_tracks: Sequence[tuple[str, Sequence[ItemT]]],
+    rank_origins: Mapping[str, int],
+    dev_origin: int,
+    dev_events: Sequence[_ComputeEvent],
+    shift_item: Callable[[ItemT, float], ItemT],
+) -> list[ItemT]:
+    """Select shifted host items for one device rank without multi-host duplication."""
+    if len(host_tracks) == 1:
+        host_rank, items = host_tracks[0]
+        return _shift_host_items_for_rank(
+            [(host_rank, item) for item in items],
+            rank_origins,
+            dev_origin,
+            shift_item,
+        )
+    shifted_by_host: list[tuple[int, str, list[ItemT]]] = []
+    for host_rank, items in host_tracks:
+        shifted = _shift_host_items_for_rank(
+            [(host_rank, item) for item in items],
+            rank_origins,
+            dev_origin,
+            shift_item,
+        )
+        cov = _count_covered_events(shifted, dev_events)
+        shifted_by_host.append((cov, host_rank, shifted))
+    covering = [entry for entry in shifted_by_host if entry[0] > 0]
+    ordered_hosts = (
+        sorted(covering, key=lambda entry: (-entry[0], entry[1]))
+        if covering
+        else shifted_by_host
+    )
+    accepted: list[ItemT] = []
+    for _, _, shifted in ordered_hosts:
+        fresh = [
+            item for item in shifted if not _is_duplicate_host_item(item, accepted)
+        ]
+        accepted.extend(fresh)
+    return accepted
+
+
 def _propagate_perfetto_host_tracks[ItemT: (_StepWindow, _ModuleWindow)](
     tracks_by_rank: dict[str, list[ItemT]],
     events_by_stream: Mapping[str, Sequence[_ComputeEvent]],
@@ -577,19 +685,26 @@ def _propagate_perfetto_host_tracks[ItemT: (_StepWindow, _ModuleWindow)](
     }
     if not compute_ranks:
         return
-    host_entries = [
-        (rank_key, item)
+    host_tracks = [
+        (rank_key, list(items))
         for rank_key, items in sorted(tracks_by_rank.items())
-        if rank_key not in compute_ranks
-        for item in items
+        if rank_key not in compute_ranks and items
     ]
-    if not host_entries:
+    if not host_tracks:
         return
+    events_by_rank: dict[str, list[_ComputeEvent]] = {}
+    for stream_events in events_by_stream.values():
+        for event in stream_events:
+            events_by_rank.setdefault(event.rank_key, []).append(event)
     rank_origins = origin_by_rank or {}
     for dev_rank in sorted(compute_ranks):
         if not tracks_by_rank.get(dev_rank) and (
-            propagated := _shift_host_items_for_rank(
-                host_entries, rank_origins, rank_origins.get(dev_rank, 0), shift_item
+            propagated := _select_host_items_for_rank(
+                host_tracks,
+                rank_origins,
+                rank_origins.get(dev_rank, 0),
+                events_by_rank.get(dev_rank, ()),
+                shift_item,
             )
         ):
             tracks_by_rank[dev_rank] = propagated
@@ -986,6 +1101,13 @@ def _parse_xplane_target(path: Path) -> _ParsedTrace:
     for file_index, xplane_path in enumerate(files):
         space = xplane_pb2_module.XSpace()
         try:
+            file_size = xplane_path.stat().st_size
+            if file_size > MAX_TRACE_BYTES:
+                msg = (
+                    f"XPlane trace {xplane_path} ({file_size} bytes) exceeds "
+                    f"maximum size ({MAX_TRACE_BYTES} bytes)"
+                )
+                raise errors.MegakernelConfigError(msg)
             raw_xplane = xplane_path.read_bytes()
             if not raw_xplane:
                 msg = f"Empty XPlane trace file: {xplane_path}"
@@ -1142,22 +1264,33 @@ def _collect_stream_gaps_and_collectives(
 def _summarize_collectives(
     collectives: Sequence[_ComputeEvent],
     default_group_size: int | None = None,
-) -> list[CollectiveSummary]:
-    """Group collectives by `(op, group_size, bytes)` and compute medians and means."""
+) -> tuple[list[CollectiveSummary], list[str]]:
+    """Group collectives by `(op, group_size, bytes)` and return warnings."""
     buckets: dict[tuple[str, int, int], list[float]] = {}
+    dropped_missing_group = 0
     for event in collectives:
         group_size = (
             event.group_size if event.group_size is not None else default_group_size
         )
-        if (
-            event.collective_op is None
-            or group_size is None
-            or group_size < MIN_COLLECTIVE_GROUP_SIZE
-        ):
+        if event.collective_op is None:
+            continue
+        if group_size is None:
+            dropped_missing_group += 1
+            continue
+        if group_size < MIN_COLLECTIVE_GROUP_SIZE:
             continue
         buckets.setdefault(
             (event.collective_op, group_size, event.byte_size), []
         ).append(event.duration_us)
+
+    warnings: list[str] = []
+    if dropped_missing_group > 0:
+        warn_msg = (
+            f"Dropped {dropped_missing_group} collective event(s) with unresolved "
+            "group_size; pass --tp or CalibrateOptions(tp=...) to include them."
+        )
+        logger.warning("%s", warn_msg)
+        warnings.append(warn_msg)
 
     summaries: list[CollectiveSummary] = []
     for (op_name, group_size, num_bytes), durations in sorted(buckets.items()):
@@ -1179,7 +1312,7 @@ def _summarize_collectives(
                 "n": len(sorted_durations),
             }
         )
-    return summaries
+    return summaries, warnings
 
 
 def _summarize_step_coverage(
@@ -1727,13 +1860,18 @@ def calibrate_trace(
         eval_steps_by_rank,
         norm_layers,
     )
+    collectives, warnings = _summarize_collectives(
+        all_collectives, calibration_options.tp
+    )
     payload: CalibrationPayload = {
         "schema": MEASUREMENTS_SCHEMA,
         "source": _build_source_meta(
             parsed, calibration_options, chip_spec, model_profile
         ),
-        "collectives": _summarize_collectives(all_collectives, calibration_options.tp),
+        "collectives": collectives,
     }
+    if warnings:
+        payload["warnings"] = warnings
     _attach_optional_summaries(
         payload, calibration_options, steady_by_rank, eval_steady_steps, launch_gap
     )
