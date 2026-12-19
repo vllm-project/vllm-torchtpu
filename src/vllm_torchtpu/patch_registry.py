@@ -94,6 +94,9 @@ PATCHES = (
     # TODO(vllm-project/vllm#70870): Remove this patch once the pinned vLLM
     # disables the guard check after a fresh aot_compile.
     Patch("vllm_torchtpu.compilation.aot_guard_skip:patch_aot_guard_skip", _ACTIVE),
+    # Per-window AOT guard-check toggle (VLLM_TPU_L6_AOT_SKIP, off by default).
+    Patch("vllm_torchtpu:_patch_vllm_l6_aotskip", _ACTIVE),
+    Patch("vllm_torchtpu.runner.l6_mk:install_worker_patches", _ACTIVE),
     # MoE routing and collectives.
     Patch("vllm_torchtpu:_patch_sequence_parallel_moe_admission", _ACTIVE),
     Patch("vllm_torchtpu:_patch_expert_map_host_lookup", _ACTIVE),
@@ -122,6 +125,14 @@ PATCHES = (
     # TODO(vllm-project/vllm#69568): Remove this patch once vLLM declares
     # SchedulerOutput.scheduled_spec_decode_flags and adds a draft-planning hook.
     Patch("vllm_torchtpu.structured_decoding.gaad:patch_scheduler", _ENGINE),
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_kv_cache_manager_for_engine_alloc",
+        ("engine_core",),
+    ),
+    Patch(
+        "vllm_torchtpu.core.l6_engine_alloc:patch_engine_core_for_engine_alloc",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),

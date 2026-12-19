@@ -177,6 +177,25 @@ def _patch_vllm_mamba_split_scheduler_block_size() -> None:
     logger.info("Applied TPU patch: align Mamba prefill splits to scheduler blocks.")
 
 
+def _patch_vllm_l6_aotskip() -> None:
+    """Toggle AOT artifact guard checks per l6_ab window (compilation/l6_aotskip.py).
+
+    With VLLM_TPU_L6_AOT_SKIP unset this imports nothing.
+    """
+    import os
+
+    if (os.environ.get("VLLM_TPU_L6_AOT_SKIP", "") or "").strip().lower() in (
+        "",
+        "0",
+        "false",
+        "off",
+    ):
+        return
+    from vllm_torchtpu.compilation.l6_aotskip import install
+
+    install()
+
+
 def _patch_vllm_aot_compile_cache_key() -> None:
     """Include the TPU compiler hash, and the trace ordinal, in vLLM's outer
     AOT cache key."""

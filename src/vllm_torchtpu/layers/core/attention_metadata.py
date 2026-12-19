@@ -263,6 +263,13 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # q38 L6-STEADY (runner/l6_steady.py), set by `_prepare_inputs` only with
+    # the steady lever on, for a step's single target chunk: this chunk's host
+    # sequence lengths (num_computed + num_scheduled, numpy int64) and the
+    # largest async rejected-draft subtraction, which bound the device
+    # seq_lens to [hi - K, hi]. None everywhere else (draft and dummy walks).
+    steady_seq_lens_hi: Any = None
+    steady_max_rejected: int = 0
 
 
 def _gather_prefill_ckpt_ids(
@@ -759,6 +766,106 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
         metadata.host_schedule = ctx.host_schedule
         return metadata
+
+
+# `_BLOCK_TABLE_VERSION` is bumped by every BlockTable mutation that can change
+# a row's contents, so L6-STEADY can tell an unchanged table set in O(1) without
+# walking every table.
+_BLOCK_TABLE_VERSION = [0]
+
+
+def _patch_block_table_cls_version(block_table_cls: Any) -> None:
+    if getattr(block_table_cls, "_q38_version_patched", False):
+        return
+    orig_append = block_table_cls.append_row
+    orig_add = block_table_cls.add_row
+    orig_clear_row = block_table_cls.clear_row
+    orig_move = block_table_cls.move_row
+    orig_swap = block_table_cls.swap_row
+    orig_clear = block_table_cls.clear
+
+    @functools.wraps(orig_append)
+    def append_row(self, block_ids, row_idx):
+        if block_ids:
+            _BLOCK_TABLE_VERSION[0] += 1
+        return orig_append(self, block_ids, row_idx)
+
+    @functools.wraps(orig_add)
+    def add_row(self, block_ids, row_idx):
+        _BLOCK_TABLE_VERSION[0] += 1
+        return orig_add(self, block_ids, row_idx)
+
+    @functools.wraps(orig_clear_row)
+    def clear_row(self, row_idx):
+        _BLOCK_TABLE_VERSION[0] += 1
+        return orig_clear_row(self, row_idx)
+
+    @functools.wraps(orig_move)
+    def move_row(self, src, tgt):
+        _BLOCK_TABLE_VERSION[0] += 1
+        return orig_move(self, src, tgt)
+
+    @functools.wraps(orig_swap)
+    def swap_row(self, src, tgt):
+        _BLOCK_TABLE_VERSION[0] += 1
+        return orig_swap(self, src, tgt)
+
+    @functools.wraps(orig_clear)
+    def clear(self):
+        _BLOCK_TABLE_VERSION[0] += 1
+        return orig_clear(self)
+
+    block_table_cls.append_row = append_row
+    block_table_cls.add_row = add_row
+    block_table_cls.clear_row = clear_row
+    block_table_cls.move_row = move_row
+    block_table_cls.swap_row = swap_row
+    block_table_cls.clear = clear
+    block_table_cls._q38_version_patched = True
+
+
+def _install_block_table_version_tracking() -> None:
+    from vllm_torchtpu.runner.vllm_v1.worker.block_table import (
+        BlockTable as VendoredBlockTable,
+    )
+
+    _patch_block_table_cls_version(VendoredBlockTable)
+
+
+_install_block_table_version_tracking()
+
+
+def _pack_and_upload(
+    runner: Any,
+    ctx: AttentionMetadataBuilderContext,
+    entries: list[tuple[int, Any, int]],
+    num_reqs_padded: int,
+) -> torch.Tensor:
+    """Pack participating groups' block-table rows into one CPU buffer and
+    stage a single non-blocking H2D upload."""
+    total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
+    # Per-walk buffer: TorchTPU reads the CPU source until the async H2D
+    # drains, so a later chunk or draft walk must not refill a shared scratch
+    # (see `stage_h2d_upload`).
+    flat = zeros_h2d_source(runner, total)
+
+    # Head-tail PCP layers read block tables inside pcp_metadata.
+    if ctx.position_ids_override is None and (
+        runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata
+    ):
+        offset = 0
+        for _, block_table_obj, target_num_blocks in entries:
+            rows = flat[offset : offset + num_reqs_padded * target_num_blocks].view(
+                num_reqs_padded, target_num_blocks
+            )
+            source = block_table_obj.get_cpu_tensor()
+            rows[: ctx.num_reqs] = source[
+                ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
+            ]
+            offset += num_reqs_padded * target_num_blocks
+    # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
+
+    return stage_h2d_upload(runner, flat)
 
 
 def stage_block_table_uploads(
