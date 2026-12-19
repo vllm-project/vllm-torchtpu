@@ -697,6 +697,40 @@ def test_tpu_precompute_context_kv_concatenates_aux_for_other_drafters():
     assert got_metadata is metadata
 
 
+@pytest.mark.parametrize("has_kernel", [True, False], ids=["kv_update_only", "full"])
+def test_context_kv_update_uses_kv_update_only_where_the_kernel_has_it(has_kernel):
+    # The context-KV update only needs the cache write; a layer whose kernel
+    # was built without kv_update_only runs a normal forward instead.
+    nkv, hd, num_ctx = 2, 8, 3
+    proposer = _make_proposer(draft_tp=1)
+    impl = attention_adapter.PallasAttentionBackendImpl.__new__(
+        attention_adapter.PallasAttentionBackendImpl
+    )
+    impl.has_kv_update_only_kernel = has_kernel
+    impl.forward = mock.MagicMock()
+    self_attn = SimpleNamespace(
+        head_dim=hd,
+        num_kv_heads=nkv,
+        num_heads=nkv,
+        rotary_emb=lambda positions, q, k: (q, k),
+        attn=SimpleNamespace(impl=impl, kv_cache=torch.empty(0)),
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=self_attn)],
+            _fused_kv_weight=torch.randn(2 * nkv * hd, 16),
+            _fused_kv_bias=None,
+        )
+    )
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    fn_eager(proposer, torch.randn(num_ctx, 16), torch.arange(num_ctx), (None,))
+
+    impl.forward.assert_called_once()
+    kwargs = impl.forward.call_args.kwargs
+    assert kwargs.get("kv_update_only", False) is has_kernel
+
+
 def _make_chunk(
     num_reqs,
     start_index,
@@ -1368,6 +1402,7 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
 
     def initialize_kernel(_layer):
         seen["chunk_prefill_size"] = impl.chunk_prefill_size
+        seen["kv_update_only_requested"] = impl.kv_update_only_requested
         impl.rpa_kernel = object()
 
     impl.initialize_kernel = initialize_kernel
@@ -1387,7 +1422,7 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
     ):
         proposer.load_model(target)
 
-    assert seen == {"chunk_prefill_size": stage_size}
+    assert seen == {"chunk_prefill_size": stage_size, "kv_update_only_requested": True}
     assert impl.use_causal_mask is False
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == draft_dist
