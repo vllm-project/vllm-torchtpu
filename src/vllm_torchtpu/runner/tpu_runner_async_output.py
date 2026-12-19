@@ -26,6 +26,7 @@ from vllm.v1.outputs import (
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
+from vllm_torchtpu.spec_decode.utils import fit_rows
 
 if TYPE_CHECKING:
     from vllm_torchtpu.runner.routed_experts import PendingRoutedExperts
@@ -506,3 +507,89 @@ def _compiled_pad_non_spec_next_tokens(
 ) -> torch.Tensor:
     col0 = selected.reshape(-1, 1).to(torch.int32)
     return torch.nn.functional.pad(col0, (0, k), value=INVALID_TOKEN_ID)
+
+
+def _pad_to(t: torch.Tensor, length: int) -> torch.Tensor:
+    """`t` zero-padded along dim 0 to `length` (never cut)."""
+    if t.shape[0] < length:
+        return torch.nn.functional.pad(t, (0, length - t.shape[0]))
+    return t
+
+
+def assemble_spec_source_and_rejected(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """One chunk's async-spec source and rejected counts, parked as
+    `TPUModelRunner._park_async_spec_source` parks them.
+
+    `next_tokens` ``[B, K+1]`` holds the chunk's bucketed rows and
+    `draft_lengths` their scheduled draft counts (cut or padded to ``B``);
+    `drafts` ``[D, K]`` is the drafter's padded block, cut or padded to ``B``
+    rows. Returns the ``[bonus, draft_1..K]`` source padded to
+    ``rows * (1+K)`` and the counts padded to ``rows``, the values
+    `assemble_spec_next_tokens` and `compute_num_rejected` give for the
+    chunk's rows.
+    """
+    b, k = next_tokens.shape[0], drafts.shape[1]
+    src = assemble_spec_next_tokens(next_tokens, fit_rows(drafts, b))
+    num_rejected = compute_num_rejected(next_tokens, fit_rows(draft_lengths, b))
+    return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
+
+
+def assemble_two_chunks_spec_source_and_rejected(
+    nt0: torch.Tensor,
+    drafts0: torch.Tensor,
+    dl0: torch.Tensor,
+    nt1: torch.Tensor,
+    drafts1: torch.Tensor,
+    dl1: torch.Tensor,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`assemble_spec_source_and_rejected` for a two-chunk step: chunk 0 at
+    request rows ``[0, B0)`` and chunk 1 at ``[B0, B0 + B1)``, so neither chunk
+    is cut to its real request count. Requires ``B0 + B1 <= rows``."""
+    k = drafts0.shape[1]
+    src = torch.cat(
+        [
+            assemble_spec_next_tokens(nt0, fit_rows(drafts0, nt0.shape[0])),
+            assemble_spec_next_tokens(nt1, fit_rows(drafts1, nt1.shape[0])),
+        ]
+    )
+    num_rejected = torch.cat(
+        [
+            compute_num_rejected(nt0, fit_rows(dl0, nt0.shape[0])),
+            compute_num_rejected(nt1, fit_rows(dl1, nt1.shape[0])),
+        ]
+    )
+    return _pad_to(src, rows * (1 + k)), _pad_to(num_rejected, rows)
+
+
+def assemble_prefill_bootstrap_source(
+    selected_tokens: torch.Tensor, drafts: torch.Tensor, rows: int
+) -> torch.Tensor:
+    """The prefill bootstrap's source: each row's sampled token
+    (`selected_tokens` ``[B, 1]``) and the drafter's padded drafts (cut or
+    padded to ``B`` rows), packed ``[token, draft_1..K]`` and padded to
+    ``rows * (1+K)``."""
+    b, k = selected_tokens.shape[0], drafts.shape[1]
+    drafts_b = fit_rows(drafts, b)
+    src = torch.cat([selected_tokens.reshape(b, 1).to(drafts_b.dtype), drafts_b], 1)
+    return _pad_to(src.reshape(-1), rows * (1 + k))
+
+
+# One compiled program each, so the async-spec assembly of a bucketed drafter's
+# step is one launch at its bucketed shapes, whatever the real request count.
+# The runner's `_precompile_async_spec_assembly` warms every shape serving
+# reaches.
+_compiled_assemble_spec_and_rejected = static_shape_args_owned(
+    tpu_compile(assemble_spec_source_and_rejected)
+)
+_compiled_assemble_two_chunks_spec_and_rejected = static_shape_args_owned(
+    tpu_compile(assemble_two_chunks_spec_source_and_rejected)
+)
+_compiled_assemble_prefill_bootstrap = static_shape_args_owned(
+    tpu_compile(assemble_prefill_bootstrap_source)
+)

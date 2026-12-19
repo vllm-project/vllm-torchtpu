@@ -255,6 +255,11 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     AsyncTPUCopyState,
     AsyncTPUModelRunnerOutput,
     LogprobsChunk,
+    _compiled_assemble_prefill_bootstrap,
+    _compiled_assemble_spec_and_rejected,
+    _compiled_assemble_two_chunks_spec_and_rejected,
+    assemble_spec_source_and_rejected,
+    assemble_two_chunks_spec_source_and_rejected,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
@@ -463,6 +468,48 @@ _clear_read_offsets_compiled = tpu_compile(_clear_read_offsets_impl)
 _update_read_offsets_verify_compiled = tpu_compile(_update_read_offsets_verify_impl)
 _rollback_offsets_seed_compiled = tpu_compile(_rollback_offsets_seed_impl)
 _rollback_offsets_migrate_compiled = tpu_compile(_rollback_offsets_migrate_impl)
+
+
+def _assemble_spec_rejected_and_read_offsets_impl(
+    next_tokens: torch.Tensor,
+    drafts: torch.Tensor,
+    draft_lengths: torch.Tensor,
+    read_offsets: torch.Tensor,
+    stacked_groups: torch.Tensor,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`assemble_spec_source_and_rejected` and the chunk's Mamba read-offset
+    scatter (`_update_read_offsets_verify_impl`) in one program."""
+    _update_read_offsets_verify_impl(read_offsets, stacked_groups, next_tokens)
+    return assemble_spec_source_and_rejected(next_tokens, drafts, draft_lengths, rows)
+
+
+def _assemble_two_chunks_spec_rejected_and_read_offsets_impl(
+    nt0: torch.Tensor,
+    drafts0: torch.Tensor,
+    dl0: torch.Tensor,
+    nt1: torch.Tensor,
+    drafts1: torch.Tensor,
+    dl1: torch.Tensor,
+    read_offsets: torch.Tensor,
+    stacked_groups: torch.Tensor,
+    rows: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`assemble_two_chunks_spec_source_and_rejected` and chunk 0's Mamba
+    read-offset scatter in one program (chunk 1 verified no drafts, so its
+    offsets are not deferred)."""
+    _update_read_offsets_verify_impl(read_offsets, stacked_groups, nt0)
+    return assemble_two_chunks_spec_source_and_rejected(
+        nt0, drafts0, dl0, nt1, drafts1, dl1, rows
+    )
+
+
+_compiled_assemble_spec_rejected_and_read_offsets = static_shape_args_owned(
+    tpu_compile(_assemble_spec_rejected_and_read_offsets_impl)
+)
+_compiled_assemble_two_chunks_spec_rejected_and_read_offsets = static_shape_args_owned(
+    tpu_compile(_assemble_two_chunks_spec_rejected_and_read_offsets_impl)
+)
 _spec_seed_rows_compiled = tpu_compile(spec_seed_rows.spec_seed_rows_impl)
 
 
@@ -1146,6 +1193,96 @@ class TPUModelRunner(GPUModelRunner):
             pcp_enabled or parallel_config.pipeline_parallel_size > 1
         )
 
+    def _drafter_padded_drafts(
+        self, drafts: Any, num_chunks: int
+    ) -> list[torch.Tensor] | None:
+        """The bucketed Eagle3 drafter's padded per-chunk drafts when ``drafts``
+        is its last device output and it has one padded block per chunk, else
+        None (another drafter, or drafts from elsewhere, such as the copy
+        `_sync_replicated_drafts_across_tp` returns)."""
+        drafter = self.drafter
+        if (
+            not isinstance(drafter, Eagle3Proposer)
+            or drafts is not drafter._last_propose_device_out
+        ):
+            return None
+        padded = drafter._last_padded_drafts_per_chunk
+        if not padded or len(padded) != num_chunks:
+            return None
+        return padded
+
+    def _fused_assembly_padded_drafts(
+        self, drafts: Any, num_chunks: int
+    ) -> list[torch.Tensor] | None:
+        """``_drafter_padded_drafts`` for the compiled async-spec assembly, which
+        stays off under adaptive verification: the general path counts a draft
+        trimmed by adaptive verification as rejected, these programs do not."""
+        if self._adaptive_verification is not None:
+            return None
+        return self._drafter_padded_drafts(drafts, num_chunks)
+
+    def _skips_multi_chunk_draft_cat(
+        self,
+        is_async: bool,
+        next_tokens_per_chunk: list[torch.Tensor],
+        scheduler_output: "SchedulerOutput",
+    ) -> bool:
+        """Whether this spec step's drafter returns chunk 0's padded block
+        alone instead of concatenating the chunks' drafts
+        (``Eagle3Proposer._skip_next_multi_chunk_draft_cat``), which saves the
+        concat when nothing reads it.
+
+        Only for an asynchronous step with two chunks that fit the two-chunk
+        assembly (`_two_chunk_assembly_fits`), which takes each chunk's padded
+        drafts from the drafter. These keep the concat: a replicated drafter
+        (draft TP 1), whose drafts are pinned to rank 0's first; a step with
+        structured output, whose drafts are staged for the host; adaptive
+        verification, under which the assembly takes the general path; and a
+        KV producer that fences the step's KV writes under the token copy
+        (``_fence_spec_kv_under_token_copy``), whose fence enqueues the drafter
+        through the returned drafts.
+        """
+        assert self.speculative_config is not None  # a spec-verify step
+        return (
+            is_async
+            and isinstance(self.drafter, Eagle3Proposer)
+            and _two_chunk_assembly_fits(next_tokens_per_chunk, self.max_num_reqs)
+            and not scheduler_output.has_structured_output_requests
+            and self.speculative_config.draft_tensor_parallel_size != 1
+            and self._adaptive_verification is None
+            and not self._fence_spec_kv_under_token_copy
+        )
+
+    def _defers_prev_rollback(
+        self,
+        combined_selected_tokens: Any,
+        discard_sampled_tokens_req_indices: Any,
+    ) -> bool:
+        """Whether the previous async step's rollback (`_modify_prev_results`)
+        waits until this step's drafter is dispatched, so the wait on the
+        previous step's sampled-token copy does not hold the draft back.
+
+        Only under async scheduling with an async hidden-state drafter, on a
+        step that sampled tokens and discards no request; otherwise the
+        rollback runs first, as before.
+        """
+        return (
+            bool(self.scheduler_config.async_scheduling)
+            and self._is_async_drafter
+            and bool(combined_selected_tokens)
+            and not discard_sampled_tokens_req_indices
+        )
+
+    def _get_zero_draft_lengths(self, rows: int) -> torch.Tensor:
+        """Zero ``[rows]`` draft lengths, cached per row count, for a chunk the
+        compiled assembly runs without spec-decode metadata."""
+        key = (rows, str(self.device))
+        t = self._zero_draft_lengths_cache.get(key)
+        if t is None:
+            t = torch.zeros(rows, dtype=torch.int32, device=self.device)
+            self._zero_draft_lengths_cache[key] = t
+        return t
+
     @property
     def _is_async_drafter(self) -> bool:
         """Whether this worker runs a hidden-state drafter.
@@ -1594,6 +1731,9 @@ class TPUModelRunner(GPUModelRunner):
         )
         self._cached_subst_key: tuple | None = None
         self._cached_substitution_indices: torch.Tensor | None = None
+        # Zero draft lengths per (rows, device), for a chunk the compiled
+        # async-spec assembly runs without spec-decode metadata.
+        self._zero_draft_lengths_cache: dict[tuple[int, str], torch.Tensor] = {}
         # `_prepare_inputs`: uniform-schedule count arrays, token index
         # arrays, and the request distribution views with the last one used.
         self._uniform_sched_arr_cache: BoundedCache[tuple[int, int], np.ndarray] = (
@@ -4238,7 +4378,13 @@ class TPUModelRunner(GPUModelRunner):
         )
         return scheduler_output, num_decode_reqs, num_windowed_reqs
 
-    def _assemble_async_spec_substitution(self, drafts, next_tokens_per_chunk, state):
+    def _assemble_async_spec_substitution(
+        self,
+        drafts,
+        next_tokens_per_chunk,
+        state,
+        deferred_mamba_indices: list[torch.Tensor] | None = None,
+    ):
         """Async-spec substitution assembler.
 
         From the already-proposed on-device ``drafts`` (the unified eagle3
@@ -4247,6 +4393,14 @@ class TPUModelRunner(GPUModelRunner):
         ``next_token_indices``, and computes the per-request rejected count.
         Returns ``(next_tokens_tpu_chunks, next_token_indices,
         spec_decode_num_rejected_tokens, num_draft_per_req)``.
+
+        With a bucketed Eagle3 drafter (`_fused_assembly_padded_drafts`), a
+        one-chunk or two-chunk step on TPU builds the source and the counts in
+        one compiled program at the parked length (`_park_async_spec_source`),
+        from the drafter's padded blocks. `deferred_mamba_indices` are chunk
+        0's Mamba state slots whose read offsets `sample_tokens` left to this
+        call; the compiled program scatters them too, or they are scattered
+        here first.
         """
         from vllm_torchtpu.runner.tpu_runner_async_output import (
             assemble_spec_next_tokens,
@@ -4257,7 +4411,29 @@ class TPUModelRunner(GPUModelRunner):
             "async spec substitution requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
-        drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
+        fused = self._assemble_async_spec_fused(
+            drafts, next_tokens_per_chunk, state, deferred_mamba_indices
+        )
+        if fused is not None:
+            return fused
+        if deferred_mamba_indices is not None:
+            self._update_mamba_slot_read_offsets(
+                deferred_mamba_indices, next_tokens_per_chunk[0]
+            )
+        padded_drafts = self._drafter_padded_drafts(drafts, len(next_tokens_per_chunk))
+        if (
+            padded_drafts is not None
+            and len(padded_drafts) > 1
+            and drafts is padded_drafts[0]
+        ):
+            # The drafter skipped the concat (_skips_multi_chunk_draft_cat) and
+            # returned chunk 0's padded block alone, but the compiled two-chunk
+            # assembly did not run: each chunk's drafts come from its own block.
+            drafts_per_chunk = [
+                d[:n] for d, n in zip(padded_drafts, state.num_reqs_list)
+            ]
+        else:
+            drafts_per_chunk = self._drafts_per_chunk(drafts, state.num_reqs_list)
         # Bucketed drafters keep the sampler's padded rows (an exact-count slice
         # would compile a program per request count); others keep exact rows.
         bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
@@ -4319,6 +4495,83 @@ class TPUModelRunner(GPUModelRunner):
             num_draft_per_req,
         )
 
+    def _assemble_async_spec_fused(
+        self, drafts, next_tokens_per_chunk, state, deferred_mamba_indices
+    ):
+        """The compiled one-chunk or two-chunk assembly of
+        `_assemble_async_spec_substitution`, or None when the step does not fit
+        it (another drafter, adaptive verification, more chunks, rows past the
+        drafter's padded block, or not on TPU)."""
+        num_chunks = len(next_tokens_per_chunk)
+        padded = self._fused_assembly_padded_drafts(drafts, num_chunks)
+        if (
+            padded is None
+            or num_chunks > 2
+            or next_tokens_per_chunk[0].device.type != "tpu"
+            or any(
+                d.shape[0] < nt.shape[0] for d, nt in zip(padded, next_tokens_per_chunk)
+            )
+            or (
+                num_chunks == 2
+                and not _two_chunk_assembly_fits(
+                    next_tokens_per_chunk, self.max_num_reqs
+                )
+            )
+        ):
+            return None
+        rows = self._async_spec_source_rows()
+        mds = state.spec_decode_metadata_list
+        dls = [
+            md.draft_lengths
+            if md is not None
+            else self._get_zero_draft_lengths(nt.shape[0])
+            for md, nt in zip(mds, next_tokens_per_chunk)
+        ]
+        scatter = (
+            deferred_mamba_indices is not None
+            and self.mamba_slot_read_offsets is not None
+            and len(deferred_mamba_indices) > 0
+        )
+        if deferred_mamba_indices is not None and not scatter:
+            self._update_mamba_slot_read_offsets(
+                deferred_mamba_indices, next_tokens_per_chunk[0]
+            )
+        args: list[Any] = []
+        for nt, d, dl in zip(next_tokens_per_chunk, padded, dls):
+            args += [nt, d, dl]
+        if scatter:
+            assert deferred_mamba_indices is not None
+            args += [
+                self.mamba_slot_read_offsets,
+                _stack_or_single_mamba_groups(deferred_mamba_indices),
+            ]
+            program = (
+                _compiled_assemble_spec_rejected_and_read_offsets
+                if num_chunks == 1
+                else _compiled_assemble_two_chunks_spec_rejected_and_read_offsets
+            )
+        else:
+            program = (
+                _compiled_assemble_spec_and_rejected
+                if num_chunks == 1
+                else _compiled_assemble_two_chunks_spec_and_rejected
+            )
+        src, spec_num_rejected = program(*args, rows)
+        num_draft_per_req: dict[int, int] = {}
+        next_token_indices: dict[int, int] = {}
+        req_offset = padded_offset = 0
+        for nt, num_reqs, md in zip(next_tokens_per_chunk, state.num_reqs_list, mds):
+            if md is not None:
+                for r, d in enumerate(
+                    md.draft_lengths_cpu[:num_reqs].tolist(), start=req_offset
+                ):
+                    num_draft_per_req[r] = d
+            for r in range(num_reqs):
+                next_token_indices[req_offset + r] = padded_offset + r
+            req_offset += num_reqs
+            padded_offset += nt.shape[0]
+        return [src], next_token_indices, spec_num_rejected, num_draft_per_req
+
     def _assemble_async_prefill_bootstrap(
         self, drafts, combined_selected_tokens, combined_real_lens
     ):
@@ -4338,6 +4591,28 @@ class TPUModelRunner(GPUModelRunner):
             "async prefill bootstrap requires the eagle3 drafts proposed "
             "earlier in sample_tokens"
         )
+        padded = self._fused_assembly_padded_drafts(
+            drafts, len(combined_selected_tokens)
+        )
+        if (
+            len(combined_selected_tokens) == 1
+            and padded is not None
+            and padded[0].shape[0] >= combined_selected_tokens[0].shape[0]
+            and combined_selected_tokens[0].device.type == "tpu"
+        ):
+            # One compiled program at the parked length; nothing was verified,
+            # so the rejected counts are zero.
+            n = combined_real_lens[0]
+            rows = self._async_spec_source_rows()
+            src = _compiled_assemble_prefill_bootstrap(
+                combined_selected_tokens[0], padded[0], rows
+            )
+            return (
+                [src],
+                {r: r for r in range(n)},
+                self._get_zero_draft_lengths(rows),
+                {r: 0 for r in range(n)},
+            )
         drafts_per_chunk = self._drafts_per_chunk(drafts, combined_real_lens)
         bucketed = getattr(getattr(self, "drafter", None), "bucketed_drafts", False)
         next_tokens_tpu_chunks: list[torch.Tensor] = []
@@ -7309,6 +7584,9 @@ class TPUModelRunner(GPUModelRunner):
         # Per-chunk device rejection outputs, kept for the async-spec
         # producer below.
         next_tokens_per_chunk: list[torch.Tensor] = []
+        # Chunk 0's Mamba state slots whose read-offset scatter waits for the
+        # async-spec assembly (_assemble_async_spec_substitution).
+        deferred_mamba_indices: list[torch.Tensor] | None = None
         # Partial-prefill requests discard their sampled token. They are known
         # before sampling, for per-chunk processors; their generators are
         # rewound after sampling, below.
@@ -7348,6 +7626,21 @@ class TPUModelRunner(GPUModelRunner):
         elif is_spec_step:
             assert not has_distributed_sampling, (
                 "distributed_sampling chosen on a speculative verify step"
+            )
+            # The async-spec assembly after the drafter can scatter chunk 0's
+            # read offsets in its own program: one verify chunk, or a verify
+            # chunk and a chunk that verified nothing.
+            can_defer_mamba_offsets = (
+                bool(self.scheduler_config.async_scheduling)
+                and self._is_async_drafter
+                and state.spec_decode_metadata_list[0] is not None
+                and (
+                    len(state.logits_list) == 1
+                    or (
+                        len(state.logits_list) == 2
+                        and state.spec_decode_metadata_list[1] is None
+                    )
+                )
             )
             cur_start_idx = 0
             all_greedy = self.input_batch.all_greedy
@@ -7398,11 +7691,27 @@ class TPUModelRunner(GPUModelRunner):
                     next_tokens_per_chunk.append(next_tokens)
                     if owned_offsets is not None:
                         read_offsets = owned_offsets
+                        spec_boundary_state.copy_states(
+                            self, boundary_plan, read_offsets
+                        )
+                    elif (
+                        can_defer_mamba_offsets
+                        and boundary_plan is None
+                        and mamba_indices
+                        and self.mamba_slot_read_offsets is not None
+                        and next_tokens.device.type == "tpu"
+                        and self.mamba_slot_read_offsets.device.type == "tpu"
+                    ):
+                        # No boundary-state copy reads the offsets this step,
+                        # so the async-spec assembly program scatters them.
+                        deferred_mamba_indices = mamba_indices
                     else:
                         read_offsets = self._update_mamba_slot_read_offsets(
                             mamba_indices, next_tokens
                         )
-                    spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
+                        spec_boundary_state.copy_states(
+                            self, boundary_plan, read_offsets
+                        )
                     if needs_logprobs:
                         # Raw verify logits, one row per draft slot and bonus
                         # slot; each row paired with the token its slot chose.
@@ -7593,7 +7902,11 @@ class TPUModelRunner(GPUModelRunner):
                 self.input_batch.num_computed_tokens_cpu[: len(req_ids)],
             )
 
-        if self.scheduler_config.async_scheduling:
+        is_async = bool(self.scheduler_config.async_scheduling)
+        defer_modify_prev = TPUModelRunner._defers_prev_rollback(
+            self, combined_selected_tokens, discard_sampled_tokens_req_indices
+        )
+        if is_async and not defer_modify_prev:
             self._modify_prev_results()
 
         # Unified eagle3 draft propose -- ONE call serving both sync and async
@@ -7607,7 +7920,6 @@ class TPUModelRunner(GPUModelRunner):
         # manager for take_draft_token_ids(). ngram has no device path and
         # keeps proposing from the host-materialized output in the sync block
         # below.
-        is_async = bool(self.scheduler_config.async_scheduling)
         eagle3_drafts = None
         if (
             self._is_async_drafter
@@ -7615,6 +7927,14 @@ class TPUModelRunner(GPUModelRunner):
             and not self._is_dspark_pd_producer
         ):
             if is_spec_step:
+                if self._skips_multi_chunk_draft_cat(
+                    is_async, next_tokens_per_chunk, scheduler_output
+                ):
+                    # The drafter returns chunk 0's padded block alone, and
+                    # _assemble_async_spec_substitution takes every chunk's
+                    # padded drafts from it; propose() resets the flag.
+                    drafter = cast(Eagle3Proposer, self.drafter)
+                    drafter._skip_next_multi_chunk_draft_cat = True
                 with self._stage_timing.stage("draft_propose"):
                     eagle3_drafts = self.spec_decode_manager.propose_draft_token_ids(
                         sampled_token_ids=None,
@@ -7687,6 +8007,13 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors([eagle3_drafts], wait=False)
             copy_state.fence_pending_device_work()
 
+        # Runs once the drafter is dispatched, so the wait on the previous
+        # step's sampled-token copy does not hold the draft back. It must still
+        # precede _update_placeholder below, which advances from the
+        # rolled-back num_tokens_no_spec.
+        if defer_modify_prev:
+            self._modify_prev_results()
+
         # Save, poll and clear the KV connector only after the drafter. Its
         # forward above writes the draft layers' KV into the blocks the target
         # just filled; a save taken before it, or the save fence
@@ -7733,7 +8060,10 @@ class TPUModelRunner(GPUModelRunner):
                     spec_num_rejected,
                     num_draft_per_req,
                 ) = self._assemble_async_spec_substitution(
-                    eagle3_drafts, next_tokens_per_chunk, state
+                    eagle3_drafts,
+                    next_tokens_per_chunk,
+                    state,
+                    deferred_mamba_indices=deferred_mamba_indices,
                 )
             elif self._is_async_drafter and next_tokens_tpu_chunks:
                 # Prefill / pure-non-spec eagle3 bootstrap: the non-spec sampling
@@ -9588,6 +9918,59 @@ class TPUModelRunner(GPUModelRunner):
                 len(extract),
             )
 
+    def _precompile_async_spec_assembly(self) -> None:
+        """Warm the compiled async-spec assembly programs
+        (`_assemble_async_spec_fused`, the prefill bootstrap) at every shape
+        serving reaches (`_async_spec_assembly_shapes`). They run only with a
+        bucketed Eagle3 drafter under async scheduling; their read-offset
+        variants are warmed with the other read-offset programs
+        (`_precompile_mamba_rollback_helpers`)."""
+        if not (
+            self.scheduler_config.async_scheduling
+            and isinstance(self.drafter, Eagle3Proposer)
+        ):
+            return
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        rows = self._async_spec_source_rows()
+        device = self.device
+        one_chunk, two_chunks = _async_spec_assembly_shapes(self)
+
+        def zeros(*shape: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.zeros(shape, dtype=dtype, device=device)
+
+        with self._precompile_timed("async spec assembly"):
+            for num_reqs, p in one_chunk:
+                synchronize_tensors(
+                    (
+                        _compiled_assemble_prefill_bootstrap(
+                            zeros(num_reqs, 1, dtype=torch.int64), zeros(p, k), rows
+                        ),
+                    )
+                )
+                synchronize_tensors(
+                    _compiled_assemble_spec_and_rejected(
+                        zeros(num_reqs, k + 1), zeros(p, k), zeros(num_reqs), rows
+                    )
+                )
+            for (b0, p0), (b1, p1) in two_chunks:
+                synchronize_tensors(
+                    _compiled_assemble_two_chunks_spec_and_rejected(
+                        zeros(b0, k + 1),
+                        zeros(p0, k),
+                        zeros(b0),
+                        zeros(b1, k + 1),
+                        zeros(p1, k),
+                        zeros(b1),
+                        rows,
+                    )
+                )
+            logger.info(
+                "  -- one-chunk shapes: %d, two-chunk shapes: %d",
+                len(one_chunk),
+                len(two_chunks),
+            )
+
     def _precompile_spec_logprobs(self) -> None:
         """Warm the logprobs graphs of a spec-decode verify step.
 
@@ -10300,6 +10683,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._precompile_non_spec_chunk_padding()
                 self._precompile_spec_logprobs()
                 self._precompile_async_spec_glue()
+                self._precompile_async_spec_assembly()
                 with self._precompile_timed("model hooks"):
                     model_hooks(self).precompile(self)
                 model_precompiled = True
@@ -10735,6 +11119,95 @@ class TPUModelRunner(GPUModelRunner):
                     packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
                     _spec_seed_rows_compiled(offsets, packed, split, out_len)
                     out_len *= 4
+            if self.speculative_config is not None:
+                self._precompile_read_offset_programs(offsets)
+
+    def _precompile_read_offset_programs(self, offsets: torch.Tensor) -> None:
+        """Warm the per-step read-offset programs of a spec-decode engine at
+        every chunk width: the reset and clear scatters, the verify scatter at
+        each request bucket and token dtype, and the async-spec assembly
+        variants that also scatter chunk 0's offsets
+        (`_assemble_async_spec_fused`). A chunk of a width holds at most that
+        many requests, and its sampled rows are padded to its count's request
+        bucket, which exceeds the width when an SMEM cap made the width
+        something other than a request bucket. Runs inside the caller's
+        `_precompile_timed` pass, under no_grad as serving."""
+        assert self.speculative_config is not None
+        k_plus_1 = self.speculative_config.num_speculative_tokens + 1
+        k = k_plus_1 - 1
+        device = offsets.device
+        num_idx_groups = len(self._mamba_copy_plan) or 1
+        fused = self.scheduler_config.async_scheduling and isinstance(
+            self.drafter, Eagle3Proposer
+        )
+        one_chunk, two_chunks = _async_spec_assembly_shapes(self) if fused else ([], [])
+        rows = self._async_spec_source_rows() if fused else 0
+        widths = sorted(
+            {
+                w
+                for w in (
+                    *self.num_reqs_paddings,
+                    self.num_reqs_max_model_len,
+                    self.num_reqs_most_model_len,
+                )
+                if w is not None
+            }
+        )
+
+        def invalid(*shape: int, dtype: torch.dtype = torch.int32) -> torch.Tensor:
+            return torch.full(shape, INVALID_TOKEN_ID, dtype=dtype, device=device)
+
+        def zeros(*shape: int) -> torch.Tensor:
+            return torch.zeros(shape, dtype=torch.int32, device=device)
+
+        for width in widths:
+            stacked = _stack_or_single_mamba_groups(
+                [zeros(width) for _ in range(num_idx_groups)]
+            )
+            _, _, keep_zero_dev, null = self._read_offset_reset_scratch(width, device)
+            max_rows = _get_padded_num_reqs_with_upper_limit(width, self.max_num_reqs)
+            _reset_read_offsets_compiled(offsets, keep_zero_dev, stacked, null)
+            _clear_read_offsets_compiled(offsets, stacked)
+            for num_reqs in self.num_reqs_paddings:
+                if num_reqs > max_rows:
+                    continue
+                for tok_dtype in (torch.int32, torch.int64):
+                    _update_read_offsets_verify_compiled(
+                        offsets, stacked, invalid(num_reqs, k_plus_1, dtype=tok_dtype)
+                    )
+            for num_reqs, p in one_chunk:
+                if num_reqs > max_rows:
+                    continue
+                synchronize_tensors(
+                    list(
+                        _compiled_assemble_spec_rejected_and_read_offsets(
+                            invalid(num_reqs, k_plus_1),
+                            zeros(p, k),
+                            zeros(num_reqs),
+                            offsets,
+                            stacked,
+                            rows,
+                        )
+                    )
+                )
+            for (b0, p0), (b1, p1) in two_chunks:
+                if b0 > max_rows:
+                    continue
+                synchronize_tensors(
+                    list(
+                        _compiled_assemble_two_chunks_spec_rejected_and_read_offsets(
+                            invalid(b0, k_plus_1),
+                            zeros(p0, k),
+                            zeros(b0),
+                            invalid(b1, k_plus_1),
+                            zeros(p1, k),
+                            zeros(b1),
+                            offsets,
+                            stacked,
+                            rows,
+                        )
+                    )
+                )
 
     def _precompile_spec_boundary_copies(self) -> None:
         """Run the boundary copies at every entries shape
@@ -12553,6 +13026,63 @@ def _get_padded_token_len(paddings: list[int], x: int) -> int:
             f"bucket {paddings[-1]} (available paddings: {paddings})"
         )
     return paddings[index]
+
+
+ChunkShape = tuple[int, int]
+
+
+def _two_chunk_assembly_fits(
+    next_tokens_per_chunk: list[torch.Tensor], max_num_reqs: int
+) -> bool:
+    """Whether a step's sampled rows fit the compiled two-chunk assembly: two
+    chunks on TPU whose bucketed rows together stay within `max_num_reqs`."""
+    return (
+        len(next_tokens_per_chunk) == 2
+        and next_tokens_per_chunk[0].device.type == "tpu"
+        and next_tokens_per_chunk[0].shape[0] + next_tokens_per_chunk[1].shape[0]
+        <= max_num_reqs
+    )
+
+
+def _async_spec_assembly_shapes(
+    runner: "TPUModelRunner",
+) -> tuple[list[ChunkShape], list[tuple[ChunkShape, ChunkShape]]]:
+    """The shapes the compiled async-spec assembly programs take while serving.
+
+    Per chunk, a ``(request bucket, loop bucket)`` pair: the rows of the
+    chunk's sampled tokens and of the drafter's padded drafts. Per two-chunk
+    step, the pairs of those that fit ``max_num_reqs``. The loop bucket is the
+    drafter's (``Eagle3Proposer._reachable_loop_buckets``): off EP-DP lockstep
+    it is the chunk's own, and under lockstep it follows the step's DP-wide
+    largest chunk, any count from the chunk's own up to ``max_num_reqs``, so
+    both chunks of a step share it. The warm-ups compile exactly these, or a
+    serving step compiles while its lockstep peers wait.
+    """
+    paddings = runner.num_reqs_paddings
+    drafter = runner.drafter
+    eagle3 = drafter if isinstance(drafter, Eagle3Proposer) else None
+    pairs = {
+        (b, _get_padded_token_len(runner.num_tokens_paddings, b)) for b in paddings
+    }
+    for r in range(1, runner.max_num_reqs + 1):
+        b = paddings[bisect.bisect_left(paddings, r)]
+        if eagle3 is not None:
+            loops = eagle3._reachable_loop_buckets(r)
+        else:
+            loops = {
+                _get_padded_token_len(runner.num_tokens_paddings, max(r, paddings[0]))
+            }
+        pairs.update((b, p) for p in loops)
+    one_chunk = sorted(pairs)
+    shared_loop_bucket = eagle3 is not None and eagle3._dp_lockstep_sharded()
+    two_chunks = [
+        (c0, c1)
+        for c0 in one_chunk
+        for c1 in one_chunk
+        if c0[0] + c1[0] <= runner.max_num_reqs
+        and (not shared_loop_bucket or c0[1] == c1[1])
+    ]
+    return one_chunk, two_chunks
 
 
 def _get_padded_num_kv_cache_update_slices(
