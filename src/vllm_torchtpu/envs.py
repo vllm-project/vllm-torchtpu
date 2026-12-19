@@ -216,6 +216,9 @@ if TYPE_CHECKING:
     VLLM_TPU_MEGAKERNEL: str = ""
     VLLM_TPU_EXPERIMENTAL_USE_RUST: bool = False
     VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY: str = ""
+    VLLM_TPU_REASONING_COUNT_FAST: bool = False
+    VLLM_TPU_NEWREQ_BLKARR: bool = False
+    VLLM_TPU_KV_TWIN_GROUPS: bool = False
 
 
 def env_with_choices(
@@ -1395,6 +1398,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY": env_str(
         "VLLM_TPU_EXPERIMENTAL_RVLLM_BINARY", default=""
     ),
+    # API server: count a finished stream's reasoning tokens from the counting
+    # engine's feed and finish only, without building its deltas
+    # (core/reasoning_count_patch.py). Same count.
+    "VLLM_TPU_REASONING_COUNT_FAST": env_bool("VLLM_TPU_REASONING_COUNT_FAST"),
+    # Ship NewRequestData.block_ids across pickle as a single int32 buffer.
+    "VLLM_TPU_NEWREQ_BLKARR": env_bool("VLLM_TPU_NEWREQ_BLKARR", default=False),
+    # KV cache groups of one class skip per-request coordinator work when the
+    # class's representative group did nothing (core/kv_twin_groups.py).
+    "VLLM_TPU_KV_TWIN_GROUPS": env_bool("VLLM_TPU_KV_TWIN_GROUPS", default=False),
 }
 
 
