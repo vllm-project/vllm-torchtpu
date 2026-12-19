@@ -136,7 +136,7 @@ class TPUMultiConnector(MultiConnector):
             index = child_index
         return index
 
-    # TODO(https://github.com/vllm-project/vllm/issues/75748): Remove this
+    # TODO(https://github.com/vllm-project/vllm/pull/75751): Remove this
     # fallback once pinned vLLM normalizes None/0 to world_size in
     # MultiConnector.get_finished_count().
     def get_finished_count(self) -> int | None:
