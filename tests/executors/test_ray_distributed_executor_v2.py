@@ -1064,9 +1064,10 @@ class TestTpuRayDistributedExecutorV2:
         monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
         monkeypatch.delenv("TORCH_TPU_DP_MASTER_PORT", raising=False)
         monkeypatch.delenv("TORCH_TPU_BASE_PORT", raising=False)
-        # Pre-set MASTER_ADDR (e.g., local 127.0.0.1) must not override DP
-        # rendezvous on host_order[0].
+        # Pre-set MASTER_ADDR / MASTER_PORT must not override DP rendezvous
+        # settings on host_order[0].
         monkeypatch.setenv("MASTER_ADDR", "127.0.0.1")
+        monkeypatch.setenv("MASTER_PORT", "12345")
         monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", bundle_indices)
 
         mock_platform.ray_device_key = "TPU"
