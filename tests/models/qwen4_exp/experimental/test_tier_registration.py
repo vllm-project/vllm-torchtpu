@@ -51,6 +51,10 @@ def test_register_adds_only_the_tiers_names():
         mock.patch.dict(model_adapters._SETUPS),
         mock.patch.object(patch_registry, "PATCHES", patch_registry.PATCHES),
     ):
+        # The tier is a listed model directory: plugin load, or an earlier
+        # test that runs register_model_directories(), may have added its
+        # adapter already. patch.dict puts it back on exit.
+        model_adapters._FACTORIES.pop(_ARCH, None)
         hooks_before = dict(MODELS_CONFIG_MAP)
         adapters_before = set(model_adapters._FACTORIES)
         pkg.register()
