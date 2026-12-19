@@ -46,6 +46,7 @@ class TPUInkling2Config(TPUInkling2LoopConfig):
     def verify_and_update_config(cls, vllm_config: VllmConfig) -> None:
         super().verify_and_update_config(vllm_config)
         _use_linear_token_buckets(vllm_config)
+        _use_vocab_parallel_sampling(vllm_config)
 
 
 def _use_linear_token_buckets(vllm_config: VllmConfig) -> None:
@@ -66,3 +67,22 @@ def _use_linear_token_buckets(vllm_config: VllmConfig) -> None:
     compilation_config.compile_sizes = list(
         default_token_paddings(vllm_config, linear=True)
     )
+
+
+def _use_vocab_parallel_sampling(vllm_config: VllmConfig) -> None:
+    """Samples from the LM head's vocabulary shards
+    (``tpu_vocab_parallel_sampling="all"``) unless the key is given.
+
+    The full-logits sampler all-gathers fp32 ``[rows, 201024]`` logits to every
+    TP rank and draws noise over the whole vocabulary for one token per row;
+    each rank samples its own 12564-token shard instead and only a few values
+    per row cross TP. Greedy rows keep the exact argmax; sampled rows keep the
+    distribution, from other draws of the noise.
+    """
+    # Imports torch.
+    from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
+
+    additional_config = vllm_config.additional_config
+    assert isinstance(additional_config, dict), type(additional_config)
+    # runner.distributed_sampling.VocabParallelSamplingConfig.ALL
+    additional_config.setdefault(VOCAB_PARALLEL_SAMPLING_KEY, "all")

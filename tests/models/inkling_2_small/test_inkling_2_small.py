@@ -144,6 +144,7 @@ def _hook_config(tmp_path, *, tp=16, quantization="inkling2", **overrides):
         max_num_batched_tokens=8192, max_num_seqs=32
     )
     vllm_config.compilation_config = SimpleNamespace(compile_sizes=None)
+    vllm_config.additional_config = {}
     for name, value in overrides.items():
         setattr(vllm_config, name, value)
     return vllm_config
@@ -195,6 +196,17 @@ def test_hook_keeps_given_compile_sizes(tmp_path):
     )
     TPUInkling2Config.verify_and_update_config(vllm_config)
     assert vllm_config.compilation_config.compile_sizes == [16, 8192]
+
+
+def test_hook_samples_from_the_vocab_shards_unless_told_otherwise(tmp_path):
+    vllm_config = _hook_config(tmp_path)
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    assert vllm_config.additional_config == {"tpu_vocab_parallel_sampling": "all"}
+    vllm_config = _hook_config(
+        tmp_path, additional_config={"tpu_vocab_parallel_sampling": "off"}
+    )
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    assert vllm_config.additional_config == {"tpu_vocab_parallel_sampling": "off"}
 
 
 @pytest.mark.parametrize(

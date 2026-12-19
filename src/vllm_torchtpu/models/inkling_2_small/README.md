@@ -35,6 +35,16 @@ backbone programs per rank to compile and keep in host memory at startup.
 `TPU_TOKEN_BUCKET_LINEAR=0` does not turn them off for this model; pass
 `--compilation-config '{"compile_sizes": [...]}'` to choose the buckets.
 
+`TPUInkling2Config` also samples from the LM head's vocabulary shards
+(`tpu_vocab_parallel_sampling: "all"`, `runner/distributed_sampling.py`)
+unless `--additional-config` sets that key: a step whose requests ask for no
+logprobs, grammar or penalties exchanges a few values per row across TP
+instead of all-gathering the fp32 logits of the 201024-row vocabulary.
+Greedy rows keep the exact argmax; temperature sampling keeps its
+distribution but draws other noise than the full-logits sampler, so it picks
+other tokens for the same seed. `--additional-config
+'{"tpu_vocab_parallel_sampling": "off"}'` restores the full-logits sampler.
+
 The TP all-reduces of decode-sized activations (up to 32 rows: the
 embedding, attention-output and MoE-output all-reduces of a decode step) run a
 Pallas all-reduce (`../inkling2_mini/kernels/direct_all_reduce.py`, installed
