@@ -496,6 +496,31 @@ def test_shard_candidates_this_step_excludes_processors():
     assert not runner._shard_candidates_this_step()
 
 
+def test_disable_shard_verify_if_sampling_drafter(monkeypatch):
+    warnings: list[str] = []
+    monkeypatch.setattr(
+        tpu_runner,
+        "logger",
+        SimpleNamespace(warning=lambda msg, *args: warnings.append(msg % args)),
+    )
+    owner = object()
+    runner = object.__new__(tpu_runner.TPUModelRunner)
+    runner._shard_head_owner = owner
+    dspark = object.__new__(tpu_runner.DSparkProposer)
+    dspark.probabilistic = False
+    runner.drafter = dspark
+
+    runner._disable_shard_verify_if_sampling_drafter()
+    assert runner._shard_head_owner is owner
+    assert not warnings
+
+    dspark.probabilistic = True
+    runner._disable_shard_verify_if_sampling_drafter()
+    assert runner._shard_head_owner is None
+    assert len(warnings) == 1
+    assert "VLLM_TPU_VERIFY_SHARD_TOPK" in warnings[0]
+
+
 def test_sample_spec_verify_chunk_candidates_matches_impl_and_counts_ties(monkeypatch):
     """Runner wiring in _sample_spec_verify_chunk(..., candidates=True) matches
     verify_candidates_impl with the same seeded generator and accumulates ties."""

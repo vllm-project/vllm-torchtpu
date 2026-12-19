@@ -7338,6 +7338,8 @@ class TPUModelRunner(GPUModelRunner):
                         device=self.device,
                     )
 
+        self._disable_shard_verify_if_sampling_drafter()
+
         if rope_in_graph_flag.in_graph_enabled(self.vllm_config):
             # After any draft loads, so the sweep also covers the draft model.
             self._patch_rope_in_graph(
@@ -11500,6 +11502,17 @@ class TPUModelRunner(GPUModelRunner):
             width,
         )
         return owner
+
+    def _disable_shard_verify_if_sampling_drafter(self) -> None:
+        if (
+            self._shard_head_owner is not None
+            and sampling_drafter(self.drafter) is not None
+        ):
+            logger.warning(
+                "Disabling VLLM_TPU_VERIFY_SHARD_TOPK: probabilistic DSpark "
+                "drafter requires full logits to gather draft probabilities."
+            )
+            self._shard_head_owner = None
 
     def _shard_candidates_this_step(self) -> bool:
         return (
