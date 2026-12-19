@@ -21,6 +21,7 @@ TPU.
 """
 
 import contextlib
+import dataclasses
 import sys
 import threading
 import time
@@ -7894,3 +7895,539 @@ def test_pd_native_load_failure_retains_identity_across_cleanup(policy, monkeypa
     assert worker.get_block_ids_with_load_errors() == set()
     assert worker.get_transfer_results({"destination"}).failed_recving == set()
     assert "destination" not in worker._failed_recving
+
+
+class TestStage3TransferGroupsAndRegisterAhead:
+    def test_transfer_group_page_count_and_transfer_pages(self):
+        paged = _Stage3TransferGroup(cache_group_index=0, page_tokens=16)
+        assert [paged.page_count(n) for n in (0, 1, 16, 17)] == [0, 1, 1, 2]
+        assert paged.transfer_pages([10, 11], 17) == [10, 11]
+
+        state = _Stage3TransferGroup(
+            cache_group_index=1, page_tokens=16, request_state=True
+        )
+        assert [state.page_count(n) for n in (0, 1, 100)] == [0, 1, 1]
+        assert state.transfer_pages([7], 17) == [7]
+
+        spec_state = _Stage3TransferGroup(
+            cache_group_index=1,
+            page_tokens=16,
+            request_state=True,
+            speculative_blocks=2,
+        )
+        assert spec_state.transfer_pages([7, 8, 9], 17) == [7]
+        assert spec_state.transfer_pages([7, 8], 17) is None
+
+        pos_state = _Stage3TransferGroup(
+            cache_group_index=1,
+            page_tokens=16,
+            request_state=True,
+            positional_state=True,
+            speculative_blocks=1,
+        )
+        assert pos_state.transfer_pages([1, 2, 3], 17) == [2]
+        assert pos_state.transfer_pages([1, 2], 17) is None
+
+    def test_register_ahead_maps_tables_by_cache_group_index(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=2, page_tokens=16, request_state=True
+            ),
+        )
+        req = SimpleNamespace(
+            request_id="req-g",
+            prompt_token_ids=list(range(17)),
+            _all_token_ids=list(range(17)),
+            num_prompt_tokens=17,
+            max_tokens=1,
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        producer.on_new_request(req)
+        producer._stage3_early_requests["req-g"] = req
+        # Cache group 1 is not transferred; transfer groups select 0 and 2.
+        sched_out = SimpleNamespace(
+            preempted_req_ids=(),
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req-g",
+                    block_ids=[[10], [99], [20]],
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], num_computed_tokens=[]
+            ),
+            num_scheduled_tokens={"req-g": 16},
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+        ):
+            producer._stage3_register_ahead(sched_out)
+
+        send = producer.reqs_to_send["req-g"]
+        assert send.registered_ahead is True
+        assert send.group_block_ids == [[10], [20]]
+
+    @pytest.mark.parametrize("pp_size", [1, 2])
+    def test_grouped_worker_register_ahead_release_replace_and_dsv4_conflict(
+        self, pp_size
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0,
+            tp_size=1,
+            pp_size=pp_size,
+            is_producer=True,
+            dp_size=8,
+            block_size=1024,
+        )
+        plan, _ = _dsv4_worker_plan(worker)
+        worker._stage3_dsv4_plan = plan
+        facade = _FakeRaidenControllerFacade()
+        worker._raiden_transfer_engine = _FakeRaidenEngine()
+        worker._raiden_controller_facade = facade
+        worker._raiden_controller_address = "prefill-controller.test:27000"
+        worker._raiden_work_unit = SimpleNamespace(
+            job_name="prefill",
+            job_replica_id="producer-engine-rank0",
+            data_name="kv.dsv4",
+            data_replica_idx=0,
+        )
+        group_ids = [
+            [10],
+            [20],
+            [30, 31, 32, 33],
+            [0, 0, 0, 0, 0, 0, 0, 47],
+            [50],
+            [60],
+            [70, 71, 72, 73],
+        ]
+
+        def _send(uuid: int, *, ahead: bool) -> SendMeta:
+            return SendMeta(
+                uuid=uuid,
+                local_block_ids=[10],
+                group_block_ids=group_ids,
+                num_tokens=1024,
+                expiration_time=1e20,
+                registered_ahead=ahead,
+            )
+
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1, create=True),
+            patch(
+                "vllm.distributed.parallel_state.get_pp_group",
+                return_value=SimpleNamespace(rank_in_group=0),
+            ),
+        ):
+            # 1. Ahead registration starts finish_pending with infinite TTL.
+            meta_ahead = TPUConnectorMetadata()
+            meta_ahead.reqs_to_send["r-ahead"] = _send(101, ahead=True)
+            worker.process_send_load(meta_ahead)
+            reg = worker._stage3_registered_sends["r-ahead"]
+            assert reg.finish_pending and reg.registered_ahead
+            assert reg.expiration_time == float("inf")
+
+            # 2. Finish replacement retires the ahead uuid even after
+            # finish_pending was cleared, and clears stale outcome/cleanup state.
+            worker._stage3_registered_sends["r-ahead"] = dataclasses.replace(
+                reg, finish_pending=False
+            )
+            worker._stage3_send_outcomes["r-ahead"] = "done"
+            worker._stage3_terminal_cleanup["r-ahead"] = True
+            meta_replace = TPUConnectorMetadata()
+            meta_replace.reqs_to_send["r-ahead"] = _send(102, ahead=False)
+            worker.process_send_load(meta_replace)
+            reg_final = worker._stage3_registered_sends["r-ahead"]
+            assert reg_final.uuid == 102
+            assert reg_final.registered_ahead is False
+            assert reg_final.finish_pending is (pp_size > 1)
+            assert "r-ahead" not in worker._stage3_send_outcomes
+            assert "r-ahead" not in worker._stage3_terminal_cleanup
+            assert ("r-ahead", 101) in [
+                (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
+            ]
+
+            # 3. Non-ahead duplicate with different uuid or modified secondary
+            # group page still raises (even in pipeline mode) without releasing 102.
+            meta_conflict = TPUConnectorMetadata()
+            meta_conflict.reqs_to_send["r-ahead"] = _send(103, ahead=False)
+            with pytest.raises(ValueError, match="Conflicting duplicate"):
+                worker.process_send_load(meta_conflict)
+            alt_groups = [list(g) for g in group_ids]
+            alt_groups[1] = [21]
+            meta_grp_conflict = TPUConnectorMetadata()
+            meta_grp_conflict.reqs_to_send["r-ahead"] = SendMeta(
+                uuid=102,
+                local_block_ids=[10],
+                group_block_ids=alt_groups,
+                num_tokens=1024,
+                expiration_time=1e20,
+                registered_ahead=False,
+            )
+            with pytest.raises(ValueError, match="Conflicting duplicate"):
+                worker.process_send_load(meta_grp_conflict)
+            assert ("r-ahead", 102) not in [
+                (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
+            ]
+
+            # 4. reqs_to_release retires a matching registration and clears stale
+            # outcome/cleanup bookkeeping.
+            worker._stage3_send_outcomes["r-ahead"] = "done"
+            worker._stage3_terminal_cleanup["r-ahead"] = True
+            meta_release = TPUConnectorMetadata()
+            meta_release.reqs_to_release["r-ahead"] = 102
+            worker.process_send_load(meta_release)
+            assert "r-ahead" not in worker._stage3_registered_sends
+            assert "r-ahead" not in worker._stage3_send_outcomes
+            assert "r-ahead" not in worker._stage3_terminal_cleanup
+            assert ("r-ahead", 102) in [
+                (c["req_id"], c["uuid"]) for c in facade.release_request_blocks_calls
+            ]
+
+            # 5. Terminal tombstone retains group_block_ids and rejects replay
+            # with a modified secondary group page.
+            meta_term = TPUConnectorMetadata()
+            meta_term.reqs_to_send["r-term"] = _send(104, ahead=False)
+            worker.process_send_load(meta_term)
+            expected_term_groups = worker._stage3_registered_sends[
+                "r-term"
+            ].group_block_ids
+            assert expected_term_groups
+            worker._stage3_registered_sends["r-term"] = dataclasses.replace(
+                worker._stage3_registered_sends["r-term"], finish_pending=False
+            )
+            worker._raiden_transfer_engine.poll_results = [(["r-term"], [], [])]
+            assert worker.get_finished() == ({"r-term"}, set())
+            assert "r-term" in worker._stage3_terminal_sends
+            assert (
+                worker._stage3_terminal_sends["r-term"].group_block_ids
+                == expected_term_groups
+            )
+            meta_term_same = TPUConnectorMetadata()
+            meta_term_same.reqs_to_send["r-term"] = _send(104, ahead=False)
+            worker.process_send_load(meta_term_same)
+            meta_term_alt = TPUConnectorMetadata()
+            meta_term_alt.reqs_to_send["r-term"] = SendMeta(
+                uuid=104,
+                local_block_ids=[10],
+                group_block_ids=alt_groups,
+                num_tokens=1024,
+                expiration_time=1e20,
+                registered_ahead=False,
+            )
+            with pytest.raises(ValueError, match="Conflicting replay after terminal"):
+                worker.process_send_load(meta_term_alt)
+
+    def test_grouped_prefix_load_records_only_suffix_local_block_ids(self):
+        consumer = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer._stage3_grouped_prefix_loads = True
+        consumer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1, page_tokens=16, request_state=True
+            ),
+        )
+        req = MagicMock()
+        req.request_id = "grp-pfx"
+        req.num_prompt_tokens = 32
+        req.num_computed_tokens = 0
+        req.prompt_token_ids = list(range(32))
+        req.kv_transfer_params = {
+            "req_id": "grp-pfx-src",
+            "uuid": 501,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([10, 11], [20])
+
+        consumer.update_state_after_alloc(req, blocks, 16)
+        load = consumer.reqs_to_load["grp-pfx"]
+        assert load.skip_tokens == 16
+        assert load.group_block_ids == [[10, 11], [20]]
+        assert load.local_block_ids == [11]
+
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, block_size=16
+        )
+        worker._record_stage3_load_failure("grp-pfx", load.local_block_ids)
+        assert worker.get_block_ids_with_load_errors() == {11}
+
+    def test_grouped_prefix_fail_only_preserves_shared_prefix_blocks(self):
+        def _make_req(req_id: str) -> MagicMock:
+            req = MagicMock()
+            req.request_id = req_id
+            req.num_prompt_tokens = 32
+            req.num_computed_tokens = 0
+            req.prompt_token_ids = list(range(32))
+            req.kv_transfer_params = {
+                "req_id": f"{req_id}-src",
+                "uuid": 503,
+                "num_tokens": 32,
+                "src_controller_address": "prefill-controller.test:27000",
+                "src_job_name": "prefill",
+                "src_engine_id": "producer-engine",
+                "src_data_replica_idx": 0,
+                "src_parallelism": 1,
+                "dst_tp_size": 1,
+                "dst_dcp_size": 1,
+            }
+            return req
+
+        # Case 1: Secondary positional-state group is incomplete.
+        consumer1 = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer1._stage3_grouped_prefix_loads = True
+        consumer1._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1,
+                page_tokens=16,
+                request_state=True,
+                positional_state=True,
+            ),
+        )
+        blocks1 = MagicMock()
+        blocks1.get_block_ids.return_value = ([10, 11], [20])
+        consumer1.update_state_after_alloc(_make_req("grp-fail-pos"), blocks1, 16)
+        fail1 = consumer1.reqs_to_load["grp-fail-pos"]
+        assert fail1.fail_only is True
+        assert fail1.local_block_ids == [11]
+
+        # Case 2: Secondary token group page boundary is misaligned (skip=16 vs 32).
+        consumer2 = _make_raiden_scheduler(
+            is_producer=False, block_size=16, enable_prefix_caching=True
+        )
+        consumer2._stage3_grouped_prefix_loads = True
+        consumer2._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(cache_group_index=1, page_tokens=32),
+        )
+        blocks2 = MagicMock()
+        blocks2.get_block_ids.return_value = ([10, 11], [30])
+        consumer2.update_state_after_alloc(_make_req("grp-fail-align"), blocks2, 16)
+        fail2 = consumer2.reqs_to_load["grp-fail-align"]
+        assert fail2.fail_only is True
+        assert fail2.local_block_ids == [11]
+
+    def test_single_request_state_group_consumer_matches_producer(self):
+        consumer = _make_raiden_scheduler(is_producer=False, block_size=16)
+        consumer._stage3_transfer_groups = (
+            _Stage3TransferGroup(
+                cache_group_index=0, page_tokens=16, request_state=True
+            ),
+        )
+        req = MagicMock()
+        req.request_id = "single-state"
+        req.num_prompt_tokens = 32
+        req.num_computed_tokens = 0
+        req.prompt_token_ids = list(range(32))
+        req.kv_transfer_params = {
+            "req_id": "single-state-src",
+            "uuid": 502,
+            "num_tokens": 32,
+            "src_controller_address": "prefill-controller.test:27000",
+            "src_job_name": "prefill",
+            "src_engine_id": "producer-engine",
+            "src_data_replica_idx": 0,
+            "src_parallelism": 1,
+            "dst_tp_size": 1,
+            "dst_dcp_size": 1,
+        }
+        blocks = MagicMock()
+        blocks.get_block_ids.return_value = ([20],)
+
+        consumer.update_state_after_alloc(req, blocks, 32)
+        load = consumer.reqs_to_load["single-state"]
+        assert load.local_block_ids == [20]
+        assert load.group_block_ids == [[20]]
+
+        # Producer single request-state group matches via request_finished_all_groups.
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(
+                cache_group_index=0, page_tokens=16, request_state=True
+            ),
+        )
+        conn = object.__new__(TPURaidenConnector)
+        conn.connector_scheduler = producer
+        conn._stage3_transfer_groups = producer._stage3_transfer_groups
+        conn._stage3_fa_group_index = 0
+        conn._stage3_mamba_group_indices = ()
+        conn._supports_stage3_grouped_transfer = lambda: True
+        prod_req = SimpleNamespace(
+            request_id="single-state-prod",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            prompt_token_ids=list(range(32)),
+            _all_token_ids=list(range(32)),
+            num_prompt_tokens=32,
+            num_computed_tokens=31,
+            max_tokens=1,
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+        ):
+            delay, params = conn.request_finished_all_groups(prod_req, ([20],))
+        assert delay is True
+        assert params is not None
+        assert producer.reqs_to_send["single-state-prod"].group_block_ids == [[20]]
+
+    def test_grouped_scheduler_ahead_replace_and_duplicate_finish_conflict(self):
+        producer = _make_raiden_scheduler(is_producer=True, block_size=16)
+        producer._stage3_transfer_groups = (
+            _Stage3TransferGroup(cache_group_index=0, page_tokens=16),
+            _Stage3TransferGroup(
+                cache_group_index=1, page_tokens=16, request_state=True
+            ),
+        )
+        req = SimpleNamespace(
+            request_id="req-grp-sched",
+            status=RequestStatus.FINISHED_LENGTH_CAPPED,
+            prompt_token_ids=list(range(17)),
+            _all_token_ids=list(range(17)),
+            num_prompt_tokens=17,
+            num_computed_tokens=16,
+            max_tokens=1,
+            resumable=False,
+            kv_transfer_params=None,
+        )
+        producer.on_new_request(req)
+        producer._stage3_early_requests["req-grp-sched"] = req
+        sched_out = SimpleNamespace(
+            preempted_req_ids=(),
+            scheduled_new_reqs=[
+                SimpleNamespace(
+                    req_id="req-grp-sched",
+                    block_ids=[[10], [20]],
+                    num_computed_tokens=0,
+                )
+            ],
+            scheduled_cached_reqs=SimpleNamespace(
+                req_ids=[], new_block_ids=[], num_computed_tokens=[]
+            ),
+            num_scheduled_tokens={"req-grp-sched": 16},
+        )
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS",
+                "prefill-controller.test:27000",
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 1),
+        ):
+            producer._stage3_register_ahead(sched_out)
+            ahead_uuid = producer.reqs_to_send["req-grp-sched"].uuid
+
+            # Finish with changed secondary group page mints a fresh UUID and
+            # queues the ahead UUID in reqs_to_release.
+            delay1, params1 = producer.request_finished(
+                req, [10], group_block_ids=[[10], [21]]
+            )
+            assert delay1 is True and params1 is not None
+            finish_uuid = params1["uuid"]
+            assert finish_uuid != ahead_uuid
+            assert producer.reqs_to_release["req-grp-sched"] == ahead_uuid
+
+            # Conflicting duplicate non-ahead finish keeps first registration
+            # (logs error, does not raise ValueError).
+            delay2, params2 = producer.request_finished(
+                req, [10], group_block_ids=[[10], [22]]
+            )
+            assert delay2 is True and params2 is not None
+            assert params2["uuid"] == finish_uuid
+
+    def test_grouped_consumer_load_meta_copy_and_conflict_replay(self):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, block_size=1024
+        )
+        plan, _ = _dsv4_worker_plan(worker)
+        worker._stage3_dsv4_plan = plan
+        worker._raiden_transfer_engine = _FakeRaidenEngine()
+        worker._raiden_controller_facade = _FakeRaidenControllerFacade()
+        worker._raiden_controller_address = "consumer-controller.test:28000"
+        worker._raiden_work_unit = SimpleNamespace(
+            job_name="decode",
+            job_replica_id="consumer-engine-rank0",
+            data_name="kv.dsv4",
+            data_replica_idx=0,
+        )
+        group_ids = [
+            [10],
+            [20],
+            [30, 31, 32, 33],
+            [0, 0, 0, 0, 0, 0, 0, 47],
+            [50],
+            [60],
+            [70, 71, 72, 73],
+        ]
+        load_meta = LoadMeta(
+            uuid=701,
+            source_req_id="src-grp",
+            local_block_ids=[10],
+            group_block_ids=[list(g) for g in group_ids],
+            num_tokens=1024,
+            src_controller_address="prefill-controller.test:27000",
+            src_job_name="prefill",
+            src_engine_id="producer-engine",
+            src_data_replica_idx=0,
+            src_parallelism=1,
+        )
+        meta1 = TPUConnectorMetadata()
+        meta1.reqs_to_load["dst-grp"] = load_meta
+        with (
+            patch(
+                f"{_MOD}.tpu_envs.TPU_USE_RAIDEN_KV_CACHE_MANAGER", True, create=True
+            ),
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_DSV4_ADMISSION", True, create=True),
+            patch(f"{_MOD}.dist_utils.get_raiden_inline_load", return_value=False),
+            patch.object(worker, "_dispatch_stage3_load_submit"),
+        ):
+            worker.process_send_load(meta1)
+            # Mutating original LoadMeta must not affect the stored copy.
+            load_meta.group_block_ids[0][0] = 999
+            saved = worker._stage3_submitted_load_metas["dst-grp"]
+            assert saved.group_block_ids[0] == [10]
+
+            # Equal replay is a no-op.
+            meta_same = TPUConnectorMetadata()
+            meta_same.reqs_to_load["dst-grp"] = dataclasses.replace(
+                load_meta, group_block_ids=[list(g) for g in group_ids]
+            )
+            worker.process_send_load(meta_same)
+
+            # Conflicting group_block_ids replay raises ValueError.
+            alt_groups = [list(g) for g in group_ids]
+            alt_groups[1] = [21]
+            meta_diff = TPUConnectorMetadata()
+            meta_diff.reqs_to_load["dst-grp"] = dataclasses.replace(
+                load_meta, group_block_ids=alt_groups
+            )
+            with pytest.raises(
+                ValueError, match="Conflicting grouped Stage-3 load replay"
+            ):
+                worker.process_send_load(meta_diff)
