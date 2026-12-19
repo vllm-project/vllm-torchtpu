@@ -731,6 +731,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
         _precompile_timed=lambda _label: contextlib.nullcontext(),
         _warmup_one_spec_request=one,
         _warmup_spec_batch=batch,
+        _shard_head_owner=None,
     )
     with (
         patch.object(tpu_runner.envs, "SPEC_WARMUP", True),
@@ -5543,6 +5544,7 @@ def test_spec_warmup_failure_hook_decides_whether_to_raise(fatal):
         _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _shard_head_owner=None,
     )
     if fatal:
         with pytest.raises(RuntimeError, match="warmup step failed"):
@@ -5587,6 +5589,7 @@ def test_spec_batch_warmup_failure_hook_decides_whether_to_raise(fatal):
         _warmup_spec_decode_cleanup=lambda rids: cleaned.append(rids) or True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _shard_head_owner=None,
     )
     if fatal:
         with pytest.raises(RuntimeError, match="batched warmup step failed"):
@@ -5644,6 +5647,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
         _warmup_spec_decode_cleanup=lambda rids: True,
         model_hooks=Hooks(),
         requests=_warmup_requests(),
+        _shard_head_owner=None,
     )
     runner._warmup_one_spec_request = TPUModelRunner._warmup_one_spec_request.__get__(
         runner
