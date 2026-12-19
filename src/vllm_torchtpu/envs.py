@@ -298,6 +298,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
     TPU_SAMPLER_KEYED_RNG: bool = False
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
+    TPU_SPEC_VERIFY_GLUE_TRIM: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -2496,6 +2497,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank. Keys are per global row: tokens unchanged.
     "TPU_SAMPLER_KEYED_ROW_SPLIT": env_bool(
         "TPU_SAMPLER_KEYED_ROW_SPLIT", default=False
+    ),
+    # The non-greedy verify program's per-request -> per-row expansions (the
+    # keyed program's temperature / top-k / top-p, and the first rejected
+    # slot per request) as one compare-select-sum on the bits over [rows,
+    # requests] (`rejection_sampler.small_take`) instead of a gather, which
+    # XLA lowers to a select chain over scalar operands (~5 / 10 / 20 us each
+    # at 64 / 128 / 256 verify rows). Every read value is the gathered one
+    # (indices clamped as the TPU gather clamps): same tokens. Default off.
+    "TPU_SPEC_VERIFY_GLUE_TRIM": env_bool(
+        "TPU_SPEC_VERIFY_GLUE_TRIM", default=False
     ),
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
