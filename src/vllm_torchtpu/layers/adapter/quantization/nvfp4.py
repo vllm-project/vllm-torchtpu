@@ -329,6 +329,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     def __init__(self, quant_config: VllmNvfp4Config, moe_config):
         # Skip ModelOptNvFp4FusedMoE.__init__ (it selects a GPU experts backend).
         FusedMoEMethodBase.__init__(self, moe_config)
+        self._reject_non_gated_moe()
         self.quant_config = quant_config
         self.group_size = quant_config.group_size
         # Upstream create_weights sizes the input-scale params off this; we drop
@@ -403,10 +404,6 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         assert isinstance(layer, RoutedExperts)
         layer = cast("TpuRoutedExperts", layer)
         assert not self.moe.has_bias, "TPU NVFP4 MoE does not support bias."
-        assert self.moe.is_act_and_mul, (
-            "TPU NVFP4 MoE expects gated (act_and_mul) experts with a "
-            "[gate; up] w13 layout and a per-w1/w3 global scale [E, 2]."
-        )
         self._use_adaptive_fused_moe = (
             self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         )

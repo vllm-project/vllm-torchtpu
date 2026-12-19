@@ -562,12 +562,12 @@ class TestNvfp4MoEMethod:
         with pytest.raises(AssertionError, match="does not support bias"):
             method_bias.process_weights_after_loading(layer)
 
-        # 3. Non act_and_mul activation
-        method_non_gated = VllmNvfp4MoEMethod(
-            MagicMock(group_size=16), MagicMock(has_bias=False, is_act_and_mul=False)
-        )
-        with pytest.raises(AssertionError, match="expects gated"):
-            method_non_gated.process_weights_after_loading(layer)
+        # 3. Non act_and_mul activation rejected at construction
+        with pytest.raises(NotImplementedError, match="is_act_and_mul=False"):
+            VllmNvfp4MoEMethod(
+                MagicMock(group_size=16),
+                MagicMock(has_bias=False, is_act_and_mul=False),
+            )
 
         # 4. swigluoai activation unsupported
         layer_swiglu = FakeRoutedExperts(activation="swigluoai")
