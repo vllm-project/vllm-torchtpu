@@ -248,6 +248,29 @@ the suite labels `skip-tpu-ci`, `run-perf-eval`, and `run-full-ci` are mutually
 exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 `oncall-fix` are orthogonal).
 
+`bootstrap.py` resolves marker eligibility once from `BuildContext` and
+publishes `main` to Buildkite meta-data (`CI_IMAGE_MARKER_PREFIX`), mirroring
+`TORCHTPU_NIGHTLY_LEG`. In `vllm-torchtpu-ci`,
+`.buildkite/scripts/setup_docker_env.sh` reads `CI_IMAGE_MARKER_PREFIX` and
+aliases the pushed or reused base CI image (`<commit>-<vllm><suffix>`, where
+`<suffix>` is empty for `dev` or `-prod` for `prod`) to
+`main-<commit>-<vllm><suffix>` on `main` builds (non-PR, non-`/ci`,
+non-merge-queue, non-tag, non-canary, full 40-character lowercase hex commit
+SHA matching `org.opencontainers.image.revision` and verified as an ancestor of
+`origin/main` when present, and no `CI_IMAGE` or `VLLM_COMMIT_HASH_OVERRIDE`
+overrides). The external outbound-only uBench evaluation poller triggered via
+`.github/workflows/ubench-eval.yml`
+([#4450](https://github.com/vllm-project/vllm-torchtpu/pull/4450)) reads these
+tags. For a `ref_type=main` run with `target_ref=<sha>`, the poller queries
+tags matching `main-<sha>*` in the `vllm-torchtpu-ci` Artifact Registry
+repository and resolves the matching tag to its immutable `@sha256` digest.
+
+Marker publication skips re-tagging when the marker tag already exists unless
+`CI_IMAGE_REBUILD=1` rebuilds the base image (in which case the marker tag is
+updated to the rebuilt image digest). It leaves `CI_IMAGE_TAG*` metadata
+unchanged and is advisory (a tagging failure logs a warning without failing the
+build).
+
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
 the same PR suites. A merge-queue or `/ci run` build runs all of its suite's
@@ -359,12 +382,15 @@ time doubles. (tpu-sync's API trigger from the `tpu-sync` golden workflow
 stays. A night that doesn't promote runs no canary; start one by hand if
 needed.)
 
-Each nightly and release image carries the commit it was built from in the
+Each nightly, release, and CI image built from a full 40-character commit SHA
+(`setup_docker_env.sh`) carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no
-commit, such as a GAR `nightly-YYYYMMDD`, to one. An image built before the
-label was added has none: that covers tags pushed earlier, and releases from
-branches cut earlier, since a release branch runs the tooling it was cut with.
-Read the label without pulling the image (an image without it prints nothing):
+commit, such as a GAR `nightly-YYYYMMDD`, to one and lets CI tooling verify the
+full commit SHA from the manifest. An image built before the label was added (or
+a CI image built from a short or non-SHA ref) has none: that covers tags pushed
+earlier, and releases from branches cut earlier, since a release branch runs the
+tooling it was cut with. Read the label without pulling the image (an image
+without it prints nothing):
 
 ```bash
 docker buildx imagetools inspect <image>:<tag> \
