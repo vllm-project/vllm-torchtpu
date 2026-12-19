@@ -58,6 +58,11 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # API server renderer (segment_tokenize.py). Off by default: per-field A/B pending.
+    # TODO(https://github.com/vllm-project/vllm/issues/71724): remove when vLLM caches
+    # prompt segments. Graph-neutral: same token ids, only the API server reads it.
+    segment_tokenize: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
