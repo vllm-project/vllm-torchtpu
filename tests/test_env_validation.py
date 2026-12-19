@@ -232,7 +232,7 @@ def _literal_environ_writes() -> set[str]:
 
 def test_every_name_the_package_writes_is_known():
     written = _literal_environ_writes()
-    assert "TORCH_TPU_TIER2_COMPILATION_CACHE" in written  # the scan works
+    assert "VLLM_CACHE_ROOT" in written  # the scan works
     known = TpuPlatform.known_env_var_names() | set(vllm_envs.environment_variables)
     missing = sorted(written - known)
     assert not missing, f"add to PACKAGE_WRITTEN_ENV_VARS or envs.py: {missing}"
@@ -245,15 +245,12 @@ def test_written_list_has_no_stale_names():
     )
 
 
-# Names a normal start sets: the compilation cache (env_override.py writes the
-# TIER2/INTERNAL names when TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT is set), plus
-# GKE/libtpu/Ray names that sit just under the typo cutoff against the registry.
+# Names a normal start sets: the compilation cache, plus GKE/libtpu/Ray names
+# that sit just under the typo cutoff against the registry.
 REAL_START_NAMES = [
     *EXTERNAL_TPU_NAMES,
     "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
     "TORCH_TPU_TIER2_COMPILATION_CACHE",
-    "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
-    "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
     "TPU_CHIPS_PER_PROCESS_BOUNDS",
     "RAY_USAGE_STATS_PROMPT_ENABLED",
     # torch_tpu and JAX knobs that no registry lists.
@@ -271,3 +268,33 @@ def test_real_registries_accept_a_normal_start(monkeypatch, _clean_environ, _war
         monkeypatch.setenv(name, "1")
     TpuPlatform.validate_environ(hard_fail=True)
     _warning.assert_not_called()
+
+
+def test_renamed_env_vars_are_reported_with_new_name():
+    from vllm_torchtpu.env_validation import RENAMED_ENV_VARS
+
+    torchtpu_names = TpuPlatform.known_env_var_names()
+    vllm_names = vllm_envs.environment_variables
+    unread = find_unread_env_vars(
+        set_names=[
+            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
+            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+        ],
+        torchtpu_names=torchtpu_names,
+        vllm_names=vllm_names,
+    )
+    assert unread == [
+        UnreadEnvVar(
+            "TORCH_TPU_INTERNAL_TIER2_COMPILATION_CACHE",
+            "TORCH_TPU_TIER2_COMPILATION_CACHE",
+        ),
+        UnreadEnvVar(
+            "TORCH_TPU_INTERNAL_TIER3_COMPILATION_CACHE_ROOT",
+            "TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT",
+        ),
+    ]
+    known = set(torchtpu_names) | set(vllm_names)
+    for old, new in RENAMED_ENV_VARS.items():
+        assert new in known, (
+            f"RENAMED_ENV_VARS[{old!r}] maps to unknown env var {new!r}"
+        )
