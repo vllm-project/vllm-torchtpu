@@ -313,6 +313,9 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
     ):
         setattr(runner, name, step(name))
     runner._precompile_timed = TPUModelRunner._precompile_timed.__get__(runner)
+    runner._precompile_mm_encoder = TPUModelRunner._precompile_mm_encoder.__get__(
+        runner
+    )
     with torch.enable_grad():
         TPUModelRunner.capture_model(runner)
     calls = hooks.calls

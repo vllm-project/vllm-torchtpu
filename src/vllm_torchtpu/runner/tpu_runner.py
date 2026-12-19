@@ -9082,6 +9082,36 @@ class TPUModelRunner(GPUModelRunner):
             sum(rows),
         )
 
+    def _precompile_mm_encoder(self) -> None:
+        """Precompile the multimodal vision and audio encoder graphs."""
+        self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
+            self.vllm_config, self.device, self.model
+        )
+        # nn.Module.__getattr__ makes the overlap check fire; the protocol
+        # only tests that the model has precompile_audio_encoder.
+        audio_model = (
+            self.model
+            # pyrefly: ignore[unsafe-overlap]
+            if isinstance(self.model, SupportsAudioEncoderWarmup)
+            else None
+        )
+        if self.encoder_cudagraph_manager is not None or audio_model is not None:
+            max_step_tokens = (
+                self.mm_budget.get_encoder_budget()
+                if self.mm_budget is not None
+                else self.scheduler_config.max_num_encoder_input_tokens
+            )
+            if self.encoder_cudagraph_manager is not None:
+                with self._precompile_timed("multimodal vision encoder"):
+                    self.encoder_cudagraph_manager.precompile_vision_encoder(
+                        max_step_tokens=max_step_tokens
+                    )
+            if audio_model is not None:
+                with self._precompile_timed("multimodal audio encoder"):
+                    audio_model.precompile_audio_encoder(
+                        max_step_tokens=max_step_tokens
+                    )
+
     def capture_model(self) -> None:
         """Precompile every torch.compile subgraph across all input buckets,
         between the model's `before_capture` and `after_warmup` hooks."""
@@ -9133,34 +9163,7 @@ class TPUModelRunner(GPUModelRunner):
                         (self.num_reqs_max_model_len, self.num_reqs_most_model_len),
                     )
 
-            # Precompile multimodal vision encoder graphs
-            self.encoder_cudagraph_manager = maybe_create_mm_encoder_manager(
-                self.vllm_config, self.device, self.model
-            )
-            # nn.Module.__getattr__ makes the overlap check fire; the protocol
-            # only tests that the model has precompile_audio_encoder.
-            audio_model = (
-                self.model
-                # pyrefly: ignore[unsafe-overlap]
-                if isinstance(self.model, SupportsAudioEncoderWarmup)
-                else None
-            )
-            if self.encoder_cudagraph_manager is not None or audio_model is not None:
-                max_step_tokens = (
-                    self.mm_budget.get_encoder_budget()
-                    if self.mm_budget is not None
-                    else self.scheduler_config.max_num_encoder_input_tokens
-                )
-                if self.encoder_cudagraph_manager is not None:
-                    with self._precompile_timed("multimodal vision encoder"):
-                        self.encoder_cudagraph_manager.precompile_vision_encoder(
-                            max_step_tokens=max_step_tokens
-                        )
-                if audio_model is not None:
-                    with self._precompile_timed("multimodal audio encoder"):
-                        audio_model.precompile_audio_encoder(
-                            max_step_tokens=max_step_tokens
-                        )
+            self._precompile_mm_encoder()
 
             # Warm the drafter's forward + sampling subgraphs at every
             # bucket shape it may see at runtime.

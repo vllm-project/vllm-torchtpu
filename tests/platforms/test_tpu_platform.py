@@ -411,8 +411,9 @@ class TestTpuPlatform:
         self, mock_prepare_env, mock_apply_patches, vllm_config
     ):
         vllm_config.is_mm_encoder_only = True
+        vllm_config.parallel_config.data_parallel_size = 2
 
-        with pytest.raises(NotImplementedError, match="encoder-only instance"):
+        with pytest.raises(NotImplementedError, match="data parallelism"):
             TpuPlatform.check_and_update_config(vllm_config)
 
     @patch("vllm_torchtpu.patch_registry.apply")
@@ -2023,14 +2024,63 @@ class TestEcTransferConfigValidation:
 
 
 class TestMmEncoderOnlyConfigValidation:
-    """Startup rejects an encoder-only instance."""
+    """Startup rejects each setting an encoder-only instance does not support
+    yet, and names it in the error."""
+
+    @staticmethod
+    def _config(
+        *,
+        is_mm_encoder_only=True,
+        ec_role=None,
+        tensor_parallel_size=1,
+        pipeline_parallel_size=1,
+        prefill_context_parallel_size=1,
+        data_parallel_size=1,
+        lora_config=None,
+    ):
+        return SimpleNamespace(
+            is_mm_encoder_only=is_mm_encoder_only,
+            ec_transfer_config=(
+                ECTransferConfig(ec_connector="OutOfTreeConnector", ec_role=ec_role)
+                if ec_role is not None
+                else None
+            ),
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=tensor_parallel_size,
+                pipeline_parallel_size=pipeline_parallel_size,
+                prefill_context_parallel_size=prefill_context_parallel_size,
+                data_parallel_size=data_parallel_size,
+            ),
+            lora_config=lora_config,
+        )
+
+    @pytest.mark.parametrize("ec_role", [None, "ec_producer"])
+    def test_a_supported_config_passes(self, ec_role):
+        _validate_mm_encoder_only_config(self._config(ec_role=ec_role))
 
     def test_with_a_language_model_nothing_is_checked(self):
-        _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=False))
+        _validate_mm_encoder_only_config(
+            self._config(is_mm_encoder_only=False, tensor_parallel_size=4)
+        )
 
-    def test_an_encoder_only_instance_is_rejected(self):
-        with pytest.raises(NotImplementedError, match="encoder-only instance"):
-            _validate_mm_encoder_only_config(SimpleNamespace(is_mm_encoder_only=True))
+    @pytest.mark.parametrize(
+        "kwargs,setting",
+        [
+            ({"ec_role": "ec_consumer"}, "an EC consumer role"),
+            ({"ec_role": "ec_both"}, "an EC consumer role"),
+            ({"tensor_parallel_size": 2}, "tensor parallelism"),
+            ({"pipeline_parallel_size": 2}, "pipeline parallelism"),
+            (
+                {"prefill_context_parallel_size": 2},
+                "prefill context parallelism",
+            ),
+            ({"data_parallel_size": 2}, "data parallelism"),
+            ({"lora_config": object()}, "LoRA"),
+        ],
+    )
+    def test_unsupported_setting_is_named(self, kwargs, setting):
+        with pytest.raises(NotImplementedError, match=setting):
+            _validate_mm_encoder_only_config(self._config(**kwargs))
 
 
 def test_config_hook_registers_tpu_kv_connectors_by_name():

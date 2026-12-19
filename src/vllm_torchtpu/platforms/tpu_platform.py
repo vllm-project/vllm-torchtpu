@@ -754,15 +754,38 @@ def _validate_ec_transfer_config(vllm_config: "VllmConfig") -> None:
 
 
 def _validate_mm_encoder_only_config(vllm_config: "VllmConfig") -> None:
-    """Rejects an encoder-only instance. `--mm-encoder-only`, or an EC producer
-    that is not also a consumer, makes vLLM build the model without the
-    language model."""
-    if vllm_config.is_mm_encoder_only:
-        # TODO: Lift once an encoder-only model runner exists.
+    """Rejects the settings an encoder-only instance does not support yet.
+    `--mm-encoder-only` or an EC producer that is not also a consumer makes
+    the instance run the multimodal encoder alone (`TPUMMEncoderModelRunner`)."""
+    if not vllm_config.is_mm_encoder_only:
+        return
+    ec_transfer_config = vllm_config.ec_transfer_config
+    parallel_config = vllm_config.parallel_config
+    unsupported = {
+        # Untested: it would load encoder outputs and run no language
+        # model on them.
+        "an EC consumer role": (
+            ec_transfer_config is not None and ec_transfer_config.is_ec_consumer
+        ),
+        # Untested: every rank would encode and publish the same items.
+        "tensor parallelism": parallel_config.tensor_parallel_size > 1,
+        # Untested: only the first stage holds the encoder.
+        "pipeline parallelism": parallel_config.pipeline_parallel_size > 1,
+        # Untested: every rank would encode and publish the same items.
+        "prefill context parallelism": (
+            parallel_config.prefill_context_parallel_size > 1
+        ),
+        # vLLM's encoder-only runner rejects it too.
+        "data parallelism": parallel_config.data_parallel_size > 1,
+        # The encoder warm-up activates no adapter.
+        "LoRA": vllm_config.lora_config is not None,
+    }
+    rejected = [setting for setting, hit in unsupported.items() if hit]
+    if rejected:
         raise NotImplementedError(
-            "An encoder-only instance (--mm-encoder-only, or "
-            "ec_role='ec_producer') is not supported on TPU yet: "
-            "TPUModelRunner needs the language model."
+            "An encoder-only instance on TPU does not support "
+            f"{'; '.join(rejected)} yet. Run it on one device, without LoRA, "
+            "as an EC producer (ec_role='ec_producer') or without EC transfer."
         )
 
 

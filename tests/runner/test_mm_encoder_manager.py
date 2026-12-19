@@ -615,6 +615,9 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
         tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: encoder_mgr
     )
     runner = MagicMock(spec=tpu_runner.TPUModelRunner)
+    runner._precompile_mm_encoder = (
+        tpu_runner.TPUModelRunner._precompile_mm_encoder.__get__(runner)
+    )
     runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
     runner.enforce_eager = False
     runner.lora_config = None
