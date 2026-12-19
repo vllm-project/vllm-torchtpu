@@ -59,6 +59,7 @@ def _engine(
     method="mtp",
     text=_CALIBRATED_TEXT,
     section=None,
+    max_num_seqs=28,
 ):
     additional = {} if section is None else {draft_path_options.SECTION: dict(section)}
     return SimpleNamespace(
@@ -66,6 +67,7 @@ def _engine(
             architecture=arch, architectures=[arch], hf_text_config=text
         ),
         speculative_config=None if method is None else SimpleNamespace(method=method),
+        scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs),
         additional_config=additional,
     )
 
@@ -159,6 +161,43 @@ def test_a_key_the_user_set_keeps_its_value(monkeypatch, tpu7x):
         "greedy_top_tokens": False,
     }
     assert _resolved(config) == {**_ALL_ON, "greedy_top_tokens": False}
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs", "section", "expected"),
+    [
+        (1, None, True),
+        (2, None, None),
+        (28, None, None),
+        (1, {"decode_carry": False}, False),
+    ],
+    ids=["batch1", "batch2", "batch28", "batch1_user_off"],
+)
+def test_the_qwen3_5_defaults_turn_the_decode_carry_on_only_at_batch_1(
+    monkeypatch, tpu7x, max_num_seqs, section, expected
+):
+    """The runner's decode carry is written only for a validated engine that
+    runs one sequence at a time (the configuration it was measured on); an
+    engine with more sequences gets no key, so its section, and so its compile
+    key, is as before; a value the user set is kept."""
+    _draft_path_keys(monkeypatch)
+    config = _engine(section=section, max_num_seqs=max_num_seqs)
+    hooks.apply_serving_defaults(config)
+    written = config.additional_config[draft_path_options.SECTION]
+    assert written.get("decode_carry") is expected
+    assert {k: v for k, v in written.items() if k != "decode_carry"} == _ALL_ON
+    assert draft_path_options.get(config).decode_carry is bool(expected)
+
+
+def test_an_engine_outside_the_validated_shape_gets_no_decode_carry_at_batch_1(
+    monkeypatch,
+):
+    monkeypatch.setattr(hooks.tpu_info, "get_tpu_type", lambda: "v6e-8")
+    _draft_path_keys(monkeypatch)
+    config = _engine(max_num_seqs=1)
+    hooks.apply_serving_defaults(config)
+    assert config.additional_config == {}
+    assert draft_path_options.get(config).decode_carry is False
 
 
 def test_the_config_hook_applies_the_defaults(monkeypatch, tpu7x):

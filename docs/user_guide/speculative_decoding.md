@@ -49,11 +49,12 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
 
 ### Draft-path programs
 
-Four programs of the draft path, all off on main, are chosen per engine in the
+Five programs of the draft path, all off on main, are chosen per engine in the
 `tpu_draft_path` section of `--additional-config`. Each field is a bool:
 
 | Field | Program | Env key that overrides it |
 |---|---|---|
+| `decode_carry` | With asynchronous scheduling and `--max-num-seqs 1`, a steady decode step feeds the previous step's corrected device tensors to one compiled program instead of uploading input ids, positions and sequence lengths (`runner/decode_carry.py`). No effect on any other engine. | none |
 | `greedy_top_tokens` | Greedy steps (and the draft's tokens) take the vocabulary-parallel argmax instead of the full logits. | `TPU_GREEDY_TOP_TOKENS` |
 | `fast_token_substitution` | The runner's steady-decode upload fast paths. | `VLLM_TPU_FAST_TOKEN_SUBSTITUTION` |
 | `fused_draft_loop` | An MTP draft's loop steps 1..K-1 run as one compiled program. Never under EP-DP lockstep, nor for a draft that shares the target's KV cache. | `VLLM_TPU_FUSED_DRAFT_LOOP` |
@@ -72,8 +73,10 @@ Four programs of the draft path, all off on main, are chosen per engine in the
 - **Qwen3.5 default.** For an MTP draft of `Qwen3.5-397B-A17B` on TPU7x (its
   checkpoint shape, read from the text config, and the chip, read from
   `TPU_ACCELERATOR_TYPE`), the Qwen3.5 config hook sets `greedy_top_tokens`,
-  `fast_token_substitution` and `fused_draft_loop` to `true`. Any other model,
-  checkpoint or device keeps them `false`. The Qwen3.5 setting
+  `fast_token_substitution` and `fused_draft_loop` to `true`, and also
+  `decode_carry` when the engine runs `--max-num-seqs 1`. Any other model,
+  checkpoint or device keeps them `false`, and so does a Qwen3.5 engine with
+  more sequences for `decode_carry`. The Qwen3.5 setting
   `additional_config["qwen3_5"]["quantize_target_lm_head"]` sets
   `quantize_target_lm_head` when the section leaves it unset; it is refused at
   engine start off that checkpoint and device, and when the section sets the

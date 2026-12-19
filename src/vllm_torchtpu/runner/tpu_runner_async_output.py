@@ -224,6 +224,10 @@ class AsyncPreResults:
     # it does not count proposals for the next step. Bootstrap/non-spec: 0 or
     # absent entry (None for an entirely non-spec result).
     num_draft_per_req: dict[int, int] | None = None
+    # The decode carry's number for these results (decode_carry.tag_results),
+    # so a carry can tell which step's rejected counts it saw. None while the
+    # carry is off.
+    decode_carry_seq: int | None = None
 
     def wait_for_copy(self) -> torch.Tensor | None:
         if self.copy_state is None:
@@ -477,11 +481,140 @@ def compiled_extract_draft_token_ids(
     return fn(input_ids, logits_indices, target_logits_indices)
 
 
-# Earlier names of the two helpers above, for later PRs of this stack: #3481
-# imports and calls both, and #3115's tests look up the first one by name.
-# TODO: remove these once #3115 and #3481 use the names above.
-_compiled_subtract_num_rejected_tokens = compiled_subtract_num_rejected_tokens
-_compiled_extract_draft_token_ids = compiled_extract_draft_token_ids
+# The decode carry's program (runner/decode_carry.py). It runs only on the
+# carried steps of an engine whose `tpu_draft_path.decode_carry` holds; every
+# other step, and every other engine, takes the unfused subtraction above and
+# execute_model's substitution. Its body is #3481's original fused
+# subtract-and-substitute program, whose seq_lens and positions are separate
+# tensors, so M-RoPE's [3, N] positions take it too:
+# `subtract_num_rejected_tokens` subtracts each request's count from all three
+# rows.
+def subtract_and_substitute_placeholder_token(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    substitution_indices: torch.Tensor,
+    next_tokens_tpu: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused rejected-draft subtraction and placeholder token substitution."""
+    seq_lens, positions = subtract_num_rejected_tokens(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+    )
+    token_in_tpu_cur_input_indices = substitution_indices[0]
+    token_in_tpu_pre_next_tokens_indices = substitution_indices[1]
+    mask = token_in_tpu_pre_next_tokens_indices > -1
+    safe_idx = torch.clamp_min(token_in_tpu_pre_next_tokens_indices, 0)
+    new_token_values = next_tokens_tpu.reshape(-1)[safe_idx].to(input_ids.dtype)
+    original_values = input_ids[token_in_tpu_cur_input_indices]
+    update_values = torch.where(mask, new_token_values, original_values)
+    input_ids = input_ids.scatter(0, token_in_tpu_cur_input_indices, update_values)
+    return seq_lens, positions, input_ids
+
+
+def subtract_and_substitute_draft_token_ids(
+    seq_lens: torch.Tensor,
+    positions: torch.Tensor,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids: torch.Tensor,
+    substitution_indices: torch.Tensor,
+    next_tokens_tpu: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fused rejected-draft subtraction, placeholder token substitution, and
+    draft token extraction in a single compiled TPU graph.
+    """
+    seq_lens, positions, input_ids = subtract_and_substitute_placeholder_token(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+        input_ids,
+        substitution_indices,
+        next_tokens_tpu,
+    )
+    draft_token_ids = extract_draft_token_ids(
+        input_ids, logits_indices, target_logits_indices
+    )
+    return seq_lens, positions, input_ids, draft_token_ids
+
+
+def carry_subtract_and_substitute_draft_token_ids(
+    seq_lens_prev: torch.Tensor,
+    positions_prev: torch.Tensor,
+    step_delta: int,
+    num_rejected: torch.Tensor,
+    seq_lens_subtract_indices: torch.Tensor,
+    positions_subtract_indices: torch.Tensor,
+    input_ids_prev: torch.Tensor,
+    substitution_indices: torch.Tensor,
+    next_tokens_tpu: torch.Tensor,
+    logits_indices: torch.Tensor,
+    target_logits_indices: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Steady-state form of `subtract_and_substitute_draft_token_ids` that needs
+    no host upload of seq_lens / positions / input_ids.
+
+    Inputs are the previous step's corrected device tensors. In steady async
+    spec decode (same requests, same 1+K tokens each, the host's optimistic
+    counts advanced by exactly `step_delta` minus the previous step's rejected
+    count, which the runner checks on the host before taking this path), the
+    host's next optimistic values equal `prev + step_delta` on every slot the
+    subtraction touches (index >= 0); the other slots (padding) keep their
+    values, which the host also left unchanged. Every real input slot is
+    substituted from `next_tokens_tpu`, so `input_ids_prev` only supplies the
+    (zero) padding. The result is bit-identical to uploading the host values
+    and calling `subtract_and_substitute_draft_token_ids`.
+    """
+    zero_s = seq_lens_prev.new_zeros(())
+    seq_lens = seq_lens_prev + torch.where(
+        seq_lens_subtract_indices >= 0, zero_s + step_delta, zero_s
+    )
+    zero_p = positions_prev.new_zeros(())
+    pos_add = torch.where(positions_subtract_indices >= 0, zero_p + step_delta, zero_p)
+    if positions_prev.ndim == 2:
+        pos_add = pos_add.unsqueeze(0)
+    positions = positions_prev + pos_add
+    return subtract_and_substitute_draft_token_ids(
+        seq_lens,
+        positions,
+        num_rejected,
+        seq_lens_subtract_indices,
+        positions_subtract_indices,
+        input_ids_prev,
+        substitution_indices,
+        next_tokens_tpu,
+        logits_indices,
+        target_logits_indices,
+    )
+
+
+_carry_subtract_and_substitute_draft_token_ids_tpu = static_shape_args_owned(
+    tpu_compile(carry_subtract_and_substitute_draft_token_ids)
+)
+
+
+def compiled_carry_subtract_and_substitute_draft_token_ids(
+    *args: Any,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """`carry_subtract_and_substitute_draft_token_ids`, as one compiled program
+    on TPU (the carried positions are the second argument)."""
+    fn = (
+        _carry_subtract_and_substitute_draft_token_ids_tpu
+        if args[1].device.type == "tpu"
+        else carry_subtract_and_substitute_draft_token_ids
+    )
+    return fn(*args)
 
 
 def compute_num_rejected(

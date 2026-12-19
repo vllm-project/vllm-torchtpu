@@ -211,6 +211,7 @@ from vllm_torchtpu.runner import (
     thinking_budget_tracker,
     token_id_logprobs,
 )
+from vllm_torchtpu.runner import decode_carry as _decode_carry
 from vllm_torchtpu.runner import min_tokens as min_tokens_mask
 from vllm_torchtpu.runner import repetition_penalty as repetition_penalty_tracker
 from vllm_torchtpu.runner import utils as runner_utils
@@ -260,6 +261,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
     _compiled_assemble_two_chunks_spec_and_rejected,
     assemble_spec_source_and_rejected,
     assemble_two_chunks_spec_source_and_rejected,
+    compiled_carry_subtract_and_substitute_draft_token_ids,
     compiled_extract_draft_token_ids,
     compiled_subtract_num_rejected_tokens,
     compiled_subtract_rejected_packed,
@@ -1175,6 +1177,14 @@ class TPUModelRunner(GPUModelRunner):
     # 1.0 on TP rank 0, else 0.0; set when TP > 1. Kept apart from the draft
     # pin's mask, whose dtype follows the draft tokens.
     _tp_rank0_confidence_mask: torch.Tensor | None = None
+    # The decode carry (runner/decode_carry.py): whether its rule holds (set in
+    # __init__), the carried state and the last rejected counts read back.
+    _decode_carry_enabled: bool = False
+    _decode_carry_state: _decode_carry.CarryState | None = None
+    _decode_carry_rej: tuple[int | None, dict[str, int]] | None = None
+    # Whether this chunk's _prepare_inputs already substituted the async tokens
+    # and extracted the drafts, in the decode carry's program.
+    _fused_async_subst_done: bool = False
 
     @property
     def _async_drafter(self) -> DFlashProposer | Eagle3Proposer:
@@ -1254,6 +1264,32 @@ class TPUModelRunner(GPUModelRunner):
             and self.speculative_config.draft_tensor_parallel_size != 1
             and self._adaptive_verification is None
             and not self._fence_spec_kv_under_token_copy
+        )
+
+    def _subtracts_with_draft_token_program(
+        self,
+        subtracts: bool,
+        seq_lens: torch.Tensor,
+        cur_input_indices: np.ndarray,
+        spec_decode_metadata: SpecDecodeMetadata | None,
+    ) -> bool:
+        """Whether this step subtracts the previous step's rejected drafts and
+        then substitutes and extracts the drafts over the whole token bucket on
+        TPU: the inputs are on TPU, at least one input id comes from the
+        device-resident source, and this step verifies drafts over every token
+        row. The decode carry runs only on such steps, and may run only after
+        one (runner/decode_carry.py)."""
+        if not subtracts:
+            return False
+        pre_async = self._pre_async_results
+        return (
+            seq_lens.device.type == "tpu"
+            and len(cur_input_indices) > 0
+            and pre_async is not None
+            and pre_async.next_tokens_tpu is not None
+            and spec_decode_metadata is not None
+            and spec_decode_metadata.final_logits_indices.shape[0]
+            == self.input_ids.shape[0]
         )
 
     def _defers_prev_rollback(
@@ -1567,6 +1603,9 @@ class TPUModelRunner(GPUModelRunner):
         self.most_model_len = envs.VLLM_TPU_MOST_MODEL_LEN
         self._fast_token_substitution: bool = fast_token_substitution_enabled(
             vllm_config
+        )
+        self._decode_carry_enabled = _decode_carry.rule_holds(
+            self.scheduler_config, vllm_config
         )
         # tpu_draft_path.greedy_top_tokens, read once; the packed-candidate
         # gate takes it where TPU_GREEDY_TOP_TOKENS is unset.
@@ -3828,52 +3867,14 @@ class TPUModelRunner(GPUModelRunner):
                 if len(next_tpu) >= len(input_ids):
                     return next_tpu[: len(input_ids)]
 
-        if self._fast_token_substitution:
-            # Fast path 2: Cache persistent device indices to eliminate per-step
-            # H2D uploads across steady-state decode and spec-decode steps.
-            subst_key = (
-                len(input_ids),
-                token_in_tpu_cur_input_indices.tobytes(),
-                token_in_tpu_pre_next_tokens_indices.tobytes(),
-            )
-            subst_cache = self._async_subst_dev_cache
-            if (
-                self._cached_subst_key == subst_key
-                and self._cached_substitution_indices is not None
-            ):
-                substitution_indices = self._cached_substitution_indices
-            elif (hit := subst_cache.get(subst_key)) is not None:
-                substitution_indices = hit
-                self._cached_subst_key = subst_key
-                self._cached_substitution_indices = substitution_indices
-            else:
-                # Synchronous: the source is a temporary host array and the
-                # device copy is cached for every later step with this key,
-                # so a non_blocking transfer that runs after the temporary is
-                # freed would pin garbage indices into the cache.
-                substitution_indices = torch.from_numpy(
-                    _padded_substitution_indices(
-                        len(input_ids),
-                        token_in_tpu_cur_input_indices,
-                        token_in_tpu_pre_next_tokens_indices,
-                    )
-                ).to(self.device)
-                self._cached_subst_key = subst_key
-                self._cached_substitution_indices = substitution_indices
-                subst_cache.put(subst_key, substitution_indices)
-        else:
-            # Both index rows in one host-to-device copy.
-            substitution_indices = stage_h2d_upload(
-                self,
-                torch.from_numpy(
-                    _padded_substitution_indices(
-                        len(input_ids),
-                        token_in_tpu_cur_input_indices,
-                        token_in_tpu_pre_next_tokens_indices,
-                    )
-                ),
-            )
-
+        # Called through the class so runner stand-ins (the CPU tests) that do
+        # not bind the helper take it too.
+        substitution_indices = TPUModelRunner._substitution_indices_device(
+            self,
+            len(input_ids),
+            token_in_tpu_cur_input_indices,
+            token_in_tpu_pre_next_tokens_indices,
+        )
         if (
             spec_decode_metadata is not None
             and input_ids.device.type == "tpu"
@@ -3895,6 +3896,62 @@ class TPUModelRunner(GPUModelRunner):
             substitution_indices,
             self._pre_async_results.next_tokens_tpu,
         )
+
+    def _substitution_indices_device(
+        self,
+        num_tokens: int,
+        token_in_tpu_cur_input_indices: np.ndarray,
+        token_in_tpu_pre_next_tokens_indices: np.ndarray,
+    ) -> torch.Tensor:
+        """The ``[2, num_tokens]`` async substitution indices on the device:
+        cached by content under fast token substitution, else staged. Shared by
+        `_apply_async_token_substitution` and the decode carry's program."""
+        if self._fast_token_substitution:
+            # Fast path 2: Cache persistent device indices to eliminate per-step
+            # H2D uploads across steady-state decode and spec-decode steps.
+            subst_key = (
+                num_tokens,
+                token_in_tpu_cur_input_indices.tobytes(),
+                token_in_tpu_pre_next_tokens_indices.tobytes(),
+            )
+            subst_cache = self._async_subst_dev_cache
+            if (
+                self._cached_subst_key == subst_key
+                and self._cached_substitution_indices is not None
+            ):
+                substitution_indices = self._cached_substitution_indices
+            elif (hit := subst_cache.get(subst_key)) is not None:
+                substitution_indices = hit
+                self._cached_subst_key = subst_key
+                self._cached_substitution_indices = substitution_indices
+            else:
+                # Synchronous: the source is a temporary host array and the
+                # device copy is cached for every later step with this key,
+                # so a non_blocking transfer that runs after the temporary is
+                # freed would pin garbage indices into the cache.
+                substitution_indices = torch.from_numpy(
+                    _padded_substitution_indices(
+                        num_tokens,
+                        token_in_tpu_cur_input_indices,
+                        token_in_tpu_pre_next_tokens_indices,
+                    )
+                ).to(self.device)
+                self._cached_subst_key = subst_key
+                self._cached_substitution_indices = substitution_indices
+                subst_cache.put(subst_key, substitution_indices)
+        else:
+            # Both index rows in one host-to-device copy.
+            substitution_indices = stage_h2d_upload(
+                self,
+                torch.from_numpy(
+                    _padded_substitution_indices(
+                        num_tokens,
+                        token_in_tpu_cur_input_indices,
+                        token_in_tpu_pre_next_tokens_indices,
+                    )
+                ),
+            )
+        return substitution_indices
 
     def _unmap_disjoint_async_results(self) -> None:
         """Unmap the previous step's results when no request of this step
@@ -4126,6 +4183,7 @@ class TPUModelRunner(GPUModelRunner):
         max_model_len_cap = token_ids_cpu.shape[1]
         pre_next_np = pre_next_tokens_cpu.numpy()
 
+        carry_rej = {} if self._decode_carry_enabled else None
         for pre_req_idx, req_state, seq_len, req_id in pre_request_seq_lens:
             sampled_ids = valid_sampled_token_ids[pre_req_idx]
             if not sampled_ids:
@@ -4149,6 +4207,8 @@ class TPUModelRunner(GPUModelRunner):
                 f"{n_placeholder} optimistic placeholders -- output_token_ids "
                 "rollback would drop the wrong elements"
             )
+            if carry_rej is not None:
+                carry_rej[req_id] = n_placeholder - n_sampled
             del req_state.output_token_ids[-n_placeholder:]
             req_state.output_token_ids.extend(sampled_ids)
 
@@ -4181,6 +4241,8 @@ class TPUModelRunner(GPUModelRunner):
                 ]
             else:
                 token_ids_cpu[req_idx, start_idx:end_tok_idx] = sampled_ids
+        if carry_rej is not None:
+            _decode_carry.record_rejected(self, self._pre_async_results, carry_rej)
 
     # Prebuilt output placeholders for a step's 1 + num_draft new tokens, up to
     # 32 (1 bonus + 31 drafts); _update_placeholder builds longer runs itself.
@@ -5012,22 +5074,40 @@ class TPUModelRunner(GPUModelRunner):
             self.input_ids_cpu[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
-        self.input_ids = self.input_ids_cpu[local_token_slice].to(
-            self.device, non_blocking=True
-        )
-        if self.uses_mrope:
-            if zero_pad_tail:
+            if self.uses_mrope:
                 self.mrope_positions.cpu[
                     :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
                 ] = 0
-            self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
-                self.device, non_blocking=True
-            )
         if use_max_model_len:
             target_num_reqs = self.num_reqs_max_model_len
         else:
             assert self.num_reqs_most_model_len is not None
             target_num_reqs = self.num_reqs_most_model_len
+        # Steady async-spec decode under the decode carry: the previous step's
+        # corrected device tensors plus a constant advance equal what this
+        # step's uploads would bring (checked on the host, see decode_carry), so
+        # the step skips the three uploads below. None on every other engine.
+        carry = _decode_carry.check(
+            self,
+            start_index=start_index,
+            num_reqs=num_reqs,
+            num_scheduled_tokens_per_req_list=num_scheduled_tokens_per_req_list,
+            total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+            padded_total_num_scheduled_tokens=int(padded_total_num_scheduled_tokens),
+            target_num_reqs=target_num_reqs,
+            layout_plan=layout_plan,
+        )
+        if carry is None:
+            self.input_ids = self.input_ids_cpu[local_token_slice].to(
+                self.device, non_blocking=True
+            )
+            if self.uses_mrope:
+                self.position_ids = self.mrope_positions.cpu[:, local_token_slice].to(
+                    self.device, non_blocking=True
+                )
+        else:
+            self.input_ids = carry.input_ids
+            self.position_ids = carry.positions
         async_spec_max_rejected = 0
         qx_sub_mask = None
         sub_pairs: tuple[tuple[int | None, int], ...] | None = None
@@ -5040,19 +5120,28 @@ class TPUModelRunner(GPUModelRunner):
         )
         # On a TPU step that subtracts the rejected counts, 1-D positions and
         # seq_lens go up as one transfer, split inside the compiled
-        # subtract (`compiled_subtract_rejected_packed`).
+        # subtract (`compiled_subtract_rejected_packed`). Not under the decode
+        # carry, whose program takes them as two tensors.
         packed_rejected = (
-            subtract_rejected and not self.uses_mrope and self.device.type == "tpu"
+            subtract_rejected
+            and not self.uses_mrope
+            and self.device.type == "tpu"
+            and not self._decode_carry_enabled
         )
-        if not self.uses_mrope and not packed_rejected:
+        if carry is None and not self.uses_mrope and not packed_rejected:
             self.position_ids = self.positions_cpu[local_token_slice].to(
                 self.device, non_blocking=True
             )
-        seq_lens: torch.Tensor | None = None
-        if not packed_rejected:
+        seq_lens: torch.Tensor | None = None if carry is None else carry.seq_lens
+        if carry is None and not packed_rejected:
             seq_lens = self.seq_lens_cpu[:target_num_reqs].to(
                 self.device, non_blocking=True
             )
+        # A carried step's subtraction runs in the carry program, once the
+        # substitution indices and the drafts' rows are known (below).
+        carry_subtract: (
+            tuple[torch.Tensor, tuple[torch.Tensor, torch.Tensor]] | None
+        ) = None
 
         # Async spec: seq_lens/positions were advanced optimistically (every
         # draft from the previous step assumed accepted). Subtract the real
@@ -5111,6 +5200,8 @@ class TPUModelRunner(GPUModelRunner):
                     num_rejected,
                     *subtract_idx,
                 )
+            elif carry is not None:
+                carry_subtract = (num_rejected, subtract_idx)
             else:
                 assert seq_lens is not None
                 seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
@@ -5167,6 +5258,86 @@ class TPUModelRunner(GPUModelRunner):
                             ),
                         )
                     )
+
+        if self._decode_carry_enabled:
+            self._fused_async_subst_done = False
+            draft_token_step = TPUModelRunner._subtracts_with_draft_token_program(
+                self,
+                subtract_rejected,
+                seq_lens,
+                cur_input_indices,
+                spec_decode_metadata,
+            )
+            if carry is not None:
+                assert carry_subtract is not None
+                num_rejected, subtract_idx = carry_subtract
+                if draft_token_step:
+                    assert spec_decode_metadata is not None
+                    pre_async = self._pre_async_results
+                    assert pre_async is not None
+                    (
+                        seq_lens,
+                        self.position_ids,
+                        self.input_ids,
+                        spec_decode_metadata.draft_token_ids,
+                    ) = compiled_carry_subtract_and_substitute_draft_token_ids(
+                        seq_lens,
+                        self.position_ids,
+                        carry.step_delta,
+                        num_rejected,
+                        *subtract_idx,
+                        self.input_ids,
+                        # Called through the class so runner stand-ins in the
+                        # CPU tests take the same helper.
+                        TPUModelRunner._substitution_indices_device(
+                            self,
+                            len(self.input_ids),
+                            cur_input_indices,
+                            pre_next_tokens_indices,
+                        ),
+                        pre_async.next_tokens_tpu,
+                        spec_decode_metadata.final_logits_indices,
+                        spec_decode_metadata.target_logits_indices,
+                    )
+                    self._fused_async_subst_done = True
+                else:
+                    # The early check assumed a draft-token step and it is not
+                    # one: upload after all and subtract as every other step.
+                    self.input_ids = self.input_ids_cpu[local_token_slice].to(
+                        self.device, non_blocking=True
+                    )
+                    self.position_ids = (
+                        self.mrope_positions.cpu[:, local_token_slice]
+                        if self.uses_mrope
+                        else self.positions_cpu[local_token_slice]
+                    ).to(self.device, non_blocking=True)
+                    seq_lens, self.position_ids = compiled_subtract_num_rejected_tokens(
+                        self.seq_lens_cpu[:target_num_reqs].to(
+                            self.device, non_blocking=True
+                        ),
+                        self.position_ids,
+                        num_rejected,
+                        *subtract_idx,
+                    )
+            # Keep this step's corrected device tensors for the next step's
+            # carry, or drop the carried state.
+            if not (
+                draft_token_step
+                and _decode_carry.record(
+                    self,
+                    start_index=start_index,
+                    num_reqs=num_reqs,
+                    num_scheduled_tokens_per_req_list=num_scheduled_tokens_per_req_list,
+                    total_num_scheduled_tokens=int(total_num_scheduled_tokens),
+                    padded_total_num_scheduled_tokens=int(
+                        padded_total_num_scheduled_tokens
+                    ),
+                    target_num_reqs=target_num_reqs,
+                    sub_pairs=sub_pairs,
+                    seq_lens=seq_lens,
+                )
+            ):
+                _decode_carry.clear(self)
 
         # Default decode layouts keep logits_indices stable for a fixed
         # (num_reqs, padded_num_reqs) bucket. PCP streaming layouts provide
@@ -6035,22 +6206,29 @@ class TPUModelRunner(GPUModelRunner):
             # offset; clear it before this chunk's forward gathers it.
             self._reset_read_offsets_for_new_requests(start_index, num_reqs)
 
-            draft_token_ids_before = (
-                spec_decode_metadata.draft_token_ids
-                if spec_decode_metadata is not None
-                else None
-            )
-            input_ids = self._apply_async_token_substitution(
-                self.input_ids,
-                cur_input_indices,
-                pre_next_tokens_indices,
-                spec_decode_metadata=(
-                    spec_decode_metadata
-                    if self.scheduler_config.async_scheduling
-                    and len(cur_input_indices) > 0
+            if self._fused_async_subst_done:
+                # A carried step: the decode carry's program in _prepare_inputs
+                # substituted the input ids and extracted the drafts.
+                self._fused_async_subst_done = False
+                draft_token_ids_before = None
+                input_ids = self.input_ids
+            else:
+                draft_token_ids_before = (
+                    spec_decode_metadata.draft_token_ids
+                    if spec_decode_metadata is not None
                     else None
-                ),
-            )
+                )
+                input_ids = self._apply_async_token_substitution(
+                    self.input_ids,
+                    cur_input_indices,
+                    pre_next_tokens_indices,
+                    spec_decode_metadata=(
+                        spec_decode_metadata
+                        if self.scheduler_config.async_scheduling
+                        and len(cur_input_indices) > 0
+                        else None
+                    ),
+                )
             # Async spec: the drafts the target verifies live in the substituted
             # input_ids (host input_ids_cpu holds placeholders), so re-source the
             # rejection sampler's draft_token_ids from the device, unless the
@@ -8121,6 +8299,7 @@ class TPUModelRunner(GPUModelRunner):
                     spec_decode_num_rejected_tokens=spec_num_rejected,
                     num_draft_per_req=num_draft_per_req,
                 )
+                _decode_carry.tag_results(self, self._pre_async_results)
             else:
                 self._pre_async_results = None
 
@@ -9914,6 +10093,59 @@ class TPUModelRunner(GPUModelRunner):
         ]
         return subtract, extract
 
+    def _precompile_decode_carry(
+        self, rows: int, zeros: Callable[..., torch.Tensor]
+    ) -> None:
+        """Warm the decode carry's program (runner/decode_carry.py) at every
+        shape a carried step serves: the carried token buckets
+        (`decode_carry.token_buckets`) against every chunk request count, with
+        positions ``[3, N]`` under M-RoPE, the drafts' rows covering the bucket
+        (final and target logits indices ``[N]``), step_delta = 1 + K, and the
+        parked source and rejected counts of `_async_spec_source_rows` rows.
+        Runs inside `_precompile_async_spec_glue` (no_grad, as execute_model).
+        The substitution source keeps the drafts' dtype: int32 for an MTP or
+        EAGLE drafter, int64 for another drafter."""
+        assert self.speculative_config is not None
+        k = self.speculative_config.num_speculative_tokens
+        shapes = [
+            (t, c)
+            for t in _decode_carry.token_buckets(self)
+            for c in self._chunk_request_capacities()
+        ]
+        num_rejected = zeros(rows)
+        sources = [zeros(rows * (1 + k))]
+        if not isinstance(self.drafter, Eagle3Proposer):
+            sources.append(sources[0].to(torch.int64))
+        for num_tokens, chunk_reqs in _rotate_precompile_sweep(shapes, "decode_carry"):
+            indices = torch.from_numpy(
+                np.stack(
+                    (
+                        np.zeros(num_tokens, dtype=np.int32),
+                        np.full(num_tokens, -1, dtype=np.int32),
+                    )
+                )
+            ).to(self.device)
+            positions = zeros(3, num_tokens) if self.uses_mrope else zeros(num_tokens)
+            for source in sources:
+                synchronize_tensors(
+                    list(
+                        compiled_carry_subtract_and_substitute_draft_token_ids(
+                            zeros(chunk_reqs),
+                            positions,
+                            1 + k,
+                            num_rejected,
+                            zeros(chunk_reqs),
+                            zeros(num_tokens),
+                            zeros(num_tokens),
+                            indices,
+                            source,
+                            zeros(num_tokens),
+                            zeros(num_tokens),
+                        )
+                    )
+                )
+        logger.info("  -- decode carry shapes: %d", len(shapes))
+
     @torch.no_grad()
     def _precompile_async_spec_glue(self) -> None:
         """Warm `compiled_subtract_num_rejected_tokens` and
@@ -9940,10 +10172,12 @@ class TPUModelRunner(GPUModelRunner):
             for num_tokens, chunk_reqs in _rotate_precompile_sweep(
                 subtract, "async_spec_subtract"
             ):
-                if self.uses_mrope:
+                if self.uses_mrope or self._decode_carry_enabled:
+                    # The decode carry turns the packed upload off, so its
+                    # uncarried steps subtract 1-D positions unfused too.
                     out = compiled_subtract_num_rejected_tokens(
                         zeros(chunk_reqs),
-                        zeros(3, num_tokens),
+                        zeros(3, num_tokens) if self.uses_mrope else zeros(num_tokens),
                         num_rejected,
                         zeros(chunk_reqs),
                         zeros(num_tokens),
@@ -9958,6 +10192,8 @@ class TPUModelRunner(GPUModelRunner):
                         zeros(num_tokens),
                     )
                 synchronize_tensors(list(out))
+            if self._decode_carry_enabled:
+                self._precompile_decode_carry(rows, zeros)
             for num_tokens, logits_len in _rotate_precompile_sweep(
                 extract, "async_spec_extract"
             ):

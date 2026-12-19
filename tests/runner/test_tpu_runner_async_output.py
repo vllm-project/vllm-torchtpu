@@ -158,20 +158,6 @@ def test_extract_draft_token_ids(device, extract_draft_token_ids):
     assert torch.equal(out, expected)
 
 
-def test_the_earlier_helper_names_are_the_compiled_helpers():
-    """Later PRs still import the two helpers by their earlier names."""
-    from vllm_torchtpu.runner import tpu_runner_async_output as async_output
-
-    assert (
-        async_output._compiled_subtract_num_rejected_tokens
-        is compiled_subtract_num_rejected_tokens
-    )
-    assert (
-        async_output._compiled_extract_draft_token_ids
-        is compiled_extract_draft_token_ids
-    )
-
-
 @pytest.mark.tpu_test
 def test_compute_num_rejected(device):
     # K=3. req0: 3 accepted + bonus (4 valid) -> 0 rejected; req1: 1 accepted +

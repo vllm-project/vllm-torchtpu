@@ -4991,6 +4991,7 @@ class TestAsyncSpecDecodeTokenAccounting:
     def _setup_runner(self, max_num_reqs=4, max_model_len=64):
         runner = MagicMock()
         runner.max_model_len = max_model_len
+        runner._decode_carry_enabled = False
         runner.input_batch = SimpleNamespace(
             token_ids_cpu=np.zeros((max_num_reqs, max_model_len), dtype=np.int32),
             num_tokens_no_spec=np.zeros((max_num_reqs,), dtype=np.int32),
@@ -5496,6 +5497,7 @@ def test_unmap_keeps_async_results_until_sample_tokens_waits(
             req_id_to_index_copy={prev_req: 0} if committed else {},
             copy_state=copy_state,
         ),
+        _decode_carry_enabled=False,
     )
     del copy_state  # The runner now holds the only reference.
 
@@ -5551,6 +5553,7 @@ def test_zero_token_step_settles_async_results(has_kv_transfer):
         ),
         kv_connector_no_forward=lambda _so, _config: "no-forward",
         vllm_config=None,
+        _decode_carry_enabled=False,
     )
     runner._unmap_disjoint_async_results = (
         lambda: TPUModelRunner._unmap_disjoint_async_results(runner)
@@ -7012,6 +7015,7 @@ def _glue_runner(
         device=torch.device("cpu"),
         _precompile_timed=lambda name: contextlib.nullcontext(),
         _mtp_prefill_only=False,
+        _decode_carry_enabled=False,
     )
     # StructuredDecodingManager's verify target rows: max_num_reqs * (1 + K)
     # padded to a token bucket.

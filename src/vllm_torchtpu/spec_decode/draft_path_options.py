@@ -35,6 +35,13 @@ SECTION = "tpu_draft_path"
 
 @dataclass(frozen=True)
 class DraftPathOptions:
+    decode_carry: bool = False
+    """The runner's batch-1 decode carry (``runner/decode_carry.py``): with
+    asynchronous scheduling and ``max_num_seqs == 1``, a steady decode step
+    feeds the previous step's corrected device tensors to one compiled
+    program instead of uploading input ids, positions and sequence lengths.
+    No env key."""
+
     fast_token_substitution: bool = False
     """The runner's steady-decode upload fast paths
     (``VLLM_TPU_FAST_TOKEN_SUBSTITUTION``)."""

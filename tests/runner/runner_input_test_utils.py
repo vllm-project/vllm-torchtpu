@@ -201,6 +201,8 @@ def _make_runner(
     )
     runner._dp_target_bucket = None
     runner._has_mamba_state = False
+    # The decode carry's rule (decided in __init__) does not hold here.
+    runner._decode_carry_enabled = False
     # One pipeline stage: the runner embeds its own inputs.
     runner._pp_is_first = True
     runner._pp_is_last = True
@@ -247,7 +249,8 @@ def _make_runner(
     if uses_mrope:
 
         def make_buffer(rows, cols, *, dtype):
-            return SimpleNamespace(cpu=torch.zeros((rows, cols), dtype=dtype))
+            cpu = torch.zeros((rows, cols), dtype=dtype)
+            return SimpleNamespace(cpu=cpu, np=cpu.numpy())
 
         runner._make_buffer = make_buffer
         runner.mrope_positions = make_buffer(3, max_num_tokens + 1, dtype=torch.int32)
@@ -460,6 +463,7 @@ def _make_sample_runner(
         _tp_rank0_mask=None,
         _fence_spec_kv_under_token_copy=False,
         _is_dspark_pd_producer=False,
+        _decode_carry_enabled=False,
         is_pooling_model=False,
         max_num_reqs=max_num_reqs,
         num_tokens_paddings=[16, 32, 64, 128],

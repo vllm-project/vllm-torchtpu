@@ -39,6 +39,8 @@ measured it, and fills only a value the user left unset
   Qwen3.5-397B-A17B checkpoint shape on TPU7x (:func:`mtp_draft_path`),
   written into the keys of the section the user left unset. The condition
   reads only the checkpoint shape and the chip, not the role or the layout.
+  On such an engine with ``max_num_seqs == 1`` the runner's batch-1 decode
+  carry (``decode_carry``) is written the same way.
 
 The patches the Qwen3.5 kernels need are registered in ``patch_registry``
 from here as well (:func:`maybe_install_fused_qk_norm_rope`,
@@ -364,7 +366,8 @@ def _refuse_conflicting_target_head_settings(vllm_config: VllmConfig) -> None:
 def apply_serving_defaults(vllm_config: VllmConfig) -> None:
     """Write the Qwen3.5 serving defaults into the keys the user left unset
     in ``tpu_draft_path``: the draft-path programs where
-    :func:`mtp_draft_path` holds, and the setting
+    :func:`mtp_draft_path` holds (and the decode carry when the engine also
+    runs one sequence at a time), and the setting
     ``quantize_target_lm_head`` as the runner's field of that name. Runs when
     the engine's config is built, before it is hashed and sent to the
     workers, so every process reads the same section.
@@ -375,6 +378,11 @@ def apply_serving_defaults(vllm_config: VllmConfig) -> None:
     _refuse_conflicting_target_head_settings(vllm_config)
     if mtp_draft_path(vllm_config):
         draft_path_options.fill_unset(vllm_config, _MTP_DRAFT_PATH_DEFAULTS)
+        # Batch-1 decode only, the configuration the carry was measured on;
+        # an engine with more sequences gets no key, so its section is as
+        # before.
+        if vllm_config.scheduler_config.max_num_seqs == 1:
+            draft_path_options.fill_unset(vllm_config, {"decode_carry": True})
     if settings.get(vllm_config).quantize_target_lm_head:
         draft_path_options.fill_unset(vllm_config, {"quantize_target_lm_head": True})
 
