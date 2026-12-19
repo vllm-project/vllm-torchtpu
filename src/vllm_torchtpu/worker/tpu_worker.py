@@ -783,7 +783,9 @@ class TPUWorker(WorkerBase):
         # A model adapter that owns its cache can report the bytes that cache
         # takes (e.g. sized by profiling on a scratch pool). That number is
         # the adapter's whole KV budget: it already accounts for what the
-        # adapter's configuration needs, so it replaces the measured one.
+        # adapter's configuration needs, so it replaces the measured one
+        # (capped to the measured budget minus reserves when the pipeline
+        # hand-off reserve is nonzero).
         adapter = self.model_runner.model_adapter
         sized = adapter.kv_cache_memory_budget() if adapter is not None else None
         if sized is not None:
