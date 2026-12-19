@@ -223,6 +223,7 @@ from vllm_torchtpu.runner.model_adapters import (
 )
 from vllm_torchtpu.runner.pcp import PcpManager, validate_pcp_manager_layers
 from vllm_torchtpu.runner.pcp.sharding_plan import PcpDraftLayout
+from vllm_torchtpu.runner.prompt_tail import prepare_prompt_tails
 from vllm_torchtpu.runner.speculative_decoding_manager import (
     SpecDecodeMetadata,
     SpeculativeDecodingManager,
@@ -3282,6 +3283,7 @@ class TPUModelRunner(GPUModelRunner):
         for req_state in self.requests.values():
             req_state.prev_num_draft_len = 0
         self._install_spec_token_room_guard()
+        prepare_prompt_tails(self, scheduler_output)
         copies = scheduler_output.kv_cache_block_copies
         use_page_local_copy = bool(copies and self.is_unified_pool_used())
         # Per-layer (non-pooled) attention caches, e.g. DCP fine-grained
