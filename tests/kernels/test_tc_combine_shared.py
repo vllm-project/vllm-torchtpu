@@ -187,6 +187,22 @@ def test_routed_only_column_blocks_are_bitwise_the_whole_call(narrow_x):
     )
 
 
+@pytest.mark.parametrize("t,local", [(512, 16), (1024, 16), (4096, 16), (1024, 36)])
+def test_routed_tile_buffers_are_bitwise_double_buffering(t, local, monkeypatch):
+    """Tiles issued `_ROUTED_TILE_BUFFERS` - 1 blocks ahead give the bits of
+    double buffering, also with fewer blocks than buffers (t=512: one wide
+    block) and on blocks that take the chunk loop (local=36)."""
+    y, pos, w, valid, gs = _inputs(t, local, 512, 384, seed=t + local)[:5]
+    assert K._routed_layout(t, 512, TOPK, local)[1] == K._ROUTED_TILE_BUFFERS > 2
+    args = (y, pos, w, valid, gs, None, TOPK, True, False)
+    got = K._tc_combine(*args)
+    monkeypatch.setattr(K, "_ROUTED_TILE_BUFFERS", 2)
+    want = K._tc_combine(*args)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+
+
 @pytest.mark.parametrize("t,local", [(1024, 16), (2048, 16), (1024, 36)])
 def test_routed_only_wide_token_block_is_bitwise_the_narrow_one(t, local):
     """A token count of whole 2 * TOKEN_BLOCK blocks takes the wide routed
@@ -194,7 +210,7 @@ def test_routed_only_wide_token_block_is_bitwise_the_narrow_one(t, local):
     blocks: one piece is a single block). The cases give wide blocks of 2
     and 3 chunks (straight-line path) and of 5 (chunk loop)."""
     y, pos, w, valid, gs = _inputs(t, local, 512, 384, seed=t + local)[:5]
-    assert K._routed_token_block(t, 512, TOPK, local) == 2 * K.TOKEN_BLOCK
+    assert K._routed_layout(t, 512, TOPK, local)[0] == 2 * K.TOKEN_BLOCK
     common = dict(topk=TOPK, fallback=False, interpret=True)
     whole = K.tc_combine(y, pos, w, valid, gs, **common)
     tb, k = K.TOKEN_BLOCK, TOPK
