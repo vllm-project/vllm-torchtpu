@@ -41,6 +41,7 @@ from .ops import (
     slice_alias_targets,
     target_axis_widths,
 )
+from .spec_inputs import coerce_canonical_hf_entry
 from .synthetic import (
     pack_inputs,
     pack_spec_inputs,
@@ -59,6 +60,7 @@ __all__ = [
     "SyntheticVLLMWeightSource",
     "WeightSource",
     "apply_decl_pad",
+    "coerce_canonical_hf_entry",
     "default_eplb_cores",
     "encode_eplb_ecopy",
     "load_hf",

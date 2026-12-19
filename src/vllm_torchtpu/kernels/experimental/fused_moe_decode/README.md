@@ -17,8 +17,8 @@ out = fused_moe_decode(
     hidden,               # [T, H] bf16, the same on every rank
     w1, w2,               # [E, H, 2i] / [E, i, H], this rank's experts
     w1_scale, w2_scale,   # [E, 1, 1, 2i] / [E, 1, 1, H] f32 per channel
-    shared_w1, shared_w1_scale,  # [H, 2i_s] / [1, 2i_s]
-    shared_w2, shared_w2_scale,  # [i_s, H] / [1, H]
+    shared_w1, shared_w1_scale,  # [H, 2i_s] / [1, 2i_s]; scale None: bf16
+    shared_w2, shared_w2_scale,  # [i_s, H] / [1, H]; scale None: bf16
     shared_gate_weight,   # [H, 1], output scaled by sigmoid(hidden @ it);
                           # None for an ungated shared expert
     topk_weights, topk_ids,      # [T, k] from the caller's router
@@ -44,10 +44,19 @@ out = fused_moe_decode(
   `[r·T/n, (r+1)·T/n)` and no all-gather runs. Needs `T % n_ranks == 0`.
 - `routed_scale` multiplies the routed sum, never the shared expert, as vLLM's
   `MoERunner` applies `routed_scaling_factor`.
-- `vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype)` returns the
-  VMEM one call declares. The adapter uses it to refuse a token cap that cannot
-  compile. `plan_weight_ring` returns the block width (None for whole
-  experts) and ring depth one call uses.
+- **bf16 shared expert:** pass `shared_w1_scale=None` and
+  `shared_w2_scale=None` with bf16 `shared_w1` / `shared_w2` (and bf16
+  `hidden`). The routed experts stay FP8; the shared expert, which every token
+  runs, is computed unquantized (bf16 x bf16, FP32 accumulation) for numerical
+  stability. It rounds to bf16 at the same points as the stock path above the
+  token cap (gate_up, SiLU(gate) * up, the down output), then is gated in
+  FP32. The kernel name ends in `-sbf16`.
+- `vmem_bytes(tokens, h, i, i_s, experts, n_ranks, weight_dtype,
+  shared_dtype=None)` returns the VMEM one call declares. The adapter uses it
+  to refuse a token cap that cannot compile. `plan_weight_ring` returns the
+  block width (None for whole experts) and ring depth one call uses. Pass
+  `shared_dtype=jnp.bfloat16` for a bf16 shared expert, which takes twice the
+  VMEM of an FP8 one.
 
 ### Serving
 
@@ -63,9 +72,12 @@ do not branch on the token count, so steps above the cap there run the op's
 in-op GMM fallback instead.
 
 Two shared-expert conventions are served: Qwen3.5's gated shared expert, and
-GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. Every EP
-rank must arm the same layers, so arming compares across ranks and raises at
-load on any mismatch.
+GLM-5.2's ungated `DeepseekV2MLP` with `routed_scaling_factor` 2.5. Either can
+be FP8 with per-channel scales or bf16. To serve a bf16 shared expert with FP8
+routed experts, load a bf16 checkpoint with `QUANTIZE_ON_LOAD_PREFIXES=experts`:
+the match is dot-bounded, so it selects `mlp.experts` but not `shared_expert(s)`.
+Every EP rank must arm the same layers, so arming compares across ranks and
+raises at load on any mismatch.
 
 ## When to use it
 
@@ -76,8 +88,9 @@ Use it when all of these hold:
 - Attention is TP (every rank sees every token, output all-reduced), or DP with
   `scatter_rows=True` (see below).
 - The MoE is TP-sharded, or EP with `ep_size == mesh size`.
-- Weights are FP8 with per-channel scales, the activation is SiLU, and there
-  are no expert biases.
+- Routed expert weights are FP8 with per-channel scales, the activation is
+  SiLU, and there are no expert biases. The shared expert is FP8 with
+  per-channel scales or bf16 (with bf16 activations).
 - The shared expert has a sigmoid gate (Qwen3.5) or is an ungated
   `DeepseekV2MLP` (GLM-5.2). The activation dtype is not FP16 when
   `routed_scaling_factor` is not 1, and there are no routed input/output
@@ -141,7 +154,10 @@ arms only with TP attention (DP 1).
   partial product is scaled and summed in FP32, into one VMEM accumulator.
   The hidden size must be a multiple of 512.
 - **Shared expert in-kernel.** Its slice is loaded once at entry and computed
-  first, gated by `sigmoid(x · w_g)` or ungated.
+  first, gated by `sigmoid(x · w_g)` or ungated. A bf16 shared expert skips
+  activation quantization: its matmuls take bf16 inputs with FP32
+  accumulation and round where the stock linears round, and its VMEM copy is
+  twice the size of an FP8 one.
 - **In-kernel all-reduce.** A direct all-to-all with a local sum over column
   chunks, then an all-gather, with bf16 on the wire: each rank sends every
   peer the chunk that peer keeps in one remote copy, and sums the n chunks it
