@@ -53,6 +53,7 @@ from vllm_torchtpu.megakernel.core.weights.logical import (
     load_logical_weights,
     resolve_spec_and_norms,
 )
+from vllm_torchtpu.megakernel.core.weights.spec_inputs import shard_eplb_hf_params
 
 
 class _MiniLinearModule(Module):
@@ -715,6 +716,8 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
 
     src = _AliasRecordingSource(alias_only_base)
     w0 = load_weights(_MiniLinearModel, ex, src, g=g, tp_rank=0)
+    run0_calls = list(alias_calls)
+    alias_calls.clear()
     w0_merged = load_weights(
         _MiniLinearModel, ex, src, g=g, tp_rank=0, merged_tiles=True
     )
@@ -722,8 +725,6 @@ def test_load_weights_dtype_handling_alias_lookup_and_passthrough():
 
     # Confirm the `proj_w13` alias was chosen once per layer with both target
     # decls and both scale decls, and `w_up`/`w_gate_s`/`w_up_s` were skipped.
-    per_run = len(alias_calls) // 3
-    run0_calls = alias_calls[:per_run]
     proj_calls = [c for c in run0_calls if c[1] == "proj_w13"]
     assert proj_calls == [
         (0, "proj_w13", ("w_gate", "w_up"), ("w_gate_s", "w_up_s")),
@@ -917,7 +918,6 @@ def test_load_weights_validation_errors():
         "proj_w13": logical["w_gate"],
     }
     alias_src = MappingWeightSource(alias_only)
-    assert alias_src.has_layer_alias(0, 0, "proj_w13") is False
     assert alias_src.has_layer_param(0, 0, "w2") is True
     with pytest.raises(
         ValueError,
@@ -1120,7 +1120,8 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
     assert _resolve_norm_mod("not_a_norm", g_hyb) is None
 
     # Branch 0 runs on layers (0, 2) -> n_l=2; branch 1 on layers (1, 3) -> n_l=2.
-    # Sizing per-branch arrays to n_l=2 (< L_hyb=4) ensures indexing by `lyr` fails.
+    # Indexing by `lyr` instead of `ord_idx` mismatches on branch 1's layer 1
+    # (`ord_idx=0` vs `lyr=1`) and clamps on layers 2 and 3.
     hyb_b0, full_b0 = _build_mini_logical_and_full(L=2, H=H, R=R, seed=72)
     rng_sw = np.random.default_rng(73)
     full_in_norm_4 = rng_sw.normal(1.0, 0.05, size=(L_hyb, H)).astype(np.float32)
@@ -1313,13 +1314,19 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
     ):
         load_weights(_MiniLinearModel, ex, _DroppingSource(logical), g=g)
 
-    # 4. Expert `vllm_aliases[0].source` without a `.` preserves default `experts_path`.
+    # 4. Expert `vllm_aliases[0].source`: dotless alias preserves default
+    #    `experts_path="mlp.experts"`, while a dotted non-default alias extracts
+    #    its prefix before the last `.`.
     seen_paths: list[str] = []
 
-    class _FlatExpertMod(Module):
-        name = "flat_exp"
+    class _ExpertAliasMod(Module):
+        name = "expert_alias_mod"
         reduction = "allreduce"
         input_norm = "in_norm"
+
+        def __init__(self, alias_source: str) -> None:
+            super().__init__()
+            self._alias_source = alias_source
 
         def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
             del ex
@@ -1346,12 +1353,12 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
             return [
                 HFParamDecl(
                     name="w_exp",
-                    hf_name="flat_experts",
+                    hf_name=self._alias_source,
                     shape=(2, int(g.H), 128),
                     dtype=FP8,
                     transform=ParamTransform(expert_axis=0),
                     vllm_aliases=(
-                        VLLMAlias(source="flat_experts", targets=("w_exp",)),
+                        VLLMAlias(source=self._alias_source, targets=("w_exp",)),
                     ),
                 )
             ]
@@ -1370,20 +1377,25 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
             seen_paths.append(experts_path)
             return None
 
-    flat_exp_model = _spec_model_def(
-        "test_flat_exp",
-        (_FlatExpertMod(),),
-        pre_norm=Norm.bind(
-            "input_layernorm", zero_centered=True, small_field="in_norm"
-        ),
-    )
     flat_map = {
         "w_exp": jnp.zeros((L, 2, H, 128), dtype=FP8),
         "in_norm": jnp.ones((L, H), dtype=F32),
         "final_norm": jnp.ones((H,), dtype=F32),
     }
-    load_weights(flat_exp_model, ex, _SpyEcopySource(flat_map), g=g, tp_rank=0)
-    assert seen_paths == ["mlp.experts", "mlp.experts"]
+    for alias_src_name, want_path in (
+        ("flat_experts", "mlp.experts"),
+        ("custom.moe.experts.w_exp", "custom.moe.experts"),
+    ):
+        seen_paths.clear()
+        exp_model = _spec_model_def(
+            "test_expert_alias_path",
+            (_ExpertAliasMod(alias_src_name),),
+            pre_norm=Norm.bind(
+                "input_layernorm", zero_centered=True, small_field="in_norm"
+            ),
+        )
+        load_weights(exp_model, ex, _SpyEcopySource(flat_map), g=g, tp_rank=0)
+        assert seen_paths == [want_path, want_path]
 
     # 5. `logical.load_logical_weights` EPLB expert shape check (wrong layer count).
     E, inter, IS, EW = 128, 128, 256, 68
@@ -1458,3 +1470,95 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
         load_logical_weights(
             moe_tp_model, ex, hf_valid_tp, g=g_no_eplb_tp, e_cores=dummy_cores
         )
+
+    # 7. `shard_eplb_hf_params` normalizes non-negative per-layer `fuse_axis`
+    #    (e.g. `fuse_axis=2` on `(E, H, I)` -> axis 4 of `(R, L, EW, H, I)`).
+    rng_pos = np.random.default_rng(91)
+    g_pos = _mini_geom(L=L, H=H, e_slots=EW)
+    pos_decls = [
+        HFParamDecl(
+            name="eg",
+            hf_name="eg.weight",
+            shape=(E, H, inter),
+            dtype=FP8,
+            transform=ParamTransform(
+                fuse_into="e13", fuse_order=0, fuse_axis=2, expert_axis=0
+            ),
+        ),
+        HFParamDecl(
+            name="eu",
+            hf_name="eu.weight",
+            shape=(E, H, inter),
+            dtype=FP8,
+            transform=ParamTransform(
+                fuse_into="e13", fuse_order=1, fuse_axis=2, expert_axis=0
+            ),
+        ),
+        HFParamDecl(
+            name="eg_s",
+            hf_name="eg.scale",
+            shape=(E, inter),
+            dtype=F32,
+            transform=ParamTransform(
+                fuse_into="e13_s", fuse_order=0, fuse_axis=1, expert_axis=0
+            ),
+        ),
+        HFParamDecl(
+            name="eu_s",
+            hf_name="eu.scale",
+            shape=(E, inter),
+            dtype=F32,
+            transform=ParamTransform(
+                fuse_into="e13_s", fuse_order=1, fuse_axis=1, expert_axis=0
+            ),
+        ),
+    ]
+    eg_np = rng_pos.normal(0.0, 0.25, size=(L, E, H, inter)).astype(np.float32)
+    eu_np = rng_pos.normal(0.0, 0.25, size=(L, E, H, inter)).astype(np.float32)
+    egs_np = rng_pos.uniform(0.01, 0.05, size=(L, E, inter)).astype(np.float32)
+    eus_np = rng_pos.uniform(0.01, 0.05, size=(L, E, inter)).astype(np.float32)
+    eg_j, eu_j = jnp.asarray(eg_np).astype(FP8), jnp.asarray(eu_np).astype(FP8)
+    er_pos = E // R
+    pos_cores = [
+        [
+            list(range(0, er_pos)) + [65, 71, 88, 120],
+            list(range(er_pos, E)) + [2, 19, 44, 61],
+        ],
+        [
+            list(range(0, er_pos)) + [68, 79, 95, 125],
+            list(range(er_pos, E)) + [5, 23, 47, 63],
+        ],
+    ]
+    sharded_pos = shard_eplb_hf_params(
+        pos_decls,
+        {
+            "eg": eg_j,
+            "eu": eu_j,
+            "eg_s": jnp.asarray(egs_np),
+            "eu_s": jnp.asarray(eus_np),
+        },
+        g_pos,
+        R,
+        e_cores=pos_cores,
+    )
+    assert sharded_pos["e13"].shape == (R, L, EW, H, 2 * inter)
+    assert sharded_pos["e13_s"].shape == (R, L, EW, 2 * inter)
+    idx_pos = np.asarray(pos_cores, dtype=np.int32)
+    l_pos = np.arange(L, dtype=np.int32)[:, None, None]
+    exp_pos_e13 = np.transpose(
+        np.concatenate(
+            [np.asarray(eg_j).view(np.uint8), np.asarray(eu_j).view(np.uint8)],
+            axis=-1,
+        )[l_pos, idx_pos],
+        (1, 0, 2, 3, 4),
+    )
+    exp_pos_s = np.transpose(
+        np.concatenate([egs_np, eus_np], axis=-1)[l_pos, idx_pos],
+        (1, 0, 2, 3),
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sharded_pos["e13"]).view(np.uint8), exp_pos_e13
+    )
+    np.testing.assert_array_equal(
+        np.asarray(sharded_pos["e13_s"], dtype=np.float32), exp_pos_s
+    )

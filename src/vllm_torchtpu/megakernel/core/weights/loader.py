@@ -53,6 +53,7 @@ class MappingWeightSource:
         return self._ops
 
     def has_layer_alias(self, lyr: int, ord_idx: int, source_name: str) -> bool:
+        """Return False; `MappingWeightSource` serves only canonical keys."""
         del lyr, ord_idx, source_name
         return False
 

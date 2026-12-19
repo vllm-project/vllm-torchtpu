@@ -498,7 +498,9 @@ def test_hf_params_transforms_and_vllm_aliases():
         np.testing.assert_array_equal(np.asarray(w_l["e13"]).view(np.uint8), exp_e13)
         np.testing.assert_array_equal(np.asarray(w_l["e2"]).view(np.uint8), exp_e2)
 
-        # Verify `load_hf` packs those same reference bytes for `stack_e=False/True`.
+        # Verify `load_hf` packs those same reference bytes for `stack_e=False/True`,
+        # checking default tiled shapes before reshaping to compare values.
+        ew_c, ir_c = g_case.EW(R), g_case.IR(R)
         for stack_e in (False, True):
             ex_c = mk.fit_default_tiles(
                 ms, dataclasses.replace(ex_base, stack_e=stack_e)
@@ -506,6 +508,20 @@ def test_hf_params_transforms_and_vllm_aliases():
             w_mk = mk.load_hf(_SynthModel, ex_c, hf, g=g_case, e_cores=e_cores)
             p = planner.plan(ms, ex_c)
             assert set(w_mk.keys()) == set(p.w_names)
+            assert w_mk["sh13"].shape == (
+                R,
+                g_case.L,
+                p.nt["sh13"],
+                p.tk["sh13"],
+                2 * isr,
+            )
+            assert w_mk["sh2"].shape == (
+                R,
+                g_case.L,
+                p.nt["sh2"],
+                p.tk["sh2"],
+                g_case.H,
+            )
             np.testing.assert_array_equal(
                 np.asarray(w_mk["sh13"]).view(np.uint8).reshape(exp_sh13.shape),
                 exp_sh13,
@@ -515,6 +531,22 @@ def test_hf_params_transforms_and_vllm_aliases():
                 exp_sh2,
             )
             if stack_e:
+                assert w_mk["e13"].shape == (
+                    R,
+                    g_case.L,
+                    ew_c,
+                    p.nt["e13"],
+                    p.tk["e13"],
+                    2 * ir_c,
+                )
+                assert w_mk["e2"].shape == (
+                    R,
+                    g_case.L,
+                    ew_c,
+                    p.nt["e2"],
+                    p.tk["e2"],
+                    g_case.H,
+                )
                 np.testing.assert_array_equal(
                     np.asarray(w_mk["e13"]).view(np.uint8).reshape(exp_e13.shape),
                     exp_e13,
@@ -525,12 +557,33 @@ def test_hf_params_transforms_and_vllm_aliases():
                 )
             else:
                 assert isinstance(w_mk["e13"], tuple) and len(w_mk["e13"]) == g_case.L
+                assert isinstance(w_mk["e2"], tuple) and len(w_mk["e2"]) == g_case.L
                 for lyr in range(g_case.L):
+                    assert w_mk["e13"][lyr].shape == (
+                        R,
+                        ew_c,
+                        p.nt["e13"],
+                        p.tk["e13"],
+                        2 * ir_c,
+                    )
+                    assert w_mk["e2"][lyr].shape == (
+                        R,
+                        ew_c,
+                        p.nt["e2"],
+                        p.tk["e2"],
+                        g_case.H,
+                    )
                     np.testing.assert_array_equal(
                         np.asarray(w_mk["e13"][lyr])
                         .view(np.uint8)
                         .reshape(exp_e13[:, lyr].shape),
                         exp_e13[:, lyr],
+                    )
+                    np.testing.assert_array_equal(
+                        np.asarray(w_mk["e2"][lyr])
+                        .view(np.uint8)
+                        .reshape(exp_e2[:, lyr].shape),
+                        exp_e2[:, lyr],
                     )
             sm_np = np.asarray(w_mk["smalls"], dtype=np.float32)
             in_o, in_w = p.smalls_layout["in_norm"]
@@ -549,6 +602,9 @@ def test_hf_params_transforms_and_vllm_aliases():
             _SynthModel, ex_mt, hf, g=g_case, e_cores=e_cores, merged_tiles=True
         )
         assert w_mk_mt["sh13"].shape == exp_sh13.shape
+        assert w_mk_mt["sh2"].shape == exp_sh2.shape
+        assert w_mk_mt["e13"].shape == exp_e13.shape
+        assert w_mk_mt["e2"].shape == exp_e2.shape
         np.testing.assert_array_equal(
             np.asarray(w_mk_mt["sh13"]).view(np.uint8), exp_sh13
         )

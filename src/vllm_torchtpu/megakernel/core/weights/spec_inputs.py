@@ -186,9 +186,11 @@ def shard_eplb_hf_params(
             out[d.name] = exp_sharded[d.name]
     for target, members in exp_fuse.items():
         ms_sorted = sorted(members, key=lambda m: m.transform.fuse_order)
+        m0 = ms_sorted[0]
+        fuse_ax = 2 + (m0.transform.fuse_axis % len(m0.shape))
         out[target] = jnp.concatenate(
             [exp_sharded[m.name] for m in ms_sorted],
-            axis=ms_sorted[0].transform.fuse_axis,
+            axis=fuse_ax,
         )
     out["e_cores"] = resolved_cores
     out["ecopy"] = encode_eplb_ecopy(geom, R, resolved_cores)
