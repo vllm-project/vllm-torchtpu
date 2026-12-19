@@ -135,9 +135,12 @@ def test_rejects_kv_transfer_connectors_other_than_raiden():
         validate_pipeline_parallel_config(_config(pp=2, kv_transfer=other))
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_accepts_the_raiden_connector(name):
-    """`TPUConnector` is an alias of `TPURaidenConnector` and is accepted
+    """`TPUConnector` is an alias of `TPURaidenConnector`, and
+    `Qwen4ExpRaidenConnector` is its model-owned subclass; all are accepted
     identically."""
     kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)
     validate_pipeline_parallel_config(_config(pp=2, kv_transfer=kv_transfer))
@@ -147,7 +150,9 @@ def test_accepts_the_raiden_offloading_connector():
     validate_pipeline_parallel_config(_config(pp=2, kv_transfer=OFFLOAD))
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_accepts_a_multi_connector_of_raiden_connectors(name):
     validate_pipeline_parallel_config(
         _config(pp=2, kv_transfer=_multi(name, "TPURaidenOffloadingConnector"))
@@ -171,7 +176,9 @@ def test_offloading_rejects_a_stage_of_linear_attention_layers_only(monkeypatch)
         )
 
 
-@pytest.mark.parametrize("name", ["TPURaidenConnector", "TPUConnector"])
+@pytest.mark.parametrize(
+    "name", ["TPURaidenConnector", "TPUConnector", "Qwen4ExpRaidenConnector"]
+)
 def test_raiden_rejects_a_stage_of_linear_attention_layers_only(monkeypatch, name):
     monkeypatch.delenv("VLLM_PP_LAYER_PARTITION", raising=False)
     kv_transfer = SimpleNamespace(kv_connector=name, is_kv_producer=True)

@@ -74,6 +74,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
     async_source = ([torch.tensor([7, 8])], {0: 0}, None, {"r0": 1})
     runner = SimpleNamespace(
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         num_prompt_logprobs={},
         _thinking_budget=None,
@@ -117,6 +118,7 @@ def _fake_runner(method, is_async, verify, propose, fence=False):
         _is_async_drafter=method == "mtp",
         _mtp_prefill_only=False,
         _fence_spec_kv_under_token_copy=fence,
+        _copygate_registers_ahead=False,
         _is_dspark_pd_producer=False,
         _adaptive_verification=None,
         _routed_experts=None,
