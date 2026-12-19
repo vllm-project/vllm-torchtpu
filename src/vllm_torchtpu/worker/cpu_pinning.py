@@ -19,6 +19,11 @@ A model directory turns it on by default for its architectures with
 ``vllm_config.additional_config.setdefault(KEY, True)`` in its
 ``verify_and_update_config`` hook, so a user can still set it to false.
 
+Why a per-model default although the reason is the host: the only A/B so
+far is one model on tpu7x 2x2x1 (32 clients: +0.2% output throughput, -2.3%
+TPOT). TODO: default the key to true for every architecture once
+A/Bs on the other served models show no regression.
+
 Modes:
   ``numa``   pin all threads of the worker to its chip's NUMA node CPUs.
   ``slice``  each worker gets its own physical cores (with their SMT siblings)
@@ -50,8 +55,17 @@ allocations. ``VLLM_TPU_CPU_IRQ_DUMP_S=N`` logs ``/proc/interrupts`` and
 
 The chip's node comes from the worker's open ``/dev/vfio/<group>`` file, so the
 binding follows whatever device libtpu opened.
+
+Why not upstream's ``--numa-bind``: it binds the worker subprocess to a node
+(CPUs and memory) when the process starts, before libtpu has opened the chip,
+and for the whole lifetime, including warmup. Pinning here runs after warmup,
+so the warmup's many parallel compiles keep every CPU of the host, and by
+default leaves memory placement alone (unless ``VLLM_TPU_CPU_PIN_MIGRATE=1``).
+When ``--numa-bind`` is set, the worker skips this pinning so the two never
+fight; setting the key to false also turns it off.
 """
 
+import contextlib
 import glob
 import os
 import threading
@@ -59,6 +73,11 @@ import time
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.tpu_vfio import (
+    TPU_PCI_VENDOR_ID,
+    _classify_tpu_pci_function,
+    _VfioGroupKind,
+)
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -67,24 +86,18 @@ logger = init_logger(__name__)
 
 _INITIAL_CPUS: set[int] | None = None
 
-# PCI vendor ID of Google TPU chips.
-_TPU_PCI_VENDOR = "0x1ae0"
-
 
 def _read(path: str) -> str:
     with open(path) as f:
         return f.read().strip()
 
 
-def _cpulist(text: str) -> list[int]:
-    cpus: list[int] = []
-    for part in text.split(","):
-        if "-" in part:
-            lo, hi = part.split("-")
-            cpus.extend(range(int(lo), int(hi) + 1))
-        elif part:
-            cpus.append(int(part))
-    return cpus
+def _parse_cpulist(text: str) -> list[int]:
+    # Imported here so that a model directory can import this module while
+    # frameworks are blocked (an import-free register()).
+    from vllm.utils.cpu_resource_utils import parse_id_list
+
+    return parse_id_list(text)
 
 
 def allowed_cpus() -> set[int] | None:
@@ -98,17 +111,28 @@ def allowed_cpus() -> set[int] | None:
 
 
 def _group_devices(group: str) -> list[tuple[int, str]]:
-    """(NUMA node, PCI address) of the TPU devices in an IOMMU group.
+    """(NUMA node, PCI address) of the TPU compute devices in an IOMMU group.
 
-    Other vfio passthrough devices (another vendor) are left out, so they
-    cannot decide this worker's node.
+    Other vfio passthrough devices (another vendor) and excluded SR-IOV PFs /
+    management VFs are left out, so they cannot decide this worker's node or
+    inflate peer counts.
     """
     out = []
     for dev in sorted(glob.glob(f"/sys/kernel/iommu_groups/{group}/devices/*")):
         try:
-            if _read(f"{dev}/vendor") != _TPU_PCI_VENDOR:
+            if _read(f"{dev}/vendor").lower() != TPU_PCI_VENDOR_ID:
                 continue
-            out.append((int(_read(f"{dev}/numa_node")), os.path.basename(dev)))
+            bdf = os.path.basename(dev)
+            try:
+                device_id = _read(f"{dev}/device").lower()
+            except OSError:
+                device_id = ""
+            if (
+                _classify_tpu_pci_function(dev, bdf, device_id)
+                is _VfioGroupKind.TPU_EXCLUDED
+            ):
+                continue
+            out.append((int(_read(f"{dev}/numa_node")), bdf))
         except (OSError, ValueError):
             continue
     return out
@@ -146,8 +170,8 @@ def host_chip_devices(
         try:
             ids.add(
                 (
-                    _read(f"/sys/bus/pci/devices/{bdf}/vendor"),
-                    _read(f"/sys/bus/pci/devices/{bdf}/device"),
+                    _read(f"/sys/bus/pci/devices/{bdf}/vendor").lower(),
+                    _read(f"/sys/bus/pci/devices/{bdf}/device").lower(),
                 )
             )
         except OSError:
@@ -157,9 +181,16 @@ def host_chip_devices(
     devices = set(base)
     for dev in glob.glob("/sys/bus/pci/devices/*"):
         try:
-            key = (_read(f"{dev}/vendor"), _read(f"{dev}/device"))
-            if key in ids:
-                devices.add((int(_read(f"{dev}/numa_node")), os.path.basename(dev)))
+            vendor = _read(f"{dev}/vendor").lower()
+            device_id = _read(f"{dev}/device").lower()
+            if (vendor, device_id) in ids:
+                bdf = os.path.basename(dev)
+                if (
+                    _classify_tpu_pci_function(dev, bdf, device_id)
+                    is _VfioGroupKind.TPU_EXCLUDED
+                ):
+                    continue
+                devices.add((int(_read(f"{dev}/numa_node")), bdf))
         except (OSError, ValueError):
             continue
     return sorted(devices)
@@ -171,7 +202,7 @@ def node_peers(node: int) -> list[tuple[int, str]]:
     vfio_peers = [d for d in visible if d[0] == node]
     try:
         raw_node_cpus = set(
-            _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
+            _parse_cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
         )
     except (OSError, ValueError):
         return vfio_peers
@@ -184,7 +215,7 @@ def node_peers(node: int) -> list[tuple[int, str]]:
 
 def physical_cores(node: int) -> list[tuple[int, ...]]:
     """The node's usable physical cores, each as its sorted SMT sibling tuple."""
-    cpus_on_node = _cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
+    cpus_on_node = _parse_cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist"))
     allowed = allowed_cpus()
     if allowed is not None:
         cpus_on_node = [cpu for cpu in cpus_on_node if cpu in allowed]
@@ -193,7 +224,7 @@ def physical_cores(node: int) -> list[tuple[int, ...]]:
     for cpu in cpus_on_node:
         sib = tuple(
             c
-            for c in _cpulist(
+            for c in _parse_cpulist(
                 _read(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
             )
             if allowed is None or c in allowed
@@ -206,11 +237,7 @@ def physical_cores(node: int) -> list[tuple[int, ...]]:
 
 def node_cpus(node: int) -> set[int]:
     """Every CPU (SMT siblings included) of NUMA node ``node``."""
-    # Imported here so that a model directory can import this module while
-    # frameworks are blocked (an import-free register()).
-    from vllm.utils.cpu_resource_utils import parse_id_list
-
-    return set(parse_id_list(_read(f"/sys/devices/system/node/node{node}/cpulist")))
+    return set(_parse_cpulist(_read(f"/sys/devices/system/node/node{node}/cpulist")))
 
 
 class SlicePinError(RuntimeError):
@@ -222,13 +249,19 @@ def skip_cpus() -> set[int]:
     from vllm_torchtpu import envs
 
     text = envs.VLLM_TPU_CPU_PIN_SKIP_CPUS.strip()
-    return set(_cpulist(text)) if text else set()
+    if not text:
+        return set()
+    try:
+        return set(_parse_cpulist(text))
+    except ValueError as err:
+        raise ValueError(f"Invalid VLLM_TPU_CPU_PIN_SKIP_CPUS={text!r}: {err}") from err
 
 
 def slice_cores(
     node: int, slots: int, reserve: int, skip: set[int] | None = None
 ) -> tuple[list[tuple[int, ...]], int]:
-    """The node's physical cores and the cores per slot, checking R3 and R4.
+    """The node's physical cores and the cores per slot, validating core counts
+    and SMT sibling locality.
 
     A physical core holding any CPU in ``skip`` (default:
     ``VLLM_TPU_CPU_PIN_SKIP_CPUS``) is removed AFTER the cores per slot are
@@ -240,26 +273,27 @@ def slice_cores(
     cores = physical_cores(node)
     inside = node_cpus(node)
     for core in cores:
-        if not set(core) <= inside:  # R4
+        if not set(core) <= inside:
             raise SlicePinError(
-                f"R4: node {node} core {core} has SMT siblings outside the "
-                "node's cpulist"
+                f"SMT siblings outside node {node} cpulist for core {core}"
             )
-    if slots < 1 or len(cores) - reserve < slots:  # R3
+    if slots < 1 or len(cores) - reserve < slots:
         raise SlicePinError(
-            f"R3: node {node} has {len(cores)} physical cores for {slots} "
-            f"slots + VLLM_TPU_CPU_PIN_RESERVE={reserve}"
+            f"too few physical cores: node {node} has {len(cores)} physical cores "
+            f"for {slots} slots + VLLM_TPU_CPU_PIN_RESERVE={reserve}"
         )
     per = (len(cores) - reserve) // slots
-    if per < 1:  # R3
-        raise SlicePinError(f"R3: node {node} gives {per} cores per slot")
+    if per < 1:
+        raise SlicePinError(
+            f"too few physical cores: node {node} gives {per} cores per slot"
+        )
     skip = skip_cpus() if skip is None else skip
     if skip:
         cores = [core for core in cores if not set(core) & skip]
-        if len(cores) < slots * per:  # R3 after the skip
+        if len(cores) < slots * per:
             raise SlicePinError(
-                f"R3: node {node} keeps {len(cores)} physical cores after "
-                f"VLLM_TPU_CPU_PIN_SKIP_CPUS for {slots} slots of {per}"
+                f"too few physical cores: node {node} keeps {len(cores)} physical "
+                f"cores after VLLM_TPU_CPU_PIN_SKIP_CPUS for {slots} slots of {per}"
             )
     return cores, per
 
@@ -267,8 +301,7 @@ def slice_cores(
 def slice_plan(
     node: int, slot: int, slots: int, reserve: int, skip: set[int] | None = None
 ) -> set[int]:
-    """The ``slot``-th worker's CPUs under the checks; equal to plan("slice", ...)
-    when no CPU is skipped."""
+    """The ``slot``-th worker's CPUs under the slice core-count and SMT checks."""
     cores, per = slice_cores(node, slots, reserve, skip)
     mine = cores[slot * per : (slot + 1) * per]
     return {cpu for core in mine for cpu in core}
@@ -281,23 +314,6 @@ def reserved_cpus(
     minus any skipped core."""
     cores, per = slice_cores(node, slots, reserve, skip)
     return {cpu for core in cores[slots * per :] for cpu in core}
-
-
-def plan(
-    mode: str,
-    node: int,
-    slot: int,
-    slots: int,
-    reserve: int,
-) -> set[int]:
-    """CPUs for the ``slot``-th of ``slots`` workers on ``node``."""
-    cores = physical_cores(node)
-    if mode == "numa":
-        return {cpu for core in cores for cpu in core}
-    usable = cores[: max(slots, len(cores) - reserve)]
-    per = max(1, len(usable) // slots)
-    mine = usable[slot * per : (slot + 1) * per]
-    return {cpu for core in mine for cpu in core}
 
 
 def step_cores(node: int, slots: int) -> list[tuple[int, ...]]:
@@ -354,7 +370,8 @@ def _vllm_ancestors() -> list[int]:
             cmd = _read(f"/proc/{pid}/cmdline").replace("\x00", " ")
         except OSError:
             break
-        if "python" not in cmd and "vllm" not in cmd:
+        cmd_lower = cmd.lower()
+        if "python" not in cmd_lower and "vllm" not in cmd_lower:
             break
         out.append(pid)
         pid = _parent_pid(pid)
@@ -364,6 +381,8 @@ def _vllm_ancestors() -> list[int]:
 def _repin_new_threads(main_tid: int, others: set[int], period: float) -> None:
     """Threads the step thread starts after pinning inherit its single CPU;
     move them to ``others``. Only unseen thread ids are touched."""
+    with contextlib.suppress(OSError):
+        os.sched_setaffinity(0, others)
     seen = set(os.listdir("/proc/self/task"))
     while True:
         time.sleep(period)
@@ -568,8 +587,53 @@ def enabled(vllm_config: "VllmConfig") -> bool:
     return value
 
 
+def validate_config(vllm_config: "VllmConfig") -> None:
+    """Validate CPU pinning env knobs and executor compatibility at startup."""
+    from vllm_torchtpu import envs
+
+    enabled(vllm_config)
+    pin_mode = envs.VLLM_TPU_CPU_PIN
+    _ = envs.VLLM_TPU_CPU_PIN_RESERVE
+    _ = envs.VLLM_TPU_CPU_PIN_MIGRATE
+    _ = envs.VLLM_TPU_CPU_IRQ_DUMP_S
+    _ = envs.VLLM_TPU_CPU_PROBE_S
+    skip_cpus()
+    engine = (envs.VLLM_TPU_CPU_PIN_ENGINE or "off").strip()
+    if engine not in ("", "off"):
+        if pin_mode != "slice":
+            raise SlicePinError(
+                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r} needs VLLM_TPU_CPU_PIN=slice "
+                f"(got {pin_mode!r})"
+            )
+        if engine != "reserved" and not (
+            engine.startswith("reserved:") and engine[len("reserved:") :].isdigit()
+        ):
+            raise SlicePinError(
+                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r}: expected off, reserved or "
+                "reserved:<node>"
+            )
+        backend = vllm_config.parallel_config.distributed_executor_backend
+        if backend == "uni":
+            raise SlicePinError(
+                f"VLLM_TPU_CPU_PIN_ENGINE={engine!r} is unsupported with the "
+                "'uni' executor because the worker runs inside EngineCore"
+            )
+
+
 def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) -> None:
-    mine = step_cores(node, slots)[slot]
+    cores = step_cores(node, slots)
+    if slot >= len(cores):
+        logger.warning(
+            "CPU pin core skipped: rank %d node %d has only %d usable physical "
+            "core(s) for slot %d/%d",
+            rank,
+            node,
+            len(cores),
+            slot,
+            slots,
+        )
+        return
+    mine = cores[slot]
     reserved = _all_step_cpus()
     usable_node_cpus = {cpu for core in physical_cores(node) for cpu in core}
     others = usable_node_cpus - reserved
@@ -596,7 +660,7 @@ def _apply_core(rank: int, local_rank: int, node: int, slot: int, slots: int) ->
             host_all = {
                 cpu
                 for p in glob.glob("/sys/devices/system/node/node[0-9]*")
-                for cpu in _cpulist(_read(f"{p}/cpulist"))
+                for cpu in _parse_cpulist(_read(f"{p}/cpulist"))
             }
             if host_all:
                 everything = host_all if allowed is None else (host_all & allowed)
@@ -677,7 +741,7 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
         slot = peers.index(mine[0]) if mine[0] in peers else local_rank % slots
         _apply_core(rank, local_rank, node, slot, slots)
     else:
-        skipped: set[int] = set()
+        skipped = skip_cpus() if mode == "slice" else set()
         try:
             if mode == "slice":
                 # Slot = this worker's device(s) among the node's peer TPU devices,
@@ -690,27 +754,18 @@ def apply(rank: int, local_rank: int, mode: str | None = None) -> None:
                 if not owned_slots:
                     owned_slots = [local_rank % slots]
                 slot = owned_slots[0]
-                skipped = skip_cpus()
-                if skipped:
-                    on_node = set().union(
-                        *(
-                            slice_plan(
-                                node,
-                                s,
-                                slots,
-                                envs.VLLM_TPU_CPU_PIN_RESERVE,
-                                skip=skipped,
-                            )
-                            for s in owned_slots
+                on_node = set().union(
+                    *(
+                        slice_plan(
+                            node,
+                            s,
+                            slots,
+                            envs.VLLM_TPU_CPU_PIN_RESERVE,
+                            skip=skipped,
                         )
+                        for s in owned_slots
                     )
-                else:
-                    on_node = set().union(
-                        *(
-                            plan(mode, node, s, slots, envs.VLLM_TPU_CPU_PIN_RESERVE)
-                            for s in owned_slots
-                        )
-                    )
+                )
             else:
                 on_node = node_cpus(node)
         except (OSError, ValueError) as err:
@@ -910,39 +965,37 @@ def patch_engine_core_cpu_pin() -> None:
     )
 
 
-def patch_api_server_cpu_pin() -> None:
-    """Pin each API-server process on its first chat or completion request."""
+def patch_api_server_cpu_pin() -> bool | None:
+    """Pin each API-server process at FastAPI lifespan startup."""
     target = engine_target()
     if target is None:
-        return
+        return None
     if not target <= os.sched_getaffinity(0):
         raise SlicePinError(
             f"api_server target {sorted(target)} is not inside the allowed CPUs"
         )
-    from vllm.entrypoints.openai.chat_completion.serving import OpenAIServingChat
-    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
+    from vllm_torchtpu.platforms.build_app_patch import wrap_build_app
 
-    for cls, name in (
-        (OpenAIServingChat, "create_chat_completion"),
-        (OpenAIServingCompletion, "create_completion"),
-    ):
-        orig = getattr(cls, name)
-        if getattr(orig, _API_PATCH_FLAG, False):
-            continue
+    def _with_pin(build_app: Any) -> Any:
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            app = build_app(*args, **kwargs)
+            inner = app.router.lifespan_context
 
-        def _make(orig_fn: Any = orig) -> Any:
-            async def wrapped(self: Any, *args: Any, **kwargs: Any) -> Any:
-                if "api_server" not in _ENGINE_DONE:
-                    pin_engine_process("api_server", target)
-                return await orig_fn(self, *args, **kwargs)
+            @contextlib.asynccontextmanager
+            async def lifespan_with_pin(app_: Any) -> Any:
+                pin_engine_process("api_server", target)
+                async with inner(app_) as state:
+                    yield state
 
-            setattr(wrapped, _API_PATCH_FLAG, True)
-            wrapped.__dict__["__wrapped__"] = orig_fn
-            return wrapped
+            app.router.lifespan_context = lifespan_with_pin
+            return app
 
-        setattr(cls, name, _make())
+        return wrapped
+
+    if not wrap_build_app(_API_PATCH_FLAG, _with_pin):
+        return False
     logger.info(
-        "VLLM_TPU_CPU_PIN_ENGINE: patched OpenAIServingChat.create_chat_completion "
-        "and OpenAIServingCompletion.create_completion (target %s)",
+        "VLLM_TPU_CPU_PIN_ENGINE: patched build_app lifespan (target %s)",
         sorted(target),
     )
+    return None

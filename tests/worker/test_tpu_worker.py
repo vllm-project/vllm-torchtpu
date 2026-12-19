@@ -1398,6 +1398,8 @@ def test_warmup_calls_the_megakernel_on_warmup_done_after_capture_model(
     [
         ("slice", {}, True, "0", None),
         ("slice", {}, True, "5", "off"),
+        ("slice", {}, False, "0", "slice"),
+        ("core", {}, False, "0", "core"),
         ("off", {"pin_cpu_to_tpu_numa": True}, False, "0", "numa"),
         ("off", {}, False, "5", "off"),
     ],
