@@ -64,6 +64,8 @@ _GLOBAL_RING_BYTES = 16 << 20
 # spare page per buffer.
 _DECODE_BUFFER_BYTES = 16 << 20
 _DECODE_SETS = 3
+# Buckets from which prefill blocks attend head by head (run_phase).
+_WIDE_TOKENS = 1024
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
 _PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
@@ -564,19 +566,22 @@ def _kernel(
 
         return rows, stack
 
-    def rel_bias(rels, pos0, k0, block_q, block_kv):
-        """Bias ``[rows, block_kv]`` of one KV head's query heads (``rels``:
-        their ``[block_q, R]`` relative states) over keys from ``k0``."""
-        _, stack = stacker(block_q)
+    def rel_bias_window(pos0, k0, block_q, block_kv):
+        """The lanes of the padded matrix a block's bias reads (``rel_bias``),
+        rolled so that row ``c`` reads column ``j - c`` (mod its width)."""
         width = g.bias_width(block_q, block_kv)
         # Row c, key j sit pos0 - k0 + c - j apart: column
         # y0 + (j - c + block_q - 1) of the padded matrix.
         y0 = g.anchor - (pos0 - k0) - (block_q - 1)
         base = pl.multiple_of(_div(y0, _LANES) * _LANES, _LANES)
-        # After this roll, row c reads column j - c (mod width).
         shift = (width - (y0 - base) - (block_q - 1)) % width
         window = proj_ref[:, pl.ds(base, width)].astype(jnp.float32)
-        window = pltpu.roll(window, shift, 1).astype(g.bias_dtype)
+        return pltpu.roll(window, shift, 1).astype(g.bias_dtype)
+
+    def rel_bias(rels, window, block_q, block_kv):
+        """Bias ``[rows, block_kv]`` of query heads (``rels``: their
+        ``[block_q, R]`` relative states) from their ``rel_bias_window``."""
+        _, stack = stacker(block_q)
         precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
 
         def times_window(lhs):
@@ -692,45 +697,68 @@ def _kernel(
                     wait_kv(kv_slot)
                     attend_keys(kv_slot, k0, block_kv, near)
 
+                # Wide buckets' prefill blocks attend head by head: every
+                # query head's scores first, then each head's softmax and PV,
+                # so the MXU computes the next heads' scores while the VPU and
+                # XLU work on one head's (one chain over all of a KV head's
+                # query heads leaves every unit idle most of the block).
+                # Decode-sized buckets keep one chain and their programs.
+                by_head = block_q > 1 and g.num_tokens >= _WIDE_TOKENS
+                chain_heads = 1 if by_head else group
+
                 def attend_keys(kv_slot, k0, width, near):
                     """Online-softmax update with the slot's first ``width``
                     keys, from ``k0``."""
-                    if near and g.mask_row:
-                        mask = None  # in the bias
-                    else:
+                    window = rel_bias_window(pos0, k0, block_q, width) if near else None
+                    if not (near and g.mask_row):  # else masked in the bias
                         key_pos = k0 + lax.broadcasted_iota(jnp.int32, (rows, width), 1)
-                        dist = row_pos[:, :width] - key_pos
-                        mask = (dist >= 0) if near else None
-                        if g.window is not None:
-                            in_window = dist < g.window
-                            mask = in_window if mask is None else mask & in_window
                     for kh in range(g.num_kv_heads):
                         k, v = load_kv(kv_slot, kh, width)
-                        s = lax.dot_general(
-                            qs[kh],
-                            k,
-                            (((1,), (1,)), ((), ())),
-                            preferred_element_type=jnp.float32,
-                        )
-                        s = s * g.sm_scale
-                        if near:
-                            s = s + rel_bias(rels[kh], pos0, k0, block_q, width)
-                        if mask is not None:
-                            s = jnp.where(mask, s, _NEG)
-                        m_prev = m_ref[kh, :rows]
-                        m_cur = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
-                        p = jnp.exp(s - m_cur[:, :1])
-                        alpha = jnp.exp(m_prev - m_cur)
-                        l_ref[kh, :rows] = alpha * l_ref[kh, :rows] + jnp.sum(
-                            p, axis=1, keepdims=True
-                        )
-                        m_ref[kh, :rows] = m_cur
-                        pv = jnp.dot(
-                            p.astype(g.compute_dtype),
-                            v,
-                            preferred_element_type=jnp.float32,
-                        )
-                        acc_ref[kh, :rows] = alpha[:, :1] * acc_ref[kh, :rows] + pv
+                        scores = []
+                        for h0 in range(0, group, chain_heads):
+                            rs = (
+                                slice(h0 * block_q, (h0 + 1) * block_q)
+                                if by_head
+                                else slice(0, rows)
+                            )
+                            s = lax.dot_general(
+                                qs[kh][rs],
+                                k,
+                                (((1,), (1,)), ((), ())),
+                                preferred_element_type=jnp.float32,
+                            )
+                            s = s * g.sm_scale
+                            if near:
+                                heads_rels = rels[kh][h0 : h0 + chain_heads]
+                                s = s + rel_bias(heads_rels, window, block_q, width)
+                            if not (near and g.mask_row):
+                                dist = row_pos[rs, :width] - key_pos[rs]
+                                mask = (dist >= 0) if near else None
+                                if g.window is not None:
+                                    in_window = dist < g.window
+                                    mask = (
+                                        in_window if mask is None else mask & in_window
+                                    )
+                                if mask is not None:
+                                    s = jnp.where(mask, s, _NEG)
+                            scores.append((rs, s))
+                        for rs, s in scores:
+                            m_prev = m_ref[kh, rs]
+                            m_cur = jnp.maximum(
+                                m_prev, jnp.max(s, axis=1, keepdims=True)
+                            )
+                            p = jnp.exp(s - m_cur[:, :1])
+                            alpha = jnp.exp(m_prev - m_cur)
+                            l_ref[kh, rs] = alpha * l_ref[kh, rs] + jnp.sum(
+                                p, axis=1, keepdims=True
+                            )
+                            m_ref[kh, rs] = m_cur
+                            pv = jnp.dot(
+                                p.astype(g.compute_dtype),
+                                v,
+                                preferred_element_type=jnp.float32,
+                            )
+                            acc_ref[kh, rs] = alpha[:, :1] * acc_ref[kh, rs] + pv
 
                 def far_step(b, carry):
                     kv_step(b, near=False)

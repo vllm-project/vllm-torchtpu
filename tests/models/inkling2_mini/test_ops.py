@@ -342,6 +342,20 @@ def test_pallas_attention_model_geometry(window: int | None) -> None:
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("window", [1024, None], ids=["sliding", "global"])
+def test_pallas_attention_wide_bucket(window: int | None) -> None:
+    """A 1024-token bucket, whose prefill blocks attend head by head, with
+    prefills of several q blocks beside decodes."""
+    reqs = [Req(1023, 1), Req(5073, 1), Req(1100, 600), Req(0, 300), Req(2000, 100)]
+    _run_attention(
+        _AttentionCase(
+            reqs, 3, 1, page_size=128, window=window, rel_extent=1024,
+            num_tokens=1024, kv_dtype=jnp.float8_e4m3fn,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
+
+
 def _pallas_reversed_proj(q, k, v, rel_states, rel_proj, *args, **kwargs):
     """The kernel fed ``rel_proj`` as the model stores it (columns reversed)."""
     return _PALLAS(
