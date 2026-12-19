@@ -165,18 +165,43 @@ def test_fp8_queries_tiles_bitwise(dcp, g, tiles, monkeypatch):
 def test_fp8_queries_tiles_full_groups_bitwise(dcp, g, tiles, monkeypatch):
     """`test_fp8_queries_tiles_bitwise` over a context of 36 pages per rank:
     the request's last lead tile (5 tiles of 128 rows) has no follower and a
-    full page group, which it scores with its own rows only. The table fits
-    whole runs, so the multi-tile kernel copies the runs its work items read
-    (more work items than ring slots: the step-1 wait too)."""
+    full page group, which it scores with its own rows only."""
     monkeypatch.setattr(t, "Q_LENS", [600, 1, 4])
     monkeypatch.setattr(t, "PAGES", 128)
-    assert msa_indexer.table_runs_fit(
-        jnp.zeros(t.MAX_SEQS * t.PAGES, jnp.int32),
-        t.PAGES,
-        msa_indexer.DEFAULT_PAGES_PER_STEP,
-    )
     monkeypatch.setattr(t, "CTX_LENS", [36 * t.PAGE * dcp - 600, 40, 300])
     rng, num_tokens, meta = t._setup(70 + g, dcp)
+    layer = t._layer(rng, num_tokens, dcp, g, "fp4")
+    monkeypatch.setenv(BQ, "128")
+    monkeypatch.setenv(msa_indexer.INDEXER_V2_ENV, "1")
+    monkeypatch.setenv(K20, "ds+fb")
+    monkeypatch.setenv(ENV, "unpair+chunk16+tiles1")
+    ref_caches, ref = t._full(layer, meta, dcp)
+    monkeypatch.setenv(ENV, f"unpair+chunk16+{tiles}")
+    caches, cands = t._full(layer, meta, dcp)
+    assert np.isfinite(np.asarray(ref)).any()
+    np.testing.assert_array_equal(np.asarray(cands), np.asarray(ref))
+    for r in range(dcp):
+        for a, b in zip(caches[r], ref_caches[r]):
+            np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+
+
+@pytest.mark.parametrize("tiles", ["tiles2", "tiles4"])
+def test_fp8_queries_tiles_table_runs_bitwise(tiles, monkeypatch):
+    """`test_fp8_queries_tiles_bitwise` with a block table of 64 pages per
+    request row (DCP 2): it fits whole table runs, so the multi-tile kernel
+    copies only the runs its work items read (more work items than ring
+    slots, so step 1 waits for runs too) where one tile per step
+    scalar-prefetches the whole table."""
+    dcp, g = 2, 1
+    monkeypatch.setattr(t, "Q_LENS", [600, 1, 4])
+    monkeypatch.setattr(t, "PAGES", 200)
+    monkeypatch.setattr(t, "CTX_LENS", [64 * t.PAGE * dcp - 600, 40, 300])
+    rng, num_tokens, meta = t._setup(80 + g, dcp)
+    table = meta[1]
+    pages_per_step = msa_indexer.DEFAULT_PAGES_PER_STEP
+    pages_per_seq = table.shape[0] // t.MAX_SEQS
+    assert msa_indexer.table_runs_fit(table, pages_per_seq, pages_per_step)
+    assert pages_per_seq // pages_per_step * 2 > msa_indexer._RING_SLOTS
     layer = t._layer(rng, num_tokens, dcp, g, "fp4")
     monkeypatch.setenv(BQ, "128")
     monkeypatch.setenv(msa_indexer.INDEXER_V2_ENV, "1")

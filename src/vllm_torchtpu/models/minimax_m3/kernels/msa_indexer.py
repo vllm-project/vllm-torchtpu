@@ -1004,12 +1004,12 @@ def _kernel_v3(
     `max_num_seqs` sizes the block-table rows.
 
     `row_scale_ref` (fp8 queries): `q_ref` already holds `_fp8_query_t`'s
-    split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``. `prologue` runs
-    in every step, at step 0 after it issues its first page copies and before
-    it waits for them. `lead_only` (with `row_scale_ref` and `dyn_slot`, a
-    traced bool): a full group's
-    (with `tail_loop`, any group's) scores are needed for the first
-    `lead_only_rows` query rows only.
+    split rows ``[2 D, Bq]`` and this ref their scales ``[1, Bq]``.
+    `prologue` runs in every step, at step 0 after it issues its first page
+    copies and before it waits for them. `lead_only` (with `row_scale_ref`
+    and `dyn_slot`, a traced bool): a full group's (with `tail_loop`, any
+    group's) scores are needed for the first `lead_only_rows` query rows
+    only.
 
     `scale_bcast_ref` (``[2, chunk, S, 128]`` bf16, fp8 queries on folded
     pages): each step's first chunk scales its scores by its pages' slot
