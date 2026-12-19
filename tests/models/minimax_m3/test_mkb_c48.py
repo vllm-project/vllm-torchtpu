@@ -6,7 +6,8 @@ the EP MoE block, the next layer's served-form qkv; the step tables computed in-
 shapes at T96 / T128 / T192 (8 ranks, eval_shape; the replicated o_proj weight form), the env gate passes the arm
 env and refuses it without ROUTE_LARGE / with RESTACK, forms / groups / large_q_bound / bucket coverage.
 
-Run alone with XLA_FLAGS=--xla_force_host_platform_device_count=8 (the env is applied at import)."""
+Run with XLA_FLAGS=--xla_force_host_platform_device_count=8 (the env is applied at import and per module run, and
+restored after both, so other test modules in the session do not see it)."""
 
 import os
 
@@ -33,9 +34,19 @@ def _served_env():
 
 
 SERVED, DESC_TEXT = _served_env()
-for _k, _v in {**SERVED, **ARM}.items():
-    if _k.startswith(("TPU_", "MKB_")):
-        os.environ[_k] = _v
+_APPLY = {k: v for k, v in {**SERVED, **ARM}.items() if k.startswith(("TPU_", "MKB_"))}
+_SAVED = {k: os.environ.get(k) for k in _APPLY}
+
+
+def _restore():
+    for k, v in _SAVED.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
+os.environ.update(_APPLY)  # for the imports below; restored after them (other modules in the session must not see it)
 
 jax = pytest.importorskip("jax")
 
@@ -45,6 +56,16 @@ from jax.sharding import PartitionSpec as P  # noqa: E402
 from vllm_torchtpu.kernels.experimental.mkb import c32b_mb_tab  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import mkb_backbone as mb  # noqa: E402
 from vllm_torchtpu.models.minimax_m3 import mkb_c48  # noqa: E402
+
+_restore()
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _served_arm_env():
+    os.environ.update(_APPLY)
+    yield
+    _restore()
+
 
 N, S, PPS, NB, H, NQ, E, LOC, F, IS = 8, 48, 2048, 600, 6144, 1536, 128, 16, 3072, 384
 F32, BF16, I32, U8 = jnp.float32, jnp.bfloat16, jnp.int32, jnp.uint8
