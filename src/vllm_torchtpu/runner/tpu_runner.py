@@ -6336,12 +6336,13 @@ class TPUModelRunner(GPUModelRunner):
         has_distributed_sampling = any(mode is not None for mode in dist_modes)
         assert not has_distributed_sampling or (
             grammar_output is None
-            and not needs_logprobs
+            and max_num_logprobs in (None, 0)
+            and logprob_plan.width == 0
             and not min_toks
             and not rep_pen
         ), (
-            "distributed_sampling chosen with grammar, logprobs, a request below "
-            "min_tokens, or repetition_penalty"
+            "distributed_sampling chosen with grammar, logprobs beyond the sampled "
+            "token, a request below min_tokens, or repetition_penalty"
         )
 
         # Per-chunk bucketed (padded) tensors plus their real (unpadded)
@@ -6589,17 +6590,25 @@ class TPUModelRunner(GPUModelRunner):
                 # due to recompilations outside torch.compiled code, so just make
                 # sure `sample_from_logits` does not modify the logits in-place.
                 if needs_logprobs:
+                    # A distributed chunk's `logprob_logits` are its hidden
+                    # states.
+                    chunk_logprobs = (
+                        self.gather_distributed_sampled_logprobs(
+                            logprob_logits, selected_token_ids
+                        )
+                        if dist_mode is not None
+                        else token_id_logprobs.gather_chunk_logprobs(
+                            self,
+                            logprob_logits,
+                            selected_token_ids,
+                            cur_start_idx=cur_start_idx,
+                            num_reqs=num_reqs,
+                            plan=logprob_plan,
+                        )
+                    )
                     logprobs_chunks.append(
                         LogprobsChunk(
-                            tensors=token_id_logprobs.gather_chunk_logprobs(
-                                self,
-                                logprob_logits,
-                                selected_token_ids,
-                                cur_start_idx=cur_start_idx,
-                                num_reqs=num_reqs,
-                                plan=logprob_plan,
-                            ),
-                            row_starts=np.arange(num_reqs),
+                            tensors=chunk_logprobs, row_starts=np.arange(num_reqs)
                         )
                     )
 
@@ -8202,7 +8211,10 @@ class TPUModelRunner(GPUModelRunner):
         pure_temp_width = distributed_sampling_ops.rng_width(
             mode.PURE_TEMP, tp_size, shard_vocab
         )
-        # Iterate unrotated: distributed sampling graphs contain TP all-gathers,
+        search_width = distributed_sampling_ops.rng_width(
+            mode.SEARCH_TOPK_TOPP, tp_size, shard_vocab
+        )
+        # Iterate unrotated: distributed sampling graphs contain TP collectives,
         # so every TP rank must warm buckets in identical order.
         with self._precompile_timed("distributed_sampling"):
             for num_reqs in self.num_reqs_paddings:
@@ -8247,10 +8259,25 @@ class TPUModelRunner(GPUModelRunner):
                     dummy_hidden, dummy_temperatures, pure_temp_u
                 )
                 synchronize_tensors(out_pure)
-                out_mix = self.select_mixed_distributed_tokens(
-                    dummy_top_k, out_topk, out_pure
+                search_u = torch.rand(
+                    (num_reqs, search_width),
+                    dtype=torch.float32,
+                    device=self.device,
                 )
-                synchronize_tensors(out_mix)
+                # top_k=None and top_k=tensor compile to separate graphs.
+                for search_top_k in (None, dummy_top_k):
+                    out_search = self.sample_distributed_cutoff_search(
+                        dummy_hidden,
+                        dummy_temperatures,
+                        search_top_k,
+                        dummy_top_p,
+                        search_u,
+                    )
+                    synchronize_tensors(out_search)
+                out_logprobs = self.gather_distributed_sampled_logprobs(
+                    dummy_hidden, out_topk
+                )
+                synchronize_tensors(out_logprobs.logprobs)
                 logger.info("  -- num_seqs: %d", num_reqs)
 
     def _precompile_structured_decoding(self) -> None:
@@ -8414,6 +8441,8 @@ class TPUModelRunner(GPUModelRunner):
                     self.device
                 )
                 out = self.gather_logprobs(dummy_logits, dummy_tokens)
+                synchronize_tensors(out.logprobs)
+                out = self.gather_sampled_token_logprobs(dummy_logits, dummy_tokens)
                 synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
@@ -8616,9 +8645,9 @@ class TPUModelRunner(GPUModelRunner):
 
         A verify step with logprobs runs `spec_logprob_row_tokens` at every
         (padded_logits_length, padded_num_reqs) bucket the rejection sampler
-        sees, then `gather_logprobs` (and the `logprob_token_ids` variants) over
-        padded_logits_length rows, which `_precompile_gather_logprobs`
-        (num_reqs buckets) does not cover.
+        sees, then `gather_logprobs`, `gather_sampled_token_logprobs` or a
+        `logprob_token_ids` variant over padded_logits_length rows, which
+        `_precompile_gather_logprobs` (num_reqs buckets) does not cover.
         """
         assert self.speculative_config is not None
         k = self.speculative_config.num_speculative_tokens
@@ -8651,6 +8680,8 @@ class TPUModelRunner(GPUModelRunner):
                 synchronize_tensors(row_tokens)
                 dummy_logits = self._dummy_logits(num_tokens)
                 out = self.gather_logprobs(dummy_logits, row_tokens)
+                synchronize_tensors(out.logprobs)
+                out = self.gather_sampled_token_logprobs(dummy_logits, row_tokens)
                 synchronize_tensors(out.logprobs)
                 token_id_logprobs.precompile_for_rows(
                     self,
@@ -10935,13 +10966,44 @@ class TPUModelRunner(GPUModelRunner):
         )
 
     @tpu_compile
-    def select_mixed_distributed_tokens(
+    def sample_distributed_cutoff_search(
         self,
-        top_k: torch.Tensor,
-        topk_tokens: torch.Tensor,
-        pure_temp_tokens: torch.Tensor,
+        hidden_states: torch.Tensor,
+        temperatures: torch.Tensor,
+        top_k: torch.Tensor | None,
+        top_p: torch.Tensor,
+        u: torch.Tensor,
     ) -> torch.Tensor:
-        return torch.where(top_k > 0, topk_tokens, pure_temp_tokens)
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        return distributed_sampling_ops.sample_by_cutoff_search(
+            self._distributed_sampling_owner,
+            hidden_states,
+            temperatures,
+            top_k,
+            top_p,
+            u,
+        )
+
+    @tpu_compile
+    def gather_distributed_sampled_logprobs(
+        self, hidden_states: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        """Width-1 logprobs (the sampled token alone) from the LM head shards."""
+        if self._distributed_sampling_owner is None:
+            raise RuntimeError(
+                "distributed sampling path requires a resolved head owner"
+            )
+        logprobs, ranks = distributed_sampling_ops.sampled_token_logprobs(
+            self._distributed_sampling_owner, hidden_states, sampled_tokens
+        )
+        return LogprobsTensors(
+            logprob_token_ids=sampled_tokens.to(torch.int32),
+            logprobs=logprobs,
+            selected_token_ranks=ranks,
+        )
 
     def _sample_distributed(
         self,
@@ -10987,17 +11049,13 @@ class TPUModelRunner(GPUModelRunner):
             return self.sample_distributed_pure_temp(
                 sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
             )
-        topk_tokens = self.sample_distributed_topk_topp(
+        return self.sample_distributed_cutoff_search(
             sample_hidden_states,
             temperatures,
-            top_k,
+            top_k if mode is modes.SEARCH_TOPK_TOPP else None,
             top_p,
-            _draw_u(modes.TOPK_TOPP),
+            _draw_u(mode),
         )
-        pure_tokens = self.sample_distributed_pure_temp(
-            sample_hidden_states, temperatures, _draw_u(modes.PURE_TEMP)
-        )
-        return self.select_mixed_distributed_tokens(top_k, topk_tokens, pure_tokens)
 
     def _greedy_top_tokens_this_step(self) -> bool:
         # A request below min_tokens or with repetition_penalty needs the full
@@ -11112,8 +11170,8 @@ class TPUModelRunner(GPUModelRunner):
                 scaled_logits, top_k, top_p, topk_candidates
             )
         else:
-            # No request sets top-k/top-p: skip the two 32-step vocabulary
-            # bisections (separate graph, warmed in the precompile).
+            # No request sets top-k/top-p: skip the two vocabulary searches
+            # (separate graph, warmed in the precompile).
             masked_logits = scaled_logits
         noisy_logits = masked_logits + gumbel_noise_from_uniform(u)
         final_logits = torch.where(is_greedy, logits, noisy_logits)
@@ -11145,6 +11203,17 @@ class TPUModelRunner(GPUModelRunner):
             sampled_tokens,
             max_logprobs=self.model_config.max_logprobs,
             include_topk=True,
+        )
+
+    @helper_compile("gather_sampled_token_logprobs")
+    def gather_sampled_token_logprobs(
+        self, logits: torch.Tensor, sampled_tokens: torch.Tensor
+    ) -> LogprobsTensors:
+        """Logprob and rank of the sampled token alone (width 1), for a step
+        whose requests ask for no top logprobs (`logprobs=0`). It skips the
+        full-vocabulary top-k that `gather_logprobs` runs."""
+        return token_id_logprobs.gather_logprobs(
+            logits, sampled_tokens, include_topk=False
         )
 
     @helper_compile("gather_logprobs_for_token_ids")

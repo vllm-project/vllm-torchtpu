@@ -91,7 +91,7 @@ def temperature_tokens(
     """Samples one token id i64[R, 1] per row of logits[R, V] at its temperature.
 
     For batches where no row sets top-k or top-p: the vLLM TPU runner's sampler
-    without the top-k / top-p bisections. A row with `temperature <= 1e-5` takes
+    without the top-k / top-p searches. A row with `temperature <= 1e-5` takes
     the argmax.
     """
     no_filter = torch.zeros_like(temperature)
@@ -114,7 +114,7 @@ def stochastic_tokens(
 
     The vLLM TPU runner's sampler (see `random_sample`): the logits
     are divided by the temperature, masked to the top-k (`top_k <= 0` keeps all)
-    and top-p (`top_p >= 1` keeps all) set by bisection, and sampled with the
+    and top-p (`top_p >= 1` keeps all) set by a threshold search, and sampled with the
     Gumbel-max trick, whose noise comes from `uniform` (`uniform_per_logit`). A
     row with `temperature <= 1e-5` takes the argmax. `min_p` is not applied, as
     in vLLM on TPU (the runtime rejects requests that set it); the input keeps
