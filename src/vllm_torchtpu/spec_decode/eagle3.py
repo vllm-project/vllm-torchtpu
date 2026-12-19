@@ -2568,6 +2568,7 @@ class Eagle3Proposer:
         `forward_model` captured as the chunk's aux hidden state.
         """
         if not getattr(self.draft_model, "uses_target_aux_hidden_states", False):
+            assert chunk.hidden_states is not None
             return chunk.hidden_states
         aux = chunk.aux_hidden_states
         if not isinstance(aux, torch.Tensor):
