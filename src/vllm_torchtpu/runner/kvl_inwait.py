@@ -34,10 +34,12 @@ the pool in the step the scheduler names it in. ``VLLM_TPU_KVL_INWAIT=1``
   the same free map in either order.
 """
 
+import functools
 import os
 import threading
 import time
 from collections import deque
+from typing import Any
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -54,21 +56,20 @@ WINDOWS = ("copy", "mq", "adm")
 
 
 def event_pending(event) -> bool:
-    """Whether a torch.tpu.Event has not completed; False when unknown."""
-    try:
-        return not event.query()
-    except Exception:
+    """Whether a torch.tpu.Event has not completed; False when None."""
+    if event is None:
         return False
+    return not event.query()
 
 
 class _State:
     def __init__(self) -> None:
-        self.worker = None
+        self.worker: Any = None
         self.rank = -1
         self.tp_rank = -1
-        self.queue: deque = deque()
+        self.queue: deque[Any] = deque()
         # req_id -> (the _pending_repacks entry planned, PlannedRepack)
-        self.plans: dict = {}
+        self.plans: dict[Any, tuple[Any, Any]] = {}
         self.steps = 0
         self.landed = 0
         self.planned = dict.fromkeys(WINDOWS, 0)
@@ -271,19 +272,21 @@ def admission_wait_hook():
 def install_mq_hook() -> None:
     """``SpinCondition.wait`` (a message-queue read with no message ready): one
     unit per call, in this worker process."""
+    if not ENABLED:
+        return
     from vllm.distributed.device_communicators.shm_broadcast import SpinCondition
 
     orig = SpinCondition.wait
     if getattr(orig, _PATCH_FLAG, False):
         return
 
+    @functools.wraps(orig)
     def wait(self, timeout_ms=None):
         if ACTIVE and _S.queue:
             run_units(None, "mq", limit=1)
         return orig(self, timeout_ms)
 
     setattr(wait, _PATCH_FLAG, True)
-    wait.__wrapped__ = orig
     SpinCondition.wait = wait
 
 

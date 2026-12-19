@@ -35,8 +35,17 @@ from vllm_torchtpu.runner import (
     step_buckets,
 )
 from vllm_torchtpu.runner.stage_timing import RunnerStageTiming
-from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.runner.tpu_runner_async_output import INVALID_TOKEN_ID
+from vllm_torchtpu.runner.tpu_runner import (
+    TPUModelRunner,
+    _pad_and_stage_substitution_indices,
+    _substitute_placeholder_token,
+)
+from vllm_torchtpu.runner.tpu_runner_async_output import (
+    INVALID_TOKEN_ID,
+    extract_draft_token_ids,
+    subtract_num_rejected_tokens,
+    subtract_substitute_extract,
+)
 from vllm_torchtpu.runner.vllm_v1.sample.logits_processor import LogitsProcessors
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_input_batch import (
     CachedRequestState,
@@ -67,9 +76,16 @@ class TestGcWorker:
             # Policy mode freezes, raises gen-2 threshold, untracks token lists,
             # and runs scheduled gen-2 GC every N steps.
             monkeypatch.setenv("VLLM_TPU_GC_WORKER", "3")
-            line2 = gc_worker.start(SimpleNamespace(rank=0, local_rank=0))
+            monkeypatch.setenv("VLLM_TPU_GC_GEN2_THRESHOLD", "2500")
+            line2 = gc_worker.start(
+                SimpleNamespace(
+                    rank=0,
+                    local_rank=0,
+                    scheduler_config=SimpleNamespace(async_scheduling=True),
+                )
+            )
             assert line2 is not None and "policy=1" in line2
-            assert gc.get_threshold()[2] == gc_worker.DEFAULT_GEN2_THRESHOLD
+            assert gc.get_threshold()[2] == 2500
 
             p_list = [10, 20, 30]
             o_list = [40, 50]
@@ -90,6 +106,24 @@ class TestGcWorker:
             assert gc_worker._W.scheduled == 0
             gc_worker.step_wait()
             assert gc_worker._W.scheduled == 1
+        finally:
+            gc_worker._reset_for_tests()
+            gc.set_threshold(*saved_thresh)
+
+    def test_sync_scheduling_leaves_gc_policy_off(self, monkeypatch):
+        saved_thresh = gc.get_threshold()
+        gc_worker._reset_for_tests()
+        try:
+            monkeypatch.setenv("VLLM_TPU_GC_WORKER", "4")
+            line = gc_worker.start(
+                SimpleNamespace(
+                    rank=0,
+                    local_rank=0,
+                    scheduler_config=SimpleNamespace(async_scheduling=False),
+                )
+            )
+            assert line is not None and "policy=0" in line
+            assert gc.get_threshold() == saved_thresh
         finally:
             gc_worker._reset_for_tests()
             gc.set_threshold(*saved_thresh)
@@ -232,9 +266,10 @@ class TestL6SeedSpec:
         wait_calls = []
 
         class _FakePrev:
-            def __init__(self, sampled):
-                self.copy_state = SimpleNamespace(completed=True)
-                self.num_chunks = 1
+            def __init__(self, sampled, chunks=1):
+                self.copy_state = SimpleNamespace(
+                    completed=True, chunks_cpu=[sampled] * chunks
+                )
                 self._sampled = sampled
 
             def wait_for_copy(self):
@@ -253,33 +288,131 @@ class TestL6SeedSpec:
         runner = SimpleNamespace(
             mamba_slot_read_offsets=torch.zeros(4, dtype=torch.int32),
             _mamba_ckpt_window=4,
-            _mamba_state_pos={"r_cross": 0, "r_stay": 0},
-            requests={"r_cross": object(), "r_stay": object()},
+            _mamba_state_pos={"r_cross": 0, "r_stay": 0, "r_drop": 0},
+            requests={"r_cross": object(), "r_stay": object(), "r_drop": object()},
         )
+
+        # Multi-chunk previous copy declines speculative path.
+        multi_chunk = _FakePrev(sampled, chunks=2)
+        assert l6_seedspec.edge(runner, "r_cross", multi_chunk, 0, 3, 17, 16) is False
 
         # Canonical edge: stride=16, drafts=3, end_position=17 -> low=0, high=1.
         assert l6_seedspec.edge(runner, "r_cross", prev, 0, 3, 17, 16) is True
         assert l6_seedspec.edge(runner, "r_stay", prev, 1, 3, 17, 16) is True
+        assert l6_seedspec.edge(runner, "r_drop", prev, 0, 3, 17, 16) is True
         assert wait_calls == []
-        assert l6_seedspec.STATS["spec"] == 2
+        assert l6_seedspec.STATS["spec"] == 3
 
-        # Collector sets optimistic column 1 on both.
+        # Collector sets optimistic column 1; r_drop finishes before resolve.
         runner._mamba_state_pos["r_cross"] = 1
         runner._mamba_state_pos["r_stay"] = 1
+        runner._mamba_state_pos["r_drop"] = 1
+        del runner.requests["r_drop"]
 
-        # Next step arrives with a new `previous`: resolve updates true columns.
+        # settle with same previous triggers rsync path for r_stay.
+        l6_seedspec.settle(runner, "r_stay", prev)
+        assert runner._mamba_state_pos["r_stay"] == 0
+        assert l6_seedspec.STATS["rsync"] == 1
+        assert l6_seedspec.STATS["stay"] == 1
+
+        # Next step has a new `previous`: resolve updates r_cross, drops r_drop.
         next_prev = _FakePrev(sampled)
         l6_seedspec.resolve(runner, next_prev)
         assert runner._mamba_state_pos["r_cross"] == 1
-        assert runner._mamba_state_pos["r_stay"] == 0
         assert l6_seedspec.STATS["cross"] == 1
-        assert l6_seedspec.STATS["stay"] == 1
+        assert l6_seedspec.STATS["drop"] == 1
         assert len(wait_calls) == 2
 
         # Non-canonical cases decline cleanly (e.g. copy_state=None).
-        no_copy = SimpleNamespace(copy_state=None, num_chunks=1)
+        no_copy = SimpleNamespace(copy_state=None)
         assert l6_seedspec.edge(runner, "r_stay", no_copy, 1, 3, 17, 16) is False
         l6_seedspec._reset_for_tests()
+
+
+class TestPostfwdFused:
+    def test_subtract_substitute_extract_matches_separate_ops(self):
+        num_tokens = 12
+        seq_lens = torch.tensor([10, 20, 30, 0], dtype=torch.int32)
+        positions = torch.arange(num_tokens, dtype=torch.int32) + 5
+        num_rejected = torch.tensor([2, 0, 1], dtype=torch.int32)
+        seq_idx = torch.tensor([0, 1, 2, -1], dtype=torch.int32)
+        pos_idx = torch.tensor(
+            [0, 0, 0, 1, 1, 1, 2, 2, 2, -1, -1, -1], dtype=torch.int32
+        )
+        input_ids = torch.arange(100, 100 + num_tokens, dtype=torch.int32)
+        next_tokens = torch.tensor([501, 502, 503, 504, 505, 506], dtype=torch.int32)
+        logits_indices = torch.tensor([0, 1, 2, 3, 4, 5, 6, 7, 8], dtype=torch.int32)
+        target_logits_indices = torch.tensor([0, 1, 3, 4, 6, 7], dtype=torch.int32)
+
+        dummy_runner = SimpleNamespace(
+            device=torch.device("cpu"),
+            _unfenced_h2d_sources=[],
+        )
+        cur_dev, pre_dev = _pad_and_stage_substitution_indices(
+            dummy_runner,
+            num_tokens,
+            np.array([0, 3, 6], dtype=np.int32),
+            np.array([1, 3, 5], dtype=np.int32),
+        )
+
+        ref_seq, ref_pos = subtract_num_rejected_tokens(
+            seq_lens.clone(), positions.clone(), num_rejected, seq_idx, pos_idx
+        )
+        ref_in = _substitute_placeholder_token(
+            input_ids.clone(), cur_dev, pre_dev, next_tokens
+        )
+        ref_draft = extract_draft_token_ids(
+            ref_in, logits_indices, target_logits_indices
+        )
+
+        fused_seq, fused_pos, fused_in, fused_draft = subtract_substitute_extract(
+            seq_lens.clone(),
+            positions.clone(),
+            num_rejected,
+            seq_idx,
+            pos_idx,
+            input_ids.clone(),
+            cur_dev,
+            pre_dev,
+            next_tokens,
+            logits_indices,
+            target_logits_indices,
+        )
+        assert torch.equal(fused_seq, ref_seq)
+        assert torch.equal(fused_pos, ref_pos)
+        assert torch.equal(fused_in, ref_in)
+        assert torch.equal(fused_draft, ref_draft)
+
+    def test_postfwd_fused_prepare_falls_back_when_unwarmed_after_warmup(self):
+        runner = object.__new__(TPUModelRunner)
+        runner.device = torch.device("cpu")
+        runner._unfenced_h2d_sources = []
+        runner.warmup_done = True
+        runner.input_ids = torch.arange(8, dtype=torch.int32)
+        runner.position_ids = torch.arange(8, dtype=torch.int32) + 4
+        runner._pre_async_results = SimpleNamespace(
+            next_tokens_tpu=torch.tensor([50, 60], dtype=torch.int32)
+        )
+        runner._prepare_async_token_substitution_indices = lambda *a: (
+            np.array([0, 2], dtype=np.int32),
+            np.array([0, 1], dtype=np.int32),
+        )
+        spec_meta = SimpleNamespace(
+            final_logits_indices=torch.arange(4, dtype=torch.int32),
+            target_logits_indices=torch.tensor([0, 2], dtype=torch.int32),
+        )
+        seq_lens = torch.tensor([10, 20], dtype=torch.int32)
+        pending = (
+            torch.tensor([1, 2], dtype=torch.int32),
+            torch.tensor([0, 1], dtype=torch.int32),
+            torch.tensor([0, 0, 1, 1, -1, -1, -1, -1], dtype=torch.int32),
+        )
+        out_seq = runner._postfwd_fused_prepare(
+            seq_lens, pending, 0, 2, np.array([2, 2], dtype=np.int32), spec_meta
+        )
+        assert out_seq.tolist() == [9, 18]
+        assert "_postfwd_fused_out" not in runner.__dict__
+        assert runner._postfwd_stats == [0, 1]
 
 
 class TestNewreqRefreshSkip:
