@@ -4343,3 +4343,41 @@ def test_initialize_kv_cache_defers_connector_registration(unified):
     runner._update_num_xla_graphs.assert_called_once_with(
         "register_kv_connector_caches"
     )
+
+
+def test_estimate_kv_connector_hbm_reserve_checks_connector_and_children():
+    direct = MagicMock()
+    direct.kv_transfer_config = SimpleNamespace(
+        kv_connector=_FakeReserveSpec.__name__,
+        kv_connector_module_path=_FakeReserveSpec.__module__,
+        kv_connector_extra_config={},
+    )
+    assert utils.estimate_kv_connector_hbm_reserve(direct) == (
+        _FakeReserveSpec.RESERVE_BYTES
+    )
+
+    multi = MagicMock()
+    multi.kv_transfer_config = SimpleNamespace(
+        kv_connector="TPUMultiConnector",
+        kv_connector_module_path="vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+        kv_connector_extra_config={
+            "connectors": [
+                {
+                    "kv_connector": _FakeReserveSpec.__name__,
+                    "kv_connector_module_path": _FakeReserveSpec.__module__,
+                    "kv_connector_extra_config": {},
+                },
+                {
+                    "kv_connector": "NoReserve",
+                    "kv_connector_module_path": _FakeReserveSpec.__module__,
+                    "kv_connector_extra_config": {
+                        "spec_name": _FakeReserveSpec.__name__,
+                        "spec_module_path": _FakeReserveSpec.__module__,
+                    },
+                },
+            ]
+        },
+    )
+    assert utils.estimate_kv_connector_hbm_reserve(multi) == (
+        2 * _FakeReserveSpec.RESERVE_BYTES
+    )
