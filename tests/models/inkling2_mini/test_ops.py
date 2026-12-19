@@ -392,6 +392,24 @@ def test_pallas_attention_decode_groups(window: int | None, decode_group) -> Non
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("decode_group", [None, 2])
+def test_pallas_attention_large_decode_groups(decode_group) -> None:
+    """Twenty-one window decodes in a 32-token bucket: groups of twice the
+    decode group first, then decode groups, the last padded with repeats of
+    its last request; short contexts' blocks reach rows no request wrote (NaN
+    here)."""
+    contexts = [0, 127, 1023, 1151, 3000] + [5000 + 61 * i for i in range(16)]
+    _run_attention(
+        _AttentionCase(
+            [Req(c, 1) for c in contexts], 3, 1, page_size=128, window=1024,
+            rel_extent=1024, num_tokens=32, max_num_seqs=32,
+            kv_dtype=jnp.float8_e4m3fn, unwritten=float("nan"),
+        ),
+        attend=_PALLAS,
+        decode_group=decode_group,
+    )  # fmt: skip
+
+
 @pytest.mark.parametrize("decode_group,decode_sets", [(None, 3), (2, 2), (3, 4)])
 def test_pallas_attention_decodes_skip_unwritten_rows(
     decode_group, decode_sets
