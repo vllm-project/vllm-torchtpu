@@ -83,7 +83,7 @@ def test_layout_validate_rejects_unvalidated_geometry():
         replace(_layout(3), hd=128),
         replace(_layout(3), page_size=64),
         replace(_layout(3), kvh=2),
-        replace(_layout(3), rec_pages_per_slot=2),
+        replace(_layout(3), conv_pages_per_slot=2),
         replace(_layout(3), conv_taps=4),
         replace(_layout(3), num_pools=0),
     ):
