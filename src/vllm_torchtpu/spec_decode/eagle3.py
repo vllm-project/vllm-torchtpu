@@ -1382,9 +1382,9 @@ class Eagle3Proposer:
 
     def _vfy_seed_take(self, nt: torch.Tensor, fn: Any, args: tuple[Any, ...]) -> Any:
         """Return stashed VFY-ONE seed outputs if tokens/args/versions match."""
-        from vllm_torchtpu.runner import (  # pyrefly: ignore[missing-module-attribute]
-            vfy_one,
-        )
+        import importlib
+
+        vfy_one = importlib.import_module("vllm_torchtpu.runner.vfy_one")
 
         runner = self.runner
         stash = runner.__dict__.get("_vfy_seed")
