@@ -340,6 +340,7 @@ class GmmConfigs:
     acc_dtype: jnp.dtype
     zero_init: bool
     fuse_act: str | None
+    weight_lookahead: bool = False  # see generate_block_specs
 
     @property
     def num_quant_blocks_per_tile_k(self) -> int:
@@ -419,10 +420,18 @@ def generate_block_specs(
         index_map.lhs_index_map,
     )
 
+    weight_pipeline_mode = pl.Buffered(buffer_count=3)
+    if cfgs.weight_lookahead:
+        # Two weight buffers with lookahead: while a grid step computes on one,
+        # the other loads the next weight block that differs from it. With K in
+        # one tile, that is the next group's weights, however many grid steps
+        # the current group spans; with K split, the block changes every step,
+        # so this is plain double buffering.
+        weight_pipeline_mode = pl.Buffered(buffer_count=2, use_lookahead=True)
     rhs_weight_spec = pl.BlockSpec(
         (None, cfgs.tiles.tile_k, cfgs.tiles.tile_n),
         index_map.rhs_weight_index_map,
-        pipeline_mode=pl.Buffered(buffer_count=3),
+        pipeline_mode=weight_pipeline_mode,
     )
     rhs_scale_block_spec = rhs_bias_block_spec = rhs_global_scale_spec = None
     if cfgs.rhs_cfgs.has_bias:
@@ -1089,7 +1098,9 @@ def calculate_tiling(
             )
             lhs_vmem += tm * tk * (lhs_quant_bits // 8)
 
-        # 2. RHS tile (triple-buffered, includes scale and bias if present)
+        # 2. RHS tile (triple-buffered, includes scale and bias if present).
+        # With weight_lookahead the kernel keeps two weight buffers; the budget
+        # still counts three, so both modes pick the same tiles.
         # If fuse_act is enabled, we have both gate and up weights,
         # so RHS memory is doubled.
         rhs_weight_vmem = tk * tn * rhs_bits // 8
@@ -1302,6 +1313,7 @@ def make_gmm_configs(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    weight_lookahead: bool = False,
 ):
     """Fills the GMM config for the GMM kernel."""
 
@@ -1395,6 +1407,7 @@ def make_gmm_configs(
         acc_dtype=jnp.dtype(acc_dtype),
         zero_init=zero_initialize,
         fuse_act=fuse_act,
+        weight_lookahead=weight_lookahead,
     )
 
 
@@ -1424,6 +1437,7 @@ DEFAULT_VMEM_LIMIT_FRACTION = 0.9
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "weight_lookahead",
     ]
 )
 def gmm_v2(
@@ -1444,6 +1458,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    weight_lookahead: bool = False,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1475,6 +1490,9 @@ def gmm_v2(
         rhs_global_scale: Optional FP32 [size_group, 1, out_size]
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
+        weight_lookahead: Keep two weight buffers instead of three, the free
+            one loading the next weight block that differs from the current
+            one (with K in one tile, the next group's weights). Same results.
 
     Returns:
         Output of shape [size_m, size_n].
@@ -1518,6 +1536,7 @@ def gmm_v2(
         fuse_act=fuse_act,
         rhs_quant_dtype=rhs_quant_dtype,
         rhs_global_scale=rhs_global_scale,
+        weight_lookahead=weight_lookahead,
     )
     dims = cfgs.dims
     tiles = cfgs.tiles
