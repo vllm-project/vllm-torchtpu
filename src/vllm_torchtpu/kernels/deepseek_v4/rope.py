@@ -248,14 +248,9 @@ def _rope_body(
 
 
 def _kernel(
-    # scalar prefetch
-    positions_ref: jax.Ref,
-    # HBM inputs
-    x_hbm_ref: jax.Ref,
-    cos_sin_cache_hbm_ref: jax.Ref,
-    # HBM outputs: (out,) aliased onto x_hbm_ref, or (q, scales) when quantizing,
-    # after the row weights' HBM input when weighted
-    *out_hbm_refs: jax.Ref,
+    # scalar prefetch (positions), then the HBM inputs x and either the
+    # cos_sin_cache table (gathered per token) or the step's cos/sin rows
+    *refs: jax.Ref,
     num_tiles: int,
     tile_n: int,
     x_block_shape: tuple[int, ...],
@@ -269,7 +264,14 @@ def _kernel(
     quant_dtype: jnp.dtype | None,
     power_of_two: bool = False,
     weight_dtype: jnp.dtype | None = None,
+    given_rows: bool = False,
 ) -> None:
+    if given_rows:
+        positions_ref = None
+        x_hbm_ref, cos_sin_hbm_ref, *out_hbm_refs = refs
+    else:
+        positions_ref, x_hbm_ref, cos_sin_hbm_ref, *out_hbm_refs = refs
+
     def x_index_map(i):
         if len(x_block_shape) == 3:
             return (i, 0, lane_block)
@@ -284,9 +286,16 @@ def _kernel(
         memory_space=pltpu.VMEM,
         index_map=lambda i: (i, 0),
     )
-    cos_sin_alloc = CosSinRef.create(
-        spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
-    )
+    if given_rows:
+        cos_sin_alloc = pltpu.BufferedRef.input(
+            cos_sin_spec, cos_sin_dtype, buffer_count=2
+        )
+        cos_sin_args = cos_sin_hbm_ref
+    else:
+        cos_sin_alloc = CosSinRef.create(
+            spec=cos_sin_spec, dtype=cos_sin_dtype, buffer_count=2, tile_n=tile_n
+        )
+        cos_sin_args = (cos_sin_hbm_ref, positions_ref)
 
     if quant_dtype is None:
         # ``out`` is aliased onto ``x`` in HBM (same pattern as qnorm_rope), but
@@ -355,7 +364,7 @@ def _kernel(
     def _run(allocations):
         pipeline(
             *x_ref_args,
-            (cos_sin_cache_hbm_ref, positions_ref),
+            cos_sin_args,
             *weight_args,
             *out_ref_args,
             allocations=allocations,
@@ -459,7 +468,7 @@ def _qnorm_rope_kernel(
 
 def _rope_call(
     x: jax.Array,
-    positions: jax.Array,
+    positions: jax.Array | None,
     cos_sin_cache: jax.Array,
     *,
     inverse: bool,
@@ -468,10 +477,18 @@ def _rope_call(
     row_weights: jax.Array | None = None,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """Builds the ``pallas_call``; see the public wrappers for the contract."""
+    """Builds the ``pallas_call``; see the public wrappers for the contract.
+
+    ``positions=None`` means ``cos_sin_cache`` already holds each token's
+    ``[cos | sin]`` row (``[num_tokens, rotary_dim]``), read as a plain block
+    instead of one row DMA per token."""
     if x.ndim not in (2, 3):
         raise ValueError(f"x must be rank 2 or 3, got {x.shape}")
-    assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
+    given_rows = positions is None
+    if given_rows:
+        assert cos_sin_cache.shape[0] == x.shape[0]
+    else:
+        assert positions.ndim == 1 and positions.shape[0] == x.shape[0]
     assert cos_sin_cache.ndim == 2
 
     num_tokens = x.shape[0]
@@ -515,6 +532,7 @@ def _rope_call(
         quant_dtype=quant_dtype,
         power_of_two=power_of_two,
         weight_dtype=None if row_weights is None else row_weights.dtype,
+        given_rows=given_rows,
     )
 
     weights = ()
@@ -525,7 +543,8 @@ def _rope_call(
     if quant_dtype is None:
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
         out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
-        input_output_aliases = {1: 0}  # x (after the scalar prefetch) -> out
+        # x (after the scalar prefetch, if any) -> out
+        input_output_aliases = {0 if given_rows else 1: 0}
     else:
         out_shape = (
             jax.ShapeDtypeStruct(x.shape, quant_dtype),
@@ -538,14 +557,15 @@ def _rope_call(
         input_output_aliases = {}
 
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=1,
+        num_scalar_prefetch=0 if given_rows else 1,
         in_specs=(
             pl.BlockSpec(memory_space=pltpu.HBM),  # x
-            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache
+            pl.BlockSpec(memory_space=pltpu.HBM),  # cos_sin_cache or its rows
         )
         + (pl.BlockSpec(memory_space=pltpu.HBM),) * len(weights),  # row_weights
         out_specs=out_specs,
     )
+    scalars = () if given_rows else (positions,)
 
     return pl.pallas_call(
         kernel,
@@ -555,7 +575,7 @@ def _rope_call(
         compiler_params=_compiler_params(num_tokens, x_block_shape, x.dtype),
         cost_estimate=_cost_estimate(num_tokens),
         name=name,
-    )(positions, x, cos_sin_cache, *weights)
+    )(*scalars, x, cos_sin_cache, *weights)
 
 
 @functools.partial(
@@ -594,6 +614,23 @@ def rope(
         quant_dtype=None,
         name=name,
     )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("inverse", "name"),
+    donate_argnames=("x",),
+)
+def rope_from_rows(
+    x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
+    rows: jax.Array,  # [num_tokens, rotary_dim] float32
+    *,
+    inverse: bool = False,
+    name: str = "rope",
+) -> jax.Array:
+    """``rope`` with each token's ``[cos | sin]`` row given (``rows[t]`` =
+    ``cos_sin_cache[positions[t]]``, gathered once per step by the caller)."""
+    return _rope_call(x, None, rows, inverse=inverse, quant_dtype=None, name=name)
 
 
 @functools.partial(
@@ -682,6 +719,33 @@ def rope_quant(
         x,
         positions,
         cos_sin_cache,
+        inverse=inverse,
+        quant_dtype=quant_dtype,
+        power_of_two=power_of_two,
+        row_weights=row_weights,
+        name=name,
+    )
+
+
+@functools.partial(
+    jax.jit, static_argnames=("inverse", "quant_dtype", "power_of_two", "name")
+)
+def rope_quant_from_rows(
+    x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
+    rows: jax.Array,  # [num_tokens, rotary_dim] float32
+    *,
+    inverse: bool = False,
+    quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
+    power_of_two: bool = False,
+    row_weights: jax.Array | None = None,
+    name: str = "rope_quant",
+) -> tuple[jax.Array, jax.Array]:
+    """``rope_quant`` with each token's ``[cos | sin]`` row given (see
+    ``rope_from_rows``)."""
+    return _rope_call(
+        x,
+        None,
+        rows,
         inverse=inverse,
         quant_dtype=quant_dtype,
         power_of_two=power_of_two,

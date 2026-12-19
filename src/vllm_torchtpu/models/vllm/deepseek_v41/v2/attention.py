@@ -513,20 +513,29 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
 
     attn_cls = staticmethod(_sparse_mqa_indexer)
 
-    def forward_q(self, qr, qr_scale, indexer_weights, positions, rotary_emb):
+    def forward_q(
+        self, qr, qr_scale, indexer_weights, positions, rotary_emb, rope_rows=None
+    ):
         """Upstream's query build: wq_b, then fused RoPE and per-head FP8 quant.
 
         ``rotary_emb`` may be the cos/sin table itself, so callers can pass the
-        compact serving table (`compact_rope_caches`). The head scale is folded
-        into the FP32 weights, hence no separate query scale.
+        compact serving table (`compact_rope_caches`). ``rope_rows``, the
+        table's rows at ``positions`` when the caller holds them, spares the
+        kernel one row DMA per token. The head scale is folded into the FP32
+        weights, hence no separate query scale.
         """
         assert qr_scale is None
+        q = _value(self.wq_b(qr)).reshape(-1, self.n_head, self.head_dim)
+        if rope_rows is not None:
+            operation = indexer_fp8._query_rows_op
+            assert operation is not None
+            q, weights = operation(q, rope_rows, indexer_weights)
+            return q, None, weights
         table = (
             rotary_emb
             if isinstance(rotary_emb, torch.Tensor)
             else rotary_emb.cos_sin_cache
         )
-        q = _value(self.wq_b(qr)).reshape(-1, self.n_head, self.head_dim)
         operation = indexer_fp8._query_op
         assert operation is not None
         q, weights = operation(q, positions, table, indexer_weights)
@@ -961,7 +970,12 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         """Publish index keys from the compressor's pre-RoPE latent."""
         indexer = self.indexer
         keys = indexer.k_norm(_value(indexer.wk(latent)))
-        keys = self._rotate(keys, positions)
+        if self._fused_preprocess and positions.dtype == torch.int32:
+            # The fused compressor already gathered these rows for this stage.
+            rows = self._rope_rows(positions, self.compress_ratio or 1)
+            keys = preprocess_ops.rope_from_rows()(keys, rows)
+        else:
+            keys = self._rotate(keys, positions)
         _insert(cache, slots, keys, valid)
         stage_cache = _active_stage_attn_cache
         if stage_cache is not None:
@@ -2265,7 +2279,19 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
 
         if qr_part.device.type != "cpu":
             q_part, _, weights_part = indexer.forward_q(
-                qr_part, None, weights_part, positions_part, self._tpu_rope_cache
+                qr_part,
+                None,
+                weights_part,
+                positions_part,
+                self._tpu_rope_cache,
+                # The Q-A/Q-B kernels' rows for this stage's positions.
+                rope_rows=(
+                    self._rope_rows(positions)
+                    if self._fused_preprocess
+                    and not split
+                    and positions.dtype == torch.int32
+                    else None
+                ),
             )
         else:
             q_part, q_scale = quantize_fp8_activation(
@@ -2326,6 +2352,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
             preprocess_ops.after()
+            preprocess_ops.rope_from_rows()
             if self.compressor is not None:
                 ratio = self.compress_ratio
                 if ratio == 2:

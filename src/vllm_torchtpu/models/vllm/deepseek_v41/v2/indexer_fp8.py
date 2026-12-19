@@ -59,6 +59,7 @@ if TYPE_CHECKING:
     from .indexer_cache import PackedFP8IndexCacheRows
 
 _query_op = None
+_query_rows_op = None
 _write_op = None
 _read_op = None
 _select_op = None
@@ -170,7 +171,8 @@ def paged_fp8_indexer(
 
 
 def initialize_fp8_indexer() -> None:
-    global _query_op, _write_op, _read_op, _select_op, _prepare_op, _prepared_select_op
+    global _query_op, _query_rows_op, _write_op, _read_op, _select_op
+    global _prepare_op, _prepared_select_op
     if _query_op is not None:
         return
 
@@ -178,6 +180,9 @@ def initialize_fp8_indexer() -> None:
         return torch.empty_like(q, dtype=torch.float8_e4m3fn), torch.empty_like(
             weights, dtype=torch.float32
         )
+
+    def fake_query_rows(q, rows, weights):
+        return fake_query(q, None, rows, weights)
 
     def fake_write(banks, records, keys, after, layout):
         return tuple(torch.empty_like(bank) for bank in banks)
@@ -236,6 +241,13 @@ def initialize_fp8_indexer() -> None:
     _query_op = _register(
         "pallas::dsv41_packed_fp8_quantize_query", _quantize_query, fake_query, 4, 0
     )
+    _query_rows_op = _register(
+        "pallas::dsv41_packed_fp8_quantize_query_rows",
+        _quantize_query_rows,
+        fake_query_rows,
+        3,
+        0,
+    )
     _write_op = _register(
         "pallas::dsv41_packed_fp8_write", _write, fake_write, 4, 1, (0,)
     )
@@ -264,6 +276,17 @@ def _quantize_query(
     from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant
 
     return rope_quant(q, positions, cos_sin, power_of_two=True, row_weights=weights)
+
+
+def _quantize_query_rows(
+    q: jax.Array,
+    rows: jax.Array,
+    weights: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """``_quantize_query`` from the step's gathered ``[cos | sin]`` rows."""
+    from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant_from_rows
+
+    return rope_quant_from_rows(q, rows, power_of_two=True, row_weights=weights)
 
 
 # Publishing layers take their candidate block maxima from the scorer, which

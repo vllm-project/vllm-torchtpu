@@ -17,7 +17,13 @@ import jax.numpy as jnp
 import numpy as np
 from absl.testing import absltest, parameterized
 
-from vllm_torchtpu.kernels.deepseek_v4.rope import qnorm_rope, rope, rope_quant
+from vllm_torchtpu.kernels.deepseek_v4.rope import (
+    qnorm_rope,
+    rope,
+    rope_from_rows,
+    rope_quant,
+    rope_quant_from_rows,
+)
 
 # DeepSeek-V4-Flash: head_dim 512, qk_rope_head_dim 64, 64 attention heads.
 HEAD_DIM = 512
@@ -250,6 +256,55 @@ class RopeQuantTest(parameterized.TestCase):
         expected = weights.astype(jnp.float32) * scales
         assert_bits_equal(
             np.ascontiguousarray(weighted), np.ascontiguousarray(expected)
+        )
+
+
+class RopeFromRowsTest(parameterized.TestCase):
+    """Given rows (``cos_sin_cache[positions]``) reproduce the table path."""
+
+    def _inputs(self, shape, seed=2):
+        rng = np.random.default_rng(seed)
+        x = jnp.asarray(rng.normal(size=shape).astype(jnp.bfloat16))
+        positions = rng.integers(0, 4096, size=(shape[0],)).astype(np.int32)
+        cos_sin_cache = make_cos_sin_cache(4096, ROTARY_DIM, seed)
+        rows = jnp.asarray(cos_sin_cache[positions])
+        return x, jnp.asarray(positions), jnp.asarray(cos_sin_cache), rows, rng
+
+    @parameterized.product(num_tokens=(16, 144, 1024), heads=(None, 32))
+    def test_rope_bits_match_the_table_path(self, num_tokens, heads):
+        """The V4.1 index keys ([tokens, 128]) and a multi-head case."""
+        shape = (num_tokens, 128) if heads is None else (num_tokens, heads, 128)
+        x, positions, cos_sin_cache, rows, _ = self._inputs(shape)
+        # ``x`` is donated by both, so each gets its own copy.
+        expected = rope(jnp.array(x), positions, cos_sin_cache)
+        assert_bits_equal(rope_from_rows(jnp.array(x), rows), expected)
+
+    @parameterized.product(num_tokens=(16, 32, 144, 1024))
+    def test_rope_quant_bits_match_the_table_path(self, num_tokens):
+        """The V4.1 indexer query: power-of-two scales folded into weights."""
+        x, positions, cos_sin_cache, rows, rng = self._inputs((num_tokens, 32, 128))
+        weights = jnp.asarray(rng.normal(size=(num_tokens, 32)).astype(np.float32))
+        q, scales = rope_quant(
+            x, positions, cos_sin_cache, power_of_two=True, row_weights=weights
+        )
+        q_rows, scales_rows = rope_quant_from_rows(
+            x, rows, power_of_two=True, row_weights=weights
+        )
+        assert_bits_equal(q_rows, q)
+        assert_bits_equal(
+            np.ascontiguousarray(scales_rows), np.ascontiguousarray(scales)
+        )
+
+    def test_rows_are_used(self):
+        """Fault check: other rows (a shifted position) change the output."""
+        x, positions, cos_sin_cache, rows, _ = self._inputs((16, 32, 128))
+        shifted = jnp.asarray(np.roll(np.asarray(rows), 1, axis=0))
+        q, _ = rope_quant_from_rows(x, rows, power_of_two=True)
+        q_shifted, _ = rope_quant_from_rows(x, shifted, power_of_two=True)
+        self.assertFalse(
+            np.array_equal(
+                np.asarray(q).view(np.uint8), np.asarray(q_shifted).view(np.uint8)
+            )
         )
 
 

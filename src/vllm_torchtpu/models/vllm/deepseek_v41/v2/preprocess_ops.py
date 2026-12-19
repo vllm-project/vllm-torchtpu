@@ -25,6 +25,7 @@ from vllm_torchtpu.kernels.attention_preprocessing import (
 from vllm_torchtpu.kernels.attention_preprocessing import qa_rope as qa_kernel
 from vllm_torchtpu.kernels.attention_preprocessing import qb_rope as qb_kernel
 from vllm_torchtpu.kernels.attention_preprocessing import rope_gather
+from vllm_torchtpu.kernels.deepseek_v4 import rope as rope_kernel
 from vllm_torchtpu.kernels.experimental import decode_preparation
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import get_pallas_op_mesh
 
@@ -82,6 +83,18 @@ def _tag(eps: float) -> str:
 
 def _after(x: jax.Array, dep: jax.Array) -> jax.Array:
     return jax.lax.optimization_barrier((x, dep))[0]
+
+
+def _rope_from_rows(x: jax.Array, rows: jax.Array) -> jax.Array:
+    return rope_kernel.rope_from_rows(x, rows)
+
+
+def rope_from_rows() -> Any:
+    """``(x, rows) -> x`` RoPE'd from the step's gathered ``[cos | sin]`` rows
+    (``rope_rows``), so the kernel issues no per-token row DMAs."""
+    return _get(
+        "rope_from_rows", lambda: (_rope_from_rows, lambda x, rows: torch.empty_like(x))
+    )
 
 
 def after() -> Any:
