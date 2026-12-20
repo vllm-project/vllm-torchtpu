@@ -27,6 +27,17 @@ scheduler:
   when that request has fewer uncached tokens and free KV blocks cover the
   kept requests plus it, so a hold does not cause preemption.
 
+With ``VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS`` > 0 it also orders WAITING by
+uncached prompt tokens, fewest first (arrival order among equals), before the
+hold and upstream's admission read it. Otherwise a long uncached request at the
+head of WAITING, which no hold admits ahead of a shorter running chunk, blocks
+every short request behind it until the running chunks finish. Each request's
+uncached count is looked up when it is first seen waiting, and again each step
+while none of its prompt was cached (a sibling may be caching its prefix).
+A request that has waited that many steps goes ahead of the order, so a long
+request cannot be passed over indefinitely. Preempted and blocked requests stay
+at the front, as upstream FCFS keeps them.
+
 Held chunks keep their KV blocks; ``max_num_running_reqs`` and
 ``max_num_active_reqs`` are lowered by the number held during the step so
 admission never exceeds ``max_num_seqs``. A hold whose target is not
@@ -74,9 +85,15 @@ class SrptPrefillScheduler(AsyncScheduler):
         self._stalled_steps: dict[str, int] = {}
         # Target request id -> (failed holds, first step a hold may retry).
         self._hold_backoff: dict[str, tuple[int, int]] = {}
+        self.waiting_max_age_steps = envs.VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS
+        # Waiting request id -> (step first seen waiting, uncached prompt
+        # tokens, None until looked up in WAITING status).
+        self._waiting_order: dict[str, tuple[int, int | None]] = {}
         logger.info(
-            "SrptPrefillScheduler active (max_consecutive_holds=%d)",
+            "SrptPrefillScheduler active (max_consecutive_holds=%d, "
+            "waiting_max_age_steps=%d)",
             self.max_consecutive_holds,
+            self.waiting_max_age_steps,
         )
 
     def schedule(self, throttle_prefills: bool = False) -> SchedulerOutput:
@@ -85,6 +102,8 @@ class SrptPrefillScheduler(AsyncScheduler):
         prefilling: list[Request] = []
         if not throttle_prefills and self.policy == SchedulingPolicy.FCFS:
             self._prune_hold_state()
+            if self.waiting_max_age_steps > 0:
+                self._order_waiting()
             self._order_running()
             prefilling = [r for r in self.running if r.is_prefill_chunk]
             held, target = self._select_chunks_to_hold()
@@ -134,6 +153,46 @@ class SrptPrefillScheduler(AsyncScheduler):
             key=lambda r: (not self._is_stalled(r), self._remaining(r)),
         )
         self.running[:] = decoding + prefilling
+
+    def _order_waiting(self) -> None:
+        """Sort WAITING: requests not in WAITING status (preempted, blocked)
+        first in their current order, then aged requests in arrival order, then
+        the rest by uncached prompt tokens, fewest first."""
+        order = self._waiting_order
+        live = {r.request_id for r in self.waiting}
+        for request_id in [k for k in order if k not in live]:
+            del order[request_id]
+        step = self.current_step
+        for r in self.waiting:
+            seen = order.get(r.request_id)
+            if seen is None:
+                order[r.request_id] = (step, None)
+            # Re-look up only while nothing of the prompt was cached: a cold
+            # lookup stops at the first block, and a sibling computing the
+            # same prefix can turn it into a hit while it waits.
+            if r.status == RequestStatus.WAITING and (
+                seen is None or seen[1] is None or seen[1] == r.num_tokens
+            ):
+                _, hit_tokens = self._prefix_hit(r)
+                order[r.request_id] = (
+                    order[r.request_id][0],
+                    r.num_tokens - hit_tokens,
+                )
+        if len(self.waiting) < 2:
+            return
+        oldest = step - self.waiting_max_age_steps
+
+        def key(r: Request) -> tuple:
+            seen_step, uncached = order[r.request_id]
+            if r.status != RequestStatus.WAITING:
+                return (0,)
+            if seen_step <= oldest:
+                return (1, r.arrival_time)
+            return (2, uncached, r.arrival_time)
+
+        ordered = sorted(self.waiting, key=key)
+        self.waiting.clear()
+        self.waiting.extend(ordered)
 
     def _prune_hold_state(self) -> None:
         prefilling = {r.request_id for r in self.running if r.is_prefill_chunk}

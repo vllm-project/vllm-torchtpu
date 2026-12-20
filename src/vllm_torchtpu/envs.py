@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     TPU_GC_COLLECT_EVERY: int = 500
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
+    VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS: int = 0
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1607,6 +1608,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copies it automatically to DP/Ray engine-core actors.
     "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS": env_nonnegative_int(
         "VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS", 8
+    ),
+    # SrptPrefillScheduler: 0 keeps WAITING in arrival order. N > 0 orders
+    # WAITING by uncached prompt tokens, fewest first, so a long uncached
+    # request at the head no longer blocks the short ones behind it; a request
+    # that has waited N steps goes ahead of that order, in arrival order.
+    "VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS": env_nonnegative_int(
+        "VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS", 0
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
