@@ -56,6 +56,20 @@ def _cost_estimate(num_tokens: int) -> pl.CostEstimate:
     return latency_cost_estimate(_US_FIXED + _US_PER_TOKEN * num_tokens)
 
 
+# Headroom over the pipeline buffers when a call asks only for what it needs.
+_VMEM_MARGIN_BYTES = 8 * 1024 * 1024
+
+
+def _padded_block_bytes(shape: tuple[int, ...], dtype: jnp.dtype) -> int:
+    """VMEM bytes of one block, rounded to whole (32, 128) tiles."""
+    *lead, rows, lanes = (1, *shape) if len(shape) == 1 else shape
+    rows, lanes = -(-rows // 32) * 32, -(-lanes // LANE) * LANE
+    count = 1
+    for n in lead:
+        count *= n
+    return count * rows * lanes * jnp.dtype(dtype).itemsize
+
+
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class CosSinRef(pltpu.BufferedRef):
@@ -556,6 +570,30 @@ def _rope_call(
         )
         input_output_aliases = {}
 
+    if given_rows:
+        # Every pipelined block is double-buffered, and the body holds a few
+        # FP32 copies of the x block (x, its rotation, y, cos/sin). Asking for
+        # no more than that leaves XLA the rest of VMEM for the neighbours'
+        # operands across the call (measured for the from-rows calls; the
+        # table path keeps _compiler_params' limit).
+        blocks = [
+            (x_block_shape, x.dtype),
+            ((tile_n, rotary_dim), cos_sin_cache.dtype),
+            (x_block_shape, x.dtype if quant_dtype is None else quant_dtype),
+        ]
+        if quant_dtype is not None:
+            blocks.append((scale_block_shape, jnp.float32))
+        if row_weights is not None:
+            blocks.append((scale_block_shape, row_weights.dtype))
+        compiler_params = pltpu.CompilerParams(
+            vmem_limit_bytes=_VMEM_MARGIN_BYTES
+            + 2 * sum(_padded_block_bytes(shape, dtype) for shape, dtype in blocks)
+            + 4 * _padded_block_bytes(x_block_shape, jnp.float32),
+            disable_bounds_checks=True,
+        )
+    else:
+        compiler_params = _compiler_params(num_tokens, x_block_shape, x.dtype)
+
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=0 if given_rows else 1,
         in_specs=(
@@ -572,7 +610,7 @@ def _rope_call(
         out_shape=out_shape,
         grid_spec=grid_spec,
         input_output_aliases=input_output_aliases,
-        compiler_params=_compiler_params(num_tokens, x_block_shape, x.dtype),
+        compiler_params=compiler_params,
         cost_estimate=_cost_estimate(num_tokens),
         name=name,
     )(*scalars, x, cos_sin_cache, *weights)
