@@ -117,6 +117,36 @@ def test_add_norm_quant_col_blocks_match_joined(words, widths):
     assert not np.array_equal(_bits(swapped), _bits(ref[0]))
 
 
+@pytest.mark.parametrize("rows", [256, 384, 1024])
+@pytest.mark.parametrize("call", ["words", "rows_blocks", "res"])
+def test_add_norm_quant_pipelined_matches_grid(monkeypatch, rows, call):
+    """The copy-ring call (`_pipelined`, 2-4 row blocks here) writes the
+    one-block-per-step grid call's bits."""
+    rng = np.random.default_rng(rows)
+    hidden = 512
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    kw = {
+        "words": dict(words=True),
+        "rows_blocks": dict(res=False),
+        "res": dict(rows=False),
+    }[call]
+    if call == "rows_blocks":
+        update = tuple(jnp.split(update, 4, axis=1))
+    assert sp_norm._pipeline_rows(rows)
+    run = functools.partial(
+        sp_norm.add_norm_quant, shard, update, weight, eps=EPS, interpret=True, **kw
+    )
+    got = run()
+    monkeypatch.setattr(sp_norm, "_pipeline_rows", lambda rows: None)
+    ref = run()
+    assert len(got) == len(ref)
+    for a, b in zip(got, ref):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(_bits(a), _bits(b))
+
+
 def test_add_norm_quant_rejects_bad_blocks():
     x = jnp.zeros((128, 512), jnp.bfloat16)
     w = jnp.ones(512)

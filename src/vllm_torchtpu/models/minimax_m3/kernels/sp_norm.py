@@ -23,9 +23,13 @@ the quantization multiplies by the scale's reciprocal, so a rare element can
 land one e4m3 step from the unfused ``x / scale``.
 As XLA fusions the chain re-read the shard three times (add + stats, amax,
 quantize: 31.8 us per 1024-row shard against ~12 us for one pass, tpu7x).
+Shards of 256+ rows stream through a manual copy ring (`_pipelined`): the
+operands stay in HBM, several copies per block are in flight, and the next
+blocks load while a block computes.
 """
 
 import functools
+import math
 from collections.abc import Sequence
 
 import jax
@@ -39,51 +43,204 @@ FP8 = jnp.float8_e4m3fn
 FP8_MAX = 448.0
 BLOCK_ROWS = 128
 FP4_WORDS_BLOCK_ROWS = 2048
+# `_pipelined`: rows per block at most, input buffers in the ring, and the
+# row granule of blocks and copies (one e4m3 tile of rows).
+PIPELINE_ROWS = 256
+PIPELINE_DEPTH = 3
+COPY_ROWS = 32
+VMEM_LIMIT = 48 << 20
 
 
-def _kernel(eps, res, rows, out, blocks, shard_ref, *refs):
-    refs = list(refs)
-    s = shard_ref[...].astype(jnp.float32)
-    parts = [refs.pop(0)[...].astype(jnp.float32) for _ in range(blocks)]
-    u = parts[0] if blocks == 1 else jnp.concatenate(parts, axis=-1)
-    r = (s + u).astype(jnp.bfloat16)
-    w_ref = refs.pop(0)
-    if res:
-        refs.pop(0)[...] = r
-    if not (rows or out):
-        return
+def _sum_norm_quant(eps, shard, parts, weight):
+    """One row block's (residual, normed rows f32, row amax, e4m3 rows,
+    scales); the caller's unused values compile away."""
+    u = parts[0] if len(parts) == 1 else jnp.concatenate(parts, axis=-1)
+    # One bf16 rounding of the sum: the same bits as the f32 sum rounded to
+    # bf16 (f32 carries more than 2 x 8 + 2 significand bits). The bitcast
+    # round trip keeps that rounding in interpret mode, where XLA would fold
+    # the converts around the f32 add it computes a bf16 add in.
+    r = pltpu.bitcast(pltpu.bitcast(shard + u, jnp.uint16), jnp.bfloat16)
     rf = r.astype(jnp.float32)
     var = jnp.mean(rf * rf, axis=-1, keepdims=True)
-    normed = (rf * jax.lax.rsqrt(var + eps) * w_ref[...]).astype(jnp.bfloat16)
+    normed = (rf * jax.lax.rsqrt(var + eps) * weight).astype(jnp.bfloat16)
     nf = normed.astype(jnp.float32)
     # The max of the bf16 rows: the same value as over their f32 copies.
     amax = jnp.max(jnp.abs(normed), axis=-1, keepdims=True).astype(jnp.float32)
     scale = jnp.maximum(amax, 1e-12) / FP8_MAX
     q = (nf * (1.0 / scale)).astype(FP8)
+    return r, nf, amax, q, scale
+
+
+def _kernel(eps, res, rows, out, blocks, interpret, shard_ref, *refs):
+    refs = list(refs)
+    parts = [refs.pop(0)[...] for _ in range(blocks)]
+    w_ref = refs.pop(0)
+    r, nf, amax, q, scale = _sum_norm_quant(eps, shard_ref[...], parts, w_ref[...])
+    if res:
+        refs.pop(0)[...] = r
     if rows:
         normed_ref, scale_ref = refs.pop(0), refs.pop(0)
         normed_ref[...] = q
         scale_ref[...] = scale
     if out == "words":
         (words_ref,) = refs
-        words_ref[...] = col_words(q)
+        words_ref[...] = col_words(q, interpret=interpret)
     elif out == "fp4":
         packed_ref, s4_ref, scratch_ref = refs
         s4_ref[...] = fp4_rows.pack(nf, amax, packed_ref, scratch_ref)
 
 
-def col_words(q: jax.Array) -> jax.Array:
+def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
+    """``outs``: the HBM outputs written, of ("res", "rows", "words"); the
+    scales go to a whole-shard VMEM output. Input blocks ride a ring of
+    PIPELINE_DEPTH buffers, output blocks a double buffer; a copy moves up to
+    4 x COPY_ROWS rows."""
+    refs = list(refs)
+    upd_hbm = [refs.pop(0) for _ in range(blocks)]
+    w_ref = refs.pop(0)
+    out_hbm = {name: refs.pop(0) for name in outs}
+    scale_ref = refs.pop(0) if "rows" in outs else None
+    shard_buf = refs.pop(0)
+    upd_bufs = [refs.pop(0) for _ in range(blocks)]
+    out_bufs = {name: refs.pop(0) for name in outs}
+    in_sem, out_sem = refs
+    nb, depth = n // tm, PIPELINE_DEPTH
+    step = math.gcd(tm, 4 * COPY_ROWS)
+    copies = [(k, step) for k in range(0, tm, step)]
+
+    def hbm_rows(b, k, size):
+        return pl.ds(pl.multiple_of(b * tm + k, step), size)
+
+    def loads(b, slot):
+        return [
+            pltpu.make_async_copy(
+                src.at[hbm_rows(b, k, size)],
+                buf.at[slot, pl.ds(k, size)],
+                in_sem.at[slot],
+            )
+            for k, size in copies
+            for src, buf in ((shard_hbm, shard_buf), *zip(upd_hbm, upd_bufs))
+        ]
+
+    def stores(b, slot):
+        return [
+            pltpu.make_async_copy(
+                out_bufs[name].at[slot, pl.ds(k, size)],
+                out_hbm[name].at[hbm_rows(b, k, size)],
+                out_sem.at[slot],
+            )
+            for k, size in copies
+            for name in outs
+        ]
+
+    for b in range(min(depth - 1, nb)):
+        for c in loads(b, b):
+            c.start()
+
+    def body(b, carry):
+        slot, ahead = b % depth, b + depth - 1
+
+        @pl.when(ahead < nb)
+        def _():
+            for c in loads(ahead, ahead % depth):
+                c.start()
+
+        for c in loads(b, slot):
+            c.wait()
+        oslot = b % 2
+
+        @pl.when(b >= 2)
+        def _():
+            for c in stores(b - 2, oslot):
+                c.wait()
+
+        parts = [buf[slot] for buf in upd_bufs]
+        r, _, _, q, scale = _sum_norm_quant(eps, shard_buf[slot], parts, w_ref[...])
+        values = {
+            "res": lambda: r,
+            "rows": lambda: q,
+            "words": lambda: col_words(q, interpret=interpret),
+        }
+        for name in outs:
+            out_bufs[name][oslot] = values[name]()
+        if scale_ref is not None:
+            scale_ref[pl.ds(pl.multiple_of(b * tm, tm), tm), :] = scale
+        for c in stores(b, oslot):
+            c.start()
+        return carry
+
+    jax.lax.fori_loop(0, nb, body, 0)
+    for b in range(max(nb - 2, 0), nb):
+        for c in stores(b, b % 2):
+            c.wait()
+
+
+def _pipeline_rows(rows: int) -> int | None:
+    """Rows per block of `_pipelined` for a ``rows``-row shard: a quarter of
+    the shard, 128 to PIPELINE_ROWS rows, in COPY_ROWS multiples; None for a
+    shard of fewer than two such blocks (the grid call was as fast at 128
+    rows, tpu7x) or one they do not tile."""
+    tm = min(PIPELINE_ROWS, max(rows // 4, 4 * COPY_ROWS))
+    tm -= tm % COPY_ROWS
+    return tm if rows >= 2 * tm and rows % tm == 0 else None
+
+
+def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
+    n, hidden = shard.shape
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    outs = [name for name, on in (("res", res), ("rows", rows), ("words", words)) if on]
+    dtypes = {"res": jnp.bfloat16, "rows": FP8, "words": jnp.int32}
+    widths = {"res": hidden, "rows": hidden, "words": hidden // 4}
+    out_specs = [hbm] * len(outs)
+    out_shape = [pltpu.HBM((n, widths[o]), dtypes[o]) for o in outs]
+    if rows:
+        out_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+        out_shape.append(jax.ShapeDtypeStruct((n, 1), jnp.float32))
+    scratch = [
+        pltpu.VMEM((PIPELINE_DEPTH, tm, b.shape[1]), jnp.bfloat16)
+        for b in (shard, *blocks)
+    ]
+    scratch += [pltpu.VMEM((2, tm, widths[o]), dtypes[o]) for o in outs]
+    scratch += [
+        pltpu.SemaphoreType.DMA((PIPELINE_DEPTH,)),
+        pltpu.SemaphoreType.DMA((2,)),
+    ]
+    result = pl.pallas_call(
+        functools.partial(
+            _pipelined_kernel, eps, n, tm, tuple(outs), len(blocks), interpret
+        ),
+        in_specs=[hbm] * (1 + len(blocks)) + [pl.BlockSpec(memory_space=pltpu.VMEM)],
+        out_specs=out_specs,
+        out_shape=out_shape,
+        scratch_shapes=scratch,
+        compiler_params=pltpu.CompilerParams(vmem_limit_bytes=VMEM_LIMIT),
+        interpret=interpret,
+    )(
+        *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in (shard, *blocks)),
+        weight.reshape(1, hidden).astype(jnp.float32),
+    )
+    if rows:  # the call's order: e4m3 rows, scales, words
+        result = list(result)
+        scales = result.pop()
+        result.insert(outs.index("rows") + 1, scales)
+    return tuple(result)
+
+
+def col_words(q: jax.Array, *, interpret: bool = False) -> jax.Array:
     """e4m3 rows ``q [R, H]`` as int32 words ``[R, H / 4]``: byte j (low
     first) of word (r, c) is ``q[r, c + j * H / 4]``. A row's words are its
     own bytes, so a gather of rows reads only the rows it moves."""
     quarter = q.shape[1] // 4
     b = pltpu.bitcast(q, jnp.int8)
-    words = None
-    for j in range(4):
-        plane = b[:, j * quarter : (j + 1) * quarter].astype(jnp.int32) & 0xFF
-        plane = plane << (8 * j) if j else plane
-        words = plane if words is None else words | plane
-    return words
+    planes = [b[:, j * quarter : (j + 1) * quarter].astype(jnp.int32) for j in range(4)]
+    if interpret:  # pack_elementwise has no CPU lowering: the same words by shifts
+        return functools.reduce(
+            jnp.bitwise_or, [(p & 0xFF) << (8 * j) for j, p in enumerate(planes)]
+        )
+    # Packing keeps each plane's low byte (its e4m3 code) at byte j.
+    return pltpu.bitcast(
+        pltpu.pack_elementwise(planes, packed_dtype=jnp.int8), jnp.int32
+    )
 
 
 @functools.partial(
@@ -153,9 +310,21 @@ def add_norm_quant(
             jax.ShapeDtypeStruct((n, 1), jnp.float32),
         ]
         scratch = [pltpu.VMEM(fp4_rows.scratch_shape(tm, hidden), jnp.int32)]
+    if not fp4 and (tp := _pipeline_rows(n)):
+        return _pipelined(
+            shard,
+            blocks,
+            weight,
+            eps=eps,
+            tm=tp,
+            res=res,
+            rows=rows,
+            words=words,
+            interpret=interpret,
+        )
     out = "words" if words else "fp4" if fp4 else None
     return pl.pallas_call(
-        functools.partial(_kernel, eps, res, rows, out, len(blocks)),
+        functools.partial(_kernel, eps, res, rows, out, len(blocks), interpret),
         grid=(n // tm,),
         in_specs=[
             row,
@@ -166,7 +335,7 @@ def add_norm_quant(
         out_shape=out_shape,
         scratch_shapes=scratch if fp4 else (),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
+            dimension_semantics=("parallel",), vmem_limit_bytes=VMEM_LIMIT
         ),
         interpret=interpret,
     )(shard, *blocks, weight.reshape(1, hidden).astype(jnp.float32))
