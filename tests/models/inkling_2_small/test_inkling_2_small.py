@@ -428,7 +428,8 @@ def tiny_model(build_model, monkeypatch):
     num_layers = tiny.TINY_TEXT_CONFIG["num_hidden_layers"]
     layer_outputs: list[torch.Tensor] = []
     for layer in model.model.layers:
-        layer.register_forward_hook(lambda _, args, out: layer_outputs.append(out))
+        # A layer returns its output and the piece rows it leaves pending.
+        layer.register_forward_hook(lambda _, args, out: layer_outputs.append(out[0]))
 
     def run(chunks: list[int]):
         mini._allocate_caches(model)

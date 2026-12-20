@@ -1064,7 +1064,8 @@ def _build_tiny(build_model, monkeypatch, text_config):
     num_visits = len(model.config.visit_layer_ids)
     visit_outputs: list[torch.Tensor] = []
     for layer in model.model.layers:
-        layer.register_forward_hook(lambda _, args, out: visit_outputs.append(out))
+        # A layer returns its output and the piece rows it leaves pending.
+        layer.register_forward_hook(lambda _, args, out: visit_outputs.append(out[0]))
 
     def run(chunks: list[int]):
         _allocate_caches(model)
