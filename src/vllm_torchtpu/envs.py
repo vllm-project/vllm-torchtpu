@@ -111,6 +111,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FP8_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
+    TPU_MINIMAX_M3_MOE_RS_COL_PIECES: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MINIMAX_M3_SP_A2A_OPROJ: str = "off"
@@ -1253,6 +1254,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (models/minimax_m3/kernels/sp_norm.py) instead of three XLA fusions.
     "TPU_MINIMAX_M3_SP_FUSED_NORM": env_bool(
         "TPU_MINIMAX_M3_SP_FUSED_NORM", default=False
+    ),
+    # With the fused norm: an MoE output reduce-scattered per column block
+    # (TPU_MOE_COMBINE_COL_BLOCKS) reaches the next layer's attention norm as
+    # its blocks, which the fused norm reads in place, instead of being
+    # concatenated into one buffer first (same bits).
+    "TPU_MINIMAX_M3_MOE_RS_COL_PIECES": env_bool(
+        "TPU_MINIMAX_M3_MOE_RS_COL_PIECES", default=False
     ),
     # "full" SP with the e4m3 gathers: qkv_proj and a dense layer's MLP gate_up
     # contract the gathered e4m3 rows against their e4m3 weight (e4m3 x e4m3,

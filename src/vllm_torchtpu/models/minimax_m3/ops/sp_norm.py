@@ -25,8 +25,6 @@ from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows, sp_norm
 
 def _fake(
     shard: torch.Tensor,
-    update: torch.Tensor,
-    weight: torch.Tensor,
     *,
     words: bool,
     fp4: bool,
@@ -57,14 +55,21 @@ def get_add_norm_quant_op(
     fp4: bool = False,
     res: bool = True,
     rows: bool = True,
+    blocks: bool = False,
 ) -> Callable[..., tuple[torch.Tensor, ...]]:
     """`sp_norm.add_norm_quant` as a torch op, built once per (eps, outputs)
     from module ``__init__`` (as `ops.msa.get_msa_op`); its outputs come as
-    a tuple, a single one too (the op's schema returns a tensor list)."""
+    a tuple, a single one too (the op's schema returns a tensor list).
+    ``blocks``: the op takes the update as a list of column blocks."""
     outputs = dict(words=words, fp4=fp4, res=res, rows=rows)
 
     def _jax(
         shard: jax.Array, update: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, ...]:
+        return tuple(sp_norm.add_norm_quant(shard, update, weight, eps=eps, **outputs))
+
+    def _jax_blocks(
+        shard: jax.Array, update: list[jax.Array], weight: jax.Array
     ) -> tuple[jax.Array, ...]:
         return tuple(sp_norm.add_norm_quant(shard, update, weight, eps=eps, **outputs))
 
@@ -73,10 +78,11 @@ def get_add_norm_quant_op(
     name += "_fp4" if fp4 else ""
     name += "" if res else "_nores"
     name += "" if rows else "_norows"
-    op = pallas.jax_op(name.replace(".", "p").replace("-", "m"), _jax)
-    op.register_fake(
-        lambda shard, update, weight: _fake(shard, update, weight, **outputs)
+    name += "_blocks" if blocks else ""
+    op = pallas.jax_op(
+        name.replace(".", "p").replace("-", "m"), _jax_blocks if blocks else _jax
     )
+    op.register_fake(lambda shard, update, weight: _fake(shard, **outputs))
     return op
 
 

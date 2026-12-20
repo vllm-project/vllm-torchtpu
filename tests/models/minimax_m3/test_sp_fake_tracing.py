@@ -181,3 +181,44 @@ def test_dynamo_meta(name):
     torch._dynamo.reset()
     outs = _outs(torch.compile(lambda *xs: op(*xs), backend="eager", fullgraph=True)(*meta))
     assert [(tuple(o.shape), o.dtype) for o in outs] == want(TOKENS)
+
+
+@pytest.mark.parametrize("kind", ["rows", "res"])
+def test_blocks_op_fakes(kind):
+    """The column-block variant (a list operand) under FakeTensorMode and
+    Dynamo over meta, as the attention norm calls it."""
+    from vllm_torchtpu.models.minimax_m3.ops.sp_norm import get_add_norm_quant_op
+
+    flags = {"rows": dict(res=False), "res": dict(rows=False)}
+    op = get_add_norm_quant_op(EPS, blocks=True, **flags[kind])
+
+    def want(t):
+        if kind == "rows":
+            return [((t, HIDDEN), E4M3), ((t, 1), F32)]
+        return [((t, HIDDEN), BF16)]
+
+    def operands(t, make):
+        quarter = HIDDEN // 4
+        blocks = [make((t, quarter), BF16) for _ in range(4)]
+        return make((t, HIDDEN), BF16), blocks, make((HIDDEN,), F32)
+
+    mode = FakeTensorMode(shape_env=ShapeEnv())
+    seed = mode.from_tensor(
+        torch.empty(TOKENS),
+        symbolic_context=StatelessSymbolicContext(dynamic_sizes=[DimDynamic.DYNAMIC]),
+    )
+    with mode:
+        t = seed.shape[0]
+        outs = _outs(op(*operands(t, lambda shape, dt: torch.empty(shape, dtype=dt))))
+    assert [(tuple(o.shape), o.dtype) for o in outs] == want(t)
+
+    def meta(shape, dt):
+        x = torch.empty(shape, dtype=dt, device="meta")
+        if x.dim() == 2:
+            torch._dynamo.mark_dynamic(x, 0)
+        return x
+
+    torch._dynamo.reset()
+    fn = torch.compile(lambda s, u, w: op(s, u, w), backend="eager", fullgraph=True)
+    outs = _outs(fn(*operands(TOKENS, meta)))
+    assert [(tuple(o.shape), o.dtype) for o in outs] == want(TOKENS)

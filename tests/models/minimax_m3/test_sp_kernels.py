@@ -91,6 +91,41 @@ def test_add_norm_quant_output_subsets(fp4):
         )
 
 
+def _bits(x):
+    return np.asarray(jax.lax.bitcast_convert_type(x, jnp.uint8))
+
+
+@pytest.mark.parametrize("words", [False, True])
+@pytest.mark.parametrize("widths", [(512, 512, 512, 512), (768, 1280)])
+def test_add_norm_quant_col_blocks_match_joined(words, widths):
+    """An update in column blocks (model.py's MoE output reduce-scattered per
+    block) gives the joined update's bits; blocks out of order do not."""
+    rng = np.random.default_rng(len(widths))
+    rows, hidden = 256, 2048
+    shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
+    update = jnp.asarray(rng.standard_normal((rows, hidden)), jnp.bfloat16)
+    weight = jnp.asarray(1.0 + 0.1 * rng.standard_normal(hidden), jnp.float32)
+    blocks = tuple(jnp.split(update, np.cumsum(widths)[:-1], axis=1))
+    call = functools.partial(sp_norm.add_norm_quant, eps=EPS, interpret=True)
+    ref = call(shard, update, weight, words=words)
+    got = call(shard, blocks, weight, words=words)
+    assert len(got) == len(ref)
+    for a, b in zip(got, ref):
+        assert a.dtype == b.dtype and a.shape == b.shape
+        np.testing.assert_array_equal(_bits(a), _bits(b))
+    (swapped,) = call(shard, blocks[::-1], weight, rows=False)
+    assert not np.array_equal(_bits(swapped), _bits(ref[0]))
+
+
+def test_add_norm_quant_rejects_bad_blocks():
+    x = jnp.zeros((128, 512), jnp.bfloat16)
+    w = jnp.ones(512)
+    with pytest.raises(AssertionError):  # widths do not sum to H
+        sp_norm.add_norm_quant(x, (x[:, :256],), w, eps=EPS, interpret=True)
+    with pytest.raises(AssertionError):  # a block off the 128-lane grid
+        sp_norm.add_norm_quant(x, (x[:, :192], x[:, 192:]), w, eps=EPS, interpret=True)
+
+
 def test_add_norm_quant_rejects_ragged_rows():
     x = jnp.zeros((192, 128), jnp.bfloat16)
     with pytest.raises(AssertionError):

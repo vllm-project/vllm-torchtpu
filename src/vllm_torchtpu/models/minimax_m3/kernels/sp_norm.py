@@ -26,6 +26,7 @@ quantize: 31.8 us per 1024-row shard against ~12 us for one pass, tpu7x).
 """
 
 import functools
+from collections.abc import Sequence
 
 import jax
 import jax.numpy as jnp
@@ -40,10 +41,13 @@ BLOCK_ROWS = 128
 FP4_WORDS_BLOCK_ROWS = 2048
 
 
-def _kernel(eps, res, rows, out, shard_ref, upd_ref, w_ref, *refs):
+def _kernel(eps, res, rows, out, blocks, shard_ref, *refs):
     refs = list(refs)
-    r = shard_ref[...].astype(jnp.float32) + upd_ref[...].astype(jnp.float32)
-    r = r.astype(jnp.bfloat16)
+    s = shard_ref[...].astype(jnp.float32)
+    parts = [refs.pop(0)[...].astype(jnp.float32) for _ in range(blocks)]
+    u = parts[0] if blocks == 1 else jnp.concatenate(parts, axis=-1)
+    r = (s + u).astype(jnp.bfloat16)
+    w_ref = refs.pop(0)
     if res:
         refs.pop(0)[...] = r
     if not (rows or out):
@@ -88,7 +92,7 @@ def col_words(q: jax.Array) -> jax.Array:
 )
 def add_norm_quant(
     shard: jax.Array,
-    update: jax.Array,
+    update: jax.Array | Sequence[jax.Array],
     weight: jax.Array,
     *,
     eps: float,
@@ -109,7 +113,12 @@ def add_norm_quant(
     the e4m3 rows and scales stay those of the router.
     ``res`` / ``rows`` False leave out the sum / the e4m3 rows and scales: a
     call that writes only what an all-gather sends ends sooner, and the rest
-    can come from a second call while the gather runs (same bits)."""
+    can come from a second call while the gather runs (same bits).
+    ``update`` may come as column blocks ``[S, h_i]`` (128-multiple widths
+    in column order, summing to H), each read through its own block spec
+    and joined in VMEM: an update reduce-scattered per column block is never
+    concatenated in HBM (same bits)."""
+    blocks = (update,) if isinstance(update, jax.Array) else tuple(update)
     n, hidden = shard.shape
     tm = _block_rows(n, block_rows)
     assert n % tm == 0, (n, tm)
@@ -117,6 +126,9 @@ def add_norm_quant(
     assert not words or hidden % 512 == 0, hidden
     assert not fp4 or fp4_rows.supported(tm, hidden), (tm, hidden)
     assert res or rows or words or fp4
+    widths = [b.shape[1] for b in blocks]
+    assert sum(widths) == hidden and all(b.shape[0] == n for b in blocks), widths
+    assert len(blocks) == 1 or all(w % 128 == 0 for w in widths), widths
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))
     w_spec = pl.BlockSpec((1, hidden), lambda i: (0, 0))
@@ -143,9 +155,13 @@ def add_norm_quant(
         scratch = [pltpu.VMEM(fp4_rows.scratch_shape(tm, hidden), jnp.int32)]
     out = "words" if words else "fp4" if fp4 else None
     return pl.pallas_call(
-        functools.partial(_kernel, eps, res, rows, out),
+        functools.partial(_kernel, eps, res, rows, out, len(blocks)),
         grid=(n // tm,),
-        in_specs=[row, row, w_spec],
+        in_specs=[
+            row,
+            *(pl.BlockSpec((tm, w), lambda i: (i, 0)) for w in widths),
+            w_spec,
+        ],
         out_specs=out_specs,
         out_shape=out_shape,
         scratch_shapes=scratch if fp4 else (),
@@ -153,7 +169,7 @@ def add_norm_quant(
             dimension_semantics=("parallel",), vmem_limit_bytes=48 << 20
         ),
         interpret=interpret,
-    )(shard, update, weight.reshape(1, hidden).astype(jnp.float32))
+    )(shard, *blocks, weight.reshape(1, hidden).astype(jnp.float32))
 
 
 def _block_rows(rows: int, block_rows: int = BLOCK_ROWS) -> int:

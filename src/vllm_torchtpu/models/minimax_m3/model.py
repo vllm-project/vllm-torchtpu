@@ -76,6 +76,11 @@ class _RoutedRows(NamedTuple):
     route: GatherRoute
 
 
+# A reduce-scattered SP update, or its column blocks
+# (TPU_MINIMAX_M3_MOE_RS_COL_PIECES, `_reduce_scatter_col_blocks`).
+_Update = torch.Tensor | tuple[torch.Tensor, ...]
+
+
 class MiniMaxM3DecoderLayer(nn.Module):
     def __init__(self, vllm_config: VllmConfig, layer_id: int, prefix: str) -> None:
         super().__init__()
@@ -114,6 +119,14 @@ class MiniMaxM3DecoderLayer(nn.Module):
             self._add_norm_quant = get_add_norm_quant_op(eps)
             self._add_norm_rows = get_add_norm_quant_op(eps, res=False)
             self._add_res = get_add_norm_quant_op(eps, rows=False)
+            if envs.TPU_MINIMAX_M3_MOE_RS_COL_PIECES:
+                # The attention norm's ops over an update in column blocks.
+                self._add_norm_rows_blocks = get_add_norm_quant_op(
+                    eps, res=False, blocks=True
+                )
+                self._add_res_blocks = get_add_norm_quant_op(
+                    eps, rows=False, blocks=True
+                )
             if self.is_moe_layer:
                 self._add_norm_quant_words = get_add_norm_quant_op(eps, words=True)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
@@ -327,14 +340,15 @@ class MiniMaxM3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         shard: torch.Tensor | None,
-        update: torch.Tensor | None = None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        update: _Update | None = None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, _Update]:
         """Sequence-parallel layer: the residual stream stays a token shard.
 
         ``shard`` is this rank's rows of the residual stream (None for the
         first layer, whose ``hidden_states`` is the full embedding) and
         ``update`` the previous layer's not yet added reduce-scattered FFN
-        output (None when already in ``shard``). Norms run on the shard,
+        output (None when already in ``shard``; column blocks with
+        TPU_MINIMAX_M3_MOE_RS_COL_PIECES). Norms run on the shard,
         all-gathers feed attention and the FFN, and their partial outputs are
         reduce-scattered back onto the shard. Returns the residual shard
         entering this layer (None for the first), the shard after attention
@@ -347,7 +361,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self,
         norm: GemmaRMSNorm,
         shard: torch.Tensor,
-        update: torch.Tensor | None,
+        update: _Update | None,
         fp8: bool,
         e4m3_out: bool = False,
         route: Callable[..., GatherRoute | None] | None = None,
@@ -367,8 +381,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
         TPU_MINIMAX_M3_SP_FP4_GATHER they travel in `fp4_rows`' 4-bit format
         and are unpacked to those words after the gather. ``shard_rows``
         (with ``fp8``) returns the e4m3 rows and scales un-gathered, as
-        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself."""
+        `sp_ag_qkv.ShardRows`, for a consumer that gathers them itself.
+        An ``update`` in column blocks is read in place by the fused rows
+        and residual ops, joined on every other path."""
         fused = envs.TPU_MINIMAX_M3_SP_FUSED_NORM and _fits_sp_norm(shard)
+        if isinstance(update, tuple) and (words or not (fp8 and fused)):
+            update = _joined(update)
         if words and update is not None and fp8 and fused and e4m3_out:
             weight = norm_hoist.gemma_weight(norm)
             fp4 = envs.TPU_MINIMAX_M3_SP_FP4_GATHER and sp_norm.fits_fp4(*shard.shape)
@@ -396,8 +414,13 @@ class MiniMaxM3DecoderLayer(nn.Module):
             return shard, _RoutedRows((payload, row_scale), gathered)
         if update is not None and fp8 and fused:
             weight = norm_hoist.gemma_weight(norm)
-            q, scale = self._add_norm_rows(shard, update, weight)
-            (shard,) = self._add_res(shard, update, weight)
+            if isinstance(update, tuple):
+                blocks = list(update)
+                q, scale = self._add_norm_rows_blocks(shard, blocks, weight)
+                (shard,) = self._add_res_blocks(shard, blocks, weight)
+            else:
+                q, scale = self._add_norm_rows(shard, update, weight)
+                (shard,) = self._add_res(shard, update, weight)
         else:
             if update is not None:
                 shard = shard + update
@@ -428,8 +451,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         positions: torch.Tensor,
         hidden_states: torch.Tensor,
         shard: torch.Tensor | None,
-        update: torch.Tensor | None,
-    ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
+        update: _Update | None,
+    ) -> tuple[torch.Tensor | None, torch.Tensor, _Update]:
         layer_input = None
         o_proj = self.self_attn.o_proj
         if shard is None:
@@ -480,8 +503,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         return layer_input, shard, update
 
     def _ffn_sp(
-        self, shard: torch.Tensor, update: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+        self, shard: torch.Tensor, update: _Update | None
+    ) -> tuple[torch.Tensor, _Update]:
         """(shard + update, reduce-scattered FFN(all-gathered norm of it)).
         With row pieces (`_ffn_pieces`, TPU_MINIMAX_M3_SP_FFN_PIECES) each
         piece of the shard is normed and all-gathered on its own and the FFN
@@ -559,7 +582,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         self,
         norm: GemmaRMSNorm,
         shard: torch.Tensor,
-        update: torch.Tensor | None,
+        update: _Update | None,
         fp8: bool,
         e4m3_out: bool,
     ) -> tuple[torch.Tensor, object]:
@@ -567,6 +590,7 @@ class MiniMaxM3DecoderLayer(nn.Module):
         gathered pieces come as a list (piece i: every rank's i-th row block
         of its shard), so their consumer can start on a piece while the next
         lands; one piece gives `_norm_gather`'s result."""
+        update = _joined(update)
         n = _ffn_pieces(shard.shape[0], self.tp_size)
         if n == 1:
             return self._norm_gather(norm, shard, update, fp8, e4m3_out)
@@ -674,13 +698,14 @@ def _reduce_scatter_rows(x: torch.Tensor) -> torch.Tensor:
     return tensor_model_parallel_reduce_scatter(x, 0)
 
 
-def _reduce_scatter_col_blocks(x: torch.Tensor, blocks: int) -> torch.Tensor:
+def _reduce_scatter_col_blocks(x: torch.Tensor, blocks: int) -> _Update:
     """`_reduce_scatter_rows` of ``x`` per column block: a block's
     reduce-scatter needs only that block, so it overlaps the producer's
     next block (`MiniMaxM3MoE.output_col_blocks`). The last
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS blocks of a step of at least
     TPU_MINIMAX_M3_MOE_RS_PAIR_MIN_TOKENS tokens take the TensorCore's Pallas
-    reduce-scatter instead, beside the earlier blocks' SparseCore ones."""
+    reduce-scatter instead, beside the earlier blocks' SparseCore ones.
+    With TPU_MINIMAX_M3_MOE_RS_COL_PIECES the blocks come as a tuple."""
     if blocks == 1:
         return _reduce_scatter_rows(x)
     pair_blocks = envs.TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS
@@ -694,7 +719,13 @@ def _reduce_scatter_col_blocks(x: torch.Tensor, blocks: int) -> torch.Tensor:
         else _reduce_scatter_rows(b)
         for j, b in enumerate(x.chunk(blocks, dim=1))
     ]
+    if envs.TPU_MINIMAX_M3_MOE_RS_COL_PIECES:
+        return tuple(parts)
     return torch.cat(parts, dim=1)
+
+
+def _joined(update: _Update | None) -> torch.Tensor | None:
+    return torch.cat(update, dim=1) if isinstance(update, tuple) else update
 
 
 _FP8_MAX = 448.0
@@ -915,7 +946,7 @@ class MiniMaxM3Model(nn.Module):
                 )
                 if idx > 0 and idx in self.aux_hidden_state_layers:
                     aux_hidden_states.append(aux_of(layer_input))
-            shard = shard + update
+            shard = shard + _joined(update)
             if len(self.layers) in self.aux_hidden_state_layers:
                 aux_hidden_states.append(aux_of(shard))
             hidden_states = self.norm(shard)
