@@ -278,39 +278,33 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_LIBRARY_PATH",
 }
 
-_CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_-]*)(?:=(.*))?$")
+_CANONICAL_XLA_FLAG_RE = re.compile(r"^--([A-Za-z_][A-Za-z0-9_]*)(?:=(.*))?$")
 _UNSAFE_RAW_FLAG_CHARS = frozenset({"'", '"', "\\"})
 _INDIRECT_EXPANSION_FLAGS = frozenset({"flagfile", "fromenv", "tryfromenv"})
 
-# XLA / Abseil flags whose parser accumulates across repeated occurrences
-# instead of replacing the previous value. Set-like pass/undefok lists are
-# idempotent across repeats; map/ordered-list flags preserve entry order so a
-# later re-override (`k=1`, `k=2`, `k=1`) never collapses onto an earlier entry.
+# Explicit allowlist of independent scalar TPU flags injected by
+# `env_override.py` / JAX `cloud_tpu_init` or overridden by disagg launch
+# scripts (`--xla_tpu_scoped_vmem_limit_kib`). Unlisted flags stay in order.
+_SCALAR_TPU_XLA_FLAGS = frozenset(
+    {
+        # keep-sorted start
+        "--xla_tpu_scoped_vmem_limit_kib",
+        "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes",
+        "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes",
+        "--xla_tpu_use_dynamic_smem_negotiation",
+        "--xla_tpu_use_enhanced_launch_barrier",
+        # keep-sorted end
+    }
+)
 _SET_LIKE_XLA_FLAGS = frozenset(
     {
+        # keep-sorted start
         "--undefok",
         "--xla_disable_hlo_passes",
         "--xla_enable_hlo_passes_only",
+        # keep-sorted end
     }
 )
-_ORDERED_CUMULATIVE_XLA_FLAGS = frozenset(
-    {
-        "--vmodule",
-        "--xla_backend_extra_options",
-        "--xla_gpu_analytical_latency_estimator_options",
-        "--xla_gpu_disable_async_collectives",
-        "--xla_gpu_hlo_custom_call_allowlist",
-        "--xla_gpu_llvm_ir_file",
-        "--xla_gpu_ptx_compiler_extra_flags",
-        "--xla_gpu_ptx_file",
-        "--xla_gpu_use_symmetric_memory_for_collectives",
-    }
-)
-
-# Matches absl::SimpleAtob (used by torch_tpu's ParseBooleanEnv): exact
-# case-insensitive spellings with no whitespace stripping and no "on"/"off".
-_ABSL_SIMPLE_ATOB_TRUE = frozenset({"1", "t", "true", "y", "yes"})
-_ABSL_SIMPLE_ATOB_FALSE = frozenset({"0", "f", "false", "n", "no"})
 
 _VLLM_TPU_COMPILE_ENV_VARS = ("VLLM_KV_CACHE_LAYOUT",)
 
@@ -548,25 +542,9 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
     return relpaths
 
 
-def _is_incremental_flag_modifier(value: str | None) -> bool:
-    if not value or len(value) < 2:
-        return False
-    if value[0] == "+":
-        return True
-    return value[0] == "-" and (value[1].isalpha() or value[1] == "_")
-
-
 def _normalize_xla_flag_env(raw: str | None) -> str | None:
-    """Canonicalize an XLA/libtpu CLI flag string for cache-key hashing.
-
-    ``env_override`` prepends or appends defaults (reordering tokens relative
-    to explicit user settings), and wrapper launch scripts frequently append
-    ``--flag=new`` overrides after earlier ``--flag=old`` defaults. Only
-    unambiguous whitespace-separated ``--name[=value]`` strings are merged and
-    sorted; inputs containing quotes, backslashes, non-``--`` tokens, indirect
-    flagfiles, or colliding ``--no<name>`` negations keep their token sequence
-    so distinct effective configurations never share a cache key.
-    """
+    """Merge and sort allowlisted scalar TPU flags, dedupe set-like pass flags,
+    and keep unlisted flags and non-canonical inputs in order."""
     if raw is None:
         return None
     if any(ch in raw for ch in _UNSAFE_RAW_FLAG_CHARS):
@@ -589,61 +567,43 @@ def _normalize_xla_flag_env(raw: str | None) -> str | None:
     if any(name.startswith("no") and name[2:] in seen_names for name in seen_names):
         return " ".join(tokens)
 
-    flags: dict[str, list[str | None]] = {}
+    known_flags: dict[str, list[str | None]] = {}
+    unlisted: list[str] = []
     for name, value in parsed_tokens:
         flag_key = f"--{name}"
-        if flag_key in _SET_LIKE_XLA_FLAGS:
-            existing = flags.setdefault(flag_key, [])
+        if flag_key in _SCALAR_TPU_XLA_FLAGS:
+            known_flags[flag_key] = [value]
+        elif flag_key in _SET_LIKE_XLA_FLAGS:
+            existing = known_flags.setdefault(flag_key, [])
             # Keep empty `--flag=` entries verbatim because XLA's pass-filter
             # validator rejects empty pass names rather than ignoring them.
             if value and value in existing:
                 continue
             existing.append(value)
-        elif flag_key in _ORDERED_CUMULATIVE_XLA_FLAGS or _is_incremental_flag_modifier(
-            value
-        ):
-            existing = flags.setdefault(flag_key, [])
-            if existing and existing[-1] == value:
-                continue
-            existing.append(value)
         else:
-            flags[flag_key] = [value]
+            unlisted.append(flag_key if value is None else f"{flag_key}={value}")
 
     normalized: list[str] = []
-    for flag_key in sorted(flags):
-        for val in flags[flag_key]:
-            if val is None:
-                normalized.append(flag_key)
-            else:
-                normalized.append(f"{flag_key}={val}")
+    for flag_key in sorted(known_flags):
+        for val in known_flags[flag_key]:
+            normalized.append(flag_key if val is None else f"{flag_key}={val}")
+    normalized.extend(unlisted)
     return " ".join(normalized)
-
-
-def _normalize_native_bool_env(raw: str | None) -> str | None:
-    """Canonicalize an ``absl::SimpleAtob`` boolean env var."""
-    if raw is None:
-        return None
-    lowered = raw.lower()
-    if lowered in _ABSL_SIMPLE_ATOB_TRUE:
-        return "true"
-    if lowered in _ABSL_SIMPLE_ATOB_FALSE:
-        return "false"
-    return raw
 
 
 def _normalize_raw_env(raw: str | None) -> str | None:
     return raw
 
 
-# Each native C++ compile env var binds an explicit grammar normalizer so raw
-# spelling variations (shadowed CLI flags, boolean case/0-1 aliases) do not
-# split the compile cache. Keys are serialized with json.dumps(..., sort_keys=True).
+# Each native C++ compile env var binds an explicit normalizer so shadowed or
+# reordered allowlisted XLA/libtpu flags do not split the compile cache. Keys
+# are serialized with json.dumps(..., sort_keys=True).
 _NATIVE_TPU_COMPILE_ENV_NORMALIZERS: Mapping[
     str, Callable[[str | None], str | None]
 ] = MappingProxyType(
     {
         "LIBTPU_INIT_ARGS": _normalize_xla_flag_env,
-        "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_native_bool_env,
+        "TORCH_TPU_INTERNAL_MATERIALIZE_COLLECTIVE_TENSORS": _normalize_raw_env,
         "TORCH_TPU_INTERNAL_XLA_OPTIONS": _normalize_raw_env,
         "XLA_FLAGS": _normalize_xla_flag_env,
     }
