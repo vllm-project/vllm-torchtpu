@@ -324,19 +324,20 @@ def build_dcp_remote_dma_ops(
     attn: NewTokenAttention,
     kv_layout: _batched_rpa_configs.KVLayout,
 ) -> DcpRemoteDmaOps:
-    """The (gather_heads, exchange_merge, write_kv) ops: the remote-DMA
-    gather and exchange-merge jax_ops on the full-world DCP mesh (see
-    `dcp_gather_heads` and `dcp_exchange_merge`; the merge attends the step's
-    new tokens itself, as `attn` says) and the write of the new tokens into
-    this rank's KV pages (`cp_kv_write`), which the NEW_TOKENS_ONLY pass would
-    do. Build them before torch.compile traces the model (the mesh cannot be
-    built while tracing). A process is one DCP rank, so one set is built per
-    `attn`, and the op names are the same on every rank.
+    """The remote-DMA gather and exchange-merge jax_ops on the full-world DCP
+    mesh (see `dcp_gather_heads` and `dcp_exchange_merge`: the merge attends
+    the step's new tokens itself, as `attn` says) and the write of the new
+    tokens into this rank's KV pages (`cp_kv_write`), which the
+    NEW_TOKENS_ONLY pass would do. The write is an op of its own, off the
+    mesh: a mesh jax_op does not alias a donated operand, so the KV pool would
+    be copied in and out. Build them before torch.compile traces the model
+    (the mesh cannot be built while tracing). A process is one DCP rank, so
+    one set is built per `attn`, and the op names are the same on every rank.
 
     Each op's program holds this rank's DCP index as a constant under a name
     every rank shares, so a graph calling one is marked rank-dependent: no
     rank may replay a peer's artifact of it (TPU_PRECOMPILE_PEER_REPLAY, the
-    artifact store), which would target the peer's DMA partners (or pages)."""
+    artifact store), which would target the peer's DMA partners or pages."""
     for op_name in (_GATHER_HEADS_OP, _EXCHANGE_MERGE_OP, _KV_WRITE_OP):
         graph_fingerprint.mark_rank_dependent(op_name)
     instance = _alloc_instance_id()
@@ -450,8 +451,8 @@ def forward_with_dcp(
     most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take the gather and the
     merge as one-round Pallas remote DMAs instead
     (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
-    partials and attends the new tokens in the same local merge, in place of
-    the NEW_TOKENS_ONLY pass, whose KV write a small op does.
+    partials and attends the new tokens while they fly, in place of the
+    NEW_TOKENS_ONLY pass, whose KV write a small op does.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:
