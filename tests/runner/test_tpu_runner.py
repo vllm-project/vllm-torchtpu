@@ -3865,7 +3865,8 @@ def test_upload_unless_unchanged_can_copy_synchronously():
     runner = SimpleNamespace(device=torch.device("cpu"), _h2d_reuse={})
     host = MagicMock()
     host.dtype, host.shape = torch.int32, (2,)
-    host.numpy.return_value.tobytes.return_value = b"\x01"
+    raw = host.reshape.return_value.view.return_value.numpy.return_value
+    raw.tobytes.return_value = b"\x01"
     dev = TPUModelRunner._upload_unless_unchanged(runner, "k", host, non_blocking=False)
     host.to.assert_called_once_with(runner.device, non_blocking=False)
     again = TPUModelRunner._upload_unless_unchanged(

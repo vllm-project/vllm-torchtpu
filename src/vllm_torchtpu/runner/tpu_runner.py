@@ -2995,12 +2995,16 @@ class TPUModelRunner(GPUModelRunner):
                 constant_values=-1,
             )
 
-            cur_input_indices = torch.from_numpy(
-                padded_token_in_tpu_cur_input_indices
-            ).to(self.device, non_blocking=True)
-            pre_next_tokens_indices = torch.from_numpy(
-                padded_token_in_tpu_pre_next_tokens_indices
-            ).to(self.device, non_blocking=True)
+            # Steady decode keeps every request in its row, so these repeat
+            # step after step.
+            cur_input_indices = self._upload_unless_unchanged(
+                "subst_cur_input_indices",
+                torch.from_numpy(padded_token_in_tpu_cur_input_indices),
+            )
+            pre_next_tokens_indices = self._upload_unless_unchanged(
+                "subst_pre_next_tokens_indices",
+                torch.from_numpy(padded_token_in_tpu_pre_next_tokens_indices),
+            )
 
         return _substitute_placeholder_token(
             input_ids,
@@ -4286,7 +4290,9 @@ class TPUModelRunner(GPUModelRunner):
         input-staging fence, such as `sample_tokens()`, passes
         `non_blocking=False`.
         """
-        key = (host.dtype, tuple(host.shape), host.numpy().tobytes())
+        # Bytes through a uint8 view: NumPy has no bfloat16.
+        raw = host.reshape(-1).view(torch.uint8).numpy().tobytes()
+        key = (host.dtype, tuple(host.shape), raw)
         prev = self._h2d_reuse.get(slot)
         if prev is not None and prev[0] == key:
             return prev[1]
@@ -10479,7 +10485,10 @@ class TPUModelRunner(GPUModelRunner):
         temps_cpu[: cur_end_idx - cur_start_idx].copy_(
             self.input_batch.temperature_cpu_tensor[cur_start_idx:cur_end_idx]
         )
-        return temps_cpu.unsqueeze(1).to(logits.device, non_blocking=True)
+        # A request keeps its temperature for life: in steady decode this
+        # upload repeats step after step. Asynchronous, as before: the cache
+        # entry keeps the host tensor alive until the slot's next upload.
+        return self._upload_unless_unchanged("temperatures", temps_cpu.unsqueeze(1))
 
     def _topk_candidate_blocks(self) -> int:
         """`topk_candidate_blocks` for TPU_SAMPLER_TOPK_CANDIDATES and this
