@@ -27,7 +27,9 @@ per layer:
    block's first query: one matmul of the block's ``rel_states`` against a
    window of the reversed, zero-padded ``rel_proj``, aligned to the block by a
    lane roll of that small window, then a strided roll that moves row ``c``
-   by ``c`` (the relative shift of Transformer-XL), all in VMEM.
+   by ``c`` (the relative shift of Transformer-XL), all in VMEM. Wide
+   buckets' local prefill blocks attend in bands of 128 query rows, each over
+   only its rows' windows (``_Geometry.band_prefill``).
 
 Relative states with sinks move as fp32 ``[T, 1, w]`` rows: a token is then a
 leading (untiled) dim, so its DMAs may start and end at any token, and the
@@ -71,6 +73,9 @@ _DECODE_BUFFER_BYTES = 16 << 20
 _DECODE_SETS = 3
 # Buckets from which prefill blocks attend head by head (run_phase).
 _WIDE_TOKENS = 1024
+# Query rows of a band (``_Geometry.band_prefill``): a lane tile, the
+# granularity of the key columns a band skips.
+_BAND = 128
 # Rows of a q_res tile boundary (a multiple of every compute dtype's tile).
 _Q_TILE = 16
 # Output rows a resident call zeros at a time (at most a wide bucket's tokens).
@@ -90,6 +95,18 @@ _PROLOGUE_UNROLL = 4
 # block, slot) and the rows in flight per KV slot.
 _N_DEC, _N_PRE, _IN_CNT, _KV_CNT, _OUT_CNT, _OUT_PEND = 0, 1, 2, 3, 4, 5
 _LA_ITEM, _LA_BLOCK, _KV_FETCH, _KV_ROWS = 7, 8, 9, 10
+
+
+def _bands(num_tokens: int, window: int | None, rel_extent: int) -> bool:
+    """Whether a layer's prefill blocks may attend in bands
+    (``_Geometry.band_prefill``): wide buckets' local layers whose window is a
+    lane multiple within the bias extent."""
+    return (
+        window is not None
+        and num_tokens >= _WIDE_TOKENS
+        and window <= rel_extent
+        and window % _LANES == 0
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -173,6 +190,37 @@ class _Geometry:
         block's bias matmul picks up through a ones column: windows within
         the bias extent (every key a near block keeps is in the table)."""
         return self.window is not None and self.window <= self.rel_extent
+
+    @property
+    def band_prefill(self) -> bool:
+        """Whether prefill blocks attend in bands of ``_BAND`` query rows,
+        each over only the ``band_keys`` of its window (``attend_bands``),
+        where ``_bands`` allows and one KV block holds a q block's keys. The
+        block's keys land in the ring from row ``page_size`` on, starting at
+        the window's first key, so a band's keys and its bias window are
+        static."""
+        return (
+            _bands(self.num_tokens, self.window, self.rel_extent)
+            and self.block_q % _BAND == 0
+            and self.single_block(self.block_q, self.block_kv_prefill)
+        )
+
+    @property
+    def band_keys(self) -> int:
+        """Keys a band attends: its rows' windows, in whole lanes."""
+        return align_to(self.window + _BAND - 1, _LANES)
+
+    @property
+    def band_pages(self) -> int:
+        """Pages a band block copies: those of its keys from any first key."""
+        return cdiv(self.window + self.block_q - 1 + self.page_size - 1, self.page_size)
+
+    @property
+    def band_ring_rows(self) -> int:
+        """Ring rows of a band block: a page before its first key (where
+        that key's page starts), its pages, and a spare page past them where
+        copies past a short block land."""
+        return (self.band_pages + 2) * self.page_size
 
     @property
     def ring_decodes(self) -> bool:
@@ -495,6 +543,34 @@ def _kernel(
         for first in range(0, block_pages, run):
             pl.when(first < num)(functools.partial(copy_run, first))
 
+    def start_band_kv(seq, pos0, slot):
+        """Copies a band block's pages so that its window's first key (from
+        query ``pos0``) lands on ring row ``page_size``; copies past the
+        block's pages land on the spare page. A block whose window starts
+        before the sequence zeros the rows of the keys it lacks first (V
+        meets their zero weights)."""
+        first = pos0 - (g.window - 1)
+        lp0 = _div(jnp.maximum(first, 0), ps)
+        spare = (g.band_pages + 1) * ps
+
+        @pl.when(first < 0)
+        def _():
+            if interpret:
+                kv_buf[slot, ps : ps + g.window] = jnp.zeros(
+                    (g.window, *kv_buf.shape[2:]), kv_buf.dtype
+                )
+            else:
+                rows = pl.ds(ps * g.kv_rows, g.window * g.kv_rows)
+                kv_words[slot, rows] = jnp.zeros((g.window * g.kv_rows, D), jnp.uint32)
+
+        for i in range(g.band_pages):
+            row = jnp.minimum(ps + (lp0 + i) * ps - first, spare)
+            pltpu.make_async_copy(
+                cache_hbm.at[phys_page(seq, lp0 + i)],
+                kv_buf.at[slot, pl.ds(row, ps)],
+                kv_sems.at[slot],
+            ).start()
+
     def wait_kv(slot):
         rows = kv_buf.at[slot, pl.ds(0, counters_ref[_KV_ROWS + slot])]
         pltpu.make_async_copy(rows, rows, kv_sems.at[slot]).wait()
@@ -599,9 +675,89 @@ def _kernel(
             ]
         )
 
+    def attend_bands(kv_slot, pos0, q_all, aux_all, block_q, masked):
+        """Output rows ``[block_q, D]`` per query head of a band block (keys
+        in ``kv_slot`` as ``start_band_kv`` lands them): band ``b``'s rows
+        attend ring rows ``page_size + b * _BAND ..`` only, the keys of their
+        windows. A row's distance to the key on band column ``j`` is then
+        ``window - 1 + row - j`` in every band, so one ``rel_proj`` window,
+        read once, serves every band's bias. ``masked`` also masks keys
+        before the sequence's first (``start_band_kv`` zeroed them)."""
+        keys, bands = g.band_keys, block_q // _BAND
+        brows, bstack = stacker(_BAND)
+        sink_col = g.num_q_heads * R
+        # Column x of the window (mod its width) holds distance window - 1 - x:
+        # the strided roll moving row r by r puts each key's bias on its column.
+        a = g.anchor - (g.window - 1)
+        window = jnp.concatenate(
+            [proj_ref[:, a : a + keys], proj_ref[:, a - _BAND : a]], axis=1
+        )
+        precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
+        first = pos0 - (g.window - 1)
+
+        def bias_of(rel):
+            if g.mask_row:
+                rel = jnp.concatenate([rel, jnp.ones((_BAND, 1), rel.dtype)], axis=1)
+            b = jnp.dot(
+                rel, window, precision=precision, preferred_element_type=jnp.float32
+            )
+            return pltpu.roll(b, 0, 1, stride=1, stride_axis=0)[:, :keys]
+
+        outs = [[None] * bands for _ in range(g.num_q_heads)]
+        for kh, hs in enumerate(heads):
+            # Every band's keys, unpacked once.
+            k_all, v_all = load_kv(
+                kv_slot, kh, (bands - 1) * _BAND + keys, first_row=ps
+            )
+            scores = []
+            for b in range(bands):
+                rs = slice(b * _BAND, (b + 1) * _BAND)
+                k = k_all[b * _BAND : b * _BAND + keys]
+                v = v_all[b * _BAND : b * _BAND + keys]
+                q = bstack([q_all[rs, h * D : (h + 1) * D] for h in hs])
+                s = lax.dot_general(
+                    q.astype(g.compute_dtype),
+                    k,
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                s = s * g.sm_scale
+                s = s + bstack(
+                    [
+                        bias_of(aux_all[rs, h * R : (h + 1) * R].astype(g.bias_dtype))
+                        for h in hs
+                    ]
+                )
+                if masked:
+                    col = b * _BAND + lax.broadcasted_iota(jnp.int32, (brows, keys), 1)
+                    s = jnp.where(col >= -first, s, _NEG)
+                sinks = bstack(
+                    [aux_all[rs, sink_col + h : sink_col + h + 1] for h in hs]
+                )
+                scores.append((b, s, v, sinks))
+            # The online-softmax update of run_phase from m = sink, l = 1,
+            # acc = 0 (the same rounding).
+            for b, s, v, sinks in scores:
+                m_prev = jnp.broadcast_to(sinks, (brows, _LANES))
+                m_cur = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
+                p = jnp.exp(s - m_cur[:, :1])
+                alpha = jnp.exp(m_prev - m_cur)
+                denom = alpha * jnp.ones((brows, _LANES), jnp.float32) + jnp.sum(
+                    p, axis=1, keepdims=True
+                )
+                pv = jnp.dot(
+                    p.astype(g.compute_dtype), v, preferred_element_type=jnp.float32
+                )
+                acc = alpha[:, :1] * jnp.zeros((brows, D), jnp.float32) + pv
+                out = acc / denom[:, :1]
+                for j, h in enumerate(hs):
+                    outs[h][b] = out[j * _BAND : (j + 1) * _BAND]
+        return [jnp.concatenate(o, axis=0) for o in outs]
+
     def run_phase(num_items, item, block_q, block_kv):
         rows, stack = stacker(block_q)
         single_block = g.single_block(block_q, block_kv)
+        band = block_q > 1 and g.band_prefill
 
         def item_kv(i):
             seq, _, n, pos0 = item(i)
@@ -622,11 +778,15 @@ def _kernel(
             @pl.when(la_item < num_items)
             def _():
                 la_block = counters_ref[_LA_BLOCK]
-                seq, _, k_first, key_end, num_blocks, _ = item_kv(la_item)
+                seq, la_pos0, k_first, key_end, num_blocks, _ = item_kv(la_item)
                 k0 = k_first + la_block * block_kv
                 slot = counters_ref[_KV_FETCH]
-                start_kv(seq, k0, key_end, slot, block_kv)
-                counters_ref[_KV_ROWS + slot] = kv_pages(k0, key_end, block_kv) * ps
+                if band:
+                    start_band_kv(seq, la_pos0, slot)
+                    counters_ref[_KV_ROWS + slot] = g.band_pages * ps
+                else:
+                    start_kv(seq, k0, key_end, slot, block_kv)
+                    counters_ref[_KV_ROWS + slot] = kv_pages(k0, key_end, block_kv) * ps
                 counters_ref[_KV_FETCH] = next_slot(slot, g.kv_slots)
                 next_item = la_block + 1 >= num_blocks
                 counters_ref[_LA_ITEM] = la_item + next_item.astype(jnp.int32)
@@ -680,6 +840,23 @@ def _kernel(
                 else:
                     q_all = q_buf[in_slot, :block_q, 0, :]
                 aux_all = aux_buf[in_slot, :block_q, 0, :]
+                if band:
+                    kv_slot = counters_ref[_KV_CNT]
+                    counters_ref[_KV_CNT] = next_slot(kv_slot, g.kv_slots)
+                    fetch_ahead()
+                    wait_kv(kv_slot)
+
+                    def emit(masked):
+                        outs = attend_bands(
+                            kv_slot, pos0, q_all, aux_all, block_q, masked
+                        )
+                        write_out(token, n, outs)
+
+                    # Two programs, so the key mask stays off the common case.
+                    first = pos0 - (g.window - 1)
+                    pl.when(first >= 0)(functools.partial(emit, False))
+                    pl.when(first < 0)(functools.partial(emit, True))
+                    return
                 sink_col = g.num_q_heads * R
                 _, _, k_first, _, num_blocks, num_far = item_kv(i)
                 qs, rels = [], []
@@ -1218,7 +1395,8 @@ def _kernel(
                     pl.when(num_items > slot)(functools.partial(wait_out, slot, 1))
 
     def phase(num_items, item, block_q, block_kv):
-        if g.reads_past_copies(block_kv):
+        # A band block reads only rows its copies fill (or start_band_kv zeroed).
+        if g.reads_past_copies(block_kv) and not (block_q > 1 and g.band_prefill):
             pl.when(num_items > 0)(functools.partial(zero_ring, block_kv))
         run_phase(num_items, item, block_q, block_kv)
 
@@ -1372,11 +1550,13 @@ def default_block_sizes(
     pages_per_seq: int,
     sliding_window: int | None,
     kv_token_bytes: int,
+    rel_extent: int,
+    group: int,
 ) -> tuple[int, int, int, int, int, int]:
     """``(block_q, block_kv_prefill, block_kv_decode, kv_slots, decode_group,
     decode_width_step)`` from a tpu7x sweep of the Inkling-2-Small TP16 shard.
     Each KV block has a fixed cost, so blocks are large: a local layer's block
-    covers its whole window (a decode row's keys; a 384-query block's), a
+    covers its whole window (a decode row's keys; a q block's), a
     global decode reads its context in one block and computes the smallest
     multiple of ``decode_width_step`` keys that holds it. Both prefetch two
     KV blocks ahead; local layers run decodes four at a time (eight at a time
@@ -1393,7 +1573,15 @@ def default_block_sizes(
         )
         decode_width_step = align_to(1024, page_size)
     else:
-        block_q, kv_slots = 384, 3
+        # 512-query blocks where prefill blocks attend in bands
+        # (_Geometry.band_prefill), whose cost per block, not per band, a
+        # larger block spreads over more bands, while q and the output stay
+        # resident (rel_sink_paged_attention); 384 elsewhere.
+        bands = (
+            _bands(num_tokens, sliding_window, rel_extent)
+            and group * 512 <= _RESIDENT_ROWS
+        )
+        block_q, kv_slots = (512 if bands else 384), 3
         block_kv_prefill = align_to(sliding_window + block_q - 2, page_size) + page_size
         block_kv_decode = align_to(sliding_window - 1, page_size) + page_size
         group_bytes = _DECODE_SETS * block_kv_decode * kv_token_bytes
@@ -1472,7 +1660,13 @@ def rel_sink_paged_attention(
     pages_per_seq = block_tables.shape[0] // max_num_seqs
     kv_token_bytes = kv_rows * kv_packing * padded_dim * kv_cache.dtype.itemsize
     defaults = default_block_sizes(
-        num_tokens, page_size, pages_per_seq, sliding_window, kv_token_bytes
+        num_tokens,
+        page_size,
+        pages_per_seq,
+        sliding_window,
+        kv_token_bytes,
+        rel_extent,
+        num_q_heads // num_kv_heads,
     )
     block_q = defaults[0] if block_q is None else block_q
     block_kv_prefill = defaults[1] if block_kv_prefill is None else block_kv_prefill
@@ -1553,6 +1747,8 @@ def rel_sink_paged_attention(
         # q_rows staging: a prefill block, or 2 tiles per decode of a group.
         q_rows_rows = max(block_q, 2 * _Q_TILE * decode_group_big) + _Q_TILE
         ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
+        if geo.band_prefill:
+            ring_rows = geo.band_ring_rows
         if geo.decode_groups:
             # A page past the block: where short contexts' unused pages land.
             dec_slots = decode_sets * decode_group_big

@@ -359,6 +359,26 @@ def test_pallas_attention_wide_bucket(window: int | None, heads: int) -> None:
     )  # fmt: skip
 
 
+@pytest.mark.parametrize(
+    "kv_heads,heads,kv_dtype", [(1, 3, jnp.float8_e4m3fn), (2, 6, jnp.bfloat16)]
+)
+def test_pallas_attention_band_blocks(
+    kv_heads: int, heads: int, kv_dtype: jnp.dtype
+) -> None:
+    """Window prefill blocks of a wide bucket attend in bands: blocks whose
+    window starts before the sequence (a new prefill of several blocks, a
+    continuation crossing the window's start), a whole block and short ones."""
+    reqs = [Req(1023, 1), Req(5073, 1), Req(900, 700), Req(0, 1000), Req(4000, 384)]
+    reqs += [Req(2000, 17)]
+    _run_attention(
+        _AttentionCase(
+            reqs, heads, kv_heads, page_size=128, window=1024, rel_extent=1024,
+            num_tokens=2176, kv_dtype=kv_dtype,
+        ),
+        attend=_PALLAS,
+    )  # fmt: skip
+
+
 def _pallas_reversed_proj(q, k, v, rel_states, rel_proj, *args, **kwargs):
     """The kernel fed ``rel_proj`` as the model stores it (columns reversed)."""
     return _PALLAS(
