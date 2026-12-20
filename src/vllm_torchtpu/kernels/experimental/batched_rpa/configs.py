@@ -77,7 +77,9 @@ class AttentionScope(enum.StrEnum):
     """Which KV positions to attend to.
 
     FULL:            attend all positions (default).
-    CACHE_ONLY:      attend only cached tokens, skip new tokens.
+    CACHE_ONLY:      attend only cached tokens, skip new tokens. The kernel
+                     then expects zero new tokens per sequence (kv_new_lens),
+                     as the wrapper passes.
     NEW_TOKENS_ONLY: attend only new tokens, skip cached tokens.
     """
 
@@ -330,6 +332,19 @@ class RpaConfigs:
     @property
     def bkv_p(self) -> int:
         return pl.cdiv(self.block.bkv_sz, self.serve.page_size)
+
+    @property
+    def reads_new_kv(self) -> bool:
+        """Whether steps fetch and write back new tokens. A CACHE_ONLY call has
+        none: the wrapper passes zero new tokens per sequence."""
+        return self.serve.attention_scope != AttentionScope.CACHE_ONLY
+
+    @property
+    def stitches_new_kv(self) -> bool:
+        """Whether SEQ_ALONG_LANE steps stitch new tokens into the KV window.
+        Without new tokens the stitch only zero-fills lanes past the cache,
+        which the V mask (mask_invalid_v) already zeroes."""
+        return self.reads_new_kv or not self.serve.mask_invalid_v
 
     @property
     def bkv_p_cache(self) -> int:

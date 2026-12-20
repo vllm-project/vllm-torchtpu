@@ -507,7 +507,10 @@ def rpa_body(
     @pl.when(always_true)
     @jax.named_scope("stitch_and_issue_writeback")
     def _kv_store_fence():
-        if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE:
+        if (
+            cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+            and cfgs.stitches_new_kv
+        ):
             stitch_results = []
             for b_idx in range(cfgs.batch_size):
                 res = stitch_utils.stitch_new_kv_lane(

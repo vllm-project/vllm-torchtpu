@@ -193,6 +193,8 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
                     sem,
                 ).start()
 
+            if not self.cfgs.reads_new_kv:
+                continue
             # The new tokens are contiguous in both new_kv_hbm and VMEM, so entry 0
             # carries the single coalesced fetch for all of them.
             dma_entry = schedule_ref.dma_kv_new[block_idx, b, 0]
@@ -213,6 +215,8 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         slot: int | jax.Array,
         total_steps: int | jax.Array,
     ):
+        if not self.cfgs.reads_new_kv:
+            return
         is_no_op, block_idx = _step_guard(step, total_steps)
         kv_out_ref, _, schedule_ref = self.dst_ref
         assert self.sem_sends is not None

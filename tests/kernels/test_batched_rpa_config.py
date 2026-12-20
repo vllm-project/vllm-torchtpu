@@ -305,3 +305,40 @@ def test_dcp_pass_tiles(scope):
             )
         assert full_prefill.batch_size == 2
         assert full_prefill.bkv_sz == 256
+
+
+@pytest.mark.parametrize("scope", list(configs.AttentionScope))
+def test_only_cache_only_scope_skips_new_kv(scope):
+    """CACHE_ONLY calls get no new tokens (the wrapper passes zero per
+    sequence), so their steps skip the new-token fetch and writeback, and the
+    stitch while the V mask zeroes the lanes past the cache; every other scope
+    keeps them."""
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=16,
+        page_size=128,
+        total_q_tokens=64,
+        num_page_indices=16 * 256,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        cp_group_size=8 if scope != configs.AttentionScope.FULL else None,
+        attention_scope=scope,
+    )
+    cfgs = configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=4, bq_c_sz=4, bkv_sz=3072, batch_size=8),
+        model=configs.ModelConfigs(
+            num_q_heads=16, num_kv_heads=1, head_dim=256, mask_value=-1e9
+        ),
+        serve=serve_cfg,
+        mode=configs.RpaCase.DECODE,
+        vmem_limit_bytes=64 * 1024 * 1024,
+    )
+    cache_only = scope == configs.AttentionScope.CACHE_ONLY
+    assert cfgs.reads_new_kv == (not cache_only)
+    assert cfgs.stitches_new_kv == (not cache_only)
+    unmasked = dataclasses.replace(
+        cfgs, serve=dataclasses.replace(serve_cfg, mask_invalid_v=False)
+    )
+    assert unmasked.stitches_new_kv
