@@ -90,6 +90,12 @@ _O_CHUNK = 512
 # KV heads) ran out of the 48 MiB scoped VMEM.
 _RESIDENT_VMEM_BYTES = 33 << 20
 _RESIDENT_ROWS = 1536
+_VMEM_LIMIT_BYTES = 48 << 20
+# Decode-sized calls (no wider than the batch) declare their scratch plus this,
+# not _VMEM_LIMIT_BYTES: XLA keeps a call's declared VMEM clear of the weight
+# prefetches that span it. Mosaic's own buffers and the VMEM operand took
+# 0.3-0.9 MiB beyond the scratch in the TP16 decode buckets (deviceless tpu7x).
+_DECODE_VMEM_MARGIN = 8 << 20
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
 _PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
@@ -2023,23 +2029,28 @@ def rel_sink_paged_attention(
             pltpu.SemaphoreType.DMA,
         ]
 
+    def vmem_bytes(geo):
+        return sum(
+            math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
+            for x in scratch_shapes(geo)
+            if not isinstance(x, pltpu.SemaphoreType) and x.memory_space == pltpu.VMEM
+        )
+
     # q and the output resident in VMEM where the whole scratch stays within a
     # budget that left the compiler room in the tested geometries, and the
     # stacked score tiles are no taller than a TP16 global block's.
     resident = dataclasses.replace(geo, resident=True)
-    vmem_bytes = sum(
-        math.prod(x.shape) * jnp.dtype(x.dtype).itemsize
-        for x in scratch_shapes(resident)
-        if not isinstance(x, pltpu.SemaphoreType) and x.memory_space == pltpu.VMEM
-    )
     if (
         num_tokens >= _WIDE_TOKENS
         # The compute-dtype output must round like the caller's cast of fp32.
         and q.dtype == k.dtype
         and geo.group * block_q <= _RESIDENT_ROWS
-        and vmem_bytes <= _RESIDENT_VMEM_BYTES
+        and vmem_bytes(resident) <= _RESIDENT_VMEM_BYTES
     ):
         geo = resident
+    vmem_limit = _VMEM_LIMIT_BYTES
+    if num_tokens <= max_num_seqs:
+        vmem_limit = min(vmem_limit, vmem_bytes(geo) + _DECODE_VMEM_MARGIN)
     hbm = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=4,
@@ -2063,7 +2074,7 @@ def rel_sink_paged_attention(
         input_output_aliases={8: 1},
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
-            vmem_limit_bytes=48 << 20,
+            vmem_limit_bytes=vmem_limit,
             # Logical page indices stay in their sequence's row of
             # block_tables (clipped, or bounded by the decode block), page
             # writes clip the page id (phys_page) and token ranges follow
