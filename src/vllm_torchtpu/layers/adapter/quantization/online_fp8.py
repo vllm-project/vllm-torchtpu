@@ -35,6 +35,7 @@ if TYPE_CHECKING:
     from vllm.model_executor.models.utils import WeightsMapper
 
     from vllm_torchtpu.layers.adapter.quantization.configs import TpuLinear
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
 
 logger = init_logger(__name__)
@@ -127,6 +128,14 @@ class OnlineFp8Policy:
                 )
             w8a16_max_rows_overrides[pattern] = _validate_w8a16_max_rows(
                 max_rows, f"tpu_online_fp8.w8a16_max_rows_overrides[{pattern!r}]"
+            )
+        if scheme == "per_block" and (
+            (w8a16_max_rows or 0) > 0
+            or any(v > 0 for v in w8a16_max_rows_overrides.values())
+        ):
+            raise ValueError(
+                "tpu_online_fp8.w8a16_max_rows and w8a16_max_rows_overrides must be "
+                "0 or omitted for per_block: blockwise FP8 weights always run W8A8"
             )
         targets = value.get("targets", [])
         exclude = value.get("exclude", [])
@@ -276,6 +285,7 @@ def validate_online_fp8(
         if not getattr(layer, "_tpu_online_fp8_processed", False):
             raise ValueError(f"Online FP8 target {prefix} was not processed")
         layer = cast("TpuLinear", layer)
+        method = cast("VllmFp8LinearMethodTPU", method)
         weight, scale = layer.weight, layer.weight_scale
         keep_layout = getattr(layer, KEEP_VLLM_LAYOUT_ATTR, False)
         n_out = weight.shape[0] if keep_layout else weight.shape[1]
@@ -301,7 +311,7 @@ def validate_online_fp8(
         ):
             raise ValueError(f"Invalid online FP8 runtime format for {prefix}")
         expected_w8a16 = policy.resolve_w8a16_max_rows(prefix, aliases)
-        actual_w8a16 = getattr(method, "w8a16_max_rows", None)
+        actual_w8a16 = method.w8a16_max_rows
         if expected_w8a16 is not None and actual_w8a16 != expected_w8a16:
             raise ValueError(
                 f"Invalid online FP8 w8a16_max_rows for {prefix}: "
