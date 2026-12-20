@@ -191,6 +191,7 @@ def csa2_pipeline_chunks(
             sink,
             rope,
             main_lengths=counts,
+            stream_metadata=True,
             **kwargs,
         )
         return output, gathered_words, gathered_scales, counts
