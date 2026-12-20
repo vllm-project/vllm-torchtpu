@@ -66,15 +66,33 @@ independently, so the cuts' ids concatenate to the piece's ids. Only a
 tokenizer whose pre-tokenizer splits by regex qualifies, and the rule is also
 probed against a whole-text encode when the segment tokenizer is built; a
 tokenizer that fails either is refused.
+
+Pieces shared across API servers (``VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR``):
+the cache above is per process, and with ``--api-server-count N`` the turns of
+one conversation land on any of the N servers, so a long message is encoded
+again on every server it reaches. With a directory set (a tmpfs such as
+``/dev/shm``), the ids of every new piece of at least
+``_SHARED_MIN_CHARS`` characters are also written there, one file per piece
+named by a hash of its text, under a subdirectory named by a hash of the
+tokenizer, and a server whose own cache misses reads them from there before
+encoding. The files are kept to about ``VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES``
+per tokenizer, least recently read first.
 """
 
 from __future__ import annotations
 
 import bisect
+import contextlib
 import copy
+import fcntl
+import hashlib
 import json
+import os
 import re
+import stat
 import threading
+import time
+from array import array
 from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Any
@@ -88,6 +106,11 @@ logger = init_logger(__name__)
 _MIN_CACHED_CHARS = 64
 
 _FIRST_COMPARED_CHARS = 4096
+# Pieces at least this long go to the shared directory: reading their ids back
+# costs a small fraction of encoding them, and short pieces would only add files.
+_SHARED_MIN_CHARS = 4096
+# A shared piece's temporary file this old was left by a writer that died.
+_STALE_TMP_S = 600
 # Where a long piece may be cut (see the module docstring).
 _SAFE_CUT = re.compile(r"(?<=[A-Za-z]) (?=[A-Za-z])")
 # Text the cut rule is checked on: words, numbers, punctuation, code, CJK,
@@ -318,6 +341,122 @@ class RecentPrompts:
             self._prompts.popitem(last=False)
 
 
+class SharedPieces:
+    """Piece ids that every process using the same directory and tokenizer
+    shares: one file per piece, uint32 ids (a damaged id is out of the
+    vocabulary and raises), named by a hash of the piece text, under a
+    subdirectory named by ``fingerprint``. A file appears only
+    complete (written aside, then renamed), so a reader sees a whole file or
+    none. Reading a file marks it used; once a process has written an eighth
+    of ``max_bytes`` since its last sweep, it deletes the least recently used
+    files until the subdirectory holds three quarters of ``max_bytes``. The
+    bound is approximate: with N writers the subdirectory can exceed it by up
+    to N eighths of ``max_bytes`` between sweeps.
+    """
+
+    def __init__(self, root: str, fingerprint: str, max_bytes: int):
+        self._dir = os.path.join(root, fingerprint)
+        os.makedirs(root, 0o700, exist_ok=True)
+        with contextlib.suppress(FileExistsError):  # another server made it
+            os.mkdir(self._dir, 0o700)
+        # In-vocabulary ids read from here are trusted, so only this user may
+        # write them: neither directory may let anyone else replace its entries.
+        for path in (root, self._dir):
+            st = os.lstat(path)
+            if (
+                not stat.S_ISDIR(st.st_mode)
+                or st.st_uid != os.geteuid()
+                or st.st_mode & 0o022
+            ):
+                raise PermissionError(
+                    f"VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR: {path} must be a "
+                    f"directory owned by uid {os.geteuid()}, not group- or "
+                    f"world-writable (owner {st.st_uid}, mode "
+                    f"{st.st_mode & 0o777:o})"
+                )
+        self._max_bytes = max_bytes
+        self._written = 0
+        self._lock = threading.Lock()
+        self._warned = 0.0
+
+    def _path(self, piece: str) -> str:
+        digest = hashlib.blake2b(
+            piece.encode("utf-8", "surrogatepass"), digest_size=16
+        ).hexdigest()
+        return os.path.join(self._dir, digest[:2], digest[2:])
+
+    def get(self, piece: str) -> array | None:
+        path = self._path(piece)
+        try:
+            with open(path, "rb") as f:
+                data = f.read()
+        except FileNotFoundError:
+            return None
+        # A sweep may delete the file after the read; the ids are already read.
+        with contextlib.suppress(FileNotFoundError):
+            os.utime(path)
+        ids = array("I")
+        ids.frombytes(data)
+        return ids
+
+    def put(self, piece: str, ids: list[int]) -> None:
+        path = self._path(piece)
+        data = array("I", ids).tobytes()
+        tmp = f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(path), 0o700, exist_ok=True)
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+        except OSError as e:
+            # The ids are already computed: a full or unwritable directory
+            # costs sharing, not the request. Warned at most once a minute.
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(tmp)
+            if time.monotonic() - self._warned > 60:
+                self._warned = time.monotonic()
+                logger.warning(
+                    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR: write failed: %s", e
+                )
+            return
+        with self._lock:
+            self._written += len(data)
+            if self._written < self._max_bytes // 8:
+                return
+            self._written = 0
+        threading.Thread(target=self._sweep, daemon=True).start()
+
+    def _sweep(self) -> None:
+        with open(os.path.join(self._dir, ".sweep.lock"), "w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return  # another process is sweeping
+            files, total = [], 0
+            with os.scandir(self._dir) as subs:
+                dirs = [sub.path for sub in subs if sub.is_dir()]
+            for sub in dirs:
+                with os.scandir(sub) as entries:
+                    for entry in entries:
+                        # Another process may rename or delete it meanwhile.
+                        with contextlib.suppress(FileNotFoundError):
+                            st = entry.stat()
+                            if entry.name.endswith(".tmp"):
+                                # Being written, unless its writer died long ago.
+                                if st.st_mtime < time.time() - _STALE_TMP_S:
+                                    os.unlink(entry.path)
+                                continue
+                            files.append((st.st_mtime, st.st_size, entry.path))
+                            total += st.st_size
+            files.sort()
+            for _, size, path in files:
+                if total <= self._max_bytes * 3 // 4:
+                    break
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+                total -= size
+
+
 class SegmentTokenizer:
     """Encodes text exactly as ``backend.encode(text, add_special_tokens=False)``."""
 
@@ -327,6 +466,8 @@ class SegmentTokenizer:
         max_cached_tokens: int,
         max_prompts: int = 0,
         chunk_chars: int = 0,
+        shared_dir: str = "",
+        shared_bytes: int = 0,
     ):
         # Private copy: transformers mutates truncation/padding on the shared
         # backend per call, which must not leak into these encodes.
@@ -358,6 +499,11 @@ class SegmentTokenizer:
         self._chunk_chars = chunk_chars
         if chunk_chars:
             self._check_cut_rule()
+        self._shared = None
+        if shared_dir:
+            fingerprint = hashlib.sha256(self._backend.to_str().encode()).hexdigest()
+            self._shared = SharedPieces(shared_dir, fingerprint[:16], shared_bytes)
+        self.shared_hits = 0
 
     @staticmethod
     def _cuts(piece: str, chunk_chars: int) -> list[str]:
@@ -491,9 +637,13 @@ class SegmentTokenizer:
                     found[piece] = None  # type: ignore[assignment]
                     todo.append(piece)
             self.misses += len(todo)
+        if self._shared is not None and todo:
+            todo = self._read_shared(todo, found)
         if todo:
             for piece, ids in zip(todo, self._encode(todo)):
                 found[piece] = ids
+                if self._shared is not None and len(piece) >= _SHARED_MIN_CHARS:
+                    self._shared.put(piece, ids)
             with self._lock:
                 for piece in todo:
                     if len(piece) >= _MIN_CACHED_CHARS:
@@ -508,6 +658,24 @@ class SegmentTokenizer:
             else:
                 out.extend(found[piece])
         return TokenizedPrompt(text, out, token_starts, token_ends, ids_through_token)
+
+    def _read_shared(self, todo: list[str], found: dict[str, list[int]]) -> list[str]:
+        """Fill ``found`` with the pieces of ``todo`` the shared directory has;
+        return the pieces still to encode."""
+        left = []
+        for piece in todo:
+            shared = (
+                self._shared.get(piece) if len(piece) >= _SHARED_MIN_CHARS else None
+            )
+            if shared is None:
+                left.append(piece)
+                continue
+            ids = list(map(self._ints.__getitem__, shared))
+            found[piece] = ids
+            with self._lock:
+                self.shared_hits += 1
+                self._insert(piece, ids)
+        return left
 
     def _insert(self, piece: str, ids: list[int]) -> None:
         if len(ids) > self._max_cached_tokens:
@@ -537,7 +705,12 @@ _INSTANCES_LOCK = threading.Lock()
 
 
 def get_segment_tokenizer(
-    tokenizer: Any, max_cached_tokens: int, max_prompts: int = 0, chunk_chars: int = 0
+    tokenizer: Any,
+    max_cached_tokens: int,
+    max_prompts: int = 0,
+    chunk_chars: int = 0,
+    shared_dir: str = "",
+    shared_bytes: int = 0,
 ):
     """One ``SegmentTokenizer`` per vLLM tokenizer object, or None if ineligible."""
     with _INSTANCES_LOCK:
@@ -552,15 +725,25 @@ def get_segment_tokenizer(
         else:
             reason = SegmentTokenizer.eligible(backend)
         if reason is None:
-            seg = SegmentTokenizer(backend, max_cached_tokens, max_prompts, chunk_chars)
+            seg = SegmentTokenizer(
+                backend,
+                max_cached_tokens,
+                max_prompts,
+                chunk_chars,
+                shared_dir,
+                shared_bytes,
+            )
             logger.info(
                 "VLLM_TPU_SEGMENT_TOKENIZE: piecewise prompt tokenization on "
                 "(%d added tokens, cache %d tokens, ~12 B/token, prefix reuse "
-                "over %d recent prompts, long pieces cut every %d chars).",
+                "over %d recent prompts, long pieces cut every %d chars, "
+                "shared pieces in %r up to %d bytes).",
                 len(seg._added_id),
                 max_cached_tokens,
                 max_prompts,
                 chunk_chars,
+                shared_dir,
+                shared_bytes,
             )
         else:
             logger.warning(
@@ -638,13 +821,20 @@ def patch_renderer_segment_tokenize() -> None:
     max_cached = envs.VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS
     max_prompts = envs.VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS
     chunk_chars = envs.VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS
+    shared_dir = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR
+    shared_bytes = envs.VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES
 
     def _tokenize_prompt(self, prompt, params):
         kwargs = params.get_encode_kwargs()
         if kwargs.get("add_special_tokens") or self._wants_offsets(prompt, params):
             return orig(self, prompt, params)
         seg = get_segment_tokenizer(
-            self.get_tokenizer(), max_cached, max_prompts, chunk_chars
+            self.get_tokenizer(),
+            max_cached,
+            max_prompts,
+            chunk_chars,
+            shared_dir,
+            shared_bytes,
         )
         if seg is None:
             return orig(self, prompt, params)

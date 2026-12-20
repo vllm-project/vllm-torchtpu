@@ -233,6 +233,8 @@ if TYPE_CHECKING:
     VLLM_TPU_SEGMENT_TOKENIZE_CACHE_TOKENS: int = 33554432
     VLLM_TPU_SEGMENT_TOKENIZE_PREFIX_PROMPTS: int = 0
     VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS: int = 0
+    VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR: str = ""
+    VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES: int = 1073741824
     VLLM_TPU_DETOK_PRIME_SUFFIX: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_STREAM_INTERVAL: int | None = None
@@ -1567,6 +1569,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # encoded across cores (segment_tokenize.py). 0 encodes each piece whole.
     "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS": env_nonnegative_int(
         "VLLM_TPU_SEGMENT_TOKENIZE_CHUNK_CHARS", 0
+    ),
+    # Directory (a tmpfs, e.g. /dev/shm/...) where the API servers of a host
+    # share long pieces' ids (segment_tokenize.py). Empty shares nothing.
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR": env_str(
+        "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_DIR", ""
+    ),
+    # About how many bytes the shared pieces of one tokenizer keep (4 B per
+    # token; see SharedPieces in segment_tokenize.py).
+    "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES": env_positive_int(
+        "VLLM_TPU_SEGMENT_TOKENIZE_SHARED_BYTES", 1073741824
     ),
     # API server: prime each request's decode stream with the shortest prompt
     # suffix of 4 to 23 tokens that decodes to whole characters, instead of
