@@ -49,8 +49,10 @@ VPU_ROW_GROUP = 16
 def vpu_features():
     """Features of the reduced-VPU inner loop requested by the environment."""
     raw = envs.VLLM_TPU_QSA_PREFILL_VPU
-    if raw in ("", "0"):
+    if raw == "0":
         return ()
+    if raw == "":
+        raw = "2"
     if raw in VPU_PRESETS:
         names = VPU_PRESETS[raw]
     else:
@@ -261,15 +263,15 @@ def _compact_active(active):
 
 
 def _selection_words_split(blocks, lengths, *, ratio, groups):
-    """Return (word, bit) for ``blocks`` and (tail_word, tail_bit) for ``lengths``."""
+    """Return (word, bit_idx) for ``blocks`` and (tail_word, tail_bit_idx) for ``lengths``."""
     valid_blk = (blocks >= 0) & (blocks < groups)
-    word = jnp.where(valid_blk, blocks // 32, -1)
-    bit = jnp.where(valid_blk, jnp.int32(1) << (blocks % 32), 0)
+    word = jnp.where(valid_blk, blocks >> 5, -1)
+    bit_idx = jnp.where(valid_blk, blocks & 31, 0)
     tail = lengths // ratio
     valid_tail = (lengths > 0) & (lengths % ratio != 0) & (tail < groups)
-    tail_word = jnp.where(valid_tail, tail // 32, -1)
-    tail_bit = jnp.where(valid_tail, jnp.int32(1) << (tail % 32), 0)
-    return word, bit, tail_word, tail_bit
+    tail_word = jnp.where(valid_tail, tail >> 5, -1)
+    tail_bit_idx = jnp.where(valid_tail, tail & 31, 0)
+    return word, bit_idx, tail_word, tail_bit_idx
 
 
 def _selection_words(blocks, lengths, *, ratio, groups):
@@ -355,10 +357,8 @@ def _ranged_bitset_kernel(
     end_ref,
     lo_ref,
     hi_ref,
-    word_ref,
-    bit_ref,
-    tail_word_ref,
-    tail_bit_ref,
+    packed_ref,
+    tail_packed_ref,
     out_ref,
     *,
     groups,
@@ -371,11 +371,12 @@ def _ranged_bitset_kernel(
     are the same integers, added in the same per-chunk order.
     """
     block = pl.program_id(0)
-    width = word_ref.shape[2]
+    width = packed_ref.shape[2]
     out_ref[...] = jnp.zeros(out_ref.shape, jnp.int32)
     sublane = lax.broadcasted_iota(jnp.int32, (8, width), 0)
-    t_word = tail_word_ref[0, :, :]
-    t_bit = tail_bit_ref[0, :, :]
+    t_p = tail_packed_ref[0, :, :]
+    t_word = t_p >> 5
+    t_bit = jnp.int32(1) << (t_p & 31)
 
     def group(index, _):
         base = index * 8
@@ -383,8 +384,9 @@ def _ranged_bitset_kernel(
 
         def accumulate(chunk, accs):
             start = pl.multiple_of(chunk * 8, 8)
-            word = word_ref[0, pl.ds(start, 8), :]
-            bit = bit_ref[0, pl.ds(start, 8), :]
+            p = packed_ref[0, pl.ds(start, 8), :]
+            word = p >> 5
+            bit = jnp.int32(1) << (p & 31)
             return tuple(
                 acc + jnp.where(word == base + k, bit, 0) for k, acc in enumerate(accs)
             )
@@ -547,18 +549,15 @@ def _selection_bitset(
             words,
             rows,
         )
-        word_layout, bit_layout = layout(word, -1), layout(bit, 0)
-        t_w_layout = jnp.pad(
-            tail_w.reshape(nblocks, 1, query_block),
+        packed = jnp.where(word >= 0, (word << 5) | bit, -1)
+        t_packed = jnp.where(tail_w >= 0, (tail_w << 5) | tail_b, -1)
+        packed_layout = layout(packed, -1)
+        t_p_layout = jnp.pad(
+            t_packed.reshape(nblocks, 1, query_block),
             ((0, 0), (0, 7), (0, width - query_block)),
             constant_values=-1,
         )
-        t_b_layout = jnp.pad(
-            tail_b.reshape(nblocks, 1, query_block),
-            ((0, 0), (0, 7), (0, width - query_block)),
-            constant_values=0,
-        )
-        lo, hi = _chunk_ranges(word_layout, groups_per_block)
+        lo, hi = _chunk_ranges(packed_layout >> 5, groups_per_block)
         return pl.pallas_call(
             functools.partial(_ranged_bitset_kernel, groups=groups_per_block),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -566,8 +565,6 @@ def _selection_bitset(
                 grid=(nblocks,),
                 in_specs=[
                     pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
-                    pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
-                    pl.BlockSpec((1, 8, width), lambda b, *_: (b, 0, 0)),
                     pl.BlockSpec((1, 8, width), lambda b, *_: (b, 0, 0)),
                 ],
                 out_specs=pl.BlockSpec((1, words, width), lambda b, *_: (b, 0, 0)),
@@ -576,7 +573,7 @@ def _selection_bitset(
             out_shape=jax.ShapeDtypeStruct((nblocks, words, width), jnp.int32),
             interpret=interpret,
             name="qsa_prefill_selection_bitset_ranged",
-        )(first, end, lo, hi, word_layout, bit_layout, t_w_layout, t_b_layout)
+        )(first, end, lo, hi, packed_layout, t_p_layout)
     return pl.pallas_call(
         _bitset_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -2081,7 +2078,7 @@ def _block_sparse_gqa_prefill(
                     (
                         kv_tile
                         + (
-                            4
+                            18
                             if paired_pages and cache.dtype == jnp.float8_e4m3fn
                             else 0
                         ),
@@ -2095,7 +2092,7 @@ def _block_sparse_gqa_prefill(
                     (
                         kv_tile
                         + (
-                            4
+                            18
                             if paired_pages and cache.dtype == jnp.float8_e4m3fn
                             else 0
                         ),
@@ -2143,7 +2140,12 @@ def _block_sparse_gqa_prefill(
         # Paired pages need 61.13 MiB at Q256 on v7; the tuned allowance
         # remains below its 64 MiB per core. Preserve the KV128 budgets.
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
+            dimension_semantics=(
+                ("parallel",)
+                if query_heads <= 8
+                and (parts * words * part_width * 4) <= 12 * 1024 * 1024
+                else ("arbitrary",)
+            ),
             vmem_limit_bytes=(
                 PAIRED_PAGE_VMEM_MIB.get(
                     query_block, max(PAIRED_PAGE_VMEM_MIB.values())
@@ -2482,6 +2484,7 @@ def block_sparse_gqa_attention(
         )
         stab = bound_stabilizer(query, k_scale=k_scale, bound=bound)
         live_rows = (lengths > 0)[:, None]
+
         def _compute_lost():
             if dcp is not None:
                 group = jnp.where(blocks >= 0, blocks, 0)
