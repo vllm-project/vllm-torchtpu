@@ -968,6 +968,12 @@ def fused_ep_moe_v2(
         q = q.reshape(-1, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
         return q, row_scale
 
+    def join_tail(q_g, q_tail):
+        """q_g with the last dispatch chunk's gathered rows written in."""
+        return lax.dynamic_update_slice_in_dim(
+            q_g, q_tail, (dispatch_chunks - 1) * ep * chunk_rows, 0
+        )
+
     def chunk_major_rows(rows):
         """Token numbers (shard-major) as rows of the dispatch chunks'
         gathers taken end to end: chunk, then shard, then row in chunk."""
@@ -1202,10 +1208,17 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         expert_load_l=None,
+        q_tail=None,
     ):
-        """Plan, kernel and combine over the gathered rows and payload."""
+        """Plan, kernel and combine over the gathered rows and payload.
+
+        q_tail, with chunked dispatch, is the last chunk's gather, not yet
+        written into q_g.
+        """
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
+            if q_tail is not None:
+                q_g = join_tail(q_g, q_tail)
             plan = routing_plan(exchange, rank_l, plan_shape)
             token_gather = plan.token_gather
             if dispatch_chunks > 1:
@@ -1283,8 +1296,20 @@ def fused_ep_moe_v2(
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
         # either way; only the queue moves.
+        #
+        # With chunked dispatch the barrier holds back the last chunk's gather
+        # rather than its join into q_g: the scatters still queue behind the
+        # last gather (the earlier ones are issued under the ranges after
+        # them), and the join, a TensorCore copy reading nothing they write,
+        # is left free to run inside their wait (compilation/moe_schedule.py
+        # places it there).
         if not use_split_sc and t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            if q_tail is None:
+                slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            else:
+                slab_row, q_tail = lax.optimization_barrier((slab_row, q_tail))
+        if q_tail is not None:
+            q_g = join_tail(q_g, q_tail)
         merged_scale_bits = None
         if use_split_sc:
             from vllm_torchtpu.kernels.fused_moe.v2.scatter import scatter_pair
@@ -1422,6 +1447,7 @@ def fused_ep_moe_v2(
             bias_it,
         ) = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        q_tail = None
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
 
@@ -1448,19 +1474,21 @@ def fused_ep_moe_v2(
         else:
             if dispatch_chunks > 1:
                 # Each chunk's gather is copied into its rows of one buffer as
-                # it lands. The buffer is never initialized (every row is
-                # written), and a concatenate instead would be one more copy
-                # of all of them after the last gather.
+                # it lands, the last one's in compute_local. The buffer is
+                # never initialized (every row is written), and a concatenate
+                # instead would be one more copy of all of them after the last
+                # gather.
                 q_g = _unwritten(
                     (ep * t_local,) + q_l[0].shape[1:], q_l[0].dtype, q_l[0]
                 )
-                for c, q in enumerate(q_l):
+                for c, q in enumerate(q_l[:-1]):
                     q_g = lax.dynamic_update_slice_in_dim(
                         q_g,
                         lax.all_gather(q, ax, axis=0, tiled=True),
                         c * ep * chunk_rows,
                         0,
                     )
+                q_tail = lax.all_gather(q_l[-1], ax, axis=0, tiled=True)
             else:
                 q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
             topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
@@ -1484,6 +1512,7 @@ def fused_ep_moe_v2(
             bias_it,
             x_l.dtype,
             expert_load_l,
+            q_tail,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
