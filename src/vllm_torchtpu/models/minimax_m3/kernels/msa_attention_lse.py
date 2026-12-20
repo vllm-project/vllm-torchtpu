@@ -720,6 +720,7 @@ def _kernel(
     bf16_cache: bool = False,
     row_split: int = 1,
     tiles_per_head: int = 0,
+    heads_per_step: int = 1,
     precision: frozenset = frozenset(),
     pair: bool | int = False,  # True or N: up to N tiles a body (`_pair_loop`)
     table_rows=None,
@@ -785,7 +786,9 @@ def _kernel(
 
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
-    `tiles_per_head`, not `head_ref[0]`.
+    `tiles_per_head`, not `head_ref[0]`. With `heads_per_step` (> 1), a grid
+    step's blocks hold that many KV heads' query heads over every token
+    (`_attention_call`).
 
     With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
     `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
@@ -797,6 +800,9 @@ def _kernel(
     ``window_ref`` notes which, and where it starts), else one row a page."""
     assert q_ready is None or pair, "q_ready: `_pair_loop` waits for the query block"
     assert not lse_heads or not transposed, "lse_heads: rows on sublanes (`attend`)"
+    assert heads_per_step == 1 or (pair and sorted_sets and lse_heads), (
+        "heads_per_step: sorted paired sets, each tile storing its own rows"
+    )
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -980,8 +986,19 @@ def _kernel(
 
         if tiles_per_step > 1:
             tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
-            bq = q_ref.shape[1] // tiles_per_step
             at = tile % tiles_per_step if step_first is None else tile - step_first
+            block_tiles = tiles_per_step
+            if heads_per_step > 1:
+                # The step's blocks hold its KV heads' query heads (selections)
+                # over every token: the tile's head part, then its rows.
+                block_tiles = tiles_per_head
+                part, at = at // block_tiles, at % block_tiles
+                hg = q_ref.shape[0] // heads_per_step
+                heads = pl.ds(pl.multiple_of(part * hg, hg), hg)
+                q_ref, o_ref = q_ref.at[heads], o_ref.at[heads]
+                lse_ref = lse_ref.at[heads]
+                selected_ref = selected_ref.at[part]
+            bq = q_ref.shape[1] // block_tiles
             start = at * bq
             rows = pl.ds(pl.multiple_of(start, bq), bq)
             q_ref = q_ref.at[:, rows, :]
@@ -2606,8 +2623,11 @@ def _attention_call(
             b, q_hbm = pl.program_id(0), refs[3]
 
             def q_copy(step):
-                first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
-                heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                if heads_per_step > 1:
+                    first, heads = 0, pl.ds(step * step_heads, step_heads)
+                else:
+                    first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
+                    heads = pl.ds(step // steps_per_head * num_heads, num_heads)
                 src = q_hbm.at[heads, pl.ds(first, q_rows)]
                 slot = step % 2
                 return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
@@ -2630,13 +2650,27 @@ def _attention_call(
         )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
+    # One-call steps of several whole KV heads (`_one_call_heads`): blocks of
+    # their query heads over every token.
+    heads_per_step = (
+        tiles_per_step // tiles_per_head
+        if tiles_per_head and tiles_per_step > tiles_per_head
+        else 1
+    )
+    assert heads_per_step == 1 or tiles_per_step % tiles_per_head == 0
+    step_heads = heads_per_step * num_heads
+    step_rows = tiles_per_step * block_q // heads_per_step
 
     def tile_block(b, *prefetch):  # (packed, [table], heads, offset)
+        if heads_per_step > 1:
+            return (0, 0)
         if steps_per_head:
             return (b % steps_per_head, 0)
         return (prefetch[-1][0] // tiles_per_step + b, 0)
 
     def head_major_block(w, *prefetch):
+        if heads_per_step > 1:
+            return (w, 0, 0)
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
@@ -2718,12 +2752,13 @@ def _attention_call(
     # `pair` one-call calls with q in HBM copy each grid step's query block
     # themselves, the first after the call's first page copies start and the
     # next one a step ahead, instead of the pipeline's copy ahead of the body.
-    q_rows = tiles_per_step * block_q
-    # A paired one-call decode call (a KV head's tiles one grid step) writes
+    q_rows = step_rows
+    # A paired one-call decode call (whole KV heads a grid step) writes
     # its lse as [G, tiles, Hg * Bq]: the block spans the tile axis, so it
     # needs no unit sublane axis, whose squeeze XLA ran as a reduce after the
     # call (decode twin: 0.6-0.7 us a layer at 16 / 32 / 64 tokens).
-    lse_unit = not (pair and steps_per_head == 1 and not aliased)
+    whole_heads = steps_per_head == 1 or heads_per_step > 1
+    lse_unit = not (pair and whole_heads and not aliased)
     # Such a call writes its lse head-major, [G * Hg, T], the layout the DCP
     # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
     # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
@@ -2739,8 +2774,8 @@ def _attention_call(
         num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
     )
     q_manual = bool(
-        _DECODE_Q_MANUAL and pair and q_in_hbm and steps_per_head
-        and (steps_per_head == 1 or q_rows % 32 == 0)
+        _DECODE_Q_MANUAL and pair and q_in_hbm
+        and (whole_heads or (steps_per_head and q_rows % 32 == 0))
     )
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=3 if table_any else 4,
@@ -2748,23 +2783,22 @@ def _attention_call(
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY)
             if q_manual
-            else pl.BlockSpec(
-                (num_heads, tiles_per_step * block_q, head_dim), head_major_block
+            else pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+            pl.BlockSpec(
+                (None if heads_per_step == 1 else heads_per_step, step_rows, topk),
+                head_major_block,
             ),
-            pl.BlockSpec((None, tiles_per_step * block_q, topk), head_major_block),
-            pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
-            pl.BlockSpec((tiles_per_step * block_q, 1), tile_block),
+            pl.BlockSpec((step_rows, 1), tile_block),
+            pl.BlockSpec((step_rows, 1), tile_block),
             *((pl.BlockSpec(memory_space=pl.ANY),) if table_any else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
         ],
         out_specs=[
+            pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
             pl.BlockSpec(
-                (num_heads, tiles_per_step * block_q, head_dim), head_major_block
-            ),
-            pl.BlockSpec(
-                (num_heads, lse_cols)
+                (step_heads, lse_cols)
                 if lse_heads
                 else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
                 lse_block,
@@ -2804,7 +2838,7 @@ def _attention_call(
             ),
             *(
                 (
-                    pltpu.VMEM((2, num_heads, q_rows, head_dim), q.dtype),
+                    pltpu.VMEM((2, step_heads, q_rows, head_dim), q.dtype),
                     pltpu.SemaphoreType.DMA((2,)),
                 )
                 if q_manual
@@ -2825,6 +2859,7 @@ def _attention_call(
             bf16_cache=bf16_cache,
             row_split=row_split,
             tiles_per_head=tiles_per_head,
+            heads_per_step=heads_per_step,
             precision=(precision if fp4 else precision & frozenset(_FP8_LEVERS))
             | max_free_levers()
             | (k1_levers() | k16_levers() | k19_levers() if fp4 else frozenset()),
@@ -4469,6 +4504,13 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
+# Lean one-call decode calls whose KV heads hold an odd number of half sets
+# of tiles (96, 160, 224, 288, 480 tokens) run two heads a grid step
+# (`_one_call_heads`, `_attention_call` `heads_per_step`), so every set is
+# whole: a closing half set has its own width bodies (+12k bundles, ~42k in
+# all), which the 60-layer decode program reloads on every call (twin: 9-13
+# us a call above the 5-layer twin at those buckets, 6-8 us at the others).
+_DECODE_HEAD_PAIRS = True
 # Tiles of a lean paired decode set (`_LEAN_MIN_TOKENS`) whose QK dots run
 # ahead of the softmax and p @ v of the set's earlier tiles (`_pair_loop`; the
 # 4-bit max-free "pv1" groups of decode calls, `attend_steps`); 0 = one tile
@@ -4971,7 +5013,19 @@ def _one_call_heads(
     tiles_per_step = _tiles_per_step(tiles, block_q, align, most)
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
-    if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
+    work_kernel = (
+        num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV)
+    )
+    if (
+        _DECODE_HEAD_PAIRS
+        and work_kernel and sort_steps and table_rows is not None
+        and num_tokens >= _LEAN_MIN_TOKENS
+        and tiles_per_step == tiles
+        and tiles % _DECODE_TILES_PER_BODY == _DECODE_TILES_PER_BODY // 2
+        and num_heads % 2 == 0
+    ):
+        tiles_per_step = 2 * tiles
+    if work_kernel:
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         ids = None
         if table_rows is not None:

@@ -480,3 +480,35 @@ def test_decode_qk8_close_to_bf16_queries(served):
     live = np.isfinite(lse_ref)
     assert np.max(np.abs(lse - lse_ref)[live]) <= 1e-2
     jax.clear_caches()
+
+
+@pytest.mark.parametrize(
+    "reqs,starts_in_body",
+    [
+        (12, False),  # 96 tokens: 12 tiles a head, q blocks by the pipeline
+        (20, True),  # 160 tokens: q copied by the call, copies started in body
+    ],
+)
+def test_head_pairs_same_bits(served, reqs, starts_in_body):
+    """Lean one-call calls whose heads hold 4 tiles past whole sets of 8 run
+    two KV heads a grid step (`_DECODE_HEAD_PAIRS`): the bits of one head a
+    step, whose last set holds 4 tiles."""
+    rows = 512
+    args = _inputs(np.random.default_rng(reqs * 19), 4, 16, reqs, rows, 12)
+    if starts_in_body:
+        served.setattr(msa_attention_lse, "_DECODE_STARTS_IN_BODY_MIN_TOKENS", 64)
+        served.setattr(msa_attention_lse, "_DECODE_SCALE_ROWS_MIN_TOKENS", 64)
+    seen = []
+    orig = msa_attention_lse._kernel
+
+    def spy(*a, **k):
+        seen.append(k["heads_per_step"])
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_kernel", spy)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_HEAD_PAIRS=False)
+    assert seen and set(seen) == {1}, seen
+    seen.clear()
+    got = _run_one_call(served, args, reqs, rows, True, _DECODE_HEAD_PAIRS=True)
+    assert seen and set(seen) == {2}, seen
+    _same(ref, got)
