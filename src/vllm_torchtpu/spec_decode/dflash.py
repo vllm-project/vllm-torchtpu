@@ -557,6 +557,7 @@ class DFlashProposer:
         runner = self.runner
         num_reqs = runner.input_batch.num_reqs
         if num_reqs == 0:
+            self._begin_propose(None)
             return []
 
         chunks = self.draft_chunks
@@ -564,6 +565,7 @@ class DFlashProposer:
             raise RuntimeError("DFlash propose called but no draft chunks captured.")
 
         block_size = self.block_size
+        self._begin_propose(chunks)
 
         # EP-DP lockstep: a rank whose step produced fewer chunks than the
         # DP-group max must pad each draft phase to the group's chunk count —
@@ -574,7 +576,8 @@ class DFlashProposer:
         extra_chunks = self._update_context_kv(chunks)
 
         # 2. Process each chunk
-        draft_logits_per_chunk = []
+        draft_tokens_per_chunk = []
+        draft_logits_per_chunk: list[torch.Tensor | None] = []
         for i, chunk in enumerate(chunks):
             next_tokens_device = (
                 next_tokens_per_chunk[i] if next_tokens_per_chunk else None
@@ -604,29 +607,57 @@ class DFlashProposer:
                 # The draft's own rows: its metadata carries the target step's
                 # positions, and any runner mask describes the target's rows.
                 token_padding.mark_stage_padding(qsl, padded_len)
-                draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
+                draft_tokens_chunk, chunk_draft_logits = self._run_draft_chunk(
+                    chunk, input_ids, positions, block_size
                 )
 
-            draft_logits_per_chunk.append(draft_tokens_chunk)
+            draft_tokens_per_chunk.append(draft_tokens_chunk)
+            draft_logits_per_chunk.append(chunk_draft_logits)
         for _ in range(extra_chunks):
             self._dp_dummy_forward()
+        self._end_propose(
+            chunks, draft_logits_per_chunk, discard_sampled_tokens_req_indices
+        )
 
         # 3. Extract K tokens from logits
         if return_device:
             # One bucketed `[rows, K]` tensor per chunk; never sliced to the
             # live count (see `bucketed_drafts`).
-            return draft_logits_per_chunk
+            return draft_tokens_per_chunk
 
         # Single synchronization and transfer to the host (return_device=False)
         # We transfer the ENTIRE padded tensor to CPU to avoid
         # dynamic-shape recompilations
         draft_tokens_list = []
-        for logits, chunk in zip(draft_logits_per_chunk, chunks):
-            logits_host = logits.cpu().tolist()
-            draft_tokens_list.extend(logits_host[: chunk.num_reqs])
+        for tokens, chunk in zip(draft_tokens_per_chunk, chunks):
+            tokens_host = tokens.cpu().tolist()
+            draft_tokens_list.extend(tokens_host[: chunk.num_reqs])
 
         return draft_tokens_list
+
+    def _begin_propose(self, chunks: list[DraftChunkInputs] | None) -> None:
+        """Hook invoked at the start of `propose` (None when num_reqs == 0)."""
+
+    def _run_draft_chunk(
+        self,
+        chunk: DraftChunkInputs,
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        block_size: int,
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Run one chunk's forward + sampling, optionally returning draft logits."""
+        draft_tokens_chunk, _ = self._dflash_forward_and_sample(
+            input_ids, positions, block_size
+        )
+        return draft_tokens_chunk, None
+
+    def _end_propose(
+        self,
+        chunks: list[DraftChunkInputs],
+        draft_logits_chunks: list[torch.Tensor | None],
+        discard_req_indices: list[int],
+    ) -> None:
+        """Hook invoked after all draft chunks (and DP dummy replays) run."""
 
     @torch.no_grad()
     def precompile(self) -> None:
@@ -746,14 +777,12 @@ class DFlashProposer:
             )
             synchronize_tensors(out, wait=sync)
 
-    def _dummy_draft_forward(
+    def _prepare_dummy_draft_forward(
         self,
         num_tokens: int,
         use_max_model_len: bool,
-        sync: bool,
-    ) -> None:
-        """One draft forward on constant dummies; `sync` as in
-        `_dummy_precompute_and_update_kv_cache`."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, dict[str, AttentionMetadata]]:
+        """Build constant dummy inputs and per-layer metadata for one draft forward."""
         runner = self.runner
         block_size = self.block_size
 
@@ -763,7 +792,7 @@ class DFlashProposer:
                 f"its query block size {block_size}"
             )
 
-        input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(runner.device)
+        input_ids = torch.zeros((num_tokens,), dtype=torch.int32).to(runner.device)
         positions = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
 
         padded_num_reqs = num_tokens // block_size
@@ -784,6 +813,21 @@ class DFlashProposer:
             request_distribution=request_distribution,
             position_ids_override=positions,
             padded_num_reqs=padded_num_reqs,
+        )
+        return input_ids, positions, query_start_loc, per_layer_attn_metadata
+
+    def _dummy_draft_forward(
+        self,
+        num_tokens: int,
+        use_max_model_len: bool,
+        sync: bool,
+    ) -> None:
+        """One draft forward on constant dummies; `sync` as in
+        `_dummy_precompute_and_update_kv_cache`."""
+        runner = self.runner
+        block_size = self.block_size
+        input_ids, positions, query_start_loc, per_layer_attn_metadata = (
+            self._prepare_dummy_draft_forward(num_tokens, use_max_model_len)
         )
         with (
             # Same contract as propose(): precomputed DP metadata, no
