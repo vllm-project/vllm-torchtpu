@@ -32,6 +32,11 @@ class DecoderReplayPlan:
     padded_num_tokens: int
 
 
+def empty_decoder_plan(requests: int, rows: int) -> DecoderReplayPlan:
+    """A plan keeping no row of ``requests`` requests, padded to ``rows``."""
+    return DecoderReplayPlan((), (0,) * (requests + 1), (0,) * requests, rows)
+
+
 def start_decoder_replay_coordination(
     plan: DecoderReplayPlan | None, num_tokens: int, local_bucket_max: int = 0
 ) -> Callable[[], DecoderReplayPlan | None]:

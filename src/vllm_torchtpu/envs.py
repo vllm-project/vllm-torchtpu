@@ -12,6 +12,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_CED_IDENTITY_REPLAY: bool = True
     TPU_DEEPSEEK_V41_CED_PREFIX_IDENTITY: bool = False
     TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX: int = 0
+    TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS: int = 0
     TPU_DEEPSEEK_V41_PUBLISH_BLOCK_MAX_ANY_ROWS: int = 0
     TPU_DEEPSEEK_V41_CANDIDATE_SORTED_OWNERS: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_FUSED_HASH: bool = True
@@ -511,6 +512,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # for every bucket. Example: 8 skips it for decode buckets 4 and 8.
     "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX": env_int(
         "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX", default=0
+    ),
+    # CED: the largest decoder bucket, a compile size. The decoder programs
+    # above it are never compiled or loaded, so their HBM stays free for the KV
+    # cache. Init requires max_num_seqs x decoder window <= it, so every prompt
+    # step's decoder rows fit one call; a request past its prompt window (a
+    # recompute of generated tokens after preemption, which a P/D prefill
+    # server does not see) raises. 0: decoder buckets up to the step's.
+    "TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS": env_int(
+        "TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS", default=0
     ),
     # Indexer candidate publication: reduce token scores to 8-token block
     # maxima with the Pallas kernel (index_selection/publication.py) for any

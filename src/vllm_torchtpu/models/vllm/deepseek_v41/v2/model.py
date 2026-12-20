@@ -56,6 +56,7 @@ from .attention_kernels import initialize_paged_attention
 from .cache import initialize_cache_ops
 from .ced import (
     decoder_buckets,
+    empty_decoder_plan,
     plan_decoder_replay,
     prefix_replay_enabled,
     start_decoder_replay_coordination,
@@ -1017,6 +1018,16 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 if first is not None
                 else None
             )
+            warmup = plan is None
+            max_rows = envs.TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS
+            if warmup and first is not None and 0 < max_rows < positions.shape[0]:
+                # Serving never runs the decoder above the cap, so warmup runs
+                # it on no rows at the cap rather than build a larger program.
+                # Profiling compiles only its own bucket: it skips the decoder.
+                compiled = max_rows in (self._compilation_config.compile_sizes or ())
+                plan = empty_decoder_plan(
+                    first.seq_lens.shape[0], max_rows if compiled else 0
+                )
             finish_plan = (
                 start_decoder_replay_coordination(
                     plan,
@@ -1109,6 +1120,14 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             synchronize_tensors((hidden, pre_mix, *encoder_aux), wait=False)
         # pyrefly: ignore[unbound-name]
         plan = finish_plan()
+        # pyrefly: ignore[unbound-name]
+        if plan is not None and 0 < max_rows < plan.padded_num_tokens:
+            # Init bounds a prompt step's rows by the cap: only a request past
+            # its prompt window (recompute after preemption) gets here.
+            raise ValueError(
+                f"CED decoder needs {plan.padded_num_tokens} rows, above "
+                f"TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS={max_rows}"
+            )
         if plan is not None and plan.padded_num_tokens == 0:
             # The scheduler ignores logits for incomplete prefills. The
             # encoder has still published every global KV row for this chunk;
@@ -1200,7 +1219,8 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             )
         if isinstance(output, (list, tuple)) and len(output) == 1:
             output = output[0]
-        if plan is None and positions.device.type == "tpu":
+        # pyrefly: ignore[unbound-name]
+        if warmup and positions.device.type == "tpu":
             # Warmup's full-bucket forwards compile here; afterwards (idle DP
             # dummy batches) it is a set lookup.
             self._precompile_replay_glue(positions, input_ids, hidden, pre_mix, output)
@@ -1257,7 +1277,10 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             for t in (positions, input_ids, hidden, pre_mix)
         ]
         placement = positions.new_zeros(num_tokens, dtype=torch.int64)
+        max_rows = envs.TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS
         for rows in decoder_buckets(num_tokens, self._ced_compile_sizes):
+            if max_rows and rows > max_rows:
+                continue
             gather = positions.new_zeros(rows, dtype=torch.int64)
             gather_replay_inputs(gather, *inputs)
             place_decoder_rows(
@@ -1641,6 +1664,30 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             for n in (vllm_config.compilation_config.compile_sizes or [])
             if isinstance(n, int)
         )
+        max_rows = envs.TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS
+        if self._ced_enabled and max_rows:
+            requests = vllm_config.scheduler_config.max_num_seqs
+            if max_rows not in self._ced_compile_sizes:
+                raise ValueError(
+                    f"TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS={max_rows} is not a "
+                    f"compile size {self._ced_compile_sizes}"
+                )
+            if requests * self._ced_window > max_rows:
+                raise ValueError(
+                    f"TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS={max_rows} is below "
+                    f"max_num_seqs {requests} x decoder window {self._ced_window}:"
+                    " a step's prompt tails must fit one decoder call"
+                )
+            if max_rows < envs.TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX:
+                raise ValueError(
+                    "TPU_DEEPSEEK_V41_CED_LOCAL_BUCKET_MAX runs the decoder "
+                    "above TPU_DEEPSEEK_V41_CED_DECODER_MAX_ROWS"
+                )
+            # The runner narrows compile_sizes in place while profiling.
+            self._compilation_config = vllm_config.compilation_config
+            from vllm_torchtpu.compilation.tpu_compiler import defer_buckets_above
+
+            defer_buckets_above("v41_decoder", max_rows)
         if self._ced_enabled:
             if (
                 getattr(vllm_config.parallel_config, "prefill_context_parallel_size", 1)

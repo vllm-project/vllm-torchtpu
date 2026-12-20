@@ -411,6 +411,20 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+# Largest token bucket warmup builds for a compiled module, by vLLM model tag.
+_eager_bucket_limit: dict[str, int] = {}
+
+
+def defer_buckets_above(prefix: str, size: int) -> None:
+    """Build the buckets of compiled module ``prefix`` above ``size`` only when
+    one is first called, not at warmup.
+
+    For a module that serving never runs above ``size``: its larger programs,
+    and the HBM each loaded program holds, then never exist.
+    """
+    _eager_bucket_limit[prefix] = size
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -424,12 +438,51 @@ class TpuCompilerAdaptor(CompilerInterface):
     def __init__(self):
         self.cache_dir: str | None = None
         self._disable_cache = False
+        self._prefix = ""
 
     def initialize_cache(
         self, cache_dir: str, disable_cache: bool = False, prefix: str = ""
     ) -> None:
         self.cache_dir = cache_dir
         self._disable_cache = disable_cache
+        self._prefix = prefix
+
+    def _deferred(self, size: int | None) -> bool:
+        limit = _eager_bucket_limit.get(self._prefix)
+        return size is not None and limit is not None and size > limit
+
+    def _compile_on_first_call(
+        self, graph: fx.GraphModule, example_inputs: list[Any], size: int
+    ) -> Callable[..., Any]:
+        """A runnable that compiles ``graph`` for ``size`` when first called
+        (`defer_buckets_above`)."""
+        graph = copy.deepcopy(graph)
+        compiled: Callable[..., Any] | None = None
+
+        def run(*args: Any) -> Any:
+            nonlocal compiled
+            if compiled is None:
+                reason = shape_variants.unsupported_reason(
+                    shape_variants.trace_shape_env(graph), size
+                )
+                if reason is not None:
+                    raise shape_variants.ShapeSpecializationError(
+                        f"{self._prefix}: token bucket {size} was deferred past "
+                        f"warmup and its trace cannot serve it ({reason})"
+                    )
+                logger.warning(
+                    "[TpuCompilerAdaptor] %s: compiling token bucket %d on first "
+                    "use, after warmup",
+                    self._prefix,
+                    size,
+                )
+                tupled, was_wrapped = _ensure_tuple_output(graph)
+                compiled, _ = self._run_backend(tupled, example_inputs)
+                if was_wrapped:
+                    compiled = self._unwrap_compiled_fn(compiled)
+            return compiled(*args)
+
+        return run
 
     def compute_hash(self, vllm_config: VllmConfig) -> str:
         """Hash TPU runtime sources that sit behind custom-op boundaries."""
@@ -622,6 +675,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         # A bucket this graph cannot serve, or one an earlier trace of the same
         # model already built, is not compiled here (see shape_variants).
         size = _single_size(compile_range)
+        if self._deferred(size):
+            assert size is not None
+            return self._compile_on_first_call(graph, example_inputs, size), None
         if key is not None and size is not None:
             elsewhere = shape_variants.runnable_for(self.cache_dir, key, graph, size)
             if elsewhere is not None:
@@ -705,6 +761,9 @@ class TpuCompilerAdaptor(CompilerInterface):
         assert isinstance(handle, tuple) and len(handle) == 3
         key, path, _saved_was_wrapped = handle
         size = _single_size(compile_range)
+        if self._deferred(size):
+            assert size is not None
+            return self._compile_on_first_call(graph, example_inputs, size)
         # Screened on the load path too, and for a second reason beyond
         # "unsupported bucket": vLLM's key is (subgraph, bucket) with no graph
         # identity, so without this a re-traced variant would adopt an artifact
