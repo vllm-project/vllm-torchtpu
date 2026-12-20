@@ -2706,6 +2706,96 @@ def _sorted_unions_t(x):
     return jnp.transpose(x)[:rows, :n]
 
 
+def _bitonic_sort_folded(x, row_tiles):
+    """Each key column of a folded ``x [m, 128]`` sorted ascending, where lane
+    ``g * row_tiles + t`` holds keys ``g * m .. g * m + m - 1`` of column
+    ``t`` (`_sorted_unions_folded`). `_bitonic_sort_cols`' network over the
+    key index ``g * m + s``: distances below ``m`` move sublanes, longer
+    ones roll the lanes by a multiple of `row_tiles`."""
+    m, lanes = x.shape
+    n = m * (lanes // row_tiles)
+    sub = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
+    lane = jax.lax.broadcasted_iota(jnp.int32, x.shape, 1)
+    key = lane // row_tiles * m + sub
+    k = 2
+    while k <= n:
+        j = k // 2
+        while j >= 1:
+            if 8 <= j < m:
+                y = x.reshape(m // (2 * j), 2, j, lanes)
+                lo, hi = y[:, 0], y[:, 1]
+                asc = (key.reshape(m // (2 * j), 2, j, lanes)[:, 0] & k) == 0
+                low, high = jnp.minimum(lo, hi), jnp.maximum(lo, hi)
+                x = jnp.stack(
+                    [jnp.where(asc, low, high), jnp.where(asc, high, low)], axis=1
+                ).reshape(m, lanes)
+            else:
+                lower = (key & j) == 0
+                if j >= m:
+                    d = j // m * row_tiles
+                    partner = jnp.where(
+                        lower, pltpu.roll(x, lanes - d, axis=1), pltpu.roll(x, d, axis=1)
+                    )
+                else:
+                    y = x.reshape(m // 8, 8, lanes)
+                    partner = jnp.where(
+                        lower.reshape(m // 8, 8, lanes),
+                        pltpu.roll(y, 8 - j, axis=1),
+                        pltpu.roll(y, j, axis=1),
+                    ).reshape(m, lanes)
+                keep_min = lower == ((key & k) == 0)
+                x = jnp.where(
+                    keep_min, jnp.minimum(x, partner), jnp.maximum(x, partner)
+                )
+            j //= 2
+        k *= 2
+    return x
+
+
+def _folds(rows: int, n: int) -> int:
+    """Row tiles of `_sorted_unions_folded` for ``[rows, n]`` keys (0: not
+    foldable): rows padded to a power of two dividing 128 with at least 8
+    keys of a row per lane group."""
+    width = max(8, 1 << (n - 1).bit_length())
+    row_tiles = max(8, 1 << (rows - 1).bit_length())
+    if row_tiles > 128 or width * row_tiles < 8 * 128:
+        return 0
+    return row_tiles
+
+
+def _sorted_unions_folded(x):
+    """`_sorted_unions_t` of ``x [R, n]`` with the rows' keys folded onto
+    the lanes (`_folds` row tiles; lane ``g * tiles + t``, sublane ``s``
+    holds key ``g * m + s`` of row ``t``): each sort runs on ``m * tiles /
+    1024`` vregs instead of a whole 128-lane block per 8 keys. The same
+    ascending distinct keys, `_NO_PAGE` padded."""
+    rows, n = x.shape
+    no_page = msa_attention._NO_PAGE
+    width = max(8, 1 << (n - 1).bit_length())
+    row_tiles = _folds(rows, n)
+    m = width * row_tiles // 128
+    if width > n:
+        x = jnp.concatenate([x, jnp.full((rows, width - n), no_page, x.dtype)], 1)
+    x = jnp.concatenate([x, jnp.full((128 - rows, width), no_page, x.dtype)], 0)
+    xt = jnp.transpose(x)  # [width, 128]: key on sublanes, row on lanes
+    lane = jax.lax.broadcasted_iota(jnp.int32, (m, 128), 1)
+    folded = xt[0:m]
+    for g in range(1, 128 // row_tiles):
+        block = pltpu.roll(xt[g * m : (g + 1) * m], g * row_tiles, axis=1)
+        folded = jnp.where(lane // row_tiles == g, block, folded)
+    folded = _bitonic_sort_folded(folded, row_tiles)
+    sub = jax.lax.broadcasted_iota(jnp.int32, (m, 128), 0)
+    above = pltpu.roll(folded, 1, axis=0)  # key i - 1, within a lane group
+    prev = jnp.where(sub == 0, pltpu.roll(above, row_tiles, axis=1), above)
+    dup = ((sub > 0) | (lane >= row_tiles)) & (folded == prev)
+    folded = _bitonic_sort_folded(jnp.where(dup, no_page, folded), row_tiles)
+    blocks = [
+        pltpu.roll(folded, 128 - g * row_tiles, axis=1) if g else folded
+        for g in range(128 // row_tiles)
+    ]
+    return jnp.transpose(jnp.concatenate(blocks, axis=0))[:rows, :n]
+
+
 def _dense_union_row(x):
     """`msa_attention._dense_unions` of one tile ``x [1, n]`` (`_NO_PAGE`
     for none) on the VPU: [n, n] compares of the keys on lanes against the
@@ -2812,7 +2902,8 @@ def _work_list_kernel(
         x = rows_ref[...]
         if tiles_p > num_tiles:
             x = jnp.concatenate([x, jnp.full((tiles_p - num_tiles, n), -1, i32)], axis=0)
-        union = _sorted_unions_t(jnp.where(x < 0, no_page, x))
+        x = jnp.where(x < 0, no_page, x)
+        union = (_sorted_unions_folded if _folds(tiles_p, n) else _sorted_unions_t)(x)
     pages_col = jnp.sum((union != no_page).astype(i32), axis=1, keepdims=True)
     union = jnp.where(union == no_page, -1, union)
     for t in range(num_tiles):
