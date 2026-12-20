@@ -307,9 +307,9 @@ def _onehot_inputs(tokens, rng, alpha=0.3):
     return ids, weights, hidden
 
 
-def _onehot_routing(ids, weights, hidden, group):
+def _onehot_routing(ids, weights, hidden, group, valid=None):
     fn = jax.jit(
-        lambda i, w, x, start: ring_replica_onehot_routing(
+        lambda i, w, x, start, v: ring_replica_onehot_routing(
             i,
             w,
             x,
@@ -317,19 +317,27 @@ def _onehot_routing(ids, weights, hidden, group):
             num_groups=GROUPS,
             experts_per_group=PER_GROUP,
             replicas=REPLICAS,
+            valid_tokens=v,
             interpret=True,
         )
     )
-    out = fn(jnp.asarray(ids, jnp.int32), weights, hidden, jnp.int32(group * PER_GROUP))
+    v = None if valid is None else jnp.array([valid], jnp.int32)
+    out = fn(
+        jnp.asarray(ids, jnp.int32), weights, hidden, jnp.int32(group * PER_GROUP), v
+    )
     return [np.asarray(x) for x in out]
 
 
-def _onehot_reference(ids, weights, hidden, group, row_order=1):
+def _onehot_reference(ids, weights, hidden, group, row_order=1, valid=None):
     """The kernel's outputs from the reference placement in NumPy: routes
     sorted stably by local expert, other groups' routes last. ``row_order=-1``
-    takes an expert's rows backwards (a wrong sort)."""
-    local = _reference(ids, group * PER_GROUP)
-    tokens, topk = local.shape
+    takes an expert's rows backwards (a wrong sort). Tokens from ``valid`` on
+    are padding: placed from the valid tokens' routes alone, run nowhere."""
+    tokens, topk = ids.shape
+    valid = tokens if valid is None else valid
+    local = np.full((tokens, topk), -1)
+    if valid:
+        local[:valid] = _reference(ids[:valid], group * PER_GROUP)
     experts = PER_GROUP + REPLICAS
     key = np.where(local >= 0, local, experts)
     flat = (np.arange(tokens)[::row_order, None] * topk + np.arange(topk)).ravel()
@@ -403,6 +411,37 @@ def test_onehot_routing_writes_every_block_of_a_busy_rank():
         _assert_onehot_matches(_onehot_routing(ids, weights, hidden, g), want)
         busiest = max(busiest, want[0].sum())
     assert busiest > 4 * 32
+
+
+@pytest.mark.parametrize(
+    "tokens,valid", [(16, 8), (16, 1), (32, 25), (32, 0), (63, 40)]
+)
+def test_onehot_routing_leaves_padding_tokens_out(tokens, valid):
+    """Padding tokens route to no group and do not move the placement: the
+    valid tokens get what a call on them alone would give them."""
+    ids, weights, hidden = _onehot_inputs(tokens, np.random.default_rng(tokens + valid))
+    # Padding tokens share their routes, as identical padded rows would.
+    ids[valid:] = ids[0]
+    routed = 0
+    for g in range(GROUPS):
+        got = _onehot_routing(ids, weights, hidden, g, valid)
+        _assert_onehot_matches(
+            got, _onehot_reference(ids, weights, hidden, g, valid=valid)
+        )
+        assert not got[2][valid:].astype(np.float32).any()
+        routed += got[0].sum()
+    assert routed == valid * TOPK
+
+
+def test_onehot_routing_with_every_token_valid_is_unchanged():
+    ids, weights, hidden = _onehot_inputs(32, np.random.default_rng(5))
+    for g in (0, 7):
+        want = _onehot_routing(ids, weights, hidden, g)
+        got = _onehot_routing(ids, weights, hidden, g, valid=32)
+        n = want[0].sum()
+        np.testing.assert_array_equal(got[1][:n], want[1][:n])
+        for i in (0, 2, 3):
+            np.testing.assert_array_equal(got[i], want[i])
 
 
 def test_onehot_routing_check_rejects_a_wrong_sort():

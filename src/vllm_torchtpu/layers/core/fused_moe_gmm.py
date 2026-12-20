@@ -978,7 +978,7 @@ def fused_moe_func(
         and use_sparse_core
         and num_tokens * topk <= onehot_moe_permute_threshold
         and num_tokens * topk <= ONEHOT_ROUTING_MAX_ROUTES
-        and not skip_padded_tokens
+        and (not skip_padded_tokens or row_info is not None)
         and not return_rows
         and topk_weights.dtype == hidden_states.dtype
         and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
@@ -986,7 +986,7 @@ def fused_moe_func(
     ):
         # The decode one-hot path with its routing operands and sorted rows
         # from one kernel; the same GMMs and combine as the local-id path
-        # below.
+        # below. Padded rows (from ``row_info``) are routed to no group.
         num_groups, replicas = ring_replicas
         group_sizes, x, combine, computed = ring_replica_onehot_routing(
             topk_ids,
@@ -996,6 +996,7 @@ def fused_moe_func(
             num_groups=num_groups,
             experts_per_group=w1.shape[0] - replicas,
             replicas=replicas,
+            valid_tokens=row_info if skip_padded_tokens else None,
         )
         gmm2_res = _routed_gmm(
             x,

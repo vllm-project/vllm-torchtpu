@@ -481,6 +481,7 @@ def _onehot_routing_kernel(
     per_group: int,
     replicas: int,
     rows_per_expert_load: int,
+    masks_padding: bool,
 ):
     """``_whole_expert_placer``'s placement and the counting sort, laid out so
     that the chain from the ids to the sorted rows crosses lanes as rarely as
@@ -488,6 +489,8 @@ def _onehot_routing_kernel(
     of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
     slot on sublanes and the tokens on lanes, the experts as [group, offset],
     and the sums over experts, levels and tokens on the MXU or on sublanes.
+    With ``masks_padding``, ``group_ref[1]`` is the count of valid leading
+    tokens: the others' routes count for no group and run on none.
     """
     rows, topk = ids_ref.shape
     routes = rows * topk
@@ -514,6 +517,11 @@ def _onehot_routing_kernel(
     weights = weights_ref[...].astype(f32).T
     home = _group_of(ids, groups, per_group)
     offset = ids - home * per_group
+    if masks_padding:
+        # A group past every [group, offset] row: counted nowhere, placed on
+        # no group.
+        padding = iota(ids.shape, 1) >= group_ref[1]
+        home = jnp.where(padding, _round_up(groups, 8), home)
 
     # Each expert's routes as [group, offset], one matmul per top-k slot of
     # 0/1 group and offset indicators (exact).
@@ -676,6 +684,7 @@ def ring_replica_onehot_routing(
     experts_per_group: int,
     replicas: int,
     rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
+    valid_tokens: jax.Array | None = None,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """This rank's routes under ring replication, sorted for the one-hot path.
@@ -694,6 +703,10 @@ def ring_replica_onehot_routing(
             (where the decode layer's producer leaves them).
         experts_start, num_groups, experts_per_group, replicas,
             rows_per_expert_load, interpret: as ``ring_replica_local_ids``.
+        valid_tokens: optional int32 ``[1]``, the count of valid leading
+            tokens (the rest pad the bucket): the padding tokens' routes are
+            left out of the placement and computed by no group, so their
+            ``combine`` rows are 0. None: every token is valid.
 
     Returns:
         ``(group_sizes, sorted_rows, combine, computed)``, with M = tokens *
@@ -727,8 +740,12 @@ def ring_replica_onehot_routing(
         per_group=experts_per_group,
         replicas=replicas,
         rows_per_expert_load=rows_per_expert_load,
+        masks_padding=valid_tokens is not None,
     )
     group = lax.div(experts_start.astype(jnp.int32), experts_per_group).reshape(1)
+    if valid_tokens is not None:
+        # One SMEM operand: each costs a copy before the kernel starts.
+        group = jnp.concatenate([group, valid_tokens.astype(jnp.int32).reshape(1)])
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     # The grouped matmuls read the group sizes and the sorted rows from HBM:
     # the kernel writes both there, so XLA copies neither out of VMEM.
