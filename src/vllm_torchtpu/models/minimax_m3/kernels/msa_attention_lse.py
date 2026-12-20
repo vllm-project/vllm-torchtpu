@@ -4534,13 +4534,14 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # -2..-8%; 480 / 512 tokens -9.7 / -9.8% once their heads run one grid step,
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
-# Lean one-call decode calls whose KV heads hold an odd number of half sets
-# of tiles (96, 160, 224, 288, 480 tokens) run two heads a grid step
-# (`_one_call_heads`, `_attention_call` `heads_per_step`), so every set is
-# whole: a closing half set has its own width bodies (+12k bundles, ~42k in
-# all), which the 60-layer decode program reloads on every call (twin: 9-13
-# us a call above the 5-layer twin at those buckets, 6-8 us at the others).
-_DECODE_HEAD_PAIRS = True
+# Lean one-call decode calls run this many KV heads a grid step
+# (`_one_call_heads`, `_attention_call` `heads_per_step`). Heads of 4 tiles past whole sets of 8
+# (96, 160, 224, 288, 480 tokens) then fill whole sets: a closing half set
+# has its own width bodies (+12k bundles, ~42k in all), which the 60-layer
+# decode program reloads on every call (twin: 9-13 us a call above the
+# 5-layer twin there, 6-8 us at the other buckets); and the call runs half
+# the grid steps.
+_DECODE_HEADS_PER_STEP = 2
 # Tiles of a lean paired decode set (`_LEAN_MIN_TOKENS`) whose QK dots run
 # ahead of the softmax and p @ v of the set's earlier tiles (`_pair_loop`; the
 # 4-bit max-free "pv1" groups of decode calls, `attend_steps`); 0 = one tile
@@ -5047,14 +5048,17 @@ def _one_call_heads(
         num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV)
     )
     if (
-        _DECODE_HEAD_PAIRS
+        _DECODE_HEADS_PER_STEP > 1
         and work_kernel and sort_steps and table_rows is not None
         and num_tokens >= _LEAN_MIN_TOKENS
         and tiles_per_step == tiles
-        and tiles % _DECODE_TILES_PER_BODY == _DECODE_TILES_PER_BODY // 2
-        and num_heads % 2 == 0
+        and num_heads % _DECODE_HEADS_PER_STEP == 0
+        # Each tile stores its lse head-major (`_attention_call` `lse_heads`).
+        and _DECODE_LSE_HEADS
+        and (q_per_head := q.shape[0] // num_heads) * block_q == _LANES
+        and q_per_head % 8 == 0
     ):
-        tiles_per_step = 2 * tiles
+        tiles_per_step = _DECODE_HEADS_PER_STEP * tiles
     if work_kernel:
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         ids = None
