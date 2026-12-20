@@ -1627,13 +1627,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
     ),
-    # The target model's Pallas all-reduces of the row counts in these ranges
-    # ("lo-hi,...", e.g. "16-16,64-512"; flat and RH kernels) state their
-    # duration to XLA the same way, so memory-space assignment can prefetch
-    # the next layer's weights under them. A draft that shares the target's
-    # op (no draft op of its own: no int8 target payload and no
-    # TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE) takes them too. ""
-    # (default): none do. Same bits.
+    # The target model's Pallas all-reduce op (`pallas_all_reduce` arm's op:
+    # flat and RH kernels) states its duration to XLA the same way on calls
+    # of the row counts in these ranges ("lo-hi,...", e.g. "16-16,64-512"),
+    # so memory-space assignment can prefetch the next layer's weights under
+    # them. A draft that shares the target's op (no draft op of its own: no
+    # int8 target payload and no TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE)
+    # takes them too; kernels that fold the all-reduce in (`reduce_body`,
+    # `draft_reduce_body`) do not. "" (default): none do. Same bits.
     "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS": env_str(
         "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS", ""
     ),
