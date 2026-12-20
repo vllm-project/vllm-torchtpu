@@ -331,6 +331,12 @@ class DecodeOpt(NamedTuple):
     # page is live or not). The twins are `ds` bodies; without `ds` only
     # step 0's copies change.
     half: bool = False
+    # Steps of up to this many score rows (tokens x index heads folded into
+    # rows, `msa_dcp`) score a group's live chunks in loops of four- and
+    # two-chunk bodies (copies outside them issued in loops) instead of the
+    # straight-line body per chunk count: a quarter of the code, which the
+    # 60-layer decode program loads at every call (0: off).
+    loop_rows: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -475,6 +481,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(dyn_slot=True)
         elif item == "spread":
             opt = opt._replace(spread=True)
+        elif item.startswith("loop") and item[4:].isdigit() and int(item[4:]) > 0:
+            opt = opt._replace(loop_rows=int(item[4:]))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
         elif item in ("tm", "tm8"):
@@ -493,7 +501,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s.",
+            "half=%s loop_rows=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -512,6 +520,7 @@ def decode_opt() -> DecodeOpt:
             opt.one_class,
             opt.vmem_out,
             opt.half,
+            opt.loop_rows,
         )
     return opt
 
@@ -967,6 +976,7 @@ def _kernel_v3(
     half_issue=False,
     initial_pages=None,
     after_initial=None,
+    chunk_loop=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1004,6 +1014,12 @@ def _kernel_v3(
     `initial_pages` (SMEM ``[(R - 1) * pages_per_step]``): the page ids of the
     first ``R - 1`` work items, which step 0 copies from it instead of from
     `block_tables_ref`; `after_initial()` runs once those copies are issued.
+
+    `chunk_loop` (`DecodeOpt.loop_rows`; transposed tiles with lane maxima and
+    one body for all slots): loops of four- and two-chunk bodies score the
+    group's live chunks, each chunk issuing its share of the ahead group's
+    copies; step 0's copies and the ahead group's past the scored chunks
+    are issued in loops.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1150,11 +1166,36 @@ def _kernel_v3(
                 cols[:, j : j + 1], scale_bcast_ref.shape[2:]
             )
 
+    def copy_loop(base, live, slot, lo=0, initial=None):
+        """Start the copies of a group's pages from `lo` (even) to its last
+        live page, two a step (one on each DMA queue): no straight-line code
+        per page. `initial`: as `start`'s."""
+        run = None
+        if initial is None and run_safe:
+            run = page_table_lib.run_start(block_tables_ref, base)
+
+        def pair(i, carry):
+            for side in range(2):
+                g = lo + 2 * i + side
+                index = None if initial is None else initial_pages[initial + g]
+                pl.when(g < live)(
+                    functools.partial(
+                        copy(base, g, slot, run, index=index).start, priority=side
+                    )
+                )
+            return carry
+
+        n = jnp.minimum(live, pages_per_step) - lo
+        jax.lax.fori_loop(0, jnp.maximum(n + 1, 0) // 2, pair, 0)
+
     @pl.when(step == 0)
     def _():
         for k in range(ahead):
             k_base, k_live = ahead_group(k)
             initial = None if initial_pages is None else k * pages_per_step
+            if chunk_loop:
+                copy_loop(k_base, k_live, k, initial=initial)
+                continue
             if not half_issue:
                 start(k_base, k_live, range(pages_per_step), k, initial=initial)
                 continue
@@ -1367,6 +1408,7 @@ def _kernel_v3(
         o_ref[rows_, lanes] = jnp.where(hit, m, o_ref[rows_, lanes])
 
     share = per_pair * (chunk // 2)
+
     tail_split = (
         0 < tail < chunk
         and chunk % tail == 0
@@ -1463,6 +1505,93 @@ def _kernel_v3(
         counts = sorted({num_chunks} | set(range(2, num_chunks, 2)))
     live_chunks = jnp.minimum(-(-live // chunk), num_chunks)
     next_is_full = next_live >= pages_per_step
+    if chunk_loop:
+        assert dyn_slot and lane_maxima and not defer, "chunk_loop: ds, lanes, no defer"
+        # Every chunk issues its own share of the ahead group (`spread`), and
+        # an odd last chunk's partner is inside the group.
+        assert share * num_chunks == pages_per_step and num_chunks % 2 == 0
+        pend_ref, chunk_max_ref = defer_refs
+        slot = step % slots
+        next_slot = (slot + ahead) % slots
+        next_run = (
+            page_table_lib.run_start(block_tables_ref, next_base) if run_safe else None
+        )
+
+        def issue_from(lo, n):
+            """The ahead group's copies of pages ``lo .. lo + n - 1``."""
+            for i in range(n):
+                g = lo + i
+                pl.when(g < next_live)(
+                    functools.partial(
+                        copy(next_base, g, next_slot, next_run).start, priority=i % 2
+                    )
+                )
+
+        def score(c, reduce):
+            """Chunk `c`'s maxima into `chunk_max_ref`, or its raw scores."""
+            first = pl.multiple_of(c * chunk, chunk)
+
+            def issue(j):
+                lo = j * per_pair
+                if lo < share:
+                    issue_from(c * share + lo, min(per_pair, share - lo))
+
+            s = _chunk_maxima_t(
+                q_pair,
+                buf.at[slot],
+                first,
+                chunk,
+                live,
+                issue,
+                dtype=cache_ref.dtype,
+                folded=folded,
+                reduce=False,
+            )
+            if not reduce:
+                return s
+            fold_into(c, s)
+
+        def fold_into(c, s):
+            # A chunk's maxima at static lanes of its own row of
+            # `chunk_max_ref`: a lane offset that depends on the loop index
+            # costs a compare and a select per vreg of the group's whole
+            # block for every page. Row 0 is a sink for "chunk -1", the
+            # first body's fold of the stale `pend_ref`.
+            chunk_max_ref[c + 1] = _fold_maxima_lanes(
+                jnp.zeros((block_q, chunk), jnp.float32), s, chunk // 2, page_size
+            )
+
+        def chunks_from(n, c0):
+            # Chunks c0 .. c0 + n - 1, the last one's maxima taken by the next
+            # body (`defer` across steps of the loops), so that every chunk's
+            # maxima overlap a chunk's matmuls.
+            fold_into(c0 - 1, pend_ref[...])
+            for k in range(n - 1):
+                score(c0 + k, True)
+            pend_ref[...] = score(c0 + n - 1, False)
+
+        wait_pages(live, slot)
+        # Four chunks a step, then two (an odd last chunk scores one past the
+        # group's live pages): the loop's latency is paid once a step.
+        quads = live_chunks // 4
+        pairs = (live_chunks - 4 * quads + 1) // 2
+        jax.lax.fori_loop(0, quads, lambda i, x: chunks_from(4, 4 * i) or x, 0)
+        jax.lax.fori_loop(
+            0, pairs, lambda i, x: chunks_from(2, 4 * quads + 2 * i) or x, 0
+        )
+        scored = 4 * quads + 2 * pairs
+        fold_into(scored - 1, pend_ref[...])
+        # Lanes of chunks past the request's end are zero (never read).
+        o_ref[...] = jnp.concatenate(
+            [
+                jnp.where(c < scored, chunk_max_ref[c + 1], 0.0)
+                for c in range(num_chunks)
+            ],
+            axis=1,
+        )
+
+        copy_loop(next_base, next_live, next_slot, scored * share)
+        return
     if dyn_slot:
         # One body for all ring slots (the slot a traced index): per-slot
         # bodies x counts (x full) grow the kernel's code past the
@@ -2100,10 +2229,20 @@ def _class_scores(
             # Folded pages' maxima are scaled and folded in bf16, then
             # multiplied by the row's query scale.
             score_bits = _BF16_SIGNIFICANT_BITS
+        chunk_loop = False
         if folded and _scores_transposed(block_q, rows_per_page, index_cache.dtype):
             dopt = decode_opt()
             if dopt.quad and chunk % 4:
                 dopt = dopt._replace(quad=False)
+            chunk_loop = (
+                token_major
+                and dopt.lanes
+                and dopt.spread
+                and 0 < num_tokens <= dopt.loop_rows
+                and not (dopt.quad or dopt.tail or dopt.token_scores)
+            )
+            if chunk_loop:
+                dopt = dopt._replace(defer=False, dyn_slot=True, half=False, full=False)
             # The resident output must fit VMEM next to the ring.
             if dopt.defer and (
                 not token_major
@@ -2131,6 +2270,11 @@ def _class_scores(
                 flags={"XLA_TPU_FORCE_LP_LLO_SCHEDULER": True},
             )
         defer_scratch = []
+        if chunk_loop:
+            defer_scratch = [
+                pltpu.VMEM((2 * block_q, chunk // 2 * page_size), jnp.float32),
+                pltpu.VMEM((pages_per_step // chunk + 1, block_q, chunk), jnp.float32),
+            ]
         if dopt.defer:
             defer_scratch = [
                 pltpu.VMEM((2 * block_q, chunk // 2 * page_size), jnp.float32),
@@ -2182,6 +2326,7 @@ def _class_scores(
             ),
             pages_per_tile=pages_per_tile,
             max_num_seqs=max_num_seqs,
+            chunk_loop=chunk_loop,
         )
         ring_scratch = [
             pltpu.VMEM(

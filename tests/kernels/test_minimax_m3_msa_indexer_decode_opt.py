@@ -12,9 +12,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
-defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half: the decode
-(token-major, transposed) block_scores tiles give the same bits as the default
-kernel on a folded 4-bit index cache (Pallas interpret mode)."""
+defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half /
+loop<N>: the decode (token-major, transposed) block_scores tiles give the same
+bits as the default kernel on a folded 4-bit index cache (Pallas interpret
+mode)."""
 
 import functools
 
@@ -175,6 +176,38 @@ def test_decode_opt_half_same_bits(monkeypatch):
     )
 
 
+_SERVED = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half"
+
+
+@pytest.mark.parametrize("ctx", [HALF_CTX, CTX])
+def test_decode_opt_loop_same_bits(monkeypatch, ctx):
+    # The chunk loop on a step of 48 score rows (6 requests x 8): every live
+    # chunk count a group can have, groups ahead empty, half full and full.
+    args, cu = _case(7, ctx, 6, 512)
+    base = _valid(_run(monkeypatch, _SERVED, args), cu, ctx)
+    got = _valid(_run(monkeypatch, _SERVED + ",loop64", args), cu, ctx)
+    for b, g in zip(base, got):
+        assert np.isfinite(b).all()
+        np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, _SERVED + ",loop64", args, lower=True) != _run(
+        monkeypatch, _SERVED, args, lower=True
+    )
+
+
+def test_decode_opt_loop_rows_bound(monkeypatch):
+    # A step of more score rows than the bound keeps the count bodies, and
+    # so does a step without `spread` (the loop's chunks issue their own
+    # shares of the ahead group).
+    args, _ = _case(7, HALF_CTX, 6, 512)
+    assert _run(monkeypatch, _SERVED + ",loop40", args, lower=True) == _run(
+        monkeypatch, _SERVED, args, lower=True
+    )
+    spec = _SERVED.replace(",spread", "")
+    assert _run(monkeypatch, spec + ",loop64", args, lower=True) == _run(
+        monkeypatch, spec, args, lower=True
+    )
+
+
 def test_decode_opt_pages_keep_score_width(monkeypatch):
     # 471-page rows: no 256-page grid, the default groups stay.
     args, _ = _case(3, CTX, 6, 471)
@@ -194,7 +227,10 @@ def test_decode_opt_parse(monkeypatch):
     assert not o.half
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+half")
     assert msa_indexer.decode_opt().half
-    for bad in ("tail5", "pages192"):
+    assert msa_indexer.decode_opt().loop_rows == 0
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+loop64")
+    assert msa_indexer.decode_opt().loop_rows == 64
+    for bad in ("tail5", "pages192", "loop0", "loop"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
             msa_indexer.decode_opt()
