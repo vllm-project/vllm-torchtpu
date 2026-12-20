@@ -2992,6 +2992,9 @@ def _attention_call(
             if dcp_send is not None
             else cost_hint.estimate("attend", num_tokens)
         ),
+        # `dcp_send`'s remote copies lower only inside a shard_map: without
+        # this, TPU_TIGHT_VMEM's probes all fail and the call keeps 48 MiB.
+        probe_mesh=None if dcp_send is None else (dcp_send.axis, dcp_send.dcp),
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,
