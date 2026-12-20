@@ -242,3 +242,23 @@ def test_pairs_apply(monkeypatch):
     assert msa_dcp_send_merge.pairs_apply(128) and not msa_dcp_send_merge.pairs_apply(
         32
     )
+
+
+def test_tight_vmem_applies(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs,
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM",
+        "16-16;192-192;256-512",
+        raising=False,
+    )
+    assert msa_dcp_send_merge.tight_vmem_applies(16)
+    assert msa_dcp_send_merge.tight_vmem_applies(512)
+    assert not msa_dcp_send_merge.tight_vmem_applies(224)
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "", raising=False
+    )
+    assert not msa_dcp_send_merge.tight_vmem_applies(16)
+    assert msa_dcp_send_merge.spec("x", N, pairs=True).tight_vmem
+    assert not msa_dcp_send_merge.spec("x", N, tight_vmem=False).tight_vmem

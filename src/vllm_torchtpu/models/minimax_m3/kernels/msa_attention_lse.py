@@ -2507,6 +2507,8 @@ class DcpSend(NamedTuple):
     dcp: int
     axis: str
     pairs: bool = False
+    # TPU_TIGHT_VMEM picks the call's limit (`msa_dcp_send_merge.tight_vmem_applies`).
+    tight_vmem: bool = True
 
 
 # The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
@@ -2905,7 +2907,15 @@ def _attention_call(
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
-    return tight_vmem.pallas_call(
+    tight = dcp_send is None or dcp_send.tight_vmem
+    # `dcp_send`'s remote copies lower only inside a shard_map: without a
+    # probe mesh, TPU_TIGHT_VMEM's probes all fail and the call keeps 48 MiB.
+    probe = (
+        {"probe_mesh": (dcp_send.axis, dcp_send.dcp)}
+        if dcp_send is not None and tight
+        else {}
+    )
+    return (tight_vmem.pallas_call if tight else pl.pallas_call)(
         functools.partial(
             kernel,
             sm_scale=sm_scale,
@@ -2992,9 +3002,7 @@ def _attention_call(
             if dcp_send is not None
             else cost_hint.estimate("attend", num_tokens)
         ),
-        # `dcp_send`'s remote copies lower only inside a shard_map: without
-        # this, TPU_TIGHT_VMEM's probes all fail and the call keeps 48 MiB.
-        probe_mesh=None if dcp_send is None else (dcp_send.axis, dcp_send.dcp),
+        **probe,
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,

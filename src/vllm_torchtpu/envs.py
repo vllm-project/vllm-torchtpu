@@ -469,6 +469,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
     TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3491,6 +3492,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # left to run. "" = none.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", ""
+    ),
+    # Of those steps, the ones whose token count falls in one of these
+    # `<lo>-<hi>` intervals (`,` or `;`) let TPU_TIGHT_VMEM pick the sending
+    # attention call's VMEM limit (32 MiB on the decode leg; the probe runs
+    # inside a shard_map); the others keep the 48 MiB the call asks for, for
+    # buckets whose compiled step is faster with it. "" = none.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "1-512"
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count

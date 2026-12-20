@@ -54,6 +54,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 BF16, F32 = jnp.bfloat16, jnp.float32
 ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE"
 PAIRS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS"
+TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
 DCP = 8
 _LANES = 128
 
@@ -158,8 +159,22 @@ def head_order(
     return order[jnp.asarray(rank, jnp.int32)]
 
 
-def spec(axis: str, dcp: int, pairs: bool = False) -> msa_attention_lse.DcpSend:
-    return msa_attention_lse.DcpSend(dcp=dcp, axis=axis, pairs=pairs)
+def tight_vmem_applies(num_tokens: int) -> bool:
+    """Whether TPU_TIGHT_VMEM picks the VMEM limit of a sending attention call
+    of `num_tokens` (TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM token intervals,
+    read at trace time); else the call keeps the limit it asks for."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(TIGHT_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def spec(
+    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True
+) -> msa_attention_lse.DcpSend:
+    return msa_attention_lse.DcpSend(
+        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem
+    )
 
 
 @functools.cache

@@ -638,7 +638,10 @@ def _dcp_attend(
     )
     if send:
         attend["dcp_send"] = (
-            msa_dcp_send_merge.spec(axis, dcp, pairs),
+            msa_dcp_send_merge.spec(
+                axis, dcp, pairs,
+                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(q_all.shape[0]),
+            ),
             msa_dcp_send_merge.head_order(
                 rank, rh_table, q_all.shape[1], num_kv_heads, dcp
             ),
