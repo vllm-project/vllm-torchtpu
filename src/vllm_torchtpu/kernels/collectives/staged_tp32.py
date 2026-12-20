@@ -43,6 +43,10 @@ inside the kernel and its buffers are live; the default all-device entry
 barrier is skipped for that reason. A stage's copies land in the sender's own
 block range, each peer on its own semaphore, and a stage starts only after
 the previous stage's receives. Every send is waited before exit.
+
+An all-reduce's rows are split into lanes that run the stages independently,
+round-robin: while one lane waits for a stage's receives and sums them, the
+others' copies are in flight.
 """
 
 import functools
@@ -60,6 +64,11 @@ AXIS_SIZES = {"core": 2, "x": 2, "y": 2, "z": 4}
 # device, us per call: z | x,y | core 17.2-18.5, z | y | x | core 20.1-22.0,
 # z,x,y | core 20.4-22.6, core | x | y | z 36.5-37.1, XLA's ring 42.5.
 DEFAULT_STAGES = (("z",), ("x", "y"), ("core",))
+# Interleaved row lanes of an all-reduce. Per call in a Qwen3.8-2.4T decode
+# twin on 2x2x4 (microbenchmark j-a4f6d3dd), one lane vs lanes of 16 rows: AR
+# bf16[64,8192] 29.5 vs 25.6 us. Chained AR [128, 8192] (operand in HBM, probe
+# j-74c82b3d): lanes of 64 / 32 / 16 rows 43.1-43.5 / 40.3-41.8 / 39.8-40.0 us.
+ALL_REDUCE_LANE_ROWS = 16
 ALL_GATHER_COLLECTIVE_ID = 7
 ALL_REDUCE_COLLECTIVE_ID = 8
 _MESH = pl.DeviceIdType.MESH
@@ -154,8 +163,9 @@ def _stage_layout(stages):
     return out, col - 1
 
 
-def _semaphores(stages):
-    return pltpu.SemaphoreType.DMA((len(stages), max(_size(st) for st in stages) - 1))
+def _semaphores(stages, lanes=1):
+    g = max(_size(st) for st in stages) - 1
+    return pltpu.SemaphoreType.DMA((lanes, len(stages), g))
 
 
 def _signal_peers(row, npeer):
@@ -165,13 +175,30 @@ def _signal_peers(row, npeer):
     return barrier
 
 
-def _gather_stages(row, blocks, stages, send_sems, recv_sems, sends):
-    """The all-gather stages over blocks(lo, n), a ref of n blocks from lo:
-    this rank holds block row[0] on entry and every block on exit."""
+def _interleave(programs):
+    """Runs lane programs (generators that yield after starting each
+    exchange) round-robin, so one lane's transfers are in flight while
+    another waits and sums. Returns every send they started."""
+    sends = []
+    live = list(programs)
+    while live:
+        for prog in list(live):
+            try:
+                sends.extend(next(prog))
+            except StopIteration:
+                live.remove(prog)
+    return sends
+
+
+def _gather_stages(row, blocks, stages, send_sems, recv_sems):
+    """Lane program of the all-gather stages over blocks(lo, n), a ref of n
+    blocks from lo: this rank holds block row[0] on entry and every block on
+    exit."""
     q = row[0]
     held = 1
     for s, (g, col) in enumerate(_stage_layout(stages)[0]):
         mine = blocks((q // held) * held, held)
+        copies = []
         for k in range(g - 1):
             copy = pltpu.make_async_remote_copy(
                 mine,
@@ -182,7 +209,8 @@ def _gather_stages(row, blocks, stages, send_sems, recv_sems, sends):
                 device_id_type=_MESH,
             )
             copy.start()
-            sends.append(copy)
+            copies.append(copy)
+        yield copies
         for k in range(g - 1):
             some = blocks(0, held)
             pltpu.make_async_copy(some, some, recv_sems.at[s, k]).wait()
@@ -197,9 +225,16 @@ def _all_gather_kernel(
     barrier = _signal_peers(row, npeer)
     stg[row[0]] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
-    sends = []
-    _gather_stages(
-        row, lambda lo, n: stg.at[pl.ds(lo, n)], stages, send_sems, recv_sems, sends
+    sends = _interleave(
+        [
+            _gather_stages(
+                row,
+                lambda lo, n: stg.at[pl.ds(lo, n)],
+                stages,
+                send_sems.at[0],
+                recv_sems.at[0],
+            )
+        ]
     )
     if perm is not None:
         for m in range(NUM_DEVICES):
@@ -277,22 +312,44 @@ def _scatter_slots(stages, width):
 
 
 def _all_reduce_kernel(
-    row, x_ref, o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv, *, width, stages
+    row, x_ref, o_ref, rcv, rs_send, rs_recv, ag_send, ag_recv, *, width, stages, lanes
 ):
-    q = row[0]
-    lay, npeer = _stage_layout(stages)
-    offsets, widths, _ = _scatter_slots(stages, width)
+    _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
     o_ref[...] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
+    r = o_ref.shape[0] // lanes
+
+    def lane(i):
+        rows = pl.ds(i * r, r)
+        return _all_reduce_lane(
+            row,
+            o_ref.at[rows],
+            rcv.at[rows],
+            (rs_send.at[i], rs_recv.at[i], ag_send.at[i], ag_recv.at[i]),
+            width=width,
+            stages=stages,
+        )
+
+    for copy in _interleave(lane(i) for i in range(lanes)):
+        copy.wait_send()
+
+
+def _all_reduce_lane(row, out, rcv, sems, *, width, stages):
+    """Lane program of the all-reduce of the rows out (rcv: those rows of
+    the receive slots)."""
+    rs_send, rs_recv, ag_send, ag_recv = sems
+    q = row[0]
+    lay, npeer = _stage_layout(stages)
+    offsets, widths, _ = _scatter_slots(stages, width)
 
     def cols(lo, n):
-        return o_ref.at[:, pl.ds(pl.multiple_of(lo * width, width), n * width)]
+        return out.at[:, pl.ds(pl.multiple_of(lo * width, width), n * width)]
 
-    sends = []
     held = NUM_DEVICES
     for s, (g, col) in enumerate(reversed(lay)):
         held //= g
+        copies = []
         for k in range(g - 1):
             peer_q = row[npeer + col + k]
             copy = pltpu.make_async_remote_copy(
@@ -304,24 +361,41 @@ def _all_reduce_kernel(
                 device_id_type=_MESH,
             )
             copy.start()
-            sends.append(copy)
+            copies.append(copy)
+        yield copies
         mine = cols((q // held) * held, held)
         for k in range(g - 1):
             slot = rcv.at[:, pl.ds(offsets[(s, k)], widths[s])]
             pltpu.make_async_copy(slot, slot, rs_recv.at[s, k]).wait()
-        acc = mine[...].astype(jnp.float32)
-        for k in range(g - 1):
-            acc += rcv[:, pl.ds(offsets[(s, k)], widths[s])].astype(jnp.float32)
-        mine[...] = acc.astype(o_ref.dtype)
-    _gather_stages(row, cols, stages, ag_send, ag_recv, sends)
-    for copy in sends:
-        copy.wait_send()
+        _sum_into(
+            mine,
+            [mine]
+            + [rcv.at[:, pl.ds(offsets[(s, k)], widths[s])] for k in range(g - 1)],
+        )
+    yield from _gather_stages(row, cols, stages, ag_send, ag_recv)
+
+
+def _sum_into(dst, parts):
+    """dst = the f32 sum of parts in list order, rounded to dst's dtype, a
+    strip of rows at a time so the sum stays in registers."""
+    r = dst.shape[0]
+    strip = 16 if r % 16 == 0 else r
+
+    def add_strip(i, carry):
+        rows = pl.ds(pl.multiple_of(i * strip, strip), strip)
+        acc = parts[0][rows, :].astype(jnp.float32)
+        for part in parts[1:]:
+            acc += part[rows, :].astype(jnp.float32)
+        dst[rows, :] = acc.astype(dst.dtype)
+        return carry
+
+    jax.lax.fori_loop(0, r // strip, add_strip, 0)
 
 
 def all_reduce_fits(shape: Sequence[int], dtype) -> bool:
     """Whether `all_reduce` takes an [r, h] partial of `dtype`: bf16, h in 32
-    lane-aligned column blocks, and the partial, the result and the receive
-    slots within the VMEM limit."""
+    lane-aligned column blocks, and the result and the receive slots within
+    the VMEM limit."""
     r, h = shape
     if np.dtype(dtype) != jnp.bfloat16 or h % (NUM_DEVICES * 128):
         return False
@@ -335,23 +409,30 @@ def all_reduce(
     row: jax.Array,
     *,
     stages=DEFAULT_STAGES,
+    lane_rows: int = ALL_REDUCE_LANE_ROWS,
     collective_id: int = ALL_REDUCE_COLLECTIVE_ID,
 ) -> jax.Array:
     """The sum of this rank's x ([r, h]) over the 32 ranks of the mesh axis,
     on every rank. Call inside shard_map over that axis; row: this rank's
-    int32 row of `layout(coords, stages)`. x must pass `all_reduce_fits`."""
+    int32 row of `layout(coords, stages)`. x must pass `all_reduce_fits`.
+    The rows run in interleaved pipelines of `lane_rows` rows, a multiple of
+    16 (bf16 row tiles); one when r does not split into them."""
     width = x.shape[1] // NUM_DEVICES
     _, _, slots = _scatter_slots(stages, width)
+    r = x.shape[0]
+    lanes = r // lane_rows if r % lane_rows == 0 and lane_rows % 16 == 0 else 1
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
-        functools.partial(_all_reduce_kernel, width=width, stages=tuple(stages)),
+        functools.partial(
+            _all_reduce_kernel, width=width, stages=tuple(stages), lanes=lanes
+        ),
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             in_specs=[vmem],
             out_specs=vmem,
             scratch_shapes=[pltpu.VMEM((x.shape[0], slots), x.dtype)]
-            + [_semaphores(stages)] * 4,
+            + [_semaphores(stages, lanes)] * 4,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=collective_id,

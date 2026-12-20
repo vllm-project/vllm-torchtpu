@@ -129,6 +129,7 @@ def test_all_reduce_interpret():
 def test_all_reduce_fits_bf16_decode_partials():
     bf16 = np.dtype("bfloat16")
     assert staged_tp32.all_reduce_fits((64, 8192), bf16)
+    assert staged_tp32.all_reduce_fits((128, 8192), bf16)
     assert not staged_tp32.all_reduce_fits((64, 8192), np.dtype("float32"))
     assert not staged_tp32.all_reduce_fits((64, 7168), bf16)
     assert not staged_tp32.all_reduce_fits((2048, 8192), bf16)
@@ -195,7 +196,7 @@ def _check_all_gather_in_process() -> None:
     print("STAGED_OK")
 
 
-def _reduce(devices, stages, x, *, table=None):
+def _reduce(devices, stages, x, *, table=None, lane_rows=None):
     import jax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -207,7 +208,9 @@ def _reduce(devices, stages, x, *, table=None):
     table = layout_table if table is None else table
 
     def local(t, idx, v):
-        return staged_tp32.all_reduce(v, t[idx[0]], stages=stages)
+        return staged_tp32.all_reduce(
+            v, t[idx[0]], stages=stages, lane_rows=lane_rows or v.shape[0]
+        )
 
     f = jax.jit(
         jax.shard_map(
@@ -238,6 +241,20 @@ def _check_all_reduce_in_process() -> None:
             out = _reduce(devices, stages, x)
             for m in range(32):
                 np.testing.assert_array_equal(out[m], want, err_msg=f"{stages} {m}")
+    # Lanes of 32 and 16 rows, and 48 (does not split: one lane).
+    tall = rng.integers(-4, 5, size=(32, 64, 4096)).astype(np.float32)
+    devices = _slice_devices(_orders()["scrambled"])
+    for lane_rows in (32, 16, 48):
+        out = _reduce(
+            devices,
+            staged_tp32.DEFAULT_STAGES,
+            jnp.asarray(tall.reshape(32 * 64, 4096), jnp.bfloat16),
+            lane_rows=lane_rows,
+        )
+        for m in range(32):
+            np.testing.assert_array_equal(
+                out[m], tall.sum(0), err_msg=f"{lane_rows} {m}"
+            )
     # Fault: peers' q swapped in the table sends each rank the wrong columns.
     devices = _slice_devices(list(range(32)))
     stages = staged_tp32.DEFAULT_STAGES
