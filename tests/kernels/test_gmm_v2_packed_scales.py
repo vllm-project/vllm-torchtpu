@@ -326,3 +326,48 @@ def test_requantize_dense_scales_match_padded():
         np.asarray(w8a, np.float32), np.asarray(w8b, np.float32)
     )
     np.testing.assert_array_equal(np.asarray(csa), np.asarray(csb))
+
+
+@pytest.mark.parametrize("packed", [True, False])
+def test_dense_scale_rows_widen_in_kernel(packed):
+    """The squeezed [blocks, tile_n] scale block (fp8-x-fp8-only calls) widens
+    to the same f32 rows as the f32 columns, in an interpret kernel."""
+    nb, size_n, tile_n = 3, 1024, 256
+    s = _bf16_scales(jax.random.key(5), nb, size_n)[0]  # [nb, 1, N]
+    src = scale_pairs.pack(s) if packed else s
+    cfg = SimpleNamespace(
+        fuse_act=None,
+        dims=SimpleNamespace(size_n=size_n),
+        tiles=SimpleNamespace(tile_n=tile_n),
+        rhs_cfgs=SimpleNamespace(scale_packed=packed),
+    )
+    half_tiles = size_n // 2 // tile_n
+
+    def kernel(w_ref, o_ref):
+        ref = G.WeightsRef(weight=None, scale=w_ref, bias=None)
+        o_ref[...] = G._w8a8_block_scale(ref, cfg)
+
+    out = pl.pallas_call(
+        kernel,
+        grid=(size_n // tile_n,),
+        in_specs=[
+            pl.BlockSpec(
+                (nb, None, tile_n),
+                lambda n: (0, 0, n % half_tiles if packed else n),
+            )
+        ],
+        out_specs=pl.BlockSpec((nb, tile_n), lambda n: (0, n)),
+        out_shape=jax.ShapeDtypeStruct((nb, size_n), jnp.float32),
+        interpret=True,
+    )(src)
+    np.testing.assert_array_equal(np.asarray(out), np.asarray(s[:, 0, :]))
+
+
+@pytest.mark.parametrize("size_m,dense", [(32768, True), (512, False)])
+def test_dense_scale_block_spec_iff_w8a8_only(tpu7x, size_m, dense):
+    tpu7x.setenv(ENV, "1")
+    cfgs = _cfgs(size_m, gate_up=True, packed=False)
+    assert G._w8a8_only(cfgs) == dense
+    meta = G.MetadataRef(gm_id_to_group_id=None, gm_id_to_m_offset=None)
+    (_, rhs_spec), _ = G.generate_block_specs(meta, cfgs)
+    assert (rhs_spec.scale.block_shape[2] is None) == dense
