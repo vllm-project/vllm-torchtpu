@@ -252,3 +252,63 @@ def test_lowering_tpu7x_packed_scales(monkeypatch, fuse_act):
     assert re.search(r"gmm_v2-g_", packed) and "unpack_bf16_scale_pairs" not in packed
     assert "scale_packed" in packed and "scale_packed" not in f32
     G._tile_env.cache_clear()
+
+
+def test_lowering_tpu7x_packed_scale_stack(monkeypatch):
+    """MKB layer stacks: a packed [L, G, B, 1, N/2] scale stack is read at the
+    layer row inside the kernel (no unpack_bf16_scale_pairs_stk), with an e4m3
+    lhs too (TPU_MOE_SP_E4M3_LHS rows on stacked experts)."""
+    pytest.importorskip("jaxlib.mlir")
+    from jax.sharding import AbstractDevice, AbstractMesh, use_abstract_mesh
+
+    for name in (
+        ENV,
+        G._PREFILL_TILES_ENV,
+        G._E4M3_LHS_TILES_ENV,
+        G._DECODE_W13_ENV,
+        G._K1_BODY_ENV,
+    ):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv(ENV, "1")
+    G._tile_env.cache_clear()
+    G._e4m3_lhs_tile_env.cache_clear()
+    size_m, k, n, e, layers = 4096, 1024, 1024, 4, 3
+
+    def f(lhs, w, gs, s, layer, rs=None):
+        return G.gmm_v2(
+            lhs,
+            w,
+            gs,
+            rhs_scale=s,
+            fuse_act="swigluoai",
+            zero_initialize=False,
+            maybe_quantize_lhs=False,
+            layer=layer,
+            lhs_row_scale=rs,
+        )
+
+    def lower(prequant):
+        args = [
+            jax.ShapeDtypeStruct(
+                (size_m, k), jnp.float8_e4m3fn if prequant else jnp.bfloat16
+            ),
+            jax.ShapeDtypeStruct((layers, e, k, n), F4),
+            jax.ShapeDtypeStruct((e,), jnp.int32),
+            jax.ShapeDtypeStruct((layers, e, k // 128, 1, n // 2), jnp.int32),
+            jax.ShapeDtypeStruct((1,), jnp.int32),
+        ]
+        if prequant:
+            args.append(jax.ShapeDtypeStruct((size_m, 128), jnp.float32))
+        jax.clear_caches()
+        dev = AbstractDevice("TPU7x", 1, "tpu")
+        with use_abstract_mesh(AbstractMesh((), (), (), abstract_device=dev)):
+            return jax.jit(f).trace(*args).lower(lowering_platforms=("tpu",)).as_text()
+
+    for prequant in (False, True):
+        txt = lower(prequant)
+        names = re.findall(r"gmm_v2-g_[A-Za-z0-9_\-]+", txt)
+        assert names and "unpack_bf16_scale_pairs" not in txt, prequant
+        assert "scale_packed" in txt
+        assert all(nm.endswith("-lhs_e4m3") == prequant for nm in names)
+    G._tile_env.cache_clear()
+    G._e4m3_lhs_tile_env.cache_clear()
