@@ -2669,6 +2669,27 @@ class TestTPURaidenConnectorWorker:
                 "dst": _Stage3ReceiveWait(135.0, uncertain=outcome == "uncertain")
             }
 
+    def test_tp_leader_sync_stage3_tp_submit_states_broadcasts_outcome_kind(self):
+        worker = _make_raiden_worker(tp_rank=0, tp_size=2, is_producer=False)
+        worker._stage3_tp_submits.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_controller_accepted.update({"dst-accepted", "dst-uncertain"})
+        worker._stage3_receive_waits["dst-accepted"] = _Stage3ReceiveWait(
+            135.0, uncertain=False
+        )
+        worker._stage3_receive_waits["dst-uncertain"] = _Stage3ReceiveWait(
+            135.0, uncertain=True
+        )
+        group = MagicMock()
+        group.broadcast_object.side_effect = lambda states, src=0: states
+        with patch(f"{_MOD}.get_tp_group", return_value=group):
+            worker._sync_stage3_tp_submit_states()
+
+        group.broadcast_object.assert_called_once_with(
+            {"dst-accepted": "accepted", "dst-uncertain": "uncertain"},
+            src=0,
+        )
+        assert worker._stage3_tp_submits == set()
+
     @pytest.mark.parametrize(
         "pcp,dcp,block_size,max_model_len,expected",
         [
@@ -5354,6 +5375,37 @@ class TestTPURaidenConnectorWorker:
             assert "stalled-load" not in worker._stage3_receive_waits
             assert "inflight-req" in worker._stage3_receive_waits
             assert "unaccepted-req" in worker._stage3_receive_waits
+
+    @pytest.mark.parametrize("timeout", [0, -1])
+    @pytest.mark.parametrize("uncertain", [False, True])
+    def test_v4_stage3_nonpositive_pull_timeout_gates_accepted_only(
+        self, monkeypatch, timeout, uncertain
+    ):
+        worker = _make_raiden_worker(
+            tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
+        )
+        engine = _FakeRaidenEngine()
+        engine.poll_results = [([], [], [])]
+        worker._raiden_transfer_engine = engine
+        worker._bind_stage3_request_ids("timed-out-load", "timed-out-source")
+        worker._load_block_ids["timed-out-load"] = [51, 53]
+
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
+        with patch(
+            f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=timeout
+        ):
+            worker._track_stage3_receive("timed-out-load", uncertain=uncertain)
+
+        if not uncertain:
+            assert worker._stage3_receive_waits == {}
+            assert worker.get_finished() == (set(), set())
+            assert worker.get_block_ids_with_load_errors() == set()
+        else:
+            assert worker._stage3_receive_waits == {
+                "timed-out-load": _Stage3ReceiveWait(100.0 + timeout, True)
+            }
+            assert worker.get_finished() == (set(), {"timed-out-load"})
+            assert worker.get_block_ids_with_load_errors() == {51, 53}
 
     @pytest.mark.parametrize(
         "terminal_poll",
