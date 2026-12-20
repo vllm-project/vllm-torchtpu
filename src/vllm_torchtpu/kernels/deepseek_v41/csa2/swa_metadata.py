@@ -172,10 +172,12 @@ def _swa_metadata_call(
 
         def copy(r, g):
             start = pl.multiple_of(r * width + base_ref[r], 128)
+            # One semaphore per request: copies land in any order, and a
+            # wait on a shared one could return for another request's slice.
             return pltpu.make_async_copy(
                 table_refs[g].at[pl.ds(start, _CHUNK)],
                 bufs[g].at[pl.ds(pl.multiple_of(r * _CHUNK, _CHUNK), _CHUNK)],
-                sem.at[0],
+                sem.at[r],
             )
 
         def issue(r, carry):
@@ -277,7 +279,10 @@ def _swa_metadata_call(
                 smem((groups * tokens,), lambda *_: (0,)),
             ),
             scratch_shapes=[pltpu.SMEM((requests * _CHUNK,), jnp.int32)] * groups
-            + [pltpu.SMEM((requests,), jnp.int32), pltpu.SemaphoreType.DMA((1,))],
+            + [
+                pltpu.SMEM((requests,), jnp.int32),
+                pltpu.SemaphoreType.DMA((requests,)),
+            ],
         ),
         name="csa2_swa_metadata",
         interpret=interpret,
