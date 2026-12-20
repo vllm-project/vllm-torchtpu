@@ -1931,7 +1931,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
     ),
     # gmm_decode_stream_fold: decode buckets (token intervals "<lo>-<hi>"
-    # separated by ";") whose kernel runs its once-per-entry and
+    # separated by ";" or ",") whose kernel runs its once-per-entry and
     # once-per-call column work (activation, output rows, combine, gather
     # blocks) as loops instead of straight-line code: a ~25-37% smaller
     # kernel, so less code to load into instruction memory per call. Same

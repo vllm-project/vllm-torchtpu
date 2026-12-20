@@ -2204,17 +2204,16 @@ def _fold_compact(num_tokens: int) -> bool:
     """Whether TPU_MOE_DECODE_STREAM_FOLD_COMPACT's token intervals
     (``<lo>-<hi>`` separated by ``;`` or ``,``) hold this bucket."""
     raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
-    spans = (x.strip() for x in raw.replace(",", ";").split(";"))
-    for span in filter(None, spans):
+    spans = []
+    for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
         lo, sep, hi = (x.strip() for x in span.partition("-"))
         if not (sep and lo.isdigit() and hi.isdigit() and int(lo) <= int(hi)):
             raise ValueError(
                 f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
                 "want <lo>-<hi>[;<lo>-<hi>...], lo <= hi"
             )
-        if int(lo) <= num_tokens <= int(hi):
-            return True
-    return False
+        spans.append((int(lo), int(hi)))
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
 def _stream_fold_moe(
