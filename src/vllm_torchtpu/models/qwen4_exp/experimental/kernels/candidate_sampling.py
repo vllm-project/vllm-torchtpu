@@ -379,11 +379,12 @@ def shard_candidates(logits, bounds, kc):
     maxima (they hold the shard's ``kc`` largest logits), those to ``kc``
     16-lane chunks the same way, then picks ``kc`` of the remaining
     ``16 kc`` exactly; gathers are one-hot matmuls. Columns at or past the
-    shard's vocabulary end are padding and never chosen.
+    shard's vocabulary end are padding and never chosen, nor are -inf logits
+    while the shard holds ``kc`` finite ones.
     """
     rows, width0 = logits.shape
     # TP8 shards of a 248320 vocabulary are 31040 wide (not a multiple of 128):
-    # pad with columns past the shard end (masked to the floor below, never chosen).
+    # pad with columns past the shard end (-inf below, never chosen).
     pad = (-width0) % _LANES
     if pad:
         logits = jnp.pad(logits, ((0, 0), (0, pad)))
@@ -392,13 +393,19 @@ def shard_candidates(logits, bounds, kc):
     start, end = bounds[0], bounds[1]
     col = lax.broadcasted_iota(jnp.int32, logits.shape, 1)
     floor = jnp.finfo(jnp.bfloat16).min
-    x = jnp.where(start + col < end, logits.astype(jnp.bfloat16), floor)
+    # Columns past the end are -inf and come after the shard's own, so the
+    # first maximum is a shard column even when every shard column is -inf.
+    x = jnp.where(start + col < end, logits.astype(jnp.bfloat16), -jnp.inf)
     top = jnp.max(x, axis=-1)
     first = jnp.min(jnp.where(x == top[:, None], col, _INT32_MAX), axis=-1)
+    # -inf logits and the columns past the end enter the selection as the
+    # floor: the one-hot gathers would turn them into NaN (0 x -inf). Either
+    # value ranks below every finite logit.
+    sel = jnp.maximum(x, floor)
 
     # Level 1: kc of the width / 128 lane chunks.
     m1 = width // _LANES
-    x1 = x.reshape(rows, m1, _LANES)
+    x1 = sel.reshape(rows, m1, _LANES)
     oh1 = _select_top(jnp.max(_order_key(x1), axis=-1), kc)
     chunk1 = _pick(oh1, lax.broadcasted_iota(jnp.int32, (rows, m1), 1), -1)
     s1 = _gather_chunks(oh1, x1)  # [R, kc, 128]
