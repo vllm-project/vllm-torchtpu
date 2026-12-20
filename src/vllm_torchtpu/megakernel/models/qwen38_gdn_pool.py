@@ -57,6 +57,7 @@ import os
 from typing import Any
 
 import jax.numpy as jnp
+from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
@@ -74,7 +75,9 @@ HAS_STATE = "gdn_hi"
 MANAGER_ROWS = 512  # pool rows (tokens) per manager block
 SSM_ROWS = 128  # pool rows per staged recurrent-state chunk
 SSM_BLOCKS = 3  # chunks holding the recurrent state (rows 0 .. 383)
+SSM_TOTAL_ROWS = SSM_BLOCKS * SSM_ROWS  # 384 contiguous recurrent-state rows
 CONV_ROWS = 16  # pool rows holding the conv history (rounded to a power of two)
+CKPT_ROWS = SSM_TOTAL_ROWS + CONV_ROWS  # 400 contiguous checkpoint rows
 
 
 # "auto": chunk gather on chunked verify buckets above 32 rows; "1": every chunked
@@ -126,50 +129,92 @@ class _LayerView:
         return self.ref.at[rest] if rest else self.ref
 
 
-def _typed_f32(block_ref: Any, interpret: bool, lanes: int) -> Any:
-    """Whole `[rows, 1, 4, 256]` FP8 scratch ref -> f32 values `(-1, lanes)`, row-major.
-
-    4 consecutive pack rows form one 32-bit word per lane. On TPU this is the
-    ref bitcast + lane split the model's GDN kernel uses
-    (`kernels/typed_ldst.py`); the Pallas TPU interpreter has no ref bitcast,
-    so interpret mode bitcasts the loaded bytes, which groups the same rows.
-    """
+def _typed_f32_rows(
+    block_ref: Any, row0: int, nrows: int, interpret: bool, lanes: int
+) -> Any:
+    """Rows `[row0, row0 + nrows)` of a whole `[total, 1, 4, 256]` FP8 scratch ref
+    -> f32 values `(nrows * (256 // lanes), lanes)`, row-major."""
     if interpret:
-        raw = block_ref[...]
+        raw = (
+            block_ref[...]
+            if (row0 == 0 and nrows == block_ref.shape[0])
+            else block_ref[row0 : row0 + nrows]
+        )
         words = pltpu.bitcast(raw.reshape(-1, raw.shape[-1]), jnp.float32)
         return words.reshape(-1, lanes)
-    view = block_ref.bitcast(jnp.float32)
-    return view.reshape(-1, lanes)[...]
+    scale = block_ref.shape[-1] // lanes
+    view = block_ref.bitcast(jnp.float32).reshape(-1, lanes)
+    if row0 == 0 and nrows == block_ref.shape[0]:
+        return view[...]
+    return view[row0 * scale : (row0 + nrows) * scale]
+
+
+def _typed_f32(block_ref: Any, interpret: bool, lanes: int) -> Any:
+    """Whole `[rows, 1, 4, 256]` FP8 scratch ref -> f32 values `(-1, lanes)`."""
+    return _typed_f32_rows(block_ref, 0, block_ref.shape[0], interpret, lanes)
+
+
+def store_typed_f32_rows(
+    ref: Any, row0: int, nrows: int, vals: Any, interpret: bool
+) -> None:
+    """f32 `vals` (row-major, 128 or 256 lanes) -> rows `[row0, row0 + nrows)` of a
+    whole `[total, 1, 4, 256]` FP8 byte ref."""
+    if interpret:
+        words = vals.reshape(nrows, ref.shape[-1])
+        out = pltpu.bitcast(words, ref.dtype).reshape((nrows,) + ref.shape[1:])
+        if row0 == 0 and nrows == ref.shape[0]:
+            ref[...] = out
+        else:
+            ref[row0 : row0 + nrows] = out
+        return
+    scale = ref.shape[-1] // vals.shape[-1]
+    view = ref.bitcast(jnp.float32).reshape(-1, vals.shape[-1])
+    if row0 == 0 and nrows == ref.shape[0]:
+        view[...] = vals
+    else:
+        view[row0 * scale : (row0 + nrows) * scale] = vals
 
 
 def store_typed_f32(ref: Any, vals: Any, interpret: bool) -> None:
-    """f32 `vals` (row-major, 128 or 256 lanes) -> whole FP8 byte ref
-    `[rows, 1, 4, 256]`: the inverse of `_typed_f32`."""
-    if interpret:
-        words = vals.reshape(-1, ref.shape[-1])
-        ref[...] = pltpu.bitcast(words, ref.dtype).reshape(ref.shape)
+    """f32 `vals` -> whole FP8 byte ref `[rows, 1, 4, 256]`."""
+    store_typed_f32_rows(ref, 0, ref.shape[0], vals, interpret)
+
+
+def _store_pool_state_into(
+    raw_ref: Any,
+    dst: Any,
+    dst_row0: int,
+    keep: Any,
+    interp: bool,
+    vh: int,
+    KD: int,
+    VD: int,
+) -> None:
+    """Decode `[vh, KD, VD]` state from `raw_ref` rows `0..384` into `dst` in 128-row
+    (`32`-VREG) chunks when geometry aligns, avoiding a 96-VREG live range."""
+    hb = vh // SSM_BLOCKS
+    if hb * SSM_BLOCKS == vh and hb * KD * VD == SSM_ROWS * 256:
+        for j in range(SSM_BLOCKS):
+            sub = _typed_f32_rows(raw_ref, j * SSM_ROWS, SSM_ROWS, interp, VD).reshape(
+                hb, KD, VD
+            )
+            dst[dst_row0 + j * hb : dst_row0 + (j + 1) * hb] = jnp.where(
+                keep, sub, 0.0
+            ).astype(REC)
         return
-    view = ref.bitcast(jnp.float32)
-    view.reshape(-1, vals.shape[-1])[...] = vals
-
-
-def _pool_state(raws: list[Any], interp: bool, vh: int, KD: int, VD: int) -> Any:
-    """A request's f32 recurrent state `[vh, KD, VD]` from its staged FP8 pool rows."""
-    # 128-lane rows: the state's row-major order, so only the leading
-    # dimension is split (lane-changing reshapes do not lower).
-    return jnp.concatenate([_typed_f32(r, interp, VD) for r in raws], axis=0)[
-        : vh * KD
-    ].reshape(vh, KD, VD)
+    full = _typed_f32_rows(raw_ref, 0, SSM_TOTAL_ROWS, interp, VD)[: vh * KD].reshape(
+        vh, KD, VD
+    )
+    dst[dst_row0 : dst_row0 + vh] = jnp.where(keep, full, 0.0).astype(REC)
 
 
 class _ChunkIn:
     """`rec_chunk` read handle of the chunk gather: row chunk `j`'s requests' pool
     states -> the tail of `recb` slot `s` (where the stock chunk read puts them).
 
-    `start` issues the requests' FP8 pool-row copies into slot `s`'s staging;
-    `wait` waits for them and writes the f32 states (zero without a prior state)
-    as `REC`. The caller orders both after slot `s`'s previous write-back. `row`: the
-    layer's row of the block-id tables."""
+    `start` issues the requests' FP8 pool-row copies into slot `s`'s staging
+    (one contiguous 384-row burst DMA per request when `kb >= 384`); `wait` waits
+    for them and writes the f32 states (zero without a prior state) as `REC`."""
 
     def __init__(
         self, ctx: Any, gp: GDNParams, row: Any, j: Any, s: Any, n: int
@@ -195,17 +240,28 @@ class _ChunkIn:
     def _copies(self, sv: int) -> list[Any]:
         ctx = self.ctx
         pool, scr = ctx.extra[POOL], ctx.scr
+        kb = pool.shape[1]
         cps = []
         for q, sq in enumerate(self.seqs):
             m = table_id(ctx, READ_BLOCKS, self.row, sq)
-            for j in range(SSM_BLOCKS):
+            dst = scr[f"pg_cs{sv}{q}"]
+            if kb >= SSM_TOTAL_ROWS:
                 cps.append(
                     pltpu.make_async_copy(
-                        pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS),
-                        scr[f"pg_cs{sv}{q}{j}"],
-                        scr["pg_csem"].at[sv, q, j],
+                        pool_rows(pool, m, 0, SSM_TOTAL_ROWS),
+                        dst,
+                        scr["pg_csem"].at[sv, q, 0],
                     )
                 )
+            else:
+                for j in range(SSM_BLOCKS):
+                    cps.append(
+                        pltpu.make_async_copy(
+                            pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS),
+                            dst.at[pl.ds(j * SSM_ROWS, SSM_ROWS)],
+                            scr["pg_csem"].at[sv, q, j],
+                        )
+                    )
         return cps
 
     def start(self) -> None:
@@ -226,27 +282,29 @@ class _ChunkIn:
                 c.wait()
             for q, sq in enumerate(self.seqs):
                 keep = table_id(ctx, HAS_STATE, self.row, sq) != 0
-                state = _pool_state(
-                    [scr[f"pg_cs{sv}{q}{j}"] for j in range(SSM_BLOCKS)],
+                r = self.n - ni + q * vh
+                _store_pool_state_into(
+                    scr[f"pg_cs{sv}{q}"],
+                    scr["recb"].at[sv],
+                    r,
+                    keep,
                     interp,
                     vh,
                     gp.KD,
                     gp.VD,
                 )
-                r = self.n - ni + q * vh
-                scr["recb"][sv, r : r + vh] = jnp.where(keep, state, 0.0).astype(REC)
 
         self._slots(body)
 
 
 class _ChunkOut:
-    """`rec_chunk` write handle for in-kernel `GCH` verify checkpoint writes.
+    """`rec_chunk` write handle for double-buffered in-kernel `GCH` checkpoint writes.
 
-    Stages chunk `j`'s `n // vh` verify checkpoints (`recb` slot `s` + `convb`) into
-    `pg_raw0..` / `pg_craw0..` after waiting for chunk `j - 1`'s `CB` writes to land,
-    then starts async DMAs straight to `gdn_pool`. Because `recb` slot `s` is copied into
-    staging synchronously inside `start()`, `wait()` is a no-op and chunk `NCH - 1`'s
-    writes remain in flight across the following sublayers until `_drain_writes`.
+    Chunk `j` stages its `n // vh` verify checkpoints (`recb` slot `s` + `convb`) into
+    bank `(j % nb_ch) * CB + k` of contiguous 400-row `pg_raw*` buffers after waiting
+    only on chunk `j - nb_ch` (`nb_ch = min(NCH, 2)`), then starts one 400-row burst
+    DMA per row (`kb >= 400`). The last `nb_ch` chunks stay in flight across the
+    following sublayers until `_drain_writes`.
     """
 
     def __init__(
@@ -265,13 +323,14 @@ class _ChunkOut:
         self.o, self.row, self.j, self.s, self.n = o, row, j, s, n
         self.n_rows = n // gp.vh
         self.nseq = self.n_rows // T
+        self.nb_ch = min(gp.NCH, 2)
         per = gp.CB // T
         self.r0_seq = j * per if isinstance(j, int) else pl.multiple_of(j * per, per)
         self.r0_row = (
             j * gp.CB if isinstance(j, int) else pl.multiple_of(j * gp.CB, gp.CB)
         )
 
-    def start(self) -> None:
+    def _emit_bank(self, bv: int) -> None:
         ctx, gp = self.ctx, self.gp
         ex, scr = ctx.ex, ctx.scr
         T, vh, KD, VD, QKV = ex.T, gp.vh, gp.KD, gp.VD, gp.QKV
@@ -280,26 +339,28 @@ class _ChunkOut:
         assert hb * SSM_BLOCKS == vh and hb * KD * VD == SSM_ROWS * 256, (vh, KD, VD)
         per = QKV // 256
         assert per * 256 == QKV and 3 * per <= CONV_ROWS, QKV
+        base = bv * gp.CB
 
         if isinstance(self.j, int):
-            if self.j > 0:
-                r_prev = (self.j - 1) * gp.CB
+            if self.j >= self.nb_ch:
+                r_prev = (self.j - self.nb_ch) * gp.CB
                 for k in range(gp.CB):
-                    self.block._wait_write_slot(ctx, self.o, r_prev + k, k)
+                    self.block._wait_write_slot(ctx, self.o, r_prev + k, base + k)
         else:
 
-            @pl.when(self.j > 0)
+            @pl.when(self.j >= self.nb_ch)
             def _():
-                r_prev = (self.j - 1) * gp.CB
+                r_prev = (self.j - self.nb_ch) * gp.CB
                 for k in range(gp.CB):
-                    self.block._wait_write_slot(ctx, self.o, r_prev + k, k)
+                    self.block._wait_write_slot(ctx, self.o, r_prev + k, base + k)
 
         st = scr["recb"].at[self.s]
         for k in range(self.n_rows):
+            dst = scr[f"pg_raw{base + k}"]
             for b_ssm in range(SSM_BLOCKS):
                 h0 = k * vh + b_ssm * hb
                 vals = st[h0 : h0 + hb].astype(F32).reshape(hb * KD, VD)
-                store_typed_f32(scr[f"pg_raw{k}{b_ssm}"], vals, interp)
+                store_typed_f32_rows(dst, b_ssm * SSM_ROWS, SSM_ROWS, vals, interp)
 
         pad = jnp.zeros((CONV_ROWS - 3 * per, 256), F32)
         for q in range(self.nseq):
@@ -313,15 +374,30 @@ class _ChunkOut:
                     for c in range(per)
                 ]
                 crow = jnp.concatenate(win + [pad], axis=0)
-                store_typed_f32(scr[f"pg_craw{k}"], crow, interp)
+                store_typed_f32_rows(
+                    scr[f"pg_raw{base + k}"], SSM_TOTAL_ROWS, CONV_ROWS, crow, interp
+                )
 
         for k in range(self.n_rows):
             m = table_id(ctx, WRITE_BLOCKS, self.row, self.r0_row + k)
+            buf = base + k
 
             @pl.when(m != 0)
-            def _(m=m, k=k):
-                for c in self.block._write_copies(ctx, m, k):
+            def _(m=m, buf=buf):
+                for c in self.block._write_copies(ctx, m, buf):
                     c.start()
+
+    def start(self) -> None:
+        if isinstance(self.j, int) or self.nb_ch == 1:
+            bv = (self.j % self.nb_ch) if isinstance(self.j, int) else 0
+            self._emit_bank(bv)
+            return
+        bank_dyn = lax.rem(self.j, self.nb_ch)
+        for bv in range(self.nb_ch):
+
+            @pl.when(bank_dyn == bv)
+            def _(bv=bv):
+                self._emit_bank(bv)
 
     def wait(self) -> None:
         return
@@ -399,39 +475,37 @@ class Qwen38PoolGDN(Qwen38GDN):
         f8 = jnp.float8_e4m3fn
         gp = plan.block_params[self.name]
         writes = self.writes_ckpts(ex)
+        chunked = _chunk_gather(gp, ex)
         # `Tiles.lean_scratch`: the chunk gather (`ssm=False`) never stages SSM rows in
-        # `pg_raw*` (6 x 128 KiB unused), unless `writes_ckpts` stages checkpoints there.
-        raw = writes or not (ex.resolved_tiles.lean_scratch and _chunk_gather(gp, ex))
-        # One whole ref per staged block: a typed view of a sliced ref is not
-        # supported everywhere, a view of a whole scratch ref is.
-        # The chunk gather stages only conv histories: its SSM staging stays at 2 buffers
-        # unless `writes_ckpts` needs `CB` checkpoint staging slots.
+        # `pg_raw*`, unless `writes_ckpts` stages contiguous 400-row checkpoints there.
+        raw = writes or not (ex.resolved_tiles.lean_scratch and chunked)
+        # One whole contiguous 400-row ref (`CKPT_ROWS`) per staged slot:
+        # coalesces 4 DMAs (3 x 128 SSM + 16 conv) into 1 burst DMA when `kb >= 400`.
         bufs = self._bufs(gp, ex)
-        n_ckpt = (gp.CB if gp.GCH else bufs) if writes else 0
-        n_raw = max(2 if _chunk_gather(gp, ex) else bufs, n_ckpt)
-        n_craw = max(bufs, n_ckpt)
-        for b in range(n_craw):
-            for j in range(SSM_BLOCKS if raw and b < n_raw else 0):
-                scr[f"pg_raw{b}{j}"] = pltpu.VMEM((SSM_ROWS, 1, 4, 256), f8)
-            scr[f"pg_craw{b}"] = pltpu.VMEM((CONV_ROWS, 1, 4, 256), f8)
+        nb_ch = min(gp.NCH, 2)
+        n_ckpt = (nb_ch * gp.CB if gp.GCH else bufs) if writes else 0
+        if chunked and ex.resolved_tiles.lean_scratch:
+            base_raw = 0
+        else:
+            base_raw = 2 if chunked else bufs
+        n_raw = max(base_raw, n_ckpt) if raw else 0
+        for b in range(n_raw):
+            scr[f"pg_raw{b}"] = pltpu.VMEM((CKPT_ROWS, 1, 4, 256), f8)
+        if chunked or not raw:
+            for b in range(bufs):
+                scr[f"pg_craw{b}"] = pltpu.VMEM((CONV_ROWS, 1, 4, 256), f8)
         scr.update(
             pg_sem=pltpu.SemaphoreType.DMA((bufs, SSM_BLOCKS + 1)),
             pg_conv=pltpu.VMEM((ex.NS, rup(3 + ex.T, 8), lay.QKV), F32),
         )
         if writes:
-            assert raw and n_raw >= n_ckpt and n_craw >= n_ckpt, (
-                raw,
-                n_raw,
-                n_craw,
-                n_ckpt,
-            )
+            assert raw and n_raw >= n_ckpt, (raw, n_raw, n_ckpt)
             scr["pg_wsem"] = pltpu.SemaphoreType.DMA((n_ckpt, SSM_BLOCKS + 1))
-        if _chunk_gather(gp, ex):
-            # Per ring slot and request of a chunk: the state's FP8 pool rows.
+        if chunked:
+            # Per ring slot and request of a chunk: contiguous 384-row FP8 state block.
             for sv in range(gp.NRB):
                 for q in range(gp.CB // ex.T):
-                    for j in range(SSM_BLOCKS):
-                        scr[f"pg_cs{sv}{q}{j}"] = pltpu.VMEM((SSM_ROWS, 1, 4, 256), f8)
+                    scr[f"pg_cs{sv}{q}"] = pltpu.VMEM((SSM_TOTAL_ROWS, 1, 4, 256), f8)
             scr["pg_csem"] = pltpu.SemaphoreType.DMA(
                 (gp.NRB, gp.CB // ex.T, SSM_BLOCKS)
             )
@@ -444,18 +518,52 @@ class Qwen38PoolGDN(Qwen38GDN):
     ) -> list[Any]:
         pool, scr = ctx.extra[POOL], ctx.scr
         m = table_id(ctx, READ_BLOCKS, self._row(o), s)
+        if not ssm:
+            return [
+                pltpu.make_async_copy(
+                    pool_rows(pool, m, SSM_TOTAL_ROWS, CONV_ROWS),
+                    scr[f"pg_craw{buf}"],
+                    scr["pg_sem"].at[buf, 0],
+                )
+            ]
+        if f"pg_raw{buf}" not in scr:
+            cps = [
+                pltpu.make_async_copy(
+                    pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS),
+                    scr[f"pg_raw{buf}{j}"],
+                    scr["pg_sem"].at[buf, j],
+                )
+                for j in range(SSM_BLOCKS)
+            ]
+            cps.append(
+                pltpu.make_async_copy(
+                    pool_rows(pool, m, SSM_TOTAL_ROWS, CONV_ROWS),
+                    scr[f"pg_craw{buf}"],
+                    scr["pg_sem"].at[buf, SSM_BLOCKS],
+                )
+            )
+            return cps
+        dst = scr[f"pg_raw{buf}"]
+        if pool.shape[1] >= CKPT_ROWS:
+            return [
+                pltpu.make_async_copy(
+                    pool_rows(pool, m, 0, CKPT_ROWS),
+                    dst,
+                    scr["pg_sem"].at[buf, 0],
+                )
+            ]
         cps = [
             pltpu.make_async_copy(
                 pool_rows(pool, m, j * SSM_ROWS, SSM_ROWS),
-                scr[f"pg_raw{buf}{j}"],
+                dst.at[pl.ds(j * SSM_ROWS, SSM_ROWS)],
                 scr["pg_sem"].at[buf, j],
             )
-            for j in range(SSM_BLOCKS if ssm else 0)
+            for j in range(SSM_BLOCKS)
         ]
         cps.append(
             pltpu.make_async_copy(
-                pool_rows(pool, m, SSM_BLOCKS * SSM_ROWS, CONV_ROWS),
-                scr[f"pg_craw{buf}"],
+                pool_rows(pool, m, SSM_TOTAL_ROWS, CONV_ROWS),
+                dst.at[pl.ds(SSM_TOTAL_ROWS, CONV_ROWS)],
                 scr["pg_sem"].at[buf, SSM_BLOCKS],
             )
         )
@@ -464,14 +572,20 @@ class Qwen38PoolGDN(Qwen38GDN):
     def _write_copies(self, ctx: Any, m: Any, buf: int) -> list[Any]:
         """Staging buffer `buf` -> the state and conv rows of manager block `m`."""
         pool, scr = ctx.extra[POOL], ctx.scr
-        srcs = [scr[f"pg_raw{buf}{j}"] for j in range(SSM_BLOCKS)]
-        srcs.append(scr[f"pg_craw{buf}"])
+        src, sem = scr[f"pg_raw{buf}"], scr["pg_wsem"]
+        if pool.shape[1] >= CKPT_ROWS:
+            return [
+                pltpu.make_async_copy(
+                    src, pool_rows(pool, m, 0, CKPT_ROWS), sem.at[buf, 0]
+                )
+            ]
         rows = [(j * SSM_ROWS, SSM_ROWS) for j in range(SSM_BLOCKS)]
-        rows.append((SSM_BLOCKS * SSM_ROWS, CONV_ROWS))
-        sem = scr["pg_wsem"]
+        rows.append((SSM_TOTAL_ROWS, CONV_ROWS))
         return [
-            pltpu.make_async_copy(src, pool_rows(pool, m, r, n), sem.at[buf, j])
-            for j, (src, (r, n)) in enumerate(zip(srcs, rows))
+            pltpu.make_async_copy(
+                src.at[pl.ds(r, n)], pool_rows(pool, m, r, n), sem.at[buf, j]
+            )
+            for j, (r, n) in enumerate(rows)
         ]
 
     def _wait_write_slot(self, ctx: Any, o: Any, i: Any, buf: int) -> None:
@@ -488,8 +602,8 @@ class Qwen38PoolGDN(Qwen38GDN):
         self._wait_write_slot(ctx, o, i, i % self._ckpt_bufs(ctx.scr))
 
     def _drain_writes(self, ctx: Any, o: Any) -> None:
-        """Wait for the previous GDN layer's writes still in flight, before layer `o`
-        reuses the staging buffers (`_write_ckpts` / `_ChunkOut` waited for the earlier ones)."""
+        """Wait for the previous GDN layer's in-flight writes before layer `o`
+        reuses staging buffers (`_write_ckpts` / `_ChunkOut` waited earlier ones)."""
         if not self.writes_ckpts(ctx.ex) or "gdn_state" in ctx.skip:
             return
         gp = ctx.block_params(self.name)
@@ -498,10 +612,13 @@ class Qwen38PoolGDN(Qwen38GDN):
         @pl.when(o > 0)
         def _():
             if gp.GCH:
-                n_last = gp.TR if gp.TR else gp.CB
-                r0 = ctx.ex.B - n_last
-                for k in range(n_last):
-                    self._wait_write_slot(ctx, prev, r0 + k, k)
+                nb_ch = min(gp.NCH, 2)
+                for j_last in range(gp.NCH - nb_ch, gp.NCH):
+                    bv = j_last % nb_ch
+                    n_j = gp.TR if (gp.TR and j_last == gp.NF) else gp.CB
+                    r0 = j_last * gp.CB
+                    for k in range(n_j):
+                        self._wait_write_slot(ctx, prev, r0 + k, bv * gp.CB + k)
             else:
                 n, nb = ctx.ex.NS * ctx.ex.T, self._ckpt_bufs(ctx.scr)
                 for i in range(max(0, n - nb), n):
@@ -519,24 +636,25 @@ class Qwen38PoolGDN(Qwen38GDN):
         assert hb * SSM_BLOCKS == vh and hb * KD * VD == SSM_ROWS * 256, (vh, KD, VD)
         per = QKV // 256
         assert per * 256 == QKV and 3 * per <= CONV_ROWS, QKV
+        pad = jnp.zeros((CONV_ROWS - 3 * per, 256), F32)
         for i in range(ex.NS * T):
             s, t = divmod(i, T)
             buf = i % nb
             if i >= nb:  # the buffer's previous checkpoint has left
                 self._wait_write(ctx, o, i - nb)
+            dst = scr[f"pg_raw{buf}"]
             for j in range(SSM_BLOCKS):
                 r0 = i * vh + j * hb
                 vals = scr["recb"][r0 : r0 + hb].astype(F32).reshape(hb * KD, VD)
-                store_typed_f32(scr[f"pg_raw{buf}{j}"], vals, interp)
+                store_typed_f32_rows(dst, j * SSM_ROWS, SSM_ROWS, vals, interp)
             cv = scr["convb"][s, t + 1 : t + 4]
             win = [
                 cv[r : r + 1, c * 256 : (c + 1) * 256]
                 for r in range(3)
                 for c in range(per)
             ]
-            pad = jnp.zeros((CONV_ROWS - 3 * per, 256), F32)
             crow = jnp.concatenate(win + [pad], axis=0)
-            store_typed_f32(scr[f"pg_craw{buf}"], crow, interp)
+            store_typed_f32_rows(dst, SSM_TOTAL_ROWS, CONV_ROWS, crow, interp)
             m = table_id(ctx, WRITE_BLOCKS, self._row(o), i)
 
             @pl.when(m != 0)
@@ -545,8 +663,9 @@ class Qwen38PoolGDN(Qwen38GDN):
                     c.start()
 
     # Requests whose pool copies the last traced `prefetch` started (trace time; the
-    # next `_gather` takes them).
+    # next `_gather` takes them), and whether `prefetch` already drained writes.
     _inflight = 0
+    _drained = False
 
     def _bufs(self, gp: GDNParams, ex: ExecSpec) -> int:
         """Staging buffers the scratch holds: request `s` stages in `s % bufs`."""
@@ -557,7 +676,7 @@ class Qwen38PoolGDN(Qwen38GDN):
 
     @staticmethod
     def _staged(scr: Any) -> int:
-        """Gather staging buffers present in `scr` (`_bufs` of the plan that built it)."""
+        """Gather staging buffers present in `scr` (`_bufs` of the plan)."""
         return scr["pg_sem"].shape[0]
 
     @staticmethod
@@ -566,26 +685,22 @@ class Qwen38PoolGDN(Qwen38GDN):
         return scr["pg_wsem"].shape[0]
 
     def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
-        """Start the gather's first requests' copies, one per staging buffer (the chunk
-        gather: their conv histories only)."""
+        """Start the gather's first requests' copies (under chunk gather, dedicated
+        `pg_craw*` lets `_drain_writes` wait until after the HC mix)."""
         if not self.state_prefetch:
             return
         ssm = not _chunk_gather(ctx.block_params(self.name), ctx.ex)
         o, nb = ctx.stream.sp.block_ord(l, self.name), self._staged(ctx.scr)
-        self._drain_writes(ctx, o)
+        if ssm:
+            self._drain_writes(ctx, o)
+            self._drained = True
         self._inflight = min(ctx.ex.NS, nb)
         for s in range(self._inflight):
             for c in self._copies(ctx, o, s, s % nb, ssm):
                 c.start()
 
     def _gather(self, ctx: Any, o: Any, direct: bool = False, ssm: bool = True) -> None:
-        """Layer `o`'s pool states -> `pg_rec` (`REC`) / `pg_conv` (f32 history rows).
-
-        `direct`: the states go to each request's first `recb` row group instead
-        (the slot `rec_in` would copy them to), once the previous GDN layer's
-        `recb` write-back has drained; `gdn_in` then skips both. `ssm=False` (chunk
-        gather): only the conv history; the chunks read their states (`_ChunkIn`).
-        The first `_inflight` requests' copies are already in flight (`prefetch`)."""
+        """Layer `o`'s pool states -> `pg_rec` (`REC`) / `pg_conv` (f32 rows)."""
         ex, scr = ctx.ex, ctx.scr
         lay = self.lin_in_layout(ctx.g, ex)
         vh, KD, VD, QKV = lay.vh, lay.KD, lay.VD, lay.QKV
@@ -607,11 +722,10 @@ class Qwen38PoolGDN(Qwen38GDN):
             rec_dst, rec_stride = scr["pg_rec"], vh
         scr["pg_conv"][...] = jnp.zeros(scr["pg_conv"].shape, F32)
         started, self._inflight = self._inflight, 0
-        if not started:  # else `prefetch` drained them
+        if not self._drained:
             self._drain_writes(ctx, o)
+        self._drained = False
         nb = self._staged(scr)
-        # Every staging buffer holds a request in flight: request `s + nb` refills buffer
-        # `s % nb` once request `s` has been read out of it.
         for s in range(started, min(NS, nb)):
             for c in self._copies(ctx, o, s, s % nb, ssm):
                 c.start()
@@ -620,18 +734,32 @@ class Qwen38PoolGDN(Qwen38GDN):
             for c in self._copies(ctx, o, s, buf, ssm):
                 c.wait()
             keep = table_id(ctx, HAS_STATE, self._row(o), s) != 0
-            if ssm:
-                state = _pool_state(
-                    [scr[f"pg_raw{buf}{j}"] for j in range(SSM_BLOCKS)],
+            if ssm and f"pg_raw{buf}" in scr:
+                _store_pool_state_into(
+                    scr[f"pg_raw{buf}"],
+                    rec_dst,
+                    s * rec_stride,
+                    keep,
                     interp,
                     vh,
                     KD,
                     VD,
                 )
+                crow = _typed_f32_rows(
+                    scr[f"pg_raw{buf}"], SSM_TOTAL_ROWS, CONV_ROWS, interp, 256
+                )
+            elif ssm:
+                parts = [
+                    _typed_f32(scr[f"pg_raw{buf}{j}"], interp, VD)
+                    for j in range(SSM_BLOCKS)
+                ]
+                state = jnp.concatenate(parts, axis=0)[: vh * KD].reshape(vh, KD, VD)
                 rec_dst[s * rec_stride : s * rec_stride + vh] = jnp.where(
                     keep, state, 0.0
                 ).astype(REC)
-            crow = _typed_f32(scr[f"pg_craw{buf}"], interp, 256)  # [16, 256]
+                crow = _typed_f32(scr[f"pg_craw{buf}"], interp, 256)
+            else:
+                crow = _typed_f32(scr[f"pg_craw{buf}"], interp, 256)  # [16, 256]
             per = QKV // 256
             for r in range(3):
                 for c in range(per):
@@ -692,6 +820,8 @@ class Qwen38PoolGDN(Qwen38GDN):
         self._ckpts_owed = (
             0  # per kernel trace (a failed earlier trace may have left some)
         )
+        self._inflight = 0
+        self._drained = False
         super().prologue(ctx)
 
     def epilogue(self, ctx: Any) -> None:

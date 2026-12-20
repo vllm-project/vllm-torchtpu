@@ -121,6 +121,8 @@ def key_slots_for(B: int | None, mp: int = 0) -> int:
         return KEY_SLOTS
     if B is None:
         return 2
+    if mp >= 4 and KEY_LANES == 128 and B <= 64:
+        return 6
     return 4 if (B <= 48 or (mp >= 4 and KEY_LANES == 128)) else 3
 
 
@@ -338,14 +340,15 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
     return t
 
 
-DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
-DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 16
-DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 32
+DEFAULT_DCP_VMEM_CUTS = "acc,lean,vmem64,ring"
+DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 4
+DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 64
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
-    """Apply VMEM cuts when explicitly configured or by default on DCP-2 16..32-row buckets
-    (restores `nbe % 3 == 0` `pipe_ep=True`: b16 nbe=12, b32 nbe=9:8, saving ~92 us on b32)."""
+    """Apply VMEM cuts when configured or by default on DCP-2 4..64-row buckets
+    (zero-overhead `acc,lean,vmem64` without `hbm_io`/`io_chunk`: restores
+    `pipe_ep=True` at b8/b16 `nbe=12`, b32 `nbe=9:8`, and upgrades b64 `nbe=9`)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
@@ -376,11 +379,14 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
         upd["vmem_mib"] = 64
     if "ring" in cuts:
         if B <= 16:
-            # Keep nbe=12 (divisible by TE=3) to restore pipe_ep even when max_groups > 32768.
+            # Keep nbe=12 (TE=3) to restore pipe_ep on b8 & b16 under dcp=2.
             upd["nbe"], upd["nbd"] = 12, t.nbd
-        elif B == 32 and main_kv_dcp() > 1:
-            # Ensure nbe divisible by TE=3 (9 slots fit cleanly with VMEM cuts under dcp=2).
+        elif B <= 32 and main_kv_dcp() > 1:
+            # Keep nbe=9 (TE=3); 9:8 fits without hbm_io/io_chunk under dcp=2.
             upd["nbe"], upd["nbd"] = 9, 8
+        elif B <= 64 and main_kv_dcp() > 1 and not raw_cuts:
+            # Deeper 9-slot expert ring (3 PIPE_EP experts vs 2) within 64 MiB.
+            upd["nbe"], upd["nbd"] = 9, t.nbd
         elif B in VMEM_CUT_RINGS and not (main_kv_dcp() > 1 and B <= 32):
             upd["nbe"], upd["nbd"] = VMEM_CUT_RINGS[B]
     return dataclasses.replace(t, **upd)
