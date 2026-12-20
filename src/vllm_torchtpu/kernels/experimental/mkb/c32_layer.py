@@ -102,6 +102,10 @@ FUSED_PAIR_MIN_TOKENS = 128
 # picks, less code.
 CANDIDATES_LOOP_MIN_ROWS = 256
 
+# Rows of the score-row gather (stage 7) per loop step: each row is a dependent SMEM read -> address -> load -> store
+# chain, so one row per step leaves the chain exposed on every row.
+ROW_GATHER_UNROLL = 8
+
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
 
@@ -350,7 +354,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             def row(i, carry):
                 scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                 return carry
-            lax.fori_loop(0, nrows, row, 0)
+            lax.fori_loop(0, nrows, row, 0, unroll=ROW_GATHER_UNROLL)
             sc.close()  # the scopes opened in the region close in it
         sc.close()
         need("idx")
