@@ -3625,21 +3625,30 @@ class TPUModelRunner(GPUModelRunner):
         if not isinstance(self.drafter, DFlashProposer):
             return True
         kv_transfer_config = self.vllm_config.kv_transfer_config
-        if (
+        pure_producer = (
             kv_transfer_config is not None
             and kv_transfer_config.is_kv_producer
             and not kv_transfer_config.is_kv_consumer
-            # Async scheduling substitutes the drafts proposed on the final
-            # prefill step into the next step, so it still needs them.
-            and not self.vllm_config.scheduler_config.async_scheduling
-        ):
+        )
+        # Async scheduling substitutes the drafts proposed on the final
+        # prefill step into the next step, so it still needs them.
+        if pure_producer and not self.vllm_config.scheduler_config.async_scheduling:
             return False
         for req_id, count in scheduler_output.num_scheduled_tokens.items():
             index = self.input_batch.req_id_to_index[req_id]
             computed = int(self.input_batch.num_computed_tokens_cpu[index])
-            if computed + count >= int(self.input_batch.num_prompt_tokens[index]):
-                return True
+            if computed + count < int(self.input_batch.num_prompt_tokens[index]):
+                continue
+            if pure_producer and self._ends_with_first_token(req_id):
+                # No next step to substitute drafts into. A propose would also
+                # write draft KV past the prompt into the pages it publishes.
+                continue
+            return True
         return False
+
+    def _ends_with_first_token(self, req_id: str) -> bool:
+        params = self.requests[req_id].sampling_params
+        return params is not None and params.max_tokens == 1
 
     def _dp_step_max(
         self, t: torch.Tensor, cpu_group: torch.distributed.ProcessGroup
