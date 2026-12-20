@@ -1759,24 +1759,34 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         # FP8/NVFP4 cache numerics must not be imposed on BF16 cache rows.
         if not self._fused_preprocess:
             kv = self._rotate(kv, positions)
+        index_query = None
         if self._csa2:
             assert csa2_write_records is not None
             planned = csa2_write_records.shape[0] <= paged_swa.SWA_PLAN_MAX_TOKENS
             if not swa_published and planned:
                 assert swa_plan_records is not None
                 # The SparseCore runs its programs in issue order. Releasing
-                # the index weights only once the publish is done keeps XLA
+                # the index query only once the publish is done keeps XLA
                 # from issuing the publish after the index top-k, where it
                 # waits behind the top-k and delays the main KV gather that
-                # reads the published pool.
-                index_weights = csa2_adapter.publish_swa_planned(
+                # reads the published pool. The query is the scorer's input,
+                # so the publish has the whole query build to finish in.
+                release = index_weights
+                if self._releases_index_query(qr, positions):
+                    index_query = self._index_query(qr, positions, index_weights)
+                    release = index_query[0]
+                release = csa2_adapter.publish_swa_planned(
                     swa_cache,
                     csa2_write_records,
                     kv.reshape(-1, 512),
                     _cached_swa_publish_plan(stage_cache, swa_plan_records),
                     swa_shift,
-                    release=index_weights,
+                    release=release,
                 )
+                if index_query is None:
+                    index_weights = release
+                else:
+                    index_query = (release, index_query[1])
             elif not swa_published:
                 csa2_adapter.publish_swa(
                     swa_cache, csa2_write_records, kv.reshape(-1, 512)
@@ -1841,6 +1851,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                         comp_key,
                         cast(dict, stage_cache),
                         output,
+                        index_query,
                     )
                     return None
                 if self.indexer is not None:
@@ -1867,6 +1878,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             lengths,
                             swa_valid,
                             query_start_loc=keys_meta.query_start_loc,
+                            index_query=index_query,
                         )
                         if self._fused_preprocess:
                             # Q-B then runs while the TensorCore waits for the
@@ -2060,6 +2072,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         comp_key,
         stage_cache,
         output,
+        index_query=None,
     ) -> None:
         """Select, gather and attend a source layer's main KV in one op, then
         share its records and gathered KV with this stage's later layers."""
@@ -2077,6 +2090,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             lengths,
             swa_valid,
             keys_meta.query_start_loc,
+            index_query,
         )
         main_starts = source_meta.query_start_loc
         result, main_records = csa2_adapter.source_attention(
@@ -2111,6 +2125,35 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         stage_cache[comp_key] = (main_cache, pages, main_starts, main_records)
         output.copy_(result)
 
+    def _releases_index_query(self, qr, positions) -> bool:
+        """Whether `_index_query` builds the index query before the SWA
+        publish (`_indexer_inputs` then takes it as is)."""
+        return (
+            self._fused_preprocess
+            and self.indexer is not None
+            and not self._all_indices_fit
+            and get_tensor_model_parallel_world_size() == 1
+            and qr.device.type != "cpu"
+            and positions.dtype == torch.int32
+        )
+
+    def _index_query(self, qr, positions, index_weights):
+        """This layer's quantized index query and its scaled head weights."""
+        weights = (
+            index_weights.float()
+            * self.indexer.softmax_scale
+            * self.indexer.n_head**-0.5
+        )
+        q, _, weights = self.indexer.forward_q(
+            qr,
+            None,
+            weights,
+            positions,
+            self._tpu_rope_cache,
+            rope_rows=self._rope_rows(positions),
+        )
+        return q, weights
+
     def _select_paged_indices(
         self,
         qr,
@@ -2122,6 +2165,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         lengths,
         swa_valid,
         query_start_loc=None,
+        index_query=None,
     ):
         """Select logical indices from the already-published Index-K cache.
 
@@ -2134,7 +2178,14 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         count = qr.shape[0]
         candidate_write = self._writes_candidates()
         inputs = self._indexer_inputs(
-            qr, positions, requests, weights, lengths, swa_valid, query_start_loc
+            qr,
+            positions,
+            requests,
+            weights,
+            lengths,
+            swa_valid,
+            query_start_loc,
+            index_query,
         )
         split = get_tensor_model_parallel_world_size() > 1
         stage_cache = _active_stage_attn_cache
@@ -2178,9 +2229,19 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         return max(1, self._max_model_len // self.compress_ratio)
 
     def _indexer_inputs(
-        self, qr, positions, requests, weights, lengths, swa_valid, query_start_loc
+        self,
+        qr,
+        positions,
+        requests,
+        weights,
+        lengths,
+        swa_valid,
+        query_start_loc,
+        index_query=None,
     ) -> "_IndexerInputs":
-        """This TP rank's quantized index queries and their selection inputs."""
+        """This TP rank's quantized index queries and their selection inputs.
+
+        ``index_query``: `_index_query`'s (query, weights), already built."""
         indexer = self.indexer
         count = qr.shape[0]
         has_candidates = indexer.indexer_op.candidate_blocks is not None
@@ -2277,7 +2338,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
         else:
             qr_part, weights_part, candidates_part = qr, weights, candidates
 
-        if qr_part.device.type != "cpu":
+        if index_query is not None:
+            assert not split
+            q_part, weights_part = index_query
+        elif qr_part.device.type != "cpu":
             q_part, _, weights_part = indexer.forward_q(
                 qr_part,
                 None,
