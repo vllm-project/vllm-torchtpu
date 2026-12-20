@@ -669,16 +669,21 @@ class Inkling2Attention(nn.Module):
         caches: Inkling2VisitCaches,
         chained: bool = False,
         pieces: PieceStep | None = None,
+        sync: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, ConvChain | PieceRows | None]:
         """This rank's KV heads ``[T, kv_heads * head_dim]`` of the k / v
         projections -> the attention's k and v ``[T, kv_heads, head_dim]``,
         and with ``chained`` the conv chain the attention-output conv
-        continues (with ``pieces``, the output streams' piece rows)."""
+        continues (with ``pieces``, the output streams' piece rows). With
+        ``sync`` (``Inkling2ConvState.owned_columns``) the output streams'
+        pieces are summed into every pool first."""
         num_tokens, dtype = k.shape[0], k.dtype
         # The key and value streams are adjacent in the conv-state pool and
         # their convs are per channel: one call convolves both.
         kv_in = torch.cat([k, v], dim=1)
         taps = torch.cat([self.k_taps, self.v_taps], dim=1)
+        if sync is not None:
+            caches.conv_state.sync_pieces(sync)
         chain: ConvChain | PieceRows | None = None
         if pieces is not None:
             kv, chain = caches.conv_state.conv_read_pieces(
@@ -717,10 +722,12 @@ class Inkling2Attention(nn.Module):
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         pieces: PieceStep | None = None,
+        sync: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, ConvChain | PieceRows | None]:
         """The attention output of a replicated step, and the conv chain its
         output conv continues; on a ``PieceStep``, this rank's partial sum of
-        the output and the output streams' piece rows."""
+        the output and the output streams' piece rows. ``sync`` as in
+        ``_conv_kv``."""
         num_tokens, dtype = xq.shape[0], xq.dtype
         # Every bucket of a replicated step reads the stacked weights: the
         # decode buckets' executables are handed to the trace that serves the
@@ -744,7 +751,9 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        k, v, chain = self._conv_kv(k, v, dyn_taps, caches, chained=True, pieces=pieces)
+        k, v, chain = self._conv_kv(
+            k, v, dyn_taps, caches, chained=True, pieces=pieces, sync=sync
+        )
         # In q's dtype: fp32 from the kernel, rounded as the bf16 path rounds.
         out = self._attend(q, k, v, rel, sink, caches).to(dtype)
         gate, _ = self.gate_attn(xq)
@@ -764,10 +773,11 @@ class Inkling2Attention(nn.Module):
         tau: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         shard: TokenShard,
+        sync: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """``forward`` of a sequence-parallel step, on this rank's rows: the
         inputs and the result are this rank's token shard (``tau`` is of all
-        rows).
+        rows). ``sync`` as in ``_conv_kv``.
 
         Every rank projects its own rows with the full weights; an all-to-all
         hands each head's rows to the rank that owns its KV cache, attention
@@ -819,7 +829,7 @@ class Inkling2Attention(nn.Module):
                 ],
                 dim=1,
             )
-        k, v, _ = self._conv_kv(k, v, dyn_taps, caches)
+        k, v, _ = self._conv_kv(k, v, dyn_taps, caches, sync=sync)
         out = self._attend(q, k, v, rel, sink.float(), caches)
         # [size, rows, heads * head_dim] back to the rows' owners, who stack
         # the ranks' heads in head order (a concatenation: the TPU export
@@ -1091,11 +1101,17 @@ class Inkling2DecoderLayer(nn.Module):
         piece rows and returns its own beside its output."""
         dtype = h.dtype
         pieces = self._piece_step(h, caches, shard, piece_layout, pending)
+        sync = None
         if pieces is None:
             if pending is not None:
                 pending.write()
+            # The columns are picked here and summed at the k|v call, where a
+            # piece step reads the pool first: the decode buckets' executables
+            # are handed to the trace that serves the larger ones
+            # (compilation/shape_variants.py), which calls them with its own
+            # inputs, so both traces must take them in the same order.
             if piece_layout is not None:
-                caches.conv_state.sync_pieces(piece_layout)
+                sync = caches.conv_state.owned_columns(piece_layout)
         norms = list(self.input_norms.values())
         gates = self.message_gates
         # The fused decode kernel takes a mix and its norms with no gate between.
@@ -1132,7 +1148,7 @@ class Inkling2DecoderLayer(nn.Module):
                 a, self.attn_taps, rows.attention, *caches.conv_state.metadata()
             )
         elif shard is None:
-            a, chain = self.attn(xq, xk, xv, tau, caches)
+            a, chain = self.attn(xq, xk, xv, tau, caches, sync=sync)
             a, chain = caches.conv_state.conv_chained(
                 a,
                 self.attn_taps,
@@ -1141,7 +1157,7 @@ class Inkling2DecoderLayer(nn.Module):
                 next_stream=ConvStream.MLP_OUT,
             )
         else:
-            a = self.attn.forward_token_shard(xq, xk, xv, tau, caches, shard)
+            a = self.attn.forward_token_shard(xq, xk, xv, tau, caches, shard, sync)
             a = caches.conv_state.conv_rows(
                 a, self.attn_taps, ConvStream.ATTN_OUT, shard.rank, shard.size
             )

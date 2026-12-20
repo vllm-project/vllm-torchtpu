@@ -313,22 +313,31 @@ class Inkling2ConvState(nn.Module, MambaBase):
             self.kv_cache[0], column, tuple(rows), self._piece_offsets()
         )
 
-    def sync_pieces(self, owned: torch.Tensor) -> None:
-        """Where the piece-conv all-reduces are installed, each rank holds the
-        output streams' state of its piece only: sums every rank's owned
-        columns (``owned``, int32 ``[start, end)`` of the hidden width) into
-        every pool, before a step that convolves those streams over all
-        columns. An all-reduce of the output streams' pool in every layer of
-        such a step (prefill and mixed steps), also where the pools agree."""
+    def owned_columns(self, owned: torch.Tensor) -> torch.Tensor | None:
+        """Where the piece-conv all-reduces are installed, the mask of this
+        rank's columns of the output streams' pool slice (``owned``, int32
+        ``[start, end)`` of the hidden width), for ``sync_pieces``; None
+        where every rank holds every column."""
         if not self._keeps_pieces():
-            return
+            return None
+        hidden = self.widths[ConvStream.ATTN_OUT]
+        streams = (
+            self.state_shape[1] - self.channel_offsets[ConvStream.ATTN_OUT]
+        ) // hidden
+        lane = torch.arange(hidden, dtype=torch.int32, device=owned.device)
+        mine = (lane >= owned[0]) & (lane < owned[1])
+        return torch.cat([mine] * streams)
+
+    def sync_pieces(self, mine: torch.Tensor) -> None:
+        """Each rank holds the output streams' state of its piece only (the
+        piece-conv all-reduces): sums every rank's ``mine`` columns
+        (``owned_columns``) into every pool, before a step that convolves
+        those streams over all columns. An all-reduce of the output streams'
+        pool in every layer of such a step (prefill and mixed steps), also
+        where the pools agree."""
         pool = self.kv_cache[0]
         start = self.channel_offsets[ConvStream.ATTN_OUT]
-        hidden = self.widths[ConvStream.ATTN_OUT]
         tail = pool[:, :, start:]
-        lane = torch.arange(hidden, dtype=torch.int32, device=pool.device)
-        mine = (lane >= owned[0]) & (lane < owned[1])
-        mine = torch.cat([mine] * (tail.shape[2] // hidden))
         synced = tensor_model_parallel_all_reduce(
             torch.where(mine, tail, torch.zeros_like(tail))
         )
