@@ -1193,8 +1193,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         )
         self._wb_step_load_blocks = 0
         if self._write_back is not None and self._write_back.per_block:
-            scheduler_output = self._write_back_output_blocks(scheduler_output)
-            meta = self._wb_build_partial(scheduler_output)
+            dedup_cached = (
+                isinstance(self._raiden_manager, RaidenOffloadingManager)
+                and self._raiden_manager.dedup_remote_stores_enabled
+            )
+            if dedup_cached:
+                self._raiden_manager.begin_store_dedup_cache()
+            try:
+                scheduler_output = self._write_back_output_blocks(scheduler_output)
+                meta = self._wb_build_partial(scheduler_output)
+            finally:
+                if dedup_cached:
+                    self._raiden_manager.end_store_dedup_cache()
         else:
             if self._write_back is not None:
                 scheduler_output = self._write_back_output(scheduler_output)

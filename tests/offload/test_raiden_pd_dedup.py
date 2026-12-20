@@ -25,6 +25,7 @@ from tests.offload.test_raiden_store_offload import (
     FakeBlockStatus,
     FakeKVCacheStore,
     _ctx,
+    _group_key,
     _key,
     make_manager,
     seed_global_entries,
@@ -33,7 +34,10 @@ from tests.offload.test_raiden_store_offload import (
     sub_hashes,
 )
 from tests.offload.test_raiden_wb_blocks import _held, _scheduler, _step
-from vllm_torchtpu.offload.raiden_connector import parse_store_chunk_index_range
+from vllm_torchtpu.offload.raiden_connector import (
+    WriteBackPolicy,
+    parse_store_chunk_index_range,
+)
 from vllm_torchtpu.offload.raiden_staging import (
     StagedStepOutput,
     StagedTransferScheduler,
@@ -426,8 +430,8 @@ def test_store_chunk_index_range_partitions_write_back_and_short_requests():
     assert "r_short" not in s_pre._wb_blocks
 
     seen: dict[int, list] = {}
-    s_pre.manager.prepare_store = (
-        lambda ks, ctx: seen.setdefault(id(ctx), list(ks)) or "ok"
+    s_pre.manager.prepare_store = lambda ks, ctx: (
+        seen.setdefault(id(ctx), list(ks)) or "ok"
     )
 
     def fake_base(self, scheduler_output):
@@ -758,3 +762,356 @@ def test_remote_poll_draining_local_paced_loads_releases_inflight_slots(monkeypa
     assert finished_2 == {12: True}
     assert not mgr._inflight_loads
     assert not mgr._inflight_run_starts
+
+
+def test_asymmetric_e3_batched_dedup_bounds_global_rpcs_across_distributions(
+    monkeypatch,
+):
+    """Asymmetric E3 (Prefill dedup_remote_stores=True without chunk-range
+    split): global dedup probes must stay O(1) RPCs per flush instead of
+    issuing one synchronous gRPC per key."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    keys = [_key(i) for i in range(64)]
+
+    def _run(remote_indices, local_indices=(), storage_indices=()):
+        store = FakeKVCacheStore()
+        mgr = make_manager(
+            store,
+            num_blocks=256,
+            global_registry_address="10.0.0.1:28500",
+            store_server_ip="10.0.0.1",
+            allow_remote_reads=True,
+            dedup_remote_stores=True,
+        )
+        for i in local_indices:
+            seed_host_entries(store, keys[i])
+        for i in remote_indices:
+            seed_global_entries(store, keys[i])
+        for i in storage_indices:
+            seed_storage_entries(store, keys[i])
+        store.calls.clear()
+        out = mgr.prepare_store(keys, _ctx("p_e3"))
+        global_rpcs = [c for c in store.calls_named("lookup") if c.args[1] is True]
+        return out, mgr, len(global_rpcs)
+
+    # 1. All 64 keys already resident on Decode: 100% deduped in 1 global RPC.
+    out, mgr, rpcs = _run(range(64))
+    assert out.keys_to_store == []
+    assert mgr._stats["store_keys_remote_skipped"] == 64
+    assert rpcs == 1
+
+    # 2. 32 remote prefix + 32 cold suffix: 100% prefix deduped in <= 2 RPCs.
+    out, mgr, rpcs = _run(range(32))
+    assert out.keys_to_store == keys[32:]
+    assert mgr._stats["store_keys_remote_skipped"] == 32
+    assert rpcs <= 2
+
+    # 3. All 64 cold: stored cleanly in <= 2 RPCs (not 64!).
+    out, mgr, rpcs = _run(())
+    assert out.keys_to_store == keys
+    assert mgr._stats["store_keys_remote_skipped"] == 0
+    assert rpcs <= 2
+
+    # 4. Evicted head [0..15] + Decode-resident tail [16..63]: bisects in <= 8
+    #    RPCs and skips the entire 48-key remote tail.
+    out, mgr, rpcs = _run(range(16, 64))
+    assert out.keys_to_store == keys[:16]
+    assert mgr._stats["store_keys_remote_skipped"] == 48
+    assert rpcs <= 8
+
+    # 5. Mid-chain hole at index 24: [0..23] and [25..63] remote.
+    out, mgr, rpcs = _run([i for i in range(64) if i != 24])
+    assert out.keys_to_store == [keys[24]]
+    assert mgr._stats["store_keys_remote_skipped"] == 63
+    assert rpcs <= 8
+
+    # 6. Local hits skipped with 0 global RPCs; storage-only keys still offered.
+    out, mgr, rpcs = _run(range(16, 48), local_indices=range(16), storage_indices=(50,))
+    assert out.keys_to_store == keys[48:]
+    assert mgr._stats["store_keys_resident"] == 16
+    assert mgr._stats["store_keys_remote_skipped"] == 32
+    assert rpcs <= 2
+
+
+@pytest.mark.parametrize("dedup_remote_stores", [True, False])
+def test_asymmetric_e3_write_back_store_ahead_dedups_and_reuses_step_cache(
+    monkeypatch, dedup_remote_stores
+):
+    """End-to-end per-block write-back (`late_store=True, hold_all_chunks=True`,
+    no chunk-range split): Prefill skips Decode-resident chunks when
+    `dedup_remote_stores=True`, shares the per-step dedup cache between
+    `_wb_store_ahead` (`keys_to_store`) and `prepare_store`, and clears it at
+    step end. Parametrized with `dedup_remote_stores=False` as a must-fail
+    control confirming the dedup flag actually gates skipping."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.common import (
+        OffloadingConnectorMetadata,
+    )
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading.scheduler import (
+        OffloadingConnectorScheduler,
+    )
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+        dedup_remote_stores=dedup_remote_stores,
+    )
+    s, _ = _scheduler(window_blocks=4, num_blocks=16)
+    s._write_back = WriteBackPolicy(
+        window_blocks=4,
+        granularity="block",
+        late_store=True,
+        hold_all_chunks=True,
+        store_ahead_factor=2,
+    )
+    s._raiden_manager = mgr
+    s.manager = mgr
+    assert not s._has_store_chunk_range()
+
+    # Blocks 1..4 are in the near window; blocks 5..8 are in store-ahead.
+    # Decode holds chunks 0..3 (blocks 1..4) in its DRAM; chunks 4..7 are cold.
+    byte_keys = [_key(i) for i in range(8)]
+    for k in byte_keys[:4]:
+        seed_global_entries(store, k)
+
+    _held(s, "r_p", [1, 2, 3, 4, 5, 6, 7, 8])
+    s._req_status["r_p"].req_context = _ctx("r_p")
+    s._req_status["r_p"].group_states[0].offload_keys = list(byte_keys)
+    store.calls.clear()
+
+    prepared_keys: list = []
+
+    def fake_base(self, sched_out):
+        for rid in sched_out.num_scheduled_tokens:
+            st = self._req_status[rid]
+            out = self.manager.prepare_store(
+                st.group_states[0].offload_keys, st.req_context
+            )
+            if out is not None:
+                prepared_keys.extend(out.keys_to_store)
+        return OffloadingConnectorMetadata(
+            load_jobs={}, store_jobs={}, jobs_to_flush=set()
+        )
+
+    sched_out = SimpleNamespace(
+        finished_req_ids=set(),
+        num_scheduled_tokens={},
+        scheduled_new_reqs=[],
+        scheduled_cached_reqs=SimpleNamespace(req_ids=[], new_block_ids=[]),
+        kv_cache_block_copies=[],
+    )
+    with (
+        patch(
+            "vllm_torchtpu.offload.raiden_connector._allocated_block_ids",
+            return_value=set(),
+        ),
+        patch(
+            "vllm_torchtpu.offload.raiden_connector.dataclasses.replace",
+            side_effect=lambda o, **kw: SimpleNamespace(**{**vars(o), **kw}),
+        ),
+        patch.object(OffloadingConnectorScheduler, "build_connector_meta", fake_base),
+    ):
+        s.build_connector_meta(sched_out)
+
+    global_rpcs = [c for c in store.calls_named("lookup") if c.args[1] is True]
+    assert mgr._store_dedup_cache is None
+
+    if dedup_remote_stores:
+        # Chunks 0..3 skipped (resident on Decode); only cold chunks 4..7 stored.
+        assert prepared_keys == byte_keys[4:]
+        assert mgr._stats["store_keys_remote_skipped"] == 4
+        # Store-ahead probed chunks 4..7 (<=2 RPCs) and cached them, so
+        # prepare_store re-used those 4 verdicts (0 extra RPCs for 4..7) and
+        # batch-probed chunks 0..3 in 1 RPC (total <= 3 RPCs, not 12!).
+        assert mgr._l3_stats["dedup_cache_hits"] == 4
+        assert len(global_rpcs) <= 3
+    else:
+        assert prepared_keys == byte_keys
+        assert mgr._stats["store_keys_remote_skipped"] == 0
+        assert len(global_rpcs) == 0
+
+
+def test_asymmetric_e3_prefetch_crosses_multiple_remote_local_islands(monkeypatch):
+    """Without a static chunk-range split, a prompt's blocks can alternate
+    between Decode DRAM (REMOTE) and Prefill DRAM (LOCAL). Prefetch must cross
+    multiple islands in O(islands) global RPCs rather than falling back to
+    per-key RPCs after the first local island."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _StopAtBoundaryStore()
+    mgr = make_manager(
+        store,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    # 21 keys: [0..3] REMOTE, [4..7] LOCAL, [8..15] REMOTE, [16..19] LOCAL, [20] MISS.
+    keys = [_key(i) for i in range(21)]
+    for i in list(range(0, 4)) + list(range(8, 16)):
+        seed_global_entries(store, keys[i])
+    for i in list(range(4, 8)) + list(range(16, 20)):
+        seed_host_entries(store, keys[i])
+
+    store.calls.clear()
+    mgr.prefetch_lookup_prefix(keys)
+    global_rpcs = [c for c in store.calls_named("lookup") if c.args[1] is True]
+    assert len(global_rpcs) == 3  # 2 remote islands + 1 terminal miss check
+
+    calls_after_prefetch = len(store.calls_named("lookup"))
+    for k in keys[:20]:
+        assert mgr.lookup(k, _ctx("p_island")) == LookupResult.HIT
+    assert mgr.lookup(keys[20], _ctx("p_island")) == LookupResult.MISS
+    # Every hit and the terminal miss served from cache with 0 extra lookups.
+    assert len(store.calls_named("lookup")) == calls_after_prefetch
+
+
+def test_asymmetric_e3_prepare_load_linear_for_peer_remote_runs(monkeypatch):
+    """`prepare_load` over long REMOTE peer runs must issue O(N) total sub-hash
+    probes instead of O(N^2) suffix copies, while still preferring local DRAM
+    if a block landed locally between lookup() and prepare_load()."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=128,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    keys = [_key(i) for i in range(64)]
+    for k in keys[:10]:
+        seed_host_entries(store, k, 1)
+    for k in keys[10:54]:
+        seed_global_entries(store, k, 1)
+    for k in keys[54:]:
+        seed_host_entries(store, k, 1)
+
+    for k in keys:
+        assert mgr.lookup(k, _ctx("p_lin")) == LookupResult.HIT
+    # Block 20 and 21 land locally between lookup() and prepare_load():
+    # both must load locally (regression guard for probe_end continuation).
+    seed_host_entries(store, keys[20], 1)
+    seed_host_entries(store, keys[21], 1)
+
+    store.calls.clear()
+    spec = mgr.prepare_load(keys, _ctx("p_lin"))
+    assert spec.pinned
+    total_probed = sum(len(c.args[0]) for c in store.calls_named("lookup"))
+    assert total_probed <= 2 * len(keys)
+    assert keys[20] not in spec.remote_slices
+    assert keys[21] not in spec.remote_slices
+    assert len(spec.remote_slices) == 42  # 44 remote minus 2 overridden local
+
+
+def test_asymmetric_e3_peer_eviction_during_read_remote_marks_unloadable_for_recompute(
+    monkeypatch,
+):
+    """If Decode evicts a block between Prefill's lookup and read_remote,
+    both unstaged and staged paths fail the load cleanly without leaking pins
+    or queued locks, mark the evicted key and its suffix unloadable so retry
+    reloads only the surviving prefix and recomputes the rest."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+
+    # 1. Unstaged path: Decode evicts k3 mid-read_remote.
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    keys = [_group_key(i, 0) for i in range(6)]
+    for k in keys:
+        seed_global_entries(store, k, 1)
+    req_ctx = _ctx("req_recompute")
+    mgr.on_new_request(req_ctx)
+
+    for k in keys:
+        assert mgr.lookup(k, req_ctx) == LookupResult.HIT
+    spec = mgr.prepare_load(keys, req_ctx)
+    mgr.submit_load_job(
+        1, keys, list(range(6)), "req_recompute", remote_slices=spec.remote_slices
+    )
+
+    # Decode evicted k3: k0..k2, k4..k5 succeed, k3 fails.
+    hs = [sub_hashes(k, 1)[0] for k in keys]
+    store._remote_done.extend([hs[0], hs[1], hs[2], hs[4], hs[5]])
+    store._remote_failed.append(hs[3])
+    (finished,) = mgr.poll_finished_jobs()
+    assert finished.job_id == 1
+    assert finished.req_id == "req_recompute"
+    assert finished.success is False
+    assert store.pinned_hashes() == {}
+
+    # On retry (even with prefetch_lookup_prefix active), k0..k2 hit while
+    # k3..k5 return MISS so vLLM recomputes from k3 without retrying k3 forever.
+    mgr.prefetch_lookup_prefix(keys)
+    assert [mgr.lookup(k, req_ctx) for k in keys] == [
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.MISS,
+        LookupResult.MISS,
+        LookupResult.MISS,
+    ]
+    mgr.clear_lookup_cache()
+
+    # 2. Staged multi-part path: part 0 succeeds, part 1 hits Decode eviction,
+    #    part 2 is abandoned cleanly and failed_load_req_ids triggers recompute.
+    store_s = FakeKVCacheStore()
+    mgr_s = make_manager(
+        store_s,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    staged = StagedTransferScheduler(mgr_s, num_rows=4, num_workers=1)
+    mgr_s.set_queued_remote_probe(staged.is_remote_sub_hash_queued)
+    # max_part_rows = 2 -> 6 keys split into 3 parts of 2 blocks.
+    req_s = _ctx("req_staged_recompute")
+    mgr_s.on_new_request(req_s)
+    for k in keys:
+        seed_global_entries(store_s, k, 1)
+        assert mgr_s.lookup(k, req_s) == LookupResult.HIT
+    spec_s = mgr_s.prepare_load(keys, req_s)
+    staged.add_load_job(
+        9,
+        keys,
+        list(range(6)),
+        "req_staged_recompute",
+        pinned=spec_s.pinned,
+        remote_slices=spec_s.remote_slices,
+    )
+    # Part 0 (k0, k1) and Part 1 (k2, k3) launch (4 rows); Part 2 (k4, k5) queues.
+    staged.step(StagedStepOutput())
+    assert staged.is_remote_sub_hash_queued(hs[4])
+    assert staged.is_remote_sub_hash_queued(hs[5])
+
+    # Part 0 succeeds; Part 1 fails on k3 (evicted on Decode).
+    store_s._remote_done.extend([hs[0], hs[1], hs[2]])
+    store_s._remote_failed.append(hs[3])
+    out = StagedStepOutput()
+    staged.step(out)
+    assert out.finished_load_jobs == {9: "req_staged_recompute"}
+    assert out.failed_load_req_ids == {"req_staged_recompute"}
+    assert not staged.is_remote_sub_hash_queued(hs[4])
+    assert not staged.is_remote_sub_hash_queued(hs[5])
+    assert store_s.pinned_hashes() == {}
+    # Return Part 0's unpacking rows -> all 4 staging rows free.
+    staged.on_unpacked({part_id: 1 for part_id in out.unpacks})
+    assert staged.rows.num_free == 4
+    # Retry sees k0..k2 HIT and k3 MISS.
+    assert [mgr_s.lookup(k, req_s) for k in keys[:4]] == [
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.HIT,
+        LookupResult.MISS,
+    ]

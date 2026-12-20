@@ -142,6 +142,14 @@ logger = init_logger(__name__)
 # Keys in `count_resident_prefix`'s first probe; each later probe doubles it.
 _RESIDENT_PROBE_FIRST_BATCH = 4
 
+# Cap global lookup rounds in `prefetch_lookup_prefix` (crosses alternating
+# peer/local islands without falling back to per-key RPCs).
+_PREFETCH_MAX_ROUNDS = 8
+
+# Cap binary-search probes in batched remote store dedup (at most 2 + 6 = 8
+# global RPCs even on a 2048-block flush with a missing head or mid-chain hole).
+_DEDUP_MAX_BISECT_PROBES = 6
+
 # Upper bound (seconds) on a scheduler-side drain of in-flight store/load
 # jobs whose source/destination blocks are about to be reused.
 _DRAIN_TIMEOUT_S = envs.VLLM_TPU_OFFLOAD_WAIT_TIMEOUT_S
@@ -642,6 +650,7 @@ class RaidenOffloadingManager(OffloadingManager):
     _allow_remote_reads: bool = False
     _dedup_remote_stores: bool = False
     _lookup_cache: dict[bytes, Any] | None = None
+    _store_dedup_cache: dict[OffloadKey, bool] | None = None
     _step_prepared_remote: set[bytes] | None = None
     _queued_remote_probe: Callable[[bytes], bool] | None = None
     _stored_key_count: int = 0
@@ -701,6 +710,7 @@ class RaidenOffloadingManager(OffloadingManager):
         self._allow_remote_reads = self._enable_global and allow_remote_reads
         self._dedup_remote_stores = self._enable_global and dedup_remote_stores
         self._lookup_cache = None
+        self._store_dedup_cache = None
         self._stored_key_count = 0
         self._evicted_key_count = 0
         if self._enable_global and not store_server_ip:
@@ -1015,23 +1025,51 @@ class RaidenOffloadingManager(OffloadingManager):
         """Whether `lookup()` queries peer slices from the global registry."""
         return self._allow_remote_reads
 
+    @property
+    def dedup_remote_stores_enabled(self) -> bool:
+        """Whether store preparation deduplicates keys resident on peers."""
+        return self._dedup_remote_stores
+
+    def begin_store_dedup_cache(self) -> None:
+        """Enable a single-step cache of global dedup probe verdicts.
+
+        Shared between per-block write-back's store-ahead scan (`keys_to_store`)
+        and the same step's `prepare_store`, avoiding duplicate global RPCs for
+        the same candidate keys within one scheduler step.
+        """
+        if self._dedup_remote_stores:
+            self._store_dedup_cache = {}
+
+    def end_store_dedup_cache(self) -> None:
+        """Drop the per-step global dedup verdict cache."""
+        self._store_dedup_cache = None
+
     def prefetch_lookup_prefix(self, keys: Sequence[OffloadKey]) -> None:
         """Batch-probe a request's candidate prefix keys in one store lookup.
 
         Upstream `OffloadingConnectorScheduler._maximal_prefix_lookup` calls
         `lookup()` one key at a time. When global peer reads are enabled,
         probing a 50-block peer prefix key-by-key incurs 50 sequential gRPC
-        round trips; one batched probe resolves the whole prefix at once,
-        continues across a peer->local boundary via one local-only probe, and
-        negative-caches the terminal miss so `lookup()` avoids a duplicate RPC.
+        round trips; batched probes resolve the whole prefix across peer/local
+        islands in O(islands) RPCs and negative-cache the terminal miss so
+        `lookup()` avoids a duplicate RPC.
         """
         if not self._allow_remote_reads or not keys:
             self._lookup_cache = None
             return
         sub_hashes = self._expand_keys(list(keys))
-        matches = self._probe(sub_hashes, enable_global=True)
-        cache: dict[bytes, Any] = dict(matches)
-        if len(matches) < len(sub_hashes):
+        cache: dict[bytes, Any] = {}
+        pos = 0
+        total_global_hits = 0
+        for _ in range(_PREFETCH_MAX_ROUNDS):
+            if pos >= len(sub_hashes):
+                break
+            matches = self._probe(sub_hashes[pos:], enable_global=True)
+            cache.update(matches)
+            total_global_hits += len(matches)
+            pos += len(matches)
+            if pos >= len(sub_hashes):
+                break
             saw_storage = any(
                 block.status == self._block_status.SHARED_STORAGE
                 for _, block in matches
@@ -1039,19 +1077,23 @@ class RaidenOffloadingManager(OffloadingManager):
             saw_remote = saw_storage or any(
                 block.status == self._block_status.REMOTE for _, block in matches
             )
-            local_matches: list[tuple[bytes, Any]] = []
-            if saw_remote:
-                local_matches = self._probe(sub_hashes[len(matches) :])
-                cache.update(local_matches)
-            local_end = len(matches) + len(local_matches)
-            if local_end == len(matches) and not saw_storage:
-                # `sub_hashes[local_end]` already missed both local and global.
-                # Storage-terminated prefixes skip Tier 0 for later keys, so
-                # leave those uncached for `lookup()` to check globally.
-                cache[sub_hashes[local_end]] = None
+            if not saw_remote:
+                # `sub_hashes[pos]` missed both local and global.
+                cache[sub_hashes[pos]] = None
+                break
+            local_matches = self._probe(sub_hashes[pos:])
+            cache.update(local_matches)
+            if not local_matches:
+                if not saw_storage:
+                    # `sub_hashes[pos]` missed both local and global.
+                    # Storage-terminated prefixes skip Tier 0 for later keys, so
+                    # leave those uncached for `lookup()` to check globally.
+                    cache[sub_hashes[pos]] = None
+                break
+            pos += len(local_matches)
         self._lookup_cache = cache
         self._l3_count("prefetch_calls", 1)
-        self._l3_count("prefetch_hit_sub", len(matches))
+        self._l3_count("prefetch_hit_sub", total_global_hits)
 
     def clear_lookup_cache(self) -> None:
         """Drop any per-request prefetched lookup answers."""
@@ -1241,38 +1283,143 @@ class RaidenOffloadingManager(OffloadingManager):
             batch *= 2
         return resident // self._device_block_size_factor
 
-    def _resident_matches(self, key: OffloadKey) -> list | None:
-        """`key`'s probe matches when its whole sub-hash chain is
-        host- or cluster-resident (HOST/HOST_AND_HBM/REMOTE), else None:
-        what `prepare_store` skips."""
+    def _count_global_resident_prefix(
+        self,
+        keys: Sequence[OffloadKey],
+        resident_statuses: tuple[Any, ...],
+    ) -> int:
+        """Batch-probe `keys` globally and return the leading full-key hit count."""
+        if not keys:
+            return 0
+        sub_hashes = self._expand_keys(list(keys))
+        matches = self._probe(sub_hashes, enable_global=True)
+        self._l3_count("dedup_global_rpcs", 1)
+        factor = self._device_block_size_factor
+        full_keys = 0
+        for i in range(len(matches) // factor):
+            chunk = matches[i * factor : (i + 1) * factor]
+            if all(block.status in resident_statuses for _, block in chunk):
+                full_keys += 1
+            else:
+                break
+        return full_keys
+
+    def _find_remote_resident_keys(
+        self,
+        non_local: Sequence[OffloadKey],
+        resident_statuses: tuple[Any, ...],
+    ) -> set[OffloadKey]:
+        """Return the subset of `non_local` resident on a peer in O(1) RPCs.
+
+        `KVCacheStore.lookup(..., enable_global=True)` stops at the first miss,
+        so probing one key at a time on a 1024-block write-back flush stalls
+        EngineCore with 1024 sequential gRPCs. Instead:
+        1. One batched prefix probe resolves all-remote flushes (1 RPC) and any
+           remote prefix preceding a cold suffix.
+        2. When unprobed keys remain past the first miss, one tail probe checks
+           for a missing-head / remote-tail or mid-chain hole (leaving all-cold
+           and prefix-remote+cold-suffix flushes at <= 2 RPCs).
+        3. Only if the tail is remote, bounded binary search (<= 6 RPCs, each
+           batch-resolving `[mid:hi]`) locates the remote suffix in <= 8 RPCs
+           total.
+        """
+        cache = self._store_dedup_cache
+        remote: set[OffloadKey] = set()
+        uncached: list[OffloadKey] = []
+        seen_uncached: set[OffloadKey] = set()
+        cache_hits = 0
+        for key in non_local:
+            if cache is not None and key in cache:
+                cache_hits += 1
+                if cache[key]:
+                    remote.add(key)
+            elif key not in seen_uncached:
+                seen_uncached.add(key)
+                uncached.append(key)
+        if cache_hits:
+            self._l3_count("dedup_cache_hits", cache_hits)
+        if not uncached:
+            return remote
+
+        found: set[OffloadKey] = set()
+        prefix = self._count_global_resident_prefix(uncached, resident_statuses)
+        if prefix:
+            found.update(uncached[:prefix])
+        if prefix < len(uncached) - 1:
+            tail_idx = len(uncached) - 1
+            if self._count_global_resident_prefix(
+                uncached[tail_idx:], resident_statuses
+            ):
+                found.add(uncached[tail_idx])
+                lo = prefix + 1
+                hi = tail_idx
+                for _ in range(_DEDUP_MAX_BISECT_PROBES):
+                    if lo >= hi:
+                        break
+                    mid = (lo + hi) // 2
+                    hit = self._count_global_resident_prefix(
+                        uncached[mid:hi], resident_statuses
+                    )
+                    if hit:
+                        found.update(uncached[mid : mid + hit])
+                        hi = mid
+                    else:
+                        lo = mid + 1
+        if cache is not None:
+            for key in uncached:
+                cache[key] = key in found
+        remote.update(found)
+        return remote
+
+    def _classify_store_keys(
+        self, keys: Sequence[OffloadKey]
+    ) -> tuple[list[OffloadKey], list[OffloadKey], int]:
+        """Classify candidate store `keys` into `(to_store, local_resident,
+        remote_skipped)`.
+
+        Checks local residency first (0 network RPCs), then batch-probes any
+        remaining non-local keys globally when `dedup_remote_stores` is enabled.
+        """
         resident_statuses = (
             self._block_status.HOST,
             self._block_status.HOST_AND_HBM,
             self._block_status.REMOTE,
         )
-        sub_hashes = self._sub_hashes(key)
-        matches = self._probe(sub_hashes)
-        if len(matches) == len(sub_hashes) and all(
-            block.status in resident_statuses for _, block in matches
-        ):
-            return matches
-        if self._dedup_remote_stores:
-            matches = self._probe(sub_hashes, enable_global=True)
+        non_local: list[OffloadKey] = []
+        resident_keys: list[OffloadKey] = []
+        remote_skipped = 0
+        for key in keys:
+            if key in self._inflight_store_keys:
+                continue
+            sub_hashes = self._sub_hashes(key)
+            matches = self._probe(sub_hashes)
             if len(matches) == len(sub_hashes) and all(
                 block.status in resident_statuses for _, block in matches
             ):
-                return matches
-        return None
+                if all(
+                    block.status != self._block_status.REMOTE for _, block in matches
+                ):
+                    resident_keys.append(key)
+                else:
+                    remote_skipped += 1
+                continue
+            non_local.append(key)
+        if not self._dedup_remote_stores or not non_local:
+            return non_local, resident_keys, remote_skipped
+        remote_set = self._find_remote_resident_keys(non_local, resident_statuses)
+        to_store: list[OffloadKey] = []
+        for key in non_local:
+            if key in remote_set:
+                remote_skipped += 1
+            else:
+                to_store.append(key)
+        return to_store, resident_keys, remote_skipped
 
     def keys_to_store(self, keys: Sequence[OffloadKey]) -> set[OffloadKey]:
         """The `keys` `prepare_store` would save now. Unpinned probes, so it
         refreshes nothing, unlike `prepare_store`'s refresh of resident keys."""
-        return {
-            key
-            for key in keys
-            if key not in self._inflight_store_keys
-            and self._resident_matches(key) is None
-        }
+        to_store, _, _ = self._classify_store_keys(keys)
+        return set(to_store)
 
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
@@ -1375,8 +1522,28 @@ class RaidenOffloadingManager(OffloadingManager):
         local_hashes: list[bytes] = []
         host_block_of: dict[bytes, int] = {}
         idx = 0
+        in_empty_remote_run = False
         while idx < len(sub_hashes):
-            matched = self._store.lookup(sub_hashes[idx:])
+            stashed: Any = self._remote_slices.get(sub_hashes[idx])
+            is_stashed_remote = (
+                stashed is not None and stashed.status == self._block_status.REMOTE
+            )
+            if in_empty_remote_run and is_stashed_remote:
+                # Once a peer REMOTE slice missed both local DRAM and any
+                # storage tier, probe subsequent stashed REMOTE hashes singly
+                # so long peer runs stay O(N) instead of O(N^2) suffix copies
+                # while preserving local-residency precedence.
+                probe_end = idx + 1
+            elif in_empty_remote_run and self._remote_slices:
+                probe_end = len(sub_hashes)
+                for j in range(idx, len(sub_hashes)):
+                    entry: Any = self._remote_slices.get(sub_hashes[j])
+                    if entry is not None and entry.status == self._block_status.REMOTE:
+                        probe_end = j
+                        break
+            else:
+                probe_end = len(sub_hashes)
+            matched = self._store.lookup(sub_hashes[idx:probe_end])
             local_run = next(
                 (
                     i
@@ -1393,6 +1560,8 @@ class RaidenOffloadingManager(OffloadingManager):
             idx += local_run
             if idx == len(sub_hashes):
                 break
+            if idx == probe_end:
+                continue
             # sub_hashes[idx] missed the host pool; so, perhaps, did the rest
             # of the storage run it starts.
             run_end = idx + max(len(matched) - local_run, 1)
@@ -1430,6 +1599,13 @@ class RaidenOffloadingManager(OffloadingManager):
                     len(keys),
                 )
                 return RaidenLoadStoreSpec(keys, pinned=False)
+            if local_run == len(matched):
+                resolved_block: Any = remote_slices.get(sub_hashes[idx])
+                if (
+                    resolved_block is not None
+                    and resolved_block.status == self._block_status.REMOTE
+                ):
+                    in_empty_remote_run = True
             idx = resolved_to
         if remote_slices:
             self._pending_remote_slices.update(remote_slices)
@@ -1492,22 +1668,7 @@ class RaidenOffloadingManager(OffloadingManager):
         # or whose recall found no host room. The save puts it back in host
         # DRAM and rewrites the files, which also repairs a copy that could
         # not be read.
-        keys_to_store: list[OffloadKey] = []
-        resident_keys: list[OffloadKey] = []
-        remote_skipped = 0
-        for key in keys:
-            if key in self._inflight_store_keys:
-                continue
-            matches = self._resident_matches(key)
-            if matches is not None:
-                if all(
-                    block.status != self._block_status.REMOTE for _, block in matches
-                ):
-                    resident_keys.append(key)
-                else:
-                    remote_skipped += 1
-                continue
-            keys_to_store.append(key)
+        keys_to_store, resident_keys, remote_skipped = self._classify_store_keys(keys)
         stats = self._stats
         if stats is not None:
             stats["store_keys_offered"] += len(keys)
@@ -1600,6 +1761,7 @@ class RaidenOffloadingManager(OffloadingManager):
         if self._step_prepared_remote is not None:
             self._step_prepared_remote.clear()
         self._lookup_cache = None
+        self._store_dedup_cache = None
 
     def reset_cache(self) -> None:
         # Backstop only: TPURaidenOffloadingConnector.reset_cache() reports
