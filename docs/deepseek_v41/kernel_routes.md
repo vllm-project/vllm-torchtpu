@@ -13,10 +13,11 @@ power-of-two scale, 132 bytes per token) in transposed native pages. Upstream's
 MQA tiles and pipeline depths. `index_selection/tuned_block_sizes.py` keeps
 the streaming top-k table.
 
-- Dense layers score the whole compressed context with the paged FP8 MQA
-  logits v2 kernel (`fp8/dense_logits_v2.py`), then select with SparseCore
-  block-maximum top-k (`block_topk.py`, with `streaming_topk.py` as fallback
-  for unsupported shapes).
+- Dense layers on TPU v7 run the persistent TensorCore+SparseCore fused
+  indexer (`fused_score_topk.py`), overlapping paged FP8 MQA scoring with
+  SparseCore block-maximum top-k and candidate publication over a bounded
+  HBM ring. Unsupported shapes fall back to `fp8/dense_logits_v2.py` paired
+  with `streaming_topk.py`.
 - Candidate consumers gather the published candidate blocks once per stage
   and score only those keys. Candidate membership is never discarded.
 
@@ -49,7 +50,8 @@ are functional paths, not redundant implementations.
 Run kernel correctness tests before full serving:
 
 ```bash
-python -m pytest tests/kernels/deepseek_v41/test_fp8_paged_mqa_logits.py \
+python -m pytest tests/kernels/deepseek_v41/test_fused_score_topk.py \
+  tests/kernels/deepseek_v41/test_fp8_paged_mqa_logits.py \
   tests/kernels/deepseek_v41/test_fp8_indexer_select.py \
   tests/models/vllm/test_dsv41_v2_decode_indexer.py
 ```

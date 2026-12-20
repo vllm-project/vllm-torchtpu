@@ -14,7 +14,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v41.indexer import pipeline_score_topk
 
-from . import block_topk, streaming_topk
+from . import fused_score_topk, streaming_topk
 from .fp8.cache import PackedFP8Layout
 from .fp8.dense_logits_v2 import fp8_paged_mqa_logits
 from .fp8.tuned import (
@@ -147,6 +147,41 @@ def select_topk_indices(
             topk,
             reconstruct_threshold=topk_reconstruction_threshold(topk),
         )
+        maxima_block = blocks.block_size if blocks else _BLOCK_TOPK_BLOCK
+        publish = blocks.count if blocks else 0
+        if stream_select and fused_score_topk.is_supported(
+            tokens,
+            width,
+            topk,
+            maxima_block,
+            publish,
+            query_tile,
+            layout,
+        ):
+            fused_skip_short = (
+                not publish or (topk + maxima_block - 1) // maxima_block <= publish
+            )
+            selected = fused_score_topk.fused_score_and_block_topk(
+                q,
+                banks,
+                pages,
+                weights,
+                lengths,
+                offsets.at[-1].set(tokens),
+                layout=layout,
+                topk=topk,
+                width=width,
+                query_size=query_tile,
+                maxima_block=maxima_block,
+                publish=publish,
+                skip_short_rows=fused_skip_short,
+            )
+            if fused_skip_short:
+                # SparseCore already writes exact ascending 0..len-1 for short
+                # rows and -1 for invalid (length=0) rows, avoiding a full-output
+                # HBM read+write finalize pass on every layer.
+                return selected
+            return finalize(selected, lengths, width)
         chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
         rows = (
             prefill_chunk_rows or even_untiled_rows(tokens, limit, chunk_rows) or limit
@@ -180,46 +215,6 @@ def select_topk_indices(
             )
         tile_lengths = inputs[2]
         tile_rows = chunk_rows if use_pipeline else rows
-        maxima_block = blocks.block_size if blocks else _BLOCK_TOPK_BLOCK
-        selection_block = None
-        publish = blocks.count if blocks else 0
-        resident = False
-        # Route dense layers through block_topk (folding maxima pairs at 1M):
-        # Stage 1 scans 1/8-width block maxima (1 per 8 tokens) with deterministic
-        # non-sampling selection; streaming_topk remains the fallback otherwise.
-        if stream_select:
-            resident = block_topk.is_supported(
-                tile_rows,
-                capacity,
-                topk,
-                maxima_block,
-                publish=publish,
-                resident_only=True,
-            )
-            if resident:
-                selection_block = maxima_block
-            else:
-                # Fold pairs when full-width maxima do not fit SparseCore VMEM.
-                for size in (maxima_block, 2 * maxima_block):
-                    if block_topk.is_supported(
-                        tile_rows,
-                        capacity,
-                        topk,
-                        size,
-                        given_maxima=True,
-                        maxima_block=maxima_block,
-                        publish_maxima=publish,
-                        publish=publish,
-                    ):
-                        selection_block = size
-                        break
-
-        publish_block = (
-            maxima_block if (publish and not resident) else (selection_block or 1)
-        )
-        skip_short_in_kernel = selection_block is not None and (
-            not publish or (topk + publish_block - 1) // publish_block <= publish
-        )
 
         def score(start, rows, group=None):
             """Score `rows` queries from `start`; decode tiles share the inputs."""
@@ -231,11 +226,6 @@ def select_topk_indices(
                 )
             # Pipelined tiles inline inside the outer model jit so scheduling
             # metadata reaches the Pallas call instead of the inner jit boundary.
-            if skip_short_in_kernel:
-                # Rows with length <= topk are handled directly inside top-k
-                # without reading scores/maxima; zeroing their scorer length skips
-                # KV loads, MXU dots, and HBM writes with zero XLA kConditional.
-                row_lengths = jnp.where(row_lengths <= topk, 0, row_lengths)
             scorer = (
                 inspect.unwrap(fp8_paged_mqa_logits)
                 if use_pipeline
@@ -257,11 +247,6 @@ def select_topk_indices(
                 cache_layout=layout,
                 query_start=start if shared else 0,
                 query_count=rows,
-                # The scorer holds every score; reducing them there saves block
-                # top-k a SparseCore pass over the whole visible row.
-                block_maxima=maxima_block
-                if selection_block is not None and not resident
-                else 0,
                 visible_only=True,
             )
             if group is None:
@@ -272,30 +257,15 @@ def select_topk_indices(
             return jax.tree.map(tag, scores)
 
         def select(scores, row_lengths, group=None):
-            if selection_block is not None:
-                scores, maxima = (scores, None) if resident else scores
-                return block_topk.block_topk(
-                    scores,
-                    row_lengths,
-                    k=topk,
-                    block_size=selection_block,
-                    publish=publish,
-                    maxima=maxima,
-                    maxima_block=maxima_block,
-                    publish_maxima=bool(publish) and not resident,
-                    skip_short_rows=skip_short_in_kernel,
-                    scheduling_group_id=group,
-                )
-            else:
-                selected = streaming_topk.streaming_topk(
-                    scores,
-                    valid_lengths=row_lengths,
-                    k=topk,
-                    exclude_neg_inf=True,
-                    reconstruct_threshold=topk_reconstruction_threshold(topk),
-                    unordered=unordered,
-                    scheduling_group_id=group,
-                )
+            selected = streaming_topk.streaming_topk(
+                scores,
+                valid_lengths=row_lengths,
+                k=topk,
+                exclude_neg_inf=True,
+                reconstruct_threshold=topk_reconstruction_threshold(topk),
+                unordered=unordered,
+                scheduling_group_id=group,
+            )
             if blocks is not None:
                 return selected, blocks.publish(
                     scores,
