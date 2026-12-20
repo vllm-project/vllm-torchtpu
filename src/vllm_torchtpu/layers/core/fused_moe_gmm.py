@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import re
 from typing import NamedTuple
 
 import jax
@@ -2175,7 +2176,7 @@ def _stream_fold_plan(
         _fold_logged.add((num_tokens, rcap))
         logger.info(
             "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
-            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %s",
+            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %d",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more in further windows", chunk, slots,
             _fold_overlap(num_tokens), _fold_compact(num_tokens),
@@ -2200,20 +2201,21 @@ def _fold_overlap(num_tokens: int) -> str:
     return "+".join(items)
 
 
-def _fold_compact(num_tokens: int) -> bool:
-    """Whether TPU_MOE_DECODE_STREAM_FOLD_COMPACT's token intervals
-    (``<lo>-<hi>`` separated by ``;`` or ``,``) hold this bucket."""
+def _fold_compact(num_tokens: int) -> int:
+    """gmm_decode_stream_fold's compact level for this bucket from
+    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` entries (level 1
+    or 2, default 2) separated by ``;`` or ``,``; 0 outside them."""
     raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
     spans = []
     for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
-        lo, sep, hi = (x.strip() for x in span.partition("-"))
-        if not (sep and lo.isdigit() and hi.isdigit() and int(lo) <= int(hi)):
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([12]))?", span)
+        if m is None or int(m.group(1)) > int(m.group(2)):
             raise ValueError(
                 f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
-                "want <lo>-<hi>[;<lo>-<hi>...], lo <= hi"
+                "want <lo>-<hi>[:<level 1|2>][;...], lo <= hi"
             )
-        spans.append((int(lo), int(hi)))
-    return any(lo <= num_tokens <= hi for lo, hi in spans)
+        spans.append((int(m.group(1)), int(m.group(2)), int(m.group(3) or 2)))
+    return next((lvl for lo, hi, lvl in spans if lo <= num_tokens <= hi), 0)
 
 
 def _stream_fold_moe(

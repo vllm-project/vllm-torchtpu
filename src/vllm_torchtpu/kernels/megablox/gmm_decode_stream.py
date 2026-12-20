@@ -137,7 +137,7 @@ def eligible(
     return None
 
 
-def _kernel(*refs, rcap: int = 0, overlap: str = "", compact: bool = False, **kw):
+def _kernel(*refs, rcap: int = 0, overlap: str = "", compact: int = 0, **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
@@ -168,8 +168,10 @@ class _Fold(NamedTuple):
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
-    # Once-per-entry and once-per-call column loops rolled (_col_steps)
-    compact: bool = False
+    # Cold loops rolled (_col_steps): 0 none; 1 the per-entry activation and
+    # write-back, the combine matrix, combine k-slices and gather blocks; 2 also
+    # the mask zeroing, sanitize and every combine column block
+    compact: int = 0
 
 
 def _stream(
@@ -217,7 +219,7 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
-    compact = fold is not None and fold.compact
+    compact = fold is not None and fold.compact >= 1
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start. With
@@ -709,7 +711,7 @@ def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
             )
         fold.comb_ref[:, pl.ds(s0, _SLOT_BLOCK)] = comb_t.T.astype(fold.comb_ref.dtype)
 
-    _col_steps(cap // _SLOT_BLOCK, _SLOT_BLOCK, block, fold.compact)
+    _col_steps(cap // _SLOT_BLOCK, _SLOT_BLOCK, block, fold.compact >= 1)
 
 
 def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
@@ -742,7 +744,7 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
                     (buf.shape[0], _SLOT_BLOCK, buf.shape[2]), buf.dtype
                 )
 
-        _col_steps(fold.rcap // _SLOT_BLOCK, _SLOT_BLOCK, zero, fold.compact)
+        _col_steps(fold.rcap // _SLOT_BLOCK, _SLOT_BLOCK, zero, fold.compact >= 2)
 
 
 def _fold_gather(
@@ -784,7 +786,7 @@ def _fold_gather(
             v = stage[i, 0:tb_rows, :]
             stage[i, 0:tb_rows, :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
 
-        _col_steps(c1, 1, sanitize, fold.compact)
+        _col_steps(c1, 1, sanitize, fold.compact >= 2)
         rev = fold.rev_ref[:, pl.ds(t0, tb_rows)]
 
         def block(b, carry):
@@ -809,7 +811,8 @@ def _fold_gather(
         lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
 
     num_blocks = pl.cdiv(num_tokens, mcap)
-    if fold.compact and num_blocks > 2 and num_tokens % mcap == 0 and mcap % 128 == 0:
+    rolled = num_blocks > 2 and num_tokens % mcap == 0 and mcap % 128 == 0
+    if fold.compact >= 1 and rolled:
         # Every block after the first in a loop: one copy of its code.
         token_block(0, mcap, True)
 
@@ -864,15 +867,26 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
                 comb[0:num_tokens, :cap], rows, preferred_element_type=jnp.float32
             ).astype(buf.dtype)
 
-        if in_place:
+        if in_place and fold.compact >= 2:
             def col_block(c0):
                 xi = c0 // chunk
-                lo = _aligned(c0 - xi * chunk, cols)
+                lo = pl.multiple_of(c0 - xi * chunk, cols)
                 buf[xi, 0:num_tokens, pl.ds(lo, cols)] = block(xi, lo)
                 # A k-slice leaves once its last column block is in place.
-                _when(lo == chunk - cols, lambda: out_copy(xi).start())
+                pl.when(lo == chunk - cols)(lambda: out_copy(xi).start())
 
-            _col_steps(buf.shape[0] * chunk // cols, cols, col_block, fold.compact)
+            _col_steps(buf.shape[0] * chunk // cols, cols, col_block, True)
+            for xi in range(buf.shape[0]):
+                out_copy(xi).wait()
+            return
+        if in_place:
+            def k_slice(c0):
+                xi = c0 // chunk
+                for lo in range(0, chunk, cols):
+                    buf[xi, 0:num_tokens, pl.ds(lo, cols)] = block(xi, lo)
+                out_copy(xi).start()
+
+            _col_steps(buf.shape[0], chunk, k_slice, fold.compact >= 1)
             for xi in range(buf.shape[0]):
                 out_copy(xi).wait()
             return
@@ -918,7 +932,7 @@ def _fold_combine_add(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo) -
         done.start()
         done.wait()
 
-    if fold.compact:
+    if fold.compact >= 2:
         def step(k, carry):
             xi = k // (chunk // cols)
             col_block(xi, pl.multiple_of(k * cols - xi * chunk, cols))
@@ -1113,7 +1127,7 @@ def gmm_decode_stream_fold(
     interpret: bool = False,
     w_load: str = "tile",
     overlap: str = "",
-    compact: bool = False,
+    compact: int = 0,
 ) -> jax.Array:
     """bounded_onehot_combine(gmm_decode_stream_mlp(bounded_onehot_permute(
     hidden)), weights) as one kernel, for any valid_count.
@@ -1226,7 +1240,7 @@ def gmm_decode_stream_fold(
         name=f"gmm_decode_stream_fold-g_{g}-t_{num_tokens}-k_{k1}-f_{f}"
         f"-c_{chunk_rows}x{slots}-r_{rcap}-b_{'_'.join(map(str, buckets))}"
         f"{'-o_' + overlap.replace('+', '_') if overlap else ''}"
-        f"{'-compact' if compact else ''}",
+        f"{f'-compact{compact}' if compact else ''}",
         cost_estimate=cost_hint.estimate("fold", num_tokens, pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + num_tokens * (k1 + n) * 2,

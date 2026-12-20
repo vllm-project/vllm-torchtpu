@@ -477,24 +477,25 @@ def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap):
             jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", chunk_rows=CHUNK,
             slots=slots, rcap=rcap, interpret=True, overlap=overlap, compact=compact,
         ).astype(jnp.float32))
-        for compact in (False, True)
+        for compact in (0, 1, 2)
     ]
     assert np.abs(outs[0]).max() > 0
     np.testing.assert_array_equal(outs[1], outs[0])
+    np.testing.assert_array_equal(outs[2], outs[0])
 
 
 def test_fold_compact_env(monkeypatch):
     from vllm_torchtpu.layers.core import fused_moe_gmm as M
 
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "")
-    assert not M._fold_compact(128)
-    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96;192-512")
+    assert M._fold_compact(128) == 0
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96;192-224:1;512-512")
     assert [M._fold_compact(t) for t in (16, 32, 96, 128, 192, 512)] == [
-        False, True, True, False, True, True
+        0, 2, 2, 0, 1, 2
     ]
-    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96,192-512")
-    assert M._fold_compact(64) and not M._fold_compact(128)
-    for bad in ("32", "96-32", "a-b"):
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96:1,192-512")
+    assert M._fold_compact(64) == 1 and M._fold_compact(128) == 0
+    for bad in ("32", "96-32", "a-b", "32-96:3"):
         monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
         with pytest.raises(ValueError):
             M._fold_compact(32)
