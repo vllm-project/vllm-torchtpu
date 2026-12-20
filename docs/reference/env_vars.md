@@ -200,6 +200,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_RAIDEN_TRANSFER_PARALLELISM` | `8` | Number of source ranks that transfer KV blocks in parallel in `TPURaidenConnector` (source rank transfer parallelism). Distinct from `TPU_RAIDEN_TRANSFER_STREAMS`, which sets the TCP stream count of each push. |
 | `TPU_RAIDEN_RESHARD_IMPL` | `"controller"` | Selects `"controller"` or `"host"` KV cache resharding when Prefill and Decode topologies differ. |
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
+| `TPU_P2P_WAIT_PULL_TIMEOUT` | `120` | KV transfer timeout in seconds. Also sets the producer registration lease. On decode, a positive value limits how long each Stage-3 load waits for native completion after controller acceptance, excluding registration retries. Expiry triggers cancellation. With native drain support, the worker waits for in-flight copies to settle before reporting failure or recomputation. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 
 ---
