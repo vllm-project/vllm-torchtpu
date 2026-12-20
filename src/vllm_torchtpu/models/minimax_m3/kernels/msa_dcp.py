@@ -3106,8 +3106,9 @@ _MERGE_BLOCK_TOKENS = 256
 # dependent reductions, so wider blocks (more independent lanes per chain)
 # win despite their spills (anvil tpu7x, a 4096-token merge: 256 / 512 / 1024
 # tokens per block 15.0 / 13.7 / 13.0 us per call; 128-token chunks held in
-# vregs 20.5 us).
-_MERGE_WORDS_BLOCK_TOKENS = 1024
+# vregs 20.5 us). The keys merge of a 4096-token prefill row split ran 1.83 /
+# 1.50 / 1.20 us in blocks of 1024 / 2048 / 4096 tokens.
+_MERGE_WORDS_BLOCK_TOKENS = 4096
 # Steps of up to this many tokens merge as one row block of whole transposed
 # tiles: the call's cost follows its padded rows, so T=192 no longer takes the
 # lane-major kernel (15.0 -> 5.0 us standalone), 288..384 pad to 384 rows, not
