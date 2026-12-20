@@ -1960,7 +1960,9 @@ def _kernel(
         # costs per score column, filled or not (~2.3 us at 16 pages, ~1.1 us
         # at 4, twin standalone j-952e8a64), plus ~0.7 us whatever its width
         # (j-aec3278d).
-        def run_widths(count=count, first=first, last=last):
+        def run_widths(count=count, first=first, last=last, full_only=False):
+            """The group at the narrowest step width holding its pages; with
+            `full_only`, at the full width (fewer bodies)."""
             single = first & last
             if k16_nop:  # timing probe: no attention work, zero outputs
                 pl.when(count > 0)(empty)
@@ -1972,6 +1974,8 @@ def _kernel(
                 )
                 return
             widths = [n for n in step_widths if n < pages_per_step] + [pages_per_step]
+            if full_only:
+                widths = [pages_per_step]
             for i, width in enumerate(widths):
                 fits = count > (widths[i - 1] if i else 0)
                 if width < pages_per_step:
@@ -2290,7 +2294,11 @@ def _pair_loop(
         start_if(w + ahead)
         wait(w)
         g = group(w, mode="setup")
-        g.run_widths()
+        # Lean calls' steps of several-group tiles (more pages of a tile on
+        # this rank than a group holds: rare at DCP 8, `msa_dcp`
+        # DECODE_PAIR_PAGES_PER_STEP) run at the full width only: their
+        # narrow one-tile bodies are ~4.8k bundles every call loads.
+        g.run_widths(full_only=lean)
         pl.when(g.count == 0)(g.empty)
         return carry
 
