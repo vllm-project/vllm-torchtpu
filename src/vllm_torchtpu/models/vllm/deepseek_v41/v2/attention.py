@@ -1602,15 +1602,23 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                 if swa_row_slots is not None
                 else None
             )
+        q_projection = None
         if self._fused_preprocess:
             # Shares the step's gathered rows with the Q-A/KV kernel.
-            q = preprocess_ops.qb_rope()(
+            q_projection = (
                 qr,
                 self.wq_b.weight,
                 self.wq_b.weight_scale,
                 self._wq_b_head,
                 self._rope_rows(positions),
             )
+            q = None
+            gathers = self.compress_ratio and self.indexer is not None
+            if not (self._csa2 and tiled and gathers):
+                # A layer that gathers KV runs the projection in the gather's
+                # wait (csa2_adapter.attention).
+                q = preprocess_ops.qb_rope()(*q_projection)
+                q_projection = None
         else:
             # V4.1 normalizes qr before projection; neither route renormalizes q.
             if (
@@ -1804,8 +1812,8 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     valid_rows = torch.cat((valid_window, valid_compressed), 1)
         if tiled:
             if self._csa2:
-                assert q is not None and csa2_metadata is not None
-                assert csa2_bounds is not None
+                assert (q is None) != (q_projection is None)
+                assert csa2_metadata is not None and csa2_bounds is not None
                 result = csa2_adapter.attention(
                     q,
                     swa_cache,
@@ -1822,6 +1830,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                     self.compress_ratio,
                     self.scale,
                     non_causal,
+                    q_projection=q_projection,
                 )
                 output.copy_(result)
                 return None

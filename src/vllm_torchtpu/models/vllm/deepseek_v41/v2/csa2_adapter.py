@@ -260,6 +260,120 @@ def _gather_attend(
         page_size=main_page_size,
         onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
     )
+    return _pipeline_attend(
+        q,
+        raw,
+        high,
+        scales,
+        high_scales,
+        records,
+        counts,
+        swa,
+        swa_high,
+        starts,
+        positions,
+        sink,
+        cos_sin,
+        metadata,
+        bounds,
+        swa_page_size,
+        ratio,
+        scale,
+        non_causal,
+        bq,
+    )
+
+
+def _gather_project_attend(
+    qr: jax.Array,
+    wq: jax.Array,
+    wq_scale: jax.Array,
+    wq_head: jax.Array,
+    rope_rows: jax.Array,
+    raw: jax.Array,
+    high: jax.Array | None,
+    scales: jax.Array,
+    high_scales: jax.Array | None,
+    selected: jax.Array,
+    pages: jax.Array,
+    main_starts: jax.Array,
+    swa: jax.Array,
+    swa_high: jax.Array | None,
+    starts: jax.Array,
+    positions: jax.Array,
+    sink: jax.Array,
+    cos_sin: jax.Array,
+    metadata: jax.Array,
+    bounds: jax.Array,
+    main_page_size: int,
+    swa_page_size: int,
+    ratio: int,
+    scale: float,
+    non_causal: bool,
+    bq: int,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``_gather_attend`` that also runs the Q-B projection (``qb_rope``).
+
+    The projection waits for the gather's records: the TensorCore otherwise
+    idles in the SparseCore gather's wait, with the projection already done.
+    """
+    from . import preprocess_ops
+
+    records, counts = prepare_main_records(
+        selected,
+        pages,
+        main_starts,
+        page_size=main_page_size,
+        onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+    )
+    qr, records = jax.lax.optimization_barrier((qr, records))
+    q = preprocess_ops.qb_projection(qr, wq, wq_scale, wq_head, rope_rows)
+    return _pipeline_attend(
+        q,
+        raw,
+        high,
+        scales,
+        high_scales,
+        records,
+        counts,
+        swa,
+        swa_high,
+        starts,
+        positions,
+        sink,
+        cos_sin,
+        metadata,
+        bounds,
+        swa_page_size,
+        ratio,
+        scale,
+        non_causal,
+        bq,
+    )
+
+
+def _pipeline_attend(
+    q,
+    raw,
+    high,
+    scales,
+    high_scales,
+    records,
+    counts,
+    swa,
+    swa_high,
+    starts,
+    positions,
+    sink,
+    cos_sin,
+    metadata,
+    bounds,
+    swa_page_size,
+    ratio,
+    scale,
+    non_causal,
+    bq,
+):
     output, words, scales = csa2_pipeline(
         q,
         raw if high is None else (raw, high),
@@ -289,6 +403,11 @@ def _fake_gather_attend(q, raw, high, scales, high_scales, *_):
         scales.new_empty((q.shape[0], 512)),
         raw.new_empty((q.shape[0],)),
     )
+
+
+def _fake_gather_project_attend(qr, wq, wq_scale, wq_head, rope_rows, raw, *rest):
+    q = qr.new_empty((qr.shape[0], wq.shape[1] // 512, 512))
+    return _fake_gather_attend(q, raw, *rest)
 
 
 def _metadata(
@@ -538,6 +657,12 @@ def initialize_csa2_ops() -> None:
             _fake_gather_attend,
         ),
         (
+            "gather_project_attend",
+            _gather_project_attend,
+            (P(),) * 20 + (None,) * 6,
+            _fake_gather_project_attend,
+        ),
+        (
             "project",
             _project,
             (P(),) * 3,
@@ -561,6 +686,7 @@ def initialize_csa2_ops() -> None:
         "swa_publish_plan": len(SwaPublishPlan._fields),
         "publish_swa_planned_banked": 2,
         "gather_attend": 4,
+        "gather_project_attend": 4,
     }
     donated = {
         "prepare_publish_swa": (0,),
@@ -661,8 +787,14 @@ def publish_swa_planned(
         cache.raw_hi.copy_(high)
 
 
+def _project_q(qr, weight, weight_scale, weight_head, rope_rows) -> torch.Tensor:
+    from . import preprocess_ops
+
+    return preprocess_ops.qb_rope()(qr, weight, weight_scale, weight_head, rope_rows)
+
+
 def attention(
-    q: torch.Tensor,
+    q: torch.Tensor | None,
     swa: "PagedCacheRows",
     main: "PagedCacheRows",
     records: torch.Tensor,
@@ -677,12 +809,24 @@ def attention(
     ratio: int,
     scale: float,
     non_causal: bool,
+    q_projection: tuple[torch.Tensor, ...] | None = None,
 ) -> torch.Tensor:
+    """``q_projection`` = (qr, w, scale, w_head, rope_rows) replaces ``q``
+    (None): ``qb_rope`` runs inside the op, after the KV gather is issued. Only
+    a layer that gathers takes it."""
     from . import attention_kernels
 
-    if not q.shape[0]:
+    if q is None:
+        assert q_projection is not None
+        tokens = q_projection[0].shape[0]
+    else:
+        assert q_projection is None
+        tokens = q.shape[0]
+    if q is None and (not tokens or not records.shape[1]):
+        q = _project_q(*q_projection)
+    if not tokens:
         return q
-    bq = 6 if q.shape[0] <= 384 else 16
+    bq = 6 if tokens <= 384 else 16
     if not records.shape[1]:
         return _ops["attend_swa"](
             q,
@@ -717,8 +861,10 @@ def attention(
     layout = ("csa2", page_size)
     gathered = cache.get(main, records, layout) if cache is not None else None
     if gathered is None:
-        output, words, scales, counts = _ops["gather_attend"](
-            q,
+        output, words, scales, counts = _ops[
+            "gather_attend" if q is not None else "gather_project_attend"
+        ](
+            *((q,) if q is not None else q_projection),
             main.raw,
             main.raw_hi,
             main.scale,
@@ -745,6 +891,8 @@ def attention(
             cache.put(main, records, layout, (words, scales), valid_counts=counts)
         return output
     assert cache is not None and cache.valid_counts is not None
+    if q is None:
+        q = _project_q(*q_projection)
     words, scales = gathered
     return _ops["attend"](
         q,

@@ -194,6 +194,10 @@ def _qb(
     )
 
 
+# For JAX callers that fuse the projection into their own op.
+qb_projection = _qb
+
+
 def _qb_fake(qr, weight, weight_scale, weight_head, rope_rows):
     return qr.new_empty((qr.shape[0], weight.shape[1] // _HEAD_DIM, _HEAD_DIM))
 
