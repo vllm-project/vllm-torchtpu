@@ -1163,13 +1163,13 @@ def test_excl_swa_multi_connector_sync_urgent_packs_and_agreement(monkeypatch):
         "sibling_rdma",
     ]
     assert len(synced_batches) == 1
-    assert synced_batches[0] == [
-        target_staging.tensor,
-        draft_sidecar.store_staging.tensor,
-    ]
+    assert len(synced_batches[0]) == 2
+    assert synced_batches[0][0] is target_staging.tensor
+    assert synced_batches[0][1] is draft_sidecar._store_stagings[0].tensor
 
     # Case B: ONLY draft_urgent_stores (target store skipped by demote rescue /
-    # E3 remote dedup) -> STILL triggers sync_urgent_packs on draft store_staging!
+    # E3 remote dedup) -> ring rotated to buffer 1, so sync_urgent_packs MUST
+    # sync the non-0 ring buffer tensor (_store_stagings[1].tensor)!
     events.clear()
     synced_batches.clear()
     offload._connector_metadata = RaidenOffloadingConnectorMetadata(
@@ -1180,7 +1180,24 @@ def test_excl_swa_multi_connector_sync_urgent_packs_and_agreement(monkeypatch):
     assert offload.has_urgent_packs() is True
     multi.start_load_kv(forward_context=None)
     assert events == ["draft_urgent_store", "sync_urgent", "sibling_rdma"]
-    assert synced_batches == [[draft_sidecar.store_staging.tensor]]
+    assert len(synced_batches) == 1
+    assert len(synced_batches[0]) == 1
+    assert synced_batches[0][0] is draft_sidecar._store_stagings[1].tensor
+
+    # Case C: Multi-chunk urgent store (> staging_rows=4) packs across 2 ring
+    # buffers (bufs 2 and 3) -> sync_urgent_packs syncs BOTH tensors!
+    events.clear()
+    synced_batches.clear()
+    offload._connector_metadata = RaidenOffloadingConnectorMetadata(
+        load_jobs={},
+        store_jobs={},
+        draft_urgent_stores={12: [(0, 0), (1, 1), (2, 2), (3, 3), (0, 0)]},
+    )
+    multi.start_load_kv(forward_context=None)
+    assert len(synced_batches) == 1
+    assert len(synced_batches[0]) == 2
+    assert synced_batches[0][0] is draft_sidecar._store_stagings[2].tensor
+    assert synced_batches[0][1] is draft_sidecar._store_stagings[3].tensor
 
     # Agreement check passes when both children agree and rejects mixed config.
     monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "0")
@@ -1583,17 +1600,13 @@ def test_e3_swa_dedup_candidate_skips_reallocated_listed_and_unlisted_fresh_bloc
         other_key: OffloadKey | None = None,
     ) -> set[int]:
         assert sched._draft_sidecar_dir is not None
-        dedup_batches = {
-            batch_id
-            for batch_id, entries in sched._draft_sidecar_dir._inflight_stores.items()
-            if other_key is None or any(k != other_key for k, _ in entries)
-        }
-        return {
-            blk
-            for batch_id, pairs in meta.draft_stores.items()
-            if batch_id in dedup_batches
-            for blk, _ in pairs
-        }
+        out: set[int] = set()
+        for batch_id, pairs in meta.draft_stores.items():
+            entries = sched._draft_sidecar_dir._inflight_stores.get(batch_id, ())
+            for (blk, _slot), (key, _entry_slot) in zip(pairs, entries, strict=True):
+                if other_key is None or key != other_key:
+                    out.add(blk)
+        return out
 
     # (a) Listed reallocation via _current_batch_allocated_block_ids.
     store_a = FakeKVCacheStore()
@@ -1625,6 +1638,8 @@ def test_e3_swa_dedup_candidate_skips_reallocated_listed_and_unlisted_fresh_bloc
         )
     )
     assert store_a.calls_named("save") == []
+    # r_dedup and r_new coalesce into a single draft_stores batch!
+    assert len(meta_a.draft_stores) == 1
     packed_a = _r_dedup_packed_blocks(
         sched_a, meta_a, other_key=make_offload_key(other_hash, 0)
     )
@@ -2257,3 +2272,169 @@ def test_split_range_decode_no_remote_reads_never_wastes_sidecar_on_oor_chunks(
         assert meta_pass.draft_stores == {}
         assert meta_pass.draft_urgent_stores == {}
         assert sidecar._inflight_stores == {}
+
+
+@pytest.mark.parametrize("remote_reads", [True, False])
+def test_split_range_request_wb_flush_never_reoffers_stale_oor_draft(
+    monkeypatch, remote_reads
+):
+    """Request-granularity write-back flush (step M > finish step N) must NEVER
+    re-offer out-of-range chunks whose blocks were not held in _wb_owners and
+    may have been reallocated in step N+1, while still packing in-range tail
+    blocks."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    monkeypatch.setenv("TPU_RAIDEN_WB_EXCLUSIVE", "")
+    policy = WriteBackPolicy.from_extra_config(
+        {"store_policy": {"mode": "write_back", "window_blocks": 1}}
+    )
+    assert policy is not None and not policy.per_block
+    store = _AutoSaveDemotableStore(cap=128)
+    sched, _, _, _ = _make_full_scheduler(
+        store,
+        num_blocks=128,
+        allow_remote_reads=remote_reads,
+        dedup_remote_stores=False,
+        exclusive="off",
+        draft_swa_cap=True,
+        sidecar_capacity=32,
+        root_blocks=2,
+        write_back=policy,
+        store_chunk_range=(48, None),
+    )
+    sidecar = sched._draft_sidecar_dir
+    assert sidecar is not None
+
+    # Step N: 50-chunk request R finishes; write-back holds only [48, 49]
+    # (blocks 49, 50). Out-of-range root [0, 1] + tail [46, 47] are captured
+    # once at finish time when remote_reads=True.
+    req = _make_request("R", 50, finished=True)
+    _register_req(sched, req, list(range(1, 51)))
+    monkeypatch.setattr(sched, "_wb_near_eviction", lambda: [])
+    meta_n = sched.build_connector_meta(_sched_output(finished={"R"}))
+    assert "R" in sched._wb_blocks and sched._wb_blocks["R"] == {49, 50}
+    for batch_id in meta_n.draft_stores:
+        sidecar.commit_store_batch(batch_id)
+    if sidecar.has_ready(_mkey(0)):
+        slot = sidecar._ready_slots.pop(_mkey(0))
+        sidecar._free_slots.append(slot)
+
+    # Step N+1: block 1 (R's unheld out-of-range root chunk 0) is reallocated
+    # to r7, overwriting its HBM KV.
+    r7 = _make_request("r7", 1, num_computed_tokens=0)
+    r7.block_hashes = [b"r7_0000"]
+    _register_req(sched, r7, [])
+    sched.build_connector_meta(
+        _sched_output(
+            new_reqs=["r7"],
+            num_scheduled_tokens={"r7": 1024},
+            new_blocks={"r7": [1]},
+        )
+    )
+    assert "R" in sched._wb_blocks
+
+    # Step M: R flushes -> block 1 MUST NOT be packed under R's key 0, while
+    # in-range tail blocks 49, 50 ARE packed cleanly!
+    monkeypatch.setattr(sched, "_wb_near_eviction", lambda: ["R"])
+    meta_m = sched.build_connector_meta(_sched_output())
+    packed_by_key: dict[OffloadKey, int] = {}
+    for bid, pairs in meta_m.draft_stores.items():
+        for (blk, _), (key, _) in zip(
+            pairs, sidecar._inflight_stores[bid], strict=True
+        ):
+            packed_by_key[key] = blk
+    assert _mkey(0) not in packed_by_key
+    assert packed_by_key.get(_mkey(48)) == 49
+    assert packed_by_key.get(_mkey(49)) == 50
+
+
+def test_draft_store_per_step_coalescing_dedup_and_urgent_precedence(monkeypatch):
+    """Per-step coalescing merges multiple urgent requests into at most ONE
+    draft_urgent_stores batch and multiple normal requests into at most ONE
+    draft_stores batch, deduplicating shared keys (with urgent taking
+    precedence) while preserving per-request urgent_missing vs missing guards."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _AutoSaveDemotableStore(cap=128)
+    sched, _, _, kv_mgr = _make_full_scheduler(
+        store,
+        num_blocks=128,
+        allow_remote_reads=False,
+        dedup_remote_stores=False,
+        exclusive="demote",
+        draft_swa_cap=True,
+        sidecar_capacity=64,
+        root_blocks=2,
+    )
+    guard = sched._draft_prefix_guard
+    sidecar = sched._draft_sidecar_dir
+    assert guard is not None and sidecar is not None
+
+    # Register two victim holders u1, u2 (each 1 chunk, sharing key k_shared
+    # on u1 and distinct key k_u2 on u2, plus u2 has block 3 reallocated-missing).
+    k_shared_h = b"shared_0000"
+    k_u2_h = b"u2_only_000"
+    k_n1_h = b"n1_only_000"
+    k_n2_h = b"n2_only_000"
+    k_u2_bad_h = b"u2_bad_0000"
+
+    u1 = _make_request("u1", 1, finished=True)
+    u1.block_hashes = [k_shared_h]
+    _register_req(sched, u1, [1])
+
+    u2 = _make_request("u2", 2, finished=True)
+    u2.block_hashes = [k_u2_h, k_u2_bad_h]
+    _register_req(sched, u2, [2, 3])
+    guard.mark_draft_missing([3])
+
+    sched.build_connector_meta(_sched_output(finished={"u1", "u2"}))
+
+    # Reallocate block 3 to a fresh compute request r_fresh (moving 3 from
+    # missing_block_ids into reallocated_missing): u2 (urgent) must skip 3,
+    # while r_fresh (non-urgent) packs its freshly computed block 3!
+    r_fresh = _make_request("r_fresh", 1, num_computed_tokens=0)
+    r_fresh.block_hashes = [b"fresh_0000"]
+    kv_mgr.next_reuse_block_ids = [3]
+    kv_mgr.allocate_slots(r_fresh, 1024)
+    assert 3 not in guard.missing_block_ids and 3 in guard.reallocated_missing
+
+    # Also register 3 normal non-urgent finished requests on write-through-style
+    # pass? Easier: make u1, u2 urgent via _fresh_block_ids={1, 2, 3}, and add
+    # 2 normal window-flushed requests sharing k_shared_h and k_n1_h!
+    n1 = _make_request("n1", 2, finished=True)
+    n1.block_hashes = [k_shared_h, k_n1_h]
+    _register_req(sched, n1, [10, 11])
+    n2 = _make_request("n2", 2, finished=True)
+    n2.block_hashes = [k_n1_h, k_n2_h]
+    _register_req(sched, n2, [12, 13])
+    # Put n1, n2 in _wb_blocks and inject them into _wb_window_blocks so they
+    # store non-urgently in the exact same step u1, u2 store urgently!
+    sched.build_connector_meta(_sched_output(finished={"n1", "n2"}))
+    # Restore reallocated_missing for block 3 since the registration step cleared it.
+    guard.reallocated_missing.add(3)
+
+    monkeypatch.setattr(
+        sched,
+        "_wb_window_blocks",
+        lambda: ({"n1": {10, 11}, "n2": {12, 13}}, {}),
+    )
+    sched._fresh_block_ids = {1, 2, 3}
+    meta = sched.build_connector_meta(_sched_output())
+
+    # Coalesced: AT MOST 1 urgent batch and AT MOST 1 normal batch!
+    assert len(meta.draft_urgent_stores) == 1
+    assert len(meta.draft_stores) == 1
+
+    urg_bid = next(iter(meta.draft_urgent_stores))
+    norm_bid = next(iter(meta.draft_stores))
+    urg_keys = [k for k, _ in sidecar._inflight_stores[urg_bid]]
+    norm_keys = [k for k, _ in sidecar._inflight_stores[norm_bid]]
+    # Urgent batch holds k_shared + k_u2 (and skipped reallocated_missing k_u2_bad!).
+    assert set(urg_keys) == {
+        make_offload_key(k_shared_h, 0),
+        make_offload_key(k_u2_h, 0),
+    }
+    assert len(urg_keys) == 2
+    assert make_offload_key(k_u2_bad_h, 0) not in urg_keys
+    # Normal batch deduplicated k_n1 across n1 & n2 AND skipped k_shared already
+    # reserved by urgent batch!
+    assert norm_keys == [make_offload_key(k_n1_h, 0), make_offload_key(k_n2_h, 0)]
+    assert set(sched._draft_store_acks) == {urg_bid, norm_bid}

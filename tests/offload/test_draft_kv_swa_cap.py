@@ -66,6 +66,7 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
     pd_staging_hbm_reserve_bytes,
 )
 from vllm_torchtpu.offload.draft_swa import (
+    DRAFT_OFFLOAD_STAGING_BUFFERS,
     DRAFT_OFFLOAD_STAGING_ROWS,
     DraftSwaSidecarDirectory,
     DraftSwaWorkerSidecar,
@@ -575,10 +576,18 @@ class TestOffloadDraftSidecarAndBranchSafety:
         draft_payload = sum(
             s.page_size_bytes for k, s in leaves.items() if "draft" in k
         )
-        expected_reserve = 64 * padded_row_bytes(
-            target_payload
-        ) + 2 * DRAFT_OFFLOAD_STAGING_ROWS * padded_row_bytes(draft_payload)
+        expected_reserve = (
+            64 * padded_row_bytes(target_payload)
+            + 2
+            * DRAFT_OFFLOAD_STAGING_BUFFERS
+            * DRAFT_OFFLOAD_STAGING_ROWS
+            * padded_row_bytes(draft_payload)
+        )
         assert staging_hbm_reserve_bytes(vllm_cfg, leaves) == expected_reserve
+        assert (
+            worker_sidecar.hbm_bytes
+            == 2 * DRAFT_OFFLOAD_STAGING_BUFFERS * 8 * worker_sidecar.row_bytes
+        )
 
 
 class _FakeKVCacheManager:
@@ -1720,9 +1729,10 @@ class TestDraftSwaHardeningAndCoverage:
             _validate_draft_kv_swa_cap_agreement(mismatch_cfg)
 
     def test_worker_sidecar_multichunk_load_sync_and_async_pending_store(self):
-        # 25 pairs > staging_rows=16 -> exercises 2 chunks (16 + 9) on both store
-        # and load, verifying _sync_wait(load_staging.pools) precedes every H2D
-        # row reuse (both intra-call chunk 1 and cross-step chunk 0).
+        # Verify multi-buffer ring zero-stall loads/stores with event retirement,
+        # emergency fallback sync when all buffers are busy, async TransferFuture
+        # cross-step overlap, multi-chunk batch completion accounting, and
+        # bit-exact FP8 roundtrip across all buffers.
         num_blocks = 32
         src_caches = minimax_m3_named_kv_caches(
             num_blocks=num_blocks, num_layers=1, num_draft_layers=2
@@ -1735,106 +1745,313 @@ class TestDraftSwaHardeningAndCoverage:
         src_draft = [t for t in src_caches.values() if t.ndim == 5]
         dst_draft = [t for t in dst_caches.values() if t.ndim == 5]
 
-        events: list[str] = []
+        def _mark_tpu(sidecar: DraftSwaWorkerSidecar) -> None:
+            for buf in (*sidecar._store_stagings, *sidecar._load_stagings):
+                buf.device = SimpleNamespace(type="tpu")
+                buf._indices = lambda vals: torch.tensor(vals, dtype=torch.int32)
+
+        # (1) Load ring: 4 back-to-back loads across 4 buffers -> 0 _sync_wait;
+        #     retiring events via poll_store_batches reclaims all 4 buffers so
+        #     4 MORE loads also incur 0 _sync_wait.
+        load_events_retired: dict[int, bool] = {}
+        load_ev_counter = [0]
+        load_syncs: list[str] = []
+        load_h2d_dev_ids: list[int] = []
+
+        def _rec_load_ev() -> int:
+            eid = load_ev_counter[0]
+            load_ev_counter[0] += 1
+            load_events_retired[eid] = False
+            return eid
 
         def _rec_h2d(host_t, dev_t):
-            events.append("h2d")
+            load_h2d_dev_ids.append(id(dev_t))
             dev_t.copy_(host_t)
-
-        def _rec_enqueue(tensors):
-            events.append(f"enqueue:{len(tensors)}")
 
         def _rec_sync_wait(tensors):
             is_pools = list(tensors) == list(dst_draft)
-            events.append("sync_wait_pools" if is_pools else "sync_wait_other")
+            load_syncs.append("sync_wait_pools" if is_pools else "sync_wait_other")
 
         src_sidecar = DraftSwaWorkerSidecar(
             src_draft,
             num_blocks=num_blocks,
             capacity=32,
-            staging_rows=16,
+            staging_rows=8,
+            staging_buffers=4,
             programs=_make_cpu_jax_programs,
         )
         dst_sidecar = DraftSwaWorkerSidecar(
             dst_draft,
             num_blocks=num_blocks,
             capacity=32,
-            staging_rows=16,
+            staging_rows=8,
+            staging_buffers=4,
             programs=_make_cpu_jax_programs,
             h2d_fn=_rec_h2d,
-            enqueue_writes_fn=_rec_enqueue,
+            record_event_fn=_rec_load_ev,
+            event_retired_fn=lambda eid: load_events_retired[eid],
+            enqueue_writes_fn=lambda _t: None,
             sync_wait_fn=_rec_sync_wait,
         )
+        _mark_tpu(dst_sidecar)
         store_pairs = [(i, (i * 7) % 32) for i in range(25)]
         assert src_sidecar.store_batch(batch_id=10, pairs=store_pairs) == [10]
         dst_sidecar.host_pool.copy_(src_sidecar.host_pool)
 
         load_pairs = [((i * 7) % 32, 31 - i) for i in range(25)]
+        # 25 pairs / 8 rows = 4 chunks -> uses all 4 distinct load buffers, 0 sync!
         dst_sidecar.load_and_unpack(load_pairs)
-        # Chunk 0: h2d -> enqueue; Chunk 1: sync_wait_pools BEFORE h2d -> enqueue.
-        assert events == [
-            "h2d",
-            "enqueue:2",
-            "sync_wait_pools",
-            "h2d",
-            "enqueue:2",
-        ]
-        # Next step chunk 0 MUST also sync load_staging.pools before reusing rows!
-        events.clear()
-        dst_sidecar.load_and_unpack([load_pairs[0]])
-        assert events == ["sync_wait_pools", "h2d", "enqueue:2"]
+        assert load_syncs == []
+        assert len(set(load_h2d_dev_ids)) == 4
+
+        # Retire all 4 load events -> poll_store_batches reaps them -> 4 more
+        # loads also incur 0 _sync_wait!
+        for eid in list(load_events_retired):
+            load_events_retired[eid] = True
+        assert dst_sidecar.poll_store_batches() == []
+        assert len(dst_sidecar._free_load_bufs) == 4
+        for i in range(4):
+            dst_sidecar.load_and_unpack([load_pairs[i]])
+        assert load_syncs == []
+
+        # Emergency fallback: all 4 load buffers are currently unretired -> 5th
+        # load triggers EXACTLY 1 _sync_wait(pools) and drains the other 3
+        # buffers too, so a 6th load right after does NOT redundantly sync!
+        dst_sidecar.load_and_unpack([load_pairs[4]])
+        assert load_syncs == ["sync_wait_pools"]
+        dst_sidecar.load_and_unpack([load_pairs[5]])
+        assert load_syncs == ["sync_wait_pools"]
 
         for sp, dp in zip(src_draft, dst_draft, strict=True):
             for (sb, _), (_, db) in zip(store_pairs, load_pairs, strict=True):
                 assert torch.equal(sp[sb].view(torch.uint8), dp[db].view(torch.uint8))
 
-        # Async _pending_store + poll_store_batches fence lifecycle (non-CPU path).
-        retired_flag = [False]
-        d2h_calls = [0]
-        sync_calls = [0]
+        # (2) Multi-buffer async store ring with TransferFuture overlap +
+        #     multi-chunk completion accounting + D2H-before-TPU drain order.
+        store_ev_retired: dict[int, bool] = {}
+        store_ev_counter = [0]
+        sync_waits: list[list[torch.Tensor]] = []
+        d2h_launches: list[tuple[int, int | None]] = []
 
-        def _fake_d2h(dev_t, host_t):
-            d2h_calls[0] += 1
-            host_t.copy_(dev_t)
+        class _FakeFuture:
+            def __init__(
+                self, dev_t: torch.Tensor, host_t: torch.Tensor, n: int | None
+            ):
+                self._dev_t = dev_t
+                self._host_t = host_t
+                self._n = n
+                self.waited = False
 
-        def _fake_sync(_tensors):
-            sync_calls[0] += 1
+            def wait(self) -> None:
+                self.waited = True
+                if self._n is not None and self._n < self._dev_t.shape[0]:
+                    self._host_t[: self._n].copy_(self._dev_t[: self._n])
+                else:
+                    self._host_t.copy_(self._dev_t)
+
+        futures: list[_FakeFuture] = []
+
+        def _rec_store_ev() -> int:
+            eid = store_ev_counter[0]
+            store_ev_counter[0] += 1
+            store_ev_retired[eid] = False
+            return eid
+
+        def _fake_d2h_async(dev_t, host_t, num_rows):
+            d2h_launches.append((id(dev_t), num_rows))
+            fut = _FakeFuture(dev_t, host_t, num_rows)
+            futures.append(fut)
+            return fut
 
         async_sidecar = DraftSwaWorkerSidecar(
             src_draft,
             num_blocks=num_blocks,
             capacity=32,
-            staging_rows=16,
+            staging_rows=8,
+            staging_buffers=4,
             programs=_make_cpu_jax_programs,
-            d2h_fn=_fake_d2h,
-            record_event_fn=lambda: "fence_ev_1",
-            event_retired_fn=lambda _ev: retired_flag[0],
+            d2h_async_fn=_fake_d2h_async,
+            record_event_fn=_rec_store_ev,
+            event_retired_fn=lambda eid: store_ev_retired[eid],
             enqueue_writes_fn=lambda _t: None,
-            sync_wait_fn=_fake_sync,
+            sync_wait_fn=lambda ts: sync_waits.append(list(ts)),
         )
-        # Simulate non-CPU staging device so store_batch takes the async fence branch.
-        async_sidecar.store_staging.device = SimpleNamespace(type="tpu")
-        async_sidecar.store_staging._indices = lambda vals: torch.tensor(
-            vals, dtype=torch.int32
-        )
-        assert async_sidecar.store_batch(batch_id=1, pairs=[(0, 1), (1, 2)]) == []
-        assert d2h_calls[0] == 0
-        assert async_sidecar.poll_store_batches() == []
-        assert d2h_calls[0] == 0
-        retired_flag[0] = True
-        assert async_sidecar.poll_store_batches() == [1]
-        assert d2h_calls[0] == 1
-        assert async_sidecar.poll_store_batches() == []
+        _mark_tpu(async_sidecar)
 
-        # Back-to-back async store drains the prior pending batch before overwriting.
-        retired_flag[0] = False
-        assert async_sidecar.store_batch(batch_id=2, pairs=[(2, 3)]) == []
-        assert async_sidecar.store_batch(batch_id=3, pairs=[(3, 4)]) == [2]
-        assert sync_calls[0] == 1
-        assert d2h_calls[0] == 2
-        retired_flag[0] = True
-        assert async_sidecar.poll_store_batches() == [3]
-        assert d2h_calls[0] == 3
+        # Batch 1: 11 pairs = 2 chunks (8 + 3) -> bufs 0, 1;
+        # Batch 2: 2 pairs -> buf 2; Batch 3: 1 pair -> buf 3. ALL with 0 sync!
+        b1_pairs = [(i, i) for i in range(11)]
+        assert async_sidecar.store_batch(batch_id=1, pairs=b1_pairs) == []
+        assert async_sidecar.store_batch(batch_id=2, pairs=[(11, 11), (12, 12)]) == []
+        assert async_sidecar.store_batch(batch_id=3, pairs=[(13, 13)]) == []
+        assert sync_waits == []
+        assert len(async_sidecar._free_store_bufs) == 0
+        assert len(async_sidecar._pending_packs) == 4
+        assert async_sidecar._batch_remaining_chunks == {1: 2, 2: 1, 3: 1}
+        assert d2h_launches == []
+
+        # Retire ONLY chunk 0 of batch 1 (ev 0) -> explicit poll_store_batches
+        # launches non-blocking D2H (num_rows=8) into _pending_d2h without
+        # waiting or completing batch 1 (cross-step TransferFuture overlap).
+        store_ev_retired[0] = True
+        assert async_sidecar.poll_store_batches() == []
+        assert len(d2h_launches) == 1 and d2h_launches[0][1] == 8
+        assert futures[0].waited is False
+        assert len(async_sidecar._pending_d2h) == 1
+        # Next step's poll drains future[0] -> frees buf 0, batch 1 still has 1
+        # chunk left so it is NOT completed yet!
+        assert async_sidecar.poll_store_batches() == []
+        assert futures[0].waited is True
+        assert async_sidecar._batch_remaining_chunks[1] == 1
+        assert len(async_sidecar._free_store_bufs) == 1
+
+        # Fill buf 0 again with Batch 4 (ring is now 4/4 in _pending_packs:
+        # b1-c1 on buf 1, b2 on buf 2, b3 on buf 3, b4 on buf 0).
+        assert async_sidecar.store_batch(batch_id=4, pairs=[(14, 14)]) == []
+        assert sync_waits == []
+        assert len(async_sidecar._free_store_bufs) == 0
+
+        # Retire b1-c1 (ev 1) WITHOUT calling poll_store_batches first, then
+        # immediately submit Batch 5: store_batch's internal poll promotes buf 1
+        # into _pending_d2h while bufs 2, 3, 0 stay in _pending_packs, so
+        # _acquire_store_buf MUST drain _pending_d2h (completing batch 1!) with
+        # ZERO TPU _sync_wait!
+        store_ev_retired[1] = True
+        assert async_sidecar.store_batch(batch_id=5, pairs=[(15, 15)]) == [1]
+        assert sync_waits == []
+        assert futures[-1].waited is True
+        assert 1 not in async_sidecar._batch_remaining_chunks
+
+        # Now ALL 4 buffers are unretired in _pending_packs (b2, b3, b4, b5):
+        # Batch 6 forces fallback _sync_wait on oldest pack (b2 on buf 2)!
+        assert async_sidecar.store_batch(batch_id=6, pairs=[(16, 16)]) == [2]
+        assert len(sync_waits) == 1
+        assert sync_waits[0] == [async_sidecar._store_stagings[2].tensor]
+
+        # Retire remaining packs -> step N launches async D2H, step N+1 completes.
+        for eid in list(store_ev_retired):
+            store_ev_retired[eid] = True
+        assert async_sidecar.poll_store_batches() == []
+        assert len(async_sidecar._pending_d2h) == 4
+        assert async_sidecar.poll_store_batches() == [3, 4, 5, 6]
+        assert len(async_sidecar._free_store_bufs) == 4
+        assert async_sidecar._batch_remaining_chunks == {}
+
+    def test_worker_sidecar_partial_slice_batch_transfer_and_probe_fallback(
+        self, monkeypatch
+    ):
+        """Default TPU batch_transfer path passes copy_sizes_major_dim=[K] when
+        precompile's 1-row probe passes, pre-materializes every ring buffer, and
+        falls back cleanly to full staging_rows if the probe raises."""
+        from torch_tpu._internal import batch_transfer as bt
+
+        num_blocks = 16
+        caches = minimax_m3_named_kv_caches(
+            num_blocks=num_blocks, num_layers=1, num_draft_layers=2
+        )
+        _fill_random_minimax_caches(caches, seed=99)
+        draft_pools = [t for t in caches.values() if t.ndim == 5]
+
+        def _make_tpu_sim_sidecar(sync_log: list[list[torch.Tensor]]):
+            sc = DraftSwaWorkerSidecar(
+                draft_pools,
+                num_blocks=num_blocks,
+                capacity=16,
+                staging_rows=8,
+                staging_buffers=2,
+                programs=_make_cpu_jax_programs,
+                record_event_fn=lambda: "ev",
+                event_retired_fn=lambda _ev: True,
+                enqueue_writes_fn=lambda _t: None,
+                sync_wait_fn=lambda ts: sync_log.append(list(ts)),
+            )
+            for buf in (*sc._store_stagings, *sc._load_stagings):
+                buf.device = SimpleNamespace(type="tpu")
+                buf._indices = lambda vals: torch.tensor(vals, dtype=torch.int32)
+            return sc
+
+        # (1) Probe passes -> _partial_slice_supported=True and [K] slice used.
+        calls: list[tuple[str, tuple]] = []
+
+        class _ImmediateFuture:
+            def __init__(self, src, dst, k):
+                self._src, self._dst, self._k = src, dst, k
+
+            def wait(self):
+                if self._k is not None:
+                    self._dst[: self._k].copy_(self._src[: self._k])
+                else:
+                    self._dst.copy_(self._src)
+
+        def _d2h_sync(srcs, dsts, *rest):
+            calls.append(("d2h_sync", rest))
+            k = rest[2][0] if rest else None
+            if k is not None:
+                dsts[0][:k].copy_(srcs[0][:k])
+            else:
+                dsts[0].copy_(srcs[0])
+
+        def _d2h_async(srcs, dsts, *rest):
+            calls.append(("d2h_async", rest))
+            k = rest[2][0] if rest else None
+            return _ImmediateFuture(srcs[0], dsts[0], k)
+
+        def _h2d_sync(srcs, dsts, *rest):
+            calls.append(("h2d_sync", rest))
+            k = rest[2][0] if rest else None
+            if k is not None:
+                dsts[0][:k].copy_(srcs[0][:k])
+            else:
+                dsts[0].copy_(srcs[0])
+
+        monkeypatch.setattr(
+            "vllm_torchtpu.offload.draft_swa._is_cpu_tensor", lambda _t: False
+        )
+        monkeypatch.setattr(bt, "batch_transfer_d2h_sync", _d2h_sync)
+        monkeypatch.setattr(bt, "batch_transfer_d2h", _d2h_async)
+        monkeypatch.setattr(bt, "batch_transfer_h2d_sync", _h2d_sync)
+
+        sync_log: list[list[torch.Tensor]] = []
+        sc_ok = _make_tpu_sim_sidecar(sync_log)
+        sc_ok.precompile()
+        assert sc_ok._partial_slice_supported is True
+        # precompile materialized all 2x2 staging tensors + 2 draft pools = 6!
+        assert len(sync_log) == 1
+        assert len(sync_log[0]) == 2 * 2 + len(draft_pools)
+        assert calls == [
+            ("d2h_sync", ([0], [0], [1])),
+            ("h2d_sync", ([0], [0], [1])),
+        ]
+        calls.clear()
+        sc_ok.store_batch(batch_id=1, pairs=[(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)])
+        assert sc_ok.poll_store_batches() == []
+        assert calls == [("d2h_async", ([0], [0], [5]))]
+        assert sc_ok.poll_store_batches() == [1]
+        calls.clear()
+        sc_ok.load_and_unpack([(0, 10), (1, 11), (2, 12)])
+        assert calls == [("h2d_sync", ([0], [0], [3]))]
+
+        # (2) Probe raises RuntimeError -> falls back cleanly to full transfers.
+        calls.clear()
+
+        def _fail_partial_d2h(srcs, dsts, *rest):
+            calls.append(("d2h_sync", rest))
+            if rest:
+                raise RuntimeError("partial slice unsupported")
+            dsts[0].copy_(srcs[0])
+
+        monkeypatch.setattr(bt, "batch_transfer_d2h_sync", _fail_partial_d2h)
+        sc_fb = _make_tpu_sim_sidecar([])
+        sc_fb.precompile()
+        assert sc_fb._partial_slice_supported is False
+        calls.clear()
+        sc_fb.store_batch(batch_id=2, pairs=[(0, 0), (1, 1)])
+        assert sc_fb.poll_store_batches() == []
+        assert calls == [("d2h_async", ())]
+        assert sc_fb.poll_store_batches() == [2]
+        calls.clear()
+        sc_fb.load_and_unpack([(0, 10), (1, 11)])
+        assert calls == [("h2d_sync", ())]
 
     def test_stage3_split_packed_precompile_uses_chunk_max(self, monkeypatch):
         from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
@@ -2207,12 +2424,14 @@ class TestDraftSwaHardeningAndCoverage:
 
         # Real start_load_kv: runs urgent store AND eager load_and_unpack once;
         # subsequent get_transfer_results must NOT re-run load_and_unpack!
-        store_calls: list[tuple[int, list]] = []
+        store_calls: list[tuple[int, list, bool]] = []
         load_calls: list[list] = []
         conn._draft_sidecar = SimpleNamespace(
             ensure_host_pool=lambda _cap: None,
-            store_batch=lambda bid, pairs: (
-                store_calls.append((bid, list(pairs))) or [bid]
+            clear_urgent_pack_tensors=lambda: None,
+            consume_urgent_pack_tensors=lambda: [],
+            store_batch=lambda bid, pairs, *, urgent=False: (
+                store_calls.append((bid, list(pairs), urgent)) or [bid]
             ),
             load_and_unpack=lambda pairs: load_calls.append(list(pairs)),
             poll_store_batches=lambda: [],
@@ -2227,7 +2446,7 @@ class TestDraftSwaHardeningAndCoverage:
         )
         conn._connector_metadata = meta
         conn.start_load_kv(forward_context=SimpleNamespace())
-        assert store_calls == [(7, [(1, 0)])]
+        assert store_calls == [(7, [(1, 0)], True)]
         assert load_calls == [[(2, 3)]]
         assert conn._draft_saved_batches == {7: 1}
         conn.get_transfer_results(set())

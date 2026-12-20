@@ -295,6 +295,7 @@ def staging_hbm_reserve_bytes(
     the rows it allocates against the same figure.
     """
     from vllm_torchtpu.offload.draft_swa import (
+        DRAFT_OFFLOAD_STAGING_BUFFERS,
         DRAFT_OFFLOAD_STAGING_ROWS,
         parse_draft_kv_swa_cap,
     )
@@ -322,6 +323,7 @@ def staging_hbm_reserve_bytes(
         if draft_pages:
             total += (
                 2
+                * DRAFT_OFFLOAD_STAGING_BUFFERS
                 * DRAFT_OFFLOAD_STAGING_ROWS
                 * padded_row_bytes(sum(draft_pages.values()))
             )

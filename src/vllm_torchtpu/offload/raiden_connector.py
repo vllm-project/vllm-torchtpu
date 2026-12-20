@@ -1566,6 +1566,25 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             if out_of_range_keys:
                 self._collect_draft_store_candidate(req_id, out_of_range_keys, out)
 
+    def _use_filtered_draft_keys(self, req_id: str, allow_oor_draft: bool) -> bool:
+        """Whether `limited()` should narrow draft candidates to in-range keys.
+
+        True when out-of-range draft stores are disabled, or when the request
+        is already finished (finished requests receive one-shot out-of-range
+        capture at finish time in `_collect_out_of_range_draft_candidates`;
+        re-offering out-of-range keys later during request-granularity
+        write-back flush could read blocks reallocated in an earlier step).
+        """
+        if not allow_oor_draft:
+            return True
+        if (
+            self._step_out_of_range_draft_reqs
+            and req_id in self._step_out_of_range_draft_reqs
+        ):
+            return True
+        req_status = self._req_status.get(req_id)
+        return req_status is not None and req_status.req.is_finished()
+
     def _wb_build_partial(
         self,
         scheduler_output: SchedulerOutput,
@@ -1607,10 +1626,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             draft_keys = keys
             if only is None and has_range:
                 keys = self._filter_store_keys_by_range(req_context.req_id, keys)
-                if not allow_oor_draft or (
-                    self._step_out_of_range_draft_reqs
-                    and req_context.req_id in self._step_out_of_range_draft_reqs
-                ):
+                if self._use_filtered_draft_keys(req_context.req_id, allow_oor_draft):
                     draft_keys = keys
             if draft_candidates is not None and draft_keys:
                 self._collect_draft_store_candidate(
@@ -1652,10 +1668,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             draft_keys = keys
             if has_range:
                 keys = self._filter_store_keys_by_range(req_context.req_id, keys)
-                if not allow_oor_draft or (
-                    self._step_out_of_range_draft_reqs
-                    and req_context.req_id in self._step_out_of_range_draft_reqs
-                ):
+                if self._use_filtered_draft_keys(req_context.req_id, allow_oor_draft):
                     draft_keys = keys
             if draft_candidates is not None and draft_keys:
                 self._collect_draft_store_candidate(
@@ -1821,31 +1834,44 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 else:
                     entry[2].extend(cand_keys)
                     entry[3].extend(cand_blocks)
+            urgent_entries: list[tuple[OffloadKey, int]] = []
+            normal_entries: list[tuple[OffloadKey, int]] = []
+            seen_urgent: set[OffloadKey] = set()
+            seen_normal: set[OffloadKey] = set()
             for req_id, (
                 req_keys,
                 req_num_tokens,
                 store_keys,
                 store_blocks,
             ) in per_req_draft.items():
+                is_urgent = req_id in urgent_reqs
                 entries = self._draft_sidecar_dir.select_store_entries(
                     req_keys=req_keys,
                     req_num_tokens=req_num_tokens,
                     store_keys=store_keys,
                     store_blocks=store_blocks,
                     missing_block_ids=(
-                        urgent_missing_blocks
-                        if req_id in urgent_reqs
-                        else missing_blocks
+                        urgent_missing_blocks if is_urgent else missing_blocks
                     ),
                 )
-                reserved = self._draft_sidecar_dir.reserve_store_batch(entries)
+                target = urgent_entries if is_urgent else normal_entries
+                seen = seen_urgent if is_urgent else seen_normal
+                for key, bid in entries:
+                    if key not in seen:
+                        seen.add(key)
+                        target.append((key, bid))
+            if urgent_entries:
+                reserved = self._draft_sidecar_dir.reserve_store_batch(urgent_entries)
                 if reserved is not None:
                     batch_id, block_slot_pairs = reserved
                     self._draft_store_acks[batch_id] = 0
-                    if req_id in urgent_reqs:
-                        draft_urgent_stores[batch_id] = block_slot_pairs
-                    else:
-                        draft_stores[batch_id] = block_slot_pairs
+                    draft_urgent_stores[batch_id] = block_slot_pairs
+            if normal_entries:
+                reserved = self._draft_sidecar_dir.reserve_store_batch(normal_entries)
+                if reserved is not None:
+                    batch_id, block_slot_pairs = reserved
+                    self._draft_store_acks[batch_id] = 0
+                    draft_stores[batch_id] = block_slot_pairs
 
         if self._staged is not None:
             result_meta = self._build_staged_meta(
@@ -2940,10 +2966,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self._draft_sidecar = sidecar
         logger.info(
             "TPURaidenOffloadingConnector: draft_kv_swa_cap worker sidecar on: "
-            "%d draft arrays, row_bytes=%d, sidecar_capacity=%s, "
-            "draft_staging_hbm=%.1f MiB (total %.1f/%.1f MiB reserved)",
+            "%d draft arrays, row_bytes=%d, staging=%dx%d rows (partial_slice=%s), "
+            "sidecar_capacity=%s, draft_staging_hbm=%.1f MiB "
+            "(total %.1f/%.1f MiB reserved)",
             len(draft_pools),
             sidecar.row_bytes,
+            sidecar.staging_buffers,
+            sidecar.staging_rows,
+            sidecar._partial_slice_supported,
             sidecar.capacity if sidecar.capacity is not None else "auto",
             sidecar.hbm_bytes / (1 << 20),
             total_allocated / (1 << 20),
@@ -2994,7 +3024,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self._staging is not None and (has_target or not has_draft):
             tensors.append(self._staging.tensor)
         if self._draft_sidecar is not None and has_draft:
-            tensors.append(self._draft_sidecar.store_staging.tensor)
+            tensors.extend(self._draft_sidecar.consume_urgent_pack_tensors())
         if not tensors:
             return
         from vllm_torchtpu.utils import synchronize_tensors
@@ -3022,11 +3052,14 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         if self._draft_sidecar is not None:
             if meta.draft_sidecar_capacity:
                 self._draft_sidecar.ensure_host_pool(meta.draft_sidecar_capacity)
+            self._draft_sidecar.clear_urgent_pack_tensors()
             if meta.draft_urgent_stores:
                 if self._draft_saved_batches is None:
                     self._draft_saved_batches = {}
                 for batch_id, pairs in meta.draft_urgent_stores.items():
-                    for done_id in self._draft_sidecar.store_batch(batch_id, pairs):
+                    for done_id in self._draft_sidecar.store_batch(
+                        batch_id, pairs, urgent=True
+                    ):
                         self._draft_saved_batches[done_id] = 1
         if self._early_unpack and meta.staging_unpacks:
             # eager_load_refill: unpack now, after the late-store packs (an
@@ -3075,6 +3108,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 self._draft_saved_batches = {}
             if meta.draft_sidecar_capacity:
                 self._draft_sidecar.ensure_host_pool(meta.draft_sidecar_capacity)
+            self._draft_sidecar.clear_urgent_pack_tensors()
             if self._draft_loads_ran_for is not meta and meta.draft_loads:
                 self._draft_sidecar.load_and_unpack(meta.draft_loads)
             self._draft_loads_ran_for = None

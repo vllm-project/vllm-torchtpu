@@ -35,7 +35,7 @@ P/D transfer):
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from functools import wraps
@@ -65,9 +65,12 @@ DEFAULT_DRAFT_SWA_ROOT_BLOCKS = 12
 # Fraction of host offload DRAM reserved for the draft-tail sidecar when
 # draft_kv_swa_sidecar_blocks is not explicitly set.
 DEFAULT_DRAFT_SWA_SIDECAR_FRACTION = 0.025
-# Fixed row count for the offload worker's dedicated draft store and load
-# StagingBuffers (16 rows x ~655 KB = ~10.5 MiB each, 21 MiB total per rank).
-DRAFT_OFFLOAD_STAGING_ROWS = 16
+# Fixed row count and ring depth for the offload worker's dedicated draft store
+# and load StagingBuffers (2 x 4 buffers x 8 rows x ~655 KB = ~40 MiB/rank).
+# 8 rows fits max_tail_blocks=5 in a single chunk; 4 independent buffers allow
+# back-to-back async loads and stores without blocking on device syncs.
+DRAFT_OFFLOAD_STAGING_ROWS = 8
+DRAFT_OFFLOAD_STAGING_BUFFERS = 4
 
 
 def _parse_bool_flag(value: Any, *, default: bool, what: str) -> bool:
@@ -978,22 +981,61 @@ class DraftSwaSidecarDirectory:
             self._ready_slots[key] = slot_idx
 
 
-def _default_draft_d2h(device_tensor: torch.Tensor, host_tensor: torch.Tensor) -> None:
-    if device_tensor.device.type == "cpu":
-        host_tensor.copy_(device_tensor)
+def _is_cpu_tensor(tensor: torch.Tensor) -> bool:
+    return tensor.device.type == "cpu"
+
+
+def _default_draft_d2h(
+    device_tensor: torch.Tensor,
+    host_tensor: torch.Tensor,
+    num_rows: int | None = None,
+) -> None:
+    if _is_cpu_tensor(device_tensor):
+        if num_rows is not None and num_rows < device_tensor.shape[0]:
+            host_tensor[:num_rows].copy_(device_tensor[:num_rows])
+        else:
+            host_tensor.copy_(device_tensor)
         return
     from torch_tpu._internal.batch_transfer import batch_transfer_d2h_sync
 
-    batch_transfer_d2h_sync([device_tensor], [host_tensor])
+    if num_rows is not None and num_rows < device_tensor.shape[0]:
+        batch_transfer_d2h_sync([device_tensor], [host_tensor], [0], [0], [num_rows])
+    else:
+        batch_transfer_d2h_sync([device_tensor], [host_tensor])
 
 
-def _default_draft_h2d(host_tensor: torch.Tensor, device_tensor: torch.Tensor) -> None:
-    if device_tensor.device.type == "cpu":
-        device_tensor.copy_(host_tensor)
+def _default_draft_d2h_async(
+    device_tensor: torch.Tensor,
+    host_tensor: torch.Tensor,
+    num_rows: int | None = None,
+) -> Any:
+    if _is_cpu_tensor(device_tensor):
+        _default_draft_d2h(device_tensor, host_tensor, num_rows=num_rows)
+        return None
+    from torch_tpu._internal.batch_transfer import batch_transfer_d2h
+
+    if num_rows is not None and num_rows < device_tensor.shape[0]:
+        return batch_transfer_d2h([device_tensor], [host_tensor], [0], [0], [num_rows])
+    return batch_transfer_d2h([device_tensor], [host_tensor])
+
+
+def _default_draft_h2d(
+    host_tensor: torch.Tensor,
+    device_tensor: torch.Tensor,
+    num_rows: int | None = None,
+) -> None:
+    if _is_cpu_tensor(device_tensor):
+        if num_rows is not None and num_rows < device_tensor.shape[0]:
+            device_tensor[:num_rows].copy_(host_tensor[:num_rows])
+        else:
+            device_tensor.copy_(host_tensor)
         return
     from torch_tpu._internal.batch_transfer import batch_transfer_h2d_sync
 
-    batch_transfer_h2d_sync([host_tensor], [device_tensor])
+    if num_rows is not None and num_rows < device_tensor.shape[0]:
+        batch_transfer_h2d_sync([host_tensor], [device_tensor], [0], [0], [num_rows])
+    else:
+        batch_transfer_h2d_sync([host_tensor], [device_tensor])
 
 
 def _default_enqueue_writes(tensors: Sequence[torch.Tensor]) -> None:
@@ -1013,7 +1055,7 @@ def _default_sync_wait(tensors: Sequence[torch.Tensor]) -> None:
 
 
 class DraftSwaWorkerSidecar:
-    """Worker-side host RAM pool and tiny HBM staging buffers for draft KV."""
+    """Worker-side host RAM pool and multi-buffer HBM staging rings for draft KV."""
 
     def __init__(
         self,
@@ -1022,8 +1064,11 @@ class DraftSwaWorkerSidecar:
         num_blocks: int,
         capacity: int | None,
         staging_rows: int = DRAFT_OFFLOAD_STAGING_ROWS,
+        staging_buffers: int = DRAFT_OFFLOAD_STAGING_BUFFERS,
         programs: Callable[[Any], tuple[Callable, Callable]] | None = None,
         d2h_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        d2h_async_fn: Callable[[torch.Tensor, torch.Tensor, int | None], Any]
+        | None = None,
         h2d_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
         record_event_fn: Callable[[], Any] | None = None,
         event_retired_fn: Callable[[Any], bool] | None = None,
@@ -1038,51 +1083,80 @@ class DraftSwaWorkerSidecar:
             raise ValueError("DraftSwaWorkerSidecar requires at least one draft pool")
         if staging_rows <= 0:
             raise ValueError(f"staging_rows must be > 0, got {staging_rows}")
+        if staging_buffers <= 0:
+            raise ValueError(f"staging_buffers must be > 0, got {staging_buffers}")
         if capacity is not None and capacity <= 0:
             raise ValueError(f"capacity must be > 0, got {capacity}")
         device = draft_pools[0].device
         self.staging_rows = int(staging_rows)
+        self.staging_buffers = int(staging_buffers)
         self.capacity: int | None = int(capacity) if capacity is not None else None
-        self.store_staging = StagingBuffer(
-            draft_pools,
-            num_blocks=num_blocks,
-            rows=self.staging_rows,
-            device=device,
-            programs=programs,
-        )
-        self.load_staging = StagingBuffer(
-            draft_pools,
-            num_blocks=num_blocks,
-            rows=self.staging_rows,
-            device=device,
-            programs=programs,
-        )
-        self.row_bytes = int(self.store_staging.row_bytes)
-        self.hbm_bytes = 2 * self.staging_rows * self.row_bytes
+        self._store_stagings: list[StagingBuffer] = [
+            StagingBuffer(
+                draft_pools,
+                num_blocks=num_blocks,
+                rows=self.staging_rows,
+                device=device,
+                programs=programs,
+            )
+            for _ in range(self.staging_buffers)
+        ]
+        self._load_stagings: list[StagingBuffer] = [
+            StagingBuffer(
+                draft_pools,
+                num_blocks=num_blocks,
+                rows=self.staging_rows,
+                device=device,
+                programs=programs,
+            )
+            for _ in range(self.staging_buffers)
+        ]
+        self.row_bytes = int(self._store_stagings[0].row_bytes)
+        self.hbm_bytes = 2 * self.staging_buffers * self.staging_rows * self.row_bytes
         self.host_pool: torch.Tensor | None = (
             torch.empty((self.capacity, self.row_bytes), dtype=torch.int8, device="cpu")
             if self.capacity is not None
             else None
         )
-        self._cpu_store_scratch = torch.empty(
-            self.store_staging.tensor.shape, dtype=torch.int8, device="cpu"
-        )
-        self._cpu_load_scratch = torch.empty(
-            self.load_staging.tensor.shape, dtype=torch.int8, device="cpu"
-        )
-        self._d2h = d2h_fn or _default_draft_d2h
-        self._h2d = h2d_fn or _default_draft_h2d
+        staging_shape = self._store_stagings[0].tensor.shape
+        self._cpu_store_scratches: list[torch.Tensor] = [
+            torch.empty(staging_shape, dtype=torch.int8, device="cpu")
+            for _ in range(self.staging_buffers)
+        ]
+        self._cpu_load_scratches: list[torch.Tensor] = [
+            torch.empty(staging_shape, dtype=torch.int8, device="cpu")
+            for _ in range(self.staging_buffers)
+        ]
+        self._custom_d2h = d2h_fn
+        self._custom_d2h_async = d2h_async_fn
+        self._custom_h2d = h2d_fn
+        self._partial_slice_supported: bool = self.row_bytes % 4096 == 0
         self._record_event = record_event_fn
         self._event_retired = event_retired_fn
         self._enqueue_writes = enqueue_writes_fn or _default_enqueue_writes
         self._sync_wait = sync_wait_fn or _default_sync_wait
-        # Single in-flight packed store batch awaiting device fence retirement
-        # before D2H transfer into host_pool: (batch_id, slot_ids, event).
-        self._pending_store: tuple[int, list[int], Any] | None = None
-        # True after an async unpack reading load_staging.tensor has been
-        # enqueued; cleared once load_staging.pools have synced so subsequent
-        # H2D writes cannot clobber rows still being read by an earlier unpack.
-        self._load_staging_busy: bool = False
+
+        # Multi-buffer store ring:
+        #   _free_store_bufs -> _pending_packs (device fence) -> _pending_d2h
+        #   (async TransferFuture) -> _free_store_bufs.
+        self._free_store_bufs: deque[int] = deque(range(self.staging_buffers))
+        self._pending_packs: deque[tuple[int, int, list[int], Any]] = deque()
+        self._pending_d2h: deque[tuple[int, int, list[int], Any]] = deque()
+        self._batch_remaining_chunks: dict[int, int] = {}
+        self._urgent_pack_tensors: list[torch.Tensor] = []
+
+        # Multi-buffer load ring:
+        #   _free_load_bufs -> _busy_load_bufs (unpack fence) -> _free_load_bufs.
+        self._free_load_bufs: deque[int] = deque(range(self.staging_buffers))
+        self._busy_load_bufs: deque[tuple[int, Any]] = deque()
+
+    @property
+    def store_staging(self):
+        return self._store_stagings[0]
+
+    @property
+    def load_staging(self):
+        return self._load_stagings[0]
 
     def ensure_host_pool(self, capacity: int) -> torch.Tensor:
         """Allocate ``host_pool`` lazily (used by ``cpu_bytes_to_use='auto'``)."""
@@ -1113,42 +1187,166 @@ class DraftSwaWorkerSidecar:
         import torch
 
         with torch.no_grad():
-            self.store_staging.precompile(max_pairs=self.staging_rows)
+            self._store_stagings[0].precompile(max_pairs=self.staging_rows)
         self._sync_wait(
             [
-                self.store_staging.tensor,
-                self.load_staging.tensor,
-                *self.store_staging.pools,
+                *(buf.tensor for buf in self._store_stagings),
+                *(buf.tensor for buf in self._load_stagings),
+                *self._store_stagings[0].pools,
             ]
         )
+        if (
+            self._custom_d2h is None
+            and self._custom_d2h_async is None
+            and self._custom_h2d is None
+            and self._store_stagings[0].device.type != "cpu"
+        ):
+            if self.row_bytes % 4096 == 0 and self.staging_rows > 1:
+                try:
+                    _default_draft_d2h(
+                        self._store_stagings[0].tensor,
+                        self._cpu_store_scratches[0],
+                        num_rows=1,
+                    )
+                    _default_draft_h2d(
+                        self._cpu_load_scratches[0],
+                        self._load_stagings[0].tensor,
+                        num_rows=1,
+                    )
+                    self._partial_slice_supported = True
+                except (RuntimeError, ValueError) as exc:
+                    logger.warning(
+                        "DraftSwaWorkerSidecar: partial-slice batch_transfer "
+                        "probe failed (%s); falling back to full %d-row transfers",
+                        exc,
+                        self.staging_rows,
+                    )
+                    self._partial_slice_supported = False
+            else:
+                self._partial_slice_supported = False
 
-    def _finish_pending_store(self) -> int | None:
-        if self._pending_store is None:
-            return None
-        batch_id, slot_ids, _ = self._pending_store
-        self._pending_store = None
+    def clear_urgent_pack_tensors(self) -> None:
+        """Drop unconsumed urgent staging tensor references from an earlier step."""
+        self._urgent_pack_tensors.clear()
+
+    def consume_urgent_pack_tensors(self) -> list[torch.Tensor]:
+        """Return and clear staging tensors packed urgently this step."""
+        if self._urgent_pack_tensors:
+            tensors = list(self._urgent_pack_tensors)
+            self._urgent_pack_tensors.clear()
+            return tensors
+        return [self._store_stagings[0].tensor]
+
+    def _is_event_retired(self, event: Any) -> bool:
+        if event is None:
+            return True
+        if self._event_retired is not None:
+            return bool(self._event_retired(event))
+        return self._default_event_retired(event)
+
+    def _new_fence_event(self) -> Any:
+        if self._record_event is not None:
+            return self._record_event()
+        return self._default_record_event()
+
+    def _reap_load_bufs(self) -> None:
+        while self._busy_load_bufs:
+            buf_idx, event = self._busy_load_bufs[0]
+            if not self._is_event_retired(event):
+                break
+            self._busy_load_bufs.popleft()
+            self._free_load_bufs.append(buf_idx)
+
+    def _sync_d2h(self, buf_idx: int, num_rows: int) -> None:
+        dev_t = self._store_stagings[buf_idx].tensor
+        host_t = self._cpu_store_scratches[buf_idx]
+        if self._custom_d2h is not None:
+            self._custom_d2h(dev_t, host_t)
+            return
+        rows_arg = num_rows if self._partial_slice_supported else None
+        _default_draft_d2h(dev_t, host_t, num_rows=rows_arg)
+
+    def _launch_d2h_async(self, buf_idx: int, num_rows: int) -> Any:
+        dev_t = self._store_stagings[buf_idx].tensor
+        host_t = self._cpu_store_scratches[buf_idx]
+        rows_arg = num_rows if self._partial_slice_supported else None
+        if self._custom_d2h_async is not None:
+            return self._custom_d2h_async(dev_t, host_t, rows_arg)
+        return _default_draft_d2h_async(dev_t, host_t, num_rows=rows_arg)
+
+    def _sync_h2d(self, buf_idx: int, num_rows: int) -> None:
+        host_t = self._cpu_load_scratches[buf_idx]
+        dev_t = self._load_stagings[buf_idx].tensor
+        if self._custom_h2d is not None:
+            self._custom_h2d(host_t, dev_t)
+            return
+        rows_arg = num_rows if self._partial_slice_supported else None
+        _default_draft_h2d(host_t, dev_t, num_rows=rows_arg)
+
+    def _use_async_d2h(self, buf: Any) -> bool:
+        if self._custom_d2h_async is not None:
+            return True
+        return self._custom_d2h is None and buf.device.type != "cpu"
+
+    def _complete_store_chunk(
+        self,
+        buf_idx: int,
+        batch_id: int,
+        slot_ids: list[int],
+        completed: list[int],
+    ) -> None:
         host_pool = self._require_host_pool()
-        self._d2h(self.store_staging.tensor, self._cpu_store_scratch)
-        flat = self._cpu_store_scratch.view(self.staging_rows, self.row_bytes)
+        flat = self._cpu_store_scratches[buf_idx].view(
+            self.staging_rows, self.row_bytes
+        )
         for row_idx, slot_idx in enumerate(slot_ids):
             host_pool[slot_idx].copy_(flat[row_idx])
-        return batch_id
+        self._free_store_bufs.append(buf_idx)
+        rem = self._batch_remaining_chunks[batch_id] - 1
+        if rem <= 0:
+            del self._batch_remaining_chunks[batch_id]
+            completed.append(batch_id)
+        else:
+            self._batch_remaining_chunks[batch_id] = rem
+
+    def _acquire_store_buf(self, completed: list[int]) -> int:
+        if self._free_store_bufs:
+            return self._free_store_bufs.popleft()
+        if self._pending_d2h:
+            buf_idx, batch_id, slot_ids, future = self._pending_d2h.popleft()
+            if future is not None:
+                future.wait()
+            self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+            return self._free_store_bufs.popleft()
+        buf_idx, batch_id, slot_ids, _ = self._pending_packs.popleft()
+        self._sync_wait([self._store_stagings[buf_idx].tensor])
+        self._sync_d2h(buf_idx, len(slot_ids))
+        self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+        return self._free_store_bufs.popleft()
 
     def poll_store_batches(self) -> list[int]:
-        """Copy retired packed draft stores to host RAM and return batch IDs."""
-        if self._pending_store is None:
-            return []
-        _, _, event = self._pending_store
-        if event is not None:
-            retired = (
-                self._event_retired(event)
-                if self._event_retired is not None
-                else self._default_event_retired(event)
-            )
-            if not retired:
-                return []
-        done_id = self._finish_pending_store()
-        return [done_id] if done_id is not None else []
+        """Reap retired loads, drain async D2H futures, and kick off D2H for
+        retired packed store chunks. Returns fully completed batch IDs."""
+        self._reap_load_bufs()
+        completed: list[int] = []
+        while self._pending_d2h:
+            buf_idx, batch_id, slot_ids, future = self._pending_d2h.popleft()
+            if future is not None:
+                future.wait()
+            self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+        while self._pending_packs:
+            buf_idx, batch_id, slot_ids, event = self._pending_packs[0]
+            if not self._is_event_retired(event):
+                break
+            self._pending_packs.popleft()
+            buf = self._store_stagings[buf_idx]
+            if self._use_async_d2h(buf):
+                future = self._launch_d2h_async(buf_idx, len(slot_ids))
+                self._pending_d2h.append((buf_idx, batch_id, slot_ids, future))
+            else:
+                self._sync_d2h(buf_idx, len(slot_ids))
+                self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+        return completed
 
     @staticmethod
     def _default_event_retired(event: Any) -> bool:
@@ -1168,51 +1366,44 @@ class DraftSwaWorkerSidecar:
         pairs: Sequence[tuple[int, int]],
         *,
         synchronous: bool = False,
+        urgent: bool = False,
     ) -> list[int]:
-        """Pack ``(block_id, slot_idx)`` pairs into ``store_staging`` and D2H.
+        """Pack ``(block_id, slot_idx)`` pairs into the store staging ring.
 
-        When ``pairs`` fits within ``staging_rows`` and ``synchronous=False``,
-        packs asynchronously behind a fence event so D2H runs once retired
-        without stalling the current forward. Larger batches or back-to-back
-        stores drain any earlier batch first so ``store_staging`` is never
-        overwritten while unread.
+        Packs asynchronously across ``staging_buffers`` independent buffers
+        behind fence events so D2H runs once retired without stalling the
+        current forward. Only drains the oldest in-flight buffer if the entire
+        ring is full.
         """
-        completed: list[int] = []
+        completed = self.poll_store_batches()
         if not pairs:
-            return [batch_id]
-        host_pool = self._require_host_pool()
-        if self._pending_store is not None:
-            self._sync_wait([self.store_staging.tensor])
-            prev_id = self._finish_pending_store()
-            if prev_id is not None:
-                completed.append(prev_id)
+            completed.append(batch_id)
+            return completed
+        self._require_host_pool()
 
         chunks = [
             list(pairs[start : start + self.staging_rows])
             for start in range(0, len(pairs), self.staging_rows)
         ]
-        for chunk_idx, chunk in enumerate(chunks):
+        self._batch_remaining_chunks[batch_id] = len(chunks)
+        for chunk in chunks:
+            buf_idx = self._acquire_store_buf(completed)
+            buf = self._store_stagings[buf_idx]
             blocks = [int(b) for b, _ in chunk]
             slots = [int(s) for _, s in chunk]
             rows = list(range(len(chunk)))
-            self.store_staging.pack(blocks, rows)
-            self._enqueue_writes([self.store_staging.tensor])
-            is_last = chunk_idx == len(chunks) - 1
-            if synchronous or not is_last or self.store_staging.device.type == "cpu":
-                self._sync_wait([self.store_staging.tensor])
-                self._d2h(self.store_staging.tensor, self._cpu_store_scratch)
-                flat = self._cpu_store_scratch.view(self.staging_rows, self.row_bytes)
-                for row_idx, slot_idx in enumerate(slots):
-                    host_pool[slot_idx].copy_(flat[row_idx])
-                if is_last:
-                    completed.append(batch_id)
+            buf.pack(blocks, rows)
+            self._enqueue_writes([buf.tensor])
+            if urgent and all(t is not buf.tensor for t in self._urgent_pack_tensors):
+                self._urgent_pack_tensors.append(buf.tensor)
+            if synchronous or buf.device.type == "cpu":
+                self._sync_wait([buf.tensor])
+                self._sync_d2h(buf_idx, len(slots))
+                self._complete_store_chunk(buf_idx, batch_id, slots, completed)
             else:
-                event = (
-                    self._record_event()
-                    if self._record_event is not None
-                    else self._default_record_event()
+                self._pending_packs.append(
+                    (buf_idx, batch_id, slots, self._new_fence_event())
                 )
-                self._pending_store = (batch_id, slots, event)
         return completed
 
     def load_and_unpack(self, pairs: Sequence[tuple[int, int]]) -> None:
@@ -1220,19 +1411,32 @@ class DraftSwaWorkerSidecar:
         if not pairs:
             return
         host_pool = self._require_host_pool()
-        flat = self._cpu_load_scratch.view(self.staging_rows, self.row_bytes)
+        self._reap_load_bufs()
         for start in range(0, len(pairs), self.staging_rows):
-            if self._load_staging_busy:
-                # Wait for the prior unpack writing load_staging.pools to
-                # finish reading load_staging.tensor before H2D overwrites rows.
-                self._sync_wait(self.load_staging.pools)
-                self._load_staging_busy = False
             chunk = pairs[start : start + self.staging_rows]
+            if not self._free_load_bufs:
+                self._reap_load_bufs()
+            if self._free_load_bufs:
+                buf_idx = self._free_load_bufs.popleft()
+            else:
+                buf_idx, _ = self._busy_load_bufs.popleft()
+                self._sync_wait(self._load_stagings[buf_idx].pools)
+                while self._busy_load_bufs:
+                    old_idx, _ = self._busy_load_bufs.popleft()
+                    self._free_load_bufs.append(old_idx)
+            buf = self._load_stagings[buf_idx]
+            flat = self._cpu_load_scratches[buf_idx].view(
+                self.staging_rows, self.row_bytes
+            )
             slots = [int(s) for s, _ in chunk]
             blocks = [int(b) for _, b in chunk]
+            num_rows = len(chunk)
             for row_idx, slot_idx in enumerate(slots):
                 flat[row_idx].copy_(host_pool[slot_idx])
-            self._h2d(self._cpu_load_scratch, self.load_staging.tensor)
-            self.load_staging.unpack(list(range(len(chunk))), blocks)
-            self._enqueue_writes(self.load_staging.pools)
-            self._load_staging_busy = True
+            self._sync_h2d(buf_idx, num_rows)
+            buf.unpack(list(range(num_rows)), blocks)
+            self._enqueue_writes(buf.pools)
+            if buf.device.type == "cpu":
+                self._free_load_bufs.append(buf_idx)
+            else:
+                self._busy_load_bufs.append((buf_idx, self._new_fence_event()))
