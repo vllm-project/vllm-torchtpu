@@ -46,6 +46,7 @@ from vllm_torchtpu.megakernel.core.spec import (
 )
 from vllm_torchtpu.megakernel.core.weights.loader import (
     MappingWeightSource,
+    load_module_layer,
     load_weights,
 )
 from vllm_torchtpu.megakernel.core.weights.logical import (
@@ -1458,3 +1459,27 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
         load_logical_weights(
             moe_tp_model, ex, hf_valid_tp, g=g_no_eplb_tp, e_cores=dummy_cores
         )
+
+
+def test_load_module_layer_only_reads_selected_fusion_group():
+    g = _mini_geom()
+    ex = ExecSpec(B=4, T=1, R=2)
+    mod = _MiniLinearModule()
+    decls = [d for d in mod.hf_params(g=g) if d.transform.fuse_into == "w13"]
+    gate = jnp.ones((2, 2, g.H, g.H), dtype=FP8)
+    source = MappingWeightSource({"w_gate": gate, "w_up": -gate})
+    packed, _ = load_module_layer(
+        source,
+        decls,
+        mod.weights(g, ex)[:1],
+        ex,
+        module_name=mod.name,
+        tk={"w13": 128},
+        lyr=1,
+        ord_idx=1,
+        tp_rank=1,
+    )
+    assert set(packed) == {"w13"}
+    assert packed["w13"].shape == (2, 128, 2 * g.H)
+    np.testing.assert_array_equal(packed["w13"][..., : g.H], 1)
+    np.testing.assert_array_equal(packed["w13"][..., g.H :], -1)

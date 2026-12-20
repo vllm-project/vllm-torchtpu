@@ -16,7 +16,7 @@
 from __future__ import annotations
 
 from .eplb import default_eplb_cores, encode_eplb_ecopy, resolve_mapping_ecopy
-from .loader import MappingWeightSource, load_weights
+from .loader import MappingWeightSource, load_module_layer, load_weights
 from .logical import (
     load_hf,
     load_logical_weights,
@@ -50,6 +50,7 @@ __all__ = [
     "encode_eplb_ecopy",
     "load_hf",
     "load_logical_weights",
+    "load_module_layer",
     "load_weights",
     "pack_logical_weights",
     "pack_spec_inputs",

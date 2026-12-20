@@ -23,7 +23,7 @@ from ..decls import HFParamDecl, VLLMAlias
 from ..exec_spec import ExecSpec
 from ..module import Module
 from ..ops import F32
-from ..spec import SwitchSlot
+from ..spec import SwitchSlot, WeightDecl
 from .eplb import resolve_mapping_ecopy
 from .logical import resolve_spec_and_norms, switch_branch_for_layer
 from .ops import ArrayOps, JaxArrayOps, WeightSource
@@ -106,6 +106,128 @@ class MappingWeightSource:
         return False
 
 
+def load_module_layer(
+    source: WeightSource,
+    decls: Sequence[HFParamDecl],
+    weights: Sequence[WeightDecl],
+    ex: ExecSpec,
+    *,
+    module_name: str,
+    tk: Mapping[str, int],
+    lyr: int,
+    ord_idx: int,
+    tp_rank: int,
+    merged_tiles: bool = False,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Pack one layer's weights and return them alongside resolved logical values.
+
+    A segment can supply a self-contained subset of a module's declarations,
+    including all alias targets, scales and fusion members. No model norms,
+    smalls layout or cross-layer stacking are required.
+    """
+    ops, R = source.ops, ex.R
+    decl_map = {d.name: d for d in decls}
+    fuse_groups: dict[str, list[HFParamDecl]] = {}
+    for d in decls:
+        if d.transform.fuse_into is not None:
+            fuse_groups.setdefault(d.transform.fuse_into, []).append(d)
+    for grp in fuse_groups.values():
+        grp.sort(key=lambda m: m.transform.fuse_order)
+    fuse_names = {k: tuple(m.name for m in grp) for k, grp in fuse_groups.items()}
+
+    resolved: dict[str, Any] = {}
+    for d in decls:
+        if d.name in resolved or (
+            d.transform.fuse_into and d.transform.fuse_into in resolved
+        ):
+            continue
+        chosen: VLLMAlias | None = None
+        for al in d.vllm_aliases:
+            if source.has_layer_alias(lyr, ord_idx, al.source):
+                chosen = al
+                break
+        if chosen is None:
+            f_in = d.transform.fuse_into
+            if source.has_layer_param(lyr, ord_idx, d.name) or (
+                f_in is not None and source.has_layer_param(lyr, ord_idx, f_in)
+            ):
+                chosen = VLLMAlias(source=d.name, targets=(d.name,))
+            else:
+                tried = [al.source for al in d.vllm_aliases] or [d.name]
+                raise ValueError(
+                    f"Layer {lyr} ({module_name}[{ord_idx}]): missing parameter "
+                    f"{d.name!r}; tried aliases {tried}"
+                )
+        t_decls = [decl_map[tn] for tn in chosen.targets]
+        s_decls = {sn: decl_map[sn] for sn in chosen.scale_targets}
+        resolved.update(
+            source.resolve_alias(
+                lyr,
+                ord_idx,
+                chosen,
+                t_decls,
+                s_decls,
+                R=R,
+                tp_rank=tp_rank,
+                fuse_groups=fuse_names,
+            )
+        )
+
+    for grp_name, members in fuse_groups.items():
+        if grp_name not in resolved:
+            ax = members[0].transform.fuse_axis
+            resolved[grp_name] = ops.own(
+                ops.concat([resolved[m.name] for m in members], axis=ax)
+            )
+
+    packed: dict[str, Any] = {}
+    for wd in weights:
+        if wd.fuse_from:
+            parts = [resolved[s] for s in wd.fuse_from]
+            # Concatenate per-channel scales in their final buffer shape.
+            if wd.stream_ring == "hbm" and wd.K == 1 and not merged_tiles:
+                parts = [ops.reshape(x, (*wd.lead_dims, 1, -1)) for x in parts]
+            raw = ops.concat(parts, axis=-1)
+        else:
+            raw = resolved[wd.name]
+        if wd.stream_ring == "hbm":
+            tail = (
+                (wd.K * wd.N,)
+                if merged_tiles and wd.K == 1 and wd.lead_dims
+                else (wd.K, wd.N)
+            )
+            shape = (*wd.lead_dims, *tail)
+            raw = ops.cast(raw, wd.dtype)
+            if tuple(raw.shape) != shape:
+                raw = ops.reshape(raw, shape)
+            packed[wd.name] = ops.own(raw)
+            continue
+        expected = (*wd.lead_dims, wd.K, wd.N)
+        if tuple(raw.shape) != expected:
+            raise ValueError(
+                f"Layer {lyr} weight {wd.name!r} has shape {tuple(raw.shape)}, "
+                f"expected {expected}"
+            )
+        raw = ops.cast(raw, wd.dtype)
+        if (
+            wd.layout == "per_layer"
+            and wd.stream_ring == "dynamic"
+            and not ex.stack_e
+            and source.supports_passthrough()
+        ):
+            packed[wd.name] = raw
+            continue
+        if not merged_tiles:
+            tile = tk[wd.name]
+            if tile <= 0 or wd.K % tile:
+                raise ValueError(
+                    f"tk_{wd.name}={tile} must be positive and divide K={wd.K}"
+                )
+            raw = ops.reshape(raw, (*wd.lead_dims, wd.K // tile, tile, wd.N))
+        packed[wd.name] = ops.own(raw) if wd.layout == "per_layer" else raw
+    return packed, resolved
+
+
 def load_weights(
     model_def: Any,
     ex: ExecSpec,
@@ -118,7 +240,6 @@ def load_weights(
 ) -> dict[str, Any]:
     """Generic per-rank weight loader over any `WeightSource` via `source.ops`."""
     ops = source.ops
-    use_merged_tiles = bool(merged_tiles)
     ms, geom, pre_n, post_n, final_n = resolve_spec_and_norms(model_def, ex, g=g)
     p = planner.plan(ms, ex)
     R, L = ex.R, int(geom.L)
@@ -150,65 +271,25 @@ def load_weights(
         experts_path = "mlp.experts"
         for mod, ord_idx in active_mods:
             decls = mod.hf_params(g=geom)
-            decl_map = {d.name: d for d in decls}
-            fuse_groups: dict[str, list[HFParamDecl]] = {}
             for d in decls:
-                if d.transform.fuse_into is not None:
-                    fuse_groups.setdefault(d.transform.fuse_into, []).append(d)
                 if d.transform.expert_axis is not None and d.vllm_aliases:
                     src_name = d.vllm_aliases[0].source
                     if "." in src_name:
                         experts_path = src_name.rsplit(".", 1)[0]
-            for grp in fuse_groups.values():
-                grp.sort(key=lambda m: m.transform.fuse_order)
-            fuse_names = {
-                k: tuple(m.name for m in grp) for k, grp in fuse_groups.items()
-            }
-
-            resolved: dict[str, Any] = {}
-            for d in decls:
-                if d.name in resolved or (
-                    d.transform.fuse_into and d.transform.fuse_into in resolved
-                ):
-                    continue
-                chosen: VLLMAlias | None = None
-                for al in d.vllm_aliases:
-                    if source.has_layer_alias(lyr, ord_idx, al.source):
-                        chosen = al
-                        break
-                if chosen is None:
-                    f_in = d.transform.fuse_into
-                    if source.has_layer_param(lyr, ord_idx, d.name) or (
-                        f_in is not None and source.has_layer_param(lyr, ord_idx, f_in)
-                    ):
-                        chosen = VLLMAlias(source=d.name, targets=(d.name,))
-                    else:
-                        tried = [al.source for al in d.vllm_aliases] or [d.name]
-                        raise ValueError(
-                            f"Layer {lyr} ({mod.name}[{ord_idx}]): missing parameter "
-                            f"{d.name!r}; tried aliases {tried}"
-                        )
-                t_decls = [decl_map[tn] for tn in chosen.targets]
-                s_decls = {sn: decl_map[sn] for sn in chosen.scale_targets}
-                resolved.update(
-                    source.resolve_alias(
-                        lyr,
-                        ord_idx,
-                        chosen,
-                        t_decls,
-                        s_decls,
-                        R=R,
-                        tp_rank=tp_rank,
-                        fuse_groups=fuse_names,
-                    )
-                )
-
-            for grp_name, members in fuse_groups.items():
-                if grp_name not in resolved:
-                    ax = members[0].transform.fuse_axis
-                    resolved[grp_name] = ops.own(
-                        ops.concat([resolved[m.name] for m in members], axis=ax)
-                    )
+            packed, resolved = load_module_layer(
+                source,
+                decls,
+                mod.weights(geom, ex),
+                ex,
+                module_name=mod.name,
+                tk=p.tk,
+                lyr=lyr,
+                ord_idx=ord_idx,
+                tp_rank=tp_rank,
+                merged_tiles=merged_tiles,
+            )
+            for name, value in packed.items():
+                per_layer_lists[name].append(value)
 
             for d in decls:
                 sf_name = d.transform.small_field
@@ -232,56 +313,6 @@ def load_weights(
                     raise ValueError(
                         f"Layer {lyr} module {mod.name!r} smalls() declared "
                         f"{sf.name!r}, but no HFParamDecl populated it"
-                    )
-
-            for wd in mod.weights(geom, ex):
-                raw = (
-                    ops.own(ops.concat([resolved[s] for s in wd.fuse_from], axis=-1))
-                    if wd.fuse_from
-                    else resolved[wd.name]
-                )
-                if wd.stream_ring in ("static", "dynamic"):
-                    exp_raw = (*wd.lead_dims, wd.K, wd.N)
-                    got_raw = tuple(int(dim) for dim in raw.shape)
-                    if got_raw != exp_raw:
-                        raise ValueError(
-                            f"Layer {lyr} weight {wd.name!r} has shape {got_raw}, "
-                            f"expected {exp_raw}"
-                        )
-                    raw = ops.cast(raw, wd.dtype)
-                    is_passthrough = (
-                        wd.layout == "per_layer"
-                        and wd.stream_ring == "dynamic"
-                        and not ex.stack_e
-                        and source.supports_passthrough()
-                    )
-                    if is_passthrough:
-                        per_layer_lists[wd.name].append(raw)
-                    elif use_merged_tiles:
-                        per_layer_lists[wd.name].append(
-                            ops.own(raw) if wd.layout == "per_layer" else raw
-                        )
-                    else:
-                        tiled = ops.reshape(
-                            raw,
-                            (*wd.lead_dims, p.nt[wd.name], p.tk[wd.name], wd.N),
-                        )
-                        per_layer_lists[wd.name].append(
-                            ops.own(tiled) if wd.layout == "per_layer" else tiled
-                        )
-                else:
-                    sh_el = (
-                        (*wd.lead_dims, wd.K * wd.N)
-                        if (use_merged_tiles and wd.K == 1 and len(wd.lead_dims) >= 1)
-                        else (*wd.lead_dims, wd.K, wd.N)
-                    )
-                    per_layer_lists[wd.name].append(
-                        ops.own(
-                            ops.reshape(
-                                ops.cast(raw, wd.dtype),
-                                sh_el,
-                            )
-                        )
                     )
 
         if "ecopy" in p.smalls_layout:
@@ -345,4 +376,4 @@ def load_weights(
     return weights
 
 
-__all__ = ["MappingWeightSource", "load_weights"]
+__all__ = ["MappingWeightSource", "load_module_layer", "load_weights"]
