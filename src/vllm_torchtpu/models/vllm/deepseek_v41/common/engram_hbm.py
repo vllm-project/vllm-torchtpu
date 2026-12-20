@@ -33,6 +33,7 @@ import torch
 from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels.deepseek_v41 import engram_exchanged_rows
 from vllm_torchtpu.logger import init_logger
 
 from .engram import _INVALID_SCALE
@@ -172,7 +173,9 @@ def make_lookup(
 ):
     """The SPMD lookup over ``mesh``: (hashes [W*T, C] i32, tables
     [W*rows, dim] u8, scales [W*rows, B] u8, ranks [W, 1] i32), all sharded on
-    axis 0, -> bf16 rows [W*T, part_cols * node_size, dim].
+    axis 0, -> bf16 rows [W*T, part_cols * node_size * dim]: each token's
+    heads side by side, the layout the K/V projection takes (a 3-D output tiles
+    its last two dims, so XLA would relayout it before the projection).
 
     The token count ``T`` comes from the hashes' shape, so one lookup serves
     every token bucket and can be traced into each bucket's compiled graph."""
@@ -223,6 +226,12 @@ def make_lookup(
             & (ids < vocab_end[me])
         )
         merged = num_tokens <= MERGED_EXCHANGE_MAX_TOKENS
+        rows_kernel = (
+            not merged
+            and envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL
+            and jax.default_backend() == "tpu"
+            and engram_exchanged_rows.supports(dim, block_size, num_tokens)
+        )
         if not merged:
             # Head-major [source rank, heads, T]: the gathered rows reshape to
             # the exchange's operand for free, with no 3-head tile padding.
@@ -238,31 +247,42 @@ def make_lookup(
         scale = jnp.take(scales, row, axis=0, mode="clip").reshape(*ids.shape, blocks)
         scale = jnp.where(valid[..., None], scale, jnp.uint8(_INVALID_SCALE))
 
+        def exchange_only(x):
+            return jax.lax.all_to_all(
+                x, _AXIS, 0, 0, tiled=True, axis_index_groups=groups
+            )
+
         def exchange(x):
             # [source rank, T, heads, ...] (or head-major [source rank, heads,
             # T, ...]) -> [T, source rank * heads, ...]: the head shard order
             # of the host exchange.
-            x = jax.lax.all_to_all(x, _AXIS, 0, 0, tiled=True, axis_index_groups=groups)
             order = (1, 0, 2, 3) if merged else (2, 0, 1, 3)
-            return jnp.transpose(x, order).reshape(num_tokens, cols, -1)
+            return jnp.transpose(exchange_only(x), order).reshape(num_tokens, cols, -1)
 
         if merged:
             # Latency-bound: one all-to-all of rows with their scales appended
             # instead of two.
             rows_with_scales = exchange(jnp.concatenate([raw, scale], axis=-1))
             raw, scale = rows_with_scales[..., :dim], rows_with_scales[..., dim:]
+        elif rows_kernel:
+            # Bandwidth-bound: the scales go alone (below). The kernel writes
+            # the head-major exchange's rows token-major in one pass.
+            token_rows = engram_exchanged_rows.exchanged_rows(
+                exchange_only(raw), exchange_only(scale), block=block_size
+            )
+            return token_rows
         else:
             # Bandwidth-bound: appending the dim // block_size scale bytes pads
             # every dim-byte row to the next 128-byte tile, so they go alone.
             raw, scale = exchange(raw), exchange(scale)
-        return dequant(raw, scale, block_size)
+        return dequant(raw, scale, block_size).reshape(num_tokens, cols * dim)
 
     def lookup(h: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:
         return jax.shard_map(
             local,
             mesh=mesh,
             in_specs=(P(_AXIS, None),) * 4,
-            out_specs=P(_AXIS, None, None),
+            out_specs=P(_AXIS, None),
             check_vma=False,
         )(h, w, s, rank)
 
@@ -302,11 +322,11 @@ def build_lookup_op(
         lookup,
         mesh=mesh,
         input_partition_specs=(P(_AXIS, None),) * 4,
-        output_partition_specs=P(_AXIS, None, None),
+        output_partition_specs=P(_AXIS, None),
     )
 
     def fake(h, w, s, rank):
-        return h.new_empty((h.shape[0], cols, dim), dtype=torch.bfloat16)
+        return h.new_empty((h.shape[0], cols * dim), dtype=torch.bfloat16)
 
     op.register_fake(fake)
     logger.info(

@@ -1574,12 +1574,13 @@ class Engram(upstream.Engram):
         padded = token_padding.local_padding_rows(hash_ids.shape[0])
         if padded is not None:
             hash_ids = hash_ids.masked_fill(padded[:, None], PADDING_HASH)
-        return self._hbm_op(
+        rows = self._hbm_op(
             hash_ids,
             self._hbm_raw_table,
             self._hbm_scale_table,
             self._hbm_rank_index,
         )
+        return rows.unflatten(-1, (-1, self._hbm_raw_table.shape[-1]))
 
     def shard_wkv_columns(self) -> None:
         """Keep this rank's column slice of the processed ``wkv`` weight, split

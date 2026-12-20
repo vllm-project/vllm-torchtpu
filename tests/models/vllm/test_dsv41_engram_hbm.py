@@ -25,11 +25,11 @@ WORLD, NODE, TOKENS, PART_COLS, HEAD_ROWS, DIM, BLOCK = 8, 4, 5, 3, 40, 8, 4
 COLS = PART_COLS * NODE
 
 
-def _reference(raw, scale):
+def _reference(raw, scale, block=BLOCK):
     values = raw.view(ml_dtypes.float8_e4m3fn).astype(np.float32)
     power = (scale.astype(np.int32) << 23).view(np.float32)
-    power = np.repeat(power, BLOCK, -1)
-    invalid = np.repeat(scale == 255, BLOCK, -1)
+    power = np.repeat(power, block, -1)
+    invalid = np.repeat(scale == 255, block, -1)
     return np.where(invalid, 0.0, values * power).astype(ml_dtypes.bfloat16)
 
 
@@ -54,7 +54,22 @@ def test_lookup_matches_host_exchange_layout():
     assert result.returncode == 0, result.stdout[-4000:] + result.stderr[-4000:]
 
 
-def _check_lookup():
+def test_prefill_lookup_rows_kernel_matches_xla_path(monkeypatch):
+    # The exchanged rows' dequant kernel at a prefill bucket, grouped
+    # exchange (node < world) included, against the XLA path's rows.
+    if jax.default_backend() != "tpu" or len(jax.devices()) < WORLD:
+        pytest.skip("the rows kernel runs on TPU, the lookup on 8 devices")
+    outs = []
+    for kernel in (True, False):
+        monkeypatch.setattr(
+            "vllm_torchtpu.envs.TPU_DEEPSEEK_V41_ENGRAM_HBM_ROWS_KERNEL", kernel
+        )
+        outs.append(_check_lookup(tokens=128, dim=256, block=32))
+    np.testing.assert_array_equal(outs[0].view(np.uint16), outs[1].view(np.uint16))
+
+
+def _check_lookup(tokens=TOKENS, dim=DIM, block=BLOCK):
+    """The lookup's rows of every rank, checked against the host layout."""
     assert len(jax.devices()) >= WORLD
     rng = np.random.default_rng(0)
     offsets = np.arange(COLS) * HEAD_ROWS  # global row id = head offset + id
@@ -69,42 +84,42 @@ def _check_lookup():
         for r in range(WORLD)
     )
     rows = PART_COLS * HEAD_ROWS
-    full_raw = rng.integers(0, 255, (COLS * HEAD_ROWS, DIM), dtype=np.uint8)
-    full_scale = rng.integers(100, 150, (COLS * HEAD_ROWS, DIM // BLOCK), np.uint8)
+    full_raw = rng.integers(0, 255, (COLS * HEAD_ROWS, dim), dtype=np.uint8)
+    full_scale = rng.integers(100, 150, (COLS * HEAD_ROWS, dim // block), np.uint8)
     table = np.concatenate([full_raw[m[1] : m[2]] for m in meta])
     scales = np.concatenate([full_scale[m[1] : m[2]] for m in meta])
     hashes = np.stack(
-        [offsets + rng.integers(0, HEAD_ROWS, (TOKENS, COLS)) for _ in range(WORLD)]
+        [offsets + rng.integers(0, HEAD_ROWS, (tokens, COLS)) for _ in range(WORLD)]
     ).astype(np.int32)
     hashes[3, 1, 5] = -1  # a dead n-gram reads as zeros
     hashes[5, 3:] = engram_hbm.PADDING_HASH  # so do padding tokens
 
-    expected = np.zeros((WORLD, TOKENS, COLS, DIM), ml_dtypes.bfloat16)
+    expected = np.zeros((WORLD, tokens, COLS, dim), ml_dtypes.bfloat16)
     for r in range(WORLD):
-        for t in range(TOKENS):
+        for t in range(tokens):
             for c in range(COLS):
                 g = hashes[r, t, c]
                 if g >= 0:
-                    expected[r, t, c] = _reference(full_raw[g], full_scale[g])
+                    expected[r, t, c] = _reference(full_raw[g], full_scale[g], block)
 
     mesh = Mesh(np.array(jax.devices()[:WORLD]), (engram_hbm._AXIS,))
     merged_max = engram_hbm.MERGED_EXCHANGE_MAX_TOKENS
-    assert merged_max >= TOKENS
     # Rows and scales in one exchange (decode buckets), then in two.
-    for threshold in (merged_max, 0):
+    for threshold in (merged_max, 0) if tokens <= merged_max else (merged_max,):
         engram_hbm.MERGED_EXCHANGE_MAX_TOKENS = threshold
         lookup = engram_hbm.make_lookup(
-            mesh, COLS, PART_COLS, rows, DIM, BLOCK, NODE, meta
+            mesh, COLS, PART_COLS, rows, dim, block, NODE, meta
         )
         out = lookup(
-            jnp.asarray(hashes.reshape(WORLD * TOKENS, COLS)),
+            jnp.asarray(hashes.reshape(WORLD * tokens, COLS)),
             jnp.asarray(table),
             jnp.asarray(scales),
             jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1),
         )
         engram_hbm.MERGED_EXCHANGE_MAX_TOKENS = merged_max
-        out = np.asarray(out).reshape(WORLD, TOKENS, COLS, DIM)
+        out = np.asarray(out).reshape(WORLD, tokens, COLS, dim)
         np.testing.assert_array_equal(out.view(np.uint16), expected.view(np.uint16))
+    return out
 
 
 def test_dequant_matches_reference():
@@ -194,12 +209,13 @@ def _hbm_engram():
 
     def op(hashes, table, scales, rank):
         seen.append((hashes, table, scales, rank))
-        # Row t carries t, so slicing and column trimming are visible.
+        # Row t carries t, so slicing and column trimming are visible; the
+        # op returns each token's heads flat, as the lookup does.
         num_tokens = hashes.shape[0]
         return (
             torch.arange(num_tokens, dtype=torch.bfloat16)
-            .reshape(-1, 1, 1)
-            .expand(num_tokens, COLS + 2, DIM)
+            .reshape(-1, 1)
+            .expand(num_tokens, (COLS + 2) * DIM)
             .clone()
         )
 
