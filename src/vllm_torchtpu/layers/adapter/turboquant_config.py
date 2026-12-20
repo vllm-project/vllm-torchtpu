@@ -62,24 +62,32 @@ def check_turboquant_config(vllm_config: VllmConfig) -> None:
         raise NotImplementedError("TurboQuant KV cache does not support PCP.")
     if parallel.decode_context_parallel_size > 1:
         raise NotImplementedError("TurboQuant KV cache does not support DCP.")
-    if cache_config.kv_cache_dtype_skip_layers:
-        raise NotImplementedError(
-            "TurboQuant on TPU does not support kv_cache_dtype_skip_layers."
-        )
+    # SCRATCH (comparison run): vLLM 0.34.0 always adds boundary skip layers for
+    # turboquant_* dtypes on non-hybrid models, which this check rejected.
+    # if cache_config.kv_cache_dtype_skip_layers:
+    #     raise NotImplementedError(
+    #         "TurboQuant on TPU does not support kv_cache_dtype_skip_layers."
+    #     )
 
     if model_config.use_mla:
         check_turboquant_sparse_mla_config(vllm_config)
         return
+
+    # SCRATCH: quantize every attention layer (no boundary protection), like
+    # fp4_per_token_head, instead of mixing full-precision pages into the pool.
+    cache_config.kv_cache_dtype_skip_layers = []
 
     if preset not in tq.GQA_TURBOQUANT_PRESETS:
         raise NotImplementedError(
             f"TurboQuant on GQA models supports {tq.GQA_TURBOQUANT_PRESETS}, "
             f"got {preset!r}."
         )
-    if getattr(model_config, "is_hybrid", False):
-        raise NotImplementedError(
-            "TurboQuant GQA Batched RPA does not support hybrid GDN+GQA models yet."
-        )
+    # SCRATCH: hybrid check disabled to try Qwen3.5 (needs
+    # TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 --no-enable-prefix-caching --block-size 256).
+    # if getattr(model_config, "is_hybrid", False):
+    #     raise NotImplementedError(
+    #         "TurboQuant GQA Batched RPA does not support hybrid GDN+GQA models yet."
+    #     )
     hf_text = getattr(model_config, "hf_text_config", None)
     head_dims = {model_config.get_head_size()}
     for attr in ("head_dim", "global_head_dim", "sliding_window_head_dim"):
