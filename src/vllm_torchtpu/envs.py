@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_IMPL: str = "v2"
     TPU_DEEPSEEK_V41_ENGRAM_CPU_OFFLOAD: bool = False
     TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY: str = ""
+    TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS: int = 2
     TPU_DEEPSEEK_V41_ENGRAM_HBM: str = "auto"
     TPU_DEEPSEEK_V41_DECODE_FUSION: str = "auto"
     TPU_DEEPSEEK_V41_INDEXER_ISSUE_DEPTH: int | None = 8
@@ -599,6 +600,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # instance.
     "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY": env_str(
         "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY", default=""
+    ),
+    # Threads (the calling one included) that copy one step's Engram rows out
+    # of the Host-DRAM tables into the upload buffer (common/host_gather.py).
+    # Host-only: the gathered bytes are the same for every value.
+    "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS": env_positive_int(
+        "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS", 2
     ),
     # With Engram CPU offload over a node-local DP group (head-sharded or
     # DP-shared host tables), serve Engram layers from an HBM copy of each

@@ -4,18 +4,20 @@
 
 import ctypes
 import os
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait
 from functools import cache
 
 import numpy as np
 import torch
 from numba import njit
 
+from vllm_torchtpu import envs
+
 
 @cache
-def _gather_pool() -> ThreadPoolExecutor:
-    # The caller copies one half; one persistent worker copies the other.
-    return ThreadPoolExecutor(max_workers=1, thread_name_prefix="engram-gather")
+def _gather_pool(workers: int) -> ThreadPoolExecutor:
+    # The caller copies one share of the tokens; persistent workers copy the rest.
+    return ThreadPoolExecutor(max_workers=workers, thread_name_prefix="engram-gather")
 
 
 os.register_at_fork(after_in_child=_gather_pool.cache_clear)
@@ -84,26 +86,34 @@ def gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )
             return
-        middle = tokens // 2
-        pool = _gather_pool()
-        future = pool.submit(
-            _gather_weight_scale,
-            weight_array,
-            scale_array,
-            index_array[:middle],
-            raw_array[: middle * heads],
-            scale_out_array[: middle * heads],
-        )
-        try:
+        # Rows are random reads of a table far larger than the CPU caches, so
+        # the copy is bound by memory latency and scales with copy threads.
+        workers = envs.TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS - 1
+        threads = min(workers + 1, tokens)
+        bounds = [tokens * i // threads for i in range(threads + 1)]
+
+        def gather(start: int, end: int) -> None:
             _gather_weight_scale(
                 weight_array,
                 scale_array,
-                index_array[middle:],
-                raw_array[middle * heads :],
-                scale_out_array[middle * heads :],
+                index_array[start:end],
+                raw_array[start * heads : end * heads],
+                scale_out_array[start * heads : end * heads],
             )
+
+        futures = []
+        if threads > 1:
+            pool = _gather_pool(workers)
+            futures = [
+                pool.submit(gather, start, end)
+                for start, end in zip(bounds[1:-1], bounds[2:], strict=True)
+            ]
+        try:
+            gather(bounds[0], bounds[1])
         finally:
             # Even on failure, no writer may outlive the borrowed tensor storage.
+            wait(futures)
+        for future in futures:
             future.result()
 
 

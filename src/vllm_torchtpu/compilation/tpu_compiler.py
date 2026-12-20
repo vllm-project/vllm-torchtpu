@@ -153,6 +153,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_STREAM_INTERVAL",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).
     "VLLM_TPU_WORKER_CPU_CORES",
+    # Host threads copying Engram rows out of the Host-DRAM tables.
+    "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS",
     # Startup and host-side knobs: ports, an IPC secret, two raiden startup
     # checks, offload retry and drain limits, a weight-load sync cadence, a
     # debug log switch, and the local-rank offsets, which move a worker to a
