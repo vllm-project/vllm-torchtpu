@@ -506,4 +506,3 @@ def test_vmem_fp4_expert_ring_omits_epool_and_checks_packing_alignment(
     p_bad = dataclasses.replace(p_ok, tk={**p_ok.tk, "e_fp4": 32})
     with pytest.raises(MegakernelConfigError, match="K % 64 == 0 and N % 128 == 0"):
         vmem.build_scratch(ms_ok, ex, p_bad)
-
