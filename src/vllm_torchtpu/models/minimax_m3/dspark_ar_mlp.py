@@ -88,19 +88,21 @@ def routing() -> dict:
             envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
         ),
         "parts": max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
+        "xchg_min": envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS,
     }
 
 
 def kernel_args(rows: int, hidden: int, i2: int, route: dict) -> dict | None:
-    """The kernel's mode and parts for [rows, hidden] draft rows, or None for
-    the XLA math (above MAX_ROWS, or `rh.mlp_slots` does not fit them).
-    ``route``: `routing`."""
+    """The kernel's mode, parts and third-level exchange for [rows, hidden]
+    draft rows (the draft all-reduce's own choices), or None for the XLA math
+    (above MAX_ROWS, or `rh.mlp_slots` does not fit them). ``route``: `routing`."""
     mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
     if rows > MAX_ROWS or mode not in ("f32", "bf16"):
         return None
-    if rh.mlp_slots(rows, hidden, i2, mode) is None:
+    xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
+    if rh.mlp_slots(rows, hidden, i2, mode, xchg) is None:
         return None
-    return {"mode": mode, "parts": route["parts"]}
+    return {"mode": mode, "parts": route["parts"], "xchg": xchg}
 
 
 def _xla_add_norm(reduce, x, residual, weight, rank, eps: float):
@@ -182,7 +184,10 @@ def linear_max_rows(hidden: int, n: int, route: dict) -> int:
     top = 0
     for rows in range(8, MAX_ROWS + 1, 8):
         mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
-        if mode not in ("f32", "bf16") or not rh.linear_fits(rows, hidden, n, mode):
+        xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
+        if mode not in ("f32", "bf16"):
+            break
+        if not rh.linear_fits(rows, hidden, n, mode, xchg):
             break
         top = rows
     return top
@@ -194,7 +199,8 @@ def linear_kernel_args(rows: int, hidden: int, n: int, route: dict) -> dict | No
     if rows % 8 or rows > linear_max_rows(hidden, n, route):
         return None
     mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
-    return {"mode": mode, "parts": route["parts"]}
+    xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
+    return {"mode": mode, "parts": route["parts"], "xchg": xchg}
 
 
 def _linear_body(armed, tab, hidden: int, n: int, eps: float, route: dict):

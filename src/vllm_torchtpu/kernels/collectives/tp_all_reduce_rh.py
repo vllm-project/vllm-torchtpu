@@ -383,12 +383,7 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
     ]
-    if xchg:
-        scratch += [
-            pltpu.VMEM((m, w), acc_t),  # s3_in2
-            pltpu.SemaphoreType.DMA((parts,)),
-            pltpu.SemaphoreType.DMA((parts,)),
-        ]
+    scratch += _xchg_scratch(m, w, acc_t, parts, xchg)
     if fused:
         in_specs = [vmem, vmem, vmem]
         out_specs = (vmem, vmem)
@@ -417,6 +412,18 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         name=(f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}{'_x' if xchg else ''}"
               f"-m_{m}-h_{h}-p_{parts}"),
     )
+
+
+def _xchg_scratch(m: int, w: int, acc_t, parts: int, xchg: bool) -> list:
+    """The extra scratch `_rh_stages`' ``xchg`` takes (s3_in2, its send and
+    receive semaphores), last in a kernel's scratch list."""
+    if not xchg:
+        return []
+    return [
+        pltpu.VMEM((m, w), acc_t),  # s3_in2
+        pltpu.SemaphoreType.DMA((parts,)),
+        pltpu.SemaphoreType.DMA((parts,)),
+    ]
 
 
 # Ranks the RH kernels run over (4 chips x 2 cores).
@@ -516,26 +523,28 @@ MLP_DN_SLOTS = 5
 
 
 def mlp_vmem_bytes(m: int, h: int, i2: int, slots_gu: int, slots_dn: int,
-                   mode: str = "bf16") -> int:
+                   mode: str = "bf16", xchg: bool = False) -> int:
     """`all_reduce_add_norm_mlp`'s VMEM: operands, stage buffers, the gate_up
     accumulator, the activation and the weight tiles in flight (deviceless
     tpu7x compiles at 16..320 rows fit 4 MiB above it)."""
     w, i = h // _N, i2 // 2
     total = 6 * m * h * 2  # x, res, all-reduce, r, y, normed
     total += 8 * h * 4  # norm weight (8 sublanes)
-    total += 5 * m * w * 2 + 9 * m * w * (4 if mode == "f32" else 2)  # stage buffers
+    acc = 4 if mode == "f32" else 2
+    total += 5 * m * w * 2 + (10 if xchg else 9) * m * w * acc  # stage buffers
     total += m * i2 * 4 + m * i * 2  # f32 accumulator, activation
     total += slots_gu * MLP_KT * i2 * 2 + slots_dn * i * MLP_NT * 2
     return total
 
 
-def mlp_slots(m: int, h: int, i2: int, mode: str = "bf16") -> tuple[int, int] | None:
+def mlp_slots(m: int, h: int, i2: int, mode: str = "bf16",
+              xchg: bool = False) -> tuple[int, int] | None:
     """(gate_up tiles, down tiles) in flight for [m, h] rows within
     MLP_VMEM_BYTES (4 MiB headroom); None when one gate_up and two down tiles
     do not fit or the shape does not tile."""
     if not supported(m, h) or m % 8 or h % MLP_KT or h % MLP_NT or i2 % 256:
         return None
-    room = MLP_VMEM_BYTES - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode)
+    room = MLP_VMEM_BYTES - (4 << 20) - mlp_vmem_bytes(m, h, i2, 0, 0, mode, xchg)
     gu_tile, dn_tile = MLP_KT * i2 * 2, (i2 // 2) * MLP_NT * 2
     # gate_up first (consumption order), keeping MLP_DN_SLOTS down tiles in
     # flight where two gate_up tiles fit beside them (with two down tiles the
@@ -562,7 +571,9 @@ def _start_plan(tiles: int) -> list[int]:
 
 @functools.cache
 def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_gu: int,
-              slots_dn: int, act: tuple[float, float, float], estimate: bool = False):
+              slots_dn: int, act: tuple[float, float, float], estimate: bool = False,
+              xchg: bool = False):
+    """``xchg``: the all-reduce's third level exchanges both partials (`_rh_stages`)."""
     w, i = h // _N, i2 // 2
     acc_t = F32 if mode == "f32" else BF16
     parts = parts_for(w, parts)
@@ -573,6 +584,11 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
     def kernel(rank_ref, tab_ref, x_ref, res_ref, w_ref, wgu_hbm, wdn_hbm, y_out,
                r_out, ar_ref, normed, acc, act_ref, gu_ring, dn_ring, gu_sem, dn_sem,
                s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep, s3_in, red, *sems):
+        x3 = None
+        if xchg:
+            *sems, s3_in2, x_send, x_recv = sems
+            x3 = (s3_in2, x_send, x_recv)
+
         def gu_copy(k):
             s = k % slots_gu
             return pltpu.make_async_copy(wgu_hbm.at[pl.ds(k * MLP_KT, MLP_KT), :],
@@ -599,7 +615,7 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
         # ar_ref is read by sends still in flight during the epilogue.
         sends = _rh_stages(rank_ref, tab_ref, x_ref, ar_ref, s1_in, s2_src, s2_keep,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
-                           acc_t=acc_t, after_sends=after_sends)
+                           acc_t=acc_t, after_sends=after_sends, xchg=x3)
         _add_norm(res_ref, ar_ref, w_ref, r_out, normed, m=m, rb=rb, eps=eps)
         # gate_up, K tile by K tile; a slot refills after its last read.
         for k in range(n_gu):
@@ -663,7 +679,7 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
         pltpu.SemaphoreType.DMA((parts,)),
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
-    ]
+    ] + _xchg_scratch(m, w, acc_t, parts, xchg)
     # Stated duration: the all-reduce's, plus the weight bytes left to stream
     # after it at ~2.5 TB/s (XLA times a custom call by its flops).
     left = (n_gu - slots_gu) * MLP_KT * i2 * 2 + (n_dn - slots_dn) * i * MLP_NT * 2
@@ -682,11 +698,11 @@ def _call_mlp(m: int, h: int, i2: int, mode: str, parts: int, eps: float, slots_
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
             vmem_limit_bytes=(
-                mlp_vmem_bytes(m, h, i2, slots_gu, slots_dn, mode) + (4 << 20)),
+                mlp_vmem_bytes(m, h, i2, slots_gu, slots_dn, mode, xchg) + (4 << 20)),
         ),
         cost_estimate=cost if estimate else None,
-        name=f"tp_all_reduce_rh_{mode}_mlp-m_{m}-h_{h}-i_{i2}-p_{parts}-g_{slots_gu}"
-             f"-d_{slots_dn}",
+        name=f"tp_all_reduce_rh_{mode}_mlp{'_x' if xchg else ''}-m_{m}-h_{h}-i_{i2}"
+             f"-p_{parts}-g_{slots_gu}-d_{slots_dn}",
     )
 
 
@@ -697,27 +713,30 @@ LIN_KT = 1024
 LIN_VMEM_BYTES = 48 << 20
 
 
-def linear_vmem_bytes(m: int, h: int, n: int, mode: str = "bf16") -> int:
+def linear_vmem_bytes(m: int, h: int, n: int, mode: str = "bf16",
+                      xchg: bool = False) -> int:
     """`all_reduce_add_norm_linear`'s VMEM: operands, stage buffers, the
     weight and the output."""
     w = h // _N
     total = 5 * m * h * 2  # x, res, all-reduce, r, normed
     total += 8 * h * 4  # norm weight (8 sublanes)
-    total += 5 * m * w * 2 + 9 * m * w * (4 if mode == "f32" else 2)  # stage buffers
+    acc = 4 if mode == "f32" else 2
+    total += 5 * m * w * 2 + (10 if xchg else 9) * m * w * acc  # stage buffers
     total += h * n * 2 + m * n * 2  # weight, output
     return total
 
 
-def linear_fits(m: int, h: int, n: int, mode: str = "bf16") -> bool:
+def linear_fits(m: int, h: int, n: int, mode: str = "bf16", xchg: bool = False) -> bool:
     """Whether the kernel takes [m, h] rows and an [h, n] weight: the shapes
     tile and its VMEM fits LIN_VMEM_BYTES with 4 MiB headroom."""
     return (supported(m, h) and h % LIN_KT == 0 and n % _LANES == 0
-            and linear_vmem_bytes(m, h, n, mode) + (4 << 20) <= LIN_VMEM_BYTES)
+            and linear_vmem_bytes(m, h, n, mode, xchg) + (4 << 20) <= LIN_VMEM_BYTES)
 
 
 @functools.cache
 def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
-                 estimate: bool = False):
+                 estimate: bool = False, xchg: bool = False):
+    """``xchg``: the all-reduce's third level exchanges both partials (`_rh_stages`)."""
     w = h // _N
     acc_t = F32 if mode == "f32" else BF16
     parts = parts_for(w, parts)
@@ -727,6 +746,10 @@ def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
     def kernel(rank_ref, tab_ref, x_ref, res_ref, w_ref, wl_hbm, o_out, r_out, ar_ref,
                normed, wl, wl_sem, s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep,
                s3_in, red, *sems):
+        x3 = None
+        if xchg:
+            *sems, s3_in2, x_send, x_recv = sems
+            x3 = (s3_in2, x_send, x_recv)
         chunks = [
             pltpu.make_async_copy(wl_hbm.at[pl.ds(k * LIN_KT, LIN_KT), :],
                                   wl.at[pl.ds(k * LIN_KT, LIN_KT), :], wl_sem.at[k])
@@ -743,7 +766,7 @@ def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
 
         sends = _rh_stages(rank_ref, tab_ref, x_ref, ar_ref, s1_in, s2_src, s2_keep,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
-                           acc_t=acc_t, after_sends=after_sends)
+                           acc_t=acc_t, after_sends=after_sends, xchg=x3)
         _add_norm(res_ref, ar_ref, w_ref, r_out, normed, m=m, rb=rb, eps=eps)
         for c in chunks:
             c.wait()
@@ -776,7 +799,7 @@ def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
         pltpu.SemaphoreType.DMA((parts,)),
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
-    ]
+    ] + _xchg_scratch(m, w, acc_t, parts, xchg)
     # Stated duration: the all-reduce's (the weight streams during it).
     us = flat.EST_FIXED_US + flat.EST_US_PER_MIB * m * h * 2 / (1 << 20)
     cost = pl.CostEstimate(flops=int(us * flat.PEAK_FLOPS_PER_US), transcendentals=0,
@@ -793,10 +816,11 @@ def _call_linear(m: int, h: int, n: int, mode: str, parts: int, eps: float,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=linear_vmem_bytes(m, h, n, mode) + (4 << 20),
+            vmem_limit_bytes=linear_vmem_bytes(m, h, n, mode, xchg) + (4 << 20),
         ),
         cost_estimate=cost if estimate else None,
-        name=f"tp_all_reduce_rh_{mode}_linear-m_{m}-h_{h}-n_{n}-p_{parts}",
+        name=f"tp_all_reduce_rh_{mode}_linear{'_x' if xchg else ''}-m_{m}-h_{h}-n_{n}"
+             f"-p_{parts}",
     )
 
 
@@ -1395,8 +1419,8 @@ def all_reduce_add_stats(x: jax.Array, res: jax.Array, rank: jax.Array, tab: np.
 def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
                             w_gu: jax.Array, w_dn: jax.Array, rank: jax.Array,
                             tab: np.ndarray, eps: float, act: tuple[float, float, float],
-                            mode: str = "bf16", parts: int = 1, estimate: bool = False
-                            ) -> tuple[jax.Array, jax.Array]:
+                            mode: str = "bf16", parts: int = 1, estimate: bool = False,
+                            xchg: bool = False) -> tuple[jax.Array, jax.Array]:
     """(y, r) in one Pallas call: r = bf16(res + all_reduce(x)) (mode f32 or bf16),
     normed = RMSNorm(r) * w as in `all_reduce_add_norm`, and y = the dense
     SwiGLU-OAI MLP of normed with this rank's weights, a TP partial: w_gu
@@ -1404,16 +1428,17 @@ def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
     beta): g = min(gu[:, :I], limit), u = clip(gu[:, I:], -limit, limit), y =
     (g * sigmoid(alpha g) * (u + beta)) @ w_dn, gu and the activation rounded
     to bf16. The weights stay in HBM and stream in tiles, the first while the
-    all-reduce runs. Needs mlp_slots(rows, hidden, 2 I)."""
+    all-reduce runs. ``xchg`` as in `all_reduce` (same bits). Needs
+    mlp_slots(rows, hidden, 2 I, mode, xchg)."""
     rows, hidden = x.shape
     i2 = w_gu.shape[1]
-    slots = mlp_slots(rows, hidden, i2, mode)
+    slots = mlp_slots(rows, hidden, i2, mode, xchg)
     if (mode not in ("f32", "bf16") or slots is None or w_gu.shape[0] != hidden
             or w_dn.shape != (i2 // 2, hidden)):
         raise ValueError(f"tp_all_reduce_rh add_norm_mlp: unsupported shapes {x.shape}, "
                          f"{w_gu.shape}, {w_dn.shape}")
     return _call_mlp(rows, hidden, i2, mode, parts, float(eps), *slots,
-                     tuple(float(a) for a in act), estimate)(
+                     tuple(float(a) for a in act), estimate, xchg)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32), w_gu, w_dn)
 
@@ -1421,20 +1446,21 @@ def all_reduce_add_norm_mlp(x: jax.Array, res: jax.Array, w: jax.Array,
 def all_reduce_add_norm_linear(x: jax.Array, res: jax.Array, w: jax.Array,
                                w_lin: jax.Array, rank: jax.Array, tab: np.ndarray,
                                eps: float, mode: str = "bf16", parts: int = 1,
-                               estimate: bool = False
+                               estimate: bool = False, xchg: bool = False
                                ) -> tuple[jax.Array, jax.Array]:
     """(out, r) in one Pallas call: r = bf16(res + all_reduce(x)) (mode f32 or
     bf16), normed = RMSNorm(r) * w as in `all_reduce_add_norm`, and out =
     bf16(normed @ w_lin) (f32 over the full K) for this rank's [h, n] weight,
-    which stays in HBM and streams into VMEM while the all-reduce runs. Needs
-    linear_fits(rows, hidden, n, mode)."""
+    which stays in HBM and streams into VMEM while the all-reduce runs.
+    ``xchg`` as in `all_reduce` (same bits). Needs linear_fits(rows, hidden,
+    n, mode, xchg)."""
     rows, hidden = x.shape
     n = w_lin.shape[1]
     if (mode not in ("f32", "bf16") or w_lin.shape[0] != hidden
-            or not linear_fits(rows, hidden, n, mode)):
+            or not linear_fits(rows, hidden, n, mode, xchg)):
         raise ValueError(f"tp_all_reduce_rh add_norm_linear: unsupported shapes "
                          f"{x.shape}, {w_lin.shape}")
-    return _call_linear(rows, hidden, n, mode, parts, float(eps), estimate)(
+    return _call_linear(rows, hidden, n, mode, parts, float(eps), estimate, xchg)(
         rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x, res.astype(BF16),
         w.reshape(1, hidden).astype(F32),
         # The kernel DMAs its weight tiles itself; unpinned, XLA copied the
