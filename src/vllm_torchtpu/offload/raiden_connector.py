@@ -592,6 +592,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _loss_trace = False
     _staged_rescue = False
     _fresh_block_ids: set[int] | None = None
+    _step_fresh_block_ids: set[int] | None = None
     # Per-block write-back: rescan the window (`_watch_free_queue`).
     _wb_window_stale = True
     # Per-block write-back: blocks host loads took this step (`_wb_defer_load`).
@@ -623,6 +624,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         assert isinstance(self.manager, RaidenOffloadingManager)
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
+        self._step_fresh_block_ids: set[int] = set()
         extra_config = getattr(spec, "extra_config", None) or {}
         self._write_back = WriteBackPolicy.from_extra_config(extra_config)
         self._store_chunk_min, self._store_chunk_max = parse_store_chunk_index_range(
@@ -899,7 +901,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super()._update_req_states(scheduler_output)
         fresh = self._fresh_block_ids
         if fresh is None:
+            if self._step_fresh_block_ids:
+                self._step_fresh_block_ids.clear()
             return
+        self._step_fresh_block_ids = set(fresh)
         if not self._flush_real_reuse:
             fresh.clear()
             return
@@ -1455,8 +1460,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             # get_transfer_results (after forward), so never read blocks
             # reallocated this step (matching upstream's jobs_to_flush check).
             skip_bids.update(self._current_batch_allocated_block_ids)
-            if self._fresh_block_ids:
-                skip_bids.update(self._fresh_block_ids)
+            if self._step_fresh_block_ids:
+                skip_bids.update(self._step_fresh_block_ids)
         key_to_block = {
             key: bid
             for key, bid in zip(req_keys, block_ids)
@@ -1608,6 +1613,17 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     def build_connector_meta(
         self, scheduler_output: SchedulerOutput
     ) -> KVConnectorMetadata:
+        try:
+            return self._build_connector_meta_impl(scheduler_output)
+        finally:
+            if self._step_fresh_block_ids:
+                self._step_fresh_block_ids.clear()
+            if self._draft_prefix_guard is not None:
+                self._draft_prefix_guard.reallocated_missing.clear()
+
+    def _build_connector_meta_impl(
+        self, scheduler_output: SchedulerOutput
+    ) -> KVConnectorMetadata:
         if self._exclusive_restore_active:
             self._release_scheduled_exclusive(scheduler_output)
         # This step's fresh blocks, before the base's _update_req_states
@@ -1660,6 +1676,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             flush_ids = meta.jobs_to_flush or set()
             missing_blocks = (
                 self._draft_prefix_guard.missing_block_ids
+                | self._draft_prefix_guard.reallocated_missing
                 if self._draft_prefix_guard is not None
                 else frozenset()
             )

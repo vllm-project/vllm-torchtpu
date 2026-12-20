@@ -523,6 +523,12 @@ class DraftSwaPrefixGuard:
         self.sliding_window = int(sliding_window)
         self.logical_block_tokens = int(logical_block_tokens)
         self.missing_block_ids: set[int] = set()
+        # Physical block IDs that lacked draft KV prior to being freshly
+        # reallocated in the current scheduler step; retained until
+        # build_connector_meta finishes so urgent victim draft stores never
+        # pack uninitialized draft KV after allocate_slots discards them from
+        # missing_block_ids.
+        self.reallocated_missing: set[int] = set()
         self.truncations: int = 0
         self.truncated_blocks: int = 0
 
@@ -700,10 +706,16 @@ def attach_draft_swa_prefix_guard(
             if req_blocks is not None and req_blocks.blocks:
                 fresh_start = max(prev_count, adopted_count)
                 for block in req_blocks.blocks[0][fresh_start:]:
-                    guard.missing_block_ids.discard(int(block.block_id))
+                    bid = int(block.block_id)
+                    if bid in guard.missing_block_ids:
+                        guard.missing_block_ids.discard(bid)
+                        guard.reallocated_missing.add(bid)
             elif result.blocks:
                 for block in result.blocks[0]:
-                    guard.missing_block_ids.discard(int(block.block_id))
+                    bid = int(block.block_id)
+                    if bid in guard.missing_block_ids:
+                        guard.missing_block_ids.discard(bid)
+                        guard.reallocated_missing.add(bid)
         return result
 
     kv_cache_manager.allocate_slots = guarded_allocate_slots

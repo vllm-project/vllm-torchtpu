@@ -55,6 +55,7 @@ from vllm.v1.request import RequestStatus
 from tests.offload.test_draft_kv_swa_cap import (
     _FakeKVCacheManager,
     _make_cpu_jax_programs,
+    _minimax_unified_kv_cache_config,
 )
 from tests.offload.test_raiden_exclusive import (
     _DemotableFakeStore,
@@ -78,9 +79,11 @@ from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
     UrgentPackSyncConnector,
     _validate_draft_kv_swa_cap_agreement,
 )
+from vllm_torchtpu.offload import raiden_store as rs
 from vllm_torchtpu.offload.draft_swa import (
     DraftSwaSidecarDirectory,
     DraftSwaWorkerSidecar,
+    attach_draft_swa_prefix_guard,
     parse_draft_kv_swa_cap,
 )
 from vllm_torchtpu.offload.raiden_connector import (
@@ -98,7 +101,7 @@ from vllm_torchtpu.offload.raiden_staging import (
 from vllm_torchtpu.offload.raiden_store import (
     RaidenLoadStoreSpec,
     RaidenOffloadingManager,
-    derive_offload_namespace,
+    TPURaidenStoreOffloadingSpec,
 )
 
 
@@ -255,6 +258,7 @@ def _make_full_scheduler(
     sched._wb_drop_covered = False
     sched._staged_rescue = False
     sched._fresh_block_ids = None
+    sched._step_fresh_block_ids = set()
     sched._exclusive_restore_active = False
     if write_back is not None and write_back.exclusive_restore != "off":
         active = mgr.enable_exclusive_restore(write_back.exclusive_restore)
@@ -923,6 +927,134 @@ def test_excl_swa_victim_unlisted_fresh_and_sidecar_restore_after_0dma_target_re
         assert sched._draft_sidecar_dir.has_ready(_mkey(i))
 
 
+@pytest.mark.parametrize("staged", [False, True])
+@pytest.mark.parametrize("resident", [True, False])
+def test_excl_swa_victim_reallocated_missing_blocked_and_remark_kept(
+    monkeypatch, resident, staged
+):
+    """Under victim mode + draft_kv_swa_cap:
+    1. If a block B lacking draft KV (marked in guard.missing_block_ids) is
+       reallocated via guarded_allocate_slots, B is removed from
+       missing_block_ids and retained in reallocated_missing for this step, so
+       victim draft_urgent_stores NEVER packs B's stale/garbage draft KV
+       (both for locally resident 0-DMA rescue and cold target store paths).
+    2. After build_connector_meta clears reallocated_missing, a fresh compute
+       owner's B is clean and its valid draft KV IS urgently stored when later
+       evicted.
+    3. If a Stage-3 load re-marks a reallocated block in the SAME step before
+       build_connector_meta, the re-mark survives clearing reallocated_missing."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _AutoSaveDemotableStore(cap=64)
+    sched, _, _, kv_mgr = _make_full_scheduler(
+        store,
+        allow_remote_reads=False,
+        dedup_remote_stores=False,
+        exclusive="demote",
+        draft_swa_cap=True,
+        sidecar_capacity=16,
+        root_blocks=2,
+        staging_blocks=16 if staged else 0,
+    )
+    guard = sched._draft_prefix_guard
+    sidecar = sched._draft_sidecar_dir
+    assert guard is not None and sidecar is not None
+
+    req1 = _make_request("r1", 16, finished=True)
+    blocks1 = list(range(1, 17))
+    _register_req(sched, req1, blocks1)
+    # Target-only pages [0, first_swa=12) -> physical blocks 1..12 lack draft KV.
+    guard.mark_draft_missing(blocks1[:12])
+    if resident:
+        for i in range(16):
+            seed_host_entries(store, _mkey(i), device_block_size_factor=1)
+    sched.build_connector_meta(_sched_output(finished={"r1"}))
+    assert "r1" in sched._wb_blocks
+    assert {1, 2}.issubset(guard.missing_block_ids)
+
+    # Step A: fresh compute request r2 reallocates root block 1 via real
+    # guarded_allocate_slots (NO Stage-3 re-mark).
+    r2 = SimpleNamespace(request_id="r2", num_tokens=1024, kv_transfer_params=None)
+    kv_mgr.next_reuse_block_ids = [1]
+    kv_mgr.allocate_slots(r2, 1024)
+    assert 1 not in guard.missing_block_ids
+    assert 1 in guard.reallocated_missing
+
+    sched._fresh_block_ids = {1}
+    meta_a = sched.build_connector_meta(_sched_output())
+    assert isinstance(meta_a, RaidenOffloadingConnectorMetadata)
+    packed_urgent_a = {
+        b for pairs in meta_a.draft_urgent_stores.values() for b, _ in pairs
+    }
+    packed_normal_a = {b for pairs in meta_a.draft_stores.values() for b, _ in pairs}
+    assert 1 not in packed_urgent_a
+    assert 1 not in packed_normal_a
+    assert sidecar.store_skipped_missing_draft >= 1
+    assert guard.reallocated_missing == set()
+    assert 1 not in guard.missing_block_ids
+
+    # Step B: Stage-3 request r3 reallocates root block 2 and re-marks block 2
+    # as draft-missing in the SAME step before build_connector_meta.
+    r3 = SimpleNamespace(request_id="r3", num_tokens=1024, kv_transfer_params=None)
+    kv_mgr.next_reuse_block_ids = [2]
+    kv_mgr.allocate_slots(r3, 1024)
+    assert 2 not in guard.missing_block_ids
+    assert 2 in guard.reallocated_missing
+    guard.mark_draft_missing([2])
+    assert 2 in guard.missing_block_ids
+
+    sched._fresh_block_ids = {2}
+    meta_b = sched.build_connector_meta(_sched_output())
+    packed_urgent_b = {
+        b for pairs in meta_b.draft_urgent_stores.values() for b, _ in pairs
+    }
+    packed_normal_b = {b for pairs in meta_b.draft_stores.values() for b, _ in pairs}
+    assert 2 not in packed_urgent_b
+    assert 2 not in packed_normal_b
+    assert guard.reallocated_missing == set()
+    # Stage-3 re-mark for r3 MUST survive clearing reallocated_missing!
+    assert 2 in guard.missing_block_ids
+
+    # Step C: r2 finishes with freshly computed valid draft KV in block 1;
+    # later eviction MUST urgently pack block 1 into draft_urgent_stores!
+    r2_done = _make_request("r2_done", 1, finished=True)
+    r2_done.block_hashes = [_block_hash(99)]
+    _register_req(sched, r2_done, [1])
+    sched.build_connector_meta(_sched_output(finished={"r2_done"}))
+    sched._fresh_block_ids = {1}
+    meta_c = sched.build_connector_meta(_sched_output())
+    packed_urgent_c = {
+        b for pairs in meta_c.draft_urgent_stores.values() for b, _ in pairs
+    }
+    assert 1 in packed_urgent_c
+
+    # Also cover guarded_allocate_slots' result.blocks fallback branch when
+    # kv_cache_manager.get_blocks returns None.
+    class _FallbackKVMgr:
+        def get_blocks(self, _rid):
+            return None
+
+        def allocate_slots(self, *_a, **_kw):
+            return SimpleNamespace(blocks=([SimpleNamespace(block_id=77)],))
+
+        def get_computed_blocks(self, _r):
+            return SimpleNamespace(blocks=([],)), 0, 0
+
+        def get_computed_blocks_for_connector(self, _r):
+            return SimpleNamespace(blocks=([],)), 0, 0, False
+
+        def truncate_computed_blocks(self, blocks, _n):
+            return blocks
+
+    fallback_kv = _FallbackKVMgr()
+    fallback_guard = attach_draft_swa_prefix_guard(
+        fallback_kv, sliding_window=4096, logical_block_tokens=1024
+    )
+    fallback_guard.mark_draft_missing([77])
+    fallback_kv.allocate_slots(r2, 1024)
+    assert 77 not in fallback_guard.missing_block_ids
+    assert 77 in fallback_guard.reallocated_missing
+
+
 def test_excl_swa_multi_connector_sync_urgent_packs_and_agreement(monkeypatch):
     """TPUMultiConnector.start_load_kv must sync BOTH target staging and draft
     sidecar store_staging before sibling direct-to-HBM RDMA loads (including
@@ -1096,35 +1228,124 @@ def test_excl_swa_multi_connector_sync_urgent_packs_and_agreement(monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-def test_e3_swa_matching_prefill_decode_namespace_and_target_only_staging_row():
-    """Prefill and Decode both enabling draft_kv_swa_cap must derive the exact
-    same target-only offload namespace (matching skip_draft_kv=True and
-    differing from full target+draft), and register target-only staging rows."""
-    vllm_cfg = SimpleNamespace(
-        model_config=SimpleNamespace(
-            model="MiniMax-M3", revision="main", quantization="fp8"
-        ),
-        cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+def test_e3_swa_matching_prefill_decode_namespace_and_target_only_staging_row(
+    monkeypatch,
+):
+    """Real TPURaidenStoreOffloadingSpec instances on Prefill and Decode with
+    draft_kv_swa_cap=True, skip_draft_kv=False must derive the exact same
+    target-only offload namespace (matching skip_draft_kv=True and differing
+    from draft_kv_swa_cap=False, skip_draft_kv=False), and StagingBuffer over
+    target-only pools uses target-only rows."""
+    monkeypatch.setenv("TPU_RAIDEN_DRAFT_KV_SWA_CAP", "0")
+    kv_cache_config = _minimax_unified_kv_cache_config(
+        num_blocks=64, block_size=128, sliding_window=4096
     )
-    common = dict(
-        kernel_block_size=128,
-        per_block_shape={(128, 1, 576), (128, 1, 64)},
-        kv_dtype={torch.bfloat16, torch.float8_e4m3fn},
-        device_block_size=1024,
-        world_size=8,
-        num_kv_cache_groups=1,
-        num_kv_cache_tensors=180,
-        cp_geometry=(1, 8, 128),
-        offloaded_group_ids=(0,),
-        staged_rows=True,
+
+    def _build_real_spec(extra_config: dict) -> TPURaidenStoreOffloadingSpec:
+        offload_cfg = SimpleNamespace(
+            extra_config=dict(extra_config),
+            enable_kv_cache_events=False,
+            groups=[SimpleNamespace(group_id=0, tokens_per_block=1024)],
+            cache=SimpleNamespace(tokens_per_hash=1024, blocks_per_chunk=1),
+            parallel=SimpleNamespace(
+                tp_size=8,
+                pp_size=1,
+                pcp_size=1,
+                dcp_size=8,
+                world_size=8,
+            ),
+            worker_kv_bytes_per_block=45_000_000 // 8,
+            engine_id="engine",
+        )
+        draft_hf_cfg = SimpleNamespace(
+            num_hidden_layers=5,
+            layer_types=["sliding_attention"] * 5,
+            sliding_window=4096,
+        )
+        vllm_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="MiniMax-M3",
+                revision="main",
+                quantization="fp8",
+                is_hybrid=False,
+            ),
+            cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+            speculative_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=draft_hf_cfg)
+            ),
+            parallel_config=SimpleNamespace(
+                data_parallel_rank=0,
+                data_parallel_rank_local=0,
+                data_parallel_index=0,
+                cp_kv_cache_interleave_size=128,
+            ),
+            kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
+        )
+        with (
+            patch.object(
+                rs,
+                "resolve_kernel_geometry",
+                return_value=(
+                    128,
+                    {(128, 1, 576), (128, 1, 64)},
+                    {torch.bfloat16, torch.float8_e4m3fn},
+                    128,
+                ),
+            ),
+            patch.object(rs, "resolve_block_major_contract", return_value=None),
+            patch.object(rs, "all_ranks_kv_bytes_per_block", return_value=45_000_000),
+            patch.object(
+                rs, "all_ranks_draft_kv_bytes_per_block", return_value=5_000_000
+            ),
+            patch.object(rs, "check_host_pool_fits_cgroup", return_value=None),
+        ):
+            return TPURaidenStoreOffloadingSpec(offload_cfg, vllm_cfg, kv_cache_config)
+
+    spec_prefill = _build_real_spec(
+        {
+            "cpu_bytes_to_use": 1 << 30,
+            "staging_blocks": 32,
+            "draft_kv_swa_cap": True,
+            "skip_draft_kv": False,
+            "draft_kv_swa_sidecar_blocks": 16,
+            "allow_remote_reads": True,
+            "dedup_remote_stores": True,
+        }
     )
-    ns_prefill = derive_offload_namespace(vllm_cfg, skip_draft_kv=True, **common)
-    ns_decode = derive_offload_namespace(vllm_cfg, skip_draft_kv=True, **common)
-    ns_full_with_draft = derive_offload_namespace(
-        vllm_cfg, skip_draft_kv=False, **common
+    spec_decode = _build_real_spec(
+        {
+            "cpu_bytes_to_use": 2 << 30,
+            "staging_blocks": 32,
+            "draft_kv_swa_cap": True,
+            "skip_draft_kv": False,
+            "draft_kv_swa_sidecar_blocks": 32,
+            "allow_remote_reads": False,
+            "dedup_remote_stores": False,
+        }
     )
-    assert ns_prefill == ns_decode
-    assert ns_prefill != ns_full_with_draft
+    spec_skip_draft = _build_real_spec(
+        {
+            "cpu_bytes_to_use": 1 << 30,
+            "staging_blocks": 32,
+            "draft_kv_swa_cap": False,
+            "skip_draft_kv": True,
+        }
+    )
+    spec_full_with_draft = _build_real_spec(
+        {
+            "cpu_bytes_to_use": 1 << 30,
+            "staging_blocks": 32,
+            "draft_kv_swa_cap": False,
+            "skip_draft_kv": False,
+        }
+    )
+    assert spec_prefill.draft_kv_swa_cap is True
+    assert spec_prefill.skip_draft_kv is False
+    assert spec_decode.draft_kv_swa_cap is True
+    assert spec_decode.skip_draft_kv is False
+    assert spec_prefill.key_namespace == spec_decode.key_namespace
+    assert spec_prefill.key_namespace == spec_skip_draft.key_namespace
+    assert spec_prefill.key_namespace != spec_full_with_draft.key_namespace
 
     # StagingBuffer built over target-only pools has exact target-only row size
     # used identically for both local load() and remote read_remote().
@@ -1231,13 +1452,14 @@ def test_e3_swa_mixed_remote_branch_cap_prefix_guard_and_abandon_cleanup(monkeyp
     sched._draft_sidecar_dir._free_slots.append(slot13)
 
     abandon_kwargs: list[dict] = []
+    pending_before_abandon: list[set[bytes]] = []
     orig_abandon = mgr.abandon_load
 
     def spy_abandon(keys, **kwargs):
         abandon_kwargs.append(dict(kwargs))
-        # Clear legacy fallback before delegating so only per-job remote_slices
-        # can prevent false store.release() on remote sub-hashes!
-        mgr._pending_remote_slices.clear()
+        # Capture _pending_remote_slices without mutating it so orig_abandon
+        # must actually pop the abandoned remote sub-hashes itself.
+        pending_before_abandon.append(set(mgr._pending_remote_slices))
         return orig_abandon(keys, **kwargs)
 
     monkeypatch.setattr(mgr, "abandon_load", spy_abandon)
@@ -1257,15 +1479,28 @@ def test_e3_swa_mixed_remote_branch_cap_prefix_guard_and_abandon_cleanup(monkeyp
     assert set(abandon_kwargs[0].get("remote_slices") or ()) == {
         _mkey(i) for i in range(6, 14)
     }
+    expected_remote_subs = {sub_hashes(_mkey(i), 1)[0] for i in range(6, 14)}
+    assert expected_remote_subs.issubset(pending_before_abandon[0])
 
     # Local pins [0..6) released; remote [6..14) NEVER passed to store.release()!
     released = {h for c in store.calls_named("release") for h in c.args[0]}
     assert released == {sub_hashes(_mkey(i), 1)[0] for i in range(6)}
-    # Remote reservations cleared -> zero livelock for another request in SAME step!
+    # Remote reservations & _pending_remote_slices cleared by orig_abandon ->
+    # zero livelock for another request in SAME step!
     assert mgr._step_prepared_remote == set()
     for i in range(6, 14):
         assert sub_hashes(_mkey(i), 1)[0] not in mgr._pending_remote_slices
         assert mgr.lookup(_mkey(i), _ctx("p_next")) == LookupResult.HIT
+
+    # Also verify per-job remote_slices prevents false store.release() even when
+    # _pending_remote_slices is already empty (e.g., staged part abandoned in a
+    # later step after on_schedule_end cleared _pending_remote_slices).
+    store.calls.clear()
+    orig_abandon(
+        [_mkey(6)],
+        remote_slices={_mkey(6): {sub_hashes(_mkey(6), 1)[0]: object()}},
+    )
+    assert store.calls_named("release") == []
 
 
 def test_e3_swa_prefill_dedup_remote_stores_still_populates_local_draft_sidecar(
@@ -1326,6 +1561,160 @@ def test_e3_swa_prefill_dedup_remote_stores_still_populates_local_draft_sidecar(
     assert matched == 16 * 1024
     assert is_async is True
     assert sched._draft_sidecar_dir.branch_caps == 0
+
+
+def test_e3_swa_dedup_candidate_skips_reallocated_listed_and_unlisted_fresh_blocks(
+    monkeypatch,
+):
+    """When all target chunks of a non-urgent finished request are E3-deduped
+    (no target store job for jobs_to_flush to name), _collect_draft_store_candidate
+    must still skip blocks reallocated in the same step:
+    (a) listed allocations in _current_batch_allocated_block_ids; and
+    (b) unlisted fresh pops captured in _step_fresh_block_ids even when
+        _flush_real_reuse is False (after _update_req_states clears
+        _fresh_block_ids)."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+
+    def _r_dedup_packed_blocks(
+        sched: TPURaidenOffloadingScheduler,
+        meta: RaidenOffloadingConnectorMetadata,
+        other_key: OffloadKey | None = None,
+    ) -> set[int]:
+        assert sched._draft_sidecar_dir is not None
+        dedup_batches = {
+            batch_id
+            for batch_id, entries in sched._draft_sidecar_dir._inflight_stores.items()
+            if other_key is None or any(k != other_key for k, _ in entries)
+        }
+        return {
+            blk
+            for batch_id, pairs in meta.draft_stores.items()
+            if batch_id in dedup_batches
+            for blk, _ in pairs
+        }
+
+    # (a) Listed reallocation via _current_batch_allocated_block_ids.
+    store_a = FakeKVCacheStore()
+    sched_a, _, _, _ = _make_full_scheduler(
+        store_a,
+        allow_remote_reads=True,
+        dedup_remote_stores=True,
+        exclusive="off",
+        draft_swa_cap=True,
+        sidecar_capacity=16,
+        root_blocks=1,
+        write_back=None,
+    )
+    assert sched_a._fresh_block_ids is None
+    for i in range(16):
+        seed_global_entries(store_a, _mkey(i), device_block_size_factor=1)
+    req_dedup_a = _make_request("r_dedup", 16, finished=True)
+    _register_req(sched_a, req_dedup_a, list(range(1, 17)))
+    other_hash = b"other_0000"
+    r_new = _make_request("r_new", 1)
+    r_new.block_hashes = [other_hash]
+    _register_req(sched_a, r_new, [])
+
+    meta_a = sched_a.build_connector_meta(
+        _sched_output(
+            new_reqs=["r_new"],
+            finished={"r_dedup"},
+            new_blocks={"r_new": [16]},
+        )
+    )
+    assert store_a.calls_named("save") == []
+    packed_a = _r_dedup_packed_blocks(
+        sched_a, meta_a, other_key=make_offload_key(other_hash, 0)
+    )
+    assert packed_a == {1, 13, 14, 15}
+    assert 16 not in packed_a
+
+    # (b) Unlisted fresh pop via _step_fresh_block_ids with _flush_real_reuse=False.
+    store_b = FakeKVCacheStore()
+    sched_b, _, _, _ = _make_full_scheduler(
+        store_b,
+        allow_remote_reads=True,
+        dedup_remote_stores=True,
+        exclusive="off",
+        draft_swa_cap=True,
+        sidecar_capacity=16,
+        root_blocks=1,
+        write_back=None,
+    )
+    assert sched_b._flush_real_reuse is False
+    for i in range(16):
+        seed_global_entries(store_b, _mkey(i), device_block_size_factor=1)
+    req_dedup_b = _make_request("r_dedup_unlisted", 16, finished=True)
+    _register_req(sched_b, req_dedup_b, list(range(1, 17)))
+    # Unlisted fresh pop (e.g. WAITING_FOR_REMOTE_KVS target absent from
+    # scheduler_output): _current_batch_allocated_block_ids stays empty and
+    # _update_req_states clears _fresh_block_ids before _build_store_jobs runs.
+    sched_b._fresh_block_ids = {16}
+    meta_b = sched_b.build_connector_meta(_sched_output(finished={"r_dedup_unlisted"}))
+    assert store_b.calls_named("save") == []
+    packed_b = _r_dedup_packed_blocks(sched_b, meta_b)
+    assert packed_b == {1, 13, 14, 15}
+    assert 16 not in packed_b
+    # build_connector_meta's finally must clear _step_fresh_block_ids.
+    assert sched_b._step_fresh_block_ids == set()
+    assert sched_b._fresh_block_ids == set()
+
+
+def test_e3_swa_flushed_non_urgent_req_skips_candidate_draft_stores(monkeypatch):
+    """When a non-urgent finished request's target store job is in
+    meta.jobs_to_flush (one of its blocks was reallocated this step),
+    flushed_non_urgent_reqs must also suppress its remaining candidate tail
+    blocks so no stale draft_stores are scheduled for that request."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    sched, _, _, _ = _make_full_scheduler(
+        store,
+        allow_remote_reads=True,
+        dedup_remote_stores=True,
+        exclusive="off",
+        draft_swa_cap=True,
+        sidecar_capacity=16,
+        root_blocks=1,
+        write_back=None,
+    )
+    assert sched._draft_sidecar_dir is not None
+
+    # All 16 target chunks are cold -> upstream creates a target store job for
+    # r_flushed covering blocks 1..16. Reallocating block 1 to r_other makes
+    # upstream add r_flushed's target store job to meta.jobs_to_flush, while
+    # _collect_draft_store_candidate still captured un-reallocated tail 13..16.
+    req_flushed = _make_request("r_flushed", 16, finished=True)
+    _register_req(sched, req_flushed, list(range(1, 17)))
+    other_hash = b"other_0001"
+    r_other = _make_request("r_other", 1)
+    r_other.block_hashes = [other_hash]
+    _register_req(sched, r_other, [])
+
+    meta = sched.build_connector_meta(
+        _sched_output(
+            new_reqs=["r_other"],
+            finished={"r_flushed"},
+            new_blocks={"r_other": [1]},
+        )
+    )
+    other_key = make_offload_key(other_hash, 0)
+    flushed_draft_keys = {
+        k
+        for entries in sched._draft_sidecar_dir._inflight_stores.values()
+        for k, _ in entries
+        if k != other_key
+    }
+    assert flushed_draft_keys == set()
+    flushed_draft_blocks = {
+        blk
+        for batch_id, pairs in meta.draft_stores.items()
+        if any(
+            k != other_key
+            for k, _ in sched._draft_sidecar_dir._inflight_stores.get(batch_id, ())
+        )
+        for blk, _ in pairs
+    }
+    assert flushed_draft_blocks == set()
 
 
 # ---------------------------------------------------------------------------
