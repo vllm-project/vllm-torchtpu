@@ -365,3 +365,13 @@ def model_hooks(runner: Any) -> ModelHooks:
     `__init__` (tests)."""
     hooks = getattr(runner, "__dict__", {}).get("model_hooks")
     return hooks if isinstance(hooks, ModelHooks) else NO_HOOKS
+
+
+def hooks_own_verify(hooks: ModelHooks) -> bool:
+    """Whether `hooks` override `verify_logits` or `sample_verify_chunk`, so
+    the model may compute or sample its spec-verify chunks itself."""
+    cls = type(hooks)
+    return (
+        cls.verify_logits is not ModelHooks.verify_logits
+        or cls.sample_verify_chunk is not ModelHooks.sample_verify_chunk
+    )
