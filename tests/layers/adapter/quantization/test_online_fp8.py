@@ -135,12 +135,41 @@ def test_disabled(value):
             "targets": ["proj"],
             "w8a16_max_rows_overrides": {"proj": None},
         },
+        {
+            "enabled": True,
+            "targets": ["proj"],
+            "weight_scheme": "per_block",
+            "weight_block_size": [128, 128],
+            "w8a16_max_rows": 64,
+        },
+        {
+            "enabled": True,
+            "targets": ["proj"],
+            "weight_scheme": "per_block",
+            "weight_block_size": [128, 128],
+            "w8a16_max_rows_overrides": {"proj": 64},
+        },
         {"enabled": True, "targets": ["proj"], "typo": True},
     ],
 )
 def test_invalid_config(value):
     with pytest.raises(ValueError):
         OnlineFp8Policy.from_dict(value)
+
+
+def test_per_block_accepts_zero_w8a16_max_rows():
+    # per_block always runs W8A8, so an explicit 0 is consistent and allowed.
+    policy = OnlineFp8Policy.from_dict(
+        {
+            "enabled": True,
+            "targets": ["proj"],
+            "weight_scheme": "per_block",
+            "weight_block_size": [128, 128],
+            "w8a16_max_rows": 0,
+            "w8a16_max_rows_overrides": {"proj": 0},
+        }
+    )
+    assert policy is not None and policy.w8a16_max_rows == 0
 
 
 def test_w8a16_max_rows_policy_and_per_target_overrides(monkeypatch):
@@ -263,6 +292,21 @@ def test_w8a16_max_rows_override_conflicts_and_fused_aliases():
     )
     with pytest.raises(ValueError, match="Conflicting or partial fused-layer"):
         alias_conflict.resolve_w8a16_max_rows("model.qkvz", aliases)
+
+    # A pattern that matches only the fused prefix applies to every alias.
+    prefix_only = OnlineFp8Policy(
+        ["model.qkvz"], [], w8a16_max_rows_overrides={"model.qkvz": 64}
+    )
+    assert prefix_only.resolve_w8a16_max_rows("model.qkvz", aliases) == 64
+
+    # Fused-prefix and alias patterns with different values conflict.
+    prefix_alias_conflict = OnlineFp8Policy(
+        ["model.qkvz"],
+        [],
+        w8a16_max_rows_overrides={"model.qkvz": 64, "model.qkv": 32},
+    )
+    with pytest.raises(ValueError, match="Conflicting w8a16_max_rows_overrides"):
+        prefix_alias_conflict.resolve_w8a16_max_rows("model.qkvz", aliases)
 
 
 def test_w8a16_max_rows_override_audit_and_mapper():
