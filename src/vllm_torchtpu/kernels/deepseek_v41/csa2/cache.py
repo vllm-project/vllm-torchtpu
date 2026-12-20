@@ -553,10 +553,17 @@ def publish_csa2_kv(
     info = pltpu.get_tpu_info().sparse_core
     assert info is not None
     lanes, cores = info.num_lanes, info.num_cores * info.num_subcores
-    padding = -records.size % (lanes * cores)
-    ids = jnp.pad(records, (0, padding), constant_values=-1)
-    values = jnp.pad(encoded_words, ((0, padding), (0, 0)))
-    value_scales = jnp.pad(encoded_scales.reshape(-1), (0, padding))
+    count = records.size
+    # A decode bucket's records fill at most one lane group per subcore: those
+    # subcores read their group in place, rather than every subcore reading a
+    # group of the inputs padded to all of them (XLA pads on the TensorCore).
+    direct = count <= lanes * cores and count % lanes == 0
+    ids, values, value_scales = records, encoded_words, encoded_scales.reshape(-1)
+    if not direct:
+        padding = -count % (lanes * cores)
+        ids = jnp.pad(ids, (0, padding), constant_values=-1)
+        values = jnp.pad(values, ((0, padding), (0, 0)))
+        value_scales = jnp.pad(value_scales, (0, padding))
     mesh = plsc.VectorSubcoreMesh(
         num_cores=info.num_cores,
         num_subcores=info.num_subcores,
@@ -566,7 +573,7 @@ def publish_csa2_kv(
     word_refs = tuple(jax.new_ref(b) for b in banks)
     scale_refs = tuple(jax.new_ref(b) for b in scale_banks)
 
-    def kernel(ids_ref, values_ref, scales_ref, out_words, out_scales, sem):
+    def kernel(ids_ref, values_ref, scales_ref, out_words, out_scales, sem, *buffers):
         core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
 
         def store(selected, word, scale):
@@ -591,20 +598,48 @@ def publish_csa2_kv(
             for copy in copies:
                 copy.wait()
 
-        pltpu.emit_pipeline(
-            store,
-            grid=(ids.size // (lanes * cores),),
-            in_specs=(
-                pl.BlockSpec((lanes,), lambda b: (b * cores + core,)),
-                pl.BlockSpec((lanes, 128), lambda b: (b * cores + core, 0)),
-                pl.BlockSpec((lanes,), lambda b: (b * cores + core,)),
-            ),
-        )(ids_ref, values_ref, scales_ref)
+        if not direct:
+            pltpu.emit_pipeline(
+                store,
+                grid=(ids.size // (lanes * cores),),
+                in_specs=(
+                    pl.BlockSpec((lanes,), lambda b: (b * cores + core,)),
+                    pl.BlockSpec((lanes, 128), lambda b: (b * cores + core, 0)),
+                    pl.BlockSpec((lanes,), lambda b: (b * cores + core,)),
+                ),
+            )(ids_ref, values_ref, scales_ref)
+            return
+        *staged, load_sem = buffers
 
+        @pl.when(core * lanes < count)
+        def group():
+            rows = pl.ds(core * lanes, lanes)
+            loads = [
+                pltpu.make_async_copy(src.at[rows], dst, load_sem.at[i])
+                for i, (src, dst) in enumerate(
+                    zip((ids_ref, values_ref, scales_ref), staged, strict=True)
+                )
+            ]
+            for load in loads:
+                load.start()
+            for load in loads:
+                load.wait()
+            store(*staged)
+
+    staging = (
+        (
+            pltpu.VMEM((lanes,), jnp.int32),
+            pltpu.VMEM((lanes, 128), jnp.int32),
+            pltpu.VMEM((lanes,), jnp.float32),
+            pltpu.SemaphoreType.DMA((3,)),
+        )
+        if direct
+        else ()
+    )
     pl.kernel(
         kernel,
         mesh=mesh,
-        scratch_types=(pltpu.SemaphoreType.DMA((len(banks), 2)),),
+        scratch_types=(pltpu.SemaphoreType.DMA((len(banks), 2)), *staging),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=False,
             needs_layout_passes=True,
