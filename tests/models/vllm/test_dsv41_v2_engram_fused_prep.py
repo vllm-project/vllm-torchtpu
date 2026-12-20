@@ -195,3 +195,28 @@ def test_fused_prep_matches_separate_calls(
         assert torch.equal(fused._cache.cpu(), separate._cache.cpu())
         assert torch.equal(fused._cache.cpu(), direct._cache.cpu())
         data["positions"] = positions + per_request
+
+
+# 1024 and 256 tokens take the row-pair gather; 200 is no whole 128-token tile
+# and takes the compiled plain lookup.
+@pytest.mark.parametrize("tokens,padding", [(1024, 4), (256, 200), (200, 8)])
+def test_embedding_rows_match_the_eager_lookup(device, monkeypatch, tokens, padding):
+    """A prompt step's out-of-graph token embedding: the row-pair DMA program
+    returns the eager lookup's rows bit for bit, padding tokens included."""
+    if device.type != "tpu":
+        pytest.skip("the row-pair gather runs on TPU")
+    from vllm_torchtpu.models.vllm import vllm_model_wrapper_context
+
+    mesh = jax.sharding.Mesh(np.array(jax.devices()[:1]), ("tp",))
+    monkeypatch.setattr(
+        vllm_model_wrapper_context,
+        "get_vllm_model_wrapper_context",
+        lambda: SimpleNamespace(mesh=mesh),
+    )
+    table = torch.randn((VOCAB, 5120), dtype=torch.bfloat16).to(device)
+    rng = np.random.default_rng(tokens)
+    ids = np.concatenate([rng.integers(0, VOCAB, tokens - padding), np.zeros(padding)])
+    ids = torch.tensor(ids, dtype=torch.int32).to(device)
+    rows = v2_engram.embedding_rows(table, ids)
+    expected = torch.nn.functional.embedding(ids.long(), table)
+    assert torch.equal(rows.cpu(), expected.cpu())

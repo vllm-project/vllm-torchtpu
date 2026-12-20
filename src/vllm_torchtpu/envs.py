@@ -585,7 +585,8 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_DEEPSEEK_V41_DMA_ROPE_GATHER": env_bool(
         "TPU_DEEPSEEK_V41_DMA_ROPE_GATHER", default=True
     ),
-    # Gather the Engram prep program's token embedding rows by DMA, a BF16 row
+    # Gather the step's out-of-graph token embedding rows (in the Engram prep
+    # program, or alone on a step that does not take it) by DMA, a BF16 row
     # pair per token (kernels/row_pair_gather.py), instead of an XLA gather,
     # for token counts that are a multiple of its 128-token tile. Same rows.
     "TPU_DEEPSEEK_V41_EMBED_ROW_DMA": env_bool(

@@ -804,6 +804,30 @@ def _fused_prep_program(embed: bool) -> DirectCompiled:
     return program
 
 
+_EMBEDDING_ROWS_PROGRAM: DirectCompiled | None = None
+
+
+def embedding_rows(embedding: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
+    """The rows of ``embedding`` at ``input_ids``, from one compiled program:
+    the out-of-graph token embedding of a step that does not take the fused
+    Engram prep, by row-pair DMA where it applies, as the prep program does."""
+    global _EMBEDDING_ROWS_PROGRAM
+    if _EMBEDDING_ROWS_PROGRAM is None:
+        rows_op = _row_pair_gather_op()
+
+        def rows(embedding, input_ids):
+            if (
+                rows_op is not None
+                and embedding.dtype == torch.bfloat16
+                and row_pair_gather.supports(*embedding.shape, input_ids.shape[0])
+            ):
+                return rows_op(embedding, input_ids)
+            return torch.nn.functional.embedding(input_ids.long(), embedding)
+
+        _EMBEDDING_ROWS_PROGRAM = DirectCompiled(rows, backend="tpu")
+    return _EMBEDDING_ROWS_PROGRAM(embedding, input_ids)
+
+
 def _load_local_rows(param: torch.Tensor, loaded_weight: torch.Tensor) -> None:
     """Upstream's head-shard loader for a tensor holding only this rank's rows."""
     if param.dtype == torch.uint8 or loaded_weight.dtype == torch.float8_e8m0fnu:

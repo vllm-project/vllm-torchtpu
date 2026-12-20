@@ -76,7 +76,13 @@ from .ced import (
     start_decoder_replay_coordination,
 )
 from .dspark_sampling import initialize_logits_head
-from .engram import Engram, NgramHashState, engram_cache_slots, initialize_engram_gate
+from .engram import (
+    Engram,
+    NgramHashState,
+    embedding_rows,
+    engram_cache_slots,
+    initialize_engram_gate,
+)
 from .host_engram import (
     HOST_ENGRAM_KEY,
     HostEngramInputs,
@@ -1374,7 +1380,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             inputs_embeds, self._prep_inputs_embeds = self._prep_inputs_embeds, None
             if inputs_embeds is None:
                 # The step did not take the fused prep (a prompt step).
-                inputs_embeds = self.embed_input_ids(input_ids)
+                inputs_embeds = embedding_rows(self.embed_tokens.weight, input_ids)
             synchronize_tensors((inputs_embeds,), wait=False)
         try:
             if not self._ced_enabled and not getattr(self, "_prefix_replay", False):
