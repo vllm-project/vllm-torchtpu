@@ -65,12 +65,12 @@ AXIS_SIZES = {"core": 2, "x": 2, "y": 2, "z": 4}
 # z,x,y | core 20.4-22.6, core | x | y | z 36.5-37.1, XLA's ring 42.5.
 DEFAULT_STAGES = (("z",), ("x", "y"), ("core",))
 # Interleaved pipelines: row lanes of an all-reduce, column lanes of a gather.
-# Per call in a Qwen3.8-2.4T decode twin on 2x2x4 (microbenchmark j-a4f6d3dd),
-# one lane vs these defaults: AR bf16[64,8192] 29.5 vs 25.6 us, AG of 2 rows
-# of 8192 per rank 16.3 vs 15.3 us, of 4 rows 25.0 vs 21.2 us. Chained AR
-# [128, 8192] (operand in HBM, probe j-74c82b3d): lanes of 64 / 32 / 16 rows
-# 43.1-43.5 / 40.3-41.8 / 39.8-40.0 us; AG of 4 rows, 4 / 8 / 16 lanes
-# 23.2-24.3 / 24.0-24.1 / 25.8-26.3 us.
+# Per call in a Qwen3.8-2.4T decode step on a 2x2x4 slice, one lane vs these
+# defaults: AR bf16[64,8192] 29.5 vs 25.6 us, AG of 2 rows of 8192 per rank
+# 16.3 vs 15.3 us, of 4 rows 25.0 vs 21.2 us. Chained AR [128, 8192] calls
+# with the operand in HBM: lanes of 64 / 32 / 16 rows 43.1-43.5 / 40.3-41.8 /
+# 39.8-40.0 us; chained 4-row gathers, 4 / 8 / 16 lanes 23.2-24.3 /
+# 24.0-24.1 / 25.8-26.3 us.
 ALL_REDUCE_LANE_ROWS = 16
 ALL_GATHER_LANES = 4
 ALL_GATHER_COLLECTIVE_ID = 7
@@ -431,7 +431,8 @@ def all_reduce(
     width = x.shape[1] // NUM_DEVICES
     _, _, slots = _scatter_slots(stages, width)
     r = x.shape[0]
-    lanes = r // lane_rows if r % lane_rows == 0 and lane_rows % 16 == 0 else 1
+    ok = lane_rows > 0 and lane_rows % 16 == 0 and r % lane_rows == 0
+    lanes = r // lane_rows if ok else 1
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(

@@ -34,8 +34,8 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 OP_NAME = "pallas::staged_tp32_all_reduce"
-# bf16 [128, 8192] all-reduces in a Qwen3.8-2.4T decode twin on 2x2x4
-# (microbenchmark j-a4f6d3dd), us per call: XLA 53.6, staged 37.9.
+# bf16 [128, 8192] all-reduces in a Qwen3.8-2.4T decode step on a 2x2x4
+# slice, us per call: XLA 53.6, staged 37.9.
 MAX_ROWS = 128
 # A wrong mesh or table hangs the kernel's barrier: dump every stack and exit.
 SELFTEST_TIMEOUT_S = 300

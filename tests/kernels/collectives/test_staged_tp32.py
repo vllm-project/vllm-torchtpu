@@ -183,6 +183,16 @@ def _check_all_gather_in_process() -> None:
                     np.testing.assert_array_equal(
                         out[m].view(ml_dtypes.bfloat16), want, err_msg=f"{stages} {m}"
                     )
+    # The shipped lane count, on columns that split into it.
+    devices = _slice_devices(_orders()["scrambled"])
+    x = jnp.asarray(rng.standard_normal((64, 1024)), dtype=jnp.bfloat16)
+    out = _gather(
+        devices, staged_tp32.DEFAULT_STAGES, x, lanes=staged_tp32.ALL_GATHER_LANES
+    )
+    for m in range(32):
+        np.testing.assert_array_equal(
+            out[m].view(ml_dtypes.bfloat16), np.asarray(x), err_msg=f"lanes {m}"
+        )
     # Fault: a table that sends the z stage to the wrong ring peer must not
     # reproduce the gather.
     devices = _slice_devices(list(range(32)))
@@ -255,6 +265,18 @@ def _check_all_reduce_in_process() -> None:
             np.testing.assert_array_equal(
                 out[m], tall.sum(0), err_msg=f"{lane_rows} {m}"
             )
+    # The shipped lanes (16 rows) at the 128-row bucket, and fewer rows than
+    # one bf16 tile (a strip of 8).
+    for rows in (128, 8):
+        parts = rng.integers(-4, 5, size=(32, rows, 4096)).astype(np.float32)
+        out = _reduce(
+            devices,
+            staged_tp32.DEFAULT_STAGES,
+            jnp.asarray(parts.reshape(32 * rows, 4096), jnp.bfloat16),
+            lane_rows=staged_tp32.ALL_REDUCE_LANE_ROWS,
+        )
+        for m in range(32):
+            np.testing.assert_array_equal(out[m], parts.sum(0), err_msg=f"{rows} {m}")
     # Fault: peers' q swapped in the table sends each rank the wrong columns.
     devices = _slice_devices(list(range(32)))
     stages = staged_tp32.DEFAULT_STAGES
