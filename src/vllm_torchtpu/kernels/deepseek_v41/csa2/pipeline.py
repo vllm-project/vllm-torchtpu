@@ -270,6 +270,7 @@ def csa2_pipeline(
             scale=scale,
             compress_ratio=compress_ratio,
             bq=bq,
+            stream_metadata=True,
         )
         return output, gathered_words, gathered_scales
     pipeline = ChunkedAttention(
