@@ -73,6 +73,17 @@ def gather_csa2_kv_sc(
     return _gather_sc_banked(banks, scale_banks, records)
 
 
+def _worker_block(core, step, steps: int):
+    """Block of selections a gather worker reads at pipeline ``step``: each
+    worker takes one contiguous run of ``steps`` blocks.
+
+    Adjacent queries select largely the same rows. Workers running at once on
+    adjacent queries read the same rows at the same time and those reads queue;
+    with one run per worker, concurrent reads come from distant queries.
+    """
+    return core * steps + step
+
+
 def _gather_sc_banked(words, scales, records):
     """Masked DMA into shared VMEM; no concatenated HBM cache.
 
@@ -91,6 +102,7 @@ def _gather_sc_banked(words, scales, records):
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
+    steps_total = (count + padding) // block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     mesh = plsc.VectorSubcoreMesh(
         num_cores=info.num_cores,
@@ -115,7 +127,9 @@ def _gather_sc_banked(words, scales, records):
         steps = subchunks // streams
 
         def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
+            base = (
+                _worker_block(core, pl.program_id(0), steps_total) * subchunks * lanes
+            )
 
             def gather(step, wait=False):
                 slot = step % 2
@@ -174,9 +188,12 @@ def _gather_sc_banked(words, scales, records):
 
         pltpu.emit_pipeline(
             outer,
-            grid=((count + padding) // block,),
+            grid=(steps_total,),
             in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
+                pl.BlockSpec(
+                    (lanes * subchunks,),
+                    lambda b: (_worker_block(core, b, steps_total),),
+                ),
             ),
         )(ids_ref)
 
@@ -237,6 +254,7 @@ def _gather_sc_banked_deep(words, scales, records):
     block = cores * lanes * subchunks
     count = records.size
     padding = -count % block
+    steps_total = (count + padding) // block
     indices = jnp.pad(records.reshape(-1), (0, padding), constant_values=-1)
     zero_rows = 2 * cores * streams * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
@@ -266,7 +284,9 @@ def _gather_sc_banked_deep(words, scales, records):
         steps = subchunks // streams
 
         def outer(ids):
-            base = (pl.program_id(0) * cores + core) * subchunks * lanes
+            base = (
+                _worker_block(core, pl.program_id(0), steps_total) * subchunks * lanes
+            )
 
             def gather(step, wait=False):
                 slot = step % slots
@@ -347,9 +367,12 @@ def _gather_sc_banked_deep(words, scales, records):
 
         pltpu.emit_pipeline(
             outer,
-            grid=((count + padding) // block,),
+            grid=(steps_total,),
             in_specs=(
-                pl.BlockSpec((lanes * subchunks,), lambda b: (b * cores + core,)),
+                pl.BlockSpec(
+                    (lanes * subchunks,),
+                    lambda b: (_worker_block(core, b, steps_total),),
+                ),
             ),
         )(ids_ref)
 
