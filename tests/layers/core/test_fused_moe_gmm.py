@@ -25,6 +25,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import pack_row_pairs
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -1546,7 +1547,7 @@ def test_prepare_routed_counting_sort_eliminates_redundant_sorts(
     monkeypatch.setattr(
         fused_moe_gmm,
         "ragged_gather_v2",
-        lambda hs, idx, _off, _cnt: hs[idx],
+        lambda hs, idx, _off, _cnt, **_: hs[idx],
     )
 
     common = dict(
@@ -1624,7 +1625,7 @@ def test_prepare_routed_counting_sort_env_gate_restores_sorts(
         0.01, 0.2, num_tokens * topk, dtype=jnp.bfloat16
     ).reshape(num_tokens, topk)
     monkeypatch.setattr(
-        fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt: hs[idx]
+        fused_moe_gmm, "ragged_gather_v2", lambda hs, idx, _off, _cnt, **_: hs[idx]
     )
     common = dict(
         local_num_experts=local_num_experts,
@@ -1745,6 +1746,23 @@ def test_ring_onehot_routing_kernel_matches_local_id_path(
     fused, local_ids = _ring_moe_both_paths(kwargs, group)
     assert np.isfinite(fused).all()
     np.testing.assert_array_equal(fused.view(np.uint16), local_ids.view(np.uint16))
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("num_tokens", [16, 256])
+@pytest.mark.parametrize("group", [0, 3])
+def test_ring_moe_reads_rows_packed_in_pairs(num_tokens, group):
+    """bf16 rows packed in pairs as int32 give bit-identical outputs: on the
+    SparseCore dispatch (256 tokens x top-4 is past the one-hot threshold) and
+    unpacked again on the one-hot decode path (16 tokens)."""
+    _require_tpu()
+    kwargs = _ring_onehot_inputs(num_tokens)
+    start = jnp.int32(group * _RING_PER_GROUP)
+    want = np.asarray(fused_moe_func(experts_start=start, **kwargs))
+    kwargs["hidden_states"] = pack_row_pairs(kwargs["hidden_states"])
+    got = np.asarray(fused_moe_func(experts_start=start, rows_packed=True, **kwargs))
+    assert got.shape == want.shape and np.isfinite(want).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
 def test_ring_onehot_routing_kernel_check_catches_a_bad_mask(monkeypatch):

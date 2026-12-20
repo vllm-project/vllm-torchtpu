@@ -575,7 +575,8 @@ def test_moe_routes_the_token_shard_and_runs_the_gathered_rows(monkeypatch):
             calls["route"] = (x, logits)
             return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
 
-        def apply_routed(self, layer, x, topk_weights, topk_ids):
+        def apply_routed(self, layer, x, topk_weights, topk_ids, rows_packed=False):
+            assert not rows_packed
             calls["apply"] = (x, topk_weights, topk_ids)
             return x
 
@@ -628,7 +629,8 @@ def test_moe_gathers_rows_and_routes_over_the_sorted_group(monkeypatch):
         def route(self, layer, x, logits):
             return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
 
-        def apply_routed(self, layer, x, topk_weights, topk_ids):
+        def apply_routed(self, layer, x, topk_weights, topk_ids, rows_packed=False):
+            assert not rows_packed
             return x
 
     def rank_order_gather(self, x):
@@ -656,6 +658,72 @@ def test_moe_gathers_rows_and_routes_over_the_sorted_group(monkeypatch):
     )
     out, sorted_rows = moe.forward_token_shard(x, shard)
     assert sorted_rows is None and torch.equal(out, torch.cat([x, x]))
+
+
+@pytest.mark.parametrize("sorted_group", [False, True])
+@pytest.mark.parametrize("takes_packed", [False, True])
+def test_moe_gathers_bf16_rows_packed_in_pairs(monkeypatch, sorted_group, takes_packed):
+    """bf16 rows go to experts that take them as int32 row pairs (row 2i in
+    the low half), every bit pattern intact, over the group that gathers the
+    routes; to other experts as they are."""
+    calls = {}
+
+    class Method(model_mod.VllmFp8MoEMethodTPU):
+        def __init__(self):
+            pass
+
+        def takes_routes(self):
+            return True
+
+        def route(self, layer, x, logits):
+            return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
+
+        def takes_packed_rows(self, layer):
+            return takes_packed
+
+        def apply_routed(self, layer, x, topk_weights, topk_ids, rows_packed=False):
+            calls["apply"] = (x, rows_packed)
+            return x
+
+    class Sorted(conv_state_mod.SortedRows):
+        def gather(self, x):
+            return torch.cat([x, x])
+
+    def gather_tokens(x, num_tokens):
+        return torch.cat([x, x]).narrow(0, 0, num_tokens)
+
+    monkeypatch.setattr(
+        model_mod.dense_sequence_parallel, "all_gather_tokens", gather_tokens
+    )
+    monkeypatch.setattr(
+        model_mod.TokenShard, "gather", lambda self, x: torch.cat([x, x])
+    )
+    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.gate = lambda x: (x[:, :4].float(), None)
+    moe.experts = SimpleNamespace(
+        routed_experts=SimpleNamespace(capture_fn=None, quant_method=Method()),
+        do_naive_dispatch_combine=False,
+    )
+    bits = torch.randint(-(1 << 15), 1 << 15, (4, 8), dtype=torch.int16)
+    bits[0, 0], bits[1, 0], bits[2, 1] = -(1 << 15), -1, 0x7FC1  # -0.0, NaNs
+    x = bits.view(BF16)
+    rows = Sorted(None, torch.tensor([0, 1], dtype=torch.int32))
+    shard = model_mod.TokenShard(
+        8, torch.zeros(1, dtype=torch.int32), 2, rows if sorted_group else None
+    )
+    moe.forward_token_shard(x, shard)
+    packed, rows_packed = calls["apply"]
+    if not takes_packed:
+        assert not rows_packed and torch.equal(
+            packed.view(torch.int16), torch.cat([bits, bits])
+        )
+        return
+    assert rows_packed and packed.dtype == torch.int32 and packed.shape == (4, 8)
+    halves = torch.cat([bits, bits]).numpy().view(np.uint16)
+    words = packed.numpy().view(np.uint32)
+    np.testing.assert_array_equal(words & 0xFFFF, halves[0::2])
+    np.testing.assert_array_equal(words >> 16, halves[1::2])
 
 
 # --- Expert formats ------------------------------------------------------------

@@ -1338,25 +1338,41 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             or moe_tp_decode_supported(self)
         )
 
+    def takes_packed_rows(self, layer: RoutedExperts) -> bool:
+        """Whether ``apply_routed`` reads ``rows_packed`` rows as they are:
+        the EP SparseCore dispatch on this method's own collectives. Other
+        paths would only unpack them again."""
+        return (
+            envs.USE_MOE_SPARSE_CORE
+            and layer.moe_config.moe_parallel_config.use_ep
+            and not moe_owns_collectives()
+        )
+
     def apply_routed(
         self,
         layer: RoutedExperts,
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        rows_packed: bool = False,
     ) -> torch.Tensor:
         """``apply_monolithic`` on routes the caller computed (``route``), for
         a model that routes its tokens apart from where it runs the experts;
         the layer must ``takes_routes()``. A runner armed for fused_moe_decode
         does not see these calls, so they run the GMM whatever the token
-        count."""
+        count. With ``rows_packed``, ``x`` holds bf16 row pairs as int32
+        (``fused_moe_gmm.fused_moe_func``)."""
         if not self.takes_routes():
             raise NotImplementedError(
                 "Precomputed routes run on the GMM path, but this layer is "
                 "armed for a fused MoE kernel that routes itself."
             )
         return self._apply_gmm(
-            cast("TpuRoutedExperts", layer), x, topk_weights, topk_ids
+            cast("TpuRoutedExperts", layer),
+            x,
+            topk_weights,
+            topk_ids,
+            rows_packed=rows_packed,
         )
 
     def _apply_gmm(
@@ -1365,6 +1381,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         x: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        rows_packed: bool = False,
     ) -> torch.Tensor:
         # Either reason to take the collectives from vLLM leaves the routing
         # tensors local here, still holding this rank's own tokens. (The third
@@ -1399,6 +1416,10 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         }
         if self.ring_replicas is not None:
             kwargs["ring_replicas"] = self.ring_replicas
+        if rows_packed:
+            if not self.takes_packed_rows(layer):
+                raise ValueError("Packed rows on a layer that does not take them")
+            kwargs["rows_packed"] = True
         if owns_collectives:
             return pipelined_fused_moe_gmm(
                 **kwargs,

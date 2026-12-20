@@ -22,7 +22,10 @@ from absl.testing import absltest, parameterized
 from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather import ragged_gather
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    pack_row_pairs,
+    ragged_gather_v2,
+)
 
 pytestmark = pytest.mark.tpu_test
 
@@ -63,6 +66,31 @@ class GatherTest(jtu.JaxTestCase):
         desired = x[indices][start:end]
 
         self.assertArraysEqual(actual, desired)
+
+    @parameterized.product(
+        in_out_size=[(512, 400), (8192, 65536)],
+        hidden_size=[512, 4608],
+    )
+    def test_sc_gather_packed_rows(self, in_out_size, hidden_size):
+        """bf16 rows packed in pairs gather bit-identically to the bf16 rows."""
+        in_size, out_size = in_out_size
+        key = jax.random.key(1)
+        x = jax.random.normal(key, (in_size, hidden_size), jnp.float32)
+        x = x.astype(jnp.bfloat16)
+        indices = jax.random.randint(key, (out_size,), 0, in_size, jnp.int32)
+        start = jnp.array([0], jnp.int32)
+        end = jnp.array([out_size - 7], jnp.int32)
+
+        expected = ragged_gather_v2(x, indices, start, end)
+        actual = ragged_gather_v2(
+            pack_row_pairs(x), indices, start, end, rows_packed=True
+        )
+
+        self.assertEqual(actual.dtype, jnp.bfloat16)
+        np.testing.assert_array_equal(
+            np.asarray(actual[: out_size - 7]).view(np.uint16),
+            np.asarray(expected[: out_size - 7]).view(np.uint16),
+        )
 
     @pytest.mark.nightly
     def test_benchmark(self):

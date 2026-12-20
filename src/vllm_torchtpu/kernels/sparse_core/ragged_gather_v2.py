@@ -108,7 +108,10 @@ def main_kernel_v2(
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
+    # An int32 input already holds the rows packed that way (`pack_row_pairs`).
+    in_hbm_i32 = (
+        in_hbm_ref if in_hbm_ref.dtype == jnp.int32 else in_hbm_ref.bitcast(jnp.int32)
+    )
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
     num_phys_cols = col_size
@@ -210,11 +213,39 @@ def main_kernel_v2(
     )(indices_hbm_ref)
 
 
-@jax.jit
+def pack_row_pairs(x: jax.Array) -> jax.Array:
+    """bf16 ``[2n, h]`` -> int32 ``[n, h]``: row ``2i`` in the low and row
+    ``2i + 1`` in the high half of word ``[i, :]``, the row packing
+    ``ragged_gather_v2`` reads (``rows_packed=True``). A 32-bit array keeps one
+    tiling through a collective, so a gather of the packed rows needs no
+    relayout of its output before the SparseCore reads it."""
+    if x.dtype != jnp.bfloat16 or x.ndim != 2 or x.shape[0] % 2:
+        raise ValueError(f"Packs bf16 [2n, h] rows, got {x.dtype}{list(x.shape)}")
+    u = lax.bitcast_convert_type(x, jnp.uint16).astype(jnp.uint32)
+    return lax.bitcast_convert_type(u[0::2] | (u[1::2] << 16), jnp.int32)
+
+
+def unpack_row_pairs(x: jax.Array) -> jax.Array:
+    """Inverse of ``pack_row_pairs``."""
+    u = lax.bitcast_convert_type(x, jnp.uint32)
+    halves = jnp.stack([u & 0xFFFF, u >> 16], axis=1).astype(jnp.uint16)
+    return lax.bitcast_convert_type(halves, jnp.bfloat16).reshape(-1, x.shape[-1])
+
+
+@functools.partial(jax.jit, static_argnames=("rows_packed",))
 def ragged_gather_v2(
-    x: jax.Array, indices: jax.Array, start: jax.Array, end: jax.Array
+    x: jax.Array,
+    indices: jax.Array,
+    start: jax.Array,
+    end: jax.Array,
+    *,
+    rows_packed: bool = False,
 ) -> jax.Array:
-    """Perform gather on indices within dynamic array start and end using BlockSpec."""
+    """Perform gather on indices within dynamic array start and end using BlockSpec.
+
+    With ``rows_packed``, ``x`` is int32 ``[n, h]`` holding bf16 rows ``2n``
+    (``pack_row_pairs``); ``indices`` index the bf16 rows and the result is
+    bf16."""
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -224,13 +255,18 @@ def ragged_gather_v2(
     if jnp.isscalar(end):
         end = end[None]
 
-    dtype = x.dtype
+    if rows_packed:
+        if x.dtype != jnp.int32:
+            raise ValueError(f"Packed rows are int32, got {x.dtype}")
+        dtype = jnp.bfloat16
+    else:
+        dtype = x.dtype
     if dtype not in (jnp.bfloat16, jnp.float32, jnp.int8, jnp.int4):
         raise ValueError(f"dtype must be f32, bf16, int8, or int4, but got {dtype}")
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
-        return x[indices]
+        return (unpack_row_pairs(x) if rows_packed else x)[indices]
 
     hidden_size = x.shape[-1]
     out_size = indices.size

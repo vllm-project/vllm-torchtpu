@@ -456,13 +456,17 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 "pipelined collective path."
             )
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
-        prebuild_fused_moe_kernel(
-            topk_weights_float32=self._tpu_topk_weights_float32,
-            topk=layer.moe_config.experts_per_token,
-            activation=activation_str,
-            use_ep=layer.moe_config.moe_parallel_config.use_ep,
-            ring_replicas=self.ring_replicas,
-        )
+        # The packed-rows variant serves sequence-parallel steps
+        # (``Inkling2MoE.forward_token_shard``).
+        for rows_packed in {False, self.takes_packed_rows(layer)}:
+            prebuild_fused_moe_kernel(
+                topk_weights_float32=self._tpu_topk_weights_float32,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                ring_replicas=self.ring_replicas,
+                rows_packed=rows_packed,
+            )
 
 
 def mxfp8_to_kernel_layout(

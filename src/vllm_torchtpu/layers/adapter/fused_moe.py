@@ -259,6 +259,7 @@ def _build_fused_moe_custom_op(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
+    rows_packed: bool = False,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -286,6 +287,7 @@ def _build_fused_moe_custom_op(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         ring_replicas=ring_replicas,
+        rows_packed=rows_packed,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -293,10 +295,13 @@ def _build_fused_moe_custom_op(
     # We must overwrite the default fake implementation as vLLM uses dynamic
     # dimensions for the hidden_states.
     def _fake_fused_moe(hidden_states, *args, **kwargs):
+        num_tokens, hidden_size = hidden_states.shape
+        dtype = hidden_states.dtype
+        if rows_packed:  # int32 bf16 row pairs
+            num_tokens, dtype = 2 * num_tokens, torch.bfloat16
         if return_rows:
-            num_tokens, hidden_size = hidden_states.shape
-            return hidden_states.new_empty((num_tokens, topk, hidden_size))
-        return torch.empty_like(hidden_states)
+            return hidden_states.new_empty((num_tokens, topk, hidden_size), dtype=dtype)
+        return hidden_states.new_empty((num_tokens, hidden_size), dtype=dtype)
 
     fused_moe_kernel_impl.register_fake(_fake_fused_moe)
     return fused_moe_kernel_impl
@@ -313,6 +318,7 @@ def _get_fused_moe_custom_op(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
+    rows_packed: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row-count filter) is a separate op.
@@ -326,6 +332,7 @@ def _get_fused_moe_custom_op(
         has_row_info,
         return_rows,
         ring_replicas,
+        rows_packed,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -338,6 +345,7 @@ def _get_fused_moe_custom_op(
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
             ring_replicas=ring_replicas,
+            rows_packed=rows_packed,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -354,11 +362,13 @@ def prebuild_fused_moe_kernel(
     has_row_info: bool = False,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
+    rows_packed: bool = False,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
     ``has_row_info=True`` prebuilds the op that ``fused_moe_gmm`` calls with a
-    ``row_info`` tensor.
+    ``row_info`` tensor, ``rows_packed=True`` the one it calls with packed
+    rows.
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -372,6 +382,7 @@ def prebuild_fused_moe_kernel(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         ring_replicas=ring_replicas,
+        rows_packed=rows_packed,
     )
 
 
@@ -394,6 +405,7 @@ def fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
+    rows_packed: bool = False,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -414,7 +426,8 @@ def fused_moe_gmm(
     With ``return_rows`` the result is the unweighted expert rows
     [num_tokens, topk, hidden].
 
-    ``ring_replicas`` places routes over ring-replicated experts (see
+    ``ring_replicas`` places routes over ring-replicated experts, and
+    ``rows_packed`` takes int32 ``hidden_states`` holding bf16 row pairs (see
     ``fused_moe_gmm.fused_moe_func``).
     """
     if skip_padded_tokens is None:
@@ -430,6 +443,7 @@ def fused_moe_gmm(
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
         ring_replicas=ring_replicas,
+        rows_packed=rows_packed,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand

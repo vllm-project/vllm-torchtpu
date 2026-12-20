@@ -50,7 +50,10 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
     token_block_alignment,
 )
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import ragged_gather_v2
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
+    ragged_gather_v2,
+    unpack_row_pairs,
+)
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
 
@@ -400,8 +403,13 @@ def prepare_routed_gmm_inputs(
     onehot_moe_permute_threshold: int = 0,
     skip_padded_tokens: bool = False,
     row_info: jax.Array | None = None,
+    rows_packed: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array, jax.Array, jax.Array]:
     """Prepare the local-only routing layout using already-local expert ids.
+
+    With ``rows_packed``, ``hidden_states_local`` holds the bf16 rows packed
+    in pairs (``ragged_gather_v2.pack_row_pairs``); only the SparseCore
+    ragged permute reads them.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -418,7 +426,7 @@ def prepare_routed_gmm_inputs(
     negative id which the mask filters out. Always running the masked branch
     keeps a single code path.
     """
-    num_tokens_local = hidden_states_local.shape[0]
+    num_tokens_local = hidden_states_local.shape[0] * (2 if rows_packed else 1)
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
@@ -448,6 +456,8 @@ def prepare_routed_gmm_inputs(
         and use_sparse_core
         and token_indices_flat.shape[0] > onehot_moe_permute_threshold
     )
+    if rows_packed and not ragged_permute:
+        raise ValueError("Packed rows are read by the SparseCore ragged permute only")
     counting_sort = ragged_permute or (
         _COUNTING_SORT and token_indices_flat.shape[0] <= _SINGLE_SORT_MAX_ROWS
     )
@@ -548,6 +558,7 @@ def prepare_routed_gmm_inputs(
                 token_indices_sorted,
                 jnp.array([0], dtype=jnp.int32),
                 valid_count[None],
+                rows_packed=rows_packed,
             )
     else:
         x = hidden_states_local[token_indices_sorted]
@@ -841,6 +852,7 @@ def moe_gmm_rows(
         "topk_weights_float32",
         "return_rows",
         "ring_replicas",
+        "rows_packed",
     ),
 )
 def fused_moe_func(
@@ -865,6 +877,7 @@ def fused_moe_func(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     ring_replicas: tuple[int, int] | None = None,
+    rows_packed: bool = False,
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -895,6 +908,14 @@ def fused_moe_func(
     routes with ``kernels/moe_ring_placement.ring_replica_local_ids`` instead of the
     linear ``experts_start`` remap; on the one-hot decode path,
     ``ring_replica_onehot_routing`` also builds the sorted routing operands.
+
+    With ``rows_packed``, ``hidden_states`` is int32 ``[num_tokens / 2,
+    hidden]`` holding bf16 rows packed in pairs
+    (``ragged_gather_v2.pack_row_pairs``): a gather of a 32-bit array keeps the
+    tiling the SparseCore dispatch reads, where a bf16 one can come out in a
+    tiling that costs a relayout copy of every gathered row. The SparseCore
+    ragged dispatch reads them as they are; at shapes that take another path
+    they are unpacked first.
     """
 
     # Convert 3D scale [experts, blocks, N] to 4D [experts, blocks, 1, N]
@@ -904,7 +925,23 @@ def fused_moe_func(
     if w2_scale is not None and w2_scale.ndim == 3:
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
+    if rows_packed and (
+        return_rows
+        or not use_ep
+        or not use_sparse_core
+        or 2 * hidden_states.shape[0] * topk <= onehot_moe_permute_threshold
+        or 2 * hidden_states.shape[0] <= _DENSE_EXPERT_THRESHOLD
+    ):
+        # A path other than the SparseCore dispatch runs at this shape: the
+        # conditions of `ragged_permute` in prepare_routed_gmm_inputs and of
+        # the dense-expert and return_rows branches below.
+        hidden_states = unpack_row_pairs(hidden_states)
+        rows_packed = False
     num_tokens, hidden_size = hidden_states.shape
+    act_dtype = hidden_states.dtype
+    if rows_packed:
+        num_tokens *= 2
+        act_dtype = jnp.bfloat16
 
     # NVFP4 weights arrive as native float4_e2m1fn in gmm_v2's K-major layout
     # (unpacked once at load; see fused_moe.load_kmajor_fp4). gmm_v2 picks the
@@ -920,7 +957,7 @@ def fused_moe_func(
     # additional_config["tpu_moe_topk_weights_float32"]) so the EP mask, GMM
     # reduce, and `where` propagate appropriately.
     topk_weights = topk_weights.astype(
-        jnp.float32 if topk_weights_float32 else hidden_states.dtype
+        jnp.float32 if topk_weights_float32 else act_dtype
     )
 
     if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
@@ -1037,6 +1074,7 @@ def fused_moe_func(
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         skip_padded_tokens=skip_padded_tokens,
         row_info=row_info,
+        rows_packed=rows_packed,
     )
     x = jnp.pad(x, ((0, 0), (0, padded_hidden_size - hidden_size)))
     if return_rows:
