@@ -5477,6 +5477,7 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.layers.adapter.linear_common import (
             _get_quantized_matmul_fp4_op,
             _get_quantized_matmul_op,
+            _get_quantized_matmul_rows_op,
         )
 
         with set_current_vllm_config(self.vllm_config):
@@ -5484,6 +5485,8 @@ class TPUModelRunner(GPUModelRunner):
             _get_quantized_matmul_op()
             # Same for the NVFP4 W4A16 matmul op.
             _get_quantized_matmul_fp4_op()
+            # And for the pre-quantized one (fused EP v2's in-op shared expert).
+            _get_quantized_matmul_rows_op()
 
     def _initialize_attention_kernels(self, force: bool = False) -> None:
         """Pre-build Pallas RPA and custom attention kernels before torch.compile."""
@@ -7549,6 +7552,7 @@ class TPUModelRunner(GPUModelRunner):
         from vllm_torchtpu.layers.adapter.linear_common import (
             _get_quantized_matmul_fp4_op,
             _get_quantized_matmul_op,
+            _get_quantized_matmul_rows_op,
         )
 
         # set_current_vllm_config is required for the post-reset compile
@@ -7564,6 +7568,8 @@ class TPUModelRunner(GPUModelRunner):
             _get_quantized_matmul_op()
             # Same for the NVFP4 W4A16 matmul op.
             _get_quantized_matmul_fp4_op()
+            # And for the pre-quantized one (fused EP v2's in-op shared expert).
+            _get_quantized_matmul_rows_op()
 
             # Compile backbone here so XLA materializes the FP8 activation
             # slab; vLLM's post-probe sees the real HBM. Cache writes are

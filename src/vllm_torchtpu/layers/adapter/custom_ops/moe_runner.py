@@ -134,7 +134,15 @@ class VllmMoERunner(MoERunner):
         )
         scale = _shared_output_scale(self.routed_experts.quant_method)
         if scale is None:
-            routed, shared_out = result
+            routed, *shared_out = result
+            if getattr(self._quant_method, "shared_expert_quantized_down_input", False):
+                if hidden_states.dtype != torch.bfloat16:
+                    raise ValueError(
+                        "the v2 op's shared expert runs its down matmul in "
+                        f"bfloat16; this layer runs in {hidden_states.dtype}"
+                    )
+                return mlp.forward_quantized_down_input(*shared_out), routed
+            (shared_out,) = shared_out
             return shared_out, routed
         # The op scales in bf16 (upstream divides the shared output instead
         # for fp16) by the scale this runner recorded at init.

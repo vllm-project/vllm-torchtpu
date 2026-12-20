@@ -20,7 +20,10 @@ from vllm_torchtpu.kernels.quantized_matmul.buffered import (
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_mlp as fp8_swiglu_mlp_jax,
 )
-from vllm_torchtpu.kernels.quantized_matmul.util import xla_quantized_matmul
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    xla_quantized_matmul,
+    xla_quantized_matmul_rows,
+)
 
 # Some layers have their `.weight` read raw -- bypassing the linear method's
 # `apply` -- by code that assumes vLLM's `[n_out, n_in]` layout. Flipping those
@@ -155,6 +158,47 @@ def quantized_matmul(
     x_2d = x.reshape(-1, x.shape[-1])
     out_2d = _get_quantized_matmul_op()(x_2d, w_q, w_s)
     return out_2d.reshape(orig_out_shape)
+
+
+def _quantized_matmul_rows_jax(
+    x_q: jax.Array, x_scale: jax.Array, w_q: jax.Array, w_s: jax.Array
+) -> jax.Array:
+    """The per-channel path of `_quantized_matmul_jax` for a bf16 activation
+    the caller already quantized with `quantize_tensor`: (x_q, x_scale)."""
+    return xla_quantized_matmul_rows(x_q, x_scale, w_q, w_s, jnp.bfloat16)
+
+
+_quantized_matmul_rows_op: Callable | None = None
+_quantized_matmul_rows_op_lock = Lock()
+
+
+def _get_quantized_matmul_rows_op() -> Callable:
+    global _quantized_matmul_rows_op
+    if _quantized_matmul_rows_op is not None:
+        return _quantized_matmul_rows_op
+
+    with _quantized_matmul_rows_op_lock:
+        if _quantized_matmul_rows_op is not None:
+            return _quantized_matmul_rows_op
+
+        op = pallas.jax_op("pallas::quantized_matmul_rows", _quantized_matmul_rows_jax)
+
+        def _fake(x_q, x_scale, w_q, w_s):
+            del x_scale, w_s
+            return x_q.new_empty(x_q.shape[0], w_q.shape[-1], dtype=torch.bfloat16)
+
+        op.register_fake(_fake)
+        _quantized_matmul_rows_op = op
+        return op
+
+
+def quantized_matmul_rows(
+    x_q: torch.Tensor, x_scale: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor
+) -> torch.Tensor:
+    """Torch entry point for `_quantized_matmul_rows_jax`: x_q [m, n_in],
+    x_scale [m, 1] f32, the canonical (k, n) weight and its [n_out] scale;
+    returns bf16 [m, n_out]."""
+    return _get_quantized_matmul_rows_op()(x_q, x_scale, w_q, w_s)
 
 
 def _quantized_matmul_fp4_jax(

@@ -263,10 +263,12 @@ def _build_op(
     replicated operand (expert_placement.py): the table's values are data, so
     every placed layer of a model shares this one op and one exported program
     per shape. A `shared_limit` adds the layer's FP8 shared expert (w13, s13,
-    w2, s2; replicated) as four trailing operands, computed inside the op
-    (push only), and the op returns (routed, shared); with
-    `shared_output_scale` as well it returns the one output shared + routed *
-    shared_output_scale, the MoE runner's combine of the two.
+    w2, s2; replicated) as four trailing operands, computed inside the op,
+    and the op returns (routed, shared); with `shared_output_scale` as well
+    (push only) it returns the one output shared + routed *
+    shared_output_scale, the MoE runner's combine of the two. The v2 op
+    stops at the expert's down matmul and returns its quantized input and
+    row scale in place of `shared`; the runner runs the down.
     """
     from vllm_torchtpu.compilation.moe_preprocessing import prepare_moe_preprocessing
     from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
@@ -358,11 +360,22 @@ def _build_op(
         scoring_fn=scoring_fn, routed_scaling_factor=routed_scaling_factor
     )
 
-    if shared_limit is not None and envs.MOE_FUSED_EP_KERNEL_IMPL != "push":
-        raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs the push kernel")
-    if shared_output_scale is not None and shared_limit is None:
-        raise ValueError("shared_output_scale needs the shared expert in the op")
+    if (
+        shared_limit is not None
+        and envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+        and not envs.MOE_FUSED_EP_V2_SHARED_EXPERT
+    ):
+        raise ValueError(
+            "an in-op shared expert needs the push kernel or, on v2, "
+            "MOE_FUSED_EP_V2_SHARED_EXPERT"
+        )
+    if shared_output_scale is not None and (
+        shared_limit is None or envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+    ):
+        raise ValueError("shared_output_scale needs the push op's shared expert")
     returns_shared = shared_limit is not None and shared_output_scale is None
+    # v2's shared output is the quantized down input and its row scale.
+    shared_outputs = returns_shared * (2 if moe_layer is fused_ep_moe_v2 else 1)
 
     def dispatch_kw(x):
         """fused_ep_moe_v2's dispatch_chunks for this call, where chunked."""
@@ -373,9 +386,10 @@ def _build_op(
 
     def _call_v2_prefill(x, w1, w2, w1_scale, w2_scale, gating, rank, **bias_kw):
         # A prefill-sized call under push runs fused EP v2 (same operands and
-        # admission). v2 has no in-op shared expert, so it runs here on the
-        # same rows, and the op's outputs keep push's layout: (routed, [load],
-        # [shared]) or, with a shared_output_scale, the one folded sum.
+        # admission). This path does not use v2's in-op shared expert, which
+        # returns only its gate/up, so it runs here on the same rows, and the
+        # op's outputs keep push's layout: (routed, [load], [shared]) or, with
+        # a shared_output_scale, the one folded sum.
         shared_w = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS) if shared_limit is not None else ()
         out = fused_ep_moe_v2(
             x,
@@ -437,9 +451,15 @@ def _build_op(
         if moe_layer is fused_ep_moe_v2:
             bias_kw.update(dispatch_kw(x))
         if shared_limit is not None:
-            bias_kw["shared_expert"] = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
+            shared = tuple(bias_kw.pop(n) for n in _SHARED_OPERANDS)
             bias_kw["shared_limit"] = shared_limit
-            bias_kw["shared_output_scale"] = shared_output_scale
+            if moe_layer is fused_ep_moe_v2:
+                # v2 computes up to the down matmul's quantized input; the
+                # runner runs the down. The op still takes all four operands.
+                bias_kw["shared_gate_up"] = shared[:2]
+            else:
+                bias_kw["shared_expert"] = shared
+                bias_kw["shared_output_scale"] = shared_output_scale
         # The router's top-k selector writes into an f32 accumulator ref, so a
         # bf16 gate output -- which is what the model's gate matmul produces --
         # fails inside the kernel on a dtype mismatch. Widen at the boundary;
@@ -703,7 +723,7 @@ def _build_op(
             + ("expert_slot",) * has_expert_slot
             + ("expert_load",) * has_expert_load
             + (_SHARED_OPERANDS if shared_limit is not None else ()),
-            outputs=1 + has_expert_load + returns_shared,
+            outputs=1 + has_expert_load + shared_outputs,
         )
     elif has_score_bias:
         fn = moe_with_score_bias
@@ -716,7 +736,7 @@ def _build_op(
     out_specs = (
         (spec,)
         + ((PartitionSpec(),) if has_expert_load else ())
-        + ((spec,) if returns_shared else ())
+        + (spec,) * shared_outputs
     )
     op = jax_op(
         name,
@@ -738,7 +758,15 @@ def _build_op(
         outs = (torch.empty_like(x),)
         if has_expert_load:
             outs += (torch.empty_like(args[load_argnum - 1]),)
-        if returns_shared:
+        if returns_shared and moe_layer is fused_ep_moe_v2:
+            # The shared expert's quantized down input: [rows, inter] in the
+            # down weight's dtype, and its f32 row scale.
+            shared_w2 = args[-2]
+            outs += (
+                x.new_empty(x.shape[0], shared_w2.shape[0], dtype=shared_w2.dtype),
+                x.new_empty(x.shape[0], 1, dtype=torch.float32),
+            )
+        elif returns_shared:
             outs += (torch.empty_like(x),)
         return outs if len(outs) > 1 else outs[0]
 
@@ -839,7 +867,8 @@ def fused_moe_ep(
     op's signature around that. Getting it wrong is a torch arity error at the
     first call, not a wrong answer. `shared_expert` (w13, s13, w2, s2) goes
     with an op built with a shared limit, which then returns (routed, shared),
-    or their combine alone when it was built with a shared output scale.
+    or their combine alone when it was built with a shared output scale; on
+    the v2 op `shared` is the expert's quantized down input and row scale.
     """
     op = getattr(owner, FUSED_MOE_EP_OP_ATTR)
     router_logits = _route_padded_rows_nowhere(router_logits)

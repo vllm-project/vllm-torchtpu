@@ -17,6 +17,7 @@ fused_ep_moe_v2 wraps the kernel builder in a shard_map over the
 expert-parallel mesh axis: quantize, dispatch, kernel, combine.
 """
 
+import functools
 import threading
 from typing import cast
 
@@ -78,10 +79,25 @@ from vllm_torchtpu.kernels.fused_moe.v2.token_parallel import (
     TokenReplicaLayout,
     replica_wire_rows,
 )
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    silu_and_mul_with_clamp,
+)
+from vllm_torchtpu.kernels.quantized_matmul.util import (
+    quantize_tensor,
+    xla_quantized_matmul_rows,
+)
 
 # The scoring functions the router can apply to the gate logits. These
 # mirror `layers/adapter/moe_routing._apply_scoring_fn` exactly.
 SCORING_FNS = ("softmax", "sigmoid", "sqrtsoftplus")
+
+
+def _shared_expert_mid(x_q, x_scale, w13, s13, *, out_dtype, limit):
+    """The shared expert from its quantized rows to its down matmul's
+    quantized input (see fused_ep_moe_v2's shared_gate_up)."""
+    gate_up = xla_quantized_matmul_rows(x_q, x_scale, w13, s13, out_dtype)
+    gate, up = jnp.split(gate_up, 2, axis=-1)
+    return quantize_tensor(silu_and_mul_with_clamp(gate, up, limit), w13.dtype)
 
 
 def _unwritten(shape, dtype, owner):
@@ -521,6 +537,8 @@ def fused_ep_moe_v2(
     preprocess_topology: PreprocessTopology | None = None,
     plan_kernel: bool = False,
     dispatch_chunks: int = 1,
+    shared_gate_up=None,
+    shared_limit=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -627,6 +645,16 @@ def fused_ep_moe_v2(
     input range by range then has each range's gather in flight while it
     computes the next. The chunks' gathers land end to end in one buffer and
     only the token-gather index follows them; values are unchanged.
+
+    shared_gate_up (w13, s13), replicated, is the per-channel FP8 gate/up
+    projection of the layer's shared expert, with swiglu limit
+    `shared_limit` (fused stage only). The layer also returns, last, the
+    expert's down-projection input for this shard's rows, quantized: the
+    pair `quantize_tensor(h, w13.dtype)` of h = the clamped SiLU-and-mul of
+    `xla_quantized_matmul(x, w13, s13)`, op for op what the model's MLP
+    computes before its down matmul (whose weight has w13's dtype). All of
+    it but the row quantization of x runs while the expert kernel's pushes
+    are on the wire (the kernel's split build).
     """
     form = weight_form(weight_format)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
@@ -784,6 +812,13 @@ def fused_ep_moe_v2(
             f"slots; got {jnp.dtype(expert_slot.dtype).name}"
             f"{tuple(expert_slot.shape)}"
         )
+    has_shared = shared_gate_up is not None
+    if has_shared and (
+        len(shared_gate_up) != 2 or shared_limit is None or stage != "fused"
+    ):
+        raise ValueError(
+            "shared_gate_up is (w13, s13) with a shared_limit, on the fused stage"
+        )
     has_expert_load = expert_load is not None
     if has_expert_load:
         if stage != "fused":
@@ -881,7 +916,8 @@ def fused_ep_moe_v2(
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
-        """(w1 scale, w2 scale, gate, hash ids, score bias, bias iterator)."""
+        """(w1 scale, w2 scale, gate, hash ids, score bias, expert slot,
+        expert load, shared gate/up, bias iterator)."""
         # The scales come before the gating logits and the biases after
         # them, which is the operand order the scaled formats have always
         # had: a format that supplies no scales drops them out of the middle
@@ -904,6 +940,7 @@ def fused_ep_moe_v2(
         score_bias_l = next(operands) if has_score_bias else None
         expert_slot_l = next(operands) if has_expert_slot else None
         expert_load_l = next(operands) if has_expert_load else None
+        shared_l = tuple(next(operands) for _ in range(2)) if has_shared else None
         return (
             w1s_l,
             w2s_l,
@@ -912,6 +949,7 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             operands,
         )
 
@@ -1139,6 +1177,7 @@ def fused_ep_moe_v2(
         bias_it,
         out_dtype,
         updated_load,
+        overlap,
     ):
         """Kernel and combine from the routing plan's tables."""
         recv_rows = align_up(t_local * topk + (ROWBLK - 1) * e_total, ROWBLK)
@@ -1146,7 +1185,7 @@ def fused_ep_moe_v2(
         # weight format, so they take one layout: [G, N].
         w1b_k = next(bias_it).reshape(g_local, 2 * inter) if has_w1_bias else None
         w2b_k = next(bias_it).reshape(g_local, hidden) if has_w2_bias else None
-        arrivals, arrival_scales = kfn(
+        arrivals, arrival_scales, *shared_out = kfn(
             kernel_tables,
             token_gather,
             expert_rows,
@@ -1163,6 +1202,7 @@ def fused_ep_moe_v2(
             visit=visit,
             counts=counts,
             rank=rank_l,
+            overlap=overlap,
         )
         combined = _combine_arrivals(
             arrivals,
@@ -1176,7 +1216,9 @@ def fused_ep_moe_v2(
         # zero, but zero times an unwritten NaN is not.
         combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         out = token_layout.restore(combined, ax)
-        return out if updated_load is None else (out, updated_load)
+        outs = (out,) + (() if updated_load is None else (updated_load,))
+        outs += tuple(shared_out[0]) if shared_out else ()
+        return outs if len(outs) > 1 else out
 
     def step_load(exchange, expert_load_l):
         """The accumulator plus the step's rows per physical slot in EP-rank
@@ -1209,11 +1251,12 @@ def fused_ep_moe_v2(
         out_dtype,
         expert_load_l=None,
         q_tail=None,
+        overlap=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload.
 
         q_tail, with chunked dispatch, is the last chunk's gather, not yet
-        written into q_g.
+        written into q_g. overlap is the kernel's (work, operands).
         """
         updated_load = step_load(exchange, expert_load_l)
         if use_plan_kernel:
@@ -1253,6 +1296,7 @@ def fused_ep_moe_v2(
                 bias_it,
                 out_dtype,
                 updated_load,
+                overlap,
             )
         me = rank_l[0, 0]
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
@@ -1432,6 +1476,7 @@ def fused_ep_moe_v2(
             bias_it,
             out_dtype,
             updated_load,
+            overlap,
         )
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -1444,9 +1489,20 @@ def fused_ep_moe_v2(
             score_bias_l,
             expert_slot_l,
             expert_load_l,
+            shared_l,
             bias_it,
         ) = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        overlap = None
+        if shared_l is not None:
+            w13, s13 = shared_l
+            x_q, x_scale = quantize_tensor(x_l, w13.dtype)
+            overlap = (
+                functools.partial(
+                    _shared_expert_mid, out_dtype=x_l.dtype, limit=shared_limit
+                ),
+                (x_q, x_scale, w13, s13),
+            )
         q_tail = None
         if use_split_sc:
             from jax.experimental.compute_on import compute_on
@@ -1513,12 +1569,13 @@ def fused_ep_moe_v2(
             x_l.dtype,
             expert_load_l,
             q_tail,
+            overlap,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _ = unpack_operands(
+        _, _, gate_l, hash_l, score_bias_l, expert_slot_l, _, _, _ = unpack_operands(
             scales_gating_biases
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
@@ -1534,7 +1591,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        w1s_l, w2s_l, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
+        w1s_l, w2s_l, _, _, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
         q_g = q_g.reshape(ep, t_wire, *q_g.shape[1:])[:, :t_local].reshape(
@@ -1595,10 +1652,12 @@ def fused_ep_moe_v2(
     # Replicated for the same reason: it is indexed by global expert id.
     expert_slot_args = (expert_slot,) if has_expert_slot else ()
     expert_load_args = (expert_load,) if has_expert_load else ()
+    # Replicated: every shard holds the whole shared expert.
+    shared_args = tuple(shared_gate_up) if has_shared else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(ax) if row_bias else P(),) * len(score_bias_args)
-        + (P(),) * (len(expert_slot_args) + len(expert_load_args))
+        + (P(),) * (len(expert_slot_args) + len(expert_load_args) + len(shared_args))
         + (P(ax),) * len(bias_args)
     )
     args = (
@@ -1609,6 +1668,7 @@ def fused_ep_moe_v2(
         + score_bias_args
         + expert_slot_args
         + expert_load_args
+        + shared_args
         + bias_args
     )
     if routed is not None:
@@ -1655,9 +1715,16 @@ def fused_ep_moe_v2(
         gather_positions,
         logical_intermediate_size,
         dispatch_chunks,
+        has_shared and tuple((a.shape, a.dtype) for a in shared_args),
+        float(shared_limit) if has_shared else None,
+    )
+    fused_specs = (
+        (P(ax),)
+        + ((P(),) if has_expert_load else ())
+        + ((P(ax), P(ax)) if has_shared else ())
     )
     body, out_specs = {
-        "fused": (local_fn, (P(ax), P()) if has_expert_load else P(ax)),
+        "fused": (local_fn, fused_specs if len(fused_specs) > 1 else P(ax)),
         "route": (route_fn, (P(ax),) * 3),
         "compute": (compute_fn, P(ax)),
     }[stage]

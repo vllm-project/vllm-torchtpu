@@ -94,6 +94,19 @@ class DeepseekV4MLP(nn.Module):
         x, _ = self.down_proj(x)
         return x
 
+    def forward_quantized_down_input(
+        self, h_q: torch.Tensor, h_scale: torch.Tensor
+    ) -> torch.Tensor:
+        """The down projection of an activation an MoE op already quantized
+        the way down_proj's matmul does (`kernels/fused_moe/v2`'s in-op
+        shared expert): the matmul after that quantization, in bf16. Holds
+        under the same conditions as `fused_operands`."""
+        from vllm_torchtpu.layers.adapter.linear_common import quantized_matmul_rows
+
+        return quantized_matmul_rows(
+            h_q, h_scale, self.down_proj.weight, self.down_proj.weight_scale
+        )
+
     def fused_operands(
         self,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float]:

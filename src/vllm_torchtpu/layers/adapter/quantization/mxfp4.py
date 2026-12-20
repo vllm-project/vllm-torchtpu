@@ -579,14 +579,17 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         routed layer's is the shared expert's; the runner checks it again
         against the shared module before every call.
         """
-        if (
-            envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
-            or not envs.MOE_FUSED_EP_PUSH_SHARED_EXPERT
-        ):
+        # The fused EP op is v2 unless push is selected (fused_moe_ep._build_op).
+        flag = (
+            "MOE_FUSED_EP_PUSH_SHARED_EXPERT"
+            if envs.MOE_FUSED_EP_KERNEL_IMPL == "push"
+            else "MOE_FUSED_EP_V2_SHARED_EXPERT"
+        )
+        if not getattr(envs, flag):
             return None
         limit = getattr(layer, "swiglu_limit", None)
         if limit is None:
-            raise ValueError("MOE_FUSED_EP_PUSH_SHARED_EXPERT needs a swiglu limit")
+            raise ValueError(f"{flag} needs a swiglu limit")
         return float(limit)
 
     @classmethod
@@ -598,7 +601,11 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             FUSED_MOE_EP_RUNNER_SCALE_ATTR,
         )
 
-        if cls._shared_limit(layer) is None or not envs.MOE_FUSED_EP_PUSH_SHARED_ADD:
+        if (
+            cls._shared_limit(layer) is None
+            or envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+            or not envs.MOE_FUSED_EP_PUSH_SHARED_ADD
+        ):
             return None
         return getattr(layer, FUSED_MOE_EP_RUNNER_SCALE_ATTR, None)
 
@@ -1095,6 +1102,16 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         )
 
         return getattr(self, FUSED_MOE_EP_SHARED_SCALE_ATTR, None)
+
+    @property
+    def shared_expert_quantized_down_input(self) -> bool:
+        """Whether this layer's op returns the shared expert's quantized down
+        input and row scale instead of its output (the v2 kernel); the MoE
+        runner then runs the down matmul."""
+        return (
+            self.shared_expert_limit is not None
+            and envs.MOE_FUSED_EP_KERNEL_IMPL != "push"
+        )
 
     def forward_monolithic_with_shared_expert(
         self,

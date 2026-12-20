@@ -124,6 +124,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE: int = 0
     MOE_FUSED_EP_V2_DISPATCH_CHUNKS: int = 1
     MOE_FUSED_EP_V2_DISPATCH_CHUNK_MIN_TOKENS: int = 4096
+    MOE_FUSED_EP_V2_SHARED_EXPERT: bool = False
     TPU_MOE_EPLB_DYNAMIC: bool = False
     TPU_MOE_EPLB_MODE: str = "decode_only"
     TPU_MOE_EPLB_WINDOW_STEPS: int = 16
@@ -1161,6 +1162,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # positions the SparseCore pushes before the TensorCore MoE kernel starts
     # (clamped to [1, experts per shard]); the kernel pushes the rest.
     "MOE_FUSED_EP_PUSH_SC_PREPUSH": env_int("MOE_FUSED_EP_PUSH_SC_PREPUSH", 2),
+    # MOE_FUSED_EP_KERNEL_IMPL=v2: run the layer's FP8 shared expert inside
+    # the MoE op, on the TensorCore while the expert kernel's result pushes
+    # are on the wire (the kernel's issue/drain split), with the same ops
+    # the model's shared-expert MLP runs: the op computes up to its down
+    # matmul's quantized input, and the MoE runner runs the down and the add.
+    "MOE_FUSED_EP_V2_SHARED_EXPERT": env_bool("MOE_FUSED_EP_V2_SHARED_EXPERT"),
     # MOE_FUSED_EP_KERNEL_IMPL=push: run the routing-metadata exchange as a
     # TensorCore remote-DMA kernel instead of XLA's (SparseCore-offloaded)
     # all-gather, keeping it off the SparseCore queue.
