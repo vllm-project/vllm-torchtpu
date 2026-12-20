@@ -187,6 +187,7 @@ def exchange_rows(
     *,
     tp_size: int,
     history: int,
+    block_positions: jax.Array | None = None,
 ) -> jax.Array:
     """The rows of a token-sharded conv input that a rank needs beyond its
     own shard, picked from this rank's partial sum ``[T, C]`` of the input:
@@ -197,21 +198,41 @@ def exchange_rows(
     last ``history`` rows of shards ``0 .. tp_size - 2`` (the rows the lags of
     the next shard's first tokens read), then the last ``history`` rows of
     each request (its next carried state), oldest first.
+
+    ``block_positions`` (int32 ``[tp_size]``), when given, says ``partial``'s
+    row blocks are permuted: shard ``r``'s rows sit in block
+    ``block_positions[r]`` (a collective over a device-sorted group).
     """
     num_tokens, channels = partial.shape
     shard_rows = num_tokens // tp_size
+
+    def row(t: jax.Array) -> jax.Array:
+        if block_positions is None:
+            return t
+        return block_positions[t // shard_rows] * shard_rows + t % shard_rows
+
     _, qsl, _ = clip_query_start_loc(query_start_loc, request_distribution)
-    halos = [
-        partial[max(end - history, 0) : end]
-        for end in range(shard_rows, num_tokens, shard_rows)
-    ]
-    # A shard shorter than the history: its halo starts before row 0.
-    halos = [jnp.pad(h, ((history - h.shape[0], 0), (0, 0))) for h in halos]
+    if block_positions is None:
+        halos = [
+            partial[max(end - history, 0) : end]
+            for end in range(shard_rows, num_tokens, shard_rows)
+        ]
+        # A shard shorter than the history: its halo starts before row 0.
+        halos = [jnp.pad(h, ((history - h.shape[0], 0), (0, 0))) for h in halos]
+        halo_rows = []
+    else:
+        # The same rows by index: a halo crosses into earlier shards' blocks.
+        lags = jnp.arange(history, dtype=jnp.int32) - history
+        halo_rows = [
+            jnp.int32(end) + lags for end in range(shard_rows, num_tokens, shard_rows)
+        ]
+        halos = []
     # Few rows: a plain gather is cheap here, and reads only those rows.
     tails = (qsl[1:, None] + jnp.arange(history, dtype=jnp.int32) - history).reshape(-1)
+    tails = jnp.concatenate([*halo_rows, tails])
     picked = jnp.where(
         ((tails >= 0) & (tails < num_tokens))[:, None],
-        partial[jnp.clip(tails, 0, num_tokens - 1)],
+        partial[row(jnp.clip(tails, 0, num_tokens - 1))],
         0,
     )
     return jnp.concatenate([*halos, picked]).astype(partial.dtype)
@@ -950,6 +971,27 @@ def inkling2_exchange_rows(
     )
 
 
+def inkling2_exchange_block_rows(
+    partial: torch.Tensor,
+    *,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    block_positions: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    """Torch entry of ``exchange_rows`` of a ``partial`` whose row blocks are
+    permuted (``block_positions``)."""
+    return _exchange_block_rows_op(
+        partial,
+        query_start_loc,
+        request_distribution,
+        block_positions,
+        tp_size,
+        history,
+    )
+
+
 def inkling2_shard_exchange_rows(
     x_shard: torch.Tensor,
     *,
@@ -1023,6 +1065,39 @@ def _(
     history: int,
 ) -> torch.Tensor:
     del request_distribution
+    rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
+    return partial.new_empty((rows, partial.shape[1]))
+
+
+@pallas.jax_op("pallas::inkling2_mini_exchange_block_rows")
+def _exchange_block_rows_op(
+    partial: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    block_positions: jax.Array,
+    tp_size: int,
+    history: int,
+) -> jax.Array:
+    return exchange_rows(
+        partial,
+        query_start_loc,
+        request_distribution,
+        tp_size=tp_size,
+        history=history,
+        block_positions=block_positions,
+    )
+
+
+@_exchange_block_rows_op.register_fake
+def _(
+    partial: torch.Tensor,
+    query_start_loc: torch.Tensor,
+    request_distribution: torch.Tensor,
+    block_positions: torch.Tensor,
+    tp_size: int,
+    history: int,
+) -> torch.Tensor:
+    del request_distribution, block_positions
     rows = (tp_size - 1 + query_start_loc.shape[0] - 1) * history
     return partial.new_empty((rows, partial.shape[1]))
 

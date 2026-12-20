@@ -592,7 +592,8 @@ def test_moe_routes_the_token_shard_and_runs_the_gathered_rows(monkeypatch):
     )
     x = torch.arange(12, dtype=FP32).reshape(3, 4)
     shard = model_mod.TokenShard(6, torch.zeros(1, dtype=torch.int32), 2)
-    out = moe.forward_token_shard(x, shard)
+    out, sorted_rows = moe.forward_token_shard(x, shard)
+    assert sorted_rows is None
     assert torch.equal(calls["route"][0], x)
     rows, topk_weights, topk_ids = calls["apply"]
     assert torch.equal(rows, torch.cat([x, x + 1])) and torch.equal(out, rows)
@@ -604,6 +605,57 @@ def test_moe_routes_the_token_shard_and_runs_the_gathered_rows(monkeypatch):
     assert torch.equal(
         topk_weights.view(torch.int32), torch.cat([want_bits, want_bits + 1])
     )
+
+
+def test_moe_gathers_rows_and_routes_over_the_sorted_group(monkeypatch):
+    """With a device-sorted group the routes and the rows both come from its
+    gather (so they line up), and the rows' order goes with the output; the
+    runner path keeps the rank-ordered gather."""
+    gathered = []
+
+    class Sorted(conv_state_mod.SortedRows):
+        def gather(self, x):
+            gathered.append(x.dtype)
+            return torch.cat([x + 1, x])  # rank 1's block first
+
+    class Method(model_mod.VllmFp8MoEMethodTPU):
+        def __init__(self):
+            pass
+
+        def takes_routes(self):
+            return True
+
+        def route(self, layer, x, logits):
+            return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
+
+        def apply_routed(self, layer, x, topk_weights, topk_ids):
+            return x
+
+    def rank_order_gather(self, x):
+        raise AssertionError("the routed path must not use the rank-ordered gather")
+
+    monkeypatch.setattr(model_mod.TokenShard, "gather", rank_order_gather)
+    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.gate = lambda x: (x[:, :4] * 2, None)
+    moe.experts = SimpleNamespace(
+        routed_experts=SimpleNamespace(capture_fn=None, quant_method=Method()),
+        do_naive_dispatch_combine=False,
+    )
+    rows = Sorted(None, torch.tensor([1, 0], dtype=torch.int32))
+    shard = model_mod.TokenShard(6, torch.zeros(1, dtype=torch.int32), 2, rows)
+    x = torch.arange(12, dtype=FP32).reshape(3, 4)
+    out, sorted_rows = moe.forward_token_shard(x, shard)
+    assert sorted_rows is rows and gathered == [torch.int32, FP32]
+    assert torch.equal(out, torch.cat([x + 1, x]))
+
+    moe.experts.routed_experts.capture_fn = lambda *a: None  # the runner path
+    moe.forward = lambda hidden: hidden
+    monkeypatch.setattr(
+        model_mod.TokenShard, "gather", lambda self, x: torch.cat([x, x])
+    )
+    out, sorted_rows = moe.forward_token_shard(x, shard)
+    assert sorted_rows is None and torch.equal(out, torch.cat([x, x]))
 
 
 # --- Expert formats ------------------------------------------------------------

@@ -19,6 +19,7 @@ from typing import Any, NamedTuple
 
 import torch
 from torch import nn
+from torch.distributed import _functional_collectives as funcol
 from vllm.config import VllmConfig
 from vllm.distributed import (
     tensor_model_parallel_all_reduce,
@@ -31,6 +32,24 @@ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
 from vllm_torchtpu.models.inkling2_mini.ops import all_reduce, sconv
+
+
+class SortedRows(NamedTuple):
+    """A sequence-parallel step's rows gathered over a device-sorted TP group
+    (``distributed.ep_mesh.device_sorted_group``): shard ``r``'s rows sit in
+    block ``block_positions[r]`` (int32 ``[tp_size]``), and the summed rows go
+    back to the shards by a reduce-scatter over the same group."""
+
+    group: Any
+    block_positions: torch.Tensor
+
+    # funcol inserts the wait itself when traced; a second wait_tensor is
+    # refused by torch_tpu's compiler (its producer must be a collective).
+    def gather(self, x_shard: torch.Tensor) -> torch.Tensor:
+        return funcol.all_gather_tensor(x_shard, 0, self.group)
+
+    def reduce_scatter(self, partial: torch.Tensor) -> torch.Tensor:
+        return funcol.reduce_scatter_tensor(partial, "sum", 0, self.group)
 
 
 class ConvStream:
@@ -374,6 +393,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
         stream: int,
         tp_rank: torch.Tensor,
         tp_size: int,
+        sorted_rows: SortedRows | None = None,
     ) -> torch.Tensor:
         """``conv`` of a static-tap stream whose input is the sum over the TP
         ranks of ``partial`` ``[T, C]``, on this rank's token shard ``[T /
@@ -382,20 +402,29 @@ class Inkling2ConvState(nn.Module, MambaBase):
         all-reduce of a few partial rows per request brings each shard the
         rows its first lags read from the previous shard and every rank the
         requests' next states; it depends only on ``partial``, so it can run
-        while the reduce-scatter is in flight."""
-        x_shard = tensor_model_parallel_reduce_scatter(partial, 0)
+        while the reduce-scatter is in flight. With ``sorted_rows``,
+        ``partial``'s row blocks are in that group's order and the
+        reduce-scatter runs over it."""
+        if sorted_rows is None:
+            x_shard = tensor_model_parallel_reduce_scatter(partial, 0)
+        else:
+            x_shard = sorted_rows.reduce_scatter(partial)
         metadata = runtime_metadata(self.prefix)
         if metadata is None or not self.kv_cache or self.kv_cache[0].numel() == 0:
             return x_shard
         # Its own sum of the partials: the halo and state rows may round
         # differently from the same rows of the reduce-scattered shard.
+        rows = dict(
+            query_start_loc=metadata.query_start_loc,
+            request_distribution=metadata.request_distribution,
+            tp_size=tp_size,
+            history=taps.shape[0] - 1,
+        )
         exchanged = tensor_model_parallel_all_reduce(
-            sconv.inkling2_exchange_rows(
-                partial,
-                query_start_loc=metadata.query_start_loc,
-                request_distribution=metadata.request_distribution,
-                tp_size=tp_size,
-                history=taps.shape[0] - 1,
+            sconv.inkling2_exchange_rows(partial, **rows)
+            if sorted_rows is None
+            else sconv.inkling2_exchange_block_rows(
+                partial, block_positions=sorted_rows.block_positions, **rows
             )
         )
         return self._sharded_conv(

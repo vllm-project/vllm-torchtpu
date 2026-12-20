@@ -1012,6 +1012,34 @@ def test_sharded_short_conv_matches_full(tp_size: int, num_reqs: int) -> None:
     )
 
 
+@pytest.mark.parametrize("tp_size", [4, 16])
+@pytest.mark.parametrize("num_reqs", [8, 4], ids=["full", "padded"])
+def test_exchange_rows_reads_permuted_blocks(tp_size: int, num_reqs: int) -> None:
+    """A partial whose row blocks a device-sorted collective permuted gives,
+    with the blocks' positions, the exchange rows of the partial in rank order
+    (bit for bit); without them it does not (the check can fail). At tp 16 a
+    shard (2 rows) is shorter than the history, so halos cross blocks."""
+    rng = np.random.default_rng(7)
+    max_num_seqs, num_tokens, channels = 10, 32, 16
+    qsl, _, dist = _metadata(_SHARDED_CONV_REQS[:num_reqs], max_num_seqs)
+    qsl, dist = jnp.asarray(qsl), jnp.asarray(dist)
+    partial = _bf16(rng, (num_tokens, channels))
+    positions = rng.permutation(tp_size).astype(np.int32)
+    blocks = np.asarray(partial).reshape(tp_size, -1, channels)
+    permuted = np.empty_like(blocks)
+    permuted[positions] = blocks  # shard r's rows at block positions[r]
+    permuted = jnp.asarray(permuted.reshape(num_tokens, channels))
+    exchange = jax.jit(sconv.exchange_rows, static_argnames=("tp_size", "history"))
+    kw = dict(tp_size=tp_size, history=_KERNEL - 1)
+    want = exchange(partial, qsl, dist, **kw)
+    got = exchange(permuted, qsl, dist, block_positions=jnp.asarray(positions), **kw)
+    np.testing.assert_array_equal(
+        np.asarray(got).view(np.uint16), np.asarray(want).view(np.uint16)
+    )
+    blind = exchange(permuted, qsl, dist, **kw)
+    assert not np.array_equal(np.asarray(blind), np.asarray(want))
+
+
 def test_taps_by_lag() -> None:
     """HF nn.Conv1d weights put the current token last; lag 0 is current."""
     weight = torch.randn(6, 1, _KERNEL)
@@ -1353,6 +1381,13 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
             tp_size=tp_size, history=_KERNEL - 1,
         )  # fmt: skip
         assert exchanged.shape == ((tp_size - 1 + seqs) * (_KERNEL - 1), 32)
+        from_blocks = sconv.inkling2_exchange_block_rows(
+            x, query_start_loc=meta["query_start_loc"],
+            request_distribution=meta["request_distribution"],
+            block_positions=torch.empty(tp_size, dtype=torch.int32),
+            tp_size=tp_size, history=_KERNEL - 1,
+        )  # fmt: skip
+        assert from_blocks.shape == exchanged.shape
         from_shard = sconv.inkling2_shard_exchange_rows(
             shard, query_start_loc=meta["query_start_loc"],
             request_distribution=meta["request_distribution"], rank=rank,

@@ -46,7 +46,7 @@ from __future__ import annotations
 import contextlib
 import re
 from collections.abc import Callable, Iterable, Sequence
-from typing import NamedTuple, cast
+from typing import Any, NamedTuple, cast
 
 import torch
 from torch import nn
@@ -81,8 +81,11 @@ from vllm.model_executor.models.utils import maybe_prefix
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.v1.attention.backend import AttentionType
 
+import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import bucket_filter
 from vllm_torchtpu.distributed.collectives import all_to_all
+from vllm_torchtpu.distributed.ep_mesh import device_sorted_group
+from vllm_torchtpu.distributed.mesh_utils import get_cp_group_layout
 from vllm_torchtpu.layers.adapter import dense_sequence_parallel
 from vllm_torchtpu.layers.adapter.linear_common import (
     KEEP_VLLM_LAYOUT_ATTR,
@@ -98,6 +101,7 @@ from .conv_state import (
     Inkling2ConvState,
     PendingPieces,
     PieceRows,
+    SortedRows,
     conv_state_shape,
     runtime_metadata,
 )
@@ -126,21 +130,49 @@ def _local_kv_heads(config: Inkling2LoopTextConfig) -> int:
     return max(1, config.num_key_value_heads // get_tensor_model_parallel_world_size())
 
 
+def _sorted_moe_rows_group() -> tuple[Any, tuple[int, ...]] | None:
+    """The device-sorted TP group a sequence-parallel step's MoE gathers and
+    sums its rows over (``device_sorted_group``), or None to keep rank order.
+
+    XLA's SparseCore all-gather and reduce-scatter take their faster
+    algorithms only over device-id ordered groups, and on tpu7x hosts rank
+    order is not device-id order. Kept in rank order: where the two agree;
+    where the TP group is not the whole world (``new_group`` is collective
+    over the world, and here builds one group's copy only); and under
+    TPU_MOE_SKIP_PADDED_TOKENS, whose padding mask is in rank order."""
+    tp_group = get_tp_group()
+    if envs.TPU_MOE_SKIP_PADDED_TOKENS or tp_group.world_size != (
+        torch.distributed.get_world_size()
+    ):
+        return None
+    device_ids = get_cp_group_layout(tp_group).device_ids
+    if list(device_ids) == sorted(device_ids):
+        return None
+    return device_sorted_group(tp_group)
+
+
 class TokenShard:
     """A sequence-parallel step: between the TP projections every rank keeps
     only its rows ``[rank * T / size, (rank + 1) * T / size)`` of the residual
     stream, so the row-wise work (attention residuals, norms, output convs)
     runs on ``1 / size`` of the rows. ``rank`` is a 1-element int32 tensor, so
-    every rank traces the same graph."""
+    every rank traces the same graph. With ``sorted_rows`` the MoE gathers its
+    rows (and routes) over that device-sorted group, so they come out in its
+    block order, and sums them back over it."""
 
     def __init__(
-        self, num_tokens: int | torch.SymInt, rank: torch.Tensor, size: int
+        self,
+        num_tokens: int | torch.SymInt,
+        rank: torch.Tensor,
+        size: int,
+        sorted_rows: SortedRows | None = None,
     ) -> None:
         # Equal shards: the token count divides by the ranks.
         torch._check(num_tokens % size == 0)
         self.num_tokens = num_tokens
         self.rank = rank
         self.size = size
+        self.sorted_rows = sorted_rows
 
     def split(self, x: torch.Tensor) -> torch.Tensor:
         return dense_sequence_parallel.slice_token_shard(
@@ -150,16 +182,25 @@ class TokenShard:
     def gather(self, x: torch.Tensor) -> torch.Tensor:
         return dense_sequence_parallel.all_gather_tokens(x, self.num_tokens)
 
+    def gather_moe(self, x: torch.Tensor) -> torch.Tensor:
+        """``gather`` of the MoE's rows: in ``sorted_rows``' block order when
+        there is one."""
+        if self.sorted_rows is None:
+            return self.gather(x)
+        # The narrow only carries the symbolic token count, as in `gather`.
+        return self.sorted_rows.gather(x).narrow(0, 0, self.num_tokens)
+
     def gather_routes(
         self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """All-gathers the shards' MoE routes in one collective: the weights'
-        fp32 bits ride beside the int32 expert ids, so both arrive exact."""
+        """All-gathers the shards' MoE routes in one collective (``gather_moe``,
+        so they line up with the rows): the weights' fp32 bits ride beside the
+        int32 expert ids, so both arrive exact."""
         topk = topk_ids.shape[-1]
         packed = torch.cat(
             [topk_ids.to(torch.int32), topk_weights.float().view(torch.int32)], dim=-1
         )
-        packed = self.gather(packed)
+        packed = self.gather_moe(packed)
         weights = packed[:, topk:].contiguous().view(torch.float32)
         return weights.to(topk_weights.dtype), packed[:, :topk].contiguous()
 
@@ -958,15 +999,19 @@ class Inkling2MoE(nn.Module):
         # Given a gate, the runner computes the router logits from x itself.
         return self.experts(hidden_states=x, router_logits=x)
 
-    def forward_token_shard(self, x: torch.Tensor, shard: TokenShard) -> torch.Tensor:
+    def forward_token_shard(
+        self, x: torch.Tensor, shard: TokenShard
+    ) -> tuple[torch.Tensor, SortedRows | None]:
         """This rank's partial sum of the MoE output over all the step's rows,
-        from its token shard ``x``. Routing is per row, so each rank routes
-        only its shard and the routes are gathered beside the rows: the
-        gate and top-k run on T / TP rows, and the routes need only the
-        shard, so they can be ready before the rows' all-gather ends. Layers
-        whose routes must be seen whole (routed-experts capture), whose runner
-        exchanges rows between DP ranks, or whose experts run on another path
-        than FP8's GMM route the gathered rows through the runner as before."""
+        from its token shard ``x``, and the device-sorted group whose block
+        order the rows are in (``shard.sorted_rows``; None: rank order).
+        Routing is per row, so each rank routes only its shard and the routes
+        are gathered beside the rows: the gate and top-k run on T / TP rows,
+        and the routes need only the shard, so they can be ready before the
+        rows' all-gather ends. Layers whose routes must be seen whole
+        (routed-experts capture), whose runner exchanges rows between DP
+        ranks, or whose experts run on another path than FP8's GMM route the
+        gathered rows through the runner as before, in rank order."""
         routed = self.experts.routed_experts
         method = routed.quant_method
         if (
@@ -975,11 +1020,12 @@ class Inkling2MoE(nn.Module):
             or routed.capture_fn is not None
             or self.experts.do_naive_dispatch_combine
         ):
-            return self(shard.gather(x))
+            return self(shard.gather(x)), None
         logits, _ = self.gate(x)
         topk_weights, topk_ids = method.route(routed, x, logits)
         topk_weights, topk_ids = shard.gather_routes(topk_weights, topk_ids)
-        return method.apply_routed(routed, shard.gather(x), topk_weights, topk_ids)
+        out = method.apply_routed(routed, shard.gather_moe(x), topk_weights, topk_ids)
+        return out, shard.sorted_rows
 
 
 class Inkling2MessageGate(nn.Module):
@@ -1220,12 +1266,14 @@ class Inkling2DecoderLayer(nn.Module):
             )
         else:
             # The conv of the ranks' summed partials, on this rank's rows.
+            moe_out, sorted_rows = self.mlp.forward_token_shard(mlp_in, shard)
             out = caches.conv_state.conv_token_shard(
-                self.mlp.forward_token_shard(mlp_in, shard),
+                moe_out,
                 self.mlp_taps,
                 ConvStream.MLP_OUT,
                 shard.rank,
                 shard.size,
+                sorted_rows,
             )
         return (partial + out.float()).to(dtype), None
 
@@ -1323,6 +1371,7 @@ class Inkling2LoopModel(nn.Module):
             torch.zeros(2, dtype=torch.int32, device=self.output_query.device),
             persistent=False,
         )
+        self.moe_rows_group = None
         if self.sequence_parallel:
             # This rank's index as a tensor: slicing by a Python int would
             # give every rank its own graph.
@@ -1335,6 +1384,16 @@ class Inkling2LoopModel(nn.Module):
                 ),
                 persistent=False,
             )
+            sorted_tp = _sorted_moe_rows_group()
+            if sorted_tp is not None:
+                self.moe_rows_group, positions = sorted_tp
+                self.register_buffer(
+                    "moe_row_blocks",
+                    torch.tensor(
+                        positions, dtype=torch.int32, device=self.output_query.device
+                    ),
+                    persistent=False,
+                )
 
     def set_piece_layout(self, ops: all_reduce.PieceConvOps) -> None:
         """Records this rank's piece of ``ops`` (called at load, per rank)."""
@@ -1389,7 +1448,14 @@ class Inkling2LoopModel(nn.Module):
         core = self.config.loop_core_layers
         shard = None
         if sequence_parallel:
-            shard = TokenShard(positions.shape[0], self.tp_rank, self.tp_size)
+            sorted_rows = (
+                None
+                if self.moe_rows_group is None
+                else SortedRows(self.moe_rows_group, self.moe_row_blocks)
+            )
+            shard = TokenShard(
+                positions.shape[0], self.tp_rank, self.tp_size, sorted_rows
+            )
             inputs_embeds = shard.split(inputs_embeds)
         h, blocks = inputs_embeds, []
         pending: PendingPieces | None = None

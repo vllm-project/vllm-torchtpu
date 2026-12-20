@@ -276,21 +276,45 @@ def ep_sorted_gather_group() -> tuple[Any, tuple[int, ...]] | None:
     must be called by every rank in the same order, at weight load.
     """
     group = get_ep_group()
-    device_ids = ep_device_ids()
-    if group is None or device_ids is None:
+    if group is None or ep_device_ids() is None:
         return None
-    ranks = tuple(int(r) for r in group.ranks)
+    return device_sorted_group(group)
+
+
+def device_sorted_group(group: Any) -> tuple[Any, tuple[int, ...]]:
+    """A process group over `group`'s ranks in ascending device-id order, and
+    positions[i], the sorted group's rank of `group` rank i.
+
+    XLA's SparseCore-offloaded all-gathers and reduce-scatters take their
+    faster algorithms only over device-id ordered replica groups (see
+    `_ep_mesh_order`), and on tpu7x hosts rank order is not device-id order.
+    A collective over this group hands out (all-gather) or takes in
+    (reduce-scatter) its row blocks in sorted order: block i belongs to
+    `group` rank `positions.index(i)`.
+
+    Collective over the whole world (`torch.distributed.new_group`, and the
+    device-id gather the first time): every rank calls it in the same order,
+    at load, never inside a traced forward.
+    """
+    layout = get_cp_group_layout(group)
+    ranks, device_ids = layout.ranks, layout.device_ids
+    _record_device_placement(ranks, device_ids)
     key = (ranks, device_ids)
     cached = _SORTED_GATHER_CACHE.get(key)
     if cached is not None:
         return cached
+    if len(set(device_ids)) != len(device_ids):
+        raise RuntimeError(
+            f"Two ranks report the same TPU global device id: {device_ids}"
+        )
     order = tuple(sorted(range(len(ranks)), key=device_ids.__getitem__))
     # sort_ranks=False, or new_group sorts the list back into global-rank
-    # order and the gather comes out in rank order again.
+    # order and the collectives come out in rank order again.
     pg = torch.distributed.new_group([ranks[e] for e in order], sort_ranks=False)
     positions = tuple(order.index(e) for e in range(len(ranks)))
     logger.info(
-        "Built EP sorted-gather group | device_ids=%s | ep_rank_order=%s",
+        "Built device-sorted group | ranks=%s | device_ids=%s | rank order=%s",
+        ranks,
         [device_ids[e] for e in order],
         order,
     )
