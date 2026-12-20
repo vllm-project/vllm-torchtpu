@@ -1203,17 +1203,50 @@ class DraftSwaWorkerSidecar:
         ):
             if self.row_bytes % 4096 == 0 and self.staging_rows > 1:
                 try:
-                    _default_draft_d2h(
-                        self._store_stagings[0].tensor,
-                        self._cpu_store_scratches[0],
-                        num_rows=1,
+                    probe_row = (
+                        torch.arange(self.row_bytes, dtype=torch.int64) % 127 + 1
+                    ).to(torch.int8)
+                    load_flat = self._cpu_load_scratches[0].view(
+                        self.staging_rows, self.row_bytes
                     )
+                    load_flat.zero_()
+                    load_flat[0].copy_(probe_row)
+                    self._cpu_store_scratches[0].zero_()
                     _default_draft_h2d(
                         self._cpu_load_scratches[0],
                         self._load_stagings[0].tensor,
                         num_rows=1,
                     )
-                    self._partial_slice_supported = True
+                    _default_draft_d2h(
+                        self._load_stagings[0].tensor,
+                        self._cpu_store_scratches[0],
+                        num_rows=1,
+                    )
+                    partial_row0 = (
+                        self._cpu_store_scratches[0]
+                        .view(self.staging_rows, self.row_bytes)[0]
+                        .clone()
+                    )
+                    self._cpu_store_scratches[0].zero_()
+                    _default_draft_d2h(
+                        self._load_stagings[0].tensor,
+                        self._cpu_store_scratches[0],
+                        num_rows=None,
+                    )
+                    full_row0 = self._cpu_store_scratches[0].view(
+                        self.staging_rows, self.row_bytes
+                    )[0]
+                    if torch.equal(partial_row0, probe_row) and torch.equal(
+                        partial_row0, full_row0
+                    ):
+                        self._partial_slice_supported = True
+                    else:
+                        logger.warning(
+                            "DraftSwaWorkerSidecar: partial-slice batch_transfer "
+                            "fidelity mismatch; falling back to full %d-row transfers",
+                            self.staging_rows,
+                        )
+                        self._partial_slice_supported = False
                 except (RuntimeError, ValueError) as exc:
                     logger.warning(
                         "DraftSwaWorkerSidecar: partial-slice batch_transfer "
@@ -1324,16 +1357,9 @@ class DraftSwaWorkerSidecar:
         self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
         return self._free_store_bufs.popleft()
 
-    def poll_store_batches(self) -> list[int]:
-        """Reap retired loads, drain async D2H futures, and kick off D2H for
-        retired packed store chunks. Returns fully completed batch IDs."""
-        self._reap_load_bufs()
+    def _promote_retired_packs(self) -> list[int]:
+        """Launch async D2H (or complete sync custom D2H) for retired packs."""
         completed: list[int] = []
-        while self._pending_d2h:
-            buf_idx, batch_id, slot_ids, future = self._pending_d2h.popleft()
-            if future is not None:
-                future.wait()
-            self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
         while self._pending_packs:
             buf_idx, batch_id, slot_ids, event = self._pending_packs[0]
             if not self._is_event_retired(event):
@@ -1346,6 +1372,19 @@ class DraftSwaWorkerSidecar:
             else:
                 self._sync_d2h(buf_idx, len(slot_ids))
                 self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+        return completed
+
+    def poll_store_batches(self) -> list[int]:
+        """Reap retired loads, drain async D2H futures, and kick off D2H for
+        retired packed store chunks. Returns fully completed batch IDs."""
+        self._reap_load_bufs()
+        completed: list[int] = []
+        while self._pending_d2h:
+            buf_idx, batch_id, slot_ids, future = self._pending_d2h.popleft()
+            if future is not None:
+                future.wait()
+            self._complete_store_chunk(buf_idx, batch_id, slot_ids, completed)
+        completed.extend(self._promote_retired_packs())
         return completed
 
     @staticmethod
@@ -1375,7 +1414,8 @@ class DraftSwaWorkerSidecar:
         current forward. Only drains the oldest in-flight buffer if the entire
         ring is full.
         """
-        completed = self.poll_store_batches()
+        self._reap_load_bufs()
+        completed = self._promote_retired_packs()
         if not pairs:
             completed.append(batch_id)
             return completed

@@ -2385,31 +2385,23 @@ def test_draft_store_per_step_coalescing_dedup_and_urgent_precedence(monkeypatch
     _register_req(sched, u2, [2, 3])
     guard.mark_draft_missing([3])
 
-    sched.build_connector_meta(_sched_output(finished={"u1", "u2"}))
-
-    # Reallocate block 3 to a fresh compute request r_fresh (moving 3 from
-    # missing_block_ids into reallocated_missing): u2 (urgent) must skip 3,
-    # while r_fresh (non-urgent) packs its freshly computed block 3!
-    r_fresh = _make_request("r_fresh", 1, num_computed_tokens=0)
-    r_fresh.block_hashes = [b"fresh_0000"]
-    kv_mgr.next_reuse_block_ids = [3]
-    kv_mgr.allocate_slots(r_fresh, 1024)
-    assert 3 not in guard.missing_block_ids and 3 in guard.reallocated_missing
-
-    # Also register 3 normal non-urgent finished requests on write-through-style
-    # pass? Easier: make u1, u2 urgent via _fresh_block_ids={1, 2, 3}, and add
-    # 2 normal window-flushed requests sharing k_shared_h and k_n1_h!
+    # Register two normal holders n1, n2 alongside victim holders u1, u2 so all
+    # 4 are in _wb_blocks before the combined urgent + window-flush step.
     n1 = _make_request("n1", 2, finished=True)
     n1.block_hashes = [k_shared_h, k_n1_h]
     _register_req(sched, n1, [10, 11])
     n2 = _make_request("n2", 2, finished=True)
     n2.block_hashes = [k_n1_h, k_n2_h]
     _register_req(sched, n2, [12, 13])
-    # Put n1, n2 in _wb_blocks and inject them into _wb_window_blocks so they
-    # store non-urgently in the exact same step u1, u2 store urgently!
-    sched.build_connector_meta(_sched_output(finished={"n1", "n2"}))
-    # Restore reallocated_missing for block 3 since the registration step cleared it.
-    guard.reallocated_missing.add(3)
+    sched.build_connector_meta(_sched_output(finished={"u1", "u2", "n1", "n2"}))
+
+    # Reallocate block 3 via guarded_allocate_slots, moving 3 from
+    # missing_block_ids into reallocated_missing so u2 (urgent) skips 3.
+    r_fresh = _make_request("r_fresh", 1, num_computed_tokens=0)
+    r_fresh.block_hashes = [b"fresh_0000"]
+    kv_mgr.next_reuse_block_ids = [3]
+    kv_mgr.allocate_slots(r_fresh, 1024)
+    assert 3 not in guard.missing_block_ids and 3 in guard.reallocated_missing
 
     monkeypatch.setattr(
         sched,

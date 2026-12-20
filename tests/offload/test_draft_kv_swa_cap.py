@@ -1879,27 +1879,34 @@ class TestDraftSwaHardeningAndCoverage:
         _mark_tpu(async_sidecar)
 
         # Batch 1: 11 pairs = 2 chunks (8 + 3) -> bufs 0, 1;
-        # Batch 2: 2 pairs -> buf 2; Batch 3: 1 pair -> buf 3. ALL with 0 sync!
+        # Batch 2: 2 pairs -> buf 2; leaves buf 3 FREE! All with 0 sync.
         b1_pairs = [(i, i) for i in range(11)]
         assert async_sidecar.store_batch(batch_id=1, pairs=b1_pairs) == []
         assert async_sidecar.store_batch(batch_id=2, pairs=[(11, 11), (12, 12)]) == []
-        assert async_sidecar.store_batch(batch_id=3, pairs=[(13, 13)]) == []
         assert sync_waits == []
-        assert len(async_sidecar._free_store_bufs) == 0
-        assert len(async_sidecar._pending_packs) == 4
-        assert async_sidecar._batch_remaining_chunks == {1: 2, 2: 1, 3: 1}
+        assert len(async_sidecar._free_store_bufs) == 1
+        assert len(async_sidecar._pending_packs) == 3
+        assert async_sidecar._batch_remaining_chunks == {1: 2, 2: 1}
         assert d2h_launches == []
 
-        # Retire ONLY chunk 0 of batch 1 (ev 0) -> explicit poll_store_batches
-        # launches non-blocking D2H (num_rows=8) into _pending_d2h without
-        # waiting or completing batch 1 (cross-step TransferFuture overlap).
+        # Retire ONLY chunk 0 of batch 1 (ev 0) -> poll_store_batches launches
+        # non-blocking D2H (num_rows=8) into _pending_d2h without waiting or
+        # completing batch 1.
         store_ev_retired[0] = True
         assert async_sidecar.poll_store_batches() == []
         assert len(d2h_launches) == 1 and d2h_launches[0][1] == 8
         assert futures[0].waited is False
         assert len(async_sidecar._pending_d2h) == 1
-        # Next step's poll drains future[0] -> frees buf 0, batch 1 still has 1
-        # chunk left so it is NOT completed yet!
+
+        # Same-step overlap (P2-1): calling store_batch(3) right after
+        # poll_store_batches() while buf 3 is free MUST NOT wait on futures[0]!
+        assert async_sidecar.store_batch(batch_id=3, pairs=[(13, 13)]) == []
+        assert futures[0].waited is False
+        assert len(async_sidecar._pending_d2h) == 1
+        assert sync_waits == []
+
+        # Next step's poll drains futures[0] -> frees buf 0; batch 1 still has
+        # 1 chunk left so it is NOT completed yet!
         assert async_sidecar.poll_store_batches() == []
         assert futures[0].waited is True
         assert async_sidecar._batch_remaining_chunks[1] == 1
@@ -1912,10 +1919,10 @@ class TestDraftSwaHardeningAndCoverage:
         assert len(async_sidecar._free_store_bufs) == 0
 
         # Retire b1-c1 (ev 1) WITHOUT calling poll_store_batches first, then
-        # immediately submit Batch 5: store_batch's internal poll promotes buf 1
-        # into _pending_d2h while bufs 2, 3, 0 stay in _pending_packs, so
-        # _acquire_store_buf MUST drain _pending_d2h (completing batch 1!) with
-        # ZERO TPU _sync_wait!
+        # immediately submit Batch 5: store_batch's _promote_retired_packs
+        # promotes buf 1 into _pending_d2h while bufs 2, 3, 0 stay in
+        # _pending_packs, so _acquire_store_buf MUST drain _pending_d2h
+        # (completing batch 1!) with ZERO TPU _sync_wait!
         store_ev_retired[1] = True
         assert async_sidecar.store_batch(batch_id=5, pairs=[(15, 15)]) == [1]
         assert sync_waits == []
@@ -1936,6 +1943,24 @@ class TestDraftSwaHardeningAndCoverage:
         assert async_sidecar.poll_store_batches() == [3, 4, 5, 6]
         assert len(async_sidecar._free_store_bufs) == 4
         assert async_sidecar._batch_remaining_chunks == {}
+
+        # Bit-exact fidelity across ALL 4 store ring buffers (0..3) and all 17
+        # stored (block, slot) pairs against a CPU-path reference sidecar.
+        ref_sidecar = DraftSwaWorkerSidecar(
+            src_draft,
+            num_blocks=num_blocks,
+            capacity=32,
+            staging_rows=8,
+            staging_buffers=1,
+            programs=_make_cpu_jax_programs,
+        )
+        assert ref_sidecar.store_batch(
+            batch_id=99, pairs=[(i, i) for i in range(17)]
+        ) == [99]
+        for slot in range(17):
+            assert torch.equal(
+                async_sidecar.host_pool[slot], ref_sidecar.host_pool[slot]
+            )
 
     def test_worker_sidecar_partial_slice_batch_transfer_and_probe_fallback(
         self, monkeypatch
@@ -2019,8 +2044,9 @@ class TestDraftSwaHardeningAndCoverage:
         assert len(sync_log) == 1
         assert len(sync_log[0]) == 2 * 2 + len(draft_pools)
         assert calls == [
-            ("d2h_sync", ([0], [0], [1])),
             ("h2d_sync", ([0], [0], [1])),
+            ("d2h_sync", ([0], [0], [1])),
+            ("d2h_sync", ()),
         ]
         calls.clear()
         sc_ok.store_batch(batch_id=1, pairs=[(0, 0), (1, 1), (2, 2), (3, 3), (4, 4)])
@@ -2052,6 +2078,19 @@ class TestDraftSwaHardeningAndCoverage:
         calls.clear()
         sc_fb.load_and_unpack([(0, 10), (1, 11)])
         assert calls == [("h2d_sync", ())]
+
+        # (3) Probe succeeds without exception BUT corrupts partial row 0 ->
+        # data-fidelity check detects mismatch and falls back to full transfers!
+        def _corrupt_partial_d2h(srcs, dsts, *rest):
+            if rest:
+                dsts[0][: rest[2][0]].fill_(0)
+            else:
+                dsts[0].copy_(srcs[0])
+
+        monkeypatch.setattr(bt, "batch_transfer_d2h_sync", _corrupt_partial_d2h)
+        sc_bad = _make_tpu_sim_sidecar([])
+        sc_bad.precompile()
+        assert sc_bad._partial_slice_supported is False
 
     def test_stage3_split_packed_precompile_uses_chunk_max(self, monkeypatch):
         from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
