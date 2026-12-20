@@ -151,12 +151,8 @@ def hc_comm_scratch(ex: ExecSpec, h: int) -> list[ScratchReq]:
     reqs = [
         ScratchReq("hc_send", pltpu.VMEM(send, BF16)),
         ScratchReq("hc_recv", pltpu.VMEM(recv, BF16)),
-        ScratchReq(
-            "hc_ar_ssem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))
-        ),
-        ScratchReq(
-            "hc_ar_rsem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))
-        ),
+        ScratchReq("hc_ar_ssem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))),
+        ScratchReq("hc_ar_rsem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))),
     ]
     if cp.HIER == HIER_EXACT_WIDTH:
         reqs += [
