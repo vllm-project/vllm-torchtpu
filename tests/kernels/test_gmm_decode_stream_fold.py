@@ -462,8 +462,8 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
     ],
 )
 def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap):
-    """compact=True rolls the cold loops only (activation, write-back,
-    combine, gather, mask): same bits."""
+    """Compact levels 1 and 2 roll cold loops only (activation, write-back,
+    combine, gather, mask): the same bits as level 0."""
     wts = _weights()
     revert, gs, valid, w, _ = _routing(num_tokens, 4, 13, share, hot)
     hidden = jax.random.uniform(
@@ -495,7 +495,7 @@ def test_fold_compact_env(monkeypatch):
     ]
     monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96:1,192-512")
     assert M._fold_compact(64) == 1 and M._fold_compact(128) == 0
-    for bad in ("32", "96-32", "a-b", "32-96:3"):
+    for bad in ("32", "96-32", "a-b", "32-96:3", "32-512;192-224:1"):
         monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
         with pytest.raises(ValueError):
             M._fold_compact(32)

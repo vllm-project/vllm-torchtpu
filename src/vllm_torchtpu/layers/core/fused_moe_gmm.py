@@ -2214,7 +2214,12 @@ def _fold_compact(num_tokens: int) -> int:
                 f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
                 "want <lo>-<hi>[:<level 1|2>][;...], lo <= hi"
             )
-        spans.append((int(m.group(1)), int(m.group(2)), int(m.group(3) or 2)))
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in spans):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: {span!r} overlaps"
+            )
+        spans.append((lo, hi, int(m.group(3) or 2)))
     return next((lvl for lo, hi, lvl in spans if lo <= num_tokens <= hi), 0)
 
 
