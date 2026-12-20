@@ -31,6 +31,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 from vllm.model_executor.models.utils import PPMissingLayer
 
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import gumbel_noise_from_uniform
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -179,7 +180,7 @@ def disable_ep_weight_filter_for_replicated_draft(
 
 
 def handoff_seed_tokens(
-    device_seed: torch.Tensor, req_ids: list[str], metadata: Any
+    runner: Any, device_seed: torch.Tensor, req_ids: list[str], metadata: Any
 ) -> torch.Tensor:
     """Seeds a prefill-only draft's boundary row with the consumer's token.
 
@@ -188,7 +189,8 @@ def handoff_seed_tokens(
     row at the prompt boundary has to be built from the real continuation,
     which the send published in this step carries as
     ``SendMeta.next_prompt_token_id``. Requests without such a send keep the
-    sampled seed.
+    sampled seed. The rows and tokens reach ``runner``'s device through
+    ``stage_h2d_upload``.
     """
     reqs_to_send = getattr(metadata, "reqs_to_send", None)
     if not reqs_to_send:
@@ -204,8 +206,8 @@ def handoff_seed_tokens(
     if not indices:
         return device_seed
     seed = device_seed.clone()
-    seed[torch.tensor(indices, dtype=torch.long, device=seed.device)] = torch.tensor(
-        tokens, dtype=seed.dtype, device=seed.device
+    seed[stage_h2d_upload(runner, torch.tensor(indices, dtype=torch.long))] = (
+        stage_h2d_upload(runner, torch.tensor(tokens, dtype=seed.dtype))
     )
     return seed
 
