@@ -77,6 +77,7 @@ from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
 )
 from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.layers.adapter import (
+    moe_half_experts,
     moe_permute,
     moe_redundant,
     moe_route_select,
@@ -383,6 +384,11 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         # Redundant experts (VLLM_TPU_MOE_REDUNDANT_EXPERTS): extra local slots
         # for copies of other ranks' experts; 0 when off.
         num_experts += moe_redundant.prepare(layer)
+        # Half-expert units (VLLM_TPU_MOE_HALF_EXPERTS): twice the slots at
+        # half the intermediate columns; off by default.
+        num_experts, intermediate_size_per_partition = moe_half_experts.prepare(
+            layer, num_experts, hidden_size, intermediate_size_per_partition
+        )
         # Static expert permutation (VLLM_TPU_MOE_EXPERT_PERMUTATION): permuted
         # global->local expert map before the weights load; off by default.
         moe_permute.prepare(layer)
@@ -411,7 +417,8 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 getattr(layer, name),
                 {"quant_method": FusedMoeWeightScaleSupported.TENSOR.value},
             )
-        moe_redundant.wrap_weight_loaders(layer)
+        if not moe_half_experts.wrap_weight_loaders(layer):
+            moe_redundant.wrap_weight_loaders(layer)
         moe_tp_dense.prepare(layer, hidden_size, intermediate_size_per_partition)
         moe_tp_dense.wrap_weight_loaders(layer)
 
@@ -494,6 +501,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         weights, mode = _prepare_moe_weights(
             layer, w13_scale_f, w2_scale_f, requant_block, scale_dtype
         )
+        weights = moe_half_experts.merge_weights(layer, weights)
         if op is not None:
             validate_prepared = (
                 adaptive_moe.fused_moe_ep_unsupported_reason
@@ -553,6 +561,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=layer.w13_weight.device)
         moe_redundant.install(layer)
+        moe_half_experts.install(layer)
         moe_route_select.prepare(layer)
         moe_permute.install(layer)
         moe_tp_dense.finalize(layer, w13_scale_4d, activation_str)
@@ -560,15 +569,16 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
             _log_skip_padded_once()
         if not self._use_adaptive_fused_moe:
+            routes = moe_half_experts.routes(layer, layer.moe_config.experts_per_token)
             prebuild_fused_moe_kernel(
-                topk=layer.moe_config.experts_per_token,
+                topk=routes,
                 activation=activation_str,
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
                 native_experts=moe_redundant.native_experts(layer),
             )
             if moe_route_select.makes_plan(layer):
                 prebuild_fused_moe_kernel(
-                    topk=layer.moe_config.experts_per_token,
+                    topk=routes,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
                     native_experts=moe_redundant.native_experts(layer),
@@ -576,7 +586,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 )
             if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
                 shared_kw = dict(
-                    topk=layer.moe_config.experts_per_token,
+                    topk=routes,
                     activation=activation_str,
                     use_ep=layer.moe_config.moe_parallel_config.use_ep,
                     tp_dense=moe_tp_dense.active(layer),
@@ -658,7 +668,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             "topk_weights": topk_weights,
             "topk_ids": topk_ids,
             "experts_start": layer._experts_start,
-            "topk": layer.moe_config.experts_per_token,
+            "topk": moe_half_experts.routes(layer, layer.moe_config.experts_per_token),
             "activation": activation_str,
         }
         if pipelined:
@@ -735,7 +745,15 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 topk_ids, topk_weights
             )
         logical_ids = topk_ids
-        if moe_redundant.ENABLED:
+        if moe_half_experts.plan_of(layer) is not None:
+            # Each pick to its two units' native slots (padded routes: -1).
+            topk_ids = torch.where(
+                topk_weights != 0, topk_ids, torch.full_like(topk_ids, -1)
+            )
+            topk_ids, topk_weights = moe_half_experts.to_native_units(
+                layer, topk_ids, topk_weights
+            )
+        elif moe_redundant.ENABLED:
             # Logical -> physical slot ids (identity for layers without
             # replicas); experts_start below is then rank * slots.
             topk_ids = moe_redundant.to_physical(layer, topk_ids, topk_weights)
@@ -764,7 +782,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         prebuild_fused_moe_shared_rs_kernel(
             armed,
             parts=parts,
-            topk=layer.moe_config.experts_per_token,
+            topk=moe_half_experts.routes(layer, layer.moe_config.experts_per_token),
             activation=self._tpu_activation_str,
             tp_dense=moe_tp_dense.active(layer),
             native_experts=moe_redundant.native_experts(layer),
@@ -807,7 +825,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             shared_act=shared_act,
             shared_w=shared_w,
             shared_scale=shared_scale,
-            topk=layer.moe_config.experts_per_token,
+            topk=moe_half_experts.routes(layer, layer.moe_config.experts_per_token),
             activation=activation_str,
             # Same subgraph inputs as apply_monolithic's TP-dense op.
             tp_dense=(

@@ -34,6 +34,7 @@ from torch_tpu._internal import pallas
 from vllm_torchtpu import envs
 from vllm_torchtpu.kernels import moe_route_select as _kernel
 from vllm_torchtpu.layers.adapter import (
+    moe_half_experts,
     moe_permute,
     moe_redundant,
     moe_route_trace,
@@ -77,7 +78,14 @@ _ops: dict[tuple, Any] = {}
 
 
 def _get_op(
-    topk: int, scale: float, ep: int, local: int, slots: int, router: bool, groups: int
+    topk: int,
+    scale: float,
+    ep: int,
+    local: int,
+    slots: int,
+    halves: int,
+    router: bool,
+    groups: int,
 ):
     """The kernel as a torch op, its statics bound (one op per layer shape and
     stage set): the [T, K] weights and slots, or with ``groups`` their fold
@@ -88,11 +96,20 @@ def _get_op(
     plan (``groups`` 0) -- so traces that run `moe_route_select` first read
     the layer's operands in the exact order of the non-kernel routing chain
     and `fused_moe_gmm`, which `shape_variants` hand-over requires."""
-    key = (topk, scale, ep, local, slots, router, groups)
+    key = (topk, scale, ep, local, slots, halves, router, groups)
     op = _ops.get(key)
     if op is not None:
         return op
-    kw = dict(topk=topk, scale=scale, ep=ep, local=local, slots=slots, groups=groups)
+    kw = dict(
+        topk=topk,
+        scale=scale,
+        ep=ep,
+        local=local,
+        slots=slots,
+        groups=groups,
+        halves=halves,
+    )
+    routes = 2 * topk if halves else topk
 
     def fold(start: jax.Array) -> dict:
         return dict(experts_start=start) if groups else {}
@@ -140,14 +157,14 @@ def _get_op(
         t, dev = first.shape[0], first.device
         if not groups:
             return (
-                torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
-                torch.empty((t, topk), dtype=torch.int32, device=dev),
+                torch.empty((t, routes), dtype=torch.bfloat16, device=dev),
+                torch.empty((t, routes), dtype=torch.int32, device=dev),
             )
         tp = -(-t // 128) * 128
         return (
             torch.empty((groups,), dtype=torch.int32, device=dev),
-            torch.empty((topk, tp), dtype=torch.int32, device=dev),
-            torch.empty((t, topk), dtype=torch.bfloat16, device=dev),
+            torch.empty((routes, tp), dtype=torch.int32, device=dev),
+            torch.empty((t, routes), dtype=torch.bfloat16, device=dev),
             torch.empty((1,), dtype=torch.int32, device=dev),
         )
 
@@ -156,7 +173,7 @@ def _get_op(
     return op
 
 
-def _op_statics(layer: Any) -> tuple[int, float, int, int, int]:
+def _op_statics(layer: Any) -> tuple[int, float, int, int, int, int]:
     plan = layer._rx_plan
     return (
         layer.moe_config.experts_per_token,
@@ -164,6 +181,7 @@ def _op_statics(layer: Any) -> tuple[int, float, int, int, int]:
         plan.ep,
         plan.local_native,
         plan.slots_total,
+        moe_half_experts.copies(layer),
     )
 
 
@@ -295,7 +313,8 @@ def route(
     num_tokens = router_logits.shape[0]
     statics = _op_statics(layer)
     groups = _fold_groups(layer) if want_plan else 0
-    if groups and not route_plan_fold_tokens(num_tokens, statics[0], groups):
+    routes = moe_half_experts.routes(layer, statics[0])
+    if groups and not route_plan_fold_tokens(num_tokens, routes, groups):
         groups = 0
     router = _router_applies(layer, x, router_logits)
     # Read operands in the first-use order of the non-kernel routing chain +

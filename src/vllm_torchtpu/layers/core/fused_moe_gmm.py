@@ -30,8 +30,12 @@ from vllm_torchtpu.kernels.experimental.moe_dense_expert_fp4 import (
     can_use_dense_expert_fp4,
     dense_expert_moe_fp4,
 )
-from vllm_torchtpu.kernels.megablox import moe_route_plan
-from vllm_torchtpu.kernels.megablox import pair_combine, scale_pairs
+from vllm_torchtpu.kernels.megablox import (
+    gmm_decode_stream,
+    moe_route_plan,
+    pair_combine,
+    scale_pairs,
+)
 from vllm_torchtpu.kernels.megablox import tc_combine as tc_combine_mod
 from vllm_torchtpu.kernels.megablox.gmm_v2 import (
     get_packing_factor,
@@ -1495,6 +1499,12 @@ def fused_moe_func(
     _, padded_hidden_size, _ = w1.shape
     packing_factor = get_packing_factor(w1.dtype, rhs_quant_dtype)
     padded_hidden_size *= packing_factor
+    # Half-expert units (layers/adapter/moe_half_experts.py): gate_up in the
+    # streamed kernels' merged layout, two routes (units) per expert pick.
+    unit_routes = 1
+    if packing_factor == 1 and gmm_decode_stream.gate_up_sub(w1, w2) == 2:
+        padded_hidden_size *= 2
+        unit_routes = 2
 
     assert topk_weights.shape == (num_tokens, topk)
     assert topk_ids.shape == (num_tokens, topk)
@@ -1527,7 +1537,9 @@ def fused_moe_func(
         )
 
     onehot_permute = (
-        use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold
+        use_ep
+        and use_sparse_core
+        and num_tokens * topk // unit_routes <= onehot_moe_permute_threshold
     )
     if onehot_permute:
         # The one-hot permute and unpermute are matmuls across all tokens, and
@@ -1653,6 +1665,11 @@ def fused_moe_func(
         if onehot_permute and w1_bias is None and w2_bias is None
         else None
     )
+    if unit_routes == 2 and not (route_plan_fold and fold is not None):
+        raise ValueError(
+            "half-expert units (merged gate_up) need the folded decode MoE kernel; "
+            f"a {num_tokens}-token step does not take it (moe_half_experts)"
+        )
     # One-hot steps never combine on the TensorCore (_tc_shared_applies), so
     # the shared expert is added after the combine, as on moe_gmm's path.
     if route_plan_fold and fold is not None:
@@ -1942,6 +1959,10 @@ def _stream_fold_plan(
     stream = _decode_stream_spec()
     num_tokens, hidden_size = hidden_states.shape
     rows = num_tokens * topk
+    # Half-expert units route each pick twice: the permute and sort caps
+    # count picks (fold_rcap sizes the routed-row buffer on them too).
+    unit_routes = gmm_decode_stream.gate_up_sub(w1, w2) if _is_fp4_weight(w1) else 1
+    picks = rows // unit_routes
     if (
         stream is None
         or not (
@@ -1949,7 +1970,7 @@ def _stream_fold_plan(
             or (route_plan_fold and num_tokens <= _fold_small_max_tokens())
         )
         or tc_shared
-        or not (_BOUNDED_ONEHOT and _COUNTING_SORT and rows <= _SINGLE_SORT_MAX_ROWS)
+        or not (_BOUNDED_ONEHOT and _COUNTING_SORT and picks <= _SINGLE_SORT_MAX_ROWS)
         or envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
         or topk_weights.dtype != hidden_states.dtype
         or hidden_states.dtype != jnp.bfloat16
@@ -1957,14 +1978,14 @@ def _stream_fold_plan(
         or not (_is_fp4_weight(w1) and _is_fp4_weight(w2))
         or get_packing_factor(w1.dtype, rhs_quant_dtype) != 1
         or get_packing_factor(w2.dtype, rhs_quant_dtype) != 1
-        or rows > onehot_moe_permute_threshold
+        or picks > onehot_moe_permute_threshold
         or not (route_plan_fold or _use_bounded_onehot(num_tokens, rows, hidden_states))
     ):
         return None
     chunk, slots, max_m = stream
     w1_scale = w1_scale if w1_scale is None or w1_scale.ndim == 4 else w1_scale[:, :, None]
     w2_scale = w2_scale if w2_scale is None or w2_scale.ndim == 4 else w2_scale[:, :, None]
-    lhs = jax.ShapeDtypeStruct((rows, hidden_size), hidden_states.dtype)
+    lhs = jax.ShapeDtypeStruct((picks, hidden_size), hidden_states.dtype)
     if gmm_decode_stream.eligible(
         lhs, w1, w2, w1_scale, w2_scale, activation, chunk, max_m
     ) is not None:
@@ -1972,9 +1993,16 @@ def _stream_fold_plan(
     if num_tokens > _FOLD_MAX_TOKENS:
         large = _large_fold_rcap()
         max_rcap = min(max_rcap, large) if max_rcap else large
+        # Units: a rank's unit routes pass 512 rows at 512 tokens; twice the
+        # cap keeps them in one window (no second weight stream).
+        max_rcap *= unit_routes
     rcap = gmm_decode_stream.fold_rcap(
         num_tokens, topk, hidden_size, w2.shape[1], w2.shape[2], chunk, slots,
-        max_rcap, pad_rows=route_plan_fold and num_tokens < _FOLD_MIN_TOKENS,
+        max_rcap,
+        # Units' picks-sized cap rounds up within the T x 2K unit routes.
+        pad_rows=(route_plan_fold and num_tokens < _FOLD_MIN_TOKENS)
+        or unit_routes > 1,
+        sub=unit_routes,
     )
     if rcap is None:
         return None

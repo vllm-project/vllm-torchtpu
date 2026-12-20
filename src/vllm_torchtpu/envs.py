@@ -205,6 +205,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_INDEXER_K20: str = ""
     TPU_MOE_SKIP_PADDED_MIN_ROUTES: int = 0
     VLLM_TPU_MOE_REDUNDANT_PLACEMENT: str = ""
+    VLLM_TPU_MOE_HALF_EXPERTS: str = ""
     TPU_MOE_EXPERT_PERMUTATION: str = ""
     USE_PHASED_PROFILER: bool = False
     TPU_KERNEL_ITER_MODE: bool = False
@@ -1973,6 +1974,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buffers, never as constants. Route-trace keys ("moe<i>", the i-th MoE
     # layer) come from `python -m vllm_torchtpu.layers.adapter.moe_redundant LOG`.
     "VLLM_TPU_MOE_REDUNDANT_PLACEMENT": env_str("VLLM_TPU_MOE_REDUNDANT_PLACEMENT", ""),
+    # Half-expert units on the redundant-expert EP path
+    # (layers/adapter/moe_half_experts.py): each routed expert's intermediate
+    # columns as two units on two ranks, the replica slots holding unit
+    # copies. "builtin:<name>" or a JSON path, per layer {"b": [B rank-slot of
+    # each expert], "rep": [unit of each replica slot]}. Empty = off. Under
+    # units, TPU_MOE_DECODE_STREAM_FOLD_LARGE_RCAP counts picks (two routed rows
+    # each); TPU_MOE_DECODE_STREAM_FOLD_COMBINE still counts rows.
+    "VLLM_TPU_MOE_HALF_EXPERTS": env_str("VLLM_TPU_MOE_HALF_EXPERTS", ""),
     # Static expert permutation on the grouped-matmul EP path
     # (layers/adapter/moe_permute.py): which EP rank holds which expert, per
     # MoE layer, with no extra slots. "builtin:<name>", a JSON path or inline

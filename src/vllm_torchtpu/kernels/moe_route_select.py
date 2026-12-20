@@ -39,6 +39,11 @@ Optional stages, each the chain's result bit for bit on tpu7x:
 The selection rule (ties to the lowest id), the move walk and the plan are
 the chain's; the renormalization adds the four picks in the order XLA's row
 sum adds them on tpu7x (measured, see `_kernel`).
+
+With ``halves`` every expert is two units of half its intermediate columns
+(``layers/adapter/moe_half_experts.py``): a pick routes to both, its A unit
+on the expert's rank and its B unit where the layer's table puts it, with the
+pick's weight each; loads and moves count units.
 """
 
 from __future__ import annotations
@@ -144,7 +149,7 @@ def _row_counts(onehot: jax.Array, tp: int) -> jax.Array:
     )
 
 
-def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
+def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups, halves):
     it = iter(refs)
     a_ref = next(it)  # router: bf16 rows [T, H]; else f32 router logits [T, E]
     g_ref = next(it) if router else None
@@ -159,6 +164,11 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     # copied in before the body starts).
     mv_copy = pltpu.make_async_copy(mv_hbm, mv_ref, mv_sem)
     mv_copy.start()
+    if halves:
+        # Row 0 of the halves table: each expert's B unit, as a vector.
+        bv_ref, bv_sem = next(it), next(it)
+        bv_copy = pltpu.make_async_copy(mv_hbm.at[pl.ds(0, 1)], bv_ref, bv_sem)
+        bv_copy.start()
 
     t = a_ref.shape[0]
     n = b_ref.shape[1]
@@ -196,14 +206,26 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     padded = _pad_lanes(pad_ref[...], tp, 1) != 0
     row8 = lax.broadcasted_iota(jnp.int32, (8, tp), 0)
     w8 = jnp.zeros((8, tp), f32)
-    ids8 = jnp.full((8, tp), -1, jnp.int32)
+    ids8 = jnp.full((8, tp), -1, jnp.int32)  # routes: experts, or units
     touched = jnp.zeros((n, tp), jnp.bool_)
+    # Experts per rank (`local` counts units under halves: two per expert).
+    per_rank = local // 2 if halves else local
+    if halves:
+        bv_copy.wait()
+        bvec = bv_ref[...]  # [1, n]: B unit of expert e on lane e
+        bcol = jnp.broadcast_to(bvec, (n, n)).T[:, :1]  # [n, 1]
     for j in range(topk):
         w = (ws[j] / total) * scale
         wq = jnp.where(padded, 0.0, w.astype(wdt).astype(f32))
         live = wq != 0  # padded tokens and zero weights route nowhere
         w8 = jnp.where(row8 == j, wq, w8)
-        ids8 = jnp.where(row8 == j, jnp.where(live, idxs[j], -1), ids8)
+        unit = idxs[j]
+        if halves:
+            unit = idxs[j] // per_rank * local + idxs[j] % per_rank
+            b_unit = jnp.sum(jnp.where(picks[j], bcol, 0), axis=0, keepdims=True)
+            w8 = jnp.where(row8 == j + topk, wq, w8)
+            ids8 = jnp.where(row8 == j + topk, jnp.where(live, b_unit, -1), ids8)
+        ids8 = jnp.where(row8 == j, jnp.where(live, unit, -1), ids8)
         touched = touched | (picks[j] & live)
     # Experts hit (lane e), as an exact small integer matmul. The move walk
     # on the scalar core takes each rank's load (hit experts) and each move's
@@ -216,38 +238,50 @@ def _kernel(*refs, topk, scale, ep, local, slots, k, router, groups):
     fields = []
     for r0 in range(0, ep, per):
         place = jnp.zeros((1, _LANES), f32)
+        b_place = jnp.zeros((1, _LANES), f32)
         for r in range(r0, min(ep, r0 + per)):
-            place = jnp.where(lane // local == r, float(1 << bits * (r - r0)), place)
-        fields.append(jnp.sum(hit01 * place).astype(jnp.int32))
+            bit = float(1 << bits * (r - r0))
+            place = jnp.where(lane // per_rank == r, bit, place)
+            if halves:  # an expert's B unit loads its own rank
+                b_place = jnp.where(bvec // local == r, bit, b_place)
+        fields.append(jnp.sum(hit01 * (place + b_place)).astype(jnp.int32))
     mv_copy.wait()
+
+    def move(i):
+        """Copy i's (expert, unit, physical slot): from (logical, physical)
+        pairs, or with halves from rows 1-3 (expert, unit, physical slot)."""
+        if not halves:
+            return mv_ref[2 * i], mv_ref[2 * i], mv_ref[2 * i + 1]
+        return tuple(mv_ref[1 + c, i] for c in range(3))
+
     flags = []
     for i0 in range(0, k, 24):
         place = jnp.zeros((1, _LANES), f32)
         for i in range(i0, min(k, i0 + 24)):
-            place = place + jnp.where(lane == mv_ref[2 * i], float(1 << i - i0), 0.0)
+            place = place + jnp.where(lane == move(i)[0], float(1 << i - i0), 0.0)
         flags.append(jnp.sum(hit01 * place).astype(jnp.int32))
     for r in range(ep):
         ld_ref[r] = fields[r // per] >> bits * (r % per) & (1 << bits) - 1
     hits = [(flags[i // 24] >> i % 24 & 1) > 0 for i in range(k)]
     phys = jnp.where(ids8 >= 0, ids8 // local * slots + ids8 % local, -1)
     for i in range(k):
-        e = mv_ref[2 * i]
-        p = mv_ref[2 * i + 1]
-        h = e // local
+        _, u, p = move(i)
+        h = u // local
         r = p // slots
         mv = jnp.logical_and(hits[i], ld_ref[h] > ld_ref[r] + 1)
         d = jnp.where(mv, 1, 0)
         ld_ref[h] = ld_ref[h] - d
         ld_ref[r] = ld_ref[r] + d
-        moved = jnp.where(mv, e, -1)
+        moved = jnp.where(mv, u, -1)
         phys = jnp.where(jnp.logical_and(ids8 == moved, ids8 >= 0), p, phys)
+    routes = 2 * topk if halves else topk
     if st_ref is not None:
         _fold_plan(
-            phys, w8, st_ref[0], *plan_refs, t=t, tp=tp, topk=topk, groups=groups
+            phys, w8, st_ref[0], *plan_refs, t=t, tp=tp, topk=routes, groups=groups
         )
         return
-    w_ref[...] = _to_rows(w8, t)[:, :topk].astype(w_ref.dtype)
-    ids_ref[...] = _to_rows(phys, t)[:, :topk]
+    w_ref[...] = _to_rows(w8, t)[:, :routes].astype(w_ref.dtype)
+    ids_ref[...] = _to_rows(phys, t)[:, :routes]
 
 
 def _fold_plan(
@@ -321,6 +355,7 @@ def _fold_plan(
         "slots",
         "weights_dtype",
         "groups",
+        "halves",
         "interpret",
     ),
 )
@@ -339,6 +374,7 @@ def route_select(
     gate: jax.Array | None = None,
     experts_start: jax.Array | None = None,
     groups: int = 0,
+    halves: int = 0,
     interpret: bool = False,
 ) -> tuple[jax.Array, ...]:
     """``(weights [T, K], physical slots [T, K])`` of a step's sigmoid router,
@@ -363,6 +399,11 @@ def route_select(
     of those routes instead, with ``skip_padded``: a zero or non-finite
     weight is no route (the same plan without it for finite weights, as no
     zero-weight route has a slot here).
+
+    ``halves`` (the number of unit copies, 0 for whole experts): ``local``
+    and ``slots`` count units, ``moves`` is `moe_half_experts.moves_table`'s
+    ``[4, 128]`` table and each pick j routes to its A unit (route j) and its
+    B unit (route j + K): ``2K`` routes per token.
     """
     t = logits.shape[0]
     n = bias.shape[0]
@@ -376,6 +417,9 @@ def route_select(
     fold = groups > 0
     if fold and (experts_start is None or groups >= _LANES):
         raise ValueError(f"route_select: fold plan over {groups} slots")
+    routes = 2 * topk if halves else topk
+    if halves and (moves.shape != (4, _LANES) or halves > _LANES or n != _LANES):
+        raise ValueError(f"route_select: halves table {moves.shape}")
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     smem = pl.BlockSpec(memory_space=pltpu.SMEM)
     tp = pl.cdiv(t, _LANES) * _LANES
@@ -396,14 +440,14 @@ def route_select(
         in_specs.append(smem)
         out_shape = [
             jax.ShapeDtypeStruct((1, groups), jnp.int32),
-            jax.ShapeDtypeStruct((topk, tp), jnp.int32),
-            jax.ShapeDtypeStruct((t, topk), weights_dtype),
+            jax.ShapeDtypeStruct((routes, tp), jnp.int32),
+            jax.ShapeDtypeStruct((t, routes), weights_dtype),
             jax.ShapeDtypeStruct((1, _LANES), jnp.int32),
         ]
     else:
         out_shape = [
-            jax.ShapeDtypeStruct((t, topk), weights_dtype),
-            jax.ShapeDtypeStruct((t, topk), jnp.int32),
+            jax.ShapeDtypeStruct((t, routes), weights_dtype),
+            jax.ShapeDtypeStruct((t, routes), jnp.int32),
         ]
     out_specs = [vmem] * len(out_shape)
     scratch = [
@@ -411,6 +455,9 @@ def route_select(
         pltpu.SMEM(moves.shape, jnp.int32),
         pltpu.SemaphoreType.DMA(()),
     ]
+    if halves:
+        scratch += [pltpu.VMEM((1, _LANES), jnp.int32), pltpu.SemaphoreType.DMA(())]
+    k = int(halves) if halves else moves.shape[0] // 2
     out = pl.pallas_call(
         functools.partial(
             _kernel,
@@ -419,9 +466,10 @@ def route_select(
             ep=ep,
             local=local,
             slots=slots,
-            k=moves.shape[0] // 2,
+            k=k,
             router=router,
             groups=groups if fold else 0,
+            halves=halves,
         ),
         out_shape=tuple(out_shape),
         in_specs=in_specs,

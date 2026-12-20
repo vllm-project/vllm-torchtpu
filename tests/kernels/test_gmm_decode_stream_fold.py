@@ -69,9 +69,19 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
     h = np.where(np.isfinite(h), h, 0)
     x = jnp.asarray(h[tok]).astype(jnp.bfloat16)
     rows = S.gmm_decode_stream_mlp(
-        x, w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
-        fuse_act="swigluoai", out_dtype=jnp.bfloat16, chunk_rows=CHUNK,
-        slots=slots, max_group_size=num_tokens, interpret=True,
+        x,
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1,
+        s2,
+        jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai",
+        out_dtype=jnp.bfloat16,
+        chunk_rows=CHUNK,
+        slots=slots,
+        max_group_size=num_tokens,
+        interpret=True,
     )
     rows = jnp.where(jnp.arange(rows.shape[0])[:, None] < valid, rows, 0)
     comb = np.zeros((num_tokens, rows.shape[0]), np.float32)
@@ -79,7 +89,8 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         for k in range(topk):
             comb[t, revert[t * topk + k]] += float(w[t, k])
     out = jnp.dot(
-        jnp.asarray(comb).astype(jnp.bfloat16), rows,
+        jnp.asarray(comb).astype(jnp.bfloat16),
+        rows,
         preferred_element_type=jnp.float32,
     )
     return np.asarray(out.astype(jnp.bfloat16).astype(jnp.float32))
@@ -117,10 +128,22 @@ def test_fold_matches_unfolded(
     ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
     w1, w2, s1, s2 = wts
     out = S.gmm_decode_stream_fold(
-        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
-        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
-        fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
-        interpret=True, overlap=overlap,
+        hidden,
+        jnp.asarray(revert),
+        jnp.asarray(w),
+        jnp.asarray([valid], jnp.int32),
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1,
+        s2,
+        jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai",
+        chunk_rows=CHUNK,
+        slots=slots,
+        rcap=rcap,
+        interpret=True,
+        overlap=overlap,
     )
     out = np.asarray(out.astype(jnp.float32))
     if nan_row is not None:
@@ -150,9 +173,21 @@ def test_fold_first_hit_group_past_zero(num_tokens, rcap, lo, overlap):
     ref = _unfolded(hidden, revert, w, gs, valid, order, wts, 3)
     w1, w2, s1, s2 = wts
     out = S.gmm_decode_stream_fold(
-        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
-        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
-        fuse_act="swigluoai", chunk_rows=CHUNK, slots=3, rcap=rcap, interpret=True,
+        hidden,
+        jnp.asarray(revert),
+        jnp.asarray(w),
+        jnp.asarray([valid], jnp.int32),
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1,
+        s2,
+        jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai",
+        chunk_rows=CHUNK,
+        slots=3,
+        rcap=rcap,
+        interpret=True,
         overlap=overlap,
     )
     out = np.asarray(out.astype(jnp.float32))
@@ -190,10 +225,22 @@ def test_fold_windows_past_rcap(num_tokens, topk, share, slots, rcap, hot, overl
     ref = _unfolded(hidden, revert, w, gs, valid, order, wts, slots)
     w1, w2, s1, s2 = wts
     out = S.gmm_decode_stream_fold(
-        hidden, jnp.asarray(revert), jnp.asarray(w), jnp.asarray([valid], jnp.int32),
-        w1, w2, jnp.asarray(gs), s1, s2, jnp.zeros((1,), jnp.int32),
-        fuse_act="swigluoai", chunk_rows=CHUNK, slots=slots, rcap=rcap,
-        interpret=True, overlap=overlap,
+        hidden,
+        jnp.asarray(revert),
+        jnp.asarray(w),
+        jnp.asarray([valid], jnp.int32),
+        w1,
+        w2,
+        jnp.asarray(gs),
+        s1,
+        s2,
+        jnp.zeros((1,), jnp.int32),
+        fuse_act="swigluoai",
+        chunk_rows=CHUNK,
+        slots=slots,
+        rcap=rcap,
+        interpret=True,
+        overlap=overlap,
     )
     out = np.asarray(out.astype(jnp.float32))
     scale = np.abs(ref).max()
@@ -258,10 +305,20 @@ def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
     ).astype(jnp.bfloat16)
     start = G  # this rank owns global experts [G, 2G)
     out = M.fused_moe_func(
-        hidden, w1, w2, s1, s2, None, None,
-        jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
-        experts_start=jnp.asarray(start, jnp.int32), topk=topk,
-        activation="swigluoai", use_ep=True, use_sparse_core=True,
+        hidden,
+        w1,
+        w2,
+        s1,
+        s2,
+        None,
+        None,
+        jnp.asarray(w).astype(jnp.bfloat16),
+        jnp.asarray(ids, jnp.int32),
+        experts_start=jnp.asarray(start, jnp.int32),
+        topk=topk,
+        activation="swigluoai",
+        use_ep=True,
+        use_sparse_core=True,
         onehot_moe_permute_threshold=2048,
     )
     assert calls, "the folded kernel did not run"
@@ -269,8 +326,12 @@ def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
     from vllm_torchtpu.kernels.megablox.gmm_v2 import gate_up_act
 
     h = np.asarray(hidden.astype(jnp.float32))
-    w1f = np.asarray(w1.astype(jnp.float32)) * np.repeat(np.asarray(s1)[:, :, 0], 128, 1)
-    w2f = np.asarray(w2.astype(jnp.float32)) * np.repeat(np.asarray(s2)[:, :, 0], 128, 1)
+    w1f = np.asarray(w1.astype(jnp.float32)) * np.repeat(
+        np.asarray(s1)[:, :, 0], 128, 1
+    )
+    w2f = np.asarray(w2.astype(jnp.float32)) * np.repeat(
+        np.asarray(s2)[:, :, 0], 128, 1
+    )
     wb = np.asarray(jnp.asarray(w).astype(jnp.bfloat16).astype(jnp.float32))
     ref = np.zeros((num_tokens, K), np.float32)
     for t in range(num_tokens):
@@ -278,7 +339,9 @@ def test_fused_moe_func_fold_wiring(monkeypatch, num_tokens):
             e = ids[t, k] - start
             if 0 <= e < G:
                 a = h[t : t + 1] @ w1f[e]
-                y = gate_up_act(jnp.asarray(a[:, :F]), jnp.asarray(a[:, F:]), "swigluoai")
+                y = gate_up_act(
+                    jnp.asarray(a[:, :F]), jnp.asarray(a[:, F:]), "swigluoai"
+                )
                 y = np.asarray(y.astype(jnp.bfloat16).astype(jnp.float32)) @ w2f[e]
                 ref[t] += wb[t, k] * y[0]
     out = np.asarray(out.astype(jnp.float32))
@@ -306,7 +369,8 @@ def test_fused_moe_func_route_plan_fold_bitwise(
     monkeypatch.setattr(S, "eligible", lambda *a: None)
     interpret = jax.default_backend() != "tpu"
     monkeypatch.setattr(
-        S, "gmm_decode_stream_fold",
+        S,
+        "gmm_decode_stream_fold",
         functools.partial(S.gmm_decode_stream_fold, interpret=interpret),
     )
     plans = []
@@ -328,11 +392,22 @@ def test_fused_moe_func_route_plan_fold_bitwise(
         monkeypatch.setattr(M, "_ROUTE_PLAN_KERNEL", route_plan)
         M.fused_moe_func.clear_cache()  # the flag is read at trace time
         return M.fused_moe_func(
-            hidden, w1, w2, s1, s2, None, None,
-            jnp.asarray(w).astype(jnp.bfloat16), jnp.asarray(ids, jnp.int32),
-            experts_start=jnp.asarray(G, jnp.int32), topk=topk,
-            activation="swigluoai", use_ep=True, use_sparse_core=True,
-            onehot_moe_permute_threshold=2048, skip_padded_tokens=skip_padded,
+            hidden,
+            w1,
+            w2,
+            s1,
+            s2,
+            None,
+            None,
+            jnp.asarray(w).astype(jnp.bfloat16),
+            jnp.asarray(ids, jnp.int32),
+            experts_start=jnp.asarray(G, jnp.int32),
+            topk=topk,
+            activation="swigluoai",
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=2048,
+            skip_padded_tokens=skip_padded,
         )
 
     want = np.asarray(run(False).astype(jnp.float32))
@@ -359,10 +434,18 @@ def test_fold_plan_token_gate(monkeypatch):
 
     def plan(t, route_plan_fold=False):
         return M._stream_fold_plan(
-            jax.ShapeDtypeStruct((t, k), jnp.bfloat16), w1, w2, s1, s2,
-            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16), topk=4,
-            activation="swigluoai", rhs_quant_dtype=None, padded_hidden_size=k,
-            onehot_moe_permute_threshold=2048, tc_shared=False,
+            jax.ShapeDtypeStruct((t, k), jnp.bfloat16),
+            w1,
+            w2,
+            s1,
+            s2,
+            jax.ShapeDtypeStruct((t, 4), jnp.bfloat16),
+            topk=4,
+            activation="swigluoai",
+            rhs_quant_dtype=None,
+            padded_hidden_size=k,
+            onehot_moe_permute_threshold=2048,
+            tc_shared=False,
             route_plan_fold=route_plan_fold,
         )
 
@@ -448,3 +531,100 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
         num_tokens=(384, 512),
         values=("", "1"),
     )
+
+
+def _half_units(w1, w2, s1, s2, chunk):
+    """Each expert as two units of half its intermediate columns, gate_up in
+    `merge_gate_up`'s layout (layers/adapter/moe_half_experts.py)."""
+    g, f = w2.shape[0], w2.shape[1]
+    h = f // 2
+
+    def split13(x):  # [G, ., 2F] [gate | up] -> [2G, ., F]
+        gate, up = x[..., :f], x[..., f:]
+        a = jnp.concatenate([gate[..., :h], up[..., :h]], -1)
+        b = jnp.concatenate([gate[..., h:], up[..., h:]], -1)
+        return jnp.stack([a, b], 1).reshape(2 * g, *x.shape[1:-1], f)
+
+    def split2(x):  # [G, F(/128), ...] -> [2G, F / 2, ...]
+        return x.reshape(2 * g, x.shape[1] // 2, *x.shape[2:])
+
+    w1u, s1u = split13(w1), split13(s1)
+    return (
+        S.merge_gate_up(w1u, chunk),
+        split2(w2),
+        S.merge_gate_up(s1u, chunk // 128),
+        split2(s2),
+    )
+
+
+@pytest.mark.parametrize("num_tokens", [32, 160])
+def test_fold_half_units_match_whole(num_tokens):
+    """Half units (2F = K1 / 2, merged gate_up) give the whole experts' result
+    up to one more bf16 rounding of each half's output rows."""
+    k, f, g, chunk = 2048, 1024, 4, 256
+    keys = jax.random.split(jax.random.key(1), 4)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, k)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, k), jnp.float32, 0.01, 0.03)
+    rng = np.random.default_rng(0)
+    topk = 2
+    ids = np.full((num_tokens, topk), -1, np.int32)
+    for t in range(num_tokens):
+        e = rng.permutation(g)[:topk]
+        ids[t] = np.where(rng.random(topk) < 0.7, e, -1)
+    w = np.where(ids >= 0, rng.uniform(0.05, 0.5, ids.shape), 0).astype(jnp.bfloat16)
+    hidden = jax.random.uniform(
+        jax.random.key(3), (num_tokens, k), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+
+    def run(ids, w, w1, w2, s1, s2, rcap=None):
+        groups = w1.shape[0]
+        keys = np.where(ids >= 0, ids, groups).reshape(-1)
+        order = np.argsort(keys, kind="stable")
+        rev = np.empty_like(order)
+        rev[order] = np.arange(order.size)
+        gs = np.bincount(keys, minlength=groups + 1)[:groups].astype(np.int32)
+        out = S.gmm_decode_stream_fold(
+            hidden,
+            jnp.asarray(rev.astype(np.int32)),
+            jnp.asarray(w),
+            jnp.asarray([int(gs.sum())], jnp.int32),
+            w1,
+            w2,
+            jnp.asarray(gs),
+            s1,
+            s2,
+            jnp.zeros((1,), jnp.int32),
+            fuse_act="swigluoai",
+            chunk_rows=chunk,
+            slots=3,
+            rcap=rcap or -(-ids.size // 128) * 128,
+            interpret=True,
+        )
+        return np.asarray(out.astype(jnp.float32))
+
+    ref = run(ids, w, w1, w2, s1, s2)
+    units = np.stack(
+        [np.where(ids >= 0, 2 * ids, -1), np.where(ids >= 0, 2 * ids + 1, -1)], -1
+    )
+    out = run(
+        units.reshape(num_tokens, 2 * topk),
+        np.repeat(np.asarray(w), 2, 1),
+        *_half_units(w1, w2, s1, s2, chunk),
+    )
+    assert np.isfinite(out).all()
+    np.testing.assert_allclose(out, ref, atol=1e-2 * np.abs(ref).max())
+    # The picks-sized buffer (fold_rcap's sub=2): the unit routes past it run in
+    # further windows (each window rounds its combine to bf16 once more).
+    rcap = S.fold_rcap(
+        num_tokens, 2 * topk, k, f // 2, k, chunk, 3, pad_rows=True, sub=2
+    )
+    assert rcap == -(-num_tokens * topk // 128) * 128
+    windows = run(
+        units.reshape(num_tokens, 2 * topk),
+        np.repeat(np.asarray(w), 2, 1),
+        *_half_units(w1, w2, s1, s2, chunk),
+        rcap=rcap,
+    )
+    np.testing.assert_allclose(windows, ref, atol=1e-2 * np.abs(ref).max())

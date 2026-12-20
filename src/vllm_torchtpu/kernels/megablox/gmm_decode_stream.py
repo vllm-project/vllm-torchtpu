@@ -115,12 +115,13 @@ def eligible(
     g2, f, n2 = rhs2.shape
     if size_m > max_m or size_m % _SUB:
         return "size_m"
-    if k1w != k1 or g2 != g or n1 != 2 * f or n2 != n1:
+    sub = k1 // k1w if k1w else 0  # k-slices per gate_up row (`merge_gate_up`)
+    if sub not in (1, 2) or k1w * sub != k1 or g2 != g or n1 != sub * 2 * f or n2 != n1:
         return "shapes"
-    if k1 % chunk_rows or f % chunk_rows:
+    if k1w % chunk_rows or f % chunk_rows:
         return "chunk rows"
     if (
-        rhs1_scale.shape[:3] != (g, k1 // _QB, 1)
+        rhs1_scale.shape[:3] != (g, k1w // _QB, 1)
         or rhs2_scale.shape[:3] != (g, f // _QB, 1)
         or (scale_pairs.columns(rhs1_scale), scale_pairs.columns(rhs2_scale))
         != (n1, n2)
@@ -202,15 +203,20 @@ def _stream(
     fuse_act: str,
     w_load: str = "tile",
     fold: "_Fold | None" = None,
+    sub: int = 1,
 ):
-    k1 = w1_hbm.shape[1]
+    # sub > 1: rhs1 holds `sub` k-slices of each gate_up chunk side by side
+    # (`merge_gate_up`), so a gate_up chunk is as wide as a down chunk and
+    # every ring DMA is one [chunk, N] block.
+    k1 = w1_hbm.shape[1] * sub
     n = w1_hbm.shape[2]
+    n1 = n // sub  # gate_up columns (2F)
     f = w2_hbm.shape[1]
     mcap = buckets[-1]
-    c1 = k1 // chunk
+    c1 = k1 // chunk // sub
     ce = c1 + f // chunk
     packed = scale_pairs.is_packed(s1_hbm)
-    qb = k1 // s1_hbm.shape[1]  # quant block rows (the scales say which)
+    qb = w1_hbm.shape[1] // s1_hbm.shape[1]  # quant block rows (the scales say which)
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
@@ -272,7 +278,7 @@ def _stream(
                 x_ref.at[slot, i, pl.ds(0, lr)],
                 xsem.at[slot],
             )
-            for i in range(c1)
+            for i in range(k1 // chunk)
         ]
 
     def chunk_copies(t, w1_side: bool):
@@ -349,16 +355,21 @@ def _stream(
         def _():
             a_ref[ai, 0:mb, :] = jnp.zeros((mb, n), jnp.float32)
 
-        if fold is None:
-            x = x_ref[xs, cc, 0:mb, :]
-        else:  # gate_up reads the entry's rows in place in the routed buffer
+        def lhs(ks):
+            """The chunk's lhs rows: h's k-slice cc (down) or the rows' k-slice
+            ks (gate_up)."""
+            if fold is None:
+                return x_ref[xs, jnp.where(is_w2, cc, ks), 0:mb, :]
+            # gate_up reads the entry's rows in place in the routed buffer
             if shifted:
-                rows_in = fold.buf_ref[cc, pl.ds(a, win), :].astype(jnp.float32)
+                rows_in = fold.buf_ref[ks, pl.ds(a, win), :].astype(jnp.float32)
                 rows_in = pltpu.roll(rows_in, (win - off) % win, 0)[:mb]
                 rows_in = rows_in.astype(fold.buf_ref.dtype)
             else:
-                rows_in = fold.buf_ref[cc, pl.ds(a, mb), :]
-            x = jnp.where(is_w2, x_ref[h_slot, cc, 0:mb, :], rows_in)
+                rows_in = fold.buf_ref[ks, pl.ds(a, mb), :]
+            return jnp.where(is_w2, x_ref[h_slot, cc, 0:mb, :], rows_in)
+
+        xsub = [lhs(cc * sub + i) for i in range(sub)]
         w_slot = w_ref.at[slot]
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
@@ -372,6 +383,10 @@ def _stream(
             return scale_pairs.unpack_half(words, high)
 
         for c0 in range(0, n, _NCOL):
+            # A merged gate_up row block's k-slice i adds into its own
+            # columns [i * N1, (i + 1) * N1): partial sums, added at the
+            # activation.
+            x = xsub[c0 // n1]
             acc = a_ref[ai, 0:mb, c0 : c0 + _NCOL]
             if bf16:
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
@@ -398,9 +413,16 @@ def _stream(
         @pl.when(c == c1 - 1)
         def _():
             # h = act(gate, up), rounded to the lhs dtype (gmm_v2's h).
+            def acc_cols(c0):
+                acc = a_ref[0, 0:mb, c0 : c0 + act_cols]
+                for i in range(1, sub):
+                    lo = i * n1 + c0
+                    acc = acc + a_ref[0, 0:mb, lo : lo + act_cols]
+                return acc
+
             for c0 in range(0, f, act_cols):
-                gate = a_ref[0, 0:mb, c0 : c0 + act_cols]
-                up = a_ref[0, 0:mb, f + c0 : f + c0 + act_cols]
+                gate = acc_cols(c0)
+                up = acc_cols(f + c0)
                 lo = c0 % chunk
                 x_ref[h_slot, c0 // chunk, 0:mb, lo : lo + act_cols] = (
                     _gmm.gate_up_act(gate, up, fuse_act).astype(x_ref.dtype)
@@ -894,14 +916,15 @@ def gmm_decode_stream_mlp(
     w_load: str = "tile",
 ) -> jax.Array:
     size_m, k1 = lhs.shape
-    g, _, n = rhs1.shape
+    g, k1w, n = rhs1.shape
+    sub = k1 // k1w
     f = rhs2.shape[1]
     buckets, bf16_from = plan(size_m, max_group_size)
     mcap = buckets[-1]
     max_ent = g + pl.cdiv(size_m, _SUB)
     out_dtype = jnp.dtype(out_dtype or lhs.dtype)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
-    qb = k1 // rhs1_scale.shape[1]
+    qb = k1w // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
     need = vmem_bytes(k1, f, n, chunk_rows, slots, mcap, out_dtype.itemsize, qb, s_cols)
     capacity = 64 << 20 if interpret else pltpu.get_tpu_info().vmem_capacity_bytes
@@ -919,8 +942,9 @@ def gmm_decode_stream_mlp(
         bf16_from=bf16_from,
         fuse_act=fuse_act,
         w_load=w_load,
+        sub=sub,
     )
-    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
+    w_bytes = g * (k1w * n + f * n) // 2 + g * (k1w + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     return call(
@@ -990,17 +1014,21 @@ def fold_vmem_bytes(
 
 
 def fold_rcap(
-    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, pad_rows=False
+    num_tokens, topk, k1, f, n, chunk, slots, max_rcap=0, pad_rows=False, sub=1
 ) -> int | None:
     """Routed rows the folded kernel keeps in VMEM: all T * topk if they fit,
     else the largest power-of-two multiple of 128 that does (one of the
     bounded combine's slot caps, so its contraction length is kept); a step
-    with more valid rows takes the unfolded path. None if 128 rows do not fit
+    with more valid rows runs in further windows. With ``sub`` 2 (half-expert
+    units) the rows counted are the picks, T * topk / 2. None if 128 rows do not fit
     or the shapes do not suit the fold (T in whole 16-row tiles, T * topk in
     whole 128-row blocks, or with ``pad_rows`` rounded up to them: rows past
     T * topk are never valid)."""
-    size_m = num_tokens * topk
-    buckets, _ = plan(size_m, num_tokens)
+    # Units (sub 2): a rank takes about as many unit routes as whole experts
+    # take routes, so the cap is sized on the picks; a step past it runs in
+    # further windows (rcap < T * topk compiles them).
+    size_m = num_tokens * topk // sub
+    buckets, _ = plan(size_m, num_tokens)  # as gmm_decode_stream_fold
     mcap = buckets[-1]
     if num_tokens % _SUB or n != k1 or (size_m % _SLOT_BLOCK and not pad_rows):
         return None
@@ -1066,9 +1094,11 @@ def gmm_decode_stream_fold(
     num_tokens, k1 = hidden.shape
     topk = weights.shape[1]
     size_m = num_tokens * topk
-    g, _, n = rhs1.shape
+    g, k1w, n = rhs1.shape
+    sub = k1 // k1w
     f = rhs2.shape[1]
-    buckets, bf16_from = plan(size_m, num_tokens)
+    # Units (sub 2) route each pick twice: tile their rows as the picks'.
+    buckets, bf16_from = plan(size_m // sub, num_tokens)
     mcap = buckets[-1]
     assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
     assert slots >= 2  # the early first chunk is taken up in the ring prologue
@@ -1080,7 +1110,7 @@ def gmm_decode_stream_fold(
     dtype = hidden.dtype
     cols = math.gcd(chunk_rows, _ACT_COLS)
     rhs1_scale, rhs2_scale = _stream_scale(rhs1_scale), _stream_scale(rhs2_scale)
-    qb = k1 // rhs1_scale.shape[1]
+    qb = k1w // rhs1_scale.shape[1]
     s_cols = rhs1_scale.shape[-1]
     need = fold_vmem_bytes(
         num_tokens, k1, f, n, chunk_rows, slots, mcap, rcap, qb, s_cols
@@ -1101,8 +1131,9 @@ def gmm_decode_stream_fold(
         bf16_from=bf16_from,
         fuse_act=fuse_act,
         w_load=w_load,
+        sub=sub,
     )
-    w_bytes = g * (k1 * n + f * n) // 2 + g * (k1 + f) // qb * s_cols * 4
+    w_bytes = g * (k1w * n + f * n) // 2 + g * (k1w + f) // qb * s_cols * 4
     call = pl.pallas_call if interpret else tight_vmem.pallas_call
     extra = {"interpret": pltpu.InterpretParams()} if interpret else {}
     if argsort_revert_indices.ndim == 2:
@@ -1164,3 +1195,22 @@ def gmm_decode_stream_fold(
         rhs2,
         rhs2_scale,
     )
+
+
+def gate_up_sub(rhs1, rhs2) -> int:
+    """K-slices per row of rhs1: 1, or 2 for a `merge_gate_up` layout (the
+    down projection's output width is the contraction depth K1)."""
+    return rhs2.shape[2] // rhs1.shape[1]
+
+
+def merge_gate_up(w: jax.Array, chunk: int) -> jax.Array:
+    """rhs1 ``[G, K1, 2F]`` (or its ``[G, K1 / 128, 1, 2F]`` scales) with
+    2F == K1 / 2, laid out for the streamed kernels as ``[G, K1 / 2, K1]``:
+    k-slices 2c and 2c + 1 of ``chunk`` rows side by side in row block c, so
+    a gate_up chunk is one ``[chunk, K1]`` block, as a down chunk is.
+    ``chunk`` counts the array's own rows (``chunk / 128`` for scales)."""
+    g, rows = w.shape[0], w.shape[1]
+    mid, cols = w.shape[2:-1], w.shape[-1]
+    w = w.reshape(g, rows // (2 * chunk), 2, chunk, *mid, cols)
+    w = jnp.moveaxis(w, 2, -2)
+    return w.reshape(g, rows // 2, *mid, 2 * cols)
