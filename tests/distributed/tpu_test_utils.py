@@ -234,8 +234,7 @@ def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> st
         wait_for_tpu_release()
     except RuntimeError as exc:
         raise RuntimeError(
-            f"{exc}; workers exit code {process.poll()}, log tail:\n"
-            f"{log_text[-4000:]}"
+            f"{exc}; workers exit code {process.poll()}, log tail:\n{log_text[-4000:]}"
         ) from exc
     finally:
         with contextlib.suppress(ProcessLookupError, PermissionError):
