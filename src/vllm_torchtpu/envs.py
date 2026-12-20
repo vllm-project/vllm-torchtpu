@@ -165,6 +165,7 @@ if TYPE_CHECKING:
     TPU_PALLAS_COST_HINT: str = ""
     TPU_PALLAS_COST_HINT_ROWS: str = ""
     TPU_XLA_DEDUP_MIN_BUNDLES: str = ""
+    TPU_XLA_BUCKET_OPTIONS: str = ""
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
@@ -1656,6 +1657,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets (compilation/tpu_compiler.py). Code placement only; same bits.
     # Unset, or a bucket no entry names: the compiler's default.
     "TPU_XLA_DEDUP_MIN_BUNDLES": env_str("TPU_XLA_DEDUP_MIN_BUNDLES", ""),
+    # Per token bucket, more XLA options for the programs compiled for those
+    # buckets (compilation/tpu_compiler.py): `LO-HI:name=value+name=value`
+    # entries joined by `;` (`S:...` for one bucket), e.g.
+    # `48-64:xla_tpu_prefer_conditional_same_overlay=true`. For code-placement
+    # options, which differ in what pays per bucket; nothing stops an option
+    # that changes numerics, so check any other option's bits. Unset: none.
+    "TPU_XLA_BUCKET_OPTIONS": env_str("TPU_XLA_BUCKET_OPTIONS", ""),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
     # chip-pairs-first reduce-scatter (kernels/collectives/

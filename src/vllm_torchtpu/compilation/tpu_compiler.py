@@ -641,41 +641,78 @@ def _single_size(compile_range: Range) -> int | None:
 
 
 @functools.cache
-def _dedup_min_bundles_table(spec: str) -> tuple[tuple[int, int, int], ...]:
-    """(lo, hi, bundles) entries of a TPU_XLA_DEDUP_MIN_BUNDLES spec."""
+def _bucket_table(
+    env_name: str, spec: str, value_re: str
+) -> tuple[tuple[int, int, str], ...]:
+    """(lo, hi, value) entries of a per-bucket spec: `LO-HI:VALUE` or
+    `S:VALUE` entries joined by ';', each VALUE matching `value_re`."""
     table = []
     for entry in spec.split(";"):
-        m = re.fullmatch(r"\s*(\d+)(?:-(\d+))?:(\d+)\s*", entry)
+        m = re.fullmatch(rf"\s*(\d+)(?:-(\d+))?:({value_re})\s*", entry)
         if m is None:
             raise ValueError(
-                f"TPU_XLA_DEDUP_MIN_BUNDLES: want LO-HI:N or S:N entries joined"
+                f"{env_name}: want LO-HI:VALUE or S:VALUE entries joined"
                 f" by ';', got {entry!r} in {spec!r}"
             )
         lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
         if lo > hi:
-            raise ValueError(f"TPU_XLA_DEDUP_MIN_BUNDLES: LO > HI in {entry!r}")
+            raise ValueError(f"{env_name}: LO > HI in {entry!r}")
         if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in table):
-            raise ValueError(f"TPU_XLA_DEDUP_MIN_BUNDLES: {entry!r} overlaps")
-        table.append((lo, hi, int(m.group(3))))
+            raise ValueError(f"{env_name}: {entry!r} overlaps")
+        table.append((lo, hi, m.group(3)))
     return tuple(table)
+
+
+def _bucket_value(env_name: str, spec: str, value_re: str, size: int) -> str | None:
+    """The value a per-bucket spec gives bucket `size`; None for an unset
+    spec or a bucket no entry names."""
+    if not spec.strip():
+        return None
+    for lo, hi, value in _bucket_table(env_name, spec.strip(), value_re):
+        if lo <= size <= hi:
+            return value
+    return None
+
+
+# One XLA option `name=value`; options joined by '+' (',' separates the
+# entries of the recipes' *_EXTRA_SERVER_ENV lists).
+_XLA_OPTION_RE = r"[a-z][a-z0-9_]*=[^;+=\s]+"
 
 
 def xla_compile_options(size: int | None) -> dict[str, str]:
     """XLA compiler options for the program of token bucket `size`
-    (TPU_XLA_DEDUP_MIN_BUNDLES); {} keeps the compiler's defaults.
+    (TPU_XLA_DEDUP_MIN_BUNDLES, TPU_XLA_BUCKET_OPTIONS); {} keeps the
+    compiler's defaults.
 
     An HLO that appears more than once becomes one shared copy whose code
     each call loads on entry. In decode profiles that load is exposed when
     the call before it is short (the epilogue fusion ahead of each
     all-reduce); inlining small HLOs removes those calls at the price of more
-    inline code, and the threshold that pays differs per bucket."""
-    spec = envs.TPU_XLA_DEDUP_MIN_BUNDLES.strip()
-    if not spec or size is None:
+    inline code, and the threshold that pays differs per bucket. Each bucket
+    is its own program, so the other code-placement options are per bucket
+    too."""
+    if size is None:
         return {}
-    for lo, hi, bundles in _dedup_min_bundles_table(spec):
-        if lo <= size <= hi:
-            return {"xla_tpu_deduplicated_hlo_min_bundle_count": str(bundles)}
-    return {}
+    options = {}
+    bundles = _bucket_value(
+        "TPU_XLA_DEDUP_MIN_BUNDLES", envs.TPU_XLA_DEDUP_MIN_BUNDLES, r"\d+", size
+    )
+    if bundles is not None:
+        options["xla_tpu_deduplicated_hlo_min_bundle_count"] = str(int(bundles))
+    extra = _bucket_value(
+        "TPU_XLA_BUCKET_OPTIONS",
+        envs.TPU_XLA_BUCKET_OPTIONS,
+        rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*",
+        size,
+    )
+    for option in extra.split("+") if extra is not None else ():
+        name, value = option.split("=")
+        if name in options:
+            raise ValueError(
+                f"TPU_XLA_BUCKET_OPTIONS: {name} for bucket {size} is set twice"
+            )
+        options[name] = value
+    return options
 
 
 class TpuCompilerAdaptor(CompilerInterface):
