@@ -172,10 +172,12 @@ def _swa_metadata_call(
 
         def copy(r, g):
             start = pl.multiple_of(r * width + base_ref[r], 128)
+            # One semaphore per request: copies land in any order, and a
+            # wait on a shared one could return for another request's slice.
             return pltpu.make_async_copy(
                 table_refs[g].at[pl.ds(start, _CHUNK)],
                 bufs[g].at[pl.ds(pl.multiple_of(r * _CHUNK, _CHUNK), _CHUNK)],
-                sem.at[0],
+                sem.at[r],
             )
 
         def issue(r, carry):
@@ -190,16 +192,6 @@ def _swa_metadata_call(
 
             return carry
 
-        def land(r, carry):
-            live, _, _, _ = window(r)
-
-            @pl.when(live)
-            def _():
-                for g in range(groups):
-                    copy(r, g).wait()
-
-            return carry
-
         def fill(r, carry):
             live, left, right, first_page = window(r)
             bd_ref[2 * r] = left
@@ -210,6 +202,8 @@ def _swa_metadata_call(
 
             @pl.when(live)
             def _():
+                for g in range(groups):
+                    copy(r, g).wait()
                 # Slice entry i holds column base + i; window column j is
                 # column first_page + j (past the row end: masked below).
                 at = r * _CHUNK - base_ref[r]
@@ -258,9 +252,6 @@ def _swa_metadata_call(
             return carry
 
         jax.lax.fori_loop(0, requests, issue, 0, unroll=8)
-        # The copies share one counting semaphore, so a wait returns when any of
-        # them lands: no slice is read before all of them have.
-        jax.lax.fori_loop(0, requests, land, 0, unroll=8)
         jax.lax.fori_loop(0, requests, fill, 0, unroll=8)
         live_tokens = jnp.minimum(starts_ref[requests], tokens)
         jax.lax.fori_loop(live_tokens, tokens, padding, 0)
@@ -288,7 +279,10 @@ def _swa_metadata_call(
                 smem((groups * tokens,), lambda *_: (0,)),
             ),
             scratch_shapes=[pltpu.SMEM((requests * _CHUNK,), jnp.int32)] * groups
-            + [pltpu.SMEM((requests,), jnp.int32), pltpu.SemaphoreType.DMA((1,))],
+            + [
+                pltpu.SMEM((requests,), jnp.int32),
+                pltpu.SemaphoreType.DMA((requests,)),
+            ],
         ),
         name="csa2_swa_metadata",
         interpret=interpret,
