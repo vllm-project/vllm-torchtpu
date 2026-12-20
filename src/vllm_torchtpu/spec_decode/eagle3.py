@@ -498,9 +498,12 @@ class Eagle3Proposer:
         # VLLM_TPU_MK_DRAFT: draft step 0 as one MK call (built on first use).
         self._mk_draft_step0: torch.nn.Module | None = None
         self._mk_draft_step0_warm = False
-        # VLLM_TPU_MK_DRAFT_FUSED_LOOP: step 0 + loop as one program (first use).
+        # VLLM_TPU_MK_DRAFT_FUSED_LOOP: step 0 + loop as one program per loop_rows
+        # bucket (built on first use).
         self._mk_draft_step0_loop: torch.nn.Module | None = None
         self._mk_draft_step0_loop_warm = False
+        self._mk_draft_step0_loops: dict[int, torch.nn.Module] = {}
+        self._mk_draft_step0_loops_warm: set[int] = set()
         self._mtp_fused_loop_warm = False
         # Draft step 0 evaluated at each request's last token only
         # (VLLM_TPU_MTP_DRAFT_ROWS). Resolved in load_model.
@@ -564,19 +567,27 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
-        if envs.VLLM_TPU_MTP_EMBED_FC_TABLE and not envs.VLLM_TPU_MTP_REPLICATED_EMBED:
+        if (
+            envs.VLLM_TPU_MTP_EMBED_FC_TABLE is True
+            and not envs.VLLM_TPU_MTP_REPLICATED_EMBED
+        ):
             raise ValueError(
                 "VLLM_TPU_MTP_EMBED_FC_TABLE needs VLLM_TPU_MTP_REPLICATED_EMBED=1"
             )
         if envs.VLLM_TPU_MTP_REPLICATED_EMBED:
             inner = getattr(self.draft_model, "model", None)
             replicate = getattr(inner, "replicate_embedding", None)
-            if replicate is None or not replicate(envs.VLLM_TPU_MTP_EMBED_FC_TABLE):
+            use_fc_table = envs.VLLM_TPU_MTP_EMBED_FC_TABLE is not False
+            if replicate is None or not replicate(use_fc_table):
                 raise ValueError(
                     "VLLM_TPU_MTP_REPLICATED_EMBED needs a Qwen4Exp MTP draft whose "
                     "vocab-parallel embedding holds the vocabulary in rank order"
                 )
-            logger.info("MTP draft looks its tokens up in a replicated embedding.")
+            logger.info(
+                "MTP draft looks its tokens up in a replicated embedding "
+                "(fc_table=%s).",
+                use_fc_table,
+            )
         if envs.VLLM_TPU_MK_DRAFT_FUSED_LOOP and not envs.MOE_FUSED_EP_SORTED_GATHER:
             # One program cannot hold the MK draft kernel (rank-ordered mesh) and
             # the draft MoE kernel on an EP mesh in device-id order.
@@ -1419,31 +1430,64 @@ class Eagle3Proposer:
             else self._padded_draft_rows(last_token_indices, width)
         )
         K = self.speculative_config.num_speculative_tokens
-        if self._mk_draft_step0_loop is None:
+        step0_tokens = int(input_ids.shape[0])
+        # A uniform 4-row-per-request step-0 bucket T holds at most T // 4 real
+        # requests, so steps 1..K-1 only need loop_rows = loop_bucket(T // 4)
+        # (e.g. 4 rows on T=4/8/16 instead of 32) while keeping draft_rows static
+        # per loop_rows compile group.
+        def _loop_rows_for(tokens: int) -> int:
+            cand = min(width, self._loop_bucket(max(1, tokens // 4)))
+            return cand if self._loop_takes_width(cand, cand) else width
+
+        loop_rows = _loop_rows_for(step0_tokens)
+        if chunk.num_reqs > loop_rows:
+            loop_rows = width
+        if loop_rows not in self._mk_draft_step0_loops:
             from vllm_torchtpu.spec_decode.mtp_fused_loop import (
                 build_mk_draft_step0_loop,
             )
 
-            # The MK step-0 compile config (sizes cut to the kernel's rows), as
-            # _run_mk_draft_step0.
+            base_sizes = list(self._mk_step0_cfg.compilation_config.compile_sizes or [])
+            group_sizes = [s for s in base_sizes if _loop_rows_for(int(s)) == loop_rows]
+            if not group_sizes:
+                group_sizes = [step0_tokens]
+            cfg = copy.copy(self._mk_step0_cfg)
+            cc = copy.copy(self._mk_step0_cfg.compilation_config)
+            cc.compile_sizes = group_sizes
+            cc.compile_ranges_endpoints = []
+            cc.inductor_compile_config = {
+                k: v
+                for k, v in dict(cc.inductor_compile_config or {}).items()
+                if k != "pre_grad_custom_pass"
+            }
+            object.__setattr__(cfg, "compilation_config", cc)
             with (
                 set_model_tag("eagle_head"),
                 set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self._mk_step0_cfg
+                    mesh=self.runner.mesh, vllm_config=cfg
                 ),
-                set_current_vllm_config(self._mk_step0_cfg),
+                set_current_vllm_config(cfg),
             ):
-                self._mk_draft_step0_loop = build_mk_draft_step0_loop(
-                    vllm_config=self._mk_step0_cfg,
-                    prefix=f"mk_draft_step0_loop_k{K}",
+                prog = build_mk_draft_step0_loop(
+                    vllm_config=cfg,
+                    prefix=f"mk_draft_step0_loop_k{K}_r{loop_rows}",
                     mtp=self.draft_model,
                     num_steps=K - 1,
                     rows_per_request=4,
                     dynamic_arg_dims=getattr(self.draft_model, "_dynamic_arg_dims", {}),
+                    loop_rows=loop_rows,
                 )
-            self._mk_draft_step0_loop_warm = False
-            logger.info("MK draft step 0 and the draft loop run as one program.")
-        self._mark_draft_padding(chunk.num_reqs, width)
+            self._mk_draft_step0_loops[loop_rows] = prog
+            self._mk_draft_step0_loop = prog
+            self._mk_draft_step0_loops_warm.discard(loop_rows)
+            logger.info(
+                "MK draft step 0 + loop program built at loop_rows=%d "
+                "for step-0 buckets %s.",
+                loop_rows,
+                group_sizes,
+            )
+        prog = self._mk_draft_step0_loops[loop_rows]
+        self._mark_draft_padding(chunk.num_reqs, loop_rows)
         args = (
             input_ids,
             positions,
@@ -1460,22 +1504,23 @@ class Eagle3Proposer:
             set_forward_context(
                 loop_md,
                 self.draft_vllm_config,
-                num_tokens=width,
-                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(width),
+                num_tokens=loop_rows,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(loop_rows),
             ),
             set_vllm_model_wrapper_context(
                 mesh=self.runner.mesh, vllm_config=self.draft_vllm_config
             ),
         ):
-            if not self._mk_draft_step0_loop_warm:
+            if loop_rows not in self._mk_draft_step0_loops_warm:
                 # Trace + compile, then run compiled (as the fused loop): the
                 # repeat rewrites the same draft K/V rows; seq_lens is put back
                 # first because the loop advanced it.
                 seq_lens_step1 = seq_lens.clone()
-                self._mk_draft_step0_loop(*args)
+                prog(*args)
                 seq_lens.copy_(seq_lens_step1)
+                self._mk_draft_step0_loops_warm.add(loop_rows)
                 self._mk_draft_step0_loop_warm = True
-            return list(self._mk_draft_step0_loop(*args))
+            return list(prog(*args))
 
     def _draft_model_for_step(self, step_idx: int) -> torch.nn.Module:
         """The compiled program draft step `step_idx` runs.
