@@ -3091,8 +3091,11 @@ def _attend_and_merge(
         def no_rows(q, candidates, q_dec):
             # A step without decode rows (every step of a prefill-only
             # server): the merge below drops every row, so skip the smallest
-            # bucket's collectives (~46 us per layer at 8K tokens).
-            return jnp.zeros(out.shape, out.dtype)
+            # bucket's collectives (~46 us per layer at 8K tokens). No merge
+            # reads a row then (a select, a dropped scatter, or the
+            # unrotation kernel's merge under its row counts), so the rows
+            # are left unwritten: zeros cost a 1.7 us broadcast a layer at 8K.
+            return jax.lax.empty(out.shape, out.dtype)
 
         # TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: the smallest bucket that
         # holds the step's decode rows (a lax.switch in the same program).
@@ -3209,7 +3212,9 @@ def merge_decode_rows_landed(
     outputs, in the unrotation kernel (`msa_fp4.unrotate_split_rows`), or
     None where that kernel does not apply. ``dcp_out`` ``[R, Hl * D]``, or
     head-major ``[Hl, R, D]``. ``amax``: ``(rows, their row amax)``.
-    ``counts``: `msa_fp4.decode_merge_counts`, given."""
+    ``counts``: `msa_fp4.decode_merge_counts`, given. Rows of ``dcp_out``
+    past ``num_decode`` may be uninitialized (the switch's `no_rows`): read
+    none of them."""
     to_hbm = landed.size * landed.dtype.itemsize >= _ROWS_TO_HBM_BYTES
     decode = (dcp_out, num_decode, src_row)
     return msa_fp4.unrotate_split_rows(
@@ -3224,7 +3229,9 @@ def merge_decode_rows_flat(out, dcp_out, src_row, num_decode):
     W]`` (live rows take ``dcp_out``); otherwise a scatter of the live rows
     to ``src_row``. Same bits as the head-major form; on rows written by
     the unrotation kernel the cond keeps their layout (no copy in or out of
-    the branches), and the common branch avoids a scatter (30 us at 8K)."""
+    the branches), and the common branch avoids a scatter (30 us at 8K).
+    Rows of ``dcp_out`` past ``num_decode`` may be uninitialized: they are
+    selected away or dropped, never computed with."""
     num_tokens, rows = out.shape[0], dcp_out.shape[0]
     p = jnp.arange(rows, dtype=jnp.int32)
     live = p < num_decode
