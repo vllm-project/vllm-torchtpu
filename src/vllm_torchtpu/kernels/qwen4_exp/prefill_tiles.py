@@ -6,6 +6,7 @@ from typing import Literal, overload
 import jax
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -139,9 +140,15 @@ def _get_sparse_prefill_tiles(query, cache, *, kv_heads, ratio):
         and not (cache.shape[1] % 128)
     ):
         query_block, kv_tile, query_tile = shard
-        # Small steps: do not pad a few hundred tokens to a long query block.
-        while query_block > 256 and query_block >= 2 * tokens:
-            query_block //= 2
+        # On main-KV DCP>=2 (c32+ coupled decode+prefill), keep <=1024-token
+        # buckets on 256-row query_blocks; on DCP=1 (c1..c16), keep the native
+        # 512-row query_block above 256 tokens so SparseCore schedule is unchanged.
+        if int(envs.VLLM_TPU_QSA_MAIN_KV_DCP) >= 2:
+            while query_block > 256 and tokens <= 1024:
+                query_block //= 2
+        else:
+            while query_block > 256 and query_block >= 2 * tokens:
+                query_block //= 2
         return query_block, kv_tile, min(query_tile, query_block)
     if key not in SPARSE_PREFILL_TILES:
         logger.warning_once("QSA uses default prefill tiles for key: %s", key)

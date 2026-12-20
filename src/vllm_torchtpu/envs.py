@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP: bool = False
     FUSED_MOE_DECODE_KERNEL_FOLD: str = "off"
     FUSED_MOE_DECODE_EXACT_WIDTH: bool = False
     FUSED_MOE_DECODE_KERNEL_PADDING_MASK: bool = False
@@ -1967,6 +1968,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    "FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP": (
+        lambda: env_bool("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP")()
+        if os.getenv("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
     ),
     # Run the fused MoE decode kernel's routing prologue (row padding, route
     # weights to per-expert coefficients, active experts, shared-gate
