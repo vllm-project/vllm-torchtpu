@@ -23,7 +23,9 @@ class StreamingTopKConfig:
 
 
 # (generation, score width, topk): measured scan, bootstrap and output sorting.
+# On TPU v7, selection.py pads score widths to 1024-aligned capacities
+# (e.g. 49408 -> 50176, 98816 -> 100352).
 STREAMING_TOPK_CONFIG = {
     (7, width, 512): StreamingTopKConfig(4, 8, True)
-    for width in (16384, 32768, 49408, 98816)
+    for width in (16384, 32768, 50176, 100352)
 }

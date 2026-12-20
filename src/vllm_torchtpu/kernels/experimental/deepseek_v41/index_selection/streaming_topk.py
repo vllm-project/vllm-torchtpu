@@ -33,10 +33,14 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
+from vllm_torchtpu.logger import init_logger
+
 from .tuned_block_sizes import (
     STREAMING_TOPK_CONFIG,
     StreamingTopKConfig,
 )
+
+logger = init_logger(__name__)
 
 # Byte-wise radix passes over IEEE FP32 keys. These describe the representation,
 # independently of TensorCore/SparseCore lane counts.
@@ -80,10 +84,27 @@ class _BufferSizes(NamedTuple):
     order_width: int
 
 
+def _lookup_config(
+    generation: int, width: int, k: int, *, warn: bool = False
+) -> StreamingTopKConfig:
+    config = STREAMING_TOPK_CONFIG.get((generation, width, k))
+    if config is not None:
+        return config
+    default = StreamingTopKConfig()
+    if warn:
+        logger.warning_once(
+            "No tuned StreamingTopKConfig for (generation=%d, width=%d, k=%d); "
+            "using default %s",
+            generation,
+            width,
+            k,
+            default,
+        )
+    return default
+
+
 def _buffer_sizes(k, width, block_size, threshold, mapping_width, info, sc):
-    config = STREAMING_TOPK_CONFIG.get(
-        (info.generation, width, k), StreamingTopKConfig()
-    )
+    config = _lookup_config(info.generation, width, k)
     blocks = pl.cdiv(width, block_size)
     order_width = pl.cdiv(blocks, info.num_lanes) * info.num_lanes if blocks > 2 else 0
     output_width = pl.cdiv(k, info.num_lanes) * info.num_lanes
@@ -229,9 +250,8 @@ def streaming_topk(
         )
         width += padding
     info = plsc.get_sparse_core_info()
-    config = STREAMING_TOPK_CONFIG.get(
-        (pltpu.get_tpu_info().generation, valid_width, k), StreamingTopKConfig()
-    )
+    tpu_info = pltpu.get_tpu_info()
+    config = _lookup_config(tpu_info.generation, valid_width, k, warn=True)
     loop_unroll = config.loop_unroll
     lanes = info.num_lanes
     if any(n % lanes for n in (k, block_size, reconstruct_threshold)):

@@ -152,10 +152,14 @@ def select_topk_indices(
             max(tokens, query_tile),
             max(query_tile, _INDEX_UNTILED_SCORE_ELEMENTS // capacity),
         )
-        stream_select = unordered and streaming_topk.is_supported(
-            width,
-            topk,
-            reconstruct_threshold=topk_reconstruction_threshold(topk),
+        stream_select = (
+            unordered
+            and topk <= width
+            and streaming_topk.is_supported(
+                capacity,
+                topk,
+                reconstruct_threshold=topk_reconstruction_threshold(topk),
+            )
         )
         chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
         rows = (

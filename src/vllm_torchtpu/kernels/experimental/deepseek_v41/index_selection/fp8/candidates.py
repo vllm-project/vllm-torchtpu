@@ -631,6 +631,12 @@ def gather_candidate_keys(
         )
         config = PAGED_MQA_GATHER_CONFIG.get((block, len(banks)), (group, buffers))
     group, buffers = config
+    if buffers < 1:
+        raise ValueError(
+            f"Candidate gather buffer does not fit SparseCore VMEM "
+            f"(block={block}, banks={len(banks)}, group={group}, "
+            f"vmem_capacity_bytes={info.vmem_capacity_bytes})"
+        )
     count = physical_block_ids.size
     source_per_page = layout.page_size // block
     span = group * PAGE_ROWS
@@ -645,6 +651,12 @@ def gather_candidate_keys(
         * lanes,
     )
     meta_steps = metadata_rows // group
+    if meta_steps < 1:
+        raise ValueError(
+            f"Candidate gather metadata does not fit SparseCore VMEM "
+            f"(block={block}, banks={len(banks)}, group={group}, "
+            f"buffers={buffers}, vmem_capacity_bytes={info.vmem_capacity_bytes})"
+        )
     ids = jnp.pad(
         physical_block_ids.reshape(-1),
         (0, units * per_unit - count),

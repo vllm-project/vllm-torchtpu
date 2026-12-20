@@ -17,18 +17,69 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
     streaming_topk as _streaming_topk_mod,
 )
+from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import (
+    tuned_block_sizes,
+)
+from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
+    PACKED_FP8_MQA_CONFIG,
+    paged_mqa_key_tile,
+)
 
+STREAMING_TOPK_CONFIG = tuned_block_sizes.STREAMING_TOPK_CONFIG
+StreamingTopKConfig = tuned_block_sizes.StreamingTopKConfig
 streaming_topk = _streaming_topk_mod.streaming_topk
 
-pytestmark = pytest.mark.tpu_test
+
+def test_streaming_topk_config_matches_v7_capacities_and_warns_on_miss(monkeypatch):
+    info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
+    monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
+    for width, expected_capacity in (
+        (16384, 16384),
+        (32768, 32768),
+        (49408, 50176),
+        (98816, 100352),
+    ):
+        key_tile = paged_mqa_key_tile(width, 256, PACKED_FP8_MQA_CONFIG.key_tile)
+        capacity = (width + key_tile - 1) // key_tile * key_tile
+        assert capacity == expected_capacity
+        assert (7, capacity, 512) in STREAMING_TOPK_CONFIG
+
+    assert (7, 25600, 512) not in STREAMING_TOPK_CONFIG
+
+    warnings = []
+
+    class _FakeLogger:
+        def warning_once(self, msg, *args):
+            warnings.append(msg % args)
+
+    monkeypatch.setattr(_streaming_topk_mod, "logger", _FakeLogger())
+    assert _streaming_topk_mod._lookup_config(
+        7, 50176, 512, warn=True
+    ) == StreamingTopKConfig(4, 8, True)
+    assert warnings == []
+
+    assert (
+        _streaming_topk_mod._lookup_config(7, 25600, 512, warn=False)
+        == StreamingTopKConfig()
+    )
+    assert warnings == []
+
+    assert (
+        _streaming_topk_mod._lookup_config(7, 25600, 512, warn=True)
+        == StreamingTopKConfig()
+    )
+    assert len(warnings) == 1
+    assert "width=25600" in warnings[0]
 
 
+@pytest.mark.tpu_test
 @pytest.mark.parametrize("block,threshold", [(8192, 8192), (16384, 32768)])
-@pytest.mark.parametrize("width", [16384, 49408])
+@pytest.mark.parametrize("width", [16384, 25600, 50176])
 @pytest.mark.parametrize("unordered,exclude_neg_inf", [(False, False), (True, True)])
 @pytest.mark.parametrize(
     "distribution",
@@ -101,6 +152,7 @@ def test_streaming_topk_contract(
             np.testing.assert_array_equal(ids, np.sort(eligible[order]))
 
 
+@pytest.mark.tpu_test
 def test_streaming_logical_blocks_with_request_offset():
     if jax.default_backend() != "tpu":
         pytest.skip("SparseCore selection requires TPU")

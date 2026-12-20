@@ -187,6 +187,35 @@ def test_gather_rejects_invalid_geometry(block, width, error):
         )
 
 
+@pytest.mark.parametrize(
+    "vmem_bytes,match",
+    [
+        (200_000, "Candidate gather buffer does not fit SparseCore VMEM"),
+        (290_000, "Candidate gather metadata does not fit SparseCore VMEM"),
+    ],
+)
+def test_gather_rejects_insufficient_sparsecore_vmem(monkeypatch, vmem_bytes, match):
+    from types import SimpleNamespace
+
+    from jax.experimental.pallas import tpu_sc as plsc
+
+    fake_sc = SimpleNamespace(
+        num_lanes=16,
+        num_cores=2,
+        num_subcores=16,
+        vmem_capacity_bytes=vmem_bytes,
+    )
+    monkeypatch.setattr(plsc, "get_sparse_core_info", lambda: fake_sc)
+    with pytest.raises(ValueError, match=match):
+        candidates.gather_candidate_keys(
+            (jnp.zeros((33, 128), jnp.int32), jnp.zeros((33, 128), jnp.int32)),
+            jnp.zeros((1, 1), jnp.int32),
+            jnp.array([0, 1], jnp.int32),
+            block=128,
+            layout=PackedFP8Layout(1, page_size=256),
+        )
+
+
 def test_visible_block_scores_match_masked_reduction():
     width, rows = 65536, 8
     rng = np.random.default_rng(11)
