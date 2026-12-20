@@ -501,10 +501,9 @@ class Qwen38PoolGDN(Qwen38GDN):
         if chunked or not raw:
             for b in range(bufs):
                 scr[f"pg_craw{b}"] = pltpu.VMEM((CONV_ROWS, 1, 4, 256), f8)
-        scr.update(
-            pg_sem=pltpu.SemaphoreType.DMA((bufs, SSM_BLOCKS + 1)),
-            pg_conv=pltpu.VMEM((ex.NS, rup(3 + ex.T, 8), lay.QKV), F32),
-        )
+        scr["pg_sem"] = pltpu.SemaphoreType.DMA((bufs, SSM_BLOCKS + 1))
+        if not writes:
+            scr["pg_conv"] = pltpu.VMEM((ex.NS, rup(3 + ex.T, 8), lay.QKV), F32)
         if writes:
             assert raw and n_raw >= n_ckpt, (raw, n_raw, n_ckpt)
             scr["pg_wsem"] = pltpu.SemaphoreType.DMA((n_ckpt, SSM_BLOCKS + 1))
@@ -673,6 +672,7 @@ class Qwen38PoolGDN(Qwen38GDN):
     # next `_gather` takes them), and whether `prefetch` already drained writes.
     _inflight = 0
     _drained = False
+    _chunks_inflight = False
 
     def _bufs(self, gp: GDNParams, ex: ExecSpec) -> int:
         """Staging buffers the scratch holds: request `s` stages in `s % bufs`."""
@@ -693,10 +693,12 @@ class Qwen38PoolGDN(Qwen38GDN):
 
     def prefetch(self, ctx: Any, l: Any, slot: Any) -> None:  # noqa: E741
         """Start the gather's first requests' copies (under chunk gather, dedicated
-        `pg_craw*` lets `_drain_writes` wait until after the HC mix)."""
+        `pg_craw*` lets `_drain_writes` wait until after the HC mix, and the first
+        `NRB` recurrent-state chunks prefetch across the HC mix too)."""
         if not self.state_prefetch:
             return
-        ssm = not _chunk_gather(ctx.block_params(self.name), ctx.ex)
+        gp = ctx.block_params(self.name)
+        ssm = not _chunk_gather(gp, ctx.ex)
         o, nb = ctx.stream.sp.block_ord(l, self.name), self._staged(ctx.scr)
         if ssm:
             self._drain_writes(ctx, o)
@@ -705,9 +707,17 @@ class Qwen38PoolGDN(Qwen38GDN):
         for s in range(self._inflight):
             for c in self._copies(ctx, o, s, s % nb, ssm):
                 c.start()
+        if not ssm and "gdn_state" not in ctx.skip:
+            row_o = self._row(o)
+            for s_ in range(gp.NRB):
+                n_s = gp.TR * gp.vh if (gp.TR and s_ == gp.NF) else gp.CBV
+                _ChunkIn(ctx, gp, row_o, s_, s_, n_s).start()
+            self._chunks_inflight = True
 
-    def _gather(self, ctx: Any, o: Any, direct: bool = False, ssm: bool = True) -> None:
-        """Layer `o`'s pool states -> `pg_rec` (`REC`) / `pg_conv` (f32 rows)."""
+    def _gather(
+        self, ctx: Any, o: Any, direct: bool = False, ssm: bool = True
+    ) -> None:
+        """Layer `o`'s pool states -> `pg_rec` (`REC`) / `convb` or `pg_conv`."""
         ex, scr = ctx.ex, ctx.scr
         lay = self.lin_in_layout(ctx.g, ex)
         vh, KD, VD, QKV = lay.vh, lay.KD, lay.VD, lay.QKV
@@ -727,7 +737,10 @@ class Qwen38PoolGDN(Qwen38GDN):
 
         elif ssm:
             rec_dst, rec_stride = scr["pg_rec"], vh
-        scr["pg_conv"][...] = jnp.zeros(scr["pg_conv"].shape, F32)
+        direct_conv = "pg_conv" not in scr
+        conv_dst = scr["convb"] if direct_conv else scr["pg_conv"]
+        if not direct_conv:
+            conv_dst[...] = jnp.zeros(conv_dst.shape, F32)
         started, self._inflight = self._inflight, 0
         if not self._drained:
             self._drain_writes(ctx, o)
@@ -770,7 +783,7 @@ class Qwen38PoolGDN(Qwen38GDN):
             per = QKV // 256
             for r in range(3):
                 for c in range(per):
-                    scr["pg_conv"][s, r : r + 1, c * 256 : (c + 1) * 256] = jnp.where(
+                    conv_dst[s, r : r + 1, c * 256 : (c + 1) * 256] = jnp.where(
                         keep, crow[r * per + c : r * per + c + 1], 0.0
                     )
             if s + nb < NS:
@@ -782,9 +795,16 @@ class Qwen38PoolGDN(Qwen38GDN):
         gp = ctx.block_params(self.name)
         chunked = _chunk_gather(gp, ctx.ex)
         direct = not chunked and _gather_into_recb(gp, ctx.ex)
+        chunks_started, self._chunks_inflight = self._chunks_inflight, False
         with ctx.sc("gdn_pool_gather"):
             self._gather(ctx, o, direct, ssm=not chunked)
-        st = {**ctx.ST, "conv": _LayerView(ctx.scr["pg_conv"])}
+        st = dict(ctx.ST)
+        if "pg_conv" in ctx.scr:
+            st["conv"] = _LayerView(ctx.scr["pg_conv"])
+        else:
+            st["conv_in_convb"] = True
+        if chunks_started:
+            st["rec_chunks_started"] = True
         if chunked:
             row = self._row
             st["rec_chunk_in"] = lambda ctx, gp, o, *a: _ChunkIn(ctx, gp, row(o), *a)
@@ -829,6 +849,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         )
         self._inflight = 0
         self._drained = False
+        self._chunks_inflight = False
         super().prologue(ctx)
 
     def epilogue(self, ctx: Any) -> None:

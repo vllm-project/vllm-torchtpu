@@ -705,7 +705,30 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
             )
             return acc + part, tot, sga, kept
 
+        def it_counts_only(i: Any, carry: Any) -> Any:
+            sga, kept = carry
+            for k in range(2):
+                c = 2 * i + k
+                base = jnp.where(c < m, base_of(c), 0)
+                lid = self._nvis_ids(ctx, (CM, 128), base)
+                ix_ = (r - lo + s0, pl.ds(base // rs, CM // rs))
+                sc = pltpu.bitcast(qs[ix_].reshape(CM, 128), I32)
+                b = jnp.where(lid < jnp.where(c < m, nvs, 0), sc, -1)
+                sel = (ov & ((b > th) | ((b == th) & (lid <= tm)))) | (~ov & (b >= 0))
+                sga = sga + (sel & (lid == ga)).astype(I32)
+                s2 = sel & (lid < ga)
+                kept = kept + s2.astype(I32)
+                if self.union_attn:
+                    rows = pl.ds(pl.multiple_of(base, 8), CM)
+                    scr["qu_code"][rows] = scr["qu_code"][rows] | jnp.where(
+                        s2, jnp.left_shift(1, r - lo), 0
+                    )
+            return sga, kept
+
         z = jnp.zeros((CM, 128), I32)
+        if not self._row_ids:
+            sga, kept = jax.lax.fori_loop(0, (m + 1) // 2, it_counts_only, (z, z))
+            return None, jnp.sum(sga), jnp.sum(kept)
         acc, _, sga, kept = jax.lax.fori_loop(
             0,
             (m + 1) // 2,

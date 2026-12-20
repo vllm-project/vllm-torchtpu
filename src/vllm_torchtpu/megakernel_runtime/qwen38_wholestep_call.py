@@ -149,7 +149,7 @@ def indexed_options(B: int | None = None) -> dict:
         compressed_dcp=compressed_dcp(),
         async_dma=envs.VLLM_TPU_MK_QSEL_ASYNC,
         xreq_prefetch=xreq_prefetch_for(B),
-        select_nvis=envs.VLLM_TPU_MK_QSA_SELECT_NVIS or 3,
+        select_nvis=envs.VLLM_TPU_MK_QSA_SELECT_NVIS or 2,
         manager_pages=KEY_MP,
         key_slots=key_slots_for(B),
         ck_lanes=KEY_LANES,
@@ -341,15 +341,16 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
 
 
 DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
-DEFAULT_DCP_SMALL_VMEM_CUTS = "acc,lean,vmem64,ring"
+DEFAULT_DCP_NOCHUNK_RING_CUTS = "acc,lean,vmem64,ring"
+DEFAULT_DCP_WIDE_NOCHUNK_CUTS = "io,acc,lean,vmem64"
 DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 4
 DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 64
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     """Apply VMEM cuts when configured or by default on DCP-2 4..64-row buckets
-    (restores `pipe_ep=True` at b8/b16 `nbe=12` and b32 `nbe=9:8`, and upgrades
-    b64 `nbe=6 -> 9` with `io,chunk,acc,lean,vmem64` inside 63.94 MiB VMEM)."""
+    (restores `pipe_ep=True` at b8 `nbe=12` and b32 `nbe=9:8` without `io_chunk`,
+    keeps `io,chunk` at b16 `nbe=12`, and avoids `io_chunk` overhead at b64 `6:4`)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
@@ -358,7 +359,12 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
             main_kv_dcp() > 1
             and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS
         ):
-            spec = DEFAULT_DCP_SMALL_VMEM_CUTS if B <= 8 else DEFAULT_DCP_VMEM_CUTS
+            if B <= 8 or (25 <= B <= 32):
+                spec = DEFAULT_DCP_NOCHUNK_RING_CUTS
+            elif B > 32:
+                spec = DEFAULT_DCP_WIDE_NOCHUNK_CUTS
+            else:
+                spec = DEFAULT_DCP_VMEM_CUTS
             cuts = {x for x in spec.split(",") if x}
             cut_rows = DEFAULT_DCP_VMEM_CUT_MIN_ROWS
         else:
