@@ -1975,7 +1975,13 @@ class TestKVCacheManager:
                 return_value=False,
             ),
             patch("vllm_torchtpu.envs.VLLM_TPU_BLOCK_MAJOR_KV", True),
-            pytest.raises(NotImplementedError, match="hybrid attention"),
+            pytest.raises(
+                NotImplementedError,
+                match=re.escape(
+                    "VLLM_TPU_BLOCK_MAJOR_KV=1: hybrid attention+mamba models "
+                    "is not supported by the block-major KV bundle"
+                ),
+            ),
         ):
             self.runner.initialize_kv_cache(kv_cache_config)
 
