@@ -2476,7 +2476,8 @@ def _attend_selected(
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q",
             "MSA prefill pairs kernel takes the DCP pair's query heads as "
-            "this rank's and the peer's arrays (joined in its call)",
+            "this rank's and the peer's arrays (staged by the kernel, or "
+            "joined in its call)",
         )
     pairs = functools.partial(
         _attend_pairs,

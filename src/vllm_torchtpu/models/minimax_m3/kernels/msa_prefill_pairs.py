@@ -65,8 +65,9 @@ PAIR_BLOCK = 16
 # its tokens share costs a segment (and a part-filled block) in every chunk
 # that sees it. Token-major queries whose heads fill whole bf16 sublane tiles
 # are copied as they are and their rows then take the outputs (`_kernel`
-# `direct`), ~47 MiB at 2048 tokens; other queries go through a staging copy
-# and strided rows, in half as many tokens.
+# `direct`), ~47 MiB at 2048 tokens (a DCP 2 pair's split head-major halves
+# add a two-piece stage, 2 x H x 128 x D); other queries go through a staging
+# copy and strided rows, in half as many tokens.
 CHUNK_TOKENS = 2048
 # (Padded) blocks per page segment from which a chunk copies each page once (a
 # loop step per run, `_RUN`) rather than each block's page (a turn's
@@ -928,8 +929,32 @@ def _kernel(
     # Scalar prefetch
     table_ref,  # page key -> physical page
     meta_ref,  # [N * _META] (`_plan`)
+    *refs,
+    split: bool,
+    **statics,
+):
+    """`_kernel_body` with `split`: a DCP 2 pair's head-major query halves
+    (``[H / 2, N * C, D]`` each, this rank's first in the refs, then the
+    peer's) and this rank (int32[1] scalar prefetch after `meta_ref`)."""
+    if not split:
+        return _kernel_body(
+            table_ref, meta_ref, None, refs[0], None, *refs[1:], **statics
+        )
+    rank_ref, q_hbm, q_peer_hbm, *rest = refs
+    return _kernel_body(
+        table_ref, meta_ref, rank_ref, q_hbm, q_peer_hbm, *rest, **statics
+    )
+
+
+def _kernel_body(
+    # Scalar prefetch
+    table_ref,  # page key -> physical page
+    meta_ref,  # [N * _META] (`_plan`)
+    rank_ref,  # int32[1] this rank (split queries), else None
     # In (HBM)
-    q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major)
+    q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major);
+    # split: this rank's [H / 2, N * C, D]
+    q_peer_hbm,  # split: the peer's [H / 2, N * C, D], else None
     tokens_hbm,  # [N * _padded_words] block-major token words (`_plan`)
     page_keys_hbm,  # [N * (C * K + _COPY_WORDS)]
     blocks_hbm,  # [N * (C * K + _COPY_WORDS)] block words (`_plan_blocks`)
@@ -959,7 +984,12 @@ def _kernel(
     accumulator keeps heads [0, H / 2) at rows w + [0, H / 2) and the others
     at rows w + (C + 1) * H / 2 + [0, H / 2); else they go through a staging
     copy into f32 rows at w = t * H (half of those rows unused), and the
-    accumulators keep row w + h for head h."""
+    accumulators keep row w + h for head h. Split queries take the direct
+    layout: their 128-token pieces go through `stage` (two head-major
+    halves in rank order) and are transposed into q_vmem's token rows."""
+    split_q = q_peer_hbm is not None
+    if split_q:
+        *scratch, stage, stage_sems = scratch
     if direct:
         # q_vmem [(C + 16) * H / 2, D] f32: token t's queries' bits at rows w
         # + [0, H / 2) (token C: zeros), until `finish` writes the outputs [H,
@@ -1065,7 +1095,9 @@ def _kernel(
         jax.lax.fori_loop(0, chunk // 128, one, 0)
 
     tokens_at = pl.ds(chunk_id * chunk, chunk)
-    if direct:  # later chunks' pieces start in the previous chunk's `finish`
+    if split_q:  # staged piece by piece (`stage_piece`)
+        q_copies = []
+    elif direct:  # later chunks' pieces start in the previous chunk's `finish`
         q_copies = [q_copy(chunk_id, 0, chunk)]
     elif q_head_major:  # head by head; `transpose_queries` makes them token-major
         q_copies = [
@@ -1075,6 +1107,44 @@ def _kernel(
         q_copies = [
             pltpu.make_async_copy(q_hbm.at[tokens_at], q_heads, copy_sems.at[0])
         ]
+
+    def stage_copies(c, i):
+        """Chunk c's query piece i (tokens [128 i, 128 i + 128)) into stage
+        slot i % 2: this rank's heads at its rank's rows, the peer's at the
+        others."""
+        slot = i % 2
+        tokens = pl.ds(c * chunk + i * 128, 128)
+        rank = rank_ref[0]
+        return [
+            pltpu.make_async_copy(
+                src.at[:, tokens],
+                stage.at[slot, pl.ds(at * half_heads, half_heads)],
+                stage_sems.at[slot],
+            )
+            for src, at in ((q_hbm, rank), (q_peer_hbm, 1 - rank))
+        ]
+
+    def stage_piece(c, i, tiles):
+        """Wait piece i of chunk c, transpose it into its tokens' q_vmem rows,
+        then start piece i + 2 into the slot it frees."""
+        slot = i % 2
+        for copy in stage_copies(c, i):
+            copy.wait()
+        for g in range(8):
+            q = pltpu.einshape("htd->thd", stage[slot, :, pl.ds(g * 16, 16)])
+            q = pltpu.bitcast(q.reshape(16 * num_heads, head_dim), jnp.float32)
+            first = pl.multiple_of((i * 128 + g * 16) * half_heads, 16 * half_heads)
+            q_vmem[pl.ds(first, 16 * half_heads)] = q
+
+        @pl.when(i + 2 < tiles)
+        def _():
+            for copy in stage_copies(c, i + 2):
+                copy.start()
+
+    def start_stage(c):
+        for i in range(min(2, chunk // 128)):
+            for copy in stage_copies(c, i):
+                copy.start()
 
     def start_q():
         for copy in q_copies:
@@ -1272,6 +1342,17 @@ def _kernel(
         start_pages(-1, last_page(_AHEAD - 1))
     for copy in q_copies:
         copy.wait()
+    if split_q:
+
+        @pl.when(chunk_id == 0)
+        def _():
+            start_stage(chunk_id)
+
+            def piece(i, carry):
+                stage_piece(chunk_id, i, chunk // 128)
+                return carry
+
+            jax.lax.fori_loop(0, chunk // 128, piece, 0)
 
     def transpose_queries(i, carry):
         tile = pl.ds(pl.multiple_of(i * 16, 16), 16)
@@ -1498,7 +1579,9 @@ def _kernel(
     def next_piece(i, next_chunk):
         """Wait tile i's output copy; then the next chunk's query piece i."""
         out_copy(pl.multiple_of(i * 128, 128)).wait()
-        if next_chunk:
+        if next_chunk and split_q:
+            stage_piece(chunk_id + 1, i, chunk // 128)
+        elif next_chunk:
             q_piece(chunk_id + 1, i).start()
 
     def finish(tile, carry, next_chunk=False):
@@ -1558,6 +1641,8 @@ def _kernel(
         def finish_all(next_chunk):
             if next_chunk:  # the turns are done with the lists
                 start_lists(chunk_id + 1)
+                if split_q:
+                    start_stage(chunk_id + 1)
             jax.lax.fori_loop(
                 0, tiles, functools.partial(finish, next_chunk=next_chunk), 0
             )
@@ -1630,9 +1715,18 @@ def plan_pairs(
     (`_plan` and `_limit_rows`), for its ``plan``: a caller that picks the
     kernel in a conditional plans before it, so only the kernel waits for
     the branch."""
+    return _plan_of(
+        q.shape, selected, local_page, local_limit, page_table, q_head_major, interpret
+    )
+
+
+def _plan_of(
+    q_shape, selected, local_page, local_limit, page_table, q_head_major, interpret
+):
+    """`plan_pairs` of queries of shape `q_shape`."""
     kv_heads, topk = _kv_heads(selected), selected.shape[-1]
     _, num_tokens, _, word_heads, num_chunks, chunk = _layout(
-        _head_shape(q.shape, kv_heads), topk, page_table_lib.num_keys(page_table),
+        _head_shape(q_shape, kv_heads), topk, page_table_lib.num_keys(page_table),
         q_head_major,
     )  # fmt: skip
     pad = num_chunks * chunk - num_tokens
@@ -1705,7 +1799,11 @@ def msa_sparse_attention_lse_pairs(
     With `q_peer` (TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q), `q` holds this
     rank's query heads of a DCP 2 pair, `q_peer` the other rank's and `rank`
     (int32 scalar) this rank: the call attends the pair's heads in rank order
-    (`_join_heads`).
+    (`_join_heads`). With one KV head, the pair's heads filling whole bf16
+    sublane tiles and fewer direct-layout chunks than head-major ones, the
+    kernel copies the two halves itself into its direct layout (no joined
+    array; a `plan` then comes from `plan_pairs` of the joined token-major
+    queries ``[T, 2 H, D]``).
 
     With `layer`, kv_cache and the scale pages are ``[L, ...]`` layer stacks
     read at `layer` in place (`kernels.stacked`; scale stack row ``layer //
@@ -1713,7 +1811,36 @@ def msa_sparse_attention_lse_pairs(
     if q_peer is not None:
         if rank is None:
             raise ValueError("q_peer needs this rank's index")
-        q = _join_heads(q, q_peer, rank, q_head_major)
+        if (q_peer.shape, q_peer.dtype) != (q.shape, q.dtype):
+            raise ValueError(
+                f"q_peer {q_peer.shape} {q_peer.dtype}: not q's {q.shape} {q.dtype}"
+            )
+    split = False
+    if (
+        q_peer is not None
+        and q_head_major
+        and _kv_heads(selected) == 1
+        and 2 * q.shape[0] % _HEAD_ALIGN == 0
+    ):
+        num_keys = page_table_lib.num_keys(page_table)
+        joined = (2 * q.shape[0],) + q.shape[1:]
+        _, _, direct, _, direct_chunks, _ = _layout(
+            joined[1::-1] + joined[2:], selected.shape[-1], num_keys, False
+        )
+        # Pays where the direct layout's longer chunks are fewer (fewer
+        # part-filled blocks); one chunk either way stays head-major.
+        split = direct and direct_chunks < _layout(
+            joined, selected.shape[-1], num_keys, True
+        )[4]
+    if split:
+        # The kernel copies the two halves itself and transposes them into its
+        # `direct` layout; no joined array in HBM.
+        rank = jnp.asarray(rank, jnp.int32).reshape((1,))
+        q_shape, q_head_major = (q.shape[1], 2 * q.shape[0], q.shape[2]), False
+    else:
+        if q_peer is not None:
+            q = _join_heads(q, q_peer, rank, q_head_major)
+        q_shape = q.shape
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
@@ -1744,7 +1871,7 @@ def msa_sparse_attention_lse_pairs(
             f"bytes wide ({2 * q.shape[-1]} a head)"
         )
     num_heads, num_tokens, head_dim = (
-        q.shape if q_head_major else _head_shape(q.shape, kv_heads)[1::-1] + q.shape[2:]
+        q_shape if q_head_major else _head_shape(q_shape, kv_heads)[1::-1] + q_shape[2:]
     )
     if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
         extra = -num_heads % _HEAD_ALIGN
@@ -1776,20 +1903,15 @@ def msa_sparse_attention_lse_pairs(
     topk = selected.shape[-1]
     tile_rows = 32 // q.dtype.itemsize
     _, _, direct, word_heads, num_chunks, chunk = _layout(
-        _head_shape(q.shape, kv_heads) if not q_head_major else q.shape, topk,
+        _head_shape(q_shape, kv_heads) if not q_head_major else q_shape, topk,
         page_table_lib.num_keys(page_table), q_head_major,
     )  # fmt: skip
     lists = kv_heads * num_chunks
     if plan is None:
-        plan = plan_pairs(
-            q,
-            selected,
-            local_page,
-            local_limit,
-            page_table,
-            q_head_major=q_head_major,
-            interpret=interpret,
-        )
+        plan = _plan_of(
+            q_shape, selected, local_page, local_limit, page_table, q_head_major,
+            interpret,
+        )  # fmt: skip
     tokens, page_keys, blocks, meta, limits = plan
     padded_words = _padded_words(chunk, topk, page_table_lib.num_keys(page_table))
     if tokens.shape != (lists * padded_words,) or meta.shape != (lists * _META,):
@@ -1798,9 +1920,13 @@ def msa_sparse_attention_lse_pairs(
             f"lists of {chunk} tokens x top-{topk}"
         )
     pad = num_chunks * chunk - num_tokens
-    q = jnp.pad(
-        q, ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0))
-    )
+    if split:
+        q, q_peer = (jnp.pad(x, ((0, 0), (0, pad), (0, 0))) for x in (q, q_peer))
+    else:
+        q = jnp.pad(
+            q,
+            ((0, 0), (0, pad), (0, 0)) if q_head_major else ((0, pad), (0, 0), (0, 0)),
+        )
     _, rows_per_page, packing, _ = kv_view.shape
     row_width = 2 * head_dim
     if msa_fp4.page_tokens(kv_view) != head_dim:
@@ -1837,13 +1963,21 @@ def msa_sparse_attention_lse_pairs(
             pltpu.VMEM((num_heads, chunk, head_dim), q.dtype),
         ]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
-    prefetch = (page_table, meta)
+    prefetch = (page_table, meta) + ((rank,) if split else ())
+    if split:  # two 128-token pieces of both halves (`_kernel_body` stage_piece)
+        q_scratch_tail = [
+            pltpu.VMEM((2, num_heads, 128, head_dim), q.dtype),
+            pltpu.SemaphoreType.DMA((2,)),
+        ]
+    else:
+        q_scratch_tail = []
+    num_prefetch = len(prefetch)
     if layer is not None:
         prefetch += (stacked_ops.layer_index(layer),)
     grid_spec = pltpu.PrefetchScalarGridSpec(
         num_scalar_prefetch=len(prefetch),
         grid=(lists,),
-        in_specs=[any_spec] * 7,
+        in_specs=[any_spec] * (8 if split else 7),
         out_specs=[
             any_spec,
             pl.BlockSpec(
@@ -1866,7 +2000,8 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((chunk // 128,)),
             pltpu.SemaphoreType.DMA((_AHEAD + 1,)),
-        ],
+        ]
+        + q_scratch_tail,
     )
     kernel = functools.partial(
         _kernel,
@@ -1876,15 +2011,20 @@ def msa_sparse_attention_lse_pairs(
         v_row=v_scale_row + row0,
         q_head_major=q_head_major,
         direct=direct,
+        split=split,
         kv_heads=kv_heads,
         num_chunks=num_chunks,
         identity_table=identity_table,
         interpret=interpret,
     )
     if layer is not None:
-        # inputs after the scalar prefetch: q, tokens, page_keys, blocks,
-        # limits, kv, scales (scale stack row = layer // scale_share)
-        kernel = stacked_ops.layer_kernel(kernel, 2, (5, (6, scale_share)))
+        # inputs after the scalar prefetch: q (and the peer's), tokens,
+        # page_keys, blocks, limits, kv, scales (scale stack row = layer //
+        # scale_share)
+        kv_at = 6 if split else 5
+        kernel = stacked_ops.layer_kernel(
+            kernel, num_prefetch, (kv_at, (kv_at + 1, scale_share))
+        )
     out, lse = pl.pallas_call(
         kernel,
         grid_spec=grid_spec,
@@ -1908,7 +2048,7 @@ def msa_sparse_attention_lse_pairs(
         name="minimax_m3_msa_prefill_pairs",
     )(
         *prefetch,
-        q.reshape(-1, head_dim) if direct else q,
+        *((q, q_peer) if split else (q.reshape(-1, head_dim) if direct else q,)),
         tokens,
         page_keys,
         blocks,

@@ -635,17 +635,41 @@ def _pairs_call(x, q, **kw):
 
 
 @pytest.mark.parametrize("rank", [0, 1])
-@pytest.mark.parametrize("num_tokens", [128, 300, 384])
+@pytest.mark.parametrize("num_tokens", [128, 300, 384, 1000])
 def test_split_queries_bit_for_bit(prefill_config, rank, num_tokens):
     """The pairs kernel over a pair's heads as two arrays (this rank's and the
-    peer's, copied into its query buffer at traced offsets) gives the joined
-    heads' values bit for bit, over one or several chunks and a padded last
-    one."""
+    peer's) gives the joined head-major heads' values bit for bit, over one or
+    several chunks and a padded last one."""
     x = _inputs(1, num_tokens, seed=30 + rank)
     q_hm = x["q"].transpose(1, 0, 2)  # [16, T, D]
     own, peer = _split(q_hm, rank)
     jax.clear_caches()
     want_out, want_lse = _pairs_call(x, q_hm, q_head_major=True)
+    out, lse = _pairs_call(
+        x, own, q_head_major=True, q_peer=peer, rank=jnp.asarray(rank, jnp.int32)
+    )
+    np.testing.assert_array_equal(out, want_out)
+    np.testing.assert_array_equal(lse, want_lse)
+    assert np.isfinite(want_lse).any() and np.abs(want_out).max() > 0
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_split_queries_staged_bit_for_bit(prefill_config, rank):
+    """Where the direct layout has fewer chunks than the head-major one, the
+    kernel stages the two halves itself (no join): two-slot pieces, later
+    chunks' pieces inside the previous chunk's finish, a padded last chunk;
+    the joined head-major heads' values bit for bit."""
+    prefill_config.setattr(msa_prefill_pairs, "CHUNK_TOKENS", 512)
+    x = _inputs(1, 1100, seed=40 + rank)
+    q_hm = x["q"].transpose(1, 0, 2)  # [16, T, D]
+    own, peer = _split(q_hm, rank)
+    jax.clear_caches()
+    want_out, want_lse = _pairs_call(x, q_hm, q_head_major=True)
+
+    def no_join(*args):
+        raise AssertionError("split queries were joined")
+
+    prefill_config.setattr(msa_prefill_pairs, "_join_heads", no_join)
     out, lse = _pairs_call(
         x, own, q_head_major=True, q_peer=peer, rank=jnp.asarray(rank, jnp.int32)
     )
@@ -813,11 +837,18 @@ def test_pairs_stacked_layer_matches_per_layer(prefill_config):
     assert not np.array_equal(outs[0], outs[1])
 
 
-def test_split_queries_stacked_layer(prefill_config):
-    """layer=l with split queries (rank scalar before the layer index) on
-    [L, ...] kv / scale stacks == the per-layer split call, bitwise."""
+@pytest.mark.parametrize("staged", [False, True])
+def test_split_queries_stacked_layer(prefill_config, staged):
+    """layer=l with split queries on [L, ...] kv / scale stacks == the
+    per-layer split call, bitwise; `staged`: chunks where the kernel stages
+    the halves itself (the rank scalar before the layer index)."""
     rank = 1
-    xs = [_inputs(1, 300, seed=70 + l) for l in range(2)]
+    num_tokens = 300
+    if staged:
+        prefill_config.setattr(msa_prefill_pairs, "CHUNK_TOKENS", 512)
+        num_tokens = 1100
+    jax.clear_caches()
+    xs = [_inputs(1, num_tokens, seed=70 + l) for l in range(2)]
     x = xs[0]
     own, peer = _split(x["q"].transpose(1, 0, 2), rank)
     stacked = dict(x, kv=jnp.stack([y["kv"] for y in xs]), sc=jnp.stack([y["sc"] for y in xs]))
