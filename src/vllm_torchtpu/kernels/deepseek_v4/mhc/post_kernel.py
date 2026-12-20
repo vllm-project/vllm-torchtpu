@@ -21,6 +21,16 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.deepseek_v4.mhc import utils
 from vllm_torchtpu.kernels.deepseek_v4.mhc.utils import DEFAULT_VMEM_LIMIT_BYTES
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
+
+# Measured on v7 (DSv4.1, hidden 5120, 4 streams): ~2.0 us fixed, then the
+# HBM streams (x, old and new streams) at ~2.05 TB/s: 48 us at 1024 tokens.
+_US_FIXED = 2.0
+_BYTES_PER_US = 2.05e6
+# Up to this many tokens (decode buckets) the kernel claims only the VMEM it
+# needs, so XLA can keep the next layer's weight prefetch in flight across it.
+_DECODE_TOKENS = 64
+_DECODE_VMEM_MIN_BYTES = 16 * 1024 * 1024
 
 
 def _post_kernel(x_ref, res_ref, post_ref, comb_ref, out_ref, *, hc_mult, hidden_size):
@@ -93,6 +103,10 @@ def mhc_post_2d(
         vmem_limit_bytes=vmem_limit_bytes,
     )
     x2d, res2d, post2d, comb2d = utils.pad_to(padded_tokens, x2d, res2d, post2d, comb2d)
+    if padded_tokens <= _DECODE_TOKENS:
+        vmem_limit_bytes = min(
+            vmem_limit_bytes, max(_vmem_need(tb), _DECODE_VMEM_MIN_BYTES)
+        )
 
     compiler_params = pltpu.CompilerParams(
         dimension_semantics=("parallel",),
@@ -114,6 +128,12 @@ def mhc_post_2d(
             (padded_tokens, hc_mult * hidden_size), res2d.dtype
         ),
         compiler_params=compiler_params,
+        # Latency-bound at decode sizes: XLA hides weight prefetches behind a
+        # call only by its estimate's flops. See cost_estimates.
+        cost_estimate=latency_cost_estimate(
+            _US_FIXED
+            + padded_tokens * hidden_size * (1 + 2 * hc_mult) * 2 / _BYTES_PER_US
+        ),
     )(x2d, res2d, post2d, comb2d)
 
     (out,) = utils.trim_to(num_tokens, out)

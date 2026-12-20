@@ -17,10 +17,19 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
+
 LANES = 128
 # Columns per step of the per-stream loops: four vregs of FP32 per row group.
 COLUMNS = 512
 VMEM_LIMIT_BYTES = 48 * 1024 * 1024
+# v7: ~1.3 us + 51 ns per token (2.2 us at 16 tokens, 54 us at 1024).
+_US_FIXED = 1.3
+_US_PER_TOKEN = 0.051
+# Up to this many tokens (decode buckets) the gate claims only the VMEM it
+# needs, so XLA can keep the next layer's weight prefetch in flight across it.
+_DECODE_TOKENS = 64
+_DECODE_VMEM_MIN_BYTES = 16 * 1024 * 1024
 
 
 def token_tile(tokens: int, max_tile: int = 64) -> int:
@@ -129,6 +138,11 @@ def engram_gate(
         return pl.BlockSpec((tile, width), lambda i: (i, 0))
 
     whole = pl.BlockSpec((mult, dim), lambda i: (0, 0))
+    vmem_limit = VMEM_LIMIT_BYTES
+    if padded <= _DECODE_TOKENS:
+        # Double-buffered hidden, kv and output blocks; x2 headroom.
+        blocks = 2 * tile * (2 * width + kv.shape[1]) * hidden.dtype.itemsize
+        vmem_limit = min(vmem_limit, max(2 * blocks, _DECODE_VMEM_MIN_BYTES))
     out = pl.pallas_call(
         functools.partial(
             _gate_kernel, mult=mult, dim=dim, eps=eps, clamp=clamp, masked=masked
@@ -139,8 +153,11 @@ def engram_gate(
         out_specs=rows(width),
         out_shape=jax.ShapeDtypeStruct((padded, width), hidden.dtype),
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("parallel",), vmem_limit_bytes=VMEM_LIMIT_BYTES
+            dimension_semantics=("parallel",), vmem_limit_bytes=vmem_limit
         ),
+        # Latency-bound at decode sizes: XLA hides weight prefetches behind a
+        # call only by its estimate's flops. See cost_estimates.
+        cost_estimate=latency_cost_estimate(_US_FIXED + _US_PER_TOKEN * padded),
         interpret=interpret,
     )(hidden, kv, q_weight, k_weight, *mask)
     return out[:tokens] if padded != tokens else out
