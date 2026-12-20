@@ -67,8 +67,12 @@ def test_ring_geometry_bounds_hbm_footprint():
     assert fused_score_topk._ring_geometry(288, 100352, 2, 16) == (32, 288, False)
     # 288 rows * 1053696 > 128M elements -> wrap capped at 96 rows (3 waves * 32).
     assert fused_score_topk._ring_geometry(288, 1053696, 2, 16) == (32, 96, True)
-    # 288 rows * 526336 > 128M elements -> wrap capped at 128 rows (4 waves * 32).
-    assert fused_score_topk._ring_geometry(288, 526336, 2, 16) == (32, 128, True)
+    # 288 rows * 526336 > 128M elements -> wrap at 224 rows (7 waves * 32).
+    assert fused_score_topk._ring_geometry(288, 526336, 2, 16) == (32, 224, True)
+    # 2048 rows * 524288 > 128M elements -> wrap capped at 256 rows (8 waves * 32).
+    assert fused_score_topk._ring_geometry(2048, 524288, 2, 16) == (32, 256, True)
+    # 2048 rows * 131072 > 128M elements -> wrap capped at 256 rows (8 waves * 32).
+    assert fused_score_topk._ring_geometry(2048, 131072, 2, 16) == (32, 256, True)
     # Excessively wide rows that cannot fit 2 waves return unsupported (0, 0, False).
     assert fused_score_topk._ring_geometry(288, 1 << 22, 2, 16) == (0, 0, False)
 
