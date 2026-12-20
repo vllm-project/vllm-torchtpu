@@ -136,6 +136,36 @@ def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
     return out.astype(BF16) * w_scale.astype(BF16)
 
 
+def oproj_split_cols(x, w_ref, ws_ref, s_table, o_ref, *, scale=None, chunks=1):
+    """`oproj_split` of x [T, K] into o_ref [T, N] with the dot over `chunks` column chunks of the VMEM weight
+    ref in a loop: the row scales and split terms once, then each chunk's dot (the same K contraction per output
+    column as `ntile`, so the same bits) and epilogue. The code holds one chunk's dot instead of all N columns."""
+    scale = scale or "table"
+    rows = x.shape[0]
+    x2 = x.astype(F32)
+    amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
+    if scale == "table":
+        s = row_scale_table(amax, s_table)
+    else:
+        s = (row_scale_xla if scale == "xla" else row_scale_pow2)(amax)
+    xs = x2 / s
+    xs = jnp.concatenate([xs, xs], axis=0)
+    lo = (xs - xs.astype(E4M3).astype(F32)) * _SPLIT_LO
+    is_hi = lax.broadcasted_iota(jnp.int32, xs.shape, 0) < rows
+    terms = jnp.where(is_hi, xs, lo).astype(E4M3)
+    n = w_ref.shape[1]
+    assert n % (128 * chunks) == 0, (n, chunks)
+    cw = n // chunks
+
+    def chunk(j, carry):
+        cols = pl.ds(pl.multiple_of(j * cw, cw), cw)
+        y = jnp.dot(terms, w_ref[:, cols], preferred_element_type=F32)
+        out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
+        o_ref[:, cols] = out.astype(BF16) * ws_ref[:, cols].astype(BF16)
+        return carry
+    lax.fori_loop(0, chunks, chunk, 0)
+
+
 def oproj_body(x_ref, w_ref, ws_ref, *refs, scale="table", ntile=1):
     """Stage body on VMEM refs: (x, w, ws, tbl, o) for scale="table", else (x, w, ws, o)."""
     if scale == "table":

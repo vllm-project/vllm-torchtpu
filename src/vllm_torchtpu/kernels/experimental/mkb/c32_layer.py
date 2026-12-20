@@ -106,6 +106,10 @@ CANDIDATES_LOOP_MIN_ROWS = 256
 # chain, so one row per step leaves the chain exposed on every row.
 ROW_GATHER_UNROLL = 8
 
+# The o_proj's column chunks, run in a loop (oproj_stage.oproj_split_cols): unrolled over all 6144 columns its dot
+# was ~2.2k of the call's ~22k bundles, code the program loads at every call.
+OPROJ_CHUNKS = 4
+
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
 
@@ -413,7 +417,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         for c in pf:
             c.wait()
         if in_kernel:
-            xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
+            oproj_stage.oproj_split_cols(attn_v[...], ow_v, os_v, tab_v[...], xa_v, scale=oscale,
+                                         chunks=OPROJ_CHUNKS)
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
                 sc.enter("mk_s14_tail")
                 tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
