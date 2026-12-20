@@ -1091,9 +1091,13 @@ class Inkling2DecoderLayer(nn.Module):
         shard: TokenShard | None = None,
         piece_layout: torch.Tensor | None = None,
         pending: PendingPieces | None = None,
+        block_inv_rms: list[torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, PendingPieces | None]:
         """``h`` the layer input, ``blocks`` the completed blocks so far,
         ``messages`` the (q, k, v, mlp) messages of a core layer's pass >= 1.
+        ``block_inv_rms`` holds the fused decode kernel's inverse RMS of the
+        leading blocks; the layer appends those its kernels compute, h's
+        included when h completes a block.
         With ``shard``, ``h``, ``blocks`` and the result are this rank's token
         shard; attention exchanges rows with the head owners
         (``Inkling2Attention.forward_token_shard``) and the MoE runs on the
@@ -1117,11 +1121,20 @@ class Inkling2DecoderLayer(nn.Module):
         gates = self.message_gates
         # The fused decode kernel takes a mix and its norms with no gate between.
         fused = messages is None and attn_res.kernel_applies(h)
+        if block_inv_rms is None:
+            block_inv_rms = []
         if fused and self.attn_query is not None:
             weights = [norm.weight for norm in norms]
-            xs = attn_res.attn_res_norm_kernel(
-                blocks, [h], self.attn_query, weights, self.eps
+            xs, inv_rms = attn_res.attn_res_norm_kernel(
+                blocks,
+                [h],
+                self.attn_query,
+                weights,
+                self.eps,
+                block_inv_rms,
+                last_inv_rms=self.is_block_boundary,
             )
+            block_inv_rms += inv_rms
             xq, xk, xv = xs * 3 if self.is_local else xs
         else:
             if self.attn_query is None:
@@ -1171,9 +1184,15 @@ class Inkling2DecoderLayer(nn.Module):
         if fused:
             # The kernel returns last[0]'s dtype, the torch path h's.
             assert a.dtype == dtype
-            (mlp_in,) = attn_res.attn_res_norm_kernel(
-                blocks, last, self.mlp_query, [self.mlp_norm.weight], self.eps
+            (mlp_in,), inv_rms = attn_res.attn_res_norm_kernel(
+                blocks,
+                last,
+                self.mlp_query,
+                [self.mlp_norm.weight],
+                self.eps,
+                block_inv_rms,
             )
+            block_inv_rms += inv_rms
         else:
             (mlp_in,) = attn_res.block_attn_res(
                 blocks, partial, self.mlp_query, self.eps
@@ -1374,6 +1393,8 @@ class Inkling2LoopModel(nn.Module):
             inputs_embeds = shard.split(inputs_embeds)
         h, blocks = inputs_embeds, []
         pending: PendingPieces | None = None
+        # The decode kernel's inverse RMS of the leading blocks.
+        block_inv_rms: list[torch.Tensor] = []
         pre_loop: tuple[torch.Tensor, list[torch.Tensor]] | None = None
         message_source: tuple[list[torch.Tensor], torch.Tensor] | None = None
         for visit, i in enumerate(self.visit_layer_ids):
@@ -1387,6 +1408,7 @@ class Inkling2LoopModel(nn.Module):
                     # and its output.
                     message_source = blocks[len(pre_loop[1]) + 1 :], h
                     h, blocks = pre_loop
+                    del block_inv_rms[len(blocks) :]
             messages = None
             if message_source is not None and i in core:
                 assert self.message_queries is not None
@@ -1402,6 +1424,7 @@ class Inkling2LoopModel(nn.Module):
                 shard,
                 self.piece_layout,
                 pending,
+                block_inv_rms,
             )
             if layers[i].is_block_boundary:
                 blocks = [*blocks, h]
@@ -1409,8 +1432,13 @@ class Inkling2LoopModel(nn.Module):
         if pending is not None:
             pending.write()
         if attn_res.kernel_applies(h):
-            (final,) = attn_res.attn_res_norm_kernel(
-                blocks, [h], self.output_query, [self.norm.weight], self.eps
+            (final,), _ = attn_res.attn_res_norm_kernel(
+                blocks,
+                [h],
+                self.output_query,
+                [self.norm.weight],
+                self.eps,
+                block_inv_rms,
             )
         else:
             (final,) = attn_res.block_attn_res(blocks, h, self.output_query, self.eps)

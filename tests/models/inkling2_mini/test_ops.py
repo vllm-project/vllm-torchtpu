@@ -1065,14 +1065,50 @@ def test_attn_res_norm_kernel(
     blocks, last, queries, weights = _attn_res_norm_inputs(
         rows, num_blocks, num_queries, num_last, hidden
     )
-    outs = attn_res_norm.attn_res_norm(
-        blocks, last, queries, weights, eps=1e-6, interpret=True
+    outs, inv_rms = attn_res_norm.attn_res_norm(
+        blocks, last, queries, weights, eps=1e-6, last_inv_rms=True, interpret=True
     )
     want = _attn_res_norm_reference(blocks, last, queries, weights)
     assert len(outs) == len(weights)
     for out, exp in zip(outs, want, strict=True):
         assert out.dtype == jnp.bfloat16 and out.shape == (rows, hidden)
         _assert_bf16_close(out, exp)
+    # Every source's inverse RMS, on every lane of its row.
+    sources = [*blocks, sum(x.astype(jnp.float32) for x in last)]
+    assert len(inv_rms) == len(sources)
+    for r, src in zip(inv_rms, sources, strict=True):
+        assert r.shape == (rows, attn_res_norm.INV_RMS_LANES)
+        want_r = 1 / np.sqrt((_f64(src) ** 2).mean(-1, keepdims=True) + 1e-6)
+        np.testing.assert_allclose(_f64(r), np.broadcast_to(want_r, r.shape), rtol=1e-5)
+
+
+@pytest.mark.parametrize("num_blocks", [0, 1, 4, 8])
+@pytest.mark.parametrize(
+    "num_queries,num_last", [(1, 1), (3, 1), (1, 2)], ids=["local", "global", "moe"]
+)
+def test_attn_res_norm_cached_inv_rms_is_bitwise(
+    num_blocks: int, num_queries: int, num_last: int
+) -> None:
+    """A block-boundary layer's two mixes: the attention input (blocks, h)
+    returns h's inverse RMS, and the MoE input (blocks + [h]) given every
+    block's is bitwise the call that computes them all."""
+    blocks, last, queries, weights = _attn_res_norm_inputs(
+        32, num_blocks + 1, num_queries, num_last
+    )
+    *blocks, h = blocks
+    kernel = functools.partial(attn_res_norm.attn_res_norm, eps=1e-6, interpret=True)
+    _, inv_rms = kernel(blocks, [h], queries[:1], weights[:1], last_inv_rms=True)
+    want, want_rms = kernel([*blocks, h], last, queries, weights)
+    got, got_rms = kernel([*blocks, h], last, queries, weights, block_inv_rms=inv_rms)
+    assert not got_rms
+    for x, y in zip([*want, *want_rms], [*got, *inv_rms], strict=True):
+        np.testing.assert_array_equal(np.asarray(x), np.asarray(y))
+    # The cached values are used: another block's makes a different mix.
+    swapped = [inv_rms[-1], *inv_rms[1:-1], inv_rms[0]] if num_blocks else inv_rms
+    bad, _ = kernel([*blocks, h], last, queries, weights, block_inv_rms=swapped)
+    assert num_blocks == 0 or not np.array_equal(
+        np.asarray(bad[0]), np.asarray(want[0])
+    )
 
 
 @pytest.mark.parametrize(
@@ -1093,7 +1129,7 @@ def test_attn_res_norm_kernel_tolerance_catches_faults(fault: str) -> None:
         weights = [jnp.ones_like(w) for w in weights]
     else:
         queries = queries[::-1]
-    outs = attn_res_norm.attn_res_norm(
+    outs, _ = attn_res_norm.attn_res_norm(
         blocks, last, queries, weights, eps=1e-6, interpret=True
     )
     with pytest.raises(AssertionError):
@@ -1323,7 +1359,9 @@ def test_torch_entry_points_trace_under_fake_tensors() -> None:
 
         h = torch.empty(32, 4608, dtype=torch.bfloat16)
         norm_weight = torch.empty(4608, dtype=torch.bfloat16)
-        outs = attn_res.attn_res_norm_kernel(
-            [h, h], [h, h], torch.empty(3, 4608), [norm_weight] * 3, 1e-6
+        inv_rms = torch.empty(32, 128)
+        outs, new_rms = attn_res.attn_res_norm_kernel(
+            [h, h], [h, h], torch.empty(3, 4608), [norm_weight] * 3, 1e-6, [inv_rms]
         )
         assert [(o.shape, o.dtype) for o in outs] == [(h.shape, h.dtype)] * 3
+        assert [(r.shape, r.dtype) for r in new_rms] == [(inv_rms.shape, inv_rms.dtype)]

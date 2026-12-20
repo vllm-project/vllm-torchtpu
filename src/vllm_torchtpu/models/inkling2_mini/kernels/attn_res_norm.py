@@ -25,6 +25,11 @@ input's queries and norms: each bf16 source is read once for its sum of
 squares and query dots (its fp32 copy stays in VMEM for the weighted sum), and
 the mix is normed in VMEM. Row sums accumulate in 128-lane partials and fold
 across lanes once per source.
+
+A block's ``r_s`` is the same in every later call, so a call takes those of the
+leading blocks as earlier calls computed them (bitwise the same values, from
+the same instructions) and skips their sums of squares; it returns the ones it
+computes for later calls.
 """
 
 from __future__ import annotations
@@ -38,6 +43,8 @@ from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 _LANES = 128
+# Lanes of a returned inverse RMS: each row's value on every lane.
+INV_RMS_LANES = _LANES
 # Rows per group: one packed bf16 sublane tile. Rows are independent, so each
 # group runs the whole computation and its per-row scalars stay in 2 vregs.
 _GROUP_ROWS = 16
@@ -68,6 +75,8 @@ def _fold(x: jax.Array) -> jax.Array:
 def _kernel(
     *refs,
     num_blocks: int,
+    num_cached: int,
+    num_returned: int,
     num_last: int,
     num_queries: int,
     num_outputs: int,
@@ -84,7 +93,9 @@ def _kernel(
     last_refs = take(num_last)
     (q_ref,) = take(1)
     w_refs = take(num_outputs)
+    cached_refs = take(num_cached)  # [T, 128]: r of blocks[:num_cached]
     out_refs = take(num_outputs)
+    rms_refs = take(num_returned)  # [T, 128]: r of the next sources
     (f32_ref,) = take(1)  # [num_sources, G, H]: the group's sources in fp32
     (x_ref,) = take(1)  # [G, H]: one query's mix
     assert not refs
@@ -110,15 +121,25 @@ def _kernel(
         # fp32 values are kept for pass 2.
         inv_rms, logits = [], []
         for s in range(num_sources):
+            cached = s < num_cached
             sq = jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)
             dots = [jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)] * num_queries
             for cols in chunks:
                 v = load(s, cols)
                 f32_ref[s, :, cols] = v
-                sq = sq + _fold(v * v)
+                if not cached:
+                    sq = sq + _fold(v * v)
                 for q in range(num_queries):
                     dots[q] = dots[q] + _fold(v * q_ref[q : q + 1, cols])
-            r = jax.lax.rsqrt(row_sum(sq) / hidden + eps)
+            if cached:
+                # All 128 lanes: a [G, 1] slice would cost a lane broadcast.
+                r = cached_refs[s][rows, :]
+            else:
+                r = jax.lax.rsqrt(row_sum(sq) / hidden + eps)
+            if num_cached <= s < num_cached + num_returned:
+                rms_refs[s - num_cached][rows] = jnp.broadcast_to(
+                    r, (_GROUP_ROWS, _LANES)
+                )
             inv_rms.append(r)
             logits.append([row_sum(d) * (r * hidden**-0.5) for d in dots])
 
@@ -129,6 +150,8 @@ def _kernel(
             exps = [jnp.exp(c - top) for c in col]
             denom = functools.reduce(jnp.add, exps)
             weights = [e / denom * r for e, r in zip(exps, inv_rms, strict=True)]
+            if num_cached:  # [G, 128]: one vreg column, repeated across a chunk
+                weights = [jnp.tile(w, (1, lanes // _LANES)) for w in weights]
 
             # Pass 2: the weighted sum, then the RMSNorm of each output of it.
             sq = jnp.zeros((_GROUP_ROWS, _LANES), jnp.float32)
@@ -157,10 +180,13 @@ def attn_res_norm(
     norm_weights: Sequence[jax.Array],
     *,
     eps: float,
+    block_inv_rms: Sequence[jax.Array] = (),
+    last_inv_rms: bool = False,
     interpret: bool = False,
-) -> list[jax.Array]:
+) -> tuple[list[jax.Array], list[jax.Array]]:
     """``rms_norm(block_attn_res(blocks, sum(last), queries), w)``, one
-    ``[T, H]`` per norm weight, in ``last[0]``'s dtype.
+    ``[T, H]`` per norm weight, in ``last[0]``'s dtype, and the inverse RMS
+    this call computes of the uncached blocks (and of the last source).
 
     Every operand is a VMEM block of the whole array: XLA stages the block
     states and parameters ahead of the call, behind the ops before it.
@@ -171,6 +197,14 @@ def attn_res_norm(
       queries: fp32 ``[num_queries, H]``; output ``o`` normalizes mix ``o``
         (or mix 0 when there is one query).
       norm_weights: the ``[H]`` RMSNorm weight of each output.
+      block_inv_rms: the inverse RMS of ``blocks[:len(block_inv_rms)]``, as
+        an earlier call returned them.
+      last_inv_rms: also return the last source's inverse RMS (a block's,
+        when ``last`` is one block state).
+
+    Returns:
+      The outputs, and fp32 ``[T, INV_RMS_LANES]`` inverse RMS of
+      ``blocks[len(block_inv_rms):]``, then of the last source if asked.
     """
     rows, hidden = last[0].shape
     num_queries = queries.shape[0]
@@ -180,9 +214,15 @@ def attn_res_norm(
     if len(last) not in (1, 2) or not supports(rows, hidden):
         raise ValueError(f"{len(last)} last terms of shape {last[0].shape}.")
     num_blocks = len(blocks)
+    num_cached = len(block_inv_rms)
+    if num_cached > num_blocks:
+        raise ValueError(f"{num_cached} inverse RMS for {num_blocks} blocks.")
+    num_returned = num_blocks - num_cached + last_inv_rms
     kernel = functools.partial(
         _kernel,
         num_blocks=num_blocks,
+        num_cached=num_cached,
+        num_returned=num_returned,
         num_last=len(last),
         num_queries=num_queries,
         num_outputs=num_outputs,
@@ -192,23 +232,26 @@ def attn_res_norm(
     # For XLA's scheduler, which overlaps the operands' staging with the ops
     # before the call.
     num_sources = num_blocks + 1
+    num_computed = num_sources - num_cached
     cost = pl.CostEstimate(
-        # Per source: squares and query dots, then each query's weighted sum;
-        # per output: its sum of squares and the scaling.
-        flops=2 * elements * (num_sources * (1 + 2 * num_queries) + 2 * num_outputs),
-        transcendentals=rows * (num_sources * (num_queries + 1) + num_queries),
-        bytes_accessed=2 * elements * (num_blocks + len(last) + num_outputs),
+        # Per source: its query dots and each query's weighted sum, squares of
+        # the uncached; per output: its sum of squares and the scaling.
+        flops=2
+        * elements
+        * (num_sources * 2 * num_queries + num_computed + 2 * num_outputs),
+        transcendentals=rows * (num_computed + num_sources * num_queries + num_queries),
+        bytes_accessed=2 * elements * (num_blocks + len(last) + num_outputs)
+        + 4 * rows * INV_RMS_LANES * (num_cached + num_returned),
     )
-    return list(
-        pl.pallas_call(
-            kernel,
-            out_shape=[jax.ShapeDtypeStruct((rows, hidden), last[0].dtype)]
-            * num_outputs,
-            scratch_shapes=[
-                pltpu.VMEM((num_blocks + 1, _GROUP_ROWS, hidden), jnp.float32),
-                pltpu.VMEM((_GROUP_ROWS, hidden), jnp.float32),
-            ],
-            cost_estimate=cost,
-            interpret=interpret,
-        )(*blocks, *last, queries, *norm_weights)
-    )
+    outs = pl.pallas_call(
+        kernel,
+        out_shape=[jax.ShapeDtypeStruct((rows, hidden), last[0].dtype)] * num_outputs
+        + [jax.ShapeDtypeStruct((rows, INV_RMS_LANES), jnp.float32)] * num_returned,
+        scratch_shapes=[
+            pltpu.VMEM((num_sources, _GROUP_ROWS, hidden), jnp.float32),
+            pltpu.VMEM((_GROUP_ROWS, hidden), jnp.float32),
+        ],
+        cost_estimate=cost,
+        interpret=interpret,
+    )(*blocks, *last, queries, *norm_weights, *block_inv_rms)
+    return list(outs[:num_outputs]), list(outs[num_outputs:])

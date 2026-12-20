@@ -88,12 +88,26 @@ def attn_res_norm_kernel(
     queries: torch.Tensor,
     norm_weights: Sequence[torch.Tensor],
     eps: float,
-) -> list[torch.Tensor]:
+    block_inv_rms: Sequence[torch.Tensor] = (),
+    last_inv_rms: bool = False,
+) -> tuple[list[torch.Tensor], list[torch.Tensor]]:
     """``rms_norm(block_attn_res(blocks, sum(last), queries), w)`` per norm
     weight, in ``last[0]``'s dtype; ``last`` (one or two tensors) is summed in
     fp32 into the last source, and output ``o`` normalizes mix ``o`` (mix 0
-    with one query)."""
-    return _attn_res_norm_op(list(blocks), list(last), queries, list(norm_weights), eps)
+    with one query). ``block_inv_rms`` holds the inverse RMS of the leading
+    blocks as earlier calls returned them; also returns those of the other
+    blocks, then the last source's if ``last_inv_rms``
+    (``kernels/attn_res_norm.py``)."""
+    outs = _attn_res_norm_op(
+        list(blocks),
+        list(last),
+        queries,
+        list(norm_weights),
+        eps,
+        list(block_inv_rms),
+        last_inv_rms,
+    )
+    return outs[: len(norm_weights)], outs[len(norm_weights) :]
 
 
 @pallas.jax_op("pallas::inkling2_mini_attn_res_norm")
@@ -103,8 +117,19 @@ def _attn_res_norm_op(
     queries: jax.Array,
     norm_weights: Sequence[jax.Array],
     eps: float,
+    block_inv_rms: Sequence[jax.Array],
+    last_inv_rms: bool,
 ) -> list[jax.Array]:
-    return attn_res_norm.attn_res_norm(blocks, last, queries, norm_weights, eps=eps)
+    outs, inv_rms = attn_res_norm.attn_res_norm(
+        blocks,
+        last,
+        queries,
+        norm_weights,
+        eps=eps,
+        block_inv_rms=block_inv_rms,
+        last_inv_rms=last_inv_rms,
+    )
+    return [*outs, *inv_rms]
 
 
 @_attn_res_norm_op.register_fake
@@ -114,5 +139,12 @@ def _(
     queries: torch.Tensor,
     norm_weights: Sequence[torch.Tensor],
     eps: float,
+    block_inv_rms: Sequence[torch.Tensor],
+    last_inv_rms: bool,
 ) -> list[torch.Tensor]:
-    return [torch.empty_like(last[0]) for _ in norm_weights]
+    rows = last[0].shape[0]
+    num_returned = len(blocks) - len(block_inv_rms) + last_inv_rms
+    return [torch.empty_like(last[0]) for _ in norm_weights] + [
+        last[0].new_empty((rows, attn_res_norm.INV_RMS_LANES), dtype=torch.float32)
+        for _ in range(num_returned)
+    ]
