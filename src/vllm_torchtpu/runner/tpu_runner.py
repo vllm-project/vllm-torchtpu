@@ -5139,6 +5139,10 @@ class TPUModelRunner(GPUModelRunner):
                         logits_indices.shape[0],
                     ):
                         assert spec_decode_metadata is not None
+                        if envs.TPU_SPEC_FUSED_POST_BACKBONE:
+                            # Counted as a fallback: the split head runs first.
+                            self._fused_post_last_reason = "split_head"
+                            self._fused_post_tally(False)
                         logits = self._verify_split_logits(
                             hidden_states, logits_indices, spec_decode_metadata
                         )
@@ -6570,17 +6574,28 @@ class TPUModelRunner(GPUModelRunner):
         n = getattr(self, "_fused_post_counts", None)
         if n is None:
             n = self._fused_post_counts = [0, 0]
+            self._fused_post_reasons: dict[str, int] = {}
         n[0] += 1
         n[1] += int(fused)
+        if not fused:
+            reason = getattr(self, "_fused_post_last_reason", None) or "?"
+            self._fused_post_reasons[reason] = self._fused_post_reasons.get(reason, 0) + 1
         if n[0] % self._FUSED_POST_TALLY_EVERY == 0:
             logger.info(
                 "TPU_SPEC_FUSED_POST_BACKBONE tally: fused %d / %d spec decode "
-                "steps (fallback %.1f%%)",
+                "steps (fallback %.1f%%; reasons %s)",
                 n[1], n[0], 100.0 * (n[0] - n[1]) / n[0],
+                dict(sorted(self._fused_post_reasons.items(), key=lambda kv: -kv[1])),
             )
         return fused
 
-    def _fused_post_eligible(
+    def _fused_post_eligible(self, *args: Any, **kwargs: Any) -> bool:
+        """`_fused_post_reject` is None; records the reason for the tally."""
+        reason = TPUModelRunner._fused_post_reject(self, *args, **kwargs)
+        self._fused_post_last_reason = reason
+        return reason is None
+
+    def _fused_post_reject(
         self,
         scheduler_output: "SchedulerOutput",
         md: "SpecDecodeMetadata | None",
@@ -6590,7 +6605,7 @@ class TPUModelRunner(GPUModelRunner):
         top_tokens: bool = False,
         synthetic_verify: bool = False,
         split_head: bool = False,
-    ) -> bool:
+    ) -> str | None:
         """Whether this step's post-backbone programs (verify head, row
         gather, keyed verify, draft context-KV write, folded draft step,
         substitution glue) run as one program (TPU_SPEC_FUSED_POST_BACKBONE).
@@ -6599,11 +6614,13 @@ class TPUModelRunner(GPUModelRunner):
         DFlash drafter on the folded program, and none of the per-step
         features that need the logits, the eager draws or a host step
         between the programs. Any other step keeps today's path."""
+        # The first failing check names the reason (None: fused); the tally
+        # counts reasons so a high fallback rate says which check held it.
         if not envs.TPU_SPEC_FUSED_POST_BACKBONE:
-            return False
+            return "off"
         if self._fused_post_logits_dtype is None:
             # Not warmed (`_precompile_fused_post_backbone`).
-            return False
+            return "unwarmed"
         if (
             not self.scheduler_config.async_scheduling
             or not self._pp_is_last
@@ -6611,7 +6628,7 @@ class TPUModelRunner(GPUModelRunner):
             or not self._is_async_drafter
             or self._mtp_prefill_only
         ):
-            return False
+            return "sched"
         drafter = self.drafter
         spec = self.speculative_config
         if (
@@ -6622,46 +6639,46 @@ class TPUModelRunner(GPUModelRunner):
             # A replicated drafter pins its drafts to rank 0's in between.
             or getattr(spec, "draft_tensor_parallel_size", 1) == 1
         ):
-            return False
+            return "drafter"
         if num_chunks != 1 or md is None or num_reqs <= 0:
-            return False
+            return "chunks"
         if _fused_post_over_cap(num_reqs, spec.num_speculative_tokens):
-            return False
+            return "cap"
         if top_tokens or synthetic_verify or split_head:
-            return False
+            return "mode"
         if (
             md.draft_token_ids is None
             or md.fine_logits_indices is not None
             or getattr(md, "synthetic_output", None) is not None
             or getattr(md, "synthetic_verify", None) is not None
         ):
-            return False
+            return "md"
         draft_lengths = np.asarray(md.draft_lengths_cpu)[:num_reqs]
         if draft_lengths.shape[0] != num_reqs or not bool(
             (draft_lengths == spec.num_speculative_tokens).all()
         ):
-            return False
+            return "draft_len"
         if self.input_batch.all_greedy:
-            return False
+            return "greedy"
         if not (envs.TPU_SAMPLER_KEYED_RNG and self._keyed_real_verify()):
-            return False
+            return "keyed"
         if envs.TPU_SAMPLER_KEYED_ROW_SPLIT and self._verify_rows_split(
             md.draft_token_ids.shape[0]
         ):
-            return False
+            return "row_split"
         if (
             not envs.TPU_SPEC_GLUE_FUSION
             or md.draft_lengths.shape[0] > self._spec_glue_rejected_len()
         ):
-            return False
+            return "glue"
         if not drafter._fold_applies(SimpleNamespace(attn_ctx=attn_ctx)):
-            return False
+            return "fold"
         if (
             scheduler_output.has_structured_output_requests
             or self.input_batch.max_num_logprobs is not None
             or self._min_tokens
         ):
-            return False
+            return "features"
         if (
             self._is_dspark_pd_producer
             or self._fence_spec_kv_under_token_copy
@@ -6669,8 +6686,8 @@ class TPUModelRunner(GPUModelRunner):
             or self._dp_lockstep_enabled()
             or self._lm_head_dump is not None
         ):
-            return False
-        return True
+            return "misc"
+        return None
 
     def _fused_post_body_fns(self) -> tuple:
         """The uncompiled bodies `_fused_post_backbone` traces inline: the

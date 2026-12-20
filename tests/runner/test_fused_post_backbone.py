@@ -1238,3 +1238,68 @@ def test_max_tokens_trims_warm_keys(env):
     assert capped == want
     # Fault control: the cap removed keys that the uncapped warm-up has.
     assert len(capped) < len(full) and set(capped) < set(full)
+
+
+# --- (7) fallback reasons: the tally names the check that held each step ------
+
+REASONS = {
+    "flag_off": "off", "not_warmed": "unwarmed",
+    **dict.fromkeys(["async_off", "not_last_pp_stage", "pooling", "no_async_drafter",
+                     "mtp_prefill_only"], "sched"),
+    **dict.fromkeys(["not_dflash", "confidence_head", "replicated_drafter"], "drafter"),
+    **dict.fromkeys(["two_chunks", "no_spec_md"], "chunks"),
+    **dict.fromkeys(["top_tokens", "synthetic_verify_step", "split_head"], "mode"),
+    **dict.fromkeys(["fine_indices", "synthetic_output", "md_synthetic_verify",
+                     "drafts_not_filled"], "md"),
+    "short_draft": "draft_len", "all_greedy": "greedy",
+    **dict.fromkeys(["keyed_off", "no_sampler"], "keyed"),
+    "keyed_row_split": "row_split",
+    **dict.fromkeys(["glue_fusion_off", "rows_past_rejected_len"], "glue"),
+    # dp_lockstep also stops the drafter's fold, the earlier check.
+    **dict.fromkeys(["fold_off", "position_override", "dp_lockstep"], "fold"),
+    **dict.fromkeys(["structured_output", "logprobs", "min_tokens"], "features"),
+    **dict.fromkeys(["pd_producer", "stage3_fence", "mamba", "head_dump"],
+                    "misc"),
+}
+
+
+def test_reason_table_covers_every_disqualifier():
+    assert set(REASONS) == set(DISQUALIFIERS)
+
+
+@pytest.mark.parametrize("name", DISQUALIFIERS)
+def test_each_disqualifier_names_its_reason(env, name):
+    _, _, md, chunk = _step_inputs()
+    r = _eligible_runner()
+    kw = _base_kw(md, chunk)
+    _flip(name)(env, r, md, kw)
+    assert not _eligible(r, kw)
+    assert r._fused_post_last_reason == REASONS[name]
+
+
+def test_eligible_step_has_no_reason(env):
+    _, _, md, chunk = _step_inputs()
+    r = _eligible_runner()
+    assert _eligible(r, _base_kw(md, chunk))
+    assert r._fused_post_last_reason is None
+
+
+def test_fused_post_tally_logs_reasons(caplog):
+    """Fallbacks are counted per reason (the last `_fused_post_eligible`
+    verdict, or a split-head step) and the periodic line lists them, most
+    frequent first; fused steps add no reason."""
+    import logging
+
+    from vllm_torchtpu.runner import tpu_runner as tr
+
+    r = tr.TPUModelRunner.__new__(tr.TPUModelRunner)
+    r._FUSED_POST_TALLY_EVERY = 5
+    seq = [("split_head", False), ("greedy", False), (None, True), ("split_head", False),
+           ("split_head", False)]
+    with caplog.at_level(logging.INFO):
+        for reason, fused in seq:
+            r._fused_post_last_reason = reason
+            r._fused_post_tally(fused)
+    assert r._fused_post_reasons == {"split_head": 3, "greedy": 1}
+    assert any("fused 1 / 5" in m and "reasons {'split_head': 3, 'greedy': 1}" in m
+               for m in caplog.messages)
