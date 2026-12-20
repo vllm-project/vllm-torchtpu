@@ -165,7 +165,7 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     merges them itself (`_merge_parts`, ahead of the barrier) instead of
 #     the XLA `msa_dcp.split_merge` between the lane exchange and the call:
 #     the same candidates, so bitwise. Not with ai / cs (`takes_parts`).
-#   pes (with pair; off without it): early send under "pair" ("et"'s sends,
+#   pes (with pair; "et" on no_pair steps): early send under "pair" ("et"'s sends,
 #     which pair mode drops): each tile's partial rows of the partner's heads
 #     and its lse row go to the partner as soon as `_pair_loop` stores them
 #     (a pair's two tiles after their one store, a tile run alone after its
@@ -1264,7 +1264,7 @@ def fused_attend_and_merge(
     if no_pair:  # "pes" rides on "pair"; the items pair mode dropped stay off
         # "pes" asks for early partial sends; unpaired, those are "et"'s
         # (the same copies and semaphores).
-        early = {"et"} if "pes" in opt else set()
+        early = {"et"} if {"pair", "pes"} <= opt else set()
         opt = (opt - {"pair", "pes"}) | early
     pages_per_step, step_widths = _groups(opt)
     tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
