@@ -57,9 +57,9 @@ QA_ROPE_TUNING = {
 
 
 # Largest padded token count whose single-tile Q-A/KV call reads its weight as
-# an XLA-staged VMEM input (checked at 16-64 rows, the decode and DSpark draft
+# an XLA-staged VMEM input (checked at 16-128 rows, the decode and DSpark draft
 # buckets); larger tiles keep streaming the weight themselves.
-RESIDENT_WEIGHT_MAX_TOKENS = 64
+RESIDENT_WEIGHT_MAX_TOKENS = 128
 
 
 @dataclasses.dataclass(frozen=True)
