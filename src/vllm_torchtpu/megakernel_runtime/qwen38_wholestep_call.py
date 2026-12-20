@@ -355,7 +355,10 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
     if not raw_cuts:
-        if (
+        if B >= 96:
+            cuts = {x for x in DEFAULT_DCP_VMEM_CUTS.split(",") if x}
+            cut_rows = DEFAULT_DCP_VMEM_CUT_MIN_ROWS
+        elif (
             main_kv_dcp() > 1
             and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS
         ):

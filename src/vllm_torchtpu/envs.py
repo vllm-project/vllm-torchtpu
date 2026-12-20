@@ -1349,7 +1349,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # loop): the draft layer's HC mix weights (attention and MoE) and the draft's final
     # HC mixer stream as FP8 E4M3 with per-output-column scales, as VLLM_TPU_MK_HC_FP8
     # does for the target layers. Draft tokens only (acceptance), never the output.
-    "VLLM_TPU_MK_DRAFT_HC_FP8": env_bool("VLLM_TPU_MK_DRAFT_HC_FP8"),
+    "VLLM_TPU_MK_DRAFT_HC_FP8": (
+        lambda: env_bool("VLLM_TPU_MK_DRAFT_HC_FP8")()
+        if os.getenv("VLLM_TPU_MK_DRAFT_HC_FP8") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
+    ),
     # Megakernel failures (setup, self-check, a failed call, MTP tail / MK draft setup)
     # raise by default; =1 restores the old stock fallback (draft kernels detached).
     "VLLM_TPU_MK_ALLOW_FALLBACK": env_bool("VLLM_TPU_MK_ALLOW_FALLBACK"),
@@ -1907,7 +1911,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With QWEN4_EXP_PREFILL_SP=1: the sequence-parallel graph pads each
     # rank's shard to the HC kernels' row tile, so buckets whose shard does
     # not divide it (1024 and 3072 at TP8) take sequence parallelism too.
-    "QWEN4_EXP_PREFILL_SP_PAD_HC": env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC"),
+    "QWEN4_EXP_PREFILL_SP_PAD_HC": (
+        lambda: env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC")()
+        if os.getenv("QWEN4_EXP_PREFILL_SP_PAD_HC") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
+    ),
     # With QWEN4_EXP_PREFILL_SP=1: split the attention side of every layer of the
     # sequence-parallel graph into two static token halves (input all-gather, GDN or
     # QSA core, output projection, reduce-scatter), so the SparseCore runs the second
@@ -1930,7 +1938,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # embedding straight to this rank's rows instead of all-reducing the whole
     # step and keeping 1/TP of it. Every element has one non-zero owner, so the
     # rows are bitwise the same; half the collective bytes.
-    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS"),
+    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": (
+        lambda: env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS")()
+        if os.getenv("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
+    ),
     # Largest --max-num-batched-tokens Qwen4Exp admits. The kernels were sized and
     # tuned at 8192-token steps; a larger step budget (12288 / 16384) is experimental.
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),

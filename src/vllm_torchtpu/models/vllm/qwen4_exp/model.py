@@ -33,11 +33,11 @@ from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import ReplicatedLinear
 from vllm.model_executor.layers.logits_processor import LogitsProcessor
 from vllm.model_executor.layers.mamba.mamba_utils import MambaStateCopyFuncsByType
+from vllm.model_executor.layers import vocab_parallel_embedding as vpe
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     UnquantizedEmbeddingMethod,
     VocabParallelEmbedding,
-    get_masked_input_and_mask,
 )
 from vllm.model_executor.model_loader.weight_utils import default_weight_loader
 from vllm.model_executor.models.interfaces import (
@@ -221,6 +221,15 @@ _EMBED_BOUNDS = (
     "added_vocab_start_index",
     "added_vocab_end_index",
 )
+
+
+def _embed_bounds(emb) -> tuple[Any, ...]:
+    """Vocab-shard bounds for ``vpe.get_masked_input_and_mask``: prefers the
+    registered int32 buffers installed by the TPU VocabParallelEmbedding patch
+    so every TP rank traces an identical, peer-replayable FX graph."""
+    return tuple(
+        getattr(emb, name, getattr(emb.shard_indices, name)) for name in _EMBED_BOUNDS
+    )
 
 
 def ple_speculative_state(metadata):
@@ -1012,14 +1021,7 @@ class Qwen4ExpBackbone(nn.Module):
         owner's value in any order: bitwise equal, at half the collective bytes.
         """
         emb = self.embed_tokens
-        masked, mask = get_masked_input_and_mask(
-            input_ids,
-            emb.shard_indices.org_vocab_start_index,
-            emb.shard_indices.org_vocab_end_index,
-            emb.shard_indices.num_org_vocab_padding,
-            emb.shard_indices.added_vocab_start_index,
-            emb.shard_indices.added_vocab_end_index,
-        )
+        masked, mask = vpe.get_masked_input_and_mask(input_ids, *_embed_bounds(emb))
         part = emb.quant_method.embedding(emb, masked.long())
         part = part.masked_fill(mask.unsqueeze(-1), 0)
         return sp.reduce(part, True)
@@ -1083,13 +1085,8 @@ class Qwen4ExpBackbone(nn.Module):
             )
             raws = [raw]
         else:
-            masked, mask = get_masked_input_and_mask(
-                input_ids,
-                emb.shard_indices.org_vocab_start_index,
-                emb.shard_indices.org_vocab_end_index,
-                emb.shard_indices.num_org_vocab_padding,
-                emb.shard_indices.added_vocab_start_index,
-                emb.shard_indices.added_vocab_end_index,
+            masked, mask = vpe.get_masked_input_and_mask(
+                input_ids, *_embed_bounds(emb)
             )
             part = emb.quant_method.embedding(emb, masked.long())
             part = part.masked_fill(mask.unsqueeze(-1), 0)
@@ -1835,6 +1832,9 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid):
             serves_sp = bucket_filter.assigned(self.model_sp)
             assert serves_sp is not None
             if serves_sp(input_ids.shape[0]):
+                sp.init_tp_rank_buffer(
+                    (inputs_embeds if inputs_embeds is not None else input_ids).device
+                )
                 with bucket_filter.serving(serves_sp), set_model_tag("backbone_sp"):
                     return self.model_sp(input_ids, positions, inputs_embeds, **kwargs)
         if self.model_rp is not None:

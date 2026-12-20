@@ -377,6 +377,15 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
         # mrope even though this class truthfully does not support vision.
         Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
         validate_config(vllm_config)
+        if int(envs.VLLM_TPU_QSA_MAIN_KV_DCP) >= 2:
+            import os
+
+            for _knob in (
+                "QWEN4_EXP_PREFILL_SP_PAD_HC",
+                "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS",
+                "VLLM_TPU_MK_DRAFT_HC_FP8",
+            ):
+                os.environ.setdefault(_knob, "1")
         qwen = vllm_config.additional_config.get("qwen4_exp", {})
         if qwen.get("engram_config", {}).get("cpu_offload", False):
             # Host PLE lookup stays eager; its device producer and decoder
