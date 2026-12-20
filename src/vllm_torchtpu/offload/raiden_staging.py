@@ -262,6 +262,28 @@ def kv_cache_config_leaves(kv_cache_config: Any) -> dict[str, Any]:
     return leaves
 
 
+def draft_layer_page_bytes(kv_cache_specs: Mapping[str, Any]) -> dict[str, int]:
+    """Per promoted sliding-window drafter layer, its page bytes."""
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        MLAAttentionSpec,
+        SlidingWindowSpec,
+    )
+
+    has_mla = any(isinstance(s, MLAAttentionSpec) for s in kv_cache_specs.values())
+    if not has_mla:
+        return {}
+    out: dict[str, int] = {}
+    for name, spec in kv_cache_specs.items():
+        if (
+            isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+            and not isinstance(spec, MLAAttentionSpec)
+            and spec.sliding_window is not None
+        ):
+            out[name] = int(spec.page_size_bytes)
+    return out
+
+
 def staging_hbm_reserve_bytes(
     vllm_config: Any, kv_cache_specs: Mapping[str, Any]
 ) -> int:
@@ -272,20 +294,38 @@ def staging_hbm_reserve_bytes(
     `kv_cache_specs` is the runner's per-layer spec map; the worker checks
     the rows it allocates against the same figure.
     """
+    from vllm_torchtpu.offload.draft_swa import (
+        DRAFT_OFFLOAD_STAGING_ROWS,
+        parse_draft_kv_swa_cap,
+    )
+
     extra = staging_extra_config(vllm_config)
     if extra is None:
         return 0
     rows = parse_staging_blocks(extra)
-    if not rows:
+    draft_swa_cap = parse_draft_kv_swa_cap(extra)
+    if not rows and not draft_swa_cap:
         return 0
-    skip = str(extra.get("skip_draft_kv", "")).strip().lower() in (
+    skip = draft_swa_cap or str(extra.get("skip_draft_kv", "")).strip().lower() in (
         "1",
         "true",
         "yes",
         "on",
     )
-    pages = staged_layer_page_bytes(kv_cache_specs, skip)
-    return rows * padded_row_bytes(sum(pages.values()))
+    total = 0
+    if rows:
+        pages = staged_layer_page_bytes(kv_cache_specs, skip)
+        if pages:
+            total += rows * padded_row_bytes(sum(pages.values()))
+    if draft_swa_cap:
+        draft_pages = draft_layer_page_bytes(kv_cache_specs)
+        if draft_pages:
+            total += (
+                2
+                * DRAFT_OFFLOAD_STAGING_ROWS
+                * padded_row_bytes(sum(draft_pages.values()))
+            )
+    return total
 
 
 def flatten_runner_kv_cache_specs(

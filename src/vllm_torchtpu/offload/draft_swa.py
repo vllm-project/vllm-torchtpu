@@ -1,0 +1,1226 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Lossless sliding-window draft KV capping for speculative drafters.
+
+When a sliding-window speculative drafter (such as DSpark with
+``sliding_window=4096``) shares a single ``UniformTypeKVCacheSpecs`` group with
+full-attention/MLA target caches under ``--disable-hybrid-kv-cache-manager``,
+every logical block strictly before ``first_swa_block(L)`` is never read by the
+drafter at sequence length ``L``.
+
+This module provides the shared single source of truth used by both
+``TPURaidenOffloadingConnector`` (host DRAM) and ``TPURaidenConnector`` (Stage-3
+P/D transfer):
+
+- Exact SWA boundary and transfer-plan arithmetic matching
+  ``cp_draft_attention._window_pages`` / ``attend_cached``.
+- ``DraftSwaPrefixGuard``: tracks HBM blocks populated with target KV only and
+  truncates local prefix-cache hits whenever a shorter sibling request would
+  otherwise read a missing draft block inside its active sliding window.
+- ``DraftSwaSidecarDirectory`` / ``DraftSwaWorkerSidecar``: scheduler-managed
+  lockstep LRU host sidecar storing draft KV only for active tail windows and
+  optional root prefix blocks, with strict branch-safety fallback.
+"""
+
+from __future__ import annotations
+
+from collections import OrderedDict
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from functools import wraps
+from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any
+from weakref import WeakKeyDictionary
+
+from vllm_torchtpu import envs as tpu_envs
+from vllm_torchtpu.logger import init_logger
+
+if TYPE_CHECKING:
+    import torch
+    from vllm.v1.kv_offload.base import OffloadKey
+
+logger = init_logger(__name__)
+
+# kv_connector_extra_config keys shared across offload and Stage-3 connectors.
+DRAFT_KV_SWA_CAP_KEY = "draft_kv_swa_cap"
+DRAFT_KV_SWA_ROOT_BLOCKS_KEY = "draft_kv_swa_root_blocks"
+DRAFT_KV_SWA_SIDECAR_BLOCKS_KEY = "draft_kv_swa_sidecar_blocks"
+DRAFT_PACKED_STAGING_ROWS_KEY = "draft_packed_staging_rows"
+
+# Default root prefix blocks whose draft KV is retained in the offload sidecar
+# alongside each request's active sliding-window tail to avoid recomputation on
+# shared system-prompt forks.
+DEFAULT_DRAFT_SWA_ROOT_BLOCKS = 12
+# Fraction of host offload DRAM reserved for the draft-tail sidecar when
+# draft_kv_swa_sidecar_blocks is not explicitly set.
+DEFAULT_DRAFT_SWA_SIDECAR_FRACTION = 0.025
+# Fixed row count for the offload worker's dedicated draft store and load
+# StagingBuffers (16 rows x ~655 KB = ~10.5 MiB each, 21 MiB total per rank).
+DRAFT_OFFLOAD_STAGING_ROWS = 16
+
+
+def _parse_bool_flag(value: Any, *, default: bool, what: str) -> bool:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    if isinstance(value, str):
+        norm = value.strip().lower()
+        if norm in ("1", "true", "yes", "on"):
+            return True
+        if norm in ("0", "false", "no", "off"):
+            return False
+    raise ValueError(f"{what} must be a boolean, got {value!r}")
+
+
+def _parse_non_negative_int(value: Any, *, default: int, what: str) -> int:
+    if value is None or value == "":
+        return default
+    if isinstance(value, bool):
+        raise ValueError(f"{what} must be an integer, got {value!r}")
+    try:
+        parsed = int(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{what} must be an integer, got {value!r}") from None
+    if parsed < 0 or str(parsed) != str(value).strip():
+        raise ValueError(f"{what} must be a non-negative integer, got {value!r}")
+    return parsed
+
+
+def _parse_optional_positive_int(value: Any, *, what: str) -> int | None:
+    if value is None or value == "":
+        return None
+    parsed = _parse_non_negative_int(value, default=0, what=what)
+    if parsed <= 0:
+        raise ValueError(f"{what} must be a positive integer, got {value!r}")
+    return parsed
+
+
+def parse_draft_kv_swa_cap(extra_config: Mapping[str, Any] | None) -> bool:
+    """Whether lossless draft SWA capping is enabled for a connector.
+
+    An explicit ``kv_connector_extra_config["draft_kv_swa_cap"]`` overrides
+    ``TPU_RAIDEN_DRAFT_KV_SWA_CAP``; when absent or empty, the env flag is used.
+    """
+    raw = extra_config.get(DRAFT_KV_SWA_CAP_KEY) if extra_config else None
+    return _parse_bool_flag(
+        raw,
+        default=bool(tpu_envs.TPU_RAIDEN_DRAFT_KV_SWA_CAP),
+        what=f"kv_connector_extra_config.{DRAFT_KV_SWA_CAP_KEY}",
+    )
+
+
+def parse_draft_kv_swa_root_blocks(extra_config: Mapping[str, Any] | None) -> int:
+    """Number of leading root prefix chunks whose draft KV is retained."""
+    raw = extra_config.get(DRAFT_KV_SWA_ROOT_BLOCKS_KEY) if extra_config else None
+    return _parse_non_negative_int(
+        raw,
+        default=DEFAULT_DRAFT_SWA_ROOT_BLOCKS,
+        what=f"kv_connector_extra_config.{DRAFT_KV_SWA_ROOT_BLOCKS_KEY}",
+    )
+
+
+def parse_draft_kv_swa_sidecar_blocks(
+    extra_config: Mapping[str, Any] | None,
+) -> int | None:
+    """Optional explicit capacity (in logical blocks) of the offload draft sidecar."""
+    raw = extra_config.get(DRAFT_KV_SWA_SIDECAR_BLOCKS_KEY) if extra_config else None
+    return _parse_optional_positive_int(
+        raw,
+        what=f"kv_connector_extra_config.{DRAFT_KV_SWA_SIDECAR_BLOCKS_KEY}",
+    )
+
+
+def parse_draft_packed_staging_rows(
+    extra_config: Mapping[str, Any] | None,
+) -> int | None:
+    """Optional explicit Stage-3 draft packed staging row count."""
+    raw = extra_config.get(DRAFT_PACKED_STAGING_ROWS_KEY) if extra_config else None
+    return _parse_optional_positive_int(
+        raw,
+        what=f"kv_connector_extra_config.{DRAFT_PACKED_STAGING_ROWS_KEY}",
+    )
+
+
+def draft_swa_window_from_leaves(leaves: Mapping[str, Any]) -> int | None:
+    """Return the maximum sliding window across promoted drafter KV leaves.
+
+    Mirrors ``raiden_store.draft_kv_layer_names``: non-MLA ``AttentionSpec``
+    leaves with a positive ``sliding_window`` sitting alongside MLA target
+    caches in a single unified group. Returns ``None`` when no such leaves
+    exist or when any promoted non-MLA leaf is full-attention (``sliding_window``
+    is ``None``); raises ``ValueError`` if a leaf has a non-positive window.
+    """
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        MLAAttentionSpec,
+        SlidingWindowSpec,
+    )
+
+    if not any(isinstance(spec, MLAAttentionSpec) for spec in leaves.values()):
+        return None
+    windows: list[int] = []
+    for name, spec in leaves.items():
+        if isinstance(spec, (FullAttentionSpec, SlidingWindowSpec)) and not isinstance(
+            spec, MLAAttentionSpec
+        ):
+            sw = spec.sliding_window
+            if sw is None:
+                return None
+            sw_int = int(sw)
+            if sw_int <= 0:
+                raise ValueError(
+                    f"Draft KV layer {name!r} has non-positive sliding_window={sw_int}"
+                )
+            windows.append(sw_int)
+    return max(windows) if windows else None
+
+
+def draft_swa_window_from_kv_cache_config(kv_cache_config: Any) -> int | None:
+    """Extract the draft sliding window from a ``KVCacheConfig``."""
+    from vllm_torchtpu.offload.raiden_staging import kv_cache_config_leaves
+
+    return draft_swa_window_from_leaves(kv_cache_config_leaves(kv_cache_config))
+
+
+def _draft_hf_config(vllm_config: Any) -> Any | None:
+    """Return the unwrapped draft HF config from ``vllm_config``, or ``None``."""
+    if vllm_config is None:
+        return None
+    spec_cfg = (
+        vllm_config.__dict__.get("speculative_config")
+        if isinstance(vllm_config, SimpleNamespace)
+        else vllm_config.speculative_config
+    )
+    if spec_cfg is None:
+        return None
+    draft_model_cfg = (
+        spec_cfg.__dict__.get("draft_model_config")
+        if isinstance(spec_cfg, SimpleNamespace)
+        else spec_cfg.draft_model_config
+    )
+    if draft_model_cfg is None:
+        return None
+    hf_config = (
+        draft_model_cfg.__dict__.get("hf_config")
+        if isinstance(draft_model_cfg, SimpleNamespace)
+        else draft_model_cfg.hf_config
+    )
+    if hf_config is None:
+        return None
+    text_config = getattr(hf_config, "text_config", None)
+    return text_config if text_config is not None else hf_config
+
+
+def draft_swa_window_from_vllm_config(vllm_config: Any) -> int | None:
+    """Resolve the draft sliding window from ``speculative_config.draft_model_config``.
+
+    Mirrors ``qwen3_dflash._resolve_layer_attention`` and ``minimax_m3.dspark``:
+    every drafter layer must use sliding-window attention (either every entry in
+    ``layer_types`` is ``"sliding_attention"``, or ``dflash_config.use_swa``
+    forces SWA across all layers) with an explicit positive window size. Returns
+    ``None`` when no drafter HF config is present, any draft layer uses full
+    attention, or no explicit window size is configured (fail-closed; never
+    guesses a default window).
+    """
+    hf_config = _draft_hf_config(vllm_config)
+    if hf_config is None:
+        return None
+    dflash_config = getattr(hf_config, "dflash_config", None) or {}
+    if not isinstance(dflash_config, Mapping):
+        raise ValueError(
+            "Draft hf_config.dflash_config must be a mapping, got "
+            f"{type(dflash_config).__name__}"
+        )
+    use_swa = bool(dflash_config.get("use_swa", False))
+    raw_layer_types = getattr(hf_config, "layer_types", None)
+    if raw_layer_types is not None:
+        layer_types = list(raw_layer_types)
+        if not layer_types:
+            return None
+        num_layers = getattr(hf_config, "num_hidden_layers", None)
+        if num_layers is not None and len(layer_types) < int(num_layers):
+            return None
+        num_sliding = sum(lt == "sliding_attention" for lt in layer_types)
+        all_sliding = num_sliding == len(layer_types) or (use_swa and num_sliding == 0)
+        if not all_sliding:
+            return None
+    elif not use_swa:
+        return None
+
+    raw_window = dflash_config.get(
+        "swa_window_size", getattr(hf_config, "sliding_window", None)
+    )
+    if raw_window is None:
+        return None
+    window = int(raw_window)
+    if window <= 0:
+        raise ValueError(f"Draft sliding_window must be positive, got {window}")
+    return window
+
+
+def resolve_draft_swa_window(
+    vllm_config: Any,
+    kv_cache_config: Any | None = None,
+    *,
+    leaves: Mapping[str, Any] | None = None,
+) -> int | None:
+    """Resolve the draft sliding window consistently on scheduler and workers.
+
+    Under ``--disable-hybrid-kv-cache-manager``, ``EngineCore`` collapses
+    ``UniformTypeKVCacheSpecs`` into a single representative target
+    ``FullAttentionSpec`` on the scheduler while workers retain every per-layer
+    leaf. Checking both leaf specs and ``speculative_config.draft_model_config``
+    ensures scheduler and workers always resolve the identical window and fail
+    closed if they disagree or if any draft layer is full-attention.
+    """
+    leaf_window: int | None = None
+    if leaves is not None:
+        leaf_window = draft_swa_window_from_leaves(leaves)
+    elif kv_cache_config is not None:
+        leaf_window = draft_swa_window_from_kv_cache_config(kv_cache_config)
+
+    has_draft_hf = _draft_hf_config(vllm_config) is not None
+    cfg_window = draft_swa_window_from_vllm_config(vllm_config)
+    if leaf_window is not None and cfg_window is not None:
+        if leaf_window != cfg_window:
+            raise ValueError(
+                "Draft sliding_window mismatch between kv_cache_config "
+                f"({leaf_window}) and speculative_config ({cfg_window})"
+            )
+        return leaf_window
+    if has_draft_hf and cfg_window is None:
+        return None
+    return leaf_window if leaf_window is not None else cfg_window
+
+
+def draft_swa_first_block(
+    num_tokens: int,
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> int:
+    """First logical block index whose draft KV can be read at ``num_tokens``.
+
+    Matches ``cp_draft_attention._window_pages`` and ``attend_cached``: at
+    ``cache_len = num_tokens > 0``, visible key positions satisfy
+    ``max(num_tokens - (sliding_window - 1), 0) <= p < num_tokens``. Every DCP
+    rank starts at ``first_page >= first_seen // (page_size * dcp)``, so no
+    logical block strictly below this index is ever fetched or read.
+    """
+    if num_tokens <= 0:
+        raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+    if sliding_window <= 0:
+        raise ValueError(f"sliding_window must be positive, got {sliding_window}")
+    if logical_block_tokens <= 0:
+        raise ValueError(
+            f"logical_block_tokens must be positive, got {logical_block_tokens}"
+        )
+    num_pages = (num_tokens + logical_block_tokens - 1) // logical_block_tokens
+    first_seen = max(num_tokens - (sliding_window - 1), 0)
+    return min(first_seen // logical_block_tokens, num_pages - 1)
+
+
+def draft_swa_live_block_slice(
+    num_tokens: int,
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> tuple[int, int]:
+    """Return ``(first_block, num_pages)`` covering all live draft blocks."""
+    first = draft_swa_first_block(num_tokens, sliding_window, logical_block_tokens)
+    num_pages = (num_tokens + logical_block_tokens - 1) // logical_block_tokens
+    return first, num_pages
+
+
+def draft_swa_max_tail_blocks(
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> int:
+    """Maximum number of live draft blocks for any sequence length."""
+    if sliding_window <= 0:
+        raise ValueError(f"sliding_window must be positive, got {sliding_window}")
+    if logical_block_tokens <= 0:
+        raise ValueError(
+            f"logical_block_tokens must be positive, got {logical_block_tokens}"
+        )
+    if sliding_window == 1:
+        return 1
+    return ((sliding_window - 1) + logical_block_tokens - 1) // logical_block_tokens + 1
+
+
+def compute_draft_sidecar_capacity(
+    *,
+    total_host_bytes: int,
+    target_bytes_per_block: int,
+    draft_bytes_per_block: int,
+    sliding_window: int,
+    logical_block_tokens: int,
+    explicit_blocks: int | None = None,
+) -> tuple[int, int]:
+    """Partition ``total_host_bytes`` into ``(target_blocks, draft_sidecar_blocks)``.
+
+    Ensures the combined host memory footprint of the main target store and the
+    draft sidecar never exceeds ``total_host_bytes``.
+    """
+    if total_host_bytes <= 0:
+        raise ValueError(f"total_host_bytes must be positive, got {total_host_bytes}")
+    if target_bytes_per_block <= 0 or draft_bytes_per_block <= 0:
+        raise ValueError(
+            "target and draft bytes per block must be positive: "
+            f"target={target_bytes_per_block}, draft={draft_bytes_per_block}"
+        )
+    if explicit_blocks is not None:
+        if explicit_blocks <= 0:
+            raise ValueError(
+                f"draft_kv_swa_sidecar_blocks must be positive, got {explicit_blocks}"
+            )
+        sidecar_bytes = explicit_blocks * draft_bytes_per_block
+        remaining = total_host_bytes - sidecar_bytes
+        target_blocks = remaining // target_bytes_per_block
+        if target_blocks <= 0:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: draft_kv_swa_sidecar_blocks="
+                f"{explicit_blocks} ({sidecar_bytes} B) leaves no room for one "
+                f"target block ({target_bytes_per_block} B) inside "
+                f"{total_host_bytes} B"
+            )
+        return target_blocks, explicit_blocks
+
+    max_tail = draft_swa_max_tail_blocks(sliding_window, logical_block_tokens)
+    target_only_blocks = total_host_bytes // target_bytes_per_block
+    max_leaving_one_target = (
+        total_host_bytes - target_bytes_per_block
+    ) // draft_bytes_per_block
+    if target_only_blocks <= 0 or max_leaving_one_target <= 0:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: host pool too small for draft_kv_swa_cap "
+            f"(total={total_host_bytes} B, target_block={target_bytes_per_block} B, "
+            f"draft_block={draft_bytes_per_block} B)"
+        )
+    min_default = max(64, max_tail * 16)
+    frac_blocks = (
+        int(total_host_bytes * DEFAULT_DRAFT_SWA_SIDECAR_FRACTION)
+        // draft_bytes_per_block
+    )
+    scaled_floor = min(min_default, max(max_tail * 2, target_only_blocks // 4))
+    sidecar_blocks = min(
+        max(scaled_floor, frac_blocks),
+        max_leaving_one_target,
+        target_only_blocks,
+    )
+    sidecar_blocks = max(1, sidecar_blocks)
+    target_blocks = (
+        total_host_bytes - sidecar_blocks * draft_bytes_per_block
+    ) // target_bytes_per_block
+    if target_blocks <= 0:
+        raise ValueError(
+            "TPURaidenOffloadingConnector: host pool too small after draft sidecar "
+            f"reservation (sidecar_blocks={sidecar_blocks}, total={total_host_bytes} B)"
+        )
+    return target_blocks, sidecar_blocks
+
+
+@dataclass(frozen=True)
+class DraftSwaStage3Plan:
+    """Exact Stage-3 target and draft block slicing for one request."""
+
+    num_pages: int
+    prefix_pages: int
+    first_swa_block: int
+    draft_start_logical: int
+    draft_local_offset: int
+    draft_block_count: int
+    draft_skip_pages: int
+    target_only_local_count: int
+
+
+def draft_swa_stage3_transfer_plan(
+    *,
+    num_tokens: int,
+    skip_tokens: int,
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> DraftSwaStage3Plan:
+    """Compute aligned Stage-3 target and draft block slices for a request.
+
+    ``local_block_ids`` on the consumer (after trimming ``prefix_pages`` for a
+    prefix-aware load) covers logical pages ``[prefix_pages, num_pages)``.
+    The producer publishes draft KV for ``[first_swa_block, num_pages)``.
+    The consumer therefore receives draft KV for
+    ``[max(prefix_pages, first_swa_block), num_pages)`` into
+    ``local_block_ids[draft_local_offset:]``, skipping ``draft_skip_pages``
+    leading draft blocks when ``prefix_pages > first_swa_block``. Newly
+    allocated consumer pages ``local_block_ids[:target_only_local_count]``
+    receive target KV only and must be marked in ``DraftSwaPrefixGuard``.
+    """
+    if num_tokens <= 0:
+        raise ValueError(f"num_tokens must be positive, got {num_tokens}")
+    if skip_tokens < 0:
+        raise ValueError(f"skip_tokens must be non-negative, got {skip_tokens}")
+    if logical_block_tokens <= 0:
+        raise ValueError(
+            f"logical_block_tokens must be positive, got {logical_block_tokens}"
+        )
+    if skip_tokens % logical_block_tokens != 0:
+        raise ValueError(
+            f"skip_tokens={skip_tokens} must align to "
+            f"logical_block_tokens={logical_block_tokens}"
+        )
+    if skip_tokens >= num_tokens:
+        raise ValueError(
+            f"skip_tokens={skip_tokens} must be strictly less than "
+            f"num_tokens={num_tokens}"
+        )
+    first_swa, num_pages = draft_swa_live_block_slice(
+        num_tokens, sliding_window, logical_block_tokens
+    )
+    prefix_pages = skip_tokens // logical_block_tokens
+    draft_start_logical = max(prefix_pages, first_swa)
+    draft_local_offset = draft_start_logical - prefix_pages
+    draft_block_count = num_pages - draft_start_logical
+    draft_skip_pages = draft_start_logical - first_swa
+    return DraftSwaStage3Plan(
+        num_pages=num_pages,
+        prefix_pages=prefix_pages,
+        first_swa_block=first_swa,
+        draft_start_logical=draft_start_logical,
+        draft_local_offset=draft_local_offset,
+        draft_block_count=draft_block_count,
+        draft_skip_pages=draft_skip_pages,
+        target_only_local_count=draft_local_offset,
+    )
+
+
+class DraftSwaPrefixGuard:
+    """Prevents local HBM prefix hits from serving missing draft KV blocks.
+
+    Tracks physical HBM block IDs populated without draft KV (by either a
+    target-only offload DRAM load or an SWA-capped Stage-3 transfer). On any
+    local prefix lookup for a request of length ``L``, if any matched block at
+    logical index ``>= first_swa_block(L)`` lacks draft KV, the local hit is
+    truncated right before the first missing block so those trailing blocks are
+    freshly allocated and recomputed/fetched with valid draft KV.
+    """
+
+    def __init__(self, *, sliding_window: int, logical_block_tokens: int) -> None:
+        if sliding_window <= 0 or logical_block_tokens <= 0:
+            raise ValueError(
+                "sliding_window and logical_block_tokens must be positive: "
+                f"{sliding_window}, {logical_block_tokens}"
+            )
+        self.sliding_window = int(sliding_window)
+        self.logical_block_tokens = int(logical_block_tokens)
+        self.missing_block_ids: set[int] = set()
+        self.truncations: int = 0
+        self.truncated_blocks: int = 0
+
+    def mark_draft_missing(self, block_ids: Sequence[int]) -> None:
+        for block_id in block_ids:
+            bid = int(block_id)
+            if bid != 0:
+                self.missing_block_ids.add(bid)
+
+    @staticmethod
+    def _effective_request_tokens(request: Any) -> int:
+        num_tokens = int(request.num_tokens)
+        params = request.kv_transfer_params
+        if isinstance(params, Mapping):
+            transfer_tokens = params.get("num_tokens")
+            if isinstance(transfer_tokens, int) and transfer_tokens > 0:
+                num_tokens = min(num_tokens, transfer_tokens)
+        return num_tokens
+
+    def safe_local_prefix_tokens(
+        self,
+        group_blocks: Sequence[Any],
+        *,
+        num_tokens: int,
+        matched_tokens: int,
+    ) -> int:
+        """Largest safe prefix token count ``<= matched_tokens`` with valid draft KV
+        for every matched block overlapping ``[first_swa(num_tokens), ...)``."""
+        if matched_tokens <= 0 or not group_blocks or not self.missing_block_ids:
+            return matched_tokens
+        if num_tokens <= 0:
+            return matched_tokens
+        first_swa = draft_swa_first_block(
+            num_tokens, self.sliding_window, self.logical_block_tokens
+        )
+        matched_blocks = min(
+            len(group_blocks),
+            (matched_tokens + self.logical_block_tokens - 1)
+            // self.logical_block_tokens,
+        )
+        for idx in range(first_swa, matched_blocks):
+            block = group_blocks[idx]
+            block_id = int(block) if isinstance(block, int) else int(block.block_id)
+            if block_id in self.missing_block_ids:
+                safe_tokens = idx * self.logical_block_tokens
+                self.truncations += 1
+                self.truncated_blocks += matched_blocks - idx
+                return safe_tokens
+        return matched_tokens
+
+
+_ATTACHED_PREFIX_GUARDS: WeakKeyDictionary[Any, DraftSwaPrefixGuard] = (
+    WeakKeyDictionary()
+)
+
+
+def attach_draft_swa_prefix_guard(
+    kv_cache_manager: Any,
+    *,
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> DraftSwaPrefixGuard:
+    """Attach (or reuse) a ``DraftSwaPrefixGuard`` on a ``KVCacheManager``."""
+    existing = _ATTACHED_PREFIX_GUARDS.get(kv_cache_manager)
+    if existing is not None:
+        if existing.logical_block_tokens != logical_block_tokens:
+            raise ValueError(
+                "DraftSwaPrefixGuard logical_block_tokens mismatch: "
+                f"{existing.logical_block_tokens} vs {logical_block_tokens}"
+            )
+        existing.sliding_window = max(existing.sliding_window, int(sliding_window))
+        return existing
+
+    guard = DraftSwaPrefixGuard(
+        sliding_window=sliding_window,
+        logical_block_tokens=logical_block_tokens,
+    )
+
+    orig_get_computed = kv_cache_manager.get_computed_blocks
+
+    @wraps(orig_get_computed)
+    def guarded_get_computed_blocks(
+        request: Any, max_cache_hit_length: int | None = None
+    ):
+        # vLLM 0.32.0 takes only (self, request); vLLM >=0.34 adds optional
+        # max_cache_hit_length. Forward 1 arg when None so both versions work.
+        blocks, num_local, shared_boundary = (
+            orig_get_computed(request)
+            if max_cache_hit_length is None
+            else orig_get_computed(request, max_cache_hit_length)
+        )
+        if num_local > 0 and guard.missing_block_ids and blocks.blocks:
+            req_tokens = guard._effective_request_tokens(request)
+            safe_tokens = guard.safe_local_prefix_tokens(
+                blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
+            )
+            if safe_tokens < num_local:
+                blocks = kv_cache_manager.truncate_computed_blocks(blocks, safe_tokens)
+                shared_boundary = min(shared_boundary, safe_tokens)
+                num_local = safe_tokens
+        return blocks, num_local, shared_boundary
+
+    kv_cache_manager.get_computed_blocks = guarded_get_computed_blocks
+
+    orig_get_for_conn = kv_cache_manager.get_computed_blocks_for_connector
+
+    @wraps(orig_get_for_conn)
+    def guarded_get_computed_blocks_for_connector(
+        request: Any, max_cache_hit_length: int | None = None
+    ):
+        blocks, num_local, shared_boundary, diverged = (
+            orig_get_for_conn(request)
+            if max_cache_hit_length is None
+            else orig_get_for_conn(request, max_cache_hit_length)
+        )
+        if num_local > 0 and guard.missing_block_ids and blocks.blocks:
+            req_tokens = guard._effective_request_tokens(request)
+            safe_tokens = guard.safe_local_prefix_tokens(
+                blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
+            )
+            if safe_tokens < num_local:
+                blocks = kv_cache_manager.truncate_computed_blocks(blocks, safe_tokens)
+                shared_boundary = min(shared_boundary, safe_tokens)
+                num_local = safe_tokens
+        return blocks, num_local, shared_boundary, diverged
+
+    kv_cache_manager.get_computed_blocks_for_connector = (
+        guarded_get_computed_blocks_for_connector
+    )
+
+    orig_allocate_slots = kv_cache_manager.allocate_slots
+
+    @wraps(orig_allocate_slots)
+    def guarded_allocate_slots(
+        request: Any,
+        num_new_tokens: int,
+        num_new_computed_tokens: int = 0,
+        new_computed_blocks: Any = None,
+        num_lookahead_tokens: int = 0,
+        num_external_computed_tokens: int = 0,
+        delay_cache_blocks: bool = False,
+        num_encoder_tokens: int = 0,
+        full_sequence_must_fit: bool = False,
+        reserved_blocks: int = 0,
+        has_scheduled_reqs: bool = True,
+        skip_zeroing_group_ids: tuple[int, ...] = (),
+    ):
+        prev_blocks = kv_cache_manager.get_blocks(request.request_id)
+        prev_count = (
+            len(prev_blocks.blocks[0])
+            if prev_blocks is not None and prev_blocks.blocks
+            else 0
+        )
+        adopted_count = (
+            len(new_computed_blocks.blocks[0])
+            if new_computed_blocks is not None and new_computed_blocks.blocks
+            else 0
+        )
+        result = orig_allocate_slots(
+            request,
+            num_new_tokens,
+            num_new_computed_tokens,
+            new_computed_blocks,
+            num_lookahead_tokens,
+            num_external_computed_tokens,
+            delay_cache_blocks,
+            num_encoder_tokens,
+            full_sequence_must_fit,
+            reserved_blocks,
+            has_scheduled_reqs,
+            skip_zeroing_group_ids,
+        )
+        if result is not None and guard.missing_block_ids:
+            req_blocks = kv_cache_manager.get_blocks(request.request_id)
+            if req_blocks is not None and req_blocks.blocks:
+                fresh_start = max(prev_count, adopted_count)
+                for block in req_blocks.blocks[0][fresh_start:]:
+                    guard.missing_block_ids.discard(int(block.block_id))
+            elif result.blocks:
+                for block in result.blocks[0]:
+                    guard.missing_block_ids.discard(int(block.block_id))
+        return result
+
+    kv_cache_manager.allocate_slots = guarded_allocate_slots
+    _ATTACHED_PREFIX_GUARDS[kv_cache_manager] = guard
+    return guard
+
+
+class DraftSwaSidecarDirectory:
+    """Scheduler-owned lockstep LRU directory for the offload draft sidecar.
+
+    Assigns deterministic host slot indices ``0 .. capacity - 1`` so all worker
+    ranks execute identical slot placements with zero cross-rank collectives.
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int,
+        sliding_window: int,
+        logical_block_tokens: int,
+        root_blocks: int = DEFAULT_DRAFT_SWA_ROOT_BLOCKS,
+    ) -> None:
+        if capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {capacity}")
+        if sliding_window <= 0 or logical_block_tokens <= 0:
+            raise ValueError(
+                "sliding_window and logical_block_tokens must be positive: "
+                f"{sliding_window}, {logical_block_tokens}"
+            )
+        if root_blocks < 0:
+            raise ValueError(f"root_blocks must be non-negative, got {root_blocks}")
+        self.capacity = int(capacity)
+        self.sliding_window = int(sliding_window)
+        self.logical_block_tokens = int(logical_block_tokens)
+        self.root_blocks = int(root_blocks)
+        self._ready_slots: OrderedDict[OffloadKey, int] = OrderedDict()
+        self._free_slots: list[int] = list(range(self.capacity - 1, -1, -1))
+        self._pins: dict[OffloadKey, int] = {}
+        self._storing_keys: set[OffloadKey] = set()
+        self._inflight_stores: dict[int, list[tuple[OffloadKey, int]]] = {}
+        # load_id -> (pinned_keys, [(slot_idx, dst_block_id), ...])
+        self._inflight_loads: dict[
+            int, tuple[list[OffloadKey], list[tuple[int, int]]]
+        ] = {}
+        self._next_batch_id: int = 1
+        self.branch_caps: int = 0
+        self.branch_capped_chunks: int = 0
+        self.store_skipped_missing_draft: int = 0
+        self.store_skipped_full: int = 0
+
+    def has_ready(self, key: OffloadKey) -> bool:
+        return key in self._ready_slots
+
+    def cap_host_hit_chunks(
+        self,
+        *,
+        prompt_tokens: int,
+        local_chunks: int,
+        candidate_host_chunks: int,
+        keys: Sequence[OffloadKey],
+    ) -> int:
+        """Cap a candidate target DRAM hit so every loaded chunk inside the
+        request's active sliding window has ready draft KV in the sidecar.
+
+        Chunks strictly below ``first_swa_block(prompt_tokens)`` never need
+        draft KV and are always kept in full.
+        """
+        if candidate_host_chunks <= 0:
+            return 0
+        if len(keys) < candidate_host_chunks:
+            raise ValueError(
+                f"Expected at least {candidate_host_chunks} keys, got {len(keys)}"
+            )
+        first_swa = draft_swa_first_block(
+            prompt_tokens, self.sliding_window, self.logical_block_tokens
+        )
+        total = local_chunks + candidate_host_chunks
+        if total <= first_swa:
+            return candidate_host_chunks
+        check_start = max(local_chunks, first_swa)
+        for chunk_idx in range(check_start, total):
+            key = keys[chunk_idx - local_chunks]
+            if key not in self._ready_slots:
+                capped = chunk_idx - local_chunks
+                self.branch_caps += 1
+                self.branch_capped_chunks += candidate_host_chunks - capped
+                return capped
+        return candidate_host_chunks
+
+    def prepare_load(
+        self,
+        *,
+        load_id: int,
+        keys: Sequence[OffloadKey],
+        device_block_ids: Sequence[int],
+        prompt_tokens: int,
+        local_chunks: int,
+    ) -> tuple[list[tuple[int, int]], list[int]] | None:
+        """Pin draft sidecar slots needed for a host target load.
+
+        Returns ``(draft_pairs, target_only_blocks)`` where ``draft_pairs`` is
+        ``[(slot_idx, dst_block_id), ...]`` for chunks in
+        ``[max(local_chunks, first_swa), local_chunks + len(keys))``, and
+        ``target_only_blocks`` are the loaded blocks strictly below
+        ``first_swa`` (which have no draft KV restored). Returns ``None`` if
+        any required draft key is no longer ready (eviction race).
+        """
+        if len(keys) != len(device_block_ids):
+            raise ValueError(
+                "keys and device_block_ids length mismatch: "
+                f"{len(keys)} vs {len(device_block_ids)}"
+            )
+        if not keys:
+            return [], []
+        first_swa = draft_swa_first_block(
+            prompt_tokens, self.sliding_window, self.logical_block_tokens
+        )
+        split_idx = max(0, min(len(keys), first_swa - local_chunks))
+        target_only_blocks = [int(b) for b in device_block_ids[:split_idx]]
+        needed_keys = list(keys[split_idx:])
+        needed_blocks = [int(b) for b in device_block_ids[split_idx:]]
+        for key in needed_keys:
+            if key not in self._ready_slots:
+                return None
+        draft_pairs: list[tuple[int, int]] = []
+        for key, dst_block in zip(needed_keys, needed_blocks, strict=True):
+            slot_idx = self._ready_slots[key]
+            self._ready_slots.move_to_end(key)
+            self._pins[key] = self._pins.get(key, 0) + 1
+            draft_pairs.append((slot_idx, dst_block))
+        if draft_pairs:
+            self._inflight_loads[load_id] = (needed_keys, draft_pairs)
+        return draft_pairs, target_only_blocks
+
+    def take_load_pairs(self, load_id: int) -> list[tuple[int, int]]:
+        """Release pins for a finished/failed load and return its draft pairs."""
+        entry = self._inflight_loads.pop(load_id, None)
+        if entry is None:
+            return []
+        pinned_keys, draft_pairs = entry
+        for key in pinned_keys:
+            rem = self._pins.get(key, 0) - 1
+            if rem <= 0:
+                self._pins.pop(key, None)
+            else:
+                self._pins[key] = rem
+        return draft_pairs
+
+    def select_store_entries(
+        self,
+        *,
+        req_keys: Sequence[OffloadKey],
+        req_num_tokens: int,
+        store_keys: Sequence[OffloadKey],
+        store_blocks: Sequence[int],
+        missing_block_ids: set[int] | frozenset[int],
+    ) -> list[tuple[OffloadKey, int]]:
+        """Select the draft-worthy ``(key, device_block_id)`` subset of a store job.
+
+        Keeps only chunks in the request's active SWA tail
+        ``[first_swa(req_num_tokens), len(req_keys))`` or root prefix
+        ``[0, root_blocks)``, skipping any block whose HBM draft KV is missing
+        and touching already-ready keys in LRU without redundant D2H copies.
+        """
+        if not store_keys or not req_keys or req_num_tokens <= 0:
+            return []
+        if len(store_keys) != len(store_blocks):
+            raise ValueError(
+                "store_keys and store_blocks length mismatch: "
+                f"{len(store_keys)} vs {len(store_blocks)}"
+            )
+        # Clamp to the full-chunk prefix length so a trailing partial block or
+        # Prefill's generated token cannot shift first_swa past a chunk that an
+        # exact prompt replay would require.
+        effective_tokens = min(
+            req_num_tokens, len(req_keys) * self.logical_block_tokens
+        )
+        first_swa = draft_swa_first_block(
+            effective_tokens, self.sliding_window, self.logical_block_tokens
+        )
+        key_positions = {key: idx for idx, key in enumerate(req_keys)}
+        selected: list[tuple[OffloadKey, int]] = []
+        seen: set[OffloadKey] = set()
+        for key, block_id in zip(store_keys, store_blocks, strict=True):
+            if key in seen:
+                continue
+            chunk_idx = key_positions.get(key)
+            if chunk_idx is None:
+                continue
+            if chunk_idx < first_swa and chunk_idx >= self.root_blocks:
+                continue
+            bid = int(block_id)
+            if bid in missing_block_ids:
+                self.store_skipped_missing_draft += 1
+                continue
+            if key in self._ready_slots:
+                self._ready_slots.move_to_end(key)
+                seen.add(key)
+                continue
+            if key in self._storing_keys:
+                seen.add(key)
+                continue
+            selected.append((key, bid))
+            seen.add(key)
+        return selected
+
+    def _allocate_slot(self) -> int | None:
+        if self._free_slots:
+            return self._free_slots.pop()
+        evict_key: OffloadKey | None = None
+        evict_slot: int | None = None
+        for old_key, slot_idx in self._ready_slots.items():
+            if self._pins.get(old_key, 0) == 0:
+                evict_key = old_key
+                evict_slot = slot_idx
+                break
+        if evict_key is not None:
+            del self._ready_slots[evict_key]
+            return evict_slot
+        return None
+
+    def reserve_store_batch(
+        self, entries: Sequence[tuple[OffloadKey, int]]
+    ) -> tuple[int, list[tuple[int, int]]] | None:
+        """Reserve sidecar slots; returns ``(batch_id, [(block, slot)])``."""
+        if not entries:
+            return None
+        reserved_keys: list[tuple[OffloadKey, int]] = []
+        block_slot_pairs: list[tuple[int, int]] = []
+        for key, block_id in entries:
+            if key in self._ready_slots:
+                self._ready_slots.move_to_end(key)
+                continue
+            if key in self._storing_keys:
+                continue
+            slot_idx = self._allocate_slot()
+            if slot_idx is None:
+                self.store_skipped_full += 1
+                continue
+            self._storing_keys.add(key)
+            reserved_keys.append((key, slot_idx))
+            block_slot_pairs.append((int(block_id), slot_idx))
+        if not reserved_keys:
+            return None
+        batch_id = self._next_batch_id
+        self._next_batch_id += 1
+        self._inflight_stores[batch_id] = reserved_keys
+        return batch_id, block_slot_pairs
+
+    def commit_store_batch(self, batch_id: int) -> None:
+        """Make a completed draft store batch visible to lookups."""
+        entries = self._inflight_stores.pop(batch_id, None)
+        if entries is None:
+            return
+        for key, slot_idx in entries:
+            self._storing_keys.discard(key)
+            old_slot = self._ready_slots.pop(key, None)
+            if old_slot is not None and old_slot != slot_idx:
+                self._free_slots.append(old_slot)
+            self._ready_slots[key] = slot_idx
+
+
+def _default_draft_d2h(device_tensor: torch.Tensor, host_tensor: torch.Tensor) -> None:
+    if device_tensor.device.type == "cpu":
+        host_tensor.copy_(device_tensor)
+        return
+    from torch_tpu._internal.batch_transfer import batch_transfer_d2h_sync
+
+    batch_transfer_d2h_sync([device_tensor], [host_tensor])
+
+
+def _default_draft_h2d(host_tensor: torch.Tensor, device_tensor: torch.Tensor) -> None:
+    if device_tensor.device.type == "cpu":
+        device_tensor.copy_(host_tensor)
+        return
+    from torch_tpu._internal.batch_transfer import batch_transfer_h2d_sync
+
+    batch_transfer_h2d_sync([host_tensor], [device_tensor])
+
+
+def _default_enqueue_writes(tensors: Sequence[torch.Tensor]) -> None:
+    if not tensors or tensors[0].device.type == "cpu":
+        return
+    from torch_tpu._internal import sync
+
+    sync.synchronize(list(tensors), wait=False)
+
+
+def _default_sync_wait(tensors: Sequence[torch.Tensor]) -> None:
+    if not tensors or tensors[0].device.type == "cpu":
+        return
+    from vllm_torchtpu.utils import synchronize_tensors
+
+    synchronize_tensors(list(tensors), wait=True)
+
+
+class DraftSwaWorkerSidecar:
+    """Worker-side host RAM pool and tiny HBM staging buffers for draft KV."""
+
+    def __init__(
+        self,
+        draft_pools: Sequence[torch.Tensor],
+        *,
+        num_blocks: int,
+        capacity: int | None,
+        staging_rows: int = DRAFT_OFFLOAD_STAGING_ROWS,
+        programs: Callable[[Any], tuple[Callable, Callable]] | None = None,
+        d2h_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        h2d_fn: Callable[[torch.Tensor, torch.Tensor], None] | None = None,
+        record_event_fn: Callable[[], Any] | None = None,
+        event_retired_fn: Callable[[Any], bool] | None = None,
+        enqueue_writes_fn: Callable[[Sequence[torch.Tensor]], None] | None = None,
+        sync_wait_fn: Callable[[Sequence[torch.Tensor]], None] | None = None,
+    ) -> None:
+        import torch
+
+        from vllm_torchtpu.offload.raiden_staging import StagingBuffer
+
+        if not draft_pools:
+            raise ValueError("DraftSwaWorkerSidecar requires at least one draft pool")
+        if staging_rows <= 0:
+            raise ValueError(f"staging_rows must be > 0, got {staging_rows}")
+        if capacity is not None and capacity <= 0:
+            raise ValueError(f"capacity must be > 0, got {capacity}")
+        device = draft_pools[0].device
+        self.staging_rows = int(staging_rows)
+        self.capacity: int | None = int(capacity) if capacity is not None else None
+        self.store_staging = StagingBuffer(
+            draft_pools,
+            num_blocks=num_blocks,
+            rows=self.staging_rows,
+            device=device,
+            programs=programs,
+        )
+        self.load_staging = StagingBuffer(
+            draft_pools,
+            num_blocks=num_blocks,
+            rows=self.staging_rows,
+            device=device,
+            programs=programs,
+        )
+        self.row_bytes = int(self.store_staging.row_bytes)
+        self.hbm_bytes = 2 * self.staging_rows * self.row_bytes
+        self.host_pool: torch.Tensor | None = (
+            torch.empty((self.capacity, self.row_bytes), dtype=torch.int8, device="cpu")
+            if self.capacity is not None
+            else None
+        )
+        self._cpu_store_scratch = torch.empty(
+            self.store_staging.tensor.shape, dtype=torch.int8, device="cpu"
+        )
+        self._cpu_load_scratch = torch.empty(
+            self.load_staging.tensor.shape, dtype=torch.int8, device="cpu"
+        )
+        self._d2h = d2h_fn or _default_draft_d2h
+        self._h2d = h2d_fn or _default_draft_h2d
+        self._record_event = record_event_fn
+        self._event_retired = event_retired_fn
+        self._enqueue_writes = enqueue_writes_fn or _default_enqueue_writes
+        self._sync_wait = sync_wait_fn or _default_sync_wait
+        # Single in-flight packed store batch awaiting device fence retirement
+        # before D2H transfer into host_pool: (batch_id, slot_ids, event).
+        self._pending_store: tuple[int, list[int], Any] | None = None
+        # True after an async unpack reading load_staging.tensor has been
+        # enqueued; cleared once load_staging.pools have synced so subsequent
+        # H2D writes cannot clobber rows still being read by an earlier unpack.
+        self._load_staging_busy: bool = False
+
+    def ensure_host_pool(self, capacity: int) -> torch.Tensor:
+        """Allocate ``host_pool`` lazily (used by ``cpu_bytes_to_use='auto'``)."""
+        import torch
+
+        if capacity <= 0:
+            raise ValueError(f"draft sidecar capacity must be > 0, got {capacity}")
+        if self.host_pool is None:
+            self.capacity = int(capacity)
+            self.host_pool = torch.empty(
+                (self.capacity, self.row_bytes), dtype=torch.int8, device="cpu"
+            )
+        elif self.capacity != int(capacity):
+            raise RuntimeError(
+                "DraftSwaWorkerSidecar capacity mismatch: "
+                f"allocated={self.capacity}, scheduler={capacity}"
+            )
+        return self.host_pool
+
+    def _require_host_pool(self) -> torch.Tensor:
+        if self.host_pool is None:
+            raise RuntimeError(
+                "DraftSwaWorkerSidecar host_pool was not initialized before transfer"
+            )
+        return self.host_pool
+
+    def precompile(self) -> None:
+        import torch
+
+        with torch.no_grad():
+            self.store_staging.precompile(max_pairs=self.staging_rows)
+        self._sync_wait(
+            [
+                self.store_staging.tensor,
+                self.load_staging.tensor,
+                *self.store_staging.pools,
+            ]
+        )
+
+    def _finish_pending_store(self) -> int | None:
+        if self._pending_store is None:
+            return None
+        batch_id, slot_ids, _ = self._pending_store
+        self._pending_store = None
+        host_pool = self._require_host_pool()
+        self._d2h(self.store_staging.tensor, self._cpu_store_scratch)
+        flat = self._cpu_store_scratch.view(self.staging_rows, self.row_bytes)
+        for row_idx, slot_idx in enumerate(slot_ids):
+            host_pool[slot_idx].copy_(flat[row_idx])
+        return batch_id
+
+    def poll_store_batches(self) -> list[int]:
+        """Copy retired packed draft stores to host RAM and return batch IDs."""
+        if self._pending_store is None:
+            return []
+        _, _, event = self._pending_store
+        if event is not None:
+            retired = (
+                self._event_retired(event)
+                if self._event_retired is not None
+                else self._default_event_retired(event)
+            )
+            if not retired:
+                return []
+        done_id = self._finish_pending_store()
+        return [done_id] if done_id is not None else []
+
+    @staticmethod
+    def _default_event_retired(event: Any) -> bool:
+        from vllm_torchtpu.utils import event_is_retired
+
+        return event_is_retired(event)
+
+    @staticmethod
+    def _default_record_event() -> Any:
+        from vllm_torchtpu.utils import record_fence_event
+
+        return record_fence_event()
+
+    def store_batch(
+        self,
+        batch_id: int,
+        pairs: Sequence[tuple[int, int]],
+        *,
+        synchronous: bool = False,
+    ) -> list[int]:
+        """Pack ``(block_id, slot_idx)`` pairs into ``store_staging`` and D2H.
+
+        When ``pairs`` fits within ``staging_rows`` and ``synchronous=False``,
+        packs asynchronously behind a fence event so D2H runs once retired
+        without stalling the current forward. Larger batches or back-to-back
+        stores drain any earlier batch first so ``store_staging`` is never
+        overwritten while unread.
+        """
+        completed: list[int] = []
+        if not pairs:
+            return [batch_id]
+        host_pool = self._require_host_pool()
+        if self._pending_store is not None:
+            self._sync_wait([self.store_staging.tensor])
+            prev_id = self._finish_pending_store()
+            if prev_id is not None:
+                completed.append(prev_id)
+
+        chunks = [
+            list(pairs[start : start + self.staging_rows])
+            for start in range(0, len(pairs), self.staging_rows)
+        ]
+        for chunk_idx, chunk in enumerate(chunks):
+            blocks = [int(b) for b, _ in chunk]
+            slots = [int(s) for _, s in chunk]
+            rows = list(range(len(chunk)))
+            self.store_staging.pack(blocks, rows)
+            self._enqueue_writes([self.store_staging.tensor])
+            is_last = chunk_idx == len(chunks) - 1
+            if synchronous or not is_last or self.store_staging.device.type == "cpu":
+                self._sync_wait([self.store_staging.tensor])
+                self._d2h(self.store_staging.tensor, self._cpu_store_scratch)
+                flat = self._cpu_store_scratch.view(self.staging_rows, self.row_bytes)
+                for row_idx, slot_idx in enumerate(slots):
+                    host_pool[slot_idx].copy_(flat[row_idx])
+                if is_last:
+                    completed.append(batch_id)
+            else:
+                event = (
+                    self._record_event()
+                    if self._record_event is not None
+                    else self._default_record_event()
+                )
+                self._pending_store = (batch_id, slots, event)
+        return completed
+
+    def load_and_unpack(self, pairs: Sequence[tuple[int, int]]) -> None:
+        """Restore ``(slot_idx, dst_block_id)`` pairs from host RAM into HBM."""
+        if not pairs:
+            return
+        host_pool = self._require_host_pool()
+        flat = self._cpu_load_scratch.view(self.staging_rows, self.row_bytes)
+        for start in range(0, len(pairs), self.staging_rows):
+            if self._load_staging_busy:
+                # Wait for the prior unpack writing load_staging.pools to
+                # finish reading load_staging.tensor before H2D overwrites rows.
+                self._sync_wait(self.load_staging.pools)
+                self._load_staging_busy = False
+            chunk = pairs[start : start + self.staging_rows]
+            slots = [int(s) for s, _ in chunk]
+            blocks = [int(b) for _, b in chunk]
+            for row_idx, slot_idx in enumerate(slots):
+                flat[row_idx].copy_(host_pool[slot_idx])
+            self._h2d(self._cpu_load_scratch, self.load_staging.tensor)
+            self.load_staging.unpack(list(range(len(chunk))), blocks)
+            self._enqueue_writes(self.load_staging.pools)
+            self._load_staging_busy = True

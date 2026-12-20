@@ -13,7 +13,7 @@
 # limitations under the License.
 """TPU Multi Connector wrapper for combining disagg and offloading."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
@@ -33,7 +33,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
-from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+from vllm_torchtpu.core.external_prefix_probe import (
+    ExternalErasureTracker,
+    ExternalPrefixProbe,
+)
+from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+    TPUConnectorMetadata,
+)
 from vllm_torchtpu.logger import init_logger
 
 if TYPE_CHECKING:
@@ -42,6 +48,17 @@ if TYPE_CHECKING:
     from vllm.v1.request import Request
 
 logger = init_logger(__name__)
+
+
+@runtime_checkable
+class UrgentPackSyncConnector(Protocol):
+    """Protocol for staged offloading children that pack reallocated HBM
+    blocks before the step's forward and must retire before a sibling
+    connector issues out-of-band direct-to-HBM RDMA loads."""
+
+    def has_urgent_packs(self) -> bool: ...
+
+    def sync_urgent_packs(self) -> None: ...
 
 
 @runtime_checkable
@@ -54,6 +71,53 @@ class SuffixComposableConnector(Protocol):
 
     @property
     def suffix_alignment_tokens(self) -> int: ...
+
+
+_OFFLOAD_CONNECTOR_NAME = "TPURaidenOffloadingConnector"
+
+
+def _validate_draft_kv_swa_cap_agreement(vllm_config: Any) -> None:
+    """Fail closed if TPUMultiConnector mixes draft_kv_swa_cap across children.
+
+    If one child (e.g. offload) omits draft KV before ``first_swa`` while a
+    sibling Stage-3 P/D child leaves SWA capping off (or vice versa), stale
+    target-only HBM blocks would be exported or stored across tiers.
+    """
+    kv_tc = vllm_config.kv_transfer_config
+    if kv_tc is None or not isinstance(kv_tc.kv_connector_extra_config, Mapping):
+        return
+    connectors = kv_tc.kv_connector_extra_config.get("connectors")
+    if not isinstance(connectors, (list, tuple)):
+        return
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        _use_raiden_minimax_admission,
+        is_raiden_stage3_connector_config,
+    )
+    from vllm_torchtpu.offload.draft_swa import parse_draft_kv_swa_cap
+
+    states: list[tuple[str, bool]] = []
+    for child in connectors:
+        if not isinstance(child, Mapping):
+            continue
+        name = child.get("kv_connector")
+        raw_extra = child.get("kv_connector_extra_config")
+        extra = raw_extra if isinstance(raw_extra, Mapping) else None
+        is_offload = name == _OFFLOAD_CONNECTOR_NAME
+        is_stage3 = is_raiden_stage3_connector_config(name, extra)
+        if not (is_offload or is_stage3):
+            continue
+        enabled = parse_draft_kv_swa_cap(extra)
+        if is_stage3 and enabled and not _use_raiden_minimax_admission():
+            enabled = False
+        states.append((str(name), enabled))
+    if len(states) >= 2 and len({flag for _, flag in states}) > 1:
+        summary = ", ".join(f"{name}={flag}" for name, flag in states)
+        raise ValueError(
+            "TPUMultiConnector: draft_kv_swa_cap must agree across "
+            f"TPURaidenOffloadingConnector and Raiden Stage-3 children "
+            f"(got {summary}); set TPU_RAIDEN_DRAFT_KV_SWA_CAP=1 or enable "
+            "draft_kv_swa_cap consistently on every Raiden child"
+        )
 
 
 @dataclass
@@ -83,6 +147,7 @@ class TPUMultiConnector(MultiConnector):
     """
 
     def __init__(self, vllm_config, role, kv_cache_config):
+        _validate_draft_kv_swa_cap_agreement(vllm_config)
         # MultiConnector replaces kv_transfer_config with each child's config
         # when constructing children. Under single-group DCP, EngineCore
         # disables fine-grained prefix hits for the parent TPUMultiConnector
@@ -330,6 +395,30 @@ class TPUMultiConnector(MultiConnector):
             self._extra_async_recvs.update(connector_metadata.extra_async_recvs)
         super().bind_connector_metadata(connector_metadata)
 
+    def start_load_kv(self, forward_context, **kwargs) -> None:
+        offload_children = [
+            c for c in self._connectors if isinstance(c, OffloadingConnector)
+        ]
+        other_children = [
+            c for c in self._connectors if not isinstance(c, OffloadingConnector)
+        ]
+        for c in offload_children:
+            c.start_load_kv(forward_context, **kwargs)
+        has_sibling_direct_loads = any(
+            isinstance(c._connector_metadata, TPUConnectorMetadata)
+            and bool(c._connector_metadata.reqs_to_load)
+            for c in other_children
+        )
+        if has_sibling_direct_loads:
+            # Wait for staged late-store packs to finish reading evicted HBM
+            # blocks before a sibling P/D connector submits out-of-band RDMA
+            # writes directly into those blocks.
+            for c in offload_children:
+                if isinstance(c, UrgentPackSyncConnector) and c.has_urgent_packs():
+                    c.sync_urgent_packs()
+        for c in other_children:
+            c.start_load_kv(forward_context, **kwargs)
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
@@ -413,6 +502,20 @@ class TPUMultiConnector(MultiConnector):
                     int(c.peek_external_prefix_tokens(request, num_local_tokens)),
                 )
         return best
+
+    def take_erased_block_hashes(self) -> set[bytes] | None:
+        # Forward ExternalErasureTracker drains to every offloading child so
+        # PrefixAwareScheduler drops stale external warmth under P/D.
+        erased: set[bytes] = set()
+        overflow = False
+        for c in self._connectors:
+            if isinstance(c, ExternalErasureTracker):
+                child = c.take_erased_block_hashes()
+                if child is None:
+                    overflow = True
+                elif not overflow:
+                    erased.update(child)
+        return None if overflow else erased
 
     def get_block_ids_with_load_errors_group_index(self) -> int | None:
         """Return the KV cache group shared by all children's load errors.

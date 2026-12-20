@@ -51,6 +51,7 @@ TAG_MM3_IDX = "mm3.idx"
 TAG_MM3_SCALE = "mm3.scale"
 TAG_MM3_DRAFT = "mm3.draft"
 TAG_MM3_PACKED = "mm3.packed"
+TAG_MM3_DRAFT_PACKED = "mm3.draft.packed"
 
 
 def dsv4_group_tag(base_tag: str, group_index: int) -> str:

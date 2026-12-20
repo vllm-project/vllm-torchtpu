@@ -76,31 +76,50 @@ def parse_packed_staging_rows(extra_config: Mapping[str, Any]) -> int:
     return rows
 
 
-def packed_staging_hbm_reserve_from_leaves(rows: int, leaves: Mapping[str, Any]) -> int:
-    """HBM bytes taken by ``rows`` packed Stage-3 staging rows on one worker."""
+def packed_staging_hbm_reserve_from_leaves(
+    rows: int,
+    leaves: Mapping[str, Any],
+    *,
+    draft_kv_swa_cap: bool = False,
+    draft_rows: int = 0,
+) -> int:
+    """HBM bytes taken by Stage-3 packed staging rows on one worker."""
     if rows <= 0:
         return 0
     from vllm_torchtpu.offload.raiden_staging import (
+        draft_layer_page_bytes,
         padded_row_bytes,
         staged_layer_page_bytes,
     )
 
-    pages = staged_layer_page_bytes(leaves, skip_draft_kv=False)
+    pages = staged_layer_page_bytes(leaves, skip_draft_kv=draft_kv_swa_cap)
     if not pages:
         return 0
-    return rows * padded_row_bytes(sum(pages.values()))
+    total = rows * padded_row_bytes(sum(pages.values()))
+    if draft_kv_swa_cap and draft_rows > 0:
+        draft_pages = draft_layer_page_bytes(leaves)
+        if draft_pages:
+            total += draft_rows * padded_row_bytes(sum(draft_pages.values()))
+    return total
 
 
 def packed_staging_hbm_reserve_bytes(
-    rows: int, kv_cache_spec: Mapping[str, Any]
+    rows: int,
+    kv_cache_spec: Mapping[str, Any],
+    *,
+    draft_kv_swa_cap: bool = False,
+    draft_rows: int = 0,
 ) -> int:
-    """Runner-side HBM reserve for ``rows`` packed Stage-3 staging rows."""
+    """Runner-side HBM reserve for Stage-3 packed staging rows."""
     if rows <= 0:
         return 0
     from vllm_torchtpu.offload.raiden_staging import flatten_runner_kv_cache_specs
 
     return packed_staging_hbm_reserve_from_leaves(
-        rows, flatten_runner_kv_cache_specs(kv_cache_spec)
+        rows,
+        flatten_runner_kv_cache_specs(kv_cache_spec),
+        draft_kv_swa_cap=draft_kv_swa_cap,
+        draft_rows=draft_rows,
     )
 
 
@@ -169,17 +188,40 @@ class PackedStage3StagingController:
         staging: StagingBuffer,
         rows: StagingRows,
         chunk_max: int = PACKED_STAGE3_CHUNK_MAX,
+        draft_tag: str | None = None,
+        draft_staging: StagingBuffer | None = None,
+        draft_rows: StagingRows | None = None,
+        draft_sliding_window: int | None = None,
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
+        draft_args = (draft_tag, draft_staging, draft_rows, draft_sliding_window)
+        if any(arg is not None for arg in draft_args) and not all(
+            arg is not None for arg in draft_args
+        ):
+            raise ValueError(
+                "draft_tag, draft_staging, draft_rows, and draft_sliding_window "
+                "must all be provided together"
+            )
+        if draft_sliding_window is not None and draft_sliding_window <= 0:
+            raise ValueError(
+                f"draft_sliding_window must be positive, got {draft_sliding_window}"
+            )
         self.tag = tag
         self.staging = staging
         self.rows = rows
         self.chunk_max = chunk_max
+        self.draft_tag = draft_tag
+        self.draft_staging = draft_staging
+        self.draft_rows = draft_rows
+        self.draft_sliding_window = draft_sliding_window
         self.send_rows: dict[str, list[int]] = {}
+        self.draft_send_rows: dict[str, list[int]] = {}
         self.pending_sends: deque[tuple[str, Any]] = deque()
         self.pending_send_ids: set[str] = set()
         self.recv_rows: dict[str, list[int]] = {}
+        self.draft_recv_rows: dict[str, list[int]] = {}
+        self.draft_local_offsets: dict[str, int] = {}
         self.pending_loads: deque[tuple[str, Any, bool]] = deque()
         self.unpacking: list[tuple[list[str], Any]] = []
         self.unpacked_reqs: set[str] = set()
@@ -188,10 +230,19 @@ class PackedStage3StagingController:
         # Rank-0 owned quarantine for uncertain Stage-3 timeouts without a
         # native terminal: req_id -> (dst_rows, reclaim_at_unix_s).
         self.quarantined: dict[str, tuple[list[int], float]] = {}
+        self.draft_quarantined: dict[str, tuple[list[int], float]] = {}
+
+    @property
+    def has_draft_swa(self) -> bool:
+        return self.draft_staging is not None
 
     @property
     def num_rows(self) -> int:
         return int(self.rows.num_rows)
+
+    @property
+    def draft_num_rows(self) -> int:
+        return int(self.draft_rows.num_rows) if self.draft_rows is not None else 0
 
     @property
     def num_pending_sends(self) -> int:
@@ -206,12 +257,29 @@ class PackedStage3StagingController:
         return bool(self.pending_loads)
 
     def sync_staging(self) -> None:
-        synchronize_tensors([self.staging.tensor], wait=True)
+        tensors = [self.staging.tensor]
+        if self.draft_staging is not None:
+            tensors.append(self.draft_staging.tensor)
+        synchronize_tensors(tensors, wait=True)
 
     def release_send_rows(self, req_id: str) -> None:
         rows = self.send_rows.pop(req_id, None)
         if rows is not None:
             self.rows.give(rows)
+        draft_rows = self.draft_send_rows.pop(req_id, None)
+        if draft_rows is not None and self.draft_rows is not None:
+            self.draft_rows.give(draft_rows)
+
+    def return_unregistered_send_rows(
+        self, src_rows: Sequence[int], pool_spans: Sequence[PoolSpanRegistration]
+    ) -> None:
+        """Return target (and optional SWA draft) send rows on pre-register failure."""
+        self.rows.give(src_rows)
+        if self.draft_rows is not None and self.draft_tag is not None:
+            for reg in pool_spans:
+                if reg.tag == self.draft_tag:
+                    self.draft_rows.give(list(reg.block_ids))
+                    break
 
     def enqueue_sends(
         self,
@@ -253,6 +321,19 @@ class PackedStage3StagingController:
                     f"{len(scheduler_ids)} staging rows, exceeding capacity "
                     f"{self.num_rows}"
                 )
+            if self.draft_rows is not None and self.draft_sliding_window is not None:
+                from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
+
+                first_swa, num_pages = draft_swa_live_block_slice(
+                    num_tokens, self.draft_sliding_window, logical_block_tokens
+                )
+                draft_need = num_pages - first_swa
+                if draft_need > self.draft_num_rows:
+                    raise ValueError(
+                        f"Stage-3 draft packed send for req_id={req_id} needs "
+                        f"{draft_need} draft staging rows, exceeding capacity "
+                        f"{self.draft_num_rows}"
+                    )
             terminal = terminal_sends.get(req_id)
             if terminal is not None:
                 if (
@@ -309,6 +390,7 @@ class PackedStage3StagingController:
         register_one: Callable[
             [str, Any, tuple[int, ...], list[int], list[PoolSpanRegistration]], bool
         ],
+        draft_row_bytes: int = 0,
     ) -> None:
         """Pack as many queued sends as fit in HBM staging and register them.
 
@@ -322,38 +404,82 @@ class PackedStage3StagingController:
         """
         if not self.pending_sends:
             return
-        batch: list[tuple[str, Any, tuple[int, ...], list[int]]] = []
+        logical_block_tokens = page_tokens * src_dcp_size
+        if self.has_draft_swa and draft_row_bytes <= 0:
+            raise ValueError(
+                f"draft_row_bytes must be positive when draft SWA staging is active, "
+                f"got {draft_row_bytes}"
+            )
+        batch: list[
+            tuple[str, Any, tuple[int, ...], list[int], int, list[int] | None]
+        ] = []
         while self.pending_sends:
             req_id, req_meta = self.pending_sends[0]
             scheduler_ids = tuple(
                 int(block_id) for block_id in req_meta.local_block_ids
             )
+            num_tokens = int(req_meta.num_tokens or 0)
             src_rows = self.rows.take(len(scheduler_ids))
             if src_rows is None:
                 break
+            first_swa = 0
+            draft_src_rows: list[int] | None = None
+            if self.draft_rows is not None and self.draft_sliding_window is not None:
+                from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
+
+                first_swa, num_pages = draft_swa_live_block_slice(
+                    num_tokens, self.draft_sliding_window, logical_block_tokens
+                )
+                draft_src_rows = self.draft_rows.take(num_pages - first_swa)
+                if draft_src_rows is None:
+                    self.rows.give(src_rows)
+                    break
             self.pending_sends.popleft()
             self.pending_send_ids.discard(req_id)
-            batch.append((req_id, req_meta, scheduler_ids, src_rows))
+            batch.append(
+                (req_id, req_meta, scheduler_ids, src_rows, first_swa, draft_src_rows)
+            )
 
         if not batch:
             return
 
         all_blocks: list[int] = []
         all_rows: list[int] = []
-        for _, _, scheduler_ids, src_rows in batch:
+        all_draft_blocks: list[int] = []
+        all_draft_rows: list[int] = []
+        for _, _, scheduler_ids, src_rows, first_swa, draft_src_rows in batch:
             all_blocks.extend(scheduler_ids)
             all_rows.extend(src_rows)
+            if draft_src_rows is not None:
+                all_draft_blocks.extend(scheduler_ids[first_swa:])
+                all_draft_rows.extend(draft_src_rows)
         try:
             pack_blocks_chunked(
                 self.staging, all_blocks, all_rows, chunk_max=self.chunk_max
             )
+            if self.draft_staging is not None and all_draft_blocks:
+                pack_blocks_chunked(
+                    self.draft_staging,
+                    all_draft_blocks,
+                    all_draft_rows,
+                    chunk_max=self.chunk_max,
+                )
             self.sync_staging()
         except Exception:
-            for _, _, _, src_rows in batch:
+            for _, _, _, src_rows, _, draft_src_rows in batch:
                 self.rows.give(src_rows)
+                if draft_src_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(draft_src_rows)
             raise
 
-        for idx, (req_id, req_meta, scheduler_ids, src_rows) in enumerate(batch):
+        for idx, (
+            req_id,
+            req_meta,
+            scheduler_ids,
+            src_rows,
+            first_swa,
+            draft_src_rows,
+        ) in enumerate(batch):
             num_tokens = int(req_meta.num_tokens or 0)
             try:
                 pool_spans = [
@@ -368,9 +494,25 @@ class PackedStage3StagingController:
                         block_ids=src_rows,
                     )
                 ]
+                if draft_src_rows is not None and self.draft_tag is not None:
+                    draft_num_tokens = num_tokens - first_swa * logical_block_tokens
+                    pool_spans.append(
+                        lower_symmetric_identity_spans(
+                            tag=self.draft_tag,
+                            num_tokens=draft_num_tokens,
+                            page_tokens=page_tokens,
+                            dcp_size=src_dcp_size,
+                            transfer_rank=transfer_rank,
+                            transfer_parallelism=transfer_parallelism,
+                            live_bytes_per_block=draft_row_bytes,
+                            block_ids=draft_src_rows,
+                        )
+                    )
             except Exception:
-                for _, _, _, rem_rows in batch[idx:]:
+                for _, _, _, rem_rows, _, rem_draft in batch[idx:]:
                     self.rows.give(rem_rows)
+                    if rem_draft is not None and self.draft_rows is not None:
+                        self.draft_rows.give(rem_draft)
                 raise
             try:
                 registered = register_one(
@@ -380,13 +522,19 @@ class PackedStage3StagingController:
                 # Only return rows for later unattempted requests; the current
                 # request's rows may already be referenced by a live controller
                 # registration if register_one failed after registering.
-                for _, _, _, rem_rows in batch[idx + 1 :]:
+                for _, _, _, rem_rows, _, rem_draft in batch[idx + 1 :]:
                     self.rows.give(rem_rows)
+                    if rem_draft is not None and self.draft_rows is not None:
+                        self.draft_rows.give(rem_draft)
                 raise
             if registered:
                 self.send_rows[req_id] = src_rows
+                if draft_src_rows is not None:
+                    self.draft_send_rows[req_id] = draft_src_rows
             else:
                 self.rows.give(src_rows)
+                if draft_src_rows is not None and self.draft_rows is not None:
+                    self.draft_rows.give(draft_src_rows)
 
     def enqueue_load(
         self,
@@ -395,10 +543,26 @@ class PackedStage3StagingController:
         req_meta: Any,
         local_blocks: Sequence[int],
         synchronous: bool,
+        logical_block_tokens: int = 0,
     ) -> bool:
         """Queue a consumer load if ``local_blocks`` fits staging capacity."""
         if not local_blocks or len(local_blocks) > self.num_rows:
             return False
+        if self.draft_rows is not None and self.draft_sliding_window is not None:
+            if logical_block_tokens <= 0:
+                raise ValueError(
+                    "logical_block_tokens must be positive when draft SWA staging is on"
+                )
+            from vllm_torchtpu.offload.draft_swa import draft_swa_stage3_transfer_plan
+
+            plan = draft_swa_stage3_transfer_plan(
+                num_tokens=int(req_meta.num_tokens),
+                skip_tokens=int(req_meta.skip_tokens or 0),
+                sliding_window=self.draft_sliding_window,
+                logical_block_tokens=logical_block_tokens,
+            )
+            if plan.draft_block_count > self.draft_num_rows:
+                return False
         self.pending_loads.append((req_id, req_meta, synchronous))
         return True
 
@@ -436,7 +600,7 @@ class PackedStage3StagingController:
     def reclaim_expired_quarantine(self) -> None:
         """Return quarantined rows once producer registry TTL + pull timeout
         have both elapsed, guaranteeing no late H2D can still target them."""
-        if not self.quarantined:
+        if not self.quarantined and not self.draft_quarantined:
             return
         now = time.time()
         reclaimed = 0
@@ -447,11 +611,21 @@ class PackedStage3StagingController:
             del self.quarantined[req_id]
             self.rows.give(rows)
             reclaimed += len(rows)
-        if reclaimed:
+        draft_reclaimed = 0
+        if self.draft_rows is not None:
+            for req_id in list(self.draft_quarantined):
+                d_rows, reclaim_at = self.draft_quarantined[req_id]
+                if now < reclaim_at:
+                    continue
+                del self.draft_quarantined[req_id]
+                self.draft_rows.give(d_rows)
+                draft_reclaimed += len(d_rows)
+        if reclaimed or draft_reclaimed:
             logger.info(
-                "Reclaimed %d quarantined Stage-3 packed staging rows after "
-                "registry TTL + pull timeout; %d/%d rows free",
+                "Reclaimed %d target (+%d draft) quarantined Stage-3 packed "
+                "staging rows after registry TTL + pull timeout; %d/%d rows free",
                 reclaimed,
+                draft_reclaimed,
                 self.rows.num_free,
                 self.rows.num_rows,
             )
@@ -496,23 +670,28 @@ class PackedStage3StagingController:
                 continue
             del self.rank_retirements[req_id]
             dst_rows = self.recv_rows.pop(req_id, None)
+            draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
+            self.draft_local_offsets.pop(req_id, None)
             self.unpacked_reqs.discard(req_id)
             if dst_rows is None:
                 continue
             if all(reports.values()):
                 if tp_group is None or tp_rank == 0:
                     self.rows.give(dst_rows)
+                    if draft_dst_rows is not None and self.draft_rows is not None:
+                        self.draft_rows.give(draft_dst_rows)
             else:
                 if tp_group is None or tp_rank == 0:
-                    self.quarantined[req_id] = (
-                        dst_rows,
-                        time.time() + reclaim_delay_s,
-                    )
+                    reclaim_at = time.time() + reclaim_delay_s
+                    self.quarantined[req_id] = (dst_rows, reclaim_at)
+                    if draft_dst_rows is not None and self.draft_rows is not None:
+                        self.draft_quarantined[req_id] = (draft_dst_rows, reclaim_at)
                 logger.warning(
-                    "Quarantining %d Stage-3 packed staging rows for req_id=%s "
-                    "for %.0fs after uncertain Stage-3 timeout without native "
-                    "terminal",
+                    "Quarantining %d target (+%d draft) Stage-3 packed staging "
+                    "rows for req_id=%s for %.0fs after uncertain Stage-3 "
+                    "timeout without native terminal",
                     len(dst_rows),
+                    len(draft_dst_rows) if draft_dst_rows is not None else 0,
                     req_id,
                     reclaim_delay_s,
                 )
@@ -528,7 +707,9 @@ class PackedStage3StagingController:
     ) -> None:
         """Unpack newly landed consumer transfers and record failure retirements."""
         self.poll_unpacking()
-        landed_reqs: list[tuple[str, list[int], list[int]]] = []
+        landed_reqs: list[
+            tuple[str, list[int], list[int], list[int] | None, list[int] | None]
+        ] = []
         for req_id in done_recving:
             dst_rows = self.recv_rows.get(req_id)
             if (
@@ -548,29 +729,69 @@ class PackedStage3StagingController:
                     f"Stage-3 packed unpack block mismatch for req_id={req_id}: "
                     f"dst_rows={len(dst_rows)}, local_blocks={n_local}"
                 )
-            landed_reqs.append((req_id, dst_rows, list(local_blocks)))
+            draft_dst_rows = self.draft_recv_rows.get(req_id)
+            draft_blocks: list[int] | None = None
+            if draft_dst_rows is not None:
+                draft_offset = self.draft_local_offsets.get(req_id, 0)
+                draft_blocks = list(local_blocks[draft_offset:])
+                if len(draft_blocks) != len(draft_dst_rows):
+                    raise RuntimeError(
+                        "Stage-3 draft packed unpack block mismatch for "
+                        f"req_id={req_id}: draft_dst_rows={len(draft_dst_rows)}, "
+                        f"draft_blocks={len(draft_blocks)}, offset={draft_offset}"
+                    )
+            landed_reqs.append(
+                (req_id, dst_rows, list(local_blocks), draft_dst_rows, draft_blocks)
+            )
 
         if landed_reqs:
             all_rows: list[int] = []
             all_blocks: list[int] = []
-            for _, dst_rows, local_blocks in landed_reqs:
+            all_draft_rows: list[int] = []
+            all_draft_blocks: list[int] = []
+            for _, dst_rows, local_blocks, draft_dst_rows, draft_blocks in landed_reqs:
                 all_rows.extend(dst_rows)
                 all_blocks.extend(local_blocks)
+                if draft_dst_rows is not None and draft_blocks is not None:
+                    all_draft_rows.extend(draft_dst_rows)
+                    all_draft_blocks.extend(draft_blocks)
             if len(set(all_blocks)) == len(all_blocks):
                 unpack_blocks_chunked(
                     self.staging, all_rows, all_blocks, chunk_max=self.chunk_max
                 )
             else:
-                for _, dst_rows, local_blocks in landed_reqs:
+                for _, dst_rows, local_blocks, _, _ in landed_reqs:
                     unpack_blocks_chunked(
                         self.staging,
                         dst_rows,
                         local_blocks,
                         chunk_max=self.chunk_max,
                     )
-            synchronize_tensors(list(self.staging.pools), wait=False)
+            if self.draft_staging is not None and all_draft_rows:
+                if len(set(all_draft_blocks)) == len(all_draft_blocks):
+                    unpack_blocks_chunked(
+                        self.draft_staging,
+                        all_draft_rows,
+                        all_draft_blocks,
+                        chunk_max=self.chunk_max,
+                    )
+                else:
+                    for _, _, _, draft_dst_rows, draft_blocks in landed_reqs:
+                        if draft_dst_rows is not None and draft_blocks is not None:
+                            unpack_blocks_chunked(
+                                self.draft_staging,
+                                draft_dst_rows,
+                                draft_blocks,
+                                chunk_max=self.chunk_max,
+                            )
+            sync_pools = list(self.staging.pools)
+            if self.draft_staging is not None:
+                sync_pools.extend(self.draft_staging.pools)
+            synchronize_tensors(sync_pools, wait=False)
             event = record_fence_event()
-            self.unpacking.append(([req_id for req_id, _, _ in landed_reqs], event))
+            self.unpacking.append(
+                ([req_id for req_id, _, _, _, _ in landed_reqs], event)
+            )
 
         for req_id in failed_recving:
             if (
@@ -590,6 +811,7 @@ class PackedStage3StagingController:
         reclaim_delay_s: float,
         on_drop: Callable[[str, Any, bool, bool], None],
         on_dispatch: Callable[[str, Any, list[int], bool], None],
+        logical_block_tokens: int = 0,
     ) -> set[str]:
         """Allocate TP-synchronized staging rows for queued consumer loads and
         dispatch them. Must be called at a TP-wide step boundary."""
@@ -601,24 +823,55 @@ class PackedStage3StagingController:
         if not self.pending_loads:
             return set()
 
-        decisions: tuple[list[str], list[str], list[tuple[str, list[int]]]] | None = (
-            None
-        )
+        decisions: (
+            tuple[
+                list[str],
+                list[str],
+                list[tuple[str, list[int], list[int] | None, int]],
+            ]
+            | None
+        ) = None
         if tp_group is None or tp_rank == 0:
             aborted_list: list[str] = []
             unschedulable_list: list[str] = []
-            allocated_list: list[tuple[str, list[int]]] = []
+            allocated_list: list[tuple[str, list[int], list[int] | None, int]] = []
             for req_id, _, _ in self.pending_loads:
                 if req_id in aborted_req_ids:
                     aborted_list.append(req_id)
             aborted_set = set(aborted_list)
             quarantined_rows = sum(len(rows) for rows, _ in self.quarantined.values())
             usable_capacity = self.num_rows - quarantined_rows
-            for req_id, _, _ in self.pending_loads:
+            usable_draft_capacity = 0
+            if self.draft_rows is not None:
+                draft_quarantined_rows = sum(
+                    len(rows) for rows, _ in self.draft_quarantined.values()
+                )
+                usable_draft_capacity = self.draft_num_rows - draft_quarantined_rows
+            for req_id, req_meta, _ in self.pending_loads:
                 if req_id in aborted_set:
                     continue
                 need = len(load_block_ids[req_id])
-                if need > usable_capacity:
+                draft_need = 0
+                draft_offset = 0
+                if (
+                    self.draft_rows is not None
+                    and self.draft_sliding_window is not None
+                ):
+                    from vllm_torchtpu.offload.draft_swa import (
+                        draft_swa_stage3_transfer_plan,
+                    )
+
+                    plan = draft_swa_stage3_transfer_plan(
+                        num_tokens=int(req_meta.num_tokens),
+                        skip_tokens=int(req_meta.skip_tokens or 0),
+                        sliding_window=self.draft_sliding_window,
+                        logical_block_tokens=logical_block_tokens,
+                    )
+                    draft_need = plan.draft_block_count
+                    draft_offset = plan.draft_local_offset
+                if need > usable_capacity or (
+                    self.draft_rows is not None and draft_need > usable_draft_capacity
+                ):
                     # Even after every active load retires, this request cannot
                     # fit while quarantined rows are held; fail pre-arm so the
                     # queue cannot wedge indefinitely.
@@ -627,7 +880,13 @@ class PackedStage3StagingController:
                 dst_rows = self.rows.take(need)
                 if dst_rows is None:
                     break
-                allocated_list.append((req_id, dst_rows))
+                draft_dst_rows: list[int] | None = None
+                if self.draft_rows is not None:
+                    draft_dst_rows = self.draft_rows.take(draft_need)
+                    if draft_dst_rows is None:
+                        self.rows.give(dst_rows)
+                        break
+                allocated_list.append((req_id, dst_rows, draft_dst_rows, draft_offset))
             decisions = (aborted_list, unschedulable_list, allocated_list)
         if tp_group is not None:
             decisions = tp_group.broadcast_object(decisions, src=0)
@@ -647,7 +906,7 @@ class PackedStage3StagingController:
             self.pending_loads = kept
 
         dispatched: set[str] = set()
-        for req_id, dst_rows in allocated_list:
+        for req_id, dst_rows, draft_dst_rows, draft_offset in allocated_list:
             entry_id, req_meta, synchronous = self.pending_loads.popleft()
             assert entry_id == req_id, (
                 f"TP packed-load queue diverged: expected {req_id}, got {entry_id}"
@@ -656,6 +915,9 @@ class PackedStage3StagingController:
                 f"Duplicate active packed staging allocation for req_id={req_id}"
             )
             self.recv_rows[req_id] = list(dst_rows)
+            if draft_dst_rows is not None:
+                self.draft_recv_rows[req_id] = list(draft_dst_rows)
+                self.draft_local_offsets[req_id] = int(draft_offset)
             on_dispatch(req_id, req_meta, list(dst_rows), synchronous)
             dispatched.add(req_id)
         return dispatched

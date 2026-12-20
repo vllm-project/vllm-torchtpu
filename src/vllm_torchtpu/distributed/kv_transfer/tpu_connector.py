@@ -728,6 +728,7 @@ def _use_raiden_minimax_admission() -> bool:
     return tpu_envs.use_raiden_minimax_admission()
 
 
+_TPU_CONNECTOR_NAME = "TPUConnector"
 _RAIDEN_CONNECTOR_NAME = "TPURaidenConnector"
 _MINIMAX_M3_ARCHITECTURES = (
     "MiniMaxM3SparseForConditionalGeneration",
@@ -735,24 +736,46 @@ _MINIMAX_M3_ARCHITECTURES = (
 )
 
 
+def _extra_uses_raiden_connector(extra_config: Mapping[str, Any] | None) -> bool:
+    if _use_raiden_stage3_transport():
+        return True
+    if extra_config and "use_raiden_connector" in extra_config:
+        return _as_bool(extra_config["use_raiden_connector"])
+    return dist_utils.get_use_raiden_connector()
+
+
+def is_raiden_stage3_connector_config(
+    connector_name: Any, extra_config: Mapping[str, Any] | None
+) -> bool:
+    """Whether a connector entry routes to Raiden Stage-3."""
+    if connector_name == _RAIDEN_CONNECTOR_NAME:
+        return True
+    if connector_name == _TPU_CONNECTOR_NAME:
+        return _extra_uses_raiden_connector(extra_config)
+    return False
+
+
 def raiden_connector_extra_config(
     vllm_config: VllmConfig,
 ) -> Mapping[str, Any] | None:
-    """Return ``TPURaidenConnector``'s ``kv_connector_extra_config`` (top-level
-    or inside ``TPUMultiConnector``), or ``None`` when absent."""
+    """Return the Raiden Stage-3 connector's ``kv_connector_extra_config``
+    (top-level or inside ``TPUMultiConnector``), or ``None`` when absent."""
     kv_tc = vllm_config.kv_transfer_config
     if kv_tc is None:
         return None
     extra = kv_tc.kv_connector_extra_config or {}
-    if kv_tc.kv_connector == _RAIDEN_CONNECTOR_NAME:
+    if is_raiden_stage3_connector_config(kv_tc.kv_connector, extra):
         return extra
     if kv_tc.kv_connector == "TPUMultiConnector":
         for child in extra.get("connectors") or ():
-            if (
-                isinstance(child, Mapping)
-                and child.get("kv_connector") == _RAIDEN_CONNECTOR_NAME
+            if not isinstance(child, Mapping):
+                continue
+            child_extra = child.get("kv_connector_extra_config") or {}
+            if is_raiden_stage3_connector_config(
+                child.get("kv_connector"),
+                child_extra if isinstance(child_extra, Mapping) else None,
             ):
-                return child.get("kv_connector_extra_config") or {}
+                return child_extra
     return None
 
 
@@ -764,6 +787,49 @@ def pd_staging_rows(vllm_config: VllmConfig) -> int:
     return parse_packed_staging_rows(extra)
 
 
+def pd_draft_kv_swa_cap(vllm_config: VllmConfig) -> bool:
+    """Whether lossless draft SWA capping is enabled for MiniMax Stage-3."""
+    if not _use_raiden_minimax_admission():
+        return False
+    extra = raiden_connector_extra_config(vllm_config)
+    if extra is None:
+        return False
+    from vllm_torchtpu.offload.draft_swa import parse_draft_kv_swa_cap
+
+    return parse_draft_kv_swa_cap(extra)
+
+
+def pd_draft_staging_rows(vllm_config: VllmConfig, leaves: Mapping[str, Any]) -> int:
+    """Stage-3 draft packed staging row count when ``draft_kv_swa_cap`` is on.
+
+    ``tpu_sync.KVCacheManager`` requires every registered storage tensor to
+    share the same major block dimension, so the split draft staging buffer
+    always matches ``packed_staging_rows``.
+    """
+    rows = pd_staging_rows(vllm_config)
+    if rows <= 0 or not pd_draft_kv_swa_cap(vllm_config):
+        return 0
+    from vllm_torchtpu.offload.draft_swa import (
+        parse_draft_packed_staging_rows,
+        resolve_draft_swa_window,
+    )
+
+    draft_window = resolve_draft_swa_window(vllm_config, leaves=leaves)
+    if draft_window is None:
+        return 0
+    explicit = parse_draft_packed_staging_rows(
+        raiden_connector_extra_config(vllm_config)
+    )
+    if explicit is not None and explicit != rows:
+        raise ValueError(
+            f"draft_packed_staging_rows ({explicit}) must equal "
+            f"packed_staging_rows ({rows}) because KVCacheManager requires "
+            "every registered storage tensor to share the same major block "
+            "dimension"
+        )
+    return rows
+
+
 def pd_staging_hbm_reserve_bytes(
     vllm_config: VllmConfig, kv_cache_spec: Mapping[str, Any]
 ) -> int:
@@ -771,6 +837,17 @@ def pd_staging_hbm_reserve_bytes(
     rows = pd_staging_rows(vllm_config)
     if rows <= 0:
         return 0
+    if pd_draft_kv_swa_cap(vllm_config):
+        from vllm_torchtpu.offload.raiden_staging import flatten_runner_kv_cache_specs
+
+        leaves = flatten_runner_kv_cache_specs(kv_cache_spec)
+        draft_rows = pd_draft_staging_rows(vllm_config, leaves)
+        return packed_staging_hbm_reserve_from_leaves(
+            rows,
+            leaves,
+            draft_kv_swa_cap=draft_rows > 0,
+            draft_rows=draft_rows,
+        )
     return packed_staging_hbm_reserve_bytes(rows, kv_cache_spec)
 
 
@@ -842,12 +919,7 @@ def _prefix_aware_load_enabled() -> bool:
 
 
 def _use_raiden_connector(vllm_config: VllmConfig) -> bool:
-    if _use_raiden_stage3_transport():
-        return True
-    extra_config = _get_extra_config(vllm_config)
-    if "use_raiden_connector" in extra_config:
-        return _as_bool(extra_config["use_raiden_connector"])
-    return dist_utils.get_use_raiden_connector()
+    return _extra_uses_raiden_connector(_get_extra_config(vllm_config))
 
 
 class TPUConnector(KVConnectorBase_V1, SupportsHMA):
@@ -951,12 +1023,33 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
                 raiden_scheduler._stage3_mamba_num_speculative_blocks = (
                     stage3_mamba_num_speculative_blocks
                 )
+                if pd_draft_kv_swa_cap(vllm_config):
+                    from vllm_torchtpu.offload.draft_swa import (
+                        resolve_draft_swa_window,
+                    )
+
+                    draft_window = resolve_draft_swa_window(
+                        vllm_config, kv_cache_config
+                    )
+                    if draft_window is None:
+                        raise ValueError(
+                            "TPURaidenConnector: draft_kv_swa_cap requires "
+                            "all-sliding-window drafter layers with a positive "
+                            "sliding_window in speculative_config or "
+                            "kv_cache_config"
+                        )
+                    raiden_scheduler._stage3_draft_sliding_window = draft_window
             self.connector_worker = None
         elif role == KVConnectorRole.WORKER:
             self.connector_scheduler = None
             self.connector_worker = worker_cls(vllm_config)
 
     # ---- Scheduler-side methods -----------------------------------------
+    def bind_kv_cache_manager(self, kv_cache_manager) -> None:
+        super().bind_kv_cache_manager(kv_cache_manager)
+        if isinstance(self.connector_scheduler, TPURaidenConnectorScheduler):
+            self.connector_scheduler.attach_kv_cache_manager(kv_cache_manager)
+
     def on_new_request(self, request: "Request") -> None:
         assert self.connector_scheduler is not None
         self.connector_scheduler.on_new_request(request)
@@ -1644,6 +1737,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         self._stage3_transfer_groups: tuple[_Stage3TransferGroup, ...] = ()
         self._stage3_mamba_group_indices: list[int] = []
         self._stage3_mamba_num_speculative_blocks: int = 0
+        self._stage3_draft_sliding_window: int | None = None
+        self._stage3_draft_prefix_guard: Any = None
         # Decoder: prefill (source) req_id -> the admitted destination
         # req_id.
         self._stage3_active_source_req_ids: dict[str, str] = {}
@@ -1675,6 +1770,23 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             "TPURaidenConnectorScheduler --> kv_ip=%s | kv_port=%s",
             self.kv_ip,
             self.kv_port,
+        )
+
+    def attach_kv_cache_manager(self, kv_cache_manager) -> None:
+        """Attach the draft SWA prefix guard when draft_kv_swa_cap is enabled."""
+        if self._stage3_draft_sliding_window is None:
+            return
+        from vllm_torchtpu.offload.draft_swa import attach_draft_swa_prefix_guard
+
+        dcp_size = max(
+            1,
+            int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+        )
+        logical_block_tokens = int(self.block_size) * dcp_size
+        self._stage3_draft_prefix_guard = attach_draft_swa_prefix_guard(
+            kv_cache_manager,
+            sliding_window=self._stage3_draft_sliding_window,
+            logical_block_tokens=logical_block_tokens,
         )
 
     def _stage3_truncates_prompt(self) -> bool:
@@ -2122,6 +2234,24 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             group_block_ids=group_block_ids,
             skip_tokens=skip_tokens,
         )
+        if (
+            self._stage3_draft_sliding_window is not None
+            and self._stage3_draft_prefix_guard is not None
+        ):
+            from vllm_torchtpu.offload.draft_swa import (
+                draft_swa_stage3_transfer_plan,
+            )
+
+            plan = draft_swa_stage3_transfer_plan(
+                num_tokens=num_tokens,
+                skip_tokens=skip_tokens,
+                sliding_window=self._stage3_draft_sliding_window,
+                logical_block_tokens=logical_block_tokens,
+            )
+            if plan.target_only_local_count > 0:
+                self._stage3_draft_prefix_guard.mark_draft_missing(
+                    local_block_ids[: plan.target_only_local_count]
+                )
         params["_remote_kv_processed"] = True
         logger.info(
             "TPURaidenConnectorScheduler Stage-3 load req_id=%s "
@@ -2869,6 +2999,7 @@ class TPURaidenConnectorWorker:
         # when an admitted multi-pool model enables packed staging rows).
         self._stage3_packed: PackedStage3StagingController | None = None
         self._stage3_raw_manifest: Any = None
+        self._stage3_draft_sliding_window: int | None = None
         kv_transfer_config = vllm_config.kv_transfer_config
         self._stage3_fail_uncertain_loads_early = (
             kv_transfer_config is not None
@@ -3477,8 +3608,45 @@ class TPURaidenConnectorWorker:
         )
         rpm.materialize_storages(raw_manifest)
 
+        draft_swa = pd_draft_kv_swa_cap(self.vllm_config)
+        draft_window: int | None = None
+        if draft_swa:
+            from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+                TAG_MM3_DRAFT,
+                class_tag,
+            )
+            from vllm_torchtpu.offload.draft_swa import (
+                resolve_draft_swa_window,
+            )
+
+            if runner.kv_cache_config is None:
+                raise RuntimeError(
+                    "MiniMax Stage-3 draft_kv_swa_cap requires runner.kv_cache_config"
+                )
+            draft_window = resolve_draft_swa_window(
+                self.vllm_config, runner.kv_cache_config
+            )
+            if draft_window is None:
+                raise ValueError(
+                    "TPURaidenConnector: draft_kv_swa_cap requires "
+                    "all-sliding-window drafter KV layers with a positive "
+                    "sliding_window"
+                )
+            if not any(
+                class_tag(pool.tag) == TAG_MM3_DRAFT for pool in raw_manifest.pools
+            ):
+                raise ValueError(
+                    "TPURaidenConnector: draft_kv_swa_cap found no mm3.draft pools"
+                )
+        self._stage3_draft_sliding_window = draft_window
+
         packed_rows = pd_staging_rows(self.vllm_config)
         if packed_rows > 0:
+            from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+                TAG_MM3_DRAFT,
+                class_tag,
+            )
+            from vllm_torchtpu.offload.draft_swa import draft_swa_max_tail_blocks
             from vllm_torchtpu.offload.raiden_staging import (
                 STAGING_LANES,
                 StagingBuffer,
@@ -3494,59 +3662,195 @@ class TPURaidenConnectorWorker:
                     f"packed_staging_rows ({packed_rows}) must be "
                     f">= max_request_blocks ({max_req_blocks})"
                 )
-            raw_pools = [
-                raw_manifest.storages[pool.storage_index] for pool in raw_manifest.pools
-            ]
             num_blocks = int(raw_manifest.pools[0].num_blocks)
             wire_dma = stage3_wire_dma()
-            layout = layout_from_tensors(
-                raw_pools, num_blocks, packed_rows, dma=wire_dma, wide=wire_dma or None
-            )
-            if wire_dma and not layout.dma:
-                raise RuntimeError(
-                    "stage3_wire_dma: the Stage-3 KV arrays have no DMA "
-                    "placement (see the staging-path log line)"
-                )
-            allocated = layout.rows * layout.row_bytes
             if runner.kv_cache_config is None:
                 raise RuntimeError(
                     "Packed Stage-3 staging requires runner.kv_cache_config "
                     "to verify HBM budget reservation"
                 )
             leaves = kv_cache_config_leaves(runner.kv_cache_config)
-            reserved = packed_staging_hbm_reserve_from_leaves(packed_rows, leaves)
-            if allocated > reserved:
-                raise RuntimeError(
-                    "Packed Stage-3 staging rows take "
-                    f"{allocated} bytes of HBM but the KV cache budget reserved "
-                    f"{reserved}; the rows would be uncounted"
+            if draft_swa:
+                assert draft_window is not None
+                page_tokens = int(self.vllm_config.cache_config.block_size)
+                dcp_size = max(
+                    1,
+                    int(
+                        self.vllm_config.parallel_config.decode_context_parallel_size
+                        or 1
+                    ),
                 )
-            staging = StagingBuffer(
-                raw_pools,
-                num_blocks=num_blocks,
-                rows=packed_rows,
-                device=raw_pools[0].device,
-                dma=wire_dma,
-                wide=wire_dma or None,
-            )
-            with torch.no_grad():
-                staging.precompile(max_pairs=PACKED_STAGE3_CHUNK_MAX)
-            synchronize_tensors([staging.tensor, *raw_pools], wait=True)
-            manifest = rpm.build_packed_pool_manifest(
-                tag=rpm.TAG_MM3_PACKED,
-                layer_name="minimax_m3.packed_staging",
-                staging_tensor=staging.tensor.view(
-                    packed_rows, staging.row_bytes // STAGING_LANES, STAGING_LANES
-                ),
-                staging_rows=packed_rows,
-                row_bytes=staging.row_bytes,
-            )
-            self._stage3_raw_manifest = raw_manifest
-            self._stage3_packed = PackedStage3StagingController(
-                tag=rpm.TAG_MM3_PACKED,
-                staging=staging,
-                rows=StagingRows(packed_rows),
-            )
+                draft_rows = pd_draft_staging_rows(self.vllm_config, leaves)
+                min_draft_rows = draft_swa_max_tail_blocks(
+                    draft_window, page_tokens * dcp_size
+                )
+                if draft_rows < min_draft_rows:
+                    raise ValueError(
+                        f"draft_packed_staging_rows ({draft_rows}) must be >= "
+                        f"max SWA draft tail blocks ({min_draft_rows})"
+                    )
+                target_raw_pools = [
+                    raw_manifest.storages[pool.storage_index]
+                    for pool in raw_manifest.pools
+                    if class_tag(pool.tag) != TAG_MM3_DRAFT
+                ]
+                draft_raw_pools = [
+                    raw_manifest.storages[pool.storage_index]
+                    for pool in raw_manifest.pools
+                    if class_tag(pool.tag) == TAG_MM3_DRAFT
+                ]
+                target_layout = layout_from_tensors(
+                    target_raw_pools,
+                    num_blocks,
+                    packed_rows,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                draft_layout = layout_from_tensors(
+                    draft_raw_pools,
+                    num_blocks,
+                    draft_rows,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                if wire_dma and (not target_layout.dma or not draft_layout.dma):
+                    raise RuntimeError(
+                        "stage3_wire_dma: the Stage-3 split target/draft KV arrays "
+                        "have no DMA placement (see the staging-path log line)"
+                    )
+                allocated = (
+                    target_layout.rows * target_layout.row_bytes
+                    + draft_layout.rows * draft_layout.row_bytes
+                )
+                reserved = packed_staging_hbm_reserve_from_leaves(
+                    packed_rows,
+                    leaves,
+                    draft_kv_swa_cap=True,
+                    draft_rows=draft_rows,
+                )
+                if allocated > reserved:
+                    raise RuntimeError(
+                        "Packed Stage-3 split staging rows take "
+                        f"{allocated} bytes of HBM but the KV cache budget reserved "
+                        f"{reserved}; the rows would be uncounted"
+                    )
+                target_staging = StagingBuffer(
+                    target_raw_pools,
+                    num_blocks=num_blocks,
+                    rows=packed_rows,
+                    device=target_raw_pools[0].device,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                draft_staging = StagingBuffer(
+                    draft_raw_pools,
+                    num_blocks=num_blocks,
+                    rows=draft_rows,
+                    device=draft_raw_pools[0].device,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                with torch.no_grad():
+                    target_staging.precompile(max_pairs=PACKED_STAGE3_CHUNK_MAX)
+                    draft_staging.precompile(
+                        max_pairs=min(draft_rows, PACKED_STAGE3_CHUNK_MAX)
+                    )
+                synchronize_tensors(
+                    [
+                        target_staging.tensor,
+                        draft_staging.tensor,
+                        *target_raw_pools,
+                        *draft_raw_pools,
+                    ],
+                    wait=True,
+                )
+                manifest = rpm.build_multi_packed_pool_manifest(
+                    [
+                        (
+                            rpm.TAG_MM3_PACKED,
+                            "minimax_m3.packed_staging",
+                            target_staging.tensor.view(
+                                packed_rows,
+                                target_staging.row_bytes // STAGING_LANES,
+                                STAGING_LANES,
+                            ),
+                            packed_rows,
+                            target_staging.row_bytes,
+                        ),
+                        (
+                            rpm.TAG_MM3_DRAFT_PACKED,
+                            "minimax_m3.draft_packed_staging",
+                            draft_staging.tensor.view(
+                                draft_rows,
+                                draft_staging.row_bytes // STAGING_LANES,
+                                STAGING_LANES,
+                            ),
+                            draft_rows,
+                            draft_staging.row_bytes,
+                        ),
+                    ]
+                )
+                self._stage3_raw_manifest = raw_manifest
+                self._stage3_packed = PackedStage3StagingController(
+                    tag=rpm.TAG_MM3_PACKED,
+                    staging=target_staging,
+                    rows=StagingRows(packed_rows),
+                    draft_tag=rpm.TAG_MM3_DRAFT_PACKED,
+                    draft_staging=draft_staging,
+                    draft_rows=StagingRows(draft_rows),
+                    draft_sliding_window=draft_window,
+                )
+            else:
+                raw_pools = [
+                    raw_manifest.storages[pool.storage_index]
+                    for pool in raw_manifest.pools
+                ]
+                layout = layout_from_tensors(
+                    raw_pools,
+                    num_blocks,
+                    packed_rows,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                if wire_dma and not layout.dma:
+                    raise RuntimeError(
+                        "stage3_wire_dma: the Stage-3 KV arrays have no DMA "
+                        "placement (see the staging-path log line)"
+                    )
+                allocated = layout.rows * layout.row_bytes
+                reserved = packed_staging_hbm_reserve_from_leaves(packed_rows, leaves)
+                if allocated > reserved:
+                    raise RuntimeError(
+                        "Packed Stage-3 staging rows take "
+                        f"{allocated} bytes of HBM but the KV cache budget reserved "
+                        f"{reserved}; the rows would be uncounted"
+                    )
+                staging = StagingBuffer(
+                    raw_pools,
+                    num_blocks=num_blocks,
+                    rows=packed_rows,
+                    device=raw_pools[0].device,
+                    dma=wire_dma,
+                    wide=wire_dma or None,
+                )
+                with torch.no_grad():
+                    staging.precompile(max_pairs=PACKED_STAGE3_CHUNK_MAX)
+                synchronize_tensors([staging.tensor, *raw_pools], wait=True)
+                manifest = rpm.build_packed_pool_manifest(
+                    tag=rpm.TAG_MM3_PACKED,
+                    layer_name="minimax_m3.packed_staging",
+                    staging_tensor=staging.tensor.view(
+                        packed_rows, staging.row_bytes // STAGING_LANES, STAGING_LANES
+                    ),
+                    staging_rows=packed_rows,
+                    row_bytes=staging.row_bytes,
+                )
+                self._stage3_raw_manifest = raw_manifest
+                self._stage3_packed = PackedStage3StagingController(
+                    tag=rpm.TAG_MM3_PACKED,
+                    staging=staging,
+                    rows=StagingRows(packed_rows),
+                )
         else:
             manifest = raw_manifest
 
@@ -3567,6 +3871,7 @@ class TPURaidenConnectorWorker:
         except Exception:
             self._stage3_packed = None
             self._stage3_raw_manifest = None
+            self._stage3_draft_sliding_window = None
             raise
         summary["stage3_registration"] = registration
 
@@ -3884,16 +4189,51 @@ class TPURaidenConnectorWorker:
         if _use_raiden_minimax_admission():
             from vllm_torchtpu.distributed.kv_transfer.raiden.layout_fingerprint import (  # noqa: E501
                 MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+                MINIMAX_M3_SPLIT_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
                 measured_minimax_m3_layout_fingerprint,
                 measured_packed_staging_layout_fingerprint,
+                measured_split_packed_staging_layout_fingerprint,
             )
-            from vllm_torchtpu.distributed.kv_transfer.raiden.tags import TAG_MM3_PACKED
+            from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+                TAG_MM3_DRAFT_PACKED,
+                TAG_MM3_PACKED,
+            )
 
             page_tokens = int(self.vllm_config.cache_config.block_size)
             parallel_config = self.vllm_config.parallel_config
             dcp_size = int(parallel_config.decode_context_parallel_size or 1)
             interleave_size = int(parallel_config.cp_kv_cache_interleave_size or 0)
-            if self._stage3_packed is not None:
+            if self._stage3_packed is not None and self._stage3_packed.has_draft_swa:
+                assert self._stage3_raw_manifest is not None
+                assert self._stage3_packed.draft_staging is not None
+                assert self._stage3_packed.draft_sliding_window is not None
+                raw_fp, raw_payload = measured_minimax_m3_layout_fingerprint(
+                    self._stage3_raw_manifest,
+                    page_tokens=page_tokens,
+                    tp_size=int(self.tp_size),
+                    dcp_size=dcp_size,
+                    interleave_size=interleave_size,
+                    draft_sliding_window=self._stage3_packed.draft_sliding_window,
+                )
+                fingerprint, payload = measured_split_packed_staging_layout_fingerprint(
+                    schema=MINIMAX_M3_SPLIT_PACKED_LAYOUT_FINGERPRINT_SCHEMA,
+                    target_tag=TAG_MM3_PACKED,
+                    draft_tag=TAG_MM3_DRAFT_PACKED,
+                    raw_manifest=self._stage3_raw_manifest,
+                    packed_manifest=manifest,
+                    target_staging_layout=self._stage3_packed.staging.layout,
+                    draft_staging_layout=self._stage3_packed.draft_staging.layout,
+                    target_staging_tensor=self._stage3_packed.staging.tensor,
+                    draft_staging_tensor=self._stage3_packed.draft_staging.tensor,
+                    raw_fingerprint=raw_fp,
+                    raw_payload=raw_payload,
+                    page_tokens=page_tokens,
+                    tp_size=int(self.tp_size),
+                    dcp_size=dcp_size,
+                    interleave_size=interleave_size,
+                    draft_sliding_window=self._stage3_packed.draft_sliding_window,
+                )
+            elif self._stage3_packed is not None:
                 assert self._stage3_raw_manifest is not None
                 raw_fp, raw_payload = measured_minimax_m3_layout_fingerprint(
                     self._stage3_raw_manifest,
@@ -3923,6 +4263,7 @@ class TPURaidenConnectorWorker:
                     tp_size=int(self.tp_size),
                     dcp_size=dcp_size,
                     interleave_size=interleave_size,
+                    draft_sliding_window=self._stage3_draft_sliding_window,
                 )
             return fingerprint, payload, page_tokens
         if _raiden_seq_on_lane_layout():
@@ -5032,19 +5373,41 @@ class TPURaidenConnectorWorker:
             )
             transfer_tags = ("fa",) if self._stage3_kimi else list(tag_geometry)
             if _use_raiden_minimax_admission():
-                pool_spans = [
-                    lower_symmetric_identity_spans(
-                        tag=tag,
-                        num_tokens=num_tokens,
-                        page_tokens=page_tokens,
-                        dcp_size=max(1, src_dcp_size),
-                        transfer_rank=transfer_rank,
-                        transfer_parallelism=parallelism,
-                        live_bytes_per_block=tag_geometry[tag][0],
-                        block_ids=list(scheduler_ids),
+                from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+                    TAG_MM3_DRAFT,
+                )
+                from vllm_torchtpu.offload.draft_swa import draft_swa_live_block_slice
+
+                eff_dcp = max(1, src_dcp_size)
+                logical_block_tokens = page_tokens * eff_dcp
+                pool_spans = []
+                for tag in transfer_tags:
+                    if (
+                        tag == TAG_MM3_DRAFT
+                        and self._stage3_draft_sliding_window is not None
+                    ):
+                        first_swa, _ = draft_swa_live_block_slice(
+                            num_tokens,
+                            self._stage3_draft_sliding_window,
+                            logical_block_tokens,
+                        )
+                        tag_num_tokens = num_tokens - first_swa * logical_block_tokens
+                        tag_blocks = list(scheduler_ids[first_swa:])
+                    else:
+                        tag_num_tokens = num_tokens
+                        tag_blocks = list(scheduler_ids)
+                    pool_spans.append(
+                        lower_symmetric_identity_spans(
+                            tag=tag,
+                            num_tokens=tag_num_tokens,
+                            page_tokens=page_tokens,
+                            dcp_size=eff_dcp,
+                            transfer_rank=transfer_rank,
+                            transfer_parallelism=parallelism,
+                            live_bytes_per_block=tag_geometry[tag][0],
+                            block_ids=tag_blocks,
+                        )
                     )
-                    for tag in transfer_tags
-                ]
             elif dcp_source:
                 pool_spans = [
                     lower_glm_dcp_identity_spans(
@@ -5224,6 +5587,11 @@ class TPURaidenConnectorWorker:
             1, int(self.vllm_config.parallel_config.decode_context_parallel_size or 1)
         )
         row_bytes = self._stage3_row_geometry[packed.tag][0]
+        draft_row_bytes = (
+            self._stage3_row_geometry[packed.draft_tag][0]
+            if packed.draft_tag is not None
+            else 0
+        )
 
         def _register_one(
             req_id: str,
@@ -5255,7 +5623,7 @@ class TPURaidenConnectorWorker:
                     )
             except (RuntimeError, ValueError) as exc:
                 if _STAGE3_REGISTRATION_CANCELLED_ERROR not in str(exc):
-                    packed.rows.give(src_rows)
+                    packed.return_unregistered_send_rows(src_rows, pool_spans)
                     raise
                 tombstone_deadline = time.time() + float(
                     dist_utils.get_p2p_wait_pull_timeout()
@@ -5276,7 +5644,7 @@ class TPURaidenConnectorWorker:
                 )
                 return False
             except Exception:
-                packed.rows.give(src_rows)
+                packed.return_unregistered_send_rows(src_rows, pool_spans)
                 raise
             self._stage3_registered_sends[req_id] = _Stage3RegisteredSend(
                 uuid=uuid,
@@ -5306,6 +5674,7 @@ class TPURaidenConnectorWorker:
             transfer_rank=transfer_rank,
             transfer_parallelism=parallelism,
             row_bytes=row_bytes,
+            draft_row_bytes=draft_row_bytes,
             register_one=_register_one,
         )
 
@@ -5372,6 +5741,11 @@ class TPURaidenConnectorWorker:
                 synchronous=synchronous,
             )
 
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        dcp_size = max(
+            1,
+            int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+        )
         return packed.drain_pending_loads(
             tp_group=tp_group,
             tp_rank=self.tp_rank,
@@ -5380,6 +5754,7 @@ class TPURaidenConnectorWorker:
             reclaim_delay_s=reclaim_delay_s,
             on_drop=_on_drop,
             on_dispatch=_on_dispatch,
+            logical_block_tokens=page_tokens * dcp_size,
         )
 
     def _stage3_dsv4_group_blocks(
@@ -5616,6 +5991,83 @@ class TPURaidenConnectorWorker:
         self._stage3_terminal_loads.add(req_id)
         if self._stage3_packed is not None:
             self._stage3_packed.mark_local_retired(req_id)
+
+    def _stage3_minimax_draft_swa_window(self) -> int | None:
+        if self._stage3_packed is not None and self._stage3_packed.has_draft_swa:
+            return self._stage3_packed.draft_sliding_window
+        return self._stage3_draft_sliding_window
+
+    def _stage3_minimax_transfer_targets(
+        self,
+        *,
+        destination_req_id: str,
+        num_tokens: int,
+        skip_tokens: int,
+        target_blocks: Sequence[int],
+    ) -> tuple[list[str], list[int], list[int], list[int] | None]:
+        """Build per-tag destination block lists and optional skips for MiniMax."""
+        from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
+            TAG_MM3_DRAFT,
+            TAG_MM3_DRAFT_PACKED,
+        )
+        from vllm_torchtpu.offload.draft_swa import draft_swa_stage3_transfer_plan
+
+        transfer_tags = list(self._stage3_row_geometry)
+        draft_window = self._stage3_minimax_draft_swa_window()
+        if draft_window is None:
+            dst_blocks = list(target_blocks) * len(transfer_tags)
+            dst_counts = [len(target_blocks)] * len(transfer_tags)
+            return transfer_tags, dst_blocks, dst_counts, None
+
+        page_tokens = int(self.vllm_config.cache_config.block_size)
+        dcp_size = max(
+            1,
+            int(self.vllm_config.parallel_config.decode_context_parallel_size or 1),
+        )
+        plan = draft_swa_stage3_transfer_plan(
+            num_tokens=num_tokens,
+            skip_tokens=skip_tokens,
+            sliding_window=draft_window,
+            logical_block_tokens=page_tokens * dcp_size,
+        )
+        dst_blocks: list[int] = []
+        dst_counts: list[int] = []
+        per_tag_skips: list[int] = []
+        for tag in transfer_tags:
+            row_bytes = self._stage3_row_geometry[tag][0]
+            if tag == TAG_MM3_DRAFT_PACKED:
+                assert self._stage3_packed is not None
+                draft_blocks = list(
+                    self._stage3_packed.draft_recv_rows[destination_req_id]
+                )
+                if len(draft_blocks) != plan.draft_block_count:
+                    raise RuntimeError(
+                        "Stage-3 draft packed dst row count mismatch: "
+                        f"got {len(draft_blocks)}, expected {plan.draft_block_count}"
+                    )
+                dst_blocks.extend(draft_blocks)
+                dst_counts.append(len(draft_blocks))
+                per_tag_skips.append(plan.draft_skip_pages * row_bytes)
+            elif tag == TAG_MM3_DRAFT:
+                draft_blocks = list(target_blocks[plan.draft_local_offset :])
+                if len(draft_blocks) != plan.draft_block_count:
+                    raise RuntimeError(
+                        "Stage-3 draft unpacked dst block count mismatch: "
+                        f"got {len(draft_blocks)}, expected {plan.draft_block_count}"
+                    )
+                dst_blocks.extend(draft_blocks)
+                dst_counts.append(len(draft_blocks))
+                per_tag_skips.append(plan.draft_skip_pages * row_bytes)
+            else:
+                dst_blocks.extend(target_blocks)
+                dst_counts.append(len(target_blocks))
+                per_tag_skips.append(plan.prefix_pages * row_bytes)
+        return (
+            transfer_tags,
+            dst_blocks,
+            dst_counts,
+            per_tag_skips if skip_tokens > 0 else None,
+        )
 
     def _stage3_dst_skip_bytes(
         self,
@@ -6261,11 +6713,20 @@ class TPURaidenConnectorWorker:
             local_blocks = list(req_meta.local_block_ids)
             self._load_block_ids[destination_req_id] = local_blocks
             if self._stage3_packed is not None:
+                page_tokens = int(self.vllm_config.cache_config.block_size)
+                dcp_size = max(
+                    1,
+                    int(
+                        self.vllm_config.parallel_config.decode_context_parallel_size
+                        or 1
+                    ),
+                )
                 if not self._stage3_packed.enqueue_load(
                     req_id=destination_req_id,
                     req_meta=req_meta,
                     local_blocks=local_blocks,
                     synchronous=synchronous,
+                    logical_block_tokens=page_tokens * dcp_size,
                 ):
                     logger.error(
                         "Stage-3 packed load block count %d out of range [1, %d] "
@@ -6518,6 +6979,7 @@ class TPURaidenConnectorWorker:
             # order fixes the H2D order ranks executor-side (the first
             # tag = group 0 uploads first). Each tag replays over the
             # same destination pages.
+            minimax_skips: list[int] | None = None
             if _use_raiden_dsv4_admission():
                 # Each DSv4 tag replays over its own group's pages rather than
                 # one shared list. Disjoint block IDs are the only thing
@@ -6534,17 +6996,30 @@ class TPURaidenConnectorWorker:
                     dst_blocks.extend(pages)
                     dst_counts.append(len(pages))
             else:
-                if _use_raiden_glm_admission() or _use_raiden_minimax_admission():
-                    transfer_tags = list(self._stage3_row_geometry)
-                else:
-                    transfer_tags = self._stage3_fa_registration_tags()
                 transfer_blocks = (
                     pending.transfer_blocks
                     if pending.transfer_blocks is not None
                     else local_blocks
                 )
-                dst_blocks = list(transfer_blocks) * len(transfer_tags)
-                dst_counts = [len(transfer_blocks)] * len(transfer_tags)
+                if _use_raiden_minimax_admission():
+                    (
+                        transfer_tags,
+                        dst_blocks,
+                        dst_counts,
+                        minimax_skips,
+                    ) = self._stage3_minimax_transfer_targets(
+                        destination_req_id=destination_req_id,
+                        num_tokens=pending.num_tokens,
+                        skip_tokens=req_meta.skip_tokens,
+                        target_blocks=transfer_blocks,
+                    )
+                else:
+                    if _use_raiden_glm_admission():
+                        transfer_tags = list(self._stage3_row_geometry)
+                    else:
+                        transfer_tags = self._stage3_fa_registration_tags()
+                    dst_blocks = list(transfer_blocks) * len(transfer_tags)
+                    dst_counts = [len(transfer_blocks)] * len(transfer_tags)
             fa_tag_count = len(transfer_tags)
             mamba_state_block_ids = req_meta.mamba_state_block_ids
             if self._stage3_state_group_count:
@@ -6566,9 +7041,16 @@ class TPURaidenConnectorWorker:
             # (skip 0). Omit the kwarg entirely when there is no clip so
             # skip-free requests stay byte-identical on the wire.
             skip_tokens = req_meta.skip_tokens
-            fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
-                skip_tokens, transfer_tags, fa_tag_count
-            )
+            if minimax_skips is not None:
+                tail_zeros = [0] * (len(transfer_tags) - fa_tag_count)
+                fa_skip_bytes = sum(minimax_skips)
+                clip_kwargs: dict[str, Any] = {
+                    "dst_skip_bytes": minimax_skips + tail_zeros
+                }
+            else:
+                fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
+                    skip_tokens, transfer_tags, fa_tag_count
+                )
             dst_mem_type = self._raiden_hbm_memory_type()
         except Exception as exc:  # pylint: disable=broad-except
             # Local staging failed before any controller contact, so no
@@ -7081,14 +7563,29 @@ class TPURaidenConnectorWorker:
             # order fixes the H2D order ranks executor-side (the first
             # tag = group 0 uploads first). Each tag replays over the
             # same destination pages.
-            transfer_tags = (
-                list(self._stage3_row_geometry)
-                if (_use_raiden_glm_admission() or _use_raiden_minimax_admission())
-                else self._stage3_fa_registration_tags()
-            )
+            skip_tokens = int(req_meta.skip_tokens or 0)
+            minimax_skips: list[int] | None = None
+            if _use_raiden_minimax_admission():
+                (
+                    transfer_tags,
+                    dst_blocks,
+                    dst_counts,
+                    minimax_skips,
+                ) = self._stage3_minimax_transfer_targets(
+                    destination_req_id=destination_req_id,
+                    num_tokens=num_tokens,
+                    skip_tokens=skip_tokens,
+                    target_blocks=local_blocks,
+                )
+            else:
+                transfer_tags = (
+                    list(self._stage3_row_geometry)
+                    if _use_raiden_glm_admission()
+                    else self._stage3_fa_registration_tags()
+                )
+                dst_blocks = list(local_blocks) * len(transfer_tags)
+                dst_counts = [len(local_blocks)] * len(transfer_tags)
             fa_tag_count = len(transfer_tags)
-            dst_blocks = list(local_blocks) * len(transfer_tags)
-            dst_counts = [len(local_blocks)] * len(transfer_tags)
             mamba_state_block_ids = getattr(req_meta, "mamba_state_block_ids", None)
             if self._stage3_state_group_count:
                 if (
@@ -7108,10 +7605,14 @@ class TPURaidenConnectorWorker:
             # are not prefix-decomposable and always transfer whole
             # (skip 0). Omit the kwarg entirely when there is no clip so
             # skip-free requests stay byte-identical on the wire.
-            skip_tokens = int(getattr(req_meta, "skip_tokens", 0) or 0)
-            fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
-                skip_tokens, transfer_tags, fa_tag_count
-            )
+            if minimax_skips is not None:
+                tail_zeros = [0] * (len(transfer_tags) - fa_tag_count)
+                fa_skip_bytes = sum(minimax_skips)
+                clip_kwargs = {"dst_skip_bytes": minimax_skips + tail_zeros}
+            else:
+                fa_skip_bytes, clip_kwargs = self._stage3_dst_skip_bytes(
+                    skip_tokens, transfer_tags, fa_tag_count
+                )
             dst_mem_type = self._raiden_hbm_memory_type()
             start_submit = time.perf_counter()
             controller_contacted = True

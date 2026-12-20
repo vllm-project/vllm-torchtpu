@@ -88,7 +88,7 @@ import time
 from collections import defaultdict, deque
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Protocol, cast, runtime_checkable
 
 from vllm.config import VllmConfig
 from vllm.v1.kv_cache_interface import (
@@ -113,6 +113,7 @@ from vllm.v1.kv_offload.base import (
     RequestOffloadingContext,
     ScheduleEndContext,
     TransferResult,
+    get_offload_block_hash,
     get_offload_group_idx,
 )
 from vllm.v1.kv_offload.config import OffloadingConfig
@@ -628,6 +629,16 @@ class _ReadBatch:
         self.device_ids.extend(other.device_ids)
 
 
+@runtime_checkable
+class _DemotableStore(Protocol):
+    def demote(self, block_hashes: Sequence[bytes]) -> int: ...
+
+
+@runtime_checkable
+class _EvictableStore(Protocol):
+    def evict(self, block_hashes: Sequence[bytes]) -> int: ...
+
+
 class RaidenOffloadingManager(OffloadingManager):
     """Scheduler-side OffloadingManager backed by raiden's KVCacheStore.
 
@@ -659,6 +670,19 @@ class RaidenOffloadingManager(OffloadingManager):
     _key_events: dict | None = None
     _key_refreshed: dict | None = None
     _key_stored_at: dict | None = None
+    # Exclusive host-tier restore mode ("off", "demote", or "evict").
+    # Class defaults cover partial instances built without __init__ in tests.
+    _exclusive_mode: str = "off"
+    _pending_exclusive: (
+        dict[str, list[tuple[int, list[OffloadKey], list[bytes]]]] | None
+    ) = None
+    _erased_keys: collections.OrderedDict[OffloadKey, float] | None = None
+    _erased_block_hashes: set[bytes] | None = None
+    _erased_overflow: bool = False
+    _excl_evicting: frozenset[bytes] = frozenset()
+    _excl_evicted_keys: set[OffloadKey] | None = None
+    _ERASED_KEYS_CAP: int = 1 << 19
+    _ERASED_BLOCK_HASHES_CAP: int = 1 << 16
 
     def __init__(
         self,
@@ -991,6 +1015,246 @@ class RaidenOffloadingManager(OffloadingManager):
             return None
         return to_save
 
+    # -- exclusive restore (demote / evict on scheduled load) -------------
+
+    @property
+    def exclusive_mode(self) -> str:
+        """Active load-side exclusive mode: 'off', 'demote', or 'evict'."""
+        return self._exclusive_mode
+
+    def enable_exclusive_restore(self, mode: str) -> str:
+        """Enable load-side exclusive restore using KVCacheStore.demote or
+        KVCacheStore.evict.
+
+        ``mode`` must be ``"auto"``, ``"demote"``, or ``"evict"``. Explicit
+        ``"demote"`` / ``"evict"`` fails fast if the Raiden build lacks that
+        method; ``"auto"`` prefers ``demote`` (soft exclusive: keeps entries
+        at the LRU eviction end until displaced, avoiding D2H re-stores when
+        DRAM has headroom and eliminating sibling miss windows), falls back
+        to ``evict``, and otherwise logs a warning and returns ``"off"``.
+        """
+        if mode not in ("auto", "demote", "evict"):
+            raise ValueError(
+                f"exclusive_restore mode must be 'auto', 'demote', or 'evict', "
+                f"got {mode!r}"
+            )
+        has_demote = isinstance(self._store, _DemotableStore)
+        has_evict = isinstance(self._store, _EvictableStore)
+        if mode == "demote":
+            if not has_demote:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: exclusive_restore='demote' "
+                    "requires a Raiden build with KVCacheStore.demote()"
+                )
+            resolved = "demote"
+        elif mode == "evict":
+            if not has_evict:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: exclusive_restore='evict' "
+                    "requires a Raiden build with KVCacheStore.evict()"
+                )
+            resolved = "evict"
+        elif has_demote:
+            resolved = "demote"
+        elif has_evict:
+            resolved = "evict"
+        else:
+            logger.warning(
+                "TPURaidenOffloadingConnector: exclusive_restore='auto' found "
+                "neither KVCacheStore.demote() nor KVCacheStore.evict() on "
+                "this Raiden build; staying victim-only (inclusive on load)"
+            )
+            self._exclusive_mode = "off"
+            return "off"
+
+        self._exclusive_mode = resolved
+        self._pending_exclusive = {}
+        # Promote resident entries back to MRU when HBM evicts them so a
+        # demoted entry still sitting at the LRU end is rescued with 0 DMA.
+        self._lru_refresh_on_store = True
+        if resolved == "evict":
+            self._erased_keys = collections.OrderedDict()
+            self._erased_block_hashes = set()
+            self._erased_overflow = False
+        logger.info(
+            "TPURaidenOffloadingConnector: exclusive restore enabled "
+            "(mode=%s, method=KVCacheStore.%s; deferred until scheduled)",
+            resolved,
+            resolved,
+        )
+        return resolved
+
+    def _queue_exclusive_loaded(self, admission: Admission) -> None:
+        """Queue a landed load's local host copies for deferred demote/evict
+        once the owning request is scheduled and its blocks are cached in HBM.
+
+        Peer/storage sub-hashes (`admission.remote_sub_hashes`) do not live in
+        the local host pool and are excluded so remote reads never incur wasted
+        local `demote`/`evict` calls or false erasure records.
+        """
+        req_id = admission.req_id
+        if req_id is None or req_id not in self._live_req_ids:
+            return
+        remote = admission.remote_sub_hashes
+        if remote:
+            local_hashes = [h for h in admission.sub_hashes if h not in remote]
+            if not local_hashes:
+                return
+            local_keys = [
+                key
+                for key in admission.keys
+                if any(h not in remote for h in self._sub_hashes(key))
+            ]
+        else:
+            local_hashes = list(admission.sub_hashes)
+            local_keys = list(admission.keys)
+        pending = self._pending_exclusive
+        if pending is None:
+            pending = self._pending_exclusive = {}
+        pending.setdefault(req_id, []).append(
+            (admission.job_id, local_keys, local_hashes)
+        )
+        if self._stats is not None:
+            self._stats["exclusive_restore_deferred"] += 1
+
+    def release_pending_exclusive(self, req_ids: Iterable[str]) -> None:
+        """Demote or evict landed loads of ``req_ids`` scheduled this step.
+
+        Multi-part staged loads are sorted by part/job id so sub-hashes are
+        always passed in logical prefix order (for ``demote``, the last hash
+        is evicted first, keeping prefix heads ahead of tails). Pinned entries
+        (concurrent sibling loads) and absent/peer-only hashes are skipped by
+        the native store.
+        """
+        pending = self._pending_exclusive
+        if not pending or self._exclusive_mode == "off":
+            return
+        for req_id in req_ids:
+            parts = pending.pop(req_id, None)
+            if not parts or self._exclusive_mode == "off":
+                continue
+            if req_id not in self._live_req_ids:
+                continue
+            if len(parts) > 1:
+                parts.sort(key=lambda item: item[0])
+            keys: list[OffloadKey] = []
+            sub_hashes: list[bytes] = []
+            for _, part_keys, part_hashes in parts:
+                keys.extend(part_keys)
+                sub_hashes.extend(part_hashes)
+            self._apply_exclusive_now(keys, sub_hashes)
+
+    def drop_pending_exclusive(self, req_id: str) -> None:
+        """Keep the host copy when a request aborts, is preempted, or fails
+        a load before its loaded blocks are scheduled and cached in HBM."""
+        pending = self._pending_exclusive
+        if (
+            pending
+            and pending.pop(req_id, None) is not None
+            and self._stats is not None
+        ):
+            self._stats["exclusive_restore_dropped"] += 1
+
+    def _apply_exclusive_now(
+        self, keys: list[OffloadKey], sub_hashes: list[bytes]
+    ) -> None:
+        if not sub_hashes:
+            return
+        mode = self._exclusive_mode
+        if mode == "demote":
+            try:
+                moved = int(self._store.demote(sub_hashes) or 0)
+            except Exception:  # noqa: BLE001 - a broken demote must not stop serving
+                logger.exception(
+                    "TPURaidenOffloadingConnector: KVCacheStore.demote failed; "
+                    "exclusive restore turned off"
+                )
+                self._exclusive_mode = "off"
+                if self._pending_exclusive:
+                    self._pending_exclusive.clear()
+                return
+            if self._stats is not None:
+                self._stats["exclusive_demote_calls"] += 1
+                self._stats["exclusive_demoted_entries"] += moved
+            if moved > 0:
+                self._trace(keys, "demoted")
+            return
+
+        if mode != "evict":
+            return
+        # Not under _eviction_lock: KVCacheStore.evict invokes _on_eviction
+        # synchronously before returning, and _on_eviction acquires that lock.
+        self._excl_evicting = frozenset(sub_hashes)
+        self._excl_evicted_keys = set() if self._supports_eviction_callback else None
+        try:
+            evicted = int(self._store.evict(sub_hashes) or 0)
+        except Exception:  # noqa: BLE001 - a broken evict must not stop serving
+            logger.exception(
+                "TPURaidenOffloadingConnector: KVCacheStore.evict failed; "
+                "exclusive restore turned off"
+            )
+            self._exclusive_mode = "off"
+            if self._pending_exclusive:
+                self._pending_exclusive.clear()
+            return
+        finally:
+            with self._eviction_lock:
+                self._excl_evicting = frozenset()
+                actual_keys_set = self._excl_evicted_keys
+                self._excl_evicted_keys = None
+        if self._stats is not None:
+            self._stats["exclusive_evict_calls"] += 1
+            self._stats["exclusive_evicted_entries"] += evicted
+        if evicted <= 0:
+            return
+        if actual_keys_set is not None:
+            evicted_keys = [k for k in keys if k in actual_keys_set]
+        else:
+            evicted_keys = keys
+            self._trace(evicted_keys, "erased")
+        if not evicted_keys:
+            return
+        now = time.monotonic()
+        erased_keys = self._erased_keys
+        if erased_keys is None:
+            erased_keys = self._erased_keys = collections.OrderedDict()
+        for key in evicted_keys:
+            erased_keys[key] = now
+            erased_keys.move_to_end(key)
+        while len(erased_keys) > self._ERASED_KEYS_CAP:
+            erased_keys.popitem(last=False)
+        hashes = self._erased_block_hashes
+        if hashes is not None:
+            hashes.update(get_offload_block_hash(key) for key in evicted_keys)
+            if len(hashes) > self._ERASED_BLOCK_HASHES_CAP:
+                self._erased_block_hashes = None
+                self._erased_overflow = True
+
+    def take_erased_block_hashes(self) -> set[bytes] | None:
+        """Block hashes erased since the last drain (empty when none or not
+        in evict mode); ``None`` on overflow so callers drop all cached
+        external-warmth estimates."""
+        if self._erased_overflow:
+            self._erased_overflow = False
+            self._erased_block_hashes = set()
+            return None
+        hashes = self._erased_block_hashes
+        if not hashes:
+            return set()
+        self._erased_block_hashes = set()
+        return hashes
+
+    def is_erased(self, key: OffloadKey) -> bool:
+        """Whether exclusive evict removed ``key`` and no store replaced it."""
+        erased = self._erased_keys
+        return bool(erased) and key in erased
+
+    def erased_age(self, key: OffloadKey) -> float:
+        """Seconds since exclusive evict removed ``key`` (-1 when absent)."""
+        erased = self._erased_keys
+        at = erased.get(key) if erased else None
+        return -1.0 if at is None else time.monotonic() - at
+
     # -- OffloadingManager contract --------------------------------------
 
     def on_new_request(self, req_context: ReqContext) -> RequestOffloadingContext:
@@ -999,11 +1263,40 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def on_request_finished(self, req_context: ReqContext) -> None:
         self._live_req_ids.discard(req_context.req_id)
+        if self._pending_exclusive:
+            self.drop_pending_exclusive(req_context.req_id)
         self._unloadable.pop(req_context.req_id, None)
 
     def set_queued_remote_probe(self, probe: Callable[[bytes], bool] | None) -> None:
         """Register the staged scheduler's check for queued remote sub-hashes."""
         self._queued_remote_probe = probe
+
+    def mark_step_remote_loads(
+        self, remote_slices: Mapping[OffloadKey, Mapping[bytes, object]] | None
+    ) -> list[bytes]:
+        """Mark prepared remote sub-hashes as busy across store-vs-load dispatch.
+
+        `on_schedule_end` clears `_step_prepared_remote` before unstaged
+        `build_connector_meta` drains urgent late-stores and submits loads;
+        re-marking this step's remote loads ensures an urgent late-store skips
+        colliding remote keys while non-colliding late-stores still drain
+        strictly before any load writes into reallocated HBM blocks.
+        """
+        if not remote_slices:
+            return []
+        if self._step_prepared_remote is None:
+            self._step_prepared_remote = set()
+        added: list[bytes] = []
+        for sub_map in remote_slices.values():
+            for sub_hash in sub_map:
+                self._step_prepared_remote.add(sub_hash)
+                added.append(sub_hash)
+        return added
+
+    def clear_step_remote_loads(self, sub_hashes: Sequence[bytes]) -> None:
+        """Remove temporary markers added by `mark_step_remote_loads`."""
+        if self._step_prepared_remote is not None and sub_hashes:
+            self._step_prepared_remote.difference_update(sub_hashes)
 
     def _is_remote_sub_hash_busy(self, sub_hash: bytes) -> bool:
         """Whether a remote/storage load for `sub_hash` is active, prepared
@@ -1714,14 +2007,24 @@ class RaidenOffloadingManager(OffloadingManager):
         return OffloadKey(key_bytes), sub_idx
 
     def _on_eviction(self, evicted_hashes: list[bytes]) -> None:
-        """Callback invoked by Raiden C++ store upon host LRU cache eviction."""
+        """Callback invoked by Raiden C++ store upon host LRU cache eviction,
+        and synchronously during an exclusive-restore evict."""
         with self._eviction_lock:
+            discarding = self._excl_evicting
+            evicted_sink = self._excl_evicted_keys
             for sub_hash in evicted_hashes:
                 parsed = self._sub_hash_to_offload_key(sub_hash)
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
-                self._trace((key,), "evicted")
+                if sub_hash in discarding:
+                    self._trace((key,), "erased")
+                    if evicted_sink is not None:
+                        evicted_sink.add(key)
+                    if self._stats is not None:
+                        self._stats["exclusive_discarded_entries"] += 1
+                else:
+                    self._trace((key,), "evicted")
                 sub_indices = self._evicted_sub_hashes.setdefault(key, set())
                 if not sub_indices:
                     # Report eviction on the first sub-block loss: the logical
@@ -2213,7 +2516,9 @@ class RaidenOffloadingManager(OffloadingManager):
                 for sub_hash in self._sub_hashes(key):
                     if self._step_prepared_remote is not None:
                         self._step_prepared_remote.discard(sub_hash)
-                    if not sub_map or sub_hash not in sub_map:
+                    if sub_map and sub_hash in sub_map:
+                        self._pending_remote_slices.pop(sub_hash, None)
+                    else:
                         local.append(sub_hash)
         else:
             for sub_hash in self._expand_keys(list(keys)):
@@ -2256,6 +2561,9 @@ class RaidenOffloadingManager(OffloadingManager):
             self._store.release(held)
         if admission.op == AdmissionOp.STORE:
             self._inflight_store_keys.difference_update(admission.keys)
+            if success and self._erased_keys:
+                for key in admission.keys:
+                    self._erased_keys.pop(key, None)
             self._trace(admission.keys, "stored" if success else "store_failed")
             if success:
                 self._stored_key_count += len(admission.keys)
@@ -2267,6 +2575,10 @@ class RaidenOffloadingManager(OffloadingManager):
                 )
             )
         else:
+            if success and self._exclusive_mode != "off":
+                self._queue_exclusive_loaded(admission)
+            elif not success and admission.req_id is not None:
+                self.drop_pending_exclusive(admission.req_id)
             if admission.failed:
                 self._mark_unloadable(admission)
             self._finished.append(
@@ -3819,25 +4131,76 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
         # request; the target output is unaffected. Workers skip registering
         # those arrays (TPURaidenOffloadingConnector.register_kv_caches), so
         # the host bytes per block shrink by the same amount on every rank.
+        #
+        # draft_kv_swa_cap: lossless counterpart — target KV still fills the
+        # main host store without draft layers, while a small dedicated host
+        # sidecar retains draft KV for each request's active sliding-window
+        # tail plus optional root prefix blocks.
+        from vllm_torchtpu.offload.draft_swa import (
+            compute_draft_sidecar_capacity,
+            parse_draft_kv_swa_cap,
+            parse_draft_kv_swa_root_blocks,
+            parse_draft_kv_swa_sidecar_blocks,
+            resolve_draft_swa_window,
+        )
+
         self.skip_draft_kv = _parse_storage_flag(
             self.extra_config.get("skip_draft_kv"),
             default=False,
             what="kv_connector_extra_config.skip_draft_kv",
         )
-        if self.skip_draft_kv:
+        self.draft_kv_swa_cap = parse_draft_kv_swa_cap(self.extra_config)
+        self.draft_kv_swa_root_blocks = parse_draft_kv_swa_root_blocks(
+            self.extra_config
+        )
+        self._explicit_draft_sidecar_blocks = parse_draft_kv_swa_sidecar_blocks(
+            self.extra_config
+        )
+        self.draft_sliding_window: int | None = None
+        self.draft_bytes_per_block_all_ranks: int = 0
+        self.draft_sidecar_capacity_blocks: int | None = None
+        if self.skip_draft_kv and self.draft_kv_swa_cap:
+            raise ValueError(
+                "TPURaidenOffloadingConnector: skip_draft_kv and "
+                "draft_kv_swa_cap are mutually exclusive"
+            )
+        if self.skip_draft_kv or self.draft_kv_swa_cap:
+            flag_name = "draft_kv_swa_cap" if self.draft_kv_swa_cap else "skip_draft_kv"
             if vllm_config.speculative_config is None:
                 raise ValueError(
-                    "TPURaidenOffloadingConnector: skip_draft_kv needs a "
+                    f"TPURaidenOffloadingConnector: {flag_name} needs a "
                     "speculative drafter (--speculative-config)"
                 )
             draft_bytes = all_ranks_draft_kv_bytes_per_block()
             if not draft_bytes or all_ranks_kv_bytes_per_block() is None:
                 raise ValueError(
-                    "TPURaidenOffloadingConnector: skip_draft_kv found no "
+                    f"TPURaidenOffloadingConnector: {flag_name} found no "
                     "drafter K/V layers in a multi-shape KV group (needs "
                     "sliding-window drafter layers promoted to full attention "
                     "by --disable-hybrid-kv-cache-manager next to MLA caches)"
                 )
+            if self.draft_kv_swa_cap:
+                if self.device_block_size_factor != 1:
+                    raise ValueError(
+                        "TPURaidenOffloadingConnector: draft_kv_swa_cap "
+                        "requires device_block_size_factor == 1, got "
+                        f"{self.device_block_size_factor}"
+                    )
+                if len(config.groups) != 1:
+                    raise ValueError(
+                        "TPURaidenOffloadingConnector: draft_kv_swa_cap "
+                        "requires a single unified offloaded KV cache group, "
+                        f"got {len(config.groups)}"
+                    )
+                draft_window = resolve_draft_swa_window(vllm_config, kv_cache_config)
+                if draft_window is None:
+                    raise ValueError(
+                        "TPURaidenOffloadingConnector: draft_kv_swa_cap "
+                        "requires all-sliding-window drafter layers with a "
+                        "positive sliding_window"
+                    )
+                self.draft_sliding_window = draft_window
+                self.draft_bytes_per_block_all_ranks = draft_bytes
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
         # What one worker moves per sub-block of a load.
@@ -3845,6 +4208,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             self.world_size * self.device_block_size_factor
         )
         self.bytes_per_block_all_ranks = bytes_per_block_all_ranks
+        self.logical_block_tokens = (
+            config.groups[0].tokens_per_block if config.groups else device_block_size
+        )
         # None until get_manager sizes an "auto" pool (scheduler); a worker
         # of an "auto" pool reads the scheduler's size when it registers.
         self.offload_logical_blocks_capacity: int | None = None
@@ -3861,7 +4227,20 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 )
         else:
             assert pool_config.fixed_bytes is not None
-            self._set_capacity(pool_config.fixed_bytes // bytes_per_block_all_ranks)
+            if self.draft_kv_swa_cap:
+                assert self.draft_sliding_window is not None
+                target_blocks, sidecar_blocks = compute_draft_sidecar_capacity(
+                    total_host_bytes=pool_config.fixed_bytes,
+                    target_bytes_per_block=bytes_per_block_all_ranks,
+                    draft_bytes_per_block=self.draft_bytes_per_block_all_ranks,
+                    sliding_window=self.draft_sliding_window,
+                    logical_block_tokens=self.logical_block_tokens,
+                    explicit_blocks=self._explicit_draft_sidecar_blocks,
+                )
+                self._set_capacity(target_blocks)
+                self.draft_sidecar_capacity_blocks = sidecar_blocks
+            else:
+                self._set_capacity(pool_config.fixed_bytes // bytes_per_block_all_ranks)
             if pool_config.fit_check is None:
                 # The workers pin the whole host pool when they register,
                 # which is after warmup -- when compile caches and worker
@@ -3874,9 +4253,13 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 # refuse a pool that fits. host_pool_fit_check replaces this
                 # cgroup-v2-only check with one that has fallbacks, run in
                 # get_manager.
-                check_host_pool_fits_cgroup(
+                assert self.offload_logical_blocks_capacity is not None
+                total_pool_bytes = (
                     self.offload_logical_blocks_capacity * bytes_per_block_all_ranks
+                    + (self.draft_sidecar_capacity_blocks or 0)
+                    * self.draft_bytes_per_block_all_ranks
                 )
+                check_host_pool_fits_cgroup(total_pool_bytes)
 
         # Cross-instance KV sharing: configured via extra_config. Setting
         # global_registry_address enables remote lookups and RDMA fetches;
@@ -3936,7 +4319,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             cp_geometry=cp_geometry,
             block_major_contract=self.block_major_contract,
             offloaded_group_ids=tuple(group.group_id for group in config.groups),
-            skip_draft_kv=self.skip_draft_kv,
+            skip_draft_kv=self.skip_draft_kv or self.draft_kv_swa_cap,
             staged_rows=self.staging_blocks > 0,
         )
 
@@ -4036,6 +4419,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             assert self.offload_logical_blocks_capacity is not None
             pool_bytes = (
                 self.offload_logical_blocks_capacity * self.bytes_per_block_all_ranks
+                + (self.draft_sidecar_capacity_blocks or 0)
+                * self.draft_bytes_per_block_all_ranks
             )
             logger.info(
                 "TPURaidenOffloadingConnector: host pool fit check (%s): "
@@ -4067,23 +4452,48 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             max_bytes=pool_config.max_bytes,
             engines_on_host=engines,
         )
-        blocks = size.pool_bytes // self.bytes_per_block_all_ranks
-        if blocks <= 0:
-            raise ValueError(
-                'TPURaidenOffloadingConnector: cpu_bytes_to_use "auto" leaves '
-                f"no room for one block ({self.bytes_per_block_all_ranks} B): "
-                f"{memory.describe()}, headroom "
-                f"{pool_config.headroom_bytes / gib:.1f} GiB"
+        if self.draft_kv_swa_cap:
+            from vllm_torchtpu.offload.draft_swa import compute_draft_sidecar_capacity
+
+            assert self.draft_sliding_window is not None
+            blocks, sidecar_blocks = compute_draft_sidecar_capacity(
+                total_host_bytes=size.pool_bytes,
+                target_bytes_per_block=self.bytes_per_block_all_ranks,
+                draft_bytes_per_block=self.draft_bytes_per_block_all_ranks,
+                sliding_window=self.draft_sliding_window,
+                logical_block_tokens=self.logical_block_tokens,
+                explicit_blocks=self._explicit_draft_sidecar_blocks,
             )
+            self.draft_sidecar_capacity_blocks = sidecar_blocks
+        else:
+            blocks = size.pool_bytes // self.bytes_per_block_all_ranks
+            if blocks <= 0:
+                raise ValueError(
+                    'TPURaidenOffloadingConnector: cpu_bytes_to_use "auto" leaves '
+                    f"no room for one block ({self.bytes_per_block_all_ranks} B): "
+                    f"{memory.describe()}, headroom "
+                    f"{pool_config.headroom_bytes / gib:.1f} GiB"
+                )
         self._set_capacity(blocks)
-        pool_bytes = blocks * self.bytes_per_block_all_ranks
+        pool_bytes = (
+            blocks * self.bytes_per_block_all_ranks
+            + (self.draft_sidecar_capacity_blocks or 0)
+            * self.draft_bytes_per_block_all_ranks
+        )
+        draft_desc = (
+            f" + {self.draft_sidecar_capacity_blocks} draft sidecar blocks "
+            f"x {self.draft_bytes_per_block_all_ranks} B"
+            if self.draft_sidecar_capacity_blocks
+            else ""
+        )
         logger.info(
             "TPURaidenOffloadingConnector: host pool auto: %.1f GiB = %d blocks "
-            "x %d B (%.2f GiB per worker x %d workers); from (%s - headroom "
+            "x %d B%s (%.2f GiB per worker x %d workers); from (%s - headroom "
             "%.1f GiB) / %d engine(s) on host%s",
             pool_bytes / gib,
             blocks,
             self.bytes_per_block_all_ranks,
+            draft_desc,
             pool_bytes / self.world_size / gib,
             self.world_size,
             memory.describe(),

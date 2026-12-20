@@ -43,3 +43,18 @@ class ExternalPrefixProbe(Protocol):
         only. Return 0 when unknown.
         """
         ...
+
+
+@runtime_checkable
+class ExternalErasureTracker(Protocol):
+    """Optional connector hook reporting host-tier block hashes erased since
+    the previous drain (used by exclusive host tiers to invalidate stale
+    cached external-warmth estimates in `PrefixAwareScheduler`)."""
+
+    def take_erased_block_hashes(self) -> set[bytes] | None:
+        """Block hashes erased since the last call.
+
+        Returns an empty set when nothing was erased, or ``None`` on tracker
+        overflow so the caller drops all cached external-warmth estimates.
+        """
+        ...

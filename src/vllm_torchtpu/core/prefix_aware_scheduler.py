@@ -79,7 +79,10 @@ from vllm.v1.request import Request, RequestStatus
 from vllm_torchtpu import envs
 from vllm_torchtpu.core import reuse_aware_eviction
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
-from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+from vllm_torchtpu.core.external_prefix_probe import (
+    ExternalErasureTracker,
+    ExternalPrefixProbe,
+)
 from vllm_torchtpu.runner.utils import (
     PAW_EXTERNAL_WEIGHT_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
@@ -314,6 +317,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         return len(still_loading)
 
     def _refresh_inflight_loads(self) -> None:
+        self._drop_erased_external_warmth()
         if self._paw_step_has_ext is not None:
             self._paw_step_has_ext.clear()
         if self._paw_max_inflight_loads > 0:
@@ -531,6 +535,36 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         for q in queues:
             self._promote_warmest(q, live_ids=live)
         self._prune_external_cache(live)
+
+    def _drop_erased_external_warmth(self) -> None:
+        """Forget cached connector warmth that covers host blocks the
+        connector has since erased (exclusive host tier), so admission and
+        sibling hold do not rely on a stale host-hit estimate."""
+        probe = self._paw_probe
+        if not isinstance(probe, ExternalErasureTracker):
+            return
+        erased = probe.take_erased_block_hashes()
+        cache = self._paw_external_cache
+        if not cache:
+            return
+        if erased is None:
+            cache.clear()
+            return
+        if not erased:
+            return
+        reqs = self.requests
+        hash_bs = int(self.hash_block_size or self.block_size)
+        for req_id, (local, _, external, _) in list(cache.items()):
+            if external <= 0:
+                continue
+            request = reqs.get(req_id)
+            if request is None:
+                del cache[req_id]
+                continue
+            lo = local // hash_bs
+            hi = (local + external) // hash_bs + 1
+            if not erased.isdisjoint(request.block_hashes[lo:hi]):
+                del cache[req_id]
 
     def schedule(self, throttle_prefills: bool = False):
         self._promote_all_waiting()

@@ -70,6 +70,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_RESHARD_PORT_BASE: int = 27000
     TPU_RAIDEN_STORE_DISPATCH_PORT_BASE: int = 27100
     TPU_RAIDEN_PREFIX_AWARE_LOAD: bool = False
+    TPU_RAIDEN_DRAFT_KV_SWA_CAP: bool = False
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
@@ -388,6 +389,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_FLUSH_REAL_REUSE: bool = False
     TPU_RAIDEN_LOSS_TRACE: bool = False
     TPU_RAIDEN_WB_DROP_COVERED: bool = False
+    TPU_RAIDEN_WB_EXCLUSIVE: str = ""
     TPU_RAIDEN_STAGED_RESCUE: bool = False
     TPU_RAIDEN_STAGING_STORE_RESERVE: int = 0
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
@@ -1005,6 +1007,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # installed client lacks dst_skip_bytes support, local hits are ignored
     # and the full payload is pulled into every destination page.
     "TPU_RAIDEN_PREFIX_AWARE_LOAD": env_bool("TPU_RAIDEN_PREFIX_AWARE_LOAD", False),
+    # Lossless sliding-window draft KV capping for speculative drafters (e.g.
+    # DSpark) on both Raiden offload DRAM and Stage-3 P/D transfers. When true
+    # (or enabled per connector via kv_connector_extra_config["draft_kv_swa_cap"]),
+    # draft KV arrays are excluded from the bulk target DRAM pool (preserved in a
+    # bounded tail+root sidecar with branch-safety fallback) and trimmed on
+    # Stage-3 to the active sliding-window tail blocks.
+    "TPU_RAIDEN_DRAFT_KV_SWA_CAP": env_bool("TPU_RAIDEN_DRAFT_KV_SWA_CAP", False),
     # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
     # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX
     # path (functionally equivalent; valid-mask gating unchanged). Mirrors
@@ -2969,6 +2978,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # shared prefix no longer drops the parent's chain. Scheduler-side.
     "TPU_RAIDEN_WB_DROP_COVERED": env_bool(
         "TPU_RAIDEN_WB_DROP_COVERED", default=False
+    ),
+    # Per-block write-back exclusive host tier override (default off).
+    #   "victim": skip window/ahead pre-stores; late-store all fresh HBM evictions
+    #     (including unlisted async-load destinations). Works on any Raiden wheel.
+    #   "demote": victim store + soft-exclusive load demote via KVCacheStore.demote
+    #     (moves loaded host entries to the LRU eviction end once scheduled;
+    #     promotes still-resident entries back to MRU on HBM eviction with 0 DMA).
+    #   "evict": victim store + hard-exclusive load evict via KVCacheStore.evict
+    #     (erases loaded host entries once scheduled; re-stores on HBM eviction).
+    #   "auto": victim store + demote if the Raiden wheel exposes it, else evict,
+    #     else victim-only.
+    #   "load_demote" / "load_evict": keep configured window_blocks, add
+    #     late_store_all_fresh and load-side demote / evict.
+    "TPU_RAIDEN_WB_EXCLUSIVE": env_with_choices(
+        "TPU_RAIDEN_WB_EXCLUSIVE",
+        "",
+        [
+            "",
+            "off",
+            "victim",
+            "auto",
+            "demote",
+            "evict",
+            "load_demote",
+            "load_evict",
+        ],
+        case_sensitive=False,
     ),
     # Staged offload (staging_blocks > 0): a flush of a store job cancels only
     # the parts that lose data. Parts with no block the pool hands out fresh

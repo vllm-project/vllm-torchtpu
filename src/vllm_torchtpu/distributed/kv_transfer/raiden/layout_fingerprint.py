@@ -69,6 +69,9 @@ KIMI_K3_LAYOUT_FINGERPRINT_SCHEMA = "kimi-k3-row-layout-fingerprint-v1"
 DSV4_LAYOUT_FINGERPRINT_SCHEMA = "dsv4-raw-layout-fingerprint-v1"
 MINIMAX_M3_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-raw-layout-fingerprint-v1"
 MINIMAX_M3_PACKED_LAYOUT_FINGERPRINT_SCHEMA = "minimax-m3-packed-layout-fingerprint-v1"
+MINIMAX_M3_SPLIT_PACKED_LAYOUT_FINGERPRINT_SCHEMA = (
+    "minimax-m3-split-packed-layout-fingerprint-v1"
+)
 
 
 def canonical_layout_fingerprint(value: str | Mapping[str, Any]) -> str:
@@ -482,6 +485,7 @@ def measured_minimax_m3_layout_fingerprint(
     tp_size: int,
     dcp_size: int,
     interleave_size: int,
+    draft_sliding_window: int | None = None,
     layout_getter: Callable[[Any], Any] | None = None,
     package_version: Callable[[str], str] | None = None,
 ) -> tuple[str, dict[str, Any]]:
@@ -556,6 +560,8 @@ def measured_minimax_m3_layout_fingerprint(
         "interleave_size": interleave_size if dcp_size > 1 else 0,
         "layouts": per_tag,
     }
+    if draft_sliding_window is not None:
+        payload["draft_kv_swa_window"] = int(draft_sliding_window)
     return canonical_layout_fingerprint(payload), payload
 
 
@@ -813,5 +819,130 @@ def _measured_dma_packed_staging_fingerprint(
         "staging_tiles": [list(tile) for tile in tiles],
         "packed_entries": packed_entries,
         "dma_plan": [dataclasses.asdict(copy) for copy in plan],
+    }
+    return canonical_layout_fingerprint(payload), payload
+
+
+def _subset_manifest_for_pools(
+    manifest: PoolManifest, pools: list[Any]
+) -> PoolManifest:
+    import dataclasses
+
+    storages: list[Any] = []
+    remap: dict[int, int] = {}
+    new_pools = []
+    for pool in pools:
+        old_idx = pool.storage_index
+        new_idx = remap.get(old_idx)
+        if new_idx is None:
+            new_idx = len(storages)
+            remap[old_idx] = new_idx
+            storages.append(manifest.storages[old_idx])
+        new_pools.append(dataclasses.replace(pool, storage_index=new_idx))
+    return PoolManifest(
+        binding=manifest.binding,
+        storages=storages,
+        pools=new_pools,
+    )
+
+
+def measured_split_packed_staging_layout_fingerprint(
+    *,
+    schema: str,
+    target_tag: str,
+    draft_tag: str,
+    raw_manifest: PoolManifest,
+    packed_manifest: PoolManifest,
+    target_staging_layout: Any,
+    draft_staging_layout: Any,
+    raw_fingerprint: str,
+    raw_payload: dict[str, Any],
+    page_tokens: int,
+    tp_size: int,
+    dcp_size: int,
+    interleave_size: int,
+    draft_sliding_window: int,
+    layout_getter: Callable[[Any], Any] | None = None,
+    package_version: Callable[[str], str] | None = None,
+    target_staging_tensor: Any | None = None,
+    draft_staging_tensor: Any | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Measure and hash a 2-pool split packed staging layout (target + SWA draft).
+
+    Verifies physical tiling and per-page offsets of BOTH packed pools and binds
+    ``draft_sliding_window`` into the fingerprint so mismatched producer/consumer
+    capping configurations fail closed at admission.
+    """
+    if not isinstance(packed_manifest, PoolManifest) or len(packed_manifest.pools) != 2:
+        raise ValueError("split packed_manifest must be a 2-pool PoolManifest")
+    by_tag = {pool.tag: pool for pool in packed_manifest.pools}
+    if target_tag not in by_tag or draft_tag not in by_tag:
+        raise ValueError(
+            f"split packed_manifest tags must be {{{target_tag!r}, {draft_tag!r}}}, "
+            f"got {sorted(by_tag)}"
+        )
+    target_raw_pools = [
+        p for p in raw_manifest.pools if class_tag(p.tag) != TAG_MM3_DRAFT
+    ]
+    draft_raw_pools = [
+        p for p in raw_manifest.pools if class_tag(p.tag) == TAG_MM3_DRAFT
+    ]
+    if not target_raw_pools or not draft_raw_pools:
+        raise ValueError(
+            "split packed staging requires both target and draft pools in raw_manifest"
+        )
+    target_sub_packed = _subset_manifest_for_pools(
+        packed_manifest, [by_tag[target_tag]]
+    )
+    draft_sub_packed = _subset_manifest_for_pools(packed_manifest, [by_tag[draft_tag]])
+    target_fp, target_payload = measured_packed_staging_layout_fingerprint(
+        schema=f"{schema}:target",
+        tag=target_tag,
+        raw_manifest=_subset_manifest_for_pools(raw_manifest, target_raw_pools),
+        packed_manifest=target_sub_packed,
+        staging_layout=target_staging_layout,
+        staging_tensor=target_staging_tensor,
+        raw_fingerprint=raw_fingerprint,
+        raw_payload=raw_payload,
+        page_tokens=page_tokens,
+        tp_size=tp_size,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        layout_getter=layout_getter,
+        package_version=package_version,
+    )
+    draft_fp, draft_payload = measured_packed_staging_layout_fingerprint(
+        schema=f"{schema}:draft",
+        tag=draft_tag,
+        raw_manifest=_subset_manifest_for_pools(raw_manifest, draft_raw_pools),
+        packed_manifest=draft_sub_packed,
+        staging_layout=draft_staging_layout,
+        staging_tensor=draft_staging_tensor,
+        raw_fingerprint=raw_fingerprint,
+        raw_payload=raw_payload,
+        page_tokens=page_tokens,
+        tp_size=tp_size,
+        dcp_size=dcp_size,
+        interleave_size=interleave_size,
+        layout_getter=layout_getter,
+        package_version=package_version,
+    )
+    version = package_version or importlib.metadata.version
+    payload: dict[str, Any] = {
+        "schema": schema,
+        "torch_tpu": version("torch_tpu"),
+        "libtpu": libtpu_key(package_version),
+        "raw_fingerprint": raw_fingerprint,
+        "page_tokens": page_tokens,
+        "tp_size": tp_size,
+        "dcp_size": dcp_size,
+        "interleave_size": interleave_size if dcp_size > 1 else 0,
+        "draft_kv_swa_window": int(draft_sliding_window),
+        "target_tag": target_tag,
+        "draft_tag": draft_tag,
+        "target_fingerprint": target_fp,
+        "draft_fingerprint": draft_fp,
+        "target_payload": target_payload,
+        "draft_payload": draft_payload,
     }
     return canonical_layout_fingerprint(payload), payload
