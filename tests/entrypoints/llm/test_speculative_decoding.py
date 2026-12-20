@@ -1150,6 +1150,149 @@ def test_qwen35_mtp_fast_compiled_call_keeps_greedy_tokens(
     )
 
 
+def _spy_candidate_verifies(self) -> None:
+    """Count this worker's verify chunks sampled from per-shard candidates."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    sample = candidate_sampling.sample_verify_chunk
+
+    def counted(*args, **kwargs):
+        counted.calls += 1
+        return sample(*args, **kwargs)
+
+    counted.calls = 0
+    candidate_sampling.sample_verify_chunk = counted
+
+
+def _candidate_verifies(self) -> int | None:
+    """The count `_spy_candidate_verifies` keeps, or None when
+    TPU_CANDIDATE_SAMPLING did not arm on this worker."""
+    from vllm_torchtpu.runner import candidate_sampling
+
+    if self.model_runner._candidate_head is None:
+        return None
+    return candidate_sampling.sample_verify_chunk.calls
+
+
+def _candidate_op_mismatch(self) -> str | None:
+    """Run this worker's candidate verify op, the TP mesh program verify
+    steps call, at a verify shape the warm-up compiled, on rows whose
+    decisions do not depend on the draws: each row has one maximum, each
+    request is greedy or keeps top_k=1, and every second draft is its row's
+    maximum. None when the bonus and recovered tokens are the maxima and the
+    accept flags mark the drafts that are, else what differs."""
+    import torch
+
+    from vllm_torchtpu.layers.adapter.sample.candidate_sampling import (
+        candidate_verify_decisions,
+        candidate_width,
+    )
+
+    runner = self.model_runner
+    candidate_head = runner._candidate_head
+    if candidate_head is None or candidate_head.gathered_logits:
+        return "no candidate verify mesh on this worker"
+    head = candidate_head.head
+    vocab, shard = head.org_vocab_size, head.num_embeddings_per_partition
+    num_targets, num_bonus = max(runner._spec_verify_warm_pairs(), key=lambda p: p[1])
+    rows = num_bonus + num_targets
+    # Seeded alike on every rank, so the ranks hold shards of the same rows.
+    gen = torch.Generator().manual_seed(0)
+    logits = torch.randn((rows, head.tp_size * shard), generator=gen).clamp(-4, 4)
+    maxima = torch.randint(0, vocab, (rows,), generator=gen)
+    logits[torch.arange(rows), maxima] = 8.0
+    start = head.tp_rank * shard
+    local = logits[:, start : start + shard].to(torch.bfloat16).contiguous()
+    bonus_max, target_max = maxima[:num_bonus], maxima[num_bonus:]
+    draft = torch.where(
+        torch.arange(num_targets) % 2 == 0, target_max, (target_max + 1) % vocab
+    ).to(torch.int32)
+    # Odd requests keep top_k=1 at temperature 1, even ones are greedy.
+    sampled = (torch.arange(num_bonus) % 2 == 1)[:, None]
+    temps = sampled.to(torch.bfloat16)
+    top_k = sampled.to(torch.int32)
+    top_p = torch.ones((num_bonus, 1), dtype=torch.float32)
+    segment = torch.arange(num_targets) % num_bonus
+    width = candidate_width(head.tp_size)
+    accept_u = torch.rand((num_targets,), generator=gen)
+    operands = (
+        local[:num_bonus],
+        local[num_bonus:],
+        candidate_head.bounds,
+        draft,
+        temps,
+        top_k,
+        top_p,
+        temps[segment],
+        top_k[segment],
+        top_p[segment],
+        torch.rand((num_bonus, width), generator=gen),
+        accept_u,
+        torch.rand((num_targets, width), generator=gen),
+        accept_u,
+        torch.zeros((2,), dtype=torch.int32),
+    )
+    bonus, accepted, recovered, _ = candidate_verify_decisions(
+        *(t.to(runner.device) for t in operands), vocab_size=vocab, synthetic=False
+    )
+    mismatches = [
+        f"{name} {got.tolist()} != {want.tolist()}"
+        for name, got, want in (
+            ("bonus", bonus.cpu().long(), bonus_max),
+            ("accepted", accepted.cpu().long(), (draft == target_max).long()),
+            ("recovered", recovered.cpu().long(), target_max),
+        )
+        if not torch.equal(got, want)
+    ]
+    return "; ".join(mismatches) or None
+
+
+@pytest.mark.timeout(1800)
+def test_qwen35_mtp_candidate_sampling_serves_top_k_requests(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """TPU_CANDIDATE_SAMPLING=1 arms on a TP > 1 LM head, non-greedy
+    requests that keep top_k <= 48 verify their MTP drafts from per-shard
+    candidates on every worker, and the served verify op returns the
+    decisions of rows whose outcome is known."""
+    tp = _get_tensor_parallel_size()
+    if tp < 2:
+        pytest.skip("candidate sampling needs a vocab-parallel LM head")
+    kwargs = {
+        "max_model_len": 256,
+        "max_num_batched_tokens": MAX_NUM_BATCHED_TOKENS,
+        "max_num_seqs": 4,
+        "tensor_parallel_size": tp,
+        "async_scheduling": True,
+        **QWEN35_KWARGS,
+    }
+    sampling = SamplingParams(
+        temperature=0.7, top_k=20, top_p=0.8, max_tokens=32, ignore_eos=True
+    )
+    speculative_config = _qwen35_mtp_speculative_config(num_speculative_tokens=3)
+    with monkeypatch.context() as mp:
+        mp.setenv("TPU_CANDIDATE_SAMPLING", "1")
+        # collective_rpc ships a Python function to the TPU workers.
+        mp.setenv("VLLM_ALLOW_INSECURE_SERIALIZATION", "1")
+        with _engine(QWEN35_MTP_MODEL, speculative_config, kwargs) as engine:
+            engine.collective_rpc(_spy_candidate_verifies)
+            outputs = engine.generate_outputs(get_mtp_test_prompts(), sampling)
+            verifies = engine.collective_rpc(_candidate_verifies)
+            mismatches = engine.collective_rpc(_candidate_op_mismatch)
+    assert all(len(output.outputs[0].token_ids) == 32 for output in outputs)
+    assert verifies and None not in verifies, (
+        f"TPU_CANDIDATE_SAMPLING did not arm on every worker: {verifies}"
+    )
+    assert all(n > 0 for n in verifies), (
+        f"no verify chunk sampled from candidates on some worker: {verifies}"
+    )
+    # ignore_eos keeps the lengths above whatever tokens the op returns; rows
+    # with a known outcome check its decisions.
+    assert mismatches and all(m is None for m in mismatches), (
+        f"candidate verify op decisions differ: {mismatches}"
+    )
+
+
 def _test_performance_helper(
     monkeypatch: pytest.MonkeyPatch,
     sampling_config: SamplingParams,
