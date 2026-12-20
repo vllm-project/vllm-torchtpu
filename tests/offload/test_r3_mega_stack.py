@@ -151,6 +151,7 @@ def _make_full_scheduler(
     root_blocks: int = 2,
     staging_blocks: int = 0,
     write_back: WriteBackPolicy | None = None,
+    store_chunk_range: tuple[int, int | None] = (0, None),
 ) -> tuple[
     TPURaidenOffloadingScheduler,
     RaidenOffloadingManager,
@@ -238,8 +239,7 @@ def _make_full_scheduler(
     sched._step_region = None
     sched._fence_pending = {}
     sched._write_back = write_back
-    sched._store_chunk_min = 0
-    sched._store_chunk_max = None
+    sched._store_chunk_min, sched._store_chunk_max = store_chunk_range
     sched._contiguous_alloc_scan_factor = 0
     sched._wb_blocks = {}
     sched._wb_owners = {}
@@ -259,6 +259,8 @@ def _make_full_scheduler(
     sched._staged_rescue = False
     sched._fresh_block_ids = None
     sched._step_fresh_block_ids = set()
+    sched._step_out_of_range_draft_reqs = set()
+    sched._step_draft_candidates = None
     sched._exclusive_restore_active = False
     if write_back is not None and write_back.exclusive_restore != "off":
         active = mgr.enable_exclusive_restore(write_back.exclusive_restore)
@@ -1933,3 +1935,325 @@ def test_opt_in_feature_subsets_and_compile_cache_env_ignored(monkeypatch):
     assert swa_only_wb is not None and swa_only_wb.victim is False
     assert swa_only_wb.exclusive_restore == "off"
     assert parse_draft_kv_swa_cap({}) is True
+
+
+# ---------------------------------------------------------------------------
+# 5. Split-Range P/D (store_chunk_index_range) x Excl-LoadDemote x DSpark-SWA
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("exclusive", ["load_demote", "demote"])
+def test_split_range_prefill_populates_draft_sidecar_for_short_and_straddling_reqs(
+    monkeypatch, exclusive
+):
+    """Prefill with store_chunk_index_range=[48, None), allow_remote_reads=True,
+    draft_kv_swa_cap=1, and exclusive write-back (load_demote / demote):
+    1. A <48-chunk request writes 0 target KV to Prefill DRAM
+       (store_keys_range_skipped == 20), yet populates Prefill's draft sidecar
+       with root + tail blocks so a follow-up read_remote from Decode DRAM gets
+       a 100% hit with branch_caps == 0.
+    2. A <48-chunk follow-up request with next_stored_chunk_idx == 20 (all
+       chunks already cached/hit) still replenishes evicted tail draft entries.
+    3. A straddling 50-chunk request (first_swa=46) holds only [48, 49] in
+       target write-back while saving out-of-range root [0, 1] + tail [46, 47]
+       to the draft sidecar on finish; later evicting [48, 49] saves [48, 49]
+       to both Prefill target DRAM and draft sidecar -> 100% hit on Turn 2."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _AutoSaveDemotableStore(cap=128)
+    sched, mgr, _, _ = _make_full_scheduler(
+        store,
+        num_blocks=128,
+        allow_remote_reads=True,
+        dedup_remote_stores=False,
+        exclusive=exclusive,
+        draft_swa_cap=True,
+        sidecar_capacity=32,
+        root_blocks=2,
+        store_chunk_range=(48, None),
+    )
+    sidecar = sched._draft_sidecar_dir
+    assert sidecar is not None
+
+    # (1) 20-chunk (< 48) cold request finishes on Prefill.
+    r_short = _make_request("r_short", 20, finished=True)
+    _register_req(sched, r_short, list(range(1, 21)))
+    meta_short = sched.build_connector_meta(_sched_output(finished={"r_short"}))
+    assert store.calls_named("save") == []
+    assert meta_short.fence_job_ids == set()
+    assert "r_short" not in sched._wb_blocks
+    assert mgr._l3_stats["store_keys_range_skipped"] == 20
+    assert sched._step_out_of_range_draft_reqs == set()
+    assert sched._step_draft_candidates is None
+
+    assert len(meta_short.draft_stores) == 1
+    batch_short, pairs_short = next(iter(meta_short.draft_stores.items()))
+    assert {b for b, _ in pairs_short} == {1, 2, 17, 18, 19, 20}
+    assert sched.has_pending_push_work() is True
+
+    sched.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                draft_saved_batches={batch_short: 1}
+            )
+        )
+    )
+    assert sched.has_pending_push_work() is False
+
+    # Decode DRAM holds [0..19]; Turn 2 on Prefill reloads 100% via read_remote
+    # with zero branch_caps!
+    for i in range(20):
+        seed_global_entries(store, _mkey(i), device_block_size_factor=1)
+    r_short_t2 = _make_request("r_short_t2", 20)
+    _register_req(sched, r_short_t2, [], num_locally_computed_tokens=0)
+    matched, is_async = sched.get_num_new_matched_tokens(r_short_t2, 0)
+    assert matched == 20 * 1024
+    assert is_async is True
+    assert sidecar.branch_caps == 0
+
+    # (2) Evict tail [16..19] from sidecar; a finished <48 request with
+    # next_stored_chunk_idx == 20 (upstream _build_store_jobs offers nothing)
+    # still replenishes tail draft entries via _collect_out_of_range_draft_candidates.
+    for i in range(16, 20):
+        slot = sidecar._ready_slots.pop(_mkey(i))
+        sidecar._free_slots.append(slot)
+    r_hit = _make_request("r_hit", 20, finished=True)
+    _register_req(sched, r_hit, list(range(21, 41)), next_stored_chunk_idx=20)
+    meta_hit = sched.build_connector_meta(_sched_output(finished={"r_hit"}))
+    assert store.calls_named("save") == []
+    assert len(meta_hit.draft_stores) == 1
+    batch_hit, pairs_hit = next(iter(meta_hit.draft_stores.items()))
+    assert {b for b, _ in pairs_hit} == {37, 38, 39, 40}
+    sched.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                draft_saved_batches={batch_hit: 1}
+            )
+        )
+    )
+
+    # (3) 50-chunk straddling request (first_swa=46: out-of-range root [0, 1] +
+    # tail [46, 47], in-range tail [48, 49]).
+    def _skey(idx: int) -> OffloadKey:
+        return make_offload_key(b"strad_%04d" % idx, 0)
+
+    r_strad = _make_request("r_strad", 50, finished=True)
+    r_strad.block_hashes = [b"strad_%04d" % i for i in range(50)]
+    strad_blocks = list(range(51, 101))  # chunk i -> block 51 + i
+    _register_req(sched, r_strad, strad_blocks)
+    skipped_before = mgr._l3_stats["store_keys_range_skipped"]
+    meta_strad = sched.build_connector_meta(_sched_output(finished={"r_strad"}))
+    assert mgr._l3_stats["store_keys_range_skipped"] == skipped_before + 48
+    # Out-of-range blocks 51..98 are NEVER held in _wb_blocks or saved to DRAM!
+    assert sched._wb_blocks.get("r_strad", set()).issubset({99, 100})
+    saved_subs = {h for c in store.calls_named("save") for h in c.args[0]}
+    for i in range(48):
+        assert sub_hashes(_skey(i), 1)[0] not in saved_subs
+
+    # Out-of-range root [0, 1] (51, 52) + tail [46, 47] (97, 98) packed now!
+    packed_strad = {b for pairs in meta_strad.draft_stores.values() for b, _ in pairs}
+    assert {51, 52, 97, 98}.issubset(packed_strad)
+    sched.update_connector_output(
+        KVConnectorOutput(
+            kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                draft_saved_batches=dict.fromkeys(meta_strad.draft_stores, 1),
+                fenced_jobs=dict.fromkeys(meta_strad.fence_job_ids, 1),
+            )
+        )
+    )
+    if exclusive == "demote":
+        # Victim mode: [48, 49] (blocks 99, 100) still held until eviction.
+        assert sched._wb_blocks["r_strad"] == {99, 100}
+        sched._fresh_block_ids = {99, 100}
+        meta_evict = sched.build_connector_meta(_sched_output())
+        packed_evict = {
+            b for pairs in meta_evict.draft_urgent_stores.values() for b, _ in pairs
+        }
+        assert packed_evict == {99, 100}
+        sched.update_connector_output(
+            KVConnectorOutput(
+                kv_connector_worker_meta=RaidenOffloadingWorkerMetadata(
+                    draft_saved_batches=dict.fromkeys(
+                        meta_evict.draft_urgent_stores, 1
+                    ),
+                )
+            )
+        )
+        # Only [48, 49] stored in Prefill local DRAM!
+        saved_after = {h for c in store.calls_named("save") for h in c.args[0]}
+        assert saved_after == {sub_hashes(_skey(48), 1)[0], sub_hashes(_skey(49), 1)[0]}
+    else:
+        # load_demote window_blocks=1024 already offered [48, 49] on finish;
+        # flush fenced target store so [48, 49] land in Prefill local DRAM.
+        sched.build_connector_meta(_sched_output())
+
+    # Decode DRAM holds [0..47], Prefill DRAM holds [48, 49], Prefill sidecar
+    # holds [46, 47, 48, 49] -> full 50-chunk hit with branch_caps == 0!
+    for i in range(48):
+        seed_global_entries(store, _skey(i), device_block_size_factor=1)
+    r_strad_t2 = _make_request("r_strad_t2", 50)
+    r_strad_t2.block_hashes = [b"strad_%04d" % i for i in range(50)]
+    _register_req(sched, r_strad_t2, [], num_locally_computed_tokens=0)
+    matched_strad, is_async_strad = sched.get_num_new_matched_tokens(r_strad_t2, 0)
+    assert matched_strad == 50 * 1024
+    assert is_async_strad is True
+    assert sidecar.branch_caps == 0
+
+
+def test_split_range_prefill_oor_draft_respects_missing_reallocated_and_aborted(
+    monkeypatch,
+):
+    """Out-of-range draft capture on Prefill must enforce every safety guard:
+    1. Skips blocks in guard.missing_block_ids (with exact single counting).
+    2. Skips blocks reallocated this step via _current_batch_allocated_block_ids
+       or unlisted _step_fresh_block_ids (never reads post-forward overwritten
+       HBM).
+    3. For FINISHED_ABORTED requests, never packs uncomputed blocks beyond
+       num_computed_tokens."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _AutoSaveDemotableStore(cap=64)
+    sched, _, _, _ = _make_full_scheduler(
+        store,
+        num_blocks=64,
+        allow_remote_reads=True,
+        dedup_remote_stores=False,
+        exclusive="load_demote",
+        draft_swa_cap=True,
+        sidecar_capacity=32,
+        root_blocks=2,
+        store_chunk_range=(48, None),
+    )
+    guard = sched._draft_prefix_guard
+    sidecar = sched._draft_sidecar_dir
+    assert guard is not None and sidecar is not None
+    assert sched._flush_real_reuse is False
+
+    # (1)+(2) 20-chunk finished request r_safe (blocks 1..20):
+    # - block 1 (root chunk 0): target-only -> in guard.missing_block_ids
+    # - block 20 (tail chunk 19): listed reallocation to r_new
+    # - block 19 (tail chunk 18): unlisted fresh pop in _fresh_block_ids
+    r_safe = _make_request("r_safe", 20, finished=True)
+    _register_req(sched, r_safe, list(range(1, 21)))
+    guard.mark_draft_missing([1])
+
+    other_hash = b"other_split"
+    r_new = _make_request("r_new", 1)
+    r_new.block_hashes = [other_hash]
+    _register_req(sched, r_new, [])
+    sched._fresh_block_ids = {19}
+
+    meta = sched.build_connector_meta(
+        _sched_output(
+            new_reqs=["r_new"],
+            finished={"r_safe"},
+            new_blocks={"r_new": [20]},
+        )
+    )
+    other_key = make_offload_key(other_hash, 0)
+    safe_batches = {
+        bid
+        for bid, entries in sidecar._inflight_stores.items()
+        if any(k != other_key for k, _ in entries)
+    }
+    packed_safe = {
+        blk
+        for bid, pairs in meta.draft_stores.items()
+        if bid in safe_batches
+        for blk, _ in pairs
+    }
+    assert packed_safe == {2, 17, 18}
+    assert 1 not in packed_safe
+    assert 19 not in packed_safe
+    assert 20 not in packed_safe
+    # Exact 1 skip proves no duplicate candidate emission for r_safe!
+    assert sidecar.store_skipped_missing_draft == 1
+
+    # (3) FINISHED_ABORTED after 2 chunks (num_computed_tokens = 2048 < 20480):
+    # only computed root blocks {31, 32} packed; uncomputed tail {47..50} skipped.
+    r_abort = _make_request("r_abort", 20, finished=True, num_computed_tokens=2 * 1024)
+    r_abort.status = RequestStatus.FINISHED_ABORTED
+    r_abort.block_hashes = [b"abort_%04d" % i for i in range(20)]
+    _register_req(sched, r_abort, list(range(31, 51)))
+    meta_abort = sched.build_connector_meta(_sched_output(finished={"r_abort"}))
+    packed_abort = {
+        blk for pairs in meta_abort.draft_stores.values() for blk, _ in pairs
+    }
+    assert packed_abort == {31, 32}
+
+
+@pytest.mark.parametrize("mode", ["write_through", "load_demote", "load_demote_passed"])
+def test_split_range_decode_no_remote_reads_never_wastes_sidecar_on_oor_chunks(
+    monkeypatch, mode
+):
+    """Decode with store_chunk_index_range=[0, 48) and allow_remote_reads=False
+    never loads >=48 chunks from DRAM, so it must NEVER spend draft sidecar
+    slots on >=48 out-of-range tail chunks in write-through or write-back."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _AutoSaveDemotableStore(cap=128)
+    if mode == "write_through":
+        exclusive = "off"
+        wb = None
+    elif mode == "load_demote":
+        exclusive = "load_demote"
+        wb = None
+    else:
+        exclusive = "off"
+        wb = WriteBackPolicy(
+            granularity="block",
+            window_blocks=1024,
+            late_store=True,
+            hold_all_chunks=False,
+        )
+    sched, mgr, _, _ = _make_full_scheduler(
+        store,
+        num_blocks=128,
+        allow_remote_reads=False,
+        dedup_remote_stores=False,
+        exclusive=exclusive,
+        draft_swa_cap=True,
+        sidecar_capacity=32,
+        root_blocks=2,
+        write_back=wb,
+        store_chunk_range=(0, 48),
+    )
+    sidecar = sched._draft_sidecar_dir
+    assert sidecar is not None
+
+    # 60-chunk request: root [0, 1] in-range (<48), SWA tail [56..59] out-of-range!
+    if mode == "write_through":
+        # Check running write-through step first (num_scheduled_tokens).
+        d_run = _make_request("d_run", 60, finished=False)
+        _register_req(sched, d_run, list(range(1, 61)))
+        meta_run = sched.build_connector_meta(
+            _sched_output(num_scheduled_tokens={"d_run": 60 * 1024})
+        )
+        packed_run = {
+            blk for pairs in meta_run.draft_stores.values() for blk, _ in pairs
+        }
+        assert packed_run == {1, 2}
+        assert packed_run.isdisjoint({57, 58, 59, 60})
+        assert mgr._l3_stats["store_keys_range_skipped"] == 12
+    elif mode == "load_demote":
+        d_ld = _make_request("d_ld", 60, finished=True)
+        _register_req(sched, d_ld, list(range(1, 61)))
+        meta_ld = sched.build_connector_meta(_sched_output(finished={"d_ld"}))
+        assert sched._wb_blocks.get("d_ld", set()).issubset(set(range(1, 49)))
+        assert mgr._l3_stats["store_keys_range_skipped"] == 12
+        packed_ld = {
+            blk
+            for d in (meta_ld.draft_stores, meta_ld.draft_urgent_stores)
+            for pairs in d.values()
+            for blk, _ in pairs
+        }
+        assert packed_ld.issubset({1, 2})
+        assert packed_ld.isdisjoint({57, 58, 59, 60})
+    else:
+        # next_stored_chunk_idx=48 with hold_all_chunks=False -> _wb_register
+        # returns False (passed) and upstream offers only [48..59] to limited().
+        d_pass = _make_request("d_pass", 60, finished=True)
+        _register_req(sched, d_pass, list(range(1, 61)), next_stored_chunk_idx=48)
+        meta_pass = sched.build_connector_meta(_sched_output(finished={"d_pass"}))
+        assert store.calls_named("save") == []
+        assert mgr._l3_stats["store_keys_range_skipped"] == 12
+        assert meta_pass.draft_stores == {}
+        assert meta_pass.draft_urgent_stores == {}
+        assert sidecar._inflight_stores == {}

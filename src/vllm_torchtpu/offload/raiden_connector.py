@@ -100,7 +100,7 @@ from vllm.v1.kv_offload.base import (
     make_offload_key,
 )
 from vllm.v1.outputs import KVConnectorOutput
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.logger import init_logger
@@ -593,6 +593,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     _staged_rescue = False
     _fresh_block_ids: set[int] | None = None
     _step_fresh_block_ids: set[int] | None = None
+    _step_out_of_range_draft_reqs: set[str] | None = None
+    _step_draft_candidates: (
+        list[tuple[str, list[OffloadKey], int, list[OffloadKey], list[int]]] | None
+    ) = None
     # Per-block write-back: rescan the window (`_watch_free_queue`).
     _wb_window_stale = True
     # Per-block write-back: blocks host loads took this step (`_wb_defer_load`).
@@ -625,6 +629,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._raiden_manager: RaidenOffloadingManager = self.manager
         self._fence_pending: dict[int, _ParkedStore] = {}
         self._step_fresh_block_ids: set[int] = set()
+        self._step_out_of_range_draft_reqs: set[str] = set()
+        self._step_draft_candidates: (
+            list[tuple[str, list[OffloadKey], int, list[OffloadKey], list[int]]] | None
+        ) = None
         extra_config = getattr(spec, "extra_config", None) or {}
         self._write_back = WriteBackPolicy.from_extra_config(extra_config)
         self._store_chunk_min, self._store_chunk_max = parse_store_chunk_index_range(
@@ -903,30 +911,41 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if fresh is None:
             if self._step_fresh_block_ids:
                 self._step_fresh_block_ids.clear()
-            return
-        self._step_fresh_block_ids = set(fresh)
-        if not self._flush_real_reuse:
-            fresh.clear()
-            return
-        allocated = self._current_batch_allocated_block_ids
-        if self._offload_stats and self._block_id_to_pending_jobs:
-            pending = self._block_id_to_pending_jobs
-            real = {j for b in fresh if b in pending for j in pending[b]}
-            hit_only = {
-                j for b in allocated - fresh if b in pending for j in pending[b]
-            } - real
-            for job_id in hit_only:
-                parked = self._fence_pending.get(job_id)
-                if parked is not None:
-                    self.wb_counters["hitflush_skipped_parked"] += 1
-                    self.wb_counters["hitflush_skipped_parked_keys"] += len(
-                        parked.keys
-                    )
-                elif self._raiden_manager.is_job_launched(job_id):
-                    self.wb_counters["hitflush_skipped_launched"] += 1
-        # Every fresh block, including any the scheduler output does not list.
-        self._current_batch_allocated_block_ids = set(fresh)
-        fresh.clear()
+        else:
+            self._step_fresh_block_ids = set(fresh)
+            if not self._flush_real_reuse:
+                fresh.clear()
+            else:
+                allocated = self._current_batch_allocated_block_ids
+                if self._offload_stats and self._block_id_to_pending_jobs:
+                    pending = self._block_id_to_pending_jobs
+                    real = {j for b in fresh if b in pending for j in pending[b]}
+                    hit_only = {
+                        j
+                        for b in allocated - fresh
+                        if b in pending
+                        for j in pending[b]
+                    } - real
+                    for job_id in hit_only:
+                        parked = self._fence_pending.get(job_id)
+                        if parked is not None:
+                            self.wb_counters["hitflush_skipped_parked"] += 1
+                            self.wb_counters["hitflush_skipped_parked_keys"] += len(
+                                parked.keys
+                            )
+                        elif self._raiden_manager.is_job_launched(job_id):
+                            self.wb_counters["hitflush_skipped_launched"] += 1
+                # Every fresh block, including any the scheduler output does not list.
+                self._current_batch_allocated_block_ids = set(fresh)
+                fresh.clear()
+        if (
+            self._step_out_of_range_draft_reqs
+            and self._step_draft_candidates is not None
+        ):
+            self._collect_out_of_range_draft_candidates(
+                self._step_out_of_range_draft_reqs,
+                self._step_draft_candidates,
+            )
 
     def _wb_unregister(self, req_id: str) -> None:
         for bid in self._wb_blocks.pop(req_id, ()):
@@ -1486,6 +1505,67 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
             )
 
+    def _allow_out_of_range_draft_stores(self) -> bool:
+        """Whether chunks outside `store_chunk_index_range` should still populate
+        the local draft SWA sidecar (only when remote reads can later reload
+        those target chunks from peers, e.g., Prefill reading `< split` from
+        Decode DRAM)."""
+        return (
+            self._draft_sidecar_dir is not None
+            and self._has_store_chunk_range()
+            and isinstance(self._raiden_manager, RaidenOffloadingManager)
+            and self._raiden_manager.remote_reads_enabled
+        )
+
+    def _filter_store_keys_by_range(
+        self, req_id: str, keys: list[OffloadKey]
+    ) -> list[OffloadKey]:
+        in_range = self._in_range_keys_for_req(req_id)
+        if in_range is None:
+            return keys
+        filtered = [k for k in keys if k in in_range]
+        skipped = len(keys) - len(filtered)
+        if skipped and isinstance(self._raiden_manager, RaidenOffloadingManager):
+            self._raiden_manager.record_store_range_skipped(skipped)
+        return filtered
+
+    def _collect_out_of_range_draft_candidates(
+        self,
+        req_ids: Iterable[str],
+        out: list[tuple[str, list[OffloadKey], int, list[OffloadKey], list[int]]],
+    ) -> None:
+        """Offer finished requests' computed out-of-range chunks to the local
+        draft sidecar without holding them in target write-back or storing
+        target KV outside `store_chunk_index_range`."""
+        if self._draft_sidecar_dir is None or self.config.blocks_per_chunk != 1:
+            return
+        group_config = self.config.kv_group_configs[0]
+        for req_id in req_ids:
+            req_status = self._req_status.get(req_id)
+            if req_status is None or not req_status.group_states:
+                continue
+            req = req_status.req
+            if req.status is RequestStatus.FINISHED_ABORTED:
+                num_tokens_after_batch = req.num_computed_tokens
+            else:
+                num_tokens_after_batch = max(req.num_prompt_tokens, req.num_tokens - 1)
+            num_offloadable_tokens = self._calc_num_offloadable_tokens(
+                req_status, num_tokens_after_batch
+            )
+            gs = req_status.group_states[0]
+            num_chunks = req_status.storable_chunks(
+                group_config, gs, num_offloadable_tokens
+            )
+            if num_chunks <= 0:
+                continue
+            out_of_range_keys = [
+                gs.offload_keys[ci]
+                for ci in range(num_chunks)
+                if not self._chunk_in_store_range(ci)
+            ]
+            if out_of_range_keys:
+                self._collect_draft_store_candidate(req_id, out_of_range_keys, out)
+
     def _wb_build_partial(
         self,
         scheduler_output: SchedulerOutput,
@@ -1516,6 +1596,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 for gs in req_status.group_states:
                     gs.next_stored_chunk_idx = 0
         has_range = self._has_store_chunk_range()
+        allow_oor_draft = self._allow_out_of_range_draft_stores()
         manager = self.manager
         prepare_store = manager.prepare_store
 
@@ -1523,20 +1604,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             only = by_ctx.get(id(req_context))
             if only is not None:
                 keys = [k for k in keys if k in only]
-            if draft_candidates is not None and keys:
-                self._collect_draft_store_candidate(
-                    req_context.req_id, keys, draft_candidates
-                )
+            draft_keys = keys
             if only is None and has_range:
-                in_range = self._in_range_keys_for_req(req_context.req_id)
-                if in_range is not None:
-                    filtered = [k for k in keys if k in in_range]
-                    skipped = len(keys) - len(filtered)
-                    if skipped and isinstance(
-                        self._raiden_manager, RaidenOffloadingManager
-                    ):
-                        self._raiden_manager.record_store_range_skipped(skipped)
-                    keys = filtered
+                keys = self._filter_store_keys_by_range(req_context.req_id, keys)
+                if not allow_oor_draft or (
+                    self._step_out_of_range_draft_reqs
+                    and req_context.req_id in self._step_out_of_range_draft_reqs
+                ):
+                    draft_keys = keys
+            if draft_candidates is not None and draft_keys:
+                self._collect_draft_store_candidate(
+                    req_context.req_id, draft_keys, draft_candidates
+                )
             return prepare_store(keys, req_context)
 
         manager.prepare_store = limited
@@ -1565,24 +1644,23 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         `[store_chunk_min, store_chunk_max)` (write-through / request write-back)
         and optional draft sidecar candidate capture."""
         has_range = self._has_store_chunk_range()
+        allow_oor_draft = self._allow_out_of_range_draft_stores()
         manager = self.manager
         prepare_store = manager.prepare_store
 
         def limited(keys, req_context):
-            if draft_candidates is not None and keys:
-                self._collect_draft_store_candidate(
-                    req_context.req_id, keys, draft_candidates
-                )
+            draft_keys = keys
             if has_range:
-                in_range = self._in_range_keys_for_req(req_context.req_id)
-                if in_range is not None:
-                    filtered = [k for k in keys if k in in_range]
-                    skipped = len(keys) - len(filtered)
-                    if skipped and isinstance(
-                        self._raiden_manager, RaidenOffloadingManager
-                    ):
-                        self._raiden_manager.record_store_range_skipped(skipped)
-                    keys = filtered
+                keys = self._filter_store_keys_by_range(req_context.req_id, keys)
+                if not allow_oor_draft or (
+                    self._step_out_of_range_draft_reqs
+                    and req_context.req_id in self._step_out_of_range_draft_reqs
+                ):
+                    draft_keys = keys
+            if draft_candidates is not None and draft_keys:
+                self._collect_draft_store_candidate(
+                    req_context.req_id, draft_keys, draft_candidates
+                )
             return prepare_store(keys, req_context)
 
         manager.prepare_store = limited
@@ -1618,6 +1696,9 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         finally:
             if self._step_fresh_block_ids:
                 self._step_fresh_block_ids.clear()
+            if self._step_out_of_range_draft_reqs:
+                self._step_out_of_range_draft_reqs.clear()
+            self._step_draft_candidates = None
             if self._draft_prefix_guard is not None:
                 self._draft_prefix_guard.reallocated_missing.clear()
 
@@ -1637,6 +1718,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         draft_store_candidates: (
             list[tuple[str, list[OffloadKey], int, list[OffloadKey], list[int]]] | None
         ) = [] if self._draft_sidecar_dir is not None else None
+        if (
+            draft_store_candidates is not None
+            and self._allow_out_of_range_draft_stores()
+        ):
+            orig_finished = set(scheduler_output.finished_req_ids or ())
+            if orig_finished:
+                self._step_out_of_range_draft_reqs = orig_finished
+                self._step_draft_candidates = draft_store_candidates
         if self._write_back is not None and self._write_back.per_block:
             dedup_cached = (
                 isinstance(self._raiden_manager, RaidenOffloadingManager)
