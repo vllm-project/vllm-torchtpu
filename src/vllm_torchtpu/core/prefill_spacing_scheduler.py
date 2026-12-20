@@ -62,7 +62,10 @@ warmest-first admission, each step this scheduler:
   step time stays within every decoding request's slack (no chunk is cut).
   The bins are the powers of two from 512 to
   ``VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS``; a bin is used once a step of its
-  size has been timed, and only steps without a long prompt's chunk are.
+  size has been timed, and only steps without a long prompt's chunk are. A bin
+  fits when ``VLLM_TPU_PREFILL_TPOT_FIT_HORIZON`` times its extra time over a
+  decode step is within the slack, so above 1 one step spends only that
+  fraction of the smallest slack.
 * with ``VLLM_TPU_PREFILL_SRPT`` set, ranks the waiting window, the running
   prefill chunks and the reserve above by one aged shortest-remaining key:
   uncached prompt tokens left minus ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S``
@@ -338,6 +341,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
         self.fit_bins = fit_bins(envs.VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS)
+        self.fit_horizon = envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
@@ -940,7 +944,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         fit = 0
         for tokens in self.fit_bins:
             step_s = self._bin_s.get(tokens)
-            if step_s is not None and step_s - decode_s < self._slack_s:
+            if (
+                step_s is not None
+                and self.fit_horizon * (step_s - decode_s) < self._slack_s
+            ):
                 fit = tokens
         return min(fit, late_fit) if late else fit
 

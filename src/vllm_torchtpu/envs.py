@@ -431,6 +431,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
     VLLM_TPU_PREFILL_TPOT_PRICED: bool = False
     VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS: int = 4096
+    VLLM_TPU_PREFILL_TPOT_FIT_HORIZON: float = 1.0
     TPU_FP8_LM_HEAD: bool = False
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
@@ -3158,6 +3159,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # value is rounded down to a power of two; must be >= 512).
     "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS": env_nonnegative_int(
         "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS", 4096
+    ),
+    # PrefillSpacingScheduler with VLLM_TPU_PREFILL_TPOT_PRICED: a prefill bin
+    # fits a deferred step when this many times its extra step time (over a
+    # decode step) is within every decoding request's slack. 1: the extra
+    # time alone.
+    "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON", 1.0
     ),
     # MiniMax-M3's LM head (the target's, and the DSpark draft's that shares it)
     # runs on an e4m3 copy of its weight with one scale per vocabulary row
