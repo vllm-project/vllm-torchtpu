@@ -295,6 +295,9 @@ class InputConfigs:
     # dtype-keyed choice (work dtype, rhs feed, W8A8 buckets, default out
     # dtype) is the bf16 call's; only the lhs VMEM and DMA are 1 byte/elt.
     prequantized_fp8: bool = False
+    # rhs only: the block scales stay bf16 pairs (scale_pairs) and the fp8 x fp8
+    # body widens each tile's in VMEM (_packed_scale_ok).
+    scale_packed: bool = False
 
     @property
     def should_unpack(self) -> bool:
@@ -436,6 +439,31 @@ def quantize_rows_fp8(x: jax.Array) -> tuple[jax.Array, jax.Array]:
     return (x * inv).astype(fp8), row_scale
 
 
+def _packed_half_tiles(cfgs: "GmmConfigs") -> int:
+    """n tiles per half of a bf16-pair scale's columns (no fused activation)."""
+    return cfgs.dims.size_n // 2 // cfgs.tiles.tile_n
+
+
+def _w8a8_block_scale(tiled_rhs_ref: "RhsRef", cfgs: "GmmConfigs") -> jax.Array:
+    """The rhs tile's f32 block scales [num_blocks, 1, tile_n (x2 fused)]: read,
+    or widened from bf16 pairs (exact, so the same values either way). Fused
+    gate/up tiles share words (gate low, up high: w13's columns n and n + N/2)."""
+    if not cfgs.rhs_cfgs.scale_packed:
+        return tiled_rhs_ref.get_scale()
+    if isinstance(tiled_rhs_ref, FusedWeightsRef):
+        words = tiled_rhs_ref.gate.scale[...]
+        return interleave_lane(
+            scale_pairs.unpack_half(words, high=False),
+            scale_pairs.unpack_half(words, high=True),
+        )
+    words = tiled_rhs_ref.scale[...]
+    high = pl.program_id(0) >= _packed_half_tiles(cfgs)
+    bits = jnp.where(
+        high, words & jnp.int32(-65536), lax.shift_left(words, jnp.int32(16))
+    )
+    return lax.bitcast_convert_type(bits, jnp.float32)
+
+
 @dataclasses.dataclass(frozen=True)
 class GmmConfigs:
     tiles: TileSizes
@@ -520,6 +548,10 @@ class IndexMaps:
         k_row = k_id * self.cfgs.tiles.tile_k
         b_row = k_row // self.cfgs.rhs_cfgs.quant_block_size
         b_tile_id = b_row // self.cfgs.num_quant_blocks_per_tile_k
+        if self.cfgs.rhs_cfgs.scale_packed and self.cfgs.fuse_act is None:
+            # Columns n and n + N/2 share a word: tile n_id's words are those
+            # of tile n_id mod (N/2 / tile_n), in the half _w8a8_block_scale picks.
+            n_id = n_id % _packed_half_tiles(self.cfgs)
         return (group_id, b_tile_id, 0, n_id)
 
     def out_index_map(self, n_id: jax.Array, gm_id: jax.Array, _: jax.Array):
@@ -917,7 +949,8 @@ def inner_kernel(
         elif fp8_rhs is None and cfgs.uses_fp8_w8a8(bucket_m):
             # Prefill m: the MXU lhs stream binds; fp8 x fp8 halves it.
             tiled_rhs, col_scale = requantize_fp8_colscale(
-                tiled_rhs, tiled_rhs_ref.get_scale(), rhs_qbs, cfgs.lhs_cfgs.dtype
+                tiled_rhs, _w8a8_block_scale(tiled_rhs_ref, cfgs), rhs_qbs,
+                cfgs.lhs_cfgs.dtype,
             )
             if tiled_row_scale_ref is not None:
                 # e4m3 rows with their scales from upstream: no in-kernel quant.
@@ -1596,12 +1629,19 @@ def run_gmm_pipeline(
     (lhs_spec, rhs_spec), out_spec = generate_block_specs(metadata_ref, cfgs)
 
     if cfgs.fuse_act is not None:
-        rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_ref)
+        up_spec = rhs_spec
+        if cfgs.rhs_cfgs.scale_packed:
+            # Up's scales are the high halves of gate's words (_w8a8_block_scale).
+            rhs_up_ref = dataclasses.replace(rhs_ref, scale=None)
+            up_spec = dataclasses.replace(rhs_spec, scale=None)
+        else:
+            rhs_up_ref = rhs_ref
+        rhs_up_ref = jax.tree.map(lambda x: x.at[..., cfgs.out_size_n :], rhs_up_ref)
         rhs_ref = FusedWeightsRef(gate=rhs_ref, up=rhs_up_ref)
 
         rhs_spec = FusedWeightsRef(
             gate=rhs_spec,
-            up=rhs_spec,
+            up=up_spec,
         )
 
     # Bounded slice requires second last dim to be aligned to the sublane size.
@@ -2206,7 +2246,8 @@ def validate_inputs(
         assert rhs_bias.shape == (size_group, 1, size_n)
     if rhs_scale is not None:
         num_quant_blocks = rhs_scale.shape[1]
-        assert rhs_scale.shape == (size_group, num_quant_blocks, 1, size_n)
+        assert rhs_scale.shape[:3] == (size_group, num_quant_blocks, 1)
+        assert scale_pairs.columns(rhs_scale) == size_n, rhs_scale.shape
         assert size_k % num_quant_blocks == 0
 
     assert group_offset.shape == (1,)
@@ -2344,6 +2385,7 @@ def make_gmm_configs(
         dtype=rhs.dtype,
         has_bias=rhs_bias is not None,
         has_scale=has_scale,
+        scale_packed=has_scale and scale_pairs.is_packed(rhs_scale),
     )
 
     lhs_q_dtype = None
@@ -2409,9 +2451,9 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
     ret = {}
     for path, val in jax.tree_util.tree_leaves_with_path(cfgs_dict):
         key = jax.tree_util.keystr(path, simple=True, separator=".")
-        if key.endswith("prequantized_fp8"):
-            # Only a pre-quantized lhs adds a key: other calls' metadata
-            # (and so their custom call) is unchanged.
+        if key.endswith(("prequantized_fp8", "scale_packed")):
+            # Only a pre-quantized lhs / packed scale adds a key: other
+            # calls' metadata (and so their custom call) is unchanged.
             if val:
                 ret[key] = 1
             continue
@@ -2549,35 +2591,10 @@ def gmm_v2(
     if stacked:
         stacked_ops.check_scale_dtype(rhs_scale)
         _check_f32_scales(rhs_bias)
-    rhs_scale = _f32_scale_layer(rhs_scale, rhs, layer)
-    scale_stk = stacked and _scale_stacked(rhs_scale, rhs)
-    cfgs = make_gmm_configs(
-        lhs,
-        layer_view(rhs) if stacked else rhs,
-        layer_view(rhs_scale) if scale_stk else rhs_scale,
-        layer_view(rhs_bias) if stacked else rhs_bias,
-        group_sizes,
-        group_offset,
-        tile_info=tile_info,
-        vmem_limit_bytes=vmem_limit_bytes,
-        out_dtype=preferred_element_type,
-        acc_dtype=acc_dtype,
-        maybe_quantize_lhs=maybe_quantize_lhs,
-        zero_initialize=zero_initialize,
-        fuse_act=fuse_act,
-        rhs_quant_dtype=rhs_quant_dtype,
-        lhs_row_scale=lhs_row_scale,
-    )
-    if lhs_row_scale is not None and not _row_scaled_lhs_ok(cfgs):
-        _log_once(
-            ("lhs_e4m3_fallback", cfgs.dims.size_m, cfgs.dims.size_k),
-            "gmm_v2 e4m3 lhs (size_m=%d k=%d tiles %s): not every bucket runs "
-            "fp8 x fp8, so the lhs is dequantized to bf16",
-            cfgs.dims.size_m, cfgs.dims.size_k, cfgs.tiles,
-        )
-        lhs = dequantize_rows_fp8(lhs, lhs_row_scale)
-        lhs_row_scale = None
-        cfgs = make_gmm_configs(
+
+    def configs(lhs, rhs_scale, lhs_row_scale):
+        scale_stk = stacked and _scale_stacked(rhs_scale, rhs)
+        return make_gmm_configs(
             lhs,
             layer_view(rhs) if stacked else rhs,
             layer_view(rhs_scale) if scale_stk else rhs_scale,
@@ -2592,13 +2609,34 @@ def gmm_v2(
             zero_initialize=zero_initialize,
             fuse_act=fuse_act,
             rhs_quant_dtype=rhs_quant_dtype,
+            lhs_row_scale=lhs_row_scale,
         )
+
+    cfgs = configs(lhs, rhs_scale, lhs_row_scale)
+    if cfgs.rhs_cfgs.scale_packed and not _packed_scale_ok(cfgs):
+        rhs_scale = _f32_scale_layer(rhs_scale, rhs, layer)
+        cfgs = configs(lhs, rhs_scale, lhs_row_scale)
+    if lhs_row_scale is not None and not _row_scaled_lhs_ok(cfgs):
+        _log_once(
+            ("lhs_e4m3_fallback", cfgs.dims.size_m, cfgs.dims.size_k),
+            "gmm_v2 e4m3 lhs (size_m=%d k=%d tiles %s): not every bucket runs "
+            "fp8 x fp8, so the lhs is dequantized to bf16",
+            cfgs.dims.size_m, cfgs.dims.size_k, cfgs.tiles,
+        )
+        lhs = dequantize_rows_fp8(lhs, lhs_row_scale)
+        lhs_row_scale = None
+        cfgs = configs(lhs, rhs_scale, None)
+        if cfgs.rhs_cfgs.scale_packed and not _packed_scale_ok(cfgs):
+            rhs_scale = _f32_scale_layer(rhs_scale, rhs, layer)
+            cfgs = configs(lhs, rhs_scale, None)
+    scale_stk = stacked and _scale_stacked(rhs_scale, rhs)
     dims = cfgs.dims
 
     # Prepare block specs.
     rhs_scale_spec = rhs_bias_spec = None
     if rhs_scale is not None:
-        rhs_scale = rhs_scale.astype(jnp.float32)
+        if not cfgs.rhs_cfgs.scale_packed:
+            rhs_scale = rhs_scale.astype(jnp.float32)
         rhs_scale_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     if rhs_bias is not None:
         rhs_bias = rhs_bias.astype(jnp.float32)
@@ -2696,6 +2734,21 @@ def _row_scaled_lhs_ok(cfgs: GmmConfigs) -> bool:
             cfgs.fp8_rhs_dtype(b) is None and cfgs.uses_fp8_w8a8(b)
             for b in cfgs.tiles.bucket_sizes
         )
+    )
+
+
+def _packed_scale_ok(cfgs: GmmConfigs) -> bool:
+    """Whether bf16-pair block scales can stay packed: every bucket's body is
+    the fp8 x fp8 one (the only one that widens them, _w8a8_block_scale), and
+    each rhs tile's columns lie in one half of the scale words."""
+    tile_n = cfgs.tiles.tile_n
+    if cfgs.fuse_act is None:
+        halves_ok = cfgs.dims.size_n % 2 == 0 and (cfgs.dims.size_n // 2) % tile_n == 0
+    else:
+        halves_ok = cfgs.out_size_n % tile_n == 0
+    return halves_ok and all(
+        cfgs.fp8_rhs_dtype(b) is None and cfgs.uses_fp8_w8a8(b)
+        for b in cfgs.tiles.bucket_sizes
     )
 
 
@@ -2887,7 +2940,9 @@ def gmm_v2_mlp(
         stacked_ops.check_scale_dtype(rhs1_scale, rhs2_scale)
     view = layer_view if stacked else (lambda x: x)
 
-    def two_calls():
+    # Two calls take the scales as given: gmm_v2 keeps bf16 pairs packed on
+    # its fp8 x fp8 tiles (_packed_scale_ok) and widens them otherwise.
+    def two_calls(rhs1_scale=rhs1_scale, rhs2_scale=rhs2_scale):
         h = gmm_v2(
             lhs,
             rhs1,
