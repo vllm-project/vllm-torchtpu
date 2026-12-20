@@ -982,6 +982,13 @@ class Inkling2Attention(nn.Module):
         )
 
 
+def _valid_tokens(conv_metadata: tuple[torch.Tensor, ...]) -> torch.Tensor:
+    """The step's unpadded rows, int32 ``[1]``: the query start of its first
+    padding request (``request_distribution[2]`` counts the real ones)."""
+    _, query_start_loc, request_distribution, _ = conv_metadata
+    return query_start_loc[request_distribution[2:3]].to(torch.int32)
+
+
 class Inkling2MoE(nn.Module):
     """Routed experts, top-k by sigmoid score + bias (fp32 router), the
     renormalized weights scaled by ``route_scale``, and the softcapped SwiGLU
@@ -1062,10 +1069,36 @@ class Inkling2MoE(nn.Module):
         assert self.experts.routed_input_transform is None
         assert self.experts.routed_output_transform is None
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        """This rank's partial sum of the MoE output."""
-        # Given a gate, the runner computes the router logits from x itself.
-        return self.experts(hidden_states=x, router_logits=x)
+    def forward(
+        self, x: torch.Tensor, valid_tokens: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """This rank's partial sum of the MoE output. With ``valid_tokens``
+        (int32 ``[1]``: the rows from it on pad the bucket), ring-replicated
+        experts compute no padded row's routes."""
+        routed = self.experts.routed_experts
+        method = routed.quant_method
+        if valid_tokens is None or not (
+            self._takes_routes() and method.ring_replicas is not None
+        ):
+            # Given a gate, the runner computes the router logits from x itself.
+            return self.experts(hidden_states=x, router_logits=x)
+        logits, _ = self.gate(x)
+        topk_weights, topk_ids = method.route(routed, x, logits)
+        return method.apply_routed(
+            routed, x, topk_weights, topk_ids, row_info=valid_tokens
+        )
+
+    def _takes_routes(self) -> bool:
+        """Whether this layer's experts run on routes computed here, apart
+        from the runner, with the runner's result."""
+        routed = self.experts.routed_experts
+        method = routed.quant_method
+        return (
+            isinstance(method, VllmFp8MoEMethodTPU)
+            and method.takes_routes()
+            and routed.capture_fn is None
+            and not self.experts.do_naive_dispatch_combine
+        )
 
     def forward_token_shard(
         self, x: torch.Tensor, shard: TokenShard
@@ -1082,12 +1115,7 @@ class Inkling2MoE(nn.Module):
         gathered rows through the runner as before, in rank order."""
         routed = self.experts.routed_experts
         method = routed.quant_method
-        if (
-            not isinstance(method, VllmFp8MoEMethodTPU)
-            or not method.takes_routes()
-            or routed.capture_fn is not None
-            or self.experts.do_naive_dispatch_combine
-        ):
+        if not self._takes_routes():
             return self(shard.gather(x)), None
         logits, _ = self.gate(x)
         topk_weights, topk_ids = method.route(routed, x, logits)
@@ -1322,11 +1350,12 @@ class Inkling2DecoderLayer(nn.Module):
         if pieces is not None:
             # The MoE-output conv and the residual sum on this rank's piece.
             residual = last
+            metadata = caches.conv_state.metadata()
             out, mlp_rows = pieces.ops.mlp[len(residual)](
-                self.mlp(mlp_in),
+                self.mlp(mlp_in, _valid_tokens(metadata)),
                 self.mlp_taps,
                 rows.mlp,
-                *caches.conv_state.metadata(),
+                *metadata,
                 *residual,
             )
             rows = PieceRows(attention_rows, mlp_rows, rows.kv)

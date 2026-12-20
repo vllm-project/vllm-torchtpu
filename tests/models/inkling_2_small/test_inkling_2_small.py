@@ -423,7 +423,7 @@ def tiny_model(build_model, monkeypatch):
     monkeypatch.setattr(
         mini_model_mod.Inkling2MoE,
         "forward",
-        lambda self, x: mini._dense_moe(self, x, routes, picked),
+        lambda self, x, valid_tokens=None: mini._dense_moe(self, x, routes, picked),
     )
     num_layers = tiny.TINY_TEXT_CONFIG["num_hidden_layers"]
     layer_outputs: list[torch.Tensor] = []

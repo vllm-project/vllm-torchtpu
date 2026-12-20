@@ -728,6 +728,61 @@ def test_moe_gathers_bf16_rows_packed_as_halves(
     np.testing.assert_array_equal(words >> 16, rows[:, 4:])
 
 
+def test_moe_leaves_padded_rows_out_of_ring_replicated_experts():
+    """With the step's valid-row count, a ring-replicated layer routes its
+    rows here and hands the count to the GMMs as ``row_info``; a layer
+    without replicas keeps the runner path."""
+    calls = {}
+
+    class Method(model_mod.VllmFp8MoEMethodTPU):
+        def __init__(self):
+            self.ring_replicas = (8, 24)
+
+        def takes_routes(self):
+            return True
+
+        def route(self, layer, x, logits):
+            calls["route"] = (x, logits)
+            return logits[:, :2].float(), logits[:, 2:4].to(torch.int32)
+
+        def apply_routed(self, layer, x, topk_weights, topk_ids, row_info=None):
+            calls["apply"] = (x, topk_weights, topk_ids, row_info)
+            return x + 1
+
+    class Runner(SimpleNamespace):
+        def __call__(self, hidden_states, router_logits):
+            calls["runner"] = hidden_states
+            return hidden_states - 1
+
+    moe = model_mod.Inkling2MoE.__new__(model_mod.Inkling2MoE)
+    nn.Module.__init__(moe)
+    moe.gate = lambda x: (x[:, :4] * 2, None)
+    method = Method()
+    moe.experts = Runner(
+        routed_experts=SimpleNamespace(capture_fn=None, quant_method=method),
+        do_naive_dispatch_combine=False,
+    )
+    x = torch.arange(12, dtype=FP32).reshape(3, 4)
+    valid = torch.tensor([2], dtype=torch.int32)
+    assert torch.equal(moe(x, valid), x + 1)
+    rows, topk_weights, topk_ids, row_info = calls.pop("apply")
+    assert torch.equal(rows, x) and row_info is valid
+    assert torch.equal(topk_ids, (x[:, 2:4] * 2).to(torch.int32))
+    assert "runner" not in calls
+
+    assert torch.equal(moe(x), x - 1)  # no count: the runner
+    method.ring_replicas = None
+    assert torch.equal(moe(x, valid), x - 1)  # no replicas: the runner
+    assert "apply" not in calls
+
+
+def test_valid_tokens_is_the_query_start_of_the_first_padding_request():
+    qsl = torch.tensor([0, 1, 2, 3, 3, 3], dtype=torch.int32)
+    distribution = torch.tensor([3, 3, 3], dtype=torch.int32)
+    got = model_mod._valid_tokens((None, qsl, distribution, None))
+    assert got.dtype == torch.int32 and got.tolist() == [3]
+
+
 # --- Expert formats ------------------------------------------------------------
 
 
@@ -1181,7 +1236,7 @@ def _build_tiny(build_model, monkeypatch, text_config):
     monkeypatch.setattr(
         model_mod.Inkling2MoE,
         "forward",
-        lambda self, x: _dense_moe(self, x, routes, picked),
+        lambda self, x, valid_tokens=None: _dense_moe(self, x, routes, picked),
     )
     num_visits = len(model.config.visit_layer_ids)
     visit_outputs: list[torch.Tensor] = []

@@ -467,6 +467,17 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 ring_replicas=self.ring_replicas,
                 rows_packed=rows_packed,
             )
+        if self.ring_replicas is not None:
+            # The decode calls that leave padded rows out (``row_info``).
+            prebuild_fused_moe_kernel(
+                topk_weights_float32=self._tpu_topk_weights_float32,
+                topk=layer.moe_config.experts_per_token,
+                activation=activation_str,
+                use_ep=layer.moe_config.moe_parallel_config.use_ep,
+                skip_padded_tokens=True,
+                has_row_info=True,
+                ring_replicas=self.ring_replicas,
+            )
 
 
 def mxfp8_to_kernel_layout(
