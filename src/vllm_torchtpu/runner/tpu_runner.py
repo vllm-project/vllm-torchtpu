@@ -2302,6 +2302,7 @@ class TPUModelRunner(GPUModelRunner):
         indices = zeros_h2d_source(self, target_num_reqs)
         req_ids = self.input_batch.req_ids
         num_live = max(0, min(num_reqs, len(req_ids) - start_index))
+        slots = []
         for i in range(num_live):
             req_id = req_ids[start_index + i]
             assert req_id is not None
@@ -2311,7 +2312,10 @@ class TPUModelRunner(GPUModelRunner):
                 # preempted owners release their slots in _update_states.
                 slot = self._free_mamba_slots.pop()
                 self._mamba_slot_by_req_id[req_id] = slot
-            indices[i] = slot
+            slots.append(slot)
+        # One write through a NumPy view: a torch item assignment per row
+        # costs a dispatch each, on every decode step.
+        indices.numpy()[:num_live] = slots
         return stage_h2d_upload(self, indices)
 
     def _build_mamba_copy_plan(
