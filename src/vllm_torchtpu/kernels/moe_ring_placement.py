@@ -63,10 +63,8 @@ MAX_TOKENS = 8192
 # group. Smaller (decode) calls keep whole experts (their work is the
 # touched-expert count).
 SPLIT_MIN_TOKENS = 1024
-# The one-hot routing's counting sort splits bucket sizes into 5-bit halves.
+# The one-hot routing's matmuls take route counts in 5-bit halves (exact in bf16).
 ONEHOT_ROUTING_MAX_ROUTES = (1 << 10) - 1
-# Sorted rows per matmul and write-out of the one-hot routing.
-_SORTED_ROW_BLOCK = 32
 # Candidate levels of the search, on lanes: the mean plus k / _LEVELS of the
 # way to the busiest load (the last lane is the busiest: always feasible).
 _LEVELS = 128
@@ -77,6 +75,15 @@ _LEVEL_BITS = _LEVELS.bit_length() - 1
 # (per-device dispatch + GMM + combine time against GMM rows): ~3.2 us per
 # touched expert against ~0.05-0.07 us per routed row.
 PREFILL_ROWS_PER_EXPERT_LOAD = 64
+
+
+def _sorted_row_block(tokens: int) -> int:
+    """Sorted rows per matmul and write-out of the one-hot routing. Each
+    block's matmul takes in all the call's token rows and its copy out costs
+    a round trip, so a call of few tokens takes small blocks: on tpu7x a
+    16-token call ran 0.12 us faster on 16-row blocks than on 32, a 32-token
+    call 0.5 us slower."""
+    return 16 if tokens <= 16 else 32
 
 
 def _group_of(x: jax.Array, groups: int, per_group: int) -> jax.Array:
@@ -430,6 +437,33 @@ def ring_replica_local_ids(
     )(group, topk_ids.astype(jnp.int32))
 
 
+def _round_up(x: int, m: int) -> int:
+    return -(-x // m) * m
+
+
+def _rows_reduce(x: jax.Array, op) -> jax.Array:
+    """``op`` over the rows of ``x`` (a multiple of 8 of them), on every row:
+    across sublane tiles, then the 8 sublanes by rotation."""
+    tile = functools.reduce(op, [x[i : i + 8] for i in range(0, x.shape[0], 8)])
+    for shift in (4, 2, 1):
+        tile = op(tile, pltpu.roll(tile, shift, 0))
+    return jnp.tile(tile, (x.shape[0] // 8, 1))
+
+
+def _rows_exclusive_cumsum(x: jax.Array) -> jax.Array:
+    """The sum of the rows above each row of ``x`` (a multiple of 8 rows)."""
+    row = lax.broadcasted_iota(jnp.int32, (8, x.shape[1]), 0)
+    tiles, carry = [], jnp.zeros((8, x.shape[1]), x.dtype)
+    for i in range(0, x.shape[0], 8):
+        tile = x[i : i + 8]
+        inclusive = tile
+        for shift in (1, 2, 4):
+            inclusive += jnp.where(row >= shift, pltpu.roll(inclusive, shift, 0), 0)
+        tiles.append(carry + inclusive - tile)
+        carry += _rows_reduce(tile, jnp.add)
+    return jnp.concatenate(tiles, axis=0)
+
+
 def _onehot_routing_kernel(
     group_ref,
     ids_ref,
@@ -449,101 +483,182 @@ def _onehot_routing_kernel(
     replicas: int,
     rows_per_expert_load: int,
 ):
+    """``_whole_expert_placer``'s placement and the counting sort, laid out so
+    that the chain from the ids to the sorted rows crosses lanes as rarely as
+    possible (each cross-lane reduction, broadcast or matmul is a round trip
+    of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
+    slot on sublanes and the tokens on lanes, the experts as [group, offset],
+    and the sums over experts, levels and tokens on the MXU or on sublanes.
+    """
     rows, topk = ids_ref.shape
     routes = rows * topk
     local_experts = per_group + replicas
+    first_replica = per_group - replicas
     x_copy = pltpu.make_async_copy(x_ref, x_vmem, sems.at[1])
     x_copy.start()
-    lane = lax.broadcasted_iota(jnp.int32, (1, groups * per_group), 1)
-    place = _whole_expert_placer(
-        _count_routes(ids_ref, lane),
-        lane,
-        group_ref[0],
-        groups=groups,
-        per_group=per_group,
-        replicas=replicas,
-        rows_per_expert_load=rows_per_expert_load,
+    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
+
+    def iota(shape, dim):
+        return lax.broadcasted_iota(i32, shape, dim)
+
+    def dot(a, b):
+        return jnp.dot(a, b, preferred_element_type=f32)
+
+    def dot_nt(a, b):
+        return lax.dot_general(
+            a, b, (((1,), (1,)), ((), ())), preferred_element_type=f32
+        )
+
+    def row(x, g):
+        return jnp.broadcast_to(x[g : g + 1], x.shape)
+
+    # [top-k slot, token]
+    ids = ids_ref[...].T
+    weights = weights_ref[...].astype(f32).T
+    home = _group_of(ids, groups, per_group)
+    offset = ids - home * per_group
+
+    # Each expert's routes as [group, offset], one matmul per top-k slot of
+    # 0/1 group and offset indicators (exact).
+    gp, pp = _round_up(groups, 8), _round_up(per_group, 128)
+    counts = jnp.zeros((gp, _round_up(per_group, 16)), f32)
+    for k in range(topk):
+        counts += dot_nt(
+            (home[k : k + 1] == iota((gp, rows), 0)).astype(bf16),
+            (offset[k : k + 1] == iota((counts.shape[1], rows), 0)).astype(bf16),
+        )
+    counts = counts.astype(i32)
+    if pp > counts.shape[1]:
+        counts = jnp.concatenate(
+            [counts, jnp.zeros((gp, pp - counts.shape[1]), i32)], axis=1
+        )
+    lane = iota((gp, pp), 1)
+    replica_lane = (lane >= first_replica) & (lane < per_group)
+    touched = counts > 0
+    work = counts + jnp.where(touched, rows_per_expert_load, 0)
+    movable = jnp.where(replica_lane, work, 0)
+    # Each group's load and movable work on every lane, and each replicated
+    # expert's movable work before it, in one matmul of the work's exact bf16
+    # parts (routes below 1024 in 5-bit halves, and the touched flags).
+    parts = jnp.concatenate([counts & 31, counts >> 5, touched.astype(i32)], axis=0)
+    src, dst = iota((pp, pp), 0), iota((pp, pp), 1)
+    src_replica = (src >= first_replica) & (src < per_group)
+    dst_replica = (dst >= first_replica) & (dst < per_group)
+    sums = jnp.concatenate(
+        [src_replica & dst_replica & (src < dst), src < per_group, src_replica], axis=1
     )
-    local = place(ids_ref[...])
-    valid = local >= 0
-    # A stable counting sort of the routes, in flat (row, k) order, by local
-    # expert with the other groups' routes last: route (t, k) goes to its
-    # expert's base, plus that expert's routes of the rows before t, plus
-    # those of row t before k. Buckets on lanes, rows on sublanes.
-    key = jnp.where(valid, local, local_experts)
-    # Lanes for the local experts and the other groups' bucket.
-    bucket = lax.broadcasted_iota(
-        jnp.int32, (1, pl.cdiv(local_experts + 1, 128) * 128), 1
+    sums = dot(parts.astype(bf16), sums.astype(bf16))
+    sums = sums[:gp] + 32 * sums[gp : 2 * gp] + rows_per_expert_load * sums[2 * gp :]
+    sums = sums.astype(i32)
+    passed = sums[:, :pp]
+    load = sums[:, pp : pp + _LEVELS]
+    group_movable = sums[:, 2 * pp : 2 * pp + _LEVELS]
+
+    # `_level_flow` with the groups on sublanes and the levels on lanes. A
+    # group's flow only falls as the level rises, so the lowest feasible
+    # level's flow is the largest over the feasible levels.
+    mean = _rows_reduce(load, jnp.add)
+    load = load * groups
+    busiest = _rows_reduce(load, jnp.maximum)
+    level_lane = iota((gp, _LEVELS), 1)
+    step_up = lax.shift_right_logical((busiest - mean) * level_lane, _LEVEL_BITS)
+    levels = jnp.where(level_lane == _LEVELS - 1, busiest, mean + step_up)
+    flows = [jnp.zeros_like(levels)] * groups
+    for step in range(2 * groups):
+        g = step % groups
+        flows[g] = jnp.maximum(0, row(load, g) + flows[g - 1] - levels)
+    feasible = functools.reduce(
+        jnp.logical_and,
+        [f <= row(group_movable, g) * groups for g, f in enumerate(flows)],
     )
-    hits = [(key[:, k : k + 1] == bucket).astype(jnp.int32) for k in range(topk)]
-    per_row = functools.reduce(jnp.add, hits)
-    sizes = jnp.sum(per_row, axis=0, keepdims=True)
-    sizes_vmem[...] = sizes[:, :local_experts]
+    group_row = iota((gp, _LEVELS), 0)
+    flow = functools.reduce(
+        lambda acc, g: jnp.where(group_row == g, flows[g], acc),
+        range(groups),
+        jnp.zeros_like(levels),
+    )
+    # In f32 (exact below 2**24): one cross-lane pass, where int32 takes two.
+    flow = jnp.max(jnp.where(feasible, flow, 0).astype(f32), axis=1, keepdims=True)
+    moved = replica_lane & ((2 * passed + movable) * groups <= 2 * flow.astype(i32))
+    moves = jnp.sum(moved.astype(f32), axis=1, keepdims=True).astype(i32)
+
+    # `_whole_expert_placer`'s place().
+    replica = offset - first_replica
+    is_moved = (replica >= 0) & (
+        replica < _select(home, [moves[g : g + 1] for g in range(groups)])
+    )
+    placed = jnp.where(is_moved, jnp.where(home == groups - 1, 0, home + 1), home)
+    local = jnp.where(is_moved, per_group + replica, offset)
+    local = jnp.where(placed == group_ref[0], local, -1)
+
+    # A stable counting sort of the routes, in flat (token, k) order, by local
+    # expert: route (t, k) goes to its expert's base plus that expert's routes
+    # of the tokens before t (a token routes to a local expert at most once).
+    # Local experts on sublanes, tokens on lanes; the sums over tokens on the
+    # MXU (0/1 terms, exact).
+    lp = _round_up(local_experts, 8)
+    expert = iota((lp, rows), 0)
+    routed = functools.reduce(
+        jnp.add, [(local[k : k + 1] == expert).astype(i32) for k in range(topk)]
+    ).astype(bf16)
+    lanes = _round_up(rows, 128)
+    token, column = iota((rows, lanes), 0), iota((rows, lanes), 1)
+    prefix = dot(
+        routed, jnp.concatenate([token < column, token >= 0], axis=1).astype(bf16)
+    ).astype(i32)
+    sizes = prefix[:, lanes:]
+    start = _rows_exclusive_cumsum(sizes)[:, :rows] + prefix[:, :rows]
+    sizes_vmem[...] = dot_nt(jnp.ones((8, rows), bf16), routed)[
+        :1, :local_experts
+    ].astype(i32)
     sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
     sizes_copy.start()
-
-    def before(n: int, m: int, axis: int) -> jax.Array:
-        """0/1 bf16 [n, m]: index along ``axis`` below the other one."""
-        index = [lax.broadcasted_iota(jnp.int32, (n, m), d) for d in (0, 1)]
-        return (index[axis] < index[1 - axis]).astype(jnp.bfloat16)
-
-    def dot(a: jax.Array, b: jax.Array) -> jax.Array:
-        return jnp.dot(a, b, preferred_element_type=jnp.float32)
-
-    # Both prefix sums on the MXU (a chain of lane rolls takes longer), exact:
-    # 0/1 terms against integers bf16 holds (a row's routes per bucket, at
-    # most topk; a bucket's routes in 5-bit halves), summed below 2**24.
-    buckets = bucket.shape[1]
-    halves = lax.broadcasted_iota(jnp.int32, (8, buckets), 0)
-    halves = jnp.where(
-        halves == 0,
-        lax.shift_right_logical(sizes, 5),
-        jnp.where(halves == 1, sizes & 31, 0),
-    )
-    base = dot(halves.astype(jnp.bfloat16), before(buckets, buckets, 0))
-    start = dot(before(rows, rows, 1), per_row.astype(jnp.bfloat16))
-    start += 32 * base[0:1] + base[1:2]
-    start = start.astype(jnp.int32)
-    weights = jnp.where(valid, weights_ref[...].astype(jnp.float32), 0.0)
-    route = lax.broadcasted_iota(jnp.int32, (1, routes), 1)
-    dispatch = jnp.zeros((rows, routes), jnp.float32)
-    combine = jnp.zeros((rows, routes), jnp.float32)
+    slot = iota((topk, rows), 0)
+    position = jnp.full((topk, rows), routes, i32)
     for k in range(topk):
-        position = jnp.sum(hits[k] * start, axis=1, keepdims=True)
-        start += hits[k]
-        sorted_here = position == route
-        dispatch += sorted_here.astype(jnp.float32)
-        combine += jnp.where(sorted_here, weights[:, k : k + 1], 0.0)
-    combine_ref[...] = combine.astype(combine_ref.dtype)
-    valid_routes = routes - jnp.sum(jnp.where(bucket == local_experts, sizes, 0))
-    computed_ref[...] = (route < valid_routes).astype(jnp.int32)
+        here = jnp.sum(
+            jnp.where(local[k : k + 1] == expert, start, 0), axis=0, keepdims=True
+        )
+        position = jnp.where((slot == k) & (local >= 0), here, position)
+    valid_routes = _rows_reduce(sizes, jnp.add)[0, 0]
+    computed_ref[...] = (iota((1, routes), 1) < valid_routes).astype(i32)
+    combine_ref[...] = jnp.zeros_like(combine_ref)
+
     # The sorted rows this rank computes (the grouped matmuls read no other
     # row's values), a block of rows at a time through two VMEM slots, each
     # block written out while the next is computed. Exact: one 1 per row of
     # the one-hot dispatch.
-    dispatch = dispatch.T.astype(x_vmem.dtype)
     x_copy.wait()
-    firsts = list(range(0, routes, _SORTED_ROW_BLOCK))
+    block = sorted_vmem.shape[1]
+    firsts = list(range(0, routes, block))
     copies = []
     for i, first in enumerate(firsts):
-        size = min(_SORTED_ROW_BLOCK, routes - first)
-        slot = sorted_vmem.at[i % 2, pl.ds(0, size)]
+        size = min(block, routes - first)
+        out_slot = sorted_vmem.at[i % 2, pl.ds(0, size)]
         copies.append(
             pltpu.make_async_copy(
-                slot, sorted_ref.at[pl.ds(first, size)], sems.at[2 + i % 2]
+                out_slot, sorted_ref.at[pl.ds(first, size)], sems.at[2 + i % 2]
             )
         )
 
         @pl.when(first < valid_routes)
-        def _(i=i, first=first, size=size, slot=slot):
+        def _(i=i, first=first, size=size, out_slot=out_slot):
+            sorted_row = first + iota((size, rows), 0)
+            hits = [position[k : k + 1] == sorted_row for k in range(topk)]
+            dispatch = functools.reduce(jnp.add, [h.astype(f32) for h in hits])
+            combine = functools.reduce(
+                jnp.add,
+                [jnp.where(h, weights[k : k + 1], 0.0) for k, h in enumerate(hits)],
+            )
             if i >= 2:
                 copies[i - 2].wait()
-            slot[...] = jnp.dot(
-                dispatch[first : first + size],
+            out_slot[...] = jnp.dot(
+                dispatch.astype(x_vmem.dtype),
                 x_vmem[...],
                 preferred_element_type=jnp.float32,
             ).astype(sorted_vmem.dtype)
             copies[i].start()
+            combine_ref[:, first : first + size] = combine.T.astype(combine_ref.dtype)
 
     sizes_copy.wait()
     # The blocks whose slot no later block waited for.
@@ -639,7 +754,7 @@ def ring_replica_onehot_routing(
         scratch_shapes=[
             pltpu.VMEM((1, local_experts), jnp.int32),
             pltpu.VMEM((tokens, hidden), hidden_states.dtype),
-            pltpu.VMEM((2, _SORTED_ROW_BLOCK, hidden), hidden_states.dtype),
+            pltpu.VMEM((2, _sorted_row_block(tokens), hidden), hidden_states.dtype),
             pltpu.SemaphoreType.DMA((4,)),
         ],
         interpret=interpret,

@@ -370,6 +370,26 @@ def test_onehot_routing_matches_the_reference_exactly(tokens, alpha):
         _assert_onehot_matches(got, _onehot_reference(ids, weights, hidden, g))
 
 
+@pytest.mark.parametrize("tokens,topk", [(129, 4), (200, 4), (250, 4)])
+def test_onehot_routing_takes_more_than_a_lane_tile_of_tokens(tokens, topk):
+    """Fewer slots per token admit more tokens than one 128-lane tile."""
+    rng = np.random.default_rng(tokens)
+    probs = rng.dirichlet(np.full(GROUPS * PER_GROUP, 0.3))
+    ids = np.stack(
+        [
+            rng.choice(GROUPS * PER_GROUP, topk, replace=False, p=probs)
+            for _ in range(tokens)
+        ]
+    )
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    hidden = jnp.asarray(rng.normal(size=(tokens, HIDDEN)), jnp.bfloat16)
+    for g in (0, 5):
+        _assert_onehot_matches(
+            _onehot_routing(ids, weights, hidden, g),
+            _onehot_reference(ids, weights, hidden, g),
+        )
+
+
 def test_onehot_routing_writes_every_block_of_a_busy_rank():
     """Routes on two groups' experts only: a rank sorts most of the 504
     routes, so the row blocks cycle through both VMEM slots several times."""
