@@ -172,7 +172,7 @@ def _gather_reference(choice_np, scores_np, topk):
     return rw.numpy(), ri.numpy()
 
 
-@pytest.mark.parametrize("rows", [1, 16, 17, 32, 512, 1040, 8192])
+@pytest.mark.parametrize("rows", [1, 16, 17, 32, 128, 129, 512, 1040, 8192])
 @pytest.mark.parametrize("experts,topk", [(128, 8), (EXPERTS, TOPK)])
 def test_select_gather_is_select_then_gather(rows, experts, topk):
     """Bit-identical to ``select`` on ``choice`` followed by a gather of
@@ -218,3 +218,39 @@ def test_select_gather_edge_rows_match_the_reference():
     rw, ri = _gather_reference(choice, scores, 8)
     np.testing.assert_array_equal(np.asarray(ki), ri)
     np.testing.assert_array_equal(np.asarray(kw).view(np.int32), rw.view(np.int32))
+
+
+def _renormalized(weights, scale):
+    """The router's renormalize-and-scale as XLA computes it, with the sum
+    halves-folded."""
+    halves = [weights[:, j] for j in range(weights.shape[1])]
+    while len(halves) > 1:
+        half = len(halves) // 2
+        halves = [a + b for a, b in zip(halves[:half], halves[half:])]
+    total = jnp.asarray(halves[0][:, None])
+    clamped = jnp.where(total < 1e-20, jnp.float32(1e-20), total)
+    return np.asarray(jnp.asarray(weights) / clamped * jnp.float32(scale))
+
+
+@pytest.mark.parametrize("rows", [1, 16, 32, 129])
+def test_select_gather_renormalizes_and_scales(rows):
+    rng = np.random.default_rng(rows)
+    scores = rng.random((rows, EXPERTS), dtype=np.float32)
+    choice = scores + (rng.standard_normal(EXPERTS) * 0.1).astype(np.float32)
+    scores[0] = 0.0  # a zero sum takes the 1e-20 clamp
+    if rows > 1:
+        scores[1, :] = np.nan  # a NaN sum passes the clamp
+    plain_w, plain_i = select_gather(
+        jnp.asarray(choice), jnp.asarray(scores), 8, interpret=True
+    )
+    kw, ki = select_gather(
+        jnp.asarray(choice), jnp.asarray(scores), 8, True, 8.0, interpret=True
+    )
+    np.testing.assert_array_equal(np.asarray(ki), np.asarray(plain_i))
+    want = _renormalized(np.asarray(plain_w), 8.0)
+    if rows > 128:  # the blocked path renormalizes in XLA, in its own order
+        np.testing.assert_allclose(np.asarray(kw), want, rtol=1e-6)
+    else:
+        np.testing.assert_array_equal(
+            np.asarray(kw).view(np.int32), want.view(np.int32)
+        )

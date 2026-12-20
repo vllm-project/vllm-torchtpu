@@ -356,6 +356,9 @@ def select_experts(
         layer.e_score_correction_bias if layer is not None else None
     )
 
+    routed_scaling_factor = layer.routed_scaling_factor if layer is not None else 1.0
+    # Whether the selection already renormalized and scaled the weights.
+    weighted = False
     if e_score_correction_bias is not None:
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
@@ -367,20 +370,20 @@ def select_experts(
             and scores.shape[-1] % 128 == 0
         ):
             topk_weights, topk_ids = rowmax_select_gather(
-                scores_for_choice, scores, topk
+                scores_for_choice, scores, topk, renormalize, routed_scaling_factor
             )
+            weighted = True
         else:
             _, topk_ids = _topk(scores_for_choice, topk)
             topk_weights = scores.gather(-1, topk_ids.long())
     else:
         topk_weights, topk_ids = _topk(scores, topk)
 
-    if renormalize:
+    if renormalize and not weighted:
         topk_weights = topk_weights / torch.clamp(
             topk_weights.sum(dim=-1, keepdim=True), min=1e-20
         )
-    routed_scaling_factor = layer.routed_scaling_factor if layer is not None else 1.0
-    if routed_scaling_factor != 1.0:
+    if routed_scaling_factor != 1.0 and not weighted:
         topk_weights = topk_weights * routed_scaling_factor
 
     weights_dtype = _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)

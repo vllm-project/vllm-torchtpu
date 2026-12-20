@@ -39,7 +39,13 @@ _op = pallas.jax_op("pallas::moe_router_topk", router_topk)
 _op.register_fake(_fake_router_topk)
 
 
-def _fake_router_topk_gather(choice: torch.Tensor, scores: torch.Tensor, topk: int):
+def _fake_router_topk_gather(
+    choice: torch.Tensor,
+    scores: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    scale: float,
+):
     rows = choice.shape[0]
     return (
         torch.empty((rows, topk), dtype=scores.dtype, device=choice.device),
@@ -63,16 +69,28 @@ def rowmax_select(scores: torch.Tensor, topk: int) -> tuple[torch.Tensor, torch.
 
 
 def rowmax_select_gather(
-    choice: torch.Tensor, scores: torch.Tensor, topk: int
+    choice: torch.Tensor,
+    scores: torch.Tensor,
+    topk: int,
+    renormalize: bool = False,
+    scale: float = 1.0,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """``rowmax_select(choice, topk)``'s indices with ``scores`` gathered at
-    them, as ``(weights, indices)``."""
+    them, as ``(weights, indices)``; ``renormalize`` divides each row's
+    weights by their sum (clamped to 1e-20), and ``scale`` multiplies them."""
     if choice.device.type != "tpu":
         _, ids = rowmax_topk(choice, topk)
-        return scores.gather(-1, ids.long()), ids
+        weights = scores.gather(-1, ids.long())
+        if renormalize:
+            weights = weights / torch.clamp(
+                weights.sum(dim=-1, keepdim=True), min=1e-20
+            )
+        if scale != 1.0:
+            weights = weights * scale
+        return weights, ids
     if choice.dim() != 2 or scores.shape != choice.shape:
         raise ValueError(
             f"router top-k kernel expects matching [rows, experts] choice and "
             f"scores, got {choice.shape} and {scores.shape}"
         )
-    return _gather_op(choice.float(), scores.float(), topk)
+    return _gather_op(choice.float(), scores.float(), topk, renormalize, scale)
