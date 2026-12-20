@@ -157,6 +157,14 @@ RHS_BUFFER_COUNT = 3
 SPARSE_ROWS_PER_GROUP = 24
 
 
+# Bucket ladder of a dense grouped GMM of dequantized weights (calculate_tiling):
+# 32-row steps from 128 rows. Measured on tpu7x, where a 64-row step of such a
+# GMM runs slower than a 128-row one and 32-row steps above it pad less than
+# 64-row ones; other generations take the same ladder unmeasured.
+DEQUANT_BUCKET_ROWS = 32
+DEQUANT_MIN_BUCKET_ROWS = 128
+
+
 def align_to(x, a):
     return pl.cdiv(x, a) * a
 
@@ -294,6 +302,8 @@ class TileSizes:
     tile_k: int
     tile_n: int
     bucket_base: int
+    # Smallest bucket a step runs in, a multiple of bucket_base (0: bucket_base).
+    min_bucket_m: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -730,10 +740,15 @@ def inner_kernel(
             # one bucket when K is split, and gmm_v2 rejects such explicit tiles.
             matmul_first_last()
 
+    first_bucket_idx = max(cfgs.tiles.min_bucket_m // cfgs.tiles.bucket_base, 1) - 1
     branches = []
-    for bucket_idx in range(cfgs.tiles.tile_m // cfgs.tiles.bucket_base):
+    for bucket_idx in range(
+        first_bucket_idx, cfgs.tiles.tile_m // cfgs.tiles.bucket_base
+    ):
         branches.append(functools.partial(run_matmul_step, bucket_idx=bucket_idx))
     bucket_idx = m_end_local // cfgs.tiles.bucket_base
+    if first_bucket_idx:
+        bucket_idx = jnp.maximum(bucket_idx - first_bucket_idx, 0)
     lax.switch(bucket_idx, branches)
 
 
@@ -1158,7 +1173,8 @@ def calculate_tiling(
             f" {final_estimate=} (limit: {vmem_limit_bytes})."
         )
 
-    # TODO: max number of bucket was chosen empirically.
+    # TODO: max number of bucket was chosen empirically (the dequantizing
+    # ladder below compiles 5 buckets of 32 rows over the same tile_m).
     # Revisit the value to be based on number of instruction memory size.
     # Partial-M buckets are only correct with a single K step (see
     # run_matmul_step), so a split K keeps one bucket.
@@ -1172,8 +1188,22 @@ def calculate_tiling(
             break
         tile_m = new_tile_m
 
+    min_bucket_m = 0
+    if (
+        rhs_cfgs.should_dequantize_before_matmul
+        and dims.size_group > 1
+        and max_num_buckets > 1
+        and tile_m >= DEQUANT_MIN_BUCKET_ROWS
+    ):
+        bucket_base = DEQUANT_BUCKET_ROWS
+        min_bucket_m = DEQUANT_MIN_BUCKET_ROWS
+
     return TileSizes(
-        tile_m=tile_m, tile_k=tile_k, tile_n=tile_n, bucket_base=bucket_base
+        tile_m=tile_m,
+        tile_k=tile_k,
+        tile_n=tile_n,
+        bucket_base=bucket_base,
+        min_bucket_m=min_bucket_m,
     )
 
 
@@ -1513,6 +1543,11 @@ def gmm_v2(
             f"Partial-M buckets (tile_m={tiles.tile_m}, bucket_base="
             f"{tiles.bucket_base}) need a single K step, but tile_k={tiles.tile_k} "
             f"splits size_k={dims.size_k}"
+        )
+    if tiles.min_bucket_m % tiles.bucket_base or tiles.min_bucket_m > tiles.tile_m:
+        raise ValueError(
+            f"min_bucket_m={tiles.min_bucket_m} must be a multiple of bucket_base="
+            f"{tiles.bucket_base} and at most tile_m={tiles.tile_m}"
         )
     if cfgs.rhs_cfgs.has_compact_scale and not compact_scale_tile_fits(
         tiles.tile_k, cast(int, cfgs.rhs_cfgs.quant_block_size), dims.size_k

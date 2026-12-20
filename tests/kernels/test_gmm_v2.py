@@ -954,19 +954,43 @@ def _block_fp8_tiling(monkeypatch, size_m, size_lhs_group):
 
 
 @pytest.mark.parametrize(
-    ("size_m", "size_lhs_group", "bucket_base", "tile_m"),
+    ("size_m", "size_lhs_group", "bucket_base", "min_bucket_m", "tile_m"),
     [
-        (256, 72, 16, 64),
-        (72 * 24, 72, 64, 256),
-        (65536, 72, 64, 256),
-        (2048, 144, 16, 64),
+        (256, 72, 16, 0, 64),
+        (72 * 24, 72, 32, 128, 256),
+        (65536, 72, 32, 128, 256),
+        (2048, 144, 16, 0, 64),
     ],
     ids=["decode_sparse", "24_rows_per_group", "mixed", "ep_lhs_groups"],
 )
-def test_calculate_tiling_buckets_sparse_dequantized_groups_from_16_rows(
-    monkeypatch, size_m, size_lhs_group, bucket_base, tile_m
+def test_calculate_tiling_buckets_dequantized_groups(
+    monkeypatch, size_m, size_lhs_group, bucket_base, min_bucket_m, tile_m
 ):
     """Under 24 rows per lhs group, groups of dequantized weights run in
-    buckets of 16 rows (16..64); denser batches keep the 64-row ladder."""
+    buckets of 16 rows (16..64); denser batches run in 32-row buckets from
+    128 rows (128..256)."""
     tiles = _block_fp8_tiling(monkeypatch, size_m, size_lhs_group)
-    assert (tiles.bucket_base, tiles.tile_m) == (bucket_base, tile_m), tiles
+    assert (tiles.bucket_base, tiles.min_bucket_m, tiles.tile_m) == (
+        bucket_base,
+        min_bucket_m,
+        tile_m,
+    ), tiles
+
+
+@pytest.mark.parametrize("min_bucket_m", [48, 512])
+def test_gmm_v2_rejects_invalid_min_bucket(monkeypatch, min_bucket_m):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(ValueError, match="must be a multiple of bucket_base"):
+        gmm_v2(
+            jnp.zeros((512, 256), jnp.bfloat16),
+            jnp.zeros((2, 256, 256), jnp.bfloat16),
+            jnp.full((2,), 256, dtype=jnp.int32),
+            maybe_quantize_lhs=False,
+            tile_info=TileSizes(
+                tile_m=256,
+                tile_k=256,
+                tile_n=256,
+                bucket_base=64,
+                min_bucket_m=min_bucket_m,
+            ),
+        )
