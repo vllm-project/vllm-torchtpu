@@ -69,9 +69,7 @@ def _row_on(m: MoEEmit, b: Any) -> Any:
     return m.ctx.extra["moe_rows"][b] != 0
 
 
-def vec_list(
-    ids: Any, live: Any, me: Any, ER: int, TOPK: int
-) -> tuple[Any, Any]:
+def vec_list(ids: Any, live: Any, me: Any, ER: int, TOPK: int) -> tuple[Any, Any]:
     """Build `(elist [1, 128] int32, n_hit [1, 128] int32 broadcast)` on VPU.
 
     `ids` is `[MR, 128]` int32 (lanes `< TOPK` valid) and `live` is `[MR, 128]`
@@ -116,9 +114,7 @@ def kern_route_list(m: MoEEmit, row_on: Any = _row_on) -> Any:
     KERN_ROUTE_TRACES.append((B, MR, ER, TOPK))
     with sc("route_dedup", 3):
         r2 = lax.broadcasted_iota(I32, (MR, 128), 0)
-        n_rows = (
-            jnp.clip(m.ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
-        )
+        n_rows = jnp.clip(m.ctx.extra["moe_valid_rows"][0], 0, B) if mp.skip_pad else B
         live = jnp.where(r2 < n_rows, 1, 0).astype(I32)
         if live_on(m.ctx) or m.dbg.row_mask:
             for b in range(B):
