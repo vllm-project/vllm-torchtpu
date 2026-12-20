@@ -21,21 +21,25 @@ The payload is always unfolded (`[MR, h]`).
 
 from __future__ import annotations
 
+import logging
 from typing import Any
-
-from jax.experimental.pallas import tpu as pltpu
 
 from ...collectives import (
     HIER_AR2D,
     HIER_EXACT_WIDTH,
     AllReduceRing,
-    ar2d_row_dims,
     ar2d_rows_ok,
+    ring_scratch,
+    stage_scratch,
 )
 from ...dma.vmem import CommParams
+from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
-from ...ops import BF16
 from ...spec import ScratchReq
+
+logger = logging.getLogger(__name__)
+_WARNED_HIER_FALLBACKS: set[tuple[int, int, int, int, int]] = set()
+_SUPPORTED_HC_HIER = (0, 1, 2, 3, HIER_AR2D, HIER_EXACT_WIDTH)
 
 _RING_ATTR = "_hc_ring"
 _DRAINED_ATTR = "_hc_ring_drained"
@@ -69,6 +73,10 @@ def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
     fold = hc_fold(ex, h)
     pc = h // fold
     hier = tiles.hier if R > 1 else 0
+    if hier not in _SUPPORTED_HC_HIER:
+        raise MegakernelConfigError(
+            f"unsupported HC all-reduce mode: hier={hier}, R={R}"
+        )
     if hier == HIER_AR2D and not (
         R == 8 and pc % 512 == 0 and ar2d_rows_ok(ex.MR, bool(tiles.ar2d_any16))
     ):
@@ -83,6 +91,18 @@ def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
         hier = 0
     if hier == 2 and (pc // 2) % 128 != 0:
         hier = 1
+    if R > 1 and hier != tiles.hier:
+        key = (R, h, fold, tiles.hier, hier)
+        if key not in _WARNED_HIER_FALLBACKS:
+            _WARNED_HIER_FALLBACKS.add(key)
+            logger.warning(
+                "HC all-reduce downgrading hier=%d -> %d (R=%d, h=%d, fold=%d)",
+                tiles.hier,
+                hier,
+                R,
+                h,
+                fold,
+            )
     n_hier3 = max(1, R.bit_length() - 1)
     rounds = (
         tuple(range(10))
@@ -130,59 +150,8 @@ def hc_comm_params(ex: ExecSpec, h: int) -> CommParams:
 def hc_comm_scratch(ex: ExecSpec, h: int) -> list[ScratchReq]:
     """Persistent `hc_*` buffers of the shared sublayer all-reduce ring."""
     cp = hc_comm_params(ex, h)
-    R, AR_R, AR_C, HC2, CW = cp.R, cp.AR_R, cp.AR_C, cp.HC2, cp.CW
-    n_rounds, peers = len(cp.AR_ROUNDS), cp.AR_PEERS
-    if cp.HIER == 3:
-        send = (cp.N_HIER3, 2, AR_R, AR_C)
-        recv = (cp.N_HIER3, 2, 2, AR_R, AR_C)
-    elif cp.HIER == HIER_AR2D:
-        nslots = 1 if cp.AR2D_SINGLE_SLOT else 2
-        _, ar_r_p, _, _ = ar2d_row_dims(AR_R)
-        send, recv = (nslots, 2, ar_r_p, HC2), (nslots, AR_R, HC2)
-    elif cp.HIER == HIER_EXACT_WIDTH:
-        send, recv = (2, AR_R, AR_C), (2, R, AR_R, CW)
-    elif cp.HIER == 2:
-        send, recv = (2, 2, AR_R, HC2), (2, 2, AR_R, HC2)
-    elif cp.HIER == 1:
-        send, recv = (2, AR_R, AR_C), (2, 2, AR_R, AR_C)
-    else:
-        send, recv = (2, AR_R, AR_C), (2, R, AR_R, AR_C)
-    sem_slots = 1 if (cp.HIER == HIER_AR2D and cp.AR2D_SINGLE_SLOT) else 2
-    reqs = [
-        ScratchReq("hc_send", pltpu.VMEM(send, BF16)),
-        ScratchReq("hc_recv", pltpu.VMEM(recv, BF16)),
-        ScratchReq("hc_ar_ssem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))),
-        ScratchReq("hc_ar_rsem", pltpu.SemaphoreType.DMA((n_rounds, sem_slots, peers))),
-    ]
-    if cp.HIER == HIER_EXACT_WIDTH:
-        reqs += [
-            ScratchReq("hc_ag_send", pltpu.VMEM((2, AR_R, CW), BF16)),
-            ScratchReq("hc_ag_recv", pltpu.VMEM((2, AR_R, AR_C), BF16)),
-        ]
-    elif cp.HIER == HIER_AR2D:
-        nslots = 1 if cp.AR2D_SINGLE_SLOT else 2
-        part = AR_C // 4
-        _, ar_r_p, rq, rh_p = ar2d_row_dims(AR_R)
-        reqs += [
-            ScratchReq("hc_ag_send", pltpu.VMEM((nslots, ar_r_p, HC2), BF16)),
-            ScratchReq("hc_ag_recv", pltpu.VMEM((nslots, 2, AR_R, HC2), BF16)),
-            ScratchReq("hc_s2_send", pltpu.VMEM((nslots, 4, rh_p, part), BF16)),
-            ScratchReq("hc_s2_recv", pltpu.VMEM((nslots, 2, rq, part), BF16)),
-            ScratchReq("hc_ar2d_bf", pltpu.VMEM((nslots, 2, rh_p, part), BF16)),
-        ]
-    elif cp.HIER == 1:
-        reqs += [
-            ScratchReq("hc_ag_send", pltpu.VMEM((2, AR_R, AR_C), BF16)),
-            ScratchReq("hc_ag_recv", pltpu.VMEM((2, 4, AR_R, AR_C), BF16)),
-        ]
-    elif cp.HIER == 2:
-        reqs += [
-            ScratchReq("hc_ag_send", pltpu.VMEM((2, AR_R, HC2), BF16)),
-            ScratchReq("hc_ag_recv", pltpu.VMEM((2, 4, AR_R, HC2), BF16)),
-            ScratchReq("hc_s2_send", pltpu.VMEM((2, AR_R, HC2), BF16)),
-            ScratchReq("hc_s2_recv", pltpu.VMEM((2, 2, AR_R, HC2), BF16)),
-        ]
-    return reqs
+    specs = {**ring_scratch(cp), **stage_scratch(cp)}
+    return [ScratchReq(f"hc_{name}", spec) for name, spec in specs.items()]
 
 
 def hc_ring(ctx: Any, h: int) -> AllReduceRing:

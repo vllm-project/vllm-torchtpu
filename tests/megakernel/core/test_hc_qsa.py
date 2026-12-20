@@ -48,6 +48,7 @@ from vllm_torchtpu.megakernel.core.modules.hc.comm import (
     hc_comm_scratch,
     hc_fold,
 )
+from vllm_torchtpu.megakernel.core.modules.hc.reference import hc_normalize
 from vllm_torchtpu.megakernel.core.modules.qsa_attn.block import (
     MICRO,
     TILE,
@@ -61,7 +62,9 @@ from vllm_torchtpu.megakernel.core.spec import (
     Module,
     ScratchReq,
     SwitchSlot,
+    WeightDecl,
 )
+from vllm_torchtpu.megakernel.core.weights.spec_pack import pack_spec_logical_weights
 
 
 def test_hc_reference_math_identities_and_sublayer_composition():
@@ -95,18 +98,50 @@ def test_hc_reference_math_identities_and_sublayer_composition():
     )
     np.testing.assert_allclose(out_z, expected_out, rtol=0, atol=0)
 
-    # General random weights: `hc_sublayer_reference` equals `combine(fn(mix(x)), x)`.
+    # General random weights: compare against independent NumPy closed-form math.
     p_rand = {
         "norm": jax.random.normal(keys[1], (width,), dtype=F32) * 0.1,
         "down": jax.random.normal(keys[2], (width, lr), dtype=F32) * 0.2,
         "up": jax.random.normal(keys[3], (lr, width), dtype=F32) * 0.2,
         "inj": jax.random.normal(keys[4], (width, nhc), dtype=F32) * 0.2,
     }
-    mixed_r, xn_r = hc_mix(x, p_rand, nhc=nhc, eps=eps)
+    mixed_r, _ = hc_mix(x, p_rand, nhc=nhc, eps=eps)
     sub_fn = lambda m: m * 0.75 + 0.1  # noqa: E731
     y_ref = hc_sublayer_reference(x, p_rand, sub_fn, nhc=nhc, eps=eps)
-    y_manual = hc_combine(sub_fn(mixed_r), x, xn_r, p_rand, nhc=nhc)
-    np.testing.assert_allclose(y_ref, y_manual, rtol=0, atol=0)
+
+    x_np = np.asarray(x, dtype=np.float32)
+    norm_np = np.asarray(p_rand["norm"], dtype=np.float32)
+    down_np = np.asarray(p_rand["down"], dtype=np.float32)
+    up_np = np.asarray(p_rand["up"], dtype=np.float32)
+    inj_np = np.asarray(p_rand["inj"], dtype=np.float32)
+    xn_parts = []
+    for b in range(nhc):
+        xb = x_np[:, b * h : (b + 1) * h]
+        wb = norm_np[b * h : (b + 1) * h]
+        rms = np.sqrt(np.mean(xb * xb, axis=-1, keepdims=True) + eps)
+        xn_parts.append((xb / rms) * (1.0 + wb))
+    xn_np = np.concatenate(xn_parts, axis=-1)
+    dn_np = (xn_np @ down_np) / nhc
+    g_np = dn_np / (1.0 + np.exp(-dn_np))  # silu
+    up_sig = 1.0 / (1.0 + np.exp(-(g_np @ up_np)))
+    mixed_np = (
+        sum(
+            up_sig[:, b * h : (b + 1) * h] * xn_np[:, b * h : (b + 1) * h]
+            for b in range(nhc)
+        )
+        / nhc
+    )
+    delta_np = mixed_np * 0.75 + 0.1
+    inj_sig = 2.0 / (1.0 + np.exp(-(xn_np @ inj_np) / nhc))
+    y_np = np.concatenate(
+        [
+            x_np[:, b * h : (b + 1) * h] + delta_np * inj_sig[:, b : b + 1]
+            for b in range(nhc)
+        ],
+        axis=-1,
+    )
+    np.testing.assert_allclose(mixed_r, mixed_np, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(y_ref, y_np, rtol=2e-2, atol=2e-2)
     assert float(jnp.max(jnp.abs(y_ref - x))) > 0.05
 
 
@@ -131,6 +166,11 @@ def test_hc_fold_comm_params_and_vmem_skips_core_ring():
     ex_r4 = ExecSpec(B=8, T=1, R=4, tiles=dataclasses.replace(TINY_TILES, hier=2))
     cp_r4 = hc_comm_params(ex_r4, 512)
     assert cp_r4.HPC == 1 and cp_r4.WAR is True and cp_r4.HIER == 0
+
+    # Unsupported hier=6 raises MegakernelConfigError instead of silently failing.
+    ex_h6 = ExecSpec(B=8, T=1, R=8, tiles=dataclasses.replace(TINY_TILES, hier=6))
+    with pytest.raises(MegakernelConfigError, match="hier=6"):
+        hc_comm_params(ex_h6, 512)
 
     req_names = {r.name for r in hc_comm_scratch(ex_fold, 512)}
     assert {
@@ -258,6 +298,25 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
         tiles=dataclasses.replace(TINY_TILES, bank=2 << 20, nbd=3, vmem_mib=62),
     )
     assert hc_6.paired_fp8_up_for(ex_nbd3)
+    # Pairing must use tiled storage_size, not raw byte count: for h=672, lowrank=384,
+    # bank=512 KiB, raw bytes 384*1344=516096 <= 524288, but tiled storage is 540672.
+    gi_672 = FakeGeometry(L=2, att_every=1, H=672, NH=8, NKV=2, HD=128, I=1024, IS=1024)
+    hc_672 = HCSublayer(
+        FakeFFNModule(),
+        inner_geometry=gi_672,
+        nhc=2,
+        lowrank=384,
+        fp8_weights=True,
+        fused_up=True,
+        ar_slot=1,
+    )
+    ex_512k = ExecSpec(
+        B=8,
+        T=1,
+        R=1,
+        tiles=dataclasses.replace(TINY_TILES, bank=512 << 10, vmem_mib=62),
+    )
+    assert not hc_672.paired_fp8_up_for(ex_512k)
     w_names = [w.name for w in hc_fused.weights(g_outer, ex_big_bank)]
     assert "fake_moe_hup_p0" in w_names and "fake_moe_hup_p1" in w_names
     assert "fake_moe_hup0" not in w_names
@@ -295,8 +354,7 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
         name = "probe_s1"
         reduction = "custom"
         owns_part = True
-        ar_slot = 1
-        _emits_xlayer_prefetch = True
+        emits_xlayer_prefetch = True
 
         def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
             del slot
@@ -332,23 +390,25 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
 
 
 @pytest.mark.parametrize("fold", [False, True], ids=["unfolded", "folded"])
-def test_qsa_attend_row_matches_reference_rows_in_pallas(fold: bool):
-    """`attend_row` matches `reference_rows` on multi-tile, partial, and zero rows."""
-    n_rows, nh, dim, n_pages, slots = 3, 2, 256, 8, 2
+@pytest.mark.parametrize("off_val", [0, 1], ids=["off0", "off1"])
+def test_qsa_attend_row_matches_reference_rows_in_pallas(fold: bool, off_val: int):
+    """`attend_row` matches `reference_rows` across cross-row prefetch and zero rows."""
+    n_rows, nh, dim, n_pages, slots = 4, 2, 256, 8, 2
     per_page = 128 // MICRO  # 32 micro-pages per page
     n_micro = n_pages * per_page
     ncols = 96  # up to 384 tokens -> spans 2 tiles of 256
 
-    keys = jax.random.split(jax.random.PRNGKey(202 + int(fold)), 6)
+    keys = jax.random.split(jax.random.PRNGKey(202 + 2 * int(fold) + off_val), 6)
     pool = (
         jax.random.normal(keys[0], (n_pages, 128, 1, 4, dim), dtype=F32) * 1.5
     ).astype(FP8)
     q = (jax.random.normal(keys[1], (n_rows, nh, dim), dtype=F32) * 1.5).astype(BF16)
     gate = (jax.random.normal(keys[2], (n_rows, nh, dim), dtype=F32) * 0.5).astype(BF16)
     pages = jax.random.randint(keys[3], (n_rows, ncols), 0, n_micro, dtype=I32)
-    # Row 0: 300 tokens (> TILE=256, multi-tile); Row 1: 0 tokens; Row 2: 37 tokens
-    kv_len = jnp.array([300, 0, 37], dtype=I32)
-    off = jnp.array([1], dtype=I32)
+    # Row 0 (300 tokens, ntiles=2 >= slots-1) followed by non-empty Row 1 (270)
+    # exercises cross-row prefetch and pre > 0; Row 2 is empty; Row 3 is partial.
+    kv_len = jnp.array([300, 270, 0, 37], dtype=I32)
+    off = jnp.array([off_val], dtype=I32)
     scales = jnp.array([0.4, 0.6], dtype=F32)
     sm_scale = float(dim**-0.5)
 
@@ -420,8 +480,278 @@ def test_qsa_attend_row_matches_reference_rows_in_pallas(fold: bool):
         sm_scale=sm_scale,
     )
     assert float(jnp.max(jnp.abs(ref[0]))) > 0.05
-    np.testing.assert_array_equal(got[1], 0.0)
+    assert float(jnp.max(jnp.abs(ref[1]))) > 0.05
+    np.testing.assert_array_equal(got[2], 0.0)
     np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+
+
+def test_qsa_attend_row_table_and_recent_in_pallas():
+    """`attend_row` handles `table` indirection and `recent` tokens (incl. kv_len=0)."""
+    n_rows, nh, dim, n_pages, slots = 3, 2, 256, 6, 2
+    per_page = 128 // MICRO  # 32 micro-pages per page
+    pages_per_seq = 3
+    ncols = 64
+    n_recent = 4
+    rows_per_req = 2
+    table_row_base = 1
+
+    keys = jax.random.split(jax.random.PRNGKey(303), 8)
+    pool = (
+        jax.random.normal(keys[0], (n_pages, 128, 1, 4, dim), dtype=F32) * 1.2
+    ).astype(FP8)
+    q = (jax.random.normal(keys[1], (n_rows, nh, dim), dtype=F32) * 1.2).astype(BF16)
+    gate = (jax.random.normal(keys[2], (n_rows, nh, dim), dtype=F32) * 0.5).astype(BF16)
+    # Table has 3 request rows; table_row_base=1 selects rows 1 and 2.
+    table = jnp.array([[0, 1, 2], [2, 4, 1], [5, 3, 0]], dtype=I32)
+    pages = jax.random.randint(
+        keys[3], (n_rows, ncols), 0, pages_per_seq * per_page, dtype=I32
+    )
+    # Row 0: pool + recent; Row 1: recent-only (kv_len=0); Row 2: pool + empty recent
+    kv_len = jnp.array([35, 0, 20], dtype=I32)
+    rk = (
+        (jax.random.normal(keys[4], (n_recent, dim), dtype=F32) * 0.8)
+        .astype(FP8)
+        .astype(F32)
+    )
+    rv = (
+        (jax.random.normal(keys[5], (n_recent, dim), dtype=F32) * 0.8)
+        .astype(FP8)
+        .astype(F32)
+    )
+    recent_mask = jnp.array(
+        [
+            [True, True, False, False],
+            [True, False, True, False],
+            [False, False, False, False],
+        ]
+    )
+    scales = jnp.array([0.5, 0.7], dtype=F32)
+    sm_scale = float(dim**-0.5)
+
+    def body(
+        pool_ref,
+        q_ref,
+        gate_ref,
+        pages_ref,
+        kv_len_ref,
+        table_ref,
+        rk_ref,
+        rv_ref,
+        rmask_ref,
+        scales_ref,
+        out_ref,
+        ring_ref,
+        sems_ref,
+    ):
+        g0 = jnp.int32(0)
+        pre = jnp.int32(0)
+        for r in range(n_rows):
+            ok = rmask_ref[r]
+            out_r, g0, pre = attend_row(
+                jnp.int32(r),
+                g0,
+                pre,
+                nrows=n_rows,
+                pool=pool_ref,
+                ring=ring_ref,
+                sems=sems_ref,
+                pages=pages_ref,
+                kv_len=kv_len_ref,
+                q=q_ref[r],
+                gate=gate_ref[r],
+                off=jnp.int32(0),
+                scale_k=scales_ref[0],
+                scale_v=scales_ref[1],
+                sm_scale=sm_scale,
+                interpret=True,
+                fold=True,
+                table=table_ref,
+                rows_per_req=rows_per_req,
+                table_row_base=table_row_base,
+                recent=(rk_ref[...], rv_ref[...], ok[None, :], ok[:, None]),
+            )
+            out_ref[r] = out_r
+
+    call = pl.pallas_call(
+        body,
+        out_shape=jax.ShapeDtypeStruct((n_rows, nh, dim), F32),
+        in_specs=[
+            pl.BlockSpec(memory_space=pltpu.HBM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.VMEM),
+            pl.BlockSpec(memory_space=pltpu.SMEM),
+        ],
+        out_specs=pl.BlockSpec(memory_space=pltpu.VMEM),
+        scratch_shapes=[
+            pltpu.VMEM((slots, TILE, 1, 4, dim), FP8),
+            pltpu.SemaphoreType.DMA((slots,)),
+        ],
+        interpret=pltpu.InterpretParams(),
+    )
+    got = jax.jit(call)(
+        pool, q, gate, pages, kv_len, table, rk, rv, recent_mask, scales
+    )
+
+    # Pure-JAX reference resolving table indirection + merging recent tokens.
+    micro = pool.reshape(-1, MICRO, 4, dim)
+    refs = []
+    for r in range(n_rows):
+        phys = table[
+            table_row_base + r // rows_per_req, pages[r] // per_page
+        ] * per_page + (pages[r] % per_page)
+        rows = micro[phys].reshape(-1, 4, dim)
+        k_pool = rows[:, 0].astype(F32) * scales[0]
+        v_pool = rows[:, 1].astype(F32) * scales[1]
+        vis_pool = jnp.arange(len(rows)) < kv_len[r]
+        k_all = jnp.concatenate([k_pool, rk * scales[0]], axis=0)
+        v_all = jnp.concatenate([v_pool, rv * scales[1]], axis=0)
+        vis_all = jnp.concatenate([vis_pool, recent_mask[r]], axis=0)
+        score = jnp.einsum("hd,td->ht", q[r].astype(F32), k_all) * sm_scale
+        score = jnp.where(vis_all[None], score, -jnp.inf)
+        prob = jax.nn.softmax(score, axis=-1)
+        prob = jnp.where(jnp.isnan(prob), 0.0, prob)
+        attn = prob @ jnp.where(vis_all[:, None], v_all, 0.0)
+        g = jax.nn.sigmoid(gate[r].astype(F32)).astype(BF16).astype(F32)
+        refs.append((attn.astype(BF16).astype(F32) * g).astype(BF16).astype(F32))
+    ref = jnp.stack(refs)
+    assert float(jnp.max(jnp.abs(ref[1]))) > 0.05  # recent-only row is attended
+    np.testing.assert_allclose(got, ref, rtol=1e-2, atol=1e-2)
+
+
+@pytest.mark.parametrize(
+    ("mix", "fused_up"),
+    [(True, False), (True, True), (False, False)],
+    ids=["mix_per_stream", "mix_fused_paired_fp8", "no_mix"],
+)
+def test_hc_sublayer_emit_matches_reference_in_pallas(mix: bool, fused_up: bool):
+    """`HCSublayer.emit` + `emit_residual` match `hc_sublayer_reference`."""
+    nhc, h, lr, B = 2, 128, 64, 4
+    width = nhc * h
+    n_down = 128
+    k_up = 128
+
+    class _InnerLinear(Module):
+        name = "hc_lin"
+        reduction = "allreduce"
+        input_norm = None
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl("lin_w1", K=g.H, N=128, dtype=BF16, stream_ring="static"),
+                WeightDecl("lin_w2", K=128, N=g.H, dtype=BF16, stream_ring="static"),
+            ]
+
+        def shared_widths(self, g: Any, ex: ExecSpec) -> dict[str, int]:
+            del ex
+            return {"acc": g.H, "xb2": 128}
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del l, slot
+            if not mix:
+                ctx.scr["xb"][...] = ctx.scr["res"][:, : ctx.g.H].astype(BF16)
+            with ctx.stream.segment(lazy=True):
+                mid = ctx.stream.dmatmul("lin_w1", ctx.scr["xb"], 128)
+                ctx.scr["xb2"][:, :128] = mid.astype(BF16)
+                return ctx.stream.dmatmul("lin_w2", ctx.scr["xb2"], ctx.g.H)
+
+    g_inner = FakeGeometry(L=1, att_every=1, H=h, NH=2, NKV=1, HD=128, I=128, IS=128)
+    g_outer = dataclasses.replace(g_inner, H=width)
+    hc_blk = HCSublayer(
+        _InnerLinear(),
+        inner_geometry=g_inner,
+        nhc=nhc,
+        lowrank=lr,
+        mix=mix,
+        allreduce=True,
+        emit_residual=True,
+        ar_slot=0,
+        fp8_weights=True,
+        fused_up=fused_up,
+    )
+    ex = ExecSpec(
+        B=B,
+        T=1,
+        R=1,
+        tiles=dataclasses.replace(TINY_TILES, bank=256 << 10, vmem_mib=62),
+        interpret=True,
+    )
+    if mix and fused_up:
+        assert hc_blk.paired_fp8_up_for(ex)
+
+    ms = ModelSpec(
+        "hc_emit_test",
+        config=g_outer,
+        layer_type=LayerType("hc_lt", slots=(hc_blk,)),
+    )
+    mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("tp",))
+    step_fn, _ = kernel.make_step(mesh, ms, ex, donate_states=False)
+
+    keys = jax.random.split(jax.random.PRNGKey(404 + int(mix) * 2 + int(fused_up)), 10)
+    hid = (jax.random.normal(keys[0], (ex.M, width), dtype=F32) * 0.5).astype(BF16)
+    w1 = (jax.random.normal(keys[1], (1, h, 128), dtype=F32) * 0.2).astype(BF16)
+    w2 = (jax.random.normal(keys[2], (1, 128, h), dtype=F32) * 0.2).astype(BF16)
+    hcn = jax.random.normal(keys[3], (1, width), dtype=F32) * 0.1
+    inj = jax.random.normal(keys[4], (width, nhc), dtype=F32) * 0.2
+
+    logical: dict[str, Any] = {
+        "lin_w1": w1,
+        "lin_w2": w2,
+        "hc_lin_hcn": hcn,
+        "final_norm": jnp.zeros((width,), dtype=F32),
+    }
+    if mix:
+        down_q = (jax.random.normal(keys[5], (width, lr), dtype=F32) * 0.4).astype(FP8)
+        inj_q = inj.astype(FP8)
+        hdn_pad = jnp.zeros((width, n_down), dtype=FP8)
+        hdn_pad = hdn_pad.at[:, :lr].set(down_q).at[:, lr : lr + nhc].set(inj_q)
+        hdn_s = jnp.ones((1, n_down), dtype=F32) * 0.5
+        up_q = (jax.random.normal(keys[6], (lr, width), dtype=F32) * 0.4).astype(FP8)
+        up_pad = jnp.zeros((k_up, width), dtype=FP8).at[:lr, :].set(up_q)
+        hup_s = jnp.ones((1, width), dtype=F32) * 0.5
+        logical["hc_lin_hdn"] = hdn_pad[None]
+        logical["hc_lin_hdn_s"] = hdn_s
+        logical["hc_lin_hup_s"] = hup_s
+        if hc_blk.paired_fp8_up_for(ex):
+            logical["hc_lin_hup_p0"] = up_pad[None]
+        else:
+            for b in range(nhc):
+                logical[f"hc_lin_hup{b}"] = up_pad[None, :, b * h : (b + 1) * h]
+        p_ref = {
+            "norm": hcn[0],
+            "down": down_q.astype(F32) * hdn_s[0, :lr],
+            "up": up_q.astype(F32) * hup_s[0],
+            "inj": inj_q.astype(F32) * hdn_s[0, lr : lr + nhc],
+        }
+    else:
+        hinj_pad = jnp.zeros((width, 128), dtype=BF16).at[:, :nhc].set(inj.astype(BF16))
+        logical["hc_lin_hinj"] = hinj_pad[None]
+        p_ref = {"norm": hcn[0], "inj": inj.astype(BF16).astype(F32)}
+
+    packed = pack_spec_logical_weights(ms, ex, logical)
+    pos = jnp.zeros((B,), I32)
+    _, states_out = step_fn(pos, hid, packed, {})
+    got_res = states_out[RESIDUAL_OUT][:B].astype(F32)
+
+    def _sub_fn(m: jax.Array) -> jax.Array:
+        mid = (m.astype(BF16).astype(F32) @ w1[0].astype(F32)).astype(BF16).astype(F32)
+        return mid @ w2[0].astype(F32)
+
+    x_in = hid[:B].astype(F32)
+    if mix:
+        ref_res = hc_sublayer_reference(x_in, p_ref, _sub_fn, nhc=nhc, eps=g_outer.eps)
+    else:
+        xn = hc_normalize(x_in, p_ref["norm"], nhc=nhc, eps=g_outer.eps)
+        ref_res = hc_combine(_sub_fn(x_in[:, :h]), x_in, xn, p_ref, nhc=nhc)
+
+    assert float(jnp.max(jnp.abs(ref_res - x_in))) > 0.01
+    np.testing.assert_allclose(got_res, ref_res, rtol=2e-2, atol=2e-2)
 
 
 def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():

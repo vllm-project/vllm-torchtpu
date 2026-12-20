@@ -194,9 +194,9 @@ def build(
             and g.L > 1
             and not skip
             and any(
-                getattr(sl, "ar_slot", None) == 1
-                and getattr(getattr(sl, "inner", sl), "_emits_xlayer_prefetch", False)
+                m.emits_xlayer_prefetch
                 for sl in model_spec.layer_type.slots
+                for m in (sl.active_branches if isinstance(sl, SwitchSlot) else (sl,))
             )
         )
 
@@ -210,11 +210,7 @@ def build(
                     if isinstance(slot0, SwitchSlot):
                         active = slot0.active_branches
                         if len(active) == 1:
-                            b = active[0]
-                            b_ctx = (
-                                b._inner_ctx(ctx) if hasattr(b, "_inner_ctx") else ctx
-                            )
-                            getattr(b, "inner", b).prefetch_next(b_ctx, nl)
+                            active[0].prefetch_next_for(ctx, nl)
                         elif len(active) == 2:
                             c0 = slot0.active_counts[0]
                             is_b1 = (nl % slot0.period) >= c0
@@ -222,28 +218,13 @@ def build(
 
                             @pl.when(is_b1)
                             def _():
-                                b1_ctx = (
-                                    b1._inner_ctx(ctx)
-                                    if hasattr(b1, "_inner_ctx")
-                                    else ctx
-                                )
-                                getattr(b1, "inner", b1).prefetch_next(b1_ctx, nl)
+                                b1.prefetch_next_for(ctx, nl)
 
                             @pl.when(jnp.logical_not(is_b1))
                             def _():
-                                b0_ctx = (
-                                    b0._inner_ctx(ctx)
-                                    if hasattr(b0, "_inner_ctx")
-                                    else ctx
-                                )
-                                getattr(b0, "inner", b0).prefetch_next(b0_ctx, nl)
+                                b0.prefetch_next_for(ctx, nl)
                     else:
-                        b_ctx = (
-                            slot0._inner_ctx(ctx)
-                            if hasattr(slot0, "_inner_ctx")
-                            else ctx
-                        )
-                        getattr(slot0, "inner", slot0).prefetch_next(b_ctx, nl)
+                        slot0.prefetch_next_for(ctx, nl)
 
         ctx = KernelContext(
             g=g,

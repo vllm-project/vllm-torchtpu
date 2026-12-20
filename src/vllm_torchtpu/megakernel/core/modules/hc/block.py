@@ -45,6 +45,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ...dma import pool_alias
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
 from ...module import Module as Block
@@ -101,6 +102,11 @@ class HCSublayer(Block):
         self.fused_up = bool(fused_up)
         self.ar0st = bool(ar0st)
         self.prefix = getattr(inner, "prefix", "")
+        self.emits_xlayer_prefetch = inner.emits_xlayer_prefetch
+        self._single_comm_slot = False
+
+    def prefetch_next_for(self, ctx: Any, l: Any) -> None:  # noqa: E741
+        self.inner.prefetch_next_for(self._inner_ctx(ctx), l)
 
     def paired_fp8_up_for(self, ex: ExecSpec) -> bool:
         """True when FP8 up-projections pack into `nhc // 2` bank-filling pairs."""
@@ -109,7 +115,8 @@ class HCSublayer(Block):
             and self.fp8
             and self.nhc % 2 == 0
             and self.nhc // 2 <= ex.resolved_tiles.nbd
-            and self.k_up * (2 * self.h) <= ex.resolved_tiles.bank
+            and pool_alias.storage_size((self.k_up, 2 * self.h), FP8)
+            <= ex.resolved_tiles.bank
         )
 
     # ------------------------------------------------------------ geometry
@@ -219,6 +226,7 @@ class HCSublayer(Block):
                             f"share ar_slot={m.ar_slot}; assign distinct slots."
                         )
                     seen[m.ar_slot] = (slot_i, m.name)
+            self._single_comm_slot = len(seen) == 1
         return self.inner.plan_params(self.gi, ex, plan)
 
     def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
@@ -324,6 +332,12 @@ class HCSublayer(Block):
                     if self.inner.input_norm is not None
                     else None
                 )
+            if paired:
+                nts = {k: s.sp.nt[k] for k in up_kinds}
+                raise MegakernelConfigError(
+                    f"HCSublayer {n!r} paired FP8 up-projection requires fused "
+                    f"single-tile streaming (nbd={s.sp.NBD}, nt={nts})"
+                )
             mixed: Any = None
             for b in range(nhc):
                 u = s.dmatmul(f"{n}_hup{b}", scr["hc_g"], h)
@@ -357,7 +371,10 @@ class HCSublayer(Block):
                     y = s.dmatmul(f"{self.name}_hinj", ctx.scr["xb"], 128)
                     self._set_injection(ctx, y)
                 mixed = None
-        hook = _ar0s_hook(ctx, self, l) if self.allreduce else None
+        ar_parity = self._single_comm_slot and ctx.ex.R > 1 and ctx.g.L > 1
+        eff_ar = slot if ar_parity else self.ar_slot
+        ar_first = (l < 2) if ar_parity else (l == 0)
+        hook = _ar0s_hook(ctx, self, eff_ar, ar_first) if self.allreduce else None
         inner_ctx = self._inner_ctx(ctx, mixed)
         if hook is not None:
             inner_ctx = dataclasses.replace(
@@ -369,9 +386,9 @@ class HCSublayer(Block):
         if self.allreduce:
             ring = hc_ring(ctx, self.h)
             if hook is not None and hook.used:
-                block = ring.unfold(ring.ar0s_finish(self.ar_slot, part))
+                block = ring.unfold(ring.ar0s_finish(eff_ar, part))
             else:
-                block = ring.unfold(ring.allreduce(self.ar_slot, part, l == 0))
+                block = ring.unfold(ring.allreduce(eff_ar, part, ar_first))
         else:
             block = part
         self._combine(ctx, block)
@@ -432,7 +449,7 @@ def ar0s_ring_ok(comm: Any, cp: Any) -> tuple[bool, str]:
 class Ar0sHook:
     """Hook handed to an inner MoE module to launch HIER == 2 round 0 early."""
 
-    def __init__(self, ring: Any, slot: int, first: Any) -> None:
+    def __init__(self, ring: Any, slot: Any, first: Any) -> None:
         self.ring, self.slot, self.first = ring, slot, first
         self.used = False
 
@@ -442,7 +459,7 @@ class Ar0sHook:
         self.ring.ar0s_start(self.slot, part_ref, self.first, k)
 
 
-def _ar0s_hook(ctx: Any, blk: Any, l: Any) -> Ar0sHook | None:  # noqa: E741
+def _ar0s_hook(ctx: Any, blk: Any, ar_slot: Any, first: Any) -> Ar0sHook | None:
     if not blk.ar0st:
         return None
     from ..moe.module import MoEModule
@@ -452,4 +469,4 @@ def _ar0s_hook(ctx: Any, blk: Any, l: Any) -> Ar0sHook | None:  # noqa: E741
     ring = hc_ring(ctx, blk.h)
     if not ar0s_ring_ok(ring.comm, ring.cp)[0]:
         return None
-    return Ar0sHook(ring, blk.ar_slot, l == 0)
+    return Ar0sHook(ring, ar_slot, first)
