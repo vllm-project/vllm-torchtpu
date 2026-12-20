@@ -408,7 +408,7 @@ def _f32_scale(rhs_scale: jax.Array, rhs: jax.Array) -> jax.Array:
 
 def requantize_fp8_colscale(
     w: jax.Array,  # fp4 [tile_k, tile_n]
-    block_scale: jax.Array,  # f32 [tile_k // qbs, 1, tile_n]
+    block_scale: jax.Array,  # f32 [tile_k // qbs, tile_n] or [tile_k // qbs, 1, tile_n]
     qbs: int,
     work_dtype: jnp.dtype,
 ) -> tuple[jax.Array, jax.Array]:
@@ -416,15 +416,21 @@ def requantize_fp8_colscale(
 
     Returns (w8, col_scale [1, tile_n] f32) with w8 * col_scale ~= w * block_scale,
     so the tile is a single full-depth fp8 matmul scaled once at the end,
-    without the per-block f32 accumulate of the per-block fp8 feed.
+    without the per-block f32 accumulate of the per-block fp8 feed. A 2-D
+    block_scale (one row per block: the scale tiles of fp8-x-fp8-only calls,
+    generate_block_specs) gives the same values with the scale math on 1/8
+    of the vregs of the [blocks, 1, tile_n] layout.
     """
     fp8 = jnp.float8_e4m3fn
     w_max = float(jnp.finfo(w.dtype).max)
-    col_max = jnp.max(block_scale, axis=0)  # [1, tile_n]
+    dense = block_scale.ndim == 2
+    col_max = jnp.max(block_scale, axis=0, keepdims=dense)  # [1, tile_n]
     col_scale = col_max * (w_max / float(jnp.finfo(fp8).max))
     ratio = (block_scale / jnp.where(col_scale == 0, 1.0, col_scale)).astype(
         work_dtype
     )
+    if dense:
+        ratio = ratio[:, None, :]
     num_blocks, tile_n = block_scale.shape[0], w.shape[1]
     w_blocks = w.astype(work_dtype).reshape(num_blocks, qbs, tile_n) * ratio
     return w_blocks.reshape(-1, tile_n).astype(fp8), col_scale
@@ -444,8 +450,16 @@ def _packed_half_tiles(cfgs: "GmmConfigs") -> int:
     return cfgs.dims.size_n // 2 // cfgs.tiles.tile_n
 
 
+def _w8a8_only(cfgs: "GmmConfigs") -> bool:
+    """Whether every bucket of the call runs the fp8 x fp8 body."""
+    return all(
+        cfgs.fp8_rhs_dtype(b) is None and cfgs.uses_fp8_w8a8(b)
+        for b in cfgs.tiles.bucket_sizes
+    )
+
+
 def _w8a8_block_scale(tiled_rhs_ref: "RhsRef", cfgs: "GmmConfigs") -> jax.Array:
-    """The rhs tile's f32 block scales [num_blocks, 1, tile_n (x2 fused)]: read,
+    """The rhs tile's f32 block scales [num_blocks, tile_n (x2 fused)]: read,
     or widened from bf16 pairs (exact, so the same values either way). Fused
     gate/up tiles share words (gate low, up high: w13's columns n and n + N/2)."""
     if not cfgs.rhs_cfgs.scale_packed:
@@ -622,7 +636,16 @@ def generate_block_specs(
         )
     if cfgs.rhs_cfgs.has_scale:
         rhs_scale_block_spec = pl.BlockSpec(
-            (None, cfgs.num_quant_blocks_per_tile_k, 1, cfgs.tiles.tile_n),
+            (
+                None,
+                cfgs.num_quant_blocks_per_tile_k,
+                # fp8 x fp8 tiles read the scales as [blocks, tile_n] rows
+                # (_w8a8_block_scale), not one padded vreg row per block. Only
+                # that body runs on such calls (_k1_body_mode, fp8_rhs_dtype);
+                # every other scale reader assumes the 3-D block.
+                None if _w8a8_only(cfgs) else 1,
+                cfgs.tiles.tile_n,
+            ),
             index_map.rhs_scale_index_map,
             pipeline_mode=_scale_buffering(cfgs.tiles.tile_m),
         )
@@ -2746,10 +2769,7 @@ def _packed_scale_ok(cfgs: GmmConfigs) -> bool:
         halves_ok = cfgs.dims.size_n % 2 == 0 and (cfgs.dims.size_n // 2) % tile_n == 0
     else:
         halves_ok = cfgs.out_size_n % tile_n == 0
-    return halves_ok and all(
-        cfgs.fp8_rhs_dtype(b) is None and cfgs.uses_fp8_w8a8(b)
-        for b in cfgs.tiles.bucket_sizes
-    )
+    return halves_ok and _w8a8_only(cfgs)
 
 
 def _kernel_main_row_scaled(

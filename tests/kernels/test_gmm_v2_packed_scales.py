@@ -312,3 +312,17 @@ def test_lowering_tpu7x_packed_scale_stack(monkeypatch):
         assert all(nm.endswith("-lhs_e4m3") == prequant for nm in names)
     G._tile_env.cache_clear()
     G._e4m3_lhs_tile_env.cache_clear()
+
+
+def test_requantize_dense_scales_match_padded():
+    """The [blocks, tile_n] scale layout of fp8 x fp8 tiles requantizes to the
+    same e4m3 tile and column scales as [blocks, 1, tile_n]."""
+    w = jax.random.normal(jax.random.key(3), (512, 256), jnp.float32).astype(F4)
+    s = _bf16_scales(jax.random.key(4), 4, 256)[0]  # [4, 1, 256]
+    w8a, csa = G.requantize_fp8_colscale(w, s, 128, jnp.bfloat16)
+    w8b, csb = G.requantize_fp8_colscale(w, s[:, 0, :], 128, jnp.bfloat16)
+    assert csa.shape == csb.shape == (1, 256)
+    np.testing.assert_array_equal(
+        np.asarray(w8a, np.float32), np.asarray(w8b, np.float32)
+    )
+    np.testing.assert_array_equal(np.asarray(csa), np.asarray(csb))
