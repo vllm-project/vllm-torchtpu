@@ -279,6 +279,71 @@ def test_piece_reads_take_the_decode_path(channels, dyn_width) -> None:
     assert channels != 256 or 33 in offered
 
 
+@pytest.mark.parametrize("shared", [True, False], ids=["one_input", "two_inputs"])
+@pytest.mark.parametrize("case", ["decode16", "decode32", "mixed16"])
+def test_projecting_piece_read_matches_projected_x(case: str, shared: bool) -> None:
+    """A k|v call that makes x from the k and v projections' inputs (one
+    array for both, or one each) and weights gives the outputs, pool, piece
+    rows and new rows of the call given the projections, bit for bit (with a
+    flush, on decode steps and the general path); the comparison rejects the
+    weights swapped."""
+    import jax
+    import jax.numpy as jnp
+
+    from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
+
+    reqs, tokens = _CASES[case]
+    rng = np.random.default_rng(tokens + len(reqs))
+    metadata = tuple(map(jnp.asarray, _metadata(reqs, rng)))
+    hidden, width, k = 1024, 256, _KERNEL_SIZE
+
+    def bf16(shape, scale=1.0):
+        return jnp.asarray(rng.standard_normal(shape) * scale, jnp.bfloat16)
+
+    inputs = bf16((tokens, hidden))
+    inputs = (inputs, inputs if shared else bf16((tokens, hidden)))
+    weights = (bf16((hidden, _KV // 2), 0.03), bf16((hidden, _KV // 2), 0.03))
+    pool, other = (bf16((_SLOTS, k - 1, _KV + 2 * hidden)) for _ in range(2))
+    taps = jnp.asarray(rng.standard_normal((k, _KV)), jnp.float32)
+    pieces = tuple(bf16((k - 1, _SLOTS, width)) for _ in range(2))
+    rows = bf16((k - 1, _SLOTS, _KV))
+    column = jnp.array([512], jnp.int32)
+
+    def call(x, project):
+        return short_conv.short_conv_read_pieces(
+            x, pool, taps, None, *metadata, chan_offset=0, column=column,
+            piece_offsets=(_KV, _KV + hidden), piece_width=width,
+            flush=(other, pieces), flush_rows=rows, defer=True,
+            project=project, interpret=True,
+        )  # fmt: skip
+
+    def projected(ws):
+        return jnp.concatenate(
+            [
+                jnp.dot(a.astype(jnp.float32), w.astype(jnp.float32)).astype(
+                    jnp.bfloat16
+                )
+                for a, w in zip(inputs, ws, strict=True)
+            ],
+            axis=1,
+        )
+
+    def flat(out):
+        y, new_pool, piece_rows, new_other, new_rows = out
+        return [y, new_pool, *piece_rows, new_other, new_rows]
+
+    project = tuple(zip(inputs, weights, strict=True))
+    got = flat(jax.jit(lambda: call(None, project))())
+    want = flat(jax.jit(lambda: call(projected(weights), ()))())
+    swapped = flat(jax.jit(lambda: call(projected(weights[::-1]), ()))())
+    names = ["y", "pool", "attention rows", "mlp rows", "other pool", "new rows"]
+    for name, g, w in zip(names, got, want, strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(g).view(np.uint16), np.asarray(w).view(np.uint16), err_msg=name
+        )
+    assert not np.array_equal(np.asarray(swapped[0]), np.asarray(got[0]))
+
+
 if __name__ == "__main__":
     devices, hidden, case, boundary = sys.argv[1:]
     _check(int(devices), int(hidden), case, bool(int(boundary)))

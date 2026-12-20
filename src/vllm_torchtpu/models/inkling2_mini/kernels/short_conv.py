@@ -290,6 +290,7 @@ def _kernel(
     decode_path: bool,
     chain: _Chain,
     interpret: bool,
+    project: tuple[int, ...] = (),
 ):
     history = kernel_size - 1
     # The packed scalars arrive in VMEM and are copied to SMEM by hand, so
@@ -299,7 +300,13 @@ def _kernel(
         _Scalars(scalars_smem, offset) for offset in scalar_offsets
     )
     refs = list(refs)
-    x_ref = refs.pop(0)
+    # With ``project`` (each weight's inputs, as an index into the distinct
+    # inputs), x's projection inputs and weights (the call makes x in its
+    # prologue), else x.
+    if project:
+        inputs_refs = [refs.pop(0) for _ in range(max(project) + 1)]
+        weight_refs = [refs.pop(0) for _ in project]
+    x_ref = None if project else refs.pop(0)
     halo_ref = refs.pop(0) if has_halo else None
     taps_ref = refs.pop(0)
     dyn_ref = refs.pop(0) if num_heads else None
@@ -333,6 +340,8 @@ def _kernel(
         xs, ys = refs[8:10]
         dyn_s = refs[10] if dyn_ref is not None else None
         new_rows = refs[11 if dyn_ref is not None else 10] if not chain.defer else None
+        if project:
+            x_ref = refs[10 + (dyn_ref is not None) + (not chain.defer)]
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -412,6 +421,21 @@ def _kernel(
         # convolution, which does not depend on them.
         pl.semaphore_signal(fence, 1)
         pl.semaphore_wait(fence, 1)
+        if project:
+            # As in ``permute``: the CPU runtime has no bf16 dot to f32.
+            operand_dtype = jnp.float32 if interpret else x_ref.dtype
+            inputs = [ref[...].astype(operand_dtype) for ref in inputs_refs]
+            lo = 0
+            for i, weight_ref in zip(project, weight_refs, strict=True):
+                # One full-depth dot per weight, as each projection runs on
+                # its own: a dot of all the columns, or a split of the depth,
+                # accumulates in another order.
+                weight = weight_ref[...].astype(operand_dtype)
+                width = weight.shape[1]
+                x_ref[:, lo : lo + width] = jnp.dot(
+                    inputs[i], weight, preferred_element_type=jnp.float32
+                ).astype(x_ref.dtype)
+                lo += width
     else:
 
         @pl.when((pl.program_id(0) == 0) & (ti == 0))
@@ -903,14 +927,23 @@ def reads_pieces(
     num_slots: int,
     kernel_size: int,
     dyn_width: int = 0,
+    project_depth: int = 0,
+    first_width: int = 0,
 ) -> bool:
     """Whether ``short_conv_read_pieces`` serves a call of ``num_tokens``
-    tokens with up to ``dyn_width`` dynamic taps a token: one block over all
+    tokens with up to ``dyn_width`` dynamic taps a token (with
+    ``project_depth``, one making x from two bf16 projections of inputs that
+    wide, the first ``first_width`` columns wide): one block over all
     channels (the piece rows it moves stay out of VMEM) that takes the decode
     path, which a call deferring its own rows needs."""
     block_tokens, num_token_blocks, block_channels = _blocks(
         num_tokens, channels, num_slots, kernel_size
     )
+    project_bytes = 0
+    if project_depth:
+        if first_width <= 0 or first_width % _LANES:
+            return False
+        project_bytes = _project_bytes(num_tokens, project_depth, channels, 2, 2)
     return (
         num_token_blocks == 1
         and block_channels == channels
@@ -921,12 +954,22 @@ def reads_pieces(
             num_slots,
             kernel_size,
             dyn_width,
+            chain_bytes=project_bytes,
         )
     )
 
 
+def _project_bytes(
+    num_tokens: int, depth: int, channels: int, itemsize: int, num_inputs: int
+) -> int:
+    """VMEM of a projecting call's inputs and weights (``itemsize`` bytes) and
+    the x it makes (at most 4 bytes)."""
+    rows = pl.cdiv(num_tokens, _ROWS) * _ROWS
+    return (num_inputs * num_tokens + channels) * depth * itemsize + rows * channels * 4
+
+
 def short_conv_read_pieces(
-    x: jax.Array,
+    x: jax.Array | None,
     pool: jax.Array,
     taps: jax.Array,
     dyn_taps: jax.Array | None,
@@ -942,6 +985,7 @@ def short_conv_read_pieces(
     flush: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
     flush_rows: jax.Array | None = None,
     defer: bool = False,
+    project: tuple[tuple[jax.Array, jax.Array], ...] = (),
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, list[jax.Array], jax.Array | None, jax.Array | None]:
     """``short_conv`` (one block: a decode bucket) that also reads, for each
@@ -953,8 +997,11 @@ def short_conv_read_pieces(
     ``flush_rows`` ``[K - 1, num_slots, C]`` (a previous call's deferred rows
     of this stream) to the stream's channels there. With ``defer``, returns
     this stream's new rows for such a flush instead of writing them (a decode
-    bucket only). Returns ``(y, pool, piece rows, other pool or None, new rows
-    or None)``."""
+    bucket only). With ``project`` ``((inputs [T, H], weight [H, C_i]), ...)``
+    and ``x`` None, x is the concatenation of each ``inputs @ weight``, made in
+    the call (a decode bucket only) as a bf16 projection of its own rounds it;
+    inputs given as one array for several weights are read once.
+    Returns ``(y, pool, piece rows, other pool or None, new rows or None)``."""
     rows = flush_rows
     if rows is not None and flush is None:
         raise ValueError("flush_rows go to flush's other pool.")
@@ -978,6 +1025,7 @@ def short_conv_read_pieces(
         chain_operands=() if rows is None else (rows,),
         piece_column=column,
         flush_pieces=flush,
+        project=project,
         interpret=interpret,
     )
     other = None if flush is None else jnp.transpose(extra.pop(), (1, 0, 2))
@@ -1046,7 +1094,7 @@ def write_pieces(
 
 
 def _short_conv(
-    x: jax.Array,
+    x: jax.Array | None,
     pool: jax.Array,
     taps: jax.Array,
     dyn_taps: jax.Array | None,
@@ -1057,17 +1105,53 @@ def _short_conv(
     chain_operands: tuple[jax.Array, ...] = (),
     piece_column: jax.Array | None = None,
     flush_pieces: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
+    project: tuple[tuple[jax.Array, jax.Array], ...] = (),
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array, list[jax.Array]]:
     state_indices, query_start_loc, request_distribution, seq_lens = metadata
-    num_tokens, channels = x.shape
+    project_bytes = 0
+    # Each weight's inputs as an index into the distinct ones.
+    inputs: list[jax.Array] = []
+    input_of: list[int] = []
+    for a, _ in project:
+        if not any(a is b for b in inputs):
+            inputs.append(a)
+        input_of.append(next(i for i, b in enumerate(inputs) if b is a))
+    weights = [w for _, w in project]
+    if (x is None) == (not project):
+        raise ValueError("A call takes x or its projections, not both.")
+    if x is not None:
+        num_tokens, channels = x.shape
+        x_dtype = x.dtype
+    else:
+        num_tokens, depth = inputs[0].shape
+        x_dtype = inputs[0].dtype
+        channels = sum(w.shape[1] for w in weights)
+        if any(a.shape != (num_tokens, depth) for a in inputs) or any(
+            w.shape[0] != depth for w in weights
+        ):
+            raise ValueError(
+                f"Weights {[w.shape for w in weights]} do not fit inputs "
+                f"{[a.shape for a in inputs]}."
+            )
+        if len({a.dtype for a in (*inputs, *weights)}) > 1:
+            raise ValueError("Projection inputs and weights differ in dtype.")
+        if any(w.shape[1] % _LANES for w in weights[:-1]):
+            raise ValueError(
+                f"Projections {[w.shape for w in weights]} other than the last "
+                f"need whole {_LANES}-lane tiles: x is stored in their order."
+            )
+        project_bytes = _project_bytes(
+            num_tokens, depth, channels, x_dtype.itemsize, len(inputs)
+        )
+    x_shape = (num_tokens, channels)
     kernel_size = taps.shape[0]
     history = kernel_size - 1
     num_slots = pool.shape[0]
     max_num_seqs = state_indices.shape[0]
     if taps.shape != (kernel_size, channels) or pool.shape[1] != history:
         raise ValueError(
-            f"Taps {taps.shape} and pool {pool.shape} do not fit x {x.shape}."
+            f"Taps {taps.shape} and pool {pool.shape} do not fit x {x_shape}."
         )
     if chan_offset + channels > pool.shape[2]:
         raise ValueError(
@@ -1113,7 +1197,10 @@ def _short_conv(
         num_slots,
         kernel_size,
         dyn_width,
+        chain_bytes=project_bytes,
     )
+    if project and not decode_path:
+        raise ValueError(f"A call of {num_tokens} tokens cannot project its x.")
     decode_operands = ()
     if decode_path:
         fast, *decode_operands = _decode_tables(
@@ -1125,7 +1212,7 @@ def _short_conv(
             num_slots=num_slots,
             block_tokens=block_tokens,
             lanes=_table_lanes(block_channels),
-            dtype=x.dtype,
+            dtype=x_dtype,
         )
     else:
         fast = jnp.zeros((1,), jnp.int32)
@@ -1137,7 +1224,11 @@ def _short_conv(
         return jnp.pad(a, ((0, padded - num_tokens), (0, 0)))
 
     block = pl.BlockSpec((block_tokens, block_channels), lambda c, t, *_: (t, c))
-    in_specs, operands = [block], [pad_tokens(x)]
+    if project:
+        operands = [*map(pad_tokens, inputs), *weights]
+        in_specs = [block] * len(operands)
+    else:
+        in_specs, operands = [block], [pad_tokens(x)]
     if has_halo:
         halo_blocks = block_tokens // _ROWS
         in_specs.append(
@@ -1157,7 +1248,7 @@ def _short_conv(
         if dyn_taps.shape != (num_tokens, num_heads, kernel_size) or (
             channels % num_heads
         ):
-            raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x.shape}.")
+            raise ValueError(f"Bad dyn_taps {dyn_taps.shape} for x {x_shape}.")
         head_width = channels // num_heads
         if head_width % _lane_tile(block_channels) and block_channels != channels:
             raise ValueError(
@@ -1240,6 +1331,7 @@ def _short_conv(
         scalar_offsets=scalar_offsets,
         chain=chain,
         interpret=interpret,
+        project=tuple(input_of),
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -1247,7 +1339,7 @@ def _short_conv(
     if decode_path:
         decode_scratch = [
             pltpu.VMEM((num_slots, block_channels), jnp.float32),
-            pltpu.VMEM((num_slots, block_channels), x.dtype),
+            pltpu.VMEM((num_slots, block_channels), x_dtype),
         ]
         if dyn_width:
             decode_scratch.append(pltpu.VMEM((num_slots, dyn_width), jnp.float32))
@@ -1255,6 +1347,8 @@ def _short_conv(
             decode_scratch.append(
                 pltpu.VMEM((history, num_slots, block_channels), pool.dtype)
             )
+        if project:
+            decode_scratch.append(pltpu.VMEM((padded, channels), x_dtype))
     y, pool_t, *extra = pl.pallas_call(
         kernel,
         grid_spec=pl.GridSpec(
@@ -1295,7 +1389,7 @@ def _short_conv(
             ],
         ),
         out_shape=[
-            jax.ShapeDtypeStruct((padded, channels), x.dtype),
+            jax.ShapeDtypeStruct((padded, channels), x_dtype),
             jax.ShapeDtypeStruct(operands[-1].shape, pool.dtype),
             *(jax.ShapeDtypeStruct(shape, pool.dtype) for shape in chain_shapes),
         ],
