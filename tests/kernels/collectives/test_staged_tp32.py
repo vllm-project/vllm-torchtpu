@@ -135,7 +135,7 @@ def test_all_reduce_fits_bf16_decode_partials():
     assert not staged_tp32.all_reduce_fits((2048, 8192), bf16)
 
 
-def _gather(devices, stages, x, *, table=None):
+def _gather(devices, stages, x, *, table=None, lanes=1):
     import jax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -148,7 +148,7 @@ def _gather(devices, stages, x, *, table=None):
     rows = x.shape[0] // 32
 
     def local(t, idx, v):
-        out = staged_tp32.all_gather(v, t[idx[0]], qs, stages=stages)
+        out = staged_tp32.all_gather(v, t[idx[0]], qs, stages=stages, lanes=lanes)
         return out.reshape(32 * rows, -1)
 
     f = jax.jit(
@@ -173,11 +173,11 @@ def _check_all_gather_in_process() -> None:
     for order in _orders().values():
         devices = _slice_devices(order)
         for stages in _STAGES.values():
-            for rows in (1, 2):
+            for rows, lanes in ((1, 1), (2, 1), (2, 2), (1, 2)):
                 x = jnp.asarray(
                     rng.standard_normal((32 * rows, 256)), dtype=jnp.bfloat16
                 )
-                out = _gather(devices, stages, x)
+                out = _gather(devices, stages, x, lanes=lanes)
                 want = np.asarray(x)
                 for m in range(32):
                     np.testing.assert_array_equal(

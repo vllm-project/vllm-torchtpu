@@ -44,9 +44,9 @@ barrier is skipped for that reason. A stage's copies land in the sender's own
 block range, each peer on its own semaphore, and a stage starts only after
 the previous stage's receives. Every send is waited before exit.
 
-An all-reduce's rows are split into lanes that run the stages independently,
-round-robin: while one lane waits for a stage's receives and sums them, the
-others' copies are in flight.
+The data is split into lanes (row ranges of an all-reduce, column ranges of
+a gather) that run the stages independently, round-robin: while one lane
+waits for a stage's receives and sums them, the others' copies are in flight.
 """
 
 import functools
@@ -64,11 +64,15 @@ AXIS_SIZES = {"core": 2, "x": 2, "y": 2, "z": 4}
 # device, us per call: z | x,y | core 17.2-18.5, z | y | x | core 20.1-22.0,
 # z,x,y | core 20.4-22.6, core | x | y | z 36.5-37.1, XLA's ring 42.5.
 DEFAULT_STAGES = (("z",), ("x", "y"), ("core",))
-# Interleaved row lanes of an all-reduce. Per call in a Qwen3.8-2.4T decode
-# twin on 2x2x4 (microbenchmark j-a4f6d3dd), one lane vs lanes of 16 rows: AR
-# bf16[64,8192] 29.5 vs 25.6 us. Chained AR [128, 8192] (operand in HBM, probe
-# j-74c82b3d): lanes of 64 / 32 / 16 rows 43.1-43.5 / 40.3-41.8 / 39.8-40.0 us.
+# Interleaved pipelines: row lanes of an all-reduce, column lanes of a gather.
+# Per call in a Qwen3.8-2.4T decode twin on 2x2x4 (microbenchmark j-a4f6d3dd),
+# one lane vs these defaults: AR bf16[64,8192] 29.5 vs 25.6 us, AG of 2 rows
+# of 8192 per rank 16.3 vs 15.3 us, of 4 rows 25.0 vs 21.2 us. Chained AR
+# [128, 8192] (operand in HBM, probe j-74c82b3d): lanes of 64 / 32 / 16 rows
+# 43.1-43.5 / 40.3-41.8 / 39.8-40.0 us; AG of 4 rows, 4 / 8 / 16 lanes
+# 23.2-24.3 / 24.0-24.1 / 25.8-26.3 us.
 ALL_REDUCE_LANE_ROWS = 16
+ALL_GATHER_LANES = 4
 ALL_GATHER_COLLECTIVE_ID = 7
 ALL_REDUCE_COLLECTIVE_ID = 8
 _MESH = pl.DeviceIdType.MESH
@@ -218,23 +222,23 @@ def _gather_stages(row, blocks, stages, send_sems, recv_sems):
 
 
 def _all_gather_kernel(
-    row, x_ref, o_ref, send_sems, recv_sems, *maybe_stg, stages, perm
+    row, x_ref, o_ref, send_sems, recv_sems, *maybe_stg, stages, perm, lanes
 ):
     stg = maybe_stg[0] if maybe_stg else o_ref
     _, npeer = _stage_layout(stages)
     barrier = _signal_peers(row, npeer)
     stg[row[0]] = x_ref[...]
     pl.semaphore_wait(barrier, npeer)
+    w = x_ref.shape[1] // lanes
+
+    def lane_blocks(lane):
+        return lambda lo, n: stg.at[pl.ds(lo, n), :, pl.ds(lane * w, w)]
+
     sends = _interleave(
-        [
-            _gather_stages(
-                row,
-                lambda lo, n: stg.at[pl.ds(lo, n)],
-                stages,
-                send_sems.at[0],
-                recv_sems.at[0],
-            )
-        ]
+        _gather_stages(
+            row, lane_blocks(lane), stages, send_sems.at[lane], recv_sems.at[lane]
+        )
+        for lane in range(lanes)
     )
     if perm is not None:
         for m in range(NUM_DEVICES):
@@ -268,19 +272,26 @@ def all_gather(
     qs: Sequence[int],
     *,
     stages=DEFAULT_STAGES,
+    lanes: int = ALL_GATHER_LANES,
     collective_id: int = ALL_GATHER_COLLECTIVE_ID,
 ) -> jax.Array:
     """This rank's block x ([r, h]) gathered from the 32 ranks of the mesh
     axis -> [32, r, h] in mesh order. Call inside shard_map over that axis;
     row: this rank's int32 row of `layout(coords, stages)`, qs its q list.
-    The block must pass `all_gather_fits`."""
+    The block must pass `all_gather_fits`. Its columns run in `lanes`
+    interleaved pipelines (one when h does not split into lanes of whole
+    128-lane tiles)."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    scratch = [_semaphores(stages), _semaphores(stages)]
+    if x.shape[1] % (lanes * 128):
+        lanes = 1
+    scratch = [_semaphores(stages, lanes), _semaphores(stages, lanes)]
     if perm is not None:
         scratch.append(pltpu.VMEM((NUM_DEVICES, *x.shape), x.dtype))
     return pl.pallas_call(
-        functools.partial(_all_gather_kernel, stages=tuple(stages), perm=perm),
+        functools.partial(
+            _all_gather_kernel, stages=tuple(stages), perm=perm, lanes=lanes
+        ),
         out_shape=jax.ShapeDtypeStruct((NUM_DEVICES, *x.shape), x.dtype),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
