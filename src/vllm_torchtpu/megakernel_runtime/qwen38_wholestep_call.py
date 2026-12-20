@@ -121,7 +121,7 @@ def key_slots_for(B: int | None, mp: int = 0) -> int:
         return KEY_SLOTS
     if B is None:
         return 2
-    if mp >= 4 and KEY_LANES == 128 and B <= 64:
+    if mp >= 4 and KEY_LANES == 128 and 24 <= B <= 64:
         return 6
     return 4 if (B <= 48 or (mp >= 4 and KEY_LANES == 128)) else 3
 
@@ -340,15 +340,16 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
     return t
 
 
-DEFAULT_DCP_VMEM_CUTS = "acc,lean,vmem64,ring"
+DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
+DEFAULT_DCP_SMALL_VMEM_CUTS = "acc,lean,vmem64,ring"
 DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 4
 DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 64
 
 
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
     """Apply VMEM cuts when configured or by default on DCP-2 4..64-row buckets
-    (zero-overhead `acc,lean,vmem64` without `hbm_io`/`io_chunk`: restores
-    `pipe_ep=True` at b8/b16 `nbe=12`, b32 `nbe=9:8`, and upgrades b64 `nbe=9`)."""
+    (restores `pipe_ep=True` at b8/b16 `nbe=12` and b32 `nbe=9:8`, and upgrades
+    b64 `nbe=6 -> 9` with `io,chunk,acc,lean,vmem64` inside 63.94 MiB VMEM)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
     if raw_cuts.lower() in ("none", "0", "off"):
         return t
@@ -357,7 +358,8 @@ def _vmem_cuts(t: Tiles, B: int) -> Tiles:
             main_kv_dcp() > 1
             and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS
         ):
-            cuts = {x for x in DEFAULT_DCP_VMEM_CUTS.split(",") if x}
+            spec = DEFAULT_DCP_SMALL_VMEM_CUTS if B <= 8 else DEFAULT_DCP_VMEM_CUTS
+            cuts = {x for x in spec.split(",") if x}
             cut_rows = DEFAULT_DCP_VMEM_CUT_MIN_ROWS
         else:
             return t
