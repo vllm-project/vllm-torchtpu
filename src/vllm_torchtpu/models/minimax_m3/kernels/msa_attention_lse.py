@@ -2874,7 +2874,8 @@ def _work_list_kernel(
     """`_packed_work` of one call in VMEM: ``rows_ref [tiles, Bq * K]`` each
     tile's page keys (``-1`` none) -> ``o_ref [1, L]`` at `offsets`.
 
-    The unions are `msa_attention._sorted_unions` by `_sorted_unions_t`
+    The unions are `msa_attention._sorted_unions` by
+    `_sorted_unions_folded` (or `_sorted_unions_t` where `_folds` is 0)
     over every tile at once: the same ascending distinct pages. The group
     words follow `msa_attention._work_list` from the tiles' page counts by
     [tiles, groups] compares. One kernel replaces the work list's ~12 small

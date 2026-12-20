@@ -91,6 +91,27 @@ def test_oproj_ntile_bitwise(ntile):
     assert _ndiff(bad, ref) > 0
 
 
+@pytest.mark.parametrize("chunks", [1, 4])
+def test_oproj_split_cols_bitwise(chunks):
+    """oproj_split_cols: the dot over `chunks` looped column chunks of the VMEM weight == served."""
+    from jax.experimental import pallas as pl
+
+    t = 16
+    x, w, ws = _oproj_inputs(t, seed=7)
+    ref = oproj_stage.served_oproj(x, w, ws)
+    tbl = oproj_stage.scale_table()
+
+    def run(w_):
+        def kern(x_ref, w_ref, ws_ref, tbl_ref, o_ref):
+            oproj_stage.oproj_split_cols(x_ref[...], w_ref, ws_ref, tbl_ref[...], o_ref, chunks=chunks)
+
+        return pl.pallas_call(kern, out_shape=jax.ShapeDtypeStruct((t, N), BF16), interpret=True)(
+            x, w_, ws.reshape(1, N).astype(F32), tbl)
+
+    assert _ndiff(run(w), ref) == 0
+    assert _ndiff(run(w.at[5, N - 3].set(jnp.asarray(2.0, E4M3))), ref) > 0
+
+
 def test_row_scale_table_exhaustive():
     """row_scale_table(scale_table()) == fp8_split._row_scale for every bf16 abs-max >= 2^-100 and 0 (on this
     backend's XLA; the TPU job checks XLA:TPU)."""

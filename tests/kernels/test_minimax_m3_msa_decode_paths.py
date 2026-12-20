@@ -46,6 +46,37 @@ def _keys(rng, calls, tokens, block_q, keys_per_req, fill):
     return jnp.asarray(sel)
 
 
+@pytest.mark.parametrize("rows,n", [(16, 128), (8, 128), (12, 128), (32, 128), (16, 64), (24, 200)])
+@pytest.mark.parametrize("keys", [20, 5000])
+def test_sorted_unions_folded(rows, n, keys):
+    """The lane-folded union sort == `_sorted_unions_t` == NumPy unique per row (duplicates, missing keys, padding
+    rows)."""
+    from jax.experimental import pallas as pl
+
+    if not msa_attention_lse._folds(rows, n):
+        pytest.skip("not foldable")
+    no_page = msa_attention._NO_PAGE
+    rng = np.random.default_rng(rows * n + keys)
+    x = rng.integers(0, keys, (rows, n)).astype(np.int32)
+    x[rng.random((rows, n)) < 0.4] = no_page
+    x[-2:] = no_page
+    oracle = np.full_like(x, no_page)
+    for r in range(rows):
+        u = np.unique(x[r][x[r] != no_page])
+        oracle[r, : len(u)] = u
+
+    def run(fn):
+        def kern(x_ref, o_ref):
+            o_ref[...] = fn(x_ref[...])
+
+        return np.asarray(pl.pallas_call(kern, out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype), interpret=True)(
+            jnp.asarray(x)))
+
+    got = run(msa_attention_lse._sorted_unions_folded)
+    np.testing.assert_array_equal(got, oracle)
+    np.testing.assert_array_equal(got, run(msa_attention_lse._sorted_unions_t))
+
+
 @pytest.mark.parametrize(
     "calls,tokens,block_q,fill",
     [(1, 8, 8, 0.7), (1, 48, 8, 0.9), (2, 128, 8, 0.5), (1, 24, 8, 0.0), (1, 160, 16, 0.8), (1, 2048, 16, 0.3)],
