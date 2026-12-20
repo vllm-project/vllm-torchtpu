@@ -29,7 +29,6 @@ blocks load while a block computes.
 """
 
 import functools
-import math
 from collections.abc import Sequence
 
 import jax
@@ -44,7 +43,7 @@ FP8_MAX = 448.0
 BLOCK_ROWS = 128
 FP4_WORDS_BLOCK_ROWS = 2048
 # `_pipelined`: rows per block at most, input buffers in the ring, and the
-# row granule of blocks and copies (one e4m3 tile of rows).
+# row granule of a half block (one e4m3 tile of rows).
 PIPELINE_ROWS = 256
 PIPELINE_DEPTH = 3
 COPY_ROWS = 32
@@ -93,8 +92,9 @@ def _kernel(eps, res, rows, out, blocks, interpret, shard_ref, *refs):
 def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
     """``outs``: the HBM outputs written, of ("res", "rows", "words"); the
     scales go to a whole-shard VMEM output. Input blocks ride a ring of
-    PIPELINE_DEPTH buffers, output blocks a double buffer; a copy moves up to
-    4 x COPY_ROWS rows."""
+    PIPELINE_DEPTH buffers, output blocks a double buffer. A block moves and
+    computes as two halves: the first half computes while the second lands,
+    and its outputs leave while the second computes."""
     refs = list(refs)
     upd_hbm = [refs.pop(0) for _ in range(blocks)]
     w_ref = refs.pop(0)
@@ -104,84 +104,84 @@ def _pipelined_kernel(eps, n, tm, outs, blocks, interpret, shard_hbm, *refs):
     upd_bufs = [refs.pop(0) for _ in range(blocks)]
     out_bufs = {name: refs.pop(0) for name in outs}
     in_sem, out_sem = refs
-    nb, depth = n // tm, PIPELINE_DEPTH
-    step = math.gcd(tm, 4 * COPY_ROWS)
-    copies = [(k, step) for k in range(0, tm, step)]
+    nb, depth, half = n // tm, PIPELINE_DEPTH, tm // 2
 
-    def hbm_rows(b, k, size):
-        return pl.ds(pl.multiple_of(b * tm + k, step), size)
+    def shard_rows(b, h):
+        return pl.ds(pl.multiple_of(b * tm + h * half, half), half)
 
-    def loads(b, slot):
+    def loads(b, slot, h):
         return [
             pltpu.make_async_copy(
-                src.at[hbm_rows(b, k, size)],
-                buf.at[slot, pl.ds(k, size)],
-                in_sem.at[slot],
+                src.at[shard_rows(b, h)],
+                buf.at[slot, pl.ds(h * half, half)],
+                in_sem.at[slot, h],
             )
-            for k, size in copies
             for src, buf in ((shard_hbm, shard_buf), *zip(upd_hbm, upd_bufs))
         ]
 
-    def stores(b, slot):
+    def stores(b, slot, h):
         return [
             pltpu.make_async_copy(
-                out_bufs[name].at[slot, pl.ds(k, size)],
-                out_hbm[name].at[hbm_rows(b, k, size)],
+                out_bufs[name].at[slot, pl.ds(h * half, half)],
+                out_hbm[name].at[shard_rows(b, h)],
                 out_sem.at[slot],
             )
-            for k, size in copies
             for name in outs
         ]
 
     for b in range(min(depth - 1, nb)):
-        for c in loads(b, b):
-            c.start()
+        for h in range(2):
+            for c in loads(b, b, h):
+                c.start()
 
     def body(b, carry):
-        slot, ahead = b % depth, b + depth - 1
+        slot, ahead, oslot = b % depth, b + depth - 1, b % 2
 
         @pl.when(ahead < nb)
         def _():
-            for c in loads(ahead, ahead % depth):
-                c.start()
-
-        for c in loads(b, slot):
-            c.wait()
-        oslot = b % 2
+            for h in range(2):
+                for c in loads(ahead, ahead % depth, h):
+                    c.start()
 
         @pl.when(b >= 2)
         def _():
-            for c in stores(b - 2, oslot):
-                c.wait()
+            for h in range(2):
+                for c in stores(b - 2, oslot, h):
+                    c.wait()
 
-        parts = [buf[slot] for buf in upd_bufs]
-        r, _, _, q, scale = _sum_norm_quant(eps, shard_buf[slot], parts, w_ref[...])
-        values = {
-            "res": lambda: r,
-            "rows": lambda: q,
-            "words": lambda: col_words(q, interpret=interpret),
-        }
-        for name in outs:
-            out_bufs[name][oslot] = values[name]()
-        if scale_ref is not None:
-            scale_ref[pl.ds(pl.multiple_of(b * tm, tm), tm), :] = scale
-        for c in stores(b, oslot):
-            c.start()
+        for h in range(2):
+            for c in loads(b, slot, h):
+                c.wait()
+            rows = pl.ds(h * half, half)
+            parts = [buf[slot, rows] for buf in upd_bufs]
+            r, _, _, q, scale = _sum_norm_quant(
+                eps, shard_buf[slot, rows], parts, w_ref[...]
+            )
+            values = {"res": r, "rows": q}
+            if "words" in outs:
+                values["words"] = col_words(q, interpret=interpret)
+            for name in outs:
+                out_bufs[name][oslot, rows] = values[name]
+            if scale_ref is not None:
+                scale_ref[shard_rows(b, h), :] = scale
+            for c in stores(b, oslot, h):
+                c.start()
         return carry
 
     jax.lax.fori_loop(0, nb, body, 0)
     for b in range(max(nb - 2, 0), nb):
-        for c in stores(b, b % 2):
-            c.wait()
+        for h in range(2):
+            for c in stores(b, b % 2, h):
+                c.wait()
 
 
 def _pipeline_rows(rows: int) -> int | None:
     """Rows per block of `_pipelined` for a ``rows``-row shard: a quarter of
-    the shard, 128 to PIPELINE_ROWS rows, in COPY_ROWS multiples; None for a
-    shard of fewer than two such blocks (the grid call was as fast at 128
-    rows, tpu7x) or one they do not tile."""
+    the shard, 128 to PIPELINE_ROWS rows, halves of COPY_ROWS multiples; None
+    for a shard of fewer than two such blocks (the grid call was faster at
+    128 rows, tpu7x) or one they do not tile."""
     tm = min(PIPELINE_ROWS, max(rows // 4, 4 * COPY_ROWS))
-    tm -= tm % COPY_ROWS
+    tm -= tm % (2 * COPY_ROWS)
     return tm if rows >= 2 * tm and rows % tm == 0 else None
 
 
@@ -202,7 +202,8 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
     ]
     scratch += [pltpu.VMEM((2, tm, widths[o]), dtypes[o]) for o in outs]
     scratch += [
-        pltpu.SemaphoreType.DMA((PIPELINE_DEPTH,)),
+        # One per half: a half's wait must count only its own copies' bytes.
+        pltpu.SemaphoreType.DMA((PIPELINE_DEPTH, 2)),
         pltpu.SemaphoreType.DMA((2,)),
     ]
     result = pl.pallas_call(
@@ -274,7 +275,9 @@ def add_norm_quant(
     ``update`` may come as column blocks ``[S, h_i]`` (128-multiple widths
     in column order, summing to H), each read through its own block spec
     and joined in VMEM: an update reduce-scattered per column block is never
-    concatenated in HBM (same bits)."""
+    concatenated in HBM (same bits). ``shard`` and ``update`` are bf16.
+    ``block_rows`` sets the grid call's step; shards `_pipelined` takes use
+    `_pipeline_rows`' blocks."""
     blocks = (update,) if isinstance(update, jax.Array) else tuple(update)
     n, hidden = shard.shape
     tm = _block_rows(n, block_rows)
@@ -285,6 +288,7 @@ def add_norm_quant(
     assert res or rows or words or fp4
     widths = [b.shape[1] for b in blocks]
     assert sum(widths) == hidden and all(b.shape[0] == n for b in blocks), widths
+    assert all(x.dtype == jnp.bfloat16 for x in (shard, *blocks))
     assert len(blocks) == 1 or all(w % 128 == 0 for w in widths), widths
     row = pl.BlockSpec((tm, hidden), lambda i: (i, 0))
     col = pl.BlockSpec((tm, 1), lambda i: (i, 0))

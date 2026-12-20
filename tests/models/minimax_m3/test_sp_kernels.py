@@ -121,7 +121,8 @@ def test_add_norm_quant_col_blocks_match_joined(words, widths):
 @pytest.mark.parametrize("call", ["words", "rows_blocks", "res"])
 def test_add_norm_quant_pipelined_matches_grid(monkeypatch, rows, call):
     """The copy-ring call (`_pipelined`, 2-4 row blocks here) writes the
-    one-block-per-step grid call's bits."""
+    one-block-per-step grid call's bits. Interpret mode builds the words by
+    shifts; the device's pack_elementwise form is checked on a TPU only."""
     rng = np.random.default_rng(rows)
     hidden = 512
     shard = jnp.asarray(rng.standard_normal((rows, hidden)) * 3, jnp.bfloat16)
