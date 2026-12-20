@@ -1285,6 +1285,7 @@ class Engram(upstream.Engram):
         # The lookup op, built with the table (it builds the EP mesh, a
         # collective that must not run first inside a trace).
         self._hbm_op = None
+        self._hbm_after_op = None
         # TPU_DEEPSEEK_V41_ENGRAM_COLUMN_PARALLEL (``engram_columns``), built
         # after the weights are processed (``shard_wkv_columns``).
         self._wkv_columns_op = None
@@ -1540,15 +1541,19 @@ class Engram(upstream.Engram):
             ),
             persistent=False,
         )
-        self._hbm_op = build_lookup_op(
-            int(self.layer_hash_index),
-            int(emb.n_hash_cols),
-            shard.part_cols,
-            rows,
-            int(self._host_raw.shape[-1]),
-            int(emb.block_size),
-            shard.node_size,
-            meta,
+        self._hbm_op, self._hbm_after_op = (
+            build_lookup_op(
+                int(self.layer_hash_index),
+                int(emb.n_hash_cols),
+                shard.part_cols,
+                rows,
+                int(self._host_raw.shape[-1]),
+                int(emb.block_size),
+                shard.node_size,
+                meta,
+                after,
+            )
+            for after in (False, True)
         )
         logger.info(
             "[DSV41] Engram HBM table: layer=%d rows/rank=%d bytes=%d",
@@ -1558,14 +1563,17 @@ class Engram(upstream.Engram):
         )
         return self._hbm_table
 
-    def _hbm_lookup(self, hash_ids: torch.Tensor) -> torch.Tensor:
+    def _hbm_lookup(self, hash_ids: torch.Tensor, after: torch.Tensor | None = None):
         """This step's rows, looked up from HBM inside the compiled stage.
 
         ``hash_ids`` [T, C] are the real device hashes the model passes into
         the stage. Under DP+EP lockstep every rank runs the same token bucket,
         so ``T`` is already the DP-wide size the lookup's collectives need.
         Padding rows (``token_padding``) are marked, so the lookup spreads their
-        gather over distinct table rows and returns zeros for them.
+        gather over distinct table rows and returns zeros for them. With
+        ``after`` [T, ...], returns ``(rows, after)``, the rows dequantized
+        only once ``after`` exists (``engram_hbm.make_lookup``) and left flat,
+        [T, cols * dim].
         """
         from .engram_hbm import PADDING_HASH
 
@@ -1574,13 +1582,12 @@ class Engram(upstream.Engram):
         padded = token_padding.local_padding_rows(hash_ids.shape[0])
         if padded is not None:
             hash_ids = hash_ids.masked_fill(padded[:, None], PADDING_HASH)
-        rows = self._hbm_op(
-            hash_ids,
-            self._hbm_raw_table,
-            self._hbm_scale_table,
-            self._hbm_rank_index,
-        )
-        return rows.unflatten(-1, (-1, self._hbm_raw_table.shape[-1]))
+        tables = (self._hbm_raw_table, self._hbm_scale_table, self._hbm_rank_index)
+        dim = self._hbm_raw_table.shape[-1]
+        if after is None:
+            return self._hbm_op(hash_ids, *tables).unflatten(-1, (-1, dim))
+        assert self._hbm_after_op is not None
+        return self._hbm_after_op(hash_ids, *tables, after)
 
     def shard_wkv_columns(self) -> None:
         """Keep this rank's column slice of the processed ``wkv`` weight, split
@@ -1643,6 +1650,21 @@ class Engram(upstream.Engram):
             self.wkv.weight_scale.reshape(1, -1),
             self._wkv_cols,
             self._wkv_col_scale,
+        )
+
+    def _defers_hbm_projection(self, hidden_states: torch.Tensor) -> bool:
+        """Whether the K/V projection of this step's HBM rows waits for the
+        layer's input streams: on HBM lookups that exchange rows apart from
+        their scales (``engram_hbm.MERGED_EXCHANGE_MAX_TOKENS``)."""
+        from .engram_hbm import MERGED_EXCHANGE_MAX_TOKENS
+
+        return (
+            self._staged_raw is not None
+            and self.uses_hbm_lookup
+            and self._hbm_after_op is not None
+            and not self.use_sequence_parallel
+            and hidden_states.device.type == "tpu"
+            and hidden_states.shape[0] > MERGED_EXCHANGE_MAX_TOKENS
         )
 
     def _rows_for(self, hash_ids: torch.Tensor) -> torch.Tensor:
@@ -1708,6 +1730,7 @@ class Engram(upstream.Engram):
         return local.transpose(0, 1).flatten(1, 2)[:, :cols]
 
     def forward(self, hidden_states, hash_ids, token_mask=None):
+        flat_streams = None
         if self.use_sequence_parallel:
             tp = self.embed_tokens.tp_size
             chunk = -(-hash_ids.shape[0] // tp)
@@ -1719,9 +1742,23 @@ class Engram(upstream.Engram):
                 rank = upstream.get_tensor_model_parallel_rank()
                 token_mask = token_mask[rank * chunk : (rank + 1) * chunk]
             embedded = self._sp_embed(hash_ids)
+        elif self._defers_hbm_projection(hidden_states):
+            # The rows' exchange is bandwidth-bound at prefill buckets; its
+            # rows dequantized and projected only once this layer's input
+            # streams exist, it lands behind the previous layer's work instead
+            # of being waited for ahead of it. Rows and streams stay flat from
+            # the lookup to the projection and the gate: a view between them
+            # cost XLA relayouts of each (55 us for the streams in a 3-D view).
+            rows, flat_streams = self._hbm_lookup(
+                hash_ids, after=hidden_states.flatten(1)
+            )
+            used = self.embed_tokens.n_hash_cols * self._hbm_raw_table.shape[-1]
+            kv = self._project_kv(rows if rows.shape[-1] == used else rows[:, :used])
+            hidden_states = flat_streams.view_as(hidden_states)
         else:
             embedded = self.embed(hash_ids)
-        kv = self._project_kv(embedded.flatten(-2))
+        if flat_streams is None:
+            kv = self._project_kv(embedded.flatten(-2))
         if (
             envs.TPU_DEEPSEEK_V41_ENGRAM_PALLAS_GATE
             and _GATE_OPS
@@ -1731,7 +1768,9 @@ class Engram(upstream.Engram):
             and self.dim % 128 == 0
         ):
             # One pass over the flat streams instead of XLA's FP32 [T, M, D] passes.
-            args = (hidden_states.flatten(1), kv, self.q_weight, self.k_weight)
+            if flat_streams is None:
+                flat_streams = hidden_states.flatten(1)
+            args = (flat_streams, kv, self.q_weight, self.k_weight)
             if token_mask is not None:
                 args += (token_mask,)
             out = _GATE_OPS[token_mask is not None](

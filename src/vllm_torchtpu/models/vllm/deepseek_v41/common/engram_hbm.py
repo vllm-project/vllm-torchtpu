@@ -170,6 +170,7 @@ def make_lookup(
     block_size: int,
     node_size: int,
     meta: tuple[tuple[int, int, int, int], ...],
+    after: bool = False,
 ):
     """The SPMD lookup over ``mesh``: (hashes [W*T, C] i32, tables
     [W*rows, dim] u8, scales [W*rows, B] u8, ranks [W, 1] i32), all sharded on
@@ -178,7 +179,12 @@ def make_lookup(
     its last two dims, so XLA would relayout it before the projection).
 
     The token count ``T`` comes from the hashes' shape, so one lookup serves
-    every token bucket and can be traced into each bucket's compiled graph."""
+    every token bucket and can be traced into each bucket's compiled graph.
+
+    With ``after``, the lookup takes one more array, ``dep`` [W*T, ...] sharded
+    on axis 0, and returns ``(rows, dep)``: the exchanged bytes are dequantized
+    only once ``dep`` exists. Started early, the bandwidth-bound row exchange
+    of a prefill bucket is then not waited for before ``dep``'s producers."""
     world = len(meta)
     if world % node_size:
         raise ValueError(f"EP size {world} is not a multiple of node size {node_size}")
@@ -193,7 +199,7 @@ def make_lookup(
         else None
     )
 
-    def local(h, table, scales, rank):
+    def local(h, table, scales, rank, *dep):
         # A rank operand rather than lax.axis_index, which lowers to
         # partition-id and is rejected on this SPMD path.
         me = rank[0, 0]
@@ -252,6 +258,18 @@ def make_lookup(
                 x, _AXIS, 0, 0, tiled=True, axis_index_groups=groups
             )
 
+        def held(*xs):
+            # Both barrier outputs are used, so the ordering holds.
+            nonlocal dep
+            if not dep:
+                return xs
+            *xs, d = jax.lax.optimization_barrier((*xs, *dep))
+            dep = (d,)
+            return xs
+
+        def result(rows):
+            return (rows, *dep) if dep else rows
+
         def exchange(x):
             # [source rank, T, heads, ...] (or head-major [source rank, heads,
             # T, ...]) -> [T, source rank * heads, ...]: the head shard order
@@ -262,31 +280,44 @@ def make_lookup(
         if merged:
             # Latency-bound: one all-to-all of rows with their scales appended
             # instead of two.
-            rows_with_scales = exchange(jnp.concatenate([raw, scale], axis=-1))
+            (rows_with_scales,) = held(exchange(jnp.concatenate([raw, scale], axis=-1)))
             raw, scale = rows_with_scales[..., :dim], rows_with_scales[..., dim:]
         elif rows_kernel:
-            # Bandwidth-bound: the scales go alone (below). The kernel writes
-            # the head-major exchange's rows token-major in one pass.
-            token_rows = engram_exchanged_rows.exchanged_rows(
-                exchange_only(raw), exchange_only(scale), block=block_size
+            # Bandwidth-bound: rows and scales go apart (as below). The kernel
+            # writes the head-major exchange's rows token-major in one pass.
+            raw, scale = held(exchange_only(raw), exchange_only(scale))
+            return result(
+                engram_exchanged_rows.exchanged_rows(raw, scale, block=block_size)
             )
-            return token_rows
         else:
             # Bandwidth-bound: appending the dim // block_size scale bytes pads
             # every dim-byte row to the next 128-byte tile, so they go alone.
-            raw, scale = exchange(raw), exchange(scale)
-        return dequant(raw, scale, block_size).reshape(num_tokens, cols * dim)
+            raw, scale = held(exchange(raw), exchange(scale))
+        return result(dequant(raw, scale, block_size).reshape(num_tokens, cols * dim))
+
+    rows_spec = P(_AXIS, None)
 
     def lookup(h: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array) -> jax.Array:
         return jax.shard_map(
             local,
             mesh=mesh,
-            in_specs=(P(_AXIS, None),) * 4,
-            out_specs=P(_AXIS, None),
+            in_specs=(rows_spec,) * 4,
+            out_specs=rows_spec,
             check_vma=False,
         )(h, w, s, rank)
 
-    return lookup
+    def lookup_after(
+        h: jax.Array, w: jax.Array, s: jax.Array, rank: jax.Array, dep: jax.Array
+    ) -> tuple[jax.Array, jax.Array]:
+        return jax.shard_map(
+            local,
+            mesh=mesh,
+            in_specs=(rows_spec,) * 5,
+            out_specs=(rows_spec, rows_spec),
+            check_vma=False,
+        )(h, w, s, rank, dep)
+
+    return lookup_after if after else lookup
 
 
 # One entry per layer, shared by every token bucket; never evict, or a rebuilt
@@ -301,8 +332,11 @@ def build_lookup_op(
     block_size: int,
     node_size: int,
     meta: tuple[tuple[int, int, int, int], ...],
+    after: bool = False,
 ):
-    """Torch op for ``make_lookup`` over the EP mesh, one per layer.
+    """Torch op for ``make_lookup`` over the EP mesh, one per layer (and one
+    more per layer for its ``after`` form, ``(hashes, ..., dep) -> (rows,
+    dep)``, dep [T, ...] 2-D).
 
     The op is called inside the compiled encoder graph (``Engram._ready_rows``),
     so its fake derives the output from the (possibly symbolic) token dim."""
@@ -314,19 +348,20 @@ def build_lookup_op(
     if mesh is None:
         raise RuntimeError("Engram HBM lookup needs an expert-parallel mesh")
     lookup = make_lookup(
-        mesh, n_cols, part_cols, rows, dim, block_size, node_size, meta
+        mesh, n_cols, part_cols, rows, dim, block_size, node_size, meta, after
     )
     cols = part_cols * node_size
     op = jax_op(
-        f"pallas::dsv41_engram_hbm_l{layer}",
+        f"pallas::dsv41_engram_hbm_l{layer}" + ("_after" if after else ""),
         lookup,
         mesh=mesh,
-        input_partition_specs=(P(_AXIS, None),) * 4,
-        output_partition_specs=P(_AXIS, None),
+        input_partition_specs=(P(_AXIS, None),) * (5 if after else 4),
+        output_partition_specs=(P(_AXIS, None),) * 2 if after else P(_AXIS, None),
     )
 
-    def fake(h, w, s, rank):
-        return h.new_empty((h.shape[0], cols * dim), dtype=torch.bfloat16)
+    def fake(h, w, s, rank, *dep):
+        rows = h.new_empty((h.shape[0], cols * dim), dtype=torch.bfloat16)
+        return (rows, torch.empty_like(dep[0])) if dep else rows
 
     op.register_fake(fake)
     logger.info(

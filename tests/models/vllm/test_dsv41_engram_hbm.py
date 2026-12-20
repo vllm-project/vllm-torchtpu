@@ -116,9 +116,25 @@ def _check_lookup(tokens=TOKENS, dim=DIM, block=BLOCK):
             jnp.asarray(scales),
             jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1),
         )
+        # The `after` form: the same rows, and its extra array back unchanged.
+        dep = jnp.arange(WORLD * tokens * 4, dtype=jnp.float32).reshape(-1, 4)
+        after_rows, after_dep = engram_hbm.make_lookup(
+            mesh, COLS, PART_COLS, rows, dim, block, NODE, meta, after=True
+        )(
+            jnp.asarray(hashes.reshape(WORLD * tokens, COLS)),
+            jnp.asarray(table),
+            jnp.asarray(scales),
+            jnp.arange(WORLD, dtype=jnp.int32).reshape(WORLD, 1),
+            dep,
+        )
         engram_hbm.MERGED_EXCHANGE_MAX_TOKENS = merged_max
         out = np.asarray(out).reshape(WORLD, tokens, COLS, dim)
         np.testing.assert_array_equal(out.view(np.uint16), expected.view(np.uint16))
+        np.testing.assert_array_equal(
+            np.asarray(after_rows).reshape(out.shape).view(np.uint16),
+            expected.view(np.uint16),
+        )
+        np.testing.assert_array_equal(np.asarray(after_dep), np.asarray(dep))
     return out
 
 
@@ -233,6 +249,7 @@ def _hbm_engram():
     e._staged_raw = torch.zeros(1)
     e._uses_hbm = True
     e._hbm_op = op
+    e._hbm_after_op = None
     e.register_buffer(
         "_hbm_raw_table", torch.zeros((HEAD_ROWS, DIM), dtype=torch.uint8)
     )
@@ -283,6 +300,61 @@ def test_hbm_embed_rows_follow_the_hash_token_dim():
             e.embed(torch.zeros((tokens, COLS), dtype=torch.int32)).shape[0] == tokens
         )
     assert [h.shape[0] for h, *_ in seen] == [1, 3, 8]
+
+
+def test_hbm_projection_waits_for_the_layer_input_at_prefill_buckets():
+    # Rows exchanged apart from their scales (a prefill bucket) are dequantized
+    # once the layer's input exists; decode buckets keep XLA's placement.
+    e, _ = _hbm_engram()
+
+    def streams(tokens, device="tpu"):
+        return SimpleNamespace(device=SimpleNamespace(type=device), shape=(tokens, 4))
+
+    limit = engram_hbm.MERGED_EXCHANGE_MAX_TOKENS
+    assert not e._defers_hbm_projection(streams(1024))  # no `after` lookup built
+    e._hbm_after_op = object()
+    assert e._defers_hbm_projection(streams(1024))
+    assert e._defers_hbm_projection(streams(limit + 1))
+    assert not e._defers_hbm_projection(streams(limit))
+    assert not e._defers_hbm_projection(streams(1024, "cpu"))
+    e._uses_hbm = False  # a host-path layer
+    assert not e._defers_hbm_projection(streams(1024))
+
+
+def test_deferred_hbm_forward_matches_the_plain_lookup(monkeypatch):
+    # The `after` branch of Engram.forward (rows and streams kept flat) gives
+    # the plain branch's output, n_hash_cols < the lookup's columns included,
+    # here on the XLA gate path.
+    from vllm_torchtpu.models.vllm.deepseek_v41.common import engram as common
+
+    e, _ = _hbm_engram()
+    hc, tokens = 4, 6
+    width = (COLS + 2) * DIM  # the lookup returns 2 columns beyond n_hash_cols
+    rows = torch.arange(tokens * width, dtype=torch.float32).reshape(tokens, width)
+    rows = (rows % 97 / 97).to(torch.bfloat16)
+    e._hbm_op = lambda h, *tables: rows[: h.shape[0]]
+    e._hbm_after_op = lambda h, *tables_and_dep: (
+        rows[: h.shape[0]],
+        tables_and_dep[-1],
+    )
+    e.hc_mult, e.dim, e.eps, e.clamp_value = hc, DIM, 1e-6, 1e-6
+    e.q_weight = torch.ones(hc, DIM)
+    e.k_weight = torch.linspace(0.5, 1.5, DIM)
+    monkeypatch.setattr(common, "_GATE_OPS", {})
+    # A fixed mix of the hash columns the layer uses, so a wrong slice shows.
+    mix = torch.randn(
+        COLS * DIM, (hc + 1) * DIM, generator=torch.Generator().manual_seed(0)
+    )
+    monkeypatch.setattr(e, "_project_kv", lambda x: (x.float() @ mix).to(x.dtype))
+    hidden = torch.randn(tokens, hc, DIM, generator=torch.Generator().manual_seed(1))
+    hidden = hidden.to(torch.bfloat16)
+    hashes = torch.zeros((tokens, COLS), dtype=torch.int32)
+    outs = []
+    for deferred in (False, True):
+        monkeypatch.setattr(e, "_defers_hbm_projection", lambda _, d=deferred: d)
+        outs.append(e.forward(hidden, hashes))
+    assert outs[1].shape == hidden.shape
+    assert torch.equal(outs[0], outs[1])
 
 
 def test_stage_hashes_only_with_hbm_layers():
