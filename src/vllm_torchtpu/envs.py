@@ -609,8 +609,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "TPU_DEEPSEEK_V41_ENGRAM_SHM_SHARE_KEY", default=""
     ),
     # Threads (the calling one included) that copy one step's Engram rows out
-    # of the Host-DRAM tables into the upload buffer (common/host_gather.py).
-    # Host-only: the gathered bytes are the same for every value.
+    # of the Host-DRAM tables into the upload buffer (common/host_gather.py),
+    # and that split an all-prompt step's host n-gram hash (common/host_hash.py).
+    # Host-only: the gathered bytes and hashes are the same for every value.
     "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS": env_positive_int(
         "TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS", 2
     ),

@@ -37,6 +37,7 @@ from vllm_torchtpu.model_loader_patches import register_row_slice
 from ..config import engram_cpu_offload
 from .host_exchange import start_exchange_rows
 from .host_gather import gather_weight_scale
+from .host_hash import hash_prompt_rows
 
 if TYPE_CHECKING:
     from .host_transfer import PreparedEngramUpload
@@ -314,45 +315,19 @@ class NgramHashState(upstream.NgramHashState):
                 for t in (self.token_map, self.multipliers, self.primes, self.offsets)
             )
             self._host_tables = tables
-        token_map_np, mult_np, primes_np, offsets_np = tables
-        ids_np = np.asarray(input_ids, dtype=np.int64)
-        pos_np = np.asarray(positions, dtype=np.int64)
-        qsl_np = np.asarray(query_start_loc, dtype=np.int64)
-        dead_np = np.asarray(dead_mask, dtype=np.bool_)
-        lb_np = np.asarray(lookback_token_ids, dtype=np.int64)
-        lb_dead_np = np.asarray(lookback_dead_mask, dtype=np.bool_)
-        rows = np.arange(count, dtype=np.int64)
-        reqs = np.minimum(
-            np.searchsorted(qsl_np[1:], rows, side="right"),
-            lb_np.shape[0] - 1,
+        hashed = hash_prompt_rows(
+            tables,
+            int(self.pad_id),
+            upstream.DEAD_ID,
+            self.lookback_depth,
+            np.asarray(input_ids, dtype=np.int64),
+            np.asarray(positions, dtype=np.int64),
+            np.asarray(query_start_loc, dtype=np.int64),
+            np.asarray(dead_mask, dtype=np.bool_),
+            np.asarray(lookback_token_ids, dtype=np.int64),
+            np.asarray(lookback_dead_mask, dtype=np.bool_),
         )
-        starts = np.minimum(qsl_np[reqs], count - 1)
-        chunk_positions = pos_np[starts]
-        shifts = np.arange(ngram, dtype=np.int64)
-        past = pos_np[:, None] - shifts
-        in_chunk = past >= chunk_positions[:, None]
-        indices = np.maximum(rows[:, None] - shifts, 0)
-        mapped_batch = token_map_np[ids_np].copy()
-        mapped_batch[dead_np] = upstream.DEAD_ID
-        batch = mapped_batch[indices]
-        cols = chunk_positions[:, None] - 1 - past
-        in_window = (~in_chunk) & (cols >= 0) & (cols < self.lookback_depth)
-        cols_clamped = np.clip(cols, 0, self.lookback_depth - 1)
-        reqs_col = reqs[:, None]
-        window_ids = lb_np[reqs_col, cols_clamped]
-        known = in_window & (window_ids >= 0)
-        mapped_lb = token_map_np[np.maximum(lb_np, 0)].copy()
-        mapped_lb[lb_dead_np] = upstream.DEAD_ID
-        window = mapped_lb[reqs_col, cols_clamped]
-        source = np.where(in_chunk, batch, np.where(known, window, int(self.pad_id)))
-        blocked = np.cumsum((past < 0) | (source == upstream.DEAD_ID), axis=1) > 0
-        source = np.where(blocked, int(self.pad_id), source)
-        terms = source[:, None, :] * mult_np[None, :, :]
-        rolled = np.bitwise_xor.accumulate(terms, axis=2)[:, :, 1:]
-        hashed = (rolled[:, :, :, None] % primes_np[None, :, :, :]).reshape(
-            count, layers, -1
-        ) + offsets_np[None, :, :]
-        return torch.from_numpy(np.ascontiguousarray(hashed, dtype=np.int32))
+        return torch.from_numpy(hashed)
 
     def _hash(
         self,

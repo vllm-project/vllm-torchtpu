@@ -4,6 +4,7 @@
 
 import ctypes
 import os
+from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, wait
 from functools import cache
 
@@ -86,12 +87,9 @@ def gather_weight_scale(
                 weight_array, scale_array, index_array, raw_array, scale_out_array
             )
             return
+
         # Rows are random reads of a table far larger than the CPU caches, so
         # the copy is bound by memory latency and scales with copy threads.
-        workers = envs.TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS - 1
-        threads = min(workers + 1, tokens)
-        bounds = [tokens * i // threads for i in range(threads + 1)]
-
         def gather(start: int, end: int) -> None:
             _gather_weight_scale(
                 weight_array,
@@ -101,20 +99,31 @@ def gather_weight_scale(
                 scale_out_array[start * heads : end * heads],
             )
 
-        futures = []
-        if threads > 1:
-            pool = _gather_pool(workers)
-            futures = [
-                pool.submit(gather, start, end)
-                for start, end in zip(bounds[1:-1], bounds[2:], strict=True)
-            ]
-        try:
-            gather(bounds[0], bounds[1])
-        finally:
-            # Even on failure, no writer may outlive the borrowed tensor storage.
-            wait(futures)
-        for future in futures:
-            future.result()
+        run_on_copy_threads(gather, tokens)
+
+
+def run_on_copy_threads(work: Callable[[int, int], None], count: int) -> None:
+    """Split ``work(start, end)`` over ``range(count)`` across the copy threads.
+
+    The caller runs the first share; ``work`` must release the GIL to overlap.
+    """
+    workers = envs.TPU_DEEPSEEK_V41_ENGRAM_GATHER_THREADS - 1
+    threads = max(min(workers + 1, count), 1)
+    bounds = [count * i // threads for i in range(threads + 1)]
+    futures = []
+    if threads > 1:
+        pool = _gather_pool(workers)
+        futures = [
+            pool.submit(work, start, end)
+            for start, end in zip(bounds[1:-1], bounds[2:], strict=True)
+        ]
+    try:
+        work(bounds[0], bounds[1])
+    finally:
+        # Even on failure, no worker may outlive the caller's buffers.
+        wait(futures)
+    for future in futures:
+        future.result()
 
 
 def _host_array(tensor: torch.Tensor, dtype: np.dtype) -> np.ndarray:
