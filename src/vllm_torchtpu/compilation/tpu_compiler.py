@@ -330,6 +330,9 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # And the routing MoE op (`pallas::routing_moe`), whose body this module
     # builds with `jax_op` around tokamax's kernel.
     "vllm_torchtpu/layers/adapter/routing_moe.py",
+    # And the candidate verify ops (`pallas::candidate_verify_*`), whose
+    # bodies and the exchange's mesh this module builds with `jax_op`.
+    "vllm_torchtpu/layers/adapter/sample/candidate_sampling.py",
     # And the mesh they export with: `build_ep_mesh` decides the axis, the
     # shape and the device order (the DeviceAssignment) the kernel runs on.
     "vllm_torchtpu/distributed/ep_mesh.py",
