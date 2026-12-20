@@ -1202,9 +1202,9 @@ def fused_attend_and_merge(
     scale_share: int | None = None,
     no_pair: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """`no_pair`: the step runs without "pair" (and its "pes"), the rest of
-    `effective_opt` as is (same values: pair mode only schedules two tiles'
-    bodies together).
+    """`no_pair`: the step runs without "pair" (its "pes" becomes "et"), the
+    rest of `effective_opt` as is (same values: pair mode only schedules two
+    tiles' bodies together).
 
     `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
@@ -1262,7 +1262,10 @@ def fused_attend_and_merge(
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = effective_opt(num_tokens)
     if no_pair:  # "pes" rides on "pair"; the items pair mode dropped stay off
-        opt = opt - {"pair", "pes"}
+        # "pes" asks for early partial sends; unpaired, those are "et"'s
+        # (the same copies and semaphores).
+        early = {"et"} if "pes" in opt else set()
+        opt = (opt - {"pair", "pes"}) | early
     pages_per_step, step_widths = _groups(opt)
     tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
     _, rows_per_page, packing, _ = kv_cache.shape
