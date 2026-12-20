@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""HIX-KERN K3 RC-VEC (`VLLM_TPU_MK_KERN_ROUTE_VEC=1`, default off).
+"""Vectorized EP hit-list construction (`MoETunables.kern_route_vec`, default off).
 
 Builds the MoE hit list from an order-preserving vector pass on `hitv` before
 copying rows 0..7 to SMEM (`hits`), matching `dedup_local`'s exact expert
@@ -27,11 +27,12 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ...errors import MegakernelConfigError
 from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import I32
 from .context import MoEEmit
+from .params import KERN_ROUTE_BIG as BIG
 
-BIG = 1 << 12  # > every pick index (B * TOPK <= 64 * 10 at the buckets this runs at)
 # (B, MR, ER, TOPK) per traced flag-on route (tests / engagement).
 KERN_ROUTE_TRACES: list[tuple[int, int, int, int]] = []
 
@@ -39,24 +40,22 @@ KERN_ROUTE_TRACES: list[tuple[int, int, int, int]] = []
 def kern_route_vec(m: MoEEmit) -> bool:
     """True when `MoETunables.kern_route_vec` is active for this MoE emit."""
     mp = m.mp
-    if not getattr(mp, "kern_route_vec", False):
+    if not mp.kern_route_vec:
         return False
     if (
         mp.ECOPY
         or mp.route_vec
         or mp.dedup_vec
-        or getattr(mp, "PG", False)
         or mp.moe_tp
         or mp.ER > 128
         or m.ex.B * mp.TOPK >= BIG
-        or m.ex.MR < 8
     ):
-        raise ValueError(
-            "MoETunables.kern_route_vec=True needs EP routing without ECOPY / "
-            "route_vec / dedup_vec / PREGATE, ER <= 128, MR >= 8 "
-            f"(ECOPY={mp.ECOPY} route_vec={mp.route_vec} dedup_vec={mp.dedup_vec} "
-            f"PG={getattr(mp, 'PG', False)} moe_tp={mp.moe_tp} ER={mp.ER} "
-            f"B={m.ex.B} MR={m.ex.MR})"
+        raise MegakernelConfigError(
+            "MoETunables.kern_route_vec=True requires EP routing without "
+            f"ECOPY / route_vec / dedup_vec, ER <= 128, and B * TOPK < {BIG} "
+            f"(ECOPY={mp.ECOPY}, route_vec={mp.route_vec}, "
+            f"dedup_vec={mp.dedup_vec}, moe_tp={mp.moe_tp}, ER={mp.ER}, "
+            f"B={m.ex.B}, TOPK={mp.TOPK})"
         )
     return True
 
@@ -74,7 +73,7 @@ def vec_list(ids: Any, live: Any, me: Any, ER: int, TOPK: int) -> tuple[Any, Any
 
     `ids` is `[MR, 128]` int32 (lanes `< TOPK` valid) and `live` is `[MR, 128]`
     int32, lane-dense (`row b live <=> live[b, :] != 0`). Uses full-tile int32
-    compares (K3-MOSAIC fix) rather than `[MR, 1]` bool broadcasts.
+    compares for Mosaic TPU lowering rather than `[MR, 1]` bool broadcasts.
     """
     MR = ids.shape[0]
     row = lax.broadcasted_iota(I32, (MR, 128), 0)

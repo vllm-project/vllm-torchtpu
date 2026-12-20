@@ -355,10 +355,10 @@ def experts_ar0s(m: MoEEmit, l_idx: Any, n_hit: Any, hook: Any) -> None:
     column half so the twin half launches HIER == 2 round 0 before the own half."""
     if m.ex.B not in _AR0S_ENGAGED:
         _AR0S_ENGAGED.add(m.ex.B)
-        logging.getLogger("vllm.vllm_torchtpu.hxsmall").info(
-            "q38 HXSMALL VLLM_TPU_HXS_AR0ST engaged: MoE b%d: last routed expert "
-            "finishes twin column half, starts hier=2 round 0, then own half "
-            "(T13 %d T2 %d)",
+        logging.getLogger("vllm." + __name__).info(
+            "MoE AR0S-T (early round-0 all-reduce split) engaged: B=%d: last routed "
+            "expert finishes twin column half, starts hier=2 round 0, then own half "
+            "(T13=%d, T2=%d)",
             m.ex.B,
             m.mp.T13,
             m.mp.T2,

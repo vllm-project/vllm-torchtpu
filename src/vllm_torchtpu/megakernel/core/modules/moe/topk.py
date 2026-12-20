@@ -93,6 +93,11 @@ def dedup_rows_vec(ids: Any, B: Any, TOPK: int, base: Any, ER: int) -> Any:
     is the `r`-th distinct local expert (`base <= e < base + ER`) in the
     first-appearance order of the scalar loop (`b` major, `k` minor); row 1
     holds the count `n_hit`. Lanes `r >= n_hit` are 0 (never read).
+
+    Coexists with `kern_route.vec_list`: `dedup_rows_vec` runs inline during
+    `route_topk` (when `dedup_vec=True`, no row mask) so `route_dma` transfers
+    only 8 rows of `hitv`, whereas `kern_route.vec_list` runs post-`route_topk`
+    with arbitrary `live_rows`/`row_mask` support and full-tile int32 compares.
     """
     mr = ids.shape[0]
     row = lax.broadcasted_iota(I32, (mr, 128), 0)

@@ -208,7 +208,9 @@ class MoEModule(Module):
     def extra_inputs(self, g: Any, ex: ExecSpec) -> list[ExtraInput]:
         """Routing inputs: `rbias` (HBM, `forced_routing`), `moe_rows`
         (SMEM `[B]` int32 row mask, `row_mask`), and `moe_valid_rows`
-        (SMEM `[1]` int32 active token count, `skip_pad`)."""
+        (SMEM `[1]` int32 active token count, `skip_pad`; assumes contiguous
+        suffix padding `[0, n_valid)` valid, `[n_valid, B)` pad — use
+        `ExecSpec.live_rows` for mid-batch pad rows)."""
         dbg: MoEDebug = self.debug_flags(ex)
         tt: MoETunables = self.tunables(ex)
         out = []
@@ -400,6 +402,8 @@ class MoEModule(Module):
                 logits = stream.dmatmul("router", scr["xb"], E)[0:MR]
                 glog = jnp.sum(x * ctx.sm(slot, "sh_gate"), axis=-1, keepdims=True)
                 sg_val = jax.nn.sigmoid(glog)
+                n_valid: Any = ex.B
+                row_mb: Any = None
                 if mp.skip_pad:
                     n_valid = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, ex.B)
                     row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
@@ -417,7 +421,12 @@ class MoEModule(Module):
                 ysh = stream.dmatmul("sh2", scr["xb2"], H)
                 if mp.sh2_scaled:
                     ysh = ysh * ctx.sm(slot, "sh2_s")
-                scr["part"][...] = ysh * scr["sg"][:, 0:1]
+                part_sh = ysh * scr["sg"][:, 0:1]
+                scr["part"][...] = (
+                    jnp.where(row_mb < n_valid, part_sh, 0.0)
+                    if mp.skip_pad
+                    else part_sh
+                )
             with sc("moe_experts"):
                 if PIPE:
                     experts_piped(m, l, n_hit)
@@ -429,6 +438,8 @@ class MoEModule(Module):
                     experts_ar0s(m, l, n_hit, ctx.extra["_hxs_ar0s"])
                 else:
                     lax.fori_loop(0, n_hit, functools.partial(expert, m, l), 0)
+            if mp.skip_pad:
+                scr["part"][...] = jnp.where(row_mb < n_valid, scr["part"][...], 0.0)
         return scr["part"][...]
 
     def hf_params(self, prefix: str | None = None, g: Any = None) -> list[HFParamDecl]:

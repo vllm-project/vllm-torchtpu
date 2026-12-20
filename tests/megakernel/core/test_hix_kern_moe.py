@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""CPU unit tests for HIX-KERN K3 (`moe/kern_route.py`)."""
+"""CPU unit tests for vectorized EP hit-list construction (`moe/kern_route.py`)."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.modules.moe import kern_route as kr
 
 
@@ -40,7 +41,7 @@ def _ref_list(
     return out
 
 
-def test_k3_vec_list_equals_scalar_walk() -> None:
+def test_vec_list_equals_scalar_walk() -> None:
     rng = np.random.default_rng(7)
     MR, TOPK, ER, B = 16, 10, 64, 16
     for t in range(400):
@@ -65,7 +66,7 @@ def test_k3_vec_list_equals_scalar_walk() -> None:
         )
 
 
-def test_k3_kern_route_vec_preconditions() -> None:
+def test_kern_route_vec_preconditions() -> None:
     def _make_emit(**mp_overrides: object) -> SimpleNamespace:
         mp_kw: dict[str, object] = dict(
             kern_route_vec=False,
@@ -92,5 +93,5 @@ def test_k3_kern_route_vec_preconditions() -> None:
         {"moe_tp": True},
         {"ER": 129},
     ):
-        with pytest.raises(ValueError, match="kern_route_vec"):
+        with pytest.raises(MegakernelConfigError, match="kern_route_vec"):
             kr.kern_route_vec(_make_emit(kern_route_vec=True, **bad))
