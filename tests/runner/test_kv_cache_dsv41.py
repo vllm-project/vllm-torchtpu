@@ -1382,8 +1382,14 @@ def test_should_prevent_unbudgeted_hbm_when_mla_cap_clamps_merging() -> None:
         .block_stride
     )
     mixed_cfg = kcu.get_kv_cache_config_from_groups(vcfg, mixed_groups, mixed_bpb * 4)
-    l2_max_blocks = SPARSECORE_CAP_BYTES // (32 * 512)
-    over_both_cfg = dataclasses.replace(mixed_cfg, num_blocks=l2_max_blocks + 1)
+    ordered_mixed_layers = [
+        name for group in mixed_cfg.kv_cache_groups for name in group.layer_names
+    ]
+    assert ordered_mixed_layers == ["model.layers.2.attn", "model.layers.20.attn"]
+    narrow_layer_max_blocks = SPARSECORE_CAP_BYTES // (32 * 512)
+    over_both_cfg = dataclasses.replace(
+        mixed_cfg, num_blocks=narrow_layer_max_blocks + 1
+    )
     with (
         FakeTensorMode(),
         pytest.raises(
