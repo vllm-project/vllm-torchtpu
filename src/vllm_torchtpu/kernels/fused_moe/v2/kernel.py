@@ -397,6 +397,75 @@ def expert_ffn_blockscale(
     return acc2, mid_scale
 
 
+def requant_colscale_chunk(rhs_block, scales, n_blocks, n_start, n_end):
+    """Columns [n_start, n_end) of a block-scaled four-bit weight as one e4m3
+    slab with one scale per column: (w8 [n_blocks * qb, n], col_scale [1, n]),
+    w8 * col_scale ~= w * block_scale.
+
+    The grouped-matmul kernel's fp8 x fp8 prefill path
+    (`gmm_v2.requantize_fp8_colscale`, bf16 work dtype) re-expresses its
+    weights the same way, so a full-depth fp8 matmul scaled once replaces the
+    per-block f32 scale-and-accumulate. rhs_block(b, n_start, n_end) returns
+    k-block b widened to bf16; scales is the [n_blocks, N] f32 scale ref (or
+    array).
+    """
+    block_scale = scales[:, n_start:n_end]
+    col_scale = jnp.max(block_scale, axis=0, keepdims=True) * (
+        float(jnp.finfo(FP4).max) / FP8_MAX
+    )
+    ratio = (block_scale / jnp.where(col_scale == 0, 1.0, col_scale)).astype(
+        jnp.bfloat16
+    )
+    w8 = jnp.concatenate(
+        [
+            (rhs_block(b, n_start, n_end) * ratio[b : b + 1]).astype(FP8)
+            for b in range(n_blocks)
+        ],
+        axis=0,
+    )
+    return w8, col_scale
+
+
+def expert_ffn_colscale(
+    act_q,
+    act_scale,
+    w1_block,
+    w2_block,
+    w1s_ref,
+    w2s_ref,
+    *,
+    act_fn="silu",
+    w1b=None,
+):
+    """expert_ffn_blockscale with each output chunk's weight requantized to
+    e4m3 per column (`requant_colscale_chunk`): one MXU contraction per
+    chunk, the block scales folded into the weight instead of applied to
+    every block's partial product. w1s_ref [nb1, 2 * inter] and w2s_ref
+    [nb2, hidden] are scale refs, read a chunk at a time; w1_block and
+    w2_block widen to bf16."""
+    n_blocks1, n_blocks2 = w1s_ref.shape[0], w2s_ref.shape[0]
+    inter = w1s_ref.shape[-1] // 2
+    hidden = w2s_ref.shape[-1]
+
+    def contract(lhs, rhs_block, scales, n_blocks, n_out):
+        chunks = []
+        for n_start in range(0, n_out, FP4_OUTPUT_CHUNK):
+            n_end = min(n_start + FP4_OUTPUT_CHUNK, n_out)
+            w8, col_scale = requant_colscale_chunk(
+                rhs_block, scales, n_blocks, n_start, n_end
+            )
+            acc = lax.dot_general(lhs, w8, DN, preferred_element_type=jnp.float32)
+            chunks.append(acc * col_scale)
+        return jnp.concatenate(chunks, axis=-1)
+
+    acc1 = contract(act_q, w1_block, w1s_ref, n_blocks1, 2 * inter)
+    mid_q, mid_scale = _intermediate_rows(
+        acc1, act_scale, inter, w1s=None, act_fn=act_fn, w1b=w1b
+    )
+    acc2 = contract(mid_q, w2_block, w2s_ref, n_blocks2, hidden)
+    return acc2, mid_scale
+
+
 def expert_ffn_bf16(act, w1, w2, act_fn="silu", w1b=None):
     """One expert's FFN on unquantized sixteen-bit weights.
 
@@ -534,8 +603,13 @@ def _build_fused_ep_moe_kernel(
     act_fn="silu",
     has_w1_bias=False,
     has_w2_bias=False,
+    wire_dtype=None,
+    fp4_colscale=False,
 ):
-    """Build the pallas_call and the function that invokes it."""
+    """Build the pallas_call and the function that invokes it. ``wire_dtype``:
+    `host.weight_form`'s wire override (None: the format's own wire).
+    ``fp4_colscale``: four-bit weights contract through
+    `expert_ffn_colscale` rather than `expert_ffn_blockscale`."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -545,8 +619,10 @@ def _build_fused_ep_moe_kernel(
     # results over an all-to-all carrying unweighted rows; it returns
     # (arrival rows, arrival scales f32). The element type of the staging and
     # of the wire is the weight format's, not a literal here.
-    form = host.weight_form(weight_format)
+    form = host.weight_form(weight_format, wire_dtype)
     rhs_packed4 = weight_format == host.WeightFormat.FP4
+    if fp4_colscale and not rhs_packed4:
+        raise ValueError(f"fp4_colscale takes four-bit weights, not {weight_format!r}")
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
     # are a property of THIS build and not of the process, so everything
@@ -643,6 +719,7 @@ def _build_fused_ep_moe_kernel(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        wire_dtype=wire_dtype,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -1003,7 +1080,7 @@ def _build_fused_ep_moe_kernel(
 
             return wait
 
-        def _fp4_block_readers(slot, wait_slab=None, slab_retired=None):
+        def _fp4_block_readers(slot, wait_slab=None, slab_retired=None, widen_to=FP8):
             """(w1_block, w2_block) fp4 block readers at weight slot `slot`.
 
             The one genuinely fp4 place in the kernel: everything around it
@@ -1031,7 +1108,7 @@ def _build_fused_ep_moe_kernel(
                         pl.ds(n_start, n_end - n_start),
                     ],
                     FP4,
-                ).astype(FP8)
+                ).astype(widen_to)
                 # slab_retired starts the next expert's gate/up DMA into the
                 # same VMEM slot. That is only safe after the last read of
                 # the current slab.
@@ -1053,7 +1130,7 @@ def _build_fused_ep_moe_kernel(
                         pl.ds(n_start, n_end - n_start),
                     ],
                     FP4,
-                ).astype(FP8)
+                ).astype(widen_to)
 
             return w1_block, w2_block
 
@@ -1559,8 +1636,6 @@ def _build_fused_ep_moe_kernel(
                         # expert_ffn_blockscale, so the epilogues below must
                         # not apply w2s again.
                         assert w1s_vm is not None and w2s_vm is not None
-                        w1s_blocks = w1s_vm[slot]  # [nb1, 2*inter] f32
-                        w2s_blocks = w2s_vm[slot]  # [nb2, hidden] f32
                         first_tile, last_tile = t == 0, t == n_tiles - 1
                         w1_block, w2_block = _fp4_block_readers(
                             slot,
@@ -1574,18 +1649,31 @@ def _build_fused_ep_moe_kernel(
                                 if starts_next_weights
                                 else None
                             ),
+                            widen_to=jnp.bfloat16 if fp4_colscale else FP8,
                         )
-                        acc2, mid_scale = expert_ffn_blockscale(
-                            act_rows,
-                            act_scales,
-                            w1_block,
-                            w2_block,
-                            w1s_blocks,
-                            w2s_blocks,
-                            qb=rhs_qb,
-                            act_fn=act_fn,
-                            w1b=w1b_row,
-                        )
+                        if fp4_colscale:
+                            acc2, mid_scale = expert_ffn_colscale(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                w1s_vm.at[slot],  # [nb1, 2*inter] f32
+                                w2s_vm.at[slot],  # [nb2, hidden] f32
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                            )
+                        else:
+                            acc2, mid_scale = expert_ffn_blockscale(
+                                act_rows,
+                                act_scales,
+                                w1_block,
+                                w2_block,
+                                w1s_vm[slot],  # [nb1, 2*inter] f32
+                                w2s_vm[slot],  # [nb2, hidden] f32
+                                qb=rhs_qb,
+                                act_fn=act_fn,
+                                w1b=w1b_row,
+                            )
                     elif weight_format == host.WeightFormat.INT8:
                         assert w1s_vm is not None
                         w1_chunk, w2_chunk = _int8_chunk_readers(slot)
@@ -1899,6 +1987,7 @@ def _build_fused_ep_moe_kernel(
                 nbuf=nbuf,
                 weight_format=weight_format,
                 rhs_qb=rhs_qb,
+                wire_dtype=wire_dtype,
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
             )
@@ -1994,6 +2083,9 @@ def _build_fused_ep_moe_kernel(
             host.WeightFormat.INT8: "_int8w",
             host.WeightFormat.BF16: "_bf16w",
         }[weight_format]
+        bf16_wire = jnp.dtype(form.wire_dtype) != jnp.dtype(
+            host.weight_form(weight_format).wire_dtype
+        )
         bias_tag = ("_w13bias" if has_w1_bias else "") + (
             "_w2bias" if has_w2_bias else ""
         )
@@ -2002,6 +2094,8 @@ def _build_fused_ep_moe_kernel(
             f"{format_tag}"
             f"{'' if act_fn == 'silu' else '_' + act_fn}"
             f"{bias_tag}"
+            f"{'_bf16wire' if bf16_wire else ''}"
+            f"{'_colscale' if fp4_colscale else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(

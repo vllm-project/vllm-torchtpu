@@ -280,6 +280,8 @@ def fused_ep_moe_v2(
     stage="fused",
     routed=None,
     gather_positions=None,
+    wire_dtype=None,
+    fp4_colscale=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -342,6 +344,11 @@ def fused_ep_moe_v2(
     gather_positions[i] is the block of q_g holding mesh index i's rows;
     None means mesh order.
 
+    wire_dtype bf16 ships the computed rows unquantized where the format's
+    wire is eight-bit (`host.weight_form`); None keeps the format's wire.
+    fp4_colscale (four-bit weights) requantizes each weight chunk to e4m3
+    with one scale per column before its matmul (`kernel.expert_ffn_colscale`).
+
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
     theirs up in a static table indexed by token id rather than scoring the
@@ -351,7 +358,7 @@ def fused_ep_moe_v2(
     selection -- renormalization, the routed scale, the empty-row mask,
     dispatch, the matmuls and the combine -- is the top-k path unchanged.
     """
-    form = weight_form(weight_format)
+    form = weight_form(weight_format, wire_dtype)
     rhs_qb = QB4 if rhs_qb is None else int(rhs_qb)
     # The weights themselves, against the format they were named as. This
     # validated only that the SCALES matched, which was largely
@@ -490,6 +497,8 @@ def fused_ep_moe_v2(
         act_fn=act_fn,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
+        wire_dtype=wire_dtype,
+        fp4_colscale=bool(fp4_colscale),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -946,6 +955,8 @@ def fused_ep_moe_v2(
         float(routed_scaling_factor),
         stage,
         gather_positions,
+        jnp.dtype(form.wire_dtype).name,
+        bool(fp4_colscale),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
