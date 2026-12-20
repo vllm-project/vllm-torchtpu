@@ -678,10 +678,11 @@ def _page_cache_tables(
     return jax.lax.switch(branch, [build(w) for w in widths], unions)
 
 
-# Table-row window sizes (words) below a group's whole window (`_kernel`'s
-# `table_rows`): a decode tile's union spans its request's blocks on this rank,
-# ~650 words at 166K context, so copying all `pages_per_step` rows (16 KiB) per
-# group moved 4-16x the table words read.
+# Table-row window sizes (words) a group may copy below its whole window
+# (`_kernel`'s `table_rows`, which appends the whole `pages_per_step` rows): a
+# decode tile's union spans its request's blocks on this rank, ~650 words at
+# 166K context, so the whole window (4096 words at 32-page groups) moved 4-8x
+# the table words read.
 _ROW_WINDOWS = (512, 1024, 2048)
 
 
@@ -917,9 +918,7 @@ def _kernel(
         window_ref[2 * slot + 1] = start
         if windows:
             for k, n in enumerate(sizes):
-                pl.when(code == k + 1)(
-                    functools.partial(lambda n: row_copy(slot, 0, n, start).start(), n)
-                )
+                pl.when(code == k + 1)(row_copy(slot, 0, n, start).start)
 
         @pl.when(code == 0)
         def _rows():
