@@ -152,6 +152,12 @@ def _tok_bits(chunk: int) -> int:
 _TILE = 128
 _TILE_PAIRS = _TILE * _TILE
 _SIGN = jnp.iinfo(jnp.int32).min
+# A pair word (< 2^30, `_plan`) plus this is the bit pattern of a normal
+# positive f32, which orders as the word: `_plan_sort` sorts them with f32
+# min and max (an op each; an int32 one is a compare and a select). No pair:
+# this one, above all of them.
+_SORT_OFFSET = 1 << 23
+_SORT_NONE = 0x7F000000
 # Marks a segment start's distance to its rank (`_plan_move`): above any distance.
 _MOVES = 1 << 16
 # Words of `_plan`'s meta a chunk: pairs, page segments, local segments, full
@@ -163,6 +169,18 @@ _TURN_WORDS = _TURN * PAIR_BLOCK
 _PAD_TILE = _TILE_PAIRS
 # A token word fits these bits of an expanding list word (`_plan_expand`).
 _WORD_BITS = 15
+# A plan's token list larger than this is written to HBM, tile by tile through
+# _STAGE VMEM slots as the plan builds it: prefill_pairs copies it a window at
+# a time from either memory, and XLA moved larger VMEM lists to HBM after the
+# plan anyway (served 2 x 2048 tokens: 4.6 MB, a 2.2 us copy; 1.2 us at 1.7 MB;
+# a 1.2 MB list stayed).
+_HBM_LIST_BYTES = 3 << 19
+_STAGE = 4
+
+
+def _list_in_hbm(words: int) -> bool:
+    """Whether a plan's token list of `words` words goes to HBM."""
+    return words * 4 > _HBM_LIST_BYTES
 
 
 def _padded_words(chunk: int, topk: int, key_bound: int) -> int:
@@ -190,15 +208,16 @@ def _plan(
     _padded_words]`` (the sorted pairs' ``token * heads``, block-major:
     block j of the block list at words ``[PAIR_BLOCK j, PAIR_BLOCK (j +
     1))``, the words past its pairs the dummy token ``C``; written up to the
-    chunk's last turn), ``page_keys [N * (C * K + _COPY_WORDS)]`` (each page
-    segment's page key, a page's local pairs a segment of their own),
+    chunk's last turn; in HBM when large, `_list_in_hbm`), ``page_keys [N *
+    (C * K + _COPY_WORDS)]`` (each page segment's page key, a page's local
+    pairs a segment of their own),
     ``blocks`` (the kernel's block list, `_plan_blocks`) of the same shape,
     chunk after chunk, and ``meta [N * _META]``. One kernel (`_plan_kernel`)."""
     n, c, k = keys.shape
     bits = _tok_bits(c)
     key_bits = max(1, (key_bound - 1).bit_length())
-    if key_bits + bits + 1 > 31:
-        raise ValueError(f"{key_bound} page keys x {c} tokens do not fit a 31-bit pair")
+    if key_bits + bits + 1 > 30:
+        raise ValueError(f"{key_bound} page keys x {c} tokens do not fit a 30-bit pair")
     width = c * k
     if width % _COPY_WORDS:
         raise ValueError(f"{c} tokens x top-{k}: want whole {_COPY_WORDS}-word copies")
@@ -216,6 +235,13 @@ def _plan(
     out_rows = (width + _COPY_WORDS) // _TILE
     out = jax.ShapeDtypeStruct((n, out_rows, _TILE), jnp.int32)
     padded_words = _padded_words(c, k, key_bound)
+    tokens_shape = (n * padded_words // _TILE, _TILE)
+    if to_hbm := _list_in_hbm(n * padded_words):
+        tokens_out = pltpu.HBM(tokens_shape, jnp.int32)
+        tokens_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    else:
+        tokens_out = jax.ShapeDtypeStruct(tokens_shape, jnp.int32)
+        tokens_spec = pl.BlockSpec(memory_space=pltpu.VMEM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     flat_rows = tiles * _TILE + _WINDOW_ROWS
     tokens, page_keys, blocks, meta = pl.pallas_call(
@@ -227,20 +253,24 @@ def _plan(
             heads=heads,
             tiles=tiles,
             padded_words=padded_words,
+            to_hbm=to_hbm,
         ),
         in_specs=[vmem, vmem],
-        out_specs=[vmem, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
+        out_specs=[tokens_spec, vmem, vmem, pl.BlockSpec(memory_space=pltpu.SMEM)],
         out_shape=[
-            jax.ShapeDtypeStruct((n * padded_words // _TILE, _TILE), jnp.int32),
+            tokens_out,
             out,
             out,
             jax.ShapeDtypeStruct((_META * n,), jnp.int32),
         ],
         scratch_shapes=[
-            pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.int32),
+            pltpu.VMEM((n, tiles, _TILE, _TILE), jnp.float32),
             pltpu.VMEM((3, n, tiles, _TILE, _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
             pltpu.VMEM((_long_rows(tiles), _TILE), jnp.int32),
+            pltpu.VMEM((_STAGE if to_hbm else 1, _TILE, _TILE), jnp.int32),
+            pltpu.SemaphoreType.DMA((_STAGE,)),
+            pltpu.SMEM((1,), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
             pltpu.VMEM((flat_rows, _TILE), jnp.int32),
         ],
@@ -262,6 +292,9 @@ def _plan_kernel(
     chunk_ref,  # [3, N, G, 128, 128]
     long_key_ref,  # [_long_rows(G), 128] (`_plan_moves_long`)
     long_dist_ref,
+    stage_ref,  # [_STAGE, 128, 128] token tiles on their way to HBM (to_hbm)
+    stage_sems,
+    count_ref,  # [1] SMEM: token tiles started (to_hbm)
     *expand_scratch,  # `_plan_expand`'s
     chunk: int,
     width: int,
@@ -269,6 +302,7 @@ def _plan_kernel(
     heads: int,
     tiles: int,
     padded_words: int,
+    to_hbm: bool,
 ):
     """The plan of every chunk at once. The pairs are words ``(local << key
     bits | key) << token bits | token`` in [128, 128] tiles; flat index ``i``
@@ -276,6 +310,27 @@ def _plan_kernel(
     * 128 + lane`` (layout B, the outputs' order), so that every compare and
     every move is between sublanes or between vregs, never across lanes."""
     n, c, k = keys_ref.shape
+    count_ref[0] = 0
+
+    def copy(slot, row=0):
+        return pltpu.make_async_copy(
+            stage_ref.at[slot], tokens_ref.at[pl.ds(row, _TILE)], stage_sems.at[slot]
+        )
+
+    def emit(row, w):
+        # Token tile `row` of the list to its rows.
+        if not to_hbm:
+            tokens_ref[pl.ds(row, _TILE)] = w
+            return
+        # Through a ring of _STAGE slots, each slot's copy waited before the
+        # slot takes the next tile.
+        i = count_ref[0]
+        slot = i % _STAGE
+        pl.when(i >= _STAGE)(lambda: copy(slot).wait())
+        stage_ref[slot] = w
+        copy(slot, row).start()
+        count_ref[0] = i + 1
+
     bits = _tok_bits(chunk)
     lanes = jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 1)
     # Each 128 tokens' keys transposed here (slots on sublanes, tokens on
@@ -292,13 +347,14 @@ def _plan_kernel(
             word = (local.astype(jnp.int32) << key_bits | key) << bits | (
                 _TILE * t + lanes
             )
-            # word ^ sign sorts signed as word does unsigned; none sorts last.
-            words.append(jnp.where(key >= 0, word ^ _SIGN, _NONE))
+            words.append(jnp.where(key >= 0, word + _SORT_OFFSET, _SORT_NONE))
     fill = tiles * _TILE // 8 - len(words)
-    words += [jnp.full((n, 8, _TILE), _NONE, jnp.int32)] * fill
-    x = _plan_sort(
-        jnp.concatenate(words, axis=1).reshape(n, tiles, _TILE, _TILE), scratch
-    )
+    words += [jnp.full((n, 8, _TILE), _SORT_NONE, jnp.int32)] * fill
+    x = jnp.concatenate(words, axis=1).reshape(n, tiles, _TILE, _TILE)
+    x = jax.lax.bitcast_convert_type(x, jnp.float32)
+    x = jax.lax.bitcast_convert_type(_plan_sort(x, scratch), jnp.int32)
+    # word ^ sign sorts signed as word does unsigned; none sorts last.
+    x = jnp.where(x == _SORT_NONE, _NONE, (x - _SORT_OFFSET) ^ _SIGN)
 
     shape = (1, 1, _TILE, _TILE)
     rows = jax.lax.broadcasted_iota(jnp.int32, shape, 2)
@@ -378,7 +434,18 @@ def _plan_kernel(
         # words a chunk, against room for the 2 x 16K pairs on 3 tiles.
         bound = num_pairs // PAIR_BLOCK + num_pages + (_AHEAD + 2) * _TURN + 1
         small = bound <= _LIST_ROWS * _TILE
-        pl.when(small)(functools.partial(block_list, seg_first[:1, :_LIST_ROWS]))
+        word = chunk_ref[2, i]
+        tokens = word & ((1 << _WORD_BITS) - 1)
+        lists = _plan_expand_lists(
+            tokens,
+            jax.lax.shift_right_logical(word, _WORD_BITS) & 1,
+            index[0],
+            dummy=chunk * heads,
+        )
+        # The block list on those rows whatever its length, in one region
+        # with the token lists' segment scan above, so that their serial move
+        # chains interleave; a longer list then overwrites it.
+        block_list(seg_first[:1, :_LIST_ROWS])
         pl.when(jnp.logical_not(small))(
             functools.partial(
                 block_list, seg_first, long_refs=(long_key_ref, long_dist_ref)
@@ -387,23 +454,37 @@ def _plan_kernel(
         keys_out = jnp.where(page, chunk_ref[1, i], (1 << key_bits) - 1)
         page_keys_ref[i, :out_rows] = keys_out.reshape(flat_rows, _TILE)[:out_rows]
         page_keys_ref[i, out_rows:] = jnp.zeros(tail, jnp.int32)
-        word = chunk_ref[2, i]
         _plan_expand(
-            tokens_ref,
+            emit,
             meta_ref,
             blocks_ref.at[i],
             *expand_scratch,
             chunk_index=i,
-            tokens=word & ((1 << _WORD_BITS) - 1),
-            starts=jax.lax.shift_right_logical(word, _WORD_BITS) & 1,
+            tokens=tokens,
             local=jax.lax.shift_right_logical(word, _WORD_BITS + 1),
-            index=index[0],
+            lists=lists,
             dummy=chunk * heads,
             padded_words=padded_words,
         )
         return carry
 
     jax.lax.fori_loop(0, n, one, 0)
+    if to_hbm:
+        for slot in range(_STAGE):  # the copies still in flight
+            pl.when(slot < count_ref[0])(lambda slot=slot: copy(slot).wait())
+
+
+def _plan_expand_lists(tokens, starts, index, *, dummy):
+    """Each pair of a chunk's sorted ``tokens`` (`_plan_expand`): whether it
+    is one, its offset in its block and its block (each segment's pairs from
+    a new block)."""
+    valid = tokens != dummy
+    first = jnp.where(starts != 0, index, -1)
+    for b in range((tokens.size - 1).bit_length()):  # each pair's segment start
+        first = jnp.maximum(first, _plan_b_down(first, 1 << b, -1))
+    offset = (index - first) & (PAIR_BLOCK - 1)
+    opens = (valid & (offset == 0)).astype(jnp.int32)
+    return valid, offset, _plan_b_exclusive_sums(opens) + opens - 1
 
 
 # Rows past a chunk's pairs in `_plan_expand`'s flat lists: a window of a tile
@@ -412,7 +493,7 @@ _WINDOW_ROWS = _TILE + 8
 
 
 def _plan_expand(
-    tokens_ref,  # [N * padded_words / 128, 128] (VMEM: stores, no DMA)
+    emit,  # emit(row, tile): a token tile to its rows of the list (`_plan_kernel`)
     meta_ref,
     blocks_ref,  # [rows, 128] the chunk's block list (`_plan_blocks`)
     at_ref,  # [G * 128 + _WINDOW_ROWS, 128] flat
@@ -420,9 +501,8 @@ def _plan_expand(
     *,
     chunk_index,
     tokens,  # [G, 128, 128] layout B: each sorted pair's token word, then dummies
-    starts,  # 1 at each page segment's first pair
     local,  # 1 at the local segments' pairs
-    index,  # flat indices
+    lists,  # `_plan_expand_lists` of the tokens
     dummy,
     padded_words,
 ):
@@ -436,13 +516,7 @@ def _plan_expand(
     no pair reaches keep the dummy token. Tiles are independent: two run a
     loop step, so that their serial move chains interleave."""
     flat_rows = tokens.size // _TILE
-    valid = tokens != dummy
-    first = jnp.where(starts != 0, index, -1)
-    for b in range((tokens.size - 1).bit_length()):  # each pair's segment start
-        first = jnp.maximum(first, _plan_b_down(first, 1 << b, -1))
-    offset = (index - first) & (PAIR_BLOCK - 1)
-    opens = (valid & (offset == 0)).astype(jnp.int32)
-    block = _plan_b_exclusive_sums(opens) + opens - 1
+    valid, offset, block = lists
     full_blocks = meta_ref[_META * chunk_index + 3]
     end = meta_ref[_META * chunk_index + 4]
     local_gap = (full_blocks + _TURN - 1) // _TURN * _TURN - full_blocks
@@ -499,7 +573,7 @@ def _plan_expand(
 
             def store(t=t, w=w):
                 row = pl.multiple_of(row0 + t * (_PAD_TILE // _TILE), _TILE)
-                tokens_ref[pl.ds(row, _TILE)] = w
+                emit(row, w)
 
             if k == 0:
                 store()
@@ -821,13 +895,13 @@ def _plan_exchange(x, m):
     if m >= 8:  # rows of other vregs
         split = x.reshape(n, tiles, _TILE // (2 * m), 2, m, _TILE)
         lo, hi = split[:, :, :, 0], split[:, :, :, 1]
-        keep = lo < hi
-        out = jnp.stack([jnp.where(keep, lo, hi), jnp.where(keep, hi, lo)], axis=3)
+        out = jnp.stack([jnp.minimum(lo, hi), jnp.maximum(lo, hi)], axis=3)
         return out.reshape(x.shape)
     v = x.reshape(n, tiles, _TILE // 8, 8, _TILE)
     upper = (jax.lax.broadcasted_iota(jnp.int32, (8, _TILE), 0) & m) != 0
-    partner = jnp.where(upper, pltpu.roll(v, m, 3), pltpu.roll(v, 8 - m, 3))
-    return jnp.where((v < partner) ^ upper, v, partner).reshape(x.shape)
+    up = pltpu.roll(v, 8 - m, 3)  # row r + m's
+    lo, hi = jnp.minimum(v, up), jnp.maximum(v, up)  # pair (r, r + m) at r
+    return jnp.where(upper, pltpu.roll(hi, m, 3), lo).reshape(x.shape)
 
 
 def _plan_index(rows, cols, tile):
@@ -842,12 +916,12 @@ def _plan_index(rows, cols, tile):
 
 
 def _plan_sort(x, scratch):
-    """Bitonic sort of every chunk of ``x [N, G, 128, 128]`` (int32), in
+    """Bitonic sort of every chunk of ``x [N, G, 128, 128]`` (finite f32), in
     layout A. It sorts in A', whose flat index (`_plan_index`) keeps the
     bits a bitonic sort compares most often on vregs, not sublanes: bits 0-3
     on A's rows' vreg, 4-6 on their sublane, 7-10 on B's rows' vreg, 11-13
     on their sublane, then the tile. A run that sorts descending is held
-    complemented (``~v``), so that every exchange is ascending."""
+    negated, so that every exchange is ascending."""
     n, tiles = x.shape[:2]
     size = tiles * _TILE_PAIRS
     rows = jax.lax.broadcasted_iota(jnp.int32, (1, 1, _TILE, _TILE), 2)
@@ -867,14 +941,13 @@ def _plan_sort(x, scratch):
 
     k = 2
     while k <= size:
-        x = jnp.where(descending(k // 2) != descending(k), ~x, x)
+        x = jnp.where(descending(k // 2) != descending(k), -x, x)
         bit = (k // 2).bit_length() - 1
         while bit >= 14:  # between tiles
             m = 1 << (bit - 14)
             split = x.reshape(n, tiles // (2 * m), 2, m, _TILE, _TILE)
             lo, hi = split[:, :, 0], split[:, :, 1]
-            keep = lo < hi
-            x = jnp.stack([jnp.where(keep, lo, hi), jnp.where(keep, hi, lo)], 2)
+            x = jnp.stack([jnp.minimum(lo, hi), jnp.maximum(lo, hi)], 2)
             x = x.reshape(n, tiles, _TILE, _TILE)
             bit -= 1
         if bit >= 7:  # A's lanes: B's rows
@@ -1586,7 +1659,7 @@ def _layout(q_shape, topk: int, num_keys: int, q_head_major: bool):
     # word, `_plan`).
     most = CHUNK_TOKENS * 16 // num_heads // (1 if direct else 2)
     key_bits = max(1, (num_keys - 1).bit_length())
-    most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (30 - key_bits))
+    most = min(most, (1 << (_PAIR_BITS - 1)) // topk, 1 << (29 - key_bits))
     # Chunks of a multiple of 128 tokens and of whole pair-list copies (a
     # chunk's token words, chunk * word_heads, must fit `_WORD_BITS`: `_plan`).
     step = 128 * _COPY_WORDS // math.gcd(128 * topk, _COPY_WORDS)
@@ -1873,7 +1946,10 @@ def msa_sparse_attention_lse_pairs(
         page_table,
         meta,
         q.reshape(-1, head_dim) if direct else q,
-        tokens,
+        # Copied a window at a time from where the plan wrote it.
+        pltpu.with_memory_space_constraint(tokens, pltpu.HBM)
+        if _list_in_hbm(tokens.size)
+        else tokens,
         page_keys,
         blocks,
         limits,

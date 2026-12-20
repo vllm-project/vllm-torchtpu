@@ -442,28 +442,44 @@ def _plan_reference(keys, local_page, key_bound, heads):
 
 
 @pytest.mark.parametrize(
-    "chunks,tokens,topk,key_bound",
+    "chunks,tokens,topk,key_bound,pages",
     [
-        (2, 128, 8, 1 << 6),  # few pages: long segments
-        (1, 384, 16, 1 << 12),  # a padded tile
-        (2, 1024, 16, 1 << 17),  # as served: a full tile, 17-bit keys
-        (1, 1024, 24, 1 << 17),  # two tiles
-        (3, 1024, 16, 1 << 17),  # chunks in the plan's loop, long block lists
-        (1, 1024, 40, 1 << 17),  # four tiles: the long block list's farthest moves
+        (2, 128, 8, 1 << 6, None),  # few pages: long segments
+        (1, 384, 16, 1 << 12, None),  # a padded tile
+        (2, 1024, 16, 1 << 17, None),  # 17-bit keys, long block lists
+        (1, 1024, 24, 1 << 17, None),  # two tiles
+        (3, 1024, 16, 1 << 17, None),  # three chunks, long block lists
+        (
+            1,
+            1024,
+            40,
+            1 << 17,
+            None,
+        ),  # four tiles: the long block list's farthest moves
+        (2, 1024, 16, 1 << 17, (64, 64)),  # as served: short lists, all chunks at once
+        (2, 1024, 16, 1 << 17, (64, None)),  # a short list beside a long one
+        (3, 1024, 16, 1 << 17, (0, 64, 64)),  # short lists beside one with no pair
+        (2, 1024, 40, 1 << 17, (256, 4)),  # token lists of 3 tiles and of 1
     ],
 )
-def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
+def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound, pages):
     """The sorted pairs, page segments and counts of every chunk against a
     numpy sort, with local pages, padded slots and tokens that select
-    nothing."""
+    nothing. `pages`: each chunk's keys drawn from that many pages (short
+    block lists; 0: the chunk selects nothing; None: from every key)."""
     rng = np.random.default_rng(tokens + topk)
-    keys = rng.integers(0, key_bound, size=(chunks, tokens, topk)).astype(np.int32)
+    pages = pages or (None,) * chunks
+    keys = np.stack(
+        [rng.integers(0, p or key_bound, size=(tokens, topk)) for p in pages]
+    ).astype(np.int32)
     # Distinct keys per token; the token's own page among them for most.
     keys = np.sort(keys, axis=-1)
     keys[..., 1:][keys[..., 1:] == keys[..., :-1]] = -1
     local = np.where(rng.random((chunks, tokens)) < 0.8, keys[..., 0], -1)
     keys[:, : tokens // 7, topk // 2 :] = -1
     keys[-1, -tokens // 5 :] = -1
+    empty = [p == 0 for p in pages]
+    keys[empty], local[empty] = -1, -1
     words, page_keys, blocks, meta = msa_prefill_pairs._plan(
         jnp.asarray(keys),
         jnp.asarray(local),
@@ -473,12 +489,15 @@ def test_pair_plan_matches_reference(chunks, tokens, topk, key_bound):
     )
     width = tokens * topk + 1024
     padded = msa_prefill_pairs._padded_words(tokens, topk, key_bound)
+    n = msa_prefill_pairs._META
     for c in range(chunks):
+        if empty[c]:
+            assert np.asarray(meta[n * c : n * c + n]).tolist() == [0] * n
+            continue
         ref_words, ref_blocks, ref_keys, ref_meta = _plan_reference(
             keys[c], local[c], key_bound, HG
         )
         at = slice(c * width, (c + 1) * width)
-        n = msa_prefill_pairs._META
         assert np.asarray(meta[n * c : n * c + n]).tolist() == ref_meta
         np.testing.assert_array_equal(
             np.asarray(words[c * padded : c * padded + ref_words.size]), ref_words
