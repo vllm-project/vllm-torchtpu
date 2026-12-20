@@ -1279,3 +1279,28 @@ def test_decode_step_rows_pads_draft_rows_to_a_decode_bucket():
     ]  # fmt: skip
     assert rows(10, singleton=False) == 10
     assert rows(10, decode_combine=False) == 10
+
+
+@pytest.mark.parametrize("ep,replicas", [(8, 4), (8, 1), (4, 4), (16, 4)])
+def test_chosen_slots_bit_lookup_matches_one_hot(monkeypatch, ep, replicas):
+    """chosen_slots reads the moved flags from one word of bits when they fit
+    in it; the slots equal the [pairs, 128] one-hot lookup's, for hot, cold,
+    out-of-range and negative ids alike (16 x 4 flags take the one-hot)."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel
+
+    g = 48 + replicas
+    rng = np.random.default_rng(ep * 10 + replicas)
+    ids = rng.integers(-3, ep * g + 5, (144, 6)).astype(np.int32)
+    flags = np.zeros((1, 128), np.int32)
+    flags[0, : ep * replicas] = rng.integers(0, 2, ep * replicas)
+
+    def slots():
+        return np.asarray(
+            plan_kernel.chosen_slots(
+                jnp.asarray(ids), jnp.asarray(flags), ep=ep, g=g, replicas=replicas
+            )
+        )
+
+    bits = slots()
+    monkeypatch.setattr(plan_kernel, "_MOVED_BITS", 0)  # every lookup one-hot
+    np.testing.assert_array_equal(bits, slots())

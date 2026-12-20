@@ -385,6 +385,10 @@ def _moved_flags(moved, *, ep, replicas):
     return flags
 
 
+# Moved flags that fit one uint32 word (`chosen_slots`).
+_MOVED_BITS = 32
+
+
 def chosen_slots(ids, moved, *, ep, g, replicas):
     """Primary slot ids (any shape; ids outside [0, ep * g) kept) -> the slot
     each computes on under the moved flags [1, 128] (`_moved_flags`): the
@@ -396,8 +400,21 @@ def chosen_slots(ids, moved, *, ep, g, replicas):
     k = ids - d * g - hot0
     hot = (ids >= 0) & (ids < ep * g) & (k >= 0) & (k < replicas)
     flag = jnp.clip(d * replicas + k, 0, LANES - 1)
-    hit = flag[..., None] == jnp.arange(LANES, dtype=jnp.int32)
-    is_moved = jnp.sum(jnp.where(hit, moved.reshape(LANES), 0), axis=-1) > 0
+    if ep * replicas <= _MOVED_BITS:
+        # One word of moved bits, each pair's bit picked by a shift: a one-hot
+        # [pairs, 128] compare and reduce cost ~4.6 us per 144-row layer.
+        lanes = jnp.arange(_MOVED_BITS, dtype=jnp.uint32)
+        word = jnp.sum(
+            jnp.where(
+                moved.reshape(LANES)[:_MOVED_BITS] != 0, jnp.uint32(1) << lanes, 0
+            ),
+            dtype=jnp.uint32,
+        )
+        shift = jnp.where(hot, flag, 0).astype(jnp.uint32)
+        is_moved = ((word >> shift) & 1) != 0
+    else:
+        hit = flag[..., None] == jnp.arange(LANES, dtype=jnp.int32)
+        is_moved = jnp.sum(jnp.where(hit, moved.reshape(LANES), 0), axis=-1) > 0
     host = d + 1 + k
     host = jnp.where(host >= ep, host - ep, host)
     return jnp.where(hot & is_moved, host * g + rep0 + k, ids)
