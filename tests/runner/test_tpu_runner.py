@@ -284,13 +284,16 @@ def test_suspend_kv_transfer_group_restores_agent_after_failure():
 
 
 @pytest.mark.parametrize(
-    ("outcomes", "raises_after_retry"),
+    ("outcomes", "raises_after_retry", "check_recompilation"),
     [
-        ([False, True], False),
-        ([False, False], True),
+        ([False, True], False, False),
+        ([False, True], False, True),
+        ([False, False], True, False),
     ],
 )
-def test_pcp_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
+def test_pcp_mtp_prefill_warmup_retries_once(
+    outcomes, raises_after_retry, check_recompilation
+):
     attempts = MagicMock(side_effect=outcomes)
     runner = SimpleNamespace(
         enforce_eager=False,
@@ -299,6 +302,7 @@ def test_pcp_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
         num_tokens_paddings=[4096],
         max_model_len=262144,
         num_xla_graphs=7,
+        check_recompilation=check_recompilation,
         _precompile_timed=lambda _label: contextlib.nullcontext(),
         _warmup_one_pcp_mtp_prefill=attempts,
     )
@@ -314,6 +318,7 @@ def test_pcp_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
             "_suspend_kv_transfer_group",
             return_value=contextlib.nullcontext(),
         ),
+        patch.object(tpu_runner.logger, "info") as mock_info,
         expectation,
     ):
         TPUModelRunner._warmup_pcp_mtp_prefill(runner)
@@ -322,6 +327,14 @@ def test_pcp_mtp_prefill_warmup_retries_once(outcomes, raises_after_retry):
         ((4096,), {"quiet": True}),
         ((4096,), {}),
     ]
+    if not raises_after_retry:
+        if check_recompilation:
+            mock_info.assert_any_call("PCP MTP prefill warmup compiled %d graphs", 0)
+        else:
+            mock_info.assert_any_call(
+                "PCP MTP prefill warmup finished "
+                "(set VLLM_XLA_CHECK_RECOMPILATION=1 to count compiled graphs)"
+            )
 
 
 def test_one_pcp_mtp_warmup_builds_prefill_without_decode():
@@ -652,6 +665,219 @@ def test_spec_verify_bucket_reachable_prunes_impossible_pairs():
         512: [128, 192],
         768: [192],
     }
+
+
+@pytest.mark.parametrize("logits_dtype", [torch.bfloat16, torch.float32])
+def test_precompile_rejection_sampler_matches_runtime_random_inputs(
+    monkeypatch, logits_dtype
+):
+    """Sampling and rejection warmup must match compute_selected_logits' output
+    dtype (e.g. FP32 lm_head with BF16 hidden states) and runtime signatures."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+
+    class _RecordingSampler:
+        synthetic_mode = False
+
+        def __init__(self):
+            self.greedy_ids_calls = []
+            self.calls = []
+
+        def greedy_from_token_ids(self, **kwargs):
+            self.greedy_ids_calls.append(kwargs)
+            return torch.zeros((8, 3), dtype=torch.int32)
+
+        def __call__(self, **kwargs):
+            self.calls.append(kwargs)
+            return torch.zeros((8, 3), dtype=torch.int32)
+
+    sampler = _RecordingSampler()
+    sample_calls = []
+    orig_sample = TPUModelRunner.sample_from_logits.__wrapped__
+
+    def _recording_sample(
+        self, logits, temperatures, u, top_k, top_p, all_greedy=False
+    ):
+        sample_calls.append((all_greedy, logits.dtype, temperatures.dtype))
+        return orig_sample(self, logits, temperatures, u, top_k, top_p, all_greedy)
+
+    runner = SimpleNamespace(
+        _is_async_drafter=True,
+        _is_deepseek_v41=False,
+        _fused_greedy_head=None,
+        _hidden_states_dtype=torch.bfloat16,
+        _logits_dtype=torch.bfloat16,
+        is_pooling_model=False,
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        num_tokens_paddings=[6],
+        num_reqs_paddings=[8],
+        max_num_reqs=8,
+        num_reqs_max_model_len=8,
+        vocab_size=16,
+        rejection_sampler=sampler,
+        input_batch=SimpleNamespace(
+            temperature_cpu_tensor=torch.ones(8, dtype=torch.float32),
+            top_k_cpu_tensor=torch.zeros(8, dtype=torch.int32),
+            top_p_cpu_tensor=torch.ones(8, dtype=torch.float32),
+        ),
+        compute_selected_logits=lambda _h, idx: torch.zeros(
+            (idx.shape[0], 16), dtype=logits_dtype
+        ),
+        _verify_logits_paddings=lambda: [],
+        _dp_lockstep_enabled=lambda: False,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    runner._dummy_logits = TPUModelRunner._dummy_logits.__get__(runner)
+    runner._spec_verify_bucket_reachable = (
+        TPUModelRunner._spec_verify_bucket_reachable.__get__(runner)
+    )
+    runner._apply_temperature = TPUModelRunner._apply_temperature.__get__(runner)
+    runner._build_padded_sampling_params = (
+        TPUModelRunner._build_padded_sampling_params.__get__(runner)
+    )
+    runner._greedy_sample = TPUModelRunner._greedy_sample.__get__(runner)
+    runner.sample_from_logits_func = _recording_sample.__get__(runner)
+    runner.spec_bonus_and_target_token_ids = (
+        TPUModelRunner.spec_bonus_and_target_token_ids.__wrapped__.__get__(runner)
+    )
+    runner.spec_gather_bonus_and_target_logits = (
+        TPUModelRunner.spec_gather_bonus_and_target_logits.__wrapped__.__get__(runner)
+    )
+
+    TPUModelRunner._precompile_compute_selected_logits(runner)
+    assert runner._logits_dtype is logits_dtype
+    assert runner._dummy_logits(4).dtype is logits_dtype
+
+    TPUModelRunner._precompile_sample_from_logits(runner)
+    assert sample_calls == [
+        (False, logits_dtype, logits_dtype),
+        (True, logits_dtype, logits_dtype),
+    ]
+    sample_calls.clear()
+
+    TPUModelRunner._precompile_rejection_sampler(runner)
+    warm_random = [c for c in sampler.calls if c.get("do_sampling") is True]
+    warm_grammar = [c for c in sampler.calls if not c.get("do_sampling")]
+    assert len(sampler.greedy_ids_calls) == 1
+    assert len(warm_grammar) == 1
+    assert len(warm_random) == 1
+    assert sampler.greedy_ids_calls[0]["bonus_token_ids"].dtype is torch.int32
+    assert warm_grammar[0]["bonus_token_ids"].dtype is torch.int64
+    assert warm_random[0]["target_logits"].dtype is logits_dtype
+    assert warm_random[0]["temperatures"].dtype is logits_dtype
+
+    sampler.calls.clear()
+    md = SimpleNamespace(
+        draft_token_ids=torch.zeros(6, dtype=torch.int32),
+        draft_lengths=torch.zeros(8, dtype=torch.int32),
+        draft_lengths_cpu=np.zeros(2, dtype=np.int32),
+        bonus_logits_indices=torch.zeros(8, dtype=torch.int32),
+        target_logits_indices=torch.zeros(6, dtype=torch.int32),
+        segment_ids=torch.zeros(6, dtype=torch.int64),
+        group_indices=torch.zeros(6, dtype=torch.int32),
+    )
+    TPUModelRunner._sample_spec_verify_chunk(
+        runner,
+        torch.zeros((6, 16), dtype=logits_dtype),
+        md,
+        grammar_output=None,
+        scheduler_output=SimpleNamespace(),
+        cur_start_idx=0,
+        cur_end_idx=2,
+        all_greedy=False,
+        sampling_generator=None,
+    )
+    assert len(sampler.calls) == 1
+
+    def _sig(kwargs):
+        return {
+            name: (tuple(val.shape), val.dtype, val.stride())
+            if isinstance(val, torch.Tensor)
+            else val
+            for name, val in kwargs.items()
+        }
+
+    assert _sig(warm_random[0]) == _sig(sampler.calls[0])
+
+
+def test_precompile_compute_selected_logits_covers_verify_and_dp_lockstep(monkeypatch):
+    """Spec-verify and idle DP-lockstep index lengths must be precompiled."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    seen_pairs: list[tuple[int, int]] = []
+
+    def _fake_compute(hidden, indices):
+        seen_pairs.append((hidden.shape[0], indices.shape[0]))
+        return torch.zeros((indices.shape[0], 16), dtype=torch.float32)
+
+    runner = SimpleNamespace(
+        _hidden_states_dtype=torch.bfloat16,
+        _logits_dtype=torch.bfloat16,
+        is_pooling_model=False,
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(get_hidden_size=lambda: 4),
+        num_tokens_paddings=[6, 12, 48],
+        num_reqs_paddings=[8, 16, 48],
+        max_num_reqs=48,
+        num_reqs_max_model_len=48,
+        compute_selected_logits=_fake_compute,
+        _verify_logits_paddings=lambda: [6, 12, 48],
+        _dp_lockstep_enabled=lambda: True,
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    TPUModelRunner._precompile_compute_selected_logits(runner)
+    assert set(seen_pairs) == {
+        (6, 6),
+        (6, 8),
+        (6, 48),
+        (12, 6),
+        (12, 8),
+        (12, 12),
+        (12, 16),
+        (12, 48),
+        (48, 6),
+        (48, 8),
+        (48, 12),
+        (48, 16),
+        (48, 48),
+    }
+    assert runner._logits_dtype is torch.float32
+
+    # Pooling models return an empty tensor and must not overwrite _logits_dtype.
+    runner.is_pooling_model = True
+    runner._logits_dtype = torch.bfloat16
+    runner.compute_selected_logits = lambda _h, _i: torch.empty(
+        (0,), dtype=torch.float32
+    )
+    TPUModelRunner._precompile_compute_selected_logits(runner)
+    assert runner._logits_dtype is torch.bfloat16
+
+
+def test_precompile_substitute_placeholder_token_covers_int32_spec_source(monkeypatch):
+    """Async spec substitution sources can be int32 (e.g. DSpark/EAGLE3) or int64."""
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda *a, **k: None)
+    seen: list[tuple[int, int, torch.dtype]] = []
+    monkeypatch.setattr(
+        tpu_runner,
+        "_substitute_placeholder_token",
+        lambda ids, _cur, _pre, nxt: seen.append(
+            (ids.shape[0], nxt.shape[0], nxt.dtype)
+        ),
+    )
+    runner = SimpleNamespace(
+        scheduler_config=SimpleNamespace(async_scheduling=True),
+        _is_async_drafter=True,
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        num_tokens_paddings=[6],
+        num_reqs_paddings=[8],
+        max_num_reqs=8,
+        device=torch.device("cpu"),
+        _precompile_timed=lambda _name: contextlib.nullcontext(),
+    )
+    TPUModelRunner._precompile_substitute_placeholder_token(runner)
+    assert (6, 8, torch.int64) in seen
+    assert (6, 24, torch.int32) in seen
+    assert (6, 24, torch.int64) in seen
 
 
 @pytest.mark.parametrize(
