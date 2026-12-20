@@ -734,13 +734,14 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
             lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
-        for s0 in range(0, fold.rcap, _SLOT_BLOCK):
-
+        def zero(s0):
             @pl.when(jnp.logical_and(s0 >= lo, s0 < cap))
             def _():
-                buf[:, s0 : s0 + _SLOT_BLOCK, :] = jnp.zeros(
+                buf[:, pl.ds(s0, _SLOT_BLOCK), :] = jnp.zeros(
                     (buf.shape[0], _SLOT_BLOCK, buf.shape[2]), buf.dtype
                 )
+
+        _col_steps(fold.rcap // _SLOT_BLOCK, _SLOT_BLOCK, zero, fold.compact)
 
 
 def _fold_gather(
@@ -776,10 +777,12 @@ def _fold_gather(
             )
         for cp in copies:
             cp.wait()
-        for i in range(c1):
+        def sanitize(i):
             # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
             v = stage[i, 0:tb_rows, :]
             stage[i, 0:tb_rows, :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
+
+        _col_steps(c1, 1, sanitize, fold.compact)
         rev = fold.rev_ref[:, pl.ds(t0, tb_rows)]
 
         def block(b, carry):
@@ -851,7 +854,7 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
         row = lax.broadcasted_iota(jnp.int32, (cap, cols), 0)
 
         def block(xi, lo):
-            rows = buf[xi, 0:cap, lo : lo + cols]
+            rows = buf[xi, 0:cap, pl.ds(lo, cols)]
             if "mask" not in fold.overlap:
                 # Rows past the valid prefix were never written.
                 rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
@@ -860,13 +863,14 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
             ).astype(buf.dtype)
 
         if in_place:
-            def k_slice(c0):
+            def col_block(c0):
                 xi = c0 // chunk
-                for lo in range(0, chunk, cols):
-                    buf[xi, 0:num_tokens, lo : lo + cols] = block(xi, lo)
-                out_copy(xi).start()
+                lo = _aligned(c0 - xi * chunk, cols)
+                buf[xi, 0:num_tokens, pl.ds(lo, cols)] = block(xi, lo)
+                # A k-slice leaves once its last column block is in place.
+                _when(lo == chunk - cols, lambda: out_copy(xi).start())
 
-            _col_steps(buf.shape[0], chunk, k_slice, fold.compact)
+            _col_steps(buf.shape[0] * chunk // cols, cols, col_block, fold.compact)
             for xi in range(buf.shape[0]):
                 out_copy(xi).wait()
             return
@@ -898,20 +902,32 @@ def _fold_combine_add(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo) -
         _fold_comb_build(fold, rcap, w_lo)
     row = lax.broadcasted_iota(jnp.int32, (rcap, cols), 0)
 
+    def col_block(xi, lo):
+        col = pl.multiple_of(xi * chunk + lo, cols)
+        blk = out_hbm.at[:, pl.ds(col, cols)]
+        prev = pltpu.make_async_copy(blk, ost.at[0], osem.at[0])
+        prev.start()
+        rows = buf[xi, 0:rcap, pl.ds(lo, cols)]
+        rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
+        y = jnp.dot(comb[0:num_tokens, :], rows, preferred_element_type=jnp.float32)
+        prev.wait()
+        ost[0] = (y + ost[0].astype(jnp.float32)).astype(ost.dtype)
+        done = pltpu.make_async_copy(ost.at[0], blk, osem.at[0])
+        done.start()
+        done.wait()
+
+    if fold.compact:
+        def step(k, carry):
+            xi = k // (chunk // cols)
+            col_block(xi, pl.multiple_of(k * cols - xi * chunk, cols))
+            return carry
+
+        lax.fori_loop(0, buf.shape[0] * chunk // cols, step, 0)
+        return
+
     def k_slice(xi, carry):
         for lo in range(0, chunk, cols):
-            col = pl.multiple_of(xi * chunk + lo, cols)
-            blk = out_hbm.at[:, pl.ds(col, cols)]
-            prev = pltpu.make_async_copy(blk, ost.at[0], osem.at[0])
-            prev.start()
-            rows = buf[xi, 0:rcap, lo : lo + cols]
-            rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
-            y = jnp.dot(comb[0:num_tokens, :], rows, preferred_element_type=jnp.float32)
-            prev.wait()
-            ost[0] = (y + ost[0].astype(jnp.float32)).astype(ost.dtype)
-            done = pltpu.make_async_copy(ost.at[0], blk, osem.at[0])
-            done.start()
-            done.wait()
+            col_block(xi, lo)
         return carry
 
     lax.fori_loop(0, buf.shape[0], k_slice, 0)

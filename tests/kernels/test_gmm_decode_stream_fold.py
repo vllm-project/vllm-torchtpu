@@ -458,10 +458,12 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
         (384, 0.12, 3, 256, None, ""),  # 3 token blocks (the gather loop), cap < rows
         (512, 0.06, 2, 512, None, "comb+hid+mask"),  # 4 token blocks
         (192, 0.9, 2, 256, None, ""),  # windows past rcap (combine_add)
+        (384, 0.5, 3, 256, 1, "comb+hid+mask"),  # windows, 3 token blocks, masked
     ],
 )
 def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap):
-    """compact=True rolls column and token-block loops only: same bits."""
+    """compact=True rolls the cold loops only (activation, write-back,
+    combine, gather, mask): same bits."""
     wts = _weights()
     revert, gs, valid, w, _ = _routing(num_tokens, 4, 13, share, hot)
     hidden = jax.random.uniform(
