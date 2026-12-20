@@ -161,6 +161,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS: str = ""
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS: int = 0
@@ -1625,6 +1626,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # under them instead of streaming them from HBM after. Same bits.
     "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
+    ),
+    # The target model's Pallas all-reduces of the row counts in these ranges
+    # ("lo-hi,...", e.g. "16-16,64-512"; flat and RH kernels) state their
+    # duration to XLA the same way, so memory-space assignment can prefetch
+    # the next layer's weights under them. A draft that shares the target's
+    # op (no draft op of its own: no int8 target payload and no
+    # TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE) takes them too. ""
+    # (default): none do. Same bits.
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS": env_str(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS", ""
     ),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the

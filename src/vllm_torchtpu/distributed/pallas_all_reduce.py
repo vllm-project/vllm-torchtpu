@@ -126,14 +126,18 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           hier_tab: np.ndarray | None = None, hier_mode: str = "ag",
           hier_min_rows: int = 0, rh_tab: np.ndarray | None = None,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
-          rh_max_rows: int = 0, estimate: bool = False, rh_xchg_min_rows: int = 0):
+          rh_max_rows: int = 0, estimate: bool = False, rh_xchg_min_rows: int = 0,
+          estimate_rows: tuple[tuple[int, int], ...] = ()):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
-    (`kernel.cost_estimate`; the two-level kernel always does). The RH
-    kernel's bf16 / f32 calls of at least ``rh_xchg_min_rows`` > 0 rows
-    exchange both partials at the third level (`rh_xchg`)."""
+    (`kernel.cost_estimate`; the two-level kernel always does); with it off,
+    only the calls whose row count a (lo, hi) range of ``estimate_rows``
+    holds. The RH kernel's bf16 / f32 calls of at least
+    ``rh_xchg_min_rows`` > 0 rows exchange both partials at the third level
+    (`rh_xchg`)."""
 
     def body(x, rank):
         rows, hidden = x.shape
+        est = estimate or rows_in(estimate_rows, rows)
         rh_min = rh_min_rows if rh_tab is not None else 0
         # Static per bucket: decided at trace time inside the op. Buckets the
         # int8 RH modes take above the byte cap (rh_max_rows) go before qar.
@@ -159,19 +163,41 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, est,
                                    RH_Q_GROUP_MIN_ROWS, rh_xchg(rows, rh_xchg_min_rows))
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if (hier_tab is not None and rows >= hier_min_rows
                     and hier_applies_ar(rows, hidden, n, hier_rows, direct_rows)):
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
             else:
-                out = kernel.all_reduce(x, rank, n, direct_rows, estimate)
+                out = kernel.all_reduce(x, rank, n, direct_rows, est)
         else:
             out = lax.psum(x, axis)
         return _qdq(out) if qdq else out
 
     return body
+
+
+def row_ranges(spec: str) -> tuple[tuple[int, int], ...]:
+    """(lo, hi) per entry of a "lo-hi,..." list (TPU_TP_PALLAS_ALL_REDUCE_COST_
+    ESTIMATE_ROWS); a bare count is that count alone, an open end of "lo-hi"
+    unbounded; ";" also separates entries."""
+    out = []
+    for entry in spec.replace(";", ",").split(","):
+        lo, sep, hi = entry.strip().partition("-")
+        if not (lo or sep):
+            continue
+        if not (lo or "0").isdigit() or not (hi or "0").isdigit():
+            raise ValueError("TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS: bad entry "
+                             f"{entry!r}")
+        hi = hi if sep else lo
+        out.append((int(lo or 0), int(hi) if hi else 1 << 30))
+    return tuple(out)
+
+
+def rows_in(ranges: tuple[tuple[int, int], ...], rows: int) -> bool:
+    """Whether a (lo, hi) range of ``ranges`` (`row_ranges`) holds ``rows``."""
+    return any(lo <= rows <= hi for lo, hi in ranges)
 
 
 def rh_xchg(rows: int, min_rows: int) -> bool:
@@ -333,7 +359,8 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
              rh_tab: np.ndarray | None = None,
-             rh_mode: str | None = None, estimate: bool = False):
+             rh_mode: str | None = None, estimate: bool = False,
+             estimate_rows: tuple[tuple[int, int], ...] = ()):
     """The op's per-device body over (x, rank) (`_make_op`'s arguments).
     `rh_mode` overrides TPU_TP_PALLAS_ALL_REDUCE_RH_MODE (the draft op)."""
     axis = mesh.axis_names[0]
@@ -347,21 +374,22 @@ def _op_body(mesh, max_bytes: int, direct_rows: int = 0,
                  rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
                  max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, 0), estimate,
-                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS)
+                 envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS, estimate_rows)
 
 
 def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
              qdq_min_rows: int = 0, qar_min_rows: int = 0,
              hier_tab: np.ndarray | None = None,
              rh_tab: np.ndarray | None = None,
-             rh_mode: str | None = None, tag: str = "", estimate: bool = False):
+             rh_mode: str | None = None, tag: str = "", estimate: bool = False,
+             estimate_rows: tuple[tuple[int, int], ...] = ()):
     axis = mesh.axis_names[0]
     rh_mode = rh_mode or envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE
     hier_rows = max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0) if hier_tab is not None else 0
     specs = (P(axis), P(axis))
     sharded = jax.shard_map(
         _op_body(mesh, max_bytes, direct_rows, qdq_min_rows, qar_min_rows,
-                 hier_tab, rh_tab, rh_mode, estimate),
+                 hier_tab, rh_tab, rh_mode, estimate, estimate_rows),
         mesh=mesh,
         in_specs=specs,
         out_specs=P(axis),
@@ -385,6 +413,7 @@ def _make_op(mesh, max_bytes: int, direct_rows: int = 0,
         + (f"_hier_{envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE}" if hier_rows else "")
         + (f"_rh_{rh_mode}" if rh_tab is not None else "")
         + ("_est" if estimate else "")
+        + ("_est_rows" if estimate_rows and not estimate else "")
         + tag,
         fn,
         mesh=mesh,
@@ -792,7 +821,12 @@ def arm(hidden: int, device: torch.device) -> bool:
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
-    op = _make_op(*op_args)
+    est_rows = row_ranges(envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS)
+    op = _make_op(*op_args, estimate_rows=est_rows)
+    if est_rows:
+        logger.info("tp_all_reduce: flat and RH kernel calls of %s rows state their"
+                    " duration to XLA (TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS)",
+                    envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE_ROWS)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
@@ -891,7 +925,7 @@ def arm(hidden: int, device: torch.device) -> bool:
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
                    hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate_rows=est_rows)
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -905,7 +939,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
         op_args = (mesh, max_bytes, direct_rows, qdq_min_rows, 0, hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate_rows=est_rows)
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",
