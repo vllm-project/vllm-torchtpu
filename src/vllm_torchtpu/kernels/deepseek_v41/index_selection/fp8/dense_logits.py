@@ -38,7 +38,9 @@ from .tuned import (
 _LIVE_FILL = envs.TPU_DEEPSEEK_V41_INDEXER_LIVE_KEY_PAGES
 # Resident tiles score partial tiles in this many steps per tile (halves for
 # streamed tiles, whose K prefetch interleaves with the half tile's stages).
-_RESIDENT_STEPS = 4
+# Every step is a separate unrolled emit, so code grows with the step count:
+# 8 steps compile to ~45k bundles, 16 to ~2x that and run several times slower.
+_RESIDENT_STEPS = 8
 
 
 def _page_address(pages, layout, first_bank_rows):

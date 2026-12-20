@@ -209,13 +209,15 @@ def test_unfilled_tiles_keep_every_visible_score():
 
 
 # Requests span several query groups and grow, shrink and change tiles. The
-# "steps" bases end their last tile in each quarter, so resident groups take
-# every partial step (quarter, half, three quarters, whole).
+# "steps" bases end their last tile in each eighth, so resident groups take
+# every partial step, the half tile and the whole tile, and one partial step
+# follows a whole tile.
 _RESIDENT_REQUESTS = {
     "tiles": ([13, 1, 20, 7, 6], [65536 - 6, 200000, 1000, 131072 + 9, 0]),
     "steps": (
-        [9, 17, 8, 12, 3],
-        [10000, 16384 + 100, 32768 + 5000, 49152 + 100, 65536 + 40000],
+        [9, 17, 8, 12, 3, 10, 6, 11, 7],
+        [3000, 8192 + 100, 16384 + 5000, 24576 + 100]
+        + [32768 + 5000, 40960 + 100, 49152 + 100, 57344 + 3000, 65536 + 24676],
     ),
 }
 
