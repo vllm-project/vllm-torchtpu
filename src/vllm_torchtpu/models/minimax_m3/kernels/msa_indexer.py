@@ -2517,6 +2517,7 @@ def _class_scores(
                 and dopt.spread
                 and 0 < num_tokens <= dopt.loop_rows
                 and not (dopt.quad or dopt.tail or dopt.token_scores)
+                and not (dopt.flat and num_tokens >= dopt.flat_min_rows)
             )
             if chunk_loop:
                 dopt = dopt._replace(defer=False, dyn_slot=True, half=False, full=False)

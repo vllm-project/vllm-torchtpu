@@ -222,7 +222,9 @@ def test_decode_opt_loop_rows_bound(monkeypatch):
     assert _run(monkeypatch, spec + ",loop64", args, lower=True) == _run(
         monkeypatch, spec, args, lower=True
     )
-FLAT_BASE = "noclamp,defer,lanes,ds,spread,pages256,even,oneclass,vout,half"
+
+
+FLAT_BASE = _SERVED
 
 
 @pytest.mark.parametrize("flat", ["flat8", "flat4"])
@@ -255,6 +257,18 @@ def test_decode_opt_flat_min_rows(monkeypatch):
     for min_rows, same in ((rows + 1, True), (rows, False)):
         spec = f"{FLAT_BASE},flat8,flatmin{min_rows}"
         assert (_run(monkeypatch, spec, args, lower=True) == plain) == same
+
+
+def test_decode_opt_loop_yields_to_flat(monkeypatch):
+    # A class both loop<N> and flat<N> apply to takes the flat stream; below
+    # flatmin<N> it keeps the chunk loop.
+    args, _ = _case(7, HALF_CTX, 6, 512)
+    rows = int(args[0].shape[0])
+    loop = _run(monkeypatch, f"{FLAT_BASE},loop64", args, lower=True)
+    flat = _run(monkeypatch, f"{FLAT_BASE},flat8,flatmin{rows}", args, lower=True)
+    both = f"{FLAT_BASE},loop64,flat8,flatmin"
+    assert _run(monkeypatch, f"{both}{rows}", args, lower=True) == flat
+    assert _run(monkeypatch, f"{both}{rows + 1}", args, lower=True) == loop
 
 
 def test_decode_opt_flat4_max_rows(monkeypatch):
