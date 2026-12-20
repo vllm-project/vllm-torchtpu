@@ -381,19 +381,29 @@ class TestTpuCompilerCache:
 
             canonical = hash_for(
                 "--xla_tpu_scoped_vmem_limit_kib=98304 "
+                "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=8192 "
                 "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096 "
-                "--xla_tpu_use_dynamic_smem_negotiation=true"
+                "--xla_tpu_use_dynamic_smem_negotiation=true "
+                "--xla_tpu_use_enhanced_launch_barrier=true"
             )
-            # Shadowed earlier defaults and reordered flags must hit the same cache.
+            # Shadowed earlier defaults and reordered flags across all five
+            # allowlisted scalar TPU flags must hit the same cache.
             shadowed_and_reordered = hash_for(
-                "  --xla_tpu_use_dynamic_smem_negotiation=true\n"
+                "  --xla_tpu_use_enhanced_launch_barrier=false\n"
+                "  --xla_tpu_use_dynamic_smem_negotiation=false "
                 "  --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=67108864 "
+                "  --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=67108864 "
                 "  --xla_tpu_scoped_vmem_limit_kib=65536 "
                 "  --xla_tpu_scoped_vmem_limit_kib=98304 "
-                "  --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096  "
+                "  --xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=8192 "
+                "  --xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096 "
+                "  --xla_tpu_use_dynamic_smem_negotiation=true "
+                "  --xla_tpu_use_enhanced_launch_barrier=true  "
             )
             reversed_override = hash_for(
+                "--xla_tpu_use_enhanced_launch_barrier=true "
                 "--xla_tpu_use_dynamic_smem_negotiation=true "
+                "--xla_tpu_sparse_core_all_gather_offload_min_size_in_bytes=8192 "
                 "--xla_tpu_sparse_core_all_reduce_offload_min_size_in_bytes=4096 "
                 "--xla_tpu_scoped_vmem_limit_kib=98304 "
                 "--xla_tpu_scoped_vmem_limit_kib=65536"
@@ -401,6 +411,10 @@ class TestTpuCompilerCache:
 
         assert shadowed_and_reordered == canonical
         assert reversed_override != canonical
+
+    _SHADOWED_VMEM = (
+        "--xla_tpu_scoped_vmem_limit_kib=65536 --xla_tpu_scoped_vmem_limit_kib=98304"
+    )
 
     @pytest.mark.parametrize(
         ("raw", "expected"),
@@ -469,17 +483,25 @@ class TestTpuCompilerCache:
                 "--xla_enable_nccl_symmetric_buffers_for_collectives=a "
                 "--xla_enable_nccl_symmetric_buffers_for_collectives=b",
             ),
+            ("--xla_unknown=1 --xla_unknown=2", "--xla_unknown=1 --xla_unknown=2"),
             (
-                "--xla_unknown=1 --xla_unknown=2",
-                "--xla_unknown=1 --xla_unknown=2",
+                "--undefok=foo --undefok=bar --undefok=foo",
+                "--undefok=foo --undefok=bar --undefok=foo",
             ),
-            # Set-like XLA pass flags deduplicate non-adjacent repeats while
+            # HLO pass-filter flags deduplicate non-adjacent repeats while
             # preserving distinct and empty entries.
             (
                 "--xla_disable_hlo_passes=pass_a "
                 "--xla_disable_hlo_passes=pass_b "
                 "--xla_disable_hlo_passes=pass_a",
                 "--xla_disable_hlo_passes=pass_a --xla_disable_hlo_passes=pass_b",
+            ),
+            (
+                "--xla_enable_hlo_passes_only=pass_a "
+                "--xla_enable_hlo_passes_only=pass_b "
+                "--xla_enable_hlo_passes_only=pass_a",
+                "--xla_enable_hlo_passes_only=pass_a "
+                "--xla_enable_hlo_passes_only=pass_b",
             ),
             (
                 "--xla_disable_hlo_passes= --xla_disable_hlo_passes=",
@@ -503,23 +525,42 @@ class TestTpuCompilerCache:
                 "--xla_backend_extra_options=k=1",
             ),
             # Space-separated tokens, single-dash or hyphenated flags, quotes,
-            # and indirect flagfiles stay untouched.
-            ("--xla_bool_flag false", "--xla_bool_flag false"),
-            ("-xla_foo=1", "-xla_foo=1"),
+            # backslashes, and indirect flag expansion bail out without merging
+            # or hoisting repeated allowlisted flags.
+            (
+                f"--xla_bool_flag false {_SHADOWED_VMEM}",
+                f"--xla_bool_flag false {_SHADOWED_VMEM}",
+            ),
+            (f"-xla_foo=1 {_SHADOWED_VMEM}", f"-xla_foo=1 {_SHADOWED_VMEM}"),
             (
                 "--xla-tpu-scoped-vmem-limit-kib=65536 "
                 "--xla_tpu_scoped_vmem_limit_kib=98304",
                 "--xla-tpu-scoped-vmem-limit-kib=65536 "
                 "--xla_tpu_scoped_vmem_limit_kib=98304",
             ),
-            ("--xla_foo='4096'", "--xla_foo='4096'"),
             (
-                '  --xla_foo="unterminated   --xla_bar=1  ',
-                '--xla_foo="unterminated   --xla_bar=1',
+                f"  --xla_foo='a   b' {_SHADOWED_VMEM}  ",
+                f"--xla_foo='a   b' {_SHADOWED_VMEM}",
             ),
             (
-                "--flagfile=/tmp/b --flagfile=/tmp/a",
-                "--flagfile=/tmp/b --flagfile=/tmp/a",
+                f'  --xla_foo="unterminated   {_SHADOWED_VMEM}  ',
+                f'--xla_foo="unterminated   {_SHADOWED_VMEM}',
+            ),
+            (
+                rf"  --xla_dump_to=/tmp/a\b {_SHADOWED_VMEM}  ",
+                rf"--xla_dump_to=/tmp/a\b {_SHADOWED_VMEM}",
+            ),
+            (
+                f"--flagfile=/tmp/a {_SHADOWED_VMEM}",
+                f"--flagfile=/tmp/a {_SHADOWED_VMEM}",
+            ),
+            (
+                f"--fromenv=XLA_EXTRA {_SHADOWED_VMEM}",
+                f"--fromenv=XLA_EXTRA {_SHADOWED_VMEM}",
+            ),
+            (
+                f"--tryfromenv=XLA_EXTRA {_SHADOWED_VMEM}",
+                f"--tryfromenv=XLA_EXTRA {_SHADOWED_VMEM}",
             ),
         ],
     )

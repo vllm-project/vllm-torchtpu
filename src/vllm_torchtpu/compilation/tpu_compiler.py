@@ -299,7 +299,6 @@ _SCALAR_TPU_XLA_FLAGS = frozenset(
 _SET_LIKE_XLA_FLAGS = frozenset(
     {
         # keep-sorted start
-        "--undefok",
         "--xla_disable_hlo_passes",
         "--xla_enable_hlo_passes_only",
         # keep-sorted end
@@ -543,7 +542,7 @@ def _reloadable_kernel_relpaths(repo_root: Path) -> list[str]:
 
 
 def _normalize_xla_flag_env(raw: str | None) -> str | None:
-    """Merge and sort allowlisted scalar TPU flags, dedupe set-like pass flags,
+    """Merge and sort allowlisted scalar TPU flags, dedupe HLO pass-filter flags,
     and keep unlisted flags and non-canonical inputs in order."""
     if raw is None:
         return None
