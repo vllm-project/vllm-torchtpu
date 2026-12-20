@@ -55,7 +55,8 @@ def _metadata(reqs, rng):
 
 def _check(devices: int, hidden: int, case: str, boundary: bool) -> None:
     """Two layers, each on its own pool: the second layer's k|v call writes
-    the first layer's new piece rows, the second's are written on their own."""
+    the first layer's new piece rows and k|v rows, the second's are written
+    on their own."""
     import jax
     import jax.numpy as jnp
     from jax.experimental.pallas import tpu as pltpu
@@ -115,20 +116,24 @@ def _check(devices: int, hidden: int, case: str, boundary: bool) -> None:
             partial = h.astype(jnp.float32) + partial
         return [y_kv, a, (partial + y.astype(jnp.float32)).astype(y.dtype)], pool
 
-    def piece_layer(xs, h, pool, t_kv, t_attn, t_mlp, column, flush):
+    def piece_layer(xs, h, pool, t_kv, t_attn, t_mlp, column, flush, flush_rows):
         x_kv, x_attn, x_mlp = xs
-        y_kv, pool, (rows_attn, rows_mlp), other = short_conv.short_conv_read_pieces(
-            x_kv,
-            pool,
-            t_kv,
-            None,
-            *metadata,
-            chan_offset=0,
-            column=column,
-            piece_offsets=offsets,
-            piece_width=width,
-            flush=flush,
-            interpret=interpret,
+        y_kv, pool, (rows_attn, rows_mlp), other, rows_kv = (
+            short_conv.short_conv_read_pieces(
+                x_kv,
+                pool,
+                t_kv,
+                None,
+                *metadata,
+                chan_offset=0,
+                column=column,
+                piece_offsets=offsets,
+                piece_width=width,
+                flush=flush,
+                flush_rows=flush_rows,
+                defer=True,
+                interpret=interpret,
+            )
         )
         a, rows_attn = piece_reduce(
             x_attn, piece_conv.PieceConv(k, _SLOTS, 0), t_attn, rows_attn, *rows_md
@@ -142,7 +147,7 @@ def _check(devices: int, hidden: int, case: str, boundary: bool) -> None:
             *rows_md,
             *residual,
         )
-        return [y_kv, a, out], pool, (rows_attn, rows_mlp), other
+        return [y_kv, a, out], pool, (rows_attn, rows_mlp), other, rows_kv
 
     def local(x_kv, x_attn, x_mlp, h, pool_a, pool_b, t_kv, t_attn, t_mlp, layout):
         xs = (x_kv, x_attn, x_mlp)
@@ -152,14 +157,14 @@ def _check(devices: int, hidden: int, case: str, boundary: bool) -> None:
         want_b, want_pool_b = plain_layer(xs_b, h, pool_b, t_kv, t_attn, t_mlp)
         mine = layout[jax.lax.axis_index("x")]
         column = mine[:1]
-        got_a, pool_a, rows_a, _ = piece_layer(
-            xs, h, pool_a, t_kv, t_attn, t_mlp, column, None
+        got_a, pool_a, rows_a, _, kv_a = piece_layer(
+            xs, h, pool_a, t_kv, t_attn, t_mlp, column, None, None
         )
-        got_b, pool_b, rows_b, pool_a = piece_layer(
-            xs_b, h, pool_b, t_kv, t_attn, t_mlp, column, (pool_a, rows_a)
+        got_b, pool_b, rows_b, pool_a, kv_b = piece_layer(
+            xs_b, h, pool_b, t_kv, t_attn, t_mlp, column, (pool_a, rows_a), kv_a
         )
         pool_b = short_conv.write_pieces(
-            pool_b, column, rows_b, offsets, interpret=interpret
+            pool_b, column, rows_b, offsets, (kv_b, 0), interpret=interpret
         )
         lane = jnp.arange(hidden)
         owned = jnp.tile((lane >= mine[0]) & (lane < mine[1]), 2)
@@ -247,6 +252,31 @@ def test_pieces_partition_the_row(devices, hidden, layout) -> None:
     for start, end in got:
         hits[start:end] += 1
     assert np.all(hits == 1)
+
+
+@pytest.mark.parametrize("channels,dyn_width", [(256, 16), (2048, 128)])
+def test_piece_reads_take_the_decode_path(channels, dyn_width) -> None:
+    """The k|v call of a piece step defers its rows, which only the decode
+    path does: wherever a piece read is offered, the decode path fits, at
+    every slot count and both decode buckets."""
+    from vllm_torchtpu.models.inkling2_mini.kernels import short_conv
+
+    offered = []
+    for slots in (9, 33, 64, 128, 192, 256, 320, 400, 512, 700):
+        for tokens in (16, 32):
+            if not short_conv.reads_pieces(
+                tokens, channels, slots, _KERNEL_SIZE, dyn_width
+            ):
+                continue
+            offered.append(slots)
+            block_tokens, blocks, block_channels = short_conv._blocks(
+                tokens, channels, slots, _KERNEL_SIZE
+            )
+            assert short_conv._takes_decode_path(
+                block_tokens, blocks, block_channels, slots, _KERNEL_SIZE, dyn_width
+            ), (tokens, slots)
+    # The served Inkling-2-Small rank (2 x 128 k|v channels, 33 slots) reads.
+    assert channels != 256 or 33 in offered
 
 
 if __name__ == "__main__":

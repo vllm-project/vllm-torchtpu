@@ -58,16 +58,19 @@ class ConvChain(NamedTuple):
 
 class PieceRows(NamedTuple):
     """This rank's slot rows of the attention-output and MoE-output streams on
-    its piece of columns (``all_reduce.PieceConvOps``), read by the k|v call."""
+    its piece of columns (``all_reduce.PieceConvOps``), read by the k|v call,
+    and the k|v call's new rows of its own streams, which it leaves to the
+    next layer's k|v call (or ``PendingPieces.write``) to write."""
 
     attention: torch.Tensor
     mlp: torch.Tensor
+    kv: torch.Tensor
 
 
 class PendingPieces(NamedTuple):
-    """A layer's new piece rows, not yet in its pool: the next layer's k|v
-    call writes them (``Inkling2ConvState.conv_read_pieces``), the last
-    layer's are written on their own (``write``)."""
+    """A layer's new piece rows and k|v rows, not yet in its pool: the next
+    layer's k|v call writes them (``Inkling2ConvState.conv_read_pieces``),
+    the last layer's are written on their own (``write``)."""
 
     state: Inkling2ConvState
     column: torch.Tensor
@@ -114,11 +117,15 @@ class Inkling2ConvState(nn.Module, MambaBase):
         prefix: str,
         *,
         kv_channels: int,
+        kv_heads: int,
         hidden_size: int,
         kernel_size: int,
     ) -> None:
         super().__init__()
         self.prefix = prefix
+        # The most dynamic taps a token of the k|v call takes (global layers:
+        # one row of kernel_size taps per k and v head).
+        self.kv_dyn_width = 2 * kv_heads * kernel_size
         self.state_shape = conv_state_shape(
             kv_channels=kv_channels, hidden_size=hidden_size, kernel_size=kernel_size
         )
@@ -263,6 +270,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
             self.widths[ConvStream.KEY] + self.widths[ConvStream.VALUE],
             num_slots,
             self.kernel_size,
+            self.kv_dyn_width,
         )
 
     def _piece_offsets(self) -> tuple[int, int]:
@@ -284,18 +292,28 @@ class Inkling2ConvState(nn.Module, MambaBase):
         """``conv`` of a decode bucket that also reads this rank's piece rows
         (columns ``[column, column + width)``) of the output streams, whose
         convs run inside the all-reduces (``all_reduce.PieceConvOps``), and
-        writes ``flush``'s (the previous layer's new rows) to its pool."""
+        writes ``flush``'s (the previous layer's new rows) to its pool. Its
+        own new rows are returned (``PieceRows.kv``), not written."""
         if flush is not None:
             # The kernel writes them at this layer's piece columns (the
-            # column is the rank's, the same for every layer).
+            # column is the rank's, the same for every layer) and channels.
             assert flush.state._piece_offsets() == self._piece_offsets()
+            assert flush.state.channel_offsets == self.channel_offsets
         state_indices, query_start_loc, request_distribution, seq_lens = self.metadata()
-        y, attention, mlp = sconv.inkling2_short_conv_read_pieces(
+        y, attention, mlp, kv = sconv.inkling2_short_conv_read_pieces(
             x,
             self.kv_cache[0],
             taps,
             dyn_taps=dyn_taps,
-            flush=None if flush is None else (flush.state.kv_cache[0], flush.rows),
+            flush=(
+                None
+                if flush is None
+                else (
+                    flush.state.kv_cache[0],
+                    (flush.rows.attention, flush.rows.mlp),
+                    flush.rows.kv,
+                )
+            ),
             column=column,
             state_indices=state_indices,
             query_start_loc=query_start_loc,
@@ -305,12 +323,18 @@ class Inkling2ConvState(nn.Module, MambaBase):
             piece_offsets=self._piece_offsets(),
             piece_width=width,
         )
-        return y, PieceRows(attention, mlp)
+        return y, PieceRows(attention, mlp, kv)
 
     def write_pieces(self, column: torch.Tensor, rows: PieceRows) -> None:
-        """Writes this rank's new piece rows of the output streams."""
+        """Writes this rank's new piece rows of the output streams and the
+        k|v call's new rows."""
         sconv.inkling2_write_pieces(
-            self.kv_cache[0], column, tuple(rows), self._piece_offsets()
+            self.kv_cache[0],
+            column,
+            (rows.attention, rows.mlp),
+            self._piece_offsets(),
+            rows.kv,
+            self.channel_offsets[ConvStream.KEY],
         )
 
     def owned_columns(self, owned: torch.Tensor) -> torch.Tensor | None:

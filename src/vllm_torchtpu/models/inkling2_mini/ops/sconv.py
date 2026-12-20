@@ -651,32 +651,31 @@ def inkling2_short_conv_read_pieces(
     chan_offset: int,
     piece_offsets: tuple[int, int],
     piece_width: int,
-    flush: tuple[torch.Tensor, tuple[torch.Tensor, ...]] | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Torch entry of ``short_conv_read_pieces`` for two piece streams:
-    returns ``(y, piece rows of the first, of the second)``; updates ``pool``
-    (and ``flush``'s other pool, given its two piece rows) in place."""
+    flush: tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor] | None = None,
+) -> tuple[torch.Tensor, ...]:
+    """Torch entry of ``short_conv_read_pieces`` for two piece streams, its
+    own stream's new rows deferred: returns ``(y, piece rows of the first, of
+    the second, new rows)``; updates ``pool`` (and ``flush``'s other pool,
+    given its two piece rows and the deferred rows of this stream) in place."""
     metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
     args = (column, *metadata, chan_offset, *piece_offsets, piece_width)
     if flush is not None:
-        other, rows = flush
+        other, pieces, rows = flush
         if dyn_taps is None:
-            new_pool, new_other, y, first, second = _read_pieces_flush_op(
-                pool, other, x, taps, *rows, *args
+            new_pool, new_other, *out = _read_pieces_flush_op(
+                pool, other, x, taps, *pieces, rows, *args
             )
         else:
-            new_pool, new_other, y, first, second = _dynamic_read_pieces_flush_op(
-                pool, other, x, taps, dyn_taps, *rows, *args
+            new_pool, new_other, *out = _dynamic_read_pieces_flush_op(
+                pool, other, x, taps, dyn_taps, *pieces, rows, *args
             )
         other.copy_(new_other)
     elif dyn_taps is None:
-        new_pool, y, first, second = _read_pieces_op(pool, x, taps, *args)
+        new_pool, *out = _read_pieces_op(pool, x, taps, *args)
     else:
-        new_pool, y, first, second = _dynamic_read_pieces_op(
-            pool, x, taps, dyn_taps, *args
-        )
+        new_pool, *out = _dynamic_read_pieces_op(pool, x, taps, dyn_taps, *args)
     pool.copy_(new_pool)
-    return y, first, second
+    return tuple(out)
 
 
 def _read_pieces(
@@ -689,9 +688,9 @@ def _read_pieces(
     chan_offset: int,
     piece_offsets: tuple[int, int],
     piece_width: int,
-    flush: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
+    flush: tuple[jax.Array, tuple[jax.Array, ...], jax.Array] | None = None,
 ) -> tuple[jax.Array, ...]:
-    y, pool, pieces, other = short_conv_read_pieces(
+    y, pool, pieces, other, new_rows = short_conv_read_pieces(
         x,
         pool,
         taps,
@@ -701,9 +700,12 @@ def _read_pieces(
         column=column,
         piece_offsets=piece_offsets,
         piece_width=piece_width,
-        flush=flush,
+        flush=None if flush is None else flush[:2],
+        flush_rows=None if flush is None else flush[2],
+        defer=True,
     )
-    return (pool, y, *pieces) if other is None else (pool, other, y, *pieces)
+    out = (y, *pieces, new_rows)
+    return (pool, *out) if other is None else (pool, other, *out)
 
 
 @pallas.jax_op("pallas::inkling2_mini_short_conv_read_pieces", donate_argnums=(0,))
@@ -773,7 +775,13 @@ def _fake_read_pieces(
     piece_width = args[-1]
     assert isinstance(piece_width, int)
     piece = _slot_rows(pool, piece_width)
-    return torch.empty_like(pool), torch.empty_like(x), piece, torch.empty_like(piece)
+    return (
+        torch.empty_like(pool),
+        torch.empty_like(x),
+        piece,
+        torch.empty_like(piece),
+        _slot_rows(pool, x.shape[1]),
+    )
 
 
 @pallas.jax_op(
@@ -786,6 +794,7 @@ def _read_pieces_flush_op(
     taps: jax.Array,
     first_rows: jax.Array,
     second_rows: jax.Array,
+    rows: jax.Array,
     column: jax.Array,
     state_indices: jax.Array,
     query_start_loc: jax.Array,
@@ -807,7 +816,7 @@ def _read_pieces_flush_op(
         chan_offset,
         (first_offset, second_offset),
         piece_width,
-        flush=(other, (first_rows, second_rows)),
+        flush=(other, (first_rows, second_rows), rows),
     )
 
 
@@ -823,6 +832,7 @@ def _dynamic_read_pieces_flush_op(
     dyn_taps: jax.Array,
     first_rows: jax.Array,
     second_rows: jax.Array,
+    rows: jax.Array,
     column: jax.Array,
     state_indices: jax.Array,
     query_start_loc: jax.Array,
@@ -844,15 +854,15 @@ def _dynamic_read_pieces_flush_op(
         chan_offset,
         (first_offset, second_offset),
         piece_width,
-        flush=(other, (first_rows, second_rows)),
+        flush=(other, (first_rows, second_rows), rows),
     )
 
 
 def _fake_read_pieces_flush(
     pool: torch.Tensor, other: torch.Tensor, x: torch.Tensor, *args: object
 ) -> tuple[torch.Tensor, ...]:
-    new_pool, y, first, second = _fake_read_pieces(pool, x, *args)
-    return new_pool, torch.empty_like(other), y, first, second
+    new_pool, *out = _fake_read_pieces(pool, x, *args)
+    return new_pool, torch.empty_like(other), *out
 
 
 _read_pieces_op.register_fake(_fake_read_pieces)
@@ -866,10 +876,14 @@ def inkling2_write_pieces(
     column: torch.Tensor,
     pieces: tuple[torch.Tensor, torch.Tensor],
     piece_offsets: tuple[int, int],
+    rows: torch.Tensor,
+    chan_offset: int,
 ) -> None:
-    """Torch entry of ``write_pieces`` for two piece streams; updates
-    ``pool`` in place."""
-    pool.copy_(_write_pieces_op(pool, column, *pieces, *piece_offsets))
+    """Torch entry of ``write_pieces`` for two piece streams and a deferred
+    stream's rows at ``chan_offset``; updates ``pool`` in place."""
+    pool.copy_(
+        _write_pieces_op(pool, column, *pieces, rows, *piece_offsets, chan_offset)
+    )
 
 
 @pallas.jax_op("pallas::inkling2_mini_short_conv_write_pieces", donate_argnums=(0,))
@@ -878,10 +892,18 @@ def _write_pieces_op(
     column: jax.Array,
     first: jax.Array,
     second: jax.Array,
+    rows: jax.Array,
     first_offset: int,
     second_offset: int,
+    chan_offset: int,
 ) -> jax.Array:
-    return write_pieces(pool, column, (first, second), (first_offset, second_offset))
+    return write_pieces(
+        pool,
+        column,
+        (first, second),
+        (first_offset, second_offset),
+        (rows, chan_offset),
+    )
 
 
 @_write_pieces_op.register_fake

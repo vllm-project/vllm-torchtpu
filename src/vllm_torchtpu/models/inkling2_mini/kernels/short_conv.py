@@ -35,6 +35,11 @@ inputs (a zero may lose its sign; a non-finite value reaches every row).
 can take its slot rows from the previous call (which read them while its own
 were in flight) and leave its new rows for the next call to write back, so a
 chain of calls waits for one slot-row read and one write in all.
+
+A decode-path call reads no SMEM scalar until it writes: it starts its
+slot-row copies and convolves while its scalars are copied to SMEM, and then
+either writes its rows (a decode step) or reads them again and runs the
+general path.
 """
 
 from __future__ import annotations
@@ -103,21 +108,31 @@ def _takes_decode_path(
     if num_token_blocks > 1 or block_tokens > _SINGLE_BLOCK_TOKENS:
         return False
     vmem = _vmem_bytes(block_tokens, block_channels, num_slots, kernel_size)
-    vmem += _decode_vmem_bytes(block_tokens, block_channels, num_slots, dyn_width)
+    vmem += _decode_vmem_bytes(
+        block_tokens, block_channels, num_slots, kernel_size, dyn_width
+    )
     return vmem + chain_bytes <= VMEM_BUDGET_BYTES
 
 
 def _decode_vmem_bytes(
-    block_tokens: int, block_channels: int, num_slots: int, dyn_width: int
+    block_tokens: int,
+    block_channels: int,
+    num_slots: int,
+    kernel_size: int,
+    dyn_width: int,
 ) -> int:
     """VMEM of ``decode``'s rows in slot order (f32 inputs and dynamic taps,
-    outputs in their dtype, at most 4 bytes), its one-hot matrices (in the
-    inputs' dtype, at most 4 bytes) and its int32 slot kinds."""
+    outputs in their dtype, at most 4 bytes), its new slot rows (at most 4
+    bytes), its one-hot matrices (in the inputs' dtype, at most 4 bytes) and
+    its int32 slot kinds and live tokens."""
     slot_rows = pl.cdiv(num_slots, 8) * 8
     dyn_lanes = pl.cdiv(dyn_width, _LANES) * _LANES
     one_hots = 2 * pl.cdiv(num_slots, _LANES) * _LANES * block_tokens * 4
-    kinds = slot_rows * _table_lanes(block_channels) * 4
-    return slot_rows * (2 * block_channels + dyn_lanes) * 4 + one_hots + kinds
+    kinds = (slot_rows + block_tokens) * _table_lanes(block_channels) * 4
+    new_rows = (kernel_size - 1) * slot_rows * block_channels * 4
+    return (
+        slot_rows * (2 * block_channels + dyn_lanes) * 4 + new_rows + one_hots + kinds
+    )
 
 
 def _vmem_bytes(
@@ -175,9 +190,10 @@ def _decode_tables(
     """What ``decode`` reads, from step metadata shared by every call of a
     step: whether the step is one token per request, each in a slot no other
     request writes (``[1]`` int32); the one-hot ``[num_slots, block_tokens]``
-    taking token rows to slot rows and its transpose; and each slot's kind
+    taking token rows to slot rows and its transpose; each slot's kind
     ``[num_slots, lanes]`` int32 (1: written with its carried state, 2:
-    written without, 0: not written). Token ``r`` is request ``r`` there."""
+    written without, 0: not written); and whether each token is live
+    ``[block_tokens, lanes]`` int32. Token ``r`` is request ``r`` there."""
     requests = min(write_slot.shape[0], block_tokens)
     live = jnp.arange(write_slot.shape[0], dtype=jnp.int32) < end
     owns = live[None, :] & (
@@ -196,6 +212,10 @@ def _decode_tables(
         to_slots.astype(dtype),
         to_slots.T.astype(dtype),
         jnp.broadcast_to(kind.astype(jnp.int32)[:, None], (num_slots, lanes)),
+        jnp.broadcast_to(
+            (jnp.arange(block_tokens) < total_tokens).astype(jnp.int32)[:, None],
+            (block_tokens, lanes),
+        ),
     )
 
 
@@ -231,6 +251,8 @@ class _Chain:
     # Also writes given piece rows of the same streams and columns to another
     # pool (the previous layer's, whose pieces were convolved elsewhere).
     flush_pieces: bool = False
+    # The flushed stream rows go to that other pool, not this call's.
+    flush_other: bool = False
 
     @property
     def returns_rows(self) -> bool:
@@ -267,12 +289,14 @@ def _kernel(
     scale: float,
     decode_path: bool,
     chain: _Chain,
+    interpret: bool,
 ):
     history = kernel_size - 1
-    # One SMEM operand, unpacked: each scalar prefetch operand is its own
-    # copy at the call's start.
+    # The packed scalars arrive in VMEM and are copied to SMEM by hand, so
+    # that the work that needs none of them runs while the copy is in flight.
+    *refs, scalars_smem, scalars_sem, fence = refs
     qsl_ref, read_slot_ref, write_slot_ref, total_ref, first_ref, end_ref, fast_ref = (
-        _Scalars(scalars_ref, offset) for offset in scalar_offsets[:7]
+        _Scalars(scalars_smem, offset) for offset in scalar_offsets
     )
     refs = list(refs)
     x_ref = refs.pop(0)
@@ -280,8 +304,8 @@ def _kernel(
     taps_ref = refs.pop(0)
     dyn_ref = refs.pop(0) if num_heads else None
     if decode_path:
-        to_slots_ref, to_tokens_ref, kind_ref = refs[:3]
-        refs = refs[3:]
+        to_slots_ref, to_tokens_ref, kind_ref, live_ref = refs[:4]
+        refs = refs[4:]
     if chain.rows:
         # This stream's slot rows: never read, the decode path updates them
         # through ``new_rows_ref``, which input_output_aliases makes the same
@@ -290,6 +314,7 @@ def _kernel(
     flush_ref = refs.pop(0) if chain.flush_channels else None
     num_flushed = len(chain.piece_offsets) if chain.flush_pieces else 0
     flushed_refs = [refs.pop(0) for _ in range(num_flushed)]
+    column_ref = refs.pop(0) if chain.piece_offsets else None
     refs.pop(0)  # the pool: aliased to its output
     if num_flushed:
         refs.pop(0)  # the other pool: aliased to its output
@@ -307,6 +332,7 @@ def _kernel(
     if decode_path:
         xs, ys = refs[8:10]
         dyn_s = refs[10] if dyn_ref is not None else None
+        new_rows = refs[11 if dyn_ref is not None else 10] if not chain.defer else None
     block_tokens, block_channels = y_ref.shape
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -325,19 +351,16 @@ def _kernel(
         if block_channels % _LANES == 0:
             block_offset = pl.multiple_of(block_offset, _LANES)
     channel_start = chan_offset + block_offset
-    total_tokens = total_ref[0]
-    # The requests with a token in this block.
-    first, end = first_ref[ti], end_ref[ti]
 
     def lanes_of(c):
         if isinstance(c, int):
             return pl.ds(c * lane, lane)
         return pl.ds(pl.multiple_of(c * lane, lane), lane)
 
-    def slot_copies(to_pool: bool) -> list:
+    def slot_copies(to_pool: bool, rows=None) -> list:
         copies = []
         for i, (lo, width) in enumerate(_dma_chunks(block_channels)):
-            vmem = staged.at[:, :, pl.ds(lo, width)]
+            vmem = (staged if rows is None else rows).at[:, :, pl.ds(lo, width)]
             hbm = pool_ref.at[:, :, pl.ds(channel_start + lo, width)]
             src, dst = (vmem, hbm) if to_pool else (hbm, vmem)
             copies.append(pltpu.make_async_copy(src, dst, sems.at[i]))
@@ -351,7 +374,8 @@ def _kernel(
             ]
             copies.append(pltpu.make_async_copy(src, prefetch_ref, chain_sems.at[0]))
         if flush_ref is not None:
-            dst = pool_ref.at[:, :, pl.ds(chain.flush_offset, chain.flush_channels)]
+            dst_pool = other_pool_ref if chain.flush_other else pool_ref
+            dst = dst_pool.at[:, :, pl.ds(chain.flush_offset, chain.flush_channels)]
             copies.append(pltpu.make_async_copy(flush_ref, dst, chain_sems.at[1]))
         return copies
 
@@ -361,7 +385,9 @@ def _kernel(
 
     piece_copies = []
     if piece_refs:
-        piece_column = scalars_ref[scalar_offsets[7]]
+        # The column comes in a VMEM vector (to a scalar register through a
+        # lane reduction), not the SMEM scalars, so the copies start at once.
+        piece_column = jnp.max(column_ref[...])
         for i, (offset, ref) in enumerate(zip(chain.piece_offsets, piece_refs)):
             start = pl.multiple_of(offset + piece_column, _LANES)
             src = pool_ref.at[:, :, pl.ds(start, chain.piece_width)]
@@ -371,27 +397,31 @@ def _kernel(
                 sem = piece_sems.at[len(piece_refs) + i]
                 piece_copies.append(pltpu.make_async_copy(flushed_refs[i], dst, sem))
 
-        @pl.when(ti == 0)
+    scalar_copy = pltpu.make_async_copy(scalars_ref, scalars_smem, scalars_sem)
+    if decode_path:
+        # A one-block call. None of these copies depends on the step. The
+        # chain's run on every step: when one is not a decode step, the
+        # flushed rows are the pool's own (each call's general path leaves the
+        # rows it wrote in its returned rows) and the prefetched ones go unread.
+        if not chain.rows:
+            start_reads()
+        for copy in chain_copies() + piece_copies:
+            copy.start()
+        scalar_copy.start()
+        # A fence: the scheduler would otherwise issue the copies after the
+        # convolution, which does not depend on them.
+        pl.semaphore_signal(fence, 1)
+        pl.semaphore_wait(fence, 1)
+    else:
+
+        @pl.when((pl.program_id(0) == 0) & (ti == 0))
         def _():
             for copy in piece_copies:
                 copy.start()
+            scalar_copy.start()
+            scalar_copy.wait()
 
-    # Only a decode step chains: the other paths read and write their own rows.
-    fast = fast_ref[0] == 1
-
-    @pl.when(ti == 0)
-    def _():
-        if chain.rows:
-            _branch(jnp.logical_not(fast), start_reads)
-        else:
-            start_reads()
-        if decode_path:
-
-            def start_chain() -> None:
-                for copy in chain_copies():
-                    copy.start()
-
-            _branch(fast, start_chain)
+        pl.when(ti == 0)(start_reads)
 
     def tap_rows(lag: int, c, dyn: jax.Array | None, rows: int = _ROWS) -> jax.Array:
         """f32 weights of lag ``lag`` on lane tile c for ``rows`` rows."""
@@ -415,6 +445,10 @@ def _kernel(
 
     def permute(one_hot_ref, a: jax.Array) -> jax.Array:
         """``one_hot @ a``: the rows of ``a`` reordered."""
+        if interpret:
+            # The CPU runtime has no bf16 x bf16 -> f32 dot; each output is
+            # one exact product, so f32 operands give the same values.
+            a = a.astype(jnp.float32)
         exact = jax.lax.Precision.HIGHEST if a.dtype == jnp.float32 else None
         return jnp.dot(
             one_hot_ref[...].astype(a.dtype),
@@ -430,8 +464,7 @@ def _kernel(
         matmuls, in place of per-request work (exact for finite inputs).
         Padding tokens are zeroed first: a zero weight times a non-finite
         value is not zero."""
-        token = jax.lax.broadcasted_iota(jnp.int32, (block_tokens, 1), 0)
-        live = token < total_tokens
+        live = live_ref[:, :1] == 1
         xs[...] = permute(to_slots_ref, jnp.where(live, x_ref[...], 0))
         if dyn_ref is not None:
             dyn_s[...] = permute(to_slots_ref, jnp.where(live, dyn_ref[...], 0.0))
@@ -441,40 +474,58 @@ def _kernel(
         carried, fresh = kind == 1, kind == 2
         dyn = None if dyn_ref is None else dyn_s[...]
 
-        def convolve(c):
+        def convolve(c, out_rows, conv: bool = True):
+            """Lane tile c's outputs (with ``conv``) and its new slot rows,
+            written to ``out_rows`` (None: no new rows)."""
             cols = lanes_of(c)
             x = xs[:, cols]
             rows = [staged[k, :, cols].astype(jnp.float32) for k in range(history)]
-            acc = x
-            for lag in range(kernel_size):
-                src = x if lag == 0 else jnp.where(carried, rows[history - lag], 0.0)
-                acc = acc + tap_rows(lag, c, dyn, num_slots) * src
-            ys[:, cols] = (acc / scale).astype(ys.dtype)
+            if conv:
+                acc = x
+                for lag in range(kernel_size):
+                    src = (
+                        x if lag == 0 else jnp.where(carried, rows[history - lag], 0.0)
+                    )
+                    acc = acc + tap_rows(lag, c, dyn, num_slots) * src
+                ys[:, cols] = (acc / scale).astype(ys.dtype)
+            if out_rows is None:
+                return
             for k in range(history - 1):
                 row = jnp.where(fresh, 0.0, rows[k])
-                staged[k, :, cols] = jnp.where(carried, rows[k + 1], row).astype(
-                    staged.dtype
+                out_rows[k, :, cols] = jnp.where(carried, rows[k + 1], row).astype(
+                    out_rows.dtype
                 )
-            staged[history - 1, :, cols] = jnp.where(
+            out_rows[history - 1, :, cols] = jnp.where(
                 kind > 0, x, rows[history - 1]
-            ).astype(staged.dtype)
+            ).astype(out_rows.dtype)
 
-        # Lane chunk by lane chunk, so the slot-row DMAs in and out overlap
-        # the convolution of the other chunks.
-        copies_out = [] if chain.defer else slot_copies(to_pool=True)
-        copies_in = [] if chain.rows else slot_copies(to_pool=False)
+        # Lane chunk by lane chunk, so the slot-row DMAs overlap the work on
+        # the other chunks. A call that writes its rows makes them first and
+        # convolves while they are written.
         for i, (lo, width) in enumerate(_dma_chunks(block_channels)):
             if copies_in:
                 copies_in[i].wait()
             for c in range(lo // lane, (lo + width) // lane):
-                convolve(c)
+                if copies_out:
+                    convolve(c, new_rows, conv=False)
+                else:
+                    convolve(c, staged)
             if copies_out:
-                copies_out[i].start()
+                if i == 0:
+                    scalar_copy.wait()
+                _branch(fast_ref[0] == 1, copies_out[i].start)
+        if copies_out:
+            for c in range(num_tiles):
+                convolve(c, None)
+        else:
+            scalar_copy.wait()
         y_ref[...] = permute(to_tokens_ref, ys[...]).astype(y_ref.dtype)
-        for copy in copies_out + chain_copies():
-            copy.wait()
 
     def general() -> None:
+        total_tokens = total_ref[0]
+        # The requests with a token in this block.
+        first, end = first_ref[ti], end_ref[ti]
+
         # x_ext[c, _ROWS + q] = row q of the block on lane tile c, in f32.
         def load_rows(c):
             cols = lanes_of(c)
@@ -663,12 +714,31 @@ def _kernel(
             for copy in copies:
                 copy.wait()
 
-    if decode_path:
-        _branch(fast, decode)
-        _branch(jnp.logical_not(fast), general)
-    else:
+    if not decode_path:
         general()
-    for copy in piece_copies:
+        for copy in piece_copies:
+            copy.wait()
+        return
+    # The decode path runs before the step is known to be a decode step: it
+    # reads no scalar and writes nothing to the pool until it is.
+    copies_out = [] if chain.defer else slot_copies(to_pool=True, rows=new_rows)
+    copies_in = [] if chain.rows else slot_copies(to_pool=False)
+    decode()
+    fast = fast_ref[0] == 1
+
+    def commit() -> None:
+        for copy in copies_out:
+            copy.wait()
+
+    def redo() -> None:
+        # The slot rows are an unread operand, or decode() updated them in
+        # place (a call that returns its rows): read them again.
+        start_reads()
+        general()
+
+    _branch(fast, commit)
+    _branch(jnp.logical_not(fast), redo)
+    for copy in chain_copies() + piece_copies:
         copy.wait()
 
 
@@ -828,15 +898,31 @@ def short_conv_chained(
 
 
 def reads_pieces(
-    num_tokens: int, channels: int, num_slots: int, kernel_size: int
+    num_tokens: int,
+    channels: int,
+    num_slots: int,
+    kernel_size: int,
+    dyn_width: int = 0,
 ) -> bool:
     """Whether ``short_conv_read_pieces`` serves a call of ``num_tokens``
-    tokens: one block over all channels (the piece rows it moves stay out of
-    VMEM)."""
-    _, num_token_blocks, block_channels = _blocks(
+    tokens with up to ``dyn_width`` dynamic taps a token: one block over all
+    channels (the piece rows it moves stay out of VMEM) that takes the decode
+    path, which a call deferring its own rows needs."""
+    block_tokens, num_token_blocks, block_channels = _blocks(
         num_tokens, channels, num_slots, kernel_size
     )
-    return num_token_blocks == 1 and block_channels == channels
+    return (
+        num_token_blocks == 1
+        and block_channels == channels
+        and _takes_decode_path(
+            block_tokens,
+            num_token_blocks,
+            block_channels,
+            num_slots,
+            kernel_size,
+            dyn_width,
+        )
+    )
 
 
 def short_conv_read_pieces(
@@ -854,19 +940,32 @@ def short_conv_read_pieces(
     piece_offsets: tuple[int, ...],
     piece_width: int,
     flush: tuple[jax.Array, tuple[jax.Array, ...]] | None = None,
+    flush_rows: jax.Array | None = None,
+    defer: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array, list[jax.Array], jax.Array | None]:
+) -> tuple[jax.Array, jax.Array, list[jax.Array], jax.Array | None, jax.Array | None]:
     """``short_conv`` (one block: a decode bucket) that also reads, for each
     stream at ``piece_offsets``, the slot rows ``[K - 1, num_slots,
     piece_width]`` of its columns from ``column`` (``[1]`` int32, a multiple
     of 128) on: the carried rows of a conv run on that piece elsewhere
     (``piece_conv.PieceConv``). With ``flush`` ``(other pool, piece rows)``,
-    it also writes those rows to the same columns of the other pool. Returns
-    ``(y, pool, piece rows, other pool or None)``."""
+    it also writes those rows to the same columns of the other pool, and
+    ``flush_rows`` ``[K - 1, num_slots, C]`` (a previous call's deferred rows
+    of this stream) to the stream's channels there. With ``defer``, returns
+    this stream's new rows for such a flush instead of writing them (a decode
+    bucket only). Returns ``(y, pool, piece rows, other pool or None, new rows
+    or None)``."""
+    rows = flush_rows
+    if rows is not None and flush is None:
+        raise ValueError("flush_rows go to flush's other pool.")
     chain = _Chain(
         piece_offsets=piece_offsets,
         piece_width=piece_width,
         flush_pieces=flush is not None,
+        flush_offset=0 if rows is None else chan_offset,
+        flush_channels=0 if rows is None else rows.shape[2],
+        flush_other=rows is not None,
+        defer=defer,
     )
     y, pool, extra = _short_conv(
         x,
@@ -876,21 +975,31 @@ def short_conv_read_pieces(
         (state_indices, query_start_loc, request_distribution, seq_lens),
         chan_offset=chan_offset,
         chain=chain,
+        chain_operands=() if rows is None else (rows,),
         piece_column=column,
         flush_pieces=flush,
         interpret=interpret,
     )
     other = None if flush is None else jnp.transpose(extra.pop(), (1, 0, 2))
-    return y, pool, extra, other
+    new_rows = extra.pop(0) if defer else None
+    return y, pool, extra, other, new_rows
 
 
-def _write_pieces_kernel(column_ref, *refs, offsets: tuple[int, ...]):
-    pieces, (_, pool_ref, sems) = refs[: len(offsets)], refs[len(offsets) :]
+def _write_pieces_kernel(
+    column_ref, *refs, offsets: tuple[int, ...], rows_offset: int | None
+):
+    num_rows = rows_offset is not None
+    pieces = refs[: len(offsets)]
+    rows = refs[len(offsets)] if num_rows else None
+    _, pool_ref, sems = refs[len(offsets) + num_rows :]
     copies = []
     for i, (offset, piece) in enumerate(zip(offsets, pieces, strict=True)):
         start = pl.multiple_of(offset + column_ref[0], _LANES)
         dst = pool_ref.at[:, :, pl.ds(start, piece.shape[2])]
         copies.append(pltpu.make_async_copy(piece, dst, sems.at[i]))
+    if rows is not None:
+        dst = pool_ref.at[:, :, pl.ds(rows_offset, rows.shape[2])]
+        copies.append(pltpu.make_async_copy(rows, dst, sems.at[len(offsets)]))
     for copy in copies:
         copy.start()
     for copy in copies:
@@ -902,28 +1011,37 @@ def write_pieces(
     column: jax.Array,
     pieces: tuple[jax.Array, ...],
     offsets: tuple[int, ...],
+    rows: tuple[jax.Array, int] | None = None,
     *,
     interpret: bool = False,
 ) -> jax.Array:
     """Writes each stream's piece rows ``[K - 1, num_slots, width]`` (the new
     carried rows of ``short_conv_read_pieces``' pieces) to the pool at the
-    stream's offset plus ``column``; ``pool`` is updated in place when the
-    caller donates it."""
+    stream's offset plus ``column``, and ``rows`` ``(stream rows, chan
+    offset)`` (a deferring ``short_conv_read_pieces``' new rows) to the
+    stream's channels; ``pool`` is updated in place when the caller donates
+    it."""
     pool_t = jnp.transpose(pool, (1, 0, 2))
+    extra = () if rows is None else (rows[0],)
+    operands = (*pieces, *extra)
     pool_t = pl.pallas_call(
-        functools.partial(_write_pieces_kernel, offsets=offsets),
+        functools.partial(
+            _write_pieces_kernel,
+            offsets=offsets,
+            rows_offset=None if rows is None else rows[1],
+        ),
         in_specs=[
             pl.BlockSpec(memory_space=pltpu.SMEM),
-            *[pl.BlockSpec(memory_space=pl.ANY)] * len(pieces),
+            *[pl.BlockSpec(memory_space=pl.ANY)] * len(operands),
             pl.BlockSpec(memory_space=pl.ANY),
         ],
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         out_shape=jax.ShapeDtypeStruct(pool_t.shape, pool_t.dtype),
-        scratch_shapes=[pltpu.SemaphoreType.DMA((len(pieces),))],
-        input_output_aliases={1 + len(pieces): 0},
+        scratch_shapes=[pltpu.SemaphoreType.DMA((len(operands),))],
+        input_output_aliases={1 + len(operands): 0},
         interpret=interpret,
         name="inkling2_short_conv_write_pieces",
-    )(column.astype(jnp.int32).reshape(1), *pieces, pool_t)
+    )(column.astype(jnp.int32).reshape(1), *operands, pool_t)
     return jnp.transpose(pool_t, (1, 0, 2))
 
 
@@ -1012,9 +1130,6 @@ def _short_conv(
     else:
         fast = jnp.zeros((1,), jnp.int32)
     scalars += (fast,)
-    if chain.piece_offsets:
-        assert piece_column is not None
-        scalars += (piece_column.astype(jnp.int32).reshape(1),)
     scalar_offsets = (0, *itertools.accumulate(a.shape[0] for a in scalars[:-1]))
     scalars = jnp.concatenate(scalars)
 
@@ -1080,6 +1195,12 @@ def _short_conv(
     if flush_pieces is not None:
         in_specs += [pl.BlockSpec(memory_space=pl.ANY)] * len(flush_pieces[1])
         operands += flush_pieces[1]
+    if chain.piece_offsets:
+        assert piece_column is not None
+        in_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+        operands.append(
+            jnp.broadcast_to(piece_column.astype(jnp.int32).reshape(1, 1), (1, _LANES))
+        )
     in_specs.append(pl.BlockSpec(memory_space=pl.ANY))
     # [history, num_slots, D]: a bitcast of the pool's TPU layout.
     operands.append(jnp.transpose(pool, (1, 0, 2)))
@@ -1118,6 +1239,7 @@ def _short_conv(
         decode_path=decode_path,
         scalar_offsets=scalar_offsets,
         chain=chain,
+        interpret=interpret,
     )
     lane = _lane_tile(block_channels)
     num_tiles = block_channels // lane
@@ -1129,12 +1251,15 @@ def _short_conv(
         ]
         if dyn_width:
             decode_scratch.append(pltpu.VMEM((num_slots, dyn_width), jnp.float32))
+        if not chain.defer:
+            decode_scratch.append(
+                pltpu.VMEM((history, num_slots, block_channels), pool.dtype)
+            )
     y, pool_t, *extra = pl.pallas_call(
         kernel,
-        grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=1,
+        grid_spec=pl.GridSpec(
             grid=(channels // block_channels, num_token_blocks),
-            in_specs=in_specs,
+            in_specs=[pl.BlockSpec(memory_space=pltpu.VMEM), *in_specs],
             out_specs=[y_spec, pl.BlockSpec(memory_space=pl.ANY), *chain_specs],
             scratch_shapes=[
                 pltpu.VMEM((num_tiles, _ROWS + block_tokens, lane), jnp.float32),
@@ -1164,6 +1289,9 @@ def _short_conv(
                     if chain.piece_offsets
                     else []
                 ),
+                pltpu.SMEM(scalars.shape, jnp.int32),
+                pltpu.SemaphoreType.DMA(()),
+                pltpu.SemaphoreType.REGULAR(()),
             ],
         ),
         out_shape=[

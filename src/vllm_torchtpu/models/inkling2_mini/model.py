@@ -322,6 +322,7 @@ class Inkling2VisitCaches(nn.Module):
             vllm_config,
             f"{prefix}.conv_state",
             kv_channels=num_kv_heads * head_dim,
+            kv_heads=num_kv_heads,
             hidden_size=config.hidden_size,
             kernel_size=config.sconv_kernel_size,
         )
@@ -1191,7 +1192,7 @@ class Inkling2DecoderLayer(nn.Module):
                 *caches.conv_state.metadata(),
                 *residual,
             )
-            rows = PieceRows(attention_rows, mlp_rows)
+            rows = PieceRows(attention_rows, mlp_rows, rows.kv)
             return out, PendingPieces(caches.conv_state, pieces.column, rows)
         if shard is None:
             out = tensor_model_parallel_all_reduce(self.mlp(mlp_in))
