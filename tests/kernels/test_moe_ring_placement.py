@@ -480,8 +480,8 @@ def _kernel_combine(combine, computed, rows):
 def test_onehot_combine_matches_the_masked_matmul_exactly(tokens, valid):
     """Only the prefix's row blocks are read; the rest of the last block is
     zeroed, so the stale NaN rows past the prefix reach no token. Prefixes
-    past ``2 * routes / GROUPS`` rows (71, 41) take the blocks copied on the
-    prefix length."""
+    past ``routes / GROUPS`` rows (35, 47, 71, 23, 41, 24) take the blocks
+    copied on the prefix length."""
     args = _combine_case(tokens, valid, np.random.default_rng(tokens * 1000 + valid))
     got = np.asarray(_kernel_combine(*args))
     assert np.isfinite(got.astype(np.float32)).all()

@@ -782,8 +782,7 @@ def _onehot_combine_kernel(
         for first in firsts
         for size in [min(_COMBINE_ROW_BLOCK, routes - first)]
     ]
-    # The copies are latency-bound: the blocks a rank usually needs start
-    # before the prefix length is known.
+    # The blocks a rank usually needs start before the prefix length is known.
     for copy in copies[:eager_blocks]:
         copy.start()
     valid = jnp.sum((computed_ref[...] != 0).astype(jnp.int32))
@@ -843,10 +842,11 @@ def ring_replica_onehot_combine(
         computed: int ``[M]``, nonzero on a prefix.
         rows: ``[M, hidden]``, valid on that prefix.
         num_groups: expert groups on the ring: a rank's prefix is about
-            ``M / num_groups`` rows, and twice that is copied without waiting
-            for the prefix length. The levelled placement keeps a rank within
-            that (17-47 rows at a mean of 32, Dirichlet-skewed routing over 8
-            groups); a longer prefix costs one more copy latency.
+            ``M / num_groups`` rows (17-47 at a mean of 32 under the levelled
+            placement, Dirichlet-skewed routing over 8 groups). That many rows
+            are copied without waiting for the prefix length, the rest once it
+            is known: every row block copied ahead lengthens the copy wait, and
+            a prefix past it costs part of one more copy latency.
         interpret: run the kernel on the host, for tests without a TPU.
 
     Returns:
@@ -859,7 +859,7 @@ def ring_replica_onehot_combine(
             f"{rows.shape} disagree on the routes."
         )
     hidden = rows.shape[1]
-    eager_blocks = max(1, pl.cdiv(2 * routes // num_groups, _COMBINE_ROW_BLOCK))
+    eager_blocks = max(1, pl.cdiv(routes // num_groups, _COMBINE_ROW_BLOCK))
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     return pl.pallas_call(
         functools.partial(_onehot_combine_kernel, eager_blocks=eager_blocks),
