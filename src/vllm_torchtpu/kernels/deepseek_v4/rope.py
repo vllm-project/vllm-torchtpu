@@ -14,12 +14,14 @@
 
 import dataclasses
 import functools
+import math
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
 from vllm_torchtpu.layers.core.quantization import dtype_max
 from vllm_torchtpu.utils import largest_divisor
 
@@ -27,6 +29,31 @@ from vllm_torchtpu.utils import largest_divisor
 LANE = 128
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+# Up to this many tokens (decode buckets) a call claims only the VMEM its
+# windows need (at least this much), so XLA can keep other buffers and the
+# next layer's weight prefetches in VMEM across it.
+_DECODE_TOKENS = 64
+_DECODE_VMEM_MIN_BYTES = 16 * 1024 * 1024
+# Measured on v7 (DSv4.1, 16-1024 tokens): ~1.8 us + 5.7 ns per token.
+_US_FIXED = 1.8
+_US_PER_TOKEN = 0.0057
+
+
+def _compiler_params(num_tokens: int, x_block_shape, dtype) -> pltpu.CompilerParams:
+    limit = DEFAULT_VMEM_LIMIT_BYTES
+    if num_tokens <= _DECODE_TOKENS:
+        # Up to six windows of the x block (in, out, quantized out), FP32
+        # temporaries of it, and the cos/sin rows; x2 headroom.
+        block = math.prod(x_block_shape)
+        need = 2 * block * (6 * jnp.dtype(dtype).itemsize + 2 * 4) + 4 * LANE * 4 * 128
+        limit = min(limit, max(2 * need, _DECODE_VMEM_MIN_BYTES))
+    return pltpu.CompilerParams(vmem_limit_bytes=limit, disable_bounds_checks=True)
+
+
+def _cost_estimate(num_tokens: int) -> pl.CostEstimate:
+    # Latency-bound at decode sizes: XLA hides weight prefetches behind a
+    # call only by its estimate's flops. See deepseek_v41/cost_estimates.
+    return latency_cost_estimate(_US_FIXED + _US_PER_TOKEN * num_tokens)
 
 
 @jax.tree_util.register_dataclass
@@ -525,10 +552,8 @@ def _rope_call(
         out_shape=out_shape,
         grid_spec=grid_spec,
         input_output_aliases=input_output_aliases,
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
-            disable_bounds_checks=True,
-        ),
+        compiler_params=_compiler_params(num_tokens, x_block_shape, x.dtype),
+        cost_estimate=_cost_estimate(num_tokens),
         name=name,
     )(positions, x, cos_sin_cache, *weights)
 
@@ -625,10 +650,8 @@ def qnorm_rope(
         out_shape=jax.ShapeDtypeStruct(x.shape, x.dtype),
         grid_spec=grid_spec,
         input_output_aliases={1: 0},  # x (after the scalar prefetch) -> out
-        compiler_params=pltpu.CompilerParams(
-            vmem_limit_bytes=DEFAULT_VMEM_LIMIT_BYTES,
-            disable_bounds_checks=True,
-        ),
+        compiler_params=_compiler_params(num_tokens, x_block_shape, x.dtype),
+        cost_estimate=_cost_estimate(num_tokens),
         name=name,
     )(positions, x, cos_sin_cache)
 
