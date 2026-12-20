@@ -225,6 +225,24 @@ def row_lane_blocks(hidden):
     return hidden // HIDDEN_LANE_BLOCK
 
 
+# Eight-bit values packed per 32-bit word along a row's lane blocks.
+PACK8 = 4
+
+
+def staged_row_words(hidden):
+    """32-bit sublane rows one eight-bit token row is staged as where the
+    kernel relays its rows into the compute layout: a row's lane blocks,
+    four to a word. The relayout reads one word row of eight token rows per
+    strided load, which needs the 32-bit sublane tiling a word buffer has."""
+    lane_blocks = row_lane_blocks(hidden)
+    if lane_blocks % PACK8:
+        raise ValueError(
+            f"a staged row of {lane_blocks} lane blocks does not pack "
+            f"{PACK8} to a 32-bit word"
+        )
+    return lane_blocks // PACK8
+
+
 def act_scale_slab_rows(rows_alloc):
     """Sublanes the activation row-scale slab is handed to the kernel as.
 
@@ -1418,6 +1436,10 @@ def vmem_scratch_arrays(
     leaves the row axis untiled, which is what makes an 8-row transport
     offset legal. It does that for every element type, which is why a
     sixteen-bit wire takes the same geometry at twice the bytes.
+
+    With `cache_layout_rows` the kernel allocates the staging as the same
+    bytes seen as 32-bit words (staged_row_words); the eight-bit shape here
+    is what the accounting sums, and it bounds that allocation from above.
     """
     # Four slots only for a multi-tile pass, whose stream runs four tiles ahead.
     if input_slots not in (OUT_PARITIES, 3) and not (
