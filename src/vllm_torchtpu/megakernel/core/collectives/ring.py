@@ -23,6 +23,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from ..errors import MegakernelConfigError
 from ..ops import BF16, F32, round_bf16
 from .params import (
     AR2D_TILE_ROWS,
@@ -759,8 +760,17 @@ class AllReduceRing:
 
     def drain_sends(self):
         """Wait for the last layer's all-reduce sends before kernel exit."""
-        if self.comm and self.cp.HIER not in (HIER_EXACT_WIDTH, HIER_AR2D):
-            for slot in sorted(self._used_slots):
-                for rnd_i in self.cp.AR_ROUNDS:
-                    for d in self.ar_copies(slot, rnd_i):
-                        d.wait_send()
+        if not self.comm:
+            return
+        hier = self.cp.HIER
+        if hier in (HIER_AR2D, HIER_EXACT_WIDTH):
+            # These modes wait for every send before returning from allreduce.
+            return
+        if hier not in (0, 1, 2, 3, 6):
+            raise MegakernelConfigError(
+                f"unsupported all-reduce mode: hier={hier}, R={self.cp.R}"
+            )
+        for slot in sorted(self._used_slots):
+            for rnd_i in self.cp.AR_ROUNDS:
+                for d in self.ar_copies(slot, rnd_i):
+                    d.wait_send()

@@ -139,7 +139,7 @@ def comm_params(
         (HIER == 0 and pow2_r)
         or (HIER in (1, 2, HIER_AR2D) and R == 8)
         or (HIER == 3 and R >= 2 and pow2_r)
-        or (HIER == HIER_EXACT_WIDTH and R >= 2)
+        or (HIER == HIER_EXACT_WIDTH and R >= 2 and pow2_r)
         or (HIER == 6 and R in (8, 16, 32))
     )
     if not valid_mode:
