@@ -316,6 +316,8 @@ class QSAFullIndexedBlock(QSAFullBlock):
         # VLLM_TPU_MK_THR_EXIT = "bit,every": first while-loop bit, passes per trip.
         fast = os.environ.get("VLLM_TPU_MK_QSA_THR_FAST", "t")
         fast = "ter2" if fast == "1" else "" if fast == "0" else fast
+        if fast == "t" and max_groups >= 65536 and not compressed_dcp:
+            fast = "tr2"
         ex_bit, ex_every = (
             int(x)
             for x in os.environ.get("VLLM_TPU_MK_QSA_THR_EXIT", "19,2").split(",")

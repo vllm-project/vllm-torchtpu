@@ -104,12 +104,10 @@ def _gather_into_recb(gp: GDNParams, ex: ExecSpec) -> bool:
 
 
 def _ckpt_chunk_banks(gp: GDNParams, ex: ExecSpec) -> int:
-    """Staging banks (`1` or `2` x `CB` slots) for `_ChunkOut`: double-buffered up to
-    32 rows (or at `B >= 48` when `gdn_bufs == 2`), single-buffered at `B >= 48` with
-    `gdn_bufs >= 3` so `nbe=9` fits inside 63.94 MiB Scoped VMEM (`61.99 MiB`)."""
-    if ex.B >= 48 and gp.NRB > 2:
-        return 1
-    return min(gp.NCH, 2)
+    """Single-bank (`CB` contiguous 400-row slots) for `_ChunkOut`: TPU A/B in R6c
+    showed 2 banks added +3.125 MiB VMEM and `@pl.when` duplication with 0 us gain."""
+    del gp, ex
+    return 1
 
 
 def table_id(ctx: Any, name: str, row: Any, i: Any) -> Any:

@@ -557,12 +557,27 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
         return jax.lax.cond(nv <= cut, ranged, full)
 
     def _thr_tiers(self, S: int, RS: int) -> tuple:
-        """Static score-row tiers of VLLM_TPU_MK_QSA_THR_FAST "r": S/2, 3S/4, S (served
-        256 / 384 / 512), each a whole number of score chunks (`RS` rows) and of 128-row
-        prefix chunks when S is (`ix.exclusive_prefix`)."""
-        ok = lambda x: x % RS == 0 and (x % 128 == 0 or S % 128)  # noqa: E731
-        lows = (S // 2,) if self.tier_two else (S // 2, 3 * S // 4)
-        return tuple(x for x in lows if x and ok(x)) + (S,)
+        """Static score-row tiers of VLLM_TPU_MK_QSA_THR_FAST "r": S/2, 3S/4, S (or
+        3S/8 = 192 rows / 24,576 groups at S=512 when `_row_ids` is off under
+        `union_attn`, where `compact_sel` never runs and `192 % 64 == 0` aligns with
+        `_nvis_union` chunks)."""
+        cm = self.nvis_rows[1] if self.select_nvis_union else 1
+        need_128 = self._row_ids and S % 128 == 0
+
+        def ok(x: int) -> bool:
+            return (
+                0 < x < S
+                and x % RS == 0
+                and x % 16 == 0
+                and x % cm == 0
+                and (not need_128 or x % 128 == 0)
+            )
+
+        if not self._row_ids and self.tier_two and ok(3 * S // 8):
+            lows: tuple[int, ...] = (3 * S // 8,)
+        else:
+            lows = (S // 2,) if self.tier_two else (S // 2, 3 * S // 4)
+        return tuple(x for x in lows if ok(x)) + (S,)
 
     def _by_tier(self, nv: Any, tiers: tuple, fn: Any) -> Any:
         """`fn(Sx)` for the smallest tier `Sx` with `Sx * 128 >= nv` (scalar visible
@@ -1165,7 +1180,22 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 lid = self._cdcp_gid(ctx, lid)
             scr["qi_z"][...] = jnp.zeros((1, 128), I32)
             if self.union_attn:
-                scr["qu_code"][...] = jnp.zeros((S, 128), I32)
+                if (
+                    ctiers
+                    and self.select_nvis_union
+                    and self.nvis_ucut >= self.max_groups
+                ):
+                    z0 = ctiers[0]
+
+                    def _z_short() -> None:
+                        scr["qu_code"][pl.ds(0, z0)] = jnp.zeros((z0, 128), I32)
+
+                    def _z_full() -> None:
+                        scr["qu_code"][...] = jnp.zeros((S, 128), I32)
+
+                    jax.lax.cond(nv_max(lo, n) <= z0 * 128, _z_short, _z_full)
+                else:
+                    scr["qu_code"][...] = jnp.zeros((S, 128), I32)
 
             if self.nvis_cmp:
                 nconsts = ix.chunk_consts(2 * self.nvis_rows[1], K)
@@ -1250,20 +1280,18 @@ class QSAFullStepBlock(QSAFullIndexedBlock):
                 with ctx.stream.sc("qsa_ucompact", 2):
                     # Main-KV DCP: one union per pair rank over the groups it owns (group g
                     # lives on rank (g // groups-per-page) % D), each compacted ascending.
-                    code_all = scr["qu_code"][...]
                     gpp = ctx.extra[POOL].shape[1] // ua.MICRO
-                    gidx = jax.lax.broadcasted_iota(
-                        I32, (S, 128), 0
-                    ) * 128 + jax.lax.broadcasted_iota(I32, (S, 128), 1)
-                    if (
-                        cdcp
-                    ):  # each rank's groups are one ascending half: ids map in order
-                        gidx = self._cdcp_gid(ctx, gidx)
 
                     # Under `compressed_dcp` both pair ranks hold the request: each builds only
                     # its own union (the one it attends), and `_exchange_unions` sends it to the
                     # ranks of the same pair rank.
                     def full_union(r: Any) -> None:
+                        code_all = scr["qu_code"][...]
+                        gidx = jax.lax.broadcasted_iota(
+                            I32, (S, 128), 0
+                        ) * 128 + jax.lax.broadcasted_iota(I32, (S, 128), 1)
+                        if cdcp:
+                            gidx = self._cdcp_gid(ctx, gidx)
                         code = (
                             code_all
                             if D == 1
