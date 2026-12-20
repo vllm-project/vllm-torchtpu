@@ -1870,19 +1870,6 @@ class Qwen38SegmentDriver:
             # bucket
             # of the segment driver ran out of VMEM, 67.9 of 63 MiB, and disabled the
             # MK).
-            max_seqs = int(
-                getattr(
-                    getattr(self.cfg, "scheduler_config", None), "max_num_seqs", 0
-                )
-                or 0
-            )
-            if self.whole_max_rows == 64 and max_seqs > 16:
-                self.whole_max_rows = min(WHOLE_MAX_ROWS, max_seqs * T_VERIFY)
-                logger.info(
-                    "Qwen3.8 whole-step: promoted wholerows 64 -> %d for max_num_seqs=%d",
-                    self.whole_max_rows,
-                    max_seqs,
-                )
             buckets = tuple(
                 b for b in self.buckets if b <= min(WHOLE_MAX_ROWS, self.whole_max_rows)
             )
