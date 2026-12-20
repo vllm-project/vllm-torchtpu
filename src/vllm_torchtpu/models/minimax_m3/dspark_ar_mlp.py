@@ -39,11 +39,13 @@ r = residual + all_reduce(y), qkv = RMSNorm(r) * weight @ w_qkv, the qkv weight
 (15.7 MB a rank at TP8) streaming into VMEM during the all-reduce. Unfused,
 qkv_proj read it from HBM after the all-reduce: XLA prefetches it into VMEM
 only beside kernels that leave the room, which the MLP op does not.
-The all-reduce in the kernel sums in f32 below
-TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS rows (the flat and two-level kernels'
-precision) and in the draft op's RH mode above; it ignores
-TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, so where the draft op would sum
-otherwise the results differ within the self-test's tolerance.
+The all-reduce in the kernel takes the draft op's own algorithm below
+TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS rows with TPU_DSPARK_DRAFT_AR_HIER and
+the two-level kernel armed (the flat kernel's sums, or the two-level kernel's
+from TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS; else the RH stages in f32) and the
+draft op's RH mode above; it ignores TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS, so
+where the draft op would sum otherwise the results differ within the
+self-test's tolerance.
 """
 
 import faulthandler
@@ -80,8 +82,9 @@ A = jax.Array
 BF16, F32 = jnp.bfloat16, jnp.float32
 
 
-def routing() -> dict:
-    """The env knobs `kernel_args` routes on, read once at build time."""
+def routing(hier_tab=None) -> dict:
+    """The env knobs `kernel_args` routes on, read once at build time;
+    ``hier_tab``: the armed two-level kernel's layout table, if any."""
     return {
         "rh_min": max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, 1),
         "rh_mode": pallas_all_reduce.draft_rh_mode(
@@ -89,20 +92,49 @@ def routing() -> dict:
         ),
         "parts": max(envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, 1),
         "xchg_min": envs.TPU_TP_PALLAS_ALL_REDUCE_RH_XCHG_MIN_ROWS,
+        "hier": envs.TPU_DSPARK_DRAFT_AR_HIER and hier_tab is not None,
+        "hier_min": envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS,
+        "hier_rows": max(envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS, 0),
+        "hier_mode": envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MODE,
+        "direct_rows": envs.TPU_TP_PALLAS_ALL_REDUCE_DIRECT_ROWS,
     }
+
+
+def _mode(rows: int, hidden: int, route: dict) -> str:
+    """The fused kernel's all-reduce mode (rh.FUSED_MODES) at [rows, hidden]:
+    the draft RH mode from rh_min rows; below it the draft all-reduce's own
+    algorithm with TPU_DSPARK_DRAFT_AR_HIER (the two-level kernel where the
+    draft op takes it, else the flat kernel's sums, which mode hier_ag
+    reproduces), else the RH stages in f32. Unlike the draft op it does not
+    fall back to XLA's psum past TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES (the sums
+    then agree within tolerance, as the RH stages did)."""
+    if rows >= route["rh_min"]:
+        return route["rh_mode"]
+    if not route["hier"]:
+        return "f32"
+    two_level = rows >= route["hier_min"] and pallas_all_reduce.hier_applies_ar(
+        rows, hidden, 8, route["hier_rows"], route["direct_rows"]
+    )
+    return "hier_" + route["hier_mode"] if two_level else "hier_ag"
 
 
 def kernel_args(rows: int, hidden: int, i2: int, route: dict) -> dict | None:
     """The kernel's mode, parts and third-level exchange for [rows, hidden]
     draft rows (the draft all-reduce's own choices), or None for the XLA math
     (above MAX_ROWS, or `rh.mlp_slots` does not fit them). ``route``: `routing`."""
-    mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
-    if rows > MAX_ROWS or mode not in ("f32", "bf16"):
+    mode = _mode(rows, hidden, route)
+    if rows > MAX_ROWS or mode not in rh.FUSED_MODES:
         return None
     xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
     if rh.mlp_slots(rows, hidden, i2, mode, xchg) is None:
         return None
     return {"mode": mode, "parts": route["parts"], "xchg": xchg}
+
+
+def _table(armed, tab, args: dict):
+    """The layout table of the fused kernel's all-reduce mode: the two-level
+    kernel's for hier_*, else the RH kernel's ``tab``."""
+    return armed.op_args[5] if args["mode"].startswith("hier") else tab
 
 
 def _xla_add_norm(reduce, x, residual, weight, rank, eps: float):
@@ -128,7 +160,7 @@ def _body(armed, tab, hidden: int, i2: int, eps: float, act: tuple, route: dict)
                 w_gu,
                 w_dn,
                 rank,
-                tab,
+                _table(armed, tab, args),
                 eps,
                 act,
                 estimate=True,
@@ -183,9 +215,9 @@ def linear_max_rows(hidden: int, n: int, route: dict) -> int:
     up to MAX_ROWS that `rh.linear_fits` takes (0 for none)."""
     top = 0
     for rows in range(8, MAX_ROWS + 1, 8):
-        mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
+        mode = _mode(rows, hidden, route)
         xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
-        if mode not in ("f32", "bf16"):
+        if mode not in rh.FUSED_MODES:
             break
         if not rh.linear_fits(rows, hidden, n, mode, xchg):
             break
@@ -198,7 +230,7 @@ def linear_kernel_args(rows: int, hidden: int, n: int, route: dict) -> dict | No
     up to `linear_max_rows`, else None (the XLA math)."""
     if rows % 8 or rows > linear_max_rows(hidden, n, route):
         return None
-    mode = "f32" if rows < route["rh_min"] else route["rh_mode"]
+    mode = _mode(rows, hidden, route)
     xchg = pallas_all_reduce.rh_xchg(rows, route["xchg_min"])
     return {"mode": mode, "parts": route["parts"], "xchg": xchg}
 
@@ -210,7 +242,15 @@ def _linear_body(armed, tab, hidden: int, n: int, eps: float, route: dict):
         args = linear_kernel_args(x.shape[0], hidden, n, route)
         if args is not None:
             return rh.all_reduce_add_norm_linear(
-                x, residual, weight, w_lin, rank, tab, eps, estimate=True, **args
+                x,
+                residual,
+                weight,
+                w_lin,
+                rank,
+                _table(armed, tab, args),
+                eps,
+                estimate=True,
+                **args,
             )
         normed, r = _xla_add_norm(reduce, x, residual, weight, rank, eps)
         return jnp.dot(normed, w_lin, preferred_element_type=F32).astype(BF16), r
@@ -362,7 +402,7 @@ def arm(draft_model: torch.nn.Module) -> int:
     tp = get_tp_group()
     armed = pallas_all_reduce.armed_for(tp.ranks)
     tab = None if armed is None else armed.op_args[6]
-    route = routing()
+    route = routing(None if armed is None else armed.op_args[5])
     refusal = None
     if armed is None or armed.mesh is None or tp.world_size != 8:
         refusal = "the Pallas all-reduce is not armed for an 8-rank TP group"
@@ -411,9 +451,9 @@ def arm(draft_model: torch.nn.Module) -> int:
             norm_hoist.gemma_weight(layer.post_attention_layernorm),
             persistent=False,
         )
-    # Both all-reduce modes, a refilling and an all-in-flight gate_up, and
+    # Every all-reduce mode, a refilling and an all-in-flight gate_up, and
     # the XLA math past the kernel's rows.
-    rows_list = [r for r in (16, 64, 128, 320) if kernel_args(r, hidden, i2, route)]
+    rows_list = [r for r in (16, 32, 64, 128, 320) if kernel_args(r, hidden, i2, route)]
     rows_list.append(MAX_ROWS + 16)  # the XLA math
     ok = _selftest(op, layers[0], armed.rank, rows_list)
     torch.distributed.all_gather_object(seen, ok, group=tp.cpu_group)
@@ -483,7 +523,7 @@ def _arm_qkv(layers, armed, tab, route) -> None:
             persistent=False,
         )
     rows_list = [
-        r for r in (16, 64, 128, 320) if linear_kernel_args(r, hidden, n, route)
+        r for r in (16, 32, 64, 128, 320) if linear_kernel_args(r, hidden, n, route)
     ]
     rows_list.append(MAX_ROWS + 16)  # the XLA math
     ok = _selftest_qkv(op, later[0], armed.rank, rows_list)

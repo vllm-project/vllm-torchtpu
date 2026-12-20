@@ -97,7 +97,7 @@ def interpret(monkeypatch):
 
 def _clear_caches():
     for f in (rh._call, rh._call_q, rh._call_mlp, rh._call_linear, rh._call_ag,
-              flat._call):
+              flat._call, hier._call):
         f.cache_clear()
 
 
@@ -509,6 +509,53 @@ def test_rh_fused_xchg_same_bits(interpret, kind):
 
     for got, want in zip(run(True), run(False)):
         np.testing.assert_array_equal(got, want)
+
+
+@pytest.mark.parametrize("kind", ("mlp", "linear"))
+@pytest.mark.parametrize("rows,mode", [(16, "hier_ag"), (32, "hier_full")])
+def test_rh_fused_hier_modes(interpret, kind, rows, mode):
+    """Modes hier_*: r is bitwise the residual plus the two-level kernel's
+    all-reduce (mode ag: the flat kernel's sums); the MLP / linear output
+    matches its XLA math on the normed rows within the fused tolerances."""
+    eps, i2, n = 1e-6, 3072, 256
+    act = (7.0, 1.702, 1.0)
+    devs = _devices(ORDERS[1])
+    htab = hier.layout_table(devs)
+    rng, x, res, w = _streamed_epilogue_case(rows, seed=23)
+    w_gu = jnp.asarray(rng.standard_normal((H, i2)) / np.sqrt(H), jnp.bfloat16)
+    w_dn = jnp.asarray(rng.standard_normal((i2 // 2, H)) / np.sqrt(i2), jnp.bfloat16)
+    w_lin = jnp.asarray(rng.standard_normal((H, n)) / np.sqrt(H), jnp.bfloat16)
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    f32 = jnp.float32
+
+    def fn(x_, r, res_, w_, gu_w, dn_w, wl):
+        y = hier.all_reduce(x_, r, htab, 16, mode[5:])
+        rr_ref = (res_.astype(f32) + y.astype(f32)).astype(jnp.bfloat16)
+        rf = rr_ref.astype(f32)
+        normed = (rf * lax.rsqrt(jnp.mean(rf * rf, -1, keepdims=True) + eps)
+                  * w_).astype(jnp.bfloat16)
+        if kind == "linear":
+            out, rr = rh.all_reduce_add_norm_linear(x_, res_, w_, wl, r, htab, eps,
+                                                    mode, 2)
+            ref = jnp.dot(normed, wl, preferred_element_type=f32)
+            return out, rr, ref.astype(jnp.bfloat16), rr_ref
+        out, rr = rh.all_reduce_add_norm_mlp(x_, res_, w_, gu_w, dn_w, r, htab, eps,
+                                             act, mode, 2)
+        gu = jnp.dot(normed, gu_w, preferred_element_type=f32)
+        gu = gu.astype(jnp.bfloat16).astype(f32)
+        g = jnp.minimum(gu[:, : i2 // 2], act[0])
+        u = jnp.clip(gu[:, i2 // 2:], -act[0], act[0])
+        a = (g * jax.nn.sigmoid(act[1] * g) * (u + act[2])).astype(jnp.bfloat16)
+        ref = jnp.dot(a, dn_w, preferred_element_type=f32).astype(jnp.bfloat16)
+        return out, rr, ref, rr_ref
+
+    f = jax.jit(jax.shard_map(fn, mesh=mesh,
+                              in_specs=(P("x"), P("x"), P(), P(), P(), P(), P()),
+                              out_specs=(P("x"),) * 4, check_vma=False))
+    out, rr, ref, rr_ref = (np.asarray(a.astype(jnp.float32))
+                            for a in f(x, _ranks(), res, w, w_gu, w_dn, w_lin))
+    np.testing.assert_array_equal(rr, rr_ref)
+    _close(out, ref, 2.0**-5 if kind == "mlp" else 2.0**-7)
 
 
 def test_rh_add_norm_linear_misplaced_chunk_is_caught(interpret):

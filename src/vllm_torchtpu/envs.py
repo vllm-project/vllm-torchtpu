@@ -85,6 +85,7 @@ if TYPE_CHECKING:
     TPU_DRAFT_DCP_PAIR_MERGE_BLOCK: bool = False
     TPU_DSPARK_DRAFT_AR_MLP: bool = True
     TPU_DSPARK_DRAFT_AR_QKV: bool = True
+    TPU_DSPARK_DRAFT_AR_HIER: bool = True
     TPU_DSPARK_CONTEXT_RH_GATHER: bool = True
     TPU_VOCAB_EMBED_REPLICATED: bool = False
     TPU_DRAFT_ATTEND_OPT: str = ""
@@ -1059,6 +1060,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # qkv_proj) in one Pallas call streaming the qkv weight during the
     # all-reduce (dspark_ar_mlp.py `_arm_qkv`).
     "TPU_DSPARK_DRAFT_AR_QKV": env_bool("TPU_DSPARK_DRAFT_AR_QKV", default=True),
+    # Below TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS the two fused draft ops above
+    # run the draft all-reduce's own algorithm (the flat kernel's sums, or
+    # the two-level kernel from TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS) in
+    # place of the recursive-halving stages in f32. Needs the two-level
+    # kernel armed (TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS > 0), else the RH
+    # stages. 0 = the RH stages.
+    "TPU_DSPARK_DRAFT_AR_HIER": env_bool("TPU_DSPARK_DRAFT_AR_HIER", default=True),
     # MiniMax DSpark context: the column-parallel fc's chunks gathered by the
     # RH all-reduce kernel's all-gather from TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS
     # rows (models/minimax_m3/dspark_context_gather.py). Armed after a
