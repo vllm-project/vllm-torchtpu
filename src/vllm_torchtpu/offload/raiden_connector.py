@@ -1676,9 +1676,14 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             flush_ids = meta.jobs_to_flush or set()
             missing_blocks = (
                 self._draft_prefix_guard.missing_block_ids
-                | self._draft_prefix_guard.reallocated_missing
                 if self._draft_prefix_guard is not None
                 else frozenset()
+            )
+            urgent_missing_blocks = (
+                missing_blocks | self._draft_prefix_guard.reallocated_missing
+                if self._draft_prefix_guard is not None
+                and self._draft_prefix_guard.reallocated_missing
+                else missing_blocks
             )
             per_req_draft: dict[
                 str, tuple[list[OffloadKey], int, list[OffloadKey], list[int]]
@@ -1738,7 +1743,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     req_num_tokens=req_num_tokens,
                     store_keys=store_keys,
                     store_blocks=store_blocks,
-                    missing_block_ids=missing_blocks,
+                    missing_block_ids=(
+                        urgent_missing_blocks
+                        if req_id in urgent_reqs
+                        else missing_blocks
+                    ),
                 )
                 reserved = self._draft_sidecar_dir.reserve_store_batch(entries)
                 if reserved is not None:

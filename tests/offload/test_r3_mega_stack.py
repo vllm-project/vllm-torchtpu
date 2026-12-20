@@ -1664,7 +1664,7 @@ def test_e3_swa_flushed_non_urgent_req_skips_candidate_draft_stores(monkeypatch)
     """When a non-urgent finished request's target store job is in
     meta.jobs_to_flush (one of its blocks was reallocated this step),
     flushed_non_urgent_reqs must also suppress its remaining candidate tail
-    blocks so no stale draft_stores are scheduled for that request."""
+    blocks so the cancelled target job does not emit orphan draft_stores."""
     monkeypatch.setenv("PYTHONHASHSEED", "0")
     store = FakeKVCacheStore()
     sched, _, _, _ = _make_full_scheduler(
@@ -1715,6 +1715,56 @@ def test_e3_swa_flushed_non_urgent_req_skips_candidate_draft_stores(monkeypatch)
         for blk, _ in pairs
     }
     assert flushed_draft_blocks == set()
+
+
+def test_swa_write_through_new_owner_packs_draft_on_reallocated_missing_block(
+    monkeypatch,
+):
+    """P1-1 regression: reallocated_missing must block only urgent stores of
+    the old holder (packed before forward), NOT non-urgent stores of the new
+    owner (packed in get_transfer_results after forward computes fresh draft
+    KV into the reallocated block)."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    sched, _, _, kv_mgr = _make_full_scheduler(
+        store,
+        allow_remote_reads=False,
+        dedup_remote_stores=False,
+        exclusive="off",
+        draft_swa_cap=True,
+        sidecar_capacity=16,
+        root_blocks=2,
+        write_back=None,
+    )
+    guard = sched._draft_prefix_guard
+    assert guard is not None
+    # Block 7 previously held target-only KV from a finished/freed request.
+    guard.mark_draft_missing([7])
+
+    # New request r2 receives block 7 via guarded allocate_slots and prefills
+    # root chunk 0 in this step (write-through non-urgent store).
+    r2 = _make_request("r2", 1, num_computed_tokens=0)
+    r2.block_hashes = [b"fresh_0000"]
+    _register_req(sched, r2, [])
+    kv_mgr.next_reuse_block_ids = [7]
+    kv_mgr.allocate_slots(
+        SimpleNamespace(request_id="r2", num_tokens=1024, kv_transfer_params=None),
+        1024,
+    )
+    assert 7 not in guard.missing_block_ids
+    assert 7 in guard.reallocated_missing
+
+    meta = sched.build_connector_meta(
+        _sched_output(
+            new_reqs=["r2"],
+            num_scheduled_tokens={"r2": 1024},
+            new_blocks={"r2": [7]},
+        )
+    )
+    packed = {b for pairs in meta.draft_stores.values() for b, _ in pairs}
+    assert 7 in packed
+    assert meta.draft_urgent_stores == {}
+    assert guard.reallocated_missing == set()
 
 
 # ---------------------------------------------------------------------------
