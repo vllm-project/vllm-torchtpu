@@ -730,6 +730,41 @@ def _relayout_staged_rows(staged, compute, src_row, dst_word_row, rows):
                 ] = part
 
 
+def _stage_wire_rows(staged, words, rows):
+    """Stage `rows` eight-bit result rows from the compute layout into the
+    wire staging layout: the inverse of _relayout_staged_rows.
+
+    `words` is the [rows, hidden] result value as u32 [rows / 4, hidden];
+    `staged` is one out_vm parity as [token rows * W, 128] u32. The byte
+    transpose of four compute tiles gives one word row of eight token rows
+    four apart each, which is one strided store.
+    """
+    words_per_row = words.shape[1] // HIDDEN_LANE_BLOCK // host.PACK8
+    group = host.U32_SUBLANE_TILE * host.PACK8
+    if rows % group:
+        raise ValueError(f"wire staging of {rows} rows is not whole {group}-row tiles")
+    for g in range(rows // group):
+        top = g * host.U32_SUBLANE_TILE
+        for w in range(words_per_row):
+            parts = [
+                words[
+                    top : top + host.U32_SUBLANE_TILE,
+                    (host.PACK8 * w + c) * HIDDEN_LANE_BLOCK : (host.PACK8 * w + c + 1)
+                    * HIDDEN_LANE_BLOCK,
+                ]
+                for c in range(host.PACK8)
+            ]
+            for b, part in enumerate(_transpose_bytes(*parts)):
+                staged[
+                    pl.ds(
+                        (g * group + b) * words_per_row + w,
+                        host.U32_SUBLANE_TILE,
+                        stride=host.PACK8 * words_per_row,
+                    ),
+                    :,
+                ] = part
+
+
 def _and_nonempty(pred, rows):
     """`pred` and a nonzero length: a zero-length DMA must never issue."""
     return jnp.logical_and(pred, rows > 0)
@@ -956,8 +991,15 @@ def _build_fused_ep_moe_kernel(
         and host.TOKEN_GATHER_TILES_PER_WINDOW == 1
     )
     layout_rows = tuned_block_sizes.INPUT_LAYOUT_ROWS.get(input_key)
+    # The relayout moves whole 32-row tiles of rows that pack four lane
+    # blocks to a word (_relayout_staged_rows).
     if not rhs_packed4 or (
-        layout_rows is not None and any(height % layout_rows for height in height_rungs)
+        layout_rows is not None
+        and (
+            any(height % layout_rows for height in height_rungs)
+            or layout_rows % (host.U32_SUBLANE_TILE * host.PACK8)
+            or host.row_lane_blocks(hidden) % host.PACK8
+        )
     ):
         layout_rows = None
     input_slots = 3 if interleave_inputs else OUT_PARITIES
@@ -1185,13 +1227,21 @@ def _build_fused_ep_moe_kernel(
         logical_intermediate_size=slot_inter,
     )
 
+    # The result staging is word rows too where the tile ships from the
+    # contribution slab: shipping from out_vm itself takes the row layout.
+    wire_words = layout_rows is not None and not push_from_vmem
+
     def _vmem_buffer(name, shape, dtype):
-        """(shape, dtype) a declared VMEM array is allocated as: the staging
-        of a build with the compute-layout buffer is word rows."""
-        if name != "lhs_vm" or layout_rows is None:
+        """(shape, dtype) a declared VMEM array is allocated as: the input and
+        result staging of a build with the compute-layout buffer are word
+        rows."""
+        if not (
+            (name == "lhs_vm" and layout_rows is not None)
+            or (name == "out_vm" and wire_words)
+        ):
             return shape, dtype
         if jnp.dtype(dtype).itemsize != 1:
-            raise ValueError("the compute-layout relayout stages eight-bit token rows")
+            raise ValueError(f"{name} stages eight-bit rows as words, not {dtype}")
         slots, rows = shape[:2]
         words = (slots, rows * host.staged_row_words(hidden), HIDDEN_LANE_BLOCK)
         return words, jnp.uint32
@@ -1347,6 +1397,26 @@ def _build_fused_ep_moe_kernel(
 
             def lhs_rows(slot, rows):
                 return lhs_vm.at[slot, pl.ds(0, rows)]
+
+        if wire_words:
+            out_words = host.staged_row_words(hidden)
+            contrib_words = contrib_hbm.bitcast(jnp.uint32).reshape(
+                contrib_hbm.shape[0] * out_words, HIDDEN_LANE_BLOCK
+            )
+
+            def out_rows(parity, row, rows):
+                return out_vm.at[parity, pl.ds(row * out_words, rows * out_words)]
+
+            def contrib_rows(row, rows):
+                return contrib_words.at[pl.ds(row * out_words, rows * out_words)]
+
+        else:
+
+            def out_rows(parity, row, rows):
+                return out_vm.at[parity, pl.ds(row, rows)]
+
+            def contrib_rows(row, rows):
+                return contrib_hbm.at[pl.ds(row, rows)]
 
         if interleave_inputs:
             token_gather_sems = next(it)
@@ -1933,10 +2003,8 @@ def _build_fused_ep_moe_kernel(
                         parity=parity,
                     ):
                         pltpu.make_async_copy(
-                            out_vm.at[
-                                parity, pl.ds(src_block * ROWBLK, overlap * ROWBLK)
-                            ],
-                            contrib_hbm.at[pl.ds(dst_block * ROWBLK, overlap * ROWBLK)],
+                            out_rows(parity, src_block * ROWBLK, overlap * ROWBLK),
+                            contrib_rows(dst_block * ROWBLK, overlap * ROWBLK),
                             commit_sems.at[parity],
                         ).start()
 
@@ -2329,14 +2397,24 @@ def _build_fused_ep_moe_kernel(
                         wire_dtype=form.wire_dtype,
                         tile_m=height,
                     )
-                    wire_rows_staged = wire_rows.reshape(
-                        height, lane_blocks, HIDDEN_LANE_BLOCK
-                    )
                     wire_scales_staged = wire_scales.reshape(1, height)
 
                     def store_parity(static_parity):
                         """Stage the tile's rows and scales in one out_vm
                         slot."""
+                        if wire_words:
+                            _stage_wire_rows(
+                                out_vm.at[static_parity],
+                                pltpu.bitcast(wire_rows, jnp.uint32),
+                                height,
+                            )
+                            oscl_vm[static_parity, :, pl.ds(0, height)] = (
+                                wire_scales_staged
+                            )
+                            return
+                        wire_rows_staged = wire_rows.reshape(
+                            height, lane_blocks, HIDDEN_LANE_BLOCK
+                        )
                         if full:
                             out_vm[static_parity] = wire_rows_staged
                             oscl_vm[static_parity] = wire_scales_staged
@@ -2536,9 +2614,12 @@ def _build_fused_ep_moe_kernel(
                     first + span == n_tiles,
                     issue_input_chunk,
                 )
-                wire_rows = wire_rows.reshape(
-                    span * tile_m, lane_blocks, HIDDEN_LANE_BLOCK
-                )
+                if wire_words:
+                    wire_rows = pltpu.bitcast(wire_rows, jnp.uint32)
+                else:
+                    wire_rows = wire_rows.reshape(
+                        span * tile_m, lane_blocks, HIDDEN_LANE_BLOCK
+                    )
 
                 # out_vm reuse guards, as late as the stores they guard: the
                 # commits they wait were issued a pass ago.
@@ -2550,7 +2631,15 @@ def _build_fused_ep_moe_kernel(
                         wait_commits(parity, pending)
 
                 for j, parity in enumerate(parities):
-                    out_vm[parity] = wire_rows[j * tile_m : (j + 1) * tile_m]
+                    if wire_words:
+                        quarter = tile_m // host.PACK8
+                        _stage_wire_rows(
+                            out_vm.at[parity],
+                            wire_rows[j * quarter : (j + 1) * quarter],
+                            tile_m,
+                        )
+                    else:
+                        out_vm[parity] = wire_rows[j * tile_m : (j + 1) * tile_m]
                     oscl_vm[parity] = wire_scales[
                         j * tile_m : (j + 1) * tile_m
                     ].reshape(1, tile_m)
