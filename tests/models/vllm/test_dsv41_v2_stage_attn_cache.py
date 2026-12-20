@@ -380,7 +380,9 @@ def test_shift_swa_metadata_matches_direct_offsets(seed):
 # 40: per-table XLA calls; 256 and 640: the metadata kernel, in the Pallas
 # interpreter (640: slices that start past the row's first tile).
 @pytest.mark.parametrize("width", [40, 256, 640])
-def test_metadata_tables_matches_per_table_metadata(seed, non_causal, width):
+# A decode bucket's padded request slots: empty requests after the last start.
+@pytest.mark.parametrize("padded", [False, True])
+def test_metadata_tables_matches_per_table_metadata(seed, non_causal, width, padded):
     """One batched call equals one prepare_swa_metadata call per SWA group."""
     from vllm_torchtpu.kernels.deepseek_v41.csa2.cache import prepare_swa_metadata
     from vllm_torchtpu.kernels.deepseek_v41.csa2.swa_metadata import (
@@ -399,6 +401,8 @@ def test_metadata_tables_matches_per_table_metadata(seed, non_causal, width):
     ).astype(np.int32)
     queries = rng.integers(0, 7, requests)
     queries[0] = max(queries[0], 1)
+    if padded:
+        queries[(requests + 1) // 2 :] = 0
     starts = np.concatenate(([0], np.cumsum(queries))).astype(np.int32)
     positions = np.zeros(int(starts[-1]) + int(rng.integers(0, 5)), np.int32)
     for r in range(requests):

@@ -251,8 +251,26 @@ def _swa_metadata_call(
                 rec_ref[g * tokens + t] = -1
             return carry
 
-        jax.lax.fori_loop(0, requests, issue, 0, unroll=8)
-        jax.lax.fori_loop(0, requests, fill, 0, unroll=8)
+        def unused(r, carry):
+            # `fill` of a request without tokens: an empty window.
+            bd_ref[2 * r] = 0
+            bd_ref[2 * r + 1] = 0
+            for g in range(groups):
+                md_ref[row(g, r)] = 0
+                md_ref[row(g, r) + 1] = min_ref[r]
+                for j in range(columns):
+                    md_ref[row(g, r) + 2 + j] = 0
+            return carry
+
+        def last_live(r, used):
+            return jnp.where(starts_ref[r + 1] > starts_ref[r], r + 1, used)
+
+        # A decode bucket's padded request slots hold no tokens: only the
+        # requests up to the last one with tokens need their window.
+        used = jax.lax.fori_loop(0, requests, last_live, jnp.int32(0), unroll=8)
+        jax.lax.fori_loop(0, used, issue, 0)
+        jax.lax.fori_loop(0, used, fill, 0)
+        jax.lax.fori_loop(used, requests, unused, 0)
         live_tokens = jnp.minimum(starts_ref[requests], tokens)
         jax.lax.fori_loop(live_tokens, tokens, padding, 0)
 
