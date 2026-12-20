@@ -1351,6 +1351,72 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit():
     assert md2.draft_flags.tolist() == [M, G, M, M, E, E, E, E]
 
 
+def test_skip_grammar_rows_gate_disables_for_logprob_token_ids_and_min_tokens():
+    base = dict(
+        vllm_config=SimpleNamespace(additional_config={"gaad": {}}),
+        input_batch=SimpleNamespace(max_num_logprobs=None, logprob_token_ids={}),
+        _min_tokens={},
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(SimpleNamespace(**base)) is True
+
+    with_token_id_lp = SimpleNamespace(
+        **{
+            **base,
+            "input_batch": SimpleNamespace(
+                max_num_logprobs=None, logprob_token_ids={"r0": [7]}
+            ),
+        }
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(with_token_id_lp) is False
+
+    with_topk_lp = SimpleNamespace(
+        **{
+            **base,
+            "input_batch": SimpleNamespace(max_num_logprobs=1, logprob_token_ids={}),
+        }
+    )
+    assert TPUModelRunner._can_skip_grammar_rows(with_topk_lp) is False
+
+    with_min_tokens = SimpleNamespace(**{**base, "_min_tokens": {"r0": object()}})
+    assert TPUModelRunner._can_skip_grammar_rows(with_min_tokens) is False
+
+
+def test_warmup_one_spec_request_pads_short_gaad_drafts():
+    scheduled_specs: list[dict[str, list[int]]] = []
+    cleanup = MagicMock()
+    draft_returns = [
+        SimpleNamespace(draft_token_ids=[[42]]),
+        SimpleNamespace(draft_token_ids=[[99]]),
+    ]
+    runner = SimpleNamespace(
+        speculative_config=SimpleNamespace(num_speculative_tokens=4),
+        kv_cache_config=SimpleNamespace(
+            num_blocks=64,
+            kv_cache_groups=[
+                SimpleNamespace(
+                    kv_cache_spec=SimpleNamespace(
+                        max_num_blocks_per_req=lambda cfg, pos: 4
+                    )
+                )
+            ],
+        ),
+        vllm_config=SimpleNamespace(),
+        max_model_len=64,
+        requests={"__spec_warmup_0__": SimpleNamespace(output_token_ids=[])},
+        execute_model=lambda so: (
+            scheduled_specs.append(dict(so.scheduled_spec_decode_tokens))
+            if so.scheduled_spec_decode_tokens
+            else None
+        ),
+        sample_tokens=lambda _g: None,
+        take_draft_token_ids=lambda: draft_returns.pop(0) if draft_returns else None,
+        _warmup_spec_decode_cleanup=cleanup,
+    )
+    assert TPUModelRunner._warmup_one_spec_request(runner, P=8, idx=0) is True
+    assert scheduled_specs[0] == {"__spec_warmup_0__": [42, 0, 0, 0]}
+    assert scheduled_specs[1] == {"__spec_warmup_0__": [99, 0, 0, 0]}
+
+
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
     def runner(is_drafter):
         return SimpleNamespace(

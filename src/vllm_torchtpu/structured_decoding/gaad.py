@@ -276,8 +276,8 @@ def plan_request(
     Returns None, leaving the drafts as they are, for a request GaaD skips: one
     still prefilling, whose grammar does not constrain its next token (it has
     none, it is not xgrammar, or reasoning has not ended), or that reports
-    logprobs or applies penalties (a ``GRAMMAR`` slot has no target logits row
-    to report or penalize).
+    logprobs, ``logprob_token_ids``, or applies penalties (a ``GRAMMAR`` slot
+    has no target logits row to report or penalize).
     """
     if request.is_prefill_chunk or request.num_output_placeholders:
         return None
@@ -293,7 +293,12 @@ def plan_request(
     if matcher is None or grammar.is_terminated():
         return None
     params = request.sampling_params
-    if params is None or params.logprobs is not None or _has_penalties(params):
+    if (
+        params is None
+        or params.logprobs is not None
+        or bool(params.logprob_token_ids)
+        or _has_penalties(params)
+    ):
         return None
     budget = min(k, request.max_tokens - request.num_output_tokens - 1)
     if budget <= 0:

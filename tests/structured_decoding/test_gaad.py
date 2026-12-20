@@ -167,6 +167,7 @@ def test_a_jump_run_is_encoded_once():
 def _request(**overrides):
     params = SimpleNamespace(
         logprobs=None,
+        logprob_token_ids=None,
         presence_penalty=0.0,
         frequency_penalty=0.0,
         repetition_penalty=1.0,
@@ -222,6 +223,16 @@ def test_plan_request_leaves_the_last_output_token_out_of_the_budget():
         {
             "sampling_params": SimpleNamespace(
                 logprobs=None,
+                logprob_token_ids=[5],
+                presence_penalty=0.0,
+                frequency_penalty=0.0,
+                repetition_penalty=1.0,
+            )
+        },
+        {
+            "sampling_params": SimpleNamespace(
+                logprobs=None,
+                logprob_token_ids=None,
                 presence_penalty=0.5,
                 frequency_penalty=0.0,
                 repetition_penalty=1.0,
@@ -437,6 +448,81 @@ def test_grammar_rows_skip_the_lm_head():
     assert bonus.tolist() == [1, 2]
     # GRAMMAR drafts point at their request's bonus row.
     assert target.tolist() == [1, 0, 1, 2, 2]
+
+
+def test_skip_grammar_rows_metadata_shapes_and_cache_bypass():
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+
+    manager = SpeculativeDecodingManager.__new__(SpeculativeDecodingManager)
+    manager._meta_cache_key = None
+    manager._meta_cache = None
+    manager._meta_cache_np = None
+    manager.runner = SimpleNamespace(
+        device=torch.device("cpu"),
+        arange_np=np.arange(32, dtype=np.int32),
+        num_tokens_paddings=[4, 8, 16],
+        input_batch=SimpleNamespace(req_ids=["r0", "r1"]),
+        input_ids_cpu=torch.arange(100, 132, dtype=torch.int32),
+        vllm_config=_vllm_config(_DRAFTER, gaad={}),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
+    )
+    num_draft_tokens = np.array([3, 1], dtype=np.int32)
+    cu_num_scheduled = np.array([4, 6], dtype=np.int32)
+    flags = {"r0": [G, G, M], "r1": [G]}
+
+    # 1. Non-skip populates _meta_cache (full 6 logits rows -> padded to 8).
+    full_md = manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=False,
+    )
+    assert full_md.final_logits_indices.shape == (8,)
+    assert full_md.target_logits_indices.shape == (8,)
+    assert full_md.draft_token_ids.shape == (8,)
+    assert full_md.draft_token_ids[:4].tolist() == [101, 102, 103, 105]
+
+    # 2. Skip bypasses _meta_cache on read: final_logits_indices shrinks to 4
+    # (3 kept rows: r0's MODEL + bonus, r1's bonus), while draft/target keep 8
+    # and draft_token_ids still reads the unremapped token positions.
+    skip_md = manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=True,
+    )
+    assert skip_md.final_logits_indices.shape == (4,)
+    assert skip_md.final_logits_indices[:3].tolist() == [2, 3, 5]
+    assert skip_md.target_logits_indices.shape == (8,)
+    assert skip_md.draft_token_ids.shape == (8,)
+    assert skip_md.draft_token_ids[:4].tolist() == [101, 102, 103, 105]
+
+    # 3. Skip also bypassed _meta_cache on write: a fresh manager with skip
+    # first followed by non-skip still produces the full 8-row result.
+    manager._meta_cache_key = None
+    manager._meta_cache = None
+    manager._meta_cache_np = None
+    manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=True,
+    )
+    assert manager._meta_cache is None
+    after_skip_full = manager.get_spec_decode_metadata(
+        num_draft_tokens,
+        cu_num_scheduled,
+        padded_num_reqs=4,
+        scheduled_spec_decode_flags=flags,
+        skip_grammar_rows=False,
+    )
+    assert after_skip_full.final_logits_indices.shape == (8,)
 
 
 def test_the_drafter_fills_only_its_share_of_the_row():

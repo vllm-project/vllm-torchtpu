@@ -3753,3 +3753,79 @@ def test_max_loop_bucket_clamps_to_largest_token_padding():
     proposer.runner.num_tokens_paddings = [512]
     proposer.runner.max_num_reqs = 1024
     assert proposer._max_loop_bucket() == 512
+
+
+def test_eagle3_gaad_draft_limit_caps_propose_and_dummy_draft():
+    device = torch.device("cpu")
+    proposer = make_proposer(draft_tp=1)
+    proposer.speculative_config.num_speculative_tokens = 3
+    proposer.vllm_config.additional_config = {"gaad": {"draft_tokens": 1}}
+    assert proposer.num_draft_steps == 1
+
+    proposer.runner = SimpleNamespace(
+        input_batch=SimpleNamespace(num_reqs=2),
+        max_num_reqs=4,
+        num_reqs_max_model_len=4,
+        num_reqs_most_model_len=4,
+        num_tokens_paddings=[4, 8],
+        device=device,
+        uses_mrope=False,
+        _dp_lockstep_enabled=lambda: False,
+    )
+    chunk = _make_chunk(
+        input_ids=torch.zeros(4, dtype=torch.int32, device=device),
+        position_ids=torch.zeros(4, dtype=torch.int32, device=device),
+        query_start_loc_np=np.arange(3, dtype=np.int32),
+        start_index=0,
+        num_reqs=2,
+        hidden=8,
+        device=device,
+        attn_ctx=SimpleNamespace(use_max_model_len=True),
+    )
+    proposer.draft_chunks = [chunk]
+
+    class _StubDraftModel:
+        model = SimpleNamespace(use_aux_hidden_state=True)
+
+        def combine_hidden_states(self, x):
+            return x
+
+        def compute_logits(self, hidden):
+            tokens = torch.full((hidden.shape[0],), 7, dtype=torch.int64, device=device)
+            return torch.nn.functional.one_hot(tokens, 16).to(torch.float32)
+
+    proposer.draft_model = _StubDraftModel()
+    proposer._prepare_draft_inputs = lambda *_args, **_kwargs: (
+        torch.zeros(4, dtype=torch.int32, device=device),
+        torch.zeros(4, dtype=torch.int32, device=device),
+        torch.arange(2, device=device),
+        np.ones(2, dtype=np.int32),
+    )
+    forward_steps: list[int] = []
+    proposer._forward_draft = lambda *, step_idx, **_kwargs: (
+        forward_steps.append(step_idx)
+        or (torch.zeros((4, 8), device=device), torch.zeros((4, 8), device=device))
+    )
+
+    with torch.compiler.set_stance("force_eager"):
+        result = proposer.propose(
+            sampled_token_ids=[[0], [0]],
+            discard_sampled_tokens_req_indices=[],
+            num_rejected_tokens_np=None,
+            scheduler_output=SimpleNamespace(num_scheduled_tokens={}),
+            return_device=False,
+        )
+    assert result == [[7], [7]]
+    assert forward_steps == [0]
+
+    from vllm_torchtpu.spec_decode import eagle3
+
+    forward_steps.clear()
+    proposer._dp_lockstep_sharded = lambda: True
+    proposer._build_dp_dummy_draft = lambda: object()
+    proposer._dp_dummy_draft_step = lambda _dummy, step: forward_steps.append(
+        step
+    ) or torch.zeros(1)
+    with mock.patch.object(eagle3, "synchronize_tensors"):
+        proposer.run_dp_dummy_draft(num_chunks=1)
+    assert forward_steps == [0]
