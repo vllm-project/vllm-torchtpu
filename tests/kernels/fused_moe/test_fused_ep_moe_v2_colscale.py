@@ -84,3 +84,11 @@ def test_colscale_matches_gmm_requant(n_start):
         float(jnp.max(jnp.abs(w[:, n_start:n_end].astype(jnp.float32) * col - exact)))
         > 1e-3
     )
+
+
+def test_explicit_height_rungs():
+    # The SP op's build: 256-row tiles, rows_alloc within ep * g_local * tile_m.
+    assert kernel.tile_height_rungs(256, 33280, 18, 8, rungs=2) == (128, 256)
+    assert kernel.tile_height_rungs(256, 33280, 18, 8, rungs=1) == (256,)
+    # Above the one-tile bound the ladder stays a single height.
+    assert kernel.tile_height_rungs(128, 33152, 18, 8, rungs=2) == (128,)

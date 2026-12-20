@@ -1030,7 +1030,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             "the Pallas TP all-reduce armed on a rank-ordered mesh"
         )
         return None
-    needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_TILE_M)
+    needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_SP_TILE_M)
     if needed_smem > _smem_capacity_bytes():
         logger.warning_once(
             "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
@@ -1092,7 +1092,9 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             topk=topk,
             renormalize=renormalize,
             mesh=mesh,
-            capacity=_TILE_M,
+            capacity=_SP_TILE_M,
+            height_rungs=_SP_HEIGHT_RUNGS,
+            commit_slab=True,
             weight_format=WeightFormat.FP4,
             rhs_qb=rhs_qb,
             act_fn=activation,
@@ -1141,6 +1143,16 @@ def _mask_padded_rows(gating, is_padding, rank):
     rows = lax.dynamic_slice(is_padding.reshape(-1), (rank[0, 0] * t,), (t,))
     return jnp.where(rows[:, None], jnp.nan, gating.astype(jnp.float32))
 
+
+# The SP op's tile: an SP step's ~4096 routed rows per rank over 16 experts
+# fill 256-row tiles, which halve the per-row weight requantization of 128-row
+# ones; two height rungs keep a short tail tile at 128 rows. Its tiles ship
+# through the HBM slab (`commit_slab`): there the wire is the longer of compute
+# and transport, and shipping from the staging buffer stalls the tile loop on
+# it. Measured on MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4):
+# kernel 783 -> 686 us, same output bits.
+_SP_TILE_M = 256
+_SP_HEIGHT_RUNGS = 2
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}
