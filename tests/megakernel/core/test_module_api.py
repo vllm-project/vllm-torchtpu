@@ -422,31 +422,25 @@ def test_hf_params_transforms_and_vllm_aliases():
             w_mk = mk.load_hf(_SynthModel, ex_c, hf, g=g_case, e_cores=e_cores)
             p = planner.plan(ms, ex_c)
             assert set(w_mk.keys()) == set(p.w_names)
-            np.testing.assert_array_equal(
-                np.asarray(w_mk["sh13"]).view(np.uint8).reshape(exp_sh13.shape),
-                exp_sh13,
-            )
-            np.testing.assert_array_equal(
-                np.asarray(w_mk["sh2"]).view(np.uint8).reshape(exp_sh2.shape),
-                exp_sh2,
-            )
-            if stack_e:
-                np.testing.assert_array_equal(
-                    np.asarray(w_mk["e13"]).view(np.uint8).reshape(exp_e13.shape),
-                    exp_e13,
+            for name, ref in (
+                ("sh13", exp_sh13),
+                ("sh2", exp_sh2),
+                ("e13", exp_e13),
+                ("e2", exp_e2),
+            ):
+                actual = w_mk[name]
+                tiled = ref.reshape(
+                    *ref.shape[:-2], p.nt[name], p.tk[name], ref.shape[-1]
                 )
-                np.testing.assert_array_equal(
-                    np.asarray(w_mk["e2"]).view(np.uint8).reshape(exp_e2.shape),
-                    exp_e2,
-                )
-            else:
-                assert isinstance(w_mk["e13"], tuple) and len(w_mk["e13"]) == g_case.L
-                for lyr in range(g_case.L):
+                if not stack_e and name in ("e13", "e2"):
+                    assert isinstance(actual, tuple) and len(actual) == g_case.L
+                    for lyr, layer in enumerate(actual):
+                        np.testing.assert_array_equal(
+                            np.asarray(layer).view(np.uint8), tiled[:, lyr]
+                        )
+                else:
                     np.testing.assert_array_equal(
-                        np.asarray(w_mk["e13"][lyr])
-                        .view(np.uint8)
-                        .reshape(exp_e13[:, lyr].shape),
-                        exp_e13[:, lyr],
+                        np.asarray(actual).view(np.uint8), tiled
                     )
             sm_np = np.asarray(w_mk["smalls"], dtype=np.float32)
             in_o, in_w = p.smalls_layout["in_norm"]

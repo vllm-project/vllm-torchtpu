@@ -1314,7 +1314,7 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
     ):
         load_weights(_MiniLinearModel, ex, _DroppingSource(logical), g=g)
 
-    # 4. Expert `vllm_aliases[0].source` without a `.` preserves default `experts_path`.
+    # 4. Expert aliases select a custom path or fall back to the default.
     seen_paths: list[str] = []
 
     class _FlatExpertMod(Module):
@@ -1351,9 +1351,7 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
                     shape=(2, int(g.H), 128),
                     dtype=FP8,
                     transform=ParamTransform(expert_axis=0),
-                    vllm_aliases=(
-                        VLLMAlias(source="flat_experts", targets=("w_exp",)),
-                    ),
+                    vllm_aliases=(VLLMAlias(source=alias_source, targets=("w_exp",)),),
                 )
             ]
 
@@ -1371,20 +1369,25 @@ def test_load_weights_switch_slot_aliases_and_logical_edges(
             seen_paths.append(experts_path)
             return None
 
-    flat_exp_model = _spec_model_def(
-        "test_flat_exp",
-        (_FlatExpertMod(),),
-        pre_norm=Norm.bind(
-            "input_layernorm", zero_centered=True, small_field="in_norm"
-        ),
-    )
     flat_map = {
         "w_exp": jnp.zeros((L, 2, H, 128), dtype=FP8),
         "in_norm": jnp.ones((L, H), dtype=F32),
         "final_norm": jnp.ones((H,), dtype=F32),
     }
-    load_weights(flat_exp_model, ex, _SpyEcopySource(flat_map), g=g, tp_rank=0)
-    assert seen_paths == ["mlp.experts", "mlp.experts"]
+    for alias_source, expected_path in (
+        ("flat_experts", "mlp.experts"),
+        ("custom.moe.experts.w_exp", "custom.moe.experts"),
+    ):
+        seen_paths.clear()
+        flat_exp_model = _spec_model_def(
+            "test_flat_exp",
+            (_FlatExpertMod(),),
+            pre_norm=Norm.bind(
+                "input_layernorm", zero_centered=True, small_field="in_norm"
+            ),
+        )
+        load_weights(flat_exp_model, ex, _SpyEcopySource(flat_map), g=g, tp_rank=0)
+        assert seen_paths == [expected_path] * L
 
     # 5. `logical.load_logical_weights` EPLB expert shape check (wrong layer count).
     E, inter, IS, EW = 128, 128, 256, 68
@@ -1468,18 +1471,26 @@ def test_load_module_layer_only_reads_selected_fusion_group():
     decls = [d for d in mod.hf_params(g=g) if d.transform.fuse_into == "w13"]
     gate = jnp.ones((2, 2, g.H, g.H), dtype=FP8)
     source = MappingWeightSource({"w_gate": gate, "w_up": -gate})
-    packed, _ = load_module_layer(
-        source,
-        decls,
-        mod.weights(g, ex)[:1],
-        ex,
-        module_name=mod.name,
-        tk={"w13": 128},
-        lyr=1,
-        ord_idx=1,
-        tp_rank=1,
-    )
+
+    def load_group(tile: int):
+        return load_module_layer(
+            source,
+            decls,
+            mod.weights(g, ex)[:1],
+            ex,
+            module_name=mod.name,
+            tk={"w13": tile},
+            lyr=1,
+            ord_idx=1,
+            tp_rank=1,
+        )
+
+    packed, _ = load_group(128)
     assert set(packed) == {"w13"}
     assert packed["w13"].shape == (2, 128, 2 * g.H)
     np.testing.assert_array_equal(packed["w13"][..., : g.H], 1)
     np.testing.assert_array_equal(packed["w13"][..., g.H :], -1)
+
+    for tile in (0, 100):
+        with pytest.raises(ValueError, match="must be positive and divide"):
+            load_group(tile)
