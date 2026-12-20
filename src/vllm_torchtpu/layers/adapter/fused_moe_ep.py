@@ -316,6 +316,11 @@ def _build_op(
             impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
+    if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
+        from vllm_torchtpu.compilation.moe_schedule import install_moe_schedule
+
+        # Places the last dispatch chunk's join inside the slab scatters' wait.
+        install_moe_schedule()
 
     key = (
         preprocess_topology,
