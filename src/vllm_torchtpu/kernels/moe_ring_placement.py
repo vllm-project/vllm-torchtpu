@@ -474,7 +474,6 @@ def _onehot_routing_kernel(
     combine_ref,
     computed_ref,
     sizes_vmem,
-    x_vmem,
     sorted_vmem,
     sems,
     *,
@@ -494,8 +493,6 @@ def _onehot_routing_kernel(
     routes = rows * topk
     local_experts = per_group + replicas
     first_replica = per_group - replicas
-    x_copy = pltpu.make_async_copy(x_ref, x_vmem, sems.at[1])
-    x_copy.start()
     f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
 
     def iota(shape, dim):
@@ -628,7 +625,6 @@ def _onehot_routing_kernel(
     # row's values), a block of rows at a time through two VMEM slots, each
     # block written out while the next is computed. Exact: one 1 per row of
     # the one-hot dispatch.
-    x_copy.wait()
     block = sorted_vmem.shape[1]
     firsts = list(range(0, routes, block))
     copies = []
@@ -637,7 +633,7 @@ def _onehot_routing_kernel(
         out_slot = sorted_vmem.at[i % 2, pl.ds(0, size)]
         copies.append(
             pltpu.make_async_copy(
-                out_slot, sorted_ref.at[pl.ds(first, size)], sems.at[2 + i % 2]
+                out_slot, sorted_ref.at[pl.ds(first, size)], sems.at[1 + i % 2]
             )
         )
 
@@ -653,8 +649,8 @@ def _onehot_routing_kernel(
             if i >= 2:
                 copies[i - 2].wait()
             out_slot[...] = jnp.dot(
-                dispatch.astype(x_vmem.dtype),
-                x_vmem[...],
+                dispatch.astype(x_ref.dtype),
+                x_ref[...],
                 preferred_element_type=jnp.float32,
             ).astype(sorted_vmem.dtype)
             copies[i].start()
@@ -694,7 +690,8 @@ def ring_replica_onehot_routing(
             ``SPLIT_MIN_TOKENS`` tokens.
         topk_weights: ``[tokens, topk]`` routing weights; its dtype is that of
             ``combine``.
-        hidden_states: ``[tokens, hidden]``, the rows to sort.
+        hidden_states: ``[tokens, hidden]``, the rows to sort, read in VMEM
+            (where the decode layer's producer leaves them).
         experts_start, num_groups, experts_per_group, replicas,
             rows_per_expert_load, interpret: as ``ring_replica_local_ids``.
 
@@ -748,14 +745,13 @@ def ring_replica_onehot_routing(
             pl.BlockSpec(memory_space=pltpu.SMEM),
             vmem,
             vmem,
-            pl.BlockSpec(memory_space=pl.ANY),
+            vmem,
         ],
         out_specs=(hbm, hbm, vmem, vmem),
         scratch_shapes=[
             pltpu.VMEM((1, local_experts), jnp.int32),
-            pltpu.VMEM((tokens, hidden), hidden_states.dtype),
             pltpu.VMEM((2, _sorted_row_block(tokens), hidden), hidden_states.dtype),
-            pltpu.SemaphoreType.DMA((4,)),
+            pltpu.SemaphoreType.DMA((3,)),
         ],
         interpret=interpret,
     )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states)
