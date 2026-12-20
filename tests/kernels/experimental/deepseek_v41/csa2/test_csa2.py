@@ -485,30 +485,34 @@ def test_prefill_warmup_with_mostly_padding_traces(tokens, requests):
     assert traced.out_avals[0].shape == (tokens, 64, 512)
 
 
+def _trace_swa_only_compress_ratio_zero(swa_args, swa_kwargs):
+    return jax.make_jaxpr(
+        lambda q, swa, starts, pos, sink, rope: csa2(
+            q,
+            None,
+            None,
+            swa,
+            starts,
+            pos,
+            sink,
+            rope,
+            compress_ratio=0,
+            **swa_kwargs,
+        )
+    )(*swa_args)
+
+
 def test_swa_only_accepts_compress_ratio_zero_traces():
     args, kwargs = _decode_inputs(2, 8, 64)
     swa_kwargs = {
         k: v for k, v in kwargs.items() if k not in ("main_lengths", "compress_ratio")
     }
     with jax.sharding.use_abstract_mesh(_tpu7x_abstract_mesh()):
-        traced = jax.make_jaxpr(
-            lambda q, swa, starts, pos, sink, rope: csa2(
-                q,
-                None,
-                None,
-                swa,
-                starts,
-                pos,
-                sink,
-                rope,
-                compress_ratio=0,
-                **swa_kwargs,
-            )
-        )(args[0], *args[3:])
+        traced = _trace_swa_only_compress_ratio_zero((args[0], *args[3:]), swa_kwargs)
     assert traced.out_avals[0].shape == args[0].shape
 
 
-def test_compress_ratio_zero_validation():
+def test_compress_ratio_zero_validation_and_empty_swa_only():
     args, kwargs = _decode_inputs(2, 8, 64)
     swa_kwargs = {
         k: v for k, v in kwargs.items() if k not in ("main_lengths", "compress_ratio")
@@ -526,20 +530,7 @@ def test_compress_ratio_zero_validation():
             jax.make_jaxpr(lambda *x: csa2(*x, **{**kwargs, "compress_ratio": 0}))(
                 *args
             )
-        traced = jax.make_jaxpr(
-            lambda q, swa, starts, pos, sink, rope: csa2(
-                q,
-                None,
-                None,
-                swa,
-                starts,
-                pos,
-                sink,
-                rope,
-                compress_ratio=0,
-                **swa_kwargs,
-            )
-        )(*empty_args)
+        traced = _trace_swa_only_compress_ratio_zero(empty_args, swa_kwargs)
     assert traced.out_avals[0].shape == (0, 8, 512)
 
 

@@ -314,7 +314,7 @@ def test_write_swa_word_pool_rejects_negative_shift():
 def test_publish_csa2_kv_matches_numpy_reference(sparsecore_device, banked):
     """Verify single- and two-bank SparseCore KV publication bit-exactly."""
     rng = np.random.default_rng(43)
-    bank0_rows, bank1_rows = 256, 192
+    bank0_rows, bank1_rows = 2048, 1024
     total_rows = bank0_rows + bank1_rows if banked else bank0_rows
     orig_words = rng.integers(-(1 << 31), 1 << 31, (total_rows, 128), dtype=np.int32)
     orig_scales = rng.uniform(0.1, 2.0, (total_rows,)).astype(np.float32)
