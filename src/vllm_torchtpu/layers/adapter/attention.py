@@ -61,6 +61,9 @@ from vllm_torchtpu.distributed.dcp import get_dcp_group as _get_dcp_group
 from vllm_torchtpu.dtype_utils import (
     TPU_STR_DTYPE_TO_TORCH_DTYPE as TPU_STR_DTYPE_TO_TORCH_DTYPE,
 )
+from vllm_torchtpu.kernels.collectives.dcp_merge import (
+    NewTokenAttention as _DcpNewTokenAttention,
+)
 from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import (
     DCP_AXIS_NAME,
     indexer_kv_layout,
@@ -87,6 +90,9 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.mla.v2 import kernel as mla_v2_kernel
 from vllm_torchtpu.layers.adapter import cp_mla_attention as _cp_mla_attention
+from vllm_torchtpu.layers.adapter.cp_attention import (
+    DcpRemoteDmaOps as _DcpRemoteDmaOps,
+)
 from vllm_torchtpu.layers.adapter.cp_attention import (
     build_dcp_kernels as _build_dcp_kernels,
 )
@@ -1052,7 +1058,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         self.dcp_rank = 0
         # The remote-DMA gather and merge ops (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS),
         # built by initialize_kernel(): their mesh cannot be built while tracing.
-        self.dcp_remote_dma_ops: tuple | None = None
+        self.dcp_remote_dma_ops: _DcpRemoteDmaOps | None = None
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1640,7 +1646,16 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 )
                 if envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS > 0:
                     self.dcp_remote_dma_ops = _build_dcp_remote_dma_ops(
-                        self.dcp_rank, self.dcp_world_size
+                        self.dcp_rank,
+                        self.dcp_world_size,
+                        _DcpNewTokenAttention(
+                            sm_scale=self.scale,
+                            k_scale=1.0 if k_scale is None else k_scale,
+                            v_scale=1.0 if v_scale is None else v_scale,
+                            sliding_window=self.sliding_window,
+                            soft_cap=self.logits_soft_cap,
+                        ),
+                        self.kv_layout,
                     )
             return
 

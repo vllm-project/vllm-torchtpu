@@ -497,8 +497,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # most this many tokens (and tokens x per-rank heads a multiple of 128,
     # see `_use_remote_dma_dcp`): the query-head all-gather and the merge's
     # exchange run as one-round Pallas remote DMAs within the DCP group
-    # (kernels/collectives), and the merge is local. 0 = XLA's all-gather,
-    # LSE all-gather and reduce-scatter at every size.
+    # (kernels/collectives), and the merge is local and attends the step's
+    # new tokens itself (no NEW_TOKENS_ONLY RPA pass; a small op writes them,
+    # batched_rpa/cp_kv_write.py). 0 = XLA's all-gather, LSE all-gather and
+    # reduce-scatter, and the NEW_TOKENS_ONLY pass, at every size.
     "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS": env_int(
         "TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS", 128
     ),

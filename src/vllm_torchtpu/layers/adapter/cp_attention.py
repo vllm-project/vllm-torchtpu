@@ -22,6 +22,8 @@ DCP ranks own *different* Q heads but share one GQA-replicated KV head.
 from __future__ import annotations
 
 import functools
+from collections.abc import Callable
+from typing import NamedTuple
 
 import jax
 import torch
@@ -38,12 +40,16 @@ from vllm_torchtpu.distributed.dcp import (
 )
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
 from vllm_torchtpu.kernels.collectives.dcp_merge import (
-    MAX_MERGE_ROWS,
+    NewTokenAttention,
+    merge_supports,
     sharded_exchange_merge,
     sharded_gather_heads,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     configs as _batched_rpa_configs,
+)
+from vllm_torchtpu.kernels.experimental.batched_rpa import (
+    cp_kv_write as _cp_kv_write,
 )
 from vllm_torchtpu.kernels.experimental.batched_rpa import (
     wrapper as _batched_rpa_wrapper,
@@ -290,30 +296,55 @@ def build_dcp_kernels(
     return cached_cache, cached_new
 
 
-# The remote-DMA ops `build_dcp_remote_dma_ops` registers.
+# The remote-DMA ops `build_dcp_remote_dma_ops` registers, and its op writing
+# the new tokens into the KV cache.
 _GATHER_HEADS_OP = "pallas::dcp_gather_heads"
 _EXCHANGE_MERGE_OP = "pallas::dcp_exchange_merge"
+_KV_WRITE_OP = "pallas::dcp_kv_write"
+
+
+def _fake_kv_write(kv_cache: torch.Tensor, *args):
+    return torch.empty_like(kv_cache)
+
+
+class DcpRemoteDmaOps(NamedTuple):
+    """`build_dcp_remote_dma_ops`'s ops, and how the merge attends the new
+    tokens (fixed when they are built)."""
+
+    gather_heads: Callable
+    exchange_merge: Callable
+    write_kv: Callable
+    attn: NewTokenAttention
 
 
 @functools.cache
-def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
-    """The (gather_heads, exchange_merge) jax_ops on the full-world DCP mesh;
-    see `dcp_gather_heads` and `dcp_exchange_merge`. Build them before
-    torch.compile traces the model (the mesh cannot be built while tracing).
-    A process is one DCP rank, so this builds once and the op names are
-    fixed.
+def build_dcp_remote_dma_ops(
+    dcp_rank: int,
+    dcp_world_size: int,
+    attn: NewTokenAttention,
+    kv_layout: _batched_rpa_configs.KVLayout,
+) -> DcpRemoteDmaOps:
+    """The (gather_heads, exchange_merge, write_kv) ops: the remote-DMA
+    gather and exchange-merge jax_ops on the full-world DCP mesh (see
+    `dcp_gather_heads` and `dcp_exchange_merge`; the merge attends the step's
+    new tokens itself, as `attn` says) and the write of the new tokens into
+    this rank's KV pages (`cp_kv_write`), which the NEW_TOKENS_ONLY pass would
+    do. Build them before torch.compile traces the model (the mesh cannot be
+    built while tracing). A process is one DCP rank, so one set is built per
+    `attn`, and the op names are the same on every rank.
 
     Each op's program holds this rank's DCP index as a constant under a name
     every rank shares, so a graph calling one is marked rank-dependent: no
     rank may replay a peer's artifact of it (TPU_PRECOMPILE_PEER_REPLAY, the
-    artifact store), which would target the peer's DMA partners."""
-    for op_name in (_GATHER_HEADS_OP, _EXCHANGE_MERGE_OP):
+    artifact store), which would target the peer's DMA partners (or pages)."""
+    for op_name in (_GATHER_HEADS_OP, _EXCHANGE_MERGE_OP, _KV_WRITE_OP):
         graph_fingerprint.mark_rank_dependent(op_name)
+    instance = _alloc_instance_id()
     mesh = get_or_create_dcp_mesh()
     rank_local = P(DCP_AXIS_NAME)
     replicated = P()
     gather = pallas.jax_op(
-        _GATHER_HEADS_OP,
+        f"{_GATHER_HEADS_OP}_{instance}",
         sharded_gather_heads(mesh, dcp_rank, DCP_AXIS_NAME),
         mesh=mesh,
         input_partition_specs=(rank_local, replicated),
@@ -325,36 +356,61 @@ def build_dcp_remote_dma_ops(dcp_rank: int, dcp_world_size: int) -> tuple:
         )
     )
     merge = pallas.jax_op(
-        _EXCHANGE_MERGE_OP,
-        sharded_exchange_merge(mesh, dcp_rank, DCP_AXIS_NAME),
+        f"{_EXCHANGE_MERGE_OP}_{instance}",
+        sharded_exchange_merge(mesh, dcp_rank, DCP_AXIS_NAME, attn),
         mesh=mesh,
-        input_partition_specs=(*(rank_local,) * 4, replicated),
+        input_partition_specs=(*(rank_local,) * 5, *(replicated,) * 3),
         output_partition_specs=(rank_local,),
     )
-    merge.register_fake(
-        lambda ctx_out, ctx_lse, new_out, new_lse, n_valid: torch.empty_like(new_out)
+    merge.register_fake(lambda ctx_out, ctx_lse, query, *args: torch.empty_like(query))
+
+    write = pallas.jax_op(
+        f"{_KV_WRITE_OP}_{instance}",
+        functools.partial(
+            _cp_kv_write.write_new_kv_cp,
+            cp_group_size=dcp_world_size,
+            cp_rank=dcp_rank,
+            kv_layout=_batched_rpa_configs.KVLayout(kv_layout),
+        ),
+        donate_argnums=(0,),
+        mesh=None,
+        input_partition_specs=None,
     )
-    return gather, merge
+    write.register_fake(_fake_kv_write)
+
+    def write_kv(kv_cache, *args):
+        # Donated and copied back, as `_build_dcp_kernel_op` does: in place.
+        kv_cache.copy_(write(kv_cache, *args))
+
+    return DcpRemoteDmaOps(gather, merge, write_kv, attn)
 
 
-def _use_remote_dma_dcp(num_tokens, heads: int) -> bool:
+def _use_remote_dma_dcp(
+    num_tokens, heads: int, kv_cache_shape, kv_layout, dcp_world_size: int
+) -> bool:
     """Whether this step takes the remote-DMA ops
     (TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS).
 
     The token count is compared at trace time, so only the backbone, traced
     per bucket group, may compare it; the MTP drafter is traced once for every
     bucket and keeps the XLA collectives. `model_tag` is checked first so the
-    drafter never compares it. The merge kernel keeps a row per (token, head)
-    on lanes and every operand in VMEM, so their count must fill whole
-    128-lane rows and stay within `MAX_MERGE_ROWS`.
+    drafter never compares it. The merge and the new-token KV write take only
+    some shapes (`merge_supports`, `cp_kv_write.supports`); other steps keep
+    the XLA collectives and the NEW_TOKENS_ONLY pass.
     """
     limit = envs.TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS
+    kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
     return (
         limit > 0
         and vllm_compilation_backends.model_tag == "backbone"
         and num_tokens <= limit
-        and (num_tokens * heads) % 128 == 0
-        and num_tokens * heads <= MAX_MERGE_ROWS
+        and merge_supports(num_tokens, heads)
+        and _cp_kv_write.supports(
+            num_tokens,
+            _cp_kv_write.page_size(kv_cache_shape, kv_layout),
+            kv_layout,
+            dcp_world_size,
+        )
     )
 
 
@@ -381,7 +437,7 @@ def forward_with_dcp(
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
     decode_query_size: int = 1,
-    remote_dma_ops: tuple | None = None,
+    remote_dma_ops: DcpRemoteDmaOps | None = None,
 ) -> torch.Tensor:
     """Two-pass DCP attention forward.
     1. CACHE_ONLY: query is all-gathered by heads to attend every rank's KV
@@ -394,7 +450,8 @@ def forward_with_dcp(
     most TPU_DCP_GQA_REMOTE_DMA_MAX_TOKENS tokens take the gather and the
     merge as one-round Pallas remote DMAs instead
     (`kernels/collectives/dcp_merge.py`): the merge exchanges the cache-pass
-    partials and folds the new-token partial into the same local merge.
+    partials and attends the new tokens in the same local merge, in place of
+    the NEW_TOKENS_ONLY pass, whose KV write a small op does.
     """
     dcp_group = get_dcp_group()
     if dcp_group is None:
@@ -418,19 +475,8 @@ def forward_with_dcp(
     )
 
     remote_dma = remote_dma_ops is not None and _use_remote_dma_dcp(
-        query.shape[0], query.shape[1]
+        query.shape[0], query.shape[1], kv_cache.shape, kv_layout, dcp_world_size
     )
-    if remote_dma:
-        gather_heads, exchange_merge = remote_dma_ops
-        # The step's token count (padded entries repeat the last offset): the
-        # remote DMAs move only the valid rows, so the gathered query's padding
-        # rows are unwritten; only the RPA passes, which read no padding row,
-        # may consume it.
-        num_valid = attn_metadata.query_start_loc[-1:]
-        query_across_dcp = gather_heads(query.contiguous(), num_valid)
-    else:
-        query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
-
     shared_args = (
         key,
         value,
@@ -442,13 +488,44 @@ def forward_with_dcp(
         k_scale,
         v_scale,
     )
-
-    ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
-
     if remote_dma:
-        new_output, new_lse = new_kernel(kv_cache, query, *shared_args)
-        output = exchange_merge(ctx_output, ctx_lse, new_output, new_lse, num_valid)
+        gather_heads, exchange_merge, write_kv, attn = remote_dma_ops
+        if (attn.k_scale, attn.v_scale) != (k_scale or 1.0, v_scale or 1.0):
+            raise ValueError(
+                f"KV scales {k_scale}, {v_scale} differ from the {attn.k_scale}, "
+                f"{attn.v_scale} the DCP merge was built with"
+            )
+        # The step's token count (padded entries repeat the last offset): the
+        # remote DMAs move only the valid rows, so the gathered query's padding
+        # rows are unwritten; only the RPA passes, which read no padding row,
+        # may consume it.
+        num_valid = attn_metadata.query_start_loc[-1:]
+        query_across_dcp = gather_heads(query.contiguous(), num_valid)
+        ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
+        # The merge attends the new tokens, so no NEW_TOKENS_ONLY pass runs:
+        # write them as it would.
+        write_kv(
+            kv_cache,
+            key,
+            value,
+            attn_metadata.seq_lens,
+            attn_metadata.block_tables,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+        )
+        output = exchange_merge(
+            ctx_output,
+            ctx_lse,
+            query,
+            key,
+            value,
+            num_valid,
+            attn_metadata.query_start_loc,
+            attn_metadata.request_distribution,
+        )
     else:
+        query_across_dcp = dcp_group.all_gather(query.contiguous(), dim=1)
+        ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
         ctx_output, ctx_lse = cp_lse_ag_out_rs(
             ctx_output, ctx_lse, dcp_group, return_lse=True
         )

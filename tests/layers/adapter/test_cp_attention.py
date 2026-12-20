@@ -203,9 +203,10 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
 
 
 def test_remote_dma_ops_are_rank_dependent(monkeypatch):
-    """The remote-DMA ops bake the rank's DCP index into their program under a
-    name every rank shares: building them marks them rank-dependent, so no rank
-    replays a peer's compiled artifact of a graph that calls them."""
+    """The remote-DMA ops and the new-token KV write bake the rank's DCP index
+    into their program under a name every rank shares: building them marks
+    them rank-dependent, so no rank replays a peer's compiled artifact of a
+    graph that calls them."""
     from vllm_torchtpu.compilation import graph_fingerprint
 
     names = []
@@ -221,11 +222,18 @@ def test_remote_dma_ops_are_rank_dependent(monkeypatch):
     monkeypatch.setattr(cp_attention, "sharded_exchange_merge", lambda *a: None)
     cp_attention.build_dcp_remote_dma_ops.cache_clear()
     try:
-        cp_attention.build_dcp_remote_dma_ops(3, 8)
+        cp_attention.build_dcp_remote_dma_ops(
+            3,
+            8,
+            cp_attention.NewTokenAttention(sm_scale=0.0625),
+            KVLayout.SEQ_ALONG_LANE,
+        )
     finally:
         cp_attention.build_dcp_remote_dma_ops.cache_clear()
 
-    assert names == ["pallas::dcp_gather_heads", "pallas::dcp_exchange_merge"]
+    prefixes = ["pallas::dcp_gather_heads", "pallas::dcp_exchange_merge"]
+    prefixes.append("pallas::dcp_kv_write")
+    assert [n.rsplit("_", 1)[0] for n in names] == prefixes
     assert all(graph_fingerprint._schema_is_rank_dependent(n) for n in names)
 
 
