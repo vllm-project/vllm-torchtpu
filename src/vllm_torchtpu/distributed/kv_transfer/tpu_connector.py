@@ -1145,15 +1145,42 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         _,
         wait_for_completion: bool = False,
         report_completion: bool = True,
+        kv_fence: Any = None,
         **kwargs,
     ) -> None:
         assert self.connector_worker is not None
         assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        # Only a deferred publication (fence_kv_writes) carries a fence.
+        fence_kwargs = {} if kv_fence is None else {"kv_fence": kv_fence}
         self.connector_worker.process_send_load(
             self._connector_metadata,
             wait_for_completion=wait_for_completion,
             report_completion=report_completion,
+            **fence_kwargs,
         )
+
+    @property
+    def publishes_sends_only(self) -> bool:
+        """A pure Raiden producer's start_load_kv loads nothing: it only
+        publishes the KV of requests that finished in earlier steps, so it may
+        run after this step's forward is dispatched (see fence_kv_writes)."""
+        worker = self.connector_worker
+        return (
+            isinstance(worker, TPURaidenConnectorWorker)
+            and worker.is_producer
+            and not worker.config.is_kv_consumer
+        )
+
+    def fence_kv_writes(self) -> Any:
+        """An event over every KV write enqueued so far, or None when the
+        bound metadata publishes nothing. Taken before a forward is dispatched
+        and passed to start_load_kv after it, it lets publication wait for the
+        earlier steps' writes without waiting for that forward."""
+        assert isinstance(self.connector_worker, TPURaidenConnectorWorker)
+        assert isinstance(self._connector_metadata, TPUConnectorMetadata)
+        if not self._connector_metadata.reqs_to_send:
+            return None
+        return self.connector_worker.fence_kv_writes()
 
     def wait_for_layer_load(self, layer_name: str) -> None:
         """Layer-wise load is not supported on TPU."""
@@ -4139,19 +4166,31 @@ class TPURaidenConnectorWorker:
                 f"destination={destination.parallel_size}"
             )
 
+    def fence_kv_writes(self) -> Any:
+        """Enqueues the KV writes still deferred (draft layers can leave theirs
+        pending past the forward) and records an event behind them."""
+        synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+        fence = torch.tpu.Event()
+        fence.record()
+        return fence
+
     def process_send_load(
         self,
         metadata: TPUConnectorMetadata,
         wait_for_completion: bool = False,
         report_completion: bool = True,
+        kv_fence: Any = None,
     ) -> None:
+        """kv_fence: from fence_kv_writes(), taken after the last write of
+        every published request; publication waits on it alone instead of on
+        every pending KV write (which would include an in-flight forward)."""
         engine = self._ensure_raiden_transfer_engine()
         if not self.is_producer:
             self._stage3_dsv4_debug_digest_finished(metadata)
         if self.is_producer:
-            if (
-                metadata.reqs_to_send
-                and self.vllm_config.speculative_config is not None
+            if metadata.reqs_to_send and (
+                kv_fence is not None
+                or self.vllm_config.speculative_config is not None
             ):
                 # Publishing a source lets Raiden read its pinned buffers
                 # immediately, including on a no-forward scheduler step.
@@ -4160,7 +4199,10 @@ class TPURaidenConnectorWorker:
                 # handing them to the external transfer engine. Admission's
                 # raw storage buffers alone do not express those writes.
                 t_sync = time.perf_counter()
-                synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
+                if kv_fence is not None:
+                    kv_fence.synchronize()
+                else:
+                    synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
                 self._stage3_last_sync_ms = (time.perf_counter() - t_sync) * 1000
             if self._raiden_stage3_enabled():
                 if _use_raiden_dsv4_admission():

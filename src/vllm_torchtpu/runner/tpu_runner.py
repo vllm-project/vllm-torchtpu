@@ -1174,9 +1174,13 @@ class TPUModelRunner(GPUModelRunner):
         scheduler_output,
         wait_for_completion: bool = False,
         report_completion: bool = True,
-    ) -> None:
+        defer_sends: bool = False,
+    ) -> Any:
+        """defer_sends (only when _kv_sends_deferrable()): publish nothing yet
+        and return the fence for start_load_kv(None, kv_fence=...), called once
+        this step's forward is dispatched."""
         if not has_kv_transfer_group():
-            return
+            return None
         kv_connector = get_kv_transfer_group()
         assert scheduler_output.kv_connector_metadata is not None
         # Upstream parity (gpu_model_runner calls this before every forward;
@@ -1186,6 +1190,8 @@ class TPUModelRunner(GPUModelRunner):
         # overwrites them.
         kv_connector.handle_preemptions(scheduler_output.kv_connector_metadata)
         kv_connector.bind_connector_metadata(scheduler_output.kv_connector_metadata)
+        if defer_sends:
+            return kv_connector.fence_kv_writes()
         # forward_context is unused by TPUConnector; pass None.
         if wait_for_completion:
             kv_connector.start_load_kv(
@@ -1193,6 +1199,17 @@ class TPUModelRunner(GPUModelRunner):
             )
         else:
             kv_connector.start_load_kv(None)
+        return None
+
+    @staticmethod
+    def _kv_sends_deferrable() -> bool:
+        """A connector that only publishes earlier steps' KV can publish after
+        the forward is dispatched: its publication RPCs then overlap the
+        device instead of delaying this step's first launch (and, under DP,
+        every rank's wait in the forward's collectives)."""
+        return has_kv_transfer_group() and bool(
+            getattr(get_kv_transfer_group(), "publishes_sends_only", False)
+        )
 
     def maybe_wait_for_kv_save(self) -> None:
         if has_kv_transfer_group():
@@ -3988,10 +4005,12 @@ class TPUModelRunner(GPUModelRunner):
             # threads while this step's forward computes; the request stays in
             # WAITING_FOR_REMOTE_KVS until every rank reports done_recving.
             raiden_inline = dist_utils.get_raiden_inline_load()
-            self.maybe_setup_kv_connector(
+            defer_kv_sends = self._kv_sends_deferrable()
+            kv_send_fence = self.maybe_setup_kv_connector(
                 scheduler_output,
                 wait_for_completion=raiden_inline,
                 report_completion=not raiden_inline,
+                defer_sends=defer_kv_sends,
             )
 
         while chunk_index < target_num_chunks:
@@ -4299,6 +4318,10 @@ class TPUModelRunner(GPUModelRunner):
 
             start_index = end_index
             chunk_index += 1
+
+        if defer_kv_sends:
+            with set_forward_context(None, self.vllm_config):
+                get_kv_transfer_group().start_load_kv(None, kv_fence=kv_send_fence)
 
         if not self._pp_is_last:
             self._pp_pending_scheduler_output = scheduler_output
