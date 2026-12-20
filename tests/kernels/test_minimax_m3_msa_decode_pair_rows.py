@@ -512,3 +512,47 @@ def test_head_pairs_same_bits(served, reqs, starts_in_body):
     got = _run_one_call(served, args, reqs, rows, True, _DECODE_HEAD_PAIRS=True)
     assert seen and set(seen) == {2}, seen
     _same(ref, got)
+
+
+@pytest.mark.parametrize("reqs,starts_in_body", [(8, False), (12, True)])
+def test_wide_sets_one_at_a_time_same_bits(served, reqs, starts_in_body):
+    """Lean paired sets whose largest tile holds more pages than the 12-page
+    width run their tiles one at a time at the full width (`_pair_loop`
+    `cap`), beside sets at the narrower widths: the bits of the unpaired call
+    (64 / 96 tokens; every other request's rows keep only 3 pages)."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    q, kv, sel, local, limit, table, sc = _inputs(
+        np.random.default_rng(reqs * 23), 4, 16, reqs, rows, 16
+    )
+    sel = np.asarray(sel).copy()
+    for t in range(8, reqs * 8, 16):  # odd requests: every row the first's 3 pages
+        sel[t : t + 8, :, :3] = sel[t, :, :3]
+        sel[t : t + 8, :, 3:] = -1
+    unions = [
+        len(set(sel[t : t + 8, h].ravel()) - {-1})
+        for t in range(0, reqs * 8, 8)
+        for h in range(4)
+    ]
+    assert max(unions) > 12 and min(unions) <= 4, unions
+    args = (q, kv, jnp.asarray(sel), local, limit, table)
+    if starts_in_body:
+        served.setattr(msa_attention_lse, "_DECODE_STARTS_IN_BODY_MIN_TOKENS", 64)
+        served.setattr(msa_attention_lse, "_DECODE_SCALE_ROWS_MIN_TOKENS", 64)
+    base = jnp.asarray((np.arange(reqs * 8) // 8) * rows, jnp.int32)
+
+    def run(opt, widths):
+        if opt:
+            served.setenv(msa_attention_lse.DECODE_OPT_ENV, opt)
+        else:
+            served.delenv(msa_attention_lse.DECODE_OPT_ENV, raising=False)
+        jax.clear_caches()
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            *args, sm_scale=D**-0.5, block_q=8, scale_cache=sc, interpret=True,
+            head_major=True, pages_per_step=16, step_widths=widths,
+            token_base=base, row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_STEP_WIDTHS)
+    _same(ref, run("pair+rows", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE))

@@ -2362,15 +2362,24 @@ def _pair_loop(
 
             jax.lax.fori_loop(done, count, one, 0)
 
+    # Lean sorted sets whose largest tile holds more pages than the second
+    # widest width (rare at DCP 8) run their tiles one at a time at the full
+    # width (`run_set`), so the widest width has no 8-tile body or copy-start
+    # body: ~6k bundles every call loads.
+    cap = widths[-2] if lean and sorted_sets and len(widths) > 1 else 0
+    set_widths = widths[:-1] if cap else widths
+
     def start_set(first_group, n):
         """`start_pages` of the groups at the width of the set's largest."""
         groups = set_groups(first_group, n)
         most = functools.reduce(jnp.maximum, groups[2])
-        for k, width in enumerate(widths):
-            fits = most > (widths[k - 1] if k else 0)
+        for k, width in enumerate(set_widths):
+            fits = most > (set_widths[k - 1] if k else 0)
             if width < pages_per_step:
                 fits = fits & (most <= width)
             pl.when(fits)(functools.partial(start_pages, groups, width))
+        if cap:
+            pl.when(most > cap)(functools.partial(start_rest, groups, 0))
 
     def run_set(w, n, i):
         """Groups ``w .. w + n - 1`` (``n <= n_par`` tiles, set `i` of `n_par`
@@ -2425,8 +2434,8 @@ def _pair_loop(
             most = functools.reduce(jnp.maximum, nxt[2])
             pl.when(most > ran)(functools.partial(start_rest, nxt, ran))
 
-        for k, width in enumerate(widths):
-            fits = count > (widths[k - 1] if k else 0)
+        for k, width in enumerate(set_widths):
+            fits = count > (set_widths[k - 1] if k else 0)
             if width < pages_per_step:
                 fits = fits & (count <= width)
 
@@ -2453,6 +2462,19 @@ def _pair_loop(
                     start_pages(nxt, width)
 
             pl.when(fits)(all_of)
+
+        if cap:
+
+            @pl.when(count > cap)
+            def _one_at_a_time():
+                def one(j, carry):
+                    wait(w + j)
+                    group(w + j, mode="setup", **lean_kw).run_widths(full_only=True)
+                    return carry
+
+                jax.lax.fori_loop(0, n, one, 0)
+                if in_body:
+                    start_rest(nxt, 0)
 
         @pl.when(count == 0)
         def _empty():
