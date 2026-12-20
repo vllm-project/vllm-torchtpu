@@ -922,6 +922,7 @@ def test_capture_model_passes_encoder_step_budget_to_precompile(
     runner.scheduler_config = SimpleNamespace(max_num_encoder_input_tokens=16)
     runner._mtp_prefill_only = False
     runner._is_async_drafter = False
+    runner.rejection_sampler = None
     runner._megakernel = None
     stage_h2d_upload = Mock()
     monkeypatch.setattr(tpu_runner, "stage_h2d_upload", stage_h2d_upload)

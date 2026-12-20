@@ -270,6 +270,11 @@ def test_check_config_needs_gaad_for_standalone():
         gaad.check_config(_vllm_config(_STANDALONE))
 
 
+def test_check_config_accepts_standalone_gaad():
+    config = _vllm_config(_STANDALONE, async_scheduling=False, gaad={})
+    gaad.check_config(config)
+
+
 def test_check_config_needs_a_speculative_config():
     with pytest.raises(ValueError, match="speculative config"):
         gaad.check_config(_vllm_config(gaad={}))
@@ -312,6 +317,8 @@ def _manager_for(req_ids, enabled):
         device=torch.device("cpu"),
         input_batch=SimpleNamespace(req_ids=req_ids),
         vllm_config=_vllm_config(_DRAFTER, gaad={} if enabled else None),
+        _registered_h2d_sources=set(),
+        _unfenced_h2d_sources=[],
     )
     return manager
 
@@ -327,8 +334,20 @@ def test_draft_flags_are_laid_out_like_the_drafts(enabled):
     flags = manager._build_draft_flags_tensor(flat, 8)
     if not enabled:
         assert flags is None
+        assert manager.runner._unfenced_h2d_sources == []
         return
     assert flags.tolist() == [G, G, M, G, M, 0, 0, 0]
+    assert len(manager.runner._unfenced_h2d_sources) == 1
+    assert manager.runner._unfenced_h2d_sources[0][0].tolist() == [
+        G,
+        G,
+        M,
+        G,
+        M,
+        0,
+        0,
+        0,
+    ]
 
 
 def test_the_drafter_fills_only_its_share_of_the_row():
