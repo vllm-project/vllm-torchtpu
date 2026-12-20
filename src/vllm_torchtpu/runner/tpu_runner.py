@@ -3841,6 +3841,19 @@ class TPUModelRunner(GPUModelRunner):
             return self.pcp_manager.maybe_select_logits_hidden_states(hidden_states)
         return None
 
+    def _can_skip_grammar_rows(self) -> bool:
+        """Whether GRAMMAR drafts can skip the LM head this step.
+
+        Logprobs (top-k or logprob_token_ids) and min_tokens read every verify
+        row by position, so GRAMMAR rows stay in logits when any is active.
+        """
+        return (
+            gaad.is_enabled(self.vllm_config)
+            and self.input_batch.max_num_logprobs is None
+            and not token_id_logprobs.has_active(self.input_batch.logprob_token_ids)
+            and not self._min_tokens
+        )
+
     def _prepare_inputs(
         self,
         scheduler_output: "SchedulerOutput",
@@ -4224,13 +4237,7 @@ class TPUModelRunner(GPUModelRunner):
                             scheduler_output, "scheduled_spec_decode_flags", None
                         ),
                         start_index=start_index,
-                        # Logprobs and min_tokens read every verify row by
-                        # position, so only skip GRAMMAR rows without them.
-                        skip_grammar_rows=(
-                            gaad.is_enabled(self.vllm_config)
-                            and self.input_batch.max_num_logprobs is None
-                            and not self._min_tokens
-                        ),
+                        skip_grammar_rows=self._can_skip_grammar_rows(),
                     )
                 )
 
@@ -9191,13 +9198,15 @@ class TPUModelRunner(GPUModelRunner):
                     )
                 )
                 if gaad.is_enabled(self.vllm_config):
+                    idx = bisect.bisect_left(self.num_reqs_paddings, num_reqs)
+                    prev_num_reqs = self.num_reqs_paddings[idx - 1] if idx > 0 else 0
                     # GaaD computes logits only for MODEL and bonus rows, so the
                     # gather also reads from fewer rows: every smaller bucket that
-                    # still holds one row per request.
+                    # still holds more than prev_num_reqs rows.
                     for num_rows in self.num_tokens_paddings:
                         if num_rows >= num_tokens:
                             break
-                        if num_rows < num_reqs:
+                        if num_rows <= prev_num_reqs:
                             continue
                         synchronize_tensors(
                             self.spec_gather_bonus_and_target_logits(
