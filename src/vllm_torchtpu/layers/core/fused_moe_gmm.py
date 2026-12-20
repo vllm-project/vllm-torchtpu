@@ -2175,10 +2175,10 @@ def _stream_fold_plan(
         _fold_logged.add((num_tokens, rcap))
         logger.info(
             "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
-            "rows in VMEM %d (%s), stream %d:%d, overlap %r",
+            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %s",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more in further windows", chunk, slots,
-            _fold_overlap(num_tokens),
+            _fold_overlap(num_tokens), _fold_compact(num_tokens),
         )
     return chunk, slots, rcap
 
@@ -2202,14 +2202,15 @@ def _fold_overlap(num_tokens: int) -> str:
 
 def _fold_compact(num_tokens: int) -> bool:
     """Whether TPU_MOE_DECODE_STREAM_FOLD_COMPACT's token intervals
-    (``<lo>-<hi>`` separated by ``;``) hold this bucket."""
+    (``<lo>-<hi>`` separated by ``;`` or ``,``) hold this bucket."""
     raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
-    for span in filter(None, (x.strip() for x in raw.split(";"))):
-        lo, sep, hi = span.partition("-")
-        if not sep or not lo.strip().isdigit() or not hi.strip().isdigit():
+    spans = (x.strip() for x in raw.replace(",", ";").split(";"))
+    for span in filter(None, spans):
+        lo, sep, hi = (x.strip() for x in span.partition("-"))
+        if not (sep and lo.isdigit() and hi.isdigit() and int(lo) <= int(hi)):
             raise ValueError(
                 f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
-                "want <lo>-<hi>[;<lo>-<hi>...]"
+                "want <lo>-<hi>[;<lo>-<hi>...], lo <= hi"
             )
         if int(lo) <= num_tokens <= int(hi):
             return True

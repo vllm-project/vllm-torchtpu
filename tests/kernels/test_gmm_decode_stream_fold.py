@@ -490,6 +490,9 @@ def test_fold_compact_env(monkeypatch):
     assert [M._fold_compact(t) for t in (16, 32, 96, 128, 192, 512)] == [
         False, True, True, False, True, True
     ]
-    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32")
-    with pytest.raises(ValueError):
-        M._fold_compact(32)
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96,192-512")
+    assert M._fold_compact(64) and not M._fold_compact(128)
+    for bad in ("32", "96-32", "a-b"):
+        monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
+        with pytest.raises(ValueError):
+            M._fold_compact(32)
