@@ -10,6 +10,7 @@ from vllm_torchtpu.core.prefill_spacing_scheduler import (
     _DECODE,
     _LONG,
     PrefillSpacingScheduler,
+    fit_bins,
 )
 
 
@@ -19,6 +20,7 @@ def _sched(target_ms=3.5, late_s=0.0, late_fit=0):
     s.tpot_band = None
     s.tpot_late_s = late_s
     s.tpot_late_fit_tokens = late_fit
+    s.fit_bins = fit_bins(4096)
     s.hold_horizon = 1.0
     s._decode_t0 = {}
     s._tokens_per_step = 1.0

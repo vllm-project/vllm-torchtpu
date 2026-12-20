@@ -60,6 +60,9 @@ warmest-first admission, each step this scheduler:
   (running chunks, then the waiting window, each shortest first), the whole
   remaining prefills that fit the largest prefill-token bin whose measured
   step time stays within every decoding request's slack (no chunk is cut).
+  The bins are the powers of two from 512 to
+  ``VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS``; a bin is used once a step of its
+  size has been timed, and only steps without a long prompt's chunk are.
 * with ``VLLM_TPU_PREFILL_SRPT`` set, ranks the waiting window, the running
   prefill chunks and the reserve above by one aged shortest-remaining key:
   uncached prompt tokens left minus ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S``
@@ -272,9 +275,10 @@ def step_mix(
         mix.items.append(f"{ctx}:{new}:{repeat}")
         mix.rows.append((ctx, new, repeat))
     return mix
-# Prefill tokens per step a deferred step may still carry (priced TPOT hold),
-# each timed by its own moving average.
-_FIT_BINS = (512, 1024, 2048, 4096)
+# Smallest prefill-token bin a deferred step may still carry (priced TPOT
+# hold); the bins double up to VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS, each timed
+# by its own moving average.
+_FIT_MIN_TOKENS = 512
 # Tail-aware prefill: admission tier of critical waiting prompts (after the
 # preempted / aged tiers, ahead of the normal one), and the prefill-time
 # estimate of a waiting prompt's own projection (fixed + per 1k uncached
@@ -283,6 +287,20 @@ _TIER_TAIL_CRIT = _TIER_NORMAL - 0.5
 _TAIL_PREFILL_FIXED_S = 0.05
 _TAIL_PREFILL_PER_1K_S = 0.02
 _TAIL_GUARD_PREFILL_S = 0.1
+
+
+def fit_bins(max_tokens: int) -> tuple[int, ...]:
+    """Priced-hold prefill-token bins: powers of two from _FIT_MIN_TOKENS up
+    to ``max_tokens``."""
+    if max_tokens < _FIT_MIN_TOKENS:
+        raise ValueError(
+            f"VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS={max_tokens}: "
+            f"need >= {_FIT_MIN_TOKENS}"
+        )
+    bins = [_FIT_MIN_TOKENS]
+    while bins[-1] * 2 <= max_tokens:
+        bins.append(bins[-1] * 2)
+    return tuple(bins)
 
 
 def parse_tpot_band(spec: str) -> tuple[int, int, float] | None:
@@ -319,6 +337,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.tpot_late_fit_tokens = envs.VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
+        self.fit_bins = fit_bins(envs.VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS)
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
@@ -919,7 +938,7 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         if late and self._slack_s == float("inf"):
             return late_fit
         fit = 0
-        for tokens in _FIT_BINS:
+        for tokens in self.fit_bins:
             step_s = self._bin_s.get(tokens)
             if step_s is not None and step_s - decode_s < self._slack_s:
                 fit = tokens
@@ -1024,11 +1043,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 kind = _DECODE
         if kind is None:
             return
-        if self.priced and kind == _PREFILL and prefill_tokens <= _FIT_BINS[-1]:
+        if self.priced and kind == _PREFILL and prefill_tokens <= self.fit_bins[-1]:
             if len(self._pending_bins) >= _MAX_PENDING_STEPS:
                 self._pending_bins.clear()
             self._pending_bins[id(output)] = next(
-                b for b in _FIT_BINS if prefill_tokens <= b
+                b for b in self.fit_bins if prefill_tokens <= b
             )
         if self.cadence:
             if prefill_tokens:

@@ -430,6 +430,7 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_BAND: str = ""
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
     VLLM_TPU_PREFILL_TPOT_PRICED: bool = False
+    VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS: int = 4096
     TPU_FP8_LM_HEAD: bool = False
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
@@ -3148,9 +3149,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S", 10.0
     ),
     # PrefillSpacingScheduler: while the TPOT target defers prefill, still run
-    # whole remaining prefills up to the largest prefill-token bin (512-4096)
-    # whose measured step time fits every decoding request's slack.
+    # whole remaining prefills up to the largest prefill-token bin (512 to
+    # VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS) whose measured step time fits every
+    # decoding request's slack.
     "VLLM_TPU_PREFILL_TPOT_PRICED": env_bool("VLLM_TPU_PREFILL_TPOT_PRICED"),
+    # PrefillSpacingScheduler with VLLM_TPU_PREFILL_TPOT_PRICED: the largest
+    # prefill-token bin a deferred step may carry (bins double from 512, so a
+    # value is rounded down to a power of two; must be >= 512).
+    "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS", 4096
+    ),
     # MiniMax-M3's LM head (the target's, and the DSpark draft's that shares it)
     # runs on an e4m3 copy of its weight with one scale per vocabulary row
     # (kernels/fp8_lm_head.py): half the bytes per decode step. Changes the
