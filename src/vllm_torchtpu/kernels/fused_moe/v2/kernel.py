@@ -674,6 +674,62 @@ def _rows_wait(sem, ref, rows):
     pltpu.make_async_copy(ref.at[pl.ds(0, rows)], ref.at[pl.ds(0, rows)], sem).wait()
 
 
+def _transpose_bytes(v0, v1, v2, v3):
+    """The 4x4 byte transpose of four u32 word vectors: byte b of result c
+    is byte c of word b."""
+    lo8, hi8 = jnp.uint32(0x00FF00FF), jnp.uint32(0xFF00FF00)
+    a = (v0 & lo8) | ((v1 & lo8) << 8)
+    b = ((v0 >> 8) & lo8) | (v1 & hi8)
+    c = (v2 & lo8) | ((v3 & lo8) << 8)
+    d = ((v2 >> 8) & lo8) | (v3 & hi8)
+    lo16, hi16 = jnp.uint32(0x0000FFFF), jnp.uint32(0xFFFF0000)
+    return (
+        (a & lo16) | (c << 16),
+        (b & lo16) | (d << 16),
+        (a >> 16) | (c & hi16),
+        (b >> 16) | (d & hi16),
+    )
+
+
+def _relayout_staged_rows(staged, compute, src_row, dst_word_row, rows):
+    """Relay `rows` eight-bit token rows from the staging layout into the
+    compute layout.
+
+    `staged` is one input slot as [token rows * W, 128] u32, token row r's
+    lane block 4w + c in byte c of word row r * W + w (host.staged_row_words).
+    `compute` is the [rows, hidden] compute buffer as u32 [rows / 4, hidden],
+    where a word holds four consecutive token rows of one column. A word row
+    of eight token rows four apart is one strided load, so four loads and a
+    byte transpose fill four whole compute tiles: no lane or sublane moves.
+    """
+    words = compute.shape[1] // HIDDEN_LANE_BLOCK // host.PACK8
+    group = host.U32_SUBLANE_TILE * host.PACK8
+    if rows % group:
+        raise ValueError(
+            f"relayout chunks of {rows} rows are not whole {group}-row tiles"
+        )
+    for g in range(rows // group):
+        row = src_row + g * group
+        dst = pl.ds(dst_word_row + g * host.U32_SUBLANE_TILE, host.U32_SUBLANE_TILE)
+        for w in range(words):
+            parts = [
+                staged[
+                    pl.ds(
+                        (row + b) * words + w,
+                        host.U32_SUBLANE_TILE,
+                        stride=host.PACK8 * words,
+                    ),
+                    :,
+                ]
+                for b in range(host.PACK8)
+            ]
+            for c, part in enumerate(_transpose_bytes(*parts)):
+                lane_block = host.PACK8 * w + c
+                compute[
+                    dst, pl.ds(lane_block * HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+                ] = part
+
+
 def _and_nonempty(pred, rows):
     """`pred` and a nonzero length: a zero-length DMA must never issue."""
     return jnp.logical_and(pred, rows > 0)
@@ -1129,6 +1185,17 @@ def _build_fused_ep_moe_kernel(
         logical_intermediate_size=slot_inter,
     )
 
+    def _vmem_buffer(name, shape, dtype):
+        """(shape, dtype) a declared VMEM array is allocated as: the staging
+        of a build with the compute-layout buffer is word rows."""
+        if name != "lhs_vm" or layout_rows is None:
+            return shape, dtype
+        if jnp.dtype(dtype).itemsize != 1:
+            raise ValueError("the compute-layout relayout stages eight-bit token rows")
+        slots, rows = shape[:2]
+        words = (slots, rows * host.staged_row_words(hidden), HIDDEN_LANE_BLOCK)
+        return words, jnp.uint32
+
     def kernel(*refs):
         it = iter(refs)
         # Block-unit transport tables, from shard_transport_tables_in_blocks.
@@ -1260,6 +1327,27 @@ def _build_fused_ep_moe_kernel(
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
         lhs_compute_vm = next(it) if layout_rows is not None else None
+        # With the compute-layout buffer the staging is word rows
+        # (_vmem_buffer), and a token row moves as its words.
+        if layout_rows is not None:
+            row_words = host.staged_row_words(hidden)
+            lhs_rows_hbm = lhs_hbm.bitcast(jnp.uint32)
+
+            def lhs_row(slot, row):
+                return lhs_vm.at[slot, pl.ds(row * row_words, row_words)]
+
+            def lhs_rows(slot, rows):
+                return lhs_vm.at[slot, pl.ds(0, rows * row_words)]
+
+        else:
+            lhs_rows_hbm = lhs_hbm
+
+            def lhs_row(slot, row):
+                return lhs_vm.at[slot, row]
+
+            def lhs_rows(slot, rows):
+                return lhs_vm.at[slot, pl.ds(0, rows)]
+
         if interleave_inputs:
             token_gather_sems = next(it)
             token_gather_sem0, token_gather_sem1 = (
@@ -1588,8 +1676,8 @@ def _build_fused_ep_moe_kernel(
                             )
                         token = gather_smem[gather_offset + source_row]
                         pltpu.make_async_copy(
-                            lhs_hbm.at[token],
-                            lhs_vm.at[slot, i * ROWBLK + r],
+                            lhs_rows_hbm.at[token],
+                            lhs_row(slot, i * ROWBLK + r),
                             lhs_sems.at[slot],
                         ).start()
                     return _
@@ -1625,8 +1713,8 @@ def _build_fused_ep_moe_kernel(
             # Sems count bytes, so the split wait is exact under any landing
             # order.
             pltpu.make_async_copy(
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
-                lhs_vm.at[slot, pl.ds(0, live_rows)],
+                lhs_rows(slot, live_rows),
+                lhs_rows(slot, live_rows),
                 lhs_sems.at[slot],
             ).wait()
             if has_act_scale:
@@ -1656,8 +1744,8 @@ def _build_fused_ep_moe_kernel(
                 dst_row = group * _ISSUE_ROWS + r
                 src_row = jnp.minimum(jnp.int32(dst_row), n_rows - 1)
                 pltpu.make_async_copy(
-                    lhs_hbm.at[token_gather_sm[index_at + src_row]],
-                    lhs_vm.at[input_slot, dst_row],
+                    lhs_rows_hbm.at[token_gather_sm[index_at + src_row]],
+                    lhs_row(input_slot, dst_row),
                     lhs_sems.at[input_slot],
                 ).start()
             if group == 0 and has_act_scale:
@@ -2060,8 +2148,8 @@ def _build_fused_ep_moe_kernel(
                                 copy_slot * gather_window_rows + copy_offset + src_row
                             ]
                             pltpu.make_async_copy(
-                                lhs_hbm.at[token],
-                                lhs_vm.at[copy_input_slot, dst_row],
+                                lhs_rows_hbm.at[token],
+                                lhs_row(copy_input_slot, dst_row),
                                 lhs_sems.at[copy_input_slot],
                             ).start()
                         if column == 0 and has_act_scale:
@@ -2105,11 +2193,13 @@ def _build_fused_ep_moe_kernel(
                         # the final-layout Ref instead of loading a full SSA tile.
                         def convert_rows(block, unused):
                             assert layout_rows is not None
-                            row = block * layout_rows
-                            raw = lhs_vm[input_slot, pl.ds(row, layout_rows), :, :]
                             assert lhs_compute_vm is not None
-                            lhs_compute_vm[pl.ds(row, layout_rows), :] = raw.reshape(
-                                layout_rows, hidden
+                            _relayout_staged_rows(
+                                lhs_vm.at[input_slot],
+                                lhs_compute_vm.bitcast(jnp.uint32),
+                                block * layout_rows,
+                                block * (layout_rows // host.PACK8),
+                                layout_rows,
                             )
                             return unused
 
@@ -2317,10 +2407,12 @@ def _build_fused_ep_moe_kernel(
                 assert layout_rows is not None and lhs_compute_vm is not None
 
                 def convert_rows(block, unused):
-                    row = block * layout_rows
-                    raw = lhs_vm[input_slot, pl.ds(row - row0, layout_rows), :, :]
-                    lhs_compute_vm[pl.ds(row, layout_rows), :] = raw.reshape(
-                        layout_rows, hidden
+                    _relayout_staged_rows(
+                        lhs_vm.at[input_slot],
+                        lhs_compute_vm.bitcast(jnp.uint32),
+                        block * layout_rows - row0,
+                        block * (layout_rows // host.PACK8),
+                        layout_rows,
                     )
                     return unused
 
@@ -2773,7 +2865,10 @@ def _build_fused_ep_moe_kernel(
                 ]
             ),
         ]
-        + [pltpu.VMEM(shape, dtype) for _, shape, dtype in declared_vmem_arrays]
+        + [
+            pltpu.VMEM(*_vmem_buffer(name, shape, dtype))
+            for name, shape, dtype in declared_vmem_arrays
+        ]
         + [
             *(
                 [pltpu.SemaphoreType.DMA((gather_windows,))]
