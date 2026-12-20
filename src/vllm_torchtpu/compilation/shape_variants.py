@@ -40,21 +40,6 @@ same one and stays in lockstep through the collectives inside the specialized
 region. The decision has to come from a tensor shape: that is what leaves a
 guard behind. A branch on some other python value is guarded outside the
 ShapeEnv, vLLM drops that guard, and nothing here can see it.
-
-Token-count decisions are half-open: ``tokens < B`` or ``tokens >= B`` with B a
-compile size, so a trace's upper bounds sit one below a compile size and only
-its lower bounds sit on one. An inclusive upper bound at a compile size
-(``tokens <= B``) next to another decision's ``tokens >= B`` pins the trace at
-B to that single value: torch replaces the token count with the constant, the
-trace's graph drops the token-count SymInt inputs, and the other traces'
-buckets can no longer be handed to it.
-
-Slicing a persistent buffer by the token count (``buf[:tokens]``) leaves the
-inclusive bound ``tokens <= len(buf)``. A buffer sized to the token budget puts
-that bound on the largest compile size, and pins the trace at the largest
-bucket whenever a ``tokens >= B`` gate sits at the budget (e.g., budget 512
-against a ``tokens < 512`` gate). Buffers sliced by the token count therefore
-hold one row past the largest bucket.
 """
 
 from __future__ import annotations
@@ -105,9 +90,7 @@ def _placeholder_values(graph: fx.GraphModule) -> list[Any]:
     for node in graph.graph.nodes:
         if node.op != "placeholder":
             break
-        value = _placeholder_value(node)
-        if value is not None:
-            values.append(value)
+        values.append(_placeholder_value(node))
     return values
 
 
@@ -196,17 +179,9 @@ def _signature(graph: fx.GraphModule) -> tuple:
 
 
 def _symint_sources(graph: fx.GraphModule) -> tuple:
-    """Per placeholder: where a SymInt's value comes from, else None.
+    """Per placeholder: ``(root_source, expr_str)`` for a sourced SymInt, else None.
 
-    Aligned with :func:`_signature`. Symbol names are allocation order within
-    one trace's ShapeEnv (the token count is ``s16`` in one trace and ``s72``
-    in the next), so a SymInt is identified by the Dynamo source of its root
-    symbol instead -- ``L['input_ids'].size()[0]`` in every trace of the same
-    forward -- together with its expression in that root. The expression is
-    resolved through the ShapeEnv's replacements first, so a derived or
-    guard-introduced symbol maps to the root it stands for. A SymInt that does
-    not resolve to exactly one sourced root symbol maps to None, which only
-    ever matches by position.
+    Resolves through ``ShapeEnv`` replacements so symbol identity survives traces.
     """
     env = trace_shape_env(graph)
     root_name = sympy.Symbol("root", integer=True)
@@ -230,15 +205,7 @@ def _symint_sources(graph: fx.GraphModule) -> tuple:
 def symint_permutation(
     old: tuple[tuple, tuple], new: tuple[tuple, tuple]
 ) -> list[int] | None:
-    """For each input of the old trace, where it sits among the new one's.
-
-    Two traces of one split graph can take the same inputs and differ only in
-    where a SymInt placeholder sits: FX orders a subgraph's placeholders by first
-    use, and a specialized branch can first touch the token count later. Returns
-    None unless that is the only difference: every non-SymInt input in the same
-    order, and the SymInts matched one to one by source (see
-    :func:`_symint_sources`).
-    """
+    """Map old indices to new if only sourced SymInt positions differ, else None."""
     (old_sig, old_srcs), (new_sig, new_srcs) = old, new
     if len(old_sig) != len(new_sig):
         return None
@@ -267,11 +234,9 @@ def symint_permutation(
 
 
 def _symint_exprs(graph: fx.GraphModule) -> tuple:
-    """Per placeholder: live ``(root_symbol, expr)`` for a SymInt, else None.
+    """Per placeholder: ``(root, expr)`` for a sourced/constant SymInt, else None.
 
-    Aligned with :func:`_signature`. Keeping the live SymPy expression avoids
-    round-tripping PyTorch's ``FloorDiv``/``ModularIndexing`` through ``str``
-    and ``sympy.sympify`` (where ``"root"`` also collides with ``sympy.root``).
+    Keeps live SymPy expressions to avoid round-tripping ``FloorDiv`` via ``str``.
     """
     env = trace_shape_env(graph)
 
@@ -285,6 +250,8 @@ def _symint_exprs(graph: fx.GraphModule) -> tuple:
         if len(free) != 1:
             return None
         (root,) = free
+        if not env.var_to_sources.get(root):
+            return None
         return (root, expr)
 
     return tuple(expr_for(value) for value in _placeholder_values(graph))
@@ -296,12 +263,9 @@ def _symint_bucket_plan(
     size: int,
     old_exprs: tuple,
 ) -> list[tuple[bool, int]] | None:
-    """Map `new` args to `old` args when `new` has a subset of `old`'s SymInts.
+    """Map ``new`` args to ``old`` as ``(is_arg, value)`` when SymInts are dropped.
 
-    Returns a list of ``(is_arg_index, value)`` entries aligned with ``old``:
-    non-SymInt tensor inputs must match 1-to-1 in order; every new SymInt must
-    match an old SymInt by source; each remaining old SymInt evaluates its live
-    symbolic expression at the fixed bucket ``size``.
+    Non-SymInts match in order; kept SymInts match by source; dropped ones use ``size``.
     """
     (old_sig, old_srcs), (new_sig, new_srcs) = old, new
     old_rest = [i for i, v in enumerate(old_sig) if v != "SymInt"]
@@ -314,6 +278,8 @@ def _symint_bucket_plan(
     if any(new_srcs[i] is None or new_srcs[i] not in old_keys for i in new_ints):
         return None
     new_by_key = {new_srcs[i]: i for i in new_ints}
+    if len(new_by_key) != len(new_ints):
+        return None
     plan: list[tuple[bool, int]] = [(False, 0)] * len(old_sig)
     for o, n in zip(old_rest, new_rest):
         plan[o] = (True, n)
@@ -432,9 +398,14 @@ class BucketExecutables:
                     )
 
                 return adapted
+        diff = (
+            f"{signature} vs {new_signature}, sources {sources} vs {new_sources}"
+            if signature == new_signature
+            else f"{signature} vs {new_signature}"
+        )
         raise ShapeSpecializationError(
             f"{key} was compiled by another trace of this model whose "
-            f"inputs differ ({signature} vs {new_signature}). The "
+            f"inputs differ ({diff}). The "
             "graph is split, so its subgraph boundaries move with the "
             "specialization and a bucket cannot be handed between traces. "
             "The split comes from compilation_config.splitting_ops "

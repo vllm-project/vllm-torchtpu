@@ -197,7 +197,112 @@ def test_two_symints_swapped_order_matches_by_source():
 
     first = _two_symint_graph(("a", "b"))
     second = _two_symint_graph(("b", "a"))
-    adapted = _handed(first, second)
-    assert adapted is not None
+    adopted = _handed(first, second)
+    assert adopted is not None
     x = torch.randn(4, 8)
-    assert torch.equal(adapted(x, 7, 3), first(x, 3, 7))
+    assert torch.equal(adopted(x, 7, 3), first(x, 3, 7))
+
+
+def test_dropping_unsourced_symint_refuses_even_with_bucket_size():
+    env = ShapeEnv()
+    mode = FakeTensorMode(shape_env=env)
+    unbacked = env.create_unbacked_symint()
+    g1 = fx.Graph()
+    x1 = g1.placeholder("x")
+    x1.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+    u1 = g1.placeholder("u")
+    u1.meta["example_value"] = unbacked
+    y1 = g1.placeholder("y")
+    y1.meta["example_value"] = mode.from_tensor(torch.zeros(4, 8))
+    g1.output(g1.call_function(torch.add, (g1.call_function(torch.mul, (x1, u1)), y1)))
+    first = fx.GraphModule(torch.nn.Module(), g1)
+
+    env2 = ShapeEnv()
+    mode2 = FakeTensorMode(shape_env=env2)
+    g2 = fx.Graph()
+    x2 = g2.placeholder("x")
+    x2.meta["example_value"] = mode2.from_tensor(torch.zeros(4, 8))
+    y2 = g2.placeholder("y")
+    y2.meta["example_value"] = mode2.from_tensor(torch.zeros(4, 8))
+    g2.output(g2.call_function(torch.add, (x2, y2)))
+    second = fx.GraphModule(torch.nn.Module(), g2)
+
+    try:
+        _handed(first, second, size=4)
+    except shape_variants.ShapeSpecializationError as exc:
+        assert "inputs differ" in str(exc)
+    else:
+        raise AssertionError("Expected ShapeSpecializationError for unsourced SymInt")
+
+
+def test_none_placeholder_before_permuted_symint_keeps_arg_alignment():
+    def _graph_with_none(order: tuple[str, ...]) -> fx.GraphModule:
+        env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=env)
+        root = env.create_symbol(4, _size_source("input_ids"))
+        meta = {
+            "unused": None,
+            "x": mode.from_tensor(torch.zeros(4, 8)),
+            "y": mode.from_tensor(torch.zeros(4, 8)),
+            "n": env.create_symintnode(root, hint=4),
+        }
+        g = fx.Graph()
+        nodes = {}
+        for name in order:
+            nodes[name] = g.placeholder(name)
+            nodes[name].meta["example_value"] = meta[name]
+        out = g.call_function(
+            torch.add,
+            (g.call_function(torch.mul, (nodes["x"], nodes["n"])), nodes["y"]),
+        )
+        g.output(out)
+        return fx.GraphModule(torch.nn.Module(), g)
+
+    first = _graph_with_none(("unused", "x", "n", "y"))
+    second = _graph_with_none(("unused", "x", "y", "n"))
+    adopted = _handed(first, second)
+    assert adopted is not None
+
+    x, y = torch.randn(4, 8), torch.randn(4, 8)
+    assert torch.equal(adopted(None, x, y, 3), second(None, x, y, 3))
+
+
+def test_bucket_plan_forwards_kept_symint_and_binds_dropped_derived_symint():
+    env1 = ShapeEnv()
+    mode1 = FakeTensorMode(shape_env=env1)
+    n1 = env1.create_symintnode(
+        env1.create_symbol(16, _size_source("input_ids")), hint=16
+    )
+    n1_div4 = n1 // 4
+    g1 = fx.Graph()
+    x1 = g1.placeholder("x")
+    x1.meta["example_value"] = mode1.from_tensor(torch.zeros(4, 8))
+    p_n1 = g1.placeholder("n")
+    p_n1.meta["example_value"] = n1
+    p_d1 = g1.placeholder("n_div4")
+    p_d1.meta["example_value"] = n1_div4
+    g1.output(
+        g1.call_function(torch.add, (g1.call_function(torch.mul, (x1, p_n1)), p_d1))
+    )
+    first = fx.GraphModule(torch.nn.Module(), g1)
+
+    env2 = ShapeEnv()
+    mode2 = FakeTensorMode(shape_env=env2)
+    n2 = env2.create_symintnode(
+        env2.create_symbol(16, _size_source("input_ids")), hint=16
+    )
+    g2 = fx.Graph()
+    x2 = g2.placeholder("x")
+    x2.meta["example_value"] = mode2.from_tensor(torch.zeros(4, 8))
+    p_n2 = g2.placeholder("n")
+    p_n2.meta["example_value"] = n2
+    g2.output(g2.call_function(torch.add, (g2.call_function(torch.mul, (x2, p_n2)), 4)))
+    second = fx.GraphModule(torch.nn.Module(), g2)
+
+    adapted = _handed(first, second, size=16)
+    assert adapted is not None
+
+    x = torch.randn(4, 8)
+    # Pass runtime n=12 != bucket size 16 to prove `n` is forwarded from args
+    # while the dropped `n // 4` is bound to 16 // 4 == 4.
+    assert torch.equal(adapted(x, 12), first(x, 12, 4))
