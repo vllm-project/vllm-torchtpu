@@ -514,20 +514,34 @@ class DeepseekV41Indexer(upstream.DeepseekV4Indexer):
     attn_cls = staticmethod(_sparse_mqa_indexer)
 
     def forward_q(
-        self, qr, qr_scale, indexer_weights, positions, rotary_emb, rope_rows=None
+        self,
+        qr,
+        qr_scale,
+        indexer_weights,
+        positions,
+        rotary_emb,
+        rope_rows=None,
+        hbm_outputs=False,
     ):
         """Upstream's query build: wq_b, then fused RoPE and per-head FP8 quant.
 
         ``rotary_emb`` may be the cos/sin table itself, so callers can pass the
         compact serving table (`compact_rope_caches`). ``rope_rows``, the
         table's rows at ``positions`` when the caller holds them, spares the
-        kernel one row DMA per token. The head scale is folded into the FP32
-        weights, hence no separate query scale.
+        kernel one row DMA per token; ``hbm_outputs`` (only with
+        ``rope_rows``) then writes the query and weights to HBM for a scorer
+        that reads them there. The head scale is folded into the FP32 weights,
+        hence no separate query scale.
         """
         assert qr_scale is None
+        assert not hbm_outputs or rope_rows is not None
         q = _value(self.wq_b(qr)).reshape(-1, self.n_head, self.head_dim)
         if rope_rows is not None:
-            operation = indexer_fp8._query_rows_op
+            operation = (
+                indexer_fp8._query_rows_hbm_op
+                if hbm_outputs
+                else indexer_fp8._query_rows_op
+            )
             assert operation is not None
             q, weights = operation(q, rope_rows, indexer_weights)
             return q, None, weights
@@ -2151,8 +2165,16 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             positions,
             self._tpu_rope_cache,
             rope_rows=self._rope_rows(positions),
+            hbm_outputs=self._dense_index_scores(),
         )
         return q, weights
+
+    def _dense_index_scores(self) -> bool:
+        """Whether this layer scores its whole index (the dense scorer, which
+        reads its query from HBM) rather than a source layer's candidates."""
+        return self.indexer.indexer_op.candidate_blocks is None or (
+            self._writes_candidates()
+        )
 
     def _select_paged_indices(
         self,
@@ -2342,20 +2364,20 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             assert not split
             q_part, weights_part = index_query
         elif qr_part.device.type != "cpu":
+            # The Q-A/Q-B kernels' rows for this stage's positions.
+            given_rows = (
+                self._fused_preprocess
+                and not split
+                and positions.dtype == torch.int32
+            )
             q_part, _, weights_part = indexer.forward_q(
                 qr_part,
                 None,
                 weights_part,
                 positions_part,
                 self._tpu_rope_cache,
-                # The Q-A/Q-B kernels' rows for this stage's positions.
-                rope_rows=(
-                    self._rope_rows(positions)
-                    if self._fused_preprocess
-                    and not split
-                    and positions.dtype == torch.int32
-                    else None
-                ),
+                rope_rows=self._rope_rows(positions) if given_rows else None,
+                hbm_outputs=given_rows and self._dense_index_scores(),
             )
         else:
             q_part, q_scale = quantize_fp8_activation(

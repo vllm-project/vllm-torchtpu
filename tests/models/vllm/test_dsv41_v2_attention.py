@@ -509,7 +509,8 @@ def test_indexer_forward_q_projects_then_runs_the_query_op(monkeypatch):
     torch.testing.assert_close(out, weights * 2)
 
 
-def test_indexer_forward_q_with_rope_rows_runs_the_rows_op(monkeypatch):
+@pytest.mark.parametrize("hbm_outputs", [False, True])
+def test_indexer_forward_q_with_rope_rows_runs_the_rows_op(monkeypatch, hbm_outputs):
     indexer = v2_attn.DeepseekV41Indexer.__new__(v2_attn.DeepseekV41Indexer)
     torch.nn.Module.__init__(indexer)
     indexer.n_head, indexer.head_dim = 2, 4
@@ -520,16 +521,28 @@ def test_indexer_forward_q_with_rope_rows_runs_the_rows_op(monkeypatch):
         calls.append((q.shape, rows, weights))
         return q + 1, weights * 2
 
-    def table_op(*args):
-        raise AssertionError("given rows, the table op must not run")
+    def other_op(*args):
+        raise AssertionError("only the op that hbm_outputs selects may run")
 
-    monkeypatch.setattr(v2_attn.indexer_fp8, "_query_rows_op", rows_op)
-    monkeypatch.setattr(v2_attn.indexer_fp8, "_query_op", table_op)
+    chosen, other = (
+        ("_query_rows_hbm_op", "_query_rows_op")
+        if hbm_outputs
+        else ("_query_rows_op", "_query_rows_hbm_op")
+    )
+    monkeypatch.setattr(v2_attn.indexer_fp8, chosen, rows_op)
+    monkeypatch.setattr(v2_attn.indexer_fp8, other, other_op)
+    monkeypatch.setattr(v2_attn.indexer_fp8, "_query_op", other_op)
     qr = torch.arange(12.0).reshape(3, 4)
     rows = torch.ones(3, 4)
     weights = torch.ones(3, 2)
     q, scale, out = indexer.forward_q(
-        qr, None, weights, torch.tensor([0, 1, 2]), torch.ones(8, 4), rope_rows=rows
+        qr,
+        None,
+        weights,
+        torch.tensor([0, 1, 2]),
+        torch.ones(8, 4),
+        rope_rows=rows,
+        hbm_outputs=hbm_outputs,
     )
     assert calls[0][0] == (3, 2, 4) and calls[0][1] is rows
     torch.testing.assert_close(q, qr.repeat(1, 2).reshape(3, 2, 4) + 1)

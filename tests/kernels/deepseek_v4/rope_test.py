@@ -279,8 +279,8 @@ class RopeFromRowsTest(parameterized.TestCase):
         expected = rope(jnp.array(x), positions, cos_sin_cache)
         assert_bits_equal(rope_from_rows(jnp.array(x), rows), expected)
 
-    @parameterized.product(num_tokens=(16, 32, 144, 1024))
-    def test_rope_quant_bits_match_the_table_path(self, num_tokens):
+    @parameterized.product(num_tokens=(16, 32, 144, 1024), hbm_outputs=(False, True))
+    def test_rope_quant_bits_match_the_table_path(self, num_tokens, hbm_outputs):
         """The V4.1 indexer query: power-of-two scales folded into weights."""
         x, positions, cos_sin_cache, rows, rng = self._inputs((num_tokens, 32, 128))
         weights = jnp.asarray(rng.normal(size=(num_tokens, 32)).astype(np.float32))
@@ -288,7 +288,7 @@ class RopeFromRowsTest(parameterized.TestCase):
             x, positions, cos_sin_cache, power_of_two=True, row_weights=weights
         )
         q_rows, scales_rows = rope_quant_from_rows(
-            x, rows, power_of_two=True, row_weights=weights
+            x, rows, power_of_two=True, row_weights=weights, hbm_outputs=hbm_outputs
         )
         assert_bits_equal(q_rows, q)
         assert_bits_equal(

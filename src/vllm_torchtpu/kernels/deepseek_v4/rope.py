@@ -489,6 +489,7 @@ def _rope_call(
     quant_dtype: jnp.dtype | None,
     power_of_two: bool = False,
     row_weights: jax.Array | None = None,
+    hbm_outputs: bool = False,
     name: str,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Builds the ``pallas_call``; see the public wrappers for the contract.
@@ -560,9 +561,12 @@ def _rope_call(
         # x (after the scalar prefetch, if any) -> out
         input_output_aliases = {0 if given_rows else 1: 0}
     else:
+        # A plain ShapeDtypeStruct lets XLA keep the outputs in VMEM; a
+        # consumer that reads them from HBM then waits on a copy out.
+        space = pltpu.HBM if hbm_outputs else jax.ShapeDtypeStruct
         out_shape = (
-            jax.ShapeDtypeStruct(x.shape, quant_dtype),
-            jax.ShapeDtypeStruct(x.shape[:-1], jnp.float32),
+            space(shape=x.shape, dtype=quant_dtype),
+            space(shape=x.shape[:-1], dtype=jnp.float32),
         )
         out_specs = (
             pl.BlockSpec(memory_space=pltpu.HBM),
@@ -766,7 +770,8 @@ def rope_quant(
 
 
 @functools.partial(
-    jax.jit, static_argnames=("inverse", "quant_dtype", "power_of_two", "name")
+    jax.jit,
+    static_argnames=("inverse", "quant_dtype", "power_of_two", "hbm_outputs", "name"),
 )
 def rope_quant_from_rows(
     x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
@@ -776,10 +781,12 @@ def rope_quant_from_rows(
     quant_dtype: jnp.dtype = jnp.float8_e4m3fn,
     power_of_two: bool = False,
     row_weights: jax.Array | None = None,
+    hbm_outputs: bool = False,
     name: str = "rope_quant",
 ) -> tuple[jax.Array, jax.Array]:
     """``rope_quant`` with each token's ``[cos | sin]`` row given (see
-    ``rope_from_rows``)."""
+    ``rope_from_rows``). ``hbm_outputs`` pins both outputs to HBM, for a
+    consumer that reads them from there."""
     return _rope_call(
         x,
         None,
@@ -788,5 +795,6 @@ def rope_quant_from_rows(
         quant_dtype=quant_dtype,
         power_of_two=power_of_two,
         row_weights=row_weights,
+        hbm_outputs=hbm_outputs,
         name=name,
     )

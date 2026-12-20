@@ -60,6 +60,7 @@ if TYPE_CHECKING:
 
 _query_op = None
 _query_rows_op = None
+_query_rows_hbm_op = None
 _write_op = None
 _read_op = None
 _select_op = None
@@ -171,8 +172,8 @@ def paged_fp8_indexer(
 
 
 def initialize_fp8_indexer() -> None:
-    global _query_op, _query_rows_op, _write_op, _read_op, _select_op
-    global _prepare_op, _prepared_select_op
+    global _query_op, _query_rows_op, _query_rows_hbm_op, _write_op, _read_op
+    global _select_op, _prepare_op, _prepared_select_op
     if _query_op is not None:
         return
 
@@ -248,6 +249,13 @@ def initialize_fp8_indexer() -> None:
         3,
         0,
     )
+    _query_rows_hbm_op = _register(
+        "pallas::dsv41_packed_fp8_quantize_query_rows_hbm",
+        _quantize_query_rows_hbm,
+        fake_query_rows,
+        3,
+        0,
+    )
     _write_op = _register(
         "pallas::dsv41_packed_fp8_write", _write, fake_write, 4, 1, (0,)
     )
@@ -287,6 +295,20 @@ def _quantize_query_rows(
     from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant_from_rows
 
     return rope_quant_from_rows(q, rows, power_of_two=True, row_weights=weights)
+
+
+def _quantize_query_rows_hbm(
+    q: jax.Array,
+    rows: jax.Array,
+    weights: jax.Array,
+) -> tuple[jax.Array, jax.Array]:
+    """``_quantize_query_rows`` with its outputs in HBM, where the dense
+    scorer reads them (left to XLA, they stay in VMEM and are copied out)."""
+    from vllm_torchtpu.kernels.deepseek_v4.rope import rope_quant_from_rows
+
+    return rope_quant_from_rows(
+        q, rows, power_of_two=True, row_weights=weights, hbm_outputs=True
+    )
 
 
 # Publishing layers take their candidate block maxima from the scorer, which
