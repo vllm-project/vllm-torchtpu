@@ -292,6 +292,7 @@ if TYPE_CHECKING:
     TPU_HOST_FWD_DIRECT_RECHECK: int = 32
     TPU_HOST_LOG_GRAPH_INPUTS: int = 0
     TPU_HOST_PREP_REUSE_VERSION: bool = False
+    TPU_HOST_DRAFT_REUSE_TARGET_BT: bool = False
     VLLM_TPU_CPU_PIN: str = "off"
     VLLM_TPU_TOKEN_COPY_HANDOFF: bool = False
     TPU_DSPARK_MARKOV_KERNEL: bool = False
@@ -3760,6 +3761,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # version that every BlockTable row mutator bumps, instead of the live rows'
     # bytes (runner/kernel_block_table.py).
     "TPU_HOST_PREP_REUSE_VERSION": env_bool("TPU_HOST_PREP_REUSE_VERSION", default=False),
+    # The draft metadata walk slices the draft groups' block tables out of the
+    # target walk's staged upload of the same chunk (same rows, width and
+    # table versions; draft padding <= target padding) instead of packing and
+    # uploading them a second time. Needs TPU_HOST_PREP_REUSE_VERSION.
+    "TPU_HOST_DRAFT_REUSE_TARGET_BT": env_bool("TPU_HOST_DRAFT_REUSE_TARGET_BT", default=False),
     # MiniMax M3 DCP candidate merges of at least this many candidates per
     # token (DCP * top-k) run as the Pallas merge kernel, smaller ones as the
     # dense XLA ranking (`msa_dcp.merge_head_candidates`). 32 moves DCP 2

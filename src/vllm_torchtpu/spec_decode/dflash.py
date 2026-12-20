@@ -517,10 +517,14 @@ class DFlashProposer:
         request_distribution: torch.Tensor,
         position_ids_override: torch.Tensor | None,
         padded_num_reqs: int,
+        target_ctx: AttentionMetadataBuilderContext | None = None,
     ) -> dict:
         """Build the draft layers' attention metadata. The real path and
         the dummies share this so they dispatch the identical programs.
-        No mamba fields: DFlash drafters are attention-only."""
+        No mamba fields: DFlash drafters are attention-only. `target_ctx` is
+        the target walk's context for this chunk; with
+        TPU_HOST_DRAFT_REUSE_TARGET_BT its staged block tables are sliced
+        instead of uploading the draft groups' tables again."""
         runner = self.runner
         assert self._draft_attn_layer_names is not None, (
             "load_model() must run before draft attention metadata is built"
@@ -540,7 +544,11 @@ class DFlashProposer:
             # every group in the deployment and we would discard all but
             # these — see `build_attention_metadata_for_layers`.
             return runner.build_attention_metadata_for_layers(
-                self._draft_attn_layer_names, padded_num_reqs
+                self._draft_attn_layer_names,
+                padded_num_reqs,
+                reuse_from_ctx=(
+                    target_ctx if envs.TPU_HOST_DRAFT_REUSE_TARGET_BT else None
+                ),
             )
         finally:
             runner._attn_metadata_builder_ctx = saved_ctx
@@ -574,6 +582,7 @@ class DFlashProposer:
             request_distribution=request_distribution,
             position_ids_override=chunk_ctx.position_ids_override,
             padded_num_reqs=padded_num_reqs,
+            target_ctx=chunk_ctx,
         )
 
     def _prepare_dflash_inputs(

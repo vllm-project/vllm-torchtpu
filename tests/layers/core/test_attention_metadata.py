@@ -932,3 +932,155 @@ class TestAttentionMetadataBuilderPlumbing:
         )
         stage_block_table_uploads(runner, ctx_preinit, 4)
         assert ctx_preinit.staged_block_tables is None
+
+
+class TestDraftReuseTargetBlockTables:
+    """TPU_HOST_DRAFT_REUSE_TARGET_BT: the draft walk's tables sliced from the
+    target walk's staged upload must be bitwise what the draft walk would
+    stage itself, and every unprovable case must fall back (None)."""
+
+    _P = TestAttentionMetadataBuilderPlumbing
+    _make_runner_mock = _P._make_runner_mock
+    _make_builder = _P._make_builder
+    _make_mamba_builder = _P._make_mamba_builder
+    _make_attn_groups = _P._make_attn_groups
+    _prep_runner = _P._prep_runner
+    _versioned_runner = _P._versioned_runner
+
+    def _ctx(self, num_reqs, start=0, padded=4, dummy=False):
+        return AttentionMetadataBuilderContext(
+            num_reqs=num_reqs,
+            start_index=start,
+            use_max_model_len=True,
+            seq_lens=torch.ones(padded, dtype=torch.int32),
+            query_start_loc=torch.arange(padded + 1, dtype=torch.int32),
+            request_distribution=torch.tensor([num_reqs] * 3, dtype=torch.int32),
+            position_ids_override=torch.zeros(1) if dummy else None,
+        )
+
+    def _runner(self, monkeypatch, num_groups=3, flag=True):
+        import vllm_torchtpu.layers.core.attention_metadata as am
+
+        runner, tables = self._versioned_runner(monkeypatch, num_groups)
+        monkeypatch.setattr(am.envs, "TPU_HOST_DRAFT_REUSE_TARGET_BT", flag, raising=False)
+        return runner, tables
+
+    def _fresh(self, runner, num_reqs, start, padded, gids, dummy=False):
+        """What the draft walk stages without reuse (reuse caches cleared so
+        the fresh path packs the current rows)."""
+        runner._staged_block_tables_reuse = {}
+        runner._staged_block_tables_fast = {}
+        ctx = self._ctx(num_reqs, start, padded, dummy)
+        stage_block_table_uploads(runner, ctx, padded, gids=gids)
+        return ctx.staged_block_tables
+
+    def _fill(self, tables, g):
+        rnd = lambda n: int(torch.randint(0, n, (1,), generator=g))  # noqa: E731
+        for t in tables:
+            for row in range(4):
+                t.add_row([1 + rnd(50) for _ in range(1 + rnd(5))], row)
+        return rnd
+
+    @pytest.mark.parametrize("gids", [{2}, {1, 2}, {0, 1, 2}])
+    def test_slice_is_bitwise_the_draft_staging(self, monkeypatch, gids):
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch)
+        g = torch.Generator().manual_seed(11 + len(gids))
+        rnd = self._fill(tables, g)
+        hits = 0
+        for step in range(40):
+            num_reqs = 1 + rnd(3)
+            start = rnd(4 - num_reqs + 1)
+            target_pad = num_reqs + rnd(5 - num_reqs) if step % 3 else 4
+            draft_pad = num_reqs + rnd(5 - num_reqs)
+            dummy = step % 13 == 12
+            if step % 5 == 0:
+                t = tables[rnd(3)]
+                t.append_row([1 + rnd(50)], rnd(4))
+            target = self._ctx(num_reqs, start, target_pad, dummy)
+            stage_block_table_uploads(runner, target, target_pad)
+            draft = self._ctx(num_reqs, start, draft_pad, dummy)
+            got = reuse_staged_block_tables(runner, target, draft, draft_pad, gids)
+            want = self._fresh(runner, num_reqs, start, draft_pad, gids, dummy)
+            if draft_pad > target_pad:
+                assert got is None
+                continue
+            assert got is not None and set(got) == set(want)
+            for k in want:
+                assert got[k].shape == want[k].shape
+                assert torch.equal(got[k], want[k]), (step, k)
+            hits += 1
+        assert hits > 10
+
+    def test_fallbacks(self, monkeypatch):
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch)
+        self._fill(tables, torch.Generator().manual_seed(3))
+        target = self._ctx(2, 1, 4)
+        stage_block_table_uploads(runner, target, 4)
+        ok = reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3), 3, {2})
+        assert ok is not None
+        # different live rows / start / dummy-ness / no source / unknown gid
+        assert reuse_staged_block_tables(runner, target, self._ctx(1, 1, 3), 3, {2}) is None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 3), 3, {2}) is None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3, True), 3, {2}) is None
+        assert reuse_staged_block_tables(runner, None, self._ctx(2, 1, 3), 3, {2}) is None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3), 3, {7}) is None
+        # draft padding larger than the target's
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 4), 5, {2}) is None
+        # a row mutator ran after the target walk (version moved)
+        tables[2].append_row([9], 1)
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3), 3, {2}) is None
+        # another group's mutation does not block group 2
+        target = self._ctx(2, 1, 4)
+        stage_block_table_uploads(runner, target, 4)
+        tables[0].append_row([9], 1)
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3), 3, {2}) is not None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 1, 3), 3, {0, 2}) is None
+
+    def test_width_mismatch_falls_back(self, monkeypatch):
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch)
+        self._fill(tables, torch.Generator().manual_seed(5))
+        target = self._ctx(2, 0, 4)
+        stage_block_table_uploads(runner, target, 4)
+        n, w, v = target.staged_block_table_geom[2]
+        target.staged_block_table_geom[2] = (n, w + 1, v)
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 4), 4, {2}) is None
+
+    def test_versions_off_never_reuse(self, monkeypatch):
+        import vllm_torchtpu.layers.core.attention_metadata as am
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch)
+        self._fill(tables, torch.Generator().manual_seed(6))
+        monkeypatch.setattr(am, "block_table_version", lambda t: None)
+        target = self._ctx(2, 0, 4)
+        stage_block_table_uploads(runner, target, 4)
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 4), 4, {2}) is None
+
+    def test_flag_off_records_nothing_and_never_reuses(self, monkeypatch):
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch, flag=False)
+        self._fill(tables, torch.Generator().manual_seed(8))
+        target = self._ctx(2, 0, 4)
+        stage_block_table_uploads(runner, target, 4)
+        assert target.staged_block_table_geom is None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 4), 4, {2}) is None
+
+    def test_mamba_group_falls_back(self, monkeypatch):
+        from vllm_torchtpu.layers.core.attention_metadata import reuse_staged_block_tables
+
+        runner, tables = self._runner(monkeypatch, num_groups=2)
+        self._fill(tables, torch.Generator().manual_seed(9))
+        self._make_attn_groups(
+            runner, [self._make_builder(runner, 0), self._make_mamba_builder(runner, 1)]
+        )
+        target = self._ctx(2, 0, 4)
+        stage_block_table_uploads(runner, target, 4)
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 4), 4, {1}) is None
+        assert reuse_staged_block_tables(runner, target, self._ctx(2, 0, 4), 4, {0}) is not None

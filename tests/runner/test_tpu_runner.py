@@ -2655,6 +2655,51 @@ class TestBuildAttentionMetadataForLayers:
         assert out == {}
         group.metadata_builders[0].build.assert_not_called()
 
+    @pytest.mark.parametrize("reused", [True, False])
+    def test_reuse_from_ctx_slices_or_falls_back_to_staging(self, monkeypatch, reused):
+        """TPU_HOST_DRAFT_REUSE_TARGET_BT plumbing: a provable reuse installs
+        the sliced tables and skips staging; None stages the same gids."""
+        group = self._group(3, ["draft.0"])
+        runner = self._runner([group, self._group(1, ["target.0"])])
+        for g in runner.attn_groups:
+            g[0].metadata_builders[0].kv_cache_group_id = g[0].kv_cache_group_id
+        runner._attn_metadata_builder_ctx = SimpleNamespace(staged_block_tables=None)
+        src = object()
+        sliced = {3: torch.zeros(4)}
+        reuse_calls, stage_calls = [], []
+        monkeypatch.setattr(
+            tpu_runner,
+            "reuse_staged_block_tables",
+            lambda r, s_ctx, ctx, n, gids: reuse_calls.append((s_ctx, n, gids))
+            or (sliced if reused else None),
+        )
+        monkeypatch.setattr(
+            tpu_runner,
+            "stage_block_table_uploads",
+            lambda r, ctx, n, gids=None: stage_calls.append((n, gids)),
+        )
+        TPUModelRunner.build_attention_metadata_for_layers(
+            runner, {"draft.0"}, 8, reuse_from_ctx=src
+        )
+        assert reuse_calls == [(src, 8, {3})]
+        if reused:
+            assert runner._attn_metadata_builder_ctx.staged_block_tables is sliced
+            assert stage_calls == []
+        else:
+            assert stage_calls == [(8, {3})]
+
+    def test_no_reuse_ctx_never_calls_reuse(self, monkeypatch):
+        group = self._group(3, ["draft.0"])
+        runner = self._runner([group])
+        runner._attn_metadata_builder_ctx = SimpleNamespace(staged_block_tables=None)
+        monkeypatch.setattr(
+            tpu_runner, "reuse_staged_block_tables", MagicMock(side_effect=AssertionError)
+        )
+        stage = MagicMock()
+        monkeypatch.setattr(tpu_runner, "stage_block_table_uploads", stage)
+        TPUModelRunner.build_attention_metadata_for_layers(runner, {"draft.0"}, 8)
+        stage.assert_called_once()
+
 
 class _FakeTpuEvent:
     instances: list["_FakeTpuEvent"] = []

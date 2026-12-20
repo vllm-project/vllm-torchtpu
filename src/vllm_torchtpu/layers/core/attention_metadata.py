@@ -189,6 +189,11 @@ class AttentionMetadataBuilderContext:
     # (state_indices, ckpt_indices | None) from the single
     # `_staged_walk_products_compiled` program; None -> per-group fallback.
     staged_mamba_products: dict | None = None
+    # TPU_HOST_DRAFT_REUSE_TARGET_BT: kv_cache_group_id -> (num_reqs_padded,
+    # target_num_blocks, block-table version) of each table in
+    # `staged_block_tables`, so a later walk over the same chunk can prove a
+    # prefix of it is the table it would stage (`reuse_staged_block_tables`).
+    staged_block_table_geom: dict | None = None
 
 
 def _staged_walk_products(
@@ -631,6 +636,82 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         )
 
 
+
+def _record_staged_geometry(
+    ctx: AttentionMetadataBuilderContext, entries: list, num_reqs_padded: int
+) -> None:
+    """TPU_HOST_DRAFT_REUSE_TARGET_BT: remember how each staged table was laid
+    out (and which table version it copied) for `reuse_staged_block_tables`."""
+    if not envs.TPU_HOST_DRAFT_REUSE_TARGET_BT:
+        return
+    ctx.staged_block_table_geom = {
+        gid: (num_reqs_padded, target_num_blocks, block_table_version(block_table_obj))
+        for gid, block_table_obj, target_num_blocks in entries
+    }
+
+
+def reuse_staged_block_tables(
+    runner: Any,
+    src_ctx: AttentionMetadataBuilderContext | None,
+    ctx: AttentionMetadataBuilderContext,
+    num_reqs_padded: int,
+    gids: set[int],
+) -> dict | None:
+    """TPU_HOST_DRAFT_REUSE_TARGET_BT: the `staged_block_tables` dict that
+    `stage_block_table_uploads(runner, ctx, num_reqs_padded, gids)` would
+    produce, sliced out of ``src_ctx``'s staged tables, or None when that is
+    not provably identical (the caller then stages as usual).
+
+    A staged table is row-major (padded_rows, width): rows [:num_reqs] are the
+    CPU table's rows [start_index : start_index + num_reqs, :width], the rest
+    zeros (all zeros for a dummy run). So for the same rows, width and table
+    contents, the table for fewer padded rows is a prefix of the larger one.
+    Contents are proven unchanged by the per-table version
+    (TPU_HOST_PREP_REUSE_VERSION); without versions this never reuses.
+    Mamba groups are excluded (their walk also derives state indices)."""
+    if not envs.TPU_HOST_DRAFT_REUSE_TARGET_BT or src_ctx is None:
+        return None
+    src_tables = src_ctx.staged_block_tables
+    src_geom = src_ctx.staged_block_table_geom
+    if src_tables is None or src_geom is None or not gids:
+        return None
+    if (
+        src_ctx.num_reqs != ctx.num_reqs
+        or src_ctx.start_index != ctx.start_index
+        or (src_ctx.position_ids_override is None)
+        != (ctx.position_ids_override is None)
+        or num_reqs_padded < ctx.num_reqs
+    ):
+        return None
+    builders: dict[int, Any] = {}
+    for group_list in runner.attn_groups:
+        for group in group_list:
+            builder = group.metadata_builders[0]
+            if builder.kv_cache_group_id in gids:
+                builders.setdefault(builder.kv_cache_group_id, builder)
+    if set(builders) != set(gids):
+        return None
+    out: dict[int, torch.Tensor] = {}
+    for gid, builder in builders.items():
+        geom = src_geom.get(gid)
+        table = src_tables.get(gid)
+        if geom is None or table is None or builder.is_mamba_group:
+            return None
+        src_padded, src_width, src_version = geom
+        block_table_obj, width = builder._block_table_geometry(ctx)
+        if width != src_width or num_reqs_padded > src_padded:
+            return None
+        if ctx.position_ids_override is None:
+            version = block_table_version(block_table_obj)
+            if version is None or version != src_version:
+                return None
+        out[gid] = table[: num_reqs_padded * width]
+    logger.warning_once(
+        "TPU_HOST_DRAFT_REUSE_TARGET_BT=1 on: draft block tables sliced from the target walk's staged upload."
+    )
+    return out
+
+
 def stage_block_table_uploads(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
@@ -727,6 +808,7 @@ def stage_block_table_uploads(
         gid, _, target_num_blocks = entries[0]
         length = num_reqs_padded * target_num_blocks
         ctx.staged_block_tables = {gid: staged_dev[:length]}
+        _record_staged_geometry(ctx, entries, num_reqs_padded)
         return
 
     if staged_dev.device.type == "tpu":
@@ -751,6 +833,7 @@ def stage_block_table_uploads(
     ctx.staged_block_tables = {
         gid: products[i] for i, (gid, _, _) in enumerate(entries)
     }
+    _record_staged_geometry(ctx, entries, num_reqs_padded)
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]
         has_ckpt = ctx.mamba_ckpt_window > 1

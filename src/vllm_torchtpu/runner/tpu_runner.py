@@ -158,6 +158,7 @@ from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadataBuilder,
     AttentionMetadataBuilderContext,
     attention_block_table_width,
+    reuse_staged_block_tables,
     stage_block_table_uploads,
     stage_h2d_upload,
     zeros_h2d_source,
@@ -2051,6 +2052,7 @@ class TPUModelRunner(GPUModelRunner):
         self,
         layer_names: Collection[str],
         num_reqs_padded: int,
+        reuse_from_ctx: AttentionMetadataBuilderContext | None = None,
     ) -> dict[str, AttentionMetadata]:
         """Build attention metadata for only the groups owning `layer_names`.
 
@@ -2062,7 +2064,10 @@ class TPUModelRunner(GPUModelRunner):
         of gathers per discarded group, per chunk, per step.
 
         Reads the same `_attn_metadata_builder_ctx` the full build does, so
-        callers stage it identically.
+        callers stage it identically. `reuse_from_ctx` (with
+        TPU_HOST_DRAFT_REUSE_TARGET_BT) is an earlier walk's context over the
+        same chunk whose staged tables are sliced instead of staging again
+        when provably identical (`reuse_staged_block_tables`).
         """
         # `AttentionMetadataBuilder.build` takes only `num_reqs` off the
         # common metadata; everything else it needs comes from
@@ -2075,18 +2080,19 @@ class TPUModelRunner(GPUModelRunner):
                     selected_groups.append((group, selected))
         ctx = self._attn_metadata_builder_ctx
         if ctx.staged_block_tables is None and selected_groups:
-            # One H2D for exactly the groups this targeted walk will build.
-            stage_block_table_uploads(
-                self,
-                ctx,
-                num_reqs_padded,
-                gids={
-                    cast(
-                        AttentionMetadataBuilder, group.metadata_builders[0]
-                    ).kv_cache_group_id
-                    for group, _ in selected_groups
-                },
-            )
+            gids = {
+                cast(
+                    AttentionMetadataBuilder, group.metadata_builders[0]
+                ).kv_cache_group_id
+                for group, _ in selected_groups
+            }
+            if reuse_from_ctx is not None:
+                ctx.staged_block_tables = reuse_staged_block_tables(
+                    self, reuse_from_ctx, ctx, num_reqs_padded, gids
+                )
+            if ctx.staged_block_tables is None:
+                # One H2D for exactly the groups this targeted walk will build.
+                stage_block_table_uploads(self, ctx, num_reqs_padded, gids=gids)
         common = SimpleNamespace(num_reqs=num_reqs_padded)
         metadata: dict[str, AttentionMetadata] = {}
         for group, selected in selected_groups:
