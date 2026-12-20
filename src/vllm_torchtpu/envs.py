@@ -132,6 +132,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SHARED_IN_COMBINE_MIN_TOKENS: int = 4096
     TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER: bool = True
     TPU_MINIMAX_M3_COMBINE_RS: bool = False
+    TPU_MINIMAX_M3_SP_EP_MOE: bool = False
+    TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS: int = 8192
     TPU_MINIMAX_M3_SP_GATHER_WORDS: bool = True
     TPU_MINIMAX_M3_SP_FP4_GATHER: bool = False
     TPU_MINIMAX_M3_COMBINE_RS_PARTS: int = 4
@@ -1294,6 +1296,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (kernels/collectives/combine_reduce_scatter.py), the combine under the
     # ring's transfers, with the same bits as the two kernels.
     "TPU_MINIMAX_M3_COMBINE_RS": env_bool("TPU_MINIMAX_M3_COMBINE_RS", default=False),
+    # SP MoE steps of at least TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS tokens run
+    # the fused expert-parallel kernel (kernels/fused_moe/v2) on each rank's
+    # own rows, with a replicated shared expert, in place of the FFN row
+    # all-gather, the grouped matmuls and the output reduce-scatter
+    # (minimax_m3 moe.py `MiniMaxM3MoE.sp_ep`). Costs one replicated copy of
+    # every MoE layer's shared expert.
+    "TPU_MINIMAX_M3_SP_EP_MOE": env_bool("TPU_MINIMAX_M3_SP_EP_MOE", default=False),
+    "TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS", 8192
+    ),
     # SP steps routed before their gather (TPU_MINIMAX_M3_ROUTE_BEFORE_GATHER)
     # all-gather their e4m3 rows as int32 words, one row's columns c + j * H / 4
     # in the bytes of its word c (sp_norm.col_words), which the

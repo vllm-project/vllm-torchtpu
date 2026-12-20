@@ -515,6 +515,17 @@ class MiniMaxM3DecoderLayer(nn.Module):
             if envs.TPU_MINIMAX_M3_SP_FFN_GATHER_PIECES or _ag_pieces_on()
             else 1
         )
+        if self.is_moe_layer and ffn.sp_ep_applies(shard.shape[0] * tp):
+            # Each rank's own e4m3 rows in, its own rows' output back: the
+            # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
+            shard, rows = self._norm_gather(
+                self.post_attention_layernorm,
+                shard,
+                update,
+                True,
+                shard_rows=True,
+            )
+            return shard, ffn.sp_ep(rows.q, rows.scale)
         if n > 1:
             gather = self._norm_gather_pieces
         elif self.is_moe_layer:

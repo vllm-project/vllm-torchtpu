@@ -91,6 +91,8 @@ def _refusal(layer: Any, tp_size: int) -> str | None:
         return "no correction bias"
     if envs.TPU_MINIMAX_M3_SP_E4M3_SHARED:
         return "TPU_MINIMAX_M3_SP_E4M3_SHARED"
+    if envs.TPU_MINIMAX_M3_SP_EP_MOE:
+        return "shared expert replicated (TPU_MINIMAX_M3_SP_EP_MOE)"
     gu, dn = shared.gate_up_proj, shared.down_proj
     for lin in (gu, dn):
         w, s = lin.weight, getattr(lin, "weight_scale", None)

@@ -98,9 +98,7 @@ def prepare(o_proj: nn.Module) -> None:
         return
     device = o_proj.weight.device
     scale = o_proj.weight_scale.data
-    common = _all_gather_cpu(scale.float()).amax(dim=0)
-    shift = (scale.float().cpu() / common).to(device)
-    w = (o_proj.weight.data.float() * shift).to(torch.float8_e4m3fn)
+    w, common = _rescaled_to_common(o_proj)
     if mode() == "replicate":
         # gloo carries no 8-bit float: send the bytes as int32.
         w = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
@@ -118,6 +116,15 @@ def prepare(o_proj: nn.Module) -> None:
         nn.Parameter(common.to(scale.dtype).to(device), requires_grad=False),
     )
     setattr(o_proj, PREPARED_ATTR, True)
+
+
+def _rescaled_to_common(linear: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
+    """(this rank's e4m3 shard rescaled onto the per-channel scale shared by
+    all ranks, that scale on the CPU); collective over TP."""
+    scale = linear.weight_scale.data
+    common = _all_gather_cpu(scale.float()).amax(dim=0)
+    shift = (scale.float().cpu() / common).to(linear.weight.device)
+    return (linear.weight.data.float() * shift).to(torch.float8_e4m3fn), common
 
 
 # TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: o_proj's weight holds the rescaled
@@ -214,9 +221,56 @@ def _replicated(o_proj: nn.Module, tp: int) -> bool:
 
 
 def local_weight(o_proj: nn.Module) -> torch.Tensor:
-    """This rank's e4m3 [K/TP, N] block of a prepared o_proj's weight."""
+    """This rank's e4m3 [K/TP, N] block of a prepared o_proj's weight (of any
+    e4m3 linear whose weight is replicated as rotated [TP, K, N] blocks,
+    `replicate_columns`)."""
     w = o_proj.weight
     return w if w.dim() == 2 else w[0]
+
+
+def local_scale(linear: nn.Module) -> torch.Tensor:
+    """The per-channel scale of `local_weight`'s block: a column-replicated
+    linear's scale is rotated [TP, N] blocks (`replicate_columns`)."""
+    s = linear.weight_scale
+    return s if s.dim() == 1 else s[0]
+
+
+def replicate_columns(linear: nn.Module) -> None:
+    """After loading (collective over TP): a column-parallel e4m3 linear's
+    weight [K, N/TP] and scale [N/TP] become every rank's, rotated so this
+    rank's block comes first ([TP, K, N/TP], [TP, N/TP]); its own paths read
+    block 0 (`local_weight`, `local_scale`). Same values."""
+    device = linear.weight.device
+    tp = get_tp_group()
+    # gloo carries no 8-bit float: send the bytes as int32.
+    w = _all_gather_cpu(linear.weight.data.cpu().view(torch.int32))
+    w = torch.roll(w.view(torch.float8_e4m3fn), -tp.rank_in_group, dims=0)
+    scale = linear.weight_scale.data
+    s = torch.roll(_all_gather_cpu(scale.float()), -tp.rank_in_group, dims=0)
+    replace_parameter(linear, "weight", nn.Parameter(w.to(device), requires_grad=False))
+    replace_parameter(
+        linear,
+        "weight_scale",
+        nn.Parameter(s.to(scale.dtype).to(device), requires_grad=False),
+    )
+
+
+def replicate_rows(linear: nn.Module) -> None:
+    """After loading (collective over TP): a row-parallel e4m3 linear's
+    weight [K/TP, N], rescaled onto the per-channel scale shared by all ranks
+    as `prepare` does, becomes every rank's ([TP, K/TP, N], this rank's block
+    first); its own paths read block 0 (`local_weight`)."""
+    device = linear.weight.device
+    scale = linear.weight_scale.data
+    w, common = _rescaled_to_common(linear)
+    w = _all_gather_cpu(w.cpu().view(torch.int32)).view(torch.float8_e4m3fn)
+    w = torch.roll(w, -get_tp_group().rank_in_group, dims=0)
+    replace_parameter(linear, "weight", nn.Parameter(w.to(device), requires_grad=False))
+    replace_parameter(
+        linear,
+        "weight_scale",
+        nn.Parameter(common.to(scale.dtype).to(device), requires_grad=False),
+    )
 
 
 def local_rows(x: torch.Tensor) -> torch.Tensor:
