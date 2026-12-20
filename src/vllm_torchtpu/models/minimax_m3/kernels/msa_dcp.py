@@ -44,6 +44,7 @@ queries of the group's heads along with the query heads.
 import contextlib
 import dataclasses
 import functools
+from collections.abc import Callable
 from typing import NamedTuple
 
 import jax
@@ -2476,26 +2477,28 @@ def send_candidate_keys_t(
 
 @functools.partial(
     jax.tree_util.register_dataclass,
-    data_fields=["keys_t", "live", "small_rows", "runs", "num_seqs", "sent"],
-    meta_fields=["num_tokens", "heads", "key_bits", "interpret", "sent_bits"],
+    data_fields=["keys_t", "live", "runs", "num_seqs", "sent"],
+    meta_fields=["small", "num_tokens", "heads", "key_bits", "interpret", "sent_bits"],
 )
 @dataclasses.dataclass(frozen=True)
 class ClassPicks:
     """`_class_candidates`' packed candidates before the rows are put together
     (a pytree: it rides through conds as their operand): the large class's
     transposed picks as keys ``[topk, R]`` (`local_candidates`' `keys_out`,
-    `key_bits` bits; ``heads`` rows per token, rows below `live` set), the
-    small class's packed rows and every request's run of rows
-    (`gather_row_runs`' ``(src, lengths, dst)``). The candidates exchange of
-    an all-large step sends keys straight from the picks (`send_keys`);
-    everything else takes the rows (`candidate_rows`), which are then built
-    where they are used."""
+    `key_bits` bits; ``heads`` rows per token, rows below `live` set), every
+    request's run of rows as if it were large (`gather_row_runs`' ``(src,
+    lengths, dst)``) and `small`, which picks the small class: ``(rows,
+    runs)``, its packed rows and every request's run (a closure over the trace
+    that built the picks: call it in that trace). The candidates exchange
+    of an all-large step sends keys straight from the picks (`send_keys`);
+    everything else takes the rows (`candidate_rows`), which are then built,
+    the small class's picks included, where they are used."""
 
     keys_t: jax.Array
     live: jax.Array
-    small_rows: jax.Array
     runs: tuple[jax.Array, jax.Array, jax.Array]
     num_seqs: jax.Array
+    small: Callable[[], tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]]
     num_tokens: int
     heads: int
     key_bits: int
@@ -2509,7 +2512,8 @@ class ClassPicks:
         """The packed candidates ``[T, G * 2 * topk]`` (padding tokens' rows
         unset): the large class's packed picks with the small class's rows
         after them in place, one table to take each request's run from."""
-        num_small = self.small_rows.shape[0]
+        small_rows, runs = self.small()
+        num_small = small_rows.shape[0]
         table = pack_candidates_t(
             *candidate_key_scores(self.keys_t, self.key_bits),
             self.live,
@@ -2517,8 +2521,8 @@ class ClassPicks:
             interpret=self.interpret,
         )
         num_large = table.shape[0] - num_small
-        table = jax.lax.dynamic_update_slice(table, self.small_rows, (num_large, 0))
-        return gather_row_runs(table, self.runs, self.num_tokens, interpret=self.interpret)
+        table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
+        return gather_row_runs(table, runs, self.num_tokens, interpret=self.interpret)
 
     def send_keys(
         self, split: int, run: int, key_bits: int, exchange=None
@@ -3495,14 +3499,17 @@ def _class_candidates(
     # token reads. The cond's empty branch takes its shapes from a trace of
     # the class (trace time only).
     small_shape = jax.eval_shape(small_picks)
-    small_rows, _, small_first = jax.lax.cond(
-        has_small,
-        small_picks,
-        lambda: tuple(jnp.zeros(x.shape, x.dtype) for x in small_shape),
-    )
+    num_small = small_shape[0].shape[0]
+
+    def small_class():
+        return jax.lax.cond(
+            has_small,
+            small_picks,
+            lambda: tuple(jnp.zeros(x.shape, x.dtype) for x in small_shape),
+        )
+
     # The large class's packed picks, with the small class's rows after them
     # in place: one table to take the tokens' rows from, no concatenate.
-    num_small = small_rows.shape[0]
     table, _, large_first = class_picks(
         large_scored,
         plan.large_block_q,
@@ -3516,22 +3523,38 @@ def _class_candidates(
         num_large = table[0].shape[1] // num_heads
     else:
         num_large = table.shape[0] - num_small
-    # Each request's tokens are one run of rows of its class.
-    first = jnp.where(plan.is_large, large_first, num_large + small_first)
     run_len = jnp.where(jnp.arange(max_num_seqs) < num_seqs, q_lens, 0)
-    runs = (first + cu_q_lens[:-1], run_len, cu_q_lens[:-1])
+
+    def class_runs(small_first):
+        # Each request's tokens are one run of rows of its class.
+        first = jnp.where(plan.is_large, large_first, num_large + small_first)
+        return (first + cu_q_lens[:-1], run_len, cu_q_lens[:-1])
+
     if isinstance(table, tuple):
-        # The rows are put together where they are used (`ClassPicks`).
+        # The rows are put together where they are used (`ClassPicks`), the
+        # small class's picks with them: a step whose keys cross (no small
+        # request, `keys`) runs no cond here. XLA put this one right before
+        # the large class's scoring kernel, whose program overlays then did
+        # not load under the ops ahead of it (overlay waits at its start:
+        # 10.7 us a layer at every prefill size, XProf with the overlay
+        # waits shown).
+        def small():
+            small_rows, _, small_first = small_class()
+            return small_rows, class_runs(small_first)
+
         keys_t, live, key_bits, sent = table
+        no_small = jnp.zeros(small_shape[2].shape, small_shape[2].dtype)
         picks = ClassPicks(
-            keys_t, live, small_rows, runs, num_seqs, num_tokens, num_heads, key_bits,
-            interpret, sent,
+            keys_t, live, class_runs(no_small), num_seqs, small,
+            num_tokens, num_heads, key_bits, interpret, sent,
             0 if sent is None else candidate_key_bits(
                 large_scored.score_bits, keys_to.max_blocks
             ),
         )  # fmt: skip
         return picks, keys
+    small_rows, _, small_first = small_class()
     table = jax.lax.dynamic_update_slice(table, small_rows, (num_large, 0))
+    runs = class_runs(small_first)
     rows = gather_row_runs(table, runs, num_tokens, interpret=interpret)
     return rows, keys  # [T, G * 2 * topk]
 

@@ -200,10 +200,10 @@ _SPMD = textwrap.dedent(
         @functools.partial(jax.shard_map, mesh=mesh, in_specs=(P("d"),) * 3,
                            out_specs=P("d"), check_vma=False)
         def f(rank, keys, base):
-            c = msa_dcp.ClassPicks(keys[0], jnp.int32(live),
-                                   jnp.zeros((8, 128), jnp.float32), runs,
-                                   jnp.int32(len(q_lens)), num_tokens, t.G, t.KEY_BITS,
-                                   True)
+            small = lambda: (jnp.zeros((8, 128), jnp.float32), runs)  # noqa: E731
+            c = msa_dcp.ClassPicks(keys[0], jnp.int32(live), runs,
+                                   jnp.int32(len(q_lens)), small, num_tokens, t.G,
+                                   t.KEY_BITS, True)
             if as_rows:
                 c = msa_dcp.candidate_rows(c)
             out = H._run_split_keys(
