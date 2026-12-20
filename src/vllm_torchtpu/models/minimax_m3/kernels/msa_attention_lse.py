@@ -678,6 +678,13 @@ def _page_cache_tables(
     return jax.lax.switch(branch, [build(w) for w in widths], unions)
 
 
+# Table-row window sizes (words) below a group's whole window (`_kernel`'s
+# `table_rows`): a decode tile's union spans its request's blocks on this rank,
+# ~650 words at 166K context, so copying all `pages_per_step` rows (16 KiB) per
+# group moved 4-16x the table words read.
+_ROW_WINDOWS = (512, 1024, 2048)
+
+
 def _kernel(
     # Scalar prefetch
     work_page_ref,  # tile page key unions (`msa_attention._work_list`)
@@ -860,6 +867,9 @@ def _kernel(
     # page, or (`row_window`) the window of as many rows from the group's
     # first page's row, when its last page's falls in it.
     window = pages_per_step * _TABLE_ROW
+    # Window copies take the smallest of `sizes` that holds the group's rows
+    # (`_ROW_WINDOWS`); a slot is `window` words whatever its copy's size.
+    sizes = tuple(n for n in _ROW_WINDOWS if n < window) + (window,)
     row_slots = table_rows[1].shape[0] if table_rows is not None else 0
     windows = page_table_ref.shape[0] >= window  # a table this small: rows only
 
@@ -876,9 +886,10 @@ def _kernel(
         return pltpu.make_async_copy(src, dst, sems.at[slot])
 
     def row_window(group):
-        """(Whether the group's pages fit one window, its first word.) The
-        union is sorted by key: its words rise unless it straddles the halves
-        of a packed table."""
+        """(0 when the group's pages fit no window, else 1 + the index in
+        `sizes` of the smallest that holds them; that window's first word.)
+        The union is sorted by key: its words rise unless it straddles the
+        halves of a packed table."""
         base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
         count = work_count_ref[group]
         first = work_page_ref[base]
@@ -887,28 +898,35 @@ def _kernel(
         hi = page_table_lib.word_index(page_table_ref, last)
         # Keys in both halves of a packed table: words not monotone in keys.
         one_half = lo - first == hi - last
-        start = jnp.minimum(
-            lo // _TABLE_ROW * _TABLE_ROW, page_table_ref.shape[0] - window
-        )
-        fits = (count > 0) & one_half & (hi - start < window) & windows
-        return fits, start
+        code, start = jnp.int32(0), jnp.int32(0)
+        for k in reversed(range(len(sizes))):  # the smallest that fits wins
+            first_word = jnp.minimum(
+                lo & -_TABLE_ROW, page_table_ref.shape[0] - sizes[k]
+            )
+            fits = (count > 0) & one_half & (hi - first_word < sizes[k]) & windows
+            code = jnp.where(fits, k + 1, code)
+            start = jnp.where(fits, first_word, start)
+        return code, start
 
     def copy_rows(group):
         slot = group % row_slots
         base = msa_attention._slot(work_meta_ref[group], pages_per_step, 0)
-        fits, start = row_window(group)
+        code, start = row_window(group)
         window_ref = table_rows[2]
-        window_ref[2 * slot] = fits.astype(jnp.int32)
+        window_ref[2 * slot] = code
         window_ref[2 * slot + 1] = start
         if windows:
-            pl.when(fits)(lambda: row_copy(slot, 0, window, start).start())
+            for k, n in enumerate(sizes):
+                pl.when(code == k + 1)(
+                    functools.partial(lambda n: row_copy(slot, 0, n, start).start(), n)
+                )
 
-        @pl.when(jnp.logical_not(fits))
+        @pl.when(code == 0)
         def _rows():
             def one(g, carry):
                 key = work_page_ref[base + g]
                 word = page_table_lib.word_index(page_table_ref, key)
-                row = word // _TABLE_ROW * _TABLE_ROW
+                row = word & -_TABLE_ROW
                 row_copy(slot, g * _TABLE_ROW, _TABLE_ROW, row).start()
                 return carry
 
@@ -931,7 +949,7 @@ def _kernel(
             & (hi - start < window)
         )  # fmt: skip
         window_ref = table_rows[2]
-        window_ref[2 * slot] = fits.astype(jnp.int32)
+        window_ref[2 * slot] = jnp.where(fits, len(sizes), 0)  # the whole window
         window_ref[2 * slot + 1] = start
 
         @pl.when(jnp.logical_not(fits))
@@ -940,9 +958,12 @@ def _kernel(
             copy_rows(group)
 
     def wait_rows(group, slot, fits):
-        """Waits for `copy_rows` of `group`."""
+        """Waits for `copy_rows` of `group` (its window's size from the
+        slot's code)."""
         if windows:
-            pl.when(fits)(row_copy(slot, 0, window).wait)
+            code = table_rows[2][2 * slot]
+            for k, n in enumerate(sizes):
+                pl.when(code == k + 1)(row_copy(slot, 0, n).wait)
 
         @pl.when(jnp.logical_not(fits))
         def _rows():  # one wait per set bit of the row count
@@ -955,7 +976,7 @@ def _kernel(
     def row_page(slot, g, key, fits, start):
         word = page_table_lib.word_index(page_table_ref, key)
         at = slot * window + jnp.where(
-            fits, word - start, g * _TABLE_ROW + word % _TABLE_ROW
+            fits, word - start, g * _TABLE_ROW + (word & (_TABLE_ROW - 1))
         )
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
