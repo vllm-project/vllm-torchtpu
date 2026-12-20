@@ -28,6 +28,10 @@ DCP group, as `axis_all_gather` does. It shares that kernel's collective id:
 two calls in a row are safe because a rank leaves only after every peer's
 blocks have landed in it and its own sends have completed, so no rank can
 signal a later call's barrier while a peer still waits in an earlier one's.
+
+`dcp_merge.dcp_exchange_merge` runs this protocol inline, with the receive
+buffers in VMEM and work between the copies' start and their waits: a fix
+here must be made there too.
 """
 
 import functools

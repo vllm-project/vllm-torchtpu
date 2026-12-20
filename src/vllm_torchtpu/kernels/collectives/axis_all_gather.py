@@ -24,8 +24,9 @@ It takes the axis by name, so under a ``shard_map`` over the full-world
 ``(lane, dcp)`` mesh (`distributed.dcp.get_or_create_dcp_mesh`) it gathers
 within each lane's DCP group: peer ``j`` is the device at the same lane
 coordinate and ``dcp`` coordinate ``j``. Its collective id (shared with
-`axis_all_to_all`) keeps its barrier apart from the tree's other remote-DMA
-kernels, which use ids 0, 3 to 5, 7 and 8.
+`axis_all_to_all` and `dcp_merge.dcp_exchange_merge`, which also leave only
+after their receives and sends are done) keeps its barrier apart from the
+tree's other remote-DMA kernels, which use ids 0, 3 to 5, 7 and 8.
 
 At decode sizes an XLA all-gather of a few KiB to a few hundred KiB costs its
 latency, not its bytes; the GQA DCP attention gathers its query heads with
