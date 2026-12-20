@@ -97,7 +97,12 @@ def test_parse_table_rejects_bad_tables():
 
 
 @pytest.mark.parametrize(
-    "name", ["minimax_m31_agentx_perm_r5", "minimax_m31_agentx_perm_r6"]
+    "name",
+    [
+        "minimax_m31_agentx_perm_r5",
+        "minimax_m31_agentx_perm_r6",
+        "minimax_m31_agentx_prefill_perm_r7",
+    ],
 )
 def test_builtin_minimax_table_is_a_permutation_per_moe_layer(name):
     data = mp._read(f"builtin:{name}")
