@@ -92,8 +92,8 @@
 /tests/model_loader/ @kyuyeunk @qizzzh @Nanfang-Li @jrplatin
 
 # Kernels: Umbrella Fallback
-/src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
-/tests/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter
+/src/vllm_torchtpu/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter @Nanfang-Li
+/tests/kernels/ @kyuyeunk @qizzzh @bigeye @gxd3 @jrplatin @patemotter @Nanfang-Li
 
 # Kernels: Ragged Paged Attention (RPA v2/v3)
 /src/vllm_torchtpu/kernels/ragged_paged_attention/ @kyuyeunk @qizzzh @bigeye @jrplatin @kwang3939
@@ -113,16 +113,16 @@
 /tests/kernels/*ragged_gather*.py @kyuyeunk @qizzzh @bigeye @guowei-dev
 
 # Kernels: Pallas Collectives
-/src/vllm_torchtpu/kernels/collectives/ @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev
-/tests/kernels/test_*collective*.py @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev
+/src/vllm_torchtpu/kernels/collectives/ @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev @Nanfang-Li
+/tests/kernels/test_*collective*.py @kyuyeunk @qizzzh @bigeye @jparkerh @guowei-dev @Nanfang-Li
 
 # Kernels: Causal Conv1D
 /src/vllm_torchtpu/kernels/causal_conv1d/ @kyuyeunk @qizzzh @bigeye @helloworld1 @jrplatin @ShobhitBehl
 
 # Kernels: Gated Delta Net (GDN)
-/src/vllm_torchtpu/kernels/gdn/ @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google
-/tests/kernels/gdn/ @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google
-/tests/kernels/test_gdn_*.py @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google
+/src/vllm_torchtpu/kernels/gdn/ @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google @Nanfang-Li
+/tests/kernels/gdn/ @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google @Nanfang-Li
+/tests/kernels/test_gdn_*.py @mhhuang-machine @annyan09023 @kyuyeunk @brianseung-google @Nanfang-Li
 
 # Kernels: Experimental (General)
 /src/vllm_torchtpu/kernels/experimental/ @kyuyeunk @qizzzh @bigeye @Nanfang-Li @patemotter @kwang3939 @maxwillzq
