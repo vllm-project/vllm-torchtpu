@@ -2056,7 +2056,7 @@ def _route_plan_fold_moe(
         hidden_states, revert_t, weights, valid_count, w1, w2, group_sizes,
         w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
         fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
-        overlap=_fold_overlap(num_tokens),
+        overlap=_fold_overlap(num_tokens), compact=_fold_compact(num_tokens),
     )
 
 
@@ -2200,6 +2200,22 @@ def _fold_overlap(num_tokens: int) -> str:
     return "+".join(items)
 
 
+def _fold_compact(num_tokens: int) -> bool:
+    """Whether TPU_MOE_DECODE_STREAM_FOLD_COMPACT's token intervals
+    (``<lo>-<hi>`` separated by ``;``) hold this bucket."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
+    for span in filter(None, (x.strip() for x in raw.split(";"))):
+        lo, sep, hi = span.partition("-")
+        if not sep or not lo.strip().isdigit() or not hi.strip().isdigit():
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
+                "want <lo>-<hi>[;<lo>-<hi>...]"
+            )
+        if int(lo) <= num_tokens <= int(hi):
+            return True
+    return False
+
+
 def _stream_fold_moe(
     fold, hidden_states, w1, w1_scale, w2, w2_scale, group_sizes,
     argsort_revert_indices, topk_weights_flat, valid_mask_flat, valid_count, *,
@@ -2219,7 +2235,7 @@ def _stream_fold_moe(
         hidden_states, argsort_revert_indices, weights, valid_count,
         w1, w2, group_sizes, w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
         fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
-        overlap=_fold_overlap(num_tokens),
+        overlap=_fold_overlap(num_tokens), compact=_fold_compact(num_tokens),
     )
 
 
