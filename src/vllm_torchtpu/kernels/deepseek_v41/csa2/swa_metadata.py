@@ -15,7 +15,14 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.deepseek_v41.cost_estimates import latency_cost_estimate
+
 from .cache import check_swa_metadata_args, prepare_swa_metadata
+
+# Measured on v7 (6 tables): ~2 us, plus the token loops and the empty slots.
+_US_FIXED = 2.0
+_US_PER_TOKEN = 0.015
+_US_PER_REQUEST = 0.04
 
 # Table entries DMA'd per live request and table: a 128-aligned slice that
 # holds the request's (at most 128) window pages wherever the window starts.
@@ -303,5 +310,10 @@ def _swa_metadata_call(
             ],
         ),
         name="csa2_swa_metadata",
+        # Scalar work: XLA hides weight prefetches behind a call only by its
+        # estimate's flops. See cost_estimates.
+        cost_estimate=latency_cost_estimate(
+            _US_FIXED + _US_PER_TOKEN * tokens + _US_PER_REQUEST * requests
+        ),
         interpret=interpret,
     )(starts, positions, minimum, *tables)
