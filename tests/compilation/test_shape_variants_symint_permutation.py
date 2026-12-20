@@ -171,6 +171,25 @@ def test_symint_bucket_plan_binds_plain_root_and_floordiv():
     assert plan == [(True, 0), (False, 16), (False, 4)]
 
 
+def test_symint_bucket_plan_refuses_duplicate_new_sources():
+    import sympy
+    from torch.utils._sympy.functions import FloorDiv
+
+    s = sympy.Symbol("s16", integer=True)
+    old_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
+    old_srcs = (None, ("input_ids", "root"), ("input_ids", "(root//4)"))
+    old_exprs = (None, (s, s), (s, FloorDiv(s, 4)))
+    dup_sig = (("torch.int32", ("?",)), "SymInt", "SymInt")
+    dup_srcs = (None, ("input_ids", "root"), ("input_ids", "root"))
+
+    assert (
+        shape_variants._symint_bucket_plan(
+            (old_sig, old_srcs), (dup_sig, dup_srcs), size=16, old_exprs=old_exprs
+        )
+        is None
+    )
+
+
 def test_two_symints_swapped_order_matches_by_source():
     def _two_symint_graph(order: tuple[str, str]) -> fx.GraphModule:
         env = ShapeEnv()
