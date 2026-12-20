@@ -1932,10 +1932,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # gmm_decode_stream_fold: decode buckets (token intervals "<lo>-<hi>"
     # separated by ";" or ",") whose kernel runs its once-per-entry and
-    # once-per-call column work (activation, output rows, combine, gather
-    # blocks) as loops instead of straight-line code: a ~25-37% smaller
-    # kernel, so less code to load into instruction memory per call. Same
-    # values. Empty = off.
+    # once-per-call work (activation, output rows, combine, gather blocks,
+    # mask zeroing, hidden-state sanitize) as loops instead of straight-line
+    # code: a smaller kernel, so less code to load into instruction memory
+    # per call. Same values. Empty = off.
     "TPU_MOE_DECODE_STREAM_FOLD_COMPACT": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_COMPACT", ""
     ),

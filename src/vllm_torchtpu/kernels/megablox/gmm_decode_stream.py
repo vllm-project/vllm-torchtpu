@@ -734,6 +734,7 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
             lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
+
         def zero(s0):
             @pl.when(jnp.logical_and(s0 >= lo, s0 < cap))
             def _():
@@ -777,6 +778,7 @@ def _fold_gather(
             )
         for cp in copies:
             cp.wait()
+
         def sanitize(i):
             # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
             v = stage[i, 0:tb_rows, :]
