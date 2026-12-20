@@ -123,6 +123,12 @@ N_PREFETCH = (
 # With packed_tables the routing tables are one prefetch operand: the routing
 # plan kernel's packed output, then the count table and the rank.
 N_PACKED_PREFETCH = 1 + N_COUNT_TABLES + N_RANK_TABLES
+# What a split build's first kernel hands its drain kernel, in this order:
+# the arrival rows and scales, the contribution slab and its scale mirror,
+# then the semaphores of the pushes, the own-destination hops and their
+# mirrors (send, recv, send scale, recv scale, hop, hop scale).
+N_HELD_BUFFERS = 4
+N_HELD_SEMS = 6
 
 
 class _PackedTable:
@@ -1246,8 +1252,54 @@ def _build_fused_ep_moe_kernel(
         words = (slots, rows * host.staged_row_words(hidden), HIDDEN_LANE_BLOCK)
         return words, jnp.uint32
 
-    def kernel(*refs):
-        it = iter(refs)
+    def close_count(counts_sm, row):
+        """Close one count's reduction on the scalar core.
+
+        The host stopped a step early and left `ep` lanes to add. `ep` is a
+        build-time constant, so this is a fixed run of scalar loads and adds:
+        no loop, no dynamic bound, and nothing that reaches vector memory.
+        """
+        total = counts_sm[row, 0]
+        for d in range(1, ep):
+            total = total + counts_sm[row, d]
+        return total
+
+    def wait_pushes(count, commit_len_sm, me, held):
+        """Consume the pushes, own-destination hops and scale mirrors of a
+        contribution-slab build: what the per-tile head waits left."""
+        (
+            recv_hbm,
+            rscl_hbm,
+            contrib_hbm,
+            cscl_hbm,
+            send_sem,
+            recv_sem,
+            send_scl_sem,
+            recv_scl_sem,
+            mehop_sem,
+            mehop_scl_sem,
+        ) = held
+        # The per-tile head waits consume every commit but the last one
+        # per parity; the drains below consume those.
+        _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
+        _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
+        # The mirror moves whole sublanes, one per tile a run spans,
+        # so its counts are their own rows of the count table rather
+        # than a division of the row counts.
+        _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
+        _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+        # Deferred own-destination drain: the total sums my own-dest
+        # region lengths, and a skipped pair owes exactly zero rows.
+        self_blocks = commit_len_sm[0, me]
+        for g in range(1, g_local):
+            self_blocks = self_blocks + commit_len_sm[g, me]
+        _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
+        _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
+
+    def prefetch_tables(it):
+        """The scalar-prefetch operands, in the order both kernels take them:
+        (commit_start, commit_len, contrib_off, push_dst, true_rows,
+        expert_rows, expert_base, visit, counts, rank)."""
         # Block-unit transport tables, from shard_transport_tables_in_blocks.
         # Three of that builder's tables are the same array as another it
         # already ships, so each arrives once and the duplicates are derived
@@ -1292,19 +1344,35 @@ def _build_fused_ep_moe_kernel(
         # This shard's expert-parallel index, as data rather than
         # `lax.axis_index` -- see N_RANK_TABLES.
         rank_sm = next(it)
+        return (
+            commit_start_sm,
+            commit_len_sm,
+            contrib_off_sm,
+            push_dst_sm,
+            true_rows_sm,
+            expert_rows_sm,
+            expert_base_sm,
+            visit_sm,
+            counts_sm,
+            rank_sm,
+        )
 
-        def count(row):
-            """Close one count's reduction on the scalar core.
+    def kernel(*refs, split_drain=False):
+        it = iter(refs)
+        (
+            commit_start_sm,
+            commit_len_sm,
+            contrib_off_sm,
+            push_dst_sm,
+            true_rows_sm,
+            expert_rows_sm,
+            expert_base_sm,
+            visit_sm,
+            counts_sm,
+            rank_sm,
+        ) = prefetch_tables(it)
 
-            The host stopped a step early and left `ep` lanes to add. `ep`
-            is a build-time constant, so this is a fixed run of scalar
-            loads and adds: no loop, no dynamic bound, and nothing that
-            reaches vector memory.
-            """
-            total = counts_sm[row, 0]
-            for d in range(1, ep):
-                total = total + counts_sm[row, d]
-            return total
+        count = functools.partial(close_count, counts_sm)
 
         # Consumed at the head and all through the visit loop, so it is
         # closed once here. The transport totals are closed in the drain
@@ -1353,6 +1421,9 @@ def _build_fused_ep_moe_kernel(
         # for their row geometry, which the send waits count bytes against.
         contrib_hbm = next(it)
         cscl_hbm = next(it)
+        # A split build hands the transport semaphores out with the buffers
+        # they guard, still counting, for the drain kernel to consume.
+        held_sems = tuple(next(it) for _ in range(N_HELD_SEMS)) if split_drain else None
         # Legacy builds use separate refs. The continuous input stream uses
         # two indexed SMEM windows plus a separate flat tile plan.
         if interleave_inputs:
@@ -1445,11 +1516,39 @@ def _build_fused_ep_moe_kernel(
             commit_sems = commit_scl_sems = None
             mehop_sem = mehop_scl_sem = None
         else:
-            commit_sems, send_sem, recv_sem = (next(it) for _ in range(3))
-            (commit_scl_sems, send_scl_sem, recv_scl_sem) = (next(it) for _ in range(3))
-            # Never cp_sem: its start+wait users must not consume these.
-            mehop_sem = next(it)
-            mehop_scl_sem = next(it)
+            if split_drain:
+                commit_sems, commit_scl_sems = (next(it) for _ in range(2))
+                (
+                    send_sem,
+                    recv_sem,
+                    send_scl_sem,
+                    recv_scl_sem,
+                    mehop_sem,
+                    mehop_scl_sem,
+                ) = held_sems
+            else:
+                commit_sems, send_sem, recv_sem = (next(it) for _ in range(3))
+                (commit_scl_sems, send_scl_sem, recv_scl_sem) = (
+                    next(it) for _ in range(3)
+                )
+                # Never cp_sem: its start+wait users must not consume these.
+                mehop_sem = next(it)
+                mehop_scl_sem = next(it)
+
+        def held_refs():
+            """What a drain consumes: the buffers in flight, then their sems."""
+            return (
+                recv_hbm,
+                rscl_hbm,
+                contrib_hbm,
+                cscl_hbm,
+                send_sem,
+                recv_sem,
+                send_scl_sem,
+                recv_scl_sem,
+                mehop_sem,
+                mehop_scl_sem,
+            )
 
         me = rank_sm[0, 0]
 
@@ -2892,24 +2991,10 @@ def _build_fused_ep_moe_kernel(
                 _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
                 _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
                 return
-            # The per-tile head waits consume every commit but the last one
-            # per parity; the drains below consume those.
-            _rows_wait(send_sem, contrib_hbm, count(host.COUNT_SEND_ROWS))
-            _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
-            # The mirror moves whole sublanes, one per tile a run spans,
-            # so its counts are their own rows of the count table rather
-            # than a division of the row counts.
-            _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
-            _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
-            # Deferred own-destination drain: the total sums my own-dest
-            # region lengths, and a skipped pair owes exactly zero rows.
-            self_blocks = commit_len_sm[0, me]
-            for g in range(1, g_local):
-                self_blocks = self_blocks + commit_len_sm[g, me]
-            _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
-            _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
+            wait_pushes(count, commit_len_sm, me, held_refs())
 
-        drain_transport()
+        if not split_drain:
+            drain_transport()
         if interleave_inputs:
 
             @pl.when(n_visit > 0)
@@ -2931,6 +3016,21 @@ def _build_fused_ep_moe_kernel(
                     lax.rem(carry_end[0], jnp.int32(2)),
                 )
 
+        if not split_drain:
+            _all_pairs_barrier(ep)
+
+    def drain_kernel(*refs):
+        """The split build's second half: the pushes' drain and the barrier."""
+        it = iter(refs)
+        tables = prefetch_tables(it)
+        commit_len_sm, counts_sm, rank_sm = tables[1], tables[8], tables[9]
+        held = tuple(next(it) for _ in range(N_HELD_BUFFERS + N_HELD_SEMS))
+        wait_pushes(
+            functools.partial(close_count, counts_sm),
+            commit_len_sm,
+            rank_sm[0, 0],
+            held,
+        )
         _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
@@ -2986,26 +3086,32 @@ def _build_fused_ep_moe_kernel(
         + [
             pltpu.SemaphoreType.DMA,  # cp_sem
         ]
-        + (
-            [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
-                pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
-                pltpu.SemaphoreType.DMA,  # recv_scl_sem
-            ]
-            if push_from_vmem
-            else [
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_sems
-                pltpu.SemaphoreType.DMA,  # send_sem
-                pltpu.SemaphoreType.DMA,  # recv_sem
-                pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
-                pltpu.SemaphoreType.DMA,  # send_scl_sem
-                pltpu.SemaphoreType.DMA,  # recv_scl_sem
-                pltpu.SemaphoreType.DMA,  # mehop_sem
-                pltpu.SemaphoreType.DMA,  # mehop_scl_sem
-            ]
-        )
     )
+    if push_from_vmem:
+        scratch += [
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_sems
+            pltpu.SemaphoreType.DMA,  # recv_sem
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # send_scl_sems
+            pltpu.SemaphoreType.DMA,  # recv_scl_sem
+        ]
+        split_scratch = None
+    else:
+        # A split build's first kernel returns the six held semaphores as
+        # outputs (N_HELD_SEMS) and keeps only the commit sems as scratch.
+        split_scratch = scratch + [
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_sems
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
+        ]
+        scratch += [
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_sems
+            pltpu.SemaphoreType.DMA,  # send_sem
+            pltpu.SemaphoreType.DMA,  # recv_sem
+            pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
+            pltpu.SemaphoreType.DMA,  # send_scl_sem
+            pltpu.SemaphoreType.DMA,  # recv_scl_sem
+            pltpu.SemaphoreType.DMA,  # mehop_sem
+            pltpu.SemaphoreType.DMA,  # mehop_scl_sem
+        ]
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
     # tables are there only where the build has them.
@@ -3018,8 +3124,21 @@ def _build_fused_ep_moe_kernel(
         + int(has_w2_bias)
     )
 
-    def make_call(recv_rows):
-        """The pallas_call for this build, at this arrival-buffer height."""
+    issue_kernel = functools.partial(kernel, split_drain=True)
+    n_prefetch = N_PACKED_PREFETCH if packed_tables else N_PREFETCH
+    sem_spec = pl.BlockSpec(memory_space=pltpu.SEMAPHORE)
+
+    def make_call(recv_rows, split=False):
+        """The pallas_call for this build, at this arrival-buffer height; with
+        `split`, the (issue, drain) pair of calls that runs it in two halves.
+
+        The issue call returns with the pushes still in flight and their
+        semaphores still counting; the drain call takes the same prefetch
+        operands, then everything the issue call returned, waits the
+        transport out, holds the barrier, and returns the arrival rows and
+        scales in place. Whatever the caller runs between the two is
+        independent TensorCore work under the transport.
+        """
         # A caller value, so it refuses rather than asserts: under `python
         # -O` a non-multiple truncates in the two divisions below and the
         # arrival buffer comes out short by up to ROWBLK - 1 rows, while the
@@ -3068,24 +3187,58 @@ def _build_fused_ep_moe_kernel(
             f"{f'_lhscache{layout_rows}' if layout_rows is not None else ''}"
             f"{f'_ffn{ffn_tiles}' if ffn_tiles > 1 else ''}"
         )
-        return pl.pallas_call(
-            kernel,
+        compiler_params = pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=host.vmem_limit(),
+            # Bounds checks cost time and change no computed value.
+            disable_bounds_checks=True,
+        )
+        if not split:
+            return pl.pallas_call(
+                kernel,
+                grid_spec=pltpu.PrefetchScalarGridSpec(
+                    num_scalar_prefetch=n_prefetch,
+                    in_specs=[hbm] * n_inputs,
+                    out_specs=[hbm] * len(out_shape),
+                    scratch_shapes=tuple(scratch),
+                    grid=(),
+                ),
+                out_shape=out_shape,
+                compiler_params=compiler_params,
+                name=name,
+            )
+        if push_from_vmem:
+            raise NotImplementedError(
+                "only a contribution-slab build splits: a build that ships "
+                "tiles from VMEM waits its sends in the tile loop"
+            )
+        issue = pl.pallas_call(
+            issue_kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=N_PACKED_PREFETCH if packed_tables else N_PREFETCH,
+                num_scalar_prefetch=n_prefetch,
                 in_specs=[hbm] * n_inputs,
-                out_specs=[hbm] * len(out_shape),
-                scratch_shapes=tuple(scratch),
+                out_specs=[hbm] * len(out_shape) + [sem_spec] * N_HELD_SEMS,
+                scratch_shapes=tuple(split_scratch),
                 grid=(),
             ),
-            out_shape=out_shape,
-            compiler_params=pltpu.CompilerParams(
-                collective_id=COLLECTIVE_ID,
-                vmem_limit_bytes=host.vmem_limit(),
-                # Bounds checks cost time and change no computed value.
-                disable_bounds_checks=True,
-            ),
-            name=name,
+            out_shape=out_shape + [pltpu.SemaphoreType.DMA(())] * N_HELD_SEMS,
+            compiler_params=compiler_params,
+            name=f"{name}_issue",
         )
+        drain = pl.pallas_call(
+            drain_kernel,
+            grid_spec=pltpu.PrefetchScalarGridSpec(
+                num_scalar_prefetch=n_prefetch,
+                in_specs=[hbm] * N_HELD_BUFFERS + [sem_spec] * N_HELD_SEMS,
+                out_specs=[hbm] * 2,
+                grid=(),
+            ),
+            out_shape=out_shape[:2],
+            input_output_aliases={n_prefetch: 0, n_prefetch + 1: 1},
+            compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+            name=f"{name}_drain",
+        )
+        return issue, drain
 
     def fn(
         tables,
@@ -3105,8 +3258,15 @@ def _build_fused_ep_moe_kernel(
         visit,
         counts,
         rank,
+        overlap=None,
     ):
-        """The served ragged transport form; returns arrivals and scales."""
+        """The served ragged transport form; returns arrivals and scales.
+
+        `overlap` = (work, operands) runs `work(*operands)` on the
+        TensorCore while this shard's pushes are on the wire, between the
+        split build's issue and drain calls (after the kernel, for a build
+        that ships its tiles from VMEM); its result is returned third.
+        """
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -3156,7 +3316,6 @@ def _build_fused_ep_moe_kernel(
             (w1s.astype(jnp.float32), w2s.astype(jnp.float32)) if has_scales else ()
         )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
-        call = make_call(recv_rows)
         slab_tables = (
             ()
             if packed_tables
@@ -3166,11 +3325,13 @@ def _build_fused_ep_moe_kernel(
                 visit.astype(jnp.int32),
             )
         )
-        res = call(
+        prefetch = (
             *tables,
             *slab_tables,
             counts.astype(jnp.int32),
             rank.astype(jnp.int32),
+        )
+        operands = (
             token_gather.astype(jnp.int32),
             act_q_gathered.reshape(-1, lane_blocks, HIDDEN_LANE_BLOCK),
             *act_scale_arg,
@@ -3179,8 +3340,26 @@ def _build_fused_ep_moe_kernel(
             *scale_args,
             *biases,
         )
-        recv, rscl, _contrib, _contrib_scl = res
-        return recv, rscl
+        if overlap is None or push_from_vmem:
+            recv, rscl, _contrib, _contrib_scl = make_call(recv_rows)(
+                *prefetch, *operands
+            )
+            if overlap is None:
+                return recv, rscl
+            # A build that ships its tiles from VMEM waits its sends inside the
+            # tile loop, so there is no drain to put the work under.
+            work, work_operands = overlap
+            return recv, rscl, work(*work_operands)
+        issue, drain = make_call(recv_rows, split=True)
+        held = tuple(issue(*prefetch, *operands))
+        work, work_operands = overlap
+        # The barriers pin the work between the two calls: its operands
+        # come out of the issue call's barrier and the drain's out of its.
+        held, work_operands = lax.optimization_barrier((held, tuple(work_operands)))
+        result = work(*work_operands)
+        result, held = lax.optimization_barrier((result, held))
+        recv, rscl = drain(*prefetch, *held)
+        return recv, rscl, result
 
     return fn
 
