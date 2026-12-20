@@ -333,10 +333,15 @@ class DecodeOpt(NamedTuple):
     half: bool = False
     # Steps of up to this many score rows (tokens x index heads folded into
     # rows, `msa_dcp`) score a group's live chunks in loops of four- and
-    # two-chunk bodies (copies outside them issued in loops) instead of the
-    # straight-line body per chunk count: a quarter of the code, which the
-    # 60-layer decode program loads at every call (0: off).
+    # two-chunk bodies (copies outside them issued in loops, as `issue_loop`)
+    # instead of the straight-line body per chunk count: a quarter of the
+    # code, which the 60-layer decode program loads at every call (0: off).
     loop_rows: int = 0
+    # Page copies outside a scored chunk's matmuls (step 0's, and the ahead
+    # group's after a body's last scored chunk) issued in a loop up to the
+    # group's last live page, not as straight-line code per page in every
+    # body (`loop_rows` steps always do). Makes `half` moot.
+    issue_loop: bool = False
 
 
 _DECODE_OPT_LOGGED = False
@@ -481,6 +486,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(dyn_slot=True)
         elif item == "spread":
             opt = opt._replace(spread=True)
+        elif item == "iloop":
+            opt = opt._replace(issue_loop=True)
         elif item.startswith("loop") and item[4:].isdigit() and int(item[4:]) > 0:
             opt = opt._replace(loop_rows=int(item[4:]))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
@@ -501,7 +508,7 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s loop_rows=%d.",
+            "half=%s loop_rows=%d iloop=%s.",
             spec,
             opt.issue,
             opt.slots,
@@ -521,6 +528,7 @@ def decode_opt() -> DecodeOpt:
             opt.vmem_out,
             opt.half,
             opt.loop_rows,
+            opt.issue_loop,
         )
     return opt
 
@@ -977,6 +985,7 @@ def _kernel_v3(
     initial_pages=None,
     after_initial=None,
     chunk_loop=False,
+    issue_loop=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -1018,8 +1027,7 @@ def _kernel_v3(
     `chunk_loop` (`DecodeOpt.loop_rows`; transposed tiles with lane maxima and
     one body for all slots): loops of four- and two-chunk bodies score the
     group's live chunks, each chunk issuing its share of the ahead group's
-    copies; step 0's copies and the ahead group's past the scored chunks
-    are issued in loops.
+    copies; the copies outside them are issued in loops (`issue_loop`).
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1193,7 +1201,7 @@ def _kernel_v3(
         for k in range(ahead):
             k_base, k_live = ahead_group(k)
             initial = None if initial_pages is None else k * pages_per_step
-            if chunk_loop:
+            if chunk_loop or issue_loop:
                 copy_loop(k_base, k_live, k, initial=initial)
                 continue
             if not half_issue:
@@ -1474,8 +1482,10 @@ def _kernel_v3(
                         size=tail,
                         pair_off=off // 2,
                     )
-            else:
+            elif not issue_loop:
                 start(next_base, next_live, pages, (slot + ahead) % slots, next_full)
+        if issue_loop and scored < num_chunks:
+            copy_loop(next_base, next_live, (slot + ahead) % slots, scored * share)
         if lane_maxima:
             # Lanes of chunks past the request's end (never read) and of the
             # deferred chunk (filled in by the next step's flush) stay zero.
@@ -2243,6 +2253,8 @@ def _class_scores(
             )
             if chunk_loop:
                 dopt = dopt._replace(defer=False, dyn_slot=True, half=False, full=False)
+            elif dopt.issue_loop:
+                dopt = dopt._replace(half=False)
             # The resident output must fit VMEM next to the ring.
             if dopt.defer and (
                 not token_major
@@ -2327,6 +2339,7 @@ def _class_scores(
             pages_per_tile=pages_per_tile,
             max_num_seqs=max_num_seqs,
             chunk_loop=chunk_loop,
+            issue_loop=dopt.issue_loop,
         )
         ring_scratch = [
             pltpu.VMEM(

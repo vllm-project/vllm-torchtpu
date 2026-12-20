@@ -13,9 +13,9 @@
 # limitations under the License.
 """TPU_MINIMAX_M3_INDEXER_DECODE_OPT items noclamp / full / counts / tail<N> /
 defer / lanes / ds / spread / pages<N> / even / oneclass / vout / half /
-loop<N>: the decode (token-major, transposed) block_scores tiles give the same
-bits as the default kernel on a folded 4-bit index cache (Pallas interpret
-mode)."""
+loop<N> / iloop: the decode (token-major, transposed) block_scores tiles give
+the same bits as the default kernel on a folded 4-bit index cache (Pallas
+interpret mode)."""
 
 import functools
 
@@ -194,6 +194,22 @@ def test_decode_opt_loop_same_bits(monkeypatch, ctx):
     )
 
 
+@pytest.mark.parametrize("extra", ["iloop", "iloop,loop64"])
+def test_decode_opt_issue_loop_same_bits(monkeypatch, extra):
+    # Copies outside scored chunks issued in loops up to the ahead group's
+    # live pages, with and without the half bodies (moot with iloop).
+    args, cu = _case(8, HALF_CTX, 6, 512)
+    spec = _SERVED.replace(",half", "")
+    base = _valid(_run(monkeypatch, _SERVED, args), cu, HALF_CTX)
+    for s in (_SERVED, spec):
+        got = _valid(_run(monkeypatch, s + "," + extra, args), cu, HALF_CTX)
+        for b, g in zip(base, got):
+            np.testing.assert_array_equal(g, b)
+    assert _run(monkeypatch, spec + "," + extra, args, lower=True) != _run(
+        monkeypatch, spec, args, lower=True
+    )
+
+
 def test_decode_opt_loop_rows_bound(monkeypatch):
     # A step of more score rows than the bound keeps the count bodies, and
     # so does a step without `spread` (the loop's chunks issue their own
@@ -230,6 +246,8 @@ def test_decode_opt_parse(monkeypatch):
     assert msa_indexer.decode_opt().loop_rows == 0
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "pages256+loop64")
     assert msa_indexer.decode_opt().loop_rows == 64
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "iloop")
+    assert msa_indexer.decode_opt().issue_loop
     for bad in ("tail5", "pages192", "loop0", "loop"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
