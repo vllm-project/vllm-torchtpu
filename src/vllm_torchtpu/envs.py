@@ -239,6 +239,7 @@ if TYPE_CHECKING:
     VLLM_TPU_API_SERVER_BALANCE: bool = False
     VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_STREAM_INTERVAL: int | None = None
+    VLLM_TPU_DP_SYNC_INTERVAL: int | None = None
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1599,6 +1600,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # dial for deployments that configure a server role only through its
     # environment. Unset keeps the configured interval.
     "VLLM_TPU_STREAM_INTERVAL": env_positive_int_or_none("VLLM_TPU_STREAM_INTERVAL"),
+    # Data-parallel engine cores: run vLLM's DP state all-reduce every N engine
+    # steps, as vLLM's --dp-sync-interval does (dp_sync_interval.py). Unset
+    # keeps the configured interval.
+    "VLLM_TPU_DP_SYNC_INTERVAL": env_positive_int_or_none("VLLM_TPU_DP_SYNC_INTERVAL"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:

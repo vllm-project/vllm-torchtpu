@@ -155,6 +155,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_DP_PREFIX_AFFINITY_TABLE_SIZE",
     "VLLM_TPU_DETOK_PRIME_SUFFIX",
     "VLLM_TPU_STREAM_INTERVAL",
+    "VLLM_TPU_DP_SYNC_INTERVAL",
     # Which API server process accepts a connection, and keep-alive.
     "VLLM_TPU_API_SERVER_BALANCE",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).
