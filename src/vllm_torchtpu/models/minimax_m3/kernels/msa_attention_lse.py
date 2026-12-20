@@ -2470,7 +2470,9 @@ def _pair_loop(
             def _one_at_a_time():
                 def one(j, carry):
                     wait(w + j)
-                    group(w + j, mode="setup", **lean_kw).run_widths(full_only=True)
+                    g = group(w + j, mode="setup", **lean_kw)
+                    g.run_widths(full_only=True)
+                    pl.when(g.count == 0)(g.empty)  # a tile with no page
                     return carry
 
                 jax.lax.fori_loop(0, n, one, 0)
@@ -2504,6 +2506,13 @@ def _pair_loop(
     @pl.when(jnp.logical_not(paired))
     def _singles():
         jax.lax.fori_loop(lo, hi, one_by_one, 0)
+
+
+def _lse_heads_fit(q_per_head: int, block_q: int) -> bool:
+    """Whether a paired one-call call of `q_per_head` query heads a KV head
+    can write its lse head-major (`_attention_call` `lse_heads`): its [Hg, W]
+    block tiles the sublanes, a tile's rows one lane block."""
+    return _DECODE_LSE_HEADS and q_per_head * block_q == _LANES and q_per_head % 8 == 0
 
 
 def _store_lse_heads(lse_ref, lse, tile):
@@ -2796,12 +2805,7 @@ def _attention_call(
     # head merge reads: no relayout of the [G, tiles, Hg * Bq] rows after it
     # (served decode capture: four XLA copies, 0.57 us a layer at T=128).
     # (Its [Hg, W] block tiles the sublanes: Hg a multiple of 8.)
-    lse_heads = (
-        _DECODE_LSE_HEADS
-        and not lse_unit
-        and num_heads * block_q == _LANES
-        and num_heads % 8 == 0
-    )
+    lse_heads = not lse_unit and _lse_heads_fit(num_heads, block_q)
     # Its columns: past one 128-lane block, whole ones (a tile's store is one).
     lse_cols = (
         num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
@@ -4538,8 +4542,9 @@ _Q_IN_HBM_MIN_TOKENS = 128
 # `DECODE_TILES_PER_STEP`).
 _DECODE_TILES_PER_BODY = 8
 # Lean one-call decode calls run this many KV heads a grid step
-# (`_one_call_heads`, `_attention_call` `heads_per_step`). Heads of 4 tiles past whole sets of 8
-# (96, 160, 224, 288, 480 tokens) then fill whole sets: a closing half set
+# (`_one_call_heads`, `_attention_call` `heads_per_step`). Heads of 4 tiles
+# past whole sets of 8 (96, 160, 224, 288, 480 tokens) then fill whole sets:
+# a closing half set
 # has its own width bodies (+12k bundles, ~42k in all), which the 60-layer
 # decode program reloads on every call (twin: 9-13 us a call above the
 # 5-layer twin there, 6-8 us at the other buckets); and the call runs half
@@ -5057,9 +5062,7 @@ def _one_call_heads(
         and tiles_per_step == tiles
         and num_heads % _DECODE_HEADS_PER_STEP == 0
         # Each tile stores its lse head-major (`_attention_call` `lse_heads`).
-        and _DECODE_LSE_HEADS
-        and (q_per_head := q.shape[0] // num_heads) * block_q == _LANES
-        and q_per_head % 8 == 0
+        and _lse_heads_fit(q.shape[0] // num_heads, block_q)
     ):
         tiles_per_step = _DECODE_HEADS_PER_STEP * tiles
     if work_kernel:

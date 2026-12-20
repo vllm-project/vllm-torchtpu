@@ -518,12 +518,20 @@ def test_head_pairs_same_bits(served, reqs, starts_in_body):
         _same(ref, got)
 
 
-@pytest.mark.parametrize("reqs,starts_in_body", [(8, False), (12, True)])
-def test_wide_sets_one_at_a_time_same_bits(served, reqs, starts_in_body):
+@pytest.mark.parametrize(
+    "reqs,starts_in_body,live",
+    [
+        (8, False, 8),
+        (12, True, 12),
+        (8, False, 2),  # 6 requests with no page: a wide set of mostly empty tiles
+    ],
+)
+def test_wide_sets_one_at_a_time_same_bits(served, reqs, starts_in_body, live):
     """Lean paired sets whose largest tile holds more pages than the 12-page
     width run their tiles one at a time at the full width (`_pair_loop`
     `cap`), beside sets at the narrower widths: the bits of the unpaired call
-    (64 / 96 tokens; every other request's rows keep only 3 pages)."""
+    (64 / 96 tokens; every other request's rows keep only 3 pages; requests
+    with no page here write zeros and lse -inf, also inside a wide set)."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rows = 512
@@ -534,12 +542,14 @@ def test_wide_sets_one_at_a_time_same_bits(served, reqs, starts_in_body):
     for t in range(8, reqs * 8, 16):  # odd requests: every row the first's 3 pages
         sel[t : t + 8, :, :3] = sel[t, :, :3]
         sel[t : t + 8, :, 3:] = -1
+    sel[16:24] = -1  # a request with no page here
+    sel[live * 8 :] = -1
     unions = [
         len(set(sel[t : t + 8, h].ravel()) - {-1})
         for t in range(0, reqs * 8, 8)
         for h in range(4)
     ]
-    assert max(unions) > 12 and min(unions) <= 4, unions
+    assert max(unions) > 12 and min(unions) == 0, unions
     args = (q, kv, jnp.asarray(sel), local, limit, table)
     if starts_in_body:
         served.setattr(msa_attention_lse, "_DECODE_STARTS_IN_BODY_MIN_TOKENS", 64)
