@@ -126,7 +126,9 @@ def thresholds(bits: jax.Array, ids: jax.Array, nv: jax.Array, K: int, G: int,
     over = nv > K
     lo = jnp.zeros(nv.shape, I32)
     packed = bits.shape[1] % 16 == 0 and G <= 1 << 16
-    if early_exit:
+    if early_exit and packed:
+        lo = _value_passes16_early(bits, over, K, *early_exit)
+    elif early_exit:
         lo = _value_passes_early(bits, cnt, over, K, *early_exit)
     elif packed:
         lo = _value_passes16(bits, K)
@@ -195,6 +197,73 @@ def _value_passes16(bits: jax.Array, K: int) -> jax.Array:
         cand = lo | (1 << b)
         lo = jnp.where(_count16(low >= ((cand & 0xFFFF) - 32768).astype(I16)) >= k, cand, lo)
     return lo
+
+
+def _value_passes16_early(
+    bits: jax.Array, over: jax.Array, K: int, bit: int, every: int
+) -> jax.Array:
+    """Packed INT16 value bisection (`_value_passes16`) with `while_loop` early exit:
+    static passes above `max(bit, 16)` on `hi`, a `while_loop` down to bit 16 on `hi`,
+    then (only if some row over `K` has not yet settled `n_ge == K`) a `while_loop` on
+    `low` down to bit 0. Shrinks static unrolled code while running 2 groups/lane."""
+    assert 0 <= bit <= 30 and every in (1, 2), (bit, every)
+    hi = (bits >> 16).astype(I16)
+    shape = (bits.shape[0], 1, 1)
+    lo = jnp.zeros(shape, I32)
+    n_ge = jnp.full(shape, -1, I32)
+    hi_top = max(bit, 15)
+    if (hi_top - 15) % every != 0:
+        hi_top += 1
+    for b in range(30, hi_top, -1):
+        cand = lo | (1 << b)
+        n = _count16(hi >= (cand >> 16).astype(I16))
+        lo, n_ge = jnp.where(n >= K, cand, lo), jnp.where(n >= K, n, n_ge)
+
+    if hi_top > 15:
+
+        def cond_hi(c: Any) -> Any:
+            b, _, ng = c
+            pending = over & jnp.logical_not(_exact_top(ng, K))
+            return (b >= 16) & (jnp.max(pending.astype(I32)) > 0)
+
+        def body_hi(c: Any) -> Any:
+            b, l_cur, ng = c
+            for i in range(every):
+                cand = l_cur | jnp.left_shift(jnp.int32(1), b - i)
+                n = _count16(hi >= (cand >> 16).astype(I16))
+                l_cur = jnp.where(n >= K, cand, l_cur)
+                ng = jnp.where(n >= K, n, ng)
+            return b - every, l_cur, ng
+
+        _, lo, n_ge = jax.lax.while_loop(
+            cond_hi, body_hi, (jnp.int32(hi_top), lo, n_ge)
+        )
+
+    def run_low() -> jax.Array:
+        p = (lo >> 16).astype(I16)
+        low = jnp.where(hi == p, ((bits & 0xFFFF) - 32768).astype(I16), I16(-32768))
+        n_gt_p = _count16(hi > p)
+        k_rem = K - n_gt_p
+
+        def cond_lo(c: Any) -> Any:
+            b, _, ng = c
+            pending = over & jnp.logical_not(_exact_top(ng, K))
+            return (b >= 0) & (jnp.max(pending.astype(I32)) > 0)
+
+        def body_lo(c: Any) -> Any:
+            b, l_cur, ng = c
+            for i in range(every):
+                cand = l_cur | jnp.left_shift(jnp.int32(1), b - i)
+                thr16 = ((cand & 0xFFFF) - 32768).astype(I16)
+                nl = _count16(low >= thr16)
+                l_cur = jnp.where(nl >= k_rem, cand, l_cur)
+                ng = jnp.where(nl >= k_rem, n_gt_p + nl, ng)
+            return b - every, l_cur, ng
+
+        return jax.lax.while_loop(cond_lo, body_lo, (jnp.int32(15), lo, n_ge))[1]
+
+    need_lo = jnp.max((over & jnp.logical_not(_exact_top(n_ge, K))).astype(I32)) > 0
+    return jax.lax.cond(need_lo, run_low, lambda: lo)
 
 
 def _exact_top(n_ge: jax.Array, K: int) -> jax.Array:

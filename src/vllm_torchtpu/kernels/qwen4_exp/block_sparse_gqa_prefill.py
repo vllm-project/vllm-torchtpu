@@ -3,17 +3,15 @@
 
 import functools
 import math
-import os
 
 import jax
 import jax.numpy as jnp
-
-from vllm_torchtpu.kernels import sorted_search
 from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.kernels import sorted_search
 from vllm_torchtpu.kernels.experimental.batched_rpa import utils
 from vllm_torchtpu.kernels.qwen4_exp.prefill_tiles import PAIRED_PAGE_VMEM_MIB
 from vllm_torchtpu.kernels.qwen4_exp.rounding import bf16
@@ -51,8 +49,10 @@ VPU_ROW_GROUP = 16
 def vpu_features():
     """Features of the reduced-VPU inner loop requested by the environment."""
     raw = envs.VLLM_TPU_QSA_PREFILL_VPU
-    if raw in ("", "0"):
+    if raw == "0":
         return ()
+    if raw == "":
+        raw = "2"
     if raw in VPU_PRESETS:
         names = VPU_PRESETS[raw]
     else:
@@ -262,6 +262,18 @@ def _compact_active(active):
     return compact[..., :size]
 
 
+def _selection_words_split(blocks, lengths, *, ratio, groups):
+    """Return (word, bit_idx) for ``blocks`` and (tail_word, tail_bit_idx) for ``lengths``."""
+    valid_blk = (blocks >= 0) & (blocks < groups)
+    word = jnp.where(valid_blk, blocks >> 5, -1)
+    bit_idx = jnp.where(valid_blk, blocks & 31, 0)
+    tail = lengths // ratio
+    valid_tail = (lengths > 0) & (lengths % ratio != 0) & (tail < groups)
+    tail_word = jnp.where(valid_tail, tail >> 5, -1)
+    tail_bit_idx = jnp.where(valid_tail, tail & 31, 0)
+    return word, bit_idx, tail_word, tail_bit_idx
+
+
 def _selection_words(blocks, lengths, *, ratio, groups):
     """Per-selection mask word index and bit; invalid entries get -1 and 0.
 
@@ -341,7 +353,15 @@ def _bitset_kernel(first_ref, end_ref, word_ref, bit_ref, out_ref):
 
 
 def _ranged_bitset_kernel(
-    first_ref, end_ref, lo_ref, hi_ref, word_ref, bit_ref, out_ref, *, groups
+    first_ref,
+    end_ref,
+    lo_ref,
+    hi_ref,
+    packed_ref,
+    tail_packed_ref,
+    out_ref,
+    *,
+    groups,
 ):
     """``_bitset_kernel`` visiting, per eight-word group, only the selection
     chunks ``[lo, hi)`` that can hold one of its words (``_chunk_ranges``).
@@ -351,9 +371,12 @@ def _ranged_bitset_kernel(
     are the same integers, added in the same per-chunk order.
     """
     block = pl.program_id(0)
-    width = word_ref.shape[2]
+    width = packed_ref.shape[2]
     out_ref[...] = jnp.zeros(out_ref.shape, jnp.int32)
     sublane = lax.broadcasted_iota(jnp.int32, (8, width), 0)
+    t_p = tail_packed_ref[0, :, :]
+    t_word = t_p >> 5
+    t_bit = jnp.int32(1) << (t_p & 31)
 
     def group(index, _):
         base = index * 8
@@ -361,8 +384,9 @@ def _ranged_bitset_kernel(
 
         def accumulate(chunk, accs):
             start = pl.multiple_of(chunk * 8, 8)
-            word = word_ref[0, pl.ds(start, 8), :]
-            bit = bit_ref[0, pl.ds(start, 8), :]
+            p = packed_ref[0, pl.ds(start, 8), :]
+            word = p >> 5
+            bit = jnp.int32(1) << (p & 31)
             return tuple(
                 acc + jnp.where(word == base + k, bit, 0) for k, acc in enumerate(accs)
             )
@@ -371,7 +395,7 @@ def _ranged_bitset_kernel(
             lo_ref[entry],
             hi_ref[entry],
             accumulate,
-            tuple(jnp.zeros((8, width), jnp.int32) for _ in range(8)),
+            tuple(jnp.where(t_word == base + k, t_bit, 0) for k in range(8)),
         )
         slab = jnp.zeros((8, width), jnp.int32)
         for k, acc in enumerate(accs):
@@ -403,9 +427,7 @@ def _chunk_ranges(word, groups):
     nblocks, rows, width = word.shape
     chunks = word.reshape(nblocks, rows // 8, 8 * width)
     largest = jnp.max(chunks, axis=2)
-    smallest = jnp.min(
-        jnp.where(chunks >= 0, chunks, jnp.iinfo(jnp.int32).max), axis=2
-    )
+    smallest = jnp.min(jnp.where(chunks >= 0, chunks, jnp.iinfo(jnp.int32).max), axis=2)
     running_max = lax.cummax(largest, axis=1)
     running_min = lax.cummin(smallest, axis=1, reverse=True)
     starts = (jnp.arange(groups, dtype=jnp.int32) * 8)[None, :, None]
@@ -457,12 +479,24 @@ def _selection_bitset(
     """
     tokens = blocks.shape[0]
     nblocks = tokens // query_block
-    word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
+    if ranged is None:
+        ranged = envs.VLLM_TPU_QSA_PREFILL_BITSET_RANGED
+    groups_per_block = words // 8
+    use_ranged = (
+        ranged
+        and words % 8 == 0
+        and (2 * nblocks * groups_per_block * 4 <= RANGED_BITSET_SMEM_BYTES)
+    )
+    if use_ranged:
+        word, bit, tail_w, tail_b = _selection_words_split(
+            blocks, lengths, ratio=ratio, groups=groups
+        )
+    else:
+        word, bit = _selection_words(blocks, lengths, ratio=ratio, groups=groups)
+        tail_w = tail_b = None
     if owned is not None:
         rank, world, per_tile, live_words = owned
         if shift_owned and _power_of_two(per_tile) and _power_of_two(world):
-            # Valid words are >= 0, where // and % by powers of two are shifts
-            # and masks; invalid words (-1) are dropped by ``word >= 0``.
             tile_bits = per_tile.bit_length() - 1
             pair_bits = (per_tile * world).bit_length() - 1
             local = ((word >> pair_bits) << tile_bits) | (word & (per_tile - 1))
@@ -473,10 +507,24 @@ def _selection_bitset(
         keep = (word >= 0) & (owner == rank) & (local < live_words)
         word = jnp.where(keep, local, -1)
         bit = jnp.where(keep, bit, 0)
+        if tail_w is not None:
+            if shift_owned and _power_of_two(per_tile) and _power_of_two(world):
+                t_local = ((tail_w >> pair_bits) << tile_bits) | (
+                    tail_w & (per_tile - 1)
+                )
+                t_owner = (tail_w >> tile_bits) & (world - 1)
+            else:
+                t_local = (tail_w // (per_tile * world)) * per_tile + tail_w % per_tile
+                t_owner = (tail_w // per_tile) % world
+            t_keep = (tail_w >= 0) & (t_owner == rank) & (t_local < live_words)
+            tail_w = jnp.where(t_keep, t_local, -1)
+            tail_b = jnp.where(t_keep, tail_b, 0)
     rows = (word.shape[1] + 7) // 8 * 8
 
     def layout(array, fill):
         array = array.reshape(nblocks, query_block, -1).transpose(0, 2, 1)
+        if rows == array.shape[1] and width == query_block:
+            return array
         return jnp.pad(
             array,
             ((0, 0), (0, rows - array.shape[1]), (0, width - query_block)),
@@ -486,22 +534,30 @@ def _selection_bitset(
     per_block = word.reshape(nblocks, -1)
     lowest = jnp.min(jnp.where(per_block >= 0, per_block, words), axis=1)
     highest = jnp.max(per_block, axis=1)
+    if tail_w is not None:
+        t_block = tail_w.reshape(nblocks, query_block)
+        lowest = jnp.minimum(
+            lowest, jnp.min(jnp.where(t_block >= 0, t_block, words), axis=1)
+        )
+        highest = jnp.maximum(highest, jnp.max(t_block, axis=1))
     first = lowest // 8
     end = jnp.where(highest >= 0, highest // 8 + 1, 0)
-    if ranged is None:
-        ranged = envs.VLLM_TPU_QSA_PREFILL_BITSET_RANGED
-    groups_per_block = words // 8
-    if ranged and words % 8 == 0 and (
-        2 * nblocks * groups_per_block * 4 <= RANGED_BITSET_SMEM_BYTES
-    ):
+    if use_ranged:
         logger.info_once(
             "QSA prefill selection bitset: ranged kernel on "
             "(VLLM_TPU_QSA_PREFILL_BITSET_RANGED, %d words, %d selection rows)",
             words,
             rows,
         )
-        word_layout, bit_layout = layout(word, -1), layout(bit, 0)
-        lo, hi = _chunk_ranges(word_layout, groups_per_block)
+        packed = jnp.where(word >= 0, (word << 5) | bit, -1)
+        t_packed = jnp.where(tail_w >= 0, (tail_w << 5) | tail_b, -1)
+        packed_layout = layout(packed, -1)
+        t_p_layout = jnp.pad(
+            t_packed.reshape(nblocks, 1, query_block),
+            ((0, 0), (0, 7), (0, width - query_block)),
+            constant_values=-1,
+        )
+        lo, hi = _chunk_ranges(packed_layout >> 5, groups_per_block)
         return pl.pallas_call(
             functools.partial(_ranged_bitset_kernel, groups=groups_per_block),
             grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -509,7 +565,7 @@ def _selection_bitset(
                 grid=(nblocks,),
                 in_specs=[
                     pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
-                    pl.BlockSpec((1, rows, width), lambda b, *_: (b, 0, 0)),
+                    pl.BlockSpec((1, 8, width), lambda b, *_: (b, 0, 0)),
                 ],
                 out_specs=pl.BlockSpec((1, words, width), lambda b, *_: (b, 0, 0)),
             ),
@@ -517,7 +573,7 @@ def _selection_bitset(
             out_shape=jax.ShapeDtypeStruct((nblocks, words, width), jnp.int32),
             interpret=interpret,
             name="qsa_prefill_selection_bitset_ranged",
-        )(first, end, lo, hi, word_layout, bit_layout)
+        )(first, end, lo, hi, packed_layout, t_p_layout)
     return pl.pallas_call(
         _bitset_kernel,
         grid_spec=pltpu.PrefetchScalarGridSpec(
@@ -622,16 +678,21 @@ def _kernel(
     # scale keeps them exact after folding, otherwise the scores are scaled.
     scale_folded = math.frexp(score_scale)[0] == 0.5
     q16_vpu = (
-        query_ref[...]
-        .astype(jnp.float32)
-        .reshape(query_block, kv_heads, q_heads_per_kv, head_dim)
-        .transpose(1, 2, 0, 3)
-        * (score_scale if scale_folded else 1.0)
-    ).astype(jnp.bfloat16) if "qk16" in vpu else None
+        (
+            query_ref[...]
+            .astype(jnp.float32)
+            .reshape(query_block, kv_heads, q_heads_per_kv, head_dim)
+            .transpose(1, 2, 0, 3)
+            * (score_scale if scale_folded else 1.0)
+        ).astype(jnp.bfloat16)
+        if "qk16" in vpu
+        else None
+    )
     if not bf16_mxu:
         q = q * score_scale
     positions = lengths_ref[:, 0] - 1
     row = jnp.arange(kv_tile, dtype=jnp.int32)
+    vpu_bitset_shift = 31 - lax.broadcasted_iota(jnp.int32, (1, ratio * 32), 1) // ratio
     count = active_counts_ref[block]
 
     def active_tile(slot):
@@ -657,7 +718,9 @@ def _kernel(
             address = block * pages_per_query + jnp.minimum(page, pages_per_query - 1)
             physical = table_ref[address]
             destination = (
-                kv_ref if copy_rows == kv_tile else kv_ref.at[pl.ds(offset, copy_rows)]
+                kv_ref
+                if (copy_rows == kv_tile and kv_ref.shape[0] == kv_tile)
+                else kv_ref.at[pl.ds(offset, copy_rows)]
             )
             copies.append(
                 pltpu.make_async_copy(
@@ -679,7 +742,10 @@ def _kernel(
             copy.wait()
 
     def split_kv(kv_ref):
-        cache_words = kv_ref.bitcast(jnp.uint32).reshape(-1, head_dim)
+        kv_slice = (
+            kv_ref if kv_ref.shape[0] == kv_tile else kv_ref.at[pl.ds(0, kv_tile)]
+        )
+        cache_words = kv_slice.bitcast(jnp.uint32).reshape(-1, head_dim)
         pairs = []
         head_axes = kv_ref.shape[1]
         for head_axis in range(head_axes):
@@ -813,9 +879,7 @@ def _kernel(
                 partial_ref[query_tile_index, head] = (
                     partial_ref[query_tile_index, head] * alpha
                 )
-                stab_ref[query_tile_index, head] = jnp.broadcast_to(
-                    tile_max, (1, 128)
-                )
+                stab_ref[query_tile_index, head] = jnp.broadcast_to(tile_max, (1, 128))
 
             new = stab_ref[query_tile_index, head][:, :1]
         finite = jnp.where(jnp.isneginf(new), 0.0, new)
@@ -1072,9 +1136,7 @@ def _kernel(
         )
         max_ref[query_tile_index, head, :] = next_m
         mass_ref[query_tile_index, head, :] = mass * alpha + prob_sum
-        accumulator_ref[query_tile_index, head, :, :] = (
-            acc * alpha[:, None] + weighted
-        )
+        accumulator_ref[query_tile_index, head, :, :] = acc * alpha[:, None] + weighted
 
     def compute_tile_vpu(tile, kv_ref, boundary, parity, unshifted):
         """compute_tile with less vector work per score (VLLM_TPU_QSA_PREFILL_VPU).
@@ -1092,7 +1154,7 @@ def _kernel(
         live = query_block // parts
         tile_words = kv_tile // (ratio * 32)
         # Move bit (lane // ratio) of the segment's word to the sign bit.
-        shift = 31 - lax.broadcasted_iota(jnp.int32, (1, ratio * 32), 1) // ratio
+        shift = vpu_bitset_shift
         part_bits = []
         for part in range(parts):
             segments = [
@@ -1117,8 +1179,10 @@ def _kernel(
                 if not lean:
                     guard = jnp.isfinite(key)
                     key = jnp.where(guard & written if boundary else guard, key, 0)
-                guard = jnp.isfinite(value)
-                value = jnp.where(guard & written if boundary else guard, value, 0)
+                    guard = jnp.isfinite(value)
+                    value = jnp.where(guard & written if boundary else guard, value, 0)
+                elif boundary:
+                    value = jnp.where(written, value, 0)
             elif boundary:
                 key = jnp.where(written, key, 0)
                 value = jnp.where(written, value, 0)
@@ -1288,9 +1352,7 @@ def _kernel(
                     )
                 )
             output_tiles.append(jnp.concatenate(heads, axis=1))
-        output_ref[...] = jnp.concatenate(output_tiles, axis=0).astype(
-            output_ref.dtype
-        )
+        output_ref[...] = jnp.concatenate(output_tiles, axis=0).astype(output_ref.dtype)
         if return_lse:
             # Natural-log sum of the scaled scores; -inf for a row with no key.
             lse_tiles = []
@@ -1366,9 +1428,7 @@ def _kernel(
                 for q_head in range(q_heads_per_kv):
                     largest = jnp.max(lanes[q_head], axis=1, keepdims=True)
                     low = has_key & (largest < LAZY_SOFTMAX_UNDERFLOW)
-                    fallback = jnp.maximum(
-                        fallback, jnp.max(low.astype(jnp.int32))
-                    )
+                    fallback = jnp.maximum(fallback, jnp.max(low.astype(jnp.int32)))
 
     @pl.when(fallback == 0)
     def lazy_epilogue():
@@ -1570,7 +1630,9 @@ def block_sparse_gqa_prefill(
             **({"block_bits": block_bits} if block_bits is not None else {}),
             **({"ascending": True} if ascending else {}),
             **({"bound_stab": True} if bound_stab else {}),
-            **({"key_norm_bound": key_norm_bound} if key_norm_bound is not None else {}),
+            **(
+                {"key_norm_bound": key_norm_bound} if key_norm_bound is not None else {}
+            ),
         )
 
     # A precomputed bitset (the union walk's shared fallback) is laid out over
@@ -1694,9 +1756,7 @@ def _block_sparse_gqa_prefill(
         (((groups * ratio + kv_tile - 1) // kv_tile) * words_per_tile + 127) // 128
     ) * 128
     num_kv_tiles = (
-        page_table.shape[1]
-        if dcp
-        else (groups * ratio + kv_tile - 1) // kv_tile
+        page_table.shape[1] if dcp else (groups * ratio + kv_tile - 1) // kv_tile
     )
     words = ((num_kv_tiles * words_per_tile + 127) // 128) * 128
     nblocks = tokens // query_block
@@ -1758,7 +1818,14 @@ def _block_sparse_gqa_prefill(
             query_block=query_block // parts,
             width=part_width,
             **(
-                {"owned": (rank, dcp_world, words_per_tile, num_kv_tiles * words_per_tile)}
+                {
+                    "owned": (
+                        rank,
+                        dcp_world,
+                        words_per_tile,
+                        num_kv_tiles * words_per_tile,
+                    )
+                }
                 if owned_kernel
                 else {}
             ),
@@ -1806,7 +1873,10 @@ def _block_sparse_gqa_prefill(
         )
     else:
         bitset = _scatter_bitset(
-            blocks, lengths, ratio=ratio, groups=groups,
+            blocks,
+            lengths,
+            ratio=ratio,
+            groups=groups,
             words=global_words if dcp else words,
         )
         if dcp:
@@ -2002,14 +2072,36 @@ def _block_sparse_gqa_prefill(
                 pl.BlockSpec((query_block, 1), lambda b, *_: (b, 0)),
                 pl.BlockSpec(memory_space=pltpu.HBM),
             ],
-            out_specs=(
-                [out_spec, lse_spec]
-                if return_lse
-                else out_spec
-            ),
+            out_specs=([out_spec, lse_spec] if return_lse else out_spec),
             scratch_shapes=[
-                pltpu.VMEM((kv_tile, head_axis, packing, head_dim), cache.dtype),
-                pltpu.VMEM((kv_tile, head_axis, packing, head_dim), cache.dtype),
+                pltpu.VMEM(
+                    (
+                        kv_tile
+                        + (
+                            18
+                            if paired_pages and cache.dtype == jnp.float8_e4m3fn
+                            else 0
+                        ),
+                        head_axis,
+                        packing,
+                        head_dim,
+                    ),
+                    cache.dtype,
+                ),
+                pltpu.VMEM(
+                    (
+                        kv_tile
+                        + (
+                            18
+                            if paired_pages and cache.dtype == jnp.float8_e4m3fn
+                            else 0
+                        ),
+                        head_axis,
+                        packing,
+                        head_dim,
+                    ),
+                    cache.dtype,
+                ),
                 pltpu.SemaphoreType.DMA,
                 pltpu.SemaphoreType.DMA,
                 pltpu.VMEM(state_shape, jnp.float32),
@@ -2025,11 +2117,7 @@ def _block_sparse_gqa_prefill(
                 if lazy
                 else []
             )
-            + (
-                [pltpu.VMEM((*state_shape, 128), jnp.float32)]
-                if lane_sum
-                else []
-            )
+            + ([pltpu.VMEM((*state_shape, 128), jnp.float32)] if lane_sum else [])
             + (
                 [
                     pltpu.VMEM((2, state_shape[2], kv_tile), jnp.float32),
@@ -2052,7 +2140,12 @@ def _block_sparse_gqa_prefill(
         # Paired pages need 61.13 MiB at Q256 on v7; the tuned allowance
         # remains below its 64 MiB per core. Preserve the KV128 budgets.
         compiler_params=pltpu.CompilerParams(
-            dimension_semantics=("arbitrary",),
+            dimension_semantics=(
+                ("parallel",)
+                if query_heads <= 8
+                and (parts * words * part_width * 4) <= 12 * 1024 * 1024
+                else ("arbitrary",)
+            ),
             vmem_limit_bytes=(
                 PAIRED_PAGE_VMEM_MIB.get(
                     query_block, max(PAIRED_PAGE_VMEM_MIB.values())
@@ -2069,7 +2162,9 @@ def _block_sparse_gqa_prefill(
         ),
         out_shape=(
             [
-                jax.ShapeDtypeStruct(query.shape, jnp.float32),
+                jax.ShapeDtypeStruct(
+                    query.shape, jnp.bfloat16 if bf16_io else jnp.float32
+                ),
                 jax.ShapeDtypeStruct(lse_shape, jnp.float32),
             ]
             if return_lse
@@ -2255,7 +2350,9 @@ def block_sparse_gqa_attention(
     )
 
     def run_with_padding(max_tokens, extra):
-        req = sorted_search.searchsorted(starts[1:], jnp.arange(len(query)), side="right")
+        req = sorted_search.searchsorted(
+            starts[1:], jnp.arange(len(query)), side="right"
+        )
         req = jnp.minimum(req, len(real) - 1)
         positions = jnp.arange(len(query)) - starts[req]
         valid = jnp.arange(len(query)) < starts[-1]
@@ -2360,7 +2457,9 @@ def block_sparse_gqa_attention(
             branches.insert(0, functools.partial(run_aligned, extra=extra))
             route = jnp.where(jnp.all(real % query_block == 0), 0, route + 1)
         return (
-            branches[0](None) if len(branches) == 1 else lax.switch(route, branches, None)
+            branches[0](None)
+            if len(branches) == 1
+            else lax.switch(route, branches, None)
         )
 
     if _KEY_NORM_BOUND is not None and bound_kernel_eligible(
@@ -2385,14 +2484,19 @@ def block_sparse_gqa_attention(
         )
         stab = bound_stabilizer(query, k_scale=k_scale, bound=bound)
         live_rows = (lengths > 0)[:, None]
-        if dcp is not None:
-            group = jnp.where(blocks >= 0, blocks, 0)
-            visible = (blocks >= 0) & (
-                (group * ratio // cache.shape[1]) % dcp[1] == dcp[0][0]
-            )
-        else:
-            visible = blocks >= 0
-        has_key = live_rows & jnp.any(visible, axis=1)[:, None]
+
+        def _compute_lost():
+            if dcp is not None:
+                group = jnp.where(blocks >= 0, blocks, 0)
+                visible = (blocks >= 0) & (
+                    (group * ratio // cache.shape[1]) % dcp[1] == dcp[0][0]
+                )
+            else:
+                visible = blocks >= 0
+            has_key = live_rows & jnp.any(visible, axis=1)[:, None]
+            return jnp.any(has_key & jnp.isneginf(lse))
+
+        has_neginf_lse = jnp.any(live_rows & jnp.isneginf(lse))
         # A row runs with stabilizer stab or 0 (BOUND_STAB_ZERO_LIMIT): the
         # low guard takes the larger.
         low = (
@@ -2400,14 +2504,14 @@ def block_sparse_gqa_attention(
             & jnp.isfinite(lse)
             & (lse - jnp.maximum(stab, 0) < BOUND_STAB_GUARD)
         )
-        lost = has_key & jnp.isneginf(lse)
+        lost_any = lax.cond(has_neginf_lse, _compute_lost, lambda: jnp.bool_(False))
         # A layer whose keys exceed the bound (not one that noted it) can only
         # push probabilities up: e^65 x 448 x 37888 < FP32 max, so rows under
         # the high guard cannot have overflowed; rows above it re-run.
         high = live_rows & (
             jnp.isnan(lse) | jnp.isposinf(lse) | (lse - stab > BOUND_STAB_GUARD_HIGH)
         )
-        rerun = jnp.any(low | lost | high)
+        rerun = jnp.any(low | high) | lost_any
         # Without return_lse out_b is already bf16(out) (guarded_output), the
         # values the kernel writes without lse.
         output = (out_b, lse) if return_lse else out_b
