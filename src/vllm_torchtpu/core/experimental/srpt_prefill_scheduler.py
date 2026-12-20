@@ -34,9 +34,10 @@ head of WAITING, which no hold admits ahead of a shorter running chunk, blocks
 every short request behind it until the running chunks finish. Each request's
 uncached count is looked up when it is first seen waiting, and again each step
 while none of its prompt was cached (a sibling may be caching its prefix).
-A request that has waited that many steps goes ahead of the order, so a long
-request cannot be passed over indefinitely. Preempted and blocked requests stay
-at the front, as upstream FCFS keeps them.
+A request that has waited that many steps goes ahead of the order and is held
+for even when it is longer than the running chunks, so a long request cannot be
+passed over indefinitely and does not block the shorter ones behind it.
+Preempted and blocked requests stay at the front, as upstream FCFS keeps them.
 
 Held chunks keep their KV blocks; ``max_num_running_reqs`` and
 ``max_num_active_reqs`` are lowered by the number held during the step so
@@ -180,19 +181,25 @@ class SrptPrefillScheduler(AsyncScheduler):
                 )
         if len(self.waiting) < 2:
             return
-        oldest = step - self.waiting_max_age_steps
 
         def key(r: Request) -> tuple:
-            seen_step, uncached = order[r.request_id]
             if r.status != RequestStatus.WAITING:
                 return (0,)
-            if seen_step <= oldest:
+            if self._is_aged(r):
                 return (1, r.arrival_time)
-            return (2, uncached, r.arrival_time)
+            return (2, order[r.request_id][1], r.arrival_time)
 
         ordered = sorted(self.waiting, key=key)
         self.waiting.clear()
         self.waiting.extend(ordered)
+
+    def _is_aged(self, request: Request) -> bool:
+        seen = self._waiting_order.get(request.request_id)
+        return (
+            self.waiting_max_age_steps > 0
+            and seen is not None
+            and self.current_step - seen[0] >= self.waiting_max_age_steps
+        )
 
     def _prune_hold_state(self) -> None:
         prefilling = {r.request_id for r in self.running if r.is_prefill_chunk}
@@ -323,6 +330,9 @@ class SrptPrefillScheduler(AsyncScheduler):
 
         hit_blocks, hit_tokens = self._prefix_hit(target)
         target_remaining = max(target.num_tokens - hit_tokens, 1)
+        # An aged target is held for even when it is the longest request, so
+        # it is admitted instead of blocking the shorter requests behind it.
+        aged = self._is_aged(target)
         _, num_waiting = self.get_request_counts()
         kept = list(self.running)
         held: list[Request] = []
@@ -340,7 +350,7 @@ class SrptPrefillScheduler(AsyncScheduler):
                     for r in reversed(kept)
                     if r.request_id in alloc
                     and r.is_prefill_chunk
-                    and self._remaining(r) > target_remaining
+                    and (aged or self._remaining(r) > target_remaining)
                     and not self._is_stalled(r)
                 ),
                 None,
