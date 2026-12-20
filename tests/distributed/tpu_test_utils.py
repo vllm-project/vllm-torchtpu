@@ -212,6 +212,38 @@ def launch_torchrun_workers(
     return subprocess.CompletedProcess(process.args, process.returncode, output, "")
 
 
+def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> str:
+    """Stops the session `process` leads, waits until no process holds a TPU
+    chip and returns the workers' log. Raises if the chips stay held."""
+    import contextlib
+    import os
+    import signal
+    import subprocess
+    from pathlib import Path
+
+    from tests.tpu_release import wait_for_tpu_release
+
+    # torchrun starts each worker in its own session, so only torchrun can stop
+    # them: SIGTERM its group, wait for the chips, then SIGKILL what is left.
+    with contextlib.suppress(ProcessLookupError, PermissionError):
+        os.killpg(process.pid, signal.SIGTERM)
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        process.wait(timeout=grace)
+    log_text = Path(log_path).read_text(errors="replace")
+    try:
+        wait_for_tpu_release()
+    except RuntimeError as exc:
+        raise RuntimeError(
+            f"{exc}; workers exit code {process.poll()}, log tail:\n"
+            f"{log_text[-4000:]}"
+        ) from exc
+    finally:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+    return log_text
+
+
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
     """Every rank's result; fails the test if a rank reported an error."""
     import json

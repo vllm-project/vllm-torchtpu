@@ -19,11 +19,9 @@ Workers borrow TP groups without creating an EP group or loading the full model.
 """
 
 import argparse
-import contextlib
 import datetime
 import json
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -63,20 +61,11 @@ def test_compiled_ple_transport_preserves_raw_bits(tp, tmp_path):
             except subprocess.TimeoutExpired:
                 code = 124
             finally:
-                # The workers run in their own session; reap the whole group.
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                # SIGKILL returns before the workers let go of the chips, and
-                # torchrun workers can sit outside this group. Without this
-                # wait, the next test that builds an engine on this host hits
-                # "Internal error when accessing libtpu multi-process lockfile".
-                # Imported here: this file also runs as the worker script,
-                # where tests/ is not on sys.path.
-                from tpu_release import wait_for_tpu_release
+                # Imported here: this file also runs as the worker script.
+                from tests.distributed.tpu_test_utils import reap_worker_session
 
-                wait_for_tpu_release()
-        return code, log_path.read_text(errors="replace"), attempt_dir
+                log_text = reap_worker_session(child, log_path)
+        return code, log_text, attempt_dir
 
     code, log_text, attempt_dir = _run_attempt(0)
     assert code == 0, log_text[-12000:]

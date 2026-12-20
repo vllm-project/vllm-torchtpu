@@ -19,11 +19,9 @@ which CPU group mocks cannot exercise. No model checkpoint is required.
 """
 
 import argparse
-import contextlib
 import datetime
 import json
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -61,17 +59,11 @@ def test_host_ple_compiled_transport_preserves_checkpoint_bits(tp, tmp_path):
             except subprocess.TimeoutExpired:
                 code = 124
             finally:
-                # The workers run in their own session; reap the whole group.
-                with contextlib.suppress(ProcessLookupError, PermissionError):
-                    os.killpg(child.pid, signal.SIGKILL)
-                child.wait()
-                # Same release wait as test_ple_multichip.py: SIGKILL returns
-                # before the workers let go of the chips. Imported here because
-                # this file also runs as the worker script.
-                from tpu_release import wait_for_tpu_release
+                # Imported here: this file also runs as the worker script.
+                from tests.distributed.tpu_test_utils import reap_worker_session
 
-                wait_for_tpu_release()
-        return code, log_path.read_text(errors="replace"), attempt_dir
+                log_text = reap_worker_session(child, log_path)
+        return code, log_text, attempt_dir
 
     code, log_text, attempt_dir = _run_attempt(0)
     assert code == 0, log_text[-12000:]
