@@ -1003,7 +1003,14 @@ def _csa2_kernel(
 
 @functools.partial(
     jax.jit,
-    static_argnames=("scale", "compress_ratio", "bq", "query_offset", "new_owners"),
+    static_argnames=(
+        "scale",
+        "compress_ratio",
+        "bq",
+        "query_offset",
+        "new_owners",
+        "stream_metadata",
+    ),
 )
 def csa2(
     q: jax.Array,
@@ -1025,6 +1032,7 @@ def csa2(
     out: jax.Array | None = None,
     kv_out: jax.Array | None = None,
     new_owners: bool = False,
+    stream_metadata: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
     """Ragged CSA2 attention with FP32 scales and independent SWA visibility.
 
@@ -1048,6 +1056,11 @@ def csa2(
     ``main_kv=None`` (with ``main_kv_scale=None``) is SWA-only attention, the
     layers whose compress ratio is 0: the window is the whole key set and the
     kernel moves and computes no main KV.
+
+    ``stream_metadata`` copies the main scales and RoPE rows per tile beside
+    the tile's KV instead of staging them whole in VMEM before the call: for
+    scales a SparseCore gather has just written, XLA can only start that
+    staging copy once the gather is done, so it is exposed.
     """
     has_main = main_kv is not None
     if has_main != (main_kv_scale is not None):
@@ -1160,9 +1173,13 @@ def csa2(
         bounds.reshape(-1),
     )
     # Reserve three quarters of VMEM for four Q/KV buffers, decoded KV,
-    # probabilities and compiler temporaries. Large batches stream metadata.
+    # probabilities and compiler temporaries. Large batches stream metadata,
+    # and so do callers that ask for it (`stream_metadata`).
     metadata_bytes = rope_cache.nbytes + (main_kv_scale.nbytes if has_main else 0)
-    resident_metadata = metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    resident_metadata = (
+        not stream_metadata
+        and metadata_bytes <= pltpu.get_tpu_info().vmem_capacity_bytes // 4
+    )
     page_size = min(cache_page_size, 64)
     num_pages = 256 // page_size
 
