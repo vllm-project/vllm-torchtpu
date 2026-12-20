@@ -535,6 +535,12 @@ class Inkling2Attention(nn.Module):
         self.wv_dv = _kv_head_linear(
             hidden, num_kv_heads, self.head_dim, quant_config, f"{prefix}.wv_dv"
         )
+        # A local layer's k|v call (static taps) on a piece step can make its
+        # x from the projections' inputs and (unquantized) weights.
+        self.projects_kv_in_conv = self.is_local and all(
+            isinstance(p.quant_method, UnquantizedLinearMethod)
+            for p in (self.wk_dv, self.wv_dv)
+        )
         # The ranks' outputs are summed in forward, inside the output conv's
         # all-reduce on a ``PieceStep``.
         self.wo_ud = RowParallelLinear(
@@ -713,27 +719,66 @@ class Inkling2Attention(nn.Module):
         taps, _ = proj(x)
         return taps.float().view(x.shape[0], self.num_kv_heads, self.kernel_size)
 
+    def _kv_projection(
+        self,
+        xk: torch.Tensor,
+        xv: torch.Tensor,
+        caches: Inkling2VisitCaches,
+        pieces: PieceStep | None,
+    ) -> tuple[tuple[torch.Tensor, torch.Tensor], ...]:
+        """The k and v projections' inputs and ``[in, out]`` weights, from
+        which a piece step's k|v call makes its x
+        (``Inkling2ConvState.projects_kv``), or none. The
+        decode buckets' executables are handed to the trace that serves the
+        larger ones (compilation/shape_variants.py), which calls them with its
+        own inputs: that trace reads the weights, then the taps, then the pool
+        (its projections, the taps' concatenation, the pool's sync), and the
+        projecting call takes them in that order."""
+        if pieces is None or not self.projects_kv_in_conv:
+            return ()
+        weights = (self.wk_dv.weight, self.wv_dv.weight)
+        flipped = all(
+            getattr(p, WEIGHT_FLIPPED_ATTR, False) for p in (self.wk_dv, self.wv_dv)
+        )
+        if not (
+            flipped
+            and all(t.dtype == torch.bfloat16 for t in (xk, xv, *weights))
+            and caches.conv_state.projects_kv(xk.shape[1])
+        ):
+            return ()
+        return (xk, weights[0]), (xv, weights[1])
+
     def _conv_kv(
         self,
-        k: torch.Tensor,
-        v: torch.Tensor,
+        k: torch.Tensor | None,
+        v: torch.Tensor | None,
         dyn_taps: torch.Tensor | None,
         caches: Inkling2VisitCaches,
         chained: bool = False,
         pieces: PieceStep | None = None,
         sync: torch.Tensor | None = None,
+        project: tuple[tuple[torch.Tensor, torch.Tensor], ...] = (),
     ) -> tuple[torch.Tensor, torch.Tensor, ConvChain | PieceRows | None]:
         """This rank's KV heads ``[T, kv_heads * head_dim]`` of the k / v
         projections -> the attention's k and v ``[T, kv_heads, head_dim]``,
         and with ``chained`` the conv chain the attention-output conv
         continues (with ``pieces``, the output streams' piece rows). With
         ``sync`` (``Inkling2ConvState.owned_columns``) the output streams'
-        pieces are summed into every pool first."""
-        num_tokens, dtype = k.shape[0], k.dtype
-        # The key and value streams are adjacent in the conv-state pool and
-        # their convs are per channel: one call convolves both.
-        kv_in = torch.cat([k, v], dim=1)
-        taps = torch.cat([self.k_taps, self.v_taps], dim=1)
+        pieces are summed into every pool first. With ``project``
+        (``_kv_projection``) in place of k and v, the k|v call projects."""
+        kv_in = None
+        if not project:
+            assert k is not None and v is not None
+            num_tokens, dtype, k_width = k.shape[0], k.dtype, k.shape[1]
+            # The key and value streams are adjacent in the conv-state pool
+            # and their convs are per channel: one call convolves both.
+            kv_in = torch.cat([k, v], dim=1)
+            taps = torch.cat([self.k_taps, self.v_taps], dim=1)
+        else:
+            (x, k_weight), _ = project
+            num_tokens, dtype, k_width = x.shape[0], x.dtype, k_weight.shape[1]
+            # The call takes them after the weights (``_kv_projection``).
+            taps = (self.k_taps, self.v_taps)
         if sync is not None:
             caches.conv_state.sync_pieces(sync)
         chain: ConvChain | PieceRows | None = None
@@ -746,18 +791,21 @@ class Inkling2Attention(nn.Module):
                 pieces.ops.width,
                 dyn_taps=dyn_taps,
                 flush=pieces.pending,
-            )
-        elif chained:
-            kv, chain = caches.conv_state.conv_chained(
-                kv_in,
-                taps,
-                ConvStream.KEY,
-                next_stream=ConvStream.ATTN_OUT,
-                dyn_taps=dyn_taps,
+                project=project,
             )
         else:
-            kv = caches.conv_state.conv(kv_in, taps, ConvStream.KEY, dyn_taps)
-        k, v = kv.split(k.shape[1], dim=1)
+            assert kv_in is not None and isinstance(taps, torch.Tensor)
+            if chained:
+                kv, chain = caches.conv_state.conv_chained(
+                    kv_in,
+                    taps,
+                    ConvStream.KEY,
+                    next_stream=ConvStream.ATTN_OUT,
+                    dyn_taps=dyn_taps,
+                )
+            else:
+                kv = caches.conv_state.conv(kv_in, taps, ConvStream.KEY, dyn_taps)
+        k, v = kv.split(k_width, dim=1)
         k = l2_clip(k.reshape(num_tokens, self.num_kv_heads, -1), self.qk_clip).to(
             dtype
         )
@@ -792,8 +840,11 @@ class Inkling2Attention(nn.Module):
         else:
             q, rel, sink = self._q_rel_sink_stacked(xq, tau)
 
-        k, _ = self.wk_dv(xk)
-        v, _ = self.wv_dv(xv)
+        project = self._kv_projection(xk, xv, caches, pieces)
+        k = v = None
+        if not project:
+            k, _ = self.wk_dv(xk)
+            v, _ = self.wv_dv(xv)
         dyn_taps = None
         if self.k_dyn_proj is not None and self.v_dyn_proj is not None:
             dyn_taps = torch.cat(
@@ -804,7 +855,14 @@ class Inkling2Attention(nn.Module):
                 dim=1,
             )
         k, v, chain = self._conv_kv(
-            k, v, dyn_taps, caches, chained=True, pieces=pieces, sync=sync
+            k,
+            v,
+            dyn_taps,
+            caches,
+            chained=True,
+            pieces=pieces,
+            sync=sync,
+            project=project,
         )
         # In q's dtype: fp32 from the kernel, rounded as the bf16 path rounds.
         out = self._attend(q, k, v, rel, sink, caches).to(dtype)

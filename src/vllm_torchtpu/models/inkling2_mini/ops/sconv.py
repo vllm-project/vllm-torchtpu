@@ -659,9 +659,9 @@ def _chain_last_op(
 
 
 def inkling2_short_conv_read_pieces(
-    x: torch.Tensor,
+    x: torch.Tensor | None,
     pool: torch.Tensor,
-    taps: torch.Tensor,
+    taps: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
     *,
     dyn_taps: torch.Tensor | None = None,
     column: torch.Tensor,
@@ -673,13 +673,36 @@ def inkling2_short_conv_read_pieces(
     piece_offsets: tuple[int, int],
     piece_width: int,
     flush: tuple[torch.Tensor, tuple[torch.Tensor, ...], torch.Tensor] | None = None,
+    project: tuple[tuple[torch.Tensor, torch.Tensor], ...] = (),
 ) -> tuple[torch.Tensor, ...]:
     """Torch entry of ``short_conv_read_pieces`` for two piece streams, its
     own stream's new rows deferred: returns ``(y, piece rows of the first, of
     the second, new rows)``; updates ``pool`` (and ``flush``'s other pool,
-    given its two piece rows and the deferred rows of this stream) in place."""
+    given its two piece rows and the deferred rows of this stream) in place.
+    With ``project`` ``((inputs, weight), (inputs, weight))`` (the two streams'
+    projections, weights ``[in, out]``), ``x`` None and ``taps`` the two
+    streams' static taps, the call makes x from them. The op takes the
+    weights, the taps and the pool in that order, the order in which a step
+    projecting in XLA first reads them (``Inkling2Attention._kv_projection``)."""
     metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
     args = (column, *metadata, chan_offset, *piece_offsets, piece_width)
+    if project:
+        assert x is None and dyn_taps is None and isinstance(taps, tuple)
+        (first_inputs, first), (second_inputs, second) = project
+        # One input for both read once (in the op, both arguments are it).
+        shared = int(second_inputs is first_inputs)
+        operands = (first_inputs, second_inputs, first, second, *taps, pool)
+        if flush is None:
+            new_pool, *out = _projected_read_pieces_op(*operands, *args, shared)
+        else:
+            other, pieces, rows = flush
+            new_pool, new_other, *out = _projected_read_pieces_flush_op(
+                *operands, other, *pieces, rows, *args, shared
+            )
+            other.copy_(new_other)
+        pool.copy_(new_pool)
+        return tuple(out)
+    assert x is not None and isinstance(taps, torch.Tensor)
     if flush is not None:
         other, pieces, rows = flush
         if dyn_taps is None:
@@ -701,7 +724,7 @@ def inkling2_short_conv_read_pieces(
 
 def _read_pieces(
     pool: jax.Array,
-    x: jax.Array,
+    x: jax.Array | None,
     taps: jax.Array,
     dyn_taps: jax.Array | None,
     column: jax.Array,
@@ -710,6 +733,7 @@ def _read_pieces(
     piece_offsets: tuple[int, int],
     piece_width: int,
     flush: tuple[jax.Array, tuple[jax.Array, ...], jax.Array] | None = None,
+    project: tuple[tuple[jax.Array, jax.Array], ...] = (),
 ) -> tuple[jax.Array, ...]:
     y, pool, pieces, other, new_rows = short_conv_read_pieces(
         x,
@@ -724,6 +748,7 @@ def _read_pieces(
         flush=None if flush is None else flush[:2],
         flush_rows=None if flush is None else flush[2],
         defer=True,
+        project=project,
     )
     out = (y, *pieces, new_rows)
     return (pool, *out) if other is None else (pool, other, *out)
@@ -886,10 +911,145 @@ def _fake_read_pieces_flush(
     return new_pool, torch.empty_like(other), *out
 
 
+@pallas.jax_op(
+    "pallas::inkling2_mini_projected_short_conv_read_pieces", donate_argnums=(6,)
+)
+def _projected_read_pieces_op(
+    first_inputs: jax.Array,
+    second_inputs: jax.Array,
+    first_weight: jax.Array,
+    second_weight: jax.Array,
+    first_taps: jax.Array,
+    second_taps: jax.Array,
+    pool: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+    shared: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        None,
+        jnp.concatenate([first_taps, second_taps], axis=1),
+        None,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+        project=_projections(
+            first_inputs, second_inputs, first_weight, second_weight, shared
+        ),
+    )
+
+
+@pallas.jax_op(
+    "pallas::inkling2_mini_projected_short_conv_read_pieces_flush",
+    donate_argnums=(6, 7),
+)
+def _projected_read_pieces_flush_op(
+    first_inputs: jax.Array,
+    second_inputs: jax.Array,
+    first_weight: jax.Array,
+    second_weight: jax.Array,
+    first_taps: jax.Array,
+    second_taps: jax.Array,
+    pool: jax.Array,
+    other: jax.Array,
+    first_rows: jax.Array,
+    second_rows: jax.Array,
+    rows: jax.Array,
+    column: jax.Array,
+    state_indices: jax.Array,
+    query_start_loc: jax.Array,
+    request_distribution: jax.Array,
+    seq_lens: jax.Array,
+    chan_offset: int,
+    first_offset: int,
+    second_offset: int,
+    piece_width: int,
+    shared: int,
+) -> tuple[jax.Array, ...]:
+    metadata = (state_indices, query_start_loc, request_distribution, seq_lens)
+    return _read_pieces(
+        pool,
+        None,
+        jnp.concatenate([first_taps, second_taps], axis=1),
+        None,
+        column,
+        metadata,
+        chan_offset,
+        (first_offset, second_offset),
+        piece_width,
+        flush=(other, (first_rows, second_rows), rows),
+        project=_projections(
+            first_inputs, second_inputs, first_weight, second_weight, shared
+        ),
+    )
+
+
+def _projections(
+    first_inputs: jax.Array,
+    second_inputs: jax.Array,
+    first_weight: jax.Array,
+    second_weight: jax.Array,
+    shared: int,
+) -> tuple[tuple[jax.Array, jax.Array], ...]:
+    """A projecting call's ``project``; with ``shared``, both inputs are the
+    first (the kernel then reads them once)."""
+    second_inputs = first_inputs if shared else second_inputs
+    return (first_inputs, first_weight), (second_inputs, second_weight)
+
+
+def _projected_x(
+    inputs: torch.Tensor, first: torch.Tensor, second: torch.Tensor
+) -> torch.Tensor:
+    """An empty x of a projecting call."""
+    return inputs.new_empty((inputs.shape[0], first.shape[1] + second.shape[1]))
+
+
+def _fake_projected_read_pieces(
+    first_inputs: torch.Tensor,
+    second_inputs: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+    first_taps: torch.Tensor,
+    second_taps: torch.Tensor,
+    pool: torch.Tensor,
+    *args: object,
+) -> tuple[torch.Tensor, ...]:
+    x = _projected_x(first_inputs, first, second)
+    return _fake_read_pieces(pool, x, *args[:-1])
+
+
+def _fake_projected_read_pieces_flush(
+    first_inputs: torch.Tensor,
+    second_inputs: torch.Tensor,
+    first: torch.Tensor,
+    second: torch.Tensor,
+    first_taps: torch.Tensor,
+    second_taps: torch.Tensor,
+    pool: torch.Tensor,
+    other: torch.Tensor,
+    *args: object,
+) -> tuple[torch.Tensor, ...]:
+    x = _projected_x(first_inputs, first, second)
+    return _fake_read_pieces_flush(pool, other, x, *args[:-1])
+
+
 _read_pieces_op.register_fake(_fake_read_pieces)
 _dynamic_read_pieces_op.register_fake(_fake_read_pieces)
 _read_pieces_flush_op.register_fake(_fake_read_pieces_flush)
 _dynamic_read_pieces_flush_op.register_fake(_fake_read_pieces_flush)
+_projected_read_pieces_op.register_fake(_fake_projected_read_pieces)
+_projected_read_pieces_flush_op.register_fake(_fake_projected_read_pieces_flush)
 
 
 def inkling2_write_pieces(

@@ -292,6 +292,19 @@ class Inkling2ConvState(nn.Module, MambaBase):
             self.kv_dyn_width,
         )
 
+    def projects_kv(self, depth: int) -> bool:
+        """Whether a piece step's k|v call (static taps) can make its x from
+        the k and v projections of bf16 inputs ``depth`` wide (shapes only)."""
+        num_slots = int(self.kv_cache[0].shape[0])
+        return short_conv.reads_pieces(
+            all_reduce.MAX_ROWS,
+            self.widths[ConvStream.KEY] + self.widths[ConvStream.VALUE],
+            num_slots,
+            self.kernel_size,
+            project_depth=depth,
+            first_width=self.widths[ConvStream.KEY],
+        )
+
     def _piece_offsets(self) -> tuple[int, int]:
         return (
             self.channel_offsets[ConvStream.ATTN_OUT],
@@ -300,19 +313,22 @@ class Inkling2ConvState(nn.Module, MambaBase):
 
     def conv_read_pieces(
         self,
-        x: torch.Tensor,
-        taps: torch.Tensor,
+        x: torch.Tensor | None,
+        taps: torch.Tensor | tuple[torch.Tensor, torch.Tensor],
         stream: int,
         column: torch.Tensor,
         width: int,
         dyn_taps: torch.Tensor | None = None,
         flush: PendingPieces | None = None,
+        project: tuple[tuple[torch.Tensor, torch.Tensor], ...] = (),
     ) -> tuple[torch.Tensor, PieceRows]:
         """``conv`` of a decode bucket that also reads this rank's piece rows
         (columns ``[column, column + width)``) of the output streams, whose
         convs run inside the all-reduces (``all_reduce.PieceConvOps``), and
         writes ``flush``'s (the previous layer's new rows) to its pool. Its
-        own new rows are returned (``PieceRows.kv``), not written."""
+        own new rows are returned (``PieceRows.kv``), not written. With
+        ``project`` (``projects_kv``), ``x`` None and the streams' taps, the
+        call makes x (``sconv.inkling2_short_conv_read_pieces``)."""
         if flush is not None:
             # The kernel writes them at this layer's piece columns (the
             # column is the rank's, the same for every layer) and channels.
@@ -341,6 +357,7 @@ class Inkling2ConvState(nn.Module, MambaBase):
             chan_offset=self.channel_offsets[stream],
             piece_offsets=self._piece_offsets(),
             piece_width=width,
+            project=project,
         )
         return y, PieceRows(attention, mlp, kv)
 
