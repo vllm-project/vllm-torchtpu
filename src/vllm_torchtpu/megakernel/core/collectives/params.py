@@ -58,7 +58,8 @@ class CommParams:
       `AR_C % 512 == 0`, `AR_R % 64 == 0` or `AR_R >= 32, AR_R % 16 == 0` with
       `ar2d_any16`).
     - `HIER == 5` (`HIER_EXACT_WIDTH`): uneven 2-round RS+AG splitting
-      `AR_C // 128` tiles across `R >= 2` ranks with zero column padding.
+      `AR_C // 128` tiles across any power-of-two `R >= 2` ranks with zero
+      column padding.
     - `HIER == 6`: 3-level TPU7x torus-factored RS+AG (`2` intra-chip x `4`
       XY-plane x `NH = R // 8` Z-axis hosts), accepted for `R in (8, 16, 32)`
       (`4` rounds at `R == 8`, `5` at `R == 16`, `6` at `R == 32`; requires
