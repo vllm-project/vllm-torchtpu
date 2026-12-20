@@ -526,6 +526,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HEADS_FOLD_BF16: bool = False
     TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS: int = 0
+    TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_HP_DECODE_MERGE_A2A: bool = False
     TPU_MINIMAX_M3_DCP_HP_DECODE_BUCKETS: str = ""
     TPU_MINIMAX_M3_PT16: bool = False
@@ -3776,6 +3777,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # reduce-scatter merge. Whole 8-row tiles, at most 256; 0 (default) = off.
     "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_DCP4_FUSED_DECODE_MAX_TOKENS", 0
+    ),
+    # MiniMax M3 DCP-4 steps that take the DCP attention for every row
+    # (decode-only, or a small mixed step; `uses_dcp_attention`) of up to this
+    # many rows (at most 512, whole 8-row tiles, an even tile count a grid
+    # step: `dcp4_stage.eligible`; per-layer caches): the query /
+    # candidate gathers, the attention
+    # and the merge in one Pallas call per rank (`mkb.dcp4_stage`; bitwise
+    # equal to the all-to-all merge, the bf16 reduce-scatter merge differs
+    # in the last bits). Takes precedence over the fused4 call. 0 = off.
+    "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS": env_nonnegative_int(
+        "TPU_MINIMAX_M3_DCP4_STAGE_MAX_TOKENS", 0
     ),
     # MiniMax M3 head-parallel prefill steps: merge the decode rows' DCP
     # partials (static max_num_seqs * decode_rows rows) by the all-to-all +

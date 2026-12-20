@@ -19,6 +19,7 @@ their log-sum-exps. The kernel is `msa_attention._kernel_v2` with one more
 output; the work list, page unpacking and masking are shared with it.
 """
 
+import dataclasses
 import functools
 import logging
 import math
@@ -723,6 +724,7 @@ def _kernel(
     static_head: bool = False,
     rows_prefetched=None,
     first_copies: str = "",
+    grid_step=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -787,7 +789,14 @@ def _kernel(
     the first group starts before its own wait, with their table rows) and
     returns; "started": a call with "start" ran before this one, so the
     first group does not start them. A caller then overlaps their latency
-    with its own work."""
+    with its own work.
+
+    `grid_step` ``(b, num_steps)``: the grid step and step count, for a
+    parent kernel that runs this body once per step of the served call's grid
+    in a loop (`mkb.dcp4_stage`); None reads them from the grid."""
+    step_id, num_steps_ = (
+        (pl.program_id(0), pl.num_programs(0)) if grid_step is None else grid_step
+    )
     fp4 = fp4_rows is not None
     # `bf16_cache`: the last scratch is the cache's pages unpacked to bf16,
     # [cache_size, S, 2D]; filled after the cache, read when it is in use.
@@ -806,7 +815,7 @@ def _kernel(
         cache_size = cache_ref.shape[0] - 2
         num_cached = cache_ref[cache_size]
         use_cache = cache_ref[cache_size + 1] != 0
-    num_groups = block_start_ref[pl.num_programs(0)]
+    num_groups = block_start_ref[num_steps_]
     # `precision` levers (4-bit pages, `prefill_precision_levers`).
     qk8 = fp4 and "qk8" in precision
     pv8 = fp4 and "pv8" in precision
@@ -1997,7 +2006,7 @@ def _kernel(
     if first_copies == "start":
         group(0, mode="start")
         return
-    b = pl.program_id(0)
+    b = step_id
     # K19 "pr": cached 4-bit calls whose tiles hold one group each (block_q
     # 4) run them two at a time, both tiles' softmax in one body at the wider
     # one's width, so their dependency chains interleave (`_pair_loop`'s
@@ -2278,6 +2287,28 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
     )
 
 
+@dataclasses.dataclass(frozen=True)
+class AttentionParts:
+    """`_attention_call(parts=True)`: ``kern(*prefetch_refs, *operand_refs,
+    *out_refs, *scratch_refs, grid_step=(b, num_steps))`` runs grid step
+    ``b``; operand / output ``i``'s block of step ``b`` is ``index_maps[i](b,
+    *prefetch)`` in units of ``block_shapes[i]`` (None = squeezed dim). The
+    page table (with `table_rows`), cache and scales stay whole (HBM)."""
+
+    kern: object
+    prefetch: tuple
+    operands: tuple
+    index_maps: tuple
+    block_shapes: tuple
+    out_maps: tuple
+    out_blocks: tuple
+    scratch: tuple
+    out_shape: tuple
+    num_steps: int
+    tiles_per_step: int
+    table_rows: bool
+
+
 def _attention_call(
     q,
     kv_cache,
@@ -2308,6 +2339,7 @@ def _attention_call(
     pair_rows=False,
     layer=None,
     scale_share=1,
+    parts=False,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2331,7 +2363,12 @@ def _attention_call(
     `kv_cache` takes its `scale_cache` and `scale_rows` (`_kernel`'s
     `fp4_rows`). With `layer`, kv_cache and scale_cache are ``[L, ...]``
     layer stacks read at `layer` in place (`kernels.stacked`; the layer is the
-    last scalar-prefetch operand)."""
+    last scalar-prefetch operand).
+
+    `parts`: return the call's pieces instead of calling it (`AttentionParts`:
+    the bound body, its operands in order, the grid's index maps and block
+    shapes, scratch and output shapes), for a parent kernel that runs the
+    body per grid step itself (`mkb.dcp4_stage`)."""
     stacked = layer is not None
     if stacked and scale_cache is not None:
         stacked_ops.check_dtype(jnp.float32, scale_cache)
@@ -2500,7 +2537,7 @@ def _attention_call(
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs) + stacked
-    kernel_fn = functools.partial(
+    kern = functools.partial(
             kernel,
             sm_scale=sm_scale,
             aliased=aliased,
@@ -2522,13 +2559,10 @@ def _attention_call(
         # inputs after the scalar prefetch: q, selected, local_page,
         # local_limit, [table], kv, [scales], [out, lse]
         kv_at = 4 + table_rows
-        kernel_fn = stacked_ops.layer_kernel(
-            kernel_fn, 3 if table_rows else 4, (kv_at, (kv_at + 1, scale_share)) if fp4 else (kv_at,)
+        kern = stacked_ops.layer_kernel(
+            kern, 3 if table_rows else 4, (kv_at, (kv_at + 1, scale_share)) if fp4 else (kv_at,)
         )
-    return tight_vmem.pallas_call(
-        kernel_fn,
-        grid_spec=grid_spec,
-        out_shape=[
+    out_shape = [
             jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), q.dtype),
             jax.ShapeDtypeStruct(
                 (
@@ -2539,7 +2573,52 @@ def _attention_call(
                 ),
                 jnp.float32,
             ),
-        ],
+        ]
+    prefetch = (
+        packed,
+        *(() if table_rows else (page_table,)),
+        head,
+        tile_offset,
+        *((stacked_ops.layer_index(layer),) if stacked else ()),
+    )
+    operands = (
+        q,
+        selected,
+        local_page,
+        local_limit,
+        *((page_table,) if table_rows else ()),
+        kv_cache,
+        *scale_inputs,
+    )
+    if parts:
+        if aliased or stacked:
+            raise NotImplementedError("parts of an in-place or layer-stacked call")
+        return AttentionParts(
+            kern=kern,
+            prefetch=prefetch,
+            operands=operands,
+            index_maps=(head_major_block, head_major_block, tile_block, tile_block),
+            block_shapes=(
+                (num_heads, tiles_per_step * block_q, head_dim),
+                (None, tiles_per_step * block_q, topk),
+                (tiles_per_step * block_q, 1),
+                (tiles_per_step * block_q, 1),
+            ),
+            out_maps=(head_major_block, lse_block),
+            out_blocks=(
+                (num_heads, tiles_per_step * block_q, head_dim),
+                (1, tiles_per_step, 1, num_heads * block_q),
+            ),
+            scratch=tuple(grid_spec.scratch_shapes),
+            out_shape=tuple(out_shape),
+            num_steps=num_steps,
+            tiles_per_step=tiles_per_step,
+            table_rows=table_rows,
+        )
+    return tight_vmem.pallas_call(
+        kern,
+        grid_spec=grid_spec,
+        out_shape=out_shape,
         input_output_aliases=({num_inputs: 0, num_inputs + 1: 1} if aliased else {}),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
@@ -2569,21 +2648,7 @@ def _attention_call(
         ),
         interpret=interpret,
         name="minimax_m3_msa_sparse_attention_lse",
-    )(
-        packed,
-        *(() if table_rows else (page_table,)),
-        head,
-        tile_offset,
-        *((stacked_ops.layer_index(layer),) if stacked else ()),
-        q,
-        selected,
-        local_page,
-        local_limit,
-        *((page_table,) if table_rows else ()),
-        kv_cache,
-        *scale_inputs,
-        *(out if aliased else ()),
-    )
+    )(*prefetch, *operands, *(out if aliased else ()))
 
 
 def _tiles_per_step(num_tiles: int, rows: int = 1, align: int = 1) -> int:
@@ -3547,6 +3612,7 @@ def _chunked_call(
     _no_k27=False,
     layer=None,
     scale_share=1,
+    parts=False,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -3576,6 +3642,8 @@ def _chunked_call(
             layer=layer, scale_share=scale_share,
         )
         if routed is not None:
+            if parts:
+                raise NotImplementedError("parts of a K27-routed call")
             return routed
     if not q_head_major:
         q = q.transpose(1, 0, 2)
@@ -3645,7 +3713,12 @@ def _chunked_call(
             call, q, kv_cache, selected, local_page, local_limit, page_table,
             first_head, num_tokens=num_tokens, block_q=block_q,
             pages_per_step=pages_per_step, head_major=head_major,
-            interpret=interpret, align=align,
+            interpret=interpret, align=align, parts=parts,
+        )
+    if parts:
+        raise NotImplementedError(
+            "parts of a decode call need one chunk, every KV head in one call "
+            f"({ONE_CALL_ENV}) and streamed pages"
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
@@ -3855,6 +3928,22 @@ def _finish(out, num_tokens, block_q, head_major):
     return out.transpose(1, 0, 2)[:num_tokens], lse[:num_tokens]
 
 
+@dataclasses.dataclass(frozen=True)
+class DecodeParts:
+    """`decode_heads_parts`: a one-call decode's attention pieces
+    (`AttentionParts`, its packed row = the parent's) and its work list's
+    `_work_list_kernel` configuration over rows ``[G * tiles, Bq * K]``."""
+
+    attn: AttentionParts
+    block_q: int
+    pages_per_step: int
+    tiles_per_step: int
+    offsets: tuple
+    work_length: int
+    tiles_per_head: int
+    num_heads: int
+
+
 def _one_call_heads(
     call,
     q,
@@ -3871,6 +3960,7 @@ def _one_call_heads(
     head_major,
     interpret=False,
     align=1,
+    parts=False,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -3884,6 +3974,36 @@ def _one_call_heads(
     tiles_per_step = _tiles_per_step(tiles, block_q, align)
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
+    if parts:
+        # The parent builds the work list in VMEM (`_work_list_kernel` over
+        # these rows) and passes it as the call's packed row.
+        if not (
+            num_heads * tiles <= _WORK_KERNEL_MAX_TILES
+            and _env_flag(WORK_LIST_KERNEL_ENV)
+        ):
+            raise NotImplementedError(
+                f"parts of a decode call need {WORK_LIST_KERNEL_ENV}"
+            )
+        offsets, length = _work_offsets(
+            num_heads * tiles, block_q, topk, pages_per_step, tiles_per_step
+        )
+        heads = jnp.zeros((2,), jnp.int32)
+        attn = call(
+            q, kv_cache, selected, local_page, local_limit, page_table, heads,
+            jnp.zeros((1,), jnp.int32), None,
+            (None, num_heads * tiles, tiles_per_step, offsets),
+            tiles_per_head=tiles, parts=True,
+        )
+        return DecodeParts(
+            attn=attn,
+            block_q=block_q,
+            pages_per_step=pages_per_step,
+            tiles_per_step=tiles_per_step,
+            offsets=offsets,
+            work_length=length,
+            tiles_per_head=tiles,
+            num_heads=num_heads,
+        )
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         packed, tps, offsets = _packed_work_kernel(
@@ -4095,6 +4215,32 @@ def msa_sparse_attention_lse_heads(
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
     `msa_sparse_attention_lse` (and `layer`: stacked caches).
     """
+    return _heads_impl(
+        q, kv_cache, selected, local_page, local_limit, page_table,
+        sm_scale=sm_scale,
+        block_q=block_q,
+        pages_per_step=pages_per_step,
+        scale_cache=scale_cache,
+        interpret=interpret,
+        head_major=head_major,
+        step_widths=step_widths,
+        page_cache_slots=page_cache_slots,
+        page_cache_bf16=page_cache_bf16,
+        row_split=row_split,
+        page_cache_tile_pages=page_cache_tile_pages,
+        q_head_major=q_head_major,
+        prefill_precision=prefill_precision,
+        layer=layer,
+        scale_share=scale_share,
+    )
+
+
+def _heads_impl(
+    q, kv_cache, selected, local_page, local_limit, page_table, *, sm_scale,
+    block_q, pages_per_step, scale_cache, interpret, head_major, step_widths,
+    page_cache_slots, page_cache_bf16, row_split, page_cache_tile_pages,
+    q_head_major, prefill_precision, layer=None, scale_share=1, parts=False,
+):
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
@@ -4112,7 +4258,7 @@ def msa_sparse_attention_lse_heads(
     q, selected, local_page, local_limit = _pad_tokens(
         q, selected, local_page, local_limit, block_q, q_head_major
     )
-    out, lse = _chunked_call(
+    res = _chunked_call(
         q,
         kv_cache,
         selected,
@@ -4138,7 +4284,30 @@ def msa_sparse_attention_lse_heads(
         prefill_precision=prefill_precision,
         layer=layer,
         scale_share=scale_share,
+        parts=parts,
     )
+    if parts:
+        return res
+    out, lse = res
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
     return out[:num_tokens], lse[:num_tokens]
+
+
+def decode_heads_parts(
+    q, kv_cache, selected, local_page, local_limit, page_table, *, sm_scale,
+    block_q, pages_per_step, scale_cache=None, step_widths=_STEP_WIDTHS,
+    q_head_major=False, interpret=False,
+) -> DecodeParts:
+    """The pieces of the decode call `msa_sparse_attention_lse_heads` makes
+    for these arguments (abstract values suffice; head-major out): the same
+    configuration (pair, rows, widths, tiles per step) a parent kernel needs
+    to run its work list and attention bodies in-kernel (`mkb.dcp4_stage`)."""
+    return _heads_impl(
+        q, kv_cache, selected, local_page, local_limit, page_table,
+        sm_scale=sm_scale, block_q=block_q, pages_per_step=pages_per_step,
+        scale_cache=scale_cache, interpret=interpret, head_major=True,
+        step_widths=step_widths, page_cache_slots=0, page_cache_bf16=False,
+        row_split=1, page_cache_tile_pages=0, q_head_major=q_head_major,
+        prefill_precision=None, parts=True,
+    )
