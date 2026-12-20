@@ -103,6 +103,15 @@ def _gather_into_recb(gp: GDNParams, ex: ExecSpec) -> bool:
     return REC == F32 and not gp.GCH and not cache_exec(ex).FUSED
 
 
+def _ckpt_chunk_banks(gp: GDNParams, ex: ExecSpec) -> int:
+    """Staging banks (`1` or `2` x `CB` slots) for `_ChunkOut`: double-buffered up to
+    32 rows (or at `B >= 48` when `gdn_bufs == 2`), single-buffered at `B >= 48` with
+    `gdn_bufs >= 3` so `nbe=9` fits inside 63.94 MiB Scoped VMEM (`61.99 MiB`)."""
+    if ex.B >= 48 and gp.NRB > 2:
+        return 1
+    return min(gp.NCH, 2)
+
+
 def table_id(ctx: Any, name: str, row: Any, i: Any) -> Any:
     """Entry `i` of row `row` of the flat block-id table `name` (`NS` entries per row,
     `NS * T` for the write blocks)."""
@@ -323,7 +332,7 @@ class _ChunkOut:
         self.o, self.row, self.j, self.s, self.n = o, row, j, s, n
         self.n_rows = n // gp.vh
         self.nseq = self.n_rows // T
-        self.nb_ch = min(gp.NCH, 2)
+        self.nb_ch = _ckpt_chunk_banks(gp, ctx.ex)
         per = gp.CB // T
         self.r0_seq = j * per if isinstance(j, int) else pl.multiple_of(j * per, per)
         self.r0_row = (
@@ -482,7 +491,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         # One whole contiguous 400-row ref (`CKPT_ROWS`) per staged slot:
         # coalesces 4 DMAs (3 x 128 SSM + 16 conv) into 1 burst DMA when `kb >= 400`.
         bufs = self._bufs(gp, ex)
-        nb_ch = min(gp.NCH, 2)
+        nb_ch = _ckpt_chunk_banks(gp, ex)
         n_ckpt = (nb_ch * gp.CB if gp.GCH else bufs) if writes else 0
         if chunked and ex.resolved_tiles.lean_scratch:
             base_raw = 0
@@ -612,7 +621,7 @@ class Qwen38PoolGDN(Qwen38GDN):
         @pl.when(o > 0)
         def _():
             if gp.GCH:
-                nb_ch = min(gp.NCH, 2)
+                nb_ch = _ckpt_chunk_banks(gp, ctx.ex)
                 for j_last in range(gp.NCH - nb_ch, gp.NCH):
                     bv = j_last % nb_ch
                     n_j = gp.TR if (gp.TR and j_last == gp.NF) else gp.CB
