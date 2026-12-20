@@ -52,6 +52,10 @@ def _np(a) -> np.ndarray:
     return np.asarray(jnp.asarray(a).astype(jnp.float32))
 
 
+def _bits(a: jax.Array) -> np.ndarray:
+    return np.asarray(a).view(np.uint16 if a.dtype == jnp.bfloat16 else np.uint32)
+
+
 def _check(tokens, dim, packed):
     residual, fn, scale, base, previous_pre = _inputs(tokens, dim)
     weight = mhc.pack_mix_weight(fn) if packed else fn
@@ -203,6 +207,25 @@ def test_balanced_pre_matches_native_path(monkeypatch, packed):
     np.testing.assert_allclose(
         _np(value), _np(native[2]), rtol=BF16_RTOL, atol=BF16_ATOL
     )
+
+
+@pytest.mark.parametrize("tokens", [512, 1024])
+def test_flat_pre_sums_tile_keeps_bits(tokens):
+    """The prefill pre pass gives the same bits in 128-token tiles as in 64:
+    the tile only sets how often the mix weight is pushed through the MXU."""
+    if jax.default_backend() != "tpu":
+        pytest.skip("Pallas TPU kernel needs TPU hardware")
+    residual, fn, _, _, previous_pre = _inputs(tokens, 5120, seed=5)
+    args = (
+        _jax(residual.flatten(1)),
+        _jax(mhc.pack_mix_weight(fn)),
+        _jax(previous_pre),
+        MIXES,
+    )
+    narrow = mhc._flat_pre_sums(*args, 64)
+    wide = mhc._flat_pre_sums(*args, 128)
+    for n, w in zip(narrow, wide, strict=True):
+        np.testing.assert_array_equal(_bits(n), _bits(w))
 
 
 @pytest.mark.cpu_test
