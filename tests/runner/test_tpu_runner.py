@@ -14,6 +14,7 @@
 
 import contextlib
 import copy
+import functools
 import inspect
 import weakref
 from collections import defaultdict
@@ -1037,6 +1038,7 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     assert middle._static_verify_q_len is None
 
 
+<<<<<<< HEAD
 @pytest.mark.parametrize(
     "archs, expected_cls",
     [
@@ -1156,6 +1158,98 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     dspark.probabilistic_hbm_reserve_bytes = lambda: 777
     assert _reserves(dspark).draft_probs == 777
     assert _reserves(dspark).draft_step == 0
+
+
+def test_init_speculative_decoding_standalone_gaad_and_unsupported_custom_class():
+    from vllm_torchtpu.structured_decoding import gaad
+
+    standalone_spec = SimpleNamespace(
+        method="custom_class",
+        model=gaad.GAAD_PROPOSER,
+        num_speculative_tokens=3,
+        rejection_sample_method="strict",
+        synthetic_acceptance_rates=None,
+    )
+    runner = SimpleNamespace(
+        speculative_config=standalone_spec,
+        _pp_is_last=True,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(
+            speculative_config=standalone_spec, model_config=None
+        ),
+    )
+    TPUModelRunner._init_speculative_decoding(runner)
+    assert runner.drafter is None
+    assert runner.rejection_sampler is not None
+
+    other_spec = SimpleNamespace(
+        method="custom_class",
+        model="some.other.CustomProposer",
+        num_speculative_tokens=3,
+        rejection_sample_method="strict",
+        synthetic_acceptance_rates=None,
+        use_eagle=lambda: False,
+    )
+    bad_runner = SimpleNamespace(
+        speculative_config=other_spec,
+        _pp_is_last=True,
+        device=torch.device("cpu"),
+        vllm_config=SimpleNamespace(speculative_config=other_spec, model_config=None),
+    )
+    with pytest.raises(NotImplementedError, match="Unsupported speculative decoding"):
+        TPUModelRunner._init_speculative_decoding(bad_runner)
+
+
+def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
+    monkeypatch.setattr(
+        tpu_runner, "maybe_create_mm_encoder_manager", lambda *_args: None
+    )
+    runner = MagicMock(spec=TPUModelRunner)
+    runner.parallel_config = SimpleNamespace(pipeline_parallel_size=1)
+    runner.enforce_eager = False
+    runner.lora_config = None
+    runner.vllm_config = runner.device = runner.model = None
+    runner.model_adapter = None
+    runner._mtp_prefill_only = False
+    runner._is_async_drafter = False
+    runner.rejection_sampler = object()
+    runner._megakernel = None
+    TPUModelRunner.capture_model(runner)
+    runner._precompile_verify.assert_called_once_with()
+    runner._precompile_spec_logprobs.assert_called_once_with()
+
+    # _precompile_rejection_sampler itself runs when _is_async_drafter is False
+    # as long as rejection_sampler is present and _mtp_prefill_only is False.
+    calls = []
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    sampler_runner = SimpleNamespace(
+        _is_async_drafter=False,
+        _mtp_prefill_only=False,
+        rejection_sampler=MagicMock(
+            synthetic_mode=False,
+            side_effect=lambda **kw: calls.append(kw.get("draft_flags")),
+        ),
+        speculative_config=SimpleNamespace(num_speculative_tokens=2),
+        vllm_config=SimpleNamespace(additional_config={}),
+        num_tokens_paddings=[8],
+        num_reqs_paddings=[2],
+        max_num_reqs=2,
+        vocab_size=4,
+        _hidden_states_dtype=torch.float32,
+        device="cpu",
+        spec_bonus_and_target_logits=lambda d, b, t: (b, d),
+        spec_gather_bonus_and_target_logits=lambda d, b, t: (b, d),
+        _precompile_timed=lambda name: contextlib.nullcontext(),
+        _topk_candidate_blocks=lambda: 0,
+    )
+    sampler_runner._spec_verify_bucket_reachable = functools.partial(
+        TPUModelRunner._spec_verify_bucket_reachable, sampler_runner
+    )
+    sampler_runner._spec_verify_warm_pairs = functools.partial(
+        TPUModelRunner._spec_verify_warm_pairs, sampler_runner
+    )
+    TPUModelRunner._precompile_rejection_sampler(sampler_runner)
+    assert len(calls) > 0
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():

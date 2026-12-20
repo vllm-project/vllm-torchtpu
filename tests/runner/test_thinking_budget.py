@@ -284,6 +284,7 @@ def _verify_md(
         final_logits_indices=torch.arange(pad_tokens, dtype=torch.int32),
         segment_ids=torch.tensor(seg + [len(drafts_per_req)] * pad, dtype=torch.int64),
         group_indices=torch.tensor(grp + [0] * pad, dtype=torch.int32),
+        draft_flags=None,
     )
 
 

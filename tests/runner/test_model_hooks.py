@@ -296,6 +296,7 @@ def test_capture_model_runs_precompile_under_no_grad(monkeypatch, async_drafter)
         model=NS(),
         _mtp_prefill_only=False,
         _is_async_drafter=async_drafter,
+        rejection_sampler=None,
         _async_drafter=NS(precompile=step("drafter")),
         _adaptive_verification=None,
         _warmup_spec_decode=step("warmup_spec_decode"),
