@@ -486,14 +486,13 @@ def test_decode_qk8_close_to_bf16_queries(served):
     "reqs,starts_in_body",
     [
         (12, False),  # 96 tokens: 12 tiles a head, q blocks by the pipeline
-        (16, False),  # 128 tokens: whole sets, q copied by the call
         (20, True),  # 160 tokens: q copied by the call, copies started in body
     ],
 )
 def test_head_pairs_same_bits(served, reqs, starts_in_body):
-    """Lean one-call calls run several KV heads a grid step
-    (`_DECODE_HEADS_PER_STEP`): the bits of one head a step (whose last set
-    holds 4 tiles at 96 / 160 tokens)."""
+    """Lean one-call calls whose heads hold 4 tiles past whole sets of 8 run
+    two KV heads a grid step (`_DECODE_HEAD_PAIRS`): the bits of one head a
+    step, whose last set holds 4 tiles."""
     rows = 512
     args = _inputs(np.random.default_rng(reqs * 19), 4, 16, reqs, rows, 12)
     if starts_in_body:
@@ -507,15 +506,12 @@ def test_head_pairs_same_bits(served, reqs, starts_in_body):
         return orig(*a, **k)
 
     served.setattr(msa_attention_lse, "_kernel", spy)
-    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_HEADS_PER_STEP=1)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_HEAD_PAIRS=False)
     assert seen and set(seen) == {1}, seen
-    for heads in (2, 4):
-        seen.clear()
-        got = _run_one_call(
-            served, args, reqs, rows, True, _DECODE_HEADS_PER_STEP=heads
-        )
-        assert seen and set(seen) == {heads}, seen
-        _same(ref, got)
+    seen.clear()
+    got = _run_one_call(served, args, reqs, rows, True, _DECODE_HEAD_PAIRS=True)
+    assert seen and set(seen) == {2}, seen
+    _same(ref, got)
 
 
 @pytest.mark.parametrize(
