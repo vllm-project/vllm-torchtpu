@@ -56,10 +56,9 @@ def metadata_rows(
     request_distribution: jax.Array,
     seq_lens: jax.Array,
 ) -> tuple[jax.Array, ...]:
-    """The conv metadata as ``PieceConv`` takes it: int32 rows ``[1, n]`` and
-    the request distribution."""
-    rows = (state_indices, query_start_loc, seq_lens)
-    return (*(a.astype(jnp.int32).reshape(1, -1) for a in rows), request_distribution)
+    """The conv metadata as ``PieceConv`` takes it: int32 rows ``[1, n]``."""
+    rows = (state_indices, query_start_loc, seq_lens, request_distribution)
+    return tuple(a.astype(jnp.int32).reshape(1, -1) for a in rows)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,8 +93,9 @@ class PieceConv:
             pl.BlockSpec(memory_space=pl.ANY),
             pl.BlockSpec(memory_space=pltpu.VMEM),
         )
-        smem = pl.BlockSpec(memory_space=pltpu.SMEM)
-        return [any_, any_, vmem, vmem, vmem, smem] + [any_] * self.residual
+        # The request distribution too is a VMEM row: an SMEM operand is a
+        # blocking copy at the call's start, before its peers are signalled.
+        return [any_, any_, vmem, vmem, vmem, vmem] + [any_] * self.residual
 
     def out_shapes(self, piece: int, dtype: jnp.dtype) -> list:
         return [jax.ShapeDtypeStruct((self.history, self.num_slots, piece), dtype)]
@@ -121,7 +121,7 @@ class PieceConv:
         slot_rows, slot_lanes = tile(slots, 16), tile(slots, _LANES)
         token_rows, token_lanes = tile(rows, 16), tile(rows, _LANES)
         operands = 8 * piece * 4 + 2 * h * slot_rows * piece * 2
-        operands += 3 * 8 * _LANES * 4 + max(self.residual, 1) * token_rows * piece * 2
+        operands += 4 * 8 * _LANES * 4 + max(self.residual, 1) * token_rows * piece * 2
         sums = h * (token_rows + slot_rows) * piece * 4
         tables = h * token_rows * token_lanes + h * h * token_rows * slot_lanes
         tables += h * slot_rows * token_lanes + h * h * slot_rows * slot_lanes
@@ -216,7 +216,7 @@ class _Bound:
         num_tokens = self.src.shape[1]
         num_reqs = self.slot_of.shape[1]
 
-        num_valid = jnp.clip(self.dist[2], 0, num_reqs)
+        num_valid = jnp.clip(jnp.max(self.dist[:, 2:3]), 0, num_reqs)
         raw = self.qsl[...]
         locs = _iota(raw.shape, 1)
         last = jnp.sum(jnp.where(locs == num_valid, raw, 0), axis=1, keepdims=True)
