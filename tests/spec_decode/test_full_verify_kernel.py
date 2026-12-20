@@ -416,3 +416,91 @@ def test_keyed_real_verify_takes_kernel(monkeypatch, rows, seed, split):
     assert calls and sum(calls) >= rows // (tp if split else 1)
     for w, g_ in zip(want, got):
         assert torch.equal(g_, w), (g_, w)
+
+
+# TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS: steps above the cap keep the XLA verify.
+
+
+def _armed(monkeypatch, max_rows):
+    """The real `_full_verify_kernel_applies` with the kernel registered."""
+    monkeypatch.setenv("TPU_SPEC_FULL_VERIFY_KERNEL", "1")
+    if max_rows is None:
+        monkeypatch.delenv("TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS", raising=False)
+    else:
+        monkeypatch.setenv("TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS", str(max_rows))
+    monkeypatch.setattr(top_p_sample, "full_armed", lambda: True)
+    monkeypatch.setattr(top_p_sample, "applies", lambda logits: True)
+
+
+def test_max_rows_default_off(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.delenv("TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS", raising=False)
+    assert envs.TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS == 0
+
+
+@pytest.mark.parametrize(
+    "max_rows,rows,want",
+    [(None, 64, True), (0, 512, True), (32, 8, True), (32, 32, True),
+     (32, 40, False), (32, 64, False), (16, 24, False)],
+)
+def test_max_rows_gate(monkeypatch, max_rows, rows, want):
+    _armed(monkeypatch, max_rows)
+    logits = torch.zeros(rows, 256)
+    assert rs._full_verify_kernel_applies(logits, 0, True, None, False, rows) is want
+    # the other conditions still apply below the cap
+    assert not rs._full_verify_kernel_applies(logits, 4, True, None, False, rows)
+
+
+def test_max_rows_unsplit_large_step_keeps_xla(monkeypatch):
+    """An unsplit 40-row step above MAX_ROWS=32 never calls the kernel and
+    returns the naive tokens."""
+    batch = _batch(40, 7)
+    want = _naive(batch, monkeypatch)
+    _armed(monkeypatch, 32)
+
+    def boom(*a, **k):
+        raise AssertionError("kernel called")
+
+    with mock.patch.object(top_p_sample, "recover_full", boom):
+        got = rs._random_rejection_sample_with_segment_impl(**batch)
+    assert torch.equal(got, want)
+
+
+def test_max_rows_unsplit_small_step_takes_kernel(monkeypatch):
+    batch = _batch(8, 8)
+    want = _naive(batch, monkeypatch)
+    _armed(monkeypatch, 32)
+    seen = {}
+
+    def spy(logits, *a, **k):
+        seen["rows"] = logits.shape[0]
+        return _interpret_recover_full(logits, *a, **k)
+
+    with mock.patch.object(top_p_sample, "recover_full", spy):
+        got = rs._random_rejection_sample_with_segment_impl(**batch)
+    assert seen["rows"] == 8
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("rows,kernel", [(16, True), (32, True), (48, False), (64, False)])
+def test_max_rows_split_uses_step_rows(monkeypatch, rows, kernel):
+    """Under the row split the gate reads the step's rows, not the rank's
+    block (48 rows = 6 per rank stays on XLA with MAX_ROWS=32)."""
+    batch = _batch(rows, 9)
+    monkeypatch.setenv("TPU_SPEC_SYNTHETIC_FULL_VERIFY_SAMPLER", "1")
+    _armed(monkeypatch, 32)
+    seen = {"calls": 0}
+
+    def spy(logits, *a, **k):
+        seen["calls"] += 1
+        return _interpret_recover_full(logits, *a, **k)
+
+    with mock.patch.object(top_p_sample, "recover_full", spy), mock.patch(
+        "vllm_torchtpu.distributed.pallas_all_reduce.tp_all_gather",
+        lambda x, dim=0: torch.cat([x] * 8),
+    ):
+        rs._random_rejection_sample_with_segment_impl(
+            **batch, row_split_rank=torch.tensor([0], dtype=torch.int32), row_split_tp=8
+        )
+    assert (seen["calls"] > 0) is kernel

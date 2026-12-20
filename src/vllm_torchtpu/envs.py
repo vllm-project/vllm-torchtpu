@@ -527,6 +527,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS: int = 0
     TPU_MINIMAX_M3_PREFILL_CANDIDATES_SLOTS_MIN_CTX: int = 0
     TPU_SPEC_FULL_VERIFY_KERNEL: bool = False
+    TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_PAD_Q: bool = False
     TPU_MINIMAX_M3_MK_MOE_AR: str = ""
     TPU_MINIMAX_M3_DCP_HP_PREFILL_CONFIG: str = ""
@@ -4161,6 +4162,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Same tokens on fixed uniforms; the per-row sums run in another order.
     "TPU_SPEC_FULL_VERIFY_KERNEL": env_bool(
         "TPU_SPEC_FULL_VERIFY_KERNEL", default=False
+    ),
+    # With TPU_SPEC_FULL_VERIFY_KERNEL: only verify steps of at most this many
+    # rows (the step's rows, before TPU_SPEC_VERIFY_ROW_SPLIT) take the kernel;
+    # larger steps keep the XLA verify. 0 (default): every step.
+    "TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS": env_nonnegative_int(
+        "TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS", 0
     ),
     # With TPU_TP_PALLAS_ALL_REDUCE_RH_MODE=i8 / i8rs: a target all-reduce
     # bucket whose rows are not a multiple of 64 (served T96, T160), which

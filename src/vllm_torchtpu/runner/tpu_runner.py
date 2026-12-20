@@ -6450,6 +6450,7 @@ class TPUModelRunner(GPUModelRunner):
                 self._sampler_applies_topk_topp(),
                 None,
                 self._sampler_applies_top_k(),
+                rows,
             )
         )
         tp = 1 if sampler.verify_row_split is None else sampler.verify_row_split[1]

@@ -666,14 +666,20 @@ def _full_verify_kernel_applies(
     apply_topk_topp: bool,
     draft_probs: torch.Tensor | None,
     apply_top_k: bool,
+    verify_rows: int = 0,
 ) -> bool:
     """Whether the full verify runs on the dense-row kernel
     (TPU_SPEC_FULL_VERIFY_KERNEL): the cases `_recover_tokens` sends to the
-    kernel (top-p only, greedy drafting, the full vocabulary)."""
+    kernel (top-p only, greedy drafting, the full vocabulary).
+    ``verify_rows``: the step's verify rows (all ranks' rows under
+    TPU_SPEC_VERIFY_ROW_SPLIT); above TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS
+    (when > 0) the verify keeps the XLA path."""
     from vllm_torchtpu import envs
 
+    max_rows = envs.TPU_SPEC_FULL_VERIFY_KERNEL_MAX_ROWS
     return (
         envs.TPU_SPEC_FULL_VERIFY_KERNEL
+        and not (max_rows > 0 and verify_rows > max_rows)
         and draft_probs is None
         and topk_candidates == 0
         and not (apply_topk_topp and apply_top_k)
@@ -785,7 +791,8 @@ def _random_rejection_sample_with_segment_impl(
             # As below: never true, keeps the rows' work live.
             accepted = accepted | (target_token_probs < 0)
         elif full_sampler and _full_verify_kernel_applies(
-            target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k
+            target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k,
+            total_tokens,
         ):
             # TPU_SPEC_FULL_VERIFY_KERNEL: the same per-row work (argmax,
             # top-p distribution, p(draft), recovery on every row) on the
@@ -820,7 +827,8 @@ def _random_rejection_sample_with_segment_impl(
             # leaves `accepted` unchanged while keeping the gather live.
             accepted = accepted | (target_token_probs < 0)
     elif split_rows is None and _full_verify_kernel_applies(
-        target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k
+        target_logits, topk_candidates, apply_topk_topp, draft_probs, apply_top_k,
+        total_tokens,
     ):
         # TPU_SPEC_FULL_VERIFY_KERNEL on the real verify: the kernel's argmax
         # and p(x) make the accept test below (greedy drafting: u < p(x)).
@@ -1105,7 +1113,8 @@ def _verify_rows_block(
     row_top_p = _rank_rows(top_p, rank, per_rank)
     u = _verify_block_rows(recover_u, rank, per_rank)
     if _full_verify_kernel_applies(
-        logits, topk_candidates, apply_topk_topp, None, apply_top_k
+        logits, topk_candidates, apply_topk_topp, None, apply_top_k,
+        draft_token_ids.shape[0],
     ):
         # TPU_SPEC_FULL_VERIFY_KERNEL: the block's argmax, p(draft) and
         # recovery in one kernel pass per row instead of XLA's argmax, top-p
