@@ -2812,6 +2812,13 @@ def _head_parallel_attend(
             )
         if between is not None:
             extra = between(q, candidates)
+    if extra is not None:
+        # The decode rows' attention runs before the keys merge and the plan,
+        # not between the plan and the page-major kernel, where XLA put it,
+        # so that kernel's program overlays load under the plan, not under
+        # the short switch (overlay waits at its start: 8.7 us a layer at 8K
+        # tokens, XProf with the overlay waits shown).
+        candidates, extra = jax.lax.optimization_barrier((candidates, extra))
     words = own = None
     if row_split_keys:
         # The first round's row split attends runs of tokens per replica:
