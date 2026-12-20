@@ -29,7 +29,9 @@ per layer:
    lane roll of that small window, then a strided roll that moves row ``c``
    by ``c`` (the relative shift of Transformer-XL), all in VMEM. Wide
    buckets' local prefill blocks attend in bands of 128 query rows, each over
-   only its rows' windows (``_Geometry.band_prefill``).
+   only its rows' windows (``_Geometry.band_prefill``); global ones likewise
+   over the keys within ``rel_extent``, after far blocks without the bias
+   (``_Geometry.global_bands``).
 
 Relative states with sinks move as fp32 ``[T, 1, w]`` rows: a token is then a
 leading (untiled) dim, so its DMAs may start and end at any token, and the
@@ -206,14 +208,45 @@ class _Geometry:
         )
 
     @property
+    def global_bands(self) -> bool:
+        """Whether a global layer's prefill blocks attend in bands
+        (``attend_global_bands``): the keys within ``rel_extent`` of a q
+        block's first query in one band block, those before it in far blocks
+        of ``block_kv_prefill`` keys ending there."""
+        return (
+            self.window is None
+            and self.num_tokens >= _WIDE_TOKENS
+            and self.rel_extent % _LANES == 0
+            and self.block_q % _BAND == 0
+            and self.block_kv_prefill % self.page_size == 0
+            # Far blocks land in the band blocks' ring rows.
+            and self.far_pages <= self.band_pages
+            and not self.single_block(self.block_q, self.block_kv_prefill)
+        )
+
+    @property
+    def band_span(self) -> int:
+        """Distances a band's first row keeps with its bias: the window, or a
+        global layer's ``rel_extent``."""
+        return self.rel_extent if self.window is None else self.window
+
+    @property
     def band_keys(self) -> int:
-        """Keys a band attends: its rows' windows, in whole lanes."""
-        return align_to(self.window + _BAND - 1, _LANES)
+        """Keys a band attends: its rows' windows, in whole lanes (a global
+        band ``b`` attends ``b * _BAND`` more, before them)."""
+        return align_to(self.band_span + _BAND - 1, _LANES)
 
     @property
     def band_pages(self) -> int:
         """Pages a band block copies: those of its keys from any first key."""
-        return cdiv(self.window + self.block_q - 1 + self.page_size - 1, self.page_size)
+        return cdiv(
+            self.band_span + self.block_q - 1 + self.page_size - 1, self.page_size
+        )
+
+    @property
+    def far_pages(self) -> int:
+        """Pages a global far block copies, from any first key."""
+        return cdiv(self.block_kv_prefill + self.page_size - 1, self.page_size)
 
     @property
     def band_ring_rows(self) -> int:
@@ -543,27 +576,28 @@ def _kernel(
         for first in range(0, block_pages, run):
             pl.when(first < num)(functools.partial(copy_run, first))
 
-    def start_band_kv(seq, pos0, slot):
-        """Copies a band block's pages so that its window's first key (from
-        query ``pos0``) lands on ring row ``page_size``; copies past the
-        block's pages land on the spare page. A block whose window starts
-        before the sequence zeros the rows of the keys it lacks first (V
-        meets their zero weights)."""
-        first = pos0 - (g.window - 1)
+    def start_band_kv(seq, first, slot, pages):
+        """Copies ``pages`` pages of a band (or global far) block so that its
+        first key ``first`` lands on ring row ``page_size``; copies past the
+        block's pages land on the spare page. A block that starts before the
+        sequence zeros the rows of the keys it lacks first (V meets their zero
+        weights)."""
         lp0 = _div(jnp.maximum(first, 0), ps)
         spare = (g.band_pages + 1) * ps
+        # The rows a block lacking keys may read before its first real key.
+        span = g.window or max(g.rel_extent, g.block_kv_prefill)
 
         @pl.when(first < 0)
         def _():
             if interpret:
-                kv_buf[slot, ps : ps + g.window] = jnp.zeros(
-                    (g.window, *kv_buf.shape[2:]), kv_buf.dtype
+                kv_buf[slot, ps : ps + span] = jnp.zeros(
+                    (span, *kv_buf.shape[2:]), kv_buf.dtype
                 )
             else:
-                rows = pl.ds(ps * g.kv_rows, g.window * g.kv_rows)
-                kv_words[slot, rows] = jnp.zeros((g.window * g.kv_rows, D), jnp.uint32)
+                rows = pl.ds(ps * g.kv_rows, span * g.kv_rows)
+                kv_words[slot, rows] = jnp.zeros((span * g.kv_rows, D), jnp.uint32)
 
-        for i in range(g.band_pages):
+        for i in range(pages):
             row = jnp.minimum(ps + (lp0 + i) * ps - first, spare)
             pltpu.make_async_copy(
                 cache_hbm.at[phys_page(seq, lp0 + i)],
@@ -754,10 +788,88 @@ def _kernel(
                     outs[h][b] = out[j * _BAND : (j + 1) * _BAND]
         return [jnp.concatenate(o, axis=0) for o in outs]
 
+    def attend_global_bands(kv_slot, first, qs, rels, block_q, masked):
+        """Online-softmax update (m_ref, l_ref, acc_ref) of a global q block
+        with its band block (keys from ``first``, the block's first query's
+        ``rel_extent - 1`` before it, landed by ``start_band_kv``): band
+        ``b``'s rows attend the block's first ``band_keys + b * _BAND`` keys,
+        the bias table's zeros past ``rel_extent``, a row's distance to the
+        key on column ``j`` being ``rel_extent - 1 + b * _BAND + row - j``.
+        ``qs`` / ``rels``: the q block's stacked queries and relative states
+        per KV head. ``masked`` also masks keys before the sequence's first."""
+        bands = block_q // _BAND
+        brows, bstack = stacker(_BAND)
+        precision = lax.Precision.HIGHEST if g.bias_dtype == jnp.float32 else None
+        for kh in range(g.num_kv_heads):
+            k_all, v_all = load_kv(
+                kv_slot, kh, g.band_keys + (bands - 1) * _BAND, first_row=ps
+            )
+            work = []
+            for b in range(bands):
+                keys = g.band_keys + b * _BAND
+                # Column x of the window (mod its width) holds distance
+                # rel_extent - 1 + b * _BAND - x.
+                a = g.anchor - (g.rel_extent - 1) - b * _BAND
+                window = jnp.concatenate(
+                    [proj_ref[:, a : a + keys], proj_ref[:, a - _BAND : a]], axis=1
+                )
+                rows_b = [j * block_q + b * _BAND for j in range(group)]
+                q = bstack([qs[kh][r : r + _BAND] for r in rows_b])
+                s = lax.dot_general(
+                    q,
+                    k_all[:keys],
+                    (((1,), (1,)), ((), ())),
+                    preferred_element_type=jnp.float32,
+                )
+                bias = bstack(
+                    [
+                        pltpu.roll(
+                            jnp.dot(
+                                rel[b * _BAND : (b + 1) * _BAND],
+                                window,
+                                precision=precision,
+                                preferred_element_type=jnp.float32,
+                            ),
+                            0,
+                            1,
+                            stride=1,
+                            stride_axis=0,
+                        )[:, :keys]
+                        for rel in rels[kh]
+                    ]
+                )
+                s = s * g.sm_scale + bias
+                col = lax.broadcasted_iota(jnp.int32, (brows, keys), 1)
+                row = lax.broadcasted_iota(jnp.int32, (brows, keys), 0) % _BAND
+                # Keys after the row's query (negative distances) are masked.
+                ok = col - row <= g.rel_extent - 1 + b * _BAND
+                if masked:
+                    ok &= col >= -first
+                work.append((rows_b, jnp.where(ok, s, _NEG), v_all[:keys]))
+            for rows_b, s, v in work:
+                rs = [slice(r, r + _BAND) for r in rows_b]
+                m_prev = bstack([m_ref[kh, r] for r in rs])
+                m_cur = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
+                p = jnp.exp(s - m_cur[:, :1])
+                alpha = jnp.exp(m_prev - m_cur)
+                l_new = alpha * bstack([l_ref[kh, r] for r in rs]) + jnp.sum(
+                    p, axis=1, keepdims=True
+                )
+                pv = jnp.dot(
+                    p.astype(g.compute_dtype), v, preferred_element_type=jnp.float32
+                )
+                acc = alpha[:, :1] * bstack([acc_ref[kh, r] for r in rs]) + pv
+                for j, r in enumerate(rs):
+                    part = slice(j * _BAND, (j + 1) * _BAND)
+                    m_ref[kh, r] = m_cur[part]
+                    l_ref[kh, r] = l_new[part]
+                    acc_ref[kh, r] = acc[part]
+
     def run_phase(num_items, item, block_q, block_kv):
         rows, stack = stacker(block_q)
         single_block = g.single_block(block_q, block_kv)
         band = block_q > 1 and g.band_prefill
+        gbands = block_q > 1 and g.global_bands
 
         def item_kv(i):
             seq, _, n, pos0 = item(i)
@@ -765,6 +877,10 @@ def _kernel(
             key_end = pos0 + n
             if single_block:
                 return seq, pos0, k_first, key_end, 1, 0
+            if gbands:
+                # Far blocks: the keys before the band block's first.
+                num_far = _cdiv(jnp.maximum(pos0 - (g.rel_extent - 1), 0), block_kv)
+                return seq, pos0, k_first, key_end, num_far + 1, num_far
             num_blocks = _cdiv(key_end - k_first, block_kv)
             # Blocks whose every key is >= rel_extent before every query.
             num_far = _div(jnp.maximum(pos0 - g.rel_extent + 1 - k_first, 0), block_kv)
@@ -778,12 +894,32 @@ def _kernel(
             @pl.when(la_item < num_items)
             def _():
                 la_block = counters_ref[_LA_BLOCK]
-                seq, la_pos0, k_first, key_end, num_blocks, _ = item_kv(la_item)
+                seq, la_pos0, k_first, key_end, num_blocks, num_far = item_kv(la_item)
                 k0 = k_first + la_block * block_kv
                 slot = counters_ref[_KV_FETCH]
                 if band:
-                    start_band_kv(seq, la_pos0, slot)
+                    first = la_pos0 - (g.window - 1)
+                    start_band_kv(seq, first, slot, g.band_pages)
                     counters_ref[_KV_ROWS + slot] = g.band_pages * ps
+                elif gbands:
+                    # Far blocks of block_kv keys, ending at the band block's
+                    # first key, then the band block.
+                    is_band = la_block >= num_far
+                    band_first = la_pos0 - (g.rel_extent - 1)
+                    first = jnp.where(
+                        is_band,
+                        band_first,
+                        band_first - (num_far - la_block) * block_kv,
+                    )
+                    pl.when(is_band)(
+                        functools.partial(start_band_kv, seq, first, slot, g.band_pages)
+                    )
+                    pl.when(jnp.logical_not(is_band))(
+                        functools.partial(start_band_kv, seq, first, slot, g.far_pages)
+                    )
+                    counters_ref[_KV_ROWS + slot] = (
+                        jnp.where(is_band, g.band_pages, g.far_pages) * ps
+                    )
                 else:
                     start_kv(seq, k0, key_end, slot, block_kv)
                     counters_ref[_KV_ROWS + slot] = kv_pages(k0, key_end, block_kv) * ps
@@ -964,6 +1100,87 @@ def _kernel(
                 def near_step(b, carry):
                     kv_step(b, near=True)
                     return carry
+
+                if gbands:
+                    band_first = pos0 - (g.rel_extent - 1)
+
+                    def global_step(b, carry):
+                        kv_slot = counters_ref[_KV_CNT]
+                        counters_ref[_KV_CNT] = next_slot(kv_slot, g.kv_slots)
+                        fetch_ahead()
+                        wait_kv(kv_slot)
+                        first = band_first - (num_far - b) * block_kv
+                        pl.when(first >= 0)(
+                            functools.partial(global_far, kv_slot, first, False)
+                        )
+                        pl.when(first < 0)(
+                            functools.partial(global_far, kv_slot, first, True)
+                        )
+                        return carry
+
+                    def global_far(kv_slot, first, masked):
+                        """Online-softmax update with a far block (no bias, no
+                        causal mask), landed from key ``first``."""
+                        for kh in range(g.num_kv_heads):
+                            k, v = load_kv(kv_slot, kh, block_kv, first_row=ps)
+                            scores = []
+                            for h0 in range(group):
+                                rs = slice(h0 * block_q, (h0 + 1) * block_q)
+                                s = lax.dot_general(
+                                    qs[kh][rs],
+                                    k,
+                                    (((1,), (1,)), ((), ())),
+                                    preferred_element_type=jnp.float32,
+                                )
+                                s = s * g.sm_scale
+                                if masked:
+                                    col = lax.broadcasted_iota(
+                                        jnp.int32, (block_q, block_kv), 1
+                                    )
+                                    s = jnp.where(col >= -first, s, _NEG)
+                                scores.append((rs, s))
+                            for rs, s in scores:
+                                update(kh, rs, s, v)
+
+                    def update(kh, rs, s, v):
+                        m_prev = m_ref[kh, rs]
+                        m_cur = jnp.maximum(m_prev, jnp.max(s, axis=1, keepdims=True))
+                        p = jnp.exp(s - m_cur[:, :1])
+                        alpha = jnp.exp(m_prev - m_cur)
+                        l_ref[kh, rs] = alpha * l_ref[kh, rs] + jnp.sum(
+                            p, axis=1, keepdims=True
+                        )
+                        m_ref[kh, rs] = m_cur
+                        pv = jnp.dot(
+                            p.astype(g.compute_dtype),
+                            v,
+                            preferred_element_type=jnp.float32,
+                        )
+                        acc_ref[kh, rs] = alpha[:, :1] * acc_ref[kh, rs] + pv
+
+                    lax.fori_loop(0, num_far, global_step, 0)
+                    kv_slot = counters_ref[_KV_CNT]
+                    counters_ref[_KV_CNT] = next_slot(kv_slot, g.kv_slots)
+                    fetch_ahead()
+                    wait_kv(kv_slot)
+
+                    def emit(masked):
+                        attend_global_bands(
+                            kv_slot, band_first, qs, rels, block_q, masked
+                        )
+                        outs = []
+                        for kh, hs in enumerate(heads):
+                            out = acc_ref[kh, :rows] / l_ref[kh, :rows, :1]
+                            outs += [
+                                out[j * block_q : (j + 1) * block_q]
+                                for j in range(len(hs))
+                            ]
+                        write_out(token, n, outs)
+
+                    # Two programs, so the key mask stays off the common case.
+                    pl.when(band_first >= 0)(functools.partial(emit, False))
+                    pl.when(band_first < 0)(functools.partial(emit, True))
+                    return
 
                 if single_block:
                     kv_step(0, near=True)
@@ -1747,7 +1964,7 @@ def rel_sink_paged_attention(
         # q_rows staging: a prefill block, or 2 tiles per decode of a group.
         q_rows_rows = max(block_q, 2 * _Q_TILE * decode_group_big) + _Q_TILE
         ring_rows, dec_slots, dec_rows, in_slots = block_kv_prefill, 1, page_size, 2
-        if geo.band_prefill:
+        if geo.band_prefill or geo.global_bands:
             ring_rows = geo.band_ring_rows
         if geo.decode_groups:
             # A page past the block: where short contexts' unused pages land.
