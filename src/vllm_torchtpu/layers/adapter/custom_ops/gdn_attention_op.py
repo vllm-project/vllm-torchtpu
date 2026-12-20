@@ -57,7 +57,10 @@ from vllm_torchtpu.layers.adapter.gdn_linear import (
     GdnColumnParallelLinear,
     GdnInterleavedColumnParallelLinear,
 )
-from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    WEIGHT_FLIPPED_ATTR,
+)
 from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention,
     run_jax_gdn_attention_pcp_tp_prefill,
@@ -69,7 +72,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
-from vllm_torchtpu.utils import fresh_buffer
+from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 _GDN_PCP_AXIS_NAME = "pcp"
 _GDN_TP_AXIS_NAME = "tp"
@@ -93,6 +96,22 @@ if TYPE_CHECKING:
 
 
 logger = init_logger(__name__)
+
+# gmm_v2 tiles its N dimension in multiples of the TPU lane count.
+_GMM_N_ALIGN = 128
+
+
+def _is_kn_block_fp8(layer: torch.nn.Module) -> bool:
+    """Whether a linear layer holds a (k, n) FP8 weight with per-block scales
+    [1, k_blocks, 1, n], the format `quantized_matmul` runs through gmm_v2."""
+    scale = getattr(layer, "weight_scale", None)
+    return (
+        getattr(layer, WEIGHT_FLIPPED_ATTR, False)
+        and layer.weight.dtype == torch.float8_e4m3fn
+        and scale is not None
+        and scale.ndim == 4
+        and getattr(layer, "bias", None) is None
+    )
 
 
 def _to_jax_ssm_state_dtype(dtype: torch.dtype) -> jnp.dtype:
@@ -357,6 +376,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
 
+    # Width of in_proj_ba appended to in_proj_qkvz by `_fuse_ba_into_qkvz`;
+    # None while the two projections run as separate matmuls.
+    _fused_ba_cols: int | None = None
+
     # Narrowed to the layer that _create_conv1d installs.
     # pyrefly: ignore[bad-override-mutable-attribute]
     conv1d: GdnColumnParallelLinear
@@ -546,6 +569,68 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         """
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
+        self._fuse_ba_into_qkvz()
+
+    def _fuse_ba_into_qkvz(self) -> None:
+        """Append in_proj_ba's columns to in_proj_qkvz's block-scaled FP8
+        weight and scale, so that one gmm_v2 call computes both projections
+        of the same input (`_project_inputs` splits the result).
+
+        As two calls, every step pays a second kernel launch and a relayout
+        of in_proj_ba's narrow (n_in, 2 * local v heads) weight and scale,
+        which are not stored in gmm_v2's tiling, and a prefill step streams
+        its [tokens, n_in] input twice. The fused width is padded with zero
+        columns to a multiple of the lane count, so the weight keeps the
+        tiled row-major layout gmm_v2 reads without a copy.
+        """
+        qkvz = getattr(self, "in_proj_qkvz", None)
+        ba = getattr(self, "in_proj_ba", None)
+        if (
+            self._fused_ba_cols is not None
+            or qkvz is None
+            or ba is None
+            or self._pcp_streaming_configured
+            or not (_is_kn_block_fp8(qkvz) and _is_kn_block_fp8(ba))
+        ):
+            return
+        if (
+            type(qkvz.quant_method) is not type(ba.quant_method)
+            or qkvz.weight.shape[0] != ba.weight.shape[0]
+            or qkvz.weight_scale.shape[:-1] != ba.weight_scale.shape[:-1]
+            or qkvz.weight_block_size != ba.weight_block_size
+        ):
+            return
+        k_in, n_qkvz = qkvz.weight.shape
+        n_ba = ba.weight.shape[1]
+        pad = -(n_qkvz + n_ba) % _GMM_N_ALIGN
+        device = qkvz.weight.device
+        # Concatenated in bfloat16, which holds every float8_e4m3fn value
+        # exactly (fresh_buffer's float8 note).
+        weight = torch.cat(
+            [
+                qkvz.weight.to(torch.bfloat16),
+                ba.weight.to(torch.bfloat16),
+                torch.zeros(k_in, pad, dtype=torch.bfloat16, device=device),
+            ],
+            dim=1,
+        ).to(qkvz.weight.dtype)
+        scale = torch.cat(
+            [
+                qkvz.weight_scale,
+                ba.weight_scale,
+                torch.ones(
+                    (*qkvz.weight_scale.shape[:-1], pad),
+                    dtype=qkvz.weight_scale.dtype,
+                    device=device,
+                ),
+            ],
+            dim=-1,
+        )
+        qkvz.weight.data = fresh_buffer(weight)
+        qkvz.weight_scale.data = fresh_buffer(scale)
+        if device.type == "tpu":
+            synchronize_tensors([qkvz.weight, qkvz.weight_scale])
+        self._fused_ba_cols = n_ba
 
     def get_state_shape(
         self,
@@ -1136,13 +1221,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             a = a.contiguous()
         else:
             mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
-            ba, _ = self.in_proj_ba(hidden_states)
 
             # Every checkpoint loader produces [q, k, v, z] and [b, a].
             qkv_size = self.tp_head_geometry.local_conv_dim(
                 self.head_k_dim, self.head_v_dim
             )
             z_size = self.value_dim // self.tp_size
+            qkvz_size = qkv_size + z_size
+            if self._fused_ba_cols is None:
+                ba, _ = self.in_proj_ba(hidden_states)
+            else:
+                ba = mixed_qkvz[..., qkvz_size : qkvz_size + self._fused_ba_cols]
+                mixed_qkvz = mixed_qkvz[..., :qkvz_size]
             mixed_qkv, z = mixed_qkvz.split([qkv_size, z_size], dim=-1)
             z = z.reshape(z.size(0), -1, self.head_v_dim)
             b, a = ba.chunk(2, dim=-1)

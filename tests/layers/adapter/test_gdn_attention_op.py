@@ -1942,6 +1942,93 @@ def test_flipped_qkvz_fp8_block_weight_is_the_kept_one_transposed(
     torch.testing.assert_close(flipped_scale, kept_scale, rtol=0, atol=0)
 
 
+class _BlockFp8Linear:
+    """A linear layer in the (k, n) FP8 per-block format gmm_v2 runs
+    (weight [k, n], scale [1, k / 512, 1, n]), computed in float32."""
+
+    quant_method = SimpleNamespace()
+    weight_block_size = (1, 512)
+    bias = None
+
+    def __init__(self, k_in, n_out, generator):
+        from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+        weight = torch.randint(-16, 17, (k_in, n_out), generator=generator) / 16
+        scale = 2.0 ** torch.randint(
+            -4, 1, (1, k_in // 512, 1, n_out), generator=generator
+        )
+        self.weight = torch.nn.Parameter(
+            weight.to(torch.float8_e4m3fn), requires_grad=False
+        )
+        self.weight_scale = torch.nn.Parameter(scale.float(), requires_grad=False)
+        setattr(self, WEIGHT_FLIPPED_ATTR, True)
+
+    def __call__(self, x):
+        scale = self.weight_scale[0, :, 0, :].repeat_interleave(512, dim=0)
+        return x.float() @ (self.weight.float() * scale), None
+
+
+def _fusable_qwen38_attn(tp_size=32, k_in=1024):
+    generator = torch.Generator().manual_seed(20261220)
+    attn = _qwen38_gdn_attn("model.layers.0.linear_attn", tp_size=tp_size)
+    attn.value_dim = attn.num_v_heads * attn.head_v_dim
+    attn._pcp_streaming_configured = False
+    geometry = attn.tp_head_geometry
+    n_qkvz = geometry.local_conv_dim(attn.head_k_dim, attn.head_v_dim) + (
+        attn.value_dim // tp_size
+    )
+    n_ba = 2 * (attn.num_v_heads // tp_size)
+    attn.in_proj_qkvz = _BlockFp8Linear(k_in, n_qkvz, generator)
+    attn.in_proj_ba = _BlockFp8Linear(k_in, n_ba, generator)
+    x = torch.randint(-8, 9, (5, k_in), generator=generator) / 16
+    return attn, x
+
+
+def test_fused_ba_projection_gives_the_separate_projections_outputs():
+    """in_proj_ba's columns appended to in_proj_qkvz (padded to 128 lanes)
+    give the same (mixed_qkv, z, b, a) as the two separate matmuls."""
+    attn, x = _fusable_qwen38_attn()
+    n_qkvz = attn.in_proj_qkvz.weight.shape[1]
+    separate = attn._project_inputs(x)
+
+    attn._fuse_ba_into_qkvz()
+
+    assert attn._fused_ba_cols == attn.in_proj_ba.weight.shape[1]
+    fused_n = attn.in_proj_qkvz.weight.shape[1]
+    assert fused_n % 128 == 0 and fused_n >= n_qkvz + attn._fused_ba_cols
+    assert attn.in_proj_qkvz.weight_scale.shape[-1] == fused_n
+    assert attn.in_proj_qkvz.weight.dtype == torch.float8_e4m3fn
+    for got, want in zip(attn._project_inputs(x), separate, strict=True):
+        torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+def test_fused_ba_projection_is_applied_once():
+    attn, _ = _fusable_qwen38_attn()
+    attn._fuse_ba_into_qkvz()
+    fused = attn.in_proj_qkvz.weight.data_ptr()
+    attn._fuse_ba_into_qkvz()
+    assert attn.in_proj_qkvz.weight.data_ptr() == fused
+
+
+@pytest.mark.parametrize("case", ["pcp", "bf16_ba", "kept_layout"])
+def test_fused_ba_projection_leaves_other_layouts_alone(case):
+    from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
+
+    attn, _ = _fusable_qwen38_attn()
+    if case == "pcp":
+        attn._pcp_streaming_configured = True
+    elif case == "bf16_ba":
+        attn.in_proj_ba.weight.data = attn.in_proj_ba.weight.data.to(torch.bfloat16)
+    else:
+        setattr(attn.in_proj_qkvz, WEIGHT_FLIPPED_ATTR, False)
+    shape = tuple(attn.in_proj_qkvz.weight.shape)
+
+    attn._fuse_ba_into_qkvz()
+
+    assert attn._fused_ba_cols is None
+    assert tuple(attn.in_proj_qkvz.weight.shape) == shape
+
+
 def test_get_shared_mamba_jax_op_contracts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
