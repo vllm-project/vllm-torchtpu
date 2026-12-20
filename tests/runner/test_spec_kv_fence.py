@@ -20,6 +20,8 @@ deferred draft KV writes."""
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 import torch
 
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
@@ -106,3 +108,44 @@ def test_fence_follows_the_register_ahead_flag():
     ):
         assert not runner._fence_spec_kv_under_token_copy
     assert runner._fence_spec_kv_under_token_copy
+
+
+def _with_connector(runner: TPUModelRunner, connector: str) -> TPUModelRunner:
+    runner.vllm_config = SimpleNamespace(
+        kv_transfer_config=SimpleNamespace(is_kv_producer=True, kv_connector=connector)
+    )
+    return runner
+
+
+def test_offload_only_skips_the_fence_under_the_flag(monkeypatch):
+    # kv_both offloading reads as a producer: fenced by default.
+    runner = _with_connector(
+        _runner(producer=True, method="dflash"), "TPURaidenOffloadingConnector"
+    )
+    monkeypatch.delenv("TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", raising=False)
+    assert runner._fence_spec_kv_under_token_copy
+    monkeypatch.setenv("TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", "1")
+    assert not runner._fence_spec_kv_under_token_copy
+
+
+@pytest.mark.parametrize(
+    "connector", ["TPURaidenConnector", "TPUMultiConnector", "SomeOtherConnector"]
+)
+def test_flag_keeps_the_fence_for_every_other_producer(monkeypatch, connector):
+    # A connector that may serve a consumer stays fenced with the flag on.
+    monkeypatch.setenv("TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", "1")
+    runner = _with_connector(_runner(producer=True, method="dflash"), connector)
+    assert runner._fence_spec_kv_under_token_copy
+    # Connector configs without a kv_connector field keep today's answer.
+    runner = _runner(producer=True, method="dflash")
+    assert runner._fence_spec_kv_under_token_copy
+
+
+def test_flag_never_adds_a_fence(monkeypatch):
+    monkeypatch.setenv("TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", "1")
+    for producer, method in [(False, "dflash"), (True, "ngram"), (True, None)]:
+        runner = _with_connector(
+            _runner(producer=producer, method=method), "TPURaidenConnector"
+        )
+        runner.vllm_config.kv_transfer_config.is_kv_producer = producer
+        assert not runner._fence_spec_kv_under_token_copy

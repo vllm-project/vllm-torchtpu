@@ -307,6 +307,7 @@ if TYPE_CHECKING:
     TPU_DSPARK_CTX_WAIT_MIN_TOKENS: int = 0
     TPU_SPEC_FUSED_POST_BACKBONE: bool = False
     TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS: int = 0
+    TPU_SPEC_KV_FENCE_SKIP_OFFLOAD: bool = False
     TPU_DRAFT_PAIR_COLLECTIVE_ID: int = 0
     TPU_DSPARK_DRAFT_MLP_COL_CHUNKS: int = 0
     # The DSpark draft layer stack + draft lm_head as one Pallas kernel per rank at these draft buckets (rows, comma
@@ -2627,6 +2628,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0: no cap.
     "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS": env_int(
         "TPU_SPEC_FUSED_POST_BACKBONE_MAX_TOKENS", 0
+    ),
+    # No Stage-3 token-copy fence (and no fused post-backbone refusal for
+    # it) when the only KV connector is TPURaidenOffloadingConnector: its
+    # kv_both role reads as a producer, but it has no consumer pulling on
+    # the first token, and its save fence already follows the drafter.
+    "TPU_SPEC_KV_FENCE_SKIP_OFFLOAD": env_bool(
+        "TPU_SPEC_KV_FENCE_SKIP_OFFLOAD", default=False
     ),
     # Barrier-semaphore collective id of the draft pair LSE-merge kernels
     # (kernels/collectives/pair_lse_merge.py). 0 shares the id of the TP
