@@ -29,6 +29,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import pytest
 import torch
 
@@ -46,7 +47,12 @@ from vllm_torchtpu.megakernel.adapter.weight_collector import (
     reshard_layer_experts_ep_to_tp,
 )
 from vllm_torchtpu.megakernel.adapter.weight_source import VLLMWeightSource
-from vllm_torchtpu.megakernel.core.decls import ResolvedModuleGeometry
+from vllm_torchtpu.megakernel.core.decls import (
+    HFParamDecl,
+    ParamTransform,
+    ResolvedModuleGeometry,
+    VLLMAlias,
+)
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.geometry import ModelGeometry
 from vllm_torchtpu.megakernel.core.model_def import (
@@ -430,6 +436,60 @@ def test_routed_experts_wrapper_and_scale_inv_fallback() -> None:
         assert packed["e2"][l_idx].data_ptr() == routed.w2_weight.data_ptr()
     ecopy_off, ecopy_w = packed["plan"].smalls_layout["ecopy"]
     assert torch.any(packed["smalls"][:, 0, ecopy_off : ecopy_off + ecopy_w] > 0.0)
+
+
+def _resolve_expert(weight: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
+    experts = SimpleNamespace(
+        w13_weight=weight,
+        w2_weight=weight,
+        w13_weight_scale_inv=None,
+        w13_weight_scale=scale,
+    )
+    source = VLLMWeightSource.from_layers([experts])
+    alias = VLLMAlias(
+        "experts.w13_weight", ("e13",), scale_source="experts.w13_weight_scale_inv"
+    )
+    decl = HFParamDecl(
+        "e13",
+        "w13",
+        (2, 3, 4),
+        jnp.float8_e4m3fn,
+        transform=ParamTransform(expert_axis=0),
+    )
+    return source.resolve_alias(0, 0, alias, (decl,), {}, R=1, tp_rank=0)["e13"]
+
+
+def test_direct_expert_alias_preserves_parameter() -> None:
+    weight = _param(_fp8(2, 3, 4))
+    assert _resolve_expert(weight, torch.ones(2, 1, 1, 4)) is weight
+
+
+def test_incomplete_expert_alias_does_not_block_other_aliases() -> None:
+    layer = SimpleNamespace(w13_weight=_fp8(2, 3, 4))
+    source = VLLMWeightSource.from_layers([layer])
+    assert not source.has_layer_alias(0, 0, "experts.w13_weight")
+    assert source.has_layer_alias(0, 0, "w13_weight")
+    with pytest.raises(ValueError, match="w2_weight"):
+        wc_mod.get_routed_experts(layer)
+
+
+@pytest.mark.parametrize("shape", [(8,), (1, 2, 4), (2, 4, 1), (2, 2, 4)])
+def test_expert_alias_requires_per_channel_scale(shape: tuple[int, ...]) -> None:
+    with pytest.raises(ValueError, match="per-channel"):
+        _resolve_expert(_fp8(2, 3, 4), torch.ones(shape))
+
+
+@pytest.mark.parametrize(
+    ("weight", "message"),
+    [
+        (_fp8(3, 3, 4)[1:], "offset"),
+        (_fp8(2, 4, 3).transpose(1, 2), "contiguous"),
+        (torch.ones(2, 3, 4), "dtype"),
+    ],
+)
+def test_expert_alias_rejects_implicit_copy(weight: torch.Tensor, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        _resolve_expert(_param(weight), torch.ones(2, 4))
 
 
 def test_load_vllm_weights_validation_errors() -> None:

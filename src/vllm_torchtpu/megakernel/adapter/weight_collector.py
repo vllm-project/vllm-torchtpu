@@ -29,9 +29,13 @@ from vllm_torchtpu.megakernel.adapter.weight_source import (
     WEIGHT_FLIPPED_ATTR,
     TorchArrayOps,
     VLLMWeightSource,
+    _expert_scale,
+    _get_attr_or_scale_variant,
     _need,
     _own,
+    _unwrap_experts,
     find_backbone,
+    get_routed_experts,
     load_vllm_weights,
 )
 from vllm_torchtpu.megakernel.adapter.weight_source import (
@@ -49,18 +53,12 @@ def _try_set(obj: Any, name: str, value: Any) -> None:
             setattr(obj, name, value)
 
 
-def get_routed_experts(mlp: Any) -> Any:
-    """Return the underlying `FusedMoE` / `RoutedExperts` module on `mlp`."""
-    experts = mlp.experts
-    return getattr(experts, "routed_experts", experts)
-
-
 def extract_ecopy_layer(
     layer_idx: int | None,
     layer: Any,
     g: Any,
     ex: ExecSpec,
-    dev: torch.device,
+    dev: torch.device | None,
     *,
     expert_placement: Any = None,
     experts_path: str = "mlp.experts",
@@ -80,7 +78,7 @@ def extract_ecopy_layer(
         cur = getattr(cur, attr, None)
         if cur is None:
             break
-    routed = getattr(cur, "routed_experts", cur) if cur is not None else None
+    routed = _unwrap_experts(cur)
     if routed is not None:
         ec_buf = getattr(routed, "_ecopy", None)
         if ec_buf is not None:
@@ -204,9 +202,9 @@ def apply_tp_moe_flags(experts: Any, *, prebuild_moe_fn: Any = None) -> None:
 
 
 def _expert_scale_attr(experts: Any, weight: str) -> str:
-    for attr in (f"{weight}_scale_inv", f"{weight}_scale"):
-        if hasattr(experts, attr):
-            return attr
+    found = _get_attr_or_scale_variant(experts, f"{weight}_scale_inv")
+    if found is not None and isinstance(found[1], torch.Tensor):
+        return found[0]
     raise ValueError(f"FP8 experts are missing {weight}_scale (or _scale_inv)")
 
 
@@ -236,8 +234,12 @@ def reshard_layer_experts_ep_to_tp(
     if fp8:
         s13_attr = _expert_scale_attr(experts, "w13_weight")
         s2_attr = _expert_scale_attr(experts, "w2_weight")
-        s13_ep = getattr(experts, s13_attr).data[:er].reshape(er, 2 * g.I).contiguous()
-        s2_ep = getattr(experts, s2_attr).data[:er].reshape(er, g.H).contiguous()
+        s13_ep = _expert_scale(
+            getattr(experts, s13_attr).data, experts.w13_weight, "w13_weight"
+        )[:er].contiguous()
+        s2_ep = _expert_scale(
+            getattr(experts, s2_attr).data, experts.w2_weight, "w2_weight"
+        )[:er].contiguous()
 
     if all_gather_fn is None:
         _need(
@@ -273,7 +275,9 @@ def reshard_layer_experts_ep_to_tp(
 
         sync.synchronize(tensors=synced, wait=True)
 
-    apply_tp_moe_flags(mlp.experts, prebuild_moe_fn=prebuild_moe_fn)
+    apply_tp_moe_flags(
+        getattr(mlp, "experts", experts), prebuild_moe_fn=prebuild_moe_fn
+    )
 
 
 __all__ = [
