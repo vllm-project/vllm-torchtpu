@@ -346,29 +346,9 @@ def _moe_fn(
         w2_scale: jax.Array,
         ep_shard_idx: jax.Array,
     ) -> jax.Array:
-        if split > 1:
-            table = _slice_table(
-                mesh_expert_order, w1.shape[0] // (ep * split), ep, split
-            )
-            # [tokens, topk, split]: every slice of each picked expert, with
-            # the expert's weight.
-            topk_ids = jnp.asarray(table, jnp.int32)[topk_ids]
-            topk_weights = jnp.broadcast_to(
-                topk_weights[..., None], topk_ids.shape
-            ).reshape(topk_ids.shape[0], -1)
-            topk_ids = topk_ids.reshape(topk_ids.shape[0], -1)
-        elif mesh_expert_order is not None:
-            relabel = _relabel_table(mesh_expert_order, w1.shape[0] // ep)
+        if mesh_expert_order is not None:
+            relabel = _relabel_table(mesh_expert_order, w1.shape[0] // (ep * split))
             topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]
-        # Shapes are static here, so each compiled token bucket gets its plan.
-        moe_plan = _moe_plan(
-            remote_scatter,
-            num_tokens=x.shape[0],
-            topk=topk_ids.shape[1],
-            num_experts=w1.shape[0],
-            intermediate_size=w2.shape[1],
-            split=split,
-        )
         # A bucket whose gather does not fit staged_tp32's VMEM keeps XLA's.
         rows_per_rank = (x.shape[0] // ep, x.shape[1])
         staged_layout = (
@@ -377,11 +357,20 @@ def _moe_fn(
             and staged_tp32.all_gather_fits(rows_per_rank, x.dtype, gather_layout[1])
             else None
         )
+        # Shapes are static here, so each compiled token bucket gets its plan.
+        moe_plan = _moe_plan(
+            remote_scatter,
+            num_tokens=x.shape[0],
+            topk=topk_ids.shape[1] * split,
+            num_experts=w1.shape[0],
+            intermediate_size=w2.shape[1],
+            split=split,
+        )
         if (
             remote_scatter
             and not spec.use_sp
             and routing_moe_replicated.supported(
-                x.shape[0], topk_ids.shape[1], w1.shape[0], ep
+                x.shape[0], topk_ids.shape[1], w1.shape[0] // split, ep, split
             )
         ):
             return routing_moe_replicated.routing_moe(
@@ -398,7 +387,16 @@ def _moe_fn(
                 ep_axis=spec.ep_axis,
                 plan=moe_plan,
                 gather_layout=staged_layout,
+                split=split,
             )
+        if split > 1:
+            # [tokens, topk * split]: every slice of each picked expert (ids
+            # already relabelled to mesh order), with the expert's weight.
+            table = _slice_table(None, w1.shape[0] // (ep * split), ep, split)
+            topk_ids = jnp.asarray(table, jnp.int32)[topk_ids].reshape(
+                topk_ids.shape[0], -1
+            )
+            topk_weights = jnp.repeat(topk_weights, split, axis=1)
         if staged_layout is not None:
             return _replicated_routing_moe_staged(
                 x,

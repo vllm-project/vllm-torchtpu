@@ -474,9 +474,9 @@ def test_split_slices_the_weights_and_builds_split_ops():
         patch.object(envs, "TPU_MOE_SEQUENCE_PARALLEL_MIN_TOKENS", 256),
         patch.object(bridge, "_split_layer_experts", side_effect=exchange),
     ):
-        _prebuild(layer, build_op=lambda *args, **kw: seen.append(args) or "op")
+        _prebuild(layer, build_op=lambda *args, **kw: seen.append(kw) or "op")
     assert exchanged == [([1], 2)]
-    assert [args[5] for args in seen] == [2, 2]
+    assert [kw["split"] for kw in seen] == [2, 2]
 
 
 @pytest.mark.parametrize(
@@ -652,11 +652,14 @@ def test_op_body_matches_a_reference(
 
 
 @pytest.mark.tpu_test
+@pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
-def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded):
+def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded, split):
     """routing_moe_replicated (one-kernel index glue) against tokamax's own
     replicated-token remote-scatter op on the same operands and plan: the
-    same kernels on the same arrays, so the outputs are equal bitwise."""
+    same kernels on the same arrays, so the outputs are equal bitwise. With
+    expert slices ours takes the whole experts' picks and tokamax's the
+    slices' (`_moe_fn`)."""
     from tokamax._src.ops.experimental.routing_moe.layer import modular
 
     from vllm_torchtpu.kernels import routing_moe_replicated
@@ -673,7 +676,10 @@ def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded):
     weights, ids = _topk(rng.standard_normal((rows, ep * local)), topk)
     if padded:
         weights[rows // 2 :] = 0.0
-    assert routing_moe_replicated.supported(rows, topk, ep * local, ep)
+    table = np.asarray(bridge._slice_table(None, local, ep, split))
+    slice_ids = table[ids].reshape(rows, -1)
+    slice_weights = np.repeat(weights, split, axis=1)
+    assert routing_moe_replicated.supported(rows, topk, ep * local, ep, split)
 
     mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
     spec = bridge._moe_spec(mesh, "silu", use_sp=False)
@@ -681,28 +687,45 @@ def test_replicated_dispatch_matches_tokamax_bitwise(two_devices, padded):
     def put(a, spec):
         return jax.device_put(jnp.asarray(a), NamedSharding(mesh, spec))
 
-    args = (
-        put(x, spec.act_pspec),
-        put(weights, spec.act_pspec),
-        put(ids.astype(np.int32), spec.act_pspec),
+    weights_args = (
         put(w1, spec.w1_pspec),
         put(w2, spec.w2_pspec),
         put(w1_scale, spec.w1_scale_pspec),
         put(w2_scale, spec.w2_scale_pspec),
-        put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec),
     )
+    shard_idx = put(np.arange(ep, dtype=np.int32), spec.ep_shard_idx_pspec)
+    if split > 1:
+        weights_args = jax.jit(bridge._split_experts_fn(mesh, split))(
+            *weights_args, shard_idx
+        )
+
+    def picks(w, i):
+        return put(w, spec.act_pspec), put(i.astype(np.int32), spec.act_pspec)
+
     plan = bridge._moe_plan(
         True,
         num_tokens=rows,
-        topk=topk,
-        num_experts=ep * local,
-        intermediate_size=inter,
+        topk=topk * split,
+        num_experts=ep * local * split,
+        intermediate_size=inter // split,
+        split=split,
     )
     ours = jax.jit(
         lambda *a: routing_moe_replicated.routing_moe(
-            *a, mesh=mesh, activation="silu", ep_axis=bridge.EP_AXIS_NAME, plan=plan
+            *a,
+            mesh=mesh,
+            activation="silu",
+            ep_axis=bridge.EP_AXIS_NAME,
+            plan=plan,
+            split=split,
         )
-    )(*args)
+    )(put(x, spec.act_pspec), *picks(weights, ids), *weights_args, shard_idx)
+    args = (
+        put(x, spec.act_pspec),
+        *picks(slice_weights, slice_ids),
+        *weights_args,
+        shard_idx,
+    )
     theirs = jax.jit(
         lambda *a: modular.routing_moe(
             *a[:7],

@@ -106,6 +106,64 @@ def test_matches_tokamax_glue(tokens, case, dtype):
             np.testing.assert_array_equal(np.asarray(g), np.asarray(w), err_msg=name)
 
 
+@pytest.mark.parametrize("tokens", [64, 128])
+@pytest.mark.parametrize("case", ["uniform", "padded"])
+def test_split_matches_tokamax_glue_on_the_slices(tokens, case):
+    """Expert slices: each rank's rows are its group's whole rows with each
+    pick's slot that of the rank's slice, and its records weight every
+    slice's pick, as tokamax's glue writes them for picks of both slices."""
+    split = 2
+    rng = np.random.default_rng(tokens)
+    ids, weights = _routing(tokens, case, rng)
+    ids, weights = jnp.asarray(ids), jnp.asarray(weights, jnp.bfloat16)
+    tokens_per_rank = tokens // EP
+    picks = tokens * TOPK
+    for shard in (0, 5, EP - 1):
+        sizes, scatter, gather, records = dispatch_metadata(
+            ids,
+            weights,
+            jnp.array([shard], jnp.int32),
+            num_experts=EXPERTS,
+            tokens_per_rank=tokens_per_rank,
+            split=split,
+            interpret=True,
+        )
+        want_sizes, order, want_gather, _ = _tokamax_glue(
+            ids, weights, shard, tokens_per_rank
+        )
+        pad = np.zeros(picks * (split - 1), np.int32)
+        np.testing.assert_array_equal(np.asarray(sizes), np.asarray(want_sizes))
+        np.testing.assert_array_equal(
+            np.asarray(scatter),
+            np.concatenate([np.asarray(order) * split + shard % split, pad]),
+        )
+        np.testing.assert_array_equal(
+            np.asarray(gather), np.concatenate([np.asarray(want_gather), pad])
+        )
+        # tokamax's records of the slices' picks: each weight once per slice.
+        want = _slice_records(
+            np.repeat(np.asarray(weights), split, 1), shard, tokens_per_rank
+        )
+        np.testing.assert_array_equal(np.asarray(records)[: want.size], want)
+        assert not np.asarray(records)[want.size :].any()
+
+
+def _slice_records(weights, shard, tokens_per_rank):
+    """output_reduce_unpack's records for these weights' picks, unpadded."""
+    topk = weights.shape[1]
+    own = weights[shard * tokens_per_rank : (shard + 1) * tokens_per_rank]
+    valid = own != 0
+    k = np.arange(topk)
+    k_lo = np.where(valid, k, topk).min(1)
+    k_hi = np.where(valid, k, -1).max(1)
+    span = np.maximum(k_hi - k_lo + 1, 0)
+    k_lo = np.where(span > 0, k_lo, 0)
+    w16 = np.asarray(jnp.asarray(own, jnp.bfloat16).view(jnp.uint16)).astype(np.int32)
+    return np.concatenate([k_lo[:, None], span[:, None], (w16 << 16) | w16], 1).reshape(
+        -1
+    )
+
+
 def test_refuses_shapes_without_whole_lane_tiles():
     ids = jnp.zeros((32, TOPK), jnp.int32)
     with pytest.raises(ValueError, match="unsupported"):

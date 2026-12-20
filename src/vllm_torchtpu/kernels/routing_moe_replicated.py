@@ -23,6 +23,13 @@ exclusive prefix of the group sizes) plus the picks of that expert before it
 in flattened order, and the row -> pick map is a select-sum over the picks.
 `_output_reduce` then sums each of the rank's tokens' rows with tokamax's own
 per-token reduction, without the 16-token padding of tokamax's kernel.
+
+With expert slices (layers/adapter/routing_moe.py, "Expert slices") every
+pick of an expert is routed to each of its S slices. The sorted order of the
+slices restricted to one device is the sorted order of the whole experts of
+its group, so the kernel sorts the whole picks, and each device runs
+routing_gmm on the whole group sizes from its group's first expert: its rows
+are its group's whole rows, each scattered to the slot of its own slice.
 """
 
 import functools
@@ -62,24 +69,34 @@ _MAX_EXPERT_TILES = 8
 _MAX_TOKENS = 256
 
 
-def supported(num_tokens: int, topk: int, num_experts: int, ep_size: int) -> bool:
-    """Shapes `dispatch_metadata` and `routing_moe` handle.
+# Bounds the lane rows of the output reduction's weight records under slices.
+_MAX_RECORD_ROWS = 8
+
+
+def supported(
+    num_tokens: int, topk: int, num_experts: int, ep_size: int, split: int = 1
+) -> bool:
+    """Shapes `dispatch_metadata` and `routing_moe` handle, for whole experts
+    (`num_experts`, `topk` picks per token) served in `split` slices.
 
     Picks fill whole lane tiles, and there are at least as many picks as
     experts: below that routing_gmm walks only the experts with rows and
     reads the sorted rows' experts, which this kernel does not produce. The
     experts (and the skip id) fit `_MAX_EXPERT_TILES` lane tiles, and each
-    rank's weight records fit one lane row.
+    rank's weight records fit one lane row (`_MAX_RECORD_ROWS` with slices,
+    whose records list every slice's pick).
     """
+    record_rows = 1 if split == 1 else _MAX_RECORD_ROWS
     picks = num_tokens * topk
     tokens_per_rank, rest = divmod(num_tokens, ep_size)
     return (
         rest == 0
+        and ep_size % split == 0
         and picks % LANES == 0
         and num_experts <= picks <= 2560
         and num_tokens <= _MAX_TOKENS
         and pl.cdiv(num_experts + 1, LANES) <= _MAX_EXPERT_TILES
-        and tokens_per_rank * (topk + 2) <= LANES
+        and tokens_per_rank * (topk * split + 2) <= record_rows * LANES
     )
 
 
@@ -132,6 +149,7 @@ def _kernel(
     *,
     num_experts: int,
     tokens_per_rank: int,
+    split: int,
 ):
     num_tokens, topk = ids_ref.shape
     picks = num_tokens * topk
@@ -170,7 +188,8 @@ def _kernel(
         pos.append(jnp.sum(hot * cur, axis=1, keepdims=True))  # [T, 1]
         cur = cur + hot
 
-    # Row -> pick: row p takes the flattened index of the pick at position p.
+    # Row -> pick: row p takes the flattened index of the pick at position p,
+    # scattered to the slot of this device's slice of the pick's expert.
     token = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, LANES), 0).astype(f32)
     lane = jax.lax.broadcasted_iota(jnp.int32, (num_tokens, LANES), 1).astype(f32)
     for r in range(picks // LANES):
@@ -178,16 +197,26 @@ def _kernel(
         for k in range(topk):
             row = row + jnp.where(pos[k] == lane + r * LANES, token * topk + k, 0)
         flat = jnp.sum(row, axis=0, keepdims=True)
-        scatter_ref[r : r + 1, :] = flat.astype(jnp.int32)
+        if split > 1:
+            flat_slot = flat * split + (shard_ref[0] % split).astype(f32)
+        else:
+            flat_slot = flat
+        scatter_ref[r : r + 1, :] = flat_slot.astype(jnp.int32)
         gather_ref[r : r + 1, :] = _f32_floordiv(flat, topk).astype(jnp.int32)
+    # Rows past the picks, which routing_gmm never reaches: the arrays have
+    # the length of the slices' picks, which sizes routing_gmm's output.
+    for r in range(picks // LANES, scatter_ref.shape[0]):
+        scatter_ref[r : r + 1, :] = jnp.zeros((1, LANES), jnp.int32)
+        gather_ref[r : r + 1, :] = jnp.zeros((1, LANES), jnp.int32)
     for r in range(group_sizes_ref.shape[0]):
         lanes = slice(r * LANES, (r + 1) * LANES)
         group_sizes_ref[r : r + 1, :] = sizes[:, lanes].astype(jnp.int32)
 
     # Output reduction records of this rank's tokens: [k_lo, span, w[topk]]
-    # per token, each weight's bf16 bits in both halves of a word (tokamax
-    # combine kernel's TokenWeights), zeros after them.
-    record = topk + 2
+    # per token over the slices' picks (each weight once per slice), each
+    # weight's bf16 bits in both halves of a word (tokamax combine kernel's
+    # TokenWeights), zeros after them.
+    record = topk * split + 2
     # The rank's rows, picked by masked sums of their bits (exact: one term
     # each, and a -0.0 weight keeps its sign bit): a dynamic row slice need
     # not be tile-aligned.
@@ -207,17 +236,29 @@ def _kernel(
     k_hi = jnp.max(jnp.where(valid, k_iota, -1), axis=1, keepdims=True)
     span = jnp.maximum(k_hi - k_lo + 1, 0)
     k_lo = jnp.where(span > 0, k_lo, 0)
+    if split > 1:
+        k_lo, span = k_lo * split, span * split
     bits = _bf16_bits(own)
     packed = jax.lax.shift_left(bits, 16) | bits
     word = jax.lax.broadcasted_iota(jnp.int32, (1, LANES), 1)
-    words = jnp.zeros((1, LANES), jnp.int32)
+    words = [jnp.zeros((1, LANES), jnp.int32) for _ in range(records_ref.shape[0])]
+
+    def put(i, value):
+        r, lane_i = divmod(i, LANES)
+        words[r] = jnp.where(word == lane_i, value, words[r])
+
     for t in range(tokens_per_rank):
         base = t * record
-        words = jnp.where(word == base, k_lo[t : t + 1], words)
-        words = jnp.where(word == base + 1, span[t : t + 1], words)
+        put(base, k_lo[t : t + 1])
+        put(base + 1, span[t : t + 1])
         for k in range(topk):
-            words = jnp.where(word == base + 2 + k, packed[t : t + 1, k : k + 1], words)
-    records_ref[...] = words
+            for h in range(split):
+                put(base + 2 + k * split + h, packed[t : t + 1, k : k + 1])
+    if len(words) == 1:
+        records_ref[...] = words[0]
+    else:
+        for r, row_words in enumerate(words):
+            records_ref[r : r + 1, :] = row_words
 
 
 def _hbm_outputs_kernel(body, shard_ref, ids_ref, w_ref, *refs):
@@ -236,7 +277,7 @@ def _hbm_outputs_kernel(body, shard_ref, ids_ref, w_ref, *refs):
 
 @functools.partial(
     jax.jit,
-    static_argnames=("num_experts", "tokens_per_rank", "interpret"),
+    static_argnames=("num_experts", "tokens_per_rank", "split", "interpret"),
 )
 def dispatch_metadata(
     topk_ids: jax.Array,
@@ -245,43 +286,53 @@ def dispatch_metadata(
     *,
     num_experts: int,
     tokens_per_rank: int,
+    split: int = 1,
     interpret: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     """The arrays tokamax's routing MoE builds before and after routing_gmm.
 
     topk_ids [T, K] int32 global expert ids, topk_weights [T, K], shard [1]
-    this rank's EP index. Returns `(group_sizes [E], scatter [T*K],
-    gather [T*K], records [128])`:
+    this rank's EP index. Returns `(group_sizes [E], scatter [T*K*S],
+    gather [T*K*S], records [128 * n])`, S = `split`:
 
+    - group_sizes: picks per expert, picks of zero weight left out;
     - scatter: flattened pick index of each row of the stable sort by
       expert id, picks of zero weight sorted last as expert `num_experts`;
-    - gather = scatter // K;
+      with S > 1 the slot of this rank's slice of that pick (the pick's
+      index * S + shard % S), as if every pick were S picks, one per slice;
+    - gather = the row's token;
     - records: the weight records of this rank's `tokens_per_rank` tokens,
-      `[k_lo, span, w[K]]` each, as tokamax's output reduction reads them
-      (`TokenWeights`), zero-padded to one lane row.
+      `[k_lo, span, w[K*S]]` each over the slices' picks, as tokamax's
+      output reduction reads them (`TokenWeights`), zero-padded to whole
+      lane rows.
+
+    scatter and gather hold T*K rows, then zeros.
 
     ``interpret`` runs the kernel on the host, for tests without a TPU.
     """
     num_tokens, topk = topk_ids.shape
     ep_size = num_tokens // tokens_per_rank
-    if not supported(num_tokens, topk, num_experts, ep_size):
+    if not supported(num_tokens, topk, num_experts, ep_size, split):
         raise ValueError(
             f"unsupported dispatch shape {topk_ids.shape} at {tokens_per_rank} "
-            f"tokens per rank, {num_experts} experts"
+            f"tokens per rank, {num_experts} experts in {split} slice(s)"
         )
-    picks = num_tokens * topk
-    rows = picks // LANES
+    rows = num_tokens * topk * split // LANES
+    record_rows = pl.cdiv(tokens_per_rank * (topk * split + 2), LANES)
     out_shape = (
         jax.ShapeDtypeStruct((pl.cdiv(num_experts, LANES), LANES), jnp.int32),
         jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
         jax.ShapeDtypeStruct((rows, LANES), jnp.int32),
-        jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+        jax.ShapeDtypeStruct((record_rows, LANES), jnp.int32),
     )
     sizes, scatter, gather, records = pl.pallas_call(
         functools.partial(
             _hbm_outputs_kernel,
             functools.partial(
-                _kernel, num_experts=num_experts, tokens_per_rank=tokens_per_rank
+                _kernel,
+                num_experts=num_experts,
+                tokens_per_rank=tokens_per_rank,
+                split=split,
             ),
         ),
         out_shape=tuple(pltpu.HBM(o.shape, o.dtype) for o in out_shape),
@@ -402,6 +453,7 @@ def _replicated_moe_local(
     *,
     cfg: tk_config.RoutingMoEConfig,
     gather_layout=None,
+    split: int = 1,
 ) -> jax.Array:
     """tokamax's per-device routing MoE (modular._routing_moe_local) for
     replicated tokens with remote scatter: the sort, group sizes, row maps
@@ -409,7 +461,8 @@ def _replicated_moe_local(
     (`dispatch_metadata`) instead of ~17 XLA ops, and the output reduction
     sums only this rank's tokens (`_output_reduce`). With `gather_layout`
     (staged_tp32.layout of the mesh) the output all-gather runs on
-    staged_tp32 instead of XLA's ring.
+    staged_tp32 instead of XLA's ring. With `split` > 1 the weights hold
+    expert slices and topk_ids are the whole experts' (module doc).
     """
     num_tokens, topk = topk_ids.shape
     local_experts = w1.shape[0]
@@ -424,9 +477,17 @@ def _replicated_moe_local(
         topk_ids,
         topk_weights,
         shard,
-        num_experts=local_experts * ep,
+        num_experts=local_experts * ep // split,
         tokens_per_rank=tokens_per_rank,
+        split=split,
     )
+    # The whole experts of this device's group start at the group's first
+    # whole expert, in the order of the group's slices on each member.
+    # (Unsigned: signed division's sign fix-up adds scalar XLA ops per call.)
+    group = shard
+    if split > 1:
+        group = (shard.astype(jnp.uint32) // split).astype(jnp.int32)
+    group_offset = group * local_experts
     rows = tk_gmm.routing_gmm(
         x=x_compact,
         w=w,
@@ -436,11 +497,11 @@ def _replicated_moe_local(
         scatter=tk_arg.RoutingWrapper.create(scatter, remote_axis=cfg.spec.ep_axis),
         fuse_act=cfg.spec.activation,
         out_format=cfg.gmm_out_format,
-        group_offset=shard * local_experts,
+        group_offset=group_offset,
         custom_plan=cfg.plan.gmm_plan,
     )
     reduce_cfg = _output_reduce_config(
-        rows, tokens_per_rank, topk, cfg.plan.combine_plan
+        rows, tokens_per_rank, topk * split, cfg.plan.combine_plan
     )
     out = _output_reduce(records, rows.data, reduce_cfg)
     if gather_layout is not None:
@@ -470,15 +531,17 @@ def routing_moe(
     ep_axis,
     plan: tk_plan.RoutingMoEPlan,
     gather_layout=None,
+    split: int = 1,
 ) -> jax.Array:
     """tk_modular.routing_moe for replicated tokens with remote scatter, on
-    `_replicated_moe_local`: same spec, plan and sharding. gather_layout:
-    see `_replicated_moe_local`."""
+    `_replicated_moe_local`: same spec, plan and sharding. gather_layout,
+    split: see `_replicated_moe_local`; with split > 1 the spec is that of
+    the slices' picks, as tk_modular.routing_moe gets them."""
     moe_spec = tk_moe_spec.RoutingMoESpec.create(
         x=tk_spec.ActivationSpec(
             row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
         ),
-        topk=topk_ids.shape[1],
+        topk=topk_ids.shape[1] * split,
         w1=tk_arg.SingleWeightWrapper.create(
             w1, w1_scale, None, fused_gate_up=True
         ).spec,
@@ -504,7 +567,9 @@ def routing_moe(
     if plan.gmm_plan is not None and plan.gmm_plan.live_group_walk:
         raise ValueError("routing_moe_replicated does not support live_group_walk")
     return jax.shard_map(
-        functools.partial(_replicated_moe_local, cfg=cfg, gather_layout=gather_layout),
+        functools.partial(
+            _replicated_moe_local, cfg=cfg, gather_layout=gather_layout, split=split
+        ),
         mesh=mesh,
         in_specs=(
             moe_spec.act_pspec,
