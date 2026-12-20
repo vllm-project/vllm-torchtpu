@@ -389,8 +389,12 @@ def _get_fused_moe_shared_custom_op(
         return op
     kernel_instance_id = _allocate_kernel_instance_id()
     if stacked and e4m3_rows:
-        raise NotImplementedError("stacked experts (MKB) take bf16 rows, not e4m3 rows")
-    if stacked:
+        fn = (
+            _fused_moe_shared_e4m3_tp_dense_stacked_func
+            if tp_dense
+            else _fused_moe_shared_e4m3_stacked_func
+        )
+    elif stacked:
         fn = _fused_moe_shared_tp_dense_stacked_func if tp_dense else _fused_moe_shared_stacked_func
     elif e4m3_rows:
         fn = (
@@ -855,6 +859,81 @@ def _fused_moe_shared_e4m3_tp_dense_func(
     )
 
 
+def _fused_moe_shared_e4m3_stacked_func(
+    hidden_q8: jax.Array,
+    hidden_row_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    layer: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_e4m3_func` over [L, ...] expert stacks plus the
+    layer row (TPU_MINIMAX_M3_MK_BACKBONE)."""
+    return fused_moe_func(
+        hidden_q8, w1, w2, w1_scale, w2_scale, None, None, topk_weights, topk_ids,
+        experts_start, topk=topk, activation=activation, use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, skip_padded_tokens=skip_padded_tokens,
+        shared_act=shared_act, shared_w=shared_w, shared_scale=shared_scale,
+        native_experts=native_experts, layer=layer, hidden_row_scale=hidden_row_scale,
+    )
+
+
+def _fused_moe_shared_e4m3_tp_dense_stacked_func(
+    hidden_q8: jax.Array,
+    hidden_row_scale: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    topk_weights: jax.Array,
+    topk_ids: jax.Array,
+    experts_start: jax.Array | None,
+    shared_act: jax.Array,
+    shared_w: jax.Array,
+    shared_scale: jax.Array,
+    tp_dense_w: jax.Array,
+    tp_dense_s: jax.Array,
+    layer: jax.Array,
+    topk: int = 1,
+    activation: str = "silu",
+    use_ep: bool = False,
+    use_sparse_core: bool = True,
+    onehot_moe_permute_threshold: int = 0,
+    rhs_quant_dtype: jnp.dtype | None = None,
+    skip_padded_tokens: bool = False,
+    native_experts: int | None = None,
+) -> jax.Array:
+    """`_fused_moe_shared_e4m3_stacked_func` taking (and not reading) the
+    TP-dense decode copy, as `_fused_moe_shared_tp_dense_stacked_func` does."""
+    del tp_dense_w, tp_dense_s
+    return _fused_moe_shared_e4m3_stacked_func(
+        hidden_q8, hidden_row_scale, w1, w2, w1_scale, w2_scale, topk_weights,
+        topk_ids, experts_start, shared_act, shared_w, shared_scale, layer,
+        topk=topk, activation=activation, use_ep=use_ep,
+        use_sparse_core=use_sparse_core,
+        onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+        rhs_quant_dtype=rhs_quant_dtype, skip_padded_tokens=skip_padded_tokens,
+        native_experts=native_experts,
+    )
+
+
 def prebuild_fused_moe_shared_kernel(**kwargs) -> None:
     """Build the shared-in-combine op outside a traced forward."""
     _get_fused_moe_shared_custom_op(**kwargs)
@@ -869,6 +948,7 @@ def fused_moe_shared_e4m3_ready(
     skip_padded_tokens: bool | None = None,
     tp_dense: bool = False,
     native_experts: int | None = None,
+    stacked: bool = False,
 ) -> bool:
     """Whether the e4m3-rows shared-in-combine op (TPU_MOE_SP_E4M3_LHS) was
     prebuilt: a traced forward must not build a jax_op on first use."""
@@ -882,8 +962,7 @@ def fused_moe_shared_e4m3_ready(
         skip_padded_tokens,
         tp_dense,
         native_experts,
-        "e4m3_rows",
-    )
+    ) + (("stacked",) if stacked else ()) + ("e4m3_rows",)
     return key in _fused_moe_shared_kernel_cache
 
 

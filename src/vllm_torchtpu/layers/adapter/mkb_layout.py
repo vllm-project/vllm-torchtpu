@@ -489,9 +489,13 @@ def _prebuild_ep_ops(routed_layers: Sequence[Any]) -> None:
             prebuild_fused_moe_kernel(topk=topk, activation=act, use_ep=use_ep,
                                       native_experts=native, stacked=True)
         if envs.TPU_MINIMAX_M3_SHARED_IN_COMBINE:
-            prebuild_fused_moe_shared_kernel(topk=topk, activation=act, use_ep=use_ep,
-                                             tp_dense=moe_tp_dense.active(routed),
-                                             native_experts=native, stacked=True)
+            for e4m3_rows in (False, True) if envs.TPU_MOE_SP_E4M3_LHS else (False,):
+                # e4m3_rows: the variant SP steps call with the gathered e4m3 rows.
+                prebuild_fused_moe_shared_kernel(
+                    topk=topk, activation=act, use_ep=use_ep,
+                    tp_dense=moe_tp_dense.active(routed), native_experts=native,
+                    stacked=True, e4m3_rows=e4m3_rows,
+                )
 
 
 def arm(model: Any) -> None:

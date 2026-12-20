@@ -797,12 +797,14 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         topk_weights, topk_ids = self._gmm_route(layer, x, router_logits)
         tp_dense = moe_tp_dense.active(layer)
         native = moe_redundant.native_experts(layer)
+        mkb_row = mkb_layout.ep_row(layer)
         if rows is not None and not fused_moe_shared_e4m3_ready(
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer._experts_start is not None,
             tp_dense=tp_dense,
             native_experts=native,
+            stacked=mkb_row is not None,
         ):
             logger.warning_once(
                 "TPU_MOE_SP_E4M3_LHS: the e4m3-rows MoE op was not prebuilt; "
@@ -810,15 +812,13 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             )
             rows = None
         row_kw = {} if rows is None else {"hidden_row_scale": rows[1]}
-        mkb_row = mkb_layout.ep_row(layer)
         if mkb_row is not None:
             # TPU_MINIMAX_M3_MK_BACKBONE: same operand order as apply_monolithic.
-            # Decode-only path: the routed experts take the bf16 rows.
             w13, w2, s13, s2 = mkb_layout.ep_operands(layer)
             experts_start = layer._experts_start
             mkb_layer = mkb_layout.layer_operand(layer)
             return fused_moe_gmm_shared(
-                hidden_states=x,
+                hidden_states=x if rows is None else rows[0],
                 w1=w13,
                 w2=w2,
                 w1_scale=s13,
@@ -834,6 +834,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 tp_dense=(moe_tp_dense.operands(layer) if tp_dense else None),
                 native_experts=native,
                 layer=mkb_layer,
+                **row_kw,
             )
         return fused_moe_gmm_shared(
             hidden_states=x if rows is None else rows[0],

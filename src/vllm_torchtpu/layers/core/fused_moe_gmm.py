@@ -1355,13 +1355,12 @@ def fused_moe_func(
         w2_scale = jnp.expand_dims(w2_scale, 2)
 
     num_tokens, hidden_size = hidden_states.shape
-    if hidden_row_scale is not None and (stacked or not _e4m3_lhs_applies(
-        hidden_states, w1, w2, w1_bias, w2_bias,
+    if hidden_row_scale is not None and not _e4m3_lhs_applies(
+        hidden_states, w1v, w2v, w1_bias, w2_bias,
         topk=topk, use_ep=use_ep, use_sparse_core=use_sparse_core,
         onehot_moe_permute_threshold=onehot_moe_permute_threshold,
         rhs_quant_dtype=rhs_quant_dtype, dual=tp_experts is not None,
-    )):
-        # Stacked experts (MKB) take bf16 rows.
+    ):
         hidden_states = dequantize_rows_fp8(hidden_states, hidden_row_scale)
         hidden_row_scale = None
     # The hidden rows' logical dtype (bf16 for e4m3 rows).
