@@ -234,6 +234,7 @@ BUCKET_TUNE: dict[int, dict[str, Any]] = {
     24: {"rel_fetch": True, "moe.topk_lanes": True},
     32: {"rel_fetch": True, "moe.topk_lanes": True},
     48: {"moe.topk_lanes": True},
+    64: {"moe.topk_lanes": True},
 }
 # VLLM_TPU_MK_BUCKET_TUNE_WIDE=1 (default off): rel_fetch at b48/b64 too (the L45 partial-cycle
 # hang is fixed; exos c32 served env: b48 -266/-245, b64 -104/-105 us per call at ctx 20K/50K,
@@ -337,11 +338,29 @@ def wholestep_tiles(B: int, max_groups: int = 0, flat_rows: int = 0) -> Tiles:
     return t
 
 
+DEFAULT_DCP_VMEM_CUTS = "io,chunk,acc,lean,vmem64,ring"
+DEFAULT_DCP_VMEM_CUT_MIN_ROWS = 16
+DEFAULT_DCP_VMEM_CUT_MAX_ROWS = 32
+
+
 def _vmem_cuts(t: Tiles, B: int) -> Tiles:
-    """Apply VMEM cuts when explicitly configured or from VLLM_TPU_MK_VMEM_CUT_ROWS (default 33)."""
+    """Apply VMEM cuts when explicitly configured or by default on DCP-2 16..32-row buckets
+    (restores `nbe % 3 == 0` `pipe_ep=True`: b16 nbe=12, b32 nbe=9:8, saving ~92 us on b32)."""
     raw_cuts = os.environ.get("VLLM_TPU_MK_VMEM_CUTS", "")
-    cuts = {x for x in raw_cuts.split(",") if x} if raw_cuts else set()
-    cut_rows = int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33") or 33)
+    if raw_cuts.lower() in ("none", "0", "off"):
+        return t
+    if not raw_cuts:
+        if (
+            main_kv_dcp() > 1
+            and DEFAULT_DCP_VMEM_CUT_MIN_ROWS <= B <= DEFAULT_DCP_VMEM_CUT_MAX_ROWS
+        ):
+            cuts = {x for x in DEFAULT_DCP_VMEM_CUTS.split(",") if x}
+            cut_rows = DEFAULT_DCP_VMEM_CUT_MIN_ROWS
+        else:
+            return t
+    else:
+        cuts = {x for x in raw_cuts.split(",") if x}
+        cut_rows = int(os.environ.get("VLLM_TPU_MK_VMEM_CUT_ROWS", "33") or 33)
     if not cuts or cut_rows > B:
         return t
     upd: dict[str, Any] = {}
