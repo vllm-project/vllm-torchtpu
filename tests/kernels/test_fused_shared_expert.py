@@ -20,6 +20,8 @@ import jax
 import jax.numpy as jnp
 import pytest
 import torch
+from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.quantized_matmul import shared_expert as se
 
@@ -239,3 +241,74 @@ def test_fused_shared_expert_prequantized(tokens):
     for got in (pre, out):
         assert jnp.array_equal(plain.view(jnp.int16), got.view(jnp.int16))
     assert jnp.array_equal(copied.view(jnp.uint8), rows[row_map].view(jnp.uint8))
+
+
+def _down_in_kernel(hq, hs, w2, s2, *, down_width, depth, split):
+    """shared_down_start / shared_down_finish in a kernel of their own."""
+    t, inter = hq.shape
+    k = w2.shape[1]
+
+    def kernel(hq_hbm, hs_hbm, w2_hbm, s2_hbm, out_hbm, *scratch):
+        started = se.shared_down_start(
+            hq_hbm, hs_hbm, w2_hbm, s2_hbm, scratch, depth=depth, split=split
+        )
+        se.shared_down_finish(started, out_hbm)
+
+    hbm = pl.BlockSpec(memory_space=pltpu.HBM)
+    return pl.pallas_call(
+        kernel,
+        out_shape=jax.ShapeDtypeStruct((t, k), jnp.bfloat16),
+        in_specs=[hbm] * 4,
+        out_specs=hbm,
+        scratch_shapes=se.shared_down_scratch(
+            t, k, inter, down_width=down_width, depth=depth
+        ),
+    )(hq, hs, w2, s2)
+
+
+@pytest.mark.parametrize("tokens", [512, 1024])
+@pytest.mark.parametrize("window", ["table", (512, 3), (256, 2)])
+def test_fused_shared_expert_down_in_another_kernel(tokens, window):
+    """gate_up_only (with the row copies) and shared_down_start / finish in
+    another kernel, at the table's down windows, at the expert kernel's
+    (512 columns, three deep) and at narrower ones, give the whole kernel's
+    output bit for bit and the same copied rows; a zero row and rows holding
+    inf or NaN."""
+    if se.get_tpu_version() != 7:
+        pytest.skip("the prefill rows of SHARED_EXPERT_TUNING are v7 only")
+    keys = jax.random.split(jax.random.PRNGKey(tokens + 3), 8)
+    w13 = jnp.clip(jax.random.normal(keys[0], (HIDDEN, 2 * INTER)) * 64, -448, 448)
+    w2 = jnp.clip(jax.random.normal(keys[1], (INTER, HIDDEN)) * 64, -448, 448)
+    s13 = (jax.random.uniform(keys[2], (2 * INTER,)) + 0.5) * 1e-3
+    s2 = (jax.random.uniform(keys[3], (HIDDEN,)) + 0.5) * 1e-3
+    x = jax.random.normal(keys[4], (tokens, HIDDEN)) * jnp.exp(
+        jax.random.normal(keys[5], (tokens, 1)) * 4
+    )
+    x = x.at[1].set(0.0).at[2, 7].set(jnp.inf).at[3, 9].set(jnp.nan)
+    x = x.astype(jnp.bfloat16)
+    w = (w13.astype(jnp.float8_e4m3fn), s13, w2.astype(jnp.float8_e4m3fn), s2)
+    rows = jnp.clip(jax.random.normal(keys[6], (tokens, 40, 128)) * 64, -448, 448)
+    rows = rows.astype(jnp.float8_e4m3fn)
+    row_map = jax.random.randint(keys[7], (6 * tokens,), 0, tokens, jnp.int32)
+    down_width, depth, split = se.shared_down_tuning(tokens, HIDDEN, INTER)
+    if window != "table":
+        down_width, depth = window
+    whole, whole_rows = jax.jit(
+        lambda x, r, m, *w: se.fused_shared_expert(
+            se.quantize_rows(x), *w, limit=LIMIT, rows=r, row_map=m
+        )
+    )(x, rows, row_map, *w)
+
+    def split_kernels(x, r, m, w13, s13, w2, s2):
+        (hq, hs), copied = se.fused_shared_expert(
+            se.quantize_rows(x), w13, s13, w2, s2, limit=LIMIT, rows=r, row_map=m,
+            gate_up_only=True,
+        )  # fmt: skip
+        out = _down_in_kernel(
+            hq, hs, w2, s2, down_width=down_width, depth=depth, split=split
+        )
+        return out, copied
+
+    out, copied = jax.jit(split_kernels)(x, rows, row_map, *w)
+    assert jnp.array_equal(whole.view(jnp.int16), out.view(jnp.int16))
+    assert jnp.array_equal(whole_rows.view(jnp.uint8), copied.view(jnp.uint8))

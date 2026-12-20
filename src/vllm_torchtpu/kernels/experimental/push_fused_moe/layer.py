@@ -140,6 +140,7 @@ from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     fp8_swiglu_mlp,
     fp8_swiglu_mlp_pair,
     fused_shared_expert,
+    shared_down_tuning,
 )
 from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
     is_pair_supported as shared_expert_pair_supported,
@@ -483,6 +484,7 @@ def fused_ep_moe_push(
     rowquant_kernel=False,
     shared_prequant=False,
     prefill_ladder=False,
+    shared_down_in_kernel=False,
 ):
     """Run one MoE layer through the push-dispatch fused EP kernel.
 
@@ -621,6 +623,12 @@ def fused_ep_moe_push(
     `prefill_ladder` gives a four-bit build of more than DECODE_PUSH_TOKENS
     rows a shard, at the default tile height and ladder, the tile heights
     kernel.PREFILL_HEIGHT_RUNGS instead of HEIGHT_RUNGS' two. Same outputs.
+
+    `shared_down_in_kernel`, where the fused shared expert reads the
+    prequantized rows (`shared_prequant`), leaves its down projection to the
+    expert kernel, which runs it after the shard's own visits, while it waits
+    for its peers' results (the kernel's `shared_down`); the shared kernel
+    stops after gate/up and the row copies. Same outputs.
     """
     del preprocess_topology
     form = weight_form(weight_format)
@@ -922,7 +930,7 @@ def fused_ep_moe_push(
     if own_rows_direct and hbm_staging and n_pre < g_local:
         copy_split_self = False
 
-    def expert_kernel(fused, tables_in_hbm=False):
+    def expert_kernel(fused, tables_in_hbm=False, shared_down=None):
         return build_push_moe_kernel(
             g_local=g_local,
             capacity=capacity,
@@ -960,6 +968,7 @@ def fused_ep_moe_push(
             ),
             tables_in_hbm=tables_in_hbm,
             own_rows_direct=bool(own_rows_direct),
+            shared_down=shared_down,
             **density_build_kwargs(e_total, e_logical, ep, T, topk, capacity),
         )
 
@@ -1152,6 +1161,7 @@ def fused_ep_moe_push(
         exchange_slab=None,
         copy_moved=None,
         dispatch=None,
+        shared_down=None,
     ):
         """Dispatch tables, SparseCore pre-push, plan, kernel and combine.
 
@@ -1160,11 +1170,21 @@ def fused_ep_moe_push(
         what is left of it), computed between the pre-push and the kernel;
         `copy_moved`, the exchange kernel's copy choice flags (`copy_replicas`);
         `dispatch`, the (slab, receive semaphores) the exchange start
-        allocated for an expert kernel that builds the pair tables itself."""
+        allocated for an expert kernel that builds the pair tables itself;
+        `shared_down`, (w2, s2) where shared_fn stops after gate/up and the
+        expert kernel runs the down projection."""
         me = rank_l[0, 0]
         fused = dispatch is not None
         n_pre_l = 0 if fused else n_pre
-        kfn = expert_kernel(fused)
+        sd_build = None
+        if shared_down is not None:
+            sd_inter, sd_k = shared_down[0].shape
+            down_width, depth, split = shared_down_tuning(t_local, sd_k, sd_inter)
+            # At most 512 columns a window (the T1024 tuning's), which fits
+            # beside the expert kernel's weight slots; a window's width does
+            # not change its products.
+            sd_build = (t_local, sd_k, sd_inter, min(down_width, 512), depth, split)
+        kfn = expert_kernel(fused, shared_down=sd_build)
         pairs_g, scale_bits_g, rows_by_dest = _unpack_routing_exchange(
             exchange, layout, t_local, topk, e_total
         )
@@ -1277,7 +1297,8 @@ def fused_ep_moe_push(
             # The shared expert's kernel copies the rows the pre-push reads.
             with jax.named_scope("moe_shared_expert"):
                 shared_res, q_sorted = shared_fn(*shared_x)
-            shared_out = (shared_res,)
+            # With shared_down: the intermediate (hq, hs) the kernel finishes.
+            shared_out = tuple(shared_res) if shared_down else (shared_res,)
         slab = (
             dispatch[0]
             if fused
@@ -1504,7 +1525,13 @@ def fused_ep_moe_push(
             dispatch=(seg, dmeta),
             slab=slab,
             pair_inputs=pair_inputs,
+            shared_down_inputs=(
+                None if shared_down is None else (*shared_out, *shared_down)
+            ),
         )
+        if shared_down is not None:
+            *combine_tables, shared_res = combine_tables
+            shared_out = (shared_res,)
 
         # The destination's own table: one arrival row per selection slot.
         if combine_tables:
@@ -1704,6 +1731,14 @@ def fused_ep_moe_push(
         if shared_q is not None:
             # fused_shared_expert takes the (rows, scales) pair as its x.
             shared_in = shared_q
+        # The expert kernel runs the down projection of the prequantized rows.
+        shared_down = (
+            (shared_l[2], shared_l[3])
+            if shared_down_in_kernel
+            and shared_q is not None
+            and shared_down_tuning(*x_l.shape, shared_l[2].shape[0]) is not None
+            else None
+        )
         (
             topk_weights,
             packed,
@@ -1853,6 +1888,7 @@ def fused_ep_moe_push(
                         rows=q_l,
                         row_map=tok,
                         scatter_rows=wide_pairs,
+                        gate_up_only=shared_down is not None,
                     )
             else:
                 outs = None
@@ -1909,6 +1945,7 @@ def fused_ep_moe_push(
             exchange_slab,
             copy_moved,
             dispatch,
+            shared_down,
         )
 
     bias_args = tuple(b for b in (w1_bias, w2_bias) if b is not None)
@@ -2028,6 +2065,7 @@ def fused_ep_moe_push(
         bool(rowquant_kernel),
         bool(shared_prequant),
         bool(prefill_ladder),
+        bool(shared_down_in_kernel),
     )
     returns_shared = has_shared and shared_output_scale is None
     out_specs = (

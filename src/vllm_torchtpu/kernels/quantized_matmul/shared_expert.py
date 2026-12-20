@@ -132,6 +132,7 @@ def _kernel(
     n_copies=0,
     scatter_rows=False,
     prequantized=False,
+    gate_up_only=False,
 ):
     if n_copies:
         # The row copies' table rides scalar prefetch, their source and
@@ -141,20 +142,233 @@ def _kernel(
     n_x = 2 if prequantized else 1
     x, refs = tuple(refs[:n_x]), refs[n_x:]
     if n_copies:
-        rows_hbm, w13, s13, w2, s2, out, rows_out, *scratch = refs
-        *scratch, rsem = scratch
+        rows_hbm, *refs = refs
+    # gate_up_only: (w13, s13) in, the quantized intermediate (hq, hs) out.
+    n_w, n_out = (2, 2) if gate_up_only else (4, 1)
+    weights, outs, refs = refs[:n_w], refs[n_w : n_w + n_out], refs[n_w + n_out :]
+    if n_copies:
+        rows_out, *scratch, rsem = refs
         copies = (idx_sm, rows_hbm, rows_out, rsem)
     else:
-        w13, s13, w2, s2, out, *scratch = refs
-        copies = None
+        scratch, copies = refs, None
     if prequantized:
         scratch = [None, *scratch]  # no bf16 staging buffer
-    _mlp(
-        x, w13, s13, w2, s2, out, *scratch,
+    body = _gate_up_kernel if gate_up_only else _mlp
+    body(
+        x, *weights, *outs, *scratch,
         copies=copies, n_copies=n_copies, scatter_rows=scatter_rows,
         width=width, down_width=down_width, depth=depth, split=split,
         quant_rows=quant_rows, limit=limit,
     )  # fmt: skip
+
+
+def _weight_stream(
+    *,
+    width,
+    down_width,
+    depth,
+    split,
+    w13=None,
+    gb=None,
+    ub=None,
+    gsem=None,
+    usem=None,
+    w2=None,
+    w2b=None,
+    w2sem=None,
+):
+    """One weight stream, gate/up windows (where `w13` is given) then down
+    windows (where `w2` is), `depth` deep; each window moves as `split`
+    row-chunk DMAs so more descriptors are in flight. Returns (n_up, n_down,
+    start, wait) over the stream's window index."""
+    inter = 0 if w13 is None else w13.shape[1] // 2
+    n_up = 0 if w13 is None else inter // width
+    n_down = 0 if w2 is None else w2.shape[1] // down_width
+    n_stream = n_up + n_down
+
+    def chunks(src, dst, sem):
+        rows = src.shape[0] // split
+        return tuple(
+            pltpu.make_async_copy(
+                src.at[pl.ds(c * rows, rows)], dst.at[pl.ds(c * rows, rows)], sem
+            )
+            for c in range(split)
+        )
+
+    def stream(i):
+        if i < n_up:
+            slot = i % depth
+            return chunks(
+                w13.at[:, pl.ds(i * width, width)], gb.at[slot], gsem.at[slot]
+            ) + chunks(
+                w13.at[:, pl.ds(inter + i * width, width)], ub.at[slot], usem.at[slot]
+            )
+        j = i - n_up
+        slot = j % depth
+        return chunks(
+            w2.at[:, pl.ds(j * down_width, down_width)], w2b.at[slot], w2sem.at[slot]
+        )
+
+    def start(i):
+        if i < n_stream:
+            for c in stream(i):
+                c.start()
+
+    def wait(i):
+        for c in stream(i):
+            c.wait()
+
+    return n_up, n_down, start, wait
+
+
+def _copy_batches(copies, n_copies, n_up, scatter_rows):
+    """The row copies, issued one batch per gate/up window beside that
+    window's matmuls: their descriptor issue takes the scalar slots the
+    MXU-bound windows leave free. A down window is half as long and does
+    not hide a batch's issue."""
+    batch = -(-n_copies // n_up)
+    issued = [0]
+
+    def copy_batch():
+        lo, issued[0] = issued[0], min(n_copies, issued[0] + batch)
+        if copies is None:
+            return
+        idx_sm, rows_hbm, rows_out, rsem = copies
+        for j in range(lo, issued[0]):
+            if scatter_rows:
+                src, dst = idx_sm[j] >> 16, idx_sm[j] & 0xFFFF
+            else:
+                src, dst = idx_sm[j], j
+            pltpu.make_async_copy(
+                rows_hbm.at[pl.ds(src, 1)], rows_out.at[pl.ds(dst, 1)], rsem
+            ).start()
+
+    return copy_batch
+
+
+def _wait_copies(copies):
+    if copies is not None:
+        # DMA semaphores count bytes: one wait the size of the whole
+        # destination retires every row copy.
+        rows_out = copies[2]
+        pltpu.make_async_copy(rows_out, rows_out, copies[3]).wait()
+
+
+def _dot(a, b):
+    return jax.lax.dot_general(
+        a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
+    )
+
+
+def _land_inputs(x, xb, q, xs, xsem, scales, start, *, depth, quant_rows):
+    """Start the scales, the activations and the first `depth` windows; wait
+    the activations (quantizing bf16 ones) and the scales."""
+    # x is (bf16 rows,) staged in xb and quantized here, or (FP8 rows, row
+    # scales) quantized ahead of the call, which land in q and xs directly.
+    inputs = tuple(
+        pltpu.make_async_copy(src, dst, xsem)
+        for src, dst in zip(x, (xb,) if xb is not None else (q, xs))
+    )
+    # The scales go first: issued behind the weight windows they landed
+    # ~2.3 us after quantized rows did (T1024), a wait in front of the dots.
+    with jax.named_scope("se_input_issue"):
+        for c in scales:
+            c.start()
+        for c in inputs:
+            c.start()
+        for i in range(depth):
+            start(i)
+    with jax.named_scope("se_input_wait"):
+        for c in inputs:
+            c.wait()
+    if xb is not None:
+        with jax.named_scope("se_quant_x"):
+            _quantize_rows(xb, q, xs, rows=quant_rows)
+    for c in scales:
+        c.wait()
+
+
+def _gate_up(
+    q, xs, h, hmax, hq, hs, gb, ub, s13b, zb, *, start, wait, n_up, depth, width,
+    limit, copy_batch,
+):  # fmt: skip
+    """The gate/up windows, the clamped SiLU-and-mul and the intermediate's
+    row quantization into (hq, hs)."""
+    inter = n_up * width
+
+    # Software-pipelined: window i + 1's matmuls are issued before window i's
+    # epilogue, in one basic block, so the scheduler overlaps MXU and VPU work.
+    # The raw f32 products park in VMEM between the two (exact).
+    def gate_up_dots(i):
+        copy_batch()
+        wait(i)
+        zb[i % 2, 0] = _dot(q[...], gb[i % depth])
+        zb[i % 2, 1] = _dot(q[...], ub[i % depth])
+        start(i + depth)
+
+    def gate_up_epilogue(i):
+        zs = [
+            ((zb[i % 2, c] * xs[...]) * s13b[pl.ds(col, width)][None, :]).astype(
+                h.dtype
+            )
+            for c, col in enumerate((i * width, inter + i * width))
+        ]
+        a = silu_and_mul_with_clamp(zs[0], zs[1], limit)
+        h[:, pl.ds(i * width, width)] = a
+        m = jnp.max(jnp.abs(a.astype(jnp.float32)), axis=1, keepdims=True)
+        hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
+
+    with jax.named_scope("se_gate_up"):
+        gate_up_dots(0)
+        for i in range(n_up):
+            if i + 1 < n_up:
+                gate_up_dots(i + 1)
+            gate_up_epilogue(i)
+
+    with jax.named_scope("se_quant_h"):
+        s = _row_scale(hmax[...])
+        hs[...] = s
+        hq[...] = jnp.clip(h[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX).astype(
+            hq.dtype
+        )
+
+
+def _down(
+    hq, hs, w2b, s2b, ob, zd, out, osem, *, start, wait, n_up, n_down, depth,
+    copies=None,
+):  # fmt: skip
+    """The down windows of the quantized intermediate into `out` (HBM), the
+    last output copies (and the row `copies`) waited."""
+    down_width = w2b.shape[-1]
+
+    def output(j):
+        return pltpu.make_async_copy(
+            ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
+        )
+
+    def down_dot(j):
+        wait(n_up + j)
+        zd[j % 2] = _dot(hq[...], w2b[j % depth])
+        start(n_up + j + depth)
+
+    def down_epilogue(j):
+        if j >= 2:
+            output(j - 2).wait()
+        z = (zd[j % 2] * hs[...]) * s2b[pl.ds(j * down_width, down_width)][None, :]
+        ob[j % 2] = z.astype(out.dtype)
+        output(j).start()
+
+    with jax.named_scope("se_down"):
+        down_dot(0)
+        for j in range(n_down):
+            if j + 1 < n_down:
+                down_dot(j + 1)
+            down_epilogue(j)
+
+    with jax.named_scope("se_drain"):
+        for j in range(max(n_down - 2, 0), n_down):
+            output(j).wait()
+        _wait_copies(copies)
 
 
 def _mlp(
@@ -196,167 +410,84 @@ def _mlp(
     quant_rows,
     limit,
 ):
-    inter = w2.shape[0]
-    n_up = inter // width
-    n_down = w2.shape[1] // down_width
-    n_stream = n_up + n_down
-
-    # One weight stream, gate/up windows then down windows, `depth` deep; each
-    # window moves as `split` row-chunk DMAs so more descriptors are in flight.
-    def chunks(src, dst, sem):
-        rows = src.shape[0] // split
-        return tuple(
-            pltpu.make_async_copy(
-                src.at[pl.ds(c * rows, rows)], dst.at[pl.ds(c * rows, rows)], sem
-            )
-            for c in range(split)
-        )
-
-    def stream(i):
-        if i < n_up:
-            slot = i % depth
-            return chunks(
-                w13.at[:, pl.ds(i * width, width)], gb.at[slot], gsem.at[slot]
-            ) + chunks(
-                w13.at[:, pl.ds(inter + i * width, width)], ub.at[slot], usem.at[slot]
-            )
-        j = i - n_up
-        slot = j % depth
-        return chunks(
-            w2.at[:, pl.ds(j * down_width, down_width)], w2b.at[slot], w2sem.at[slot]
-        )
-
-    def start(i):
-        if i < n_stream:
-            for c in stream(i):
-                c.start()
-
-    def wait(i):
-        for c in stream(i):
-            c.wait()
-
-    def output(j):
-        return pltpu.make_async_copy(
-            ob.at[j % 2], out.at[:, pl.ds(j * down_width, down_width)], osem.at[j % 2]
-        )
-
-    # The row copies go out in one batch per gate/up window, beside that
-    # window's matmuls: their descriptor issue takes the scalar slots the
-    # MXU-bound windows leave free. A down window is half as long and does
-    # not hide a batch's issue.
-    batch = -(-n_copies // n_up)
-    issued = [0]
-
-    def copy_batch():
-        lo, issued[0] = issued[0], min(n_copies, issued[0] + batch)
-        if copies is None:
-            return
-        idx_sm, rows_hbm, rows_out, rsem = copies
-        for j in range(lo, issued[0]):
-            if scatter_rows:
-                src, dst = idx_sm[j] >> 16, idx_sm[j] & 0xFFFF
-            else:
-                src, dst = idx_sm[j], j
-            pltpu.make_async_copy(
-                rows_hbm.at[pl.ds(src, 1)], rows_out.at[pl.ds(dst, 1)], rsem
-            ).start()
-
+    n_up, n_down, start, wait = _weight_stream(
+        width=width, down_width=down_width, depth=depth, split=split,
+        w13=w13, gb=gb, ub=ub, gsem=gsem, usem=usem, w2=w2, w2b=w2b, w2sem=w2sem,
+    )  # fmt: skip
     scales = (
         pltpu.make_async_copy(s13, s13b, ssem.at[0]),
         pltpu.make_async_copy(s2, s2b, ssem.at[1]),
     )
-    # x is (bf16 rows,) staged in xb and quantized here, or (FP8 rows, row
-    # scales) quantized ahead of the call, which land in q and xs directly.
-    inputs = tuple(
-        pltpu.make_async_copy(src, dst, xsem)
-        for src, dst in zip(x, (xb,) if xb is not None else (q, xs))
-    )
-    # The scales go first: issued behind the weight windows they landed
-    # ~2.3 us after quantized rows did (T1024), a wait in front of the dots.
-    with jax.named_scope("se_input_issue"):
-        for c in scales:
-            c.start()
-        for c in inputs:
-            c.start()
-        for i in range(depth):
-            start(i)
-    with jax.named_scope("se_input_wait"):
-        for c in inputs:
-            c.wait()
-    if xb is not None:
-        with jax.named_scope("se_quant_x"):
-            _quantize_rows(xb, q, xs, rows=quant_rows)
-    for c in scales:
-        c.wait()
+    _land_inputs(x, xb, q, xs, xsem, scales, start, depth=depth, quant_rows=quant_rows)
+    _gate_up(
+        q, xs, h, hmax, hq, hs, gb, ub, s13b, zb, start=start, wait=wait,
+        n_up=n_up, depth=depth, width=width, limit=limit,
+        copy_batch=_copy_batches(copies, n_copies, n_up, scatter_rows),
+    )  # fmt: skip
+    _down(
+        hq, hs, w2b, s2b, ob, zd, out, osem,
+        start=start, wait=wait, n_up=n_up, n_down=n_down, depth=depth,
+        copies=copies,
+    )  # fmt: skip
 
-    def dot(a, b):
-        return jax.lax.dot_general(
-            a, b, (((1,), (0,)), ((), ())), preferred_element_type=jnp.float32
-        )
 
-    # Software-pipelined: window i + 1's matmuls are issued before window i's
-    # epilogue, in one basic block, so the scheduler overlaps MXU and VPU work.
-    # The raw f32 products park in VMEM between the two (exact).
-    def gate_up_dots(i):
-        copy_batch()
-        wait(i)
-        zb[i % 2, 0] = dot(q[...], gb[i % depth])
-        zb[i % 2, 1] = dot(q[...], ub[i % depth])
-        start(i + depth)
-
-    def gate_up_epilogue(i):
-        zs = [
-            ((zb[i % 2, c] * xs[...]) * s13b[pl.ds(col, width)][None, :]).astype(
-                out.dtype
-            )
-            for c, col in enumerate((i * width, inter + i * width))
-        ]
-        a = silu_and_mul_with_clamp(zs[0], zs[1], limit)
-        h[:, pl.ds(i * width, width)] = a
-        m = jnp.max(jnp.abs(a.astype(jnp.float32)), axis=1, keepdims=True)
-        hmax[...] = m if i == 0 else jnp.maximum(hmax[...], m)
-
-    def down_dot(j):
-        wait(n_up + j)
-        zd[j % 2] = dot(hq[...], w2b[j % depth])
-        start(n_up + j + depth)
-
-    def down_epilogue(j):
-        if j >= 2:
-            output(j - 2).wait()
-        z = (zd[j % 2] * hs[...]) * s2b[pl.ds(j * down_width, down_width)][None, :]
-        ob[j % 2] = z.astype(out.dtype)
-        output(j).start()
-
-    with jax.named_scope("se_gate_up"):
-        gate_up_dots(0)
-        for i in range(n_up):
-            if i + 1 < n_up:
-                gate_up_dots(i + 1)
-            gate_up_epilogue(i)
-
-    with jax.named_scope("se_quant_h"):
-        s = _row_scale(hmax[...])
-        hs[...] = s
-        hq[...] = jnp.clip(h[...].astype(jnp.float32) / s, -_FP8_MAX, _FP8_MAX).astype(
-            hq.dtype
-        )
-
-    with jax.named_scope("se_down"):
-        down_dot(0)
-        for j in range(n_down):
-            if j + 1 < n_down:
-                down_dot(j + 1)
-            down_epilogue(j)
-
+def _gate_up_kernel(
+    x,
+    w13,
+    s13,
+    hq_out,
+    hs_out,
+    xb,
+    q,
+    xs,
+    h,
+    hmax,
+    hq,
+    hs,
+    gb,
+    ub,
+    s13b,
+    zb,
+    xsem,
+    ssem,
+    gsem,
+    usem,
+    osem,
+    *,
+    copies,
+    n_copies,
+    scatter_rows,
+    width,
+    down_width,
+    depth,
+    split,
+    quant_rows,
+    limit,
+):
+    """_mlp's first half: the quantized intermediate (hq, hs) out to HBM,
+    where a later kernel's shared_down runs the down projection."""
+    del down_width
+    n_up, _, start, wait = _weight_stream(
+        width=width, down_width=None, depth=depth, split=split,
+        w13=w13, gb=gb, ub=ub, gsem=gsem, usem=usem,
+    )  # fmt: skip
+    scales = (pltpu.make_async_copy(s13, s13b, ssem.at[0]),)
+    _land_inputs(x, xb, q, xs, xsem, scales, start, depth=depth, quant_rows=quant_rows)
+    _gate_up(
+        q, xs, h, hmax, hq, hs, gb, ub, s13b, zb, start=start, wait=wait,
+        n_up=n_up, depth=depth, width=width, limit=limit,
+        copy_batch=_copy_batches(copies, n_copies, n_up, scatter_rows),
+    )  # fmt: skip
     with jax.named_scope("se_drain"):
-        for j in range(max(n_down - 2, 0), n_down):
-            output(j).wait()
-        if copies is not None:
-            # DMA semaphores count bytes: one wait the size of the whole
-            # destination retires every row copy.
-            rows_out = copies[2]
-            pltpu.make_async_copy(rows_out, rows_out, copies[3]).wait()
+        outs = (
+            pltpu.make_async_copy(hq, hq_out, osem.at[0]),
+            pltpu.make_async_copy(hs, hs_out, osem.at[1]),
+        )
+        for c in outs:
+            c.start()
+        for c in outs:
+            c.wait()
+        _wait_copies(copies)
 
 
 def fused_shared_expert(
@@ -371,7 +502,8 @@ def fused_shared_expert(
     rows: jax.Array | None = None,
     row_map: jax.Array | None = None,
     scatter_rows: bool = False,
-) -> jax.Array | tuple[jax.Array, jax.Array]:
+    gate_up_only: bool = False,
+):
     """``down(silu_and_mul_with_clamp(gate_up(x)))`` for per-channel FP8 weights.
 
     `w13` is the merged gate/up weight `[k, 2 * inter]` (gate columns first),
@@ -388,6 +520,11 @@ def fused_shared_expert(
     `x` may also be the bf16 activations already quantized by
     `quantize_rows`, as (FP8 rows [t, k], f32 row scales [t, 1]); the kernel
     then reads those instead of quantizing, with the same result.
+
+    `gate_up_only` stops before the down projection and returns, in place of
+    `out`, the row-quantized intermediate (FP8 [t, inter], f32 [t, 1]) that
+    another kernel finishes with shared_down_start / shared_down_finish
+    (`w2`, `s2` are then only checked). Same bits as the whole kernel.
     """
     prequantized = isinstance(x, tuple)
     if prequantized:
@@ -435,6 +572,7 @@ def fused_shared_expert(
         n_copies=n_copies,
         scatter_rows=scatter_rows,
         prequantized=prequantized,
+        gate_up_only=gate_up_only,
     )
     scratch_shapes = (() if prequantized else (pltpu.VMEM((t, k), x.dtype),)) + (  # xb
         pltpu.VMEM((t, k), w13.dtype),  # q
@@ -446,20 +584,47 @@ def fused_shared_expert(
         pltpu.VMEM((depth, k, width), w13.dtype),  # gb
         pltpu.VMEM((depth, k, width), w13.dtype),  # ub
         pltpu.VMEM((2 * inter,), jnp.float32),  # s13b
-        pltpu.VMEM((depth, inter, down_width), w2.dtype),  # w2b
-        pltpu.VMEM((k,), jnp.float32),  # s2b
-        pltpu.VMEM((2, t, down_width), x.dtype),  # ob
-        pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
-        pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
-        pltpu.SemaphoreType.DMA,
-        pltpu.SemaphoreType.DMA((2,)),
-        pltpu.SemaphoreType.DMA((depth,)),
-        pltpu.SemaphoreType.DMA((depth,)),
-        pltpu.SemaphoreType.DMA((depth,)),
-        pltpu.SemaphoreType.DMA((2,)),
     )
+    if gate_up_only:
+        scratch_shapes += (
+            pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((1,)),
+            pltpu.SemaphoreType.DMA((depth,)),
+            pltpu.SemaphoreType.DMA((depth,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        )
+        weights = (w13, s13)
+        # Pinned to HBM, where the expert kernel reads them: an output left
+        # to XLA lands in VMEM and evicts the routed rows to make room.
+        out_shape = (
+            pltpu.HBM((t, inter), w2.dtype),
+            pltpu.HBM((t, 1), jnp.float32),
+        )
+    else:
+        scratch_shapes += (
+            pltpu.VMEM((depth, inter, down_width), w2.dtype),  # w2b
+            pltpu.VMEM((k,), jnp.float32),  # s2b
+            pltpu.VMEM((2, t, down_width), x.dtype),  # ob
+            pltpu.VMEM((2, 2, t, width), jnp.float32),  # zb
+            pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
+            pltpu.SemaphoreType.DMA,
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((depth,)),
+            pltpu.SemaphoreType.DMA((depth,)),
+            pltpu.SemaphoreType.DMA((depth,)),
+            pltpu.SemaphoreType.DMA((2,)),
+        )
+        weights = (w13, s13, w2, s2)
+        out_shape = (jax.ShapeDtypeStruct((t, k), x.dtype),)
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
+    name = (
+        "fused_shared_expert_fp8"
+        + ("_gate_up" if gate_up_only else "")
+        + (f"_rows{n_copies}" if n_copies else "")
+        + ("_q" if prequantized else "")
+    )
     if n_copies:
         # Bounds and semaphore checks would add ~5 ns to each row copy's
         # issue, as the routing exchange's kernel also leaves them out.
@@ -468,44 +633,136 @@ def fused_shared_expert(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         )
-        out, copied = pl.pallas_call(
+        *out, copied = pl.pallas_call(
             kernel,
             grid_spec=pltpu.PrefetchScalarGridSpec(
                 num_scalar_prefetch=1,
-                in_specs=(any_spec,) * (1 + len(x_args)) + (hbm_spec,) * 4,
-                out_specs=(hbm_spec, hbm_spec),
+                in_specs=(any_spec,) * (1 + len(x_args)) + (hbm_spec,) * len(weights),
+                out_specs=(hbm_spec,) * (len(out_shape) + 1),
                 scratch_shapes=scratch_shapes + (pltpu.SemaphoreType.DMA,),
                 grid=(),
             ),
-            out_shape=(
-                jax.ShapeDtypeStruct((t, k), x.dtype),
-                jax.ShapeDtypeStruct((n_copies, *rows.shape[1:]), rows.dtype),
-            ),
+            out_shape=out_shape
+            + (jax.ShapeDtypeStruct((n_copies, *rows.shape[1:]), rows.dtype),),
             compiler_params=compiler_params,
-            cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
-            name=f"fused_shared_expert_fp8_rows{n_copies}"
-            + ("_q" if prequantized else ""),
-        )(row_map.astype(jnp.int32), *x_args, rows, w13, s13, w2, s2)
-        return out, copied
-    return pl.pallas_call(
+            cost_estimate=_cost_estimate(x, w13, s13, w2, s2, gate_up_only),
+            name=name,
+        )(row_map.astype(jnp.int32), *x_args, rows, *weights)
+        return (tuple(out) if gate_up_only else out[0]), copied
+    out = pl.pallas_call(
         kernel,
-        out_shape=jax.ShapeDtypeStruct((t, k), x.dtype),
-        in_specs=(any_spec,) * len(x_args) + (hbm_spec,) * 4,
-        out_specs=hbm_spec,
+        out_shape=out_shape if gate_up_only else out_shape[0],
+        in_specs=(any_spec,) * len(x_args) + (hbm_spec,) * len(weights),
+        out_specs=(hbm_spec,) * len(out_shape) if gate_up_only else hbm_spec,
         scratch_shapes=scratch_shapes,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=vmem_budget),
         # Without a cost the scheduler treats the call as free and placed it
         # after the routed expert kernel (DP16 C768, ledger ag5xm86g-53),
         # where nothing overlaps it, instead of under the SparseCore pre-push
         # the XLA gate/up matmul it replaces used to cover.
-        cost_estimate=_cost_estimate(x, w13, s13, w2, s2),
-        name="fused_shared_expert_fp8" + ("_q" if prequantized else ""),
-    )(*x_args, w13, s13, w2, s2)
+        cost_estimate=_cost_estimate(x, w13, s13, w2, s2, gate_up_only),
+        name=name,
+    )(*x_args, *weights)
+    return tuple(out) if gate_up_only else out
 
 
-def _cost_estimate(x, w13, s13, w2, s2):
+class SharedDown(NamedTuple):
+    """shared_down_start's in-flight copies, for shared_down_finish."""
+
+    inputs: tuple
+    refs: tuple
+    start: Callable
+    wait: Callable
+    n_down: int
+    depth: int
+
+
+def shared_down_tuning(t, k, inter):
+    """(down window, stream depth, DMAs per window) of the fused kernel's
+    down projection at this shape, or None where it has no tuning."""
+    tuning = SHARED_EXPERT_TUNING.get((get_tpu_version(), t, k, inter))
+    return None if tuning is None else tuning[1:4]
+
+
+def shared_down_buffers(t, k, inter, *, down_width, depth):
+    """(shape, dtype) of each VMEM buffer shared_down_scratch allocates."""
+    return [
+        ((t, inter), jnp.float8_e4m3fn),  # hq
+        ((t, 1), jnp.float32),  # hs
+        ((depth, inter, down_width), jnp.float8_e4m3fn),  # w2b
+        ((k,), jnp.float32),  # s2b
+    ]
+
+
+def shared_down_scratch(t, k, inter, *, down_width, depth):
+    """The VMEM buffers and semaphores shared_down_start takes, in order: what
+    is in flight between start and finish. The finish's own staging (the
+    windows' products and outputs) is scoped to it."""
+    buffers = shared_down_buffers(t, k, inter, down_width=down_width, depth=depth)
+    return [pltpu.VMEM(shape, dtype) for shape, dtype in buffers] + [
+        pltpu.SemaphoreType.DMA,  # inputs
+        pltpu.SemaphoreType.DMA((depth,)),  # w2 windows
+    ]
+
+
+def shared_down_start(hq_hbm, hs_hbm, w2_hbm, s2_hbm, scratch, *, depth, split):
+    """Inside another kernel: start the down projection's inputs (the
+    gate_up_only kernel's (hq, hs), the scales) and its first `depth` weight
+    windows into `scratch` (shared_down_scratch's buffers)."""
+    hq, hs, w2b, s2b, isem, w2sem = scratch
+    n_up, n_down, start, wait = _weight_stream(
+        width=None, down_width=w2b.shape[-1], depth=depth, split=split,
+        w2=w2_hbm, w2b=w2b, w2sem=w2sem,
+    )  # fmt: skip
+    assert n_up == 0
+    inputs = tuple(
+        pltpu.make_async_copy(src, dst, isem)
+        for src, dst in ((hq_hbm, hq), (hs_hbm, hs), (s2_hbm, s2b))
+    )
+    for c in inputs:
+        c.start()
+    for i in range(depth):
+        start(i)
+    return SharedDown(inputs, (hq, hs, w2b, s2b), start, wait, n_down, depth)
+
+
+def shared_down_finish(started, out_hbm):
+    """The down projection started by shared_down_start, into `out_hbm`
+    [t, k] bf16: the fused kernel's output bits."""
+    hq, hs, w2b, s2b = started.refs
+    t, down_width = hq.shape[0], w2b.shape[-1]
+
+    def down(ob, zd, osem):
+        _down(
+            hq, hs, w2b, s2b, ob, zd, out_hbm, osem,
+            start=started.start, wait=started.wait, n_up=0, n_down=started.n_down,
+            depth=started.depth,
+        )  # fmt: skip
+
+    for c in started.inputs:
+        c.wait()
+    pl.run_scoped(
+        down,
+        pltpu.VMEM((2, t, down_width), jnp.bfloat16),  # ob
+        pltpu.VMEM((2, t, down_width), jnp.float32),  # zd
+        pltpu.SemaphoreType.DMA((2,)),
+    )
+
+
+def _cost_estimate(x, w13, s13, w2, s2, gate_up_only=False):
     t, k = x.shape
     inter = w2.shape[0]
+    if gate_up_only:
+        return pl.CostEstimate(
+            flops=2 * t * k * 2 * inter,
+            transcendentals=t * inter,
+            bytes_accessed=(
+                w13.size * w13.dtype.itemsize
+                + t * k * x.dtype.itemsize
+                + t * inter
+                + 4 * s13.size
+            ),
+        )
     return pl.CostEstimate(
         flops=2 * t * (k * 2 * inter + inter * k),
         transcendentals=t * inter,

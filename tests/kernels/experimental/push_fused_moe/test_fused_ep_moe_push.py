@@ -1564,12 +1564,12 @@ def test_served_dims_shared_row_copies_are_bit_exact(wide):
         np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
 
 
-def _assert_served_dims_toggle_is_bit_exact(seed, wide, toggle):
-    """fused_ep_moe_push at 1024 rows a shard (the fused shared expert copying
-    the sorted rows, the rowquant kernel) with `toggle` off and on: routed and
-    shared outputs bit for bit, with padded rows routed nowhere and a few hot
-    experts."""
-    g_local, rows, topk = 48, 1024, 6
+def _assert_served_dims_toggle_is_bit_exact(seed, wide, toggle, rows=1024, **fixed):
+    """fused_ep_moe_push at `rows` rows a shard (the fused shared expert
+    copying the sorted rows, the rowquant kernel, and the `fixed` options)
+    with `toggle` off and on: routed and shared outputs bit for bit, with
+    padded rows routed nowhere and a few hot experts."""
+    g_local, topk = 48, 6
     mesh = _mesh()
     e_total = EP * g_local
     weights = _served_fp4_weights(mesh, seed, e_total=e_total)
@@ -1612,6 +1612,7 @@ def _assert_served_dims_toggle_is_bit_exact(seed, wide, toggle):
         shared_limit=10.0,
         shared_row_copies=True,
         rowquant_kernel=True,
+        **fixed,
     )
 
     def layer(x, gating, weights, on):
@@ -1644,6 +1645,18 @@ def test_served_dims_prefill_ladder_is_bit_exact(wide):
     arithmetic: hot experts take tiles of every height, light ones the 32-row
     body."""
     _assert_served_dims_toggle_is_bit_exact(131, wide, "prefill_ladder")
+
+
+@pytest.mark.parametrize(
+    "wide,rows", [(False, 1024), (True, 1024), (False, 512), (False, 288)]
+)
+def test_served_dims_shared_down_in_kernel_is_bit_exact(wide, rows):
+    """The expert kernel running the shared expert's down projection after
+    its visits (shared_down_in_kernel) changes no arithmetic, at every bucket
+    the fused shared expert has a tuning for."""
+    _assert_served_dims_toggle_is_bit_exact(
+        141, wide, "shared_down_in_kernel", rows=rows, shared_prequant=True
+    )
 
 
 def _trim(weights):

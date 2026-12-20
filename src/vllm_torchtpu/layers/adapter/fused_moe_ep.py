@@ -298,6 +298,7 @@ def _build_op(
             rowquant_kernel=envs.MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL,
             shared_prequant=envs.MOE_FUSED_EP_PUSH_SHARED_PREQUANT,
             prefill_ladder=envs.MOE_FUSED_EP_PUSH_PREFILL_LADDER,
+            shared_down_in_kernel=envs.MOE_FUSED_EP_PUSH_SHARED_DOWN_IN_KERNEL,
         )
         if dspark_draft and envs.TPU_DSPARK_DRAFT_MOE_TUNING:
             impl_kw.update(sc_prepush=1, height_rungs_override=2)

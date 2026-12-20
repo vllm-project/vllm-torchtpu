@@ -163,6 +163,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_ROWQUANT_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_SHARED_PREQUANT: bool = True
     MOE_FUSED_EP_PUSH_PREFILL_LADDER: bool = True
+    MOE_FUSED_EP_PUSH_SHARED_DOWN_IN_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
@@ -1301,6 +1302,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # experts run the 32-row body. Same outputs.
     "MOE_FUSED_EP_PUSH_PREFILL_LADDER": env_bool(
         "MOE_FUSED_EP_PUSH_PREFILL_LADDER", default=True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push, prefill-sized steps whose fused shared
+    # expert reads prequantized rows: the expert kernel runs the shared
+    # expert's down projection after the shard's own visits, while it waits
+    # for its peers' results, and the shared kernel stops after gate/up and
+    # the row copies. Same outputs.
+    "MOE_FUSED_EP_PUSH_SHARED_DOWN_IN_KERNEL": env_bool(
+        "MOE_FUSED_EP_PUSH_SHARED_DOWN_IN_KERNEL", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
     # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64

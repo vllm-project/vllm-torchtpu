@@ -72,6 +72,12 @@ from vllm_torchtpu.kernels.fused_moe.v2.kernel import (
     expert_ffn_int8,
     wire_row_and_scale,
 )
+from vllm_torchtpu.kernels.quantized_matmul.shared_expert import (
+    shared_down_buffers,
+    shared_down_finish,
+    shared_down_scratch,
+    shared_down_start,
+)
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -316,6 +322,7 @@ def _build_push_moe_kernel(
     tables_in_hbm=False,
     own_rows_direct=False,
     roll_top_rung=False,
+    shared_down=None,
 ):
     """Build the pallas_call and the function that invokes it.
 
@@ -408,6 +415,16 @@ def _build_push_moe_kernel(
     waits in this one; the layer's routing exchange stands between any two
     calls, and a peer leaves it only once this shard's row has landed, which
     this shard sends only after leaving this call.
+
+    `shared_down` = (tokens, hidden, intermediate, down window, stream
+    depth, DMAs per window) runs the shared expert's down projection
+    (shared_expert.shared_down_start / shared_down_finish) after this
+    shard's visits and dispatch sends, before the transport drain: a shard
+    whose visits end before its peers' results arrive computes it while it
+    would otherwise wait. Its inputs are the gate_up_only kernel's (hq, hs)
+    and the down weight and scales; it returns the shared expert's output
+    [tokens, hidden] bf16 after the transport outputs (the fused kernel's
+    bits). Its weight windows are started after the first expert weights.
     """
     if dispatch_ahead < 1:
         raise ValueError(
@@ -554,6 +571,22 @@ def _build_push_moe_kernel(
     # the budget, walked down from the ceiling one slot at a time. Every
     # operand it is sized against has been checked above, which is why the
     # choice is made here and not at the head of the function.
+    # VMEM beside what the estimate covers: the rolled top rung's acc_vm and
+    # the shared expert's down projection inputs in flight. The down's
+    # staging (shared_down_finish's scoped products and outputs, 6 MiB at
+    # 1024 rows) is not counted: the estimate takes every tile-body value as
+    # live at once, and the served builds compile at the depth it picks with
+    # the staging (a shape that does not fit fails to compile).
+    reserved = _acc_vm_bytes(capacity, hidden, inter) if roll_top_rung else 0
+    if shared_down is not None:
+        sd_t, sd_k, sd_inter, sd_width, sd_depth, sd_split = shared_down
+        sd_kw = dict(down_width=sd_width, depth=sd_depth)
+        info = pltpu.get_tpu_info()
+        reserved += sum(
+            host.array_vmem_bytes(shape, dtype, info)
+            for shape, dtype in shared_down_buffers(sd_t, sd_k, sd_inter, **sd_kw)
+        )
+        sd_scratch = shared_down_scratch(sd_t, sd_k, sd_inter, **sd_kw)
     slots = host.fit_weight_slots(
         g_local,
         capacity,
@@ -563,12 +596,7 @@ def _build_push_moe_kernel(
         rhs_qb=rhs_qb,
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
-        # The rolled top rung's acc_vm scratch, which the estimate omits.
-        limit=(
-            host.vmem_limit() - _acc_vm_bytes(capacity, hidden, inter)
-            if roll_top_rung
-            else None
-        ),
+        limit=host.vmem_limit() - reserved if reserved else None,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -711,6 +739,8 @@ def _build_push_moe_kernel(
     # The dispatch slab is an operand where someone else allocated it: the
     # SparseCore pre-push, or (pair_tables) the routing exchange's start.
     slab_operand = sc_prepush > 0 or fused_tables
+    if shared_down is not None and fused_tables:
+        raise ValueError("shared_down serves the steps without pair tables")
     if tables_in_hbm:
         if not fused_tables:
             raise ValueError("HBM tables come with the in-kernel pair tables")
@@ -830,6 +860,9 @@ def _build_push_moe_kernel(
             # arrival / mirror / run bases and the copy-choice flags.
             pt_hbm = [next(it) for _ in range(4 + bool(pt_replicas))]
             dsems = next(it)  # [g_local] receive, one per local expert
+        if shared_down is not None:
+            # (hq, hs, w2, s2): the shared expert's intermediate and down weight.
+            sd_hbm = [next(it) for _ in range(4)]
         recv_hbm = next(it)
         rscl_hbm = next(it)
         # A `push_from_vmem` build writes neither of these: they stay operands
@@ -844,6 +877,8 @@ def _build_push_moe_kernel(
             # The decode combine's tables (_build_combine_decode_kernel's
             # packed form): rows 0-2 = arrival row, mirror sublane, lane.
             ctab_o = next(it)
+        if shared_down is not None:
+            sd_out = next(it)
         # In vmem_scratch_arrays order, which is what the scratch list is
         # built from: staging, weights, scale tables where they exist, the
         # bias tables each build asked for, the activation row scale where
@@ -907,6 +942,7 @@ def _build_push_moe_kernel(
         # and its first row in the slab, for the visit positions it pushes.
         own_sm = next(it) if own_direct else None
         acc_vm = next(it) if roll_top_rung else None
+        sd_vm = [next(it) for _ in sd_scratch] if shared_down is not None else None
         ls_src = slab_vm if fused_tables else ls_hbm
 
         me = rank_sm[0, 0]
@@ -1031,6 +1067,10 @@ def _build_push_moe_kernel(
             n_visit = count(host.COUNT_VISITS)
 
         prologue()
+        if shared_down is not None:
+            sd_started = shared_down_start(
+                *sd_hbm, sd_vm, depth=sd_depth, split=sd_split
+            )
 
         def pt_copies():
             # Only the payload's pair rows and its row-scale bits.
@@ -2212,6 +2252,10 @@ def _build_push_moe_kernel(
             def _():
                 _rows_wait(dsend_sem, dispatch_hbm, n_remote)
 
+        if shared_down is not None:
+            with jax.named_scope("pk_shared_down"):
+                shared_down_finish(sd_started, sd_out)
+
         if fused_tables:
             # The combine reads these only after the call: built while this
             # shard's own results are still on the wire.
@@ -2334,6 +2378,8 @@ def _build_push_moe_kernel(
         scratch += [pltpu.SMEM((3 * g_local,), jnp.int32)]  # own_sm
     if roll_top_rung:
         scratch += [pltpu.VMEM(_acc_vm_shape(tile_m, hidden, inter), jnp.float32)]
+    if shared_down is not None:
+        scratch += sd_scratch
     # The sorted rows, the two weight slabs and the dispatch slab are always
     # operands; the activation row scale, the two weight scale tables and the
     # two bias tables are there only where the build has them.
@@ -2347,6 +2393,7 @@ def _build_push_moe_kernel(
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
+        + 4 * (shared_down is not None)
     )
 
     def make_call(recv_rows):
@@ -2383,6 +2430,9 @@ def _build_push_moe_kernel(
         if fused_tables:
             out_shape += [jax.ShapeDtypeStruct((ctab_words,), jnp.int32)]
             out_specs += [hbm]
+        if shared_down is not None:
+            out_shape += [jax.ShapeDtypeStruct((sd_t, sd_k), jnp.bfloat16)]
+            out_specs += [hbm]
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -2410,6 +2460,7 @@ def _build_push_moe_kernel(
             f"{'_ht' if tables_in_hbm else ''}"
             f"{'_own' if own_direct else ''}"
             f"{'_rt' if roll_top_rung else ''}"
+            f"{'_sd' if shared_down is not None else ''}"
         )
         n_prefetch_call = 1 if tables_in_hbm else n_prefetch
         return pl.pallas_call(
@@ -2427,7 +2478,14 @@ def _build_push_moe_kernel(
             # The slab operand (last but the pair tables' inputs) is the
             # dispatch slab (output 4): rows pushed before the call stay put.
             input_output_aliases=(
-                {n_prefetch_call + n_inputs - 1 - len(pt_shapes) - n_tab_inputs: 4}
+                {
+                    n_prefetch_call
+                    + n_inputs
+                    - 1
+                    - len(pt_shapes)
+                    - n_tab_inputs
+                    - 4 * (shared_down is not None): 4
+                }
                 if slab_operand
                 else {}
             ),
@@ -2463,6 +2521,7 @@ def _build_push_moe_kernel(
         dispatch,
         slab,
         pair_inputs=None,
+        shared_down_inputs=None,
     ):
         """The served ragged transport form; returns arrivals and scales.
 
@@ -2499,6 +2558,8 @@ def _build_push_moe_kernel(
         # supplied scales".
         if fused_tables != (pair_inputs is not None):
             raise ValueError("pair_inputs come with a pair_tables build")
+        if (shared_down is not None) != (shared_down_inputs is not None):
+            raise ValueError("shared_down_inputs come with a shared_down build")
         for operand, present, what in (
             (act_scales, has_act_scale and not fused_tables, "activation row scale"),
             (w1s, has_scales, "gate/up weight scale table"),
@@ -2557,9 +2618,17 @@ def _build_push_moe_kernel(
             *(tables if tables_in_hbm else ()),
             *(() if pair_inputs is None else _pair_operands(*pair_inputs[:-1])),
             *(() if pair_inputs is None else (pair_inputs[-1],)),
+            *(
+                ()
+                if shared_down_inputs is None
+                else (
+                    pltpu.with_memory_space_constraint(a, pltpu.HBM)
+                    for a in shared_down_inputs
+                )
+            ),
         )
-        recv, rscl, _contrib, _contrib_scl, _slab, *pair_out = res
-        return (recv, rscl, *pair_out)
+        recv, rscl, _contrib, _contrib_scl, _slab, *extra_out = res
+        return (recv, rscl, *extra_out)
 
     return fn
 
