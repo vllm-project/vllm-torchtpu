@@ -139,7 +139,7 @@ def _apply_act(gate, up, act_fn):
     )
 
 
-def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
+def tile_height_rungs(tile_m, rows_alloc, g_local, ep, rungs=None):
     """The ascending static tile heights a build emits, ending at tile_m.
 
     Equally spaced so that a tail tile's rounding-up waste is bounded by one
@@ -156,7 +156,7 @@ def tile_height_rungs(tile_m, rows_alloc, g_local, ep):
     what a shard's `g_local` experts actually expect to hold.
 
     """
-    rungs = envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
+    rungs = rungs or envs.MOE_FUSED_EP_V2_HEIGHT_RUNGS_OVERRIDE or HEIGHT_RUNGS
     step = tile_m // rungs
     if (
         rungs < 2
@@ -229,11 +229,9 @@ def wire_row_and_scale(
     per-slot router weight then weights the bias per selected expert, which
     is what the sum over selected experts wants.
 
-    An unquantized wire carries the row as it is, against a scale mirror of
-    exactly one, so the destination combine reads one transport for every
-    format and multiplying by it changes no value. The mirror is 16 bytes
-    per row against a row of 2 * hidden, so keeping it costs well under one
-    percent of the wire.
+    An unquantized wire carries the row as it is, against a scale of exactly
+    one, which a build on such a wire does not move or read (the kernel's
+    `moves_mirror`).
     """
     down = acc2 if mid_scale is None else acc2 * mid_scale
     if w2s is not None:
@@ -605,11 +603,16 @@ def _build_fused_ep_moe_kernel(
     has_w2_bias=False,
     wire_dtype=None,
     fp4_colscale=False,
+    height_rungs=None,
+    commit_slab=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
     ``fp4_colscale``: four-bit weights contract through
-    `expert_ffn_colscale` rather than `expert_ffn_blockscale`."""
+    `expert_ffn_colscale` rather than `expert_ffn_blockscale`.
+    ``height_rungs``: the tile-height rung count (`tile_height_rungs`; None:
+    the default). ``commit_slab``: ship every tile through the HBM
+    contribution slab even where the build would push from `out_vm`."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -810,7 +813,10 @@ def _build_fused_ep_moe_kernel(
     # kernel converts between them with a shift.
     tile_block_shift = host.pow2_shift(tile_blocks, "tile_m // ROWBLK")
     tile_shift = host.pow2_shift(tile_m, "tile_m")
-    height_rungs = tile_height_rungs(tile_m, ragged_rows_alloc, g_local, ep)
+    rung_count = height_rungs
+    height_rungs = tile_height_rungs(
+        tile_m, ragged_rows_alloc, g_local, ep, rungs=rung_count
+    )
     # The contribution slab exists for one reason: to give the push an HBM
     # source. A tile is computed into `out_vm`, copied to `contrib_hbm`, then
     # read straight back out of it by the push that ships it -- two local
@@ -826,7 +832,14 @@ def _build_fused_ep_moe_kernel(
     #
     # This subsumes the deferred commit drain the same bound used to select:
     # deferring a wait one visit is worth nothing once the wait is gone.
-    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m
+    #
+    # `commit_slab` keeps the slab where the wire is the longer of the two:
+    # pushing from `out_vm` then stalls every tile on the send that last
+    # held its staging slot.
+    push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m and not commit_slab
+    # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
+    # so such a build moves no mirror and its combine applies no row scale.
+    moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
     ls_window_rows = host.act_scale_window_rows(tile_m)
     gather_tiles = host.TOKEN_GATHER_TILES_PER_WINDOW
     gather_payload_rows = gather_tiles * tile_m
@@ -1290,7 +1303,8 @@ def _build_fused_ep_moe_kernel(
             assert commit_sems is not None and commit_scl_sems is not None
             _rows_wait(commit_sems.at[parity], contrib_hbm, live_blocks * ROWBLK)
             # One tile committed one mirror sublane, whatever its row count.
-            _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
+            if moves_mirror:
+                _rows_wait(commit_scl_sems.at[parity], cscl_hbm, 1)
 
         def wait_shipped(parity, rows, subs):
             """Wait until the wire has read `parity`'s staging slot.
@@ -1307,7 +1321,7 @@ def _build_fused_ep_moe_kernel(
             def _():
                 _rows_wait(send_sems.at[parity], contrib_hbm, rows)
 
-            @pl.when(subs > 0)
+            @pl.when(jnp.logical_and(moves_mirror, subs > 0))
             def _():
                 _rows_wait(send_scl_sems.at[parity], cscl_hbm, subs)
 
@@ -1436,11 +1450,12 @@ def _build_fused_ep_moe_kernel(
 
                 # The tile's scales are one sublane wherever its rows
                 # went, so they commit once, outside the per-dest loop.
-                pltpu.make_async_copy(
-                    oscl_vm.at[parity],
-                    cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
-                    commit_scl_sems.at[parity],
-                ).start()
+                if moves_mirror:
+                    pltpu.make_async_copy(
+                        oscl_vm.at[parity],
+                        cscl_hbm.at[pl.ds(_mirror_base(e) + t, 1)],
+                        commit_scl_sems.at[parity],
+                    ).start()
 
             def ship_tile(parity, t, tile_block_base, live_blocks):
                 """Ship the tile straight out of `out_vm`, no slab in between.
@@ -1516,24 +1531,26 @@ def _build_fused_ep_moe_kernel(
                             send_sems.at[parity],
                         ).start()
 
-                    @pl.when(_and_nonempty(jnp.logical_not(is_me), overlap))
-                    def _(dst_sub=dst_sub, parity=parity, d=d):
-                        pltpu.make_async_remote_copy(
-                            src_ref=oscl_vm.at[parity],
-                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
-                            send_sem=send_scl_sems.at[parity],
-                            recv_sem=recv_scl_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
+                    if moves_mirror:
 
-                    @pl.when(_and_nonempty(is_me, overlap))
-                    def _(dst_sub=dst_sub, parity=parity):
-                        pltpu.make_async_copy(
-                            oscl_vm.at[parity],
-                            rscl_hbm.at[pl.ds(dst_sub, 1)],
-                            send_scl_sems.at[parity],
-                        ).start()
+                        @pl.when(_and_nonempty(jnp.logical_not(is_me), overlap))
+                        def _(dst_sub=dst_sub, parity=parity, d=d):
+                            pltpu.make_async_remote_copy(
+                                src_ref=oscl_vm.at[parity],
+                                dst_ref=rscl_hbm.at[pl.ds(dst_sub, 1)],
+                                send_sem=send_scl_sems.at[parity],
+                                recv_sem=recv_scl_sem,
+                                device_id=(jnp.int32(d),),
+                                device_id_type=pl.DeviceIdType.MESH,
+                            ).start()
+
+                        @pl.when(_and_nonempty(is_me, overlap))
+                        def _(dst_sub=dst_sub, parity=parity):
+                            pltpu.make_async_copy(
+                                oscl_vm.at[parity],
+                                rscl_hbm.at[pl.ds(dst_sub, 1)],
+                                send_scl_sems.at[parity],
+                            ).start()
 
                     rows_out = rows_out + jnp.where(is_me, overlap * ROWBLK, true_here)
                     subs_out = subs_out + jnp.where(overlap > 0, 1, 0)
@@ -1893,15 +1910,16 @@ def _build_fused_ep_moe_kernel(
                     # Scale mirror: the source tiles this run's rows
                     # fall in, landing at the base the destination's own
                     # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_remote_copy(
-                        src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
-                        device_id=(jnp.int32(d),),
-                        device_id_type=pl.DeviceIdType.MESH,
-                    ).start()
+                    if moves_mirror:
+                        src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                        pltpu.make_async_remote_copy(
+                            src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                            dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                            send_sem=send_scl_sem,
+                            recv_sem=recv_scl_sem,
+                            device_id=(jnp.int32(d),),
+                            device_id_type=pl.DeviceIdType.MESH,
+                        ).start()
 
                 # Safe to defer: recv is read only after the drain.
                 @pl.when(_and_nonempty(is_me, region_blocks))
@@ -1913,12 +1931,13 @@ def _build_fused_ep_moe_kernel(
                         recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
                         mehop_sem,
                     ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                    if moves_mirror:
+                        src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                        pltpu.make_async_copy(
+                            cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                            rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                            mehop_scl_sem,
+                        ).start()
 
         def visit_step(visit_i, carry):
             """One step of the visit list: compute, then drain and push."""
@@ -1942,7 +1961,8 @@ def _build_fused_ep_moe_kernel(
                 # because a peer signals them whatever parity it sent from.
                 drain_shipped(carry_end)
                 _rows_wait(recv_sem, recv_hbm, count(host.COUNT_RECV_ROWS))
-                _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+                if moves_mirror:
+                    _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
                 return
             # The per-tile head waits consume every commit but the last one
             # per parity; the drains below consume those.
@@ -1951,15 +1971,17 @@ def _build_fused_ep_moe_kernel(
             # The mirror moves whole sublanes, one per tile a run spans,
             # so its counts are their own rows of the count table rather
             # than a division of the row counts.
-            _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
-            _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
+            if moves_mirror:
+                _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
+                _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
             # Deferred own-destination drain: the total sums my own-dest
             # region lengths, and a skipped pair owes exactly zero rows.
             self_blocks = commit_len_sm[0, me]
             for g in range(1, g_local):
                 self_blocks = self_blocks + commit_len_sm[g, me]
             _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
-            _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
+            if moves_mirror:
+                _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
         drain_transport()
         _all_pairs_barrier(ep)
@@ -2096,6 +2118,8 @@ def _build_fused_ep_moe_kernel(
             f"{bias_tag}"
             f"{'_bf16wire' if bf16_wire else ''}"
             f"{'_colscale' if fp4_colscale else ''}"
+            f"{'_slab' if commit_slab else ''}"
+            f"{f'_r{rung_count}' if rung_count else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(

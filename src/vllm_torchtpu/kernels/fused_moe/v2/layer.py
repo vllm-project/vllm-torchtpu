@@ -128,10 +128,13 @@ def _combine_arrivals(
     # and a sublane index clamped on its own would pair the last sublane with
     # the wrong lane. Neither position is ever negative.
     rows = jnp.minimum(pos, recv_rows - 1)
-    shift = pow2_shift(tile_m, "the mirror's lane count")
-    scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
-    row_scales = arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
-    coef = row_scales * topk_weights.astype(jnp.float32)
+    coef = topk_weights.astype(jnp.float32)
+    # An unquantized wire moves no scale mirror (the kernel's `moves_mirror`):
+    # its row scales are all one.
+    if arrivals.dtype != jnp.bfloat16:
+        shift = pow2_shift(tile_m, "the mirror's lane count")
+        scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
+        coef = coef * arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
     if combine_step_tokens(t_local):
         combine = build_combine_kernel(
             t_local=t_local,
@@ -282,6 +285,8 @@ def fused_ep_moe_v2(
     gather_positions=None,
     wire_dtype=None,
     fp4_colscale=False,
+    height_rungs=None,
+    commit_slab=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -348,6 +353,8 @@ def fused_ep_moe_v2(
     wire is eight-bit (`host.weight_form`); None keeps the format's wire.
     fp4_colscale (four-bit weights) requantizes each weight chunk to e4m3
     with one scale per column before its matmul (`kernel.expert_ffn_colscale`).
+    height_rungs and commit_slab are the kernel builder's (tile-height rung
+    count; ship through the HBM slab rather than from the staging buffer).
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -499,6 +506,8 @@ def fused_ep_moe_v2(
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
         fp4_colscale=bool(fp4_colscale),
+        height_rungs=height_rungs,
+        commit_slab=bool(commit_slab),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -957,6 +966,8 @@ def fused_ep_moe_v2(
         gather_positions,
         jnp.dtype(form.wire_dtype).name,
         bool(fp4_colscale),
+        height_rungs,
+        bool(commit_slab),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
