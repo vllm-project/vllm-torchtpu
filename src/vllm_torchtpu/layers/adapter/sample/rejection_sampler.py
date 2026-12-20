@@ -656,9 +656,6 @@ def _random_rejection_sample_with_segment(
     draft_probs_arg: torch.Tensor | SparseDraftProbs | None = (
         sparse_draft_probs if sparse_draft_probs is not None else draft_probs
     )
-
-    total_tokens = draft_token_ids.shape[0]
-    batch_size = num_draft_tokens.shape[0]
     device = draft_token_ids.device
     vocab_size = target_logits.shape[-1]
 
@@ -767,6 +764,39 @@ def _random_rejection_sample_with_segment(
         recovered_token_ids,
     )
 
+    return assemble_rejection_output(
+        draft_token_ids,
+        accepted,
+        recovered_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+
+
+def assemble_rejection_output(
+    draft_token_ids: torch.Tensor,
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    max_draft_tokens: int,
+) -> torch.Tensor:
+    """A verify chunk's [batch_size, max_draft_tokens + 1] tokens from its
+    per-slot decisions (`accepted`, `recovered_token_ids`, both [total]).
+
+    Each request keeps its drafts before its first rejected slot and the
+    recovered token at that slot; a request with every draft accepted (or
+    none) gets its bonus token after them. Other entries hold
+    PLACEHOLDER_TOKEN_ID.
+    """
+    total_tokens = draft_token_ids.shape[0]
+    batch_size = num_draft_tokens.shape[0]
+    device = draft_token_ids.device
     batch_indices = torch.arange(batch_size, device=device).unsqueeze(1)
     match_mask = segment_ids.unsqueeze(0) == batch_indices
     # Only declared draft slots may participate in rejection sampling.
@@ -861,3 +891,33 @@ def _random_rejection_sample_with_segment(
     selected_tokens[batch_range, accepted_count] = bonus_token_at_accepted_count
 
     return selected_tokens[:batch_size]
+
+
+@helper_compile("candidate_rejection_output")
+def candidate_rejection_output(
+    draft_token_ids: torch.Tensor,
+    accepted: torch.Tensor,
+    recovered_token_ids: torch.Tensor,
+    num_draft_tokens: torch.Tensor,
+    bonus_token_ids: torch.Tensor,
+    segment_ids: torch.Tensor,
+    group_indices: torch.Tensor,
+    exact: torch.Tensor,
+    fallbacks: torch.Tensor,
+    max_draft_tokens: int,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """``assemble_rejection_output``'s tokens for the int32 decisions of the
+    candidate verify program (layers/core/candidate_sampling.py), and the
+    count of chunks that fell back to the full vocabulary, ``fallbacks`` plus
+    one unless the program's candidates were ``exact``."""
+    selected = assemble_rejection_output(
+        draft_token_ids.to(torch.int64),
+        accepted != 0,
+        recovered_token_ids,
+        num_draft_tokens,
+        bonus_token_ids,
+        segment_ids,
+        group_indices,
+        max_draft_tokens,
+    )
+    return selected, fallbacks + 1 - exact.to(fallbacks.dtype)
