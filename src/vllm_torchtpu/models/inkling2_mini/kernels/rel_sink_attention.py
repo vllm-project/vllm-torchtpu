@@ -632,6 +632,25 @@ def _kernel(
                 counters_ref[_LA_ITEM] = la_item + next_item.astype(jnp.int32)
                 counters_ref[_LA_BLOCK] = jnp.where(next_item, 0, la_block + 1)
 
+        def write_out(token, n, outs):
+            """The first ``n`` rows of a q block's outputs (``[block_q, D]`` per
+            query head) to tokens ``token ..``."""
+            if g.resident:
+                put_rows(token, block_q, n, outs)
+                return
+            out_slot = counters_ref[_OUT_CNT]
+            counters_ref[_OUT_CNT] = 1 - out_slot
+            pending = counters_ref[_OUT_PEND + out_slot]
+            pl.when(pending > 0)(functools.partial(wait_out, out_slot, pending))
+            for h, out in enumerate(outs):
+                out_buf[out_slot, :block_q, 0, h * D : (h + 1) * D] = out
+            pltpu.make_async_copy(
+                out_buf.at[out_slot, pl.ds(0, n)],
+                out_hbm.at[pl.ds(token, n)],
+                out_sems.at[out_slot],
+            ).start()
+            counters_ref[_OUT_PEND + out_slot] = n
+
         @pl.when(num_items > 0)
         def _():
             _, token, n, _ = item(0)
@@ -775,34 +794,13 @@ def _kernel(
                     lax.fori_loop(0, num_far, far_step, 0)
                     lax.fori_loop(num_far, num_blocks, near_step, 0)
 
-                if g.resident:
-                    outs = []
-                    for kh, hs in enumerate(heads):
-                        out = acc_ref[kh, :rows] / l_ref[kh, :rows, :1]
-                        outs += [
-                            out[j * block_q : (j + 1) * block_q] for j in range(len(hs))
-                        ]
-                    put_rows(token, block_q, n, outs)
-                    return
-
-                out_slot = counters_ref[_OUT_CNT]
-                counters_ref[_OUT_CNT] = 1 - out_slot
-                pending = counters_ref[_OUT_PEND + out_slot]
-
-                pl.when(pending > 0)(functools.partial(wait_out, out_slot, pending))
-
+                outs = []
                 for kh, hs in enumerate(heads):
                     out = acc_ref[kh, :rows] / l_ref[kh, :rows, :1]
-                    for j, h in enumerate(hs):
-                        out_buf[out_slot, :block_q, 0, h * D : (h + 1) * D] = out[
-                            j * block_q : (j + 1) * block_q
-                        ]
-                pltpu.make_async_copy(
-                    out_buf.at[out_slot, pl.ds(0, n)],
-                    out_hbm.at[pl.ds(token, n)],
-                    out_sems.at[out_slot],
-                ).start()
-                counters_ref[_OUT_PEND + out_slot] = n
+                    outs += [
+                        out[j * block_q : (j + 1) * block_q] for j in range(len(hs))
+                    ]
+                write_out(token, n, outs)
 
     def run_decode_groups(num_items, block_kv, prime):
         """Single-block decodes, a group at a time with no branch between
