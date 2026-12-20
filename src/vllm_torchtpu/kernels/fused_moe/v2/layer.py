@@ -334,6 +334,51 @@ def _to_slots(topk_idx, expert_slot, row_base, *, onehot=False):
     return slot.reshape(topk_idx.shape).astype(jnp.int32)
 
 
+def _to_slots_by_pair(topk_idx, expert_slot, row_base, *, tokens, slots):
+    """`_to_slots(..., onehot=True)`, bit for bit, with the pairs on lanes.
+
+    The [rows * K, experts] one-hot and the [rows * K, replicas] picks of
+    `_to_slots` keep a handful of live lanes per row, padded to full tiles,
+    and its integer remainder is emulated per element. Here the table is
+    transposed so the pairs run along lanes, its entries (slot + 1, replica
+    count) go through one bfloat16 matmul as bytes (each output one byte
+    times 1.0: exact), and the replica is token - floor((token + 0.5) / n) * n
+    in float32, exact for token < 2**20 and n <= replicas (the quotient sits
+    at least 0.5 / n from an integer). n == 0 takes the token itself, as the
+    integer remainder by zero does. `tokens` bounds row_base + rows and
+    `slots` the table's entries, both static; past those ranges it is
+    `_to_slots` itself.
+    """
+    experts, replicas = expert_slot.shape
+    rows, k = topk_idx.shape
+    if tokens >= 2**20 or slots >= 2**16 - 1 or replicas >= 2**16:
+        return _to_slots(topk_idx, expert_slot, row_base, onehot=True)
+    pairs = rows * k
+    e = jnp.clip(topk_idx, 0, experts - 1).reshape(1, pairs)
+    token = (row_base + lax.broadcasted_iota(jnp.int32, (rows, k), 0)).reshape(1, pairs)
+    n_rep = jnp.sum(expert_slot >= 0, axis=1, dtype=jnp.int32)
+    table = jnp.concatenate([n_rep[None, :], (expert_slot + 1).T], axis=0)
+    hit = (lax.broadcasted_iota(jnp.int32, (experts, pairs), 0) == e).astype(
+        jnp.bfloat16
+    )
+    planes = jnp.concatenate([table & 255, table >> 8], axis=0).astype(jnp.bfloat16)
+    picked = jnp.dot(planes, hit, preferred_element_type=jnp.float32).astype(jnp.int32)
+    picked = picked[: replicas + 1] | (picked[replicas + 1 :] << 8)
+    n = picked[:1]
+    nf = jnp.maximum(n, 1).astype(jnp.float32)
+    quot = jnp.floor((token.astype(jnp.float32) + 0.5) / nf).astype(jnp.int32)
+    replica = jnp.where(n == 0, token, token - quot * n)
+    slot = jnp.sum(
+        jnp.where(
+            replica == lax.broadcasted_iota(jnp.int32, (replicas, pairs), 0),
+            picked[1:] - 1,
+            0,
+        ),
+        axis=0,
+    )
+    return slot.reshape(rows, k)
+
+
 def _repeat_bits(bits, repeats):
     """jnp.repeat(bits, repeats) for i32 `bits` [n] as one one-hot matmul
     over the four bytes of each word.
@@ -1005,7 +1050,9 @@ def fused_ep_moe_v2(
                 # Selection ran on global ids; only now do they become slots. A
                 # replicated expert's rows split over its copies by global row
                 # (see _to_slots).
-                topk_idx = _to_slots(topk_idx, expert_slot_l, me * t_local, onehot=True)
+                topk_idx = _to_slots_by_pair(
+                    topk_idx, expert_slot_l, me * t_local, tokens=T, slots=e_total
+                )
             topk_idx = _relabel_expert_ids_to_mesh_order(
                 topk_idx, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
             )
