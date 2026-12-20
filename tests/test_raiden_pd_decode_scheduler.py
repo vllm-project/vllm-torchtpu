@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Decode-side Raiden KV load failure handling on real vLLM schedulers."""
+"""Decode-side Raiden KV loads on real vLLM schedulers."""
 
 import json
 from typing import Any
@@ -59,7 +59,9 @@ pytestmark = pytest.mark.usefixtures("raiden_pd_env")
 class _FakeConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     """Minimal consumer connector placing admissions into WAITING_FOR_REMOTE_KVS."""
 
-    def __init__(self):
+    def __init__(self, prefix=BLOCK_SIZE, groups=(0,)):
+        self.prefix = prefix
+        self.groups = groups
         self.consumed: set[str] = set()
 
     def get_num_new_matched_tokens(
@@ -67,7 +69,7 @@ class _FakeConsumerConnector(KVConnectorBase_V1, SupportsHMA):
     ) -> tuple[int | None, bool]:
         if request.request_id in self.consumed:
             return 0, False
-        return BLOCK_SIZE, True
+        return self.prefix, True
 
     def update_state_after_alloc(
         self, request: Request, blocks: Any, num_external_tokens: int
@@ -76,7 +78,7 @@ class _FakeConsumerConnector(KVConnectorBase_V1, SupportsHMA):
             self.consumed.add(request.request_id)
 
     def get_loaded_kv_cache_group_ids(self, request: Request) -> tuple[int, ...]:
-        return (0,)
+        return self.groups
 
     def build_connector_meta(self, scheduler_output: Any) -> KVConnectorMetadata:
         return KVConnectorMetadata()
@@ -149,6 +151,8 @@ def _build_decode_scheduler(
     policy: str = "fail",
     hybrid: bool = False,
     num_blocks: int = 16,
+    align: bool = False,
+    mtp: bool = False,
 ):
     vllm_config = VllmConfig(
         scheduler_config=SchedulerConfig(
@@ -165,7 +169,8 @@ def _build_decode_scheduler(
             block_size=BLOCK_SIZE,
             gpu_memory_utilization=0.9,
             cache_dtype="auto",
-            enable_prefix_caching=False,
+            enable_prefix_caching=align,
+            mamba_cache_mode="align" if align else "none",
         ),
         parallel_config=ParallelConfig(),
         kv_transfer_config=KVTransferConfig(
@@ -175,6 +180,20 @@ def _build_decode_scheduler(
         ),
         device_config=DeviceConfig(device="cpu"),
     )
+    if mtp:
+        # Exercise EAGLE block dropping without loading a draft model.
+        vllm_config.speculative_config = mock.Mock(
+            method="mtp",
+            num_speculative_tokens=1,
+            num_speculative_tokens_per_batch_size=None,
+            uses_target_hidden_states=True,
+            disable_eagle_block_drop=False,
+            max_num_new_slots_for_drafting=0,
+            speculator_config=mock.Mock(
+                num_lookahead_tokens=1, num_prefill_lookahead_tokens=1
+            ),
+        )
+        vllm_config.speculative_config.use_eagle_block_drop.return_value = True
     groups = [
         KVCacheGroupSpec(
             ["layer0"],
@@ -194,7 +213,8 @@ def _build_decode_scheduler(
                     block_size=BLOCK_SIZE,
                     shapes=((2, 16),),
                     dtypes=(torch.float16,),
-                    mamba_cache_mode="all",
+                    mamba_cache_mode="align" if align else "all",
+                    num_speculative_blocks=int(mtp),
                 ),
             )
         )
@@ -247,6 +267,40 @@ def _no_forward_runner_output(kv_output: KVConnectorOutput) -> ModelRunnerOutput
         pooler_output=[],
         kv_connector_output=kv_output,
     )
+
+
+@pytest.mark.parametrize(("mtp", "prefix"), [(False, 32), (True, 16)])
+def test_aligned_load_survives_tail_replay(
+    shared_model_config, scheduler_cls, mtp, prefix
+):
+    scheduler, hasher = _build_decode_scheduler(
+        shared_model_config, scheduler_cls, hybrid=True, align=True, mtp=mtp
+    )
+    scheduler.connector = _FakeConsumerConnector(prefix, (0, 1))
+    prompt = list(range(40))
+    params = SamplingParams(max_tokens=1, detokenize=False)
+    scheduler.add_request(Request("load", prompt, params, None, block_hasher=hasher))
+    admission = scheduler.schedule()
+    assert scheduler.requests["load"].status == RequestStatus.WAITING_FOR_REMOTE_KVS
+    checkpoint = prefix // BLOCK_SIZE - 1
+    loaded = scheduler.kv_cache_manager.get_block_ids("load")[1][checkpoint]
+    scheduler.update_from_output(
+        admission,
+        _no_forward_runner_output(KVConnectorOutput(finished_recving={"load"})),
+    )
+    replay = scheduler.schedule()
+    assert replay.num_scheduled_tokens == {"load": len(prompt) - prefix}
+    scheduler.update_from_output(
+        replay, ModelRunnerOutput(req_ids=["load"], sampled_token_ids=[[42]])
+    )
+    assert "load" not in scheduler.requests
+
+    # Disable remote matching: the same prompt must reuse the loaded Mamba state.
+    scheduler.connector = None
+    scheduler.add_request(Request("hit", prompt, params, None, block_hasher=hasher))
+    hit = scheduler.schedule()
+    assert hit.scheduled_new_reqs[0].num_computed_tokens == prefix
+    assert scheduler.kv_cache_manager.get_block_ids("hit")[1][checkpoint] == loaded
 
 
 def test_failed_recving_under_fail_policy_terminates_and_frees_blocks_even_for_hybrid(
