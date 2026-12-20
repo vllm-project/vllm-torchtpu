@@ -2414,14 +2414,15 @@ def _pair_loop(
             for j in range(n)
         ]
         count = functools.reduce(jnp.maximum, [g.count for g in gs])
-        block_q = o_ref.shape[1] // tiles_per_step
-        rows = pl.ds(
-            pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q), n * block_q
-        )
 
         def store():
             if sorted_sets:  # each tile stored its own rows
                 return
+            block_q = o_ref.shape[1] // tiles_per_step
+            rows = pl.ds(
+                pl.multiple_of(n_par * i * block_q, math.gcd(n, n_par) * block_q),
+                n * block_q,
+            )
             o_ref[:, rows, :] = jnp.concatenate(
                 [out.pop() for out in outs], axis=1
             ).astype(o_ref.dtype)
@@ -2607,7 +2608,9 @@ def _attention_call(
 
     With `tiles_per_head`, the call's tiles are every KV head's
     (`_one_call_heads`): grid step ``b``'s tiles are head ``b * tiles_per_step
-    // tiles_per_head``'s, and `head` and `tile_offset` are unused.
+    // tiles_per_head``'s, and `head` and `tile_offset` are unused; a step of
+    several whole heads' tiles (`heads_per_step`) takes blocks of all their
+    query heads over every token.
 
     Writes those heads' and tokens' rows of ``(out [G * Hg, T, D], lse
     [G, T / Bq, (1,) Hg * Bq])`` (a tile's lse a lane-dense row, ``h * Bq +
