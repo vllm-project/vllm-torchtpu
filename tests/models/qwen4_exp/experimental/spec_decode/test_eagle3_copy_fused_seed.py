@@ -181,6 +181,9 @@ def _seed_runner(device, num_reqs: int) -> SimpleNamespace:
         _pcp_enabled=False,
         _mtp_enabled=True,
         _mtp_prefill_only=False,
+        # The shared attention metadata path tracks its staged H2D host buffers.
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
     )
 
 
