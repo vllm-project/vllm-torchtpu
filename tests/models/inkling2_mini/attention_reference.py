@@ -50,7 +50,7 @@ def segment_loop_attention(
     """Same contract as ``ops.attention.rel_sink_paged_attention``."""
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
-    num_pages, page_size, _, packing, _ = kv_cache.shape
+    num_pages, page_size, _, packing, padded_dim = kv_cache.shape
     # By token: [pages, page_size, 2 * Hkv, D], head h's K and V at 2h, 2h + 1.
     kv_tokens = cache_tokens(cache_view(kv_cache, num_kv_heads))
     stride = kv_tokens.shape[0] // num_pages
@@ -73,9 +73,9 @@ def segment_loop_attention(
     write_page = jnp.where(
         token < total_tokens, page_of(sequence_ids, positions // page_size), num_pages
     )
+    rows = jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim)
     kv_tokens = kv_tokens.at[write_page * stride, positions % page_size].set(
-        jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim),
-        mode="drop",
+        jnp.pad(rows, ((0, 0), (0, 0), (0, padded_dim - head_dim))), mode="drop"
     )
     # A request's last group holds zeros past its tokens.
     last = token + 1 == qsl[sequence_ids + 1]
@@ -124,7 +124,8 @@ def segment_loop_attention(
         else:
             first_page = jnp.maximum(q_pos[0] - sliding_window + 1, 0) // page_size
         pages = page_of(seq, first_page + jnp.arange(window_pages, dtype=jnp.int32))
-        kv = kv_tokens[pages * stride].reshape(num_keys, num_kv_heads, 2, head_dim)
+        kv = kv_tokens[pages * stride].reshape(num_keys, num_kv_heads, 2, padded_dim)
+        kv = kv[..., :head_dim]
         dist = q_pos[:, None] - (first_page * page_size + jnp.arange(num_keys))
         allowed = live[:, None] & (dist >= 0)
         if sliding_window is not None:

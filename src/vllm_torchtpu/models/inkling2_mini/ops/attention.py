@@ -163,7 +163,7 @@ def rel_sink_paged_attention(
     """
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
-    num_pages, page_size, _, packing, _ = kv_cache.shape
+    num_pages, page_size, _, packing, padded_dim = kv_cache.shape
     view = rel_sink_attention.cache_view(kv_cache, num_kv_heads)
     stride = view.shape[0] // num_pages
     max_num_seqs = seq_lens.shape[0]
@@ -203,9 +203,9 @@ def rel_sink_paged_attention(
         num_pages,
     )
     row = positions % page_size
+    rows = jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim)
     view = view.at[write_page * stride, row // packing, :, row % packing].set(
-        jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim),
-        mode="drop",
+        jnp.pad(rows, ((0, 0), (0, 0), (0, padded_dim - head_dim))), mode="drop"
     )
     # As the kernel writes whole groups: a request's last group holds zeros
     # past its tokens.
@@ -238,8 +238,8 @@ def rel_sink_paged_attention(
         """K, V ``[S, P * page_size, Hkv, D]`` of logical pages ``[S, P]``."""
         kv = view[page_of(seq[:, None], logical_pages) * stride]
         kv = jnp.swapaxes(kv, -3, -2).reshape(
-            num_segments, -1, num_kv_heads, 2, head_dim
-        )
+            num_segments, -1, num_kv_heads, 2, padded_dim
+        )[..., :head_dim]
         kv = kv.astype(compute_dtype)
         return kv[..., 0, :], kv[..., 1, :]
 
