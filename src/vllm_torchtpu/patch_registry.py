@@ -120,6 +120,10 @@ PATCHES = (
     # The serving gc policy also owns the engine core's heap (gc_policy.py);
     # the runner arms its own at the end of warmup.
     Patch("vllm_torchtpu.gc_policy:install_engine_core", ("engine_core",)),
+    # Engine-core request block hashing (VLLM_TPU_INCREMENTAL_BLOCK_HASH).
+    Patch(
+        "vllm_torchtpu.core.prefix_block_hasher:install_if_enabled", ("engine_core",)
+    ),
     # Inert until an executor that packs prompts starts (enable_prompt_packing).
     Patch(
         "vllm_torchtpu.executors.prompt_packing:install_prompt_prepack",

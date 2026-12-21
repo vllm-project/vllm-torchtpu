@@ -61,6 +61,11 @@ def pack_tokens(tokens: list[int], release_gil: bool = False) -> array:
     return packed
 
 
+def prompts_packed() -> bool:
+    """Whether this engine core's executor sends new prompts packed."""
+    return _prepacked is not None
+
+
 def install_prompt_prepack() -> None:
     """Pack each new request's prompt in the engine core's input thread.
 
@@ -90,8 +95,12 @@ def install_prompt_prepack() -> None:
             and not req.resumable
             and isinstance(req.prompt_token_ids, list)
         ):
-            req._tpu_packed_prompt = pack_tokens(req.prompt_token_ids, release_gil=True)
-            _prepacked[req.request_id] = req._tpu_packed_prompt
+            # VLLM_TPU_INCREMENTAL_BLOCK_HASH packed it already for the hash.
+            packed = getattr(req, "_tpu_packed_prompt", None)
+            if packed is None or len(packed) != len(req.prompt_token_ids):
+                packed = pack_tokens(req.prompt_token_ids, release_gil=True)
+                req._tpu_packed_prompt = packed
+            _prepacked[req.request_id] = packed
         return req, wave
 
     preprocess_add_request._tpu_prompt_prepack = True  # type: ignore[attr-defined]

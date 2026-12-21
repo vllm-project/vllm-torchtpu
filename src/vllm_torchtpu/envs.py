@@ -241,6 +241,7 @@ if TYPE_CHECKING:
     VLLM_TPU_WORKER_CPU_CORES: int = 0
     VLLM_TPU_STREAM_INTERVAL: int | None = None
     VLLM_TPU_DP_SYNC_INTERVAL: int | None = None
+    VLLM_TPU_INCREMENTAL_BLOCK_HASH: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1615,6 +1616,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # steps, as vLLM's --dp-sync-interval does (dp_sync_interval.py). Unset
     # keeps the configured interval.
     "VLLM_TPU_DP_SYNC_INTERVAL": env_positive_int_or_none("VLLM_TPU_DP_SYNC_INTERVAL"),
+    # Engine core: prefix-cache block hashes from one running SHA-256 per
+    # request instead of vLLM's per-block pickle + SHA-256 chain, for requests
+    # without extra hash keys (core/prefix_block_hasher.py). Same hits; the
+    # hash values (also in KV cache events) differ from vLLM's.
+    "VLLM_TPU_INCREMENTAL_BLOCK_HASH": env_bool("VLLM_TPU_INCREMENTAL_BLOCK_HASH"),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
