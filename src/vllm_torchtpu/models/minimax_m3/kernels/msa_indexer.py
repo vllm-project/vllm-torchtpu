@@ -353,6 +353,10 @@ class PrefillOpt(NamedTuple):
     unpair: bool = False
     # Pages per dot (0: `_v3_chunk`'s default).
     chunk: int = 0
+    # fp8 hi + lo queries on the BslOpt super-tiles of folded 4-bit pages
+    # (`_chunk_maxima_hl`), for callers that take `ClassScores.row_scale`.
+    # Not bit-identical to the bf16 queries.
+    fp8hl: bool = False
 
 
 _PREFILL_OPT_LOGGED = False
@@ -360,8 +364,8 @@ _PREFILL_OPT_LOGGED = False
 
 def prefill_opt() -> PrefillOpt:
     """Parse `TPU_MINIMAX_M3_INDEXER_PREFILL_OPT` (read through envs, at
-    trace time): ``unpair``, ``chunk<N>`` (N in 2, 4, ..., 64), separated by
-    commas or ``+``."""
+    trace time): ``unpair``, ``chunk<N>`` (N in 2, 4, ..., 64), ``fp8hl``,
+    separated by commas or ``+``."""
     global _PREFILL_OPT_LOGGED
     from vllm_torchtpu import envs
 
@@ -370,6 +374,8 @@ def prefill_opt() -> PrefillOpt:
     for item in filter(None, (x.strip() for x in spec.replace("+", ",").split(","))):
         if item == "unpair":
             opt = opt._replace(unpair=True)
+        elif item == "fp8hl":
+            opt = opt._replace(fp8hl=True)
         elif item.startswith("chunk") and item[5:] in ("2", "4", "8", "16", "32", "64"):
             opt = opt._replace(chunk=int(item[5:]))
         else:
@@ -380,10 +386,11 @@ def prefill_opt() -> PrefillOpt:
         _PREFILL_OPT_LOGGED = True
         logger.info(
             "TPU_MINIMAX_M3_INDEXER_PREFILL_OPT=%s on: MSA indexer prefill tiles run "
-            "unpair=%s chunk=%d.",
+            "unpair=%s chunk=%d fp8hl=%s.",
             spec,
             opt.unpair,
             opt.chunk,
+            opt.fp8hl,
         )
     return opt
 
@@ -685,6 +692,41 @@ def _chunk_maxima_unpaired(q, page_keys, num_pages, scale_cols=None) -> jax.Arra
     return jnp.max(s.reshape(num_pages, page_size, q.shape[0]), axis=1)
 
 
+def _split_query(q: jax.Array) -> jax.Array:
+    """f32 ``[Bq, D]`` rows (scaled by `_scaled_rows`) -> fp8 ``[Bq, 2 D]``:
+    ``[hi, lo]``, ``hi + lo`` holding ~8 significant bits of each value."""
+    hi = q.astype(jnp.float8_e4m3fn)
+    lo = (q - hi.astype(jnp.float32)).astype(jnp.float8_e4m3fn)
+    return jnp.concatenate([hi, lo], axis=1)
+
+
+def _scaled_rows(q: jax.Array) -> tuple[jax.Array, jax.Array]:
+    """f32 ``[R, D]`` -> (each row scaled so its largest |q| is `_FP8_Q_MAX`,
+    the ``[R]`` positive factors that undo it)."""
+    amax = jnp.max(jnp.abs(q), axis=1)
+    amax = jnp.where(amax > 0, amax, 1.0)
+    return q * (_FP8_Q_MAX / amax)[:, None], amax * (1.0 / _FP8_Q_MAX)
+
+
+def _chunk_maxima_hl(q_split, page_keys, num_pages, scale_cols) -> jax.Array:
+    """`_chunk_maxima_unpaired` for a `_split_query` tile and exact fp8 keys:
+    one page per MXU row, ``[k_j | k_j] @ [hi | lo]^T``, so the 2 D contraction
+    fills the MXU depth that a D-deep bf16 dot leaves empty, at the fp8 rate:
+    half the matmul pushes per page. The key scales (`scale_cols`
+    ``[S, num_pages]`` f32) multiply the scores after the dot, before each
+    page's max."""
+    keys = [page_keys(j) for j in range(num_pages)]
+    page_size = keys[0].shape[0]
+    s = jax.lax.dot_general(
+        jnp.concatenate([jnp.concatenate([k, k], axis=1) for k in keys], axis=0),
+        q_split,
+        (((1,), (1,)), ((), ())),
+        preferred_element_type=jnp.float32,
+    )  # [num_pages * S, Bq]
+    scales = scale_cols.T.reshape(num_pages, page_size, 1)
+    return jnp.max(s.reshape(num_pages, page_size, s.shape[1]) * scales, axis=1)
+
+
 # Keys enter the MXU as fp8 in the transposed path: fp8 caches as stored and
 # 4-bit keys converted exactly (|k| <= 8), half the bytes of bf16 keys per
 # transposed weight push, and no fp8 -> bf16 unpack (AOT, 128 pages at 8 rows:
@@ -911,6 +953,7 @@ def _kernel_v3(
     bsl_probes=(),
     picks=None,
     tile_pages_at=0,
+    split_q=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -933,6 +976,10 @@ def _kernel_v3(
     `mode` then runs one part of a grid step: ``"prologue"`` the step-0 block
     alone, ``"step"`` a step without it and without the last step's flush,
     ``"flush"`` that flush alone. ``"grid"`` (default) is the whole step.
+
+    `split_q` (PrefillOpt fp8hl, BslOpt super-tiles, folded pages): the query
+    rows arrive scaled (`_scaled_rows`) and score as fp8 hi + lo
+    (`_chunk_maxima_hl`); the maxima stay in those rows' scale.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1214,14 +1261,15 @@ def _kernel_v3(
             scale_cols = jnp.where(
                 jnp.isfinite(scale_rows) & (page < live), scale_rows, 0.0
             ).T  # [S, chunk]
-            if not fp8_q and not token_scores:
+            if not fp8_q and not token_scores and not split_q:
                 scale_cols = scale_cols.astype(jnp.bfloat16)
 
         def page_keys(j):
             issue(j)
             if folded:
                 k = pltpu.bitcast(buf[slot, first + j, : rows - 1], jnp.int4)
-                if fp8_q or token_scores == 8:  # exact (|k| <= 8); scaled after the dot
+                if fp8_q or token_scores == 8 or split_q:
+                    # exact (|k| <= 8); scaled after the dot
                     return k.astype(jnp.float8_e4m3fn)
                 if token_scores:  # exact; scaled after the dot
                     return k.astype(jnp.bfloat16)
@@ -1233,12 +1281,15 @@ def _kernel_v3(
             k = pltpu.bitcast(w, cache_ref.dtype)
             return k if fp8_q else k.astype(jnp.bfloat16)
 
-        m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
-            q_pair if q_sub is None else q_sub,
-            page_keys,
-            chunk,
-            scale_cols if folded and (fp8_q or token_scores) else None,
-        )
+        if split_q:
+            m = _chunk_maxima_hl(q_sub, page_keys, chunk, scale_cols)
+        else:
+            m = (_chunk_maxima_unpaired if unpaired else _chunk_maxima)(
+                q_pair if q_sub is None else q_sub,
+                page_keys,
+                chunk,
+                scale_cols if folded and (fp8_q or token_scores) else None,
+            )
         if row_scale is not None:
             m = m * row_scale.T
         if out_at is not None:
@@ -1347,7 +1398,8 @@ def _kernel_v3(
                         (r > 0) | jnp.logical_not(first_group),
                     )
                 row = pl.multiple_of(r * block_q, _ROW_ALIGN)
-                q_r = q_ref[pl.ds(row, block_q), :].astype(jnp.bfloat16)
+                q_r = q_ref[pl.ds(row, block_q), :]
+                q_r = _split_query(q_r) if split_q else q_r.astype(jnp.bfloat16)
                 for c in range(num_chunks):
                     pages = range(
                         min(c * share, pages_per_step),
@@ -1878,6 +1930,9 @@ class ClassScores(NamedTuple):
     # [2 * topk, tiles * Bq] s32, row topk 1 where the row was done in the
     # first pass), for `msa_dcp.prefill_fused_fallback`; None if not fused.
     picks: tuple | None = None
+    # PrefillOpt fp8hl: [T] positive factor of each query row's scores (the
+    # scores are of rows scaled by `_scaled_rows`); None if unscaled.
+    row_scale: jax.Array | None = None
 
 
 class IndexerPlan(NamedTuple):
@@ -1991,6 +2046,7 @@ def _class_scores(
     picks: FusedPicks | None = None,
     layer=None,
     causal=None,
+    fp8hl=False,
 ):
     """Transposed scores ``[P, tiles * block_q]`` of one tile class, and the
     column of each token (`ClassScores`); `token_major` (kernel v3) returns
@@ -2008,7 +2064,10 @@ def _class_scores(
     token) order; `index_q` / `cu_q_lens` stay the folded rows.
 
     `layer` (`kernels.stacked`, kernel v3): `index_cache` is an ``[L, ...]``
-    stack read at row `layer` in place (may be traced)."""
+    stack read at row `layer` in place (may be traced).
+
+    `fp8hl`: the caller takes scores in each query row's own scale
+    (`ClassScores.row_scale`), so PrefillOpt fp8hl may apply."""
     num_tokens, _, head_dim = index_q.shape
     index_stack = index_cache
     if layer is not None:  # shapes below are a layer's
@@ -2212,6 +2271,11 @@ def _class_scores(
             dopt = dopt._replace(full=True)
         bsl = bsl_opt() if popt.unpair and not token_major and not v3_fp8_q else BslOpt()
         super_n = bsl.super_n
+        split_q = bool(fp8hl and popt.fp8hl and super_n and folded and picks is None)
+        row_scale = None
+        if split_q:
+            q_rows, row_scale = _scaled_rows(q_rows)
+            row_scale = row_scale[:num_tokens]
         if super_n and q_rows.shape[0] - num_tokens < super_n * block_q:
             raise ValueError(
                 f"TPU_MINIMAX_M3_INDEXER_BSL st{super_n}: queries padded by "
@@ -2255,6 +2319,8 @@ def _class_scores(
             issue_chunks=pages_per_step // chunk if dopt.spread else _DMA_ISSUE_CHUNKS,
             q_heads=0 if q_heads is None else heads,
         )
+        if split_q:
+            v3_options.update(split_q=True)
         q_spec = grid_spec.in_specs[0]
         v3_grid = grid_spec.grid
         v3_work, v3_tile_info, v3_seq_pages = work, tile_info, seq_pages
@@ -2528,6 +2594,7 @@ def _class_scores(
     return ClassScores(
         scores_t, col, tile_seq, tile_row0, num_tiles, first_tile, tile_start,
         fused_out if kernel == "v3" else None,
+        row_scale if kernel == "v3" else None,
     )  # fmt: skip
 
 
