@@ -198,7 +198,11 @@ def test_routing_simulation_keeps_real_logits_for_tpu_methods(monkeypatch):
 
     def base_init(self, *args, **kwargs):
         torch.nn.Module.__init__(self)
+        self.moe_config = None
         self.router = router
+        self.routed_output_transform = None
+        self.routed_scaling_factor = 1.0
+        self._shared_experts = None
         self.routed_experts = SimpleNamespace(
             _ensure_moe_quant_config_init=lambda: None
         )
@@ -215,7 +219,11 @@ def capture_runner(monkeypatch):
 
     def base_init(self, *args, **kwargs):
         torch.nn.Module.__init__(self)
+        self.moe_config = None
         self.router = None
+        self.routed_output_transform = None
+        self.routed_scaling_factor = 1.0
+        self._shared_experts = None
         self.routed_experts = _RoutedExperts(_QuantMethod(is_monolithic=True))
         self.layer_name = "model.layers.7.mlp.experts"
 
