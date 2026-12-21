@@ -192,6 +192,7 @@ class PackedStage3StagingController:
         draft_staging: StagingBuffer | None = None,
         draft_rows: StagingRows | None = None,
         draft_sliding_window: int | None = None,
+        draft_block_translator: Callable[[Sequence[int], str], list[int]] | None = None,
     ) -> None:
         if chunk_max <= 0:
             raise ValueError(f"chunk_max must be positive, got {chunk_max}")
@@ -215,6 +216,7 @@ class PackedStage3StagingController:
         self.draft_staging = draft_staging
         self.draft_rows = draft_rows
         self.draft_sliding_window = draft_sliding_window
+        self.draft_block_translator = draft_block_translator
         self.send_rows: dict[str, list[int]] = {}
         self.draft_send_rows: dict[str, list[int]] = {}
         self.pending_sends: deque[tuple[str, Any]] = deque()
@@ -443,17 +445,22 @@ class PackedStage3StagingController:
         if not batch:
             return
 
-        all_blocks: list[int] = []
-        all_rows: list[int] = []
-        all_draft_blocks: list[int] = []
-        all_draft_rows: list[int] = []
-        for _, _, scheduler_ids, src_rows, first_swa, draft_src_rows in batch:
-            all_blocks.extend(scheduler_ids)
-            all_rows.extend(src_rows)
-            if draft_src_rows is not None:
-                all_draft_blocks.extend(scheduler_ids[first_swa:])
-                all_draft_rows.extend(draft_src_rows)
         try:
+            all_blocks: list[int] = []
+            all_rows: list[int] = []
+            all_draft_blocks: list[int] = []
+            all_draft_rows: list[int] = []
+            for req_id, _, scheduler_ids, src_rows, first_swa, draft_src_rows in batch:
+                all_blocks.extend(scheduler_ids)
+                all_rows.extend(src_rows)
+                if draft_src_rows is not None:
+                    draft_ids: Sequence[int] = scheduler_ids[first_swa:]
+                    if self.draft_block_translator is not None:
+                        draft_ids = self.draft_block_translator(
+                            draft_ids, f"stage3_pack req_id={req_id}"
+                        )
+                    all_draft_blocks.extend(draft_ids)
+                    all_draft_rows.extend(draft_src_rows)
             pack_blocks_chunked(
                 self.staging, all_blocks, all_rows, chunk_max=self.chunk_max
             )
@@ -739,6 +746,10 @@ class PackedStage3StagingController:
                         "Stage-3 draft packed unpack block mismatch for "
                         f"req_id={req_id}: draft_dst_rows={len(draft_dst_rows)}, "
                         f"draft_blocks={len(draft_blocks)}, offset={draft_offset}"
+                    )
+                if self.draft_block_translator is not None and draft_blocks:
+                    draft_blocks = self.draft_block_translator(
+                        draft_blocks, f"stage3_unpack req_id={req_id}"
                     )
             landed_reqs.append(
                 (req_id, dst_rows, list(local_blocks), draft_dst_rows, draft_blocks)

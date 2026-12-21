@@ -52,6 +52,7 @@ from torch_tpu._internal.batch_transfer import (
 from vllm.config import VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.base import (
     KVConnectorBase_V1,
+    KVConnectorMetadata,
     KVConnectorRole,
     KVConnectorTransferResults,
     SupportsHMA,
@@ -1191,6 +1192,23 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
             cast(
                 TPURaidenConnectorWorker, self.connector_worker
             ).named_kv_caches = kv_caches
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if (
+            isinstance(connector_metadata, TPUConnectorMetadata)
+            and connector_metadata.draft_hbm_slot_updates
+            and self.connector_worker is not None
+        ):
+            runner = self.connector_worker.runner
+            if runner is None:
+                raise RuntimeError(
+                    "TPUConnector: register_runner() must run before applying "
+                    "compact draft HBM slot updates"
+                )
+            runner.apply_draft_hbm_slot_updates(
+                connector_metadata.draft_hbm_slot_updates
+            )
 
     def register_runner(self, runner: "TPUModelRunner") -> None:
         assert self.connector_worker is not None
@@ -2418,6 +2436,13 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         meta = super().build_connector_meta(scheduler_output)
         if self.reqs_to_release:
             meta.reqs_to_release, self.reqs_to_release = self.reqs_to_release, {}
+        guard = self._stage3_draft_prefix_guard
+        if (
+            guard is not None
+            and guard.hbm_slot_dir is not None
+            and not guard.hbm_slot_dir.offload_transport_active
+        ):
+            meta.draft_hbm_slot_updates = guard.hbm_slot_dir.take_slot_updates()
         return meta
 
     def _stage3_register_ahead(self, scheduler_output: SchedulerOutput) -> None:
@@ -3624,10 +3649,14 @@ class TPURaidenConnectorWorker:
             )
         raw_tensors = tuple(runner.kv_cache_raw_tensors or ())
 
+        from vllm_torchtpu.offload.draft_swa import parse_draft_kv_hbm_slots
+
+        compact_draft_slots = parse_draft_kv_hbm_slots()
         raw_manifest = rpm.build_minimax_m3_pool_manifest(
             named_kv_caches=named_kv_caches,
             raw_tensors=raw_tensors,
             block_size_tokens=int(self.vllm_config.cache_config.block_size),
+            allow_compact_draft=compact_draft_slots > 0,
         )
         rpm.verify_storage_binding(
             manifest=raw_manifest,
@@ -3669,6 +3698,12 @@ class TPURaidenConnectorWorker:
         self._stage3_draft_sliding_window = draft_window
 
         packed_rows = pd_staging_rows(self.vllm_config)
+        if compact_draft_slots > 0 and (packed_rows <= 0 or not draft_swa):
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0 requires Stage-3 "
+                "packed_staging_rows > 0 and draft_kv_swa_cap=true "
+                f"(got packed_staging_rows={packed_rows}, draft_swa={draft_swa})"
+            )
         if packed_rows > 0:
             from vllm_torchtpu.distributed.kv_transfer.raiden.tags import (
                 TAG_MM3_DRAFT,
@@ -3727,16 +3762,30 @@ class TPURaidenConnectorWorker:
                     for pool in raw_manifest.pools
                     if class_tag(pool.tag) == TAG_MM3_DRAFT
                 ]
+                target_num_blocks = int(
+                    next(
+                        pool.num_blocks
+                        for pool in raw_manifest.pools
+                        if class_tag(pool.tag) != TAG_MM3_DRAFT
+                    )
+                )
+                draft_num_blocks = int(
+                    next(
+                        pool.num_blocks
+                        for pool in raw_manifest.pools
+                        if class_tag(pool.tag) == TAG_MM3_DRAFT
+                    )
+                )
                 target_layout = layout_from_tensors(
                     target_raw_pools,
-                    num_blocks,
+                    target_num_blocks,
                     packed_rows,
                     dma=wire_dma,
                     wide=wire_dma or None,
                 )
                 draft_layout = layout_from_tensors(
                     draft_raw_pools,
-                    num_blocks,
+                    draft_num_blocks,
                     draft_rows,
                     dma=wire_dma,
                     wide=wire_dma or None,
@@ -3764,7 +3813,7 @@ class TPURaidenConnectorWorker:
                     )
                 target_staging = StagingBuffer(
                     target_raw_pools,
-                    num_blocks=num_blocks,
+                    num_blocks=target_num_blocks,
                     rows=packed_rows,
                     device=target_raw_pools[0].device,
                     dma=wire_dma,
@@ -3772,7 +3821,7 @@ class TPURaidenConnectorWorker:
                 )
                 draft_staging = StagingBuffer(
                     draft_raw_pools,
-                    num_blocks=num_blocks,
+                    num_blocks=draft_num_blocks,
                     rows=draft_rows,
                     device=draft_raw_pools[0].device,
                     dma=wire_dma,
@@ -3827,6 +3876,11 @@ class TPURaidenConnectorWorker:
                     draft_staging=draft_staging,
                     draft_rows=StagingRows(draft_rows),
                     draft_sliding_window=draft_window,
+                    draft_block_translator=(
+                        runner.translate_draft_hbm_block_ids
+                        if compact_draft_slots > 0
+                        else None
+                    ),
                 )
             else:
                 raw_pools = [

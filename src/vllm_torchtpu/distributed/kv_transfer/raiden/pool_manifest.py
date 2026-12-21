@@ -1861,6 +1861,7 @@ def build_minimax_m3_pool_manifest(
     named_kv_caches: Mapping[str, Any],
     raw_tensors: Sequence[Any],
     block_size_tokens: int,
+    allow_compact_draft: bool = False,
 ) -> PoolManifest:
     """Build a Stage-3 ``PoolManifest`` covering every MiniMax M3 KV array.
 
@@ -1972,11 +1973,33 @@ def build_minimax_m3_pool_manifest(
         )
 
     manifest = PoolManifest(binding=binding, storages=storages.storages, pools=pools)
-    block_counts = {pool.num_blocks for pool in manifest.pools}
-    if len(block_counts) != 1:
-        raise ManifestError(
-            f"MiniMax M3 pools disagree on num_blocks: {sorted(block_counts)}"
-        )
+    if allow_compact_draft:
+        target_counts = {
+            pool.num_blocks
+            for pool in manifest.pools
+            if class_tag(pool.tag) != TAG_MM3_DRAFT
+        }
+        draft_counts = {
+            pool.num_blocks
+            for pool in manifest.pools
+            if class_tag(pool.tag) == TAG_MM3_DRAFT
+        }
+        if len(target_counts) != 1:
+            raise ManifestError(
+                "MiniMax M3 target pools disagree on num_blocks: "
+                f"{sorted(target_counts)}"
+            )
+        if draft_counts and len(draft_counts) != 1:
+            raise ManifestError(
+                "MiniMax M3 draft pools disagree on num_blocks: "
+                f"{sorted(draft_counts)}"
+            )
+    else:
+        block_counts = {pool.num_blocks for pool in manifest.pools}
+        if len(block_counts) != 1:
+            raise ManifestError(
+                f"MiniMax M3 pools disagree on num_blocks: {sorted(block_counts)}"
+            )
     manifest.geometry_by_tag()
     return manifest
 

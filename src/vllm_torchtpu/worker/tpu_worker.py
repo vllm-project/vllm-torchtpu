@@ -608,7 +608,7 @@ class TPUWorker(WorkerBase):
                 "correspondingly."
             )
             logger.info(msg)
-            return kv_cache_memory_bytes
+            return self._maybe_scale_compact_draft_hbm_memory(kv_cache_memory_bytes)
 
         profile_skipped = self._kv_cache_size_pinned()
         if profile_skipped:
@@ -690,7 +690,60 @@ class TPUWorker(WorkerBase):
                 (available - cap) / utils.GBYTES,
             )
             available = cap
-        return available
+        return self._maybe_scale_compact_draft_hbm_memory(available)
+
+    def _maybe_scale_compact_draft_hbm_memory(self, available: int) -> int:
+        """Scale ``available`` so vLLM computes the compact-draft target block
+        count ``floor((available - (M + 1) * T_draft) / T_target)`` without
+        skipping ``profile_run`` or mutating explicit user overrides."""
+        info = self.model_runner.kv_cache_manager.compact_draft_hbm_sizing_info()
+        if info is None:
+            return available
+        slots, target_bytes, draft_bytes, vllm_bytes_per_block, _ = info
+        draft_num_blocks = slots + 1
+        draft_total_bytes = draft_num_blocks * draft_bytes
+        if available <= draft_total_bytes:
+            raise ValueError(
+                f"Compact draft HBM sizing (TPU_RAIDEN_DRAFT_KV_HBM_SLOTS="
+                f"{slots}) does not fit: {draft_num_blocks} draft slots need "
+                f"{draft_total_bytes / utils.GBYTES:.2f} GiB, but only "
+                f"{available / utils.GBYTES:.2f} GiB is available."
+            )
+        max_target_blocks = (available - draft_total_bytes) // target_bytes
+        if max_target_blocks <= 0:
+            raise ValueError(
+                f"Compact draft HBM sizing (TPU_RAIDEN_DRAFT_KV_HBM_SLOTS="
+                f"{slots}) leaves no room for target KV blocks "
+                f"(available={available} B, draft_total={draft_total_bytes} B, "
+                f"target_bytes={target_bytes} B)."
+            )
+        override = self.cache_config.num_gpu_blocks_override
+        if override is not None:
+            if override > max_target_blocks:
+                raise ValueError(
+                    f"Explicit num_gpu_blocks_override={override} with "
+                    f"TPU_RAIDEN_DRAFT_KV_HBM_SLOTS={slots} exceeds available "
+                    f"HBM ({available / utils.GBYTES:.2f} GiB); max fitting "
+                    f"target blocks is {max_target_blocks}."
+                )
+            return available
+        uniform_blocks = available // vllm_bytes_per_block
+        scaled_available = max_target_blocks * vllm_bytes_per_block
+        logger.info(
+            "Compact draft HBM KV sizing: slots=%d (+1 null=%d, %.2f GiB), "
+            "target_blocks=%d (%.2f GiB), total=%.2f GiB / avail=%.2f GiB "
+            "(uniform=%d, %+d blocks).",
+            slots,
+            draft_num_blocks,
+            draft_total_bytes / utils.GBYTES,
+            max_target_blocks,
+            (max_target_blocks * target_bytes) / utils.GBYTES,
+            (max_target_blocks * target_bytes + draft_total_bytes) / utils.GBYTES,
+            available / utils.GBYTES,
+            uniform_blocks,
+            max_target_blocks - uniform_blocks,
+        )
+        return scaled_available
 
     def _pooling_kv_cache_cap_bytes(self) -> int | None:
         """Deterministic KV budget for pure pooling models, or None.

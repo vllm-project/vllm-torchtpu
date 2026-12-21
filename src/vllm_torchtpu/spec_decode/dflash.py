@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import dataclasses
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Protocol, cast, runtime_checkable
 
@@ -34,6 +35,8 @@ from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
+    _stage_unless_unchanged,
+    zeros_h2d_source,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -726,6 +729,8 @@ class DFlashProposer:
     def _build_draft_layer_metadata(
         self,
         attn_metadata: dict[str, AttentionMetadata],
+        *,
+        chunk: DraftChunkInputs | None = None,
     ) -> tuple[AttentionMetadata, ...]:
         """Per-layer metadata for the draft's KV write, in layer order.
 
@@ -753,6 +758,49 @@ class DFlashProposer:
                     "the draft layers must own a KV cache group of their own."
                 )
             draft_md_list.append(md)
+
+        lut = self.runner._draft_hbm_slot_lut
+        if lut is not None and chunk is not None and draft_md_list:
+            # Translate target block IDs to compact draft HBM slot IDs while
+            # preserving shared AttentionMetadata identity across draft layers
+            # so MiniMax's fused `_one_kv_write_op` stays active.
+            replaced_by_id: dict[int, AttentionMetadata] = {}
+            chunk_ctx = chunk.attn_ctx
+            block_table_obj = self.runner.input_batch.block_table[0]
+            source = block_table_obj.get_cpu_tensor()
+            translated_list: list[AttentionMetadata] = []
+            for md in draft_md_list:
+                key = id(md)
+                replaced = replaced_by_id.get(key)
+                if replaced is None:
+                    assert md.block_tables is not None and md.seq_lens is not None
+                    num_reqs_padded = int(md.seq_lens.shape[0])
+                    total = int(md.block_tables.numel())
+                    if num_reqs_padded <= 0 or total % num_reqs_padded != 0:
+                        raise RuntimeError(
+                            "Invalid draft context-KV block_tables shape: "
+                            f"numel={total}, num_reqs_padded={num_reqs_padded}"
+                        )
+                    target_num_blocks = total // num_reqs_padded
+                    flat = zeros_h2d_source(self.runner, total)
+                    if chunk_ctx.position_ids_override is None and chunk.num_reqs > 0:
+                        rows = flat.view(num_reqs_padded, target_num_blocks)
+                        src_rows = source[
+                            chunk.start_index : chunk.start_index + chunk.num_reqs,
+                            :target_num_blocks,
+                        ]
+                        rows[: chunk.num_reqs] = torch.from_numpy(
+                            lut[src_rows.numpy()]
+                        )
+                    draft_bt = _stage_unless_unchanged(
+                        self.runner,
+                        ("draft_ctx_write", 0, num_reqs_padded, target_num_blocks),
+                        flat,
+                    )
+                    replaced = dataclasses.replace(md, block_tables=draft_bt)
+                    replaced_by_id[key] = replaced
+                translated_list.append(replaced)
+            return tuple(translated_list)
         return tuple(draft_md_list)
 
     def _aux_rows(self, num_tokens: int) -> int:
@@ -790,7 +838,9 @@ class DFlashProposer:
             # Row-sharded aux states: the step's tokens are the positions'.
             num_tokens = positions.shape[0]
         positions = positions[:num_tokens]
-        draft_md_tuple = self._build_draft_layer_metadata(chunk.attn_metadata)
+        draft_md_tuple = self._build_draft_layer_metadata(
+            chunk.attn_metadata, chunk=chunk
+        )
 
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config

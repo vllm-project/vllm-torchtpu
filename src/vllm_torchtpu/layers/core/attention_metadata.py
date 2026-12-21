@@ -592,6 +592,8 @@ def stage_block_table_uploads(
     ctx: AttentionMetadataBuilderContext,
     num_reqs_padded: int,
     gids: set[int] | None = None,
+    block_id_lut: Any | None = None,
+    cache_tag: str = "",
 ) -> None:
     """One batched H2D transfer for every block table a walk will build.
 
@@ -637,13 +639,24 @@ def stage_block_table_uploads(
                 num_reqs_padded, target_num_blocks
             )
             source = block_table_obj.get_cpu_tensor()
-            rows[: ctx.num_reqs] = source[
+            src_rows = source[
                 ctx.start_index : ctx.start_index + ctx.num_reqs, :target_num_blocks
             ]
+            if block_id_lut is not None:
+                rows[: ctx.num_reqs] = torch.from_numpy(
+                    block_id_lut[src_rows.numpy()]
+                )
+            else:
+                rows[: ctx.num_reqs] = src_rows
             offset += num_reqs_padded * target_num_blocks
     # Dummy runs keep the zeroed buffer: same staged layout, null blocks.
 
-    staged_dev = _stage_unless_unchanged(runner, tuple(e[0] for e in entries), flat)
+    walk_key: tuple = (
+        (cache_tag, *(e[0] for e in entries))
+        if cache_tag
+        else tuple(e[0] for e in entries)
+    )
+    staged_dev = _stage_unless_unchanged(runner, walk_key, flat)
 
     # One compiled program splits the staged tensor into per-group tables
     # and derives every unified-pool mamba group's state/checkpoint indices

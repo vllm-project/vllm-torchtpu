@@ -194,6 +194,10 @@ class RaidenOffloadingConnectorMetadata(OffloadingConnectorMetadata):
     draft_urgent_stores: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     draft_stores: dict[int, list[tuple[int, int]]] = field(default_factory=dict)
     draft_loads: list[tuple[int, int]] = field(default_factory=list)
+    # Compact HBM draft KV (TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0): per-step
+    # (target_block_id, draft_slot_id) LUT updates applied on workers in
+    # bind_connector_metadata before any connector runs start_load_kv.
+    draft_hbm_slot_updates: list[tuple[int, int]] = field(default_factory=list)
 
 
 @dataclass
@@ -813,6 +817,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 sliding_window=self._draft_sliding_window,
                 logical_block_tokens=self._draft_logical_block_tokens,
             )
+            if self._draft_prefix_guard.hbm_slot_dir is not None:
+                self._draft_prefix_guard.hbm_slot_dir.offload_transport_active = True
 
     def attach_block_pool(self, block_pool) -> None:
         """`EvictionAwareConnector`: the scheduler's block pool, whose free
@@ -1185,10 +1191,18 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if self._draft_sidecar_dir is not None:
             d = self._draft_sidecar_dir
             g = self._draft_prefix_guard
+            hbm_dir = g.hbm_slot_dir if g is not None else None
+            hbm_suffix = (
+                f" | compact_hbm {hbm_dir.active_slots}/{hbm_dir.capacity} "
+                f"pinned={hbm_dir.pinned_blocks} allocs={hbm_dir.allocations} "
+                f"evicts={hbm_dir.evictions} reallocs={hbm_dir.reallocations}"
+                if hbm_dir is not None
+                else ""
+            )
             logger.info(
                 "Raiden draft SWA stats: sidecar %d/%d ready, branch_caps=%d "
                 "(%d chunks), store_skipped missing=%d full=%d | "
-                "prefix_guard truncations=%d (%d blocks), missing_hbm=%d",
+                "prefix_guard truncations=%d (%d blocks), missing_hbm=%d%s",
                 len(d._ready_slots),
                 d.capacity,
                 d.branch_caps,
@@ -1198,6 +1212,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 g.truncations if g is not None else 0,
                 g.truncated_blocks if g is not None else 0,
                 len(g.missing_block_ids) if g is not None else 0,
+                hbm_suffix,
             )
         held = c["held_requests"]
         c.clear()
@@ -1853,6 +1868,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             normal_entries: list[tuple[OffloadKey, int]] = []
             seen_urgent: set[OffloadKey] = set()
             seen_normal: set[OffloadKey] = set()
+            hbm_slot_dir = (
+                self._draft_prefix_guard.hbm_slot_dir
+                if self._draft_prefix_guard is not None
+                else None
+            )
             for req_id, (
                 req_keys,
                 req_num_tokens,
@@ -1872,9 +1892,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 target = urgent_entries if is_urgent else normal_entries
                 seen = seen_urgent if is_urgent else seen_normal
                 for key, bid in entries:
-                    if key not in seen:
-                        seen.add(key)
-                        target.append((key, bid))
+                    if key in seen:
+                        continue
+                    src_id = bid
+                    if hbm_slot_dir is not None:
+                        src_id = (
+                            hbm_slot_dir.get_reallocated_old_slot(bid)
+                            if is_urgent
+                            else hbm_slot_dir.get_slot(bid)
+                        )
+                        if src_id <= 0:
+                            self._draft_sidecar_dir.store_skipped_missing_draft += 1
+                            continue
+                    seen.add(key)
+                    target.append((key, src_id))
             if urgent_entries:
                 reserved = self._draft_sidecar_dir.reserve_store_batch(urgent_entries)
                 if reserved is not None:
@@ -2040,15 +2071,34 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
     ) -> None:
         if self._draft_sidecar_dir is None:
             return
+        hbm_slot_dir = (
+            self._draft_prefix_guard.hbm_slot_dir
+            if self._draft_prefix_guard is not None
+            else None
+        )
         draft_loads: list[tuple[int, int]] = []
         for job_id, req_id in result_meta.finished_load_jobs.items():
             pairs = self._draft_sidecar_dir.take_load_pairs(job_id)
             if pairs and req_id not in result_meta.failed_load_req_ids:
-                draft_loads.extend(pairs)
+                if hbm_slot_dir is not None:
+                    draft_loads.extend(
+                        (
+                            sidecar_slot,
+                            hbm_slot_dir.require_slot(
+                                dst_block,
+                                context=f"offload_draft_load req_id={req_id}",
+                            ),
+                        )
+                        for sidecar_slot, dst_block in pairs
+                    )
+                else:
+                    draft_loads.extend(pairs)
         result_meta.draft_sidecar_capacity = self._draft_sidecar_dir.capacity
         result_meta.draft_urgent_stores = draft_urgent_stores
         result_meta.draft_stores = draft_stores
         result_meta.draft_loads = draft_loads
+        if hbm_slot_dir is not None:
+            result_meta.draft_hbm_slot_updates = hbm_slot_dir.take_slot_updates()
 
     def _lookup(
         self, req_status, max_num_new_tokens: int | None = None
@@ -2077,6 +2127,34 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         super().update_state_after_alloc(request, blocks, num_external_tokens)
         if num_external_tokens:
             self._align_load_blocks_to_host_order(request, blocks)
+            guard = self._draft_prefix_guard
+            if (
+                guard is not None
+                and guard.hbm_slot_dir is not None
+                and blocks.blocks
+            ):
+                from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
+
+                eff_tokens = guard._effective_request_tokens(request)
+                first_swa = draft_swa_first_block(
+                    max(1, eff_tokens),
+                    guard.sliding_window,
+                    guard.logical_block_tokens,
+                )
+                req_status = self._req_status.get(request.request_id)
+                local_full_blocks = (
+                    req_status.num_locally_computed_tokens
+                    // guard.logical_block_tokens
+                    if req_status is not None
+                    else 0
+                )
+                guard.hbm_slot_dir.pin_request_window(
+                    request.request_id,
+                    blocks.blocks[0],
+                    window_start=first_swa,
+                    alloc_start=local_full_blocks,
+                    release_fresh_outside_window=True,
+                )
             self._prepare_draft_sidecar_load(request)
 
     def _prepare_draft_sidecar_load(self, request: Request) -> None:
@@ -2728,6 +2806,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
     _draft_sidecar: DraftSwaWorkerSidecar | None = None
     _draft_loads_ran_for: RaidenOffloadingConnectorMetadata | None = None
     _draft_saved_batches: dict[int, int] | None = None
+    _runner: Any = None
 
     def __init__(
         self,
@@ -2769,6 +2848,7 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         self._draft_loads_ran_for = None
         self._draft_sidecar = None
         self._draft_saved_batches = {}
+        self._runner = None
 
         # pyrefly: ignore[bad-override-mutable-attribute]
         self.connector_scheduler: TPURaidenOffloadingScheduler | None = None
@@ -2962,9 +3042,19 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             target_staging_hbm = self._staging.layout.rows * self._staging.row_bytes
 
         if draft_swa_cap and self._draft_sidecar_capacity != 0:
+            draft_pool_list = list(draft_natives.values())
+            draft_block_counts = {int(p.shape[0]) for p in draft_pool_list}
+            if len(draft_block_counts) > 1:
+                raise ValueError(
+                    "TPURaidenOffloadingConnector: draft KV pools disagree on "
+                    f"dim 0 block count: {sorted(draft_block_counts)}"
+                )
+            draft_num_blocks = (
+                next(iter(draft_block_counts)) if draft_block_counts else num_blocks
+            )
             self._init_draft_sidecar(
-                list(draft_natives.values()),
-                num_blocks=num_blocks,
+                draft_pool_list,
+                num_blocks=draft_num_blocks,
                 target_staging_hbm=target_staging_hbm,
             )
         elif draft_swa_cap:
@@ -3154,6 +3244,25 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         from vllm_torchtpu.utils import synchronize_tensors
 
         synchronize_tensors(tensors)
+
+    def register_runner(self, runner: Any) -> None:
+        """Bind the worker's TPUModelRunner for compact HBM draft LUT updates."""
+        self._runner = runner
+
+    def bind_connector_metadata(self, connector_metadata: KVConnectorMetadata) -> None:
+        super().bind_connector_metadata(connector_metadata)
+        if (
+            isinstance(connector_metadata, RaidenOffloadingConnectorMetadata)
+            and connector_metadata.draft_hbm_slot_updates
+        ):
+            if self._runner is None:
+                raise RuntimeError(
+                    "TPURaidenOffloadingConnector: register_runner() must run "
+                    "before applying compact draft HBM slot updates"
+                )
+            self._runner.apply_draft_hbm_slot_updates(
+                connector_metadata.draft_hbm_slot_updates
+            )
 
     def start_load_kv(self, forward_context, **kwargs) -> None:
         super().start_load_kv(forward_context, **kwargs)

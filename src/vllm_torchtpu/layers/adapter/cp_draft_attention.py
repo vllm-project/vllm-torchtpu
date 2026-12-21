@@ -211,7 +211,11 @@ def _write_kv_layers(
     holder, slot = _page_slot(pos, page_size=page_size, dcp=dcp, head_ranks=head_ranks)
     mine = valid & (holder == rank % head_ranks)
     col = pos // page_size // dcp
-    page = jnp.where(mine, _token_pages(tables, seq, col), num_pages)
+    raw_page = _token_pages(tables, seq, col)
+    # Null/unassigned slot 0 (e.g. out-of-window blocks under compact HBM draft
+    # KV or dummy runs) drops writes to out-of-range `num_pages` instead of
+    # clobbering sentinel slot 0.
+    page = jnp.where(mine & (raw_page > 0), raw_page, num_pages)
     halves = _halves(kv_cache.shape[1:], dcp // head_ranks)
     layer_rows = [
         token_head_rows(

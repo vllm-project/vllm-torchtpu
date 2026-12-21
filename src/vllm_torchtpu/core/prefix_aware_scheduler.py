@@ -579,7 +579,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         local = int(result[1])
         if local > 0:
             guard = get_draft_swa_prefix_guard(self.kv_cache_manager)
-            if guard is not None and guard.missing_block_ids:
+            if guard is not None and guard.has_potential_missing():
                 hit_blocks = result[0]
                 group_blocks = hit_blocks[0] if hit_blocks else ()
                 if group_blocks:

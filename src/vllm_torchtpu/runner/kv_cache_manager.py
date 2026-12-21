@@ -212,6 +212,9 @@ def check_kv_caches_cover_block_ids(
     kv_cache_tensors: Iterable[KVCacheTensor],
     num_blocks: int,
     spec_for_layer: Callable[[str], KVCacheSpec],
+    *,
+    compact_draft_layers: set[str] | frozenset[str] = frozenset(),
+    draft_num_blocks: int | None = None,
 ) -> None:
     """Check block coverage for dense caches in scheduler-page layout."""
     for kv_cache_tensor in kv_cache_tensors:
@@ -224,11 +227,16 @@ def check_kv_caches_cover_block_ids(
             kv_cache = kv_caches.get(layer_name)
             if kv_cache is None:
                 raise ValueError(f"Missing KV cache for attention layer {layer_name}")
-            if kv_cache.shape[0] < num_blocks:
+            expected_blocks = (
+                draft_num_blocks
+                if draft_num_blocks is not None and layer_name in compact_draft_layers
+                else num_blocks
+            )
+            if kv_cache.shape[0] < expected_blocks:
                 raise ValueError(
                     f"KV cache for {layer_name} holds {kv_cache.shape[0]} "
                     f"blocks, but the scheduler can issue block IDs through "
-                    f"{num_blocks - 1} ({num_blocks} blocks; "
+                    f"{expected_blocks - 1} ({expected_blocks} blocks; "
                     f"{len(kv_cache_tensor.layers)} layer(s) in this "
                     f"{kv_cache_tensor.size}-byte backing allocation). "
                     "TPU kernels do not bounds-check these "
@@ -280,6 +288,7 @@ class KVCacheManager:
     def __init__(self, runner: TPUModelRunner) -> None:
         self.runner = runner
         self.ds_v4 = DsV4KVCacheAllocator(runner)
+        self._last_kv_cache_spec: dict[str, KVCacheSpec] | None = None
 
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
@@ -616,7 +625,203 @@ class KVCacheManager:
                 cast("type[_TpuKVCacheBackend]", backend_cls),
                 owned_block_shapes,
             )
+        self._last_kv_cache_spec = dict(kv_cache_spec)
         return kv_cache_spec
+
+    def compact_draft_hbm_sizing_info(
+        self, kv_cache_spec: dict[str, KVCacheSpec] | None = None
+    ) -> tuple[int, int, int, int, set[str]] | None:
+        """Return ``(slots, target_bytes, draft_bytes, vllm_bytes_per_block,
+        draft_layers)`` when compact HBM draft KV
+        (``TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0``) is active, or ``None`` when
+        disabled.
+
+        Validates all structural preconditions and raises ``ValueError`` loudly
+        on invalid configurations instead of silently falling back.
+        """
+        from vllm.utils.math_utils import round_up
+
+        from vllm_torchtpu.distributed.kv_transfer.raiden.packed_staging import (
+            parse_packed_staging_rows,
+        )
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+            is_raiden_stage3_connector_config,
+        )
+        from vllm_torchtpu.offload.draft_swa import (
+            draft_kv_layer_names_from_leaves,
+            min_draft_kv_hbm_slots,
+            parse_draft_kv_hbm_slots,
+            parse_draft_kv_swa_cap,
+            resolve_draft_swa_window,
+        )
+
+        slots = parse_draft_kv_hbm_slots()
+        if slots == 0:
+            return None
+
+        vllm_config = self.runner.vllm_config
+        if not vllm_config.scheduler_config.disable_hybrid_kv_cache_manager:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires "
+                "--disable-hybrid-kv-cache-manager (single unified KV group)"
+            )
+        if vllm_config.speculative_config is None:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires a speculative drafter "
+                "(--speculative-config)"
+            )
+        if self.runner._unified_kv_layout:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS does not support unified KV "
+                "pool layout"
+            )
+        if int(vllm_config.parallel_config.pipeline_parallel_size or 1) != 1:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires pipeline_parallel_size=1"
+            )
+        dcp = max(
+            1, int(vllm_config.parallel_config.decode_context_parallel_size or 1)
+        )
+        if dcp <= 1:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires "
+                "decode_context_parallel_size > 1 (cp_draft_attention slot-0 guard)"
+            )
+        layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+        if layout.is_block_outermost:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS does not support block-major "
+                "(block-outermost) KV cache layout"
+            )
+        kv_tc = vllm_config.kv_transfer_config
+        if kv_tc is None:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires a supported Raiden "
+                "connector (TPURaidenConnector Stage-3 or "
+                "TPURaidenOffloadingConnector) with draft_kv_swa_cap enabled"
+            )
+        top_extra = kv_tc.kv_connector_extra_config or {}
+        if kv_tc.kv_connector == "TPUMultiConnector":
+            raw_children = top_extra.get("connectors")
+            if not isinstance(raw_children, (list, tuple)) or not raw_children:
+                raise ValueError(
+                    "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires non-empty "
+                    "TPUMultiConnector.connectors"
+                )
+            connector_entries: list[tuple[Any, dict[str, Any]]] = []
+            for child in raw_children:
+                if not isinstance(child, dict):
+                    raise ValueError(
+                        "Invalid connector entry inside TPUMultiConnector"
+                    )
+                child_extra = child.get("kv_connector_extra_config") or {}
+                connector_entries.append(
+                    (
+                        child.get("kv_connector"),
+                        child_extra if isinstance(child_extra, dict) else {},
+                    )
+                )
+        else:
+            connector_entries = [
+                (
+                    kv_tc.kv_connector,
+                    top_extra if isinstance(top_extra, dict) else {},
+                )
+            ]
+
+        has_supported_owner = False
+        for conn_name, conn_extra in connector_entries:
+            if is_raiden_stage3_connector_config(conn_name, conn_extra):
+                if not envs.use_raiden_minimax_admission():
+                    raise ValueError(
+                        "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS with TPURaidenConnector "
+                        "requires Raiden MiniMax admission "
+                        "(TPU_USE_RAIDEN_KV_CACHE_MANAGER=1 and "
+                        "TPU_RAIDEN_MINIMAX_ADMISSION=1)"
+                    )
+                if not parse_draft_kv_swa_cap(conn_extra):
+                    raise ValueError(
+                        "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires "
+                        "draft_kv_swa_cap=true on TPURaidenConnector"
+                    )
+                if parse_packed_staging_rows(conn_extra) <= 0:
+                    raise ValueError(
+                        "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires "
+                        "packed_staging_rows > 0 on TPURaidenConnector"
+                    )
+                has_supported_owner = True
+            elif conn_name == "TPURaidenOffloadingConnector":
+                if not parse_draft_kv_swa_cap(conn_extra):
+                    raise ValueError(
+                        "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires "
+                        "draft_kv_swa_cap=true on TPURaidenOffloadingConnector"
+                    )
+                has_supported_owner = True
+            else:
+                raise ValueError(
+                    "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS does not support connector "
+                    f"{conn_name!r}"
+                )
+        if not has_supported_owner:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires at least one "
+                "TPURaidenConnector Stage-3 or TPURaidenOffloadingConnector"
+            )
+
+        spec = (
+            kv_cache_spec if kv_cache_spec is not None else self._last_kv_cache_spec
+        )
+        if not spec:
+            raise RuntimeError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires get_kv_cache_spec() "
+                "before sizing KV cache memory"
+            )
+        draft_window = resolve_draft_swa_window(vllm_config, leaves=spec)
+        if draft_window is None:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS requires all-sliding-window "
+                "drafter KV layers with a positive sliding_window"
+            )
+        draft_layers = draft_kv_layer_names_from_leaves(spec)
+        if not draft_layers:
+            raise ValueError(
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS found no sliding-window drafter "
+                "KV layers alongside MLA target layers"
+            )
+        logical_block_tokens = int(vllm_config.cache_config.block_size) * dcp
+        max_num_seqs = int(vllm_config.scheduler_config.max_num_seqs)
+        min_slots = min_draft_kv_hbm_slots(
+            max_num_seqs=max_num_seqs,
+            sliding_window=draft_window,
+            logical_block_tokens=logical_block_tokens,
+        )
+        if slots < min_slots:
+            raise ValueError(
+                f"TPU_RAIDEN_DRAFT_KV_HBM_SLOTS={slots} is smaller than the "
+                f"minimum required {min_slots} slots "
+                f"(max_num_seqs={max_num_seqs}, sliding_window={draft_window}, "
+                f"logical_block_tokens={logical_block_tokens})"
+            )
+
+        draft_bytes = sum(spec[name].page_size_bytes for name in draft_layers)
+        target_bytes = sum(
+            layer_spec.page_size_bytes
+            for name, layer_spec in spec.items()
+            if name not in draft_layers
+        )
+        if draft_bytes <= 0 or target_bytes <= 0:
+            raise ValueError(
+                f"Invalid compact draft HBM block bytes: target={target_bytes}, "
+                f"draft={draft_bytes}"
+            )
+        vllm_bytes_per_block = sum(
+            round_up(
+                layer_spec.page_size_bytes,
+                layer_spec.get_block_stride_alignment(),
+            )
+            for layer_spec in spec.values()
+        )
+        return slots, target_bytes, draft_bytes, vllm_bytes_per_block, draft_layers
 
     def _pad_native_attention_regions(
         self,
@@ -1789,11 +1994,33 @@ class KVCacheManager:
                 native_caches[key] = caches
             return caches
 
+        from vllm_torchtpu.offload.draft_swa import parse_draft_kv_hbm_slots
+        from vllm_torchtpu.offload.raiden_store import draft_kv_layer_names
+
+        compact_draft_slots = parse_draft_kv_hbm_slots()
+        compact_draft_layers: set[str] = set()
+        compact_draft_num_blocks: int | None = None
+        if compact_draft_slots > 0:
+            if use_block_major:
+                raise ValueError(
+                    "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS is incompatible with "
+                    "block-major bundled KV cache layout"
+                )
+            compact_draft_layers = draft_kv_layer_names(kv_cache_config)
+            if not compact_draft_layers:
+                raise ValueError(
+                    "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS found no sliding-window "
+                    "drafter KV layers in kv_cache_config"
+                )
+            compact_draft_num_blocks = compact_draft_slots + 1
+
         shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
         if share_attention_regions and not use_block_major and not _is_ds_v4:
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
                 for index, name in enumerate(tensor.layers):
+                    if name in compact_draft_layers:
+                        continue
                     region = (
                         tensor.offset + index * tensor.layer_stride,
                         tensor.block_stride,
@@ -1949,8 +2176,14 @@ class KVCacheManager:
                         kv_caches[layer_name] = bundle_view_by_name[layer_name]
                     else:
                         assert backend_cls is not None
+                        layer_num_blocks = (
+                            compact_draft_num_blocks
+                            if compact_draft_num_blocks is not None
+                            and layer_name in compact_draft_layers
+                            else num_blocks
+                        )
                         kv_cache_shape = backend_cls.get_kv_cache_shape(
-                            num_blocks,
+                            layer_num_blocks,
                             dcp_replicated_page_tokens(
                                 self.runner.vllm_config.compilation_config.static_forward_context.get(  # noqa: E501
                                     layer_name
@@ -1992,6 +2225,22 @@ class KVCacheManager:
                 kv_cache_config.kv_cache_tensors,
                 kv_cache_config.num_blocks,
                 _per_layer_spec,
+                compact_draft_layers=compact_draft_layers,
+                draft_num_blocks=compact_draft_num_blocks,
+            )
+
+        if compact_draft_num_blocks is not None:
+            self.runner.init_draft_hbm_slot_lut(
+                num_target_blocks=kv_cache_config.num_blocks,
+                draft_num_blocks=compact_draft_num_blocks,
+                draft_layer_names=compact_draft_layers,
+            )
+            logger.info(
+                "Allocated compact draft HBM KV caches: %d draft layers x %d "
+                "slots (slot 0 = null) alongside %d target blocks.",
+                len(compact_draft_layers),
+                compact_draft_num_blocks,
+                kv_cache_config.num_blocks,
             )
 
         # Use tpu_bind_kv_cache to bind KV caches to attention layers using layer names

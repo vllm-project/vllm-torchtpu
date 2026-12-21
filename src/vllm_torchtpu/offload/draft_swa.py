@@ -169,6 +169,49 @@ def parse_draft_packed_staging_rows(
     )
 
 
+def parse_draft_kv_hbm_slots() -> int:
+    """Compact HBM draft KV slot capacity ``M`` (0 = disabled, uniform N)."""
+    env_val = int(tpu_envs.TPU_RAIDEN_DRAFT_KV_HBM_SLOTS)
+    if env_val < 0:
+        raise ValueError(
+            f"TPU_RAIDEN_DRAFT_KV_HBM_SLOTS must be non-negative, got {env_val}"
+        )
+    return env_val
+
+
+def min_draft_kv_hbm_slots(
+    *,
+    max_num_seqs: int,
+    sliding_window: int,
+    logical_block_tokens: int,
+) -> int:
+    """Minimum compact HBM draft slot count needed to hold every concurrent
+    request's active sliding window plus one lookahead/preallocated block."""
+    if max_num_seqs <= 0:
+        raise ValueError(f"max_num_seqs must be positive, got {max_num_seqs}")
+    max_tail = draft_swa_max_tail_blocks(sliding_window, logical_block_tokens)
+    return int(max_num_seqs) * (max_tail + 1)
+
+
+def draft_kv_layer_names_from_leaves(leaves: Mapping[str, Any]) -> set[str]:
+    """Return non-MLA sliding-window drafter leaf names alongside MLA layers."""
+    from vllm.v1.kv_cache_interface import (
+        FullAttentionSpec,
+        MLAAttentionSpec,
+        SlidingWindowSpec,
+    )
+
+    if not any(isinstance(spec, MLAAttentionSpec) for spec in leaves.values()):
+        return set()
+    return {
+        name
+        for name, spec in leaves.items()
+        if isinstance(spec, (FullAttentionSpec, SlidingWindowSpec))
+        and not isinstance(spec, MLAAttentionSpec)
+        and spec.sliding_window is not None
+    }
+
+
 def draft_swa_window_from_leaves(leaves: Mapping[str, Any]) -> int | None:
     """Return the maximum sliding window across promoted drafter KV leaves.
 
@@ -518,18 +561,407 @@ def draft_swa_stage3_transfer_plan(
     )
 
 
+class DraftHbmSlotDirectory:
+    """Scheduler-owned lockstep LRU directory for compact HBM draft KV slots.
+
+    Maps target HBM block IDs (``1 .. N - 1``) onto compact draft HBM slots
+    (``1 .. M``); slot ``0`` is permanently reserved as the null/sentinel slot.
+    Active requests pin their sliding-window tail blocks so no live read/write,
+    in-flight offload/Stage-3 transfer, or async-scheduled deferred free can
+    have its draft slot evicted. Reallocated blocks quarantine their old draft
+    slot for one step so same-step urgent victim draft stores read intact draft
+    KV before any new block can reuse that slot on the next step.
+    """
+
+    def __init__(
+        self,
+        *,
+        capacity: int,
+        sliding_window: int,
+        logical_block_tokens: int,
+    ) -> None:
+        if capacity <= 0:
+            raise ValueError(f"capacity must be positive, got {capacity}")
+        if sliding_window <= 0 or logical_block_tokens <= 0:
+            raise ValueError(
+                "sliding_window and logical_block_tokens must be positive: "
+                f"{sliding_window}, {logical_block_tokens}"
+            )
+        self.capacity = int(capacity)
+        self.sliding_window = int(sliding_window)
+        self.logical_block_tokens = int(logical_block_tokens)
+        # target_block_id -> draft_slot_id (1 .. capacity), LRU at front.
+        self._block_to_slot: OrderedDict[int, int] = OrderedDict()
+        # Deterministic LIFO free list handing out 1, 2, ..., capacity.
+        self._free_slots: list[int] = list(range(self.capacity, 0, -1))
+        self._req_pinned_blocks: dict[str, set[int]] = {}
+        self._block_pin_counts: dict[int, int] = {}
+        # Per-request slot reservations for WAITING_FOR_REMOTE_KVS async loads
+        # so their first post-load compute step can never deadlock on slot OOM.
+        self._async_load_reserves: dict[str, int] = {}
+        # Blocks popped via pop_blocks_for_free under async_scheduling until
+        # block_pool.free_blocks drains their deferred-free entry.
+        self._deferred_pin_counts: dict[int, int] = {}
+        # Exact KVCacheBlock object ids holding a deferred pin, so
+        # block_pool.free_blocks only decrements for popped pinned blocks.
+        self._deferred_block_objs: dict[int, int] = {}
+        # Deltas to push to workers in bind_connector_metadata (0 clears LUT).
+        self._pending_updates: dict[int, int] = {}
+        # Draft slots freed/evicted during the current step; held back until
+        # take_slot_updates() finishes so same-step urgent victim stores or
+        # in-flight step ops never collide with slot reuse.
+        self._quarantined_slots: set[int] = set()
+        # target_block_id -> old draft slot for blocks reallocated this step.
+        self._reallocated_old_slots: dict[int, int] = {}
+        # Blocks that received a fresh draft slot in the current step (eligible
+        # for immediate slot return if _align_load_blocks_to_host_order permutes
+        # them below first_swa before any worker sees them).
+        self._step_allocated_blocks: set[int] = set()
+        # When True, TPURaidenOffloadingConnector owns draining take_slot_updates.
+        self.offload_transport_active: bool = False
+        # Telemetry counters.
+        self.allocations: int = 0
+        self.evictions: int = 0
+        self.reallocations: int = 0
+
+    @property
+    def active_slots(self) -> int:
+        return len(self._block_to_slot)
+
+    @property
+    def pinned_blocks(self) -> int:
+        return len(
+            self._block_pin_counts.keys() | self._deferred_pin_counts.keys()
+        )
+
+    def has_slot(self, block_id: int) -> bool:
+        return int(block_id) in self._block_to_slot
+
+    def get_slot(self, block_id: int) -> int:
+        return self._block_to_slot.get(int(block_id), 0)
+
+    def require_slot(self, block_id: int, *, context: str = "") -> int:
+        slot = self._block_to_slot.get(int(block_id), 0)
+        if slot <= 0:
+            ctx = f" ({context})" if context else ""
+            raise RuntimeError(
+                f"DraftHbmSlotDirectory: target block {block_id} has no "
+                f"assigned draft HBM slot{ctx}"
+            )
+        return slot
+
+    def get_reallocated_old_slot(self, block_id: int) -> int:
+        bid = int(block_id)
+        old_slot = self._reallocated_old_slots.get(bid)
+        if old_slot is not None:
+            return old_slot
+        return self._block_to_slot.get(bid, 0)
+
+    def is_pinned(self, block_id: int) -> bool:
+        bid = int(block_id)
+        return (
+            self._block_pin_counts.get(bid, 0) > 0
+            or self._deferred_pin_counts.get(bid, 0) > 0
+        )
+
+    def _allocate_slot(self) -> int:
+        if self._free_slots:
+            return self._free_slots.pop()
+        for old_bid, slot_id in self._block_to_slot.items():
+            if not self.is_pinned(old_bid):
+                del self._block_to_slot[old_bid]
+                self._pending_updates[old_bid] = 0
+                self._step_allocated_blocks.discard(old_bid)
+                self.evictions += 1
+                return slot_id
+        raise RuntimeError(
+            "DraftHbmSlotDirectory exhausted: all "
+            f"{self.capacity} draft HBM slots are pinned or quarantined "
+            f"(active={len(self._block_to_slot)}, "
+            f"pinned={self.pinned_blocks}, "
+            f"quarantined={len(self._quarantined_slots)}). "
+            "Increase TPU_RAIDEN_DRAFT_KV_HBM_SLOTS."
+        )
+
+    def _pin_block(self, req_pins: set[int], bid: int) -> None:
+        if bid not in req_pins:
+            req_pins.add(bid)
+            self._block_pin_counts[bid] = self._block_pin_counts.get(bid, 0) + 1
+
+    def _unpin_block(self, bid: int) -> None:
+        rem = self._block_pin_counts.get(bid, 0) - 1
+        if rem <= 0:
+            self._block_pin_counts.pop(bid, None)
+        else:
+            self._block_pin_counts[bid] = rem
+
+    def set_async_load_reserve(self, req_id: str, slots: int) -> None:
+        if slots > 0:
+            self._async_load_reserves[req_id] = int(slots)
+        else:
+            self._async_load_reserves.pop(req_id, None)
+
+    def clear_async_load_reserve(self, req_id: str) -> None:
+        self._async_load_reserves.pop(req_id, None)
+
+    def can_satisfy_alloc(
+        self,
+        req_id: str,
+        prev_group_blocks: Sequence[Any],
+        *,
+        adopted_group_blocks: Sequence[Any] = (),
+        window_start: int,
+        needed_slots: int,
+        n_alloc_blocks: int,
+        extra_reserve: int = 0,
+    ) -> bool:
+        """Return whether ``needed_slots + extra_reserve`` fresh draft HBM slots
+        are guaranteed available after accounting for blocks this call will pin,
+        other requests' async-load first-step reserves, and worst-case
+        quarantining of unpinned slots during ``block_pool.get_new_blocks``."""
+        total_need = max(0, int(needed_slots)) + max(0, int(extra_reserve))
+        if total_need <= 0:
+            return True
+        start = max(0, int(window_start))
+        kept_bids: set[int] = set()
+        for src in (prev_group_blocks, adopted_group_blocks):
+            for block in src[start:]:
+                bid = int(block) if isinstance(block, int) else int(block.block_id)
+                if bid != 0:
+                    kept_bids.add(bid)
+        releasable_by_self = 0
+        prev_pins = self._req_pinned_blocks.get(req_id)
+        if prev_pins:
+            for bid in prev_pins:
+                if (
+                    bid not in kept_bids
+                    and bid in self._block_to_slot
+                    and self._block_pin_counts.get(bid, 0) == 1
+                    and self._deferred_pin_counts.get(bid, 0) == 0
+                ):
+                    releasable_by_self += 1
+        unpinned_active = sum(
+            1
+            for bid in self._block_to_slot
+            if bid not in kept_bids and not self.is_pinned(bid)
+        )
+        other_reserves = sum(
+            v for rid, v in self._async_load_reserves.items() if rid != req_id
+        )
+        worst_case_available = (
+            len(self._free_slots)
+            + max(0, unpinned_active - max(0, int(n_alloc_blocks)))
+            + releasable_by_self
+            - other_reserves
+        )
+        return worst_case_available >= total_need
+
+    def pin_request_window(
+        self,
+        req_id: str,
+        group_blocks: Sequence[Any],
+        *,
+        window_start: int,
+        alloc_start: int = 0,
+        release_fresh_outside_window: bool = False,
+    ) -> None:
+        """Pin resident draft HBM slots in ``group_blocks[window_start:]``,
+        allocating fresh slots only for writable blocks at index
+        ``>= alloc_start``, and unpin any blocks of ``req_id`` outside that
+        window."""
+        start = max(0, int(window_start))
+        alloc_floor = max(start, int(alloc_start))
+        new_window: set[int] = set()
+        for block in group_blocks[start:]:
+            bid = int(block) if isinstance(block, int) else int(block.block_id)
+            if bid != 0:
+                new_window.add(bid)
+
+        prev_pins = self._req_pinned_blocks.get(req_id)
+        dropped: list[int] = []
+        if prev_pins is not None:
+            for old_bid in list(prev_pins):
+                if old_bid not in new_window:
+                    prev_pins.discard(old_bid)
+                    self._unpin_block(old_bid)
+                    dropped.append(old_bid)
+            if not prev_pins and not new_window:
+                self._req_pinned_blocks.pop(req_id, None)
+        if release_fresh_outside_window and dropped:
+            for old_bid in dropped:
+                if (
+                    old_bid in self._step_allocated_blocks
+                    and not self.is_pinned(old_bid)
+                ):
+                    slot_id = self._block_to_slot.pop(old_bid, None)
+                    self._step_allocated_blocks.discard(old_bid)
+                    if slot_id is not None:
+                        self._pending_updates[old_bid] = 0
+                        self._free_slots.append(slot_id)
+
+        if not new_window:
+            return
+        req_pins = self._req_pinned_blocks.setdefault(req_id, set())
+        # First pin/touch blocks that already hold a draft slot so new
+        # allocations below can never evict another block of the same window.
+        # Already-computed local-hit blocks (< alloc_floor) that lack a slot
+        # must NEVER receive a fresh never-written slot.
+        missing: list[int] = []
+        for idx, block in enumerate(group_blocks[start:], start=start):
+            bid = int(block) if isinstance(block, int) else int(block.block_id)
+            if bid == 0:
+                continue
+            if bid in self._block_to_slot:
+                self._block_to_slot.move_to_end(bid)
+                self._pin_block(req_pins, bid)
+            elif idx >= alloc_floor:
+                missing.append(bid)
+        for bid in missing:
+            if bid in self._block_to_slot:
+                self._block_to_slot.move_to_end(bid)
+                self._pin_block(req_pins, bid)
+                continue
+            slot_id = self._allocate_slot()
+            self._block_to_slot[bid] = slot_id
+            self._pending_updates[bid] = slot_id
+            self._step_allocated_blocks.add(bid)
+            self._pin_block(req_pins, bid)
+            self.allocations += 1
+        if not req_pins:
+            self._req_pinned_blocks.pop(req_id, None)
+
+    def unpin_request(self, req_id: str) -> None:
+        self._async_load_reserves.pop(req_id, None)
+        pins = self._req_pinned_blocks.pop(req_id, None)
+        if not pins:
+            return
+        for bid in pins:
+            self._unpin_block(bid)
+
+    def defer_unpin_request(
+        self, req_id: str, popped_blocks: Sequence[Any] = ()
+    ) -> None:
+        """Transfer ``req_id``'s active pins into deferred-free pins until
+        ``block_pool.free_blocks`` drains the request's async deferred free."""
+        self._async_load_reserves.pop(req_id, None)
+        pins = self._req_pinned_blocks.pop(req_id, None)
+        if not pins:
+            return
+        tracked_bids: set[int] = set()
+        for blk in popped_blocks:
+            bid = int(blk) if isinstance(blk, int) else int(blk.block_id)
+            if bid in pins and not isinstance(blk, int):
+                obj_key = id(blk)
+                if obj_key not in self._deferred_block_objs:
+                    self._deferred_block_objs[obj_key] = bid
+                    tracked_bids.add(bid)
+        for bid in pins:
+            self._unpin_block(bid)
+            if not popped_blocks or bid in tracked_bids:
+                self._deferred_pin_counts[bid] = (
+                    self._deferred_pin_counts.get(bid, 0) + 1
+                )
+
+    def release_deferred_pin(
+        self,
+        block_id: int,
+        *,
+        block_obj: Any = None,
+        force_clear: bool = False,
+    ) -> None:
+        bid = int(block_id)
+        if force_clear:
+            self._deferred_pin_counts.pop(bid, None)
+            if block_obj is not None:
+                self._deferred_block_objs.pop(id(block_obj), None)
+            return
+        if block_obj is not None:
+            tracked = self._deferred_block_objs.pop(id(block_obj), None)
+            if tracked is None:
+                return
+        rem = self._deferred_pin_counts.get(bid, 0) - 1
+        if rem <= 0:
+            self._deferred_pin_counts.pop(bid, None)
+        else:
+            self._deferred_pin_counts[bid] = rem
+
+    def on_blocks_reallocated(self, block_ids: Sequence[int]) -> None:
+        """Release old draft slots of target blocks handed out fresh by
+        ``block_pool.get_new_blocks``, quarantining them until next step so
+        same-step urgent victim stores can still read their old draft KV."""
+        for block_id in block_ids:
+            bid = int(block_id)
+            if bid == 0:
+                continue
+            self._deferred_pin_counts.pop(bid, None)
+            old_slot = self._block_to_slot.pop(bid, None)
+            self._step_allocated_blocks.discard(bid)
+            if old_slot is not None:
+                self._reallocated_old_slots.setdefault(bid, old_slot)
+                self._quarantined_slots.add(old_slot)
+                self._pending_updates[bid] = 0
+                self.reallocations += 1
+            else:
+                # Record slotless reallocation (0) so same-step urgent victim
+                # stores skip instead of falling back to the new owner's slot.
+                self._reallocated_old_slots.setdefault(bid, 0)
+
+    def release_blocks(self, block_ids: Sequence[int]) -> None:
+        """Release unpinned draft slots for blocks explicitly evicted from the
+        prefix cache (e.g. failed external KV loads)."""
+        for block_id in block_ids:
+            bid = int(block_id)
+            if bid == 0 or self.is_pinned(bid):
+                continue
+            old_slot = self._block_to_slot.pop(bid, None)
+            self._step_allocated_blocks.discard(bid)
+            if old_slot is not None:
+                self._quarantined_slots.add(old_slot)
+                self._pending_updates[bid] = 0
+
+    def release_all_unpinned(self) -> None:
+        """Release every unpinned draft slot (called on prefix-cache reset)."""
+        for bid in list(self._block_to_slot):
+            if not self.is_pinned(bid):
+                old_slot = self._block_to_slot.pop(bid)
+                self._step_allocated_blocks.discard(bid)
+                self._quarantined_slots.add(old_slot)
+                self._pending_updates[bid] = 0
+
+    def take_slot_updates(self) -> list[tuple[int, int]]:
+        """Drain accumulated ``(target_block_id, draft_slot_id)`` updates for
+        the current step and release step-quarantined slots for future steps."""
+        updates = list(self._pending_updates.items())
+        self._pending_updates.clear()
+        self._reallocated_old_slots.clear()
+        self._step_allocated_blocks.clear()
+        if self._quarantined_slots:
+            for slot_id in sorted(self._quarantined_slots, reverse=True):
+                self._free_slots.append(slot_id)
+            self._quarantined_slots.clear()
+        return updates
+
+
 class DraftSwaPrefixGuard:
     """Prevents local HBM prefix hits from serving missing draft KV blocks.
 
     Tracks physical HBM block IDs populated without draft KV (by either a
-    target-only offload DRAM load or an SWA-capped Stage-3 transfer). On any
-    local prefix lookup for a request of length ``L``, if any matched block at
-    logical index ``>= first_swa_block(L)`` lacks draft KV, the local hit is
-    truncated right before the first missing block so those trailing blocks are
-    freshly allocated and recomputed/fetched with valid draft KV.
+    target-only offload DRAM load or an SWA-capped Stage-3 transfer) as well as
+    blocks lacking a resident draft slot when compact HBM draft KV
+    (``DraftHbmSlotDirectory``) is active. On any local prefix lookup for a
+    request of length ``L``, if any matched block at logical index
+    ``>= first_swa_block(L)`` lacks draft KV, the local hit is truncated right
+    before the first missing block so those trailing blocks are freshly
+    allocated and recomputed/fetched with valid draft KV.
     """
 
-    def __init__(self, *, sliding_window: int, logical_block_tokens: int) -> None:
+    def __init__(
+        self,
+        *,
+        sliding_window: int,
+        logical_block_tokens: int,
+        hbm_slot_dir: DraftHbmSlotDirectory | None = None,
+    ) -> None:
         if sliding_window <= 0 or logical_block_tokens <= 0:
             raise ValueError(
                 "sliding_window and logical_block_tokens must be positive: "
@@ -537,6 +969,7 @@ class DraftSwaPrefixGuard:
             )
         self.sliding_window = int(sliding_window)
         self.logical_block_tokens = int(logical_block_tokens)
+        self.hbm_slot_dir: DraftHbmSlotDirectory | None = hbm_slot_dir
         self.missing_block_ids: set[int] = set()
         # Physical block IDs that lacked draft KV prior to being freshly
         # reallocated in the current scheduler step; retained until
@@ -546,6 +979,15 @@ class DraftSwaPrefixGuard:
         self.reallocated_missing: set[int] = set()
         self.truncations: int = 0
         self.truncated_blocks: int = 0
+
+    def has_potential_missing(self) -> bool:
+        return bool(self.missing_block_ids) or self.hbm_slot_dir is not None
+
+    def is_block_missing(self, block_id: int) -> bool:
+        bid = int(block_id)
+        if bid in self.missing_block_ids:
+            return True
+        return self.hbm_slot_dir is not None and not self.hbm_slot_dir.has_slot(bid)
 
     def mark_draft_missing(self, block_ids: Sequence[int]) -> None:
         for block_id in block_ids:
@@ -573,7 +1015,11 @@ class DraftSwaPrefixGuard:
     ) -> int:
         """Largest safe prefix token count ``<= matched_tokens`` with valid draft KV
         for every matched block overlapping ``[first_swa(num_tokens), ...)``."""
-        if matched_tokens <= 0 or not group_blocks or not self.missing_block_ids:
+        if (
+            matched_tokens <= 0
+            or not group_blocks
+            or not self.has_potential_missing()
+        ):
             return matched_tokens
         if num_tokens <= 0:
             return matched_tokens
@@ -588,7 +1034,7 @@ class DraftSwaPrefixGuard:
         for idx in range(first_swa, matched_blocks):
             block = group_blocks[idx]
             block_id = int(block) if isinstance(block, int) else int(block.block_id)
-            if block_id in self.missing_block_ids:
+            if self.is_block_missing(block_id):
                 safe_tokens = idx * self.logical_block_tokens
                 if count_stats:
                     self.truncations += 1
@@ -615,8 +1061,18 @@ def attach_draft_swa_prefix_guard(
     *,
     sliding_window: int,
     logical_block_tokens: int,
+    hbm_slot_capacity: int | None = None,
 ) -> DraftSwaPrefixGuard:
     """Attach (or reuse) a ``DraftSwaPrefixGuard`` on a ``KVCacheManager``."""
+    resolved_hbm_slots = (
+        parse_draft_kv_hbm_slots()
+        if hbm_slot_capacity is None
+        else int(hbm_slot_capacity)
+    )
+    if resolved_hbm_slots < 0:
+        raise ValueError(
+            f"hbm_slot_capacity must be non-negative, got {resolved_hbm_slots}"
+        )
     existing = _ATTACHED_PREFIX_GUARDS.get(kv_cache_manager)
     if existing is not None:
         if existing.logical_block_tokens != logical_block_tokens:
@@ -625,11 +1081,23 @@ def attach_draft_swa_prefix_guard(
                 f"{existing.logical_block_tokens} vs {logical_block_tokens}"
             )
         existing.sliding_window = max(existing.sliding_window, int(sliding_window))
+        if existing.hbm_slot_dir is not None:
+            existing.hbm_slot_dir.sliding_window = existing.sliding_window
         return existing
 
+    hbm_slot_dir = (
+        DraftHbmSlotDirectory(
+            capacity=resolved_hbm_slots,
+            sliding_window=sliding_window,
+            logical_block_tokens=logical_block_tokens,
+        )
+        if resolved_hbm_slots > 0
+        else None
+    )
     guard = DraftSwaPrefixGuard(
         sliding_window=sliding_window,
         logical_block_tokens=logical_block_tokens,
+        hbm_slot_dir=hbm_slot_dir,
     )
 
     orig_get_computed = kv_cache_manager.get_computed_blocks
@@ -645,7 +1113,7 @@ def attach_draft_swa_prefix_guard(
             if max_cache_hit_length is None
             else orig_get_computed(request, max_cache_hit_length)
         )
-        if num_local > 0 and guard.missing_block_ids and blocks.blocks:
+        if num_local > 0 and guard.has_potential_missing() and blocks.blocks:
             req_tokens = guard._effective_request_tokens(request)
             safe_tokens = guard.safe_local_prefix_tokens(
                 blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
@@ -669,7 +1137,7 @@ def attach_draft_swa_prefix_guard(
             if max_cache_hit_length is None
             else orig_get_for_conn(request, max_cache_hit_length)
         )
-        if num_local > 0 and guard.missing_block_ids and blocks.blocks:
+        if num_local > 0 and guard.has_potential_missing() and blocks.blocks:
             req_tokens = guard._effective_request_tokens(request)
             safe_tokens = guard.safe_local_prefix_tokens(
                 blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
@@ -683,6 +1151,45 @@ def attach_draft_swa_prefix_guard(
     kv_cache_manager.get_computed_blocks_for_connector = (
         guarded_get_computed_blocks_for_connector
     )
+
+    def _window_start_for_alloc(
+        request: Any,
+        *,
+        num_new_tokens: int,
+        num_new_computed_tokens: int,
+        num_external_computed_tokens: int,
+        prev_count: int,
+    ) -> int:
+        eff_tokens = guard._effective_request_tokens(request)
+        if num_external_computed_tokens > 0 and num_new_tokens == 0:
+            return draft_swa_first_block(
+                max(1, eff_tokens), guard.sliding_window, guard.logical_block_tokens
+            )
+        num_prompt = int(request.num_prompt_tokens)
+        prev_computed = int(request.num_computed_tokens)
+        computed_before_new = prev_computed + int(num_new_computed_tokens)
+        after_step = (
+            computed_before_new
+            + int(num_external_computed_tokens)
+            + int(num_new_tokens)
+        )
+        if (
+            prev_count > 0
+            and computed_before_new >= num_prompt
+            and after_step >= eff_tokens
+        ):
+            # Active decode step: keep one extra block pinned across optimistic
+            # async spec-decode rollback so the drafter's live SWA boundary is
+            # never evicted while the step is in flight.
+            spec_slack = max(int(num_new_tokens), 16)
+            anchor_tokens = max(1, min(eff_tokens, prev_computed - spec_slack))
+        else:
+            # Prompt prefill or preempt-resume recompute: align identically
+            # with safe_local_prefix_tokens's first_swa(eff_tokens).
+            anchor_tokens = max(1, eff_tokens)
+        return draft_swa_first_block(
+            anchor_tokens, guard.sliding_window, guard.logical_block_tokens
+        )
 
     orig_allocate_slots = kv_cache_manager.allocate_slots
 
@@ -702,16 +1209,78 @@ def attach_draft_swa_prefix_guard(
         skip_zeroing_group_ids: tuple[int, ...] = (),
     ):
         prev_blocks = kv_cache_manager.get_blocks(request.request_id)
-        prev_count = (
-            len(prev_blocks.blocks[0])
+        prev_group = (
+            prev_blocks.blocks[0]
             if prev_blocks is not None and prev_blocks.blocks
-            else 0
+            else ()
         )
-        adopted_count = (
-            len(new_computed_blocks.blocks[0])
+        prev_count = len(prev_group)
+        adopted_group = (
+            new_computed_blocks.blocks[0]
             if new_computed_blocks is not None and new_computed_blocks.blocks
-            else 0
+            else ()
         )
+        adopted_count = len(adopted_group)
+        window_start = 0
+        alloc_start = 0
+        is_async_load = num_external_computed_tokens > 0 and num_new_tokens == 0
+        extra_reserve = 0
+        if hbm_slot_dir is not None:
+            window_start = _window_start_for_alloc(
+                request,
+                num_new_tokens=num_new_tokens,
+                num_new_computed_tokens=num_new_computed_tokens,
+                num_external_computed_tokens=num_external_computed_tokens,
+                prev_count=prev_count,
+            )
+            logical_b = guard.logical_block_tokens
+            prev_computed = int(request.num_computed_tokens)
+            local_full_blocks = (
+                prev_computed + int(num_new_computed_tokens)
+            ) // logical_b
+            alloc_start = max(local_full_blocks, adopted_count)
+            total_tokens_after = (
+                prev_computed
+                + int(num_new_computed_tokens)
+                + int(num_external_computed_tokens)
+                + int(num_new_tokens)
+                + int(num_lookahead_tokens)
+            )
+            total_blocks_after = (
+                (total_tokens_after + logical_b - 1) // logical_b
+                if total_tokens_after > 0
+                else 0
+            )
+            existing_count = max(prev_count, adopted_count)
+            n_alloc_blocks = max(0, total_blocks_after - existing_count)
+            needed_slots = 0
+            for idx in range(max(window_start, alloc_start), total_blocks_after):
+                if idx < prev_count:
+                    bid = int(prev_group[idx].block_id)
+                    if bid != 0 and not hbm_slot_dir.has_slot(bid):
+                        needed_slots += 1
+                else:
+                    needed_slots += 1
+            if is_async_load:
+                eff_tokens = guard._effective_request_tokens(request)
+                max_tail = draft_swa_max_tail_blocks(
+                    guard.sliding_window, logical_b
+                )
+                final_blocks = (eff_tokens + 1 + 16 + logical_b - 1) // logical_b
+                post_load_blocks = max(
+                    0, final_blocks - max(window_start, total_blocks_after)
+                )
+                extra_reserve = min(max_tail + 1, max(1, post_load_blocks))
+            if (needed_slots > 0 or extra_reserve > 0) and not hbm_slot_dir.can_satisfy_alloc(
+                request.request_id,
+                prev_group,
+                adopted_group_blocks=adopted_group,
+                window_start=window_start,
+                needed_slots=needed_slots,
+                n_alloc_blocks=n_alloc_blocks,
+                extra_reserve=extra_reserve,
+            ):
+                return None
         result = orig_allocate_slots(
             request,
             num_new_tokens,
@@ -726,24 +1295,122 @@ def attach_draft_swa_prefix_guard(
             has_scheduled_reqs,
             skip_zeroing_group_ids,
         )
-        if result is not None and guard.missing_block_ids:
+        if result is not None:
             req_blocks = kv_cache_manager.get_blocks(request.request_id)
-            if req_blocks is not None and req_blocks.blocks:
-                fresh_start = max(prev_count, adopted_count)
-                for block in req_blocks.blocks[0][fresh_start:]:
-                    bid = int(block.block_id)
-                    if bid in guard.missing_block_ids:
-                        guard.missing_block_ids.discard(bid)
-                        guard.reallocated_missing.add(bid)
-            elif result.blocks:
-                for block in result.blocks[0]:
-                    bid = int(block.block_id)
-                    if bid in guard.missing_block_ids:
-                        guard.missing_block_ids.discard(bid)
-                        guard.reallocated_missing.add(bid)
+            if guard.missing_block_ids:
+                if req_blocks is not None and req_blocks.blocks:
+                    fresh_start = max(prev_count, adopted_count)
+                    for block in req_blocks.blocks[0][fresh_start:]:
+                        bid = int(block.block_id)
+                        if bid in guard.missing_block_ids:
+                            guard.missing_block_ids.discard(bid)
+                            guard.reallocated_missing.add(bid)
+                elif result.blocks:
+                    for block in result.blocks[0]:
+                        bid = int(block.block_id)
+                        if bid in guard.missing_block_ids:
+                            guard.missing_block_ids.discard(bid)
+                            guard.reallocated_missing.add(bid)
+            if (
+                hbm_slot_dir is not None
+                and req_blocks is not None
+                and req_blocks.blocks
+            ):
+                hbm_slot_dir.pin_request_window(
+                    request.request_id,
+                    req_blocks.blocks[0],
+                    window_start=window_start,
+                    alloc_start=alloc_start,
+                )
+                if is_async_load:
+                    hbm_slot_dir.set_async_load_reserve(
+                        request.request_id, extra_reserve
+                    )
+                elif num_new_tokens > 0:
+                    hbm_slot_dir.clear_async_load_reserve(request.request_id)
         return result
 
     kv_cache_manager.allocate_slots = guarded_allocate_slots
+
+    if hbm_slot_dir is not None:
+        in_direct_free = [False]
+        orig_free = kv_cache_manager.free
+
+        @wraps(orig_free)
+        def guarded_free(request: Any, *args: Any, **kwargs: Any):
+            in_direct_free[0] = True
+            try:
+                return orig_free(request, *args, **kwargs)
+            finally:
+                in_direct_free[0] = False
+                hbm_slot_dir.unpin_request(request.request_id)
+
+        kv_cache_manager.free = guarded_free
+
+        orig_pop_for_free = kv_cache_manager.pop_blocks_for_free
+
+        @wraps(orig_pop_for_free)
+        def guarded_pop_blocks_for_free(request: Any, *args: Any, **kwargs: Any):
+            blocks = orig_pop_for_free(request, *args, **kwargs)
+            if blocks:
+                hbm_slot_dir.defer_unpin_request(request.request_id, blocks)
+            else:
+                hbm_slot_dir.unpin_request(request.request_id)
+            return blocks
+
+        kv_cache_manager.pop_blocks_for_free = guarded_pop_blocks_for_free
+
+        orig_evict = kv_cache_manager.evict_blocks
+
+        @wraps(orig_evict)
+        def guarded_evict_blocks(block_ids: Any, *args: Any, **kwargs: Any):
+            res = orig_evict(block_ids, *args, **kwargs)
+            hbm_slot_dir.release_blocks(list(block_ids))
+            return res
+
+        kv_cache_manager.evict_blocks = guarded_evict_blocks
+
+        orig_reset = kv_cache_manager.reset_prefix_cache
+
+        @wraps(orig_reset)
+        def guarded_reset_prefix_cache(*args: Any, **kwargs: Any):
+            ok = orig_reset(*args, **kwargs)
+            if ok:
+                hbm_slot_dir.release_all_unpinned()
+            return ok
+
+        kv_cache_manager.reset_prefix_cache = guarded_reset_prefix_cache
+
+        block_pool = kv_cache_manager.block_pool
+        if block_pool is not None:
+            orig_get_new = block_pool.get_new_blocks
+
+            @wraps(orig_get_new)
+            def guarded_get_new_blocks(num_blocks: int, *args: Any, **kwargs: Any):
+                blocks = orig_get_new(num_blocks, *args, **kwargs)
+                hbm_slot_dir.on_blocks_reallocated([b.block_id for b in blocks])
+                return blocks
+
+            block_pool.get_new_blocks = guarded_get_new_blocks
+
+            orig_free_blocks = block_pool.free_blocks
+
+            @wraps(orig_free_blocks)
+            def guarded_free_blocks(ordered_blocks: Any, *args: Any, **kwargs: Any):
+                blocks_list = list(ordered_blocks)
+                res = orig_free_blocks(blocks_list, *args, **kwargs)
+                direct = in_direct_free[0]
+                for b in blocks_list:
+                    if not direct:
+                        hbm_slot_dir.release_deferred_pin(b.block_id, block_obj=b)
+                    if b.ref_cnt == 0:
+                        hbm_slot_dir.release_deferred_pin(
+                            b.block_id, block_obj=b, force_clear=True
+                        )
+                return res
+
+            block_pool.free_blocks = guarded_free_blocks
+
     _ATTACHED_PREFIX_GUARDS[kv_cache_manager] = guard
     return guard
 

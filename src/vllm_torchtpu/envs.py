@@ -71,6 +71,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STORE_DISPATCH_PORT_BASE: int = 27100
     TPU_RAIDEN_PREFIX_AWARE_LOAD: bool = False
     TPU_RAIDEN_DRAFT_KV_SWA_CAP: bool = False
+    TPU_RAIDEN_DRAFT_KV_HBM_SLOTS: int = 0
     USE_MOE_SPARSE_CORE: bool = True
     ONEHOT_MOE_PERMUTE_THRESHOLD: int | None = None
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
@@ -1018,6 +1019,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bounded tail+root sidecar with branch-safety fallback) and trimmed on
     # Stage-3 to the active sliding-window tail blocks.
     "TPU_RAIDEN_DRAFT_KV_SWA_CAP": env_bool("TPU_RAIDEN_DRAFT_KV_SWA_CAP", False),
+    # Compact HBM draft KV slot pool size (M) for sliding-window speculative
+    # drafters under draft_kv_swa_cap + --disable-hybrid-kv-cache-manager.
+    # When > 0, draft KV HBM tensors allocate M + 1 rows (slot 0 = null/sentinel)
+    # instead of the full target block count N, returning the freed HBM to
+    # target KV blocks while DraftHbmSlotDirectory maps active/recent target
+    # block IDs to slots 1..M. Deliberately NOT in _TPU_COMPILE_ENV_IGNORED
+    # because M changes AOT-compiled draft KV tensor shapes.
+    "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS": env_int("TPU_RAIDEN_DRAFT_KV_HBM_SLOTS", 0),
     # Selects the #193 SparseCore MoE token-movement path. When 0, the EP
     # ragged gather + gather-reduce fall back to the pre-#193 plain-JAX
     # path (functionally equivalent; valid-mask gating unchanged). Mirrors

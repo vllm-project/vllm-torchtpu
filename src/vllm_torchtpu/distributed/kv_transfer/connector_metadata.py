@@ -78,3 +78,6 @@ class TPUConnectorMetadata(KVConnectorMetadata):
     # Producer request id -> transfer uuid whose ahead-of-finish request-block
     # registration every pipeline stage retires.
     reqs_to_release: dict[ReqId, int] = field(default_factory=dict)
+    # Compact HBM draft KV (TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0) delta updates
+    # `(target_block_id, draft_slot_id)` when no offload sibling owns transport.
+    draft_hbm_slot_updates: list[tuple[int, int]] = field(default_factory=list)

@@ -26,7 +26,7 @@ import dataclasses
 import math
 import os
 import time
-from collections.abc import Callable, Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -1023,6 +1023,14 @@ class TPUModelRunner(GPUModelRunner):
         # or a user-pinned num_gpu_blocks_override) — in which case mamba and
         # attention share the uniform `num_blocks` as before.
         self._mamba_num_blocks: int | None = None
+        # Compact HBM draft KV (TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0): when active,
+        # draft layers allocate `_draft_hbm_num_blocks` (= M + 1, slot 0 = null)
+        # instead of the full target `num_blocks`, and `_draft_hbm_slot_lut`
+        # maps target block IDs -> draft HBM slot IDs in lockstep with the
+        # scheduler's `DraftHbmSlotDirectory`.
+        self._draft_hbm_num_blocks: int | None = None
+        self._draft_hbm_layer_names: frozenset[str] = frozenset()
+        self._draft_hbm_slot_lut: np.ndarray | None = None
         # req_id -> physical mamba slot id, plus the free-slot pool. Slots are
         # allocated when a request first appears and retained until its KV
         # ownership ends. Keying on req_id (rather than persistent-batch
@@ -2054,6 +2062,19 @@ class TPUModelRunner(GPUModelRunner):
                 if selected:
                     selected_groups.append((group, selected))
         ctx = self._attn_metadata_builder_ctx
+        use_draft_lut = False
+        if self._draft_hbm_slot_lut is not None and layer_names:
+            compact_hits = [
+                n for n in layer_names if n in self._draft_hbm_layer_names
+            ]
+            if compact_hits:
+                if len(compact_hits) != len(layer_names):
+                    raise RuntimeError(
+                        "Mixed compact draft and non-draft layers in "
+                        "_build_attention_metadata_for_layers: "
+                        f"{sorted(layer_names)}"
+                    )
+                use_draft_lut = True
         if ctx.staged_block_tables is None and selected_groups:
             # One H2D for exactly the groups this targeted walk will build.
             stage_block_table_uploads(
@@ -2066,6 +2087,8 @@ class TPUModelRunner(GPUModelRunner):
                     ).kv_cache_group_id
                     for group, _ in selected_groups
                 },
+                block_id_lut=self._draft_hbm_slot_lut if use_draft_lut else None,
+                cache_tag="draft" if use_draft_lut else "",
             )
         common = SimpleNamespace(num_reqs=num_reqs_padded)
         metadata: dict[str, AttentionMetadata] = {}
@@ -2094,6 +2117,79 @@ class TPUModelRunner(GPUModelRunner):
 
     def prewarm_kv_offload_shape(self, p: int) -> None:
         self.kv_cache_manager.prewarm_kv_offload_shape(p)
+
+    def init_draft_hbm_slot_lut(
+        self,
+        *,
+        num_target_blocks: int,
+        draft_num_blocks: int,
+        draft_layer_names: Collection[str],
+    ) -> None:
+        """Initialize the worker-side target-block -> draft-HBM-slot LUT."""
+        if num_target_blocks <= 0 or draft_num_blocks <= 1:
+            raise ValueError(
+                f"Invalid compact draft HBM LUT geometry: target={num_target_blocks}, "
+                f"draft={draft_num_blocks}"
+            )
+        self._draft_hbm_num_blocks = int(draft_num_blocks)
+        self._draft_hbm_layer_names = frozenset(draft_layer_names)
+        self._draft_hbm_slot_lut = np.zeros(int(num_target_blocks), dtype=np.int32)
+
+    def apply_draft_hbm_slot_updates(
+        self, updates: Sequence[tuple[int, int]]
+    ) -> None:
+        """Apply scheduler-emitted ``(target_block_id, draft_slot_id)`` deltas
+        before any step transfer or forward reads the draft LUT."""
+        if not updates:
+            return
+        lut = self._draft_hbm_slot_lut
+        draft_num_blocks = self._draft_hbm_num_blocks
+        if lut is None or draft_num_blocks is None:
+            raise RuntimeError(
+                "Received compact draft HBM slot updates before LUT initialization"
+            )
+        lut_len = len(lut)
+        for target_bid, draft_slot in updates:
+            bid = int(target_bid)
+            slot = int(draft_slot)
+            if bid < 0 or bid >= lut_len:
+                raise IndexError(
+                    f"Compact draft HBM LUT target block {bid} out of range "
+                    f"[0, {lut_len})"
+                )
+            if slot < 0 or slot >= draft_num_blocks:
+                raise IndexError(
+                    f"Compact draft HBM LUT slot {slot} out of range "
+                    f"[0, {draft_num_blocks})"
+                )
+            lut[bid] = slot
+
+    def translate_draft_hbm_block_ids(
+        self, block_ids: Sequence[int], context: str = ""
+    ) -> list[int]:
+        """Translate target block IDs to live compact draft HBM slot IDs."""
+        lut = self._draft_hbm_slot_lut
+        if lut is None:
+            return [int(b) for b in block_ids]
+        translated: list[int] = []
+        lut_len = len(lut)
+        for block_id in block_ids:
+            bid = int(block_id)
+            if bid <= 0 or bid >= lut_len:
+                ctx = f" ({context})" if context else ""
+                raise RuntimeError(
+                    f"Compact draft HBM translate: target block {bid} out of range "
+                    f"[1, {lut_len}){ctx}"
+                )
+            slot = int(lut[bid])
+            if slot <= 0:
+                ctx = f" ({context})" if context else ""
+                raise RuntimeError(
+                    f"Compact draft HBM translate: target block {bid} has null "
+                    f"draft slot 0{ctx}"
+                )
+            translated.append(slot)
+        return translated
 
     def _init_mamba_slot_pool(self, mamba_num_blocks: int) -> None:
         """(Re)initialize the per-request mamba recurrent-slot allocator.
@@ -2631,6 +2727,11 @@ class TPUModelRunner(GPUModelRunner):
         latent cache and the DSA indexer cache are both such tensors.
         """
         assert self.kv_cache_config is not None
+        if self._draft_hbm_num_blocks is not None:
+            raise NotImplementedError(
+                "Dense KV CoW block copies are unsupported with "
+                "TPU_RAIDEN_DRAFT_KV_HBM_SLOTS > 0"
+            )
         num_blocks = self.kv_cache_config.num_blocks
         pool_sets: dict[int, list[torch.Tensor]] = {}
         seen: set[int] = set()
