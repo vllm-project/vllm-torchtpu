@@ -62,6 +62,7 @@ from vllm.utils.torch_utils import PIN_MEMORY
 from vllm.v1.kv_cache_interface import MambaSpec
 from vllm.v1.outputs import EMPTY_MODEL_RUNNER_OUTPUT, ModelRunnerOutput
 
+from vllm_torchtpu import envs as shared_envs
 from vllm_torchtpu import stall_watchdog
 from vllm_torchtpu.distributed import utils as dist_utils
 from vllm_torchtpu.distributed.kv_transfer.kv_save_nan_check import (
@@ -109,6 +110,9 @@ from vllm_torchtpu.models.qwen4_exp.experimental.runner import (
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.runner.async_output import (
     QwenAsyncTPUCopyState,
+)
+from vllm_torchtpu.models.qwen4_exp.experimental.runner.consumer_defer import (
+    kv_consumer_defer_refusals,
 )
 from vllm_torchtpu.models.qwen4_exp.experimental.sample.candidate_sampling import (
     MAX_TOP_K,
@@ -565,6 +569,33 @@ def fill_step_seq_lens(
         seq_lens_np[n:] = 0
 
 
+def kv_early_poll_refusals(transfer_config: Any, connector: Any) -> list[str]:
+    """Why QWEN4_EXP_PD_EARLY_POLL cannot run with this KV connector (empty:
+    it can). The early poll gives up the drafter-first order a save needs: a
+    KV producer publishes and fences the drafter's KV writes, and an
+    offloading connector records its save fence in get_finished. A Raiden PD
+    consumer has neither (its wait_for_save is TPUConnector's no-op)."""
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnector,
+    )
+
+    why = []
+    if (
+        transfer_config is None
+        or not transfer_config.is_kv_consumer
+        or transfer_config.is_kv_producer
+    ):
+        why.append("only on a KV consumer that is not also a producer")
+    if not isinstance(connector, TPURaidenConnector):
+        why.append(
+            "only with a Raiden PD consumer connector, not " + type(connector).__name__
+        )
+    elif type(connector).wait_for_save is not TPUConnector.wait_for_save:
+        why.append(type(connector).__name__ + " has a save path (wait_for_save)")
+    return why
+
+
 class Qwen38Runner(TPUModelRunner):
     """`TPUModelRunner` with the Qwen3.8-Flash step changes (module docstring)."""
 
@@ -607,6 +638,54 @@ class Qwen38Runner(TPUModelRunner):
         self._megakernel: Any = None
         # Set once capture_model has warmed every program (see there).
         self.warmup_done = False
+
+    def get_finished_kv_transfers(self, scheduler_output):
+        early = self.__dict__.pop("_kv_early_poll_result", None)
+        if early is not None:
+            # QWEN4_EXP_PD_EARLY_POLL: this step's poll already ran before the
+            # previous-results wait (_early_poll_kv_connector); hand its result
+            # to the stock call site after the drafter.
+            return early
+        return super().get_finished_kv_transfers(scheduler_output)
+
+    def _kv_early_poll(self) -> bool:
+        """QWEN4_EXP_PD_EARLY_POLL engaged on this runner (decided once, at
+        the first step that asks with a KV connector present; identical across
+        ranks)."""
+        on = self.__dict__.get("_kv_early_poll_on")
+        if on is None:
+            if not has_kv_transfer_group():
+                # vLLM's memory-profiling dummy run reaches sample_tokens
+                # before initialize_from_config creates the KV connector:
+                # decide at the first step that has one.
+                return False
+            on = self._decide_kv_early_poll()
+            self._kv_early_poll_on = on
+        return on
+
+    def _decide_kv_early_poll(self) -> bool:
+        if not envs.QWEN4_EXP_PD_EARLY_POLL:
+            return False
+        why = kv_early_poll_refusals(
+            self.vllm_config.kv_transfer_config, get_kv_transfer_group()
+        )
+        if why:
+            raise ValueError("QWEN4_EXP_PD_EARLY_POLL is refused: " + "; ".join(why))
+        logger.info(
+            "q38 EARLY_POLL engaged=1 connector=%s "
+            "(KV poll before the previous-results wait)",
+            type(get_kv_transfer_group()).__name__,
+        )
+        return True
+
+    def _early_poll_kv_connector(self, scheduler_output) -> None:
+        """QWEN4_EXP_PD_EARLY_POLL: run sample_tokens' save and poll right
+        after the step's deferred submit and before the previous-results wait.
+        The stock call site after the drafter receives this result from
+        get_finished_kv_transfers and builds the step's output as before."""
+        self.maybe_wait_for_kv_save()
+        self.__dict__.pop("_kv_early_poll_result", None)
+        self._kv_early_poll_result = self.get_finished_kv_transfers(scheduler_output)
 
     def _on_dynamo_reset(self) -> None:
         # VLLM_TPU_DIRECT_DISPATCH: the direct calls call graphs the reset
@@ -3934,6 +4013,29 @@ class Qwen38Runner(TPUModelRunner):
         self._reset_read_offsets_for_new_requests(start_index, num_reqs)
         self._record_input_staging_fence()
 
+    def _pd_consumer_defer(self) -> bool:
+        """VLLM_TPU_PD_CONSUMER_DEFER engaged on this runner
+        (runner/consumer_defer.py). Decided once, at the first step that asks,
+        and the same on every rank (the key and the KV transfer config are). A
+        refusal keeps the early wait and logs why, once."""
+        on = self.__dict__.get("_pd_consumer_defer_on")
+        if on is None:
+            connector = get_kv_transfer_group()
+            why = kv_consumer_defer_refusals(
+                self.vllm_config.kv_transfer_config, connector
+            )
+            on = not why
+            logger.info(
+                "VLLM_TPU_PD_CONSUMER_DEFER engaged=%d connector=%s%s",
+                int(on),
+                type(connector).__name__,
+                " (previous-results wait after the draft launch)"
+                if on
+                else " (early wait kept: " + "; ".join(why) + ")",
+            )
+            self._pd_consumer_defer_on = on
+        return on
+
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncTPUModelRunnerOutput:
@@ -4204,10 +4306,19 @@ class Qwen38Runner(TPUModelRunner):
         # draft reads depends on the rollback it feeds (the draft seeds on
         # device; host tokens are read for partial prefills only, i.e. from
         # the prompt), so wait after the launch instead. With a KV connector
-        # keep the early wait: the save below relies on it.
-        defer_prev_wait = (
-            self.scheduler_config.async_scheduling and not has_kv_transfer_group()
+        # keep the early wait: the save below relies on it, unless this is a
+        # pure KV consumer with no save path (VLLM_TPU_PD_CONSUMER_DEFER).
+        defer_prev_wait = self.scheduler_config.async_scheduling and (
+            not has_kv_transfer_group()
+            or (
+                shared_envs.VLLM_TPU_PD_CONSUMER_DEFER  # experimental-env-read: shared
+                and self._pd_consumer_defer()
+            )
         )
+        if envs.QWEN4_EXP_PD_DEFER_LOAD_SUBMIT or envs.QWEN4_EXP_PD_LANDX_DEFER_REPACK:
+            self._submit_deferred_kv_loads()
+        if envs.QWEN4_EXP_PD_EARLY_POLL and self._kv_early_poll():
+            self._early_poll_kv_connector(scheduler_output)
         if self.scheduler_config.async_scheduling and not defer_prev_wait:
             self._modify_prev_results()
 

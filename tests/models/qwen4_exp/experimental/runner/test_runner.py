@@ -78,6 +78,10 @@ NEW_METHODS = {
     "_step_substitution_sources",
     "_stage_seed_copies_late",
     "_precompile_sampling_copies",
+    "_kv_early_poll",
+    "_decide_kv_early_poll",
+    "_early_poll_kv_connector",
+    "_pd_consumer_defer",
 }
 
 
