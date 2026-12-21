@@ -43,7 +43,7 @@ def _patch_vllm_compact_mamba_streaming_input() -> None:
         uses_slots = transfer is None or transfer.kv_connector == "DecodeBenchConnector"
         if (
             uses_slots
-            and config.model_config.is_hybrid
+            and (config.model_config.is_hybrid or config.model_config.is_attention_free)
             and not unified_kv_layout_enabled(config)
             and signature.bind(self, *args, **kwargs).arguments.get("resumable", False)
         ):
@@ -575,7 +575,10 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
-        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+        from vllm_torchtpu.runner.utils import (
+            get_peer_replay_run_id,
+            peer_replay_scheduler,
+        )
 
         scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
         if scheduler == "claims":
@@ -629,7 +632,8 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
-        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+        run_id = get_peer_replay_run_id(pairs[0][0].vllm_config if pairs else None)
+        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S, run_id=run_id):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 
@@ -755,6 +759,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
     from vllm.utils.system_utils import set_env_var
     from vllm.v1.executor.multiproc_executor import WorkerProc
 
+    from vllm_torchtpu.distributed.pp_slices import pipeline_slices
     from vllm_torchtpu.executors.worker_spawn import exclusive_spawn
     from vllm_torchtpu.worker.tpu_rank_binding import get_tpu_worker_binding
 
@@ -769,7 +774,13 @@ def _patch_multiproc_worker_global_rank_env() -> None:
         # thread MultiprocExecutor starts it from. Large pipes let the start
         # return before the child has imported.
         with exclusive_spawn(pc.local_world_size):
-            binding = get_tpu_worker_binding(pc, rank, local_rank, env=_os.environ)
+            binding = get_tpu_worker_binding(
+                pc,
+                rank,
+                local_rank,
+                env=_os.environ,
+                layout=pipeline_slices(vllm_config),
+            )
             env = binding.as_env()
             # VLLM_TPU_DEVICE_ORDER lists a physical device per local rank,
             # so consecutive ranks (a two-device pipeline stage) can sit on
@@ -778,20 +789,29 @@ def _patch_multiproc_worker_global_rank_env() -> None:
             order = envs.VLLM_TPU_DEVICE_ORDER
             if order:
                 device = [int(x) for x in order.split(",")][binding.local_rank]
+                source = f"VLLM_TPU_DEVICE_ORDER={order}"
+            else:
+                # Unset: the chip the binding resolved, if any (None leaves
+                # chip r). A dense DP replica's worker sets its own chip from
+                # the same field (TPUWorker.init_device).
+                dense_dp = binding.dp_size > 1 and not pc.enable_expert_parallel
+                device = None if dense_dp else binding.chip
+                source = "PCI address order"
+            if device is not None:
                 env["TPU_VISIBLE_CHIPS"] = str(device)
                 env["TPU_VISIBLE_DEVICES"] = str(device)
                 logger.info(
                     "Applied TPU patch: worker spawn env local rank %d -> device %d "
-                    "(VLLM_TPU_DEVICE_ORDER=%s)",
+                    "(%s)",
                     binding.local_rank,
                     device,
-                    order,
+                    source,
                 )
             logger.info(
                 "Applied TPU patch: worker spawn env RANK=%d LOCAL_RANK=%d "
                 "WORLD_SIZE=%d LOCAL_WORLD_SIZE=%d "
                 "(rank=%d local_rank=%d dp_rank=%d dp_size=%d offset=%d "
-                "init_local_rank=%d)",
+                "init_local_rank=%d chip=%s)",
                 binding.rank,
                 binding.local_rank,
                 binding.world_size,
@@ -802,6 +822,7 @@ def _patch_multiproc_worker_global_rank_env() -> None:
                 binding.dp_size,
                 binding.local_rank_offset,
                 binding.init_local_rank,
+                binding.chip,
             )
             # The child copies os.environ when it starts; restore the parent's
             # afterwards so this binding does not leak into the next spawn.
@@ -816,8 +837,11 @@ def _patch_multiproc_worker_global_rank_env() -> None:
 
 
 def _run_engine_core_with_tpu_patches(*args, **kwargs):
-    from vllm_torchtpu import patch_registry
+    from vllm_torchtpu import model_features, patch_registry
 
+    # Before the engine-core patches: some install only for the features the
+    # served model directory turns on (model_features).
+    model_features.configure(kwargs.get("vllm_config"))
     patch_registry.apply("engine_core")
     from vllm_torchtpu.core.pp_chunk_scheduler import patch_engine_core_for_pp_chunks
     from vllm_torchtpu.distributed.pp_engine import patch_executor_for_pp_buffered
@@ -827,6 +851,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
     from vllm.v1.engine.core import EngineCoreProc
 
+    from vllm_torchtpu.distributed.tpu_multiport_dp import engine_core_kwargs
+
+    kwargs = engine_core_kwargs(kwargs)
     original_run = EngineCoreProc._tpu_original_run_engine_core
     return original_run(*args, **kwargs)
 
@@ -1625,7 +1652,9 @@ def _patch_vllm_merge_multimodal_embeddings() -> None:
 
     import vllm.model_executor.models.utils as vllm_utils
 
-    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
 
     if not getattr(vllm_utils, "_tpu_static_merge_mm_patch", False):
         orig_merge = vllm_utils._merge_multimodal_embeddings

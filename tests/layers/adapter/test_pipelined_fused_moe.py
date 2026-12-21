@@ -343,7 +343,7 @@ def test_fp8_all_gather_alone_claims_the_collectives():
 
 
 def _run_with_fp8_all_gather(
-    hidden_states, *, group, chunk_size=0, fp8_all_gather=True
+    hidden_states, *, group, chunk_size=0, fp8_all_gather=True, w1=None
 ):
     """Drive pipelined_fused_moe_gmm with an identity kernel.
 
@@ -378,7 +378,7 @@ def _run_with_fp8_all_gather(
     ):
         out = pipelined_fused_moe_gmm(
             hidden_states=hidden_states,
-            w1=torch.empty(0),
+            w1=torch.empty(0) if w1 is None else w1,
             w2=torch.empty(0),
             w1_scale=None,
             w2_scale=None,
@@ -493,6 +493,50 @@ def test_fp8_all_gather_off_leaves_the_gather_in_full_width():
     assert torch.equal(out, hidden_states)
 
 
+@pytest.mark.parametrize("chunk_size", [0, 128])
+def test_fp8_all_gather_keeps_bf16_for_fp4_weights(chunk_size):
+    """DP 4 with native fp4 experts (W4A16): gmm keeps bf16 activations for
+    them, so the gather must not round the rows to fp8 either, in the
+    single-chunk and the pipelined path. Control: fp8 weights take the int8
+    wire."""
+    hidden_states = torch.randn(64, 512, dtype=torch.bfloat16)
+    w1_fp4 = torch.empty((2, 512, 8), dtype=torch.uint8).view(torch.float4_e2m1fn_x2)
+
+    group = _MockCollectiveGroup(world_size=4, rank=0)
+    with patch("vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger") as logger:
+        out, calls = _run_with_fp8_all_gather(
+            hidden_states, group=group, chunk_size=chunk_size, w1=w1_fp4
+        )
+    # The skip is logged once per layer call (info_once dedups per process).
+    skips = [
+        c
+        for c in logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
+    assert len(skips) == 1 and skips[0].args[1:] == ("DP", 4)
+    gathered = [c[2] for c in group.call_log if c[0] == "all_gather"]
+    assert torch.int8 not in gathered and gathered[0] is torch.bfloat16
+    assert all(c["hidden_states"].dtype is torch.bfloat16 for c in calls)
+    assert torch.equal(out, hidden_states)
+
+    control = _MockCollectiveGroup(world_size=4, rank=0)
+    with patch(
+        "vllm_torchtpu.layers.adapter.pipelined_fused_moe.logger"
+    ) as control_logger:
+        _run_with_fp8_all_gather(
+            hidden_states,
+            group=control,
+            chunk_size=chunk_size,
+            w1=torch.empty((2, 512, 16), dtype=torch.float8_e4m3fn),
+        )
+    assert not [
+        c
+        for c in control_logger.info_once.call_args_list
+        if "TPU_MOE_FP8_ALL_GATHER=1 is skipped" in c.args[0]
+    ]
+    assert torch.int8 in [c[2] for c in control.call_log if c[0] == "all_gather"]
+
+
 class TestMoEForwardPrecisionBranches:
     """Tests protecting apply_monolithic call paths and signature parity across all MoE
     precision methods."""
@@ -517,10 +561,10 @@ class TestMoEForwardPrecisionBranches:
             f"and pipelined_fused_moe_gmm ({list(sig_pipelined.parameters.keys())})."
         )
 
-    def test_pipelined_fused_moe_rejects_row_info(self):
-        """row_info must raise, never be silently ignored or reused across
-        chunked DP/PCP calls."""
-        with pytest.raises(NotImplementedError):
+    def test_pipelined_fused_moe_rejects_invalid_row_info_shape(self):
+        """row_info passed to pipelined_fused_moe_gmm must be a 1-D local mask
+        matching hidden_states.shape[0]."""
+        with pytest.raises(ValueError, match="1-D local row_info mask"):
             pipelined_fused_moe_gmm(
                 hidden_states=torch.randn(4, 64, dtype=torch.bfloat16),
                 w1=torch.empty(0),
@@ -535,8 +579,127 @@ class TestMoEForwardPrecisionBranches:
                 topk=2,
                 activation="silu",
                 skip_padded_tokens=True,
-                row_info=torch.tensor([2], dtype=torch.int32),
+                row_info=torch.zeros(2, dtype=torch.bool),
             )
+
+    def test_pipelined_fused_moe_rejects_row_info_with_sequence_parallel(self):
+        """pipelined_fused_moe_gmm rejects row_info when is_sequence_parallel=True."""
+        with pytest.raises(NotImplementedError, match="is_sequence_parallel=True"):
+            pipelined_fused_moe_gmm(
+                hidden_states=torch.randn(4, 64, dtype=torch.bfloat16),
+                w1=torch.empty(0),
+                w2=torch.empty(0),
+                w1_scale=None,
+                w2_scale=None,
+                w1_bias=None,
+                w2_bias=None,
+                topk_weights=torch.ones(4, 2, dtype=torch.bfloat16) * 0.5,
+                topk_ids=torch.zeros(4, 2, dtype=torch.int32),
+                experts_start=None,
+                topk=2,
+                activation="silu",
+                skip_padded_tokens=True,
+                row_info=torch.tensor([False, False, True, True], dtype=torch.bool),
+                is_sequence_parallel=True,
+            )
+
+    @pytest.mark.parametrize(
+        "chunk_size, world_size, per_rank_valid_counts",
+        [
+            # Single-rank: skips all_gather and forwards the local mask.
+            (1024, 1, [5]),
+            # Multi-rank, single chunk: gathers distinct per-rank masks once.
+            (1024, 4, [5, 0, 8, 2]),
+            # Multi-rank, 2 chunks of 4 local rows: slices gathered masks per chunk.
+            (16, 4, [6, 0, 8, 3]),
+        ],
+        ids=["single_rank", "single_chunk_dp4", "multi_chunk_dp4"],
+    )
+    def test_pipelined_fused_moe_row_info_gather_and_chunk_slicing(
+        self, chunk_size, world_size, per_rank_valid_counts
+    ):
+        """Pipelined MoE skips all_gather at world_size=1, gathers the boolean
+        row_info mask once (as int8) at world_size>1, and slices per chunk."""
+        seq_len, hidden_dim, topk = 8, 16, 2
+        per_rank_masks = [
+            [i >= valid for i in range(seq_len)] for valid in per_rank_valid_counts
+        ]
+        num_chunks = (
+            1
+            if world_size == 1 or seq_len * world_size <= chunk_size
+            else (seq_len * world_size + chunk_size - 1) // chunk_size
+        )
+        chunk_local = seq_len // num_chunks
+        expected_seen_row_infos = [
+            [
+                flag
+                for rank_mask in per_rank_masks
+                for flag in rank_mask[c * chunk_local : (c + 1) * chunk_local]
+            ]
+            for c in range(num_chunks)
+        ]
+
+        class _AsymmetricGroup(_MockCollectiveGroup):
+            def all_gather(self, tensor: torch.Tensor, dim: int = 0) -> torch.Tensor:
+                self.call_log.append(("all_gather", tensor.shape, tensor.dtype))
+                if tensor.shape == (seq_len,) and tensor.dtype == torch.int8:
+                    return torch.cat(
+                        [torch.tensor(m, dtype=torch.int8) for m in per_rank_masks],
+                        dim=0,
+                    )
+                return torch.cat([tensor] * self.world_size, dim=dim)
+
+        dp_group = _AsymmetricGroup(world_size=world_size, rank=0)
+        seen_row_infos: list[list[bool]] = []
+
+        def mock_kernel_fn(**kwargs):
+            ri = kwargs["row_info"]
+            assert ri is not None and ri.dtype == torch.bool
+            seen_row_infos.append(ri.tolist())
+            return kwargs["hidden_states"]
+
+        with (
+            patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", chunk_size),
+            patch(
+                "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_pcp_group",
+                return_value=None,
+            ),
+            patch(
+                "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
+                return_value=dp_group,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.pipelined_fused_moe.fused_moe_gmm",
+                side_effect=mock_kernel_fn,
+            ),
+        ):
+            out = pipelined_fused_moe_gmm(
+                hidden_states=torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16),
+                w1=torch.empty(0),
+                w2=torch.empty(0),
+                w1_scale=None,
+                w2_scale=None,
+                w1_bias=None,
+                w2_bias=None,
+                topk_weights=torch.ones(seq_len, topk, dtype=torch.bfloat16) / topk,
+                topk_ids=torch.zeros(seq_len, topk, dtype=torch.int32),
+                experts_start=torch.zeros((), dtype=torch.int32),
+                topk=topk,
+                activation="silu",
+                skip_padded_tokens=True,
+                row_info=torch.tensor(per_rank_masks[0], dtype=torch.bool),
+            )
+
+        assert out.shape == (seq_len, hidden_dim)
+        assert seen_row_infos == expected_seen_row_infos
+        ag_calls = [c for c in dp_group.call_log if c[0] == "all_gather"]
+        if world_size == 1:
+            assert ag_calls == []
+        else:
+            row_info_gathers = [
+                c for c in ag_calls if c[1] == (seq_len,) and c[2] == torch.int8
+            ]
+            assert len(row_info_gathers) == 1
 
     @pytest.mark.parametrize("pipelined", [False, True])
     def test_fp8_apply_monolithic_dispatches_with_exact_kwargs(self, pipelined):
@@ -743,6 +906,7 @@ class TestMoEForwardPrecisionBranches:
         method = MagicMock(spec=VllmNvfp4MoEMethod)
         # Exercise GMM dispatch; an unset mock attribute would be truthy.
         method._use_adaptive_fused_moe = False
+        method._compact_u8_active = False
         method._tpu_activation_str = "silu"
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
@@ -776,6 +940,8 @@ class TestMoEForwardPrecisionBranches:
         called_mock = mock_pipelined if pipelined else mock_fused
         called_mock.assert_called_once()
         call_kwargs = called_mock.call_args.kwargs
+        assert "w1_global_scale" not in call_kwargs
+        assert "w2_global_scale" not in call_kwargs
         if pipelined:
             assert call_kwargs["is_sequence_parallel"] is True
         target_fn = pipelined_fused_moe_gmm if pipelined else fused_moe_gmm
@@ -1420,3 +1586,62 @@ def test_fixed_chunk_count_row_floor_uses_the_smallest_bucket():
     assert pfm.fixed_chunk_count([16, 24], 8, 24, min_chunk_rows=3) == 4
     # A floor above the smallest bucket leaves nothing to split.
     assert pfm.fixed_chunk_count([16, 24], 8, 24, min_chunk_rows=17) == 1
+
+
+@pytest.mark.parametrize(("seq_len", "expected_calls"), [(1024, 1), (8192, 2)])
+def test_pipelined_moe_forwards_global_scales(seq_len, expected_calls):
+    """Both single-chunk and multi-chunk pipelined paths forward global scales."""
+    dp_group = _MockCollectiveGroup(world_size=4, rank=0)
+    hidden_dim = 64
+    topk = 2
+    num_experts = 4
+
+    hidden_states = torch.randn(seq_len, hidden_dim, dtype=torch.bfloat16)
+    topk_weights = torch.ones(seq_len, topk, dtype=torch.bfloat16) / topk
+    topk_ids = torch.zeros(seq_len, topk, dtype=torch.int32)
+    w1 = torch.zeros(num_experts, hidden_dim, hidden_dim * 2, dtype=torch.uint8)
+    w2 = torch.zeros(num_experts, hidden_dim, hidden_dim, dtype=torch.uint8)
+    w1_scale = torch.zeros(
+        num_experts, hidden_dim // 16, hidden_dim * 2, dtype=torch.uint8
+    )
+    w2_scale = torch.zeros(num_experts, hidden_dim // 16, hidden_dim, dtype=torch.uint8)
+    w1_gs = torch.ones(num_experts, 1, hidden_dim * 2, dtype=torch.float32)
+    w2_gs = torch.ones(num_experts, 1, hidden_dim, dtype=torch.float32)
+
+    with (
+        patch.object(envs, "TPU_MOE_COLLECTION_CHUNK_SIZE", 16384),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.get_pcp_group",
+            return_value=None,
+        ),
+        patch(
+            "vllm_torchtpu.distributed.tpu_communicator.get_dp_group",
+            return_value=dp_group,
+        ),
+        patch(
+            "vllm_torchtpu.layers.adapter.pipelined_fused_moe.fused_moe_gmm",
+            side_effect=lambda hidden_states, **kwargs: hidden_states,
+        ) as mock_gmm,
+    ):
+        out = pipelined_fused_moe_gmm(
+            hidden_states=hidden_states,
+            w1=w1,
+            w2=w2,
+            w1_scale=w1_scale,
+            w2_scale=w2_scale,
+            w1_bias=None,
+            w2_bias=None,
+            topk_weights=topk_weights,
+            topk_ids=topk_ids,
+            experts_start=None,
+            topk=topk,
+            activation="swigluoai",
+            w1_global_scale=w1_gs,
+            w2_global_scale=w2_gs,
+        )
+
+    assert out.shape == (seq_len, hidden_dim)
+    assert mock_gmm.call_count == expected_calls
+    for call in mock_gmm.call_args_list:
+        assert call.kwargs["w1_global_scale"] is w1_gs
+        assert call.kwargs["w2_global_scale"] is w2_gs

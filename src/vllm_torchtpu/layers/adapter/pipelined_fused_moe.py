@@ -200,6 +200,17 @@ def _log_active_chunk_pipeline(collective_kind: str, parallel_size: int) -> None
     )
 
 
+@torch.compiler.assume_constant_result
+def _log_fp4_keeps_bf16_gather(collective_kind: str, parallel_size: int) -> None:
+    """Trace-time note that TPU_MOE_FP8_ALL_GATHER is skipped for this layer."""
+    logger.info_once(
+        "TPU_MOE_FP8_ALL_GATHER=1 is skipped for native fp4 MoE weights (W4A16 "
+        "keeps bf16 activations): the %s all-gather over %d ranks stays bf16.",
+        collective_kind,
+        parallel_size,
+    )
+
+
 def pipelined_fused_moe_gmm(
     hidden_states: torch.Tensor,
     w1: torch.Tensor,
@@ -219,6 +230,8 @@ def pipelined_fused_moe_gmm(
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
     is_sequence_parallel: bool = False,
+    w1_global_scale: torch.Tensor | None = None,
+    w2_global_scale: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
@@ -252,11 +265,18 @@ def pipelined_fused_moe_gmm(
         activation: Gated activation function string (e.g., "silu" for SwiGLU).
         rhs_quant_dtype: Optional RHS quantization data type.
         skip_padded_tokens: Optional flag to skip padded tokens.
-        row_info: Unsupported in pipelined mode; must be None.
+        row_info: Optional 1-D bool local padding mask (``True`` = padded) of
+            length ``hidden_states.shape[0]``. When provided, gathered once
+            across the collective group (encoded as ``int8``) and sliced per
+            chunk for ``fused_moe_gmm``.
         return_rows: Not supported here: the rows of each expert are reduced
             after this wrapper's reduce-scatter would already have run.
         is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
             (sequence parallel), in which case collectives run over the EP group.
+        w1_global_scale: Optional FP32 per-channel global scale for w1
+            ``[E, 1, 2*I]`` used with compact 3D ``uint8`` E4M3 block scales.
+        w2_global_scale: Optional FP32 per-channel global scale for w2
+            ``[E, 1, H]`` used with compact 3D ``uint8`` E4M3 block scales.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -267,12 +287,17 @@ def pipelined_fused_moe_gmm(
             "(return_rows=True) need the caller's own collectives"
         )
     if row_info is not None:
-        # Each chunk holds rows gathered from several ranks, so one local
-        # valid-row count would drop real rows of the other ranks.
-        raise NotImplementedError(
-            "pipelined_fused_moe_gmm does not support row_info (chunked DP/PCP/EP "
-            "layouts cannot reuse a single local valid-row count)."
-        )
+        if is_sequence_parallel:
+            raise NotImplementedError(
+                "pipelined_fused_moe_gmm does not support row_info with "
+                "is_sequence_parallel=True."
+            )
+        if row_info.ndim != 1 or row_info.shape[0] != hidden_states.shape[0]:
+            raise ValueError(
+                "pipelined_fused_moe_gmm expects a 1-D local row_info mask "
+                f"of length {hidden_states.shape[0]}, got shape "
+                f"{tuple(row_info.shape)}."
+            )
     collective_group, collective_kind = _get_moe_collective_group(
         is_sequence_parallel=is_sequence_parallel
     )
@@ -286,8 +311,23 @@ def pipelined_fused_moe_gmm(
     )
 
     # There is no gather to make cheaper on a single rank, so quantizing there
-    # would only round the activations for nothing.
-    quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+    # would only round the activations for nothing. Native fp4 weights run
+    # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
+    # activations lose accuracy there, so their gather stays bf16 too.
+    fp8_ag_requested = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+    skip_fp8_ag_for_fp4 = fp8_ag_requested and w1.dtype == torch.float4_e2m1fn_x2
+    quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
+    if skip_fp8_ag_for_fp4:
+        _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
+
+    # Gather per-rank padding masks once (encoded as int8 because TPU
+    # collectives may not support bool); single-chunk forwards pass it directly
+    # and multi-chunk forwards slice per chunk.
+    ag_row_info = (
+        collective_group.all_gather(row_info.to(torch.int8), dim=0).ne(0)
+        if row_info is not None and collective_group is not None and parallel_size > 1
+        else row_info
+    )
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
@@ -329,6 +369,9 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=ag_row_info,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
         )
 
         if parallel_size > 1:
@@ -379,6 +422,12 @@ def pipelined_fused_moe_gmm(
         else None
     )
 
+    ag_row_info_chunks = (
+        ag_row_info.reshape(parallel_size, num_chunks, chunk_size_local)
+        if ag_row_info is not None
+        else None
+    )
+
     rs_outputs = []
 
     for i in range(num_chunks):
@@ -400,6 +449,12 @@ def pipelined_fused_moe_gmm(
                 else None
             )
 
+        chunk_row_info = (
+            ag_row_info_chunks[:, i, :].reshape(-1)
+            if ag_row_info_chunks is not None
+            else None
+        )
+
         # Compute MoE kernel for current gathered chunk
         out_i = fused_moe_gmm(
             hidden_states=ag_hs_curr,
@@ -417,6 +472,9 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=chunk_row_info,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

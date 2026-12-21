@@ -79,25 +79,22 @@ def _out_rows(payload: tuple[int, ...], ntok: int) -> int:
     return rows
 
 
-def _lane_regroup(
-    rows: int, lanes: int, out_lanes: int | None
-) -> tuple[int, int, int, int]:
-    """(lane_split, lane_merge, rows, lanes) of a typed region read
-    ``out_lanes`` wide instead of at the pool's lane width.
+def _lane_regroup(rows: int, lanes: int, out_lanes: int | None) -> tuple[int, int, int]:
+    """(lane_split, rows, lanes) of a typed region read ``out_lanes`` wide
+    instead of at the pool's lane width.
 
-    A narrower width splits each row in place; a wider one (a multiple of
-    the pool's lanes) merges consecutive rows. Row-major bytes, and so the
-    pool layout, are the same either way.
+    A narrower width (a divisor of the pool's lanes) splits each row in
+    place; row-major bytes, and so the pool layout, are unchanged.
     """
     if out_lanes is None or out_lanes == lanes:
-        return 1, 1, rows, lanes
-    if out_lanes < lanes:
-        assert lanes % out_lanes == 0, (lanes, out_lanes)
-        lane_split = lanes // out_lanes
-        return lane_split, 1, rows * lane_split, out_lanes
-    lane_merge = out_lanes // lanes
-    assert out_lanes % lanes == 0 and rows % lane_merge == 0, (rows, lanes, out_lanes)
-    return 1, lane_merge, rows // lane_merge, out_lanes
+        return 1, rows, lanes
+    if out_lanes > lanes:
+        raise ValueError(
+            f"typed view of {out_lanes} lanes is wider than the pool's {lanes} lanes"
+        )
+    assert lanes % out_lanes == 0, (lanes, out_lanes)
+    lane_split = lanes // out_lanes
+    return lane_split, rows * lane_split, out_lanes
 
 
 def gather_region(
@@ -131,10 +128,8 @@ def gather_region(
     ``out_lanes`` (a divisor of the pool's lane count) the kernel splits
     lanes in place, so callers reshaping to a narrower-lane state shape
     pay no XLA lane-crossing relayout; the remaining outside reshape is
-    lane-preserving (free). An ``out_lanes`` that is a multiple of the
-    pool's lane count merges consecutive typed rows in-kernel instead,
-    for state rows wider than a pool row; that merge needs a 32-bit
-    ``out_dtype`` (see ``typed_ldst._merge_view``).
+    lane-preserving (free). An ``out_lanes`` wider than the pool's lanes
+    raises ``ValueError``.
     """
     # Before the split routing, as in scatter_region: both kernels below read
     # only through these ids.
@@ -186,9 +181,7 @@ def gather_region(
         # 3-D pool: the block ref is 2-D and the bitcast rescales the
         # token/row dim itself (the old validated sublane convention).
         out_rows = _rescale_rows(g, pool.dtype, out_dtype)
-    lane_split, lane_merge, out_rows, o_lanes = _lane_regroup(
-        out_rows, lanes, out_lanes
-    )
+    lane_split, out_rows, o_lanes = _lane_regroup(out_rows, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
@@ -196,7 +189,6 @@ def gather_region(
             pool_ref.at[0],
             view_dtype=out_dtype,
             lane_split=lane_split,
-            lane_merge=lane_merge,
         )[None]
 
     return pl.pallas_call(
@@ -246,7 +238,7 @@ def _gather_window(
     rows_pb = _out_rows(out_payload, block_size)
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, out_dtype)
-    lane_split, lane_merge, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
+    lane_split, rows_pb, o_lanes = _lane_regroup(rows_pb, lanes, out_lanes)
     pad = (0,) * (len(payload) + 1)
 
     def _kernel(sidx_ref, pool_ref, o_ref):
@@ -255,7 +247,6 @@ def _gather_window(
                 pool_ref.at[kb0 + j],
                 view_dtype=out_dtype,
                 lane_split=lane_split,
-                lane_merge=lane_merge,
             )
 
     return pl.pallas_call(
@@ -295,7 +286,7 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
     if not payload and not same_dtype:
         rows_pb = _rescale_rows(block_size, pool.dtype, vals.dtype)
     v_lanes = vals.shape[-1]
-    lane_split, lane_merge, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
+    lane_split, v_rows_pb, _ = _lane_regroup(rows_pb, lanes, v_lanes)
     assert vals.shape == (na, nblocks * v_rows_pb, v_lanes), (
         vals.shape,
         nblocks,
@@ -311,7 +302,6 @@ def _scatter_window(pool, vals, mgr_indices, *, split: int, kb0: int, nblocks: i
                     pool_out_ref.at[j],
                     val_ref[0, (j - kb0) * v_rows_pb : (j - kb0 + 1) * v_rows_pb, :],
                     lane_split=lane_split,
-                    lane_merge=lane_merge,
                 )
             else:
                 # full-write rule: pass the untouched kernel blocks through
@@ -403,7 +393,7 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
     v_lanes = vals.shape[-1]
     # Vals in the gather out_lanes shape are regrouped back to the pool's
     # lanes in-kernel, preserving row-major order.
-    lane_split, lane_merge, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
+    lane_split, v_rows, _ = _lane_regroup(out_rows, lanes, v_lanes)
     assert vals.shape == (na, chunks * v_rows, v_lanes), (
         vals.shape,
         chunks * v_rows,
@@ -418,7 +408,6 @@ def scatter_region(pool, vals, state_indices, *, tok0: int, ntok: int, split: in
             pool_out_ref.at[0],
             val_ref[0],
             lane_split=lane_split,
-            lane_merge=lane_merge,
         )
 
     return pl.pallas_call(

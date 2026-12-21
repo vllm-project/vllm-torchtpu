@@ -132,6 +132,28 @@ class TestAttentionMetadataBuilderPlumbing:
         runner.input_batch.block_table[0].get_cpu_tensor.assert_not_called()
         assert torch.equal(meta.block_tables, torch.zeros(16, dtype=torch.int32))
 
+    def test_dummy_zero_block_table_reaches_device_without_blocking(self, h2d_copies):
+        """Idle EP-DP engines build a dummy forward's metadata every step: its
+        zero block table reaches the device without blocking."""
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=4,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.ones((4,), dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
+            position_ids_override=torch.zeros((3, 8), dtype=torch.int32),
+        )
+        copies = h2d_copies("vllm_torchtpu/layers/core/attention_metadata.py")
+
+        builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged
+
     def test_build_carries_sequence_layout_metadata(self):
         runner = self._make_runner_mock()
         builder = self._make_builder(runner)
@@ -156,6 +178,37 @@ class TestAttentionMetadataBuilderPlumbing:
         assert meta.sequence_layout_kind == SequenceLayoutKind.PARTIAL.value
         assert meta.sequence_layout_protocol == PCP_STREAMING_SEQUENCE_LAYOUT_PROTOCOL
         assert meta.sequence_layout_version == 7
+        assert meta.use_pcp_streaming is True
+
+    @pytest.mark.parametrize("use_pcp_streaming", [False, True])
+    def test_build_carries_use_pcp_streaming(self, use_pcp_streaming: bool):
+        runner = self._make_runner_mock()
+        builder = self._make_builder(runner)
+
+        runner._attn_metadata_builder_ctx = AttentionMetadataBuilderContext(
+            num_reqs=2,
+            start_index=0,
+            use_max_model_len=True,
+            seq_lens=torch.ones((4,), dtype=torch.int32),
+            query_start_loc=torch.arange(5, dtype=torch.int32),
+            request_distribution=torch.tensor([2, 2, 2], dtype=torch.int32),
+            use_pcp_streaming=use_pcp_streaming,
+        )
+
+        meta = builder.build(common_prefix_len=0, common_attn_metadata=self._make_cm(4))
+
+        assert meta.use_pcp_streaming is use_pcp_streaming
+        leaves, treedef = jax.tree_util.tree_flatten(meta)
+        assert not any(isinstance(leaf, bool) for leaf in leaves)
+        assert (
+            jax.tree_util.tree_unflatten(treedef, leaves).use_pcp_streaming
+            is use_pcp_streaming
+        )
+        other = builder.build(
+            common_prefix_len=0, common_attn_metadata=self._make_cm(4)
+        )
+        other.use_pcp_streaming = not use_pcp_streaming
+        assert jax.tree_util.tree_flatten(other)[1] != treedef
 
     def test_build_carries_host_schedule_dropped_in_pytree_and_replace(self):
         runner = self._make_runner_mock()

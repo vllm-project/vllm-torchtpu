@@ -24,8 +24,11 @@ ring kernel walks.
 from types import SimpleNamespace
 
 import pytest
+from jax.experimental.pallas import tpu as pltpu
 from vllm.config import ParallelConfig
 
+from vllm_torchtpu import tpu_info
+from vllm_torchtpu.distributed.pp_slices import PipelineSlices
 from vllm_torchtpu.worker import tpu_rank_binding as binding
 
 
@@ -286,6 +289,282 @@ def test_dense_dp_binding_keeps_native_local_rank_dp_aware_but_stays_local():
         assert b.dp_rank == dp_rank
         assert b.rank == tp_rank
         assert b.world_size == 2, "non-EP DP must stay replica-local"
+
+
+def _dense_dp_chips(dp_size, tp_size):
+    """The chip each (replica, TP rank) of a dense DP deployment names."""
+    chips = []
+    for dp_rank in range(dp_size):
+        pc = _parallel_config(
+            world_size=tp_size,
+            data_parallel_size=dp_size,
+            data_parallel_index=dp_rank,
+            enable_expert_parallel=False,
+            prefill_context_parallel_size=1,
+        )
+        chips.append(
+            [
+                binding.get_tpu_worker_binding(
+                    pc, rank=tp_rank, local_rank=tp_rank, env={}
+                ).chip
+                for tp_rank in range(tp_size)
+            ]
+        )
+    return chips
+
+
+def test_dense_dp_replicas_on_a_v6e_host_take_their_chips_in_pci_order(monkeypatch):
+    """DP2 x TP4 on the 8-chip v6e host: each replica names a 4-chip slice, so
+    it takes a tray's chips in PCI address order, as a single TP4 engine does."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=4) == [[2, 1, 3, 0], [7, 5, 6, 4]]
+
+
+def test_dense_dp_replicas_of_one_chip_take_their_chips_in_pci_order(monkeypatch):
+    """DP2 x TP1 on the 8-chip v6e host: the replicas sit at positions 0 and 1
+    of the host, and take the chips there in PCI address order as every other
+    slice smaller than the host does."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=1) == [[2], [1]]
+
+
+def test_a_dense_dp_pair_and_a_server_at_an_offset_share_no_chip(monkeypatch):
+    """A chip order seen on a ct6e-standard-8t (2x4) pod: TP4 at
+    TPU_LOCAL_RANK_OFFSET=4 takes chips 4, 5, 0 and 7, so dense DP2 x TP1 at
+    positions 0 and 1 must not take chip 0 by its index."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = _parallel_config(
+        world_size=4,
+        local_world_size=4,
+        prefill_context_parallel_size=1,
+        data_parallel_size=1,
+    )
+
+    tp4 = [
+        binding.get_tpu_worker_binding(
+            pc, rank=rank, local_rank=rank, env={"TPU_LOCAL_RANK_OFFSET": "4"}
+        ).chip
+        for rank in range(4)
+    ]
+    dense_dp = [chip for replica in _dense_dp_chips(2, 1) for chip in replica]
+
+    assert tp4 == [4, 5, 0, 7]
+    assert dense_dp == [2, 1]
+    assert not set(tp4) & set(dense_dp)
+
+
+def test_dense_dp_replicas_elsewhere_name_their_native_chip(monkeypatch):
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
+
+    assert _dense_dp_chips(dp_size=2, tp_size=4) == [[0, 1, 2, 3], [4, 5, 6, 7]]
+
+
+def _single_engine(tp_size):
+    return _parallel_config(
+        world_size=tp_size,
+        local_world_size=tp_size,
+        prefill_context_parallel_size=1,
+        data_parallel_size=1,
+    )
+
+
+@pytest.mark.parametrize("name", ["TPU_VISIBLE_CHIPS", "TPU_VISIBLE_DEVICES"])
+def test_a_one_rank_engine_keeps_the_chip_its_environment_names(monkeypatch, name):
+    """Two TP1 servers a user started on chips 5 and 6 of the 8-chip v6e host:
+    the binding names no chip for either, so neither moves to the chip at
+    position 0 of the PCI address order, where the two would meet."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    for started_on in ("5", "6"):
+        b = binding.get_tpu_worker_binding(
+            _single_engine(1), rank=0, local_rank=0, env={name: started_on}
+        )
+        assert b.chip is None
+        assert b.chip_inherited
+
+    # Unset, or set to nothing: the engine takes the chip at its position.
+    for env in ({}, {name: ""}):
+        b = binding.get_tpu_worker_binding(
+            _single_engine(1), rank=0, local_rank=0, env=env
+        )
+        assert b.chip == 2
+        assert not b.chip_inherited
+
+
+def test_an_engine_of_several_ranks_resolves_the_chip_its_environment_names(
+    monkeypatch,
+):
+    """A spawned worker's environment holds the chip the spawn wrapper named
+    for it, which is no chip the server was started on: the binding resolves
+    each rank's chip in PCI address order as before."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    bindings = [
+        binding.get_tpu_worker_binding(
+            _single_engine(4),
+            rank=rank,
+            local_rank=rank,
+            env={"TPU_VISIBLE_CHIPS": "5", "TPU_VISIBLE_DEVICES": "5"},
+        )
+        for rank in range(4)
+    ]
+
+    assert [b.chip for b in bindings] == [2, 1, 3, 6]
+    assert not any(b.chip_inherited for b in bindings)
+
+
+def _ep_dp_chips(dp_size, tp_size, env=None):
+    """The chip each (replica, TP rank) of an expert-parallel DP deployment on
+    one host names."""
+    chips = []
+    for dp_rank in range(dp_size):
+        pc = _parallel_config(
+            world_size=tp_size,
+            data_parallel_size=dp_size,
+            data_parallel_size_local=dp_size,
+            data_parallel_index=dp_rank,
+            data_parallel_rank_local=dp_rank,
+            enable_expert_parallel=True,
+            prefill_context_parallel_size=1,
+        )
+        chips.append(
+            [
+                binding.get_tpu_worker_binding(
+                    pc, rank=tp_rank, local_rank=tp_rank, env=env or {}
+                ).chip
+                for tp_rank in range(tp_size)
+            ]
+        )
+    return chips
+
+
+def test_ep_dp_replicas_on_part_of_a_v6e_host_take_their_chips_in_pci_order(
+    monkeypatch,
+):
+    """DP2 x TP2 with EP on the 8-chip v6e host: the replicas run one 4-chip
+    slice, which takes a tray's chips in PCI address order as a single TP4
+    engine does."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _ep_dp_chips(dp_size=2, tp_size=2) == [[2, 1], [3, 0]]
+
+
+def test_ep_dp_replicas_on_a_whole_v6e_host_name_no_chip(monkeypatch):
+    """DP4 x TP2 with EP uses the host's eight chips, bound by LOCAL_RANK."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+
+    assert _ep_dp_chips(dp_size=4, tp_size=2) == [[None, None]] * 4
+
+
+def test_ep_dp_replicas_elsewhere_name_no_chip(monkeypatch):
+    monkeypatch.setattr(tpu_info, "get_ordered_chip_ids", lambda: None)
+
+    assert _ep_dp_chips(dp_size=2, tp_size=2) == [[None, None]] * 2
+
+
+def test_a_collapsed_ep_dp_config_on_a_whole_v6e_host_names_no_chip(monkeypatch):
+    """A model with no MoE layers served with EP as DP2 x TP4: vLLM collapses
+    each engine's config to data_parallel_size 1, which no longer says the
+    host runs two replicas. TORCH_TPU_DP_SIZE still does, so the slice is
+    counted as the host's eight chips and its chips are not reordered."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pc = _parallel_config(
+        world_size=4,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        data_parallel_index=1,
+        data_parallel_rank_local=1,
+        enable_expert_parallel=True,
+        prefill_context_parallel_size=1,
+    )
+
+    b = binding.get_tpu_worker_binding(
+        pc, rank=2, local_rank=2, env={"TORCH_TPU_DP_SIZE": "2"}
+    )
+
+    assert b.local_rank == 6
+    assert b.chip is None
+
+
+def test_an_executor_assigned_ep_dp_binding_names_no_chip(monkeypatch):
+    """The executor placed the worker (TORCH_TPU_SLICE_*), so its chip is left
+    to the LOCAL_RANK it was given."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 0, 7, 5, 6, 4)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    env = binding.slice_binding_env(
+        rank=3, local_rank=1, world_size=4, local_world_size=2
+    )
+    pc = _parallel_config(
+        world_size=2,
+        data_parallel_size=2,
+        data_parallel_index=1,
+        prefill_context_parallel_size=1,
+        enable_expert_parallel=True,
+    )
+
+    assert (
+        binding.get_tpu_worker_binding(pc, rank=1, local_rank=1, env=env).chip is None
+    )
+
+
+def test_a_pcp_engine_and_ep_dp_replicas_at_an_offset_share_no_chip(monkeypatch):
+    """A chip order seen on a ct6e-standard-8t (2x4) pod: PCP4 at positions
+    0..3 takes chips 2, 1, 3 and 6, so EP DP4 x TP1 at TPU_LOCAL_RANK_OFFSET=4
+    must not take chip 6 by its index."""
+    monkeypatch.setattr(
+        tpu_info, "get_ordered_chip_ids", lambda: (2, 1, 3, 6, 4, 5, 0, 7)
+    )
+    monkeypatch.setattr(tpu_info, "get_chip_version", lambda: pltpu.ChipVersion.TPU_V6E)
+    pcp4_config = _parallel_config(
+        world_size=4,
+        local_world_size=4,
+        prefill_context_parallel_size=4,
+        data_parallel_size=1,
+    )
+
+    pcp4 = [
+        binding.get_tpu_worker_binding(
+            pcp4_config, rank=rank, local_rank=rank, env={}
+        ).chip
+        for rank in range(4)
+    ]
+    ep_dp = [
+        chip
+        for replica in _ep_dp_chips(4, 1, env={"TPU_LOCAL_RANK_OFFSET": "4"})
+        for chip in replica
+    ]
+
+    assert pcp4 == [2, 1, 3, 6]
+    assert ep_dp == [4, 5, 0, 7]
+    assert not set(pcp4) & set(ep_dp)
 
 
 def test_dp_binding_rejects_unresolved_data_parallel_index():
@@ -554,3 +833,102 @@ def test_slice_local_world_size_dense_dp_mp_and_collapsed_paths():
         ).slice_local_world_size
         == 4
     )
+
+
+@pytest.mark.parametrize(
+    ("rank", "local_rank", "slice_rank"),
+    [(0, 0, 0), (7, 7, 7), (8, 0, 0), (15, 7, 7)],
+)
+def test_a_sliced_pipeline_binds_each_worker_into_its_slices_world(
+    rank, local_rank, slice_rank
+):
+    """PP16 of one device a stage over two slices of one host each: every
+    slice is a torch.distributed world of eight ranks from 0, and the chip
+    a worker opens is unchanged."""
+    layout = PipelineSlices(ranks=(8, 8), stages=16, nnodes=2)
+    config = _parallel_config(
+        pipeline_parallel_size=16,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(
+        config, rank=rank, local_rank=local_rank, env={}, layout=layout
+    )
+
+    assert (b.rank, b.world_size) == (slice_rank, 8)
+    assert (b.init_rank, b.init_world_size) == (slice_rank, 8)
+    assert (b.init_local_rank, b.native_local_rank) == (local_rank, local_rank)
+    assert b.as_env() == {
+        "RANK": str(slice_rank),
+        "LOCAL_RANK": str(local_rank),
+        "WORLD_SIZE": "8",
+        "LOCAL_WORLD_SIZE": "8",
+    }
+
+
+def test_a_sliced_pipeline_of_pcp_stages_rebases_the_spawned_worker():
+    """PP4 x PCP4 over two slices of one host each: engine rank 12 is rank 4
+    of slice 1."""
+    layout = PipelineSlices(ranks=(8, 8), stages=4, nnodes=2)
+    config = _parallel_config(
+        pipeline_parallel_size=4,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=4,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(
+        config,
+        rank=12,
+        local_rank=4,
+        env={"LOCAL_RANK": "4"},
+        use_spawned_pcp_local_rank=True,
+        layout=layout,
+    )
+
+    assert (b.rank, b.world_size, b.init_rank, b.init_world_size) == (4, 8, 4, 8)
+    assert (b.local_rank, b.init_local_rank) == (4, 4)
+
+
+def test_one_slice_keeps_engine_ranks():
+    config = _parallel_config(
+        pipeline_parallel_size=16,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=16,
+        nnodes=2,
+        local_world_size=8,
+    )
+    b = binding.get_tpu_worker_binding(config, rank=12, local_rank=4, env={})
+    assert (b.rank, b.world_size, b.init_rank, b.init_world_size) == (12, 16, 12, 16)
+
+
+@pytest.mark.parametrize(
+    ("rank", "local_rank", "slice_rank", "slice_world"),
+    [(0, 0, 0, 8), (7, 3, 7, 8), (8, 0, 0, 4), (11, 3, 3, 4)],
+)
+def test_a_rank_of_a_smaller_slice_binds_into_its_slices_world(
+    rank, local_rank, slice_rank, slice_world
+):
+    """PP12 of one device a stage on three hosts of four, as stages (8, 4):
+    slice 0 on two hosts, slice 1 on one."""
+    layout = PipelineSlices(ranks=(8, 4), stages=12, nnodes=3)
+    config = _parallel_config(
+        pipeline_parallel_size=12,
+        tensor_parallel_size=1,
+        prefill_context_parallel_size=1,
+        world_size=12,
+        nnodes=3,
+        local_world_size=4,
+    )
+    b = binding.get_tpu_worker_binding(
+        config, rank=rank, local_rank=local_rank, env={}, layout=layout
+    )
+
+    assert (b.rank, b.world_size) == (slice_rank, slice_world)
+    assert (b.init_rank, b.init_world_size) == (slice_rank, slice_world)
+    assert (b.local_rank, b.local_world_size) == (local_rank, 4)

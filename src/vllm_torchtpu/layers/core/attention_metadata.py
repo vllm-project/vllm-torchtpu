@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import functools
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, cast
 
@@ -39,6 +40,7 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_PROTOCOL,
     SequenceLayoutDescriptor,
     SequenceLayoutKind,
+    is_pcp_streaming_attention_metadata,
 )
 
 
@@ -116,6 +118,7 @@ class HostScheduleSnapshot:
         "sequence_layout_kind",
         "sequence_layout_protocol",
         "sequence_layout_version",
+        "use_pcp_streaming",
     ],
     drop_fields=["query_start_loc_cpu", "seq_lens_cpu", "host_schedule"],
 )
@@ -174,6 +177,7 @@ class AttentionMetadata:
     sequence_layout_kind: str = SequenceLayoutKind.ALL.value
     sequence_layout_protocol: str = DEFAULT_SEQUENCE_LAYOUT_PROTOCOL
     sequence_layout_version: int = 1
+    use_pcp_streaming: bool = False
 
     query_start_loc_cpu: Any = field(init=False)
     seq_lens_cpu: Any = field(init=False)
@@ -183,6 +187,13 @@ class AttentionMetadata:
     # to None instead of copying a stale target snapshot, and drop_fields
     # excludes it across JAX pytree flatten/unflatten.
     host_schedule: HostScheduleSnapshot | None = field(default=None, init=False)
+
+    def __post_init__(self) -> None:
+        # Transitional bridge: derive use_pcp_streaming from legacy
+        # sequence_layout_* fields until all callers set it directly and the
+        # legacy fields are removed.
+        if not self.use_pcp_streaming:
+            self.use_pcp_streaming = is_pcp_streaming_attention_metadata(self)
 
 
 @dataclass
@@ -230,6 +241,10 @@ class AttentionMetadataBuilderContext:
     sequence_layout_descriptor: SequenceLayoutDescriptor = (
         DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR
     )
+    # Explicit streaming-PCP flag forwarded to AttentionMetadata; while False,
+    # AttentionMetadata.__post_init__ still falls back to
+    # sequence_layout_descriptor.
+    use_pcp_streaming: bool = False
     # Per-chunk cache of the shared mamba row-offset plan, keyed by
     # (target_block_size, target_num_blocks) -> (state_index, ckpt_index,
     # ckpt_in_row). Valid only because every context is constructed fresh
@@ -428,6 +443,25 @@ def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
     runner._unfenced_h2d_sources.append((host, _noop_release))
 
 
+# Host tensors that their owner keeps alive and never rewrites, keyed by `id()`.
+_persistent_h2d_sources: weakref.WeakValueDictionary[int, torch.Tensor] = (
+    weakref.WeakValueDictionary()
+)
+
+
+def persistent_h2d_source(host: torch.Tensor) -> torch.Tensor:
+    """Returns `host`, registered as a tensor its owner keeps alive and never
+    rewrites, so code that did not create it may upload it with
+    `non_blocking=True` (see `is_persistent_h2d_source`)."""
+    _persistent_h2d_sources[id(host)] = host
+    return host
+
+
+def is_persistent_h2d_source(host: torch.Tensor) -> bool:
+    """Whether `host` was registered by `persistent_h2d_source`."""
+    return _persistent_h2d_sources.get(id(host)) is host
+
+
 def zeros_h2d_source(
     runner: Any,
     numel: int,
@@ -605,9 +639,9 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
                 else runner.position_ids
             )
         elif ctx.position_ids_override is not None:
-            block_tables_dev = torch.zeros(
-                (target_num_reqs * target_num_blocks,), dtype=torch.int32
-            ).to(runner.device)
+            block_tables_dev = stage_h2d_upload(
+                runner, zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
+            )
             input_positions = ctx.position_ids_override
         else:
             # Per-call buffer: a later chunk or draft walk must not overwrite a
@@ -615,7 +649,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             flat = zeros_h2d_source(runner, target_num_reqs * target_num_blocks)
             block_tables = flat.view(target_num_reqs, target_num_blocks)
             # Head-tail PCP layers read block tables inside pcp_metadata.
-            # TODO(weiyulin): Evaluate if we want to derive split/replicated block
+            # TODO: Evaluate if we want to derive split/replicated block
             # tables for pcpmanager from md.blocktable
             if runner.pcp_manager is None or not runner.pcp_manager.uses_pcp_metadata:
                 source_block_tables = block_table_obj.get_cpu_tensor()
@@ -739,6 +773,7 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
             sequence_layout_kind=ctx.sequence_layout_descriptor.kind.value,
             sequence_layout_protocol=(ctx.sequence_layout_descriptor.protocol),
             sequence_layout_version=ctx.sequence_layout_descriptor.version,
+            use_pcp_streaming=ctx.use_pcp_streaming,
         )
         metadata.host_schedule = ctx.host_schedule
         return metadata

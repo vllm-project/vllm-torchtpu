@@ -159,7 +159,7 @@ def _store_server_ip(store_server_ip: str) -> str:
     workers. Bracketing (`[::1]`) makes it bind `[::1]:27800`. Local-only runs
     default to 127.0.0.1 to satisfy the C++ non-empty check.
 
-    TODO(DRZDONG): `ComposeControllerAddress` in google/tpu-sync
+    TODO: `ComposeControllerAddress` in google/tpu-sync
     `kv_cache_store.cc` joins `store_server_ip`, ":" and the port with
     `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
     the same fix covers the bare host that `ReshardStore`
@@ -773,15 +773,16 @@ class RaidenOffloadingManager(OffloadingManager):
         remote_slices: dict[bytes, object] = {}
         for sub_hash, block in matches:
             status = block.status
-            if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            local = self._local_block_status(sub_hash, block)
+            if local is LookupResult.HIT:
                 continue
-            if status == self._block_status.HBM:
-                if sub_hash in self._hash_to_admission:
-                    # A save for this sub-hash is genuinely in flight; the
-                    # scheduler should come back for it. (The common case is
-                    # already caught by the per-key in-flight set above; this
-                    # is the sub-hash-level net.)
-                    return LookupResult.HIT_PENDING
+            if local is LookupResult.HIT_PENDING:
+                # A save for this sub-hash is genuinely in flight; the
+                # scheduler should come back for it. (The common case is
+                # already caught by the per-key in-flight set above; this
+                # is the sub-hash-level net.)
+                return LookupResult.HIT_PENDING
+            if local is LookupResult.MISS:
                 # HBM with no live job behind it is not a pending save. It is
                 # the residue of a save that failed and exhausted its retries
                 # -- `prepare_store` documents the same state from the store
@@ -812,6 +813,56 @@ class RaidenOffloadingManager(OffloadingManager):
         if not all_local:
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
+
+    def _local_block_status(self, sub_hash: bytes, block: Any) -> LookupResult | None:
+        """How a local (host or HBM) block answers a lookup; None for a peer's
+        or a storage tier's block, which the caller handles.
+
+        HIT: the bytes are on host. HIT_PENDING: on HBM, with a save in flight.
+        MISS: on HBM with no job behind it, the residue of a failed save.
+        """
+        status = block.status
+        if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            return LookupResult.HIT
+        if status == self._block_status.HBM:
+            if sub_hash in self._hash_to_admission:
+                return LookupResult.HIT_PENDING
+            return LookupResult.MISS
+        return None
+
+    def count_resident_prefix(self, keys: Sequence[OffloadKey]) -> int:
+        """Number of leading `keys` whose bytes are (or are being saved) on host.
+
+        For admission ranking only (`ExternalPrefixProbe`): unpinned probes,
+        so it leaves no pins, no LRU reorder and no per-request state. A block
+        counts as `lookup` answers it (`_local_block_status`): on host, or on
+        HBM with its save in flight. A key whose save still waits on the fence
+        is not in the store yet, so it ends the count here, where `lookup`
+        would answer HIT_PENDING. Peer and storage-tier entries are not
+        counted. The keys are probed in doubling batches (1, 2, 4, ...), and
+        the count stops at the first batch that is not fully resident, so a
+        cold prompt costs one small probe.
+        """
+        resident_keys = 0
+        start = 0
+        batch = 1
+        while start < len(keys):
+            batch_keys = list(keys[start : start + batch])
+            sub_hashes = self._expand_keys(batch_keys)
+            resident = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                if self._local_block_status(sub_hash, block) not in (
+                    LookupResult.HIT,
+                    LookupResult.HIT_PENDING,
+                ):
+                    break
+                resident += 1
+            if resident < len(sub_hashes):
+                return resident_keys + resident // self._device_block_size_factor
+            resident_keys += len(batch_keys)
+            start += len(batch_keys)
+            batch *= 2
+        return resident_keys
 
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
@@ -1622,12 +1673,12 @@ def derive_offload_namespace(
     world_size: int,
     num_kv_cache_groups: int,
     num_kv_cache_tensors: int,
+    rope_in_graph: bool,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
     kv_leaf_counts: tuple[tuple[tuple[int, ...], int], ...] = (),
     drafter_model: tuple[str | None, str | None] | None = None,
-    rope_in_graph: bool = False,
 ) -> bytes:
     """Derive a deterministic compatibility namespace prefixed to every store and
     registry key.

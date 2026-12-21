@@ -201,7 +201,7 @@ def sharded_paged_attention(
     )
 
 
-# TODO(xiangxu): merge this with sharded_paged_attention
+# TODO: merge this with sharded_paged_attention
 @functools.partial(jax.jit, static_argnums=[0])
 def paged_attention_with_guarded_smem(
     paged_attention_kernel: Callable,
@@ -294,7 +294,7 @@ def update_cache(
             start_index = jax.lax.max(0, prefill_seq_len - sliding_window)
             operand = jax.lax.dynamic_slice_in_dim(
                 operand, start_index, sliding_window, axis=2
-            )  # TODO: @pooyam Perf check this.
+            )  # TODO: Perf check this.
             T = sliding_window
 
         I = B * T // S
@@ -439,12 +439,18 @@ def sharded_ragged_paged_attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ):
     """Shards along KV heads.
 
-    `chunk_prefill_size` enables RPA v3's fixed-length PREFILL stage for the
-    requests in [distribution[0], distribution[1]); each must hold exactly that
-    many query tokens. RPA v3 skips those requests when it is None.
+    `chunk_prefill_size` enables the fixed-length PREFILL stage of RPA v3 (and
+    of the hd64 kernel for head_dim 64) for the requests in [distribution[0],
+    distribution[1]); each must hold exactly that many query tokens. When it
+    is None, RPA v3 skips those requests and the hd64 kernel runs them as
+    MIXED.
+
+    `kv_update_only` writes the new K/V into the cache and skips the attention;
+    the returned output is unspecified. Only RPA v3 has this mode.
     """
 
     qkv_spec = P(None, "model", None)
@@ -470,12 +476,6 @@ def sharded_ragged_paged_attention(
     out_specs = (qkv_spec, kv_cache_spec)
 
     if use_hd64:
-        if chunk_prefill_size is not None:
-            # TODO: ragged_paged_attention_hd64 has a PREFILL stage; pass
-            # chunk_prefill_size through to it.
-            raise NotImplementedError(
-                "chunk_prefill_size is not passed to the hd64 RPA kernel yet"
-            )
         # Batched RPA has no hd64 variant; head_dim==64 always uses default.
         func = functools.partial(
             ragged_paged_attention_hd64, strict_sliding_window=True
@@ -486,6 +486,12 @@ def sharded_ragged_paged_attention(
     if attention_sink is not None and not use_hd64:
         raise NotImplementedError(
             "Attention sink support is only available when head_dim==64"
+        )
+    if kv_update_only and (use_hd64 or rpa_func is not ragged_paged_attention):
+        # TODO: add kv_update_only to the hd64 and batched RPA kernels.
+        raise NotImplementedError(
+            "kv_update_only is only implemented in the RPA v3 kernel with "
+            "head_dim != 64; run a normal attention call to write the K/V."
         )
 
     if use_hd64 or rpa_func is ragged_paged_attention:
@@ -533,6 +539,8 @@ def sharded_ragged_paged_attention(
             block_kwargs["p_block_sizes"] = _capped(rpa_default.RpaCase.PREFILL)
     if chunk_prefill_size is not None:
         block_kwargs["chunk_prefill_size"] = chunk_prefill_size
+    if kv_update_only:
+        block_kwargs["kv_update_only"] = True
 
     def _ragged_paged_attention(*args):
         return func(
@@ -715,6 +723,7 @@ def attention(
     use_causal_mask: bool = True,
     kv_layout: batched_rpa_configs.KVLayout | None = None,
     chunk_prefill_size: int | None = None,
+    kv_update_only: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     # T: seq_len
     # N: num_heads
@@ -724,7 +733,7 @@ def attention(
     # L: num_blocks
     # S: block_size
 
-    # TODO(jevinjiang, cuiq): transpose q weight offline.
+    # TODO: transpose q weight offline.
     # q: (T, N, H)
     # k,v: (T, K, H)
 
@@ -761,6 +770,7 @@ def attention(
         kv_block_cap=kv_block_cap,
         use_causal_mask=use_causal_mask,
         chunk_prefill_size=chunk_prefill_size,
+        kv_update_only=kv_update_only,
     )
 
     return kv_cache, output
@@ -1667,7 +1677,7 @@ def sparse_mla_attention_pcp_prefill(
                 return buf_nope, buf_rope
 
             num_chunks = (ws_used_pages_[0] + chunk_pages - 1) // chunk_pages
-            # TODO(weiyulin): This line zero entire workspace, we should benchmark
+            # TODO: This line zero entire workspace, we should benchmark
             # if this time-consuming.
             init = (
                 jnp.zeros((ws_rows, *nope.shape[1:]), nope.dtype),

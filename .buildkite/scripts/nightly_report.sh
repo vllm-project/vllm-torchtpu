@@ -39,14 +39,17 @@ meta() {
 }
 
 # The keys of file $1's steps a nightly runs: every key but the (PR) steps'
-# `_pr` ones and the steps the file skips outright (a non-empty `skip:`), which
-# report no `passed` outcome and so would stop every pair being recorded.
+# `_pr` ones, the steps the file skips outright (a non-empty `skip:`), which
+# report no `passed` outcome and so would stop every pair being recorded, and
+# the `soft_fail: true` steps (experimental model-folder tests), which do not
+# hold back a pair.
 nightly_keys_in() {
   awk '
     function emit() {
-      if (key != "" && !skipped && key !~ /_pr$/) print key
+      if (key != "" && !skipped && !soft && key !~ /_pr$/) print key
       key = ""
       skipped = 0
+      soft = 0
     }
     /^[ \t]*- (label|group|block|input|trigger|wait)([ \t:]|$)/ { emit() }
     /^[ \t]*key:/ {
@@ -54,6 +57,7 @@ nightly_keys_in() {
       sub(/^[ \t]*key:[ \t]*"?/, "", key)
       sub(/[^A-Za-z0-9_-].*$/, "", key)
     }
+    /^[ \t]*soft_fail:[ \t]*true[ \t]*$/ { soft = 1 }
     /^[ \t]*skip:/ {
       value = $0
       sub(/^[ \t]*skip:[ \t]*/, "", value)

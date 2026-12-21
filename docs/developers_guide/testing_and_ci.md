@@ -16,30 +16,33 @@ The commands below match the exact marker expressions and file filters executed 
 
 ### 1. Fast CPU Unit Tests (No TPU Required)
 
-Unmarked unit tests run on CPU using the JAX CPU backend (`CPU_ONLY=1` / `JAX_PLATFORMS=cpu`) and mocked TPU devices:
+Unmarked unit tests run on CPU using the JAX CPU backend (`CPU_ONLY=1` / `JAX_PLATFORMS=cpu`) and mocked TPU devices. The PR step leaves out the experimental model-folder tests (see section 5):
 
 ```bash
 JAX_PLATFORMS=cpu pytest tests/ -sv --timeout=600 \
+  --ignore-glob='tests/models/*/experimental' \
   -m "not tpu_test and not multichip and not nightly"
 ```
 
 ### 2. General Single-Host TPU Tests (2-Chip Queue)
 
-On a TPU VM, run the general `tpu_test` suite (excluding `test_speculative_decoding.py`, which runs in its own dedicated CI step):
+On a TPU VM, run the general `tpu_test` suite (excluding `test_speculative_decoding.py`, which runs in its own dedicated CI step, and the experimental model-folder tests, see section 5):
 
 ```bash
 pytest tests/ -sv --timeout=600 \
   --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
+  --ignore-glob='tests/models/*/experimental' \
   -m "tpu_test and not nightly and not multichip"
 ```
 
 ### 3. Multi-Chip TPU Tests (8-Chip Queue)
 
-On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed and kernel tests:
+On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed and kernel tests (with the same exclusions as the general suite):
 
 ```bash
 pytest tests/ -sv --timeout=600 \
   --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
+  --ignore-glob='tests/models/*/experimental' \
   -m "not nightly and multichip"
 ```
 
@@ -57,19 +60,33 @@ pytest tests/entrypoints/llm/test_speculative_decoding.py -sv --timeout=3600 \
   -m "not nightly and multichip"
 ```
 
-### 5. Omni Multimodal & Diffusion TPU Tests (`tests_omni/`)
+### 5. Experimental Model-Folder Tests
 
-These tests do not run on the pinned vLLM: the pinned `vllm-omni` 0.32.0rc1 does not install with vLLM 0.34, so CI skips the `-omni` image build and the Omni test steps. Omni support is moving to vllm-omni-torchtpu. With a vLLM that `vllm-omni` installs against, the command is:
+Tests under `tests/models/<model>/experimental/` belong to the Experimental tier and run in non-blocking (`soft_fail`) steps of their own: "Unit Tests - Experimental Models - CPU", "Unit Tests - Experimental Models" and "Unit Tests - Experimental Multichip", each in a (PR) and a (Nightly) version. A failure there shows in the build but does not fail it. The (PR) steps are created only when the build's changes touch `src/vllm_torchtpu/models/*/experimental/`, `tests/models/*/experimental/` or the pipeline files that define the steps (or when the changes cannot be read); the (Nightly) steps run on every nightly build. See `.buildkite/README.md` for the full rules. Tests in other `experimental/` directories, such as `tests/kernels/experimental/`, are shared tests and run in the blocking steps above.
 
 ```bash
-pytest tests_omni/ -sv --timeout=1200 -m "not nightly and omni"
+# CPU step
+JAX_PLATFORMS=cpu pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "not tpu_test and not multichip and not nightly"
+
+# Single-chip TPU step
+pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "tpu_test and not nightly and not multichip"
+
+# Multi-chip TPU step
+pytest tests/models/*/experimental/ -sv --timeout=600 \
+  -m "not nightly and multichip"
 ```
+
+### 6. Omni Multimodal & Diffusion TPU Tests
+
+Tests for `vllm-omni` multimodal and diffusion models live in the [`vllm-omni-torchtpu`](https://github.com/vllm-project/vllm-omni-torchtpu) repository.
 
 ---
 
 ## Pytest Markers Reference
 
-Every test in `tests/` and `tests_omni/` is routed to the appropriate CI hardware using the markers registered in `[tool.pytest.ini_options]` in `pyproject.toml`:
+CI routes every test in `tests/` to the target hardware using the markers registered in `[tool.pytest.ini_options]` in `pyproject.toml`:
 
 | Marker | CI hardware (kube pod) | Description |
 | :--- | :--- | :--- |
@@ -78,7 +95,6 @@ Every test in `tests/` and `tests_omni/` is routed to the appropriate CI hardwar
 | `@pytest.mark.multichip` | Multi-chip pod: v7x 2x2x1 (4 chips, 8 devices); v6e 2x4 (8 chips, 8 devices) with `CI_EXTRAS=tpu-all` or `tpu-v6e` | Tests that need more devices than the single-chip pod has (e.g., TP/EP/DP collectives). |
 | `@pytest.mark.spawns_tpu_workers` | Multi-chip TPU slice | Tests that spawn a `torch.distributed.run` worker group spanning the TPU slice; ordered by `tests/conftest.py` to run before any in-process TPU test in the same `pytest` session. |
 | `@pytest.mark.nightly` | Nightly CI workflow (`NIGHTLY=1`) | Long-running or full-checkpoint tests excluded from per-PR CI gates. Must still be combined with `tpu_test` or `multichip` if TPU hardware is required. |
-| `@pytest.mark.omni` | Skipped in CI on the pinned vLLM (was TPU v7x 1x1x1 on the `-omni` image) | Tests that run `vllm-omni` multimodal and diffusion models (`tests_omni/`). |
 
 ---
 

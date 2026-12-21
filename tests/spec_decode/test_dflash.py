@@ -84,6 +84,7 @@ def _make_proposer(
         parallel_config=SimpleNamespace(
             data_parallel_size=1,
             tensor_parallel_size=target_tp,
+            decode_context_parallel_size=1,
             is_moe_model=False,
             use_sequence_parallel_moe=False,
         ),
@@ -696,6 +697,40 @@ def test_tpu_precompute_context_kv_concatenates_aux_for_other_drafters():
     assert got_metadata is metadata
 
 
+@pytest.mark.parametrize("has_kernel", [True, False], ids=["kv_update_only", "full"])
+def test_context_kv_update_uses_kv_update_only_where_the_kernel_has_it(has_kernel):
+    # The context-KV update only needs the cache write; a layer whose kernel
+    # was built without kv_update_only runs a normal forward instead.
+    nkv, hd, num_ctx = 2, 8, 3
+    proposer = _make_proposer(draft_tp=1)
+    impl = attention_adapter.PallasAttentionBackendImpl.__new__(
+        attention_adapter.PallasAttentionBackendImpl
+    )
+    impl.has_kv_update_only_kernel = has_kernel
+    impl.forward = mock.MagicMock()
+    self_attn = SimpleNamespace(
+        head_dim=hd,
+        num_kv_heads=nkv,
+        num_heads=nkv,
+        rotary_emb=lambda positions, q, k: (q, k),
+        attn=SimpleNamespace(impl=impl, kv_cache=torch.empty(0)),
+    )
+    proposer.draft_model = SimpleNamespace(
+        model=SimpleNamespace(
+            layers=[SimpleNamespace(self_attn=self_attn)],
+            _fused_kv_weight=torch.randn(2 * nkv * hd, 16),
+            _fused_kv_bias=None,
+        )
+    )
+
+    fn_eager = torch._dynamo.disable(DFlashProposer._tpu_precompute_and_update_kv_cache)
+    fn_eager(proposer, torch.randn(num_ctx, 16), torch.arange(num_ctx), (None,))
+
+    impl.forward.assert_called_once()
+    kwargs = impl.forward.call_args.kwargs
+    assert kwargs.get("kv_update_only", False) is has_kernel
+
+
 def _make_chunk(
     num_reqs,
     start_index,
@@ -997,6 +1032,8 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     proposer = _make_proposer(draft_tp=1)
     proposer.speculative_config.num_speculative_tokens = 3
     proposer.runner = SimpleNamespace(
+        _unfenced_h2d_sources=[],
+        _registered_h2d_sources=set(),
         device=torch.device("cpu"),
         mesh=None,
         _dp_num_tokens_across_dp=lambda num_tokens: None,
@@ -1013,6 +1050,19 @@ def test_dummy_draft_forward_marks_all_rows_padding(monkeypatch):
     )
 
     assert mask == [True] * 8
+
+
+def test_dummy_draft_forward_inputs_reach_device_without_blocking(
+    monkeypatch, h2d_copies
+):
+    """Idle and padding EP-DP ranks run the dummy draft forward every step: its
+    host-built inputs reach the device without blocking, so the host does not
+    wait for the device's queued work."""
+    copies = h2d_copies("vllm_torchtpu/spec_decode/dflash.py")
+    test_dummy_draft_forward_marks_all_rows_padding(monkeypatch)
+    assert copies.blocking == []
+    assert copies.non_blocking == []
+    assert copies.staged
 
 
 def test_dummy_kv_update_names_its_one_request():
@@ -1296,6 +1346,8 @@ def _v3(chunk_prefill_size, **kwargs):
     "impls",
     [
         [_v3(5), _v3(5)],
+        # hd64 layers: the RPA v3 entries pass the size to the hd64 kernel.
+        [_v3(5, head_size=64), _v3(5)],
         # The runner rebinds a replicated draft to the local RPA v3 kernel.
         [
             _batched(
@@ -1305,9 +1357,9 @@ def _v3(chunk_prefill_size, **kwargs):
             )
         ],
     ],
-    ids=["v3_sharded", "replicated_local"],
+    ids=["v3_sharded", "hd64", "replicated_local"],
 )
-def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
+def test_draft_forward_takes_prefill_stage(impls):
     proposer = _make_proposer()  # K = 4, so 5 queries per request.
     _set_draft_impls(proposer, impls)
     assert proposer._draft_fixed_length_stage() == "prefill"
@@ -1325,8 +1377,6 @@ def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
         [_v3(6)],
         # One layer without the stage is enough to keep MIXED.
         [_v3(5), _v3(None)],
-        # hd64 layers get no PREFILL stage yet.
-        [_v3(5, head_size=64)],
         [_v3(5, built=False)],
         # A layer that wants DECODE next to one that wants PREFILL.
         [_batched(5), _v3(5)],
@@ -1336,7 +1386,6 @@ def test_draft_forward_takes_prefill_stage_on_rpa_v3(impls):
         "short_stage",
         "long_stage",
         "one_layer_without",
-        "hd64",
         "no_layer_major_kernel",
         "decode_and_prefill_mix",
     ],
@@ -1368,6 +1417,7 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
 
     def initialize_kernel(_layer):
         seen["chunk_prefill_size"] = impl.chunk_prefill_size
+        seen["kv_update_only_requested"] = impl.kv_update_only_requested
         impl.rpa_kernel = object()
 
     impl.initialize_kernel = initialize_kernel
@@ -1387,7 +1437,7 @@ def test_load_model_sets_the_prefill_stage_before_initialize_kernel(
     ):
         proposer.load_model(target)
 
-    assert seen == {"chunk_prefill_size": stage_size}
+    assert seen == {"chunk_prefill_size": stage_size, "kv_update_only_requested": True}
     assert impl.use_causal_mask is False
     _, rd = proposer._get_static_attn_tensors(3)
     assert rd.tolist() == draft_dist

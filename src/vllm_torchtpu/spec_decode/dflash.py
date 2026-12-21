@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import functools
 import time
+from collections.abc import Callable, Iterator
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import numpy as np
@@ -28,14 +30,20 @@ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 from vllm.model_executor.model_loader import get_model_loader
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v4.deepseek_v4_indexer import (
     static_verify_q_len,
 )
+from vllm_torchtpu.layers.adapter.draft_dcp_attention import (
+    DraftDcpAttention,
+    DraftDcpAttentionProvider,
+)
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilderContext,
+    stage_h2d_upload,
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
@@ -90,6 +98,21 @@ class TpuContextKVFromAuxList:
         draft_md_tuple: tuple[AttentionMetadata, ...],
     ) -> tuple[torch.Tensor, ...] | list[torch.Tensor] | torch.Tensor:
         raise NotImplementedError
+
+
+def draft_context_kv_writer(draft_model: object) -> Callable[..., Any] | None:
+    """The drafter's own context K/V writer, or None when the generic path of
+    `DFlashProposer._tpu_precompute_and_update_kv_cache` writes it (through
+    each layer's `forward`). One test for the dispatch and the load-time
+    check of a DCP-sharded drafter (`_require_draft_owned_context_kv`)."""
+    # Only opt into TPU-specific hooks; upstream methods with a similar name
+    # may call GPU custom ops. Other drafts use the generic path.
+    tpu_precompute = getattr(draft_model, "tpu_precompute_and_store_context_kv", None)
+    if callable(tpu_precompute):
+        return tpu_precompute
+    if getattr(type(draft_model), "owns_context_kv", False):
+        return cast(Any, draft_model).precompute_and_store_context_kv
+    return None
 
 
 class DFlashProposer:
@@ -193,15 +216,21 @@ class DFlashProposer:
         return self._static_attn_tensors_cache[padded_num_reqs]
 
     def _draft_prefill_stage_size(self) -> int:
-        """chunk_prefill_size to request for the draft's RPA v3 kernels.
+        """chunk_prefill_size to request for the draft's RPA v3 and hd64
+        kernels.
 
         The same kernels run the context-KV update on the target's verify
         metadata, whose PREFILL segment holds the 1 + K token static verify
-        windows when the target has them (DeepSeek-V4). RPA v3 skips that
-        segment without a stage of exactly that length, and the verify windows
-        would never reach the draft KV cache, so their length wins. Otherwise
-        every draft request holds exactly one block of queries, so the stage
-        is one block long and the draft forward can use it too.
+        windows when the target has them: DeepSeek-V4 from its own ops, or a
+        head_dim 64 target whose kernels all have a PREFILL stage of 1 + K
+        (runner/verify_prefill_stage.py; DFlash's block is 1 + K, so its
+        stage qualifies, and dense DSpark's K block does not). Without a stage of
+        exactly that length, RPA v3 skips that segment, and an hd64 kernel
+        built with a stage of another length reads it wrong. The verify
+        windows would then not reach the draft KV cache correctly, so their
+        length wins. Otherwise every draft request holds exactly one block of
+        queries, so the stage is one block long and the draft forward can use
+        it too.
         """
         verify_len = static_verify_q_len(self.vllm_config)
         return self.block_size if verify_len is None else verify_len
@@ -218,7 +247,7 @@ class DFlashProposer:
         if stage_name == "decode":
             stage, dist = "DECODE (batched RPA)", [num_reqs, num_reqs, num_reqs]
         elif stage_name == "prefill":
-            stage, dist = "PREFILL (RPA v3)", [0, num_reqs, num_reqs]
+            stage, dist = "PREFILL (RPA v3 / hd64)", [0, num_reqs, num_reqs]
         else:
             stage, dist = "MIXED", [0, 0, num_reqs]
         logger.info_once(
@@ -355,6 +384,10 @@ class DFlashProposer:
             raise RuntimeError("Draft model does not support get_draft_attn_causal")
 
         prefill_stage_size = self._draft_prefill_stage_size()
+        # Under DCP the draft keeps its KV whole on every rank: its context KV
+        # write and its block attention see the full context through the
+        # target's logical block table, with no DCP merge.
+        dcp = self.vllm_config.parallel_config.decode_context_parallel_size
         with set_vllm_model_wrapper_context(
             mesh=self.runner.mesh, vllm_config=self.vllm_config
         ):
@@ -362,7 +395,76 @@ class DFlashProposer:
                 attn_impl.layer_idx = i
                 attn_impl.use_causal_mask = layer_causal_list[i]
                 attn_impl.chunk_prefill_size = prefill_stage_size
+                attn_impl.kv_replicated_over_dcp = dcp > 1
+                attn_impl.kv_update_only_requested = True
+                sharded = (
+                    self._draft_dcp_attention(attn_obj, attn_impl, dcp)
+                    if dcp > 1
+                    else None
+                )
+                if sharded is not None:
+                    self._require_draft_owned_context_kv()
+                    dcp_group = get_dcp_group()
+                    assert dcp_group is not None, "DCP group is not initialized"
+                    attn_impl.enable_sharded_draft_dcp(
+                        attn_obj,
+                        impl=sharded,
+                        dcp=dcp,
+                        dcp_rank=dcp_group.rank_in_group,
+                        kv_head_replicas=self._draft_kv_head_replicas(),
+                    )
                 attn_impl.initialize_kernel(attn_obj)
+            if dcp > 1 and isinstance(self.draft_model, DraftDcpAttentionProvider):
+                self.draft_model.prepare_sharded_context_kv(
+                    get_dcp_group(), dcp, self._draft_kv_head_replicas()
+                )
+
+    def _draft_dcp_attention(
+        self,
+        attn_obj: torch.nn.Module,
+        attn_impl: PallasAttentionBackendImpl,
+        dcp: int,
+    ) -> DraftDcpAttention | None:
+        """The drafter's attention for this layer when its KV stays
+        DCP-sharded like the target's, or None to keep it whole on every
+        rank (the default; see `DraftDcpAttentionProvider`)."""
+        sharded = None
+        if isinstance(self.draft_model, DraftDcpAttentionProvider):
+            sharded = self.draft_model.make_draft_dcp_attention(
+                attn_obj,
+                attn_impl,
+                dcp=dcp,
+                kv_head_replicas=self._draft_kv_head_replicas(),
+                max_query_len=self.block_size,
+            )
+        logger.info_once(
+            "Draft KV under DCP: %s (draft=%s, sliding_window=%s, causal=%s)",
+            "sharded" if sharded is not None else "replicated",
+            type(self.draft_model).__name__,
+            attn_impl.sliding_window,
+            attn_impl.use_causal_mask,
+        )
+        return sharded
+
+    def _require_draft_owned_context_kv(self) -> None:
+        """A DCP-sharded draft layer's context K/V goes through
+        `write_sharded_draft_kv`, which only a drafter writing its own context
+        K/V calls (`draft_context_kv_writer`). The generic path writes
+        through `forward`, which a sharded layer routes to
+        `DraftDcpAttention.forward` (that never writes): reject it at load."""
+        if draft_context_kv_writer(self.draft_model) is not None:
+            return
+        raise NotImplementedError(
+            f"{type(self.draft_model).__name__} returns a DraftDcpAttention but "
+            "does not write its own context K/V (tpu_precompute_and_store_"
+            "context_kv or owns_context_kv)"
+        )
+
+    def _draft_kv_head_replicas(self) -> int:
+        """Tensor-parallel ranks per draft KV head."""
+        tp = self.vllm_config.parallel_config.tensor_parallel_size
+        kv_heads = self.speculative_config.draft_model_config.get_total_num_kv_heads()
+        return max(1, tp // kv_heads)
 
     def _load_draft_model(self) -> None:
         logger.info("Loading DFlash draft model...")
@@ -761,24 +863,14 @@ class DFlashProposer:
             # The padding mask still describes the target's last chunk; a
             # MoE draft layer would skip real draft rows past its valid count.
             token_padding.mark_padding(chunk.num_reqs * block_size, padded_len)
-
-            with (
-                # Precomputed so set_forward_context does not run its
-                # own cross-DP CPU all_reduce per draft forward; must
-                # pair exactly with the idle replay's calls.
-                set_forward_context(
-                    draft_attn_metadata,
-                    self.vllm_config,
-                    num_tokens=padded_len,
-                    num_tokens_across_dp=runner._dp_num_tokens_across_dp(padded_len),
+            draft_tokens_chunk, draft_aux = self._draft_forward(
+                functools.partial(
+                    self._draft_forward_context, draft_attn_metadata, padded_len
                 ),
-                set_vllm_model_wrapper_context(
-                    mesh=self.runner.mesh, vllm_config=self.vllm_config
-                ),
-            ):
-                draft_tokens_chunk, draft_aux = self._dflash_forward_and_sample(
-                    input_ids, positions, block_size
-                )
+                input_ids,
+                positions,
+                chunk,
+            )
 
             draft_logits_per_chunk.append(draft_tokens_chunk)
             self._observe_draft_aux(draft_aux, i, chunk)
@@ -951,8 +1043,10 @@ class DFlashProposer:
                 f"its query block size {block_size}"
             )
 
-        input_ids = torch.zeros((num_tokens), dtype=torch.int32).to(runner.device)
-        positions = torch.zeros(num_tokens, dtype=torch.int32).to(runner.device)
+        input_ids = stage_h2d_upload(
+            runner, torch.zeros((num_tokens), dtype=torch.int32)
+        )
+        positions = stage_h2d_upload(runner, torch.zeros(num_tokens, dtype=torch.int32))
 
         # Map actual request count based on block allocations; the guard
         # above makes this >= 1.
@@ -960,18 +1054,23 @@ class DFlashProposer:
 
         num_tokens_per_req = num_tokens // actual_num_reqs
         query_lens = [num_tokens_per_req] * actual_num_reqs
-        query_start_loc = torch.cumsum(
-            torch.tensor([0] + query_lens, dtype=torch.int32), dim=0, dtype=torch.int32
-        ).to(runner.device)
+        query_start_loc = stage_h2d_upload(
+            runner,
+            torch.cumsum(
+                torch.tensor([0] + query_lens, dtype=torch.int32),
+                dim=0,
+                dtype=torch.int32,
+            ),
+        )
 
         seq_lens = (
-            torch.ones((actual_num_reqs,), dtype=torch.int32).to(runner.device)
+            stage_h2d_upload(runner, torch.ones((actual_num_reqs,), dtype=torch.int32))
             * num_tokens_per_req
         )
 
-        request_distribution = torch.tensor(
-            [0, 0, actual_num_reqs], dtype=torch.int32
-        ).to(runner.device)
+        request_distribution = stage_h2d_upload(
+            runner, torch.tensor([0, 0, actual_num_reqs], dtype=torch.int32)
+        )
 
         per_layer_attn_metadata = self._build_attn_metadata_for_draft(
             num_reqs=actual_num_reqs,
@@ -986,24 +1085,18 @@ class DFlashProposer:
         # Every row of a dummy draft forward is padding, as in the runner's
         # warmup steps.
         token_padding.mark_padding(0, num_tokens)
-
-        with (
-            # Same contract as propose(): precomputed DP metadata, no
-            # hidden per-forward cross-DP all_reduce.
-            set_forward_context(
-                per_layer_attn_metadata,
-                self.vllm_config,
-                num_tokens=num_tokens,
-                num_tokens_across_dp=runner._dp_num_tokens_across_dp(num_tokens),
+        # Aux (hidden states, or confidence) is unused: a warmup forward never
+        # records draft confidences.
+        draft_tokens_chunk, _ = self._draft_forward(
+            functools.partial(
+                self._draft_forward_context, per_layer_attn_metadata, num_tokens
             ),
-            set_vllm_model_wrapper_context(
-                mesh=self.runner.mesh, vllm_config=self.vllm_config
-            ),
-        ):
-            draft_tokens_chunk, _ = self._dflash_forward_and_sample(
-                input_ids, positions, block_size
-            )
-            synchronize_tensors(draft_tokens_chunk, wait=sync)
+            input_ids,
+            positions,
+            None,
+            warmup=sync,
+        )
+        synchronize_tensors(draft_tokens_chunk, wait=sync)
 
     def profile_draft_ms(self, num_tokens: int) -> float:
         """Wall time in ms of one draft forward at this draft-forward bucket,
@@ -1114,11 +1207,6 @@ class DFlashProposer:
             return self.draft_model.tpu_precompute_and_store_context_kv(
                 aux, positions, draft_md_tuple
             )
-        # Only opt into TPU-specific hooks; upstream methods with a similar
-        # name may call GPU custom ops. Other drafts use the TPU path below.
-        tpu_precompute = getattr(
-            self.draft_model, "tpu_precompute_and_store_context_kv", None
-        )
         if isinstance(hidden_states, (list, tuple)):
             target_hidden = (
                 hidden_states[0]
@@ -1128,12 +1216,11 @@ class DFlashProposer:
         else:
             target_hidden = hidden_states
 
-        if callable(tpu_precompute):
-            return tpu_precompute(target_hidden, positions, draft_md_tuple)
-        if getattr(type(self.draft_model), "owns_context_kv", False):
-            return self.draft_model.precompute_and_store_context_kv(
-                target_hidden, positions, draft_md_tuple
-            )
+        # A drafter that writes its own context K/V; others use the TPU path
+        # below.
+        writer = draft_context_kv_writer(self.draft_model)
+        if writer is not None:
+            return writer(target_hidden, positions, draft_md_tuple)
 
         # Collapse the concatenated aux hidden states to the draft's width.
         # `combine_hidden_states` is the modern spelling; bare `fc` is what
@@ -1197,7 +1284,15 @@ class DFlashProposer:
             kv_cache = attn_obj.kv_cache
             attn_impl = attn_obj.impl
 
-            # Use normal forward pass to run RPA v3 and update KV cache
+            # Write the context K/V through the layer's attention kernel. Where
+            # the kernel has no kv_update_only mode, a normal forward writes the
+            # same cache and its output is discarded.
+            forward_kwargs: dict[str, bool] = {}
+            if (
+                isinstance(attn_impl, PallasAttentionBackendImpl)
+                and attn_impl.has_kv_update_only_kernel
+            ):
+                forward_kwargs["kv_update_only"] = True
             attn_impl.forward(
                 layer=attn_obj,
                 query=roped_q_all[i],
@@ -1205,9 +1300,49 @@ class DFlashProposer:
                 value=all_v[i],
                 kv_cache=kv_cache,
                 attn_metadata=draft_md_tuple[i],
+                **forward_kwargs,
             )
 
         return hidden_states
+
+    @contextlib.contextmanager
+    def _draft_forward_context(
+        self, attn_metadata: Any, num_tokens: int
+    ) -> Iterator[None]:
+        # DP metadata precomputed, so set_forward_context does not run its own
+        # cross-DP CPU all_reduce per draft forward; it must pair exactly with
+        # the idle replay's calls.
+        with (
+            set_forward_context(
+                attn_metadata,
+                self.vllm_config,
+                num_tokens=num_tokens,
+                num_tokens_across_dp=self.runner._dp_num_tokens_across_dp(num_tokens),
+            ),
+            set_vllm_model_wrapper_context(
+                mesh=self.runner.mesh, vllm_config=self.vllm_config
+            ),
+        ):
+            yield
+
+    def _draft_forward(
+        self,
+        forward_context: Callable[[], contextlib.AbstractContextManager[None]],
+        input_ids: torch.Tensor,
+        positions: torch.Tensor,
+        chunk: DraftChunkInputs | None,
+        warmup: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """One chunk's draft forward and sampling; returns the `[rows, K]`
+        draft tokens and `_dflash_forward_and_sample`'s second output (hidden
+        states, or confidence when `use_confidence_head`). The forward runs
+        inside `forward_context()`, which an override may enter late or leave
+        early to work outside it. `chunk` is None for a padding forward, where
+        `warmup` marks the precompile pass."""
+        with forward_context():
+            return self._dflash_forward_and_sample(
+                input_ids, positions, self.block_size
+            )
 
     @tpu_compile
     def _dflash_forward_and_sample(
