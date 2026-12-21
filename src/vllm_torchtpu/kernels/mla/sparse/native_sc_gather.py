@@ -345,7 +345,7 @@ def _ring_kernel(
         return pltpu.make_async_copy(
             nope_buf.at[slot(j)],
             nope_out_hbm_ref.at[pl.ds(global_atom(j) * rows, rows)],
-            nope_out_sem.at[slot(j)],
+            src_sem=nope_out_sem.at[slot(j)],
         )
 
     def rope_write(j):
@@ -353,7 +353,7 @@ def _ring_kernel(
         return pltpu.make_async_copy(
             rope_out_buf.at[half],
             rope_out_hbm_ref.at[pl.ds(global_atom(j) * QUADS_PER_ATOM, QUADS_PER_ATOM)],
-            rope_out_sem.at[half],
+            src_sem=rope_out_sem.at[half],
         )
 
     def start_gather(j):
@@ -398,7 +398,7 @@ def _ring_kernel(
 
             @pl.when(j >= 2)
             def _():
-                rope_write(j - 2).wait()
+                rope_write(j - 2).wait_read()
 
             rope_src = rope_buf.at[slot(j)]
             # The tail bands of `rope_out_buf` are zeroed once, above.
@@ -410,10 +410,10 @@ def _ring_kernel(
             )
             rope_write(j).start()
 
-            # Atom j-1's slot is refilled next: its write-back must be done.
+            # Atom j-1's slot is refilled next: its write-back must have read it.
             @pl.when(j >= 1)
             def _():
-                nope_write(j - 1).wait()
+                nope_write(j - 1).wait_read()
 
             pl.when(j + ring_slots - 1 < num_atoms)(
                 functools.partial(start_gather, j + ring_slots - 1)
@@ -421,12 +421,16 @@ def _ring_kernel(
             return carry
 
         lax.fori_loop(0, num_atoms, step, 0)
-        nope_write(num_atoms - 1).wait()
-        rope_write(num_atoms - 1).wait()
+        nope_write(num_atoms - 1).wait_read()
+        rope_write(num_atoms - 1).wait_read()
 
         @pl.when(num_atoms >= 2)
         def _():
-            rope_write(num_atoms - 2).wait()
+            rope_write(num_atoms - 2).wait_read()
+
+        # One write fence for every write-back, before the HBM consumer runs.
+        nope_write(num_atoms - 1).wait_write()
+        rope_write(num_atoms - 1).wait_write()
 
 
 @functools.partial(
