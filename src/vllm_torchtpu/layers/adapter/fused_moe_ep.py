@@ -1068,6 +1068,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     scoring_fn, _, routed_scale = _routing_config(layer)
     topk = layer.moe_config.experts_per_token
     renormalize = layer.renormalize
+    sharded_plan = envs.MOE_FUSED_EP_V2_SHARDED_PLAN
     spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
 
     # Operands in the order the shared-in-combine SP path first reads the
@@ -1119,9 +1120,18 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             wire_dtype=jnp.bfloat16,
             fp4_colscale=True,
             packed_scales=packed,
+            sharded_plan=sharded_plan,
         )
 
-    key = (topk, renormalize, activation, rhs_qb, scoring_fn, routed_scale)
+    key = (
+        topk,
+        renormalize,
+        activation,
+        rhs_qb,
+        scoring_fn,
+        routed_scale,
+        sharded_plan,
+    )
     op = _SP_OPS.get(key)
     if op is None:
         op = jax_op(
@@ -1137,7 +1147,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
-        "scoring=%s routed_scale=%s",
+        "scoring=%s routed_scale=%s sharded_plan=%s",
         hidden,
         layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME],
         topk,
@@ -1145,6 +1155,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         activation,
         scoring_fn,
         routed_scale,
+        sharded_plan,
     )
     return op
 
