@@ -25,8 +25,9 @@ shapes, limit) compiles the kernel alone at each smaller candidate limit, in
 increasing order, and keeps the first that compiles. Only the limit changes,
 so the kernel body, tiling and results are unchanged.
 
-TPU_TIGHT_VMEM_SKIP (comma-separated pallas_call names) keeps those calls at
-the limit they ask for.
+TPU_TIGHT_VMEM_CANDIDATES_MIB lists the candidate limits in increasing order
+(the first that compiles is kept); TPU_TIGHT_VMEM_SKIP names pallas_calls that
+keep the limit they ask for. Both split on ',' or ';'.
 """
 
 import dataclasses
