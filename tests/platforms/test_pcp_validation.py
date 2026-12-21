@@ -201,14 +201,19 @@ def test_static_validator_headtail_rejects_pp_kv_transfer_and_mtp():
     assert PcpStaticSupportValidator.validate_platform_config(
         _vllm_config(**base_ht), kv_cache_layout="HND"
     ).enabled
-    for extra, match in (
-        ({"pipeline_parallel_size": 2}, "pipeline"),
-        ({"kv_role": "kv_producer"}, "KV"),
-        ({"speculative_method": "mtp", "num_speculative_tokens": 1}, "speculative"),
+    for extra, exc, match in (
+        ({"interleave_size": 0}, ValueError, "positive"),
+        ({"pipeline_parallel_size": 2}, NotImplementedError, "pipeline"),
+        ({"kv_role": "kv_producer"}, NotImplementedError, "KV"),
+        (
+            {"speculative_method": "mtp", "num_speculative_tokens": 1},
+            NotImplementedError,
+            "speculative",
+        ),
     ):
-        with pytest.raises(NotImplementedError, match=match):
+        with pytest.raises(exc, match=match):
             PcpStaticSupportValidator.validate_platform_config(
-                _vllm_config(**base_ht, **extra), kv_cache_layout="HND"
+                _vllm_config(**(base_ht | extra)), kv_cache_layout="HND"
             )
 
 
@@ -414,8 +419,10 @@ def test_static_validator_without_model_config_allows_headtail_dcp_and_checks_mo
                 cp_kv_cache_interleave_size=4,
             ),
         )
-    assert headtail_parallel.parallel_config.prefill_context_parallel_size == 4
-    assert headtail_parallel.parallel_config.decode_context_parallel_size == 8
+    # Constructing VllmConfig invokes check_and_update_config with model_config=None.
+    assert PcpStaticSupportValidator.validate_platform_config(
+        headtail_parallel, kv_cache_layout="HND"
+    ).enabled
 
     for layout in ("NHD", "HND"):
         ok = PcpStaticSupportValidator.validate_platform_config(

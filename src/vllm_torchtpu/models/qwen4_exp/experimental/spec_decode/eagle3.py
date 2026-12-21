@@ -796,13 +796,9 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # max_num_batched_tokens >= max_num_seqs to hold: if it does not, the
         # compaction store and the loop-step read both run off the end of the
         # buffer.
-        # Call the padding helper straight: `_loop_bucket`'s DP-lockstep branch
+        # Use `_max_loop_bucket` straight: `_loop_bucket`'s DP-lockstep branch
         # needs per-step state and `_draft_has_moe`, neither valid at load time.
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
-        required_rows = _get_padded_token_len(
-            self.runner.num_tokens_paddings, self.runner.max_num_reqs
-        )
+        required_rows = self._max_loop_bucket()
         for buf in self._mtp_topk_buffers:
             if buf.shape[0] < required_rows:
                 sched = self.vllm_config.scheduler_config
@@ -3361,14 +3357,10 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                 logger.info("  -- drafter combine num_tokens: %d", num_tokens)
 
     def _precompile_draft_seed(self) -> None:
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
         # T is the global bucket (local bucket * pcp_size under PcpManager);
-        # index length p stays bounded by the loop bucket pad(max_num_reqs).
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        # index length p stays bounded by the clamped loop bucket.
+        max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
@@ -3406,12 +3398,8 @@ class Eagle3Proposer(_SharedEagle3Proposer):
     def _precompile_draft_rows_carry_and_token(self) -> None:
         """`_draft_rows_carry_and_token` at every (token bucket T, loop bucket
         p) pair step 0 can produce, mirroring `_precompile_draft_seed`."""
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        max_loop_bucket = self._max_loop_bucket()
         idx_sizes = sorted(
             set(runner.num_reqs_paddings)
             | {t for t in runner.num_tokens_paddings if t <= max_loop_bucket}
@@ -3434,8 +3422,6 @@ class Eagle3Proposer(_SharedEagle3Proposer):
                     synchronize_tensors(out)
 
     def _precompile_compute_logits(self) -> None:
-        from vllm_torchtpu.runner.tpu_runner import _get_padded_token_len
-
         runner = self.runner
         hidden_size = self._draft_hidden_size()
         # compute_logits is called on (a) num_reqs buckets in the first pass and
@@ -3446,9 +3432,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         # max_num_batched_tokens, compiling large [n, vocab] matmuls the loop never
         # hits.) Filtering by <= max_loop_bucket keeps every intermediate bucket
         # the loop can land on, unlike sampling only at num_reqs_paddings points.
-        max_loop_bucket = _get_padded_token_len(
-            runner.num_tokens_paddings, runner.max_num_reqs
-        )
+        max_loop_bucket = self._max_loop_bucket()
         all_sizes = set(runner.num_reqs_paddings) | {
             t for t in runner.num_tokens_paddings if t <= max_loop_bucket
         }

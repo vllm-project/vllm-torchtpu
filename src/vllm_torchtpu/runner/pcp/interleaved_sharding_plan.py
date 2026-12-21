@@ -579,8 +579,13 @@ def pcp_streaming_hbm_reserve_bytes(
     if pcp_size <= 1 or local_num_tokens <= 0 or model_config is None:
         return 0
 
+    # Deferred: only used during post-profile sizing; avoids import cycles with
+    # layers/adapter and keeps module import light.
     from vllm.config import get_layers_from_vllm_config
     from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
 
     from vllm_torchtpu.gdn_pool_layout import (
         prefill_checkpoint_enabled,
@@ -591,9 +596,6 @@ def pcp_streaming_hbm_reserve_bytes(
     )
     from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
     from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
-    from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
-        VllmGatedDeltaNetAttention,
-    )
 
     dtype = model_config.dtype
     act_bytes = (
@@ -624,13 +626,17 @@ def pcp_streaming_hbm_reserve_bytes(
         )
         peak_bytes = max(peak_bytes, layer_bytes)
 
-    gdn_layers = get_layers_from_vllm_config(vllm_config, VllmGatedDeltaNetAttention)
+    # Query the shared base so both VllmGatedDeltaNetAttention and
+    # Qwen4ExpGatedDeltaNetAttention are accounted for.
+    gdn_layers = get_layers_from_vllm_config(vllm_config, QwenGatedDeltaNetAttention)
     unified = bool(gdn_layers) and unified_kv_layout_enabled_for_architecture(
         model_config.architecture
     )
     ckpt_copies = 2 if unified and prefill_checkpoint_enabled(vllm_config) else 1
     for layer in gdn_layers.values():
-        tp_geom = layer.tp_head_geometry
+        tp_geom = getattr(layer, "tp_head_geometry", None)
+        if tp_geom is None:
+            continue
         pcp_geom = derive_gdn_head_geometry(
             tp_geom.local_num_kq_heads, tp_geom.local_num_v_heads, pcp_size
         )

@@ -794,6 +794,7 @@ def test_non_pcp_vs_pcp_zero_pad_tail_and_token_padding_update():
     assert pcp.pcp_manager is not None
     pcp._token_padding_state = SimpleNamespace(update=MagicMock())
 
+    pcp._last_non_pcp_local_num_tokens = 12
     TPUModelRunner._prepare_inputs(pcp, _scheduler_output([10]), 0, 0)
     assert pcp._last_non_pcp_local_num_tokens is None
     TPUModelRunner._token_padding_update(pcp, 32)

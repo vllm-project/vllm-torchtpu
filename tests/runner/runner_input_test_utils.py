@@ -170,9 +170,7 @@ def _make_runner(
     )
 
     host_num_tokens = max(
-        max_num_tokens,
-        max_num_tokens * pcp_size if pcp_size > 1 else max_num_tokens,
-        sum(int(s) for s in scheduled_tokens),
+        max_num_tokens * pcp_size, sum(int(s) for s in scheduled_tokens)
     )
     runner.input_ids_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)
     runner.positions_cpu = torch.zeros(host_num_tokens, dtype=torch.int32)

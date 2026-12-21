@@ -110,20 +110,30 @@ def test_seed_extras_rows_follows_draft_rows_and_layout(
 
 
 @pytest.mark.parametrize(
-    "pcp_size,expected",
+    "pcp_size,max_num_reqs,expected",
     [
         (
             None,
+            32,
             [(16, 8), (16, 16), (32, 8), (32, 16), (32, 32)],
         ),
         (
             2,
+            32,
+            [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
+        ),
+        (
+            2,
+            64,
             [(32, 8), (32, 16), (32, 32), (64, 8), (64, 16), (64, 32)],
         ),
     ],
 )
 def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
-    pcp_size: int | None, expected: list[tuple[int, int]], monkeypatch
+    pcp_size: int | None,
+    max_num_reqs: int,
+    expected: list[tuple[int, int]],
+    monkeypatch,
 ):
     monkeypatch.setattr(
         "vllm_torchtpu.models.qwen4_exp.experimental.spec_decode.eagle3.synchronize_tensors",
@@ -135,7 +145,7 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
         device=torch.device("cpu"),
         num_tokens_paddings=[16, 32],
         num_reqs_paddings=[8, 16, 32],
-        max_num_reqs=32,
+        max_num_reqs=max_num_reqs,
         pcp_manager=(
             SimpleNamespace(sharding_plan=SimpleNamespace(pcp_size=pcp_size))
             if pcp_size is not None
@@ -156,12 +166,16 @@ def test_precompile_draft_seed_uses_global_buckets_under_pcp_manager(
     assert seen == expected
 
 
-@pytest.mark.parametrize("use_pcp_streaming", [True, False])
-def test_build_dp_dummy_draft_sets_use_pcp_streaming(use_pcp_streaming: bool):
+@pytest.mark.parametrize(
+    "pcp_manager,expected",
+    [
+        (SimpleNamespace(uses_pcp_streaming=True), True),
+        (SimpleNamespace(uses_pcp_streaming=False), False),
+        (None, False),
+    ],
+)
+def test_build_dp_dummy_draft_sets_use_pcp_streaming(pcp_manager, expected: bool):
     proposer = make_proposer(draft_tp=1, method="mtp")
-    pcp_manager = (
-        SimpleNamespace(uses_pcp_streaming=True) if use_pcp_streaming else None
-    )
     proposer.runner = SimpleNamespace(
         _dp_target_bucket=64,
         _dp_step_max_reqs=16,
@@ -183,4 +197,4 @@ def test_build_dp_dummy_draft_sets_use_pcp_streaming(use_pcp_streaming: bool):
 
     dummy = proposer._build_dp_dummy_draft()
 
-    assert dummy.chunk.attn_ctx.use_pcp_streaming is use_pcp_streaming
+    assert dummy.chunk.attn_ctx.use_pcp_streaming is expected

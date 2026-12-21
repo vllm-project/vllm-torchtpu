@@ -1228,6 +1228,11 @@ def test_chunk_local_padded_num_tokens_rejects_non_1d_and_negative(scheduled, ma
 
 
 def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
+    from vllm.config import get_layers_from_vllm_config
+    from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+        QwenGatedDeltaNetAttention,
+    )
+
     from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
         ONLINE_STATE_PADDED_LANES,
     )
@@ -1236,9 +1241,25 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
     from vllm_torchtpu.layers.adapter.custom_ops.gdn_attention_op import (
         VllmGatedDeltaNetAttention,
     )
+    from vllm_torchtpu.models.qwen4_exp.experimental.gdn import (
+        Qwen4ExpGatedDeltaNetAttention,
+    )
     from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
         pcp_streaming_hbm_reserve_bytes,
     )
+
+    both_cfg = SimpleNamespace(
+        compilation_config=SimpleNamespace(
+            static_forward_context={
+                "shared": object.__new__(VllmGatedDeltaNetAttention),
+                "q4": object.__new__(Qwen4ExpGatedDeltaNetAttention),
+            }
+        )
+    )
+    assert set(get_layers_from_vllm_config(both_cfg, QwenGatedDeltaNetAttention)) == {
+        "shared",
+        "q4",
+    }
 
     cfg = SimpleNamespace(
         parallel_config=SimpleNamespace(prefill_context_parallel_size=4),
@@ -1273,7 +1294,7 @@ def test_pcp_streaming_hbm_reserve_bytes(monkeypatch):
     monkeypatch.setattr(
         "vllm.config.get_layers_from_vllm_config",
         lambda _c, cls: gdn_layers
-        if cls is VllmGatedDeltaNetAttention
+        if cls is QwenGatedDeltaNetAttention
         else {"attn": attn},
     )
     assert (
