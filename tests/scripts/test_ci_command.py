@@ -989,6 +989,7 @@ class TestCiCommand(unittest.TestCase):
         assert body2 is not None
         self.assertEqual(sleeps2, [1.0])
         self.assertIn("[Build #17001](https://buildkite.com/", body2)
+        self.assertEqual(posted, [body2])
 
         # Buildkite API error produces explicit lookup-failure message.
         def fake_err_api(url: str, token: str, *, method: str = "GET", payload=None):
@@ -1121,11 +1122,17 @@ class TestCiCommand(unittest.TestCase):
             # Retried and soft-failed jobs must be ignored.
             {"name": "retried-flake", "state": "failed", "retried": True},
             {"name": "soft-warn", "state": "failed", "soft_failed": True},
-            # Expired job with unsafe URL (space/paren) falls back to code span.
+            # Expired job with unsafe URL (no space, only ')') falls back to code span.
             {
                 "name": "expired-step",
                 "state": "expired",
-                "web_url": "https://buildkite.com/bad url)",
+                "web_url": "https://buildkite.com/bad)",
+            },
+            # URL containing '<' (no space) also falls back to code span.
+            {
+                "name": "angle-url-step",
+                "state": "failed",
+                "web_url": "https://buildkite.com/a<b",
             },
             # Non-buildkite URL falls back to code span.
             {
@@ -1166,6 +1173,7 @@ class TestCiCommand(unittest.TestCase):
         self.assertNotIn("soft-warn", f_body)
         self.assertNotIn("pre-commit", f_body)
         self.assertIn("- `expired-step`", f_body)
+        self.assertIn("- `angle-url-step`", f_body)
         self.assertIn("- `evil-url-step`", f_body)
         self.assertNotIn("https://evil.example", f_body)
         self.assertNotIn("https://buildkite.com/bad", f_body)
