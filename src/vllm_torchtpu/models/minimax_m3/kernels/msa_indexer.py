@@ -354,8 +354,10 @@ class PrefillOpt(NamedTuple):
     # Pages per dot (0: `_v3_chunk`'s default).
     chunk: int = 0
     # fp8 hi + lo queries on the BslOpt super-tiles of folded 4-bit pages
-    # (`_chunk_maxima_hl`), for callers that take `ClassScores.row_scale`.
-    # Not bit-identical to the bf16 queries.
+    # (`_chunk_maxima_hl`), for callers that take `ClassScores.row_scale`
+    # (`msa_dcp._class_candidates`). Needs "unpair", TPU_MINIMAX_M3_INDEXER_BSL
+    # st<N> and no TPU_MINIMAX_M3_INDEXER_FUSED_PICKS; inert otherwise. Not
+    # bit-identical to the bf16 queries.
     fp8hl: bool = False
 
 

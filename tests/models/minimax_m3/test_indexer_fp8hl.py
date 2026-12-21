@@ -55,11 +55,15 @@ def _inputs(dcp, q_lens, ctx, seed):
     cu = np.full(max_seqs + 1, t, np.int32)
     cu[: reqs + 1] = np.concatenate([[0], np.cumsum(q_lens)])
     dist = np.array([0, 0, reqs], np.int32)
-    kv = jnp.asarray(rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8))
+    kv = jnp.asarray(
+        rng.integers(0, 256, (num_pages, page // 8, 4, 2 * g * d), np.uint8)
+    )
     nib = rng.integers(0, 16, (num_pages, page, d), np.uint8)
     scale = rng.uniform(0.05, 0.2, (num_pages, page)).astype(np.float32)
     idx = msa_fp4.pack_rows(jnp.asarray(nib), jnp.asarray(scale))
-    sc = jnp.asarray(rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32)
+    sc = jnp.asarray(
+        rng.uniform(0.02, 0.1, (num_pages, msa_fp4.SCALE_ROWS, page)), jnp.float32
+    )
     # Rows of very different magnitudes: the per-row scale must come back.
     mag = np.exp(rng.uniform(-3.0, 3.0, (t, g, 1))).astype(np.float32)
     iq = jnp.asarray(rng.standard_normal((t, g, d)) * mag, jnp.bfloat16)
@@ -101,7 +105,9 @@ def test_fp8hl_candidates_close(case, monkeypatch):
     g = dcp // 2
     ref = _candidates(monkeypatch, BASE_OPT, args, sc, dcp, rank)
     got = _candidates(monkeypatch, BASE_OPT + "+fp8hl", args, sc, dcp, rank)
-    assert not np.array_equal(got.view(np.uint32), ref.view(np.uint32)), "fp8hl did not run"
+    assert not np.array_equal(got.view(np.uint32), ref.view(np.uint32)), (
+        "fp8hl did not run"
+    )
     rs, rb = _split(ref, g)
     gs, gb = _split(got, g)
     # The picked blocks: nearly all the same (a near-tie may swap one).
@@ -126,20 +132,36 @@ def test_fp8hl_candidates_close(case, monkeypatch):
 
 
 def test_fp8hl_off_by_default(monkeypatch):
-    """Without the item the large class keeps the bf16 queries (same bits)."""
+    """Without the item the large class keeps the bf16 queries: no scaled
+    rows; with it, they are scaled once per large-class call."""
     monkeypatch.setattr(msa_indexer, "DEFAULT_PAGES_PER_STEP", 32)
     assert not msa_indexer.PrefillOpt().fp8hl
+    calls = []
+    real = msa_indexer._scaled_rows
+
+    def spy(q):
+        calls.append(q.shape)
+        return real(q)
+
+    monkeypatch.setattr(msa_indexer, "_scaled_rows", spy)
     args, sc = _inputs(2, [300, 9, 3], [3000, 900, 400], seed=5)
-    a = _candidates(monkeypatch, BASE_OPT, args, sc, 2, 0)
-    b = _candidates(monkeypatch, BASE_OPT, args, sc, 2, 0)
-    np.testing.assert_array_equal(a.view(np.uint32), b.view(np.uint32))
+    _candidates(monkeypatch, BASE_OPT, args, sc, 2, 0)
+    assert calls == []
+    _candidates(monkeypatch, BASE_OPT + "+fp8hl", args, sc, 2, 0)
+    assert len(calls) == 1
 
 
 def test_split_query_holds_the_scaled_rows():
-    q = jnp.asarray(np.random.default_rng(0).standard_normal((64, 128)) * 3.0, jnp.float32)
+    q = jnp.asarray(
+        np.random.default_rng(0).standard_normal((64, 128)) * 3.0, jnp.float32
+    )
     x, factor = msa_indexer._scaled_rows(q)
-    np.testing.assert_allclose(np.abs(np.asarray(x)).max(1), msa_indexer._FP8_Q_MAX, rtol=1e-6)
-    np.testing.assert_allclose(np.asarray(x * factor[:, None]), np.asarray(q), rtol=1e-6)
+    np.testing.assert_allclose(
+        np.abs(np.asarray(x)).max(1), msa_indexer._FP8_Q_MAX, rtol=1e-6
+    )
+    np.testing.assert_allclose(
+        np.asarray(x * factor[:, None]), np.asarray(q), rtol=1e-6
+    )
     hl = msa_indexer._split_query(x).astype(jnp.float32)
     back = np.asarray(hl[:, :128] + hl[:, 128:])
     err = np.abs(back - np.asarray(x)).max(1) / msa_indexer._FP8_Q_MAX

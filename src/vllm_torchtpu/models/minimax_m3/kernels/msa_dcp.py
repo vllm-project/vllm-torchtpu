@@ -65,8 +65,8 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 _NEG_INF = float("-inf")
-# Below the forced scores (`msa_select._FORCED_LOCAL_SCORE`, `_FORCED_INIT_SCORE`).
-_UNFORCED_MAX = 1e28
+# Below every forced score (`msa_select._FORCED_LOCAL_SCORE`, `_FORCED_INIT_SCORE`).
+_UNFORCED_MAX = msa_select._FORCED_LOCAL_SCORE / 10
 # The fewest tokens for which `local_candidates` picks a width per row block.
 _MIN_CANDIDATE_TOKENS = 1024
 # K21 "cw" (TPU_MINIMAX_M3_INDEXER_DECODE_K21): smaller batches pick their
