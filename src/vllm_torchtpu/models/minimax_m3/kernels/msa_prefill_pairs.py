@@ -82,9 +82,16 @@ _PAGE_COPY_MIN_BLOCKS = 2
 # A turn fills and drains its MXU pipeline once: at 16 query heads, 24 blocks
 # a turn ran 5-8% under 12 and 32 another 3% under 24; with the leaner
 # per-row work below, 48 ran 0.3-2.6% under 32; with the page copies in runs,
-# 96 (one turn ahead) ran 3% under 48 (128: no better than 96). The local
-# blocks run in half turns (`_kernel.local_half`).
+# 96 (one turn ahead) ran 3% under 48 (128: no better than 96). A chunk's
+# local blocks and its last full turn run in _TAIL-block steps.
 _TURN = 96
+# Blocks a step of a turn that runs only up to its last block (`_kernel.steps`):
+# the padding past it, which costs as much as a block, runs in no step. A
+# chunk's last full turn and its local (masked) turns run so; with 24-block
+# steps an 8192-token DCP 2 call ran 2.6-7.0% faster than with whole and half
+# turns (16: no better; 32, 48: slower).
+_TAIL = 24
+assert _TURN % _TAIL == 0, "a turn's last step must end inside the turn"
 # Page segments copied together (copied by page): segments [g, g + _RUN) of
 # a run start g (a multiple of _RUN) go to ring slots [g, g + _RUN) % _RING in
 # one copy when their pages are consecutive in the cache (the head-parallel
@@ -1457,7 +1464,8 @@ def _kernel_body(
 
     # A turn: _TURN blocks, each scored, exponentiated, multiplied and added
     # in one step (the steps schedule as one region, so one block's matmuls
-    # overlap another's vector work). A page is copied once, _AHEAD turns
+    # overlap another's vector work; a turn run up to its last block takes
+    # _TAIL-block steps, `steps`). A page is copied once, _AHEAD turns
     # before its first block's; a turn waits for its new pages and starts the
     # copies _AHEAD turns on in loops ahead of its steps, so no copy or wait
     # splits them.
@@ -1467,20 +1475,41 @@ def _kernel_body(
         window_copy(k + _AHEAD).start()
         return k % windows * _TURN_WORDS
 
-    def turn(k, carry, masked):
+    def steps(first, window, masked, count=None, base=None):
+        """Turn blocks [first, first + _TURN) (`base`: their ring slots, per-
+        block copies) in one straight-line step, or with `count` its first
+        `count` blocks in _TAIL-block steps (the turn's padding past them in
+        none)."""
+
+        def run(r0, n):
+            for r in range(n):
+                j = r0 + r
+                slot = None if base is None else base + j
+                raw, tokens, slot = scores(first + j, j, window, slot)
+                add(out_ref, values(raw, tokens, slot, masked), tokens)
+
+        if count is None:
+            run(0, _TURN)
+            return
+
+        def tail(i, carry):
+            run(i * _TAIL, _TAIL)
+            return carry
+
+        jax.lax.fori_loop(0, pl.cdiv(count, _TAIL), tail, 0)
+
+    def turn(k, carry, masked, count=None):
         first = k * _TURN
         window = next_window(k)
         wait_pages(last_page(k - 1), last_page(k))
         start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
-        for r in range(_TURN):
-            raw, tokens, slot = scores(first + r, r, window)
-            add(out_ref, values(raw, tokens, slot, masked), tokens)
+        steps(first, window, masked, count)
         return carry
 
     # Per-block copies, for chunks whose pages have few blocks each (a page's
     # copy loop step costs more than a block's share of a turn's copies): block
     # j's page goes to slot j % (_AHEAD + 1) * _TURN, copied _AHEAD turns before.
-    def block_turn(k, carry, masked):
+    def block_turn(k, carry, masked, count=None):
         first = k * _TURN
         base = k % (_AHEAD + 1) * _TURN
         ahead = (k + _AHEAD) % (_AHEAD + 1) * _TURN
@@ -1488,45 +1517,38 @@ def _kernel_body(
         wait_turn(base)
         for r in range(_TURN):
             start_copy(first + _AHEAD * _TURN + r, ahead + r, ahead)
-        for r in range(_TURN):
-            raw, tokens, slot = scores(first + r, r, window, base + r)
-            add(out_ref, values(raw, tokens, slot, masked), tokens)
+        steps(first, window, masked, count, base)
         return carry
 
-    half_turn = _TURN // 2
+    full_blocks = meta_ref[_META * chunk_id + 3]
+    end = meta_ref[_META * chunk_id + 4]
 
-    def local_half(h, carry):
-        # The local blocks pad to half a turn: half turn h is half h % 2 of
-        # turn h // 2, whose first half waits and starts the turn's copies
-        # and token words (a whole masked turn ran 2% slower).
-        k, second = h // 2, h % 2
+    def run_turns(turn_fn):
+        """The full blocks' turns (the last up to its last block), then the
+        local blocks' (masked; the last up to the list's end)."""
+        whole = functools.partial(turn_fn, masked=False)
+        jax.lax.fori_loop(0, full_turns - 1, whole, 0)
 
-        @pl.when(second == 0)
+        @pl.when(full_turns > 0)
         def _():
-            next_window(k)
-            wait_pages(last_page(k - 1), last_page(k))
-            start_pages(last_page(k + _AHEAD - 1), last_page(k + _AHEAD))
+            last = full_turns - 1
+            whole(last, 0, count=full_blocks - last * _TURN)
 
-        window = k % windows * _TURN_WORDS + second * (half_turn * PAIR_BLOCK)
-        for r in range(half_turn):
-            raw, tokens, slot = scores(h * half_turn + r, r, window)
-            add(out_ref, values(raw, tokens, slot, True), tokens)
-        return carry
+        def local(k, carry):
+            count = jnp.minimum(_TURN, end - k * _TURN)
+            return turn_fn(k, carry, masked=True, count=count)
+
+        jax.lax.fori_loop(full_turns, turns, local, 0)
 
     def by_pages():
         if not identity_table:  # else started before the queries' wait
             start_pages(-1, last_page(_AHEAD - 1))
-        jax.lax.fori_loop(0, full_turns, functools.partial(turn, masked=False), 0)
-        halves = (meta_ref[_META * chunk_id + 4] + half_turn - 1) // half_turn
-        jax.lax.fori_loop(2 * full_turns, halves, local_half, 0)
+        run_turns(turn)
 
     def by_blocks():
         for j in range(_AHEAD * _TURN):
             start_copy(j, j, j // _TURN * _TURN)
-        whole = functools.partial(block_turn, masked=False)
-        jax.lax.fori_loop(0, full_turns, whole, 0)
-        local = functools.partial(block_turn, masked=True)
-        jax.lax.fori_loop(full_turns, turns, local, 0)
+        run_turns(block_turn)
         for t in range(_AHEAD):  # the copies started for the turns after the last
             wait_turn((turns + t) % (_AHEAD + 1) * _TURN)
 
