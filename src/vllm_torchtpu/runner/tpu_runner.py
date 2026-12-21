@@ -4074,22 +4074,24 @@ class TPUModelRunner(GPUModelRunner):
             dtype=torch.int64,
             device="cpu",
         )
-        t = self._dp_step_max(t, get_dp_group().cpu_group)
+        # One conversion to Python ints: thirteen .item() calls cost the busy
+        # rank more host time than the reduce itself.
+        m = self._dp_step_max(t, get_dp_group().cpu_group).tolist()
         self._dp_step_index += 1
-        bucket = _get_padded_token_len(self.num_tokens_paddings, int(t[0].item()))
+        bucket = _get_padded_token_len(self.num_tokens_paddings, m[0])
         if controller is not None:
             controller.on_step(
                 self._dp_step_index,
-                (int(t[5].item()), int(t[6].item()), int(t[7].item())),
+                (m[5], m[6], m[7]),
                 phase=expert_relayout.step_phase(
                     bucket,
-                    max_tokens=int(t[0].item()),
-                    min_tokens=-int(t[8].item()),
-                    num_chunks=int(t[1].item()),
-                    max_reqs=int(t[2].item()),
-                    min_reqs=-int(t[9].item()),
+                    max_tokens=m[0],
+                    min_tokens=-m[8],
+                    num_chunks=m[1],
+                    max_reqs=m[2],
+                    min_reqs=-m[9],
                     max_num_reqs=int(self.max_num_reqs),
-                    max_prefill_reqs=int(t[11].item()),
+                    max_prefill_reqs=m[11],
                     padded_rows_counted=controller.padded_rows_counted,
                 ),
             )
@@ -4097,12 +4099,12 @@ class TPUModelRunner(GPUModelRunner):
         # max per-chunk request count (see DFlashProposer), riding this same
         # all-reduce instead of paying the theoretical max bucket or a
         # second collective.
-        self._dp_step_max_reqs = int(t[2].item())
-        self._dp_step_has_encoder_inputs = bool(t[3].item())
-        self._draft_proposals_needed = bool(t[4].item())
-        self._dp_step_shard_samples = int(t[10].item()) == -1
-        if int(t[12].item()) == 0 and int(t[1].item()) <= 1:
-            self._dp_step_decode_only_rows = int(t[0].item())
+        self._dp_step_max_reqs = m[2]
+        self._dp_step_has_encoder_inputs = bool(m[3])
+        self._draft_proposals_needed = bool(m[4])
+        self._dp_step_shard_samples = m[10] == -1
+        if m[12] == 0 and m[1] <= 1:
+            self._dp_step_decode_only_rows = m[0]
         # Counted where the fused target head could run, from the rows the
         # shared-memory reduce holds (a gloo reduce keeps none: no fold).
         self._dp_step_busy_ranks = (
@@ -4110,7 +4112,7 @@ class TPUModelRunner(GPUModelRunner):
             if self._dp_step_shard_samples and self._dp_step_reduce
             else None
         )
-        return bucket, int(t[1].item())
+        return bucket, m[1]
 
     def _count_dp_busy_ranks(self, bucket: int) -> int | None:
         """How many DP ranks schedule tokens this step when the fused target
