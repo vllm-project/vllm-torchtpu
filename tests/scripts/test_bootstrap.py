@@ -589,11 +589,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 (2, None),
             ),
             (
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
-                "other",
-                (2, None),
-            ),
-            (
                 {
                     "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm",
                     "BUILDKITE_BRANCH": "main",
@@ -1254,11 +1249,7 @@ class TestBootstrapUnits(unittest.TestCase):
             ),
             bp.SUITES["perf"],
         )
-        self.assertEqual(
-            bp.choose_suite(ctx({"CI_SUITE": "integration"})),
-            bp.SUITES["vllm-canary"],
-        )
-        for bad_suite in ("bogus", "cpu-only"):
+        for bad_suite in ("bogus", "cpu-only", "integration"):
             with self.assertRaisesRegex(
                 bp.BootstrapError,
                 rf"ERROR: unknown CI_SUITE '{bad_suite}'; "
@@ -1387,7 +1378,6 @@ class TestBootstrapUnits(unittest.TestCase):
 
         for slug_env, expected_suite in (
             ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"}, "vllm-canary"),
-            ({"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"}, "vllm-canary"),
             (
                 {
                     "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu",
@@ -1904,7 +1894,6 @@ class TestBootstrapUnits(unittest.TestCase):
             {
                 "BUILDKITE_PULL_REQUEST": "42",
                 "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
-                "CI_FLEET": "kube",
             }
         )
         self.assertEqual(
@@ -1944,9 +1933,6 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn(
             ":pipeline: Upload tests, integration, verify",
             pr.uploads[0][1],
-        )
-        self.assertEqual(
-            json.loads(pr.uploads[0][1])["steps"][1]["env"]["CI_FLEET"], "kube"
         )
         self.assertNotIn("tpu-pr/alice@example.com", pr.uploads[2][1])
         self.assertEqual(pr.stderr, "")
@@ -2608,21 +2594,10 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_SOURCE": "api",
             },
             {
-                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration",
-                "BUILDKITE_BRANCH": "main",
-                "BUILDKITE_SOURCE": "ui",
-            },
-            {
                 "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
                 "CI_SUITE": "vllm-canary",
                 "BUILDKITE_BRANCH": "main",
                 "BUILDKITE_SOURCE": "ui",
-            },
-            {
-                "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
-                "CI_SUITE": "integration",
-                "BUILDKITE_BRANCH": "main",
-                "BUILDKITE_SOURCE": "api",
             },
         ):
             with self.subTest(vllm_env=vllm_env):
@@ -4134,7 +4109,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 {"BUILDKITE_BRANCH": "releases/v0.32.0"},
                 {"BUILDKITE_TAG": "v0.32.0"},
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
                 {"CI_SUITE": "vllm-canary"},
             ):
                 with self.subTest(extra=extra, env=env):
@@ -4526,14 +4500,9 @@ class TestBootstrapUnits(unittest.TestCase):
             ("ci_image_override", {"CI_IMAGE": "example.com/repo:prebuilt"}),
             ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
             ("vllm_canary_suite", {"CI_SUITE": "vllm-canary"}),
-            ("legacy_integration_suite", {"CI_SUITE": "integration"}),
             (
                 "vllm_canary_slug",
                 {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
-            ),
-            (
-                "legacy_integration_slug",
-                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
             ),
             ("torchtpu_nightly_env", {"TORCHTPU_NIGHTLY": "1"}),
             ("torchtpu_canary_leg", {"TORCHTPU_NIGHTLY_LEG": "tpu-sync"}),

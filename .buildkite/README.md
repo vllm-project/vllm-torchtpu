@@ -53,11 +53,10 @@ also sets `CI_IMAGE`, or one that asks for a vLLM other than the image's pinned
 one (`VLLM_COMMIT_HASH_OVERRIDE`). The `-prod` image (a `NIGHTLY=1` canary
 builds it) stays per-commit.
 
-**Migration / legacy names:** legacy canary slugs `vllm-torchtpu-integration`
-(aliased to `vllm-torchtpu-canary-vllm`, plus `CI_SUITE=integration` ->
-`vllm-canary`) and `vllm-torchtpu-torchtpu-nightly` (replaced by
-`vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync`) remain
-supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
+**Migration:** the pre-rename canary slugs `vllm-torchtpu-integration` and
+`vllm-torchtpu-torchtpu-nightly` are no longer recognized, and
+`CI_SUITE=integration` is rejected (use `vllm-canary`). `vllm-torchtpu-ci` is
+unchanged.
 `.buildkite/release/ci_gate.py` gates releases on either a passing
 `vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
 passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
