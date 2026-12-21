@@ -55,9 +55,9 @@ SPEC_3, SPEC_5, SPEC_7 = 3, 5, 7
 BLOCK_K_128, HALF_DIV, EXP_CED_12 = 128, 2, 12
 HC_STREAMS_4, HC_LR_320, MHC_SINK_20 = 4, 320, 20
 PLE_H2D, PLE_STATE = 2560.0, 184328
-ENG_CAP_16K, ENG_H2D, MSA_CAP_2048 = 16384, 6336.0, 2048
+ENG_CAP_16K, ENG_H2D, ENG_OWNERS_4, MSA_CAP_2048 = 16384, 6336.0, 4, 2048
 FORCED_10, FORCED_12, FORCED_16, FORCED_4 = 10, 12, 16, 4
-STREAM_4, LR_SCRATCH_2, OP_3, EXACT_TOL = 4, 2, 3, 1e-9
+FP32_BYTES, LR_SCRATCH_2, OP_3, EXACT_TOL = 4, 2, 3, 1e-9
 HBM_TOL = 2.0 * (0.5 * 10.0 ** (-verdict.ROUND_GB_DECIMALS))
 
 
@@ -170,7 +170,7 @@ FLASH_EXPECTATIONS: dict[str, FlashExpectation] = {
     ),
     "minimax-m3.1-flash": FlashExpectation(
         repo_id="MiniMaxAI/MiniMax-M3.1-Flash",
-        aliases=("minimax-m3.1-flash", "minimax-m3.1-flash-fp8"),
+        aliases=("minimax-m3.1-flash",),
         kv_dtype="fp8",
         state_dtype="bf16",
         decode_axes=(TP_EP_8, TP_EP_8, DCP_4, SPEC_7),
@@ -443,11 +443,26 @@ def test_qwen38_pp8_ple_offload_and_fp32_gdn_invariants() -> None:
     )
     hc = preset.hyper_connection
     assert hc is not None
+    streams, lowrank, hidden, layers = (
+        hc.num_streams,
+        hc.lowrank_dim,
+        preset.hidden_size,
+        preset.num_layers,
+    )
+    # Two sublayers (attention + MLP) per layer plus one final output mixer:
+    # each boundary learns 2*streams*hidden*lowrank + streams^2*hidden weights.
+    sublayers_per_layer = 2
+    exp_hc_params = (
+        layers
+        * sublayers_per_layer
+        * (2 * streams * hidden * lowrank + streams * streams * hidden)
+        + 2 * streams * hidden * lowrank
+    )
     assert compute_decoder_param_count(preset) - compute_decoder_param_count(no_hc) == (
-        models.hyper_connection_param_count(hc, preset.num_layers, preset.hidden_size)
+        exp_hc_params
     )
     exp_vmem_d = (
-        STREAM_4 * (hc.num_streams - 1) * preset.hidden_size
+        FP32_BYTES * (hc.num_streams - 1) * preset.hidden_size
         + LR_SCRATCH_2 * hc.lowrank_dim * constants.BF16_BYTES
     )
     got_vmem_d = (
@@ -527,7 +542,7 @@ def test_deepseek_v41_ced_boundary_and_engram_hbm_unblock() -> None:
     capped = [
         o.max_scan_records for o in sp.index_owners if o.max_scan_records is not None
     ]
-    assert capped == [ENG_CAP_16K] * STREAM_4
+    assert capped == [ENG_CAP_16K] * ENG_OWNERS_4
     no_cap = tuple(replace(o, max_scan_records=None) for o in sp.index_owners)
     uncapped = models.finalize_model_profile(
         replace(preset, sparse_attn=replace(sp, index_owners=no_cap))
@@ -651,7 +666,7 @@ def test_minimax_msa_wide_dcp_mxfp8_and_report_html() -> None:
     assert unp.per_token_vmem_bytes == pin.per_token_vmem_bytes
 
 
-def test_prefill_phase_map_all_six_presets_succeeds() -> None:
+def test_prefill_phase_map_all_presets_succeeds() -> None:
     """Verify prefill phase-map payload renders valid cells across all presets."""
     tpu7x = advisor.resolve_chip_spec("tpu7x")
     for slug in sorted(models.MODEL_PRESETS):

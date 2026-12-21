@@ -51,7 +51,8 @@ OVH_SWEEP = (0.0, 0.001, 0.01, 0.1, 1.0, 5.0)
 ETA_SWEEP = (0.2, 0.4, 0.6, 0.8, 1.0)
 CAP_SWEEP = (0.2, 0.5, 0.8, 0.92, 1.0)
 VMEM_SWEEP = (8.0, 16.0, 32.0, 48.0, 62.0)
-MB_K, MEAS_FAST_US, VMEM_TINY_MIB, OVH_LOCK, PP_2 = 3, 1000.0, 2.0, 50.0, 2
+MB_K, MEAS_FAST_US, VMEM_TINY_MIB, OVH_LOCK, MB_K2 = 3, 1000.0, 2.0, 50.0, 2
+MIN_COVERING_EVALUATED_CELLS = 220
 BASE_DEC_8 = specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8)
 _RAW_ADVISE = verdict.advise
 _RAW_EVAL_SCOPES = roofline.evaluate_scopes_with_context
@@ -330,7 +331,7 @@ def test_physics_covering_matrix_invariants() -> None:
         ),
     )
     pcache: dict[tuple[str, str], models.ModelProfile] = {}
-    ran = 0
+    ran, invalid = 0, 0
     for case in grid_cases:
         pb, phase, mm, exe, (kv_dt, kv_pg), mesh, rcap, mmode, chip, ht_val = case
         pk = (pb.name, kv_dt)
@@ -342,18 +343,20 @@ def test_physics_covering_matrix_invariants() -> None:
         if vmem.collect_validation_reasons(prof, wl, chip)[1]:
             with pytest.raises(errors.MegakernelConfigError):
                 verdict.advise(prof, wl, chip, measurements=meas)
+            invalid += 1
             continue
         rep = verdict.advise(prof, wl, chip, measurements=meas)
         _assert_report_invariants(rep, mmode, wl)
         ran += 1
-    assert ran > 0
+    assert ran >= MIN_COVERING_EVALUATED_CELLS
+    assert invalid > 0
 
 
 def _assert_preset_monotonicity(
     prof: models.ModelProfile, lay: models.ParallelLayout, tpu7x: chips.ChipSpec
 ) -> None:
     """Verify context 1K->256K across pp=(1,2,4) and batch 1->64 monotonicity."""
-    for pp_deg in (1, PP_2, 4):
+    for pp_deg in (1, 2, 4):
         prev_v: list[tuple[float, float, float]] | None = None
         prev_h = 0.0
         for ctx in CTX_GRID:
@@ -386,7 +389,7 @@ def _assert_microbatch_target(
     pp_fn = roofline.evaluate_pipeline_stage_totals
     wk = replace(w1, batch=MB_K * w1.batch, max_rows_per_call=cap)
     wr = replace(w1, batch=r_sz)
-    wc = replace(w1, batch=PP_2 * w1.batch + r_sz, max_rows_per_call=cap)
+    wc = replace(w1, batch=MB_K2 * w1.batch + r_sz, max_rows_per_call=cap)
     r1, rk, rr, rc = (adv(prof, w, tpu7x) for w in (w1, wk, wr, wc))
     flds = ("step_bound_us", "step_achievable_us", "step_upper_us", "hbm_us")
     flds2 = (*flds, "step_floor_strict_us", "step_achievable_upper_us")
@@ -399,8 +402,8 @@ def _assert_microbatch_target(
             for f in flds3:
                 got_f, exp_f = getattr(sk, f), MB_K * getattr(s1, f)
                 assert got_f == pytest.approx(exp_f, abs=MB_K * BAND_TOL)
-            exp_r = PP_2 * s1.step_bound_us + sr.step_bound_us
-            assert s_c.step_bound_us == pytest.approx(exp_r, abs=2 * PP_2 * BAND_TOL)
+            exp_r = MB_K2 * s1.step_bound_us + sr.step_bound_us
+            assert s_c.step_bound_us == pytest.approx(exp_r, abs=2 * MB_K2 * BAND_TOL)
     if w1.pp > 1:
         wls, reps = (w1, wk, wr, wc), (r1, rk, rr, rc)
         t1, tk, tr, tc = [
@@ -409,12 +412,12 @@ def _assert_microbatch_target(
         for sc in ("layer_group", "whole_step"):
             e1, ek, er, ec = (t[sc].e2e_bound_us for t in (t1, tk, tr, tc))
             assert ek == pytest.approx(MB_K * e1, abs=MB_K * tol)
-            assert ec == pytest.approx(PP_2 * e1 + er, abs=tol)
+            assert ec == pytest.approx(MB_K2 * e1 + er, abs=tol)
     recs = (r1.recommended_scope, rk.recommended_scope, rc.recommended_scope)
     if recs[0] in ("layer_group", "whole_step") and len(set(recs)) == 1:
         assert _floor(rk) == pytest.approx(MB_K * _floor(r1), abs=MB_K * tol)
-        f_e = PP_2 * _floor(r1) + _floor(rr)
-        assert _floor(rc) == pytest.approx(f_e, abs=2 * PP_2 * tol)
+        f_e = MB_K2 * _floor(r1) + _floor(rr)
+        assert _floor(rc) == pytest.approx(f_e, abs=2 * MB_K2 * tol)
 
 
 def test_monotonicity_and_microbatch_additivity(
@@ -487,8 +490,10 @@ def _same_core_bruteforce_best(
     def _get(w: specs.WorkloadSpec) -> specs.AdvisorReport:
         """Cache pure-CPU advise evaluations shared across objective modes."""
         ho = w.host_table_hbm_overrides
-        k = (p_n, w.phase, w.batch, w.tp, w.dp, w.pp, w.dcp, ho)
-        return adv_cache.setdefault(k, verdict.advise(prof, w, tpu7x))
+        k = (p_n, w.phase, w.batch, w.tp, w.dp, w.pp, w.dcp, w.kv_split, ho)
+        if k not in adv_cache:
+            adv_cache[k] = verdict.advise(prof, w, tpu7x)
+        return adv_cache[k]
 
     for tp_c in constants.TP_CANDIDATE_DEGREES:
         for bit in range(constants.MAX_DCP_POWER_BITS):
@@ -529,10 +534,40 @@ def _assert_layer_groups_and_pp(tpu7x: chips.ChipSpec) -> None:
         syn = th.make_profile(f"lg-{n_l}", num_layers=n_l, num_attention_layers=n_l)
         for pp_d in PP_GRID:
             w_p = replace(BASE_DEC_8, tp=1, ep=1, pp=pp_d)
+            breaks = vmem.active_fusion_break_layers(syn, w_p)
             lg_r = verdict.search_layer_groups(syn, w_p, tpu7x)
             for c in lg_r.candidates:
                 assert not cross_pp(c.layer_groups, n_l, pp_d)
-                assert not cross_fb(c.layer_groups, ())
+                assert not cross_fb(c.layer_groups, breaks)
+
+    fb_cases = (
+        (
+            models.resolve_model_profile("qwen3.8-flash-next"),
+            replace(BASE_DEC_8, host_table_hbm_overrides=(("ple", False),)),
+        ),
+        (
+            models.resolve_model_profile("deepseek-v4.1-flash"),
+            replace(BASE_DEC_8, tp=1, dp=8, ep=8),
+        ),
+        (
+            models.resolve_model_profile("deepseek-v4.1-flash"),
+            specs.WorkloadSpec(
+                phase="prefill", batch=8, isl=1024, tp=1, dp=8, ep=8, execution="ced"
+            ),
+        ),
+    )
+    for fb_prof, fb_base in fb_cases:
+        for pp_d in (1, 2):
+            w_fb = replace(fb_base, pp=pp_d)
+            breaks = vmem.active_fusion_break_layers(fb_prof, w_fb)
+            assert breaks
+            lg_fb = verdict.search_layer_groups(fb_prof, w_fb, tpu7x)
+            assert lg_fb.best is not None
+            assert not cross_pp(lg_fb.best.layer_groups, fb_prof.num_layers, pp_d)
+            assert not cross_fb(lg_fb.best.layer_groups, breaks)
+            for c in lg_fb.candidates:
+                assert not cross_pp(c.layer_groups, fb_prof.num_layers, pp_d)
+                assert (not c.feasible) or (not cross_fb(c.layer_groups, breaks))
 
     wl_k3 = replace(BASE_DEC_8, phase="mixed", isl=4096, osl=1024, context=4096)
     wl_k3 = replace(wl_k3, chunk_size=256, pp=2)
@@ -672,10 +707,16 @@ def test_knob_smoothness_and_determinism() -> None:
     hi_b = sc(adv(qwen, wl_pri, tpu7x, priors=p_hi), "per_op").step_bound_us
     lo_b = sc(adv(qwen, wl_pri, tpu7x, priors=p_lo), "per_op").step_bound_us
     assert hi_b >= lo_b
-    pol = specs.SearchPolicy(allow_layer_group_fallback=False)
-    opt_p = regimes.ParallelismSearchOptions(policy=pol)
+    pol_lo = specs.SearchPolicy(max_dcp_power_bits=1)
+    pol_hi = specs.SearchPolicy(max_dcp_power_bits=4)
     q38 = models.resolve_model_profile("qwen3.8-flash-next")
-    assert regimes.recommend_parallelism(q38, tpu7x, options=opt_p).tp >= 1
+    rec_lo = regimes.recommend_parallelism(
+        q38, tpu7x, options=regimes.ParallelismSearchOptions(policy=pol_lo)
+    )
+    rec_hi = regimes.recommend_parallelism(
+        q38, tpu7x, options=regimes.ParallelismSearchOptions(policy=pol_hi)
+    )
+    assert (rec_lo.dcp, rec_hi.dcp) == (1, 4)
 
     def _dump(slug: str) -> str:
         """Serialize default decode report deterministically."""
@@ -684,3 +725,51 @@ def test_knob_smoothness_and_determinism() -> None:
         return json.dumps(rep_d.to_dict(), allow_nan=False, sort_keys=True)
 
     assert {s: _dump(s) for s in PRESETS} == {s: _dump(s) for s in reversed(PRESETS)}
+
+
+def test_permutation_layer_groups_cross_active_fusion_breaks() -> None:
+    """Verify active host-table and CED fusion breaks reject crossing partitions."""
+    tpu7x = chips.resolve_chip_spec("tpu7x")
+    cross_fb = vmem.layer_groups_cross_fusion_breaks
+    cases = (
+        (
+            models.resolve_model_profile("qwen3.8-flash-next"),
+            replace(BASE_DEC_8, host_table_hbm_overrides=(("ple", False),)),
+            (1,),
+            (24, 24),
+        ),
+        (
+            models.resolve_model_profile("deepseek-v4.1-flash"),
+            specs.WorkloadSpec(
+                phase="prefill",
+                batch=8,
+                isl=1024,
+                tp=1,
+                dp=8,
+                ep=8,
+                pp=2,
+                execution="ced",
+            ),
+            (1, 14, 20),
+            (20, 20),
+        ),
+    )
+    for prof, wl_fb, exp_breaks, bad_groups in cases:
+        breaks = vmem.active_fusion_break_layers(prof, wl_fb)
+        assert breaks == exp_breaks
+        assert cross_fb(bad_groups, breaks) is True
+        lg_res = verdict.search_layer_groups(prof, wl_fb, tpu7x)
+        assert lg_res.best is not None
+        assert not cross_fb(lg_res.best.layer_groups, breaks)
+        assert any(
+            cross_fb(cand.layer_groups, breaks) and not cand.feasible
+            for cand in lg_res.candidates
+        )
+        rep_bad = verdict.advise(prof, replace(wl_fb, layer_groups=bad_groups), tpu7x)
+        lg_scope = th.scope_by_name(rep_bad, "layer_group")
+        assert lg_scope.feasible is False
+        assert "fusion_break" in lg_scope.blockers
+        assert (
+            lg_scope.reason
+            == "Layer groups cross active host-table or CED fusion break"
+        )

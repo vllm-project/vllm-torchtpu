@@ -388,7 +388,6 @@
     "qwen3.8-flash": "qwen3.8-flash-next",
     "deepseek-v4.1-flash": "deepseek-v4.1-flash",
     "deepseek-v41-flash": "deepseek-v4.1-flash",
-    "minimax-m3.1-flash": "minimax-m3.1-flash",
-    "minimax-m3.1-flash-fp8": "minimax-m3.1-flash"
+    "minimax-m3.1-flash": "minimax-m3.1-flash"
   }
 }

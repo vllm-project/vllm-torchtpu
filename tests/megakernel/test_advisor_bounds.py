@@ -180,7 +180,8 @@ def test_hub_safetensors_param_closure_oracle() -> None:
     hub_data = json.loads(
         (ADVISOR_DATA_DIR / "hub_param_totals.json").read_text(encoding="utf-8")
     )
-    max_rel_err, max_mm_err = 0.001, 1e-4
+    # MiniMax-M3.1-Flash closes within 0.01% (0.006% measured); others <= 0.1%.
+    max_rel_err, minimax_tight_rel_err = 0.001, 1e-4
     for slug in sorted(advisor.MODEL_PRESETS):
         profile = advisor.resolve_model_profile(slug)
         raw_config = load_hf_snapshot(slug)
@@ -189,7 +190,7 @@ def test_hub_safetensors_param_closure_oracle() -> None:
         safetensors_total = int(hub_data["models"][slug]["safetensors_total"])
         rel_err = abs(predicted_total - safetensors_total) / safetensors_total
         assert rel_err < (
-            max_mm_err if slug == "minimax-m3.1-flash" else max_rel_err
+            minimax_tight_rel_err if slug == "minimax-m3.1-flash" else max_rel_err
         ), (
             f"{slug}: decoder={decoder_params}, total={predicted_total}, "
             f"hub={safetensors_total}, rel_err={rel_err:.6f}"
@@ -197,7 +198,7 @@ def test_hub_safetensors_param_closure_oracle() -> None:
 
 
 @pytest.mark.parametrize("preset_slug", sorted(advisor.MODEL_PRESETS))
-def test_six_presets_dtype_identity_and_cross_role_isolation(preset_slug: str) -> None:
+def test_preset_dtype_identity_and_cross_role_isolation(preset_slug: str) -> None:
     """Verify identity dtype overrides are no-ops and single flags stay isolated."""
     base = models.resolve_model_profile(preset_slug)
     cur_w, cur_e = (

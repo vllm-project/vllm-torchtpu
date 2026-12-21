@@ -79,9 +79,10 @@
         "embed_tokens",
         "lm_head",
         "vision_encoder",
+        "multi_modal_projector",
         "rmsnorm"
       ],
-      "out_of_scope_note": "Decoder-only advisor excludes embed+lm_head, CLIP vision tower, and 1D norms; main-model logical non-scale total excludes separate dspark shards."
+      "out_of_scope_note": "Decoder-only advisor excludes embed+lm_head, CLIP vision tower + multimodal projector, and 1D norms."
     }
   }
 }

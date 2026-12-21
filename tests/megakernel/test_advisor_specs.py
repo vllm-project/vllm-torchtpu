@@ -855,7 +855,6 @@ def test_shipped_presets_match_expected_models() -> None:
         "deepseek-v4.1-flash": "deepseek-v4.1-flash",
         "deepseek-v41-flash": "deepseek-v4.1-flash",
         "minimax-m3.1-flash": "minimax-m3.1-flash",
-        "minimax-m3.1-flash-fp8": "minimax-m3.1-flash",
     }
     assert set(models.MODEL_PRESETS) == expected_presets
     assert dict(models.REGISTERED_MODEL_ALIASES) == expected_aliases
