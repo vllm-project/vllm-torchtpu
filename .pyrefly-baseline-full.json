@@ -1652,11 +1652,6 @@
     },
     {
       "path": "src/vllm_torchtpu/runner/l6_steady.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_BLOCK_TABLE_VERSION` in module `vllm_torchtpu.layers.core.attention_metadata`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/l6_steady.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `tuple[Tensor, Any | None]` is not assignable to parameter `object` with type `tuple[Tensor, Tensor]` in function `list.append`"
     },

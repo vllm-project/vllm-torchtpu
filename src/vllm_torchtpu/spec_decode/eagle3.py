@@ -45,6 +45,7 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
 from vllm_torchtpu.platforms.pcp_validation import PcpStaticSupportValidator
+from vllm_torchtpu.runner import greedy_top_tokens, pp_last_async_drafter
 from vllm_torchtpu.spec_decode.utils import (
     DraftChunkInputs,
     _force_draft_tp1,
@@ -527,6 +528,7 @@ class Eagle3Proposer:
             self._draft_tp_matches_target,
             materialize_if_mismatched=False,
         )
+        self._draft_head_owner = self._resolve_draft_head_owner()
         if self.speculative_config.method == "eagle3":
             # Lazy + guarded: only eagle3 needs this vLLM internal, so a wrong vLLM
             # checkout shouldn't break unrelated TPU runs at import time.
@@ -1535,6 +1537,26 @@ class Eagle3Proposer:
             indexer_names,
         )
 
+    def _resolve_draft_head_owner(self) -> torch.nn.Module | None:
+        """The draft module whose LM head serves the vocabulary-parallel
+        argmax (VLLM_TPU_DRAFT_TOP_TOKENS), or None when the flag is off."""
+        if not envs.VLLM_TPU_DRAFT_TOP_TOKENS:
+            return None
+        assert self.draft_model is not None
+        if getattr(self.draft_model, "draft_id_to_target_id", None) is not None:
+            raise NotImplementedError(
+                "VLLM_TPU_DRAFT_TOP_TOKENS: the draft head emits draft-vocabulary "
+                "ids that need draft_id_to_target_id; unset it."
+            )
+        owner = greedy_top_tokens.resolve_head_owner(
+            self.draft_model, self.runner._dp_lockstep_enabled()
+        )
+        logger.info(
+            "Draft tokens take the vocabulary-parallel argmax "
+            "(VLLM_TPU_DRAFT_TOP_TOKENS); the draft logits are not gathered."
+        )
+        return owner
+
     @_static_shape_args
     @helper_compile("eagle3_draft_propose_token")
     def _draft_propose_token(self, hidden: torch.Tensor) -> torch.Tensor:
@@ -1545,6 +1567,8 @@ class Eagle3Proposer:
         # the K-step propose loop -> a fresh fused program per context. Enclosing
         # them makes a fixed, bucketed program per [n, hidden] shape.
         assert self.draft_model is not None
+        if self._draft_head_owner is not None:
+            return greedy_top_tokens.top_token_ids(self._draft_head_owner, hidden)
         d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
         if d2t is None:
             # No draft->target mapping table. Upstream compute_logits then asserts
@@ -1725,6 +1749,30 @@ class Eagle3Proposer:
             pos_rows,
             torch.index_select(y, 0, indices),
         )
+
+    def _carry_and_token_body(
+        self, positions: torch.Tensor, indices: torch.Tensor, last_hidden: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Position carry + first draft token body (used by DraftAsm carry)."""
+        assert self.draft_model is not None
+        indices = indices.clamp_min(0)
+        positions_carry = torch.index_select(positions, positions.ndim - 1, indices)
+        if self._draft_head_owner is not None:
+            token = greedy_top_tokens.top_token_ids(self._draft_head_owner, last_hidden)
+        else:
+            d2t = getattr(self.draft_model, "draft_id_to_target_id", None)
+            if d2t is None:
+                token = (
+                    self.draft_model.compute_logits(last_hidden)
+                    .argmax(dim=-1)
+                    .to(torch.int32)
+                )
+            else:
+                draft_id = self.draft_model.logits_processor(
+                    self.draft_model.lm_head, last_hidden
+                ).argmax(dim=-1)
+                token = (draft_id + d2t[draft_id]).to(torch.int32)
+        return positions_carry, token
 
     @_static_shape_args
     @helper_compile("eagle3_draft_gather_positions")
@@ -2125,6 +2173,16 @@ class Eagle3Proposer:
             torch.stack(toks, dim=1) for toks in draft_tokens_per_chunk
         ]
         if return_device:
+            if pp_last_async_drafter.enabled() and getattr(
+                runner, "_pp_last_async_output", False
+            ):
+                # Under VLLM_TPU_PP_LAST_ASYNC_PREFILL_DRAFTER, the
+                # prefill-only producer's device drafts only root the copy-gate
+                # fence; nothing reads them. Keep them at the bucketed [p, K]
+                # shapes the synchronous .cpu() below materializes (the real
+                # num_reqs stays on the host), so no slice / cat program of a
+                # new shape is compiled at serving time.
+                return per_chunk_stacked
             return torch.cat(
                 [s[: c.num_reqs] for s, c in zip(per_chunk_stacked, chunks)], dim=0
             )

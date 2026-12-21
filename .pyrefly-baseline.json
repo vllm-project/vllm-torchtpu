@@ -978,11 +978,6 @@
     {
       "path": "src/vllm_torchtpu/runner/l6_steady.py",
       "name": "missing-attribute",
-      "concise_description": "No attribute `_BLOCK_TABLE_VERSION` in module `vllm_torchtpu.layers.core.attention_metadata`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/l6_steady.py",
-      "name": "missing-attribute",
       "concise_description": "Object of class `_AmCache` has no attribute `version`"
     },
     {
