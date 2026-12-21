@@ -13,6 +13,7 @@
 # limitations under the License.
 """Tests for the local-routing fused MoE GMM wrapper."""
 
+import sys
 import types
 from unittest.mock import patch
 
@@ -21,11 +22,14 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental.pallas import tpu as pltpu
+from model_features_test_utils import turn_on
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    expert_mlp,
     fused_moe_func,
     moe_gmm,
     prepare_routed_gmm_inputs,
@@ -1884,3 +1888,102 @@ def test_prepare_routed_row_info_rejects_mismatched_length():
             skip_padded_tokens=True,
             row_info=jnp.zeros((8,), dtype=jnp.bool_),
         )
+
+
+def test_expert_mlp_runs_the_two_shared_gmms_by_default(monkeypatch):
+    """Without a model directory's `moe_gmm_module`, the expert step is the
+    gate/up GMM with the fused activation, then the down GMM on its first
+    columns, each with its own global scale."""
+    assert model_features.current() == model_features.SharedFeatures()
+    calls = []
+
+    def gmm_wrapper(lhs, rhs, *args, fuse_act=None, rhs_global_scale=None, **kw):
+        calls.append((lhs.shape, fuse_act, rhs_global_scale))
+        return jnp.zeros((lhs.shape[0], rhs.shape[-1]), lhs.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", gmm_wrapper)
+    g1, g2 = jnp.ones((2, 1, 512)), jnp.ones((2, 1, 128))
+    out = expert_mlp(
+        jnp.zeros((8, 128), jnp.bfloat16),
+        jnp.zeros((2, 128, 512), jnp.bfloat16),
+        None,
+        None,
+        jnp.zeros((2, 256, 128), jnp.bfloat16),
+        None,
+        None,
+        jnp.zeros((2,), jnp.int32),
+        jnp.zeros((1,), jnp.int32),
+        activation="silu",
+        w1_global_scale=g1,
+        w2_global_scale=g2,
+    )
+    assert out.shape == (8, 128)
+    # The down GMM reads the gate/up output's first w2-rows columns.
+    assert [c[:2] for c in calls] == [((8, 128), "silu"), ((8, 256), None)]
+    assert calls[0][2] is g1 and calls[1][2] is g2
+
+
+def test_expert_mlp_runs_the_module_a_model_directory_names(monkeypatch):
+    """A `moe_gmm_module` gets the whole expert step with its arguments, and
+    the shared GMMs do not run."""
+    stub = types.ModuleType("_moe_gmm_module_stub")
+    seen = {}
+
+    def stub_expert_mlp(*args, **kwargs):
+        seen.update(args=args, kwargs=kwargs)
+        return "stub"
+
+    stub.expert_mlp = stub_expert_mlp
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    turn_on(monkeypatch, moe_gmm_module=stub.__name__)
+    monkeypatch.setattr(
+        fused_moe_gmm, "gmm_wrapper", lambda *a, **k: pytest.fail("shared GMMs")
+    )
+    kwargs = dict(
+        activation="silu",
+        rhs_quant_dtype=None,
+        w1_global_scale=None,
+        w2_global_scale=None,
+    )
+    assert expert_mlp(*range(9), **kwargs) == "stub"
+    assert seen == dict(args=tuple(range(9)), kwargs=kwargs)
+
+
+def test_moe_gmm_combines_the_rows_of_the_module_a_model_directory_names(
+    monkeypatch,
+):
+    """`moe_gmm` hands its routed rows and expert weights to the
+    `moe_gmm_module`'s `expert_mlp` and combines the rows it returns."""
+    kwargs = {**_small_moe_gmm_kwargs(), "use_ep": False, "use_sparse_core": False}
+    rows, hidden = kwargs["x"].shape
+    # Small integers and 0.5 weights: the bf16 combine is exact.
+    expert_rows = (jnp.arange(rows * hidden) % 7).reshape(rows, hidden)
+    expert_rows = expert_rows.astype(jnp.bfloat16)
+    stub = types.ModuleType("_moe_gmm_module_combine_stub")
+    seen = {}
+
+    def stub_expert_mlp(x, w1, w1_scale, w1_bias, w2, *args, **kw):
+        seen.update(x=x, w1=w1, w2=w2)
+        return expert_rows
+
+    stub.expert_mlp = stub_expert_mlp
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    turn_on(monkeypatch, moe_gmm_module=stub.__name__)
+    monkeypatch.setattr(
+        fused_moe_gmm, "gmm_wrapper", lambda *a, **k: pytest.fail("shared GMMs")
+    )
+
+    out = fused_moe_gmm.moe_gmm(**kwargs)
+
+    assert seen["x"] is kwargs["x"]
+    assert seen["w1"] is kwargs["w1"] and seen["w2"] is kwargs["w2"]
+    num_tokens, topk = kwargs["num_tokens"], kwargs["topk"]
+    revert = np.asarray(kwargs["argsort_revert_indices"])
+    weights = np.asarray(kwargs["topk_weights_flat"], np.float32)
+    expected = (
+        (np.asarray(expert_rows, np.float32)[revert] * weights[:, None])
+        .reshape(num_tokens, topk, hidden)
+        .sum(axis=1)
+    )
+    assert out.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(np.asarray(out, np.float32), expected)
