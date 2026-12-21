@@ -162,6 +162,7 @@ def _build_op(monkeypatch, layer, chunk_tokens):
     object.__setattr__(indexer, "compress_ratio", 4)
     object.__setattr__(indexer, "softmax_scale", 0.088)
     object.__setattr__(indexer, "n_head", 64)
+    object.__setattr__(indexer, "head_dim", 128)
     object.__setattr__(
         indexer,
         "k_cache",
@@ -177,6 +178,7 @@ def test_unchunked_layers_share_one_indexer_op(monkeypatch):
     assert first.fn.keywords["scheduling_group_slot"] is None
     specs = first.kwargs["input_partition_specs"]
     assert len(specs) == 8
+    assert specs[0] == P(None, "model")
     assert specs[1] == P(None, None)
 
 
@@ -184,7 +186,7 @@ def _group_ids(fn):
     """Scheduling group ids in `fn`, lowered for TPU on an abstract mesh."""
     t, h, pages = 128, 4, 8
     args = (
-        jax.ShapeDtypeStruct((t, h, 128), jnp.bfloat16),  # q
+        jax.ShapeDtypeStruct((t, h * 128), jnp.bfloat16),  # q (2D)
         jax.ShapeDtypeStruct((t, 64), jnp.float32),  # cos_sin
         jax.ShapeDtypeStruct((t, h), jnp.float32),  # indexer_weights
         jax.ShapeDtypeStruct(  # SEQ_ALONG_LANE cache

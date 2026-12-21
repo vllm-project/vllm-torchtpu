@@ -193,6 +193,35 @@ class RopeQuantTest(parameterized.TestCase):
         )
         assert_bits_equal(q, q_expected)
 
+    @parameterized.product(
+        num_tokens=(8, 64, 256),
+        inverse=(False, True),
+    )
+    def test_matches_reference_2d(self, num_tokens, inverse):
+        """2D [tokens, n_heads * head_dim] input matches 3D rope_quant bit-for-bit."""
+        indexer_head_dim = 128
+        indexer_num_heads = 64
+        shape_3d = (num_tokens, indexer_num_heads, indexer_head_dim)
+        rng = np.random.default_rng(1)
+        x_3d = rng.normal(size=shape_3d).astype(jnp.bfloat16)
+        x_2d = x_3d.reshape(num_tokens, indexer_num_heads * indexer_head_dim)
+        positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+        cos_sin = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 1)[positions])
+
+        q_3d, s_3d = rope_quant(
+            jnp.asarray(x_3d), cos_sin, inverse=inverse, quant_dtype=jnp.float8_e4m3fn
+        )
+        q_2d, s_2d = rope_quant(
+            jnp.asarray(x_2d),
+            cos_sin,
+            inverse=inverse,
+            quant_dtype=jnp.float8_e4m3fn,
+            head_dim=indexer_head_dim,
+        )
+        assert q_2d.shape == shape_3d
+        np.testing.assert_array_equal(np.asarray(s_2d), np.asarray(s_3d))
+        assert_bits_equal(q_2d, q_3d)
+
 
 class QNormRopeTest(parameterized.TestCase):
     """RoPE fused with the per-head RMSNorm that precedes it on ``q``."""
@@ -225,6 +254,25 @@ class QNormRopeTest(parameterized.TestCase):
             inverse=False,
         )
         np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
+
+    @parameterized.product(
+        num_tokens=(8, 64, 256),
+    )
+    def test_matches_reference_2d(self, num_tokens):
+        """2D [tokens, heads * head_dim] input matches 3D qnorm_rope bit-for-bit."""
+        num_heads = 64
+        head_dim = 256
+        shape_3d = (num_tokens, num_heads, head_dim)
+        rng = np.random.default_rng(2)
+        x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
+        x_2d = x_3d.reshape(num_tokens, num_heads * head_dim)
+        positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+        cos_sin = jnp.asarray(make_cos_sin_cache(4096, ROTARY_DIM, 2)[positions])
+
+        out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=False)
+        out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
+        assert out_2d.shape == shape_3d
+        assert_bits_equal(out_2d, out_3d)
 
 
 if __name__ == "__main__":
