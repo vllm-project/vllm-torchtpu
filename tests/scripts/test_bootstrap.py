@@ -4232,13 +4232,15 @@ class TestBootstrapUnits(unittest.TestCase):
         # Every step that splits by example (CPU and TPU lanes alike) must pass
         # the same `-m` marker expression via PYTEST_ADDOPTS so `bktec`'s
         # `pytest --collect-only` plans only selected examples.
+        tests_plugin_names = {"tests", self.bp._TESTS_PLUGIN_SOURCE}
+        checked_split_steps: set[str] = set()
         for tag, lane_steps in uploaded.items():
             for step in lane_steps:
                 for plugin in step.get("plugins", []):
                     if not isinstance(plugin, dict):
                         continue
                     for name, config in plugin.items():
-                        if name.partition("#")[0] != self.bp._TESTS_PLUGIN_SOURCE:
+                        if name.partition("#")[0] not in tests_plugin_names:
                             continue
                         if not config.get("split-by-example"):
                             continue
@@ -4250,6 +4252,18 @@ class TestBootstrapUnits(unittest.TestCase):
                                 cmd_marker,
                                 (tag, step.get("key")),
                             )
+                            checked_split_steps.add(step["key"])
+        self.assertTrue(
+            {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
+                checked_split_steps
+            ),
+            checked_split_steps,
+        )
+        for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:
+            self.assertIn(
+                f"{gen.key_prefix}unit_tests_multichip_pr",
+                checked_split_steps,
+            )
 
 
 if __name__ == "__main__":
