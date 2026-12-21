@@ -2906,17 +2906,22 @@ def attend_and_merge(*args, row_amax: bool = False, **kwargs):
     o_proj's e4m3 row scales start from it) shaped `sp_quant_rows.amax_shape`,
     from the unrotation kernel where it runs (`merge_decode_rows_landed`).
     With `ahead` (and `row_amax`): ``(out, amax, *buffers)``, the buffers
-    retired before either output is available."""
+    retired before ``amax`` is available."""
     out = _attend_and_merge(*args, row_amax=row_amax, **kwargs)
     if kwargs.get("ahead") is None:
         return _with_row_amax(out, row_amax)
     if not row_amax:
         raise ValueError("pages exchanged ahead come with the row amax")
     out, buffers = out
-    # The next layer's buffers are done before this layer's output is used:
-    # their exchange runs under this layer's attention, not the next layer's.
-    out, buffers = jax.lax.optimization_barrier((_with_row_amax(out, True), buffers))
-    return (*out, *buffers)
+    rows, amax = _with_row_amax(out, True)
+    # The next layer's buffers are done before o_proj's e4m3 exchange
+    # (TPU_MINIMAX_M3_SP_A2A_E4M3), which reads the amax: their exchange runs
+    # under this layer's attention, not the next layer's. Where o_proj does
+    # not read the amax, nothing in this layer waits for them. The rows stay
+    # out of the barrier: through it they were copied (~22 us per layer at
+    # 8192 tokens).
+    amax, buffers = jax.lax.optimization_barrier((amax, buffers))
+    return (rows, amax, *buffers)
 
 
 def _with_row_amax(out, row_amax: bool):
