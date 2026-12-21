@@ -26,6 +26,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn
 from vllm_torchtpu.layers.adapter import fused_moe as fused_moe_module
@@ -198,24 +199,30 @@ def _reference_non_gated_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     return jnp.einsum("tk,tkh->th", topk_weights.astype(jnp.float32), down)
 
 
-def _sparse_core_tpu_info():
-    # The combine's partitioning reads the lane counts and SparseCore VMEM
-    # (tpu7x): 2 SparseCores x 16 subcores, 16 SIMD lanes, 128-lane tiles.
-    return SimpleNamespace(
-        num_lanes=128,
-        sparse_core=SimpleNamespace(
-            num_cores=2, num_subcores=16, num_lanes=16, vmem_capacity_bytes=512 << 10
-        ),
-    )
+def _tpu7x_info():
+    return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
 
 
-@pytest.mark.parametrize(("hidden", "width"), [(2688, 3072), (2048, 2048)])
+def _v5e_info():
+    return pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_V5E, 1)
+
+
+@pytest.mark.parametrize(
+    ("tpu_info", "hidden", "rows", "width"),
+    [
+        (_tpu7x_info, 2688, 6 * 8192, 3072),
+        (_tpu7x_info, 2048, 6 * 8192, 2048),
+        (_tpu7x_info, 2688, 6 * 32, 3072),
+        (_v5e_info, 2688, 6 * 8192, 2688),
+    ],
+    ids=["padded", "aligned", "decode_batch", "no_sparse_core"],
+)
 def test_unpadded_input_width_is_a_width_the_combine_takes_as_is(
-    monkeypatch, hidden, width
+    monkeypatch, tpu_info, hidden, rows, width
 ):
-    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", _sparse_core_tpu_info)
+    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", tpu_info)
 
-    assert rgr_v2.unpadded_input_width(hidden, 6 * 8192, jnp.bfloat16) == width
+    assert rgr_v2.unpadded_input_width(hidden, rows, jnp.bfloat16) == width
 
 
 @pytest.mark.parametrize("use_ep", [False, True])
@@ -250,7 +257,7 @@ def test_moe_gmm_down_projection_writes_the_combine_width(monkeypatch, use_ep):
     monkeypatch.setattr(
         fused_moe_gmm, "ragged_gather_reduce", rgr_v2.ragged_gather_reduce_v2
     )
-    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", _sparse_core_tpu_info)
+    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", _tpu7x_info)
     moe.patch_gmm_combine_width()
     # The EP case runs the one-hot combine (every routed row under the
     # threshold), the other the plain gather: both read the padded rows.

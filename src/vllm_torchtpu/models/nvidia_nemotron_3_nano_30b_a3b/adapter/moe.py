@@ -105,9 +105,11 @@ def patch_gmm_combine_width() -> None:
     projection output allocated that wide needs no pad copy of the whole routed
     buffer; its extra columns are never written, every consumer in `moe_gmm`
     keeps columns apart, and `fused_moe_func` slices the result to hidden. Only
-    while that combine is installed (`patch_ragged_gather_reduce_v2`); the up
-    projection (the call with the activation) is unchanged. Without EP,
-    `moe_gmm` combines with no pad to save, so it reads the wider rows.
+    while that combine is installed (`patch_ragged_gather_reduce_v2`), on a chip
+    whose SparseCore it runs on; the up projection (the call with the
+    activation) is unchanged. Decode batches, which never reach that combine,
+    keep the width too: their one-hot combine measured faster at it. Without
+    EP, `moe_gmm` combines with no pad to save, so it reads the wider rows.
     """
     from vllm_torchtpu.layers.core import fused_moe_gmm
     from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (

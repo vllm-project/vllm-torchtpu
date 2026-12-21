@@ -29,8 +29,8 @@ non-gated activation, the unquantized MoE method pads the up-only w13 as one
 half, and the EP combine uses `kernels/ragged_gather_reduce_v2.py`, a copy of
 the SparseCore kernel's config and wrapper that pads hidden sizes of an odd
 lane-tile count (2688 = 21 x 128) to whole column partitions that gather in
-few chunks (3072). The down
-projection's output is allocated at that width, so the combine pads nothing.
+few chunks (3072). The down projection's output is allocated at that width,
+so the combine pads nothing.
 Gated MoE layers, the only kind other models build, keep the shared path.
 `adapter/` and `kernels/` are hashed into the TPU compile-cache key, so an edit
 to the traced code there recompiles.

@@ -38,6 +38,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import (
     memory_ref,
     wrapper,
 )
+from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 
 
 class Config(config.Config):
@@ -130,12 +131,15 @@ def unpadded_input_width(hidden_size: int, input_size: int, dtype: jnp.dtype) ->
     """Smallest width >= ``hidden_size`` of an ``x`` the combine takes unpadded.
 
     For ``input_size`` rows of ``dtype``; columns past ``hidden_size`` then only
-    reach output columns that the caller slices off.
+    reach output columns that the caller slices off. ``hidden_size`` itself on
+    a chip whose SparseCore these kernels do not run on.
     """
     tpu_info = pltpu.get_tpu_info()
-    width = hidden_size
-    while True:
-        aligned = Config(
+    if get_sparse_core_info(tpu_info) is None:
+        return hidden_size
+
+    def config(width: int) -> Config:
+        return Config(
             input_size=input_size,
             hidden_size=width,
             source_rows=input_size,
@@ -144,10 +148,12 @@ def unpadded_input_width(hidden_size: int, input_size: int, dtype: jnp.dtype) ->
             core_axis_name="core",
             subcore_axis_name="subcore",
             tpu_info=tpu_info,
-        ).aligned_hidden_size
-        if aligned == width:
-            return width
+        )
+
+    width = hidden_size
+    while (aligned := config(width).aligned_hidden_size) != width:
         width = aligned
+    return width
 
 
 @jax.jit(static_argnames=("reduce_group_size",))
