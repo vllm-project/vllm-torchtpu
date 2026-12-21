@@ -249,6 +249,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
+        "patch_encoder_cache_async_floor",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]
@@ -281,6 +282,7 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_runai_file_streamer_memory_limit" in stages["worker_init"]
     assert "patch_opencv_one_pass_decode" in stages["worker_init"]
     assert "patch_mm_host_copies" in stages["worker_init"]
+    assert "patch_encoder_cache_async_floor" in stages["worker_init"]
 
 
 def test_plugin_import_sets_environment_before_jax():
