@@ -61,7 +61,8 @@ supported during cut-over. `vllm-torchtpu-ci` is unchanged in this phase.
 `.buildkite/release/ci_gate.py` gates releases on either a passing
 `vllm-torchtpu-functional` build with a v7x nightly unit-test step plus a
 passing `vllm-torchtpu-performance` build with a v7x heavy perf step (what the
-`vllm-torchtpu-nightly` aggregator triggers), or a `NIGHTLY=1`
+`vllm-torchtpu-nightly` aggregator triggers; light perf runs of
+`vllm-torchtpu-performance` are skipped), or a `NIGHTLY=1`
 `vllm-torchtpu-ci` build with both; see `.buildkite/release/README.md`. The
 gate reads each step's own GitHub status, so `vllm-torchtpu-functional` and
 `vllm-torchtpu-performance` need **Create a status for each job** turned on in

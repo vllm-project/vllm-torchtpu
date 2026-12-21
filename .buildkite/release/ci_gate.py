@@ -26,7 +26,9 @@ vouches for a release, checked in this order:
    step passed on v7x in that build. The nightly aggregator
    (vllm-torchtpu-nightly, main only) triggers exactly these two builds, so
    its runs count through them for a commit of main; its own status is not
-   trusted on its own, since it checks no steps.
+   trusted on its own, since it checks no steps. A light perf run of
+   vllm-torchtpu-performance (CI_SUITE=perf: light perf steps, no heavy one)
+   is skipped, so the newest build that ran heavy perf is the one checked.
 2. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
    unit-test step and a heavy perf step passed on v7x in that build (the
    pipeline those two split from).
@@ -90,15 +92,64 @@ def statuses(sha):
     return out
 
 
+def is_light_perf(name):
+    """Whether a step status name is a light v7x perf step (pipeline_perf.yml
+    steps that run without HEAVY_PERF)."""
+    return name.startswith(V7X_PERF) and "nightly" not in name
+
+
 def _newest(all_statuses, context):
     return next((s for s in all_statuses if s["context"] == context), None)
 
 
-def _check_build(sha, all_statuses, context, *, required):
+def _builds(all_statuses, context):
+    """The newest status of each `context` build of the commit, newest first."""
+    builds = {}
+    for s in all_statuses:
+        if s["context"] == context:
+            builds.setdefault(s["target_url"], s)
+    return list(builds.values())
+
+
+def _steps(all_statuses, context, build):
+    """The newest status of each step of `build`, by step status name (the
+    part after the build's context + "/")."""
+    # Step statuses link to <build URL>#<job id>.
+    steps = {}
+    for s in all_statuses:
+        if s["context"].startswith(context + "/") and (
+            s.get("target_url") or ""
+        ).startswith(build["target_url"] + "#"):
+            # Newest first, so the first one wins.
+            steps.setdefault(s["context"].removeprefix(context + "/"), s)
+    return steps
+
+
+def _is_light_perf_run(all_statuses, context, build):
+    """Whether `build` ran light perf steps and no heavy one. A build with no
+    step statuses yet (just started, or failed before its steps) is not
+    one."""
+    names = _steps(all_statuses, context, build)
+    return any(map(is_light_perf, names)) and not any(
+        step_kind(n) == HEAVY_PERF for n in names
+    )
+
+
+def _check_build(sha, all_statuses, context, *, required, skip_light_perf=False):
     """(build URL, None) if the newest `context` build passed with a passed v7x
     step of each kind in `required` (UNIT_TESTS, HEAVY_PERF), else (None, the
-    reason it doesn't)."""
-    build = _newest(all_statuses, context)
+    reason it doesn't). With `skip_light_perf`, light perf runs don't count as
+    the newest build."""
+    if skip_light_perf:
+        builds = _builds(all_statuses, context)
+        light = [b for b in builds if _is_light_perf_run(all_statuses, context, b)]
+        for b in light:
+            print(f"{context}: skipping light perf run {b['target_url']}")
+        build = next((b for b in builds if b not in light), None)
+        if build is None and builds:
+            return None, f"only light perf runs of {context} on {sha}."
+    else:
+        build = _newest(all_statuses, context)
     if build is None:
         return None, f"no {context} build of {sha}."
     print(f"{context}: {build['state']} ({build['target_url']})")
@@ -106,18 +157,11 @@ def _check_build(sha, all_statuses, context, *, required):
         return None, (
             f"the newest {context} build of {sha} is {build['state']}, not success."
         )
-    # Step statuses link to <build URL>#<job id>. Only the newest build's
-    # steps count: a step that passed in another build of the commit (say a
-    # failed NIGHTLY=1 one) says nothing about this build.
-    latest = {}
-    for s in all_statuses:
-        if s["context"].startswith(context + "/") and (
-            s.get("target_url") or ""
-        ).startswith(build["target_url"] + "#"):
-            latest.setdefault(s["context"], s)  # newest first, so the first one wins
+    # Only this build's steps count: a step that passed in another build of
+    # the commit (say a failed NIGHTLY=1 one) says nothing about this build.
     passed = {
-        step_kind(c.removeprefix(context + "/"))
-        for c, s in latest.items()
+        step_kind(name)
+        for name, s in _steps(all_statuses, context, build).items()
         if s["state"] == "success"
     }
     missing = [kind for kind in required if kind not in passed]
@@ -141,7 +185,11 @@ def check(sha, all_statuses):
             sha, all_statuses, FUNCTIONAL_CONTEXT, required=(UNIT_TESTS,)
         )
         performance_url, perf_reason = _check_build(
-            sha, all_statuses, PERFORMANCE_CONTEXT, required=(HEAVY_PERF,)
+            sha,
+            all_statuses,
+            PERFORMANCE_CONTEXT,
+            required=(HEAVY_PERF,),
+            skip_light_perf=True,
         )
         if functional_url and performance_url:
             return f"{functional_url} and {performance_url}", None
