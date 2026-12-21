@@ -4265,6 +4265,130 @@ class TestBootstrapUnits(unittest.TestCase):
                 checked_split_steps,
             )
 
+    def test_resolve_image_marker_prefix_and_metadata(self) -> None:
+        bp = self.bp
+        full_sha = "0123456789abcdef0123456789abcdef01234567"
+        main_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+            "BUILDKITE_BRANCH": "main",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "false",
+        }
+        pr_env = {
+            "BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci",
+            "BUILDKITE_BRANCH": "feat/topic",
+            "BUILDKITE_COMMIT": full_sha,
+            "BUILDKITE_PULL_REQUEST": "4321",
+            "BUILDKITE_PULL_REQUEST_LABELS": "ready",
+        }
+
+        # Eligible main builds (post-merge, scheduled nightly/perf, UI rebuild,
+        # and post-cutover main builds).
+        for name, overrides in (
+            ("post_merge_main", {"BUILDKITE_SOURCE": "webhook"}),
+            ("nightly_main", {"NIGHTLY": "1", "BUILDKITE_SOURCE": "schedule"}),
+            ("perf_schedule_main", {"CI_SUITE": "perf"}),
+            ("manual_ui_main", {"BUILDKITE_SOURCE": "ui"}),
+            ("head_commit_main", {"BUILDKITE_COMMIT": "HEAD"}),
+            ("post_cutover_main", {"CI_PR_PUSH_CPU_ONLY": "1"}),
+        ):
+            with self.subTest(case=name):
+                ctx = bp.BuildContext.from_env({**main_env, **overrides})
+                self.assertEqual(bp.resolve_image_marker_prefix(ctx), "main")
+
+        # Ineligible builds: PRs (including a PR branch named main), overrides,
+        # canaries, merge queue, /ci, tags, non-main branches, and non-canonical
+        # pipeline slugs.
+        skip_cases: tuple[tuple[str, dict[str, str | None]], ...] = (
+            ("pr_build", {"BUILDKITE_PULL_REQUEST": "4321"}),
+            (
+                "pr_branch_named_main",
+                {"BUILDKITE_BRANCH": "main", "BUILDKITE_PULL_REQUEST": "4321"},
+            ),
+            ("merge_queue", {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            ("tag_build", {"BUILDKITE_TAG": "v0.32.0"}),
+            ("non_main_branch", {"BUILDKITE_BRANCH": "feat/topic"}),
+            ("release_branch", {"BUILDKITE_BRANCH": "releases/v0.32.0"}),
+            ("ci_image_override", {"CI_IMAGE": "example.com/repo:prebuilt"}),
+            ("vllm_commit_override", {"VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+            ("vllm_canary_suite", {"CI_SUITE": "vllm-canary"}),
+            ("legacy_integration_suite", {"CI_SUITE": "integration"}),
+            (
+                "vllm_canary_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"},
+            ),
+            (
+                "legacy_integration_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-integration"},
+            ),
+            ("torchtpu_nightly_env", {"TORCHTPU_NIGHTLY": "1"}),
+            ("torchtpu_canary_leg", {"TORCHTPU_NIGHTLY_LEG": "tpu-sync"}),
+            (
+                "torch_tpu_version_override",
+                {"TORCH_TPU_VERSION_OVERRIDE": "0.2.0.dev1"},
+            ),
+            (
+                "tpu_sync_version_override",
+                {"TPU_SYNC_TORCH_VERSION_OVERRIDE": "0.0.1.dev1"},
+            ),
+            (
+                "canary_torchtpu_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-torchtpu"},
+            ),
+            (
+                "canary_tpu_sync_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-tpu-sync"},
+            ),
+            ("dev_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-dev"}),
+            (
+                "coverage_pipeline_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-coverage"},
+            ),
+            (
+                "mq_canary_pipeline_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-ci-mq-canary"},
+            ),
+            (
+                "legacy_torchtpu_nightly_slug",
+                {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-torchtpu-nightly"},
+            ),
+            ("unset_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": None}),
+            ("empty_pipeline_slug", {"BUILDKITE_PIPELINE_SLUG": ""}),
+            ("ci_run_tpu_on_main", {"CI_RUN_TPU": "1"}),
+            ("ci_precheck_on_main", {"CI_PRECHECK": "1"}),
+        )
+        for name, overrides in skip_cases:
+            with self.subTest(case=f"skip_{name}"):
+                env = dict(main_env)
+                for key, value in overrides.items():
+                    if value is None:
+                        env.pop(key, None)
+                    else:
+                        env[key] = value
+                ctx = bp.BuildContext.from_env(env)
+                self.assertIsNone(bp.resolve_image_marker_prefix(ctx))
+
+        # End-to-end run_bootstrap publishes CI_IMAGE_MARKER_PREFIX only for
+        # eligible main builds and omits it for PRs, merge queue, canaries, and
+        # override builds.
+        rec_main = self._run_bootstrap({**main_env, "BUILDKITE_SOURCE": "webhook"})
+        self.assertIn(("CI_IMAGE_MARKER_PREFIX", "main"), rec_main.meta)
+        self.assertIn("Using CI image marker prefix: main", rec_main.stdout)
+
+        for name, env in (
+            ("pr_build", pr_env),
+            ("merge_queue", {**main_env, "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main"}),
+            ("vllm_canary", {**main_env, "CI_SUITE": "vllm-canary"}),
+            ("torchtpu_canary", {**main_env, "TORCHTPU_NIGHTLY": "1"}),
+            ("vllm_override", {**main_env, "VLLM_COMMIT_HASH_OVERRIDE": "abc123"}),
+        ):
+            with self.subTest(run_bootstrap_skip=name):
+                rec = self._run_bootstrap(env)
+                self.assertNotIn(
+                    "CI_IMAGE_MARKER_PREFIX",
+                    {key for key, _ in rec.meta},
+                )
+
 
 if __name__ == "__main__":
     unittest.main()
