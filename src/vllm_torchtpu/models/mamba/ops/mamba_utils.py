@@ -147,27 +147,18 @@ def gather_active_mamba_states(
     *,
     num_active: jax.Array,
 ) -> jax.Array:
-    """Gather float32 state rows only for active sequences needing carry.
+    """Gather float32 state rows for the first ``num_active`` sequences needing carry.
 
-    Bounds the ``fori_loop`` to ``num_active`` (and ``0`` when ``should_read``
-    is all ``False``, e.g. fresh prefills) so 1 active request in a
-    ``max_reqs=128`` batch reads at most 1 state slot instead of all 128 rows.
+    Rows past ``num_active`` or with ``should_read`` False are zero. One
+    vectorized gather reads all ``k_cap`` rows (``k_cap`` state slots of HBM
+    traffic, even for a mostly empty batch): a per-row loop costs a fixed
+    loop-iteration overhead per active request that is far larger than the
+    row copy itself.
     """
     k_cap = safe_slots.shape[0]
-    out_zeros = jnp.zeros((k_cap, *cache.shape[1:]), dtype=jnp.float32)
-    bound = jnp.where(
-        jnp.any(should_read), jnp.clip(num_active, 0, k_cap), jnp.int32(0)
-    )
-
-    def _body(idx: jax.Array, buf: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            should_read[idx],
-            lambda b: b.at[idx].set(cache[safe_slots[idx]].astype(jnp.float32)),
-            lambda b: b,
-            buf,
-        )
-
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, out_zeros)
+    read = should_read & (jnp.arange(k_cap, dtype=jnp.int32) < num_active)
+    read = read.reshape((k_cap,) + (1,) * (cache.ndim - 1))
+    return jnp.where(read, cache[safe_slots].astype(jnp.float32), 0.0)
 
 
 def pack_active_chunk_initial_states(
@@ -180,28 +171,28 @@ def pack_active_chunk_initial_states(
 ) -> jax.Array:
     """Compact initial states for chunked sequences in sequence-start order."""
     k_cap = init_states_compact.shape[0]
-    out_zeros = jnp.zeros(
-        (max(1, max_chunk_seqs), *init_states_compact.shape[1:]),
-        dtype=jnp.float32,
+    out_rows = max(1, max_chunk_seqs)
+    take = (
+        active_chunk_compact
+        & has_nonzero_init
+        & (jnp.arange(k_cap, dtype=jnp.int32) < num_active)
     )
-    bound = jnp.where(has_nonzero_init, jnp.clip(num_active, 0, k_cap), jnp.int32(0))
-
-    def _body(
-        idx: jax.Array, carry: tuple[jax.Array, jax.Array]
-    ) -> tuple[jax.Array, jax.Array]:
-        ord_idx, buf = carry
-        return jax.lax.cond(
-            active_chunk_compact[idx],
-            lambda c: (
-                c[0] + jnp.int32(1),
-                c[1].at[c[0]].set(init_states_compact[idx]),
-            ),
-            lambda c: c,
-            (ord_idx, buf),
+    # Taken rows get distinct destinations in [0, k_cap); the rest a distinct
+    # row past both that and `out_rows`, which `mode="drop"` discards.
+    dst = jnp.where(
+        take,
+        jnp.cumsum(take.astype(jnp.int32)) - 1,
+        out_rows + k_cap + jnp.arange(k_cap, dtype=jnp.int32),
+    )
+    return (
+        jnp.zeros((out_rows, *init_states_compact.shape[1:]), dtype=jnp.float32)
+        .at[dst]
+        .set(
+            init_states_compact.astype(jnp.float32),
+            mode="drop",
+            unique_indices=True,
         )
-
-    _, packed = jax.lax.fori_loop(jnp.int32(0), bound, _body, (jnp.int32(0), out_zeros))
-    return packed
+    )
 
 
 def scatter_mamba_states(
@@ -214,28 +205,23 @@ def scatter_mamba_states(
 ) -> jax.Array:
     """Scatter per-request state updates into ``cache``, dropping invalid slots.
 
-    When ``num_active`` is provided, iterates only over ``[0, num_active)``
-    so 1 active request writes 1 state slot rather than scattering ``max_reqs``
-    slices into HBM.
+    When ``num_active`` is provided, only rows ``[0, num_active)`` are written.
+    Kept rows target distinct slots (each request owns its state slot; only
+    the runner's null slot may be shared, and its contents are never read
+    back as a request's state); every dropped row gets a distinct
+    out-of-bounds index, so the scatter is declared ``unique_indices`` and
+    writes the kept rows in place in one op.
     """
     num_slots = cache.shape[0]
+    num_rows = updates.shape[0]
+    row_ids = jnp.arange(num_rows, dtype=jnp.int32)
     keep = valid_mask & (state_indices >= 0) & (state_indices < num_slots)
-    if num_active is None:
-        scatter_slots = jnp.where(keep, state_indices, num_slots)
-        return cache.at[scatter_slots].set(updates.astype(cache.dtype), mode="drop")
-
-    bound = jnp.clip(num_active, 0, updates.shape[0])
-    updates_cast = updates.astype(cache.dtype)
-
-    def _body(idx: jax.Array, cur_cache: jax.Array) -> jax.Array:
-        return jax.lax.cond(
-            keep[idx],
-            lambda c: c.at[state_indices[idx]].set(updates_cast[idx]),
-            lambda c: c,
-            cur_cache,
-        )
-
-    return jax.lax.fori_loop(jnp.int32(0), bound, _body, cache)
+    if num_active is not None:
+        keep = keep & (row_ids < num_active)
+    scatter_slots = jnp.where(keep, state_indices, num_slots + row_ids)
+    return cache.at[scatter_slots].set(
+        updates.astype(cache.dtype), mode="drop", unique_indices=True
+    )
 
 
 def pack_ragged_ssm_chunks(

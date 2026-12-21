@@ -21,6 +21,7 @@ import pytest
 
 from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     gather_active_mamba_states,
+    pack_active_chunk_initial_states,
     pack_ragged_ssm_chunks,
     run_replicated_shard_map,
     scatter_mamba_states,
@@ -118,3 +119,70 @@ def test_active_bounded_state_gather_and_scatter() -> None:
     np.testing.assert_allclose(np.asarray(updated[4]), -9.0)
     np.testing.assert_allclose(np.asarray(updated[0]), np.asarray(pool[0]))
     np.testing.assert_allclose(np.asarray(updated[2]), np.asarray(pool[2]))
+
+
+@pytest.mark.parametrize(
+    ("num_active", "all_active"),
+    [(0, False), (1, False), (5, False), (8, False), (8, True)],
+)
+def test_state_gather_scatter_pack_match_per_row_reference(
+    num_active: int, all_active: bool
+) -> None:
+    """Vectorized state gather/scatter/pack equal a per-row NumPy reference exactly."""
+    rng = np.random.default_rng(num_active)
+    num_slots, k_cap, max_chunk_seqs = 11, 8, 6
+    pool = rng.standard_normal((num_slots, 3, 4, 5)).astype(np.float32)
+    slots = rng.permutation(num_slots)[:k_cap].astype(np.int32)
+    slots[2] = -1  # an invalid slot must be dropped, not wrapped
+    flags = rng.random(k_cap) < 0.7
+    updates = rng.standard_normal((k_cap, 3, 4, 5)).astype(np.float32)
+    # all_active takes more rows than max_chunk_seqs: the overflow must drop.
+    active = np.ones(k_cap, bool) if all_active else rng.random(k_cap) < 0.6
+
+    want_gather = np.zeros((k_cap, 3, 4, 5), np.float32)
+    want_scatter = pool.copy()
+    want_pack = np.zeros((max_chunk_seqs, 3, 4, 5), np.float32)
+    packed = 0
+    for i in range(num_active):
+        if flags[i]:
+            want_gather[i] = pool[max(slots[i], 0)]
+            if slots[i] >= 0:
+                want_scatter[slots[i]] = updates[i]
+        if active[i]:
+            if packed < max_chunk_seqs:
+                want_pack[packed] = updates[i]
+            packed += 1
+
+    n = jnp.int32(num_active)
+    got_gather = gather_active_mamba_states(
+        jnp.asarray(pool),
+        jnp.asarray(np.maximum(slots, 0)),
+        jnp.asarray(flags),
+        num_active=n,
+    )
+    got_scatter = scatter_mamba_states(
+        jnp.asarray(pool),
+        jnp.asarray(slots),
+        jnp.asarray(flags),
+        jnp.asarray(updates),
+        num_active=n,
+    )
+    got_pack = pack_active_chunk_initial_states(
+        jnp.asarray(updates),
+        jnp.asarray(active),
+        jnp.bool_(True),
+        num_active=n,
+        max_chunk_seqs=max_chunk_seqs,
+    )
+    np.testing.assert_array_equal(np.asarray(got_gather), want_gather)
+    np.testing.assert_array_equal(np.asarray(got_scatter), want_scatter)
+    np.testing.assert_array_equal(np.asarray(got_pack), want_pack)
+
+    no_init = pack_active_chunk_initial_states(
+        jnp.asarray(updates),
+        jnp.asarray(active),
+        jnp.bool_(False),
+        num_active=n,
+        max_chunk_seqs=max_chunk_seqs,
+    )
+    np.testing.assert_array_equal(np.asarray(no_init), 0.0)
