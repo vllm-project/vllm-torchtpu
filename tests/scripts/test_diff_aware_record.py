@@ -256,7 +256,7 @@ class WiringTest(unittest.TestCase):
             stubs = {
                 # Stands in for install.py, which prints the package root.
                 "python3": "echo /fake/vllm_torchtpu",
-                "buildkite-agent": '[ "$1 $2" = "artifact upload" ] && exit 1\nexit 0',
+                "buildkite-agent": _FAIL_UPLOAD,
             }
             for name, body in stubs.items():
                 _write_stub(bin_dir, name, body)
@@ -276,9 +276,7 @@ class WiringTest(unittest.TestCase):
                     )
                     self.assertEqual(proc.returncode, expected, proc.stderr)
                     self.assertIn("Diff-aware recording on", proc.stdout)
-                    self.assertIn(
-                        "could not upload the diff-aware recordings", proc.stderr
-                    )
+                    self.assertIn(_UPLOAD_WARNING, proc.stderr)
 
     def test_switch_is_forwarded_into_the_pod(self) -> None:
         text = (_REPO_ROOT / ".buildkite/kubernetes/common.sh").read_text(
@@ -491,6 +489,11 @@ class MultihostRecordingTest(unittest.TestCase):
                 )
                 if role_var is not None and role_val is not None:
                     env[role_var] = role_val
+                # The manifests set STREAM_LOG, so one case runs the tail
+                # start and kill under the script's set -euo pipefail.
+                stream_dir = root / "engine_logs"
+                if role_var == "ROLE":
+                    env["STREAM_LOG"] = str(stream_dir / "head.log")
                 seen_file = root / "seen.txt"
                 show = (
                     f'printf "%s\\n%s\\n%s\\n" "$FNREC_OUT" "$FNREC_ROOT" '
@@ -507,6 +510,7 @@ class MultihostRecordingTest(unittest.TestCase):
                 self.assertEqual(lines[1], "/fake/vllm_torchtpu")
                 self.assertEqual(lines[2], "vllm_torchtpu")
                 self.assertIn(_UPLOAD, uploads_log.read_text(encoding="utf-8"))
+                self.assertEqual(stream_dir.is_dir(), role_var == "ROLE")
 
         # A failing upload only warns and preserves the command's exit code.
         root, env = self._make_env(
@@ -561,10 +565,14 @@ class MultihostRecordingTest(unittest.TestCase):
         ).stdout.split()
         if tuple(int(v) for v in version) < (4, 4):
             self.skipTest(f"bash {'.'.join(version)} cannot reset SIGINT")
-        # A shell started with SIGINT already ignored can never reset it, so
-        # the check means nothing if this test process ignores it.
-        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
-            self.skipTest("this test process ignores SIGINT")
+        # A shell started with SIGINT or SIGQUIT already ignored can never
+        # reset it, so the check means nothing if this test process ignores
+        # either.
+        if signal.SIG_IGN in (
+            signal.getsignal(signal.SIGINT),
+            signal.getsignal(signal.SIGQUIT),
+        ):
+            self.skipTest("this test process ignores SIGINT or SIGQUIT")
         probe = (
             "import signal, sys; open(sys.argv[1], 'w').write(str("
             "signal.getsignal(signal.SIGINT) is signal.default_int_handler"
