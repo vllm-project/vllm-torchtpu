@@ -765,7 +765,8 @@ def build_kind(ctx: BuildContext) -> str:
 # The lanes whose steps record which code they run in a Nightly of main
 # (records_diff_aware). Never perf: recording would skew its numbers.
 DIFF_AWARE_RECORD_LANES = frozenset({"tests", "integration"})
-# Set on each of those steps; kubernetes/run.sh records when it is 1.
+# Set on each of those steps; kubernetes/run.sh, single_host_engine.sh and
+# multihost_entry.sh record when it is 1.
 _DIFF_AWARE_RECORD_ENV = "CI_DIFF_AWARE_RECORD"
 
 
@@ -1250,7 +1251,8 @@ def _add_record_env(steps: Sequence[Any]) -> int:
 
     `steps` is the `steps` of `pipeline upload --dry-run --format json`, edited
     in place. Step env, not the pipeline's: it reaches only these steps, and
-    kubernetes/run.sh forwards it into the pod. Returns how many steps.
+    kubernetes/run.sh and run_multihost.sh forward it into the pods. Returns
+    how many steps.
     """
     count = 0
     for step in tpu_generations.own_steps(steps):

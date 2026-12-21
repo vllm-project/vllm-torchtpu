@@ -525,9 +525,18 @@ routed by the rules above instead. Recordings land under
 `diff_aware_recordings/fnrec/<step key>/<parallel job>/` and are uploaded as
 build artifacts after the step; a failed upload only warns. `ARTIFACTS_DIR`
 is left alone. A pod without `buildkite-agent` (the prod image), or one where
-the recorder cannot be installed, runs the step unrecorded. Steps that span
-several pods (`kubernetes/run_multihost.sh`) do not go through `run.sh` and
-are not recorded yet.
+the recorder cannot be installed, runs the step unrecorded. For multi-pod
+JobSet steps launched through `kubernetes/run_multihost.sh`, the two-replica
+GPC, P/D disagg, and Ray manifests record in `kubernetes/single_host_engine.sh`
+and `kubernetes/multihost_entry.sh`: each pod writes under
+`diff_aware_recordings/fnrec/<step key>/<parallel job>/<pod>/` (its role
+name, else its short hostname, or `host-<index>` on a Ray slice) so peers do
+not collide on artifact paths, and traps `SIGTERM` so peer pods torn down once
+the head succeeds still upload their recordings. The recorder writes each
+record as it happens, so a torn-down pod's recording keeps everything it ran;
+only its `#end` line, which marks a clean exit, is missing. The other
+multi-pod manifests (`--backend mp` / `mp_multihost_entry.sh`, `k3_1p1d.sh`,
+`disagg_engine.sh`) do not record.
 
 Bootstrap sets the variable on every step of the `tests` and `integration`
 lanes of a Nightly of main: the scheduled `NIGHTLY=1` build and a
