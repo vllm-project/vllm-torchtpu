@@ -138,6 +138,7 @@ def is_supported(
         "exclude_neg_inf",
         "unordered",
         "scheduling_group_id",
+        "order_in_kernel",
     ),
 )
 def streaming_topk(
@@ -152,6 +153,7 @@ def streaming_topk(
     logical_blocks: jax.Array | None = None,
     start_request: jax.Array | None = None,
     scheduling_group_id: int | None = None,
+    order_in_kernel: bool = False,
 ) -> jax.Array:
     """Return exact Top-K token IDs for each score row.
 
@@ -170,6 +172,11 @@ def streaming_topk(
             unless unordered=True; padded blocks must have ineligible scores.
         start_request: Optional scalar request offset in logical_blocks; default 0.
         scheduling_group_id: Optional XLA scheduling-group ID.
+        order_in_kernel: Write the block visit order into VMEM from constants
+            instead of taking it as an operand, which XLA copies on the
+            TensorCore before every call. Its unrolled writes lengthen the
+            kernel, so only prefill tiles, whose calls sit at the head of the
+            SparseCore chain, take it.
 
     Returns:
         Int32 [rows, k] token IDs, padded with -1. IDs are score-column indices
@@ -242,13 +249,15 @@ def streaming_topk(
     order_width = (
         pl.cdiv(num_blocks, hbm_alignment) * hbm_alignment if num_blocks > 2 else 0
     )
+    order = []
     block_order = ()
     if order_width:
         order = list(range(1, num_blocks))
         random.Random(0).shuffle(order)
         order.insert(0, 0)
         order.extend([0] * (order_width - num_blocks))
-        block_order = (jnp.asarray(order, jnp.int32),)
+        if not order_in_kernel:
+            block_order = (jnp.asarray(order, jnp.int32),)
     sizes = _buffer_sizes(
         k,
         valid_width,
@@ -342,7 +351,14 @@ def streaming_topk(
         lane_ids = jnp.arange(lanes, dtype=jnp.int32)
         if order_width:
             visit_order = order_scratch[0]
+        if order_width and not order_in_kernel:
             pltpu.async_copy(order_refs[0], visit_order, sem).wait()
+        elif order_width:
+            for base in range(0, order_width, lanes):
+                values = jnp.full((lanes,), order[base], jnp.int32)
+                for j in range(1, lanes):
+                    values = jnp.where(lane_ids == j, order[base + j], values)
+                visit_order[pl.ds(base, lanes)] = values
         request_start = 0
         if mapped:
             logical_blocks_ref = mapping_refs[0]

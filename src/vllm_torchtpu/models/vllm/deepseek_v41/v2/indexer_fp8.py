@@ -567,6 +567,7 @@ def _select_fp8_indexer_jax(
         reconstruct_threshold=topk_reconstruction_threshold(topk),
         # Attention re-sorts the records; skip ID tie-breaks and output sorting.
         unordered=unordered,
+        order_in_kernel=prefill_chunk_rows is not None,
     )
     chunk_rows = prefill_chunk_rows or indexer_query_rows(tokens, query_tile)
     # Decode top-k scans only the blocks that can hold a winner. Publishing
