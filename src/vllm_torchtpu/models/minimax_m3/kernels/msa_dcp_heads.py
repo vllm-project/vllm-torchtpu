@@ -2285,9 +2285,14 @@ def rotate_queries_exchange(
             + [pltpu.SemaphoreType.DMA(())],
         ),
         out_shape=jax.ShapeDtypeStruct(out_shape, q.dtype),
+        # Every copy is retired (local and sends) and every receive waited at
+        # the last step; offsets are block and replica arithmetic: no Mosaic
+        # bounds or exit-semaphore checks.
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             collective_id=_EXCHANGE_COLLECTIVE_ID,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_q_rotate_exchange",

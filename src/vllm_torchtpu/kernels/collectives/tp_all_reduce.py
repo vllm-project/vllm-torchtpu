@@ -204,7 +204,14 @@ def _gather_call(n: int, m: int, w: int, dtype):
             out_specs=vmem,
             scratch_shapes=[pltpu.SemaphoreType.DMA((n,)) for _ in range(2)],
         ),
-        compiler_params=pltpu.CompilerParams(collective_id=COLLECTIVE_ID),
+        # Every copy is waited (each receive, then each send) and every block
+        # offset is a mesh index times m: no Mosaic bounds or exit-semaphore
+        # checks.
+        compiler_params=pltpu.CompilerParams(
+            collective_id=COLLECTIVE_ID,
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
+        ),
         name=f"tp_all_gather_small-m_{m}-w_{w}-n_{n}",
     )
 
