@@ -1026,16 +1026,6 @@
       "concise_description": "Could not import `envs` from `vllm_torchtpu.models.qwen4_exp.experimental`"
     },
     {
-      "path": "src/vllm_torchtpu/runner/adapt_carry.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_postfwd_subst_fused` in module `vllm_torchtpu.runner.tpu_runner`"
-    },
-    {
-      "path": "src/vllm_torchtpu/runner/decode_carry.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `_postfwd_subst_fused` in module `vllm_torchtpu.runner.tpu_runner`"
-    },
-    {
       "path": "src/vllm_torchtpu/runner/kv_cache_dsv4.py",
       "name": "unsupported-operation",
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
@@ -1888,6 +1878,16 @@
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "bad-argument-type",
+      "concise_description": "Argument `list[Tensor | VfyChunk | Any]` is not assignable to parameter `logits_list` with type `list[Tensor]` in function `ExecuteModelState.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `DraftAsmResult | list[Tensor] | tuple[()]` is not assignable to parameter `iterable` with type `Iterable[@_]` in function `list.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
       "concise_description": "Argument `DraftAsmResult | Tensor | list[Tensor] | None` is not assignable to parameter `drafts` with type `Tensor | list[Tensor] | None` in function `TPUModelRunner._sync_replicated_drafts_across_tp`"
     },
     {
@@ -1904,6 +1904,11 @@
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `AttentionMetadataBuilder` has no attribute `is_mamba_group`"
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
@@ -1989,36 +1994,6 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `_RowSubsetPadding` has no attribute `held`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `object` has no attribute `note`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `object` has no attribute `note`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `_vfy`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `object` has no attribute `note`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
@@ -2109,21 +2084,6 @@
       "path": "src/vllm_torchtpu/tpu_info.py",
       "name": "bad-return",
       "concise_description": "Returned type `None` is not assignable to declared return type `str`"
-    },
-    {
-      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `pp_push`"
-    },
-    {
-      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `pp_settle`"
-    },
-    {
-      "path": "src/vllm_torchtpu/worker/tpu_worker.py",
-      "name": "missing-attribute",
-      "concise_description": "Object of class `TPUModelRunner` has no attribute `pp_drains_before_handoff`"
     }
   ]
 }

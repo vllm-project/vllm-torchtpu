@@ -63,6 +63,7 @@ def _sample_tokens_runner(logits_list, num_reqs_list, **overrides):
             distributed_sampling_modes=[],
             kv_save_nan_check=None,
             prompt_logprobs_chunks=[],
+            candidate_chunks=[],
         ),
         input_batch=SimpleNamespace(
             max_num_logprobs=None,
@@ -327,6 +328,7 @@ def step_runner(
             num_logprobs={},
             logprob_token_ids={},
             all_greedy=True,
+            generators={},
             num_tokens_no_spec=[n for chunk in chunks for _, n in chunk],
             num_computed_tokens_cpu=np.zeros(num_reqs, dtype=np.int32),
             token_ids_cpu=np.zeros((num_reqs, 2 * bucket), dtype=np.int32),

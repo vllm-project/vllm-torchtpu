@@ -206,6 +206,7 @@ def _set_exec_state(
         distributed_sampling_modes=[],
         kv_save_nan_check=None,
         prompt_logprobs_chunks=[],
+        candidate_chunks=[],
     )
 
 

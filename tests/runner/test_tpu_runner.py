@@ -647,6 +647,7 @@ def test_mtp_prefill_warmup_on_a_pipeline_runs_once_on_every_stage(succeeds):
     # so a stage never retries on its own.
     attempts = MagicMock(return_value=succeeds)
     runner = SimpleNamespace(
+        _pp_wave=None,
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
@@ -683,6 +684,7 @@ def test_mtp_prefill_warmup_fills_every_bucket():
     # rank. Prompts above one scheduler step collapse onto its size.
     attempts = MagicMock(return_value=True)
     runner = SimpleNamespace(
+        _pp_wave=None,
         enforce_eager=False,
         speculative_config=object(),
         parallel_config=SimpleNamespace(
@@ -717,6 +719,7 @@ def test_spec_decode_warmup_sweeps_batches_at_the_shortest_and_longest_prompt(
     one = MagicMock(return_value=True)
     batch = MagicMock()
     runner = SimpleNamespace(
+        _shard_head_owner=None,
         enforce_eager=False,
         _is_async_drafter=True,
         input_batch=SimpleNamespace(num_reqs=0),
@@ -1012,7 +1015,10 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     vllm_config = SimpleNamespace(speculative_config=spec, model_config=None)
     last = SimpleNamespace(speculative_config=spec, _pp_is_last=True)
     middle = SimpleNamespace(
-        speculative_config=spec, _pp_is_last=False, vllm_config=vllm_config
+        _init_vps_state=lambda: None,
+        speculative_config=spec,
+        _pp_is_last=False,
+        vllm_config=vllm_config,
     )
     assert TPUModelRunner._is_async_drafter.fget(last) is True
     assert TPUModelRunner._is_async_drafter.fget(middle) is False
@@ -1068,6 +1074,7 @@ def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
             enable_adaptive_verification=False,
         )
         runner = SimpleNamespace(
+            _init_vps_state=lambda: None,
             speculative_config=spec,
             vllm_config=SimpleNamespace(speculative_config=spec, model_config=None),
             _pp_is_last=True,
@@ -1406,7 +1413,9 @@ def test_get_finished_kv_transfers_drains_invalid_block_ids(
     connector.get_block_ids_with_load_errors_group_index.return_value = 2
     connector.build_connector_worker_meta.return_value = {"jobs": []}
     connector.get_kv_connector_stats.return_value = stats
-    runner = SimpleNamespace(_stage_timing=MagicMock())
+    runner = SimpleNamespace(
+        _submit_deferred_kv_loads=lambda: None, _stage_timing=MagicMock()
+    )
     runner._stage_timing.take_samples.return_value = (cpu_samples, device_samples)
     scheduler_output = SimpleNamespace(finished_req_ids={"finished"})
 
@@ -2985,7 +2994,6 @@ class TestUnifiedReadOffsetMigration:
         for name in (
             "_pad_dev_to_bucket",
             "_expand_pool_split",
-            "_spec_seed_sources",
             "_spec_seed_copies",
             "_mamba_column_stride",
         ):
@@ -4918,6 +4926,7 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     monkeypatch.setattr(tpu_runner_mod, "synchronize_tensors", lambda _out: None)
 
     runner = SimpleNamespace(
+        _substitute_source_rows=lambda: [8],
         scheduler_config=SimpleNamespace(async_scheduling=True),
         num_reqs_paddings=[8],
         num_tokens_paddings=[16],
@@ -5296,6 +5305,7 @@ def test_spec_warmup_failure_hook_sees_the_retry(monkeypatch, fatal_on):
 
     monkeypatch.setattr(tpu_runner.envs, "SPEC_WARMUP", True)
     runner = SimpleNamespace(
+        _shard_head_owner=None,
         enforce_eager=False,
         _is_async_drafter=True,
         input_batch=SimpleNamespace(num_reqs=0),
@@ -5372,6 +5382,8 @@ def _glue_runner(
         "_async_spec_glue_shapes",
         "_park_async_spec_source",
         "_verify_logits_paddings",
+        "_substitute_source_rows",
+        "_pad_substitute_source",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
     return runner

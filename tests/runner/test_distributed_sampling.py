@@ -202,6 +202,7 @@ def _make_batch(
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
         logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
+        generators={},
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
@@ -1004,6 +1005,8 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         )
 
     runner = SimpleNamespace(
+        _pp_last_async_output=False,
+        _shard_head_owner=None,
         model_adapter=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
@@ -1115,6 +1118,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_sample_tokens_pp_intermediate_stage",
         "sample_tokens",
         "execute_model",
+        "_shard_candidates_this_step",
     ):
         setattr(runner, name, getattr(TPUModelRunner, name).__get__(runner))
 
