@@ -436,6 +436,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS: int = 0
     VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
     VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
     VLLM_TPU_PREFILL_SRPT: bool = False
@@ -3191,6 +3192,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ago, which bounds how long holds starve a prompt's TTFT. 0 turns it off.
     "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
+    ),
+    # PrefillSpacingScheduler: the TPOT target defers prefill only while more
+    # than this many requests decode, so held prefill runs when it stalls few
+    # of them. 0 (default): at any count.
+    "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS", 0
     ),
     # PrefillSpacingScheduler: a decoding request up to this many seconds past
     # its TPOT budget still holds prefill under VLLM_TPU_PREFILL_TPOT_TARGET_MS

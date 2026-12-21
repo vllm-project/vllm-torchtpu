@@ -180,6 +180,7 @@ def test_new_envs_default_off(monkeypatch):
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S",
         "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS",
         "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON",
+        "VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS",
     ):
         monkeypatch.delenv(k, raising=False)
     assert envs.VLLM_TPU_PREFILL_TPOT_PRICED is False
@@ -187,3 +188,23 @@ def test_new_envs_default_off(monkeypatch):
     assert envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S == 0.0
+    assert envs.VLLM_TPU_PREFILL_TPOT_HOLD_MIN_DECODERS == 0
+
+
+def test_hold_min_decoders_lets_prefill_run_with_few_decoders():
+    now = time.monotonic()
+    s = _sched(target_ms=6.0, horizon=24.0)
+    s.max_hold_s = 10.0
+    s._held_since = None
+    s._seen_out = {}
+    s._step_s = {_DECODE: 0.005, _LONG: 0.165}
+    s.running = [_req("p", 10, 0, is_prefill_chunk=True)]
+    decoders = [_req(f"d{i}", 1000, 100, is_prefill_chunk=False) for i in range(3)]
+    s._decode_t0 = {r.request_id: now - 0.5 for r in decoders}
+    s._seen_out = {r.request_id: r.num_output_tokens for r in decoders}
+    s.hold_min_decoders = 0
+    assert s._hold_for_tpot(decoders, None)
+    s.hold_min_decoders = 3
+    assert not s._hold_for_tpot(decoders, None)
+    s.hold_min_decoders = 2
+    assert s._hold_for_tpot(decoders, None)
