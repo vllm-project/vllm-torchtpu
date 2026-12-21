@@ -1938,7 +1938,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # kernel, so less code to load into instruction memory per call. Level 1:
     # activation, output rows, combine matrix and k-slices, gather blocks;
     # level 2 (default): also mask zeroing, hidden-state sanitize and every
-    # combine column block. Same values. Empty = off.
+    # combine column block; level 3: level 2's once-per-call loops, and every
+    # step of the row buckets above 32 rows (matmul columns included; rare at
+    # decode), the smaller buckets' per-entry steps straight-line. Same values.
+    # Empty = off.
     "TPU_MOE_DECODE_STREAM_FOLD_COMPACT": env_str(
         "TPU_MOE_DECODE_STREAM_FOLD_COMPACT", ""
     ),

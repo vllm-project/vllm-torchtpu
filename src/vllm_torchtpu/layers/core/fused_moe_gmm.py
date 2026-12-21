@@ -2203,16 +2203,16 @@ def _fold_overlap(num_tokens: int) -> str:
 
 def _fold_compact(num_tokens: int) -> int:
     """gmm_decode_stream_fold's compact level for this bucket from
-    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` entries (level 1
-    or 2, default 2) separated by ``;`` or ``,``; 0 outside them."""
+    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` entries (level 1,
+    2 or 3, default 2) separated by ``;`` or ``,``; 0 outside them."""
     raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
     spans = []
     for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
-        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([12]))?", span)
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([123]))?", span)
         if m is None or int(m.group(1)) > int(m.group(2)):
             raise ValueError(
                 f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
-                "want <lo>-<hi>[:<level 1|2>][;...], lo <= hi"
+                "want <lo>-<hi>[:<level 1|2|3>][;...], lo <= hi"
             )
         lo, hi = int(m.group(1)), int(m.group(2))
         if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in spans):

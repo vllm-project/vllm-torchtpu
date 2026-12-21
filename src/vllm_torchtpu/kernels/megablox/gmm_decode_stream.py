@@ -53,6 +53,7 @@ _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
 _ACT_COLS = 512  # columns per activation / output-merge step
+_COLD_ROWS = 32  # entry rows above which fold compact 3 rolls a bucket (rare at decode)
 _VMEM_MARGIN = 2 << 20  # Mosaic internal scratch over vmem_bytes()
 
 
@@ -170,7 +171,9 @@ class _Fold(NamedTuple):
     overlap: str = ""
     # Cold loops rolled (_col_steps): 0 none; 1 the per-entry activation and
     # write-back, the combine matrix, combine k-slices and gather blocks; 2 also
-    # the mask zeroing, sanitize and every combine column block
+    # the mask zeroing, sanitize and every combine column block; 3 level 2's
+    # once-per-call loops, and every step (matmul columns too) of the buckets
+    # above _COLD_ROWS rows only (the smaller buckets' steps straight-line)
     compact: int = 0
 
 
@@ -219,7 +222,11 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
-    compact = fold is not None and fold.compact >= 1
+    level = 0 if fold is None else fold.compact
+
+    def rolled(mb) -> bool:
+        """Whether bucket mb runs its per-entry steps as loops."""
+        return level in (1, 2) or (level >= 3 and mb > _COLD_ROWS)
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start. With
@@ -369,21 +376,20 @@ def _stream(
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
 
-        def scales(c0, blocks):
+        def scales(c0, blocks, high):
             """f32 scales of the chunk's quant blocks `blocks`, columns c0 to c0+255."""
             if not packed:
                 return s_slot[blocks, pl.ds(c0, _NCOL)]
-            high = c0 >= n // 2
             words = s_slot[blocks, pl.ds(c0 - n // 2 if high else c0, _NCOL)]
             return scale_pairs.unpack_half(words, high)
 
-        for c0 in range(0, n, _NCOL):
-            acc = a_ref[ai, 0:mb, c0 : c0 + _NCOL]
+        def col_block(c0, high):
+            acc = a_ref[ai, 0:mb, pl.ds(c0, _NCOL)]
             if bf16:
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
                 # in bf16, one matmul over the slice (f32 sums per slice).
                 w = w_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
-                sc = scales(c0, slice(None)).astype(x.dtype)
+                sc = scales(c0, slice(None), high).astype(x.dtype)
                 w = (w.reshape(kbc, qb, _NCOL) * sc[:, None, :]).reshape(chunk, _NCOL)
                 acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
             else:
@@ -398,8 +404,21 @@ def _stream(
                         preferred_element_type=jnp.float32,
                     )
                     # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * scales(c0, slice(kb, kb + 1))
-            a_ref[ai, 0:mb, c0 : c0 + _NCOL] = acc
+                    acc = acc + blk * scales(c0, slice(kb, kb + 1), high)
+            a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
+
+        if level >= 3 and mb > _COLD_ROWS and w_all is None:
+            # A rare bucket: one copy of the column block per half (the
+            # halves read different scale words), each in a loop.
+            half = n // 2 if packed else n
+            for lo in range(0, n, half):
+                _col_steps(
+                    half // _NCOL, _NCOL,
+                    lambda c0, lo=lo: col_block(lo + c0, packed and lo > 0), True,
+                )
+        else:
+            for c0 in range(0, n, _NCOL):
+                col_block(c0, packed and c0 >= n // 2)
 
         @pl.when(c == c1 - 1)
         def _():
@@ -413,7 +432,7 @@ def _stream(
                     _gmm.gate_up_act(gate, up, fuse_act).astype(x_ref.dtype)
                 )
 
-            _col_steps(f // act_cols, act_cols, act, compact)
+            _col_steps(f // act_cols, act_cols, act, rolled(mb))
 
         @pl.when(c == ce - 1 if fold is not None else False)
         def _():
@@ -434,7 +453,7 @@ def _stream(
                 y = y.astype(fold.buf_ref.dtype)
                 fold.buf_ref[idx] = jnp.where(mine, y, fold.buf_ref[idx])
 
-            _col_steps(n // act_cols, act_cols, put, compact)
+            _col_steps(n // act_cols, act_cols, put, rolled(mb))
 
         @pl.when(c == ce - 1 if fold is None else False)
         def _():
