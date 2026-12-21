@@ -20,6 +20,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from torch.utils._python_dispatch import TorchDispatchMode
 
 from tests.runner.precompile_sweep_checks import ops_outside_aten as _ops_outside_aten
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
@@ -208,6 +209,39 @@ def test_non_greedy_warmups_are_the_random_sampler_variants(
         assert runner.drafter.warmed_q_lengths == (
             list(dict.fromkeys(n for n, _ in PAIRS)) if probabilistic else []
         )
+
+
+def test_non_greedy_warmup_gathers_params_by_segment_ids(monkeypatch):
+    """Serving gathers temperatures/top_k/top_p from [padded_num_reqs, 1]
+    params by segment_ids; those eager gathers compile per
+    (padded_num_reqs, padded_logits_length) pair. The sweep must run them
+    at every pair it warms, not pass pre-expanded [num_tokens, 1] tensors."""
+    gathers: list[
+        tuple[tuple[int, ...], torch.dtype, tuple[int, ...], torch.dtype]
+    ] = []
+
+    class _RecordIndex(TorchDispatchMode):
+        def __torch_dispatch__(self, func, types, args=(), kwargs=None):
+            if func is torch.ops.aten.index.Tensor:
+                source, index = args[0], args[1][0]
+                gathers.append(
+                    (tuple(source.shape), source.dtype, tuple(index.shape), index.dtype)
+                )
+            return func(*args, **(kwargs or {}))
+
+    monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
+    monkeypatch.delenv(FLAG, raising=False)
+    runner, _ = _runner()
+    runner._hidden_states_dtype = torch.bfloat16
+    with _RecordIndex():
+        TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
+    # Three gathers (temperatures, top_k, top_p) per warmed pair, each from
+    # [num_reqs, 1] by a [num_tokens] segment_ids.
+    assert gathers == [
+        ((num_reqs, 1), dtype, (num_tokens,), torch.int64)
+        for num_tokens, num_reqs in PAIRS
+        for dtype in (torch.bfloat16, torch.int32, torch.float32)
+    ]
 
 
 class _DtypeSampler(_Sampler):

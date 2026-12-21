@@ -8948,16 +8948,18 @@ class TPUModelRunner(GPUModelRunner):
                 _, target_logits_ng = self.spec_gather_bonus_and_target_logits(
                     dummy_logits, bonus_logits_indices, target_logits_indices
                 )
+                # Match _sample_spec_verify_chunk by compiling all three segment_ids
+                # gathers for every (padded_num_reqs, padded_logits_length) pair.
                 warm_temps = torch.zeros(
-                    (num_tokens, 1),
+                    (num_reqs, 1),
                     dtype=self._hidden_states_dtype,
-                ).to(self.device)
-                warm_top_k = torch.zeros((num_tokens, 1), dtype=torch.int32).to(
+                ).to(self.device)[segment_ids]
+                warm_top_k = torch.zeros((num_reqs, 1), dtype=torch.int32).to(
                     self.device
-                )
-                warm_top_p = torch.ones((num_tokens, 1), dtype=torch.float32).to(
+                )[segment_ids]
+                warm_top_p = torch.ones((num_reqs, 1), dtype=torch.float32).to(
                     self.device
-                )
+                )[segment_ids]
                 warm_recover_u = torch.zeros(
                     (num_tokens, self.vocab_size),
                     dtype=torch.float32,
