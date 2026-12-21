@@ -44,6 +44,14 @@ def test_plan():
     assert S.plan(1024, 256) == ((16, 32, 48, 128), 128)
 
 
+def test_fold_plan():
+    # The fold's small-m tiles stop at 64 rows; the large-m plan is plan()'s.
+    assert S._fold_plan(32, 8) == ((16, 32), None)
+    assert S._fold_plan(384, 96) == ((16, 32, 64), None)  # plan(): 112-row cap
+    assert S._fold_plan(512, 128) == ((16, 32, 64), None)
+    assert S._fold_plan(1024, 256) == S.plan(1024, 256)
+
+
 def test_eligible_rejects():
     fp4 = jnp.float4_e2m1fn
     lhs = jax.ShapeDtypeStruct((32, 512), jnp.bfloat16)

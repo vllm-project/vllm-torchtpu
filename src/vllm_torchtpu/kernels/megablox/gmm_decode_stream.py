@@ -782,6 +782,7 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
             lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
+
         def zero(b, carry):
             s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
             buf[:, pl.ds(s0, _SLOT_BLOCK), :] = jnp.zeros(
