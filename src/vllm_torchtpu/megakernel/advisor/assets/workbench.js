@@ -575,11 +575,11 @@
     const { effTp: curEffTp, effPcp: curEffPcp } = effectiveAxes(phase, Math.max(1, num('ctl-tp', 1)), Math.max(1, num('ctl-dcp', 1)), Math.max(1, num('ctl-pcp', 1)));
     let nextLayerGroups = Array.isArray(base.layer_groups) ? [...base.layer_groups] : [];
     const targetLayout = (DATA.phase_layouts || {})[isPrefill ? 'prefill' : 'decode'];
-    if ((wasPrefill !== isPrefill) || (curEp > curEffTp * curDp * curEffPcp)) {
-      if (targetLayout) { for (const ax of MESH_AXES) setControlVal(`ctl-${ax}`, targetLayout[ax] || 1); nextLayerGroups = Array.isArray(targetLayout.layer_groups) ? [...targetLayout.layer_groups] : []; }
+    const switchLayout = (wasPrefill !== isPrefill) || (curEp > curEffTp * curDp * curEffPcp);
+    if (switchLayout) {
+      if (targetLayout) { for (const ax of MESH_AXES) setControlVal(`ctl-${ax}`, targetLayout[ax] || 1); nextLayerGroups = Array.isArray(targetLayout.layer_groups) ? [...targetLayout.layer_groups] : []; syncPhaseOverrides(targetLayout); }
       else if (curEp > curEffTp * curDp * curEffPcp) setControlVal('ctl-ep', Math.max(1, curEffTp * curDp * curEffPcp));
     }
-    if (wasPrefill !== isPrefill && targetLayout) syncPhaseOverrides(targetLayout);
     if (batchEl && def.batch != null) {
       const dp = Math.max(1, num('ctl-dp', 1)), targetBatch = Math.ceil(Math.max(1, isPrefill ? dp : Number(def.batch)) / dp) * dp;
       batchEl.max = String(Math.max(Number(batchEl.max || 1024), targetBatch)); batchEl.value = String(targetBatch);
@@ -594,8 +594,8 @@
       ...base, ...resetMoe, phase, isl: Number(def.isl != null ? def.isl : (base.isl || 4096)), osl: Number(def.osl != null ? def.osl : (isPrefill ? 0 : 1024)),
       chunk_size: (isPrefill || phase === 'mixed') ? seqVal : 0, spec_tokens: Number(def.spec_tokens != null ? def.spec_tokens : 0),
       kv_split: nextKvSplit, layer_groups: nextLayerGroups,
-      layout_execution: targetLayout ? (targetLayout.execution != null ? targetLayout.execution : 'full') : base.layout_execution,
-      layout_host_table_hbm_overrides: targetLayout ? nonEmptyOverrideMapOrNull(targetLayout.host_table_hbm_overrides) : base.layout_host_table_hbm_overrides,
+      layout_execution: (switchLayout && targetLayout) ? (targetLayout.execution != null ? targetLayout.execution : 'full') : base.layout_execution,
+      layout_host_table_hbm_overrides: (switchLayout && targetLayout) ? nonEmptyOverrideMapOrNull(targetLayout.host_table_hbm_overrides) : base.layout_host_table_hbm_overrides,
       batch_explicit: !isPrefill,
     };
     S.activeWorkload = null; requestAdvise(); if (S.stageTab === 'phase') requestPhaseMap();

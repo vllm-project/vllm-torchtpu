@@ -119,6 +119,7 @@ from .vmem import (
     ced_has_potential_row_reduction,
     compute_all_reduce_transfer_cost,
     compute_per_token_vmem_bytes,
+    compute_step_token_counts,
     dsa_query_gather_dim,
     effective_dcp,
     effective_host_table_hbm_resident,
@@ -1954,11 +1955,15 @@ class _ScopeContextBuilder:
             if resolved.include_pp_handoff is None
             else resolved.include_pp_handoff
         )
-        self.uncached_isl = max(
-            1, round(workload.isl * (1.0 - workload.prefix_hit_rate))
-        )
-        self.batch_local = ceil(workload.batch / workload.dp)
-        chunk_isl = workload.chunk_size or self.uncached_isl
+        (
+            self.uncached_isl,
+            self.batch_local,
+            chunk_isl,
+            self.verify_tokens,
+            self.decode_tokens,
+            self.prefill_rows,
+            self.active_tokens,
+        ) = compute_step_token_counts(workload, self.eff_pcp)
         self.prefill_tokens_per_req = (
             chunk_isl if workload.phase in ("prefill", "mixed") else 0
         )
@@ -1967,33 +1972,6 @@ class _ScopeContextBuilder:
         self.eff_ctx = workload.context or (
             workload.isl + (0 if workload.phase == "prefill" else workload.osl // 2)
         )
-        s_tok = workload.spec_tokens
-        self.verify_tokens = (
-            max(1, s_tok) + 1
-            if workload.phase == "verify"
-            else (s_tok + 1 if s_tok > 0 else 1)
-        )
-        pf_tok = (
-            ceil(workload.chunk_size / self.eff_pcp)
-            if workload.chunk_size
-            else ceil(
-                self.batch_local
-                * self.uncached_isl
-                / max(1, (workload.microbatches or 1) * self.eff_pcp)
-            )
-        )
-        self.decode_tokens = (
-            0
-            if workload.phase == "prefill"
-            else self.batch_local
-            * (1 if workload.phase == "decode" else self.verify_tokens)
-        )
-        self.prefill_rows = (
-            pf_tok
-            if workload.phase == "prefill"
-            else (self.chunk_tokens if workload.phase == "mixed" else 0)
-        )
-        self.active_tokens = self.decode_tokens + self.prefill_rows
         self.real_step_tokens = float(
             (
                 workload.chunk_size
@@ -2006,7 +1984,10 @@ class _ScopeContextBuilder:
         self.kv_read_batches = (
             min(
                 float(self.batch_local),
-                max(1.0, (pf_tok * self.eff_pcp) / max(1, self.uncached_isl)),
+                max(
+                    1.0,
+                    (self.prefill_rows * self.eff_pcp) / max(1, self.uncached_isl),
+                ),
             )
             if workload.phase == "prefill"
             else float(self.batch_local)

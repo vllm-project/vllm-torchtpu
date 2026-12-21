@@ -89,6 +89,7 @@ from .verdict import advise, find_scope_estimate, search_layer_groups
 from .vmem import (
     can_group_moe_in_scope,
     compute_per_token_vmem_bytes,
+    compute_step_token_counts,
     default_ep_degree,
     effective_host_table_hbm_resident,
     effective_moe_mode_for_scope,
@@ -97,6 +98,7 @@ from .vmem import (
     is_slice_topology_supported,
     max_ici_slice_cores,
     mesh_divisibility_reasons,
+    validate_advise_inputs,
 )
 
 if TYPE_CHECKING:
@@ -998,20 +1000,26 @@ def _remap_preset_regime(
     workload: WorkloadSpec,
     layout_preset: DeploymentPreset,
     saturation_params: tuple[int, int] | None,
-) -> tuple[tuple[str, WorkloadSpec], ...]:
+    *,
+    base_moe_explicit: bool = False,
+) -> tuple[tuple[str, WorkloadSpec, bool], ...]:
     """Map one reference workload onto prefill or saturation preset layouts."""
     if workload.phase == "prefill":
         mapped = _apply_preset_layout(
             replace(workload, dcp=1), layout_preset.prefill, align_batch=True
         )
-        return ((label, mapped),)
+        return ((label, mapped, False),)
     sat_layout = layout_preset.saturation
     if sat_layout is not None and saturation_params is not None:
         sat_batch, sat_spec = saturation_params
         if label.startswith("Decode Saturated"):
             entry = f"Decode Saturated (B={sat_batch} over DP{sat_layout.dp}, T=1, 32K)"
             return (
-                (entry, _apply_preset_layout(workload, sat_layout, batch=sat_batch)),
+                (
+                    entry,
+                    _apply_preset_layout(workload, sat_layout, batch=sat_batch),
+                    False,
+                ),
             )
         if label.startswith("Spec Verify High"):
             entry = (
@@ -1027,8 +1035,11 @@ def _remap_preset_regime(
                 else "grouped_on_chip",
                 moe_mode_explicit=True,
             )
-            return ((label, workload), (entry, sat_verify))
-    return ((label, workload),)
+            return (
+                (label, workload, False),
+                (entry, sat_verify, not base_moe_explicit),
+            )
+    return ((label, workload, False),)
 
 
 def _regime_dedup_key(
@@ -1049,16 +1060,16 @@ def _regime_dedup_key(
     )
 
 
-def _with_preset_prefill(
+def _with_preset_prefill_tagged(
     workloads: tuple[tuple[str, WorkloadSpec], ...],
     layout_preset: DeploymentPreset | None,
     *,
     base_moe_explicit: bool = False,
     policy: SearchPolicy = DEFAULT_SEARCH_POLICY,
-) -> tuple[tuple[str, WorkloadSpec], ...]:
-    """Move prefill and saturated decode regimes onto preset layouts and windows."""
+) -> tuple[tuple[str, WorkloadSpec, bool], ...]:
+    """Move prefill/saturation regimes onto preset layouts and tag preset MoE pins."""
     if layout_preset is None:
-        return workloads
+        return tuple((label, workload, False) for label, workload in workloads)
     prefill_layout, saturation_layout = layout_preset.prefill, layout_preset.saturation
     prefill_seed = replace(workloads[0][1], phase="prefill", dcp=1)
     decode_base = _apply_preset_layout(prefill_seed, prefill_layout)
@@ -1078,6 +1089,7 @@ def _with_preset_prefill(
                 moe_mode="grouped_on_chip",
                 moe_mode_explicit=True,
             ),
+            True,
         )
         for window_tokens in layout_preset.prefill_windows
     )
@@ -1097,16 +1109,20 @@ def _with_preset_prefill(
         entry
         for label, workload in workloads
         for entry in _remap_preset_regime(
-            label, workload, layout_preset, saturation_params
+            label,
+            workload,
+            layout_preset,
+            saturation_params,
+            base_moe_explicit=base_moe_explicit,
         )
     )
-    deduped: list[tuple[str, WorkloadSpec]] = []
+    deduped: list[tuple[str, WorkloadSpec, bool]] = []
     seen_keys: set[tuple[object, ...]] = set()
-    for label, workload in moved:
+    for label, workload, preset_moe_pinned in moved:
         key = _regime_dedup_key(workload, moe_mode_explicit=base_moe_explicit)
         if key not in seen_keys:
             seen_keys.add(key)
-            deduped.append((label, workload))
+            deduped.append((label, workload, preset_moe_pinned))
     return tuple(deduped) + windows
 
 
@@ -1185,7 +1201,7 @@ def _build_reference_workloads(
 def _evaluate_sweep_workloads(
     profile: ModelProfile,
     chip_spec: ChipSpec,
-    workloads: tuple[tuple[str, WorkloadSpec], ...],
+    workloads: tuple[tuple[str, WorkloadSpec, bool], ...],
     measurements_data: MeasurementsData | None,
     *,
     priors: CostModelPriors = DEFAULT_COST_MODEL_PRIORS,
@@ -1196,7 +1212,7 @@ def _evaluate_sweep_workloads(
     eval_opts = _SearchEvalOpts(
         measurements_data=measurements_data, priors=priors, require_source_dims=True
     )
-    for label, workload in workloads:
+    for label, workload, preset_moe_pinned in workloads:
         advisor_report = _advise_scoped(profile, chip_spec, workload, eval_opts)
         reports.append(advisor_report)
         rec = next(
@@ -1245,6 +1261,7 @@ def _evaluate_sweep_workloads(
                 core_ready=advisor_report.core_ready,
                 core_ready_scope=advisor_report.core_ready_scope,
                 step_floor_kind=advisor_report.step_floor_kind,
+                preset_moe_pinned=preset_moe_pinned,
             )
         )
     return entries, reports
@@ -1674,15 +1691,17 @@ def _preset_phase_layout(
         or (preset := models.get_deployment_preset(model_name)) is None
     ):
         return None
-    sat_mesh = (
-        chosen
+    src = (
+        preset.saturation
         if (
-            not is_prefill and sat is not None and mesh_tuple(chosen) == mesh_tuple(sat)
+            not is_prefill
+            and sat is not None
+            and preset.saturation is not None
+            and mesh_tuple(chosen) == mesh_tuple(sat)
         )
-        else None
-    )
-    src = models.preset_layout_for(
-        preset, phase="prefill" if is_prefill else "decode", mesh=sat_mesh
+        else models.preset_layout_for(
+            preset, phase="prefill" if is_prefill else "decode"
+        )
     )
     return _copy_ovr(chosen, src)
 
@@ -1856,7 +1875,7 @@ def advise_regimes(
         or (preset.decode.spec_tokens if preset is not None else 0)
         or DEFAULT_SPEC_TOKENS
     )
-    workloads = _with_preset_prefill(
+    tagged_workloads = _with_preset_prefill_tagged(
         _build_reference_workloads(
             base_workload,
             spec_tok,
@@ -1869,10 +1888,11 @@ def advise_regimes(
         base_moe_explicit=base_workload.moe_mode_explicit,
         policy=sweep_options.policy,
     )
+    workloads = tuple((lbl, wl) for lbl, wl, _ in tagged_workloads)
     entries, reports = _evaluate_sweep_workloads(
         model_profile,
         chip_spec,
-        workloads,
+        tagged_workloads,
         measurements_data,
         priors=sweep_options.priors,
     )
@@ -2337,6 +2357,24 @@ def build_phase_map_payload(
     phase_ref = replace(
         opts.base_workload or sweep_reference_workload(sweep, phase=phase), phase=phase
     )
+    # Fail closed once on globally invalid configs before cell-level grid errors.
+    validate_advise_inputs(
+        profile,
+        replace(
+            phase_ref,
+            batch=max(1, phase_ref.dp),
+            isl=max(PHASE_CONTEXT_GRID),
+            context=max(PHASE_CONTEXT_GRID),
+            chunk_size=0,
+            prefix_hit_rate=0.0,
+            spec_tokens=(
+                max(1, phase_ref.spec_tokens)
+                if phase_ref.phase == "verify"
+                else phase_ref.spec_tokens
+            ),
+        ),
+        chip_spec,
+    )
     eff_pcp, token_grid = effective_pcp(phase_ref), _phase_map_token_grid(phase)
     cells: list[dict[str, object]] = []
     for ctx in PHASE_CONTEXT_GRID:
@@ -2358,7 +2396,7 @@ def build_phase_map_payload(
                         "tokens": tok,
                         "context": ctx,
                         "effective_context": cw.context,
-                        "active_tokens": cw.chunk_size if cw.chunk_size > 0 else tok,
+                        "active_tokens": compute_step_token_counts(cw, eff_pcp)[-1],
                         "batch": cw.batch,
                         "isl": cw.isl,
                         "chunk_size": cw.chunk_size,

@@ -21,6 +21,7 @@ import gzip
 import http.client
 import itertools
 import json
+import math
 import re
 import shutil
 import socket
@@ -345,6 +346,9 @@ def test_workbench_static_html_seed_schema_and_ui_strings(
     assert seed["confidence_prov_tags"] == dict(workbench.CONFIDENCE_PROV_TAG)
     ctrl_schema = expect_dict(seed["control_schema"])
     assert {"fields", "pinned_fields"} <= set(ctrl_schema)
+    assert "control_ids" not in ctrl_schema
+    assert "nullable_reset_fields" not in ctrl_schema
+    assert not hasattr(specs, "WORKLOAD_CONTROL_IDS")
     assert set(workbench.PHASE_POLICIES) == set(workbench.WORKBENCH_PHASE_DEFAULTS)
     ph_exp = {k: dict(v) for k, v in workbench.WORKBENCH_PHASE_DEFAULTS.items()}
     assert seed["phase_defaults"] == ph_exp
@@ -1238,9 +1242,16 @@ def test_serve_calibrate_security_atomicity_and_trace_dims() -> None:
     prof = advisor.resolve_model_profile(QWEN)
     chip = advisor.resolve_chip_spec(CHIP_TPU7X)
     state = _WorkbenchServerState(prof, chip)
+    _dispatch_post_route(
+        state,
+        "/api/calibrate",
+        {"filename": "seed.xplane.pb", "content_base64": xp_b64},
+    )
+    before_snap = state.snapshot()
+    assert before_snap[0] is not None
     with pytest.raises(ValueError, match="nan"):
         state.commit_calibration(None, {"bad": float("nan")})
-    assert state.snapshot()[0] is None
+    assert state.snapshot() == before_snap
     results: list[str] = []
 
     def _worker(tag: str) -> None:
@@ -2566,10 +2577,11 @@ def test_workbench_seed_base_moe_mode_and_preset_exclusion(
 
     for prefix in ("Preset Prefill Window", "Spec Verify Saturated"):
         row = next(r for r in q_sw.regimes if r.label.startswith(prefix))
-        synth_sw = dataclasses.replace(q_sw, regimes=(row,))
-        synth_seed = workbench.build_workbench_seed(q_prof, q_chip, synth_sw)
-        assert synth_seed["base_moe_mode"] is None
-        assert synth_seed["base_moe_mode_explicit"] is False
+        for cand_row in (row, dataclasses.replace(row, label="Renamed Custom Row")):
+            synth_sw = dataclasses.replace(q_sw, regimes=(cand_row,))
+            synth_seed = workbench.build_workbench_seed(q_prof, q_chip, synth_sw)
+            assert synth_seed["base_moe_mode"] is None
+            assert synth_seed["base_moe_mode_explicit"] is False
 
     hbm_sw = advisor.advise_regimes(
         q_prof,
@@ -3094,34 +3106,20 @@ def test_workbench_js_moe_mode_and_vmem_fit_budgets(
     assert moe_rst["autoDirectExp"] is False
 
 
-def test_workbench_and_serve_edge_coverage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qwen_bundle: BundleT
+def _assert_serialized_ple_sat_vs_dec(
+    monkeypatch: pytest.MonkeyPatch, q_chip: advisor.ChipSpec
 ) -> None:
-    """Cover edge helper branches in `workbench.py` and `serve.py`."""
-    _q_prof, q_chip, _q_sw, _, _ = qwen_bundle
-    with pytest.raises(errors.MegakernelConfigError, match="Unsupported upload"):
-        _upload_disk_name("bad.txt")
-    with pytest.raises(errors.MegakernelConfigError, match="--port"):
-        serve.create_workbench_server(model=QWEN, chip=CHIP_TPU7X, port=-1)
-
-    xplane_p = tmp_path / "srv_init.xplane.pb"
-    xplane_p.write_bytes(_build_xplane_bytes(synthetic_default=True))
-    cal_p = tmp_path / "srv_init.json"
-    advisor.calibrate_trace(
-        xplane_p, cal_p, options=advisor.CalibrateOptions(chip=CHIP_TPU7X, model=QWEN)
+    """Verify serialized PLE sat-vs-decode layouts and base override extraction."""
+    ple_prof, ple_preset = _make_ple_csa_profile(
+        monkeypatch, "edge-cov-ple", decode_execution="ced"
     )
-    cal_srv = serve.create_workbench_server(
-        model=QWEN,
-        chip=CHIP_TPU7X,
-        port=0,
-        options=serve.WorkbenchServerOptions(measurements=cal_p),
+    dec_lay = advisor.ParallelLayout(
+        tp=TP_8,
+        ep=TP_8,
+        dp=1,
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", False),),
     )
-    try:
-        assert cal_srv.workbench_state.snapshot()[0] is not None
-    finally:
-        cal_srv.server_close()
-
-    ple_prof, ple_preset = _make_ple_csa_profile(monkeypatch, "edge-cov-ple")
     sat_lay = advisor.ParallelLayout(
         tp=1,
         ep=TP_8,
@@ -3135,18 +3133,36 @@ def test_workbench_and_serve_edge_coverage(
         MappingProxyType(
             {
                 **models.DEPLOYMENT_PRESETS,
-                ple_prof.name: dataclasses.replace(ple_preset, saturation=sat_lay),
+                ple_prof.name: dataclasses.replace(
+                    ple_preset, decode=dec_lay, saturation=sat_lay
+                ),
             }
         ),
     )
     ple_sw = advisor.advise_regimes(ple_prof, q_chip)
     no_un_sw = dataclasses.replace(ple_sw, unoverridden_phase_layouts=())
-    assert workbench.serialize_workbench_regimes(
-        ple_prof,
-        no_un_sw,
-        ple_sw.parallelism,
-        ple_sw.prefill_parallelism or ple_sw.parallelism,
-    )
+    for sw_case in (ple_sw, no_un_sw):
+        ser_rows = workbench.serialize_workbench_regimes(
+            ple_prof,
+            sw_case,
+            ple_sw.parallelism,
+            ple_sw.prefill_parallelism or ple_sw.parallelism,
+        )
+        assert ser_rows
+        sat_wl = next(
+            expect_dict(row["workload"])
+            for row in ser_rows
+            if str(row["label"]).startswith("Decode Saturated")
+        )
+        dec_wl = next(
+            expect_dict(row["workload"])
+            for row in ser_rows
+            if str(row["label"]).startswith("Decode Med")
+        )
+        assert sat_wl["layout_execution"] == "full"
+        assert sat_wl["layout_host_table_hbm_overrides"] == [["ple_tbl", True]]
+        assert dec_wl["layout_execution"] == "ced"
+        assert dec_wl["layout_host_table_hbm_overrides"] == [["ple_tbl", False]]
     non_preset_sw = dataclasses.replace(
         no_un_sw,
         saturation_parallelism=dataclasses.replace(
@@ -3154,12 +3170,20 @@ def test_workbench_and_serve_edge_coverage(
             source="manual",
         ),
     )
-    assert workbench.serialize_workbench_regimes(
+    manual_rows = workbench.serialize_workbench_regimes(
         ple_prof,
         non_preset_sw,
         ple_sw.parallelism,
         ple_sw.prefill_parallelism or ple_sw.parallelism,
     )
+    assert manual_rows
+    manual_sat_wl = next(
+        expect_dict(row["workload"])
+        for row in manual_rows
+        if str(row["label"]).startswith("Decode Saturated")
+    )
+    assert manual_sat_wl["layout_execution"] == "ced"
+    assert manual_sat_wl["layout_host_table_hbm_overrides"] == [["ple_tbl", False]]
 
     ovr_regimes = (
         dataclasses.replace(
@@ -3208,6 +3232,36 @@ def test_workbench_and_serve_edge_coverage(
     assert expect_dict(pre_sw_seed["layout_axes"])[
         "layout_host_table_hbm_overrides"
     ] == {"ple_tbl": False}
+
+
+def test_workbench_and_serve_edge_coverage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, qwen_bundle: BundleT
+) -> None:
+    """Cover edge helper branches in `workbench.py` and `serve.py`."""
+    _q_prof, q_chip, _q_sw, _, _ = qwen_bundle
+    with pytest.raises(errors.MegakernelConfigError, match="Unsupported upload"):
+        _upload_disk_name("bad.txt")
+    with pytest.raises(errors.MegakernelConfigError, match="--port"):
+        serve.create_workbench_server(model=QWEN, chip=CHIP_TPU7X, port=-1)
+
+    xplane_p = tmp_path / "srv_init.xplane.pb"
+    xplane_p.write_bytes(_build_xplane_bytes(synthetic_default=True))
+    cal_p = tmp_path / "srv_init.json"
+    advisor.calibrate_trace(
+        xplane_p, cal_p, options=advisor.CalibrateOptions(chip=CHIP_TPU7X, model=QWEN)
+    )
+    cal_srv = serve.create_workbench_server(
+        model=QWEN,
+        chip=CHIP_TPU7X,
+        port=0,
+        options=serve.WorkbenchServerOptions(measurements=cal_p),
+    )
+    try:
+        assert cal_srv.workbench_state.snapshot()[0] is not None
+    finally:
+        cal_srv.server_close()
+
+    _assert_serialized_ple_sat_vs_dec(monkeypatch, q_chip)
 
     custom_prof = build_host_table_profile("custom-non-preset-cal", num_layers=CAL_PP_8)
     with running_workbench_server(custom_prof, CHIP_TPU7X) as (host, port):
@@ -3444,3 +3498,394 @@ def test_serve_op_overhead_us_nullable_reset_and_read_payload_null(
     assert posted_gaps[0] is None
     assert posted_gaps[1] == pytest.approx(explicit_gap_us)
     assert posted_gaps[2] == 0.0
+
+
+def test_serve_advise_and_phase_map_preserve_pinned_saturation_layout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify `/api/advise` and `/api/phase_map` keep pinned saturation layout."""
+    prof, base_preset = _make_ple_csa_profile(
+        monkeypatch, "serve-sat-inherit-prof", decode_execution="ced"
+    )
+    chip = advisor.resolve_chip_spec(CHIP_TPU7X)
+    dec_lay = advisor.ParallelLayout(
+        tp=TP_8,
+        ep=TP_8,
+        dp=1,
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", False), ("extra_tbl", False)),
+    )
+    sat_lay = advisor.ParallelLayout(
+        tp=1,
+        ep=TP_8,
+        dp=TP_8,
+        execution="full",
+        host_table_hbm_overrides=(("ple_tbl", True), ("extra_tbl", False)),
+    )
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType(
+            {
+                **models.DEPLOYMENT_PRESETS,
+                prof.name: dataclasses.replace(
+                    base_preset, decode=dec_lay, saturation=sat_lay
+                ),
+            }
+        ),
+    )
+    state = _WorkbenchServerState(prof, chip)
+    _, sweep = state.snapshot()
+    sat_entry = next(e for e in sweep.regimes if e.label.startswith("Decode Saturated"))
+    sat_req = {
+        k: v
+        for k, v in sat_entry.workload.items()
+        if k
+        not in (
+            "efficiency",
+            "execution",
+            "host_table_hbm_overrides",
+            "layout_execution",
+            "layout_host_table_hbm_overrides",
+        )
+    }
+    sat_req["execution"] = None
+
+    adv_status, adv_resp = _dispatch_post_route(state, "/api/advise", sat_req)
+    assert int(adv_status) == HTTP_STATUS_OK
+    adv_rep = expect_dict(adv_resp["report"])
+    assert adv_rep["execution"] == "full"
+    assert adv_rep["host_table_hbm_overrides"] == (
+        ("extra_tbl", False),
+        ("ple_tbl", True),
+    )
+
+    pm_status, pm_resp = _dispatch_post_route(state, "/api/phase_map", sat_req)
+    assert int(pm_status) == HTTP_STATUS_OK
+    assert pm_resp["bucket_schedule"] == regimes.build_bucket_schedule(sweep).to_dict()
+    assert "bucket_schedule_note" not in pm_resp
+
+
+def test_phase_map_cell_err_active_tokens_and_global_invalid(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify failed phase-map cells report per-core tokens and reject global errors."""
+    chip = advisor.resolve_chip_spec(CHIP_TPU7X)
+    ced_prof, _ = _make_ple_csa_profile(
+        monkeypatch, "pm-per-core-err-prof", tables=(), decode_execution="full"
+    )
+    ced_prof = dataclasses.replace(
+        ced_prof,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=CTX_8K,
+            window_bytes_per_token=1024.0,
+            select_tokens=MIN_GRID_512,
+        ),
+    )
+    ced_sw = advisor.advise_regimes(
+        ced_prof,
+        chip,
+        options=advisor.RegimeSweepOptions(deployment_preset=False),
+    )
+    ced_mixed_base = dataclasses.replace(
+        regimes.sweep_reference_workload(ced_sw, phase="mixed"),
+        execution="ced",
+        spec_tokens=0,
+    )
+    mixed_pm = regimes.build_phase_map_payload(
+        ced_prof,
+        chip,
+        ced_sw,
+        options=regimes.PhaseMapOptions(phase="mixed", base_workload=ced_mixed_base),
+    )
+    mixed_cells = [expect_dict(c) for c in expect_list(mixed_pm["cells"])]
+    cell_64_bad = next(
+        c
+        for c in mixed_cells
+        if c["tokens"] == B_64 and int(cast("int", c["context"])) <= CTX_8K
+    )
+    assert cell_64_bad["valid"] is False
+    assert cell_64_bad["active_tokens"] == B_64
+    assert any(c["valid"] is True for c in mixed_cells)
+
+    # Reject globally invalid `phase_ref` (`execution="ced"` + `pcp > 1`) up front.
+    bad_pcp_wl = dataclasses.replace(
+        regimes.sweep_reference_workload(ced_sw, phase="prefill"),
+        tp=TP_4,
+        dp=TP_2,
+        ep=TP_8,
+        pcp=PCP_2,
+        execution="ced",
+    )
+    with pytest.raises(errors.MegakernelConfigError, match="pcp > 1"):
+        regimes.build_phase_map_payload(
+            ced_prof,
+            chip,
+            ced_sw,
+            options=regimes.PhaseMapOptions(phase="prefill", base_workload=bad_pcp_wl),
+        )
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType(
+            {k: v for k, v in models.DEPLOYMENT_PRESETS.items() if k != ced_prof.name}
+        ),
+    )
+    srv_state = _WorkbenchServerState(ced_prof, chip)
+    with pytest.raises(errors.MegakernelConfigError, match="pcp > 1"):
+        _dispatch_post_route(
+            srv_state,
+            "/api/phase_map",
+            {
+                "phase": "prefill",
+                "tp": TP_4,
+                "dp": TP_2,
+                "ep": TP_8,
+                "pcp": PCP_2,
+                "execution": "ced",
+            },
+        )
+
+    # Prefill and mixed with pcp=2 error cells report per-core active_tokens.
+    orig_advise = regimes.advise
+
+    def _fail_512(
+        profile: models.ModelProfile,
+        wl: specs.WorkloadSpec,
+        chip_spec: advisor.ChipSpec,
+        *,
+        measurements: specs.MeasurementsData | None = None,
+        priors: specs.CostModelPriors = specs.DEFAULT_COST_MODEL_PRIORS,
+    ) -> specs.AdvisorReport:
+        """Raise a synthetic cell-specific config error at 512 per-core tokens."""
+        target_chunk = MIN_GRID_512 * PCP_2 if wl.phase == "prefill" else MIN_GRID_512
+        if wl.chunk_size == target_chunk:
+            msg = "synthetic 512-token cell config failure"
+            raise errors.MegakernelConfigError(msg)
+        return orig_advise(
+            profile, wl, chip_spec, measurements=measurements, priors=priors
+        )
+
+    monkeypatch.setattr(regimes, "advise", _fail_512)
+    pcp_pre_wl = dataclasses.replace(
+        regimes.sweep_reference_workload(ced_sw, phase="prefill"),
+        tp=TP_4,
+        dp=TP_2,
+        ep=TP_8,
+        pcp=PCP_2,
+        execution="full",
+    )
+    pcp_pm = regimes.build_phase_map_payload(
+        ced_prof,
+        chip,
+        ced_sw,
+        options=regimes.PhaseMapOptions(phase="prefill", base_workload=pcp_pre_wl),
+    )
+    pcp_cell_512 = next(
+        expect_dict(c)
+        for c in expect_list(pcp_pm["cells"])
+        if expect_dict(c)["tokens"] == MIN_GRID_512
+    )
+    assert pcp_cell_512["valid"] is False
+    assert pcp_cell_512["active_tokens"] == MIN_GRID_512
+
+    pcp_mix_wl = dataclasses.replace(
+        regimes.sweep_reference_workload(ced_sw, phase="mixed"),
+        tp=TP_4,
+        dp=TP_2,
+        ep=TP_8,
+        pcp=PCP_2,
+        spec_tokens=0,
+        execution="full",
+    )
+    pcp_mix_pm = regimes.build_phase_map_payload(
+        ced_prof,
+        chip,
+        ced_sw,
+        options=regimes.PhaseMapOptions(phase="mixed", base_workload=pcp_mix_wl),
+    )
+    pcp_mix_cells = [expect_dict(c) for c in expect_list(pcp_mix_pm["cells"])]
+    pcp_mix_512 = next(c for c in pcp_mix_cells if c["tokens"] == MIN_GRID_512)
+    assert pcp_mix_512["valid"] is False
+    dec_tok = int(cast("int", pcp_mix_512["batch"])) // TP_2
+    chunk_tok = int(cast("int", pcp_mix_512["chunk_size"]))
+    assert pcp_mix_512["active_tokens"] == dec_tok + math.ceil(chunk_tok / PCP_2)
+    assert pcp_mix_512["active_tokens"] == MIN_GRID_512
+    assert any(c["valid"] is True for c in pcp_mix_cells)
+
+
+def test_wb_on_phase_change_decode_to_verify_preserves_saturation_layout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify JS decode->verify from pinned saturation keeps saturation layout."""
+    require_js_runtime()
+    prof, base_preset = _make_ple_csa_profile(
+        monkeypatch, "js-sat-verify-prof", decode_execution="ced"
+    )
+    chip = advisor.resolve_chip_spec(CHIP_TPU7X)
+    dec_lay = advisor.ParallelLayout(
+        tp=TP_8,
+        ep=TP_8,
+        dp=1,
+        execution="ced",
+        host_table_hbm_overrides=(("ple_tbl", False), ("extra_tbl", False)),
+    )
+    sat_lay = advisor.ParallelLayout(
+        tp=1,
+        ep=TP_8,
+        dp=TP_8,
+        execution="full",
+        host_table_hbm_overrides=(("ple_tbl", True), ("extra_tbl", False)),
+    )
+    monkeypatch.setattr(
+        models,
+        "DEPLOYMENT_PRESETS",
+        MappingProxyType(
+            {
+                **models.DEPLOYMENT_PRESETS,
+                prof.name: dataclasses.replace(
+                    base_preset, decode=dec_lay, saturation=sat_lay
+                ),
+            }
+        ),
+    )
+    sw = advisor.advise_regimes(prof, chip)
+    html_doc = workbench.render_workbench_html(prof, chip, sw, mode="live")
+    seed = extract_workbench_seed(html_doc)
+    sat_idx = next(
+        i for i, e in enumerate(sw.regimes) if e.label.startswith("Decode Saturated")
+    )
+    out = run_workbench_js_batch(
+        tmp_path,
+        [
+            {
+                "name": "sat_decode_to_verify",
+                "seed": seed,
+                "domMeta": extract_html_dom_metadata(html_doc),
+                "routes": {"/api/advise": seed["default_eval"]},
+                "code": f"""
+                    window.wbPinRegime({sat_idx}, 'A');
+                    byId('ctl-phase').value = 'verify';
+                    window.wbOnPhaseChange();
+                    const adv = state.requests
+                      .filter((r) => r.route === '/api/advise')
+                      .slice(-1)[0].body;
+                    const pleLbls = document.querySelectorAll('[data-host-table-lbl]');
+                    return {{
+                      execCtl: byId('ctl-execution').value,
+                      execLbl: byId('lbl-execution').textContent,
+                      pleCtl: byId('ctl-host-table-ple_tbl').value,
+                      pleLbl: pleLbls[0].textContent,
+                      advExec: adv.execution,
+                      advTables: adv.host_table_hbm_overrides,
+                      advTp: adv.tp,
+                      advDp: adv.dp,
+                    }};
+                """,
+            }
+        ],
+    )
+    res = expect_dict(out["sat_decode_to_verify"])
+    assert res["execCtl"] == "full"
+    assert res["execLbl"] == "full"
+    assert res["pleCtl"] == "true"
+    assert res["advExec"] is None
+    assert res["advTables"] is None
+    assert (res["advTp"], res["advDp"]) == (TP_1, TP_8)
+
+
+@pytest.mark.parametrize("model_slug", sorted(advisor.MODEL_PRESETS))
+def test_serve_api_advise_matches_python_api(model_slug: str) -> None:
+    """Verify `POST /api/advise` matches `advisor.advise()` for a preset."""
+    profile = advisor.resolve_model_profile(model_slug)
+    chip_spec = advisor.resolve_chip_spec(CHIP_TPU7X)
+    decode_layout = advisor.DEPLOYMENT_PRESETS[model_slug].decode
+    workload = advisor.WorkloadSpec(
+        phase="decode",
+        batch=B_DEF,
+        context=CTX_8K,
+        tp=decode_layout.tp,
+        ep=decode_layout.ep,
+        dp=decode_layout.dp,
+        pp=decode_layout.pp,
+        dcp=decode_layout.dcp,
+        pcp=decode_layout.pcp,
+    )
+    expected_rep_raw = advisor.advise(profile, workload, chip_spec)
+    expected_report = json.loads(json.dumps(expected_rep_raw.to_dict()))
+    expected_waterfall = json.loads(
+        json.dumps(dataclasses.asdict(verdict.compute_waterfall_bars(expected_rep_raw)))
+    )
+    with running_workbench_server(model_slug, CHIP_TPU7X) as (host, port):
+        get_status, html_text = get_text(host, port, "/")
+        assert get_status == HTTP_STATUS_OK
+        seed = extract_workbench_seed(html_text)
+        assert seed["mode"] == "live"
+        assert seed["model"] == model_slug
+        default_eval = expect_dict(seed["default_eval"])
+        assert "zero_floor_report" not in default_eval
+        assert set(default_eval) == {"report", "waterfall"}
+
+        response_body = post_json_ok(
+            host,
+            port,
+            "/api/advise",
+            {
+                "phase": "decode",
+                "batch": B_DEF,
+                "context": CTX_8K,
+                "tp": decode_layout.tp,
+                "ep": decode_layout.ep,
+                "dp": decode_layout.dp,
+                "pp": decode_layout.pp,
+                "dcp": decode_layout.dcp,
+                "pcp": decode_layout.pcp,
+            },
+        )
+        assert set(response_body) == {"report", "waterfall"}
+        assert response_body["report"] == expected_report
+        assert response_body["waterfall"] == expected_waterfall
+
+
+def test_serve_phase_map_preserves_bucket_schedule_for_startup_regimes(
+    live_qwen_server: tuple[str, int],
+    qwen_bundle: BundleT,
+) -> None:
+    """Verify unmodified startup regime workloads retain `bucket_schedule`."""
+    _, _, sweep, _, _ = qwen_bundle
+    expected_schedule = regimes.build_bucket_schedule(sweep).to_dict()
+    decode_med = next(
+        entry for entry in sweep.regimes if entry.label.startswith("Decode Med")
+    )
+    host, port = live_qwen_server
+
+    med_payload = post_json_ok(host, port, "/api/phase_map", dict(decode_med.workload))
+    assert med_payload["bucket_schedule"] == expected_schedule
+    assert "bucket_schedule_note" not in med_payload
+
+    for entry in sweep.regimes:
+        reg_payload = post_json_ok(host, port, "/api/phase_map", dict(entry.workload))
+        assert reg_payload["bucket_schedule"] == expected_schedule, entry.label
+        assert "bucket_schedule_note" not in reg_payload, entry.label
+
+    decode_med_flat = {
+        key: val for key, val in decode_med.workload.items() if key != "efficiency"
+    }
+    for override in (
+        {"eta_dense": 0.5},
+        {"moe_mode": "masked_on_chip", "moe_mode_explicit": True},
+        {"kv_split": TP_4},
+        {"hbm_utilization_cap": 0.7},
+        {"dispatch_regime": "zero_floor"},
+        {"ring_plan": {"dense_slots": 3, "expert_slots": 2}},
+    ):
+        ov_payload = post_json_ok(
+            host,
+            port,
+            "/api/phase_map",
+            {**decode_med_flat, **override},
+        )
+        assert "bucket_schedule" not in ov_payload
+        assert "bucket_schedule_note" in ov_payload

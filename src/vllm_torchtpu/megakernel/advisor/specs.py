@@ -1961,18 +1961,6 @@ WORKLOAD_PINNED_FALLBACKS: Mapping[str, str] = MappingProxyType(
         "batch_explicit": "true_bool",
     }
 )
-WORKLOAD_CONTROL_IDS: Mapping[str, str] = MappingProxyType(
-    {
-        **{ax: f"ctl-{ax}" for ax in WORKLOAD_MESH_AXES},
-        **{
-            k: f"ctl-{k.replace('_', '-')}"
-            for k in ("phase", "batch", "context", "execution", "kv_page_size")
-        },
-        "vmem_alias": "ctl-alias",
-        "vmem_budget_mib": "ctl-vmem",
-        "dma_buffers": "ctl-dma",
-    }
-)
 
 
 @dataclass(frozen=True)
@@ -2497,10 +2485,11 @@ class RegimeEntry:
     core_ready: bool = False
     core_ready_scope: FusionScope = "per_op"
     step_floor_kind: StepFloorKind = "single"
+    preset_moe_pinned: bool = field(default=False, repr=False)
 
     def to_dict(self) -> dict[str, object]:
         """Serialize `RegimeEntry` to a JSON-compatible dictionary."""
-        return _to_plain_report(self)
+        return _to_plain_report(self, "preset_moe_pinned")
 
 
 @dataclass(frozen=True, slots=True)
@@ -2764,8 +2753,6 @@ def workload_control_schema() -> dict[str, object]:
         "fields": sorted(ALLOWED_WORKLOAD_MAPPING_KEYS),
         "mesh_axes": list(WORKLOAD_MESH_AXES),
         "pinned_fields": [list(item) for item in WORKLOAD_PINNED_FALLBACKS.items()],
-        "control_ids": dict(WORKLOAD_CONTROL_IDS),
-        "nullable_reset_fields": list(WORKLOAD_SERVER_RESET_FIELDS),
     }
 
 

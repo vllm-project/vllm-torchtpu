@@ -555,14 +555,40 @@ def _default_layout_for_phase(
     profile: ModelProfile | None = None,
     base_workload: WorkloadSpec | None = None,
 ) -> ParallelismRecommendation:
-    """Return the un-overridden sweep layout matching the requested serving phase."""
+    """Return the un-overridden sweep layout matching requested phase and mesh."""
     raw = body.get("phase")
-    return resolve_unoverridden_phase_layout(
+    phase = raw if type(raw) is str else None
+    lay = resolve_unoverridden_phase_layout(
         active_sweep,
-        raw if type(raw) is str else None,
+        phase,
         profile=profile,
         base_workload=base_workload,
     )
+    if type(phase) is str and phase.strip().lower() == "prefill":
+        return lay
+    sat = (
+        dict(active_sweep.unoverridden_phase_layouts).get("saturation")
+        or active_sweep.saturation_parallelism
+    )
+    if sat is None:
+        return lay
+    axes = ("tp", "ep", "dp", "pp", "dcp", "pcp")
+    req_vals = [
+        getattr(lay, ax) if body.get(ax) is None else body.get(ax) for ax in axes
+    ]
+    sat_axes = tuple(getattr(sat, ax) for ax in axes)
+    if (
+        all(type(v) is int for v in req_vals)
+        and tuple(req_vals) == sat_axes
+        and tuple(req_vals) != tuple(getattr(lay, ax) for ax in axes)
+    ):
+        return resolve_unoverridden_phase_layout(
+            replace(active_sweep, parallelism=sat, prefill_parallelism=None),
+            phase,
+            profile=profile,
+            base_workload=base_workload,
+        )
+    return lay
 
 
 def _extract_server_table_tombstones(
@@ -625,6 +651,7 @@ def _apply_base_tuning_defaults(
     """Apply `base_workload` tuning and efficiency defaults for omitted keys."""
     nullable, non_nullable = workload_server_field_groups()
     raw_eff = body.get("efficiency")
+    # Direct Python callers pass unvalidated mappings to _apply_base_tuning_defaults.
     if raw_eff is not None and not isinstance(raw_eff, Mapping):
         msg = "efficiency must be a JSON object mapping eta keys to values"
         raise errors.MegakernelConfigError(msg)

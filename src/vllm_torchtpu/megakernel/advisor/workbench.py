@@ -345,9 +345,7 @@ def _extract_explicit_base_overrides(
 def _extract_base_moe_mode(sweep: AdvisorSweepReport) -> tuple[str | None, bool]:
     """Return sweep-level explicit MoE override, ignoring preset-only pins."""
     ref_entry = find_reference_regime(sweep.regimes)
-    if ref_entry is None or ref_entry.label.startswith(
-        ("Preset Prefill Window", "Spec Verify Saturated")
-    ):
+    if ref_entry is None or ref_entry.preset_moe_pinned:
         return None, False
     if any(not bool(e.workload.get("moe_mode_explicit")) for e in sweep.regimes):
         return None, False

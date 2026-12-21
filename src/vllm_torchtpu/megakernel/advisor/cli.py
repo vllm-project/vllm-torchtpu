@@ -68,10 +68,10 @@ from .regimes import (
     build_bucket_schedule,
     recommend_parallelism,
     resolve_ep,
+    write_bucket_schedule,
 )
 from .report import (
     write_advisor_html,
-    write_bucket_schedule,
 )
 from .serve import (
     DEFAULT_SERVE_HOST,

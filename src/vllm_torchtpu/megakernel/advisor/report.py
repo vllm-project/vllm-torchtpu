@@ -11,7 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Self-contained static HTML/SVG audit report and offline bucket-schedule export."""
+"""Self-contained static HTML/SVG audit report renderer."""
 
 from __future__ import annotations
 
@@ -1259,9 +1259,9 @@ def _hardware_fact_rows(
     )
     fit_overridden = abs(sweep.vmem_budget_mib - default_fit_mib) > HEADROOM_EPS_MIB
     fit_override_src = (
-        "CHOSEN: explicit --vmem-budget-mib override (above safe core fit)"
+        "CHOSEN: explicit vmem_budget_mib or tiles override (above safe core fit)"
         if sweep.vmem_budget_mib > default_fit_mib + HEADROOM_EPS_MIB
-        else "CHOSEN: explicit --vmem-budget-mib override"
+        else "CHOSEN: explicit vmem_budget_mib or tiles override"
     )
     spec_rows = [
         (
@@ -2414,7 +2414,7 @@ def _single_report_verdict_card(rep: AdvisorReport) -> str:
     )
     core_sub = (
         ""
-        if rep.verdict.startswith("invalid_config(")
+        if is_invalid_config_verdict(rep.verdict)
         else _render_core_readiness_sub(
             rep.core_support, rep.core_ready_scope, rep.core_blockers
         )

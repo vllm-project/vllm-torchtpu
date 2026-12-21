@@ -50,7 +50,9 @@ from vllm_torchtpu.megakernel.advisor import (
     constants,
     models,
     regimes,
+    roofline,
     verdict,
+    vmem,
     workbench,
 )
 from vllm_torchtpu.megakernel.advisor import report as advisor_report_mod
@@ -635,15 +637,17 @@ def test_report_render_runs_zero_evaluate_scopes(
         msg = "report.py must not call L1 roofline/vmem functions during rendering"
         raise AssertionError(msg)
 
-    for attr in (
-        "evaluate_scopes",
-        "compute_per_token_vmem_bytes",
-        "effective_moe_mode_for_scope",
-        "resolve_effective_mesh",
-        "effective_host_table_hbm_resident",
+    for target_mod, attr in (
+        (roofline, "evaluate_scopes"),
+        (verdict, "evaluate_scopes"),
+        (regimes, "evaluate_scopes"),
+        (regimes, "advise_regimes"),
+        (vmem, "compute_per_token_vmem_bytes"),
+        (vmem, "effective_moe_mode_for_scope"),
+        (vmem, "resolve_effective_mesh"),
+        (vmem, "effective_host_table_hbm_resident"),
     ):
-        if hasattr(advisor_report_mod, attr):
-            monkeypatch.setattr(advisor_report_mod, attr, _forbid)
+        monkeypatch.setattr(target_mod, attr, _forbid)
 
     assert_zero_js_and_valid_svgs(_html(qwen_sweep), css_text)
     assert_zero_js_and_valid_svgs(_html(kimi_sweep), css_text)
@@ -668,10 +672,15 @@ def test_advise_regimes_reconciles_vmem_tick_bars_kv_split(
 @pytest.mark.parametrize(
     ("model_slug", "headroom", "row_cap"),
     [
-        pytest.param(QWEN, False, 0, id="qwen-default"),
-        pytest.param(QWEN, True, ROW_CAP_32, id="qwen-headroom-cap"),
-        pytest.param(KIMI, False, 0, id="kimi-default"),
-        pytest.param(KIMI, True, ROW_CAP_32, id="kimi-headroom-cap"),
+        pytest.param(
+            model_slug,
+            headroom,
+            row_cap,
+            id=f"{model_slug}-hr{int(headroom)}-cap{row_cap}",
+        )
+        for model_slug in sorted(advisor.MODEL_PRESETS)
+        for headroom in (False, True)
+        for row_cap in (0, ROW_CAP_32)
     ],
 )
 def test_vmem_chart_bars_single_pass_fit_and_labels(
@@ -1596,6 +1605,9 @@ def test_facts_ledger_pcie_host_tables_page_size_and_malformed_exec(
     )
     assert tqc.to_dict()["kv_page_size"] == KV_PAGE_16
     assert f"{KV_PAGE_16} tokens" in _html(tqc)
+    assert f"KV Cache Page Size: {KV_PAGE_16} tokens" in (
+        advisor_text_format.format_advisor_summary(tqc)
+    )
     assert (
         "kv_page_size"
         not in _adv(QWEN, phase="decode", batch=B16, tp=TP8, ep=TP8).to_dict()
@@ -1718,10 +1730,15 @@ def test_report_extreme_edge_fixtures_and_closures(
     assert "<code>microbatches &gt; 1</code>" in mh
     assert "(from )" not in mh
 
-    tq_empty = _rep(_sw(build_tp_flip_profiles()[1]), regimes=())
+    tq_prof_cfg = build_tp_flip_profiles()[1]
+    tq_empty = _rep(_sw(tq_prof_cfg), regimes=())
     assert (
         f"KV Cache Page Size: {advisor_text_format.TURBOQUANT_DEFAULT_PAGE_SIZE} tokens"
         in advisor_text_format.format_regime_table(tq_empty)
+    )
+    tq_16 = _sw(tq_prof_cfg, base_workload=_wl(kv_page_size=KV_PAGE_16))
+    assert f"KV Cache Page Size: {KV_PAGE_16} tokens" in (
+        advisor_text_format.format_regime_table(tq_16)
     )
 
     _, _, _, hbm_ov, tomb = build_override_sweep_pair("edge-override-pair")
