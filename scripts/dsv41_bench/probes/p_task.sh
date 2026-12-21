@@ -69,7 +69,7 @@ SAMPLER=$!
 
 start_p() {  # start_p <host tier bytes per engine>
   export KV_TRANSFER_CONFIG
-  KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"lazy_offload":true}}]}}' "$1")"
+  KV_TRANSFER_CONFIG="$(printf '{"kv_connector":"TPUMultiConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector","kv_role":"kv_producer","kv_connector_extra_config":{"connectors":[{"kv_connector":"TPURaidenConnector","kv_connector_module_path":"vllm_torchtpu.distributed.kv_transfer.tpu_connector","kv_role":"kv_producer","kv_port":14579},{"kv_connector":"TPUHostPrefixConnector","kv_connector_module_path":"vllm_torchtpu.offload.host_prefix_connector","kv_role":"kv_both","kv_connector_extra_config":{"cpu_bytes_to_use":%d,"host_block_bytes":424960,"lazy_offload":true}}]}}' "$1")"
   log "P start: host tier $(( $1 * 8 >> 30 )) GiB per host"
   setsid bash "$P/start_1p1d_epic.sh" prefill >> "$OUT/p_server.log" 2>&1 &
   SERVER=$!
