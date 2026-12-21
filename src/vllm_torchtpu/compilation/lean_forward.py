@@ -487,7 +487,7 @@ def install(model: Any) -> int:
         aot = getattr(module, "aot_compiled_fn", None)
         if aot is None:
             continue
-        fn = aot.fn
+        fn = getattr(aot, "fn", None)
         if getattr(fn, "__lean_source__", None) is not None:
             continue
         name = type(module).__name__
