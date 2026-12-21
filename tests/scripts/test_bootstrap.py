@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -4218,19 +4219,37 @@ class TestBootstrapUnits(unittest.TestCase):
                         len(set(prefixes)),
                         (lane, gen.name, prefixes),
                     )
-                for step in uploaded[f"{lane}:{gen.name}"]:
-                    for plugin in step.get("plugins", []):
-                        if not isinstance(plugin, dict):
+
+        def _pytest_marker_expr(args: str) -> str | None:
+            tokens = shlex.split(args)
+            for idx, tok in enumerate(tokens):
+                if tok == "-m" and idx + 1 < len(tokens):
+                    return tokens[idx + 1]
+                if tok.startswith("-m") and len(tok) > 2:
+                    return tok[2:]
+            return None
+
+        # Every step that splits by example (CPU and TPU lanes alike) must pass
+        # the same `-m` marker expression via PYTEST_ADDOPTS so `bktec`'s
+        # `pytest --collect-only` plans only selected examples.
+        for tag, lane_steps in uploaded.items():
+            for step in lane_steps:
+                for plugin in step.get("plugins", []):
+                    if not isinstance(plugin, dict):
+                        continue
+                    for name, config in plugin.items():
+                        if name.partition("#")[0] != self.bp._TESTS_PLUGIN_SOURCE:
                             continue
-                        for name, config in plugin.items():
-                            if (
-                                name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
-                                and config.get("split-by-example")
-                            ):
-                                self.assertTrue(
-                                    (step.get("env") or {}).get("PYTEST_ADDOPTS"),
-                                    (lane, gen.name, step.get("key")),
-                                )
+                        if not config.get("split-by-example"):
+                            continue
+                        cmd_marker = _pytest_marker_expr(config.get("test-cmd", ""))
+                        if cmd_marker is not None:
+                            addopts = (step.get("env") or {}).get("PYTEST_ADDOPTS", "")
+                            self.assertEqual(
+                                _pytest_marker_expr(addopts),
+                                cmd_marker,
+                                (tag, step.get("key")),
+                            )
 
 
 if __name__ == "__main__":
