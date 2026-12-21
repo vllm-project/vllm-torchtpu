@@ -471,8 +471,10 @@ def candidate_keys(scores: jax.Array, ids, key_bits: int) -> jax.Array:
     low = (1 << key_bits) - 1
     # -0 as +0 (XLA folds an `x + 0.0`).
     u = jnp.where(scores == 0, 0, jax.lax.bitcast_convert_type(scores, jnp.int32))
-    lo = ids ^ (low & ~(u >> 31))
-    return jax.lax.bitcast_convert_type(((u & ~low) + (1 << 23)) | lo, jnp.float32)
+    # The id goes in by an add (the truncated pattern's low bits are zero),
+    # with the exponent step: one constant per sign for a scalar id.
+    step = jnp.where(u < 0, (1 << 23) + ids, (1 << 23) + (ids ^ low))
+    return jax.lax.bitcast_convert_type((u & ~low) + step, jnp.float32)
 
 
 def candidate_key_scores(keys: jax.Array, key_bits: int) -> tuple[jax.Array, ...]:
