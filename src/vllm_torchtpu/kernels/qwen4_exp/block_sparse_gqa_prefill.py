@@ -1387,7 +1387,7 @@ def _kernel(
             for parity in (0, 1):
 
                 @pl.when(count % 2 == 1 - parity)
-                def drain():
+                def drain(*, parity=parity):
                     attend(
                         last_query_tile,
                         last_head,

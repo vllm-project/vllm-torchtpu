@@ -477,7 +477,8 @@ def test_steady_decode_fast_paths_for_read_offsets_seed_copies_and_adapter(monke
     assert reset_calls[0].tolist() == [False, True, False, False]
     assert "r2" in runner._mamba_offset_seeded
 
-    # 2. _collect_mamba_state_seed_copies interior steady fast-return vs edge fallthrough
+    # 2. _collect_mamba_state_seed_copies: interior steady fast-return vs edge
+    # fallthrough
     runner2 = object.__new__(TPUModelRunner)
     runner2.device = torch.device("cpu")
     runner2._mamba_copy_plan = [(0, [])]
