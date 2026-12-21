@@ -472,6 +472,44 @@ def test_gmm_fused_silu_bf16_matches_unfused_silu_and_mul(
 
 
 @pytest.mark.tpu_test
+def test_gmm_fused_relu2_no_mul_matches_unfused_bitwise():
+    """The non-gated epilogue applies relu^2 to the bfloat16-rounded GEMM
+    output, as the unfused GEMM followed by the activation does, over all of
+    N: 384 is 3 lane tiles, which no gate/up split takes."""
+    _require_tpu()
+
+    batch_size, in_size, out_size, num_groups = 300, 256, 384, 16
+    lhs_key, rhs_key = jax.random.split(jax.random.key(0))
+    lhs = jax.random.normal(lhs_key, (batch_size, in_size), jnp.bfloat16)
+    rhs = jax.random.normal(rhs_key, (num_groups, in_size, out_size), jnp.bfloat16)
+    rhs = (rhs / 16).astype(jnp.bfloat16)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+
+    def run(fuse_act, out_dtype=None):
+        return gmm_v2(
+            lhs,
+            rhs,
+            group_sizes,
+            fuse_act=fuse_act,
+            preferred_element_type=out_dtype,
+            zero_initialize=False,
+        )
+
+    expected = jnp.square(jax.nn.relu(run(None).astype(jnp.float32))).astype(
+        jnp.bfloat16
+    )
+    actual = run("relu2_no_mul")
+
+    assert actual.shape == (batch_size, out_size)
+    assert actual.dtype == jnp.bfloat16
+    _assert_bitwise_equal(actual, expected)
+    # Squaring the float32 accumulator instead changes values: the test sees
+    # the rounding.
+    unrounded = jnp.square(jax.nn.relu(run(None, jnp.float32))).astype(jnp.bfloat16)
+    assert np.mean(np.asarray(unrounded) == np.asarray(expected)) < 0.99
+
+
+@pytest.mark.tpu_test
 def test_gmm_weight_quantized_block_larger_than_tile_k():
     _require_tpu()
 
@@ -922,6 +960,26 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
             maybe_quantize_lhs=False,
             tile_info=TileSizes(tile_m=256, tile_k=1024, tile_n=256, bucket_base=64),
         )
+
+
+def test_calculate_tiling_sizes_a_non_gated_activation_as_unfused(monkeypatch):
+    """A non-gated activation keeps all of N in one rhs (no gate/up halves)."""
+    _validation_tpu_info(monkeypatch)
+    dims = Dimensions(
+        size_m=49152,
+        size_k=2688,
+        size_n=1920,
+        size_group=16,
+        size_lhs_group=16,
+        size_lhs_sublane=16,
+    )
+    rhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=2688, dtype=jnp.bfloat16)
+    lhs_cfgs = InputConfigs(quant_dtype=None, quant_block_size=512, dtype=jnp.bfloat16)
+    vmem = 57 * 1024 * 1024
+
+    unfused = calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem, None)
+    assert calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem, "relu2_no_mul") == unfused
+    assert calculate_tiling(dims, lhs_cfgs, rhs_cfgs, vmem, "silu") != unfused
 
 
 def test_calculate_tiling_keeps_one_bucket_when_k_is_split(monkeypatch):

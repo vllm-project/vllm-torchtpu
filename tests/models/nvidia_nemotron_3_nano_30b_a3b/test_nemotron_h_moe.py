@@ -27,6 +27,7 @@ import numpy as np
 import pytest
 import torch
 
+from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn
 from vllm_torchtpu.layers.adapter import fused_moe as fused_moe_module
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedFusedMoEMethod,
@@ -194,8 +195,9 @@ def _reference_non_gated_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     return jnp.einsum("tk,tkh->th", topk_weights.astype(jnp.float32), down)
 
 
-def test_moe_gmm_non_gated_runs_activation_between_gemms(monkeypatch):
-    """relu2_no_mul: the first GEMM runs unfused and relu^2 feeds the second."""
+def test_moe_gmm_non_gated_passes_the_activation_to_gmm(monkeypatch):
+    """relu2_no_mul reaches the first GEMM, which fuses it (gmm_v2's
+    NON_GATED_ACTS), and relu^2 feeds the second."""
     num_tokens, hidden, inter, experts, topk = 6, 16, 8, 4, 2
     key = jax.random.key(3)
     k_x, k_w1, k_w2, k_ids = jax.random.split(key, 4)
@@ -211,10 +213,11 @@ def test_moe_gmm_non_gated_runs_activation_between_gemms(monkeypatch):
 
     def fake_gmm(lhs, rhs, _scale, _bias, group_sizes, _offset, **kwargs):
         fuse_acts.append(kwargs.get("fuse_act"))
-        return _grouped_matmul(lhs, rhs, group_sizes)
+        return apply_act_fn(
+            _grouped_matmul(lhs, rhs, group_sizes), kwargs.get("fuse_act")
+        )
 
     monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fake_gmm)
-    moe.patch_gmm_non_gated_activation()
     x, group_sizes, revert, weights_flat, valid, token_indices = (
         prepare_routed_gmm_inputs(
             hidden_states,
@@ -248,7 +251,7 @@ def test_moe_gmm_non_gated_runs_activation_between_gemms(monkeypatch):
         use_sparse_core=False,
     )
 
-    assert fuse_acts == [None, None]
+    assert fuse_acts == ["relu2_no_mul", None]
     np.testing.assert_allclose(
         np.asarray(actual),
         np.asarray(
@@ -266,11 +269,9 @@ def test_fused_moe_non_gated_relu2_matches_reference(monkeypatch, use_ep, num_to
     """Nemotron-3-Nano's experts on one EP shard: hidden 2688, intermediate 1856
     padded to 1920 with zeros, 128 experts over 8 shards (16 local), top-6."""
     _require_tpu()
-    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fused_moe_gmm.gmm_wrapper)
     monkeypatch.setattr(
         fused_moe_gmm, "ragged_gather_reduce", fused_moe_gmm.ragged_gather_reduce
     )
-    moe.patch_gmm_non_gated_activation()
     moe.patch_ragged_gather_reduce_v2()
     hidden, inter, padded_inter, local_experts, topk = 2688, 1856, 1920, 16, 6
     global_experts = local_experts * (8 if use_ep else 1)

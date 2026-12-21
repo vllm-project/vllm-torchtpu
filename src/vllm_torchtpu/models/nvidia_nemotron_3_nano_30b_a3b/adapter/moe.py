@@ -21,11 +21,10 @@ loads; each one leaves gated MoE, the only kind main runs, on its own path.
 import functools
 from typing import TYPE_CHECKING, cast
 
-import jax
-import jax.numpy as jnp
 import torch
 from vllm.model_executor.layers.fused_moe import RoutedExperts
 
+from vllm_torchtpu.kernels.megablox.gmm_v2 import NON_GATED_ACTS
 from vllm_torchtpu.layers.adapter import moe_routing
 from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
 from vllm_torchtpu.layers.adapter.linear_common import WEIGHT_FLIPPED_ATTR
@@ -37,12 +36,6 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
-# Non-gated expert activations (vLLM's `*_no_mul`): the first GEMM's whole
-# output feeds the activation, so it cannot use gmm_v2's fused gate/up epilogue.
-NON_GATED_ACTIVATIONS = {
-    "relu2_no_mul": lambda x: jnp.square(jax.nn.relu(x)),
-}
-
 # Wrappers installed below; finding one in place makes a repeat call a no-op.
 _WRAPPERS: set[object] = set()
 
@@ -51,8 +44,8 @@ def patch_fused_moe_non_gated_activation() -> None:
     """Admit the non-gated MoE activations the TPU GMM path runs.
 
     vLLM's FusedMoEConfig refuses `is_act_and_mul=False` off CUDA, ROCm and
-    XPU; the TPU unquantized method runs the activations in
-    `NON_GATED_ACTIVATIONS`. The quantized TPU MoE methods lay w13 out as gate
+    XPU; the TPU unquantized method runs the activations in gmm_v2's
+    `NON_GATED_ACTS`. The quantized TPU MoE methods lay w13 out as gate
     and up halves, so a quantized model stays refused. Apart
     from that check, `__post_init__` reads the gated flag only to arm ROCm
     AITER, which never applies on TPU, so it runs against the gated twin of
@@ -78,10 +71,10 @@ def patch_fused_moe_non_gated_activation() -> None:
             return
         from vllm.config import get_current_vllm_config_or_none
 
-        if activation.value not in NON_GATED_ACTIVATIONS:
+        if activation.value not in NON_GATED_ACTS:
             raise NotImplementedError(
                 f"MoE activation {activation.value!r} is not supported on TPU; "
-                f"non-gated activations: {sorted(NON_GATED_ACTIVATIONS)}"
+                f"non-gated activations: {sorted(NON_GATED_ACTS)}"
             )
         vllm_config = get_current_vllm_config_or_none()
         quantization = (
@@ -102,32 +95,6 @@ def patch_fused_moe_non_gated_activation() -> None:
 
     FusedMoEConfig.__post_init__ = __post_init__
     FusedMoEConfig._tpu_non_gated_patch = True
-
-
-def patch_gmm_non_gated_activation() -> None:
-    """Run a non-gated activation between moe_gmm's two grouped GEMMs.
-
-    For `fuse_act` in `NON_GATED_ACTIVATIONS` the first GEMM runs unfused and
-    the activation runs on its whole output; every other call is unchanged.
-    """
-    from vllm_torchtpu.layers.core import fused_moe_gmm
-
-    original = fused_moe_gmm.gmm_wrapper
-    if original in _WRAPPERS:
-        return
-
-    @functools.wraps(original)
-    def gmm_wrapper(lhs, *args, fuse_act: str | None = None, **kwargs):
-        non_gated_act = NON_GATED_ACTIVATIONS.get(fuse_act) if fuse_act else None
-        if non_gated_act is None:
-            return original(lhs, *args, fuse_act=fuse_act, **kwargs)
-        out = original(lhs, *args, fuse_act=None, **kwargs)
-        # The first GEMM's output rounds to x.dtype, as vLLM's GPU path does;
-        # the activation itself runs in FP32.
-        return non_gated_act(out.astype(jnp.float32)).astype(lhs.dtype)
-
-    _WRAPPERS.add(gmm_wrapper)
-    fused_moe_gmm.gmm_wrapper = gmm_wrapper
 
 
 def patch_ragged_gather_reduce_v2() -> None:
