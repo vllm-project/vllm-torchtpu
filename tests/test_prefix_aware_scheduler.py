@@ -604,8 +604,13 @@ def test_max_probes_per_step_bounds_ranking_rpcs_and_preserves_admission_gate():
     assert len(probe_calls) == 2
     assert set(probe_calls) == {"r0", "r1"}
     # Deferred uncached r4 must NOT be cached as external=False in _paw_step_has_ext,
-    # so _would_start_external_load probes it exactly without deferring.
+    # and with the step budget exhausted the gate conservatively assumes an
+    # external load without issuing an extra RPC.
     assert "r4" not in s._paw_step_has_ext
+    assert s._would_start_external_load(reqs[4]) is True
+    assert len(probe_calls) == 2
+    # When step budget still has room, the gate probes r4 exactly.
+    s._paw_step_probes = 1
     assert s._would_start_external_load(reqs[4]) is True
     assert probe_calls[-1] == "r4"
 
@@ -621,7 +626,8 @@ def test_max_probes_per_step_bounds_ranking_rpcs_and_preserves_admission_gate():
     assert probe_calls == []
 
     # Step 5: r0/r1/r4 expire (step 5 - 1 >= 4), capped at 2 refreshes per step,
-    # and the deferred stale entry retains its cached warmth (adjusted for local).
+    # and deferred stale entries retain their cached warmth for ranking without
+    # seeding _paw_step_has_ext.
     probe_calls.clear()
     s._paw_step = 4  # _promote_all_waiting increments to 5
     s._promote_all_waiting()
@@ -631,3 +637,94 @@ def test_max_probes_per_step_bounds_ranking_rpcs_and_preserves_admission_gate():
     s._paw_external_cache["r1"] = (1_000, len(reqs[1].block_hashes), 7_000, 0)
     assert s._external_warmth(reqs[1], local=3_000, allow_defer=True) == 5_000
     assert s._external_warmth(reqs[1], local=0, allow_defer=True) == 7_000
+
+
+def test_max_probes_per_step_bounds_spacing_scheduler_and_stale_gate():
+    from vllm_torchtpu.core.prefill_spacing_scheduler import SyncPrefillSpacingScheduler
+
+    class _HashableReq(SimpleNamespace):
+        def __hash__(self) -> int:
+            return hash(self.request_id)
+
+    now = time.time()
+    reqs = [
+        _HashableReq(
+            request_id=f"s{i}",
+            num_tokens=10_000,
+            arrival_time=now - (20 - i),
+            num_preemptions=0,
+            num_computed_tokens=0,
+            skip_reading_prefix_cache=False,
+            block_hashes=[object()],
+            status=RequestStatus.WAITING,
+        )
+        for i in range(8)
+    ]
+    ext_map = {r.request_id: 0 for r in reqs}
+    probe_calls: list[str] = []
+
+    def fake_probe(req, local):
+        probe_calls.append(req.request_id)
+        return ext_map[req.request_id]
+
+    base = _make_scheduler(reqs, {r.request_id: 0 for r in reqs})
+    s = object.__new__(SyncPrefillSpacingScheduler)
+    s.policy = SchedulingPolicy.FCFS
+    s.waiting = base.waiting
+    s.kv_holding_waiting = FCFSRequestQueue()
+    s._pause_state = PauseState.UNPAUSED
+    s.running = []
+    s.WINDOW = 64
+    s.srpt = False
+    s._rescue_wait_s = 0.0
+    s._sorted_at_step = -1
+    s.current_step = 1
+    s._paw_scoring_broken = False
+    s._paw_probe = SimpleNamespace(peek_external_prefix_tokens=fake_probe)
+    s._paw_external_weight = 1.0
+    s._paw_external_cache = {}
+    s._paw_external_probe_refresh_steps = 4
+    s._paw_max_probes_per_step = 2
+    s._paw_step_probes = 0
+    s._paw_step = 0
+    s._paw_max_inflight_loads = 4
+    s._paw_inflight_loads = 0
+    s._paw_gated_load_ids = set()
+    s._paw_step_has_ext = {}
+    s._paw_max_wait_s = 0.0
+    s._sib_hold = False
+    s._sib_max_s = 0.0
+    s._sib_first = None
+    s._sib_local = None
+    s._window_cold = []
+    s._window_key = []
+    s.finished_recving_kv_req_ids = set()
+    s.kv_cache_manager = base.kv_cache_manager
+
+    # With 8 waiting reqs, cap=2, and paw_max_inflight_loads=4,
+    # _promote_all_waiting() MUST issue strictly <= 2 probes total (not 8!).
+    s._promote_all_waiting()
+    assert len(probe_calls) == 2
+
+    # Stale cache gate check (P1-3): s0 was cached at step 1 with ext=0,
+    # host later populates 8000 tokens for s0, and at step 6 another req uses
+    # the 1-probe budget. s0's stale ext=0 must NOT seed _paw_step_has_ext or
+    # bypass the gate.
+    s._paw_max_probes_per_step = 1
+    s._paw_max_inflight_loads = 1
+    s._paw_external_cache = {
+        "s0": (0, len(reqs[0].block_hashes), 0, 1),
+    }
+    ext_map["s0"] = 8_000
+    q2 = FCFSRequestQueue()
+    q2.add_request(reqs[7])
+    q2.add_request(reqs[0])
+    s.waiting = q2
+    s.current_step = 6
+    s._paw_step = 5
+    probe_calls.clear()
+    s._promote_all_waiting()
+    assert probe_calls == ["s7"]
+    assert "s0" not in s._paw_step_has_ext
+    assert s._would_start_external_load(reqs[0]) is True
+    assert probe_calls == ["s7"]

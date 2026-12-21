@@ -2886,3 +2886,21 @@ class TestDraftSwaCapOnlyMode:
         assert spec_auto_default.draft_sidecar_capacity_blocks is None
         # Both share the exact same RDMA target-KV global registry namespace.
         assert spec_auto_zero.key_namespace == spec_auto_default.key_namespace
+
+    def test_cap_only_scheduler_skips_draft_store_candidate_collection(self):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
+        sched._draft_sidecar_dir = DraftSwaSidecarDirectory(
+            capacity=0, sliding_window=4096, logical_block_tokens=1024, root_blocks=1
+        )
+        sched._store_chunk_min = 0
+        sched._store_chunk_max = 56
+        sched._raiden_manager = SimpleNamespace(remote_reads_enabled=True)
+        assert sched._draft_sidecar_stores_enabled() is False
+        assert sched._allow_out_of_range_draft_stores() is False
+
+        sched._draft_sidecar_dir = DraftSwaSidecarDirectory(
+            capacity=4, sliding_window=4096, logical_block_tokens=1024, root_blocks=1
+        )
+        assert sched._draft_sidecar_stores_enabled() is True

@@ -37,6 +37,13 @@ be in flight (`WAITING_FOR_REMOTE_KVS`) concurrently before further external
 load starts are deferred until a gated load completes, preventing offload load
 bursts from pinning HBM and starving write-back staging rows.
 
+With `paw_external_probe_refresh_steps` (default 8) and
+`paw_max_probes_per_step` (default 0 = unlimited), external warmth lookups are
+cached for that many steps and capped per step. Once the step probe budget is
+exhausted, ranking reuses any stale estimate (or 0 if uncached) and the
+in-flight load gate conservatively treats unprobed/stale requests as starting
+an external load rather than issuing extra RPCs.
+
 Warmest-first alone starves long cold prompts: while warmer requests keep
 arriving they never reach the front, their session stalls, and its cached
 prefix ages out. A request that has waited `paw_max_wait_s` seconds (additional
@@ -273,13 +280,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0, 0
-        external, deferred_uncached = self._external_warmth_with_status(
+        external, deferred = self._external_warmth_with_status(
             request, local, allow_defer=allow_defer
         )
         if (
             self._paw_max_inflight_loads > 0
             and self._paw_step_has_ext is not None
-            and not deferred_uncached
+            and not deferred
         ):
             self._paw_step_has_ext[request.request_id] = external > 0
         return local, external
@@ -296,7 +303,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     def _external_warmth_with_status(
         self, request: Request, local: int, *, allow_defer: bool = True
     ) -> tuple[int, bool]:
-        """Return ``(external_tokens, deferred_uncached)`` for ``request``."""
+        """Return ``(external_tokens, deferred)`` for ``request``."""
         probe = self._paw_probe
         if probe is None:
             return 0, False
@@ -321,8 +328,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 prev_local, _, prev_ext, _ = cached
                 max_ext = max(0, request.num_tokens - local)
                 if local >= prev_local:
-                    return max(0, min(prev_local + prev_ext - local, max_ext)), False
-                return min(prev_ext, max_ext), False
+                    return max(0, min(prev_local + prev_ext - local, max_ext)), True
+                return min(prev_ext, max_ext), True
             return 0, True
         self._paw_step_probes += 1
         try:
@@ -391,6 +398,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         step_cache = self._paw_step_has_ext
         if step_cache is not None and request.request_id in step_cache:
             return step_cache[request.request_id]
+        if (
+            self._paw_max_probes_per_step > 0
+            and self._paw_step_probes >= self._paw_max_probes_per_step
+        ):
+            # Budget exhausted this step: assume an external load conservatively
+            # so neither the probe cap nor the in-flight load cap is bypassed.
+            return True
         _, external = self._prefix_warmth_parts(request, allow_defer=False)
         return external > 0
 

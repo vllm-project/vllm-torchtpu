@@ -1505,13 +1505,20 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 )
             )
 
+    def _draft_sidecar_stores_enabled(self) -> bool:
+        """Whether the local draft SWA sidecar has non-zero capacity to store
+        blocks (False in cap-only mode with ``draft_kv_swa_sidecar_blocks=0``)."""
+        return (
+            self._draft_sidecar_dir is not None and self._draft_sidecar_dir.capacity > 0
+        )
+
     def _allow_out_of_range_draft_stores(self) -> bool:
         """Whether chunks outside `store_chunk_index_range` should still populate
         the local draft SWA sidecar (only when remote reads can later reload
         those target chunks from peers, e.g., Prefill reading `< split` from
         Decode DRAM)."""
         return (
-            self._draft_sidecar_dir is not None
+            self._draft_sidecar_stores_enabled()
             and self._has_store_chunk_range()
             and isinstance(self._raiden_manager, RaidenOffloadingManager)
             and self._raiden_manager.remote_reads_enabled
@@ -1537,7 +1544,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         """Offer finished requests' computed out-of-range chunks to the local
         draft sidecar without holding them in target write-back or storing
         target KV outside `store_chunk_index_range`."""
-        if self._draft_sidecar_dir is None or self.config.blocks_per_chunk != 1:
+        if (
+            not self._draft_sidecar_stores_enabled()
+            or self.config.blocks_per_chunk != 1
+        ):
             return
         group_config = self.config.kv_group_configs[0]
         for req_id in req_ids:
@@ -1728,9 +1738,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             else None
         )
         self._wb_step_load_blocks = 0
+        draft_stores_enabled = self._draft_sidecar_stores_enabled()
         draft_store_candidates: (
             list[tuple[str, list[OffloadKey], int, list[OffloadKey], list[int]]] | None
-        ) = [] if self._draft_sidecar_dir is not None else None
+        ) = [] if draft_stores_enabled else None
         if (
             draft_store_candidates is not None
             and self._allow_out_of_range_draft_stores()
@@ -1772,7 +1783,8 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         self._wb_urgent = set()
         draft_urgent_stores: dict[int, list[tuple[int, int]]] = {}
         draft_stores: dict[int, list[tuple[int, int]]] = {}
-        if self._draft_sidecar_dir is not None:
+        if draft_stores_enabled:
+            assert self._draft_sidecar_dir is not None
             if self._draft_store_acks is None:
                 self._draft_store_acks = {}
             flush_ids = meta.jobs_to_flush or set()

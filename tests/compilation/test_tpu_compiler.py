@@ -1189,11 +1189,15 @@ def test_save_and_replay_evict_artifact_page_cache(tmp_path, monkeypatch):
     from vllm_torchtpu import envs
     from vllm_torchtpu.compilation import tpu_compiler
 
-    calls: list[tuple[int, int, int, int]] = []
+    events: list[tuple[str, int, int, int, int]] = []
+
+    def fake_fdatasync(fd: int) -> None:
+        events.append(("fdatasync", fd, 0, 0, 0))
 
     def fake_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
-        calls.append((fd, offset, length, advice))
+        events.append(("fadvise", fd, offset, length, advice))
 
+    monkeypatch.setattr(os, "fdatasync", fake_fdatasync, raising=False)
     monkeypatch.setattr(os, "posix_fadvise", fake_fadvise, raising=False)
     monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
     monkeypatch.setattr(
@@ -1204,23 +1208,49 @@ def test_save_and_replay_evict_artifact_page_cache(tmp_path, monkeypatch):
     adaptor = object.__new__(tpu_compiler.TpuCompilerAdaptor)
     path = str(tmp_path / "artifact_test")
 
-    # With peer replay off, both save and replay advise DONTNEED.
+    # With peer replay off, save fdatasyncs before DONTNEED, and replay evicts.
     monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", False)
     assert adaptor._save_handle("k", path, "entry-1", graph, False, None) is True
-    assert len(calls) == 1
-    assert calls[0][1:] == (0, 0, 4)
+    assert len(events) == 2
+    assert events[0][0] == "fdatasync"
+    assert events[1][0] == "fadvise"
+    assert events[0][1] == events[1][1]
+    assert events[1][2:] == (0, 0, 4)
 
+    events.clear()
     replayed = adaptor._replay(path, graph, False)
     assert replayed is not None
-    assert len(calls) == 2
-    assert calls[1][1:] == (0, 0, 4)
+    assert len(events) == 1
+    assert events[0][0] == "fadvise"
+    assert events[0][2:] == (0, 0, 4)
 
-    # With peer replay on, save skips eviction so peer ranks hit hot page cache,
-    # while replay still advises DONTNEED after reading.
-    calls.clear()
+    # With peer replay on, save, owner reload, and peer replay keep pages hot
+    # so sibling ranks hit page cache; warm load (_replay default) still evicts.
+    events.clear()
     monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", True)
-    assert adaptor._save_handle("k", path, "entry-2", graph, False, "fp") is True
-    assert len(calls) == 0
+    monkeypatch.setattr(
+        adaptor, "_run_backend", lambda g, inp: (lambda *a: "live", "entry-2")
+    )
+    fn, saved, had_entry = adaptor._compile_and_save(
+        key="k",
+        save_path=path,
+        graph=graph,
+        example_inputs=[],
+        was_wrapped=False,
+        fingerprint="fp",
+        reload_after_save=True,
+    )
+    assert saved is True
+    assert had_entry is True
+    assert fn() == "entry-2"
+    assert events == []
+
+    monkeypatch.setattr(adaptor, "_peer_paths", lambda key: [path])
+    peer_res = adaptor._replay_from_peer("k", graph, False, "fp")
+    assert peer_res is not None
+    assert events == []
+
     assert adaptor._replay(path, graph, False, fingerprint="fp") is not None
-    assert len(calls) == 1
-    assert calls[0][1:] == (0, 0, 4)
+    assert len(events) == 1
+    assert events[0][0] == "fadvise"
+    assert events[0][2:] == (0, 0, 4)

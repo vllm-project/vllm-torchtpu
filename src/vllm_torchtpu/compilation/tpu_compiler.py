@@ -720,8 +720,15 @@ def xla_compile_options(size: int | None) -> dict[str, str]:
     return options
 
 
-def _evict_file_page_cache(fd: int) -> None:
-    """Advise the kernel to drop clean page-cache pages for a compile artifact."""
+def _evict_file_page_cache(fd: int, *, sync: bool = False) -> None:
+    """Advise the kernel to drop page-cache pages for a compile artifact.
+
+    When ``sync`` is True (write path), flush dirty pages via ``fdatasync``
+    first because Linux ``POSIX_FADV_DONTNEED`` skips dirty or writeback pages.
+    """
+    if sync:
+        with contextlib.suppress(AttributeError, OSError):
+            os.fdatasync(fd)
     with contextlib.suppress(AttributeError, OSError):
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
 
@@ -864,7 +871,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 pickle.dump(payload, f)
                 if not envs.TPU_PRECOMPILE_PEER_REPLAY:
                     f.flush()
-                    _evict_file_page_cache(f.fileno())
+                    _evict_file_page_cache(f.fileno(), sync=True)
             os.replace(tmp_path, path)
             logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
             return True
@@ -882,6 +889,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         graph: fx.GraphModule,
         was_wrapped: bool,
         fingerprint: str | None = None,
+        *,
+        evict_page_cache: bool = True,
     ) -> Callable[..., Any] | None:
         """Rebuild the runnable saved at `path`, or None to recompile.
 
@@ -894,7 +903,8 @@ class TpuCompilerAdaptor(CompilerInterface):
         try:
             with open(path, "rb") as f:
                 payload = pickle.load(f)
-                _evict_file_page_cache(f.fileno())
+                if evict_page_cache:
+                    _evict_file_page_cache(f.fileno())
         except Exception as e:
             logger.warning("[TpuCompilerAdaptor] Unreadable artifact %s: %s", path, e)
             return None
@@ -1033,7 +1043,10 @@ class TpuCompilerAdaptor(CompilerInterface):
             paths = self._peer_paths(key)
         if not paths:
             return None
-        compiled_fn = self._replay(paths[0], graph, was_wrapped, fingerprint)
+        # Keep the shared peer artifact hot while sibling ranks replay it.
+        compiled_fn = self._replay(
+            paths[0], graph, was_wrapped, fingerprint, evict_page_cache=False
+        )
         return None if compiled_fn is None else (compiled_fn, paths[0])
 
     @staticmethod
@@ -1096,7 +1109,13 @@ class TpuCompilerAdaptor(CompilerInterface):
             # backbone a different compile-cache key. The rebuilt runnable is
             # what replaying ranks and warm starts run.
             assert save_path is not None
-            reloaded = self._replay(save_path, graph, was_wrapped, fingerprint)
+            reloaded = self._replay(
+                save_path,
+                graph,
+                was_wrapped,
+                fingerprint,
+                evict_page_cache=not envs.TPU_PRECOMPILE_PEER_REPLAY,
+            )
             if reloaded is not None:
                 compiled_fn = reloaded
                 # The in-process result holds reference cycles.

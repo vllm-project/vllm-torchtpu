@@ -4263,8 +4263,9 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 self.draft_bytes_per_block_all_ranks = draft_bytes
                 if self._explicit_draft_sidecar_blocks == 0:
                     # Publish 0 immediately (including under cpu_bytes_to_use="auto")
-                    # so workers skip draft sidecar HBM/RAM allocation during
-                    # register_kv_caches() before the scheduler publishes pool size.
+                    # so workers skip draft sidecar RAM/HBM buffer allocation during
+                    # register_kv_caches() (fixed HBM staging reserve is retained
+                    # for compile-key parity).
                     self.draft_sidecar_capacity_blocks = 0
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
