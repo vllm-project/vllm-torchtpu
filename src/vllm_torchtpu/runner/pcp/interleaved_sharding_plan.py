@@ -21,7 +21,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 import torch
@@ -594,7 +594,10 @@ def pcp_streaming_hbm_reserve_bytes(
     from vllm_torchtpu.kernels.experimental.pcp_streaming_rpa.kernel import (
         ONLINE_STATE_PADDED_LANES,
     )
-    from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
+    from vllm_torchtpu.kernels.gdn.head_geometry import (
+        GdnHeadGeometry,
+        derive_gdn_head_geometry,
+    )
     from vllm_torchtpu.layers.adapter.attention import PallasAttentionBackendImpl
 
     dtype = model_config.dtype
@@ -634,9 +637,7 @@ def pcp_streaming_hbm_reserve_bytes(
     )
     ckpt_copies = 2 if unified and prefill_checkpoint_enabled(vllm_config) else 1
     for layer in gdn_layers.values():
-        tp_geom = getattr(layer, "tp_head_geometry", None)
-        if tp_geom is None:
-            continue
+        tp_geom = cast(GdnHeadGeometry, layer.tp_head_geometry)
         pcp_geom = derive_gdn_head_geometry(
             tp_geom.local_num_kq_heads, tp_geom.local_num_v_heads, pcp_size
         )

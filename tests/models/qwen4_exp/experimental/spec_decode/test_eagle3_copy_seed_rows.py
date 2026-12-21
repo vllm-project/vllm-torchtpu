@@ -198,3 +198,18 @@ def test_build_dp_dummy_draft_sets_use_pcp_streaming(pcp_manager, expected: bool
     dummy = proposer._build_dp_dummy_draft()
 
     assert dummy.chunk.attn_ctx.use_pcp_streaming is expected
+
+
+def test_async_seed_warm_keys_clamps_to_max_loop_bucket():
+    proposer = make_proposer(draft_tp=1, method="mtp")
+    proposer.runner = SimpleNamespace(
+        num_tokens_paddings=[16, 32],
+        num_reqs_paddings=[8, 16, 32, 64],
+        max_num_reqs=64,
+        num_reqs_max_model_len=8,
+        num_reqs_most_model_len=32,
+    )
+    assert proposer._async_seed_warm_keys(64, 64) == []
+    assert proposer._async_seed_warm_keys(64, 32) == [(32, 9), (32, 33)]
+    proposer.runner.num_reqs_paddings = [16, 64]
+    assert proposer._async_seed_warm_keys(64, 64) == [(32, 9), (32, 33)]

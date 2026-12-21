@@ -2788,7 +2788,7 @@ class Eagle3Proposer(_SharedEagle3Proposer):
         prev = reqs[bisect.bisect_left(reqs, width) - 1] if width != reqs[0] else 0
         ps = {
             _get_padded_token_len(runner.num_tokens_paddings, n)
-            for n in range(prev + 1, width + 1)
+            for n in range(prev + 1, min(width, self._max_loop_bucket()) + 1)
         }
         return [
             (p, q) for p in sorted(x for x in ps if x <= T) for q in sorted(qsl_widths)
