@@ -4940,8 +4940,29 @@ _DECODE_LSE_HEADS = True
 # Paired one-call decode calls whose work list carries its pages
 # (`_one_call_heads` `table_rows`) build it inside the attention call, at
 # its first grid step, into SMEM (`_attention_call` `work_in_call`), instead
-# of in a kernel of its own whose output the call scalar-prefetches.
+# of in a kernel of its own whose output the call scalar-prefetches, at the
+# token counts `decode_work_list_in_call` names.
 _DECODE_WORK_LIST_IN_CALL = True
+WORK_LIST_IN_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL"
+
+
+def decode_work_list_in_call(num_tokens: int) -> bool:
+    """Whether a decode call of `num_tokens` tokens builds its work list in
+    the attention call (TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL token
+    intervals, read when traced). The call grows by the work list's code: in
+    the leg microbenchmark that moved the decode program's instruction
+    overlay loads, -0.4..-1.5% a step at 16 / 32 / 64 / 160 / 256 / 512
+    tokens and +2..+5% at 96 / 128 / 192 / 224 (one run against two)."""
+    from vllm_torchtpu import envs
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL
+    for item in filter(None, (x.strip() for x in spec.replace(";", ",").split(","))):
+        lo, _, hi = (x.strip() for x in item.partition("-"))
+        if not lo.isdigit() or not hi.isdigit() or int(lo) > int(hi):
+            raise ValueError(f"{WORK_LIST_IN_CALL_ENV}={spec!r}: want <lo>-<hi>[;...]")
+        if int(lo) <= num_tokens <= int(hi):
+            return _DECODE_WORK_LIST_IN_CALL
+    return False
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
@@ -5516,7 +5537,7 @@ def _one_call_heads(
         if table_rows is not None:
             token_base, row_words = table_rows
             ids = (page_table, token_base, row_words)
-        if ids is not None and _DECODE_WORK_LIST_IN_CALL:
+        if ids is not None and decode_work_list_in_call(num_tokens):
             offsets, length = _work_offsets(
                 num_heads * tiles, block_q, topk, pages_per_step, tiles_per_step
             )

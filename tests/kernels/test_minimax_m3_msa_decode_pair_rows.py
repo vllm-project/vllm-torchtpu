@@ -478,6 +478,21 @@ def test_small_sets_same_bits(served, reqs):
     _same(ref, got)
 
 
+def test_work_list_in_call_intervals(monkeypatch):
+    """TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL names the token counts whose
+    calls build their work list in the call."""
+    env = msa_attention_lse.WORK_LIST_IN_CALL_ENV
+    monkeypatch.setenv(env, "16-32;64-64;256-512")
+    in_call = msa_attention_lse.decode_work_list_in_call
+    got = [in_call(t) for t in (16, 32, 48, 64, 96, 512)]
+    assert got == [True, True, False, True, False, True]
+    monkeypatch.setenv(env, "")
+    assert not msa_attention_lse.decode_work_list_in_call(16)
+    monkeypatch.setenv(env, "64-32")
+    with pytest.raises(ValueError):
+        msa_attention_lse.decode_work_list_in_call(16)
+
+
 @pytest.mark.parametrize(
     "reqs,wide", [(2, ()), (6, ()), (8, (0, 5)), (16, ()), (18, (3,)), (24, ())]
 )
@@ -497,6 +512,7 @@ def test_work_list_in_call_same_bits(served, reqs, wide):
         return orig(*a, **k)
 
     served.setattr(msa_attention_lse, "_packed_work_kernel", spy)
+    served.setenv(msa_attention_lse.WORK_LIST_IN_CALL_ENV, "1-512")
     ref = _run_one_call(served, args, reqs, rows, True, _DECODE_WORK_LIST_IN_CALL=False)
     assert kernels == [True], kernels
     kernels.clear()

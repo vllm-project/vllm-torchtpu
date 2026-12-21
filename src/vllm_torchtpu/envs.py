@@ -494,6 +494,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS: bool = True
+    TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL: str = "16-32;64-64;160-160;256-512"
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
@@ -3705,6 +3706,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # scalar-prefetching the page table into SMEM (default on).
     "TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS": env_bool(
         "TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS", default=True
+    ),
+    # MiniMax M3 MSA decode steps whose token count falls in one of these
+    # `<lo>-<hi>` intervals (`,` or `;`) build their packed-ids work list
+    # inside the attention call instead of in a kernel of its own; "" = none.
+    "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL", "16-32;64-64;160-160;256-512"
     ),
     # MiniMax M3 MSA decode attention on 4-bit caches: calls of at least this
     # many tokens run the QK dot on fp8 queries x fp8 keys (the "qk8" lever of
