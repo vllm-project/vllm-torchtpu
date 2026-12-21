@@ -19,6 +19,7 @@ import jax.numpy as jnp
 import torch
 from torch import nn
 from transformers import PreTrainedConfig
+from vllm.distributed import get_tp_group, tensor_model_parallel_all_gather
 from vllm.model_executor.layers.activation import SiluAndMulWithClamp
 from vllm.model_executor.layers.fused_moe import FusedMoEFactory
 from vllm.model_executor.layers.fused_moe.router.gate_linear import GateLinear
@@ -38,6 +39,7 @@ from vllm_torchtpu.layers.adapter import (
     moe_redundant,
     moe_route_select,
     moe_routing,
+    token_padding,
 )
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_pair_op,
@@ -531,6 +533,8 @@ class MiniMaxM3MoE(nn.Module):
         )
         if op is None:
             return False
+        if _has_replicas(routed):
+            routed._sp_ep_slot_owner = _slot_owner(routed)
         self._sp_ep_op = op
         return True
 
@@ -566,7 +570,11 @@ class MiniMaxM3MoE(nn.Module):
             self.shared_experts, q8, row_scale, residual
         )
         _, ids = moe_routing.route(routed, x, router_logits)
-        gating, slot_ids = _slot_routing(routed, router_logits, ids)
+        num_tokens = x.shape[0] * get_tp_group().world_size
+        if moe_redundant.splits(num_tokens, ids.shape[1]) and _has_replicas(routed):
+            gating, slot_ids = _split_slot_routing(routed, router_logits, ids)
+        else:
+            gating, slot_ids = _slot_routing(routed, router_logits, ids)
         return residual, fused_moe_ep.fused_moe_ep_sp(
             self._sp_ep_op, routed, x, gating, slot_ids
         )
@@ -696,6 +704,60 @@ def _slot_routing(
     ).view(tokens, ep * slots)
     ids = ids.to(torch.int32)
     return gating, (ids // native) * slots + ids % native
+
+
+def _has_replicas(routed: nn.Module) -> bool:
+    native = moe_redundant.native_experts(routed)
+    return native is not None and native != routed.w13_weight.shape[0]
+
+
+def _split_slot_routing(
+    routed: nn.Module, router_logits: torch.Tensor, ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`_slot_routing` with the served replica split (`moe_redundant.splits`):
+    the step's picks are gathered (16 KiB a rank at 1024 rows), every rank
+    runs the same split of the hot experts' routes over their copies on all
+    of them (`moe_redundant.to_physical`) and keeps its own rows. A replica
+    slot's gating column is its expert's logit, so the kernel's weights at
+    the picks are the native ones."""
+    ranks = get_tp_group().ranks
+    t, k = ids.shape
+    all_ids = None
+    if envs.TPU_TP_PALLAS_SMALL_ALL_GATHER:
+        all_ids = pallas_all_reduce.all_gather_small(ranks, ids.to(torch.int32))
+    if all_ids is None:
+        all_ids = tensor_model_parallel_all_gather(ids.to(torch.int32), 0)
+    # to_physical counts a zero-weight route as no load, as the served path
+    # does for padded rows (fused_moe_ep_sp's padding mask makes them route
+    # nowhere in the kernel).
+    all_weights = torch.ones(all_ids.shape, dtype=torch.float32, device=ids.device)
+    if envs.TPU_MOE_NVFP4_SKIP_PADDED and envs.TPU_MOE_SKIP_PADDED_TOKENS:
+        all_ids, all_weights = token_padding.zero_routing_weights_for_padding(
+            all_ids, all_weights, is_local_tensor=True
+        )
+    physical = moe_redundant.to_physical(routed, all_ids, all_weights)
+    mine = pallas_all_reduce.armed_rank(ranks).view(-1).long()
+    physical = physical.view(-1, t, k).index_select(0, mine).view(t, k)
+    # A padded row's -1 keeps its native slot, in range for the kernel.
+    _, native_ids = _slot_routing(routed, router_logits, ids)
+    slot_ids = torch.where(physical >= 0, physical.to(torch.int32), native_ids)
+    owner, empty = routed._sp_ep_slot_owner
+    device = router_logits.device
+    gating = router_logits.index_select(1, torch.tensor(owner, device=device))
+    if empty is not None:  # replica slots holding no expert
+        gating = gating.masked_fill(torch.tensor(empty, device=device), float("-inf"))
+    return gating, slot_ids
+
+
+def _slot_owner(
+    routed: nn.Module,
+) -> tuple[tuple[int, ...], tuple[bool, ...] | None]:
+    """(the logical expert each physical slot holds, 0 for an empty slot;
+    which slots are empty, None when none is) of a layer's replica
+    placement, for `_split_slot_routing`'s gating columns."""
+    owner = routed._rx_plan.physical_to_logical()
+    empty = tuple(e < 0 for e in owner)
+    return tuple(max(e, 0) for e in owner), empty if any(empty) else None
 
 
 def arm_sp_ep(model: nn.Module) -> int:
