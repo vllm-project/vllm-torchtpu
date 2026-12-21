@@ -2529,7 +2529,7 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
     unrelated_spec: dict[str, KVCacheSpec] = {
         **mamba_specs,
         **{f"model.layers.{i}.self_attn.attn": main_spec for i in range(13)},
-        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(13)},
+        **{f"model.layers.{i + 13}.self_attn": index_spec for i in range(12)},
     }
     unrelated_groups = Qwen4ExpForCausalLM.get_kv_cache_groups(
         config, dict(unrelated_spec)
@@ -2539,5 +2539,5 @@ def test_kv_cache_grouping_keeps_qsa_main_and_index_caches_together() -> None:
         12,
         12,
         13,
-        13,
+        12,
     ]

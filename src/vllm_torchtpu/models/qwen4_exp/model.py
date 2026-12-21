@@ -481,38 +481,6 @@ def _check_qsa_caches_share_a_group(groups: list[KVCacheGroupSpec]) -> None:
             )
 
 
-def get_qwen4_exp_kv_cache_groups(
-    vllm_config: VllmConfig,
-    kv_cache_spec: dict[str, KVCacheSpec],
-) -> list[KVCacheGroupSpec]:
-    """Cost-based hybrid KV grouping shared by Qwen4Exp text and VL models."""
-    if _uses_default_kv_grouping(vllm_config, kv_cache_spec):
-        return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
-    buckets: dict[KVCacheSpec, list[str]] = defaultdict(list)
-    for layer_name, spec in kv_cache_spec.items():
-        buckets[spec].append(layer_name)
-    best_size = _best_hybrid_group_size(vllm_config, buckets)
-    grouped_layers: list[list[str]] = []
-    for layers in buckets.values():
-        num_groups = cdiv(len(layers), best_size)
-        grouped_layers.extend(layers[idx::num_groups] for idx in range(num_groups))
-    # Mirror upstream _get_kv_cache_groups_uniform_page_size 1.5x rule for logging only.
-    min_layers = min(len(layers) for layers in buckets.values())
-    max_layers = max(len(layers) for layers in buckets.values())
-    default_size = max_layers if max_layers < min_layers * 1.5 else min_layers
-    if best_size != default_size:
-        init_logger(__name__).info_once(
-            "Qwen4Exp cost-based hybrid KV grouping selected group_size=%d "
-            "(default=%d, group_sizes=%s).",
-            best_size,
-            default_size,
-            tuple(len(layers) for layers in grouped_layers),
-        )
-    groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
-    _check_qsa_caches_share_a_group(groups)
-    return groups
-
-
 class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGrouping):
     """Text-only Qwen4Exp on TPU, also used for the vision-language arch."""
 
@@ -605,7 +573,25 @@ class Qwen4ExpForCausalLM(nn.Module, HasInnerState, IsHybrid, SupportsKVCacheGro
         vllm_config: VllmConfig,
         kv_cache_spec: dict[str, KVCacheSpec],
     ) -> list[KVCacheGroupSpec]:
-        return get_qwen4_exp_kv_cache_groups(vllm_config, kv_cache_spec)
+        """Cost-based hybrid KV grouping, also used for the vision-language arch."""
+        if _uses_default_kv_grouping(vllm_config, kv_cache_spec):
+            return default_get_kv_cache_groups(vllm_config, kv_cache_spec)
+        buckets: dict[KVCacheSpec, list[str]] = defaultdict(list)
+        for layer_name, spec in kv_cache_spec.items():
+            buckets[spec].append(layer_name)
+        best_size = _best_hybrid_group_size(vllm_config, buckets)
+        grouped_layers: list[list[str]] = []
+        for layers in buckets.values():
+            num_groups = cdiv(len(layers), best_size)
+            grouped_layers.extend(layers[idx::num_groups] for idx in range(num_groups))
+        init_logger(__name__).info_once(
+            "Qwen4Exp hybrid KV grouping selected group_size=%d (group_sizes=%s).",
+            best_size,
+            tuple(len(layers) for layers in grouped_layers),
+        )
+        groups = create_kv_cache_group_specs(kv_cache_spec, grouped_layers)
+        _check_qsa_caches_share_a_group(groups)
+        return groups
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         mapper = self.hf_to_vllm_mapper | drop_unused_indexer_mapper(self)
