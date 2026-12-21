@@ -1041,6 +1041,16 @@
       "concise_description": "Cannot set item in `dict[str, Tensor]`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/l4_samp2.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/l4_vpshost.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
       "path": "src/vllm_torchtpu/runner/mm_video_chunking.py",
       "name": "bad-argument-type",
       "concise_description": "Argument `(**mm_kwargs: Any) -> MultiModalEmbeddings` is not assignable to parameter `value` with type `Module | Tensor` in function `torch.nn.modules.module.Module.__setattr__`"
@@ -1049,6 +1059,11 @@
       "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
       "name": "missing-attribute",
       "concise_description": "No attribute `tpu` in module `torch`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/speculative_decoding_manager.py",
+      "name": "bad-return",
+      "concise_description": "Returned type `Tensor | list[Tensor] | list[list[int]]` is not assignable to declared return type `DraftAsmResult | Tensor | list[Tensor] | None`"
     },
     {
       "path": "src/vllm_torchtpu/runner/tpu_pooling.py",
@@ -1148,6 +1163,11 @@
     {
       "path": "src/vllm_torchtpu/runner/tpu_runner.py",
       "name": "bad-argument-type",
+      "concise_description": "Argument `DraftAsmResult | Tensor | list[Tensor] | None` is not assignable to parameter `drafts` with type `Tensor | list[Tensor] | None` in function `TPUModelRunner._sync_replicated_drafts_across_tp`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/tpu_runner.py",
+      "name": "bad-argument-type",
       "concise_description": "Argument `tuple[type[AttentionLayerBase], type[MambaBase]]` is not assignable to parameter `layer_type` with type `type[@_]` in function `vllm.config.vllm.get_layers_from_vllm_config`"
     },
     {
@@ -1181,6 +1201,16 @@
       "concise_description": "No attribute `tpu` in module `torch`"
     },
     {
+      "path": "src/vllm_torchtpu/runner/vps_wiring.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `shard_indices`"
+    },
+    {
+      "path": "src/vllm_torchtpu/runner/vps_wiring.py",
+      "name": "missing-attribute",
+      "concise_description": "Object of class `Tensor` has no attribute `org_vocab_size`"
+    },
+    {
       "path": "src/vllm_torchtpu/spec_decode/dflash.py",
       "name": "unexpected-keyword",
       "concise_description": "Unexpected keyword argument `vllm_config`"
@@ -1189,16 +1219,6 @@
       "path": "src/vllm_torchtpu/spec_decode/dflash.py",
       "name": "unexpected-keyword",
       "concise_description": "Unexpected keyword argument `model_config`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/draft_asm.py",
-      "name": "missing-module-attribute",
-      "concise_description": "Could not import `l4_agree` from `vllm_torchtpu.runner`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/draft_one.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/draft_one.py",
@@ -1289,11 +1309,6 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "bad-return",
       "concise_description": "Returned type `Tensor | None` is not assignable to declared return type `Tensor`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/mtp_fused_loop.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
     },
     {
       "path": "src/vllm_torchtpu/spec_decode/utils.py",

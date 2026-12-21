@@ -63,7 +63,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import additional_config_flags, envs, utils
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     BlockMajorPoolLayout,
@@ -1965,6 +1965,14 @@ class KVCacheManager:
             raise NotImplementedError(
                 "The model cache must expose its live named buffers for KV transfer"
             )
+        if not additional_config_flags.defer_kv_connector_init_enabled(
+            getattr(self.runner, "vllm_config", None)
+        ):
+            # Deferred init off: register here, at the eager registration
+            # point that predates deferral (TPUWorker then finds none pending).
+            self._pending_kv_caches = None
+            self._register_kv_connector(kv_caches)
+            return
         self._pending_kv_caches = kv_caches
 
     def _register_kv_connector(self, kv_caches: dict[str, LayerKVCache]) -> bool:

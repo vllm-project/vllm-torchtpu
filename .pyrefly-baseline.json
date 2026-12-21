@@ -371,16 +371,6 @@
       "concise_description": "No attribute `schedule_capacity` in module `vllm_torchtpu.kernels.experimental.batched_rpa.wrapper`"
     },
     {
-      "path": "src/vllm_torchtpu/spec_decode/draft_asm.py",
-      "name": "missing-module-attribute",
-      "concise_description": "Could not import `l4_agree` from `vllm_torchtpu.runner`"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/draft_one.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
-    },
-    {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "missing-attribute",
       "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"
@@ -404,11 +394,6 @@
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "unbound-name",
       "concise_description": "`last_token_indices` may be uninitialized"
-    },
-    {
-      "path": "src/vllm_torchtpu/spec_decode/mtp_fused_loop.py",
-      "name": "missing-attribute",
-      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
     },
     {
       "path": "src/vllm_torchtpu/tools/merge_xplane.py",
