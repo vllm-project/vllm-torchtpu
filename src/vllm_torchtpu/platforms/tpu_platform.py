@@ -760,8 +760,9 @@ def _register_tpu_kv_connectors() -> None:
     exception in the AsyncLLM output handler, causing HTTP 500 errors on
     subsequent requests.
 
-    Applied at platform, engine-core and worker startup, including spawned
-    workers that receive an existing VllmConfig. Connector imports remain lazy.
+    Called from check_and_update_config() and from register_layers(), which
+    vLLM runs in every process that loads general plugins, after the model
+    directories register theirs. Connector imports remain lazy.
     """
     global _tpu_kv_connectors_registered
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
@@ -1991,13 +1992,18 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the manager is only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
+        # Unconditional: the managers are only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
+        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
+        from vllm_torchtpu.core.mamba_checkpoint_retention import (
+            register_retained_checkpoint_mamba_spec,
+        )
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
+        register_retained_checkpoint_mamba_spec()
 
 
 def _get_exponential_token_paddings(

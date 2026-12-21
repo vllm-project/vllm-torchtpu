@@ -88,6 +88,19 @@ class SharedFeatures:
         default=False, metadata=GRAPH_NEUTRAL
     )
 
+    # Engine core (hybrid models, Mamba "align" prefix caching): "own" holds
+    # the checkpoints a request publishes until it is freed, "own_and_hit"
+    # also the one it resumed from (`core/mamba_checkpoint_retention.py`).
+    # Graph-neutral: it changes only scheduler block bookkeeping.
+    # Off by default: a request holds one more state block per retained
+    # checkpoint and state group, and prefix-cache eviction order changes.
+    # TODO(hhb): delete this field and `core/mamba_checkpoint_retention.py`
+    # once the pinned vLLM keeps the prompt-boundary state until the request
+    # is freed (vllm-project/vllm#61281, vllm-project/vllm#61282).
+    mamba_checkpoint_retention: str = dataclasses.field(
+        default="off", metadata=GRAPH_NEUTRAL
+    )
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

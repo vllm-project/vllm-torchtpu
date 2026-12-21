@@ -236,7 +236,6 @@ def test_manifest_preserves_lifecycle_dependencies():
     ]
     assert stages["pre_register"] == ["_patch_vllm_tpu_runner_validation"]
     assert stages["engine_core"] == [
-        "_register_tpu_kv_connectors",
         "_patch_vllm_hybrid_pcp_block_sizes",
         "_patch_vllm_dcp_fine_prefix_hits",
         "patch_internal_dcp_fine_prefix_hits",
@@ -251,7 +250,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "patch_scheduler",
         "patch_newreq_blkarr",
         "patch_spin_until_readable",
-        "patch_mamba_checkpoint_retention",
+        "patch_mamba_checkpoint_free_order",
         "patch_divergent_hybrid_hits",
         "_patch_vllm_merge_multimodal_embeddings",
         "patch_mm_host_copies",
@@ -293,21 +292,35 @@ def test_manifest_preserves_lifecycle_dependencies():
     assert "patch_mm_host_copies" in stages["worker_init"]
 
 
-@pytest.mark.parametrize("stage", ["engine_core", "worker_init"])
-def test_fresh_process_registers_connectors_without_config_construction(stage):
+def test_general_plugin_load_registers_model_directory_connectors():
+    """register_layers (vLLM's general plugin load in every process) registers
+    the built-in connectors and the ones a model directory's register() adds,
+    without a VllmConfig."""
     import os
     import subprocess
 
     env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", JAX_PLATFORMS="cpu")
-    code = f"""
-from vllm_torchtpu import patch_registry
+    code = """
+import sys, types
+import vllm_torchtpu.models as models
 from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm_torchtpu.distributed.kv_transfer import connector_names
+from vllm_torchtpu.layers import register_layers
+pkg = types.ModuleType('vllm_torchtpu.models._test_kv_model')
+pkg.register = lambda: connector_names.register_supported_tpu_kv_connector(
+    'TestModelConnector',
+    module_path='vllm_torchtpu.distributed.kv_transfer.tpu_connector',
+    class_name='TPURaidenConnector',
+)
+sys.modules[pkg.__name__] = pkg
+models.MODEL_DIRECTORIES = (*models.MODEL_DIRECTORIES, '_test_kv_model')
 assert 'TPURaidenConnector' not in KVConnectorFactory._registry
-patch_registry.apply({stage!r})
-patch_registry.apply({stage!r})
+register_layers()
 for name in ('TPURaidenConnector', 'TPUMultiConnector',
              'TPURaidenOffloadingConnector'):
     assert KVConnectorFactory.get_connector_class_by_name(name).__name__ == name
+assert KVConnectorFactory.get_connector_class_by_name(
+    'TestModelConnector').__name__ == 'TPURaidenConnector'
 """
     result = subprocess.run(
         [sys.executable, "-c", code],
@@ -322,7 +335,6 @@ for name in ('TPURaidenConnector', 'TPUMultiConnector',
 def test_register_supported_tpu_kv_connector(monkeypatch):
     from vllm_torchtpu.distributed.kv_transfer import connector_names
 
-    monkeypatch.setattr(connector_names, "_AUTO_REGISTERED", True)
     monkeypatch.setattr(
         connector_names,
         "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",
