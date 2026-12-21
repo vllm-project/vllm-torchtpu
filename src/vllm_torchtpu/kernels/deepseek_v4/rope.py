@@ -23,10 +23,27 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm_torchtpu.layers.core.quantization import dtype_max
 from vllm_torchtpu.utils import largest_divisor
 
-# Native lane count; the roped channels are the tail of the last lane block.
+# Native lane/sublane counts; the roped channels are the tail of the last lane block.
 LANE = 128
+SUBLANE = 8
 
 DEFAULT_VMEM_LIMIT_BYTES = 100 * 1024 * 1024
+
+
+def _select_tile_n(num_tokens: int, *, cap: int, align_sublane: bool) -> int:
+    """Pick token tile size dividing ``num_tokens`` (at most ``cap``).
+
+    For 2D inputs, dim 0 is the sublane-tiled axis so multi-tile slicing
+    requires ``tile_n`` to be a multiple of ``SUBLANE`` (8).
+    """
+    if align_sublane and num_tokens > cap:
+        if num_tokens % SUBLANE != 0:
+            raise ValueError(
+                f"2D input with num_tokens={num_tokens} > {cap} must be "
+                f"divisible by {SUBLANE}"
+            )
+        return largest_divisor(num_tokens // SUBLANE, cap=cap // SUBLANE) * SUBLANE
+    return largest_divisor(num_tokens, cap=cap)
 
 
 def _lane_gather(operand: jax.Array, indices: jax.Array) -> jax.Array:
@@ -390,7 +407,7 @@ def _rope_call(
 
     num_tokens = x.shape[0]
     rotary_dim = cos_sin.shape[1]
-    tile_n = largest_divisor(num_tokens, cap=128)
+    tile_n = _select_tile_n(num_tokens, cap=128, align_sublane=(x.ndim == 2))
     assert num_tokens % tile_n == 0
 
     if x.ndim == 3:
@@ -478,6 +495,12 @@ def _rope_call(
     if quant_dtype is not None and resolved_head_dim != LANE:
         raise ValueError(
             f"quantization requires head_dim == {LANE}, got {resolved_head_dim}"
+        )
+    # 1D f32 scale DMA requires inner slice divisible by 512 bytes (128 * 4B).
+    if len(scale_block_shape) == 1 and tile_n % LANE != 0:
+        raise ValueError(
+            f"2D single-head rope_quant requires num_tokens divisible "
+            f"by {LANE}, got {num_tokens}"
         )
 
     kernel = functools.partial(
@@ -580,7 +603,7 @@ def qnorm_rope(
 
     num_tokens = x.shape[0]
     rotary_dim = cos_sin.shape[1]
-    tile_n = largest_divisor(num_tokens, cap=64)
+    tile_n = _select_tile_n(num_tokens, cap=64, align_sublane=(x.ndim == 2))
 
     if x.ndim == 3:
         if head_dim is not None and head_dim != x.shape[-1]:

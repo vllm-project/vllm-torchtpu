@@ -194,7 +194,7 @@ class RopeQuantTest(parameterized.TestCase):
         assert_bits_equal(q, q_expected)
 
     @parameterized.product(
-        num_tokens=(8, 64, 256),
+        num_tokens=(8, 64, 240, 256),
         inverse=(False, True),
     )
     def test_matches_reference_2d(self, num_tokens, inverse):
@@ -223,7 +223,7 @@ class RopeQuantTest(parameterized.TestCase):
         assert_bits_equal(q_2d, q_3d)
 
     @parameterized.product(
-        num_tokens=(8, 64, 256),
+        num_tokens=(128, 256),
         inverse=(False, True),
     )
     def test_matches_reference_2d_single_head(self, num_tokens, inverse):
@@ -255,10 +255,16 @@ class RopeQuantTest(parameterized.TestCase):
 
     def test_2d_without_head_dim_rejects_non_lane_width(self):
         """2D input wider than 128 without head_dim still raises ValueError."""
-        x = jnp.zeros((8, 256), dtype=jnp.bfloat16)
-        cos_sin = jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32)
+        x = jnp.zeros((128, 256), dtype=jnp.bfloat16)
+        cos_sin = jnp.zeros((128, ROTARY_DIM), dtype=jnp.float32)
         with pytest.raises(ValueError, match="quantization requires head_dim == 128"):
             rope_quant(x, cos_sin, quant_dtype=jnp.float8_e4m3fn)
+        with pytest.raises(ValueError, match="requires num_tokens divisible by 128"):
+            rope_quant(
+                jnp.zeros((64, 128), dtype=jnp.bfloat16),
+                jnp.zeros((64, ROTARY_DIM), dtype=jnp.float32),
+                quant_dtype=jnp.float8_e4m3fn,
+            )
 
 
 class QNormRopeTest(parameterized.TestCase):
@@ -310,7 +316,28 @@ class QNormRopeTest(parameterized.TestCase):
         out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=False)
         out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
         assert out_2d.shape == shape_3d
-        assert_bits_equal(out_2d, out_3d)
+        if num_tokens == 120:
+            # 3D uses tile_n=60 while 2D aligns tile_n=40 to SUBLANE=8, which can
+            # change fp32 reduction rounding by 1 bf16 ULP on midpoint ties.
+            u_3d = np.asarray(out_3d).view(np.uint16).astype(np.int32)
+            u_2d = np.asarray(out_2d).view(np.uint16).astype(np.int32)
+            assert int(np.max(np.abs(u_2d - u_3d))) <= 1
+        else:
+            assert_bits_equal(out_2d, out_3d)
+
+    def test_2d_rejects_missing_or_indivisible_head_dim(self):
+        """2D qnorm_rope raises ValueError when head_dim is missing or indivisible."""
+        cos_sin = jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32)
+        with pytest.raises(ValueError, match="head_dim is required"):
+            qnorm_rope(jnp.zeros((8, 512), dtype=jnp.bfloat16), cos_sin)
+        with pytest.raises(ValueError, match="must be divisible by head_dim"):
+            qnorm_rope(jnp.zeros((8, 384), dtype=jnp.bfloat16), cos_sin, head_dim=256)
+        with pytest.raises(ValueError, match="must be divisible by 8"):
+            qnorm_rope(
+                jnp.zeros((65, 512), dtype=jnp.bfloat16),
+                jnp.zeros((65, ROTARY_DIM), dtype=jnp.float32),
+                head_dim=256,
+            )
 
 
 if __name__ == "__main__":
