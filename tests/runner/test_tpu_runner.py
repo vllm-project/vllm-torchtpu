@@ -1290,6 +1290,8 @@ def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit():
         pcp_size=1,
     )
     runner.vllm_config.additional_config = {"gaad": {}}
+    # Keep skip_grammar_rows off so step 2 exercises the _meta_cache hit path.
+    runner.input_batch.max_num_logprobs = 1
     runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
     runner.spec_decode_manager = SpeculativeDecodingManager(runner)
 

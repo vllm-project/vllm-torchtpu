@@ -492,8 +492,8 @@ def test_gaad_skip_rows_precompile_bounds_and_small_buckets(monkeypatch):
     1. _precompile_compute_selected_logits bounds num_rows by max_logits_len,
        not just num_tokens.
     2. _precompile_rejection_sampler warms num_rows below padded_num_reqs down
-       to prev_num_reqs + 1 (such as num_rows=4 when padded_num_reqs=8 and
-       prev_num_reqs=0)."""
+       to prev_num_reqs + 1 (such as num_rows=6 when padded_num_reqs=8 and
+       prev_num_reqs=4)."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
 
