@@ -966,6 +966,30 @@ def test_sequential_token_positions(device):
     assert positions.cpu().tolist() == [10, 11, 12, 40, 41, 0, 0, 0]
 
 
+def test_draft_token_positions_computed_once_per_chunk():
+    """The context-KV update and the query-block build of one step share the
+    chunk's sequence positions instead of dispatching the program twice."""
+    device = torch.device("cpu")
+    proposer = _make_proposer(draft_tp=1)
+    out = torch.arange(6, dtype=torch.int32)
+    proposer._tpu_sequential_token_positions = mock.MagicMock(return_value=out)
+    chunk = _make_chunk(
+        num_reqs=1,
+        start_index=0,
+        device=device,
+        query_start_loc_np=np.array([0, 6], dtype=np.int32),
+        position_ids=_mrope_positions([0, 1, 2, 2, 2, 3], device),
+        seq_lens=torch.tensor([6], dtype=torch.int32, device=device),
+    )
+
+    first = proposer._draft_token_positions(chunk)
+    second = proposer._draft_token_positions(chunk)
+
+    assert first is out and second is out
+    assert chunk.sequence_positions is out
+    proposer._tpu_sequential_token_positions.assert_called_once()
+
+
 @pytest.mark.tpu_test
 def test_update_draft_kv_cache_from_target_mrope_uses_sequence_index(device):
     """An M-RoPE target's context KV is written at sequence indices, not at
