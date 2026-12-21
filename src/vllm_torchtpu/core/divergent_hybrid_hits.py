@@ -17,6 +17,7 @@ not one reference group. Rationale:
 
 import importlib
 import types
+from functools import wraps
 
 from vllm.utils.math_utils import cdiv
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
@@ -131,6 +132,7 @@ def patch_divergent_hybrid_hits() -> None:
         return
     draft = _load_draft_module()
 
+    @wraps(original)
     def get_computed_blocks_for_connector(
         self, request, max_cache_hit_length: int | None = None
     ):

@@ -35,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
+from vllm_torchtpu import model_features, patch_registry
 from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
 from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 
@@ -184,8 +185,10 @@ def test_prompt_checkpoint_stays_pinned_through_decode(own, chunk):
     assert checkpoint.block_id not in _free_queue_ids(manager)
 
 
+@pytest.mark.parametrize("mode", [mcr.OWN, mcr.OWN_AND_HIT])
 @pytest.mark.parametrize("retention", [None, 2 * B])
-def test_nonzero_retention_interval_pins_nothing(own, retention):
+def test_nonzero_retention_interval_pins_nothing(monkeypatch, mode, retention):
+    _enable(monkeypatch, mode)
     geometry = Geometry(
         block=B,
         hash_block=B,
@@ -255,19 +258,27 @@ def test_groups_with_different_block_sizes_free_by_block_end(own):
         enable_caching=True,
     )
     request = _request("r", list(range(130)))
-    _run(manager, request, num_decode=0)
+    _run(manager, request, num_decode=5)
     managers = manager.coordinator.single_type_managers
     end_token = {
         block.block_id: (i + 1) * managers[gid].block_size
         for gid in (1, 2)
         for i, block in enumerate(managers[gid].req_to_blocks["r"])
     }
+    state_ids = {
+        block.block_id for block in managers[0].req_to_blocks["r"] if not block.is_null
+    }
+    pinned_ids = {block.block_id for block in managers[0]._pinned_checkpoints["r"]}
+    assert state_ids and pinned_ids
 
     manager.free(request)
 
-    ends = [end_token[b] for b in _free_queue_ids(manager) if b in end_token]
+    queue = _free_queue_ids(manager)
+    ends = [end_token[b] for b in queue if b in end_token]
     assert len(ends) == len(end_token)
     assert ends == sorted(ends, reverse=True)
+    last_attn_pos = max(queue.index(b) for b in end_token)
+    assert all(queue.index(b) > last_attn_pos for b in state_ids | pinned_ids)
 
 
 def test_spec_swap_follows_the_feature(monkeypatch):
@@ -291,8 +302,38 @@ def test_spec_swap_follows_the_feature(monkeypatch):
 def test_free_order_patch_is_inert_when_off(monkeypatch):
     _unpatch(monkeypatch)
     before = [getattr(owner, name) for owner, name in _PATCHED]
-    mcr.patch_mamba_checkpoint_free_order()
+    assert mcr.patch_mamba_checkpoint_free_order() is False
     assert [getattr(owner, name) for owner, name in _PATCHED] == before
+
+
+def test_patch_registry_retries_free_order_patch_after_configure(monkeypatch):
+    _unpatch(monkeypatch)
+    target = (
+        "vllm_torchtpu.core.mamba_checkpoint_retention:"
+        "patch_mamba_checkpoint_free_order"
+    )
+    entry = next(p for p in patch_registry.PATCHES if p.target == target)
+    monkeypatch.setattr(patch_registry, "PATCHES", (entry,))
+    monkeypatch.setattr(patch_registry, "_applied", set())
+    before = [getattr(owner, name) for owner, name in _PATCHED]
+
+    # Before model_features.configure (or with a bare VllmConfig), mode is OFF.
+    model_features.configure(None)
+    patch_registry.apply("engine_core")
+    assert target not in patch_registry._applied
+    assert [getattr(owner, name) for owner, name in _PATCHED] == before
+
+    turn_on(monkeypatch, mamba_checkpoint_retention=mcr.OWN)
+    patch_registry.apply("engine_core")
+    assert target in patch_registry._applied
+    assert [getattr(owner, name) for owner, name in _PATCHED] != before
+
+
+@pytest.mark.parametrize("mode", [mcr.OWN, mcr.OWN_AND_HIT])
+def test_feature_is_graph_neutral_for_compile_key(monkeypatch, mode):
+    turn_on(monkeypatch, mamba_checkpoint_retention=mode)
+    assert model_features.non_default() == {"mamba_checkpoint_retention": mode}
+    assert model_features.compile_key_features() == {}
 
 
 def test_free_order_patch_is_idempotent(own):
