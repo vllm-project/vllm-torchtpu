@@ -625,7 +625,7 @@ def _candidates_kernel_dense(
     every rank's."""
     if exchange is not None:
         x_refs, refs = refs[:5], refs[5:]
-        key_out_ref, recv_hbm, s_ref, sem, *x_scratch = refs
+        key_out_ref, recv_ref, s_ref, sem, *x_scratch = refs
         rows = key_out_ref.shape[1]
     elif keys_out:
         key_out_ref, s_ref, sem = refs
@@ -739,7 +739,7 @@ def _candidates_kernel_dense(
         if exchange is not None:
             spec, axis, steps = exchange
             _send_from_picks(
-                keys, i, x_refs, recv_hbm, *x_scratch, spec=spec, axis=axis, steps=steps
+                keys, i, x_refs, recv_ref, *x_scratch, spec=spec, axis=axis, steps=steps
             )
         return
     if key_bits:
@@ -751,7 +751,7 @@ def _candidates_kernel_dense(
 
 
 def _send_from_picks(
-    keys, i, x_refs, recv_hbm, kv, st, o_buf, *sems, spec, axis, steps
+    keys, i, x_refs, recv_ref, kv, st, o_buf, *sems, spec, axis, steps
 ):
     """`_candidates_kernel_dense`'s `exchange` after row block ``i``'s picks
     ``keys [topk, rows]``: kept in ``kv [topk, R]``, then every send step
@@ -764,7 +764,7 @@ def _send_from_picks(
     width = kv.shape[1]
     num = num_ref[0]
     step_tokens = o_buf.shape[-1] * spec.split
-    exchange = _SendKeysExchange(rank_ref[0], o_buf, recv_hbm, *sems, axis=axis)
+    exchange = _SendKeysExchange(rank_ref[0], o_buf, recv_ref, *sems, axis=axis)
     kv[:, pl.ds(pl.multiple_of(i * rows, rows), rows)] = keys
 
     @pl.when(i == 0)
@@ -1069,8 +1069,9 @@ def local_candidates(
             depth = _DENSE_STREAM_DEPTH
             if depth * slot_bytes > msa_select._VMEM_LIMIT_BYTES // 2:
                 depth = 2
-            # The exchange keeps every row's keys in VMEM too.
-            keys_bytes = topk * (num_tokens + pad) * 4
+            # The exchange keeps every row's keys in VMEM too, and receives
+            # every rank's into a VMEM buffer of at most as many.
+            keys_bytes = 2 * topk * (num_tokens + pad) * 4
             if depth * slot_bytes + keys_bytes > msa_select._VMEM_LIMIT_BYTES * 3 // 4:
                 exchange = None
             scratch = [
