@@ -2867,10 +2867,11 @@ class TPUModelRunner(GPUModelRunner):
         if max_gen_len == 1:
             valid_sampled_token_ids = pre_next_tokens_cpu.tolist()
         else:
-            valid_mask = pre_next_tokens_cpu != INVALID_TOKEN_ID
-            gen_lens = valid_mask.sum(dim=1).tolist()
+            # A few rows of a few tokens: filtering Python lists beats the
+            # torch mask, sum, index and split dispatches.
             valid_sampled_token_ids = [
-                seq.tolist() for seq in pre_next_tokens_cpu[valid_mask].split(gen_lens)
+                [token for token in row if token != INVALID_TOKEN_ID]
+                for row in pre_next_tokens_cpu.tolist()
             ]
 
         for i in pre_discard_sampled_tokens_req_indices:
