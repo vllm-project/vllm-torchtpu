@@ -969,22 +969,24 @@ def test_aliased_pool_metadata_negative_checks():
             bucket_t=4,
             tokens_per_seq=2,
             max_pages_per_seq=int(pt2.shape[1]),
-            has_roff=True,
-            use_ckpt_2d=True,
-            validate=True,
         )
-    with pytest.raises(ValueError, match="distinct positive checkpoint"):
-        mk.runtime.pack_step_meta(
-            jnp.arange(4, dtype=jnp.int32),
-            pos2,
-            pt2,
-            [(s_raw, jnp.array([[3, 3], [4, 5]], dtype=jnp.int32), r_raw)],
-            bucket_t=4,
-            tokens_per_seq=2,
-            max_pages_per_seq=int(pt2.shape[1]),
-            has_roff=True,
-            use_ckpt_2d=True,
-            validate=True,
+    dup_meta = mk.runtime.pack_step_meta(
+        jnp.arange(4, dtype=jnp.int32),
+        pos2,
+        pt2,
+        [(s_raw, jnp.array([[3, 3], [4, 5]], dtype=jnp.int32), r_raw)],
+        bucket_t=4,
+        tokens_per_seq=2,
+        max_pages_per_seq=int(pt2.shape[1]),
+    )
+    with pytest.raises(ValueError, match="distinct positive checkpoint write slots"):
+        mk.pool.check_step_pool_metadata(
+            play,
+            ex_t2,
+            dup_meta.pt_b,
+            dup_meta.pos_b,
+            ckpt_indices=dup_meta.ckpt_b,
+            read_offsets=dup_meta.roff_b,
         )
 
     # 5. Out-of-range page/slot rejected when check_bounds=True, and null-page 0

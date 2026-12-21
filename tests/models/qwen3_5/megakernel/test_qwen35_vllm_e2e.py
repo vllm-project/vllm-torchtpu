@@ -155,7 +155,7 @@ def _ensure_driver_logger(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _extract_group_mamba_tensors(
     m_md: Any, fallback_1d: torch.Tensor
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, bool, bool]:
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     s_raw = getattr(m_md, "mamba_state_indices", None)
     c_raw = getattr(m_md, "mamba_ckpt_indices", None)
     roff = getattr(m_md, "mamba_slot_read_offsets", None)
@@ -171,8 +171,8 @@ def _extract_group_mamba_tensors(
         if use_2d
         else (c_raw.reshape(-1) if c_raw is not None else s_1d).unsqueeze(1)
     )
-    r_1d = roff.reshape(-1) if roff is not None else fallback_1d
-    return s_1d, c_2d, r_1d, roff is not None, use_2d
+    r_1d = roff.reshape(-1) if roff is not None else None
+    return s_1d, c_2d, r_1d
 
 
 def prepare_step_metadata(
@@ -198,19 +198,17 @@ def prepare_step_metadata(
     fb_1d = getattr(attn_md, "seq_lens", None)
     if fb_1d is None:
         fb_1d = torch.zeros((max(1, num_reqs),), dtype=torch.int32, device=dev)
-    s0, c0, r0, hr0, uc0 = _extract_group_mamba_tensors(mamba_mds[0], fb_1d)
-    s1, c1, r1, hr1, uc1 = _extract_group_mamba_tensors(mamba_mds[1], fb_1d)
-    s2, c2, r2, hr2, uc2 = _extract_group_mamba_tensors(mamba_mds[2], fb_1d)
+    s0, c0, r0 = _extract_group_mamba_tensors(mamba_mds[0], fb_1d)
+    s1, c1, r1 = _extract_group_mamba_tensors(mamba_mds[1], fb_1d)
+    s2, c2, r2 = _extract_group_mamba_tensors(mamba_mds[2], fb_1d)
     if bt.ndim == 1:
-        n_rows_bt, m_pg = int(s0.shape[0]), int(max_pages_per_seq)
+        n_rows_bt = int(s0.shape[0])
         if n_rows_bt > 0 and bt.numel() % n_rows_bt == 0:
             bt = bt.reshape(n_rows_bt, bt.numel() // n_rows_bt)
-        elif m_pg > 0 and bt.numel() % m_pg == 0:
-            bt = bt.reshape(-1, m_pg)
         else:
             raise ValueError(
                 f"1-D block_tables of length {bt.numel()} is not divisible by "
-                f"s0.shape[0]={n_rows_bt} or max_pages_per_seq={max_pages_per_seq}"
+                f"s0.shape[0]={n_rows_bt}"
             )
     dummy_ids = torch.ones((active_rows,), dtype=torch.int32, device=dev)
     _, pos_b, pt_b, ckpt_b, roff_b = prepare_step_inputs_eager(
@@ -229,8 +227,6 @@ def prepare_step_metadata(
         B,
         T,
         int(max_pages_per_seq),
-        bool(hr0 or hr1 or hr2),
-        bool(uc0 or uc1 or uc2),
     )
     return pos_b, pt_b, ckpt_b, roff_b
 
@@ -739,8 +735,6 @@ def test_prepare_step_metadata_decode_and_verify() -> None:
         bucket_t=8,
         tokens_per_seq=4,
         max_pages_per_seq=2,
-        has_roff=True,
-        use_ckpt_2d=True,
     )
     assert ckpt_small[0].tolist() == [[1, 2, 3, 4], [5, 6, 7, 8]]
     assert roff_small[0].tolist() == [2, 1]
@@ -789,7 +783,8 @@ def test_forward_positions_fallback_from_seq_lens(T: int, want: list[int]) -> No
 
 
 def test_block_tables_1d_reshape_most_model_len() -> None:
-    """Verify 1-D `block_tables` reshapes by `s0.shape[0]` (`target_num_reqs`) first."""
+    """`prepare_step_inputs_eager` rejects 1-D `block_tables`; callers reshape
+    by `s0.shape[0]` (`target_num_reqs`) rather than `max_pages_per_seq`."""
     target_num_reqs = 16
     target_num_blocks = 2
     max_pages_per_seq = 4
@@ -805,26 +800,42 @@ def test_block_tables_1d_reshape_most_model_len() -> None:
     s_padded = torch.zeros((target_num_reqs,), dtype=torch.int32)
     s_padded[0] = 1
     s_padded[1] = 2
-    zero_roff = torch.zeros((1,), dtype=torch.int32)
+
+    with pytest.raises(ValueError, match="requires 2-D block_tables"):
+        prepare_step_inputs_eager(
+            torch.tensor([11, 22], dtype=torch.int32),
+            torch.tensor([5, 9], dtype=torch.int32),
+            bt_1d,
+            s_padded,
+            s_padded,
+            None,
+            s_padded,
+            s_padded,
+            None,
+            s_padded,
+            s_padded,
+            None,
+            bucket_t=4,
+            tokens_per_seq=1,
+            max_pages_per_seq=max_pages_per_seq,
+        )
 
     _, _, pt_b, _, _ = prepare_step_inputs_eager(
         torch.tensor([11, 22], dtype=torch.int32),
         torch.tensor([5, 9], dtype=torch.int32),
-        bt_1d,
+        bt_1d.reshape(s_padded.shape[0], -1),
         s_padded,
         s_padded,
-        zero_roff,
+        None,
         s_padded,
         s_padded,
-        zero_roff,
+        None,
         s_padded,
         s_padded,
-        zero_roff,
+        None,
         bucket_t=4,
         tokens_per_seq=1,
         max_pages_per_seq=max_pages_per_seq,
-        has_roff=False,
-        use_ckpt_2d=False,
     )
     assert pt_b.shape == (4, max_pages_per_seq)
     assert pt_b[0].tolist() == [100, 101, 0, 0]
@@ -854,12 +865,12 @@ def test_prepare_step_inputs_eager_is_pack_step_meta_over_torch_ops() -> None:
     bt = torch.arange(10, 10 + 6 * max_pages, dtype=torch.int32).reshape(6, max_pages)
     ids = torch.arange(100, 112, dtype=torch.int32)
     pos = torch.arange(200, 212, dtype=torch.int32)
-    for T, bucket_t, c, has_roff, use_2d in (
-        (1, 4, s, False, False),
-        (1, 8, c2d, True, True),
-        (4, 8, c2d, True, True),
+    for T, bucket_t, c, r in (
+        (1, 4, s, None),
+        (1, 8, c2d, roff),
+        (4, 8, c2d, roff),
     ):
-        groups = ((s, c, roff), (s, c, roff), (s, c, roff))
+        groups = ((s, c, r), (s, c, r), (s, c, r))
         got = prepare_step_inputs_eager(
             ids,
             pos,
@@ -870,8 +881,6 @@ def test_prepare_step_inputs_eager_is_pack_step_meta_over_torch_ops() -> None:
             bucket_t,
             T,
             max_pages,
-            has_roff,
-            use_2d,
         )
         want = pack_step_meta(
             ids,
@@ -881,8 +890,6 @@ def test_prepare_step_inputs_eager_is_pack_step_meta_over_torch_ops() -> None:
             bucket_t=bucket_t,
             tokens_per_seq=T,
             max_pages_per_seq=max_pages,
-            has_roff=has_roff,
-            use_ckpt_2d=use_2d,
             ops=ops,
         ).as_tuple()
         for g_t, w_t in zip(got, want, strict=True):
@@ -904,8 +911,6 @@ def test_prepare_step_inputs_eager_is_pack_step_meta_over_torch_ops() -> None:
             8,
             4,
             max_pages,
-            True,
-            False,
         )
 
 

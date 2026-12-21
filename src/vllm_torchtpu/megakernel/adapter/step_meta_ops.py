@@ -22,10 +22,6 @@ from collections.abc import Sequence
 import torch
 import torch.nn.functional as F
 
-from vllm_torchtpu.megakernel.core.runtime.step_meta import (
-    check_ckpt_write_cols_distinct,
-)
-
 
 class TorchStepMetaOps:
     """`StepMetaOps` primitives over `torch.Tensor` (Dynamo `fullgraph=True` safe)."""
@@ -97,14 +93,6 @@ class TorchStepMetaOps:
 
     def logical_and(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
         return a & b
-
-    def check_distinct_cols_2d(self, ckpt_g: torch.Tensor, T: int) -> None:
-        # Nothing to check while Dynamo traces. A device tensor is copied to the
-        # host (T int32 per sequence), as `JaxStepMetaOps` does with a device
-        # array; `validate=True` is for eager checks, so the sync is expected.
-        if torch.compiler.is_compiling():
-            return
-        check_ckpt_write_cols_distinct(ckpt_g.detach().cpu(), T)
 
 
 __all__ = ["TorchStepMetaOps"]

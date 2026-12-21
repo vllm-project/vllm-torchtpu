@@ -108,17 +108,11 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         JaxStepMetaOps,
         StepMeta,
         StepMetaOps,
-        check_ckpt_write_cols_distinct,
         pack_step_meta,
     )
 
 # Public names resolve on first access (PEP 562): importing a submodule
-# (e.g. `runtime.contract`) doesn't import jax through this package. The
-# framework-free part is `constants`, `contract`, and `policy` (stdlib) and
-# `stats` (numpy); `eligibility` imports jax through the chip table,
-# `layout_facts` imports jax (dtype names) and the pool layout, and
-# `step_meta` imports jax and numpy, so those load on first access; the rest is
-# policy- / kernel-bound.
+# (e.g. `runtime.contract`) doesn't import jax through this package.
 _SUBMODULES = frozenset(
     {
         "constants",
@@ -194,7 +188,6 @@ _LAZY: dict[str, str] = {
     "JaxStepMetaOps": ".step_meta",
     "StepMeta": ".step_meta",
     "StepMetaOps": ".step_meta",
-    "check_ckpt_write_cols_distinct": ".step_meta",
     "pack_step_meta": ".step_meta",
 }
 
@@ -239,7 +232,6 @@ __all__ = [
     "bucket_exec_spec",
     "build_global_avals",
     "build_warmup_plan",
-    "check_ckpt_write_cols_distinct",
     "check_compile_hlo_mesh",
     "check_mrope_uniform",
     "check_post_mesh_eligibility",

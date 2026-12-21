@@ -28,10 +28,10 @@ import torch
 
 # Through the adapter package, so its lazy export is exercised.
 from vllm_torchtpu.megakernel.adapter import TorchStepMetaOps
+from vllm_torchtpu.megakernel.core import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.runtime import (
     JaxStepMetaOps,
     StepMetaOps,
-    check_ckpt_write_cols_distinct,
     pack_step_meta,
 )
 
@@ -53,19 +53,17 @@ def _pack_torch(
     positions: torch.Tensor,
     block_tables: torch.Tensor,
     s0: torch.Tensor,
-    c0: torch.Tensor,
-    r0: torch.Tensor,
+    c0: torch.Tensor | None,
+    r0: torch.Tensor | None,
     s1: torch.Tensor,
-    c1: torch.Tensor,
-    r1: torch.Tensor,
+    c1: torch.Tensor | None,
+    r1: torch.Tensor | None,
     s2: torch.Tensor,
-    c2: torch.Tensor,
-    r2: torch.Tensor,
+    c2: torch.Tensor | None,
+    r2: torch.Tensor | None,
     bucket_t: int,
     tokens_per_seq: int,
     max_pages_per_seq: int,
-    has_roff: bool,
-    use_ckpt_2d: bool,
 ) -> tuple[torch.Tensor, ...]:
     """`pack_step_meta` over `TorchStepMetaOps` for three recurrent groups."""
     return pack_step_meta(
@@ -76,8 +74,6 @@ def _pack_torch(
         bucket_t=bucket_t,
         tokens_per_seq=tokens_per_seq,
         max_pages_per_seq=max_pages_per_seq,
-        has_roff=has_roff,
-        use_ckpt_2d=use_ckpt_2d,
         ops=_TORCH_OPS,
     ).as_tuple()
 
@@ -87,19 +83,17 @@ def _ref_pack(
     positions: torch.Tensor,
     block_tables: torch.Tensor,
     s0: torch.Tensor,
-    c0: torch.Tensor,
-    r0: torch.Tensor,
+    c0: torch.Tensor | None,
+    r0: torch.Tensor | None,
     s1: torch.Tensor,
-    c1: torch.Tensor,
-    r1: torch.Tensor,
+    c1: torch.Tensor | None,
+    r1: torch.Tensor | None,
     s2: torch.Tensor,
-    c2: torch.Tensor,
-    r2: torch.Tensor,
+    c2: torch.Tensor | None,
+    r2: torch.Tensor | None,
     bucket_t: int,
     tokens_per_seq: int,
     max_pages_per_seq: int,
-    has_roff: bool,
-    use_ckpt_2d: bool,
 ) -> tuple[
     torch.Tensor,
     torch.Tensor,
@@ -129,16 +123,8 @@ def _ref_pack(
     B = bucket_t
     nseq_bkt = B // T
 
-    bt = block_tables
-    if bt.ndim == 1:
-        n_rows_bt = int(s0.shape[0])
-        if n_rows_bt > 0 and bt.numel() % n_rows_bt == 0:
-            bt = bt.reshape(n_rows_bt, bt.numel() // n_rows_bt)
-        elif max_pages_per_seq > 0 and bt.numel() % max_pages_per_seq == 0:
-            bt = bt.reshape(-1, max_pages_per_seq)
-        else:
-            raise ValueError("invalid 1-D block_tables")
-    pt_b = _sp_2d(bt, nseq_bkt, max_pages_per_seq).to(torch.int32)
+    assert block_tables.ndim == 2
+    pt_b = _sp_2d(block_tables, nseq_bkt, max_pages_per_seq).to(torch.int32)
 
     ckpt_rows: list[torch.Tensor] = []
     roff_rows: list[torch.Tensor] = []
@@ -148,22 +134,22 @@ def _ref_pack(
             if s_raw.ndim == 2
             else _sp_1d(s_raw, nseq_bkt).to(torch.int32)
         )
-        if has_roff:
+        if r_raw is not None:
             s_idx = s_b.to(torch.long).clamp(min=0, max=r_raw.numel() - 1)
             roff_g = r_raw.reshape(-1)[s_idx].to(torch.int32)
         else:
             roff_g = torch.zeros_like(s_b)
 
         if T > 1:
-            if use_ckpt_2d and c_raw.ndim == 2 and c_raw.shape[1] >= T:
-                ckpt_g = _sp_2d(c_raw, nseq_bkt, T).to(torch.int32)
-            else:
-                src_1d = c_raw[:, 0] if c_raw.ndim == 2 else c_raw.reshape(-1)
-                ckpt_1d = _sp_1d(src_1d, nseq_bkt).to(torch.int32)
-                ckpt_g = ckpt_1d.unsqueeze(1).expand(nseq_bkt, T).contiguous()
-                roff_g = torch.where(roff_g < 0, roff_g, torch.zeros_like(roff_g))
+            assert c_raw is not None and c_raw.ndim == 2 and c_raw.shape[1] >= T
+            ckpt_g = _sp_2d(c_raw, nseq_bkt, T).to(torch.int32)
         else:
-            if use_ckpt_2d and has_roff and c_raw.ndim == 2 and c_raw.shape[1] > 1:
+            if (
+                r_raw is not None
+                and c_raw is not None
+                and c_raw.ndim == 2
+                and c_raw.shape[1] > 1
+            ):
                 c_b = _sp_2d(c_raw, nseq_bkt, int(c_raw.shape[1])).to(torch.int32)
                 r_idx = roff_g.to(torch.long).clamp(min=0, max=c_raw.shape[1] - 1)
                 read_col = c_b.gather(1, r_idx.unsqueeze(1))
@@ -192,7 +178,7 @@ def _ref_pack(
 
 def _groups() -> SimpleNamespace:
     """Three recurrent groups' state / checkpoint / read-offset tensors and
-    block tables, shared by the parity and the compile tests."""
+    2-D block tables, shared by the parity and the compile tests."""
     max_pages_per_seq = 4
     num_req_rows = 6
 
@@ -232,8 +218,12 @@ def _groups() -> SimpleNamespace:
     bt_2d = torch.arange(
         10, 10 + num_req_rows * max_pages_per_seq, dtype=torch.int32
     ).reshape(num_req_rows, max_pages_per_seq)
-    bt_1d_req_blocks = torch.arange(50, 50 + num_req_rows * 2, dtype=torch.int32)
-    bt_1d_max_pages = torch.arange(80, 80 + 5 * max_pages_per_seq, dtype=torch.int32)
+    bt_2d_narrow = torch.arange(50, 50 + num_req_rows * 2, dtype=torch.int32).reshape(
+        num_req_rows, 2
+    )
+    bt_2d_short = torch.arange(
+        80, 80 + 5 * max_pages_per_seq, dtype=torch.int32
+    ).reshape(5, max_pages_per_seq)
     return SimpleNamespace(
         max_pages_per_seq=max_pages_per_seq,
         s0=s0,
@@ -245,27 +235,23 @@ def _groups() -> SimpleNamespace:
         roff_pos=roff_pos,
         roff_neg=roff_neg,
         bt_2d=bt_2d,
-        bt_1d_req_blocks=bt_1d_req_blocks,
-        bt_1d_max_pages=bt_1d_max_pages,
+        bt_2d_narrow=bt_2d_narrow,
+        bt_2d_short=bt_2d_short,
     )
 
 
 def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
     """`pack_step_meta` over `TorchStepMetaOps` and over `JaxStepMetaOps` is
     bitwise equal to a plain-torch reference across decode / verify buckets,
-    1-D and M-RoPE positions, 1-D and 2-D block tables, read offsets and 1-D /
-    2-D checkpoint indices."""
+    1-D and M-RoPE positions, 2-D block tables of varied shapes, optional read
+    offsets, and None / 1-D / 2-D checkpoint indices."""
+    assert isinstance(_TORCH_OPS, StepMetaOps)
     jax_ops = JaxStepMetaOps()
     g = _groups()
     max_pages_per_seq = g.max_pages_per_seq
     s0, s1, s2 = g.s0, g.s1, g.s2
     c0_2d, c1_2d, c2_2d = g.c0_2d, g.c1_2d, g.c2_2d
     roff_pos, roff_neg = g.roff_pos, g.roff_neg
-    bt_2d, bt_1d_req_blocks, bt_1d_max_pages = (
-        g.bt_2d,
-        g.bt_1d_req_blocks,
-        g.bt_1d_max_pages,
-    )
     s0_j, s1_j, s2_j = (
         jnp.asarray(s0.numpy()),
         jnp.asarray(s1.numpy()),
@@ -276,14 +262,12 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
         jnp.asarray(c1_2d.numpy()),
         jnp.asarray(c2_2d.numpy()),
     )
-    r_zero = torch.zeros((1,), dtype=torch.int32)
-    r_zero_j = jnp.zeros((1,), dtype=jnp.int32)
     roff_pos_j = jnp.asarray(roff_pos.numpy())
     roff_neg_j = jnp.asarray(roff_neg.numpy())
     bt_pairs = (
-        (bt_2d, jnp.asarray(bt_2d.numpy())),
-        (bt_1d_req_blocks, jnp.asarray(bt_1d_req_blocks.numpy())),
-        (bt_1d_max_pages, jnp.asarray(bt_1d_max_pages.numpy())),
+        (g.bt_2d, jnp.asarray(g.bt_2d.numpy())),
+        (g.bt_2d_narrow, jnp.asarray(g.bt_2d_narrow.numpy())),
+        (g.bt_2d_short, jnp.asarray(g.bt_2d_short.numpy())),
     )
 
     for T in (1, 4):
@@ -299,18 +283,24 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                 (pos_mrope, jnp.asarray(pos_mrope.numpy())),
             ):
                 for bt_in, bt_j in bt_pairs:
-                    for has_roff, r_in, r_j in (
-                        (False, r_zero, r_zero_j),
-                        (True, roff_pos, roff_pos_j),
-                        (True, roff_neg, roff_neg_j),
+                    for r_in, r_j in (
+                        (None, None),
+                        (roff_pos, roff_pos_j),
+                        (roff_neg, roff_neg_j),
                     ):
-                        for use_ckpt_2d, c_set, c_set_j in (
-                            (False, (s0, s1, s2), (s0_j, s1_j, s2_j)),
-                            (True, (c0_2d, c1_2d, c2_2d), (c0_2d_j, c1_2d_j, c2_2d_j)),
+                        for c_set, c_set_j in (
+                            ((None, None, None), (None, None, None)),
+                            ((s0, s1, s2), (s0_j, s1_j, s2_j)),
+                            ((c0_2d, c1_2d, c2_2d), (c0_2d_j, c1_2d_j, c2_2d_j)),
                         ):
                             c0_in, c1_in, c2_in = c_set
                             c0_j, c1_j, c2_j = c_set_j
-                            if T > 1 and not use_ckpt_2d:
+                            has_2d_ckpt = (
+                                c0_in is not None
+                                and c0_in.ndim == 2
+                                and c0_in.shape[1] >= T
+                            )
+                            if T > 1 and not has_2d_ckpt:
                                 with pytest.raises(
                                     ValueError,
                                     match="requires 2-D ckpt_indices with >= T=",
@@ -331,8 +321,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                                         bucket_t,
                                         T,
                                         max_pages_per_seq,
-                                        has_roff,
-                                        use_ckpt_2d,
                                     )
                                 continue
                             ref_out = _ref_pack(
@@ -351,8 +339,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                                 bucket_t,
                                 T,
                                 max_pages_per_seq,
-                                has_roff,
-                                use_ckpt_2d,
                             )
                             head_out = _pack_torch(
                                 ids_in,
@@ -370,8 +356,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                                 bucket_t,
                                 T,
                                 max_pages_per_seq,
-                                has_roff,
-                                use_ckpt_2d,
                             )
                             for r_t, h_t in zip(ref_out, head_out, strict=True):
                                 assert torch.equal(r_t, h_t)
@@ -388,8 +372,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                                     bucket_t=bucket_t,
                                     tokens_per_seq=T,
                                     max_pages_per_seq=max_pages_per_seq,
-                                    has_roff=has_roff,
-                                    use_ckpt_2d=use_ckpt_2d,
                                     ops=jax_ops,
                                 ).as_tuple()
                                 for r_t, m_j in zip(ref_out, meta_jax, strict=True):
@@ -404,7 +386,7 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
     r_edge = roff_neg.to(torch.int64)
     ids_64 = torch.arange(10, 22, dtype=torch.int64)
     pos_64 = torch.arange(30, 42, dtype=torch.int64)
-    bt_64 = bt_2d.to(torch.int64)
+    bt_64 = g.bt_2d.to(torch.int64)
     for T_edge, bkt_edge in ((1, 4), (4, 8)):
         if T_edge > 1:
             with pytest.raises(
@@ -426,8 +408,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
                     bkt_edge,
                     T_edge,
                     max_pages_per_seq,
-                    True,
-                    True,
                 )
             continue
         ref_edge = _ref_pack(
@@ -446,8 +426,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
             bkt_edge,
             T_edge,
             max_pages_per_seq,
-            True,
-            True,
         )
         head_edge = _pack_torch(
             ids_64,
@@ -465,8 +443,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
             bkt_edge,
             T_edge,
             max_pages_per_seq,
-            True,
-            True,
         )
         jax_edge = pack_step_meta(
             jnp.asarray(ids_64.numpy()),
@@ -483,8 +459,6 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
             bucket_t=bkt_edge,
             tokens_per_seq=T_edge,
             max_pages_per_seq=max_pages_per_seq,
-            has_roff=True,
-            use_ckpt_2d=True,
             ops=jax_ops,
         ).as_tuple()
         for r_t, h_t, j_t in zip(ref_edge, head_edge, jax_edge, strict=True):
@@ -493,86 +467,131 @@ def test_torch_and_jax_step_meta_ops_pack_bitwise_like_the_reference() -> None:
             assert np.array_equal(r_t.numpy(), np.asarray(j_t))
 
 
-def test_duplicate_write_slots_checked_only_under_validate() -> None:
-    """`TorchStepMetaOps` declares the `StepMetaOps` distinct-slot check, and
-    `pack_step_meta` runs it only with `validate=True`."""
-    assert isinstance(_TORCH_OPS, StepMetaOps)
-    s = torch.tensor([1, 2], dtype=torch.int32)
-    r = torch.zeros((4,), dtype=torch.int32)
+@_BOTH_OPS
+def test_pack_derives_roff_and_ckpt_2d_per_group(ops: StepMetaOps) -> None:
+    """`pack_step_meta` derives read-offset lookup and 2-D checkpoint window
+    handling independently per recurrent group from `r_raw is not None` and
+    `c_raw`'s shape."""
+    arr = _array_fn(ops)
+    roff = [0, 2, -1, -2, 1] + [0] * 11
+    c_2d = [[10, 11, 12, 13], [20, 21, 22, 23]]
+    c_1col = [[30], [40]]
 
-    def pack(validate: bool, c_2d: torch.Tensor) -> torch.Tensor:
-        return pack_step_meta(
-            torch.arange(4, dtype=torch.int32),
-            torch.arange(4, dtype=torch.int32),
-            torch.tensor([[7], [8]], dtype=torch.int32),
-            ((s, c_2d, r),),
-            bucket_t=4,
-            tokens_per_seq=2,
-            max_pages_per_seq=1,
-            has_roff=True,
-            use_ckpt_2d=True,
-            ops=_TORCH_OPS,
-            validate=validate,
-        ).ckpt_b
+    # T=1: group 0 gathers via r_raw from 2-D c_raw; group 1 has r_raw=None so
+    # 2-D c_raw is not gathered and read_col=s; group 2 has r_raw with 1-col
+    # c_raw so read_col=s while negative roff is preserved.
+    meta_t1 = pack_step_meta(
+        arr([5, 6]),
+        arr([10, 11]),
+        arr([[7], [8]]),
+        (
+            (arr([1, 2]), arr(c_2d), arr(roff)),
+            (arr([3, 4]), arr(c_2d), None),
+            (arr([3, 4]), arr(c_1col), arr(roff)),
+        ),
+        bucket_t=2,
+        tokens_per_seq=1,
+        max_pages_per_seq=1,
+        ops=ops,
+    )
+    assert np.asarray(meta_t1.ckpt_b).tolist() == [
+        [[12, 1], [20, 2]],
+        [[3, 3], [4, 4]],
+        [[3, 3], [4, 4]],
+    ]
+    assert np.asarray(meta_t1.roff_b).tolist() == [
+        [0, -1],
+        [0, 0],
+        [-2, 0],
+    ]
 
-    c_dup = torch.tensor([[3, 3], [4, 5]], dtype=torch.int32)
-    assert pack(False, c_dup)[0].tolist() == [[3, 3], [4, 5]]
-    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-        pack(True, c_dup)
-    c_ok = torch.tensor([[3, 6], [4, 5]], dtype=torch.int32)
-    assert pack(True, c_ok)[0].tolist() == [[3, 6], [4, 5]]
+    # T=2: group 0 uses r_raw while group 1 has r_raw=None.
+    meta_t2 = pack_step_meta(
+        arr([5, 6, 7, 8]),
+        arr([10, 11, 12, 13]),
+        arr([[7], [8]]),
+        (
+            (arr([1, 2]), arr([[10, 11], [20, 21]]), arr(roff)),
+            (arr([3, 4]), arr([[30, 31], [40, 41]]), None),
+        ),
+        bucket_t=4,
+        tokens_per_seq=2,
+        max_pages_per_seq=1,
+        ops=ops,
+    )
+    assert np.asarray(meta_t2.ckpt_b).tolist() == [
+        [[10, 11], [20, 21]],
+        [[30, 31], [40, 41]],
+    ]
+    assert np.asarray(meta_t2.roff_b).tolist() == [
+        [2, -1],
+        [0, 0],
+    ]
 
 
 @_BOTH_OPS
-def test_validate_ignores_inactive_rows_and_rejects_non_positive_slots(
+def test_pack_rejects_non_positive_dims_and_non_2d_block_tables(
     ops: StepMetaOps,
 ) -> None:
-    """Eager `pack_step_meta(validate=True)` over either ops: an inactive or
-    padded sequence (its checkpoint row masked to `[0, 0]`, whatever its slots
-    were) passes, and an active sequence with a non-positive or repeated slot
-    raises, also a repeat past column 2 at T=4."""
+    """`pack_step_meta` rejects `T <= 0`, `B <= 0`, non-divisible `B % T`, and
+    non-2-D `block_tables` (both with and without recurrent groups)."""
     arr = _array_fn(ops)
+    ids = arr([1, 2, 3, 4])
+    pos = arr([10, 11, 12, 13])
+    bt_2d = arr([[7, 8], [9, 10]])
+    group = ((arr([1, 2]), arr([[3, 4], [5, 6]]), None),)
 
-    def pack(s: list[int], c: list[list[int]], bucket_t: int = 4) -> list:
-        T = len(c[0])
-        return np.asarray(
+    for bad_t in (0, -1, -2):
+        with pytest.raises(MegakernelConfigError, match="tokens_per_seq must be > 0"):
             pack_step_meta(
-                arr(list(range(bucket_t))),
-                arr(list(range(bucket_t))),
-                arr([[7], [8]]),
-                ((arr(s), arr(c), arr([0, 0, 0, 0])),),
-                bucket_t=bucket_t,
-                tokens_per_seq=T,
-                max_pages_per_seq=1,
-                has_roff=True,
-                use_ckpt_2d=True,
+                ids,
+                pos,
+                bt_2d,
+                group,
+                bucket_t=4,
+                tokens_per_seq=bad_t,
+                max_pages_per_seq=2,
                 ops=ops,
-                validate=True,
-            ).ckpt_b
-        ).tolist()
+            )
 
-    # Sequence 1 inactive (state slot 0): its row is masked to [0, 0].
-    assert pack([1, 0], [[3, 6], [4, 5]]) == [[[3, 6], [0, 0]]]
-    # Also with a repeated slot: an inactive row isn't checked.
-    assert pack([1, 0], [[3, 6], [4, 4]]) == [[[3, 6], [0, 0]]]
-    # bucket_t=6 pads a third sequence with a [0, 0] row.
-    assert pack([1, 2], [[3, 6], [4, 5]], bucket_t=6) == [[[3, 6], [4, 5], [0, 0]]]
-    for bad in ([[3, 0], [4, 5]], [[3, -1], [4, 5]], [[3, 3], [4, 5]]):
-        with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-            pack([1, 2], bad)
-    # T=4 (one sequence): a repeat in the last column is caught too.
-    assert pack([1], [[1, 2, 3, 4]], bucket_t=4) == [[[1, 2, 3, 4]]]
-    with pytest.raises(ValueError, match="4 distinct positive checkpoint slots"):
-        pack([1], [[1, 2, 3, 2]], bucket_t=4)
+    for bad_b in (0, -1, -4):
+        with pytest.raises(MegakernelConfigError, match="bucket_t must be > 0"):
+            pack_step_meta(
+                ids,
+                pos,
+                bt_2d,
+                group,
+                bucket_t=bad_b,
+                tokens_per_seq=1,
+                max_pages_per_seq=2,
+                ops=ops,
+            )
 
+    with pytest.raises(ValueError, match="divisible"):
+        pack_step_meta(
+            ids,
+            pos,
+            bt_2d,
+            group,
+            bucket_t=5,
+            tokens_per_seq=2,
+            max_pages_per_seq=2,
+            ops=ops,
+        )
 
-def test_check_ckpt_write_cols_distinct_is_a_no_op_for_one_token() -> None:
-    """With one token per sequence there is only one checkpoint column to
-    write, so there is nothing to check (`pack_step_meta` only calls it for
-    T > 1)."""
-    check_ckpt_write_cols_distinct(np.array([[3, 3], [0, 9]], dtype=np.int32), 1)
-    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-        check_ckpt_write_cols_distinct(np.array([[3, 3]], dtype=np.int32), 2)
+    for bad_bt in (arr([7, 8, 9, 10]), arr([[[7], [8]], [[9], [10]]])):
+        for groups in (group, ()):
+            with pytest.raises(ValueError, match="2-D block_tables"):
+                pack_step_meta(
+                    ids,
+                    pos,
+                    bad_bt,
+                    groups,
+                    bucket_t=4,
+                    tokens_per_seq=2,
+                    max_pages_per_seq=2,
+                    ops=ops,
+                )
 
 
 @_BOTH_OPS
@@ -597,8 +616,6 @@ def test_pack_reads_state_slots_from_column_0_of_2d_state_ids(
             bucket_t=4,
             tokens_per_seq=T,
             max_pages_per_seq=1,
-            has_roff=True,
-            use_ckpt_2d=True,
             ops=ops,
         ).as_tuple()
 
@@ -614,112 +631,44 @@ def test_pack_reads_state_slots_from_column_0_of_2d_state_ids(
 
 
 @_BOTH_OPS
-@pytest.mark.parametrize("T", [1, 2])
+@pytest.mark.parametrize("T", [1, 4])
 def test_pack_without_recurrent_groups(ops: StepMetaOps, T: int) -> None:
     """No recurrent groups (attention-only): empty checkpoint / read-offset
-    stacks, ids and positions unmasked, and a 1-D block table reshaped by
-    `max_pages_per_seq` (there is no state-id row count to go by)."""
+    stacks sized `(0, B // T, 2 if T == 1 else T)` and `(0, B // T)`, ids and
+    positions unmasked, and 2-D `block_tables` sliced/padded to `B // T`."""
     arr = _array_fn(ops)
-    B, nseq = 4, 4 // T
+    B = 8
+    nseq = B // T
     meta = pack_step_meta(
-        arr([5, 6, 7, 8]),
-        arr([10, 11, 12, 13]),
-        arr([20, 21, 30, 31]),
+        arr([5, 6, 7, 8, 9, 10, 11, 12]),
+        arr([10, 11, 12, 13, 14, 15, 16, 17]),
+        arr([[20, 21], [30, 31]]),
         (),
         bucket_t=B,
         tokens_per_seq=T,
         max_pages_per_seq=2,
-        has_roff=True,
-        use_ckpt_2d=True,
         ops=ops,
     )
     assert tuple(meta.ckpt_b.shape) == (0, nseq, 2 if T == 1 else T)
     assert tuple(meta.roff_b.shape) == (0, nseq)
-    assert np.asarray(meta.ids_b).tolist() == [5, 6, 7, 8]
-    assert np.asarray(meta.pos_b).tolist() == [10, 11, 12, 13]
+    assert np.asarray(meta.ids_b).tolist() == [5, 6, 7, 8, 9, 10, 11, 12]
+    assert np.asarray(meta.pos_b).tolist() == [10, 11, 12, 13, 14, 15, 16, 17]
     want_pt = [[20, 21], [30, 31]] + [[0, 0]] * (nseq - 2)
     assert np.asarray(meta.pt_b).tolist() == want_pt
-
-
-def test_torch_distinct_slot_check_is_skipped_while_tracing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While Dynamo traces (`torch.compiler.is_compiling()`), the check
-    returns without reading the values (eager coverage of the branch the
-    compiled test takes)."""
-    dup = torch.tensor([[3, 3]], dtype=torch.int32)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: True)
-    _TORCH_OPS.check_distinct_cols_2d(dup, 2)
-    monkeypatch.setattr(torch.compiler, "is_compiling", lambda: False)
-    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-        _TORCH_OPS.check_distinct_cols_2d(dup, 2)
-
-
-class _DeviceTensor:
-    """A non-CPU tensor stand-in for `check_distinct_cols_2d`: reports a TPU
-    device and hands back `host` when copied to the host."""
-
-    def __init__(self, host: torch.Tensor) -> None:
-        self.device = SimpleNamespace(type="tpu")
-        self.host, self.copied = host, 0
-
-    def detach(self) -> _DeviceTensor:
-        return self
-
-    def cpu(self) -> torch.Tensor:
-        self.copied += 1
-        return self.host
-
-
-def test_validate_checks_a_device_tensor_on_the_host() -> None:
-    """With `validate=True`, a device tensor's slots are copied to the host and
-    checked, as `JaxStepMetaOps` does with device arrays (not skipped)."""
-    dup = _DeviceTensor(torch.tensor([[3, 3], [4, 5]], dtype=torch.int32))
-    with pytest.raises(ValueError, match="2 distinct positive checkpoint slots"):
-        _TORCH_OPS.check_distinct_cols_2d(dup, 2)  # type: ignore[arg-type]
-    assert dup.copied == 1
-    ok = _DeviceTensor(torch.tensor([[3, 6], [4, 5]], dtype=torch.int32))
-    _TORCH_OPS.check_distinct_cols_2d(ok, 2)  # type: ignore[arg-type]
-    assert ok.copied == 1
-
-
-def _pack_validated(
-    input_ids: torch.Tensor,
-    positions: torch.Tensor,
-    block_tables: torch.Tensor,
-    s: torch.Tensor,
-    c: torch.Tensor,
-    r: torch.Tensor,
-) -> torch.Tensor:
-    """`pack_step_meta(validate=True)` over `TorchStepMetaOps` at T=2."""
-    return pack_step_meta(
-        input_ids,
-        positions,
-        block_tables,
-        ((s, c, r),),
-        bucket_t=4,
-        tokens_per_seq=2,
-        max_pages_per_seq=1,
-        has_roff=True,
-        use_ckpt_2d=True,
-        ops=TorchStepMetaOps(),
-        validate=True,
-    ).ckpt_b
 
 
 def test_torch_step_meta_ops_compile_with_dynamo_fullgraph() -> None:
     """`pack_step_meta` over `TorchStepMetaOps` compiles with Dynamo
     `fullgraph=True` (no graph break) for decode (T=1, read-offset column
-    gather) and verify (T=4) buckets, with 2-D and 1-D block tables, and
-    matches the plain-torch reference; under `validate=True` the distinct-slot
-    check is skipped while tracing, so duplicate slots don't raise."""
+    gather) and verify (T=4) buckets, with full and narrow 2-D block tables,
+    and matches the plain-torch reference."""
     torch._dynamo.reset()
     g = _groups()
     compiled = torch.compile(
         _pack_torch, backend="eager", fullgraph=True, dynamic=False
     )
     for T in (1, 4):
-        for bt in (g.bt_2d, g.bt_1d_req_blocks):
+        for bt in (g.bt_2d, g.bt_2d_narrow):
             args = (
                 torch.arange(10, 18, dtype=torch.int32),
                 torch.arange(20, 28, dtype=torch.int32),
@@ -736,23 +685,7 @@ def test_torch_step_meta_ops_compile_with_dynamo_fullgraph() -> None:
                 8,
                 T,
                 g.max_pages_per_seq,
-                True,
-                True,
             )
             got = compiled(*args)
             for c_t, e_t in zip(got, _ref_pack(*args), strict=True):
-                assert torch.equal(c_t, e_t), (T, bt.ndim)
-
-    validated = torch.compile(
-        _pack_validated, backend="eager", fullgraph=True, dynamic=False
-    )
-    c_dup = torch.tensor([[3, 3], [4, 5]], dtype=torch.int32)
-    ckpt_b = validated(
-        torch.arange(4, dtype=torch.int32),
-        torch.arange(4, dtype=torch.int32),
-        torch.tensor([[7], [8]], dtype=torch.int32),
-        torch.tensor([1, 2], dtype=torch.int32),
-        c_dup,
-        torch.zeros((4,), dtype=torch.int32),
-    )
-    assert ckpt_b[0].tolist() == [[3, 3], [4, 5]]
+                assert torch.equal(c_t, e_t), (T, tuple(bt.shape))
