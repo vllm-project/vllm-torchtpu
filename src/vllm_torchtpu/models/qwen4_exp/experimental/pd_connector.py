@@ -1041,8 +1041,8 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
     def _stage3_fast_admit_enabled(self) -> bool:
         return bool(envs.QWEN4_EXP_PD_FAST_ADMIT)
 
-    def _stage3_batched_admission_settings(self) -> tuple[bool, int, int]:
-        return (bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION), 0, 0)
+    def _stage3_batched_admission_enabled(self) -> bool:
+        return bool(envs.QWEN4_EXP_PD_BATCHED_ADMISSION)
 
     def _stage3_admission_free_map(self):
         staging = getattr(self, "_staging", None)

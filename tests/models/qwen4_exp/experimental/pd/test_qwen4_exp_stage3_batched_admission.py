@@ -395,10 +395,8 @@ def test_connector_pass_wiring(monkeypatch):
     st = _staging(torch.tensor([0] + [1] * 15, dtype=torch.int32))
     w = W()
     w.tp_rank = 0
-    w._stage3_batched_admission_settings = lambda: (
-        bool(envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION),
-        0,
-        0,
+    w._stage3_batched_admission_enabled = lambda: bool(
+        envs_ns.QWEN4_EXP_PD_BATCHED_ADMISSION
     )
     w._stage3_destination_waits = {}
     w._stage3_submitted_loads = {"done": 7}
