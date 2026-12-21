@@ -94,18 +94,14 @@ if [[ ! -s $tokenizer/tokenizer.json ]]; then
 fi
 if [[ -z ${AGENTX:-} ]]; then
   AGENTX=/root/agentx-venv/bin/agentx
-  if [[ ! -x $AGENTX ]]; then
-    uv venv -q --clear -p 3.11 /root/agentx-venv >> "$out/stage.log" 2>&1 \
-      && uv pip install -q -p /root/agentx-venv/bin/python agentx-harness==1.0.14 >> "$out/stage.log" 2>&1
-  fi
-  # pyarrow 27.0.0 (2026-12-21) cannot parse the trace set's longest lines ("CAPACITY: ... document that big").
-  uv pip install -q -p /root/agentx-venv/bin/python pyarrow==26.0.1 >> "$out/stage.log" 2>&1
+  [[ -x $AGENTX ]] || uv venv -q --clear -p 3.11 /root/agentx-venv >> "$out/stage.log" 2>&1
+  # Every run makes the client venv exactly the pinned set, so a venv left in a reused pod cannot drift.
+  uv pip sync -q -p /root/agentx-venv/bin/python "$(dirname "$0")/client-lock.txt" >> "$out/stage.log" 2>&1
 fi
 export HF_HOME=${HF_HOME:-/root/hf-cache}
 "$AGENTX" --version > /dev/null 2>&1 || { log "agentx unavailable"; exit 3; }
 client_url=$url
 if [[ -n ${AGENTX_ROUTER_DP:-} ]]; then
-  uv pip install -q -p /root/agentx-venv/bin/python vllm-router==0.1.14 >> "$out/stage.log" 2>&1
   /root/agentx-venv/bin/vllm-router --worker-urls "$url" --host 127.0.0.1 --port 8001 \
     --intra-node-data-parallel-size "$AGENTX_ROUTER_DP" --policy consistent_hash \
     --worker-startup-timeout-secs 600 --request-timeout-secs 14400 --disable-retries \

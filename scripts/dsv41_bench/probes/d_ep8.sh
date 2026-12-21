@@ -9,7 +9,7 @@ W=/workspace/vllm-torchtpu P=$W/scripts/dsv41_pd H=$W/scripts/dsv41_bench/probes
 export MODEL_URI=gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash
 export VENV= TOKENIZER_DIR=/tmp/dsv41-tokenizer POD_IP
 POD_IP="$(hostname -I | awk '{print $1}')"
-uv pip install --system -q orjson
+uv pip install --system -q orjson==3.13.0
 python3 "$P/apply_venv_patches.py" || exit 3
 mkdir -p "$TOKENIZER_DIR" "$OUT/pd"
 gcloud storage ls "$MODEL_URI/" | grep -Ev '/$|\.(safetensors|bin|pt|pth|gguf|pdf)$' \

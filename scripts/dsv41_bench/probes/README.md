@@ -11,6 +11,23 @@ acceptance 3.51; `SPECULATIVE_CONFIG` in `start_1p1d_epic.sh`, the `--speculativ
 `d16.env`), and the client sends its request inputs (temperature 1, thinking on) under the
 harness's 10% failed-request limit.
 
+## Baseline (12-21)
+
+bc-p38a, this tree's recipe unchanged, 3600 s at 800 users: 18.98 successful requests per second,
+hit 93.36%, p 0.422, errors 0.06%; `pd_score.py` gives 1,118 M tok/$ at x 150 (0.62x GB300) and
+932 at x 200 (0.57x). Everything that sets a run is pinned:
+
+| Input | Pinned as |
+|---|---|
+| Code | this branch at a commit; the workbench runs `git archive HEAD`, never a working tree |
+| Image | `us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0` (tag `tt020-ts011-dev`) |
+| Pod | CDK recipe `shyhuang-dsv41-workbench` (one v7x-8 each for P and D) |
+| Server settings | `p.env` (P) and `d_ep8.sh` (D); a variant overrides one line, nothing else |
+| Client | `../agentx/client-lock.txt`, synced into the client venv on every run |
+| Trace set | `semianalysis_cc_traces_weka_062126` (a dated snapshot) |
+
+A run is one variable against a control in the same hours: slices differ by a few percent.
+
 ## Run
 
 Both sides run inside the vLLM TPU image `vllm-torchtpu-dsv41-int:tt020-ts011-dev` with this tree
