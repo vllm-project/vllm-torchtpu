@@ -32,7 +32,8 @@ from vllm.v1.kv_cache_interface import (
     UniformTypeKVCacheSpecs,
 )
 
-from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu import envs
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -41,6 +42,9 @@ from vllm_torchtpu.layers.core.sequence_layout import (
     SequenceLayoutKind,
     is_pcp_streaming_attention_metadata,
 )
+from vllm_torchtpu.logger import init_logger
+
+logger = init_logger(__name__)
 
 
 def attention_block_table_width(
@@ -262,6 +266,13 @@ class AttentionMetadataBuilderContext:
     # the single `_staged_walk_products_compiled` program; None -> per-group
     # fallback.
     staged_mamba_products: dict | None = None
+    # q38 L6-STEADY (runner/l6_steady.py), set by `_prepare_inputs` only with
+    # the steady lever on, for a step's single target chunk: this chunk's host
+    # sequence lengths (num_computed + num_scheduled, numpy int64) and the
+    # largest async rejected-draft subtraction, which bound the device
+    # seq_lens to [hi - K, hi]. None everywhere else (draft and dummy walks).
+    steady_seq_lens_hi: Any = None
+    steady_max_rejected: int = 0
 
 
 def _gather_prefill_ckpt_ids(
@@ -307,16 +318,20 @@ def _staged_walk_products(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    include_tables: bool = True,
+    class_gather: bool = False,
 ) -> tuple:
     """Splits the staged flat block-table buffer into per-group tables and
     derives unified-pool mamba state and checkpoint indices."""
     outs = []
-    for off, n, t in table_geom:
-        outs.append(staged_dev[off : off + n * t].clone())
-    states = []
-    ckpts = []
-    prefill_ckpts = []
-    if mamba_geom:
+    if include_tables:
+        for off, n, t in table_geom:
+            outs.append(staged_dev[off : off + n * t].clone())
+    if mamba_geom and not class_gather:
+        # One gather per mamba group (VLLM_TPU_STAGED_WALK_CLASS_GATHER off).
+        states_g = []
+        ckpts_g = []
+        prefill_ckpts_g = []
         active = seq_lens > 0
         for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
@@ -325,19 +340,19 @@ def _staged_walk_products(
                 torch.int64
             )
             gathered = torch.gather(tbl, 1, state_offsets.unsqueeze(1)).squeeze(1)
-            states.append(torch.where(active, gathered, torch.zeros_like(gathered)))
+            states_g.append(torch.where(active, gathered, torch.zeros_like(gathered)))
             if ckpt_window > 1:
                 ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
                     ckpt_window, device=seq_lens.device, dtype=torch.int64
                 ).unsqueeze(0)
                 in_row = (ckpt_offsets < t) & active.unsqueeze(1)
                 safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
-                ckpts.append(torch.gather(tbl, 1, safe) * in_row)
+                ckpts_g.append(torch.gather(tbl, 1, safe) * in_row)
             if (
                 prefill_ckpt_offsets is not None
                 and prefill_ckpt_spec_blocks is not None
             ):
-                prefill_ckpts.append(
+                prefill_ckpts_g.append(
                     _gather_prefill_ckpt_ids(
                         tbl,
                         state_offsets,
@@ -345,10 +360,72 @@ def _staged_walk_products(
                         prefill_ckpt_spec_blocks,
                     )
                 )
+        return tuple(outs) + tuple(states_g) + tuple(ckpts_g) + tuple(prefill_ckpts_g)
+    states: list = [None] * len(mamba_geom)
+    ckpts: list = [None] * len(mamba_geom)
+    prefill_ckpts_slots: list = [None] * len(mamba_geom)
+    if mamba_geom:
+        active = seq_lens > 0
+        device = seq_lens.device
+        # Groups sharing (num_blocks, block_size) share every row offset, so
+        # each such class is one gather over the flat staged buffer instead
+        # of one gather per group.
+        classes: dict[tuple[int, int], list[int]] = {}
+        for j, (_, t, bs, _) in enumerate(mamba_geom):
+            classes.setdefault((t, bs), []).append(j)
+        for (t, bs), members in classes.items():
+            n = table_geom[mamba_geom[members[0]][0]][1]
+            # Flat offset of row r of member g: table offset + r * t.
+            bases = torch.tensor(
+                [table_geom[mamba_geom[j][0]][0] for j in members],
+                device=device,
+                dtype=torch.int64,
+            ).unsqueeze(1) + (
+                torch.arange(n, device=device, dtype=torch.int64) * t
+            ).unsqueeze(0)
+            state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
+                torch.int64
+            )
+            gathered = staged_dev[bases + state_offsets.unsqueeze(0)]
+            gathered = torch.where(
+                active.unsqueeze(0), gathered, torch.zeros_like(gathered)
+            )
+            ck: torch.Tensor | None = None
+            if ckpt_window > 1:
+                ckpt_offsets = state_offsets.unsqueeze(1) + torch.arange(
+                    ckpt_window, device=device, dtype=torch.int64
+                ).unsqueeze(0)
+                in_row = (ckpt_offsets < t) & active.unsqueeze(1)
+                safe = torch.where(in_row, ckpt_offsets, torch.zeros_like(ckpt_offsets))
+                ck = staged_dev[bases.unsqueeze(2) + safe.unsqueeze(0)] * in_row
+            # Clone each slice: a sliced graph output is a view into the
+            # class's [G, ...] buffer, and the model programs compiled for a
+            # standalone [n] input reject the larger backing buffer
+            # (RuntimeProgramInputMismatch).
+            for k, j in enumerate(members):
+                states[j] = gathered[k].clone()
+                if ck is not None:
+                    ckpts[j] = ck[k].clone()
+                prefill_ckpt_spec_blocks = mamba_geom[j][3]
+                if (
+                    prefill_ckpt_offsets is not None
+                    and prefill_ckpt_spec_blocks is not None
+                ):
+                    off = table_geom[mamba_geom[j][0]][0]
+                    tbl = staged_dev[off : off + n * t].view(n, t)
+                    prefill_ckpts_slots[j] = _gather_prefill_ckpt_ids(
+                        tbl,
+                        state_offsets,
+                        prefill_ckpt_offsets,
+                        prefill_ckpt_spec_blocks,
+                    )
+    if ckpt_window <= 1:
+        ckpts = []
+    prefill_ckpts = [p for p in prefill_ckpts_slots if p is not None]
     return tuple(outs) + tuple(states) + tuple(ckpts) + tuple(prefill_ckpts)
 
 
-@tpu_compile
+@helper_compile("staged_walk_products")
 def _staged_walk_products_compiled(
     staged_dev: torch.Tensor,
     seq_lens: torch.Tensor,
@@ -356,6 +433,8 @@ def _staged_walk_products_compiled(
     mamba_geom: tuple,
     ckpt_window: int,
     prefill_ckpt_offsets: torch.Tensor | None = None,
+    include_tables: bool = True,
+    class_gather: bool = False,
 ) -> tuple:
     """Fused device program for per-group block-table splits and unified-pool
     mamba state/checkpoint gathers.
@@ -378,6 +457,8 @@ def _staged_walk_products_compiled(
         mamba_geom,
         ckpt_window,
         prefill_ckpt_offsets,
+        include_tables,
+        class_gather,
     )
 
 
@@ -442,6 +523,39 @@ def retain_h2d_source(runner: Any, host: torch.Tensor) -> None:
     runner._unfenced_h2d_sources.append((host, _noop_release))
 
 
+def _acquire_h2d_source(
+    runner: Any,
+    numel: int,
+    dtype: torch.dtype = torch.int32,
+    max_buffers: int = _DEFAULT_MAX_H2D_BUFFERS,
+    *,
+    zero: bool = True,
+) -> torch.Tensor:
+    """Return a 1D CPU buffer of `(numel, dtype)`, recycling one released by
+    `_wait_input_staging_fence` when available."""
+    free = runner._free_h2d_sources.get((numel, dtype))
+    if free:
+        buf = free.pop()
+        if zero:
+            buf.zero_()
+        if id(buf) in runner._registered_h2d_sources:
+            return buf
+    else:
+        alloc = torch.zeros if zero else torch.empty
+        buf = alloc((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
+    if len(runner._registered_h2d_sources) >= max_buffers:
+        for old_key, old_free in list(runner._free_h2d_sources.items()):
+            if old_free:
+                evicted = old_free.pop(0)
+                if not old_free:
+                    del runner._free_h2d_sources[old_key]
+                runner._registered_h2d_sources.discard(id(evicted))
+                break
+    if len(runner._registered_h2d_sources) < max_buffers:
+        runner._registered_h2d_sources.add(id(buf))
+    return buf
+
+
 def zeros_h2d_source(
     runner: Any,
     numel: int,
@@ -458,24 +572,7 @@ def zeros_h2d_source(
     registering the new buffer, bounding both `_registered_h2d_sources` and
     `_free_h2d_sources`.
     """
-    free = runner._free_h2d_sources.get((numel, dtype))
-    if free:
-        buf = free.pop().zero_()
-        if id(buf) in runner._registered_h2d_sources:
-            return buf
-    else:
-        buf = torch.zeros((numel,), dtype=dtype, device="cpu", pin_memory=PIN_MEMORY)
-    if len(runner._registered_h2d_sources) >= max_buffers:
-        for old_key, old_free in list(runner._free_h2d_sources.items()):
-            if old_free:
-                evicted = old_free.pop(0)
-                if not old_free:
-                    del runner._free_h2d_sources[old_key]
-                runner._registered_h2d_sources.discard(id(evicted))
-                break
-    if len(runner._registered_h2d_sources) < max_buffers:
-        runner._registered_h2d_sources.add(id(buf))
-    return buf
+    return _acquire_h2d_source(runner, numel, dtype, max_buffers, zero=True)
 
 
 class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
@@ -779,20 +876,39 @@ def stage_block_table_uploads(
         # groups exist; each build() synthesizes its own table there.
         return
 
-    # Walk in the same order the builds will, deduping shared group ids.
-    entries: list[tuple[int, Any, int]] = []
-    entry_builders: list[Any] = []
-    seen: set[int] = set()
-    for group_list in runner.attn_groups:
-        for group in group_list:
-            builder = group.metadata_builders[0]
-            gid = builder.kv_cache_group_id
-            if gid in seen or (gids is not None and gid not in gids):
-                continue
-            seen.add(gid)
-            block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
-            entries.append((gid, block_table_obj, target_num_blocks))
-            entry_builders.append(builder)
+    # Walk in the same order the builds will, deduping shared group ids. The
+    # result depends only on the groups and the walk's geometry inputs, so
+    # VLLM_TPU_STAGE_ENTRIES_CACHE keeps it instead of re-walking every step.
+    entries_key = (
+        id(runner.attn_groups),
+        id(runner.input_batch),
+        ctx.use_max_model_len,
+        ctx.mamba_ckpt_window,
+        None if gids is None else frozenset(gids),
+    )
+    cached_entries = (
+        runner.__dict__.get("_stage_entries_cache")
+        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE
+        else None
+    )
+    if cached_entries is not None and cached_entries[0] == entries_key:
+        entries, entry_builders = cached_entries[1], cached_entries[2]
+    else:
+        entries = []
+        entry_builders = []
+        seen: set[int] = set()
+        for group_list in runner.attn_groups:
+            for group in group_list:
+                builder = group.metadata_builders[0]
+                gid = builder.kv_cache_group_id
+                if gid in seen or (gids is not None and gid not in gids):
+                    continue
+                seen.add(gid)
+                block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
+                entries.append((gid, block_table_obj, target_num_blocks))
+                entry_builders.append(builder)
+        if envs.VLLM_TPU_STAGE_ENTRIES_CACHE:
+            runner._stage_entries_cache = (entries_key, entries, entry_builders)
     if not entries:
         return
 
