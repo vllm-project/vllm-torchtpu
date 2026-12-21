@@ -514,7 +514,9 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
         scores = self._in_kernel_routing(layer, x, router_logits)
         if scores is None:
             topk_weights, topk_ids = self.route(layer, x, router_logits)
-            return self.apply_routed(layer, x, topk_weights, topk_ids, row_info)
+            return self.apply_routed(
+                layer, x, topk_weights, topk_ids, row_info=row_info
+            )
         assert self.ring_replicas is not None
         layer = cast("TpuRoutedExperts", layer)
         # Parameters in the order route + apply_routed read them (score bias,

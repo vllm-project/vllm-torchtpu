@@ -776,6 +776,28 @@ def test_moe_leaves_padded_rows_out_of_ring_replicated_experts():
     assert "apply" not in calls
 
 
+def test_router_logits_fallback_hands_the_count_to_the_gmms_as_row_info():
+    """A bucket the routing kernel does not take goes through ``route`` and
+    the FP8 ``apply_routed``, which hands the count to the GMMs as
+    ``row_info`` (not as packed rows)."""
+    calls = {}
+    method = quant_mod.Inkling2Mxfp8MoEMethod.__new__(quant_mod.Inkling2Mxfp8MoEMethod)
+    method._in_kernel_routing = lambda layer, x, logits: None
+    method.takes_routes = lambda: True
+    method.route = lambda layer, x, logits: (logits[:, :2], logits[:, 2:4].int())
+
+    def apply_gmm(layer, x, topk_weights, topk_ids, rows_packed=False, row_info=None):
+        calls["gmm"] = (rows_packed, row_info)
+        return x
+
+    method._apply_gmm = apply_gmm
+    x = torch.arange(12, dtype=FP32).reshape(3, 4)
+    valid = torch.tensor([2], dtype=torch.int32)
+    assert torch.equal(method.apply_router_logits(None, x, x, valid), x)
+    rows_packed, row_info = calls["gmm"]
+    assert rows_packed is False and row_info is valid
+
+
 def test_valid_tokens_is_the_query_start_of_the_first_padding_request():
     qsl = torch.tensor([0, 1, 2, 3, 3, 3], dtype=torch.int32)
     distribution = torch.tensor([3, 3, 3], dtype=torch.int32)
