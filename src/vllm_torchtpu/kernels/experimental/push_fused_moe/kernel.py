@@ -475,6 +475,9 @@ def _build_push_moe_kernel(
         tile_m, ragged_rows_alloc, g_local, ep, occupied_slots, density_rows_alloc
     )
     push_from_vmem = not hbm_staging and dense
+    # A staged four-bit build pushes the previous visit's runs from inside the
+    # next visit's first FFN (push_runs_in_ffn) instead of between the visits.
+    interleave_push = hbm_staging and rhs_packed4
     ls_window_rows = host.act_scale_window_rows(tile_m)
     # A segment word packs dest << 24 | local expert << 16 | rows.
     if push_tokens >= 1 << 16 or ep > 128 or g_local > 256:
@@ -1257,6 +1260,17 @@ def _build_push_moe_kernel(
                     nxt = visit_sm[visit_i + 1]
                     prime_expert(nxt, other_parity, visit_i + 1)
 
+                # The previous visit's runs go out from inside this visit's
+                # first FFN; its last tile sits on the other parity.
+                pushes_prev = None
+                if interleave_push:
+                    pushes_prev = push_runs_in_ffn(
+                        jnp.logical_and(t == 0, visit_i > 0),
+                        visit_i,
+                        other_parity,
+                        jnp.where(parity == 0, carried[2], carried[1]),
+                    )
+
                 def compute_tile(height):
                     """Run the FFN on the tile's leading `height` rows.
 
@@ -1313,6 +1327,8 @@ def _build_push_moe_kernel(
                             qb=rhs_qb,
                             act_fn=act_fn,
                             w1b=w1b_row,
+                            after_gate_up=pushes_prev and pushes_prev[0],
+                            after_down_dot=pushes_prev and pushes_prev[1],
                             logical_intermediate_size=(
                                 effective_inter if trim_gate_up_padding else None
                             ),
@@ -1426,11 +1442,17 @@ def _build_push_moe_kernel(
                     )
 
                 commit_tile(parity, t, tile_block_base, live_blocks)
+                pending0, pending1 = carried[1], carried[2]
+                if interleave_push:
+                    # The first FFN waited the other parity's commits.
+                    waited = jnp.logical_and(t == 0, visit_i > 0)
+                    pending0 = jnp.where(waited & (parity == 1), 0, pending0)
+                    pending1 = jnp.where(waited & (parity == 0), 0, pending1)
 
                 return (
                     tile_count + 1,
-                    jnp.where(parity == 0, live_blocks, carried[1]),
-                    jnp.where(parity == 1, live_blocks, carried[2]),
+                    jnp.where(parity == 0, live_blocks, pending0),
+                    jnp.where(parity == 1, live_blocks, pending1),
                 )
 
             carry = lax.fori_loop(0, n_tiles, tile_body, carry)
@@ -1494,71 +1516,101 @@ def _build_push_moe_kernel(
 
         def push_expert(e):
             """Push expert e's remote regions and hop its own-dest region."""
+            for d in range(ep):
+                push_run(e, d)
+
+        def push_run(e, d):
+            """Push expert e's region for destination d (static)."""
             # Remote pushes go per (expert, dest) at true length; run starts
             # stay aligned, so recv positions are unchanged. Each is predicated
             # on its own length: a zero-length REMOTE DMA must never issue.
-            for d in range(ep):
-                region_blocks = commit_len_sm[e, d]
-                # A staged build's contribution slab is shaped like the expert
-                # slab (see commit_tile); otherwise it is packed per dest.
-                src_row = (
-                    expert_base_sm[e] + commit_start_sm[e, d] * ROWBLK
-                    if hbm_staging
-                    else contrib_off_sm[e, d] * ROWBLK
-                )
-                dst_block = push_dst_sm[e, d]
-                is_me = jnp.int32(d) == me
+            region_blocks = commit_len_sm[e, d]
+            # A staged build's contribution slab is shaped like the expert
+            # slab (see commit_tile); otherwise it is packed per dest.
+            src_row = (
+                expert_base_sm[e] + commit_start_sm[e, d] * ROWBLK
+                if hbm_staging
+                else contrib_off_sm[e, d] * ROWBLK
+            )
+            dst_block = push_dst_sm[e, d]
+            is_me = jnp.int32(d) == me
 
-                @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
-                def _():
-                    # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+            @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
+            def _():
+                # One expert per push, so the region IS expert e's run.
+                true_rows = true_rows_sm[e, d]
 
-                    def push_run():
-                        """The rows themselves, at their true length."""
-                        pltpu.make_async_remote_copy(
-                            src_ref=contrib_hbm.at[pl.ds(src_row, true_rows)],
-                            dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            send_sem=send_sem,
-                            recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
-
-                    # A nonempty region can hold an empty (e, d) run.
-                    pl.when(true_rows > 0)(push_run)
-                    # Scale mirror: the source tiles this run's rows
-                    # fall in, landing at the base the destination's own
-                    # plan gave the run.
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                def push_rows():
+                    """The rows themselves, at their true length."""
                     pltpu.make_async_remote_copy(
-                        src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        send_sem=send_scl_sem,
-                        recv_sem=recv_scl_sem,
+                        src_ref=contrib_hbm.at[pl.ds(src_row, true_rows)],
+                        dst_ref=recv_hbm.at[
+                            pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
+                        ],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
                         device_id=(jnp.int32(d),),
                         device_id_type=pl.DeviceIdType.MESH,
                     ).start()
 
-                # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
+                # A nonempty region can hold an empty (e, d) run.
+                pl.when(true_rows > 0)(push_rows)
+                # Scale mirror: the source tiles this run's rows
+                # fall in, landing at the base the destination's own
+                # plan gave the run.
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_remote_copy(
+                    src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    dst_ref=rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    send_sem=send_scl_sem,
+                    recv_sem=recv_scl_sem,
+                    device_id=(jnp.int32(d),),
+                    device_id_type=pl.DeviceIdType.MESH,
+                ).start()
+
+            # Safe to defer: recv is read only after the drain.
+            @pl.when(_and_nonempty(is_me, region_blocks))
+            def _():
+                pltpu.make_async_copy(
+                    contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
+                    recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
+                    mehop_sem,
+                ).start()
+                src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
+                pltpu.make_async_copy(
+                    cscl_hbm.at[pl.ds(src_sub, n_sub)],
+                    rscl_hbm.at[pl.ds(dst_sub, n_sub)],
+                    mehop_scl_sem,
+                ).start()
+
+        def push_runs_in_ffn(first_ffn, visit_i, parity, pending):
+            """(after_gate_up, after_down_dot) hooks for expert_ffn_blockscale
+            that push the previous visit's runs from inside this visit's first
+            FFN, where the matrix unit binds and the scalar unit that issues the
+            pushes is otherwise idle: between two visits they ran serially
+            (about 70 bundles per destination). The commits of the previous
+            visit's last tile (`pending` blocks on `parity`) are waited after
+            the gate/up contraction, a whole contraction after they were
+            issued; destination d's run goes out after down output chunk
+            d * chunks // ep."""
+            prev = visit_sm[jnp.maximum(visit_i - 1, 0)]
+            chunks = hidden // FP4_OUTPUT_CHUNK
+
+            def after_gate_up():
+                @pl.when(jnp.logical_and(first_ffn, pending > 0))
                 def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[pl.ds(src_row, region_blocks * ROWBLK)],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
-                    pltpu.make_async_copy(
-                        cscl_hbm.at[pl.ds(src_sub, n_sub)],
-                        rscl_hbm.at[pl.ds(dst_sub, n_sub)],
-                        mehop_scl_sem,
-                    ).start()
+                    wait_commits(parity, pending)
+
+            def after_down_dot(chunk):
+                for d in range(ep):
+                    if d * chunks // ep == chunk:
+                        pl.when(first_ffn)(lambda d=d: push_run(prev, d))
+
+            return after_gate_up, after_down_dot
 
         def visit_step(visit_i, carry):
-            """One step of the visit list: compute, then drain and push."""
+            """One step of the visit list: compute, then drain and push (a
+            staged four-bit build pushes from inside the next FFN instead)."""
             e = visit_sm[visit_i]
             if tc_dispatch:
                 # Push the position sc_prepush + dispatch_ahead visits ahead,
@@ -1578,8 +1630,12 @@ def _build_push_moe_kernel(
                 carry = drain_commits(carry)
                 push_expert(e)
                 return carry
-            # A staged build pushes the PREVIOUS visit's runs here, so this
-            # visit's last commits land while the next visit computes. Of the
+            if interleave_push:
+                # This visit's first FFN pushed the PREVIOUS visit's runs
+                # (push_runs_in_ffn).
+                return carry
+            # Any other staged build pushes the PREVIOUS visit's runs here, so
+            # this visit's last commits land while the next visit computes. Of the
             # previous visit, only its last tile can still owe commits: it
             # sits on the parity this visit did not end on, which this
             # visit's tiles reused (and so waited) unless it ran one tile.
