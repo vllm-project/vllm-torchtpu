@@ -168,6 +168,9 @@ OUT_PARITIES = 2
 # k-block to fp8, an integer contraction chunk to bf16 -- is double-
 # buffered, so the next chunk widens while the current one feeds the MXU.
 WIDENED_BLOCK_BUFFERS = 2
+# Rows of the shared expert's down projection the kernel's drain contracts at
+# a time (the kernel's ``shared_down``).
+SHARED_DOWN_ROWS = 256
 # The wire's scale mirror carries one f32 per row and is indexed by the
 # TILE the row was computed in: one 128-lane SUBLANE of the mirror holds a
 # whole tile's scales, and a run's scales are the sublanes of the tiles it
@@ -1375,6 +1378,7 @@ def vmem_scratch_arrays(
     has_w1_bias=False,
     has_w2_bias=False,
     wire_dtype=None,
+    shared_inter=0,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1394,6 +1398,10 @@ def vmem_scratch_arrays(
     leaves the row axis untiled, which is what makes an 8-row transport
     offset legal. It does that for every element type, which is why a
     sixteen-bit wire takes the same geometry at twice the bytes.
+
+    shared_inter is the shared expert's intermediate width where the build
+    also runs that expert's down projection (``shared_down``), else 0: its
+    rows come in, and its results go out, SHARED_DOWN_ROWS at a time.
     """
     form = weight_form(weight_format, wire_dtype)
     lane_blocks = row_lane_blocks(hidden)
@@ -1465,7 +1473,14 @@ def vmem_scratch_arrays(
             form.wire_dtype,
         ),
         ("oscl_vm", (OUT_PARITIES, 1, capacity), jnp.float32),
-    ]
+    ] + (
+        [
+            ("shared_act_vm", (SHARED_DOWN_ROWS, shared_inter), jnp.bfloat16),
+            ("shared_out_vm", (SHARED_DOWN_ROWS, hidden), jnp.bfloat16),
+        ]
+        if shared_inter
+        else []
+    )
 
 
 def vmem_tile_body_arrays(
@@ -1552,6 +1567,7 @@ def vmem_estimate_bytes(
     has_w2_bias=False,
     info=None,
     wire_dtype=None,
+    shared_inter=0,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1578,6 +1594,7 @@ def vmem_estimate_bytes(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
+        shared_inter=shared_inter,
     )
     arrays += vmem_tile_body_arrays(
         capacity,
@@ -1623,6 +1640,7 @@ def fit_weight_slots(
     info=None,
     limit=None,
     wire_dtype=None,
+    shared_inter=0,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1666,6 +1684,7 @@ def fit_weight_slots(
                 has_w2_bias=has_w2_bias,
                 info=info,
                 wire_dtype=wire_dtype,
+                shared_inter=shared_inter,
             ),
             limit,
         )

@@ -287,6 +287,7 @@ def fused_ep_moe_v2(
     fp4_colscale=False,
     height_rungs=None,
     commit_slab=False,
+    shared_down=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -355,6 +356,10 @@ def fused_ep_moe_v2(
     with one scale per column before its matmul (`kernel.expert_ffn_colscale`).
     height_rungs and commit_slab are the kernel builder's (tile-height rung
     count; ship through the HBM slab rather than from the staging buffer).
+    shared_down (act [tokens, inter_sh] bf16 sharded like x, weight
+    [inter_sh, hidden] e4m3 replicated) also runs a shared expert's down
+    projection in the kernel, ``act @ weight.astype(bf16)`` rounded to bf16,
+    and returns (routed sum, that projection); the fused stage only.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -449,6 +454,11 @@ def fused_ep_moe_v2(
         row_alignment=U32_SUBLANE_TILE,
     )
     t_local = token_layout.local_rows
+    if shared_down is not None and (stage != "fused" or len(token_layout.groups[0]) > 1):
+        raise ValueError(
+            "shared_down runs on each shard's own rows: the fused stage with "
+            "no token replica groups only"
+        )
     # route pads its outputs to these rows, which the torch op's fake can size
     # without a guard on the token count; compute drops the padding again.
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
@@ -508,6 +518,9 @@ def fused_ep_moe_v2(
         fp4_colscale=bool(fp4_colscale),
         height_rungs=height_rungs,
         commit_slab=bool(commit_slab),
+        shared_down=(
+            None if shared_down is None else (t_local, int(shared_down[0].shape[1]))
+        ),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -650,6 +663,7 @@ def fused_ep_moe_v2(
         w2s_l,
         bias_it,
         out_dtype,
+        shared=None,
     ):
         """Plan, kernel and combine over the gathered rows and payload."""
         me = rank_l[0, 0]
@@ -765,7 +779,7 @@ def fused_ep_moe_v2(
         # HBM->SMEM DMA at the head of the kernel, and the prefetch also has to
         # fit in 1 MB of SMEM.
         kernel_tables = (*block_tables[:3], block_tables[5], row_tables[0])
-        arrivals, arrival_scales = kfn(
+        kernel_out = kfn(
             kernel_tables,
             token_gather,
             expert_rows,
@@ -782,7 +796,9 @@ def fused_ep_moe_v2(
             visit=visit,
             counts=counts,
             rank=rank_l,
+            shared=shared,
         )
+        arrivals, arrival_scales = kernel_out[:2]
 
         # The destination's own table: one arrival row per selection slot.
         pos = (
@@ -809,10 +825,16 @@ def fused_ep_moe_v2(
         # A row that routed nowhere read arrival rows nobody wrote; its weight is
         # zero, but zero times an unwritten NaN is not.
         combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
+        if shared is not None:
+            return combined, kernel_out[2]
         return token_layout.restore(combined, ax)
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
+        shared = None
+        if shared_down is not None:
+            *scales_gating_biases, shared_act_l, shared_w = scales_gating_biases
+            shared = (shared_act_l, shared_w)
         w1s_l, w2s_l, gate_l, hash_l, score_bias_l, bias_it = unpack_operands(
             scales_gating_biases
         )
@@ -838,6 +860,7 @@ def fused_ep_moe_v2(
             w2s_l,
             bias_it,
             x_l.dtype,
+            shared,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -930,6 +953,9 @@ def fused_ep_moe_v2(
     if routed is not None:
         args += tuple(routed)
         in_specs += (P(ax),) * len(routed)
+    if shared_down is not None:
+        args += (shared_down[0].astype(jnp.bfloat16), shared_down[1])
+        in_specs += (P(ax), P())
     NS = jax.sharding.NamedSharding
     args = tuple(jax.device_put(a, NS(mesh, sp)) for a, sp in zip(args, in_specs))
     # local_fn closes over config-static values only -- the per-call data
@@ -968,9 +994,10 @@ def fused_ep_moe_v2(
         bool(fp4_colscale),
         height_rungs,
         bool(commit_slab),
+        shared_down is not None,
     )
     body, out_specs = {
-        "fused": (local_fn, P(ax)),
+        "fused": (local_fn, (P(ax), P(ax)) if shared_down is not None else P(ax)),
         "route": (route_fn, (P(ax),) * 3),
         "compute": (compute_fn, P(ax)),
     }[stage]

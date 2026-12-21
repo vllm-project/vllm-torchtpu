@@ -605,6 +605,7 @@ def _build_fused_ep_moe_kernel(
     fp4_colscale=False,
     height_rungs=None,
     commit_slab=False,
+    shared_down=None,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -612,7 +613,12 @@ def _build_fused_ep_moe_kernel(
     `expert_ffn_colscale` rather than `expert_ffn_blockscale`.
     ``height_rungs``: the tile-height rung count (`tile_height_rungs`; None:
     the default). ``commit_slab``: ship every tile through the HBM
-    contribution slab even where the build would push from `out_vm`."""
+    contribution slab even where the build would push from `out_vm`.
+    ``shared_down``: (rows, inter) of a shared expert whose down projection
+    the kernel also runs, in its drain -- the TensorCore otherwise waits out
+    the last pushes there -- on bf16 rows [rows, inter] and an e4m3 weight
+    [inter, hidden] streamed into the gate/up slot the last expert retires;
+    None for none."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -723,6 +729,7 @@ def _build_fused_ep_moe_kernel(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
+        shared_inter=shared_down[1] if shared_down else 0,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -837,6 +844,28 @@ def _build_fused_ep_moe_kernel(
     # pushing from `out_vm` then stalls every tile on the send that last
     # held its staging slot.
     push_from_vmem = ragged_rows_alloc <= ep * g_local * tile_m and not commit_slab
+    if shared_down is not None:
+        shared_rows, shared_inter = shared_down
+        # The weight lands in the gate/up slot, whose e4m3 view is
+        # [hidden // PACK4 * 4, 2 * inter]; the gate/up slab of the last
+        # expert is what frees it, so only a build that starts each next
+        # slab from that retirement can take it.
+        if not (rhs_packed4 and starts_next_weights and nbuf == 1):
+            raise ValueError(
+                "shared_down streams its weight into the four-bit gate/up slot "
+                "the last expert retires: it needs four-bit weights with one "
+                "weight slot and no prefetch distance"
+            )
+        if shared_inter > hidden // PACK4 * 4 or hidden > 2 * inter:
+            raise ValueError(
+                f"the shared down weight [{shared_inter}, {hidden}] does not fit "
+                f"the gate/up slot's e4m3 view [{hidden // PACK4 * 4}, {2 * inter}]"
+            )
+        if shared_rows % host.SHARED_DOWN_ROWS:
+            raise ValueError(
+                f"shared_down rows {shared_rows} are not a whole number of "
+                f"{host.SHARED_DOWN_ROWS}-row blocks"
+            )
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
     moves_mirror = jnp.dtype(form.wire_dtype) != jnp.dtype(host.BF16)
@@ -910,6 +939,9 @@ def _build_fused_ep_moe_kernel(
         # same [G, N] layout as the per-channel weight scales beside them.
         w1b_hbm = next(it) if has_w1_bias else None
         w2b_hbm = next(it) if has_w2_bias else None
+        shared_act_hbm, shared_w_hbm = (
+            (next(it), next(it)) if shared_down else (None, None)
+        )
         if rhs_packed4:
             # Packed-u32 weight stream: the four-bit [G, K, N] refs viewed as
             # [G, K//8, N] uint32, so the DMA moves half the bytes. This is
@@ -936,6 +968,7 @@ def _build_fused_ep_moe_kernel(
         # for their row geometry, which the send waits count bytes against.
         contrib_hbm = next(it)
         cscl_hbm = next(it)
+        shared_out_hbm = next(it) if shared_down else None
         # Two independent refs (rather than a leading slot dimension) let the
         # scalar core branch once per activation tile and then use static SMEM
         # indexing for all of that tile's token rows.
@@ -952,6 +985,9 @@ def _build_fused_ep_moe_kernel(
         ls_vm = next(it) if has_act_scale else None
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
+        shared_act_vm, shared_out_vm = (
+            (next(it), next(it)) if shared_down else (None, None)
+        )
         token_gather_sem0, token_gather_sem1 = (next(it) for _ in range(2))
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
         w1s_sems = next(it) if has_scales else None
@@ -977,6 +1013,8 @@ def _build_fused_ep_moe_kernel(
             # Never cp_sem: its start+wait users must not consume these.
             mehop_sem = next(it)
             mehop_scl_sem = next(it)
+        # The shared down weight's refill, its row blocks in and results out.
+        shared_sems = next(it) if shared_down else None
 
         me = rank_sm[0, 0]
 
@@ -1068,7 +1106,57 @@ def _build_fused_ep_moe_kernel(
                         priority=WEIGHT_DMA_PRIORITY
                     )
 
+                if shared_down:
+
+                    @pl.when(jnp.logical_and(last_tile, visit_i + 1 == n_visit))
+                    def _():
+                        shared_w_copy().start(priority=WEIGHT_DMA_PRIORITY)
+
             return start
+
+        def shared_w_copy():
+            """The shared down weight into the gate/up slot's e4m3 view."""
+            assert shared_w_hbm is not None and shared_sems is not None
+            view = w1_vm.bitcast(FP8).at[0]
+            return pltpu.make_async_copy(
+                shared_w_hbm,
+                view.at[pl.ds(0, shared_down[1]), pl.ds(0, hidden)],
+                shared_sems.at[0],
+            )
+
+        def shared_down_proj():
+            """The shared expert's down projection, a row block at a time:
+            rows [block, inter] bf16 against the e4m3 weight widened to bf16,
+            accumulated in f32 and rounded once to bf16, as the XLA matmul of
+            bf16 rows and the bf16-cast weight does."""
+            assert shared_act_vm is not None and shared_out_vm is not None
+            rows_blk, inter_sh = host.SHARED_DOWN_ROWS, shared_down[1]
+
+            # With no expert visited the slot was never retired.
+            @pl.when(n_visit == 0)
+            def _():
+                shared_w_copy().start(priority=WEIGHT_DMA_PRIORITY)
+
+            shared_w_copy().wait()
+            weight = w1_vm.bitcast(FP8).at[0]
+
+            def block(b, carry):
+                part = pl.ds(pl.multiple_of(b * rows_blk, rows_blk), rows_blk)
+                pltpu.sync_copy(shared_act_hbm.at[part], shared_act_vm)
+                act = shared_act_vm[...]
+                for n0 in range(0, hidden, FP4_OUTPUT_CHUNK):
+                    w = weight[pl.ds(0, inter_sh), pl.ds(n0, FP4_OUTPUT_CHUNK)]
+                    acc = lax.dot_general(
+                        act, w.astype(jnp.bfloat16), DN,
+                        preferred_element_type=jnp.float32,
+                    )
+                    shared_out_vm[:, pl.ds(n0, FP4_OUTPUT_CHUNK)] = acc.astype(
+                        jnp.bfloat16
+                    )
+                pltpu.sync_copy(shared_out_vm, shared_out_hbm.at[part])
+                return carry
+
+            lax.fori_loop(0, shared_down[0] // rows_blk, block, 0)
 
         def _slab_waiter(expert, slot, first_tile):
             """`(copy, block) -> ()`: land the slab that block `block` opens,
@@ -1983,6 +2071,8 @@ def _build_fused_ep_moe_kernel(
             if moves_mirror:
                 _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
+        if shared_down:
+            shared_down_proj()
         drain_transport()
         _all_pairs_barrier(ep)
 
@@ -2012,6 +2102,7 @@ def _build_fused_ep_moe_kernel(
                 wire_dtype=wire_dtype,
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
+                shared_inter=shared_down[1] if shared_down else 0,
             )
         ]
         + [
@@ -2055,6 +2146,7 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
         )
+        + ([pltpu.SemaphoreType.DMA((1,))] if shared_down else [])  # shared_sems
     )
     # The staging buffer and the two weight slabs are always operands; the
     # activation row scale, the two weight scale tables and the two bias
@@ -2066,6 +2158,7 @@ def _build_fused_ep_moe_kernel(
         + N_SCALE_TABLES * int(has_scales)
         + int(has_w1_bias)
         + int(has_w2_bias)
+        + 2 * bool(shared_down)
     )
 
     def make_call(recv_rows):
@@ -2094,7 +2187,11 @@ def _build_fused_ep_moe_kernel(
                 (host.contrib_mirror_rows(contrib_rows, g_local, tile_m), tile_m),
                 jnp.float32,
             ),
-        ]
+        ] + (
+            [jax.ShapeDtypeStruct((shared_down[0], hidden), jnp.bfloat16)]
+            if shared_down
+            else []
+        )
         # Each suffix appears only when its feature is on, so a kernel that
         # fuses silu on eight-bit float weights with no biases keeps the name
         # it had before any of those operands existed, and every fingerprint
@@ -2119,6 +2216,7 @@ def _build_fused_ep_moe_kernel(
             f"{'_bf16wire' if bf16_wire else ''}"
             f"{'_colscale' if fp4_colscale else ''}"
             f"{'_slab' if commit_slab else ''}"
+            f"{'_shdown' if shared_down else ''}"
             f"{f'_r{rung_count}' if rung_count else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
@@ -2159,8 +2257,11 @@ def _build_fused_ep_moe_kernel(
         visit,
         counts,
         rank,
+        shared=None,
     ):
-        """The served ragged transport form; returns arrivals and scales."""
+        """The served ragged transport form; returns arrivals and scales,
+        and the shared expert's down projection where the build runs it
+        (``shared``: its bf16 rows and e4m3 weight)."""
         # tables = the block-unit transport tuple and the row-unit push
         # tuple, (rows, base) from shard_expert_slabs, act_scales the
         # activation scale slab in the dense lane-block view
@@ -2210,6 +2311,12 @@ def _build_fused_ep_moe_kernel(
             (w1s.astype(jnp.float32), w2s.astype(jnp.float32)) if has_scales else ()
         )
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
+        if (shared is not None) != bool(shared_down):
+            raise ValueError(
+                f"the kernel was built with shared_down={shared_down} and the "
+                f"shared operands are {'present' if shared is not None else 'absent'}"
+            )
+        shared_args = tuple(shared) if shared is not None else ()
         call = make_call(recv_rows)
         res = call(
             *tables,
@@ -2225,8 +2332,11 @@ def _build_fused_ep_moe_kernel(
             w2,
             *scale_args,
             *biases,
+            *shared_args,
         )
-        recv, rscl, _contrib, _contrib_scl = res
+        recv, rscl = res[0], res[1]
+        if shared_down:
+            return recv, rscl, res[4]
         return recv, rscl
 
     return fn

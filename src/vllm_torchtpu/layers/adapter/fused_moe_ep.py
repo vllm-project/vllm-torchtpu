@@ -1073,7 +1073,9 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         w2_scale: jax.Array,
         experts_start: jax.Array,
         rank: jax.Array,
-    ) -> jax.Array:
+        shared_act: jax.Array,
+        shared_down_w: jax.Array,
+    ) -> tuple[jax.Array, jax.Array]:
         del rx_table, experts_start
         gating = jax.shard_map(
             _mask_padded_rows,
@@ -1104,6 +1106,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             routed_scaling_factor=routed_scale,
             wire_dtype=jnp.bfloat16,
             fp4_colscale=True,
+            shared_down=(shared_act, shared_down_w),
         )
 
     key = (topk, renormalize, activation, rhs_qb, scoring_fn, routed_scale)
@@ -1115,10 +1118,15 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             mesh=mesh,
             input_partition_specs=(spec, spec, spec, whole, whole)
             + (spec,) * 4
-            + (whole, spec),
-            output_partition_specs=spec,
+            + (whole, spec, spec, whole),
+            output_partition_specs=(spec, spec),
         )
-        op.register_fake(lambda x, *_args, **_kwargs: torch.empty_like(x))
+        op.register_fake(
+            lambda x, *args, **_kwargs: (
+                torch.empty_like(x),
+                x.new_empty((x.shape[0], args[-1].shape[-1]), dtype=torch.bfloat16),
+            )
+        )
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
@@ -1164,9 +1172,13 @@ def fused_moe_ep_sp(
     rows: torch.Tensor,
     gating: torch.Tensor,
     slot_ids: torch.Tensor,
-) -> torch.Tensor:
+    shared_act: torch.Tensor,
+    shared_down_w: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
     """`prebuild_fused_moe_ep_sp`'s op on this rank's own rows [T, H]: the
-    routed sum for those rows. ``gating`` [T, slots] f32 holds each slot's
+    routed sum for those rows, and the shared expert's down projection
+    ``shared_act @ shared_down_w.to(bf16)`` in bf16 ([T, I] bf16 rows, [I, H]
+    e4m3 weight), which the kernel runs while it waits out its last pushes. ``gating`` [T, slots] f32 holds each slot's
     router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
     picked slots; the weights are the renormalized, scaled sigmoid scores at
     the picks, and padded rows route nowhere."""
@@ -1204,6 +1216,8 @@ def fused_moe_ep_sp(
         layer.w2_weight_scale,
         start,
         pallas_all_reduce.armed_rank(get_tp_group().ranks),
+        shared_act,
+        shared_down_w,
     )
 
 

@@ -92,3 +92,16 @@ def test_explicit_height_rungs():
     assert kernel.tile_height_rungs(256, 33280, 18, 8, rungs=1) == (256,)
     # Above the one-tile bound the ladder stays a single height.
     assert kernel.tile_height_rungs(128, 33152, 18, 8, rungs=2) == (128,)
+
+
+def test_shared_down_buffers():
+    """A build that runs the shared expert's down projection stages a row
+    block of its bf16 rows and of its bf16 results, and nothing else."""
+    kw = dict(weight_format=host.WeightFormat.FP4, rhs_qb=128, wire_dtype=jnp.bfloat16)
+    plain = host.vmem_scratch_arrays(16, 256, 6144, 3072, nbuf=1, **kw)
+    shared = host.vmem_scratch_arrays(16, 256, 6144, 3072, nbuf=1, shared_inter=3072, **kw)
+    assert shared[: len(plain)] == plain
+    assert shared[len(plain) :] == [
+        ("shared_act_vm", (host.SHARED_DOWN_ROWS, 3072), jnp.bfloat16),
+        ("shared_out_vm", (host.SHARED_DOWN_ROWS, 6144), jnp.bfloat16),
+    ]

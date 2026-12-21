@@ -523,7 +523,6 @@ class MiniMaxM3MoE(nn.Module):
         down_w, down_s = _views(down.weight, down.weight_scale)
         _, ids = moe_routing.route(routed, x, router_logits)
         gating, slot_ids = _slot_routing(routed, router_logits, ids)
-        out = fused_moe_ep.fused_moe_ep_sp(self._sp_ep_op, routed, x, gating, slot_ids)
         # Every rank's gate_up block on these rows, then the whole down_proj:
         # the rotated blocks of both weights line up (`arm_sp_ep`).
         apply_rows = gate_up.quant_method.apply_e4m3_rows
@@ -538,9 +537,18 @@ class MiniMaxM3MoE(nn.Module):
             ],
             dim=-1,
         )
-        down_w = down_w.view(-1, down_w.shape[-1])
-        shared = torch.matmul(act, down_w.to(act.dtype)) * down_s
-        return out + shared
+        # The fused op runs the down projection's matmul in the kernel's
+        # transport drain (`fused_moe_ep_sp`).
+        out, shared = fused_moe_ep.fused_moe_ep_sp(
+            self._sp_ep_op,
+            routed,
+            x,
+            gating,
+            slot_ids,
+            act,
+            down_w.view(-1, down_w.shape[-1]),
+        )
+        return out + shared * down_s
 
     def _shared_in_combine(self, num_tokens: int) -> bool:
         """TPU_MINIMAX_M3_SHARED_IN_COMBINE on a step whose layer reduces the
