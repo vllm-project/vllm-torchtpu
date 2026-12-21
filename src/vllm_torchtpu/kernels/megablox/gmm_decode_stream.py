@@ -724,7 +724,9 @@ def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
     routed rows w_lo + [0, cap); its rows past T stay zero (their rev entries
     are -1)."""
     topk, num_tokens = fold.rev_ref.shape
-    for s0 in range(0, cap, _SLOT_BLOCK):
+
+    def block(b, carry):
+        s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
         slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + (
             s0 + w_lo
         )
@@ -735,7 +737,11 @@ def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
                 fold.wt_ref[k : k + 1, :].astype(jnp.float32),
                 0.0,
             )
-        fold.comb_ref[:, s0 : s0 + _SLOT_BLOCK] = comb_t.T.astype(fold.comb_ref.dtype)
+        fold.comb_ref[:, pl.ds(s0, _SLOT_BLOCK)] = comb_t.T.astype(fold.comb_ref.dtype)
+        return carry
+
+    # A loop, not unrolled: the kernel's code is loaded again at every call.
+    lax.fori_loop(0, cap // _SLOT_BLOCK, block, 0)
 
 
 def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
@@ -760,13 +766,14 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
             lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
-        for s0 in range(0, fold.rcap, _SLOT_BLOCK):
+        def zero(b, carry):
+            s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
+            buf[:, pl.ds(s0, _SLOT_BLOCK), :] = jnp.zeros(
+                (buf.shape[0], _SLOT_BLOCK, buf.shape[2]), buf.dtype
+            )
+            return carry
 
-            @pl.when(jnp.logical_and(s0 >= lo, s0 < cap))
-            def _():
-                buf[:, s0 : s0 + _SLOT_BLOCK, :] = jnp.zeros(
-                    (buf.shape[0], _SLOT_BLOCK, buf.shape[2]), buf.dtype
-                )
+        lax.fori_loop(lo // _SLOT_BLOCK, cap // _SLOT_BLOCK, zero, 0)
 
 
 def _fold_gather(
