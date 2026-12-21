@@ -41,6 +41,12 @@ def call_kernel_pipeline(
     # Sentinel for the cross-block reduction carry (no previous group). The carry
     # is kernel scratch, so it also persists across window boundaries.
     refs.scratch.prev_dst_row_smem[0] = -1
+    # [1]: output staging slot of the next column step; [2]: output copies of the
+    # previous step still in flight (waited after the next step's compute).
+    refs.scratch.prev_dst_row_smem[1] = 0
+    refs.scratch.prev_dst_row_smem[2] = 0
+
+    num_empty = _start_zeroing_empty_words(row_partition_id, refs, col_start, cfg)
 
     # The resident sort scratch holds one window of row blocks, so the row blocks
     # are run one window at a time. The window count is a runtime value (it follows
@@ -57,6 +63,89 @@ def call_kernel_pipeline(
             cfg=cfg,
         )
     )
+
+    _wait_output_copies(refs, cfg)
+    out_32b = refs.data.out.bitcast(jnp.uint32)
+
+    @pl.loop(0, num_empty)
+    def _(i):
+        pltpu.make_async_copy(
+            refs.scratch.zero_row_vmem,
+            out_32b.at[0, pl.ds(0, cfg.col_size)],
+            refs.scratch.sem.at[2],
+        ).wait()
+
+
+def _start_zeroing_empty_words(
+    row_partition_id: jax.Array,
+    refs: memory_ref.KernelRefs,
+    col_start: jax.Array,
+    cfg: config.Config,
+) -> jax.Array:
+    """Zeroes this core's columns of the partition's output word rows that no
+    valid row reduces into (they get no scatter).
+
+    The copies stay in flight until the kernel ends; returns how many started.
+    """
+    num_simd_lanes = cfg.sc_info.num_lanes
+    zero = jnp.zeros((num_simd_lanes,), jnp.uint32)
+
+    @plsc.parallel_loop(0, cfg.col_size, step=num_simd_lanes)
+    def _(c):
+        refs.scratch.zero_row_vmem[pl.ds(c, num_simd_lanes)] = zero
+
+    recv_sem = refs.scratch.sem.at[0]
+    counts_dma = pltpu.make_async_copy(
+        refs.index.num_empty_words_per_row_partition,
+        refs.scratch.empty_words_vmem,
+        recv_sem,
+    )
+    counts_dma.start()
+    counts_dma.wait()
+    counts = refs.scratch.empty_words_vmem[...]
+    num_empty = jnp.array(0, jnp.int32)
+    for i in range(cfg.num_row_partitions):
+        num_empty = jnp.where(row_partition_id == i, counts[i], num_empty)
+
+    out_32b = refs.data.out.bitcast(jnp.uint32)
+
+    @pl.loop(0, pl.cdiv(num_empty, num_simd_lanes))
+    def _(b):
+        start = row_partition_id * cfg.empty_words_stride + b * num_simd_lanes
+        idx_dma = pltpu.make_async_copy(
+            refs.index.empty_words.at[pl.ds(start, num_simd_lanes)],
+            refs.scratch.empty_words_vmem,
+            recv_sem,
+        )
+        idx_dma.start()
+        idx_dma.wait()
+        words = refs.scratch.empty_words_vmem[...]
+        for i in range(num_simd_lanes):
+
+            @pl.when(b * num_simd_lanes + i < num_empty)
+            def _():
+                pltpu.make_async_copy(
+                    refs.scratch.zero_row_vmem,
+                    out_32b.at[words[i], pl.ds(col_start, cfg.col_size)],
+                    refs.scratch.sem.at[2],
+                ).start()
+
+    return num_empty
+
+
+def _wait_output_copies(refs: memory_ref.KernelRefs, cfg: config.Config):
+    """Waits for the output copies of the last column step."""
+    # Every output copy moves one (1, col_chunk) 32-bit row; a same-shaped
+    # descriptor waits for one of them on the shared semaphore.
+    out_32b = refs.data.out.bitcast(jnp.uint32)
+
+    @pl.loop(0, refs.scratch.prev_dst_row_smem[2])
+    def _(i):
+        pltpu.make_async_copy(
+            refs.scratch.out_vmem.at[0, 0, pl.ds(0, cfg.col_chunk_size)],
+            out_32b.at[0, pl.ds(0, cfg.col_chunk_size)],
+            refs.scratch.sem.at[1],
+        ).wait()
 
 
 def _window_kernel(
@@ -232,10 +321,10 @@ def _row_kernel(
             jnp.broadcast_to(prev_dst, (num_simd_lanes,))
         )
 
-    # For each source row, find the VMEM row that will hold its group's fully
-    # reduced value -- the last row of the group within this block. Scanning
-    # backwards, a row inherits its successor's merge target when they share
-    # a destination, otherwise it is its own target.
+    # For each source row, find the VMEM row that will hold its output word
+    # row's final value -- the word row's last source row within this block.
+    # Scanning backwards, a row inherits its successor's merge target when they
+    # share an output word row, otherwise it is its own target.
     rev_src_row_idx_in_vmem: list[int | jax.Array] = []
     rev_is_row_valid = []
     for row_vmem_idx in reversed(range(cfg.row_chunk_size)):
@@ -246,7 +335,8 @@ def _row_kernel(
             quot_next, rem_next = divmod(row_vmem_idx + 1, num_simd_lanes)
             same_group_as_next = jnp.logical_and(
                 rev_is_row_valid[-1],
-                dst_indices_list[quot][rem] == dst_indices_list[quot_next][rem_next],
+                (dst_indices_list[quot][rem] >> cfg.row_shift)
+                == (dst_indices_list[quot_next][rem_next] >> cfg.row_shift),
             )
             next_src_row_idx = jnp.where(
                 same_group_as_next, rev_src_row_idx_in_vmem[-1], row_vmem_idx
@@ -257,9 +347,9 @@ def _row_kernel(
     src_row_idx_in_vmem = rev_src_row_idx_in_vmem[::-1]
     is_row_valid = rev_is_row_valid[::-1]
 
-    # A reduce group whose last in-block row is the block's final row may continue
-    # into the next block, which writes the group's full reduced value. Suppress
-    # this block's partial write for such a group so each output row has a single
+    # An output word row whose last in-block source row is the block's final row
+    # may continue into the next block, which writes the word row's full value.
+    # Suppress this block's partial write for it so each output row has a single
     # writer -- neither the pipelined row-block emit_pipeline nor the outer window
     # loop orders the two scatters, so a double write races on the output row.
     is_last_block_in_window = (row_block_id + 1) == blocks_in_window
@@ -280,14 +370,14 @@ def _row_kernel(
     )
     group_continues = jnp.logical_and(
         next_block_first_row < num_rows_current_row_partition,
-        (next_block_first_idx // cfg.reduce_group_size)
-        == dst_indices_list[-1][num_simd_lanes - 1],
+        (next_block_first_idx // cfg.out_word_group_size)
+        == (dst_indices_list[-1][num_simd_lanes - 1] >> cfg.row_shift),
     )
 
-    # Per source row, the (VMEM source row, HBM destination row) of its
-    # scatter. Rows whose group is not yet fully reduced in this sub-chunk,
-    # and padding rows, are routed to a throwaway row.
-    garbage_dst = refs.data.out.shape[0] - 1
+    # Per source row, the (VMEM source row, HBM output word row) of its
+    # scatter. Rows whose word row is not yet final in this sub-chunk, and
+    # padding rows, scatter nothing.
+    no_write = -1
     dma_src_rows = []
     dma_dst_rows = []
     for s in range(cfg.num_row_subchunks):
@@ -300,8 +390,8 @@ def _row_kernel(
                 is_row_valid[global_idx],
                 merge_target < (s + 1) * num_simd_lanes,
             )
-            # Only the last sub-chunk's group can reach the block's final row; earlier
-            # sub-chunks already route such a group to garbage.
+            # Only the last sub-chunk's word row can reach the block's final row;
+            # earlier sub-chunks already skip such a word row.
             if s == cfg.num_row_subchunks - 1:
                 merges_at_block_end = merge_target == cfg.row_chunk_size - 1
                 spans_next_block = jnp.logical_and(merges_at_block_end, group_continues)
@@ -310,7 +400,9 @@ def _row_kernel(
                 )
             sub_src.append(jnp.where(is_final_write, merge_target % num_simd_lanes, 0))
             sub_dst.append(
-                jnp.where(is_final_write, dst_indices_list[s][i], garbage_dst)
+                jnp.where(
+                    is_final_write, dst_indices_list[s][i] >> cfg.row_shift, no_write
+                )
             )
         dma_src_rows.append(sub_src)
         dma_dst_rows.append(sub_dst)
@@ -353,11 +445,17 @@ def _col_kernel(
     src_idx_slice = refs.scratch.src_indices_vmem[row_slice]
     prev_dst_vals_vec = refs.scratch.prev_dst_val_vmem[row_slice]
 
+    slot = refs.scratch.prev_dst_row_smem[1]
+    out_vmem = refs.scratch.out_vmem.at[slot]
+
     @plsc.parallel_loop(0, cfg.col_chunk_size, step=num_simd_lanes)
     def col_loop(col_compute_offset: jax.Array):
         col_slice = pl.ds(col_compute_offset, num_simd_lanes)
-        # Running sum, seeded by the carry from the previous sub-chunk.
+        zero = jnp.zeros((num_simd_lanes,), jnp.float32)
+        # Running sums, seeded by the carry from the previous sub-chunk: the
+        # current output row's and, for a packed pair, the pair's even row's.
         previous_accumulated_data = refs.scratch.prev_iter_last_row_vmem[c, col_slice]
+        held = refs.scratch.prev_iter_held_vmem[c, col_slice]
         for row_src in range(num_simd_lanes):
             val_u32 = gather_ref[row_src, col_slice]
             if cfg.in_dtype == jnp.bfloat16:
@@ -374,43 +472,60 @@ def _col_kernel(
                 data_f32 = plsc.bitcast(val_u32, jnp.float32)
             data_f32 *= tw_slice[row_src]
 
-            # Reduction: accumulate while the destination group is unchanged,
-            # restart otherwise. Sorting guarantees rows of one group are
-            # contiguous.
-            dst_row_hbm = dst_slice[row_src]
+            # Reduction: accumulate while the destination row is unchanged,
+            # restart otherwise. Sorting guarantees rows of one output row are
+            # contiguous, and an even output row's rows precede its partner's.
+            dst_row = dst_slice[row_src]
             prev_dst = prev_dst_vals_vec[0] if row_src == 0 else dst_slice[row_src - 1]
+            same_row = dst_row == prev_dst
             accumulated_data = jnp.where(
-                dst_row_hbm == prev_dst,
+                same_row,
                 previous_accumulated_data + data_f32,
                 data_f32,
             )
-            previous_accumulated_data = accumulated_data
 
-            # The output buffer stays float32: a bfloat16 output would be
-            # (16, 128)-tiled and the per-row scatter below writes a single
-            # row at an arbitrary, non-tile-aligned destination, which is only
-            # legal for 32-bit elements. The cast happens in the wrapper.
-            refs.scratch.out_vmem[row_src, col_slice] = accumulated_data
+            if cfg.row_shift:
+                # A bfloat16 output packs output rows 2k (low half) and 2k + 1
+                # into one word row. `held` is the even row: its running sum on
+                # an even row, kept through the odd rows that follow it, and zero
+                # for an odd row whose partner has no source rows.
+                even_row = jnp.bitwise_and(dst_row, 1) == 0
+                same_pair = jnp.logical_or(same_row, prev_dst == dst_row - 1)
+                held = jnp.where(
+                    even_row, accumulated_data, jnp.where(same_pair, held, zero)
+                )
+                odd_val = jnp.where(even_row, zero, accumulated_data)
+                word = plsc.bitcast(
+                    plsc.pack(held, odd_val, format=plsc.PackFormat.INTERLEAVED),
+                    jnp.uint32,
+                )
+            else:
+                word = plsc.bitcast(accumulated_data, jnp.uint32)
+            previous_accumulated_data = accumulated_data
+            # The last source row of an output word row holds its final value.
+            out_vmem[row_src, col_slice] = word
             if row_src == num_simd_lanes - 1:
                 refs.scratch.prev_iter_last_row_vmem[c, col_slice] = accumulated_data
+                refs.scratch.prev_iter_held_vmem[c, col_slice] = held
 
-    # Scatter every source row's reduced value to its output row. Rows
-    # that share a group write the same value (idempotent); rows routed to
-    # the garbage destination are harmless.
+    # Scatter each output word row from its last source row; the other rows
+    # scatter nothing.
     dma_src_row_slice = refs.scratch.dma_src_row_vmem[row_slice]
     dma_dst_row_slice = refs.scratch.dma_dst_row_vmem[row_slice]
-    copies = []
+    # The previous step's copies read the other slot; wait for them only now, so
+    # they overlap this step's compute.
+    _wait_output_copies(refs, cfg)
+
+    out_32b = refs.data.out.bitcast(jnp.uint32)
+    num_started = jnp.array(0, jnp.int32)
     for i in range(num_simd_lanes):
+        dst_word = dma_dst_row_slice[i]
         copy = pltpu.make_async_copy(
-            refs.scratch.out_vmem.at[
-                dma_src_row_slice[i], pl.ds(0, cfg.col_chunk_size)
-            ],
-            refs.data.out.at[
-                dma_dst_row_slice[i], pl.ds(col_hbm_start, cfg.col_chunk_size)
-            ],
+            out_vmem.at[dma_src_row_slice[i], pl.ds(0, cfg.col_chunk_size)],
+            out_32b.at[dst_word, pl.ds(col_hbm_start, cfg.col_chunk_size)],
             send_sem,
         )
-        copy.start()
-        copies.append(copy)
-    for copy in copies:
-        copy.wait()
+        pl.when(dst_word >= 0)(copy.start)
+        num_started += (dst_word >= 0).astype(jnp.int32)
+    refs.scratch.prev_dst_row_smem[1] = 1 - slot
+    refs.scratch.prev_dst_row_smem[2] = num_started

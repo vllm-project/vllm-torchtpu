@@ -27,6 +27,8 @@ class IndexRef:
     num_src_rows_per_row_partition: Any
     indices: Any
     sorted_by_validity: Any
+    num_empty_words_per_row_partition: Any
+    empty_words: Any
 
 
 @jax.tree_util.register_dataclass
@@ -43,6 +45,7 @@ class ScratchRef:
     num_rows_per_row_partition_vmem: Any
     next_window_first_row_vmem: Any
     prev_iter_last_row_vmem: Any
+    prev_iter_held_vmem: Any
     prev_dst_row_smem: Any
     sorted_by_validity_vmem: Any
     src_indices_vmem: Any
@@ -52,6 +55,8 @@ class ScratchRef:
     dma_dst_row_vmem: Any
     prev_dst_val_vmem: Any
     out_vmem: Any
+    zero_row_vmem: Any
+    empty_words_vmem: Any
     sem: Any
 
     @classmethod
@@ -65,7 +70,11 @@ class ScratchRef:
                 (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
                 jnp.float32,
             ),
-            prev_dst_row_smem=pltpu.SMEM((1,), jnp.int32),
+            prev_iter_held_vmem=pltpu.VMEM(
+                (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
+                jnp.float32,
+            ),
+            prev_dst_row_smem=pltpu.SMEM((3,), jnp.int32),
             sorted_by_validity_vmem=pltpu.VMEM((cfg.window_size,), jnp.int32),
             src_indices_vmem=indices_vmem,
             dst_indices_vmem=indices_vmem,
@@ -73,8 +82,10 @@ class ScratchRef:
             dma_dst_row_vmem=indices_vmem,
             prev_dst_val_vmem=indices_vmem,
             tw_f32_vmem=pltpu.VMEM((cfg.row_chunk_size,), jnp.float32),
-            out_vmem=pltpu.VMEM((num_simd_lanes, cfg.col_chunk_size), jnp.float32),
-            sem=pltpu.SemaphoreType.DMA((2,)),
+            out_vmem=pltpu.VMEM((2, num_simd_lanes, cfg.col_chunk_size), jnp.uint32),
+            zero_row_vmem=pltpu.VMEM((cfg.col_size,), jnp.uint32),
+            empty_words_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
+            sem=pltpu.SemaphoreType.DMA((3,)),
         )
 
 

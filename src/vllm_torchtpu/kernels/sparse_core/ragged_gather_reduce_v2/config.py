@@ -83,12 +83,31 @@ class Config:
         return self.input_size // self.reduce_group_size
 
     @property
+    def out_word_group_size(self) -> int:
+        """Source rows reduced into one row of the output's 32-bit view.
+
+        The output is written through a uint32 view, as x is read: a bfloat16
+        output packs two output rows (a pair) into each uint32 row.
+        """
+        return self.reduce_group_size << self.row_shift
+
+    @property
+    def out_words_per_partition(self) -> int:
+        """Rows of the output's 32-bit view per row partition."""
+        return self.row_partition_size // self.out_word_group_size
+
+    @property
+    def empty_words_stride(self) -> int:
+        """Per-partition length of the empty-word list: whole vectors."""
+        return _align_to(self.out_words_per_partition, self.sc_info.num_lanes)
+
+    @property
     def in_dtype_bytes(self) -> int:
         return jax.dtypes.itemsize_bits(self.in_dtype) // 8
 
     @property
     def padded_input_size(self) -> int:
-        align_val = self.num_row_partitions * self.reduce_group_size
+        align_val = self.num_row_partitions * self.out_word_group_size
         return _align_to(self.input_size, align_val)
 
     @property
@@ -126,14 +145,15 @@ class Config:
         # headroom for TC-tiling padding.
         words_per_subcore = self.sc_info.vmem_capacity_bytes // 4
         num_simd_lanes = self.sc_info.num_lanes
-        # Input-size-independent resident scratch (32-bit words): prev-row carry
-        # (col_size), out_vmem + column gather double-buffer (3*lanes*col_chunk),
-        # the num_rows + next-window-first-row vectors (2*lanes), and 6 row
+        # Input-size-independent resident scratch (32-bit words): the two
+        # reduction carries and the zero row (3*col_size), the out_vmem and
+        # column gather double-buffers (4*lanes*col_chunk), the num_rows,
+        # next-window-first-row and empty-word vectors (3*lanes), and 6 row
         # index/dma buffers + the row gather pipeline double-buffers (10*row_chunk).
         fixed = (
-            self.col_size
-            + 3 * num_simd_lanes * self.col_chunk_size
-            + 2 * num_simd_lanes
+            3 * self.col_size
+            + 4 * num_simd_lanes * self.col_chunk_size
+            + 3 * num_simd_lanes
             + 10 * self.row_chunk_size
         )
         window = (int(words_per_subcore * 0.9) - fixed) // self.row_chunk_size

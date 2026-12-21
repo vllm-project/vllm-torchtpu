@@ -44,7 +44,7 @@ def _preprocess_scalar_data(
     indices: jax.Array,
     valid_rows_mask: jax.Array,
     cfg: config.Config,
-) -> tuple[memory_ref.IndexRef, jax.Array]:
+) -> memory_ref.IndexRef:
     """Sorts valid source rows to the front of each row partition.
 
     Args:
@@ -53,11 +53,13 @@ def _preprocess_scalar_data(
       cfg: Ragged gather reduce config.
 
     Returns:
+      The kernel's index refs, among them
       sorted_by_validity: original row index of each slot after the stable
-        sort, flattened across partitions and padded to ``row_chunk_size``.
+        sort, flattened across partitions and padded to ``row_chunk_size``;
       num_src_rows_per_row_partition: valid row count per partition, padded to
-        ``num_simd_lanes`` so the kernel can load it as a single vector.
-      mask: per output group, whether the group has any valid source row.
+        ``num_simd_lanes`` so the kernel can load it as a single vector;
+      empty_words / num_empty_words_per_row_partition: the output word rows
+        (see ``Config.out_word_group_size``) no valid row reduces into.
     """
     num_simd_lanes = cfg.sc_info.num_lanes
     valid_rows_mask_2d = valid_rows_mask.reshape(cfg.num_row_partitions, -1)
@@ -79,13 +81,36 @@ def _preprocess_scalar_data(
         jnp.sum(valid_rows_mask_2d, axis=-1).astype(jnp.int32),
         (0, max(0, num_simd_lanes - cfg.num_row_partitions)),
     )
-    mask = jnp.any(valid_rows_mask.reshape(-1, cfg.reduce_group_size), axis=-1)
+    # Rows of the output's 32-bit view that no valid row reduces into get no
+    # scatter; the kernel zeroes them. Per partition: compacted to the front and
+    # padded by repeating the partition's last one.
+    word_has_rows = jnp.any(
+        valid_rows_mask.reshape(cfg.num_row_partitions, -1, cfg.out_word_group_size),
+        axis=-1,
+    )
+    empty_order = jnp.argsort(word_has_rows, stable=True, axis=-1)
+    num_empty = jnp.sum(~word_has_rows, axis=-1).astype(jnp.int32)
+    last_empty = jnp.take_along_axis(
+        empty_order, jnp.maximum(num_empty - 1, 0)[:, None], axis=-1
+    )
+    empty_order = jnp.pad(
+        empty_order, ((0, 0), (0, cfg.empty_words_stride - empty_order.shape[1]))
+    )
+    position = jnp.arange(cfg.empty_words_stride)[None, :]
+    empty_words = jnp.where(position < num_empty[:, None], empty_order, last_empty)
+    empty_words += (
+        jnp.arange(cfg.num_row_partitions)[:, None] * cfg.out_words_per_partition
+    )
     scalar = memory_ref.IndexRef(
         indices=indices,
         sorted_by_validity=sorted_by_validity.astype(jnp.int32),
         num_src_rows_per_row_partition=num_src_rows_per_row_partition,
+        num_empty_words_per_row_partition=jnp.pad(
+            num_empty, (0, max(0, num_simd_lanes - cfg.num_row_partitions))
+        ),
+        empty_words=empty_words.reshape(-1).astype(jnp.int32),
     )
-    return scalar, mask
+    return scalar
 
 
 def main_kernel(
@@ -181,7 +206,7 @@ def ragged_gather_reduce_v2(
         constant_values=False,
     )
 
-    scalar, mask = _preprocess_scalar_data(indices, valid_rows_mask, cfg)
+    scalar = _preprocess_scalar_data(indices, valid_rows_mask, cfg)
 
     # Step 4: Launch the SparseCore kernel.
     vector_mesh = plsc.VectorSubcoreMesh(
@@ -191,15 +216,11 @@ def ragged_gather_reduce_v2(
         subcore_axis_name=cfg.subcore_axis_name,
     )
 
-    # The output gets one extra row: the kernel's garbage scatter destination.
     out = core_map_helper.kernel(
         functools.partial(main_kernel, cfg=cfg),
         out_type=jax.ShapeDtypeStruct(
-            (
-                cfg.padded_input_size // reduce_group_size + 1,
-                cfg.aligned_hidden_size,
-            ),
-            jnp.float32,
+            (cfg.padded_input_size // reduce_group_size, cfg.aligned_hidden_size),
+            x.dtype,
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,
@@ -211,8 +232,5 @@ def ragged_gather_reduce_v2(
         name="sc_ragged_gather_reduce_v2",
     )(scalar, x, topk_weights_f32)
 
-    # Step 5: Post-process the output (drop padding, zero empty groups, cast).
-    out = out[: cfg.output_size, : cfg.hidden_size]
-    # TODO: Use zero initialization instead of masking.
-    out = jnp.where(mask[: cfg.output_size, None], out, jnp.zeros_like(out))
-    return out.astype(x.dtype)
+    # Step 5: Drop the padding (a no-op at aligned shapes).
+    return out[: cfg.output_size, : cfg.hidden_size]
