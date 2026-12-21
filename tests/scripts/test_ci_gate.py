@@ -320,6 +320,23 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
         self.assertIsNone(url)
         self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
 
+    def test_newer_failed_heavy_build_that_finished_first_not_skipped(self) -> None:
+        # Heavy #10 failed before heavy #9 passed, and light #11 posted last:
+        # #10 is still the newest heavy build, by build number.
+        statuses = [
+            build(11, "success", PERFORMANCE),
+            step(11, LIGHT, "success", PERFORMANCE),
+            build(9, "success", PERFORMANCE),
+            step(9, HEAVY, "success", PERFORMANCE),
+            build(10, "failure", PERFORMANCE),
+            step(10, HEAVY, "failure", PERFORMANCE),
+            build(3, "success", FUNCTIONAL),
+            step(3, UNIT, "success", FUNCTIONAL),
+        ]
+        url, reason = ci_gate.check(SHA, statuses)
+        self.assertIsNone(url)
+        self.assertIn(f"newest {PERFORMANCE} build of {SHA} is failure", reason)
+
     def test_newer_build_without_steps_not_skipped(self) -> None:
         # A build that hasn't posted step statuses yet may be a heavy one.
         statuses = [

@@ -27,8 +27,9 @@ vouches for a release, checked in this order:
    (vllm-torchtpu-nightly, main only) triggers exactly these two builds, so
    its runs count through them for a commit of main; its own status is not
    trusted on its own, since it checks no steps. A light perf run of
-   vllm-torchtpu-performance (CI_SUITE=perf: light perf steps, no heavy one)
-   is skipped, so the newest build that ran heavy perf is the one checked.
+   vllm-torchtpu-performance (CI_SUITE=perf: light v7x perf steps, no heavy
+   one) is skipped, so the newest build (by build number) that ran heavy perf
+   is the one checked.
 2. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
    unit-test step and a heavy perf step passed on v7x in that build (the
    pipeline those two split from).
@@ -102,13 +103,21 @@ def _newest(all_statuses, context):
     return next((s for s in all_statuses if s["context"] == context), None)
 
 
+def _build_number(build):
+    """The Buildkite build number at the end of a build status's URL."""
+    tail = build["target_url"].rsplit("/", 1)[-1]
+    return int(tail) if tail.isdigit() else -1
+
+
 def _builds(all_statuses, context):
-    """The newest status of each `context` build of the commit, newest first."""
+    """The newest status of each `context` build of the commit, newest build
+    first: by build number, since a build that started earlier can post its
+    last status later."""
     builds = {}
     for s in all_statuses:
         if s["context"] == context:
             builds.setdefault(s["target_url"], s)
-    return list(builds.values())
+    return sorted(builds.values(), key=_build_number, reverse=True)
 
 
 def _steps(all_statuses, context, build):
@@ -142,10 +151,12 @@ def _check_build(sha, all_statuses, context, *, required, skip_light_perf=False)
     the newest build."""
     if skip_light_perf:
         builds = _builds(all_statuses, context)
-        light = [b for b in builds if _is_light_perf_run(all_statuses, context, b)]
-        for b in light:
+        build = None
+        for b in builds:
+            if not _is_light_perf_run(all_statuses, context, b):
+                build = b
+                break
             print(f"{context}: skipping light perf run {b['target_url']}")
-        build = next((b for b in builds if b not in light), None)
         if build is None and builds:
             return None, f"only light perf runs of {context} on {sha}."
     else:
