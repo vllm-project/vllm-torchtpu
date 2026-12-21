@@ -20,6 +20,7 @@ engine core's input thread packs each prompt ahead (`install_prompt_prepack`).
 It calls `pack_new_request_block_ids` on every step too.
 """
 
+import threading
 import time
 import weakref
 from array import array
@@ -37,6 +38,7 @@ logger = init_logger(__name__)
 # Tokens converted per call when packing a prompt (~0.4 ms), so the input
 # thread can release the GIL to the engine loop between slices.
 _PACK_SLICE = 16384
+_MAIN = threading.main_thread()
 
 # Request id -> its prompt packed by `install_prompt_prepack`. The vLLM Request
 # holds the array, so an entry lives no longer than its request. Written by the
@@ -53,6 +55,9 @@ def pack_tokens(tokens: list[int], release_gil: bool = False) -> array:
     interval (5 ms) while the engine loop, which DP lockstep waits for, needs
     it.
     """
+    # Never on the engine loop (main thread): a release there hands the GIL to
+    # the input thread.
+    release_gil = release_gil and threading.current_thread() is not _MAIN
     packed = array("i")
     for start in range(0, len(tokens), _PACK_SLICE):
         if release_gil and start:

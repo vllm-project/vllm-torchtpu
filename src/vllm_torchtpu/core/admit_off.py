@@ -38,10 +38,13 @@ unit per call:
 At most N requests are admitted between two ``schedule()`` calls. A request
 outside that narrow case, or whose blocks do not fit, is left untouched for
 ``schedule()``. The next ``schedule()`` sends the load plan with that step,
-as when ``schedule()`` admits it. An abort of a request admitted since the
-last ``schedule()`` is held and issued right after the next one, so the
-connector sees it through its in-flight load path. ``admit_one`` mirrors the
-vLLM source pinned in ``_FINGERPRINTS``; any other vLLM refuses the flag.
+as when ``schedule()`` admits it. A client abort (``FINISHED_ABORTED`` with
+request ids) of a request admitted since the last ``schedule()`` is held and
+issued right after the next one, so the connector sees it through its
+in-flight load path; other finishes run at once. An engine core that is not
+eligible (not a KV consumer, among others) logs why and runs unchanged.
+``admit_one`` mirrors the vLLM source pinned in ``_FINGERPRINTS``; with any
+other vLLM, or vLLM's C spin loop on, the flag logs why and does nothing.
 Port of the same mechanism for vLLM 0.34 (vllm-torchtpu PR 4850) to the
 pinned vLLM, with data-parallel engines admitted in steady state.
 """
@@ -384,8 +387,17 @@ def make_schedule(orig: Any) -> Any:
 
 
 def make_finish_requests(orig: Any) -> Any:
+    from vllm.v1.request import RequestStatus
+
     def finish_requests(self: Any, request_ids: Any, finished_status: Any) -> Any:
-        if PENDING and request_ids is not None:
+        # Only client aborts are held: their callers send no output for the
+        # returned requests. A finish whose output the caller builds from the
+        # returned requests (FINISHED_ERROR) runs now.
+        if (
+            PENDING
+            and request_ids is not None
+            and finished_status == RequestStatus.FINISHED_ABORTED
+        ):
             ids = [request_ids] if isinstance(request_ids, str) else list(request_ids)
             held = tuple(i for i in ids if i in PENDING)
             if held:
@@ -432,7 +444,10 @@ def engage_reason(engine: Any) -> str | None:
 def attach(engine: Any) -> None:
     why = engage_reason(engine)
     if why is not None:
-        raise ValueError(f"VLLM_TPU_ADMIT_OFF cannot run here: {why}")
+        # A deployment may export the flag to every engine; only decode
+        # (KV consumer) engines take it.
+        logger.warning("VLLM_TPU_ADMIT_OFF not engaged on this engine core: %s", why)
+        return
     _state["limit"] = limit()
     _state["engine"] = engine
     logger.info(
@@ -456,13 +471,20 @@ def install() -> None:
         return
     if getattr(shm_broadcast, "SPINLOOP_EXT_ENABLED", False):
         # The C spin loop never calls SpinCondition.wait while it spins.
-        raise ValueError("VLLM_TPU_ADMIT_OFF needs VLLM_USE_SPINLOOP_EXT off")
+        logger.warning(
+            "VLLM_TPU_ADMIT_OFF not engaged: VLLM_USE_SPINLOOP_EXT is on; "
+            "admissions run in schedule() as before"
+        )
+        return
     mismatched = mismatched_fingerprints()
     if mismatched:
-        raise ValueError(
-            "VLLM_TPU_ADMIT_OFF mirrors vLLM 0.31.1rc0's Scheduler; this vLLM "
-            f"differs in {', '.join(mismatched)}"
+        logger.warning(
+            "VLLM_TPU_ADMIT_OFF not engaged: it mirrors vLLM 0.31.1rc0's "
+            "Scheduler and this vLLM differs in %s; admissions run in schedule() "
+            "as before",
+            ", ".join(mismatched),
         )
+        return
     Scheduler.schedule = make_schedule(Scheduler.schedule)  # type: ignore[method-assign]
     Scheduler.finish_requests = make_finish_requests(Scheduler.finish_requests)  # type: ignore[method-assign]
 

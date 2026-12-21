@@ -44,6 +44,7 @@ same leading tokens, as it does under vLLM's chain alone.
 from __future__ import annotations
 
 import hashlib
+import threading
 import time
 from array import array
 from collections.abc import Callable
@@ -102,8 +103,14 @@ def make_request_block_hasher(
             return vllm_hasher(request)
         state = getattr(request, _STATE, None)
         # A request's first hashing runs in Request.__init__, in the engine
-        # core's input thread: only there is the GIL released, never on the loop.
-        building = state is None and start == 0 and request.num_output_tokens == 0
+        # core's input thread: only there is the GIL released, never on the
+        # loop (a resumable session's Request may be built there).
+        building = (
+            state is None
+            and start == 0
+            and request.num_output_tokens == 0
+            and threading.current_thread() is not threading.main_thread()
+        )
         if state is not None and state[0] == hashed:
             running = state[1]
         else:
