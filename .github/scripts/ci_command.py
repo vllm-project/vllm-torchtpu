@@ -714,9 +714,7 @@ def handle_pr_dequeued(
         text = f"✅ **Merge Queue:** Merged{suffix}.\n\n{MQ_STATUS_MARKER}"
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
     if norm_reason in _MQ_QUIET_REASONS:
-        text = (
-            f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
-        )
+        text = f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
 
     fallback_reason = (

@@ -1169,7 +1169,7 @@ class TestCiCommand(unittest.TestCase):
         self.assertIn("- `evil-url-step`", f_body)
         self.assertNotIn("https://evil.example", f_body)
         self.assertNotIn("https://buildkite.com/bad", f_body)
-        bullet_lines = [l for l in f_body.splitlines() if l.startswith("- ")]
+        bullet_lines = [line for line in f_body.splitlines() if line.startswith("- ")]
         self.assertEqual(len(bullet_lines), ci_command._MAX_FAILED_JOBS_SHOWN)
         patch_payloads = [p for m, _, p in f_calls if m == "PATCH"]
         self.assertEqual(len(patch_payloads), 1)
