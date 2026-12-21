@@ -25,7 +25,7 @@ MODEL_CLASS = "vllm.model_executor.models.deepseek_v32:GlmMoeDsaForCausalLM"
 BLOCKS = {
     "attention:mla": "kernels/mla/sparse",
     "dsa_indexer_topk": "kernels/deepseek_v4/streamindex_topk",
-    "moe_experts": "kernels/fused_moe/v2",
+    "moe_experts": "kernels/megablox/gmm_v2.py",
     "moe_router": "kernels/router_topk.py",
     "qkv_o_proj": "kernels/quantized_matmul",
     "shared_expert": "kernels/quantized_matmul",
