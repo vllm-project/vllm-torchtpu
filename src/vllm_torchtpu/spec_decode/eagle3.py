@@ -31,6 +31,7 @@ from vllm_torchtpu import envs
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.compilation.owned_args import static_shape_args_owned
 from vllm_torchtpu.core.kv_cache_compat import is_full_attention_entry
+from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     fixed_moe_collection_chunks,
 )
@@ -671,6 +672,7 @@ class Eagle3Proposer:
         self._draft_md_cache.pop(id(chunk), None)
 
         num_tokens = input_ids.shape[0]
+        self._mark_draft_padding(chunk, num_tokens, chunk.num_reqs)
         with (
             set_model_tag("eagle_head"),
             set_forward_context(
@@ -1423,6 +1425,7 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=rejected_np_per_chunk[ci],
                 num_tokens_padded=input_ids.shape[0],
+                num_valid_tokens=int(chunk.query_start_loc_np[-1]),
             )
             # [p, h] / [p] carries + first-pass draft token, computed in compiled
             # regions (the three gathers, then lm-head+argmax) so torch-tpu's
@@ -1511,6 +1514,7 @@ class Eagle3Proposer:
                     num_rejected_dev=rejected_dev_per_chunk[ci],
                     loop_query_start_loc=loop_qsl_per_chunk[ci],
                     loop_request_distribution=loop_reqdist_per_chunk[ci],
+                    num_valid_tokens=chunk.num_reqs,
                 )
                 with set_model_tag("eagle_head"):
                     draft_tokens_per_chunk[ci].append(
@@ -2140,6 +2144,16 @@ class Eagle3Proposer:
             last_hidden = hidden = out
         return last_hidden, hidden
 
+    def _mark_draft_padding(
+        self, chunk: DraftChunkInputs, num_tokens: int, num_valid_tokens: int | None
+    ) -> None:
+        """Mark the padded rows of a draft forward for its MoE layers: rows
+        from ``num_valid_tokens`` on (every row valid when None, or in a chunk
+        with a PCP draft layout, whose rows are not request-major)."""
+        if num_valid_tokens is None or chunk.pcp_draft_layout is not None:
+            num_valid_tokens = num_tokens
+        token_padding.mark_padding(min(num_valid_tokens, num_tokens), num_tokens)
+
     def _forward_draft(
         self,
         chunk: DraftChunkInputs,
@@ -2153,7 +2167,9 @@ class Eagle3Proposer:
         num_rejected_dev: torch.Tensor | None = None,
         loop_query_start_loc: torch.Tensor | None = None,
         loop_request_distribution: torch.Tensor | None = None,
+        num_valid_tokens: int | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
+        """``num_valid_tokens``: rows from there on are padding (None: none)."""
         attn_metadata = self._build_draft_attn_metadata(
             chunk=chunk,
             step_idx=step_idx,
@@ -2164,6 +2180,7 @@ class Eagle3Proposer:
             loop_query_start_loc=loop_query_start_loc,
             loop_request_distribution=loop_request_distribution,
         )
+        self._mark_draft_padding(chunk, input_ids.shape[0], num_valid_tokens)
         return self._run_draft_model(
             input_ids=input_ids,
             positions=positions,
@@ -2575,6 +2592,7 @@ class Eagle3Proposer:
                 seq_lens_delta=0,
                 num_rejected_np=None,
                 num_tokens_padded=dummy.bucket,
+                num_valid_tokens=0,
             )
             lm_head_input = dummy.first_pass_carry
         else:
@@ -2597,6 +2615,7 @@ class Eagle3Proposer:
                 num_tokens_padded=dummy.loop_bucket,
                 loop_query_start_loc=dummy.loop_query_start_loc,
                 loop_request_distribution=dummy.loop_request_distribution,
+                num_valid_tokens=0,
             )
         with set_model_tag("eagle_head"):
             tok = self._draft_propose_token(lm_head_input)

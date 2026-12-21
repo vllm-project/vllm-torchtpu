@@ -41,7 +41,9 @@ Requires torch_tpu's native `torch.float4_e2m1fn_x2` dtype
 
 from __future__ import annotations
 
+import importlib
 import math
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -73,6 +75,7 @@ from vllm.model_executor.parameter import PerTensorScaleParameter
 from vllm.model_executor.utils import replace_parameter
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
@@ -344,6 +347,10 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
     # once existing NVFP4 models are parity-validated on the compact GMM path.
     _use_compact_u8_scales: bool = False
     _compact_u8_active: bool = False
+    # Set at weight load when a model directory's MoE exchange
+    # (`SharedFeatures.moe_exchange_module`) armed this layer: that module's
+    # `forward`, which owns the layer's EP exchange.
+    _moe_exchange_forward: Callable[..., torch.Tensor] | None = None
 
     def __init__(self, quant_config: VllmNvfp4Config, moe_config):
         # Skip ModelOptNvFp4FusedMoE.__init__ (it selects a GPU experts backend).
@@ -366,6 +373,7 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
 
         return (
             enable_pipelined_collective_and_compute()
+            or getattr(self, "_moe_exchange_forward", None) is not None
             or fused_moe_ep_supported(self)
             or adaptive_moe.adaptive_fused_moe_supported(self)
         )
@@ -474,6 +482,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             self.allow_fused_ep and envs.MOE_FUSED_EP_KERNEL_IMPL == "adaptive"
         )
         activation_str = self._set_tpu_activation(layer)
+        # A model directory's MoE exchange (`SharedFeatures.moe_exchange_module`)
+        # admits the layer before its weights are installed; None: off it.
+        exchange_name = model_features.current().moe_exchange_module
+        exchange = importlib.import_module(exchange_name) if exchange_name else None
+        if exchange is not None and not exchange.offer_nvfp4(layer, self):
+            exchange = None
 
         self._initialize_dummy_quantized_weights(layer)
 
@@ -495,6 +509,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             op, requant_block = _prebuild_w4a8(layer, activation_str, configured_block)
         else:
             op, requant_block = None, configured_block
+        if exchange is not None and op is not None:
+            raise NotImplementedError(
+                "A model directory's MoE exchange (SharedFeatures."
+                "moe_exchange_module) and USE_MOE_FUSED_EP_KERNEL both own the EP "
+                "exchange of this layer; set one"
+            )
 
         w13_scale = layer.w13_weight_scale.data  # [E, 2I, H/group] e4m3
         g13 = layer.w13_weight_scale_2.data.to(torch.float32)  # [E, 2]
@@ -502,8 +522,12 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
         g2 = layer.w2_weight_scale_2.data.to(torch.float32)  # [E]
         half = w13_scale.shape[1] // 2
 
+        # The MoE exchange's GMMs take no global scales.
         use_compact_u8 = (
-            self._use_compact_u8_scales and op is None and not requant_block
+            self._use_compact_u8_scales
+            and op is None
+            and not requant_block
+            and exchange is None
         )
         self._compact_u8_active = use_compact_u8
         if use_compact_u8:
@@ -622,6 +646,9 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
                 use_ep=layer.moe_config.moe_parallel_config.use_ep,
                 has_global_scale=use_compact_u8,
             )
+        if exchange is not None:
+            exchange.prebuild(layer, self, activation=activation_str)
+            self._moe_exchange_forward = exchange.forward
 
         if self._use_adaptive_fused_moe:
             self._adaptive_fused_moe_op = op
@@ -694,6 +721,16 @@ class VllmNvfp4MoEMethod(TpuMoEActivationMixin, FusedMoEMethodBase):
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if self._moe_exchange_forward is not None:
+            return self._moe_exchange_forward(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                activation=activation_str,
+                w1_scale=layer.w13_weight_scale,
+                w2_scale=layer.w2_weight_scale,
+            )
         kwargs: dict[str, Any] = {
             "topk_weights_float32": self._tpu_topk_weights_float32,
             "hidden_states": x,

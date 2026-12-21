@@ -20,12 +20,15 @@ process_weights_after_loading across W4A16 and W4A8 paths, apply_monolithic,
 dummy-load expert initialization).
 """
 
+import sys
+import types
 import zlib
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import (
     FusedMoeWeightScaleSupported,
@@ -90,6 +93,31 @@ class FakeRoutedExperts(RoutedExperts):
         # Set by VllmMoERunner; moe_routing.route reads them.
         self.capture_fn = None
         self._tpu_routing_counts = None
+
+
+def moe_exchange_stub(monkeypatch, *, offered=True):
+    """A model directory's MoE exchange (`SharedFeatures.moe_exchange_module`)
+    that records what the shared MoE call sites hand it; it takes the layers
+    it is offered when ``offered``."""
+    stub = types.ModuleType("_moe_exchange_stub")
+    calls = []
+
+    def offer(layer, method):
+        calls.append(("offer", layer, layer.w13_weight))
+        return offered
+
+    def forward(layer, x, topk_weights, topk_ids, **kwargs):
+        calls.append(("forward", layer, x, topk_weights, topk_ids, kwargs))
+        return "exchange"
+
+    stub.offer_nvfp4 = stub.offer_unquantized = offer
+    stub.prebuild = lambda layer, method, *, activation, scaled=True: calls.append(
+        ("prebuild", activation, scaled)
+    )
+    stub.forward = forward
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    turn_on(monkeypatch, moe_exchange_module=stub.__name__)
+    return stub, calls
 
 
 def make_linear_layer(input_size: int = 64, output_size: int = 32) -> LinearBase:
@@ -807,6 +835,144 @@ class TestNvfp4MoEMethod:
             mock_ep.assert_called_once_with(layer)
             assert method._tpu_activation_str == "silu"
             assert not hasattr(layer, "_tpu_activation_str")
+
+    @staticmethod
+    def _exchange_layer():
+        """An EP NVFP4 MoE layer with its checkpoint weights in place."""
+        layer = FakeRoutedExperts(use_ep=True)
+        E, two_i, H, group_size = 2, 32, 64, 16
+        inter = two_i // 2
+        layer.w13_weight = torch.nn.Parameter(
+            torch.empty(E, two_i, H // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w2_weight = torch.nn.Parameter(
+            torch.empty(E, H, inter // 2, dtype=torch.uint8), requires_grad=False
+        )
+        layer.w13_weight_scale = torch.nn.Parameter(
+            torch.ones(E, two_i, H // group_size), requires_grad=False
+        )
+        layer.w2_weight_scale = torch.nn.Parameter(
+            torch.ones(E, H, inter // group_size), requires_grad=False
+        )
+        layer.w13_weight_scale_2 = torch.nn.Parameter(
+            torch.ones(E, 2), requires_grad=False
+        )
+        layer.w2_weight_scale_2 = torch.nn.Parameter(torch.ones(E), requires_grad=False)
+        method = VllmNvfp4MoEMethod(
+            MagicMock(group_size=group_size),
+            MagicMock(has_bias=False, is_act_and_mul=True),
+        )
+        return layer, method
+
+    @pytest.mark.parametrize("offered", [True, False])
+    def test_process_weights_moe_exchange_hook(self, monkeypatch, offered):
+        """A model directory's MoE exchange is offered the layer while its
+        checkpoint weights are in place, and is armed with the activation
+        after the experts_start buffer exists; a layer it takes gets no
+        compact u8 scales, whose global scales its GMMs do not take. A layer
+        it does not take keeps the main path."""
+        stub, calls = moe_exchange_stub(monkeypatch, offered=offered)
+        monkeypatch.delenv("MOE_REQUANTIZE_BLOCK_SIZE", raising=False)
+        layer, method = self._exchange_layer()
+        checkpoint_w13 = layer.w13_weight
+        # Compact u8 block scales, which the main path keeps with their
+        # global scales.
+        for name in ("w13_weight_scale", "w2_weight_scale"):
+            scale = getattr(layer, name).data.to(torch.uint8)
+            setattr(layer, name, torch.nn.Parameter(scale, requires_grad=False))
+        method._use_compact_u8_scales = True
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.load_kmajor_fp4",
+                side_effect=lambda t: t,
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.validate_linear_ep_placement"
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.register_experts_start_buffer",
+                side_effect=lambda *a, **k: calls.append("experts_start"),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.prebuild_fused_moe_kernel"
+            ),
+        ):
+            method.process_weights_after_loading(layer)
+        assert layer.w13_weight is not checkpoint_w13
+        if not offered:
+            assert calls == [("offer", layer, checkpoint_w13), "experts_start"]
+            assert method._moe_exchange_forward is None
+            assert not method.supports_internal_mk
+            assert method._compact_u8_active is True
+            assert hasattr(layer, "w13_global_scale")
+            return
+        assert calls == [
+            ("offer", layer, checkpoint_w13),
+            "experts_start",
+            ("prebuild", "silu", True),
+        ]
+        assert method._moe_exchange_forward is stub.forward
+        assert method.supports_internal_mk
+        assert method._compact_u8_active is False
+        assert not hasattr(layer, "w13_global_scale")
+        assert not hasattr(layer, "w2_global_scale")
+
+    def test_process_weights_moe_exchange_refuses_a_prebuilt_fused_ep_op(
+        self, monkeypatch
+    ):
+        """A fused EP op the method prebuilt for a layer the exchange took
+        stops the weight load before the layer's weights are replaced or the
+        exchange arms it."""
+        _, calls = moe_exchange_stub(monkeypatch)
+        monkeypatch.delenv("MOE_FUSED_EP_KERNEL_IMPL", raising=False)
+        layer, method = self._exchange_layer()
+        checkpoint_w13 = layer.w13_weight
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4._prebuild_w4a8",
+                return_value=(MagicMock(name="fused_ep_op"), 32),
+            ),
+            pytest.raises(
+                NotImplementedError,
+                match="moe_exchange_module.*USE_MOE_FUSED_EP_KERNEL",
+            ),
+        ):
+            method.process_weights_after_loading(layer)
+        assert calls == [("offer", layer, checkpoint_w13)]
+        assert layer.w13_weight is checkpoint_w13
+        assert method._moe_exchange_forward is None
+
+    def test_apply_monolithic_runs_the_moe_exchange_forward(self, monkeypatch):
+        """An armed layer's routing goes to the exchange's forward with the
+        layer's scales; the GMM paths do not run."""
+        stub, calls = moe_exchange_stub(monkeypatch)
+        layer = FakeRoutedExperts()
+        layer.w13_weight_scale = torch.empty(0)
+        layer.w2_weight_scale = torch.empty(0)
+        topk_weights = torch.full((4, 2), 0.5)
+        topk_ids = torch.tensor([[0, 1], [1, 2], [2, 3], [3, 0]], dtype=torch.int32)
+        method = VllmNvfp4MoEMethod(MagicMock(group_size=16), layer.moe_config)
+        method._tpu_activation_str = "silu"
+        method._moe_exchange_forward = stub.forward
+        assert method.supports_internal_mk
+        x = torch.randn(4, 64)
+        with (
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.moe_routing.route",
+                return_value=(topk_weights, topk_ids),
+            ),
+            patch(
+                "vllm_torchtpu.layers.adapter.quantization.nvfp4.fused_moe_gmm"
+            ) as mock_gmm,
+        ):
+            assert method.apply_monolithic(layer, x, torch.randn(4, 4)) == "exchange"
+        mock_gmm.assert_not_called()
+        ((name, got_layer, got_x, got_weights, got_ids, kwargs),) = calls
+        assert name == "forward" and got_layer is layer and got_x is x
+        assert got_weights is topk_weights and got_ids is topk_ids
+        assert kwargs["activation"] == "silu"
+        assert kwargs["w1_scale"] is layer.w13_weight_scale
+        assert kwargs["w2_scale"] is layer.w2_weight_scale
 
     def test_apply_monolithic_standard(self):
         layer = FakeRoutedExperts()

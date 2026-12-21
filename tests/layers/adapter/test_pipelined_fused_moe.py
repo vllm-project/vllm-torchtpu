@@ -788,6 +788,7 @@ class TestMoEForwardPrecisionBranches:
         method = MagicMock()
         method._tpu_activation_str = "silu"
         method._skip_padded_tokens = False
+        method._moe_exchange_forward = None
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)
         topk_weights = torch.ones(4, 2, dtype=torch.bfloat16) * 0.5
@@ -907,6 +908,7 @@ class TestMoEForwardPrecisionBranches:
         # Exercise GMM dispatch; an unset mock attribute would be truthy.
         method._use_adaptive_fused_moe = False
         method._compact_u8_active = False
+        method._moe_exchange_forward = None
         method._tpu_activation_str = "silu"
         x = torch.randn(4, 64, dtype=torch.bfloat16)
         router_logits = torch.randn(4, 8, dtype=torch.bfloat16)

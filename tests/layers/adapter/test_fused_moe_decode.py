@@ -177,6 +177,13 @@ def test_gmm_layer_hands_fused_moe_func_its_moe_gmm_module(monkeypatch):
     assert got == {"a.module"}
 
 
+def test_gmm_layer_hands_fused_moe_func_the_owner_output_mode(monkeypatch):
+    """`_gmm_layer` runs the routed experts with `fused_moe_func` in the
+    owner-output mode TPU_MOE_OWNER_OUTPUT_MODE names (here not the default)."""
+    monkeypatch.setenv("TPU_MOE_OWNER_OUTPUT_MODE", "on")
+    assert _fused_moe_func_keyword(monkeypatch, "owner_output_mode") == {"on"}
+
+
 class _Bf16Linear(torch.nn.Module):
     """The attributes of a vLLM LinearBase that the shared-expert admission
     and VllmUnquantizedLinearMethod read."""

@@ -14,6 +14,7 @@
 
 import functools
 import importlib
+from collections.abc import Callable
 
 import jax
 from jax import numpy as jnp
@@ -107,6 +108,13 @@ def resolve_onehot_permute_threshold() -> int:
     threshold = min(block_rows - 1, _ONEHOT_AUTO_CAP)
 
     return threshold
+
+
+def resolve_owner_output_mode() -> str:
+    """``TPU_MOE_OWNER_OUTPUT_MODE`` in lower case ("off" or "on"): the static
+    ``owner_output_mode`` that `fused_moe_func`'s callers read outside its
+    trace."""
+    return envs.TPU_MOE_OWNER_OUTPUT_MODE.lower()
 
 
 def unpack_fp4_to_e2m1(w_packed: jax.Array) -> jax.Array:
@@ -645,6 +653,7 @@ def moe_gmm(
     w1_global_scale: jax.Array | None = None,
     w2_global_scale: jax.Array | None = None,
     moe_gmm_module: str = "",
+    owner_output_mode: str = "off",
 ) -> jax.Array:
     """Run grouped GEMM for routed tokens and reduce back to tokens.
 
@@ -731,15 +740,12 @@ def moe_gmm(
                 .set(topk_weights_flat)
             )
             valid_count = group_sizes.sum(dtype=jnp.int32)[None]
-            if (
-                envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() == "on"
-                and can_use_blockwise_onehot_unpermute(
-                    gmm2_res,
-                    token_indices_sorted,
-                    topk_weights_sorted,
-                    valid_count,
-                    num_tokens=num_tokens,
-                )
+            if owner_output_mode == "on" and can_use_blockwise_onehot_unpermute(
+                gmm2_res,
+                token_indices_sorted,
+                topk_weights_sorted,
+                valid_count,
+                num_tokens=num_tokens,
             ):
                 logger.info_once(
                     "Selected owner_output blockwise one-hot unpermute: "
@@ -855,6 +861,9 @@ def moe_gmm_rows(
         "topk_weights_float32",
         "return_rows",
         "moe_gmm_module",
+        "max_local_routes",
+        "local_routes_moe",
+        "owner_output_mode",
     ),
 )
 def fused_moe_func(
@@ -881,6 +890,9 @@ def fused_moe_func(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     moe_gmm_module: str = "",
+    max_local_routes: int = 0,
+    local_routes_moe: Callable[..., jax.Array] | None = None,
+    owner_output_mode: str = "off",
 ) -> jax.Array:
     """Run MoE with precomputed expert ids and weights.
 
@@ -913,6 +925,16 @@ def fused_moe_func(
     ``moe_gmm_module`` is the shared feature `moe_gmm_module`, read by the
     caller: a non-empty name runs that module's `expert_mlp` for the routed
     expert step instead of gmm_v2's two GMMs.
+
+    ``max_local_routes`` > 0 promises that at most that many routes hit a local
+    expert: the one-hot EP path then runs as ``local_routes_moe`` (the
+    caller's one-hot MoE over the first ``max_local_routes`` routes in expert
+    order, e.g. a model directory's MoE exchange), which permutes, multiplies
+    and combines only those rows, with the same results.
+
+    ``owner_output_mode`` is ``resolve_owner_output_mode()``, read by the
+    caller: "on" lets the one-hot EP combine take the blockwise owner-output
+    unpermute where it can, and leaves the local-routes path off.
     """
 
     # Compact 3D uint8 E4M3 block scales require their paired FP32 global scales.
@@ -955,7 +977,24 @@ def fused_moe_func(
         jnp.float32 if topk_weights_float32 else hidden_states.dtype
     )
 
-    if use_ep and use_sparse_core and num_tokens * topk <= onehot_moe_permute_threshold:
+    num_routes = num_tokens * topk
+    # The local-routes path materializes only the routes it is promised, so
+    # those (not all routes) decide whether its one-hot matmuls are cheap.
+    local_routes = min(max_local_routes, num_routes)
+    local_routes_path = (
+        max_local_routes > 0
+        and local_routes_moe is not None
+        and use_ep
+        and use_sparse_core
+        and local_routes <= onehot_moe_permute_threshold
+        and owner_output_mode != "on"
+    )
+    assert not local_routes_path or (row_info is None and not return_rows), (
+        "max_local_routes takes neither row_info nor return_rows"
+    )
+    if (
+        use_ep and use_sparse_core and num_routes <= onehot_moe_permute_threshold
+    ) or local_routes_path:
         # The one-hot permute and unpermute are matmuls across all tokens, and
         # 0 * NaN == NaN: one token with a non-finite hidden state or routing
         # weight would turn every token's output into NaN. Zero those values
@@ -998,6 +1037,26 @@ def fused_moe_func(
         return dense_expert_moe(
             hidden_states, w1, w2, w1_scale, w2_scale, topk_weights, topk_ids
         )
+
+    if local_routes_path and local_routes_moe is not None:
+        return local_routes_moe(
+            hidden_states,
+            w1,
+            w1_scale,
+            w1_bias,
+            w2,
+            w2_scale,
+            w2_bias,
+            topk_weights,
+            topk_ids,
+            max_local_routes=local_routes,
+            padded_hidden_size=padded_hidden_size,
+            activation=activation,
+            rhs_quant_dtype=rhs_quant_dtype,
+            skip_padded_tokens=skip_padded_tokens,
+            w1_global_scale=w1_global_scale,
+            w2_global_scale=w2_global_scale,
+        )[:num_tokens, :hidden_size]
 
     (
         x,
@@ -1065,5 +1124,6 @@ def fused_moe_func(
         w1_global_scale=w1_global_scale,
         w2_global_scale=w2_global_scale,
         moe_gmm_module=moe_gmm_module,
+        owner_output_mode=owner_output_mode,
     )
     return x[:num_tokens, :hidden_size]
