@@ -3248,8 +3248,8 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                     op(c)
 
             @pl.when(jnp.logical_not(own))
-            def _merged_sent(to_owner=to_owner):
-                for c in to_owner():
+            def _merged_sent(to_owner=to_owner, chunks_to_sib=chunks_to_sib):
+                for c in to_owner() + chunks_to_sib():
                     op(c)
 
             continue
@@ -3281,8 +3281,8 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                                 range(heads.start, heads.start + n_chunk),
                                 o_ref.shape[1])
                 sends[1 + c].start()
-            for c in raws:
-                c.wait_send()
+            # The raw copies (their source is this step's output block) are
+            # waited with the merged ones, before that block is written again.
 
 
 def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
