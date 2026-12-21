@@ -392,6 +392,49 @@ class SparseMlaCacheLayoutsTest(parameterized.TestCase):
             2e-2,
         )
 
+    def test_sequence_stage_is_bit_exact(self):
+        """The T=1024 bucket with 40 decode rows and one prefill sequence:
+        chunks stage the prefill sequence for the SparseCore gather by
+        default, and the output equals the unstaged gather's bit for bit."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("SparseCore cache-layout attention requires a TPU")
+        problem = _build_problem(
+            np.random.default_rng(20261221),
+            k_scale=0.75,
+            query_tokens=1024,
+            topk=2048,
+        )
+        decodes = 40
+        cu_q_lens = jnp.array([0, *range(1, decodes + 1), 1024], jnp.int32)
+        distribution = jnp.array([decodes, decodes, decodes + 1], jnp.int32)
+        # Every sequence maps its positions through the same page table.
+        page_table = jnp.tile(problem["page_table"], decodes + 1)
+
+        def run(**extra):
+            return sparse_mla.sparse_ragged_paged_attention(
+                problem["q"],
+                problem["sparsecore_nope"],
+                problem["sparsecore_rope"],
+                problem["topk"],
+                page_table,
+                cu_q_lens,
+                distribution,
+                sm_scale=0.125,
+                k_scale=0.75,
+                cache_layout=sparse_mla.SPARSECORE_CACHE_LAYOUT,
+                **extra,
+            )
+
+        staged, unstaged = jax.block_until_ready((run(), run(stage_min_tokens=0)))
+        np.testing.assert_array_equal(np.asarray(staged), np.asarray(unstaged))
+        # Positive control: the comparison must be able to fail.
+        self.assertGreater(
+            np.abs(
+                np.asarray(staged, np.float32) - np.asarray(problem["q"], np.float32)
+            ).max(),
+            2e-2,
+        )
+
     def test_decode_bucket_zero_real_tokens_then_decode(self):
         """An idle rank's dummy step: T=16, no real token, all top-k `-1`.
 

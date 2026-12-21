@@ -21,6 +21,7 @@ it every row is gathered.
 
 from __future__ import annotations
 
+import dataclasses
 import functools
 from collections.abc import Callable
 from typing import Any
@@ -44,6 +45,11 @@ ROPE_PACKING = 4
 QUADS_PER_ATOM = 16
 OCCURRENCES_PER_ATOM = QUADS_PER_ATOM * ROPE_PACKING
 ROPE_WORDS = 32  # max words per rope token (128B padded view)
+# Rows per staging DMA (one sequence page is copied in units of this many).
+STAGE_UNIT_ROWS = 64
+# Shared VMEM a staged sequence may take on each SparseCore. The compiler
+# rejects user allocations past 8 MiB of shared VMEM per core on v7x.
+STAGE_SPMEM_BYTES = 7 * 1024 * 1024
 
 
 def _delta_swap(x, y, shift, mask):
@@ -257,6 +263,106 @@ def _kernel(
             )(indices_hbm_ref)
 
 
+@dataclasses.dataclass(frozen=True)
+class _StageLayout:
+    """Static layout of the staged-sequence vector `dsa_gather_native_sc` packs.
+
+    i32 lanes [0, 16): the staged page count; then `max_pages` physical page
+    ids (padded to 16 lanes); then one flag per query row (nonzero: the row
+    gathers from the staged sequence), plus 16 lanes of padding so a 16-lane
+    window at the last row stays in bounds.
+    """
+
+    max_pages: int
+    page_rows: int
+    num_rows: int
+    log_atoms_per_row: int
+
+    @property
+    def pages_at(self) -> int:
+        return NUM_LANES
+
+    @property
+    def flags_at(self) -> int:
+        return NUM_LANES + pl.cdiv(self.max_pages, NUM_LANES) * NUM_LANES
+
+    @property
+    def size(self) -> int:
+        return self.flags_at + self.num_rows + NUM_LANES
+
+    @staticmethod
+    def load(ref: Any, offset: Any) -> Any:
+        # Lane 0 of a 16-lane window: SC scalar loads need SMEM.
+        return ref[pl.ds(offset, NUM_LANES)][0]
+
+    def pack(self, pages: jax.Array, num_pages: jax.Array, rows: jax.Array):
+        pages_padded = self.flags_at - self.pages_at
+        return jnp.concatenate(
+            [
+                jnp.full((NUM_LANES,), num_pages, jnp.int32),
+                jnp.pad(pages.astype(jnp.int32), (0, pages_padded - self.max_pages)),
+                rows.astype(jnp.int32),
+                jnp.zeros((NUM_LANES,), jnp.int32),
+            ]
+        )
+
+
+def _stage_sequence(
+    stage_hbm_ref: Any,
+    stage_vmem_ref: Any,
+    stage_sem: Any,
+    tables: tuple[tuple[Any, Any], ...],
+    layout: _StageLayout,
+    subcore: Any,
+):
+    """Copies the staged pages of each (HBM rows, shared VMEM rows) table.
+
+    Every subcore of a SparseCore copies every 16th `STAGE_UNIT_ROWS`-row unit
+    of the staged pages into that core's shared VMEM, page `k` of the
+    sequence to rows `[k * page_rows, (k + 1) * page_rows)`; the subcore
+    barrier then makes the stage visible to every subcore of the core.
+    """
+    cp = pltpu.make_async_copy(stage_hbm_ref, stage_vmem_ref, stage_sem.at[0])
+    cp.start()
+    cp.wait()
+    units_per_page = layout.page_rows // STAGE_UNIT_ROWS
+    log_upp = units_per_page.bit_length() - 1
+    units = layout.load(stage_vmem_ref, 0) * units_per_page
+    trips = lax.shift_right_logical(
+        jnp.maximum(units - subcore, 0) + NUM_SUBCORES - 1,
+        NUM_SUBCORES.bit_length() - 1,
+    )
+
+    def unit_copies(t):
+        unit = subcore + t * NUM_SUBCORES
+        page = lax.shift_right_logical(unit, log_upp)
+        offset = jnp.bitwise_and(unit, units_per_page - 1) * STAGE_UNIT_ROWS
+        src = layout.load(stage_vmem_ref, layout.pages_at + page) * layout.page_rows
+        dst = page * layout.page_rows
+        return [
+            pltpu.make_async_copy(
+                hbm.at[pl.ds(src + offset, STAGE_UNIT_ROWS)],
+                shared.at[pl.ds(dst + offset, STAGE_UNIT_ROWS)],
+                stage_sem.at[1 + k],
+            )
+            for k, (hbm, shared) in enumerate(tables)
+        ]
+
+    def start(t, carry):
+        for copy in unit_copies(t):
+            copy.start()
+        return carry
+
+    def wait(t, carry):
+        for copy in unit_copies(t):
+            copy.wait()
+        return carry
+
+    lax.fori_loop(0, trips, start, 0)
+    lax.fori_loop(0, trips, wait, 0)
+    plsc.subcore_barrier()
+
+
 def _ring_kernel(
     nope_hbm_ref: Any,
     rope_hbm_ref: Any,
@@ -273,6 +379,10 @@ def _ring_kernel(
     idx_sem: Any,  # DMA[2]
     live_vmem_ref: Any = None,
     live_sem_ref: Any = None,
+    stage_vmem_ref: Any = None,  # i32[stage layout], see `_StageLayout`
+    stage_sem: Any = None,  # DMA[2]
+    stage_nope: Any = None,  # VMEM_SHARED u32[stage tokens, 128]
+    stage_rope: Any = None,  # VMEM_SHARED u32[stage tokens, rope_words]
     *,
     core_axis_name: str,
     subcore_axis_name: str,
@@ -283,6 +393,8 @@ def _ring_kernel(
     live_hbm_ref: Any = None,
     guard_tail: bool = False,
     rope_words: int = ROPE_WORDS,
+    stage_hbm_ref: Any = None,
+    stage_layout: _StageLayout | None = None,
 ):
     """`_kernel` with a hand-rolled `ring_slots`-deep DMA ring.
 
@@ -292,6 +404,11 @@ def _ring_kernel(
     atom j is written back the gathers of atoms j+1 .. j+ring_slots-1 stay in
     flight across owner-batch boundaries (no per-batch pipeline restart). Index
     blocks are double-buffered per owner batch.
+
+    With `stage_hbm_ref`, each SparseCore first copies one sequence's KV pages
+    into its shared VMEM, and the atoms of the query rows flagged as staged
+    gather from there (their indices are positions in the sequence) instead
+    of from HBM. See `dsa_gather_native_sc`'s `stage`.
     """
     rows = OCCURRENCES_PER_ATOM
     batch_rows = atoms_per_batch * rows
@@ -308,6 +425,16 @@ def _ring_kernel(
     else:
         owner_batches = jnp.int32(batches_per_owner)
     num_atoms = owner_batches * atoms_per_batch
+    if stage_hbm_ref is not None:
+        assert stage_layout is not None
+        _stage_sequence(
+            stage_hbm_ref,
+            stage_vmem_ref,
+            stage_sem,
+            ((nope_hbm_ref, stage_nope), (rope_hbm_ref, stage_rope)),
+            stage_layout,
+            lax.axis_index(subcore_axis_name),
+        )
 
     def batch_of(j):
         return lax.shift_right_logical(j, log_atoms)
@@ -329,17 +456,37 @@ def _ring_kernel(
             idx_sem.at[half],
         )
 
-    def gather_copies(j):
+    def gather_copies(j, nope_src=nope_hbm_ref, rope_src=rope_hbm_ref):
         half = jnp.bitwise_and(batch_of(j), 1)
         idx = idx_buf.at[pl.ds(half * batch_rows + atom_in_batch(j) * rows, rows)]
         return (
             pltpu.make_async_copy(
-                nope_hbm_ref.at[idx], nope_buf.at[slot(j)], gather_sem.at[0, slot(j)]
+                nope_src.at[idx], nope_buf.at[slot(j)], gather_sem.at[0, slot(j)]
             ),
             pltpu.make_async_copy(
-                rope_hbm_ref.at[idx], rope_buf.at[slot(j)], gather_sem.at[1, slot(j)]
+                rope_src.at[idx], rope_buf.at[slot(j)], gather_sem.at[1, slot(j)]
             ),
         )
+
+    def for_gathers(j, op):
+        """Starts (`op="start"`) or waits atom j's gathers, from its source."""
+        if stage_hbm_ref is None:
+            for copy in gather_copies(j):
+                getattr(copy, op)()
+            return
+        assert stage_layout is not None
+        row = lax.shift_right_logical(global_atom(j), stage_layout.log_atoms_per_row)
+        staged = stage_layout.load(stage_vmem_ref, stage_layout.flags_at + row) != 0
+
+        @pl.when(staged)
+        def _():
+            for copy in gather_copies(j, stage_nope, stage_rope):
+                getattr(copy, op)()
+
+        @pl.when(jnp.logical_not(staged))
+        def _():
+            for copy in gather_copies(j):
+                getattr(copy, op)()
 
     def nope_write(j):
         return pltpu.make_async_copy(
@@ -374,8 +521,7 @@ def _ring_kernel(
         def _():
             idx_copy(b + 1).start()
 
-        for copy in gather_copies(j):
-            copy.start()
+        for_gathers(j, "start")
 
     @pl.when(num_atoms > 0)
     def _run():
@@ -392,8 +538,7 @@ def _ring_kernel(
             pl.when(j < num_atoms)(functools.partial(start_gather, jnp.int32(j)))
 
         def step(j, carry):
-            for copy in gather_copies(j):
-                copy.wait()
+            for_gathers(j, "wait")
             nope_write(j).start()
 
             @pl.when(j >= 2)
@@ -456,6 +601,7 @@ def dsa_gather_native_sc(
     num_live_indices: jax.Array | None = None,
     live_multiple: int = 1,
     ring_slots: int = 0,
+    stage: tuple[jax.Array, jax.Array, jax.Array] | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """Gather explicit native-SC ``uint32`` NOPE and ROPE cache rows.
 
@@ -482,6 +628,17 @@ def dsa_gather_native_sc(
     the divisor fit below, the chip is not a generation-7 TPU, or ring scratch
     exceeds 80% of subcore VMEM, the ``emit_pipeline`` path is used (logging a
     one-time warning for unexpected fallbacks).
+
+    ``stage`` = ``(pages, num_pages, rows)`` (traced; DMA-ring path only)
+    stages one sequence: each SparseCore copies the cache pages
+    ``pages[:num_pages]`` (i32[max_pages], physical ids in the sequence's
+    page order; ``nope_cache`` must then be ``[pages, page_size, 128]``) into
+    its shared VMEM, and every query row ``q`` with ``rows[q] != 0``
+    (i32[query]) gathers from there: its ``indices`` are positions in the
+    sequence (``< num_pages * page_size``) instead of cache rows. Other rows
+    gather from HBM as usual. Same output bytes; when a chunk's rows pick
+    repeatedly from one sequence, the stage replaces their random HBM reads
+    with one copy of the sequence.
     """
     if wait_mode not in ("overlap_rope", "before_rope"):
         raise ValueError(f"unknown {wait_mode=}")
@@ -587,6 +744,41 @@ def dsa_gather_native_sc(
             )
         else:
             use_ring = True
+    stage_layout = None
+    if stage is not None:
+        stage_pages, stage_num_pages, stage_rows = stage
+        page_rows = nope_cache.shape[1] if nope_cache.ndim == 3 else 0
+        atoms_per_row = indices.shape[1] // OCCURRENCES_PER_ATOM
+        max_pages = stage_pages.shape[0]
+        stage_bytes = 4 * max_pages * page_rows * (128 + rope_words)
+        if not use_ring:
+            raise ValueError("stage needs the DMA-ring gather (ring_slots >= 2)")
+        if page_rows % STAGE_UNIT_ROWS or page_rows & (page_rows - 1):
+            raise ValueError(
+                f"stage needs a [pages, page_size, 128] NOPE cache with a "
+                f"power-of-two page_size multiple of {STAGE_UNIT_ROWS}, got "
+                f"{nope_cache.shape}"
+            )
+        if indices.shape[1] % OCCURRENCES_PER_ATOM or atoms_per_row & (
+            atoms_per_row - 1
+        ):
+            raise ValueError(
+                f"stage needs top-k ({indices.shape[1]}) to be a power-of-two "
+                f"multiple of {OCCURRENCES_PER_ATOM}"
+            )
+        if stage_bytes > STAGE_SPMEM_BYTES:
+            raise ValueError(
+                f"stage of {max_pages} pages x {page_rows} rows takes "
+                f"{stage_bytes} bytes of shared VMEM (cap {STAGE_SPMEM_BYTES})"
+            )
+        if stage_rows.shape != indices.shape[:1]:
+            raise ValueError("stage rows must be i32[query]")
+        stage_layout = _StageLayout(
+            max_pages=max_pages,
+            page_rows=page_rows,
+            num_rows=indices.shape[0],
+            log_atoms_per_row=atoms_per_row.bit_length() - 1,
+        )
     # Logged once per gather configuration (not per token bucket), so a bug
     # report shows which gather served it.
     logger.info_once(
@@ -643,6 +835,16 @@ def dsa_gather_native_sc(
         operands.append(live_vec)
         scratch_types["live_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
         scratch_types["live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
+    if stage_layout is not None:
+        assert stage is not None
+        operands.append(stage_layout.pack(stage[0], stage[1], stage[2]))
+        stage_tokens = stage_layout.max_pages * stage_layout.page_rows
+        scratch_types["stage_vmem_ref"] = pltpu.VMEM((stage_layout.size,), jnp.int32)
+        scratch_types["stage_sem"] = pltpu.SemaphoreType.DMA((3,))
+        scratch_types["stage_nope"] = pltpu.VMEM_SHARED((stage_tokens, 128), jnp.uint32)
+        scratch_types["stage_rope"] = pltpu.VMEM_SHARED(
+            (stage_tokens, rope_words), jnp.uint32
+        )
         # Per-owner guard is needed only if a live count can leave a ragged
         # last round, i.e. unless the caller promises num_live_indices is a
         # multiple of num_owners * occurrences_per_batch (at topk=2048,
@@ -665,6 +867,7 @@ def dsa_gather_native_sc(
             ring_slots=ring_slots,
             guard_tail=guard_tail,
             rope_words=rope_words,
+            stage_layout=stage_layout,
         )
     else:
         body = functools.partial(
@@ -679,11 +882,19 @@ def dsa_gather_native_sc(
             guard_tail=guard_tail,
             rope_words=rope_words,
         )
-    if live:
+    if live or stage_layout is not None:
         inner = body
 
-        def body(nope, rope, idx, live_hbm, nope_o, rope_o, **scr):
-            return inner(nope, rope, idx, nope_o, rope_o, live_hbm_ref=live_hbm, **scr)
+        def body(nope, rope, idx, *extra_and_outs, **scr):
+            extra = list(extra_and_outs[:-2])
+            kw = {}
+            if live:
+                kw["live_hbm_ref"] = extra.pop(0)
+            if stage_layout is not None:
+                kw["stage_hbm_ref"] = extra.pop(0)
+            assert not extra
+            nope_o, rope_o = extra_and_outs[-2:]
+            return inner(nope, rope, idx, nope_o, rope_o, **kw, **scr)
 
     mode_tag = (
         f"ring{ring_slots}"
@@ -705,6 +916,6 @@ def dsa_gather_native_sc(
         mesh=mesh,
         name=(
             f"sc_native_sc_gather_a{atoms_per_batch}_rw{rope_words}_{mode_tag}"
-            f"{'_live' if live else ''}"
+            f"{'_live' if live else ''}{'_stg' if stage_layout is not None else ''}"
         ),
     )(*operands)

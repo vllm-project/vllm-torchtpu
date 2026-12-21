@@ -34,6 +34,10 @@ DEFAULT_ATTENTION_KERNEL_BATCH_SIZE = 16
 # Atoms the native SparseCore gather keeps in flight in its DMA ring; 0 serves
 # the gather with its nested `emit_pipeline` instead.
 DEFAULT_SPARSECORE_GATHER_RING_SLOTS = 4
+# Calls of at least this many tokens stage a chunk's sequence for the
+# SparseCore gather (`sparse_ragged_paged_attention`'s `stage_min_tokens`);
+# decode buckets stay below it.
+DEFAULT_STAGE_MIN_TOKENS = 256
 # The native SparseCore gather's unit, which `topk_cap` must be a multiple of.
 GATHER_ATOM_ROWS = native_sc_gather.OCCURRENCES_PER_ATOM
 
@@ -1071,6 +1075,7 @@ def prepare_outputs(
         "sparsecore_gather_pipelined",
         "sparsecore_gather_ring_slots",
         "small_chunk_tokens",
+        "stage_min_tokens",
         "small_chunk_batch_size",
         "small_chunk_live_gather",
         "small_chunk_gather_atoms",
@@ -1105,6 +1110,7 @@ def sparse_ragged_paged_attention(
     sparsecore_gather_pipelined: bool = True,
     sparsecore_gather_ring_slots: int = DEFAULT_SPARSECORE_GATHER_RING_SLOTS,
     small_chunk_tokens: int = 16,
+    stage_min_tokens: int = DEFAULT_STAGE_MIN_TOKENS,
     small_chunk_batch_size: int | None = 1,
     small_chunk_live_gather: bool = True,
     small_chunk_gather_atoms: int = 1,
@@ -1151,6 +1157,11 @@ def sparse_ragged_paged_attention(
       small_chunk_tokens: Chunks of at most this many tokens (the decode
         bucket) take the small-chunk path below; 0 disables it. Full
         `gather_and_attention_chunk_size` prefill chunks are unaffected.
+      stage_min_tokens: SparseCore layout with a page table and the DMA-ring
+        gather only: in calls of at least this many tokens (0 disables),
+        each chunk whose rows mostly pick from one sequence stages that
+        sequence's pages in SparseCore shared VMEM and gathers those rows
+        from there (`dsa_gather_native_sc`'s `stage`). Same output.
       small_chunk_batch_size: Attention grid step for small chunks, so the
         traced grid `cdiv(real tokens, batch)` walks real tokens only. None
         keeps `attention_kernel_batch_size`.
@@ -1349,6 +1360,22 @@ def sparse_ragged_paged_attention(
             page_size=page_size,
             total_num_pages=cache_kv_nope.shape[0],
         )
+    stage_pages_per_seq = 0
+    if (
+        sparsecore_layout
+        and topk_cap is None
+        and page_indices is not None
+        and sparsecore_gather_ring_slots >= 2
+        and 0 < stage_min_tokens <= q.shape[0]
+    ):
+        stage_pages_per_seq = _stage_pages_per_seq(
+            page_indices.shape[0] // (cu_q_lens.shape[0] - 1),
+            page_size,
+            cache_kv_nope.size // (cache_kv_nope.shape[0] * page_size) * 4,
+            cache_kv_rope.size // (cache_kv_nope.shape[0] * page_size) * 4,
+            topk,
+        )
+    seq_ids = _token_seq_ids(cu_q_lens, q.shape[0]) if stage_pages_per_seq else None
 
     # Rows the grid never reaches (padding past `batch_end`) keep this
     # sentinel, so a downstream merge weights them at exp(min - max) == 0
@@ -1368,6 +1395,21 @@ def sparse_ragged_paged_attention(
     for i in range(num_chunks):
         start_pos = i * gather_and_attention_chunk_size
         end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
+        stage = None
+        if stage_pages_per_seq:
+            assert physical_indices is not None and page_indices is not None
+            assert seq_ids is not None
+            stage = _chunk_sequence_stage(
+                topk_indices,
+                physical_indices,
+                seq_ids,
+                page_indices,
+                start_pos=start_pos,
+                end_pos=end_pos,
+                token_end=cu_q_lens[distribution[2]],
+                page_size=page_size,
+                pages_per_seq=stage_pages_per_seq,
+            )
         result = sparse_attention_chunk(
             q,
             cache_kv_nope,
@@ -1403,6 +1445,7 @@ def sparse_ragged_paged_attention(
             ),
             q_pe=q_pe,
             lse_lane_dense=lse_lane_dense,
+            gather_stage=stage,
         )
         if return_lse:
             q, lse = result
@@ -1416,6 +1459,89 @@ def sparse_ragged_paged_attention(
             return out, cast(jax.Array, lse)[:, :actual_num_q_heads]
         return out, cast(jax.Array, lse)[:, :actual_num_q_heads, 0]
     return out
+
+
+def _stage_pages_per_seq(
+    pages_per_seq: int,
+    page_size: int,
+    nope_token_bytes: int,
+    rope_token_bytes: int,
+    topk: int,
+) -> int:
+    """Page-table width a sequence stage covers, or 0 when it cannot stage.
+
+    A stage holds every page a sequence's table row can name, so it must fit
+    the SparseCore shared VMEM a stage may take.
+    """
+    stage_bytes = pages_per_seq * page_size * (nope_token_bytes + rope_token_bytes)
+    atoms_per_row = topk // GATHER_ATOM_ROWS
+    if (
+        stage_bytes > native_sc_gather.STAGE_SPMEM_BYTES
+        or page_size % native_sc_gather.STAGE_UNIT_ROWS
+        or page_size & (page_size - 1)
+        or topk % GATHER_ATOM_ROWS
+        or atoms_per_row & (atoms_per_row - 1)
+    ):
+        return 0
+    return pages_per_seq
+
+
+def _token_seq_ids(cu_q_lens: jax.Array, num_tokens: int) -> jax.Array:
+    """i32[num_tokens]: the sequence each query token belongs to."""
+    max_num_seqs = cu_q_lens.shape[0] - 1
+    return jnp.repeat(
+        jnp.arange(max_num_seqs, dtype=jnp.int32),
+        cu_q_lens[1:] - cu_q_lens[:-1],
+        total_repeat_length=num_tokens,
+    )
+
+
+def _chunk_sequence_stage(
+    topk_indices: jax.Array,  # i32[max_num_tokens, topk], positions in the seq
+    physical_indices: jax.Array,  # i32[max_num_tokens, topk], cache rows
+    seq_ids: jax.Array,  # i32[max_num_tokens]
+    page_indices: jax.Array,  # i32[max_num_seqs * pages_per_seq]
+    *,
+    start_pos: int,
+    end_pos: int,
+    token_end: jax.Array,
+    page_size: int,
+    pages_per_seq: int,
+) -> tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]:
+    """The gather indices and `stage` of chunk `[start_pos, end_pos)`.
+
+    Stages the sequence of the chunk's last live row when its rows' picks
+    are at least twice the positions it must copy: a prefill chunk's queries
+    pick their top-k from the same prefix, a decode row from its own
+    sequence alone. Staged rows keep their positions in the sequence (a
+    "-1" tail slot reads position 0; the consumer masks it), the others
+    their cache rows. A chunk with no staged row copies no page.
+    """
+    topk = topk_indices.shape[1]
+    rows = jnp.arange(start_pos, end_pos)
+    seq = seq_ids[start_pos:end_pos]
+    last = jnp.clip(jnp.minimum(token_end, end_pos) - 1, start_pos, end_pos - 1)
+    stage_seq = seq_ids[last]
+    mine = (rows < token_end) & (seq == stage_seq)
+    positions = topk_indices[start_pos:end_pos]
+    needed = jnp.max(jnp.where(mine[:, None], positions, -1)) + 1
+    num_pages = (needed + page_size - 1) // page_size
+    staged = (
+        (needed > 0)
+        & (num_pages <= pages_per_seq)
+        & (jnp.sum(mine) * topk >= 2 * needed)
+    )
+    num_pages = jnp.where(staged, num_pages, 0).astype(jnp.int32)
+    pages = lax.dynamic_slice(
+        page_indices, (stage_seq * pages_per_seq,), (pages_per_seq,)
+    )
+    staged_rows = mine & staged
+    indices = jnp.where(
+        staged_rows[:, None],
+        jnp.maximum(positions, 0),
+        physical_indices[start_pos:end_pos],
+    )
+    return indices, (pages, num_pages, staged_rows.astype(jnp.int32))
 
 
 def prepare_gather_indices(
@@ -1505,6 +1631,8 @@ def sparse_attention_chunk(
     window_indices: jax.Array | None = None,
     q_pe: jax.Array | None = None,
     lse_lane_dense: bool = False,
+    gather_stage: tuple[jax.Array, tuple[jax.Array, jax.Array, jax.Array]]
+    | None = None,
 ):
     """Gathers and attends query rows `[start_pos, min(end_pos, token_end))`.
 
@@ -1525,6 +1653,9 @@ def sparse_attention_chunk(
     (unpadded, nope a multiple of 128) and `q_pe` its rope part; the kernel
     joins them in VMEM and the output (aliasing `q`) is `nope` wide.
     `lse_lane_dense`: `lse` is f32[max_num_tokens, num_q_heads].
+    `gather_stage` (SparseCore layout, uncapped): `(indices, stage)` from
+    `_chunk_sequence_stage`, the chunk's gather indices and the
+    `dsa_gather_native_sc` `stage` they are relative to.
     """
     return_lse = lse is not None
     if topk_override is not None:
@@ -1799,6 +1930,8 @@ def sparse_attention_chunk(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
             )
+        if gather_stage is not None:
+            indices, live_kwargs["stage"] = gather_stage
         gathered_nope_buffer, gathered_rope_buffer = (
             native_sc_gather.dsa_gather_native_sc(
                 cache_kv_nope,

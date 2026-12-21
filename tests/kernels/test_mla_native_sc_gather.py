@@ -531,6 +531,67 @@ class NativeScGatherCpuTest(absltest.TestCase):
                     nope, rope, idx, out_size=16 * 128, ring_slots=bad_slots
                 )
 
+    def test_staged_rows_match_the_cache_rows(self):
+        """Rows flagged as staged gather their sequence positions from the
+        stage and write the same bytes as gathering their cache rows; the
+        other rows still gather from HBM. Also a stage of zero pages."""
+        if jax.devices()[0].platform != "tpu":
+            self.skipTest("native-SC gather requires a TPU SparseCore")
+
+        pages, page_size = 64, 128
+        query_tokens, topk = 64, 2048
+        count = query_tokens * topk
+        rng = np.random.default_rng(20261221)
+        nope_u8 = rng.integers(0, 256, (pages, page_size, 4, 128), np.uint8)
+        rope_u8 = rng.integers(0, 256, (pages, page_size // 4, 4, 128), np.uint8)
+        rope_u8[..., 64:] = 0
+        nope_i32 = jnp.asarray(native_sc_cache_layout.pack_nope(nope_u8))
+        flat_nope = native_sc_cache_layout.flatten_nope_rows(np.asarray(nope_i32))
+        flat_rope_u8 = rope_u8.reshape(-1, 128)
+        rope_i32 = jnp.asarray(
+            native_sc_cache_layout.pack_rope_packed(
+                flat_rope_u8[:, :64].reshape(pages, page_size, 64)
+            )
+        )
+        # A 3,000-token sequence on 24 shuffled pages; rows 40.. are its queries.
+        seq_pages = rng.permutation(pages)[:24].astype(np.int32)
+        positions = np.stack(
+            [rng.permutation(3000)[:topk] for _ in range(query_tokens)]
+        ).astype(np.int32)
+        seq_rows = seq_pages[positions // page_size] * page_size + positions % page_size
+        other_rows = rng.integers(0, pages * page_size, (query_tokens, topk))
+        staged = (np.arange(query_tokens) >= 40).astype(np.int32)
+        cache_rows = np.where(staged[:, None] != 0, seq_rows, other_rows)
+        stage_pages = np.zeros((32,), np.int32)
+        stage_pages[:24] = seq_pages
+        expected_nope = flat_nope[cache_rows.reshape(-1)]
+        expected_rope = native_sc_cache_layout.pack_selected_rope_for_tc(
+            flat_rope_u8[cache_rows.reshape(-1)]
+        )
+
+        for num_pages, rows in ((24, staged), (0, np.zeros_like(staged))):
+            with self.subTest(num_pages=num_pages):
+                indices = np.where(rows[:, None] != 0, positions, cache_rows)
+                nope, rope = jax.block_until_ready(
+                    native_sc_gather.dsa_gather_native_sc(
+                        nope_i32,
+                        rope_i32,
+                        jnp.asarray(indices, jnp.int32),
+                        out_size=count,
+                        atoms_per_batch=16,
+                        ring_slots=4,
+                        num_live_indices=jnp.int32(count),
+                        live_multiple=16 * topk,
+                        stage=(
+                            jnp.asarray(stage_pages),
+                            jnp.int32(num_pages),
+                            jnp.asarray(rows),
+                        ),
+                    )
+                )
+                np.testing.assert_array_equal(np.asarray(nope), expected_nope)
+                np.testing.assert_array_equal(np.asarray(rope), expected_rope)
+
     def test_rejects_mismatched_or_unsupported_rope_row_widths(self):
         """Negative controls: invalid rope_cache shapes fail before lowering."""
         nope = jnp.zeros((4, 256, 128), jnp.uint32)
