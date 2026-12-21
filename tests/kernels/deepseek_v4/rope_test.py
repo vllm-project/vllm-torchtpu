@@ -194,7 +194,7 @@ class RopeQuantTest(parameterized.TestCase):
         assert_bits_equal(q, q_expected)
 
     @parameterized.product(
-        num_tokens=(8, 64, 240, 256),
+        num_tokens=(8, 64, 200, 256),
         inverse=(False, True),
     )
     def test_matches_reference_2d(self, num_tokens, inverse):
@@ -265,6 +265,19 @@ class RopeQuantTest(parameterized.TestCase):
                 jnp.zeros((64, ROTARY_DIM), dtype=jnp.float32),
                 quant_dtype=jnp.float8_e4m3fn,
             )
+        with pytest.raises(ValueError, match="requires num_tokens divisible by 128"):
+            rope_quant(
+                jnp.zeros((192, 128), dtype=jnp.bfloat16),
+                jnp.zeros((192, ROTARY_DIM), dtype=jnp.float32),
+                quant_dtype=jnp.float8_e4m3fn,
+            )
+        with pytest.raises(ValueError, match="must be divisible by 8"):
+            rope_quant(
+                jnp.zeros((129, 256), dtype=jnp.bfloat16),
+                jnp.zeros((129, ROTARY_DIM), dtype=jnp.float32),
+                quant_dtype=jnp.float8_e4m3fn,
+                head_dim=128,
+            )
 
 
 class QNormRopeTest(parameterized.TestCase):
@@ -305,7 +318,7 @@ class QNormRopeTest(parameterized.TestCase):
         head_dim=(256, HEAD_DIM),
     )
     def test_matches_reference_2d(self, num_tokens, num_heads, head_dim):
-        """2D [tokens, heads * head_dim] input matches 3D qnorm_rope bit-for-bit."""
+        """2D [tokens, heads * head_dim] matches 3D qnorm_rope (<=1 ULP on ties)."""
         shape_3d = (num_tokens, num_heads, head_dim)
         rng = np.random.default_rng(2)
         x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)
@@ -317,8 +330,10 @@ class QNormRopeTest(parameterized.TestCase):
         out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
         assert out_2d.shape == shape_3d
         if num_tokens == 120:
-            # 3D uses tile_n=60 while 2D aligns tile_n=40 to SUBLANE=8, which can
-            # change fp32 reduction rounding by 1 bf16 ULP on midpoint ties.
+            # On (120, 128, 512), 3D(tile_n=60) and 3D(tile_n=40) are bit-exact,
+            # while 2D(tile_n=40) differs by 1 bf16 ULP at 3 exact midpoint ties
+            # (f32 low16 == 0x8000) on row (103, 91) from Mosaic's 2D in-VMEM
+            # reshape lowering.
             u_3d = np.asarray(out_3d).view(np.uint16).astype(np.int32)
             u_2d = np.asarray(out_2d).view(np.uint16).astype(np.int32)
             assert int(np.max(np.abs(u_2d - u_3d))) <= 1
