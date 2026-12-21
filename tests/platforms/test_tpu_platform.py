@@ -43,6 +43,7 @@ import vllm_torchtpu as plugin
 import vllm_torchtpu.platforms.tpu_platform as tpu_platform
 from vllm_torchtpu import patch_registry
 from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+from vllm_torchtpu.executors import ray_rendezvous
 from vllm_torchtpu.gqa_head_padding import update_gqa_head_padding_config
 from vllm_torchtpu.model_loader_patches import TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY
 from vllm_torchtpu.platforms.tpu_platform import (
@@ -571,6 +572,51 @@ class TestTpuPlatform:
         with pytest.raises(ValueError, match=match):
             TpuPlatform.check_and_update_config(vllm_config)
         mock_apply_patches.assert_not_called()
+
+    @pytest.mark.parametrize(
+        "section,dp_size,match",
+        [
+            ("10.0.0.9", 1, "must be a JSON object"),
+            ({"unknown": 1}, 1, "unknown keys"),
+            ({"master_addr": 123}, 1, "must be a str"),
+            ({"master_addr": "   "}, 1, "must not be blank"),
+            ({"master_port": True}, 1, "must be a int"),
+            ({"master_port": "12345"}, 1, "must be a int"),
+            ({"master_port": -1}, 1, "1..65535"),
+            ({"master_port": 70000}, 1, "1..65535"),
+            ({"master_addr": "10.0.0.9"}, 2, "data_parallel_size=2"),
+            ({"master_port": 12345}, 2, "data_parallel_size=2"),
+        ],
+    )
+    @patch("vllm_torchtpu.patch_registry.apply")
+    def test_malformed_tpu_ray_rendezvous_is_refused_at_startup(
+        self, mock_apply_patches, monkeypatch, vllm_config, section, dp_size, match
+    ):
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        vllm_config.parallel_config.data_parallel_size = dp_size
+        vllm_config.additional_config = {ray_rendezvous.SECTION: section}
+        with pytest.raises(ValueError, match=match):
+            TpuPlatform.check_and_update_config(vllm_config)
+        mock_apply_patches.assert_not_called()
+
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_valid_tpu_ray_rendezvous_passes_startup(
+        self, _mock_prepare_env, _mock_apply_patches, monkeypatch, vllm_config
+    ):
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        vllm_config.parallel_config.data_parallel_size = 1
+        vllm_config.additional_config = {
+            ray_rendezvous.SECTION: {"master_addr": " 10.0.0.9 ", "master_port": 12345}
+        }
+        TpuPlatform.check_and_update_config(vllm_config)
+
+    def test_ray_noset_device_env_vars(self):
+        assert TpuPlatform.ray_noset_device_env_vars == [
+            "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+        ]
 
     @pytest.mark.parametrize(
         "section,match",
