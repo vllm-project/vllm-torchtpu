@@ -24,6 +24,7 @@ import jax
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.model_executor.layers.activation import SiluAndMul
 
 import vllm_torchtpu.envs as envs
@@ -77,6 +78,103 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     assert len(calls) == 1
     assert path == ("kernel" if tokens <= 256 else "gmm")
     assert start == (192 if expert_parallel else None)
+
+
+def test_build_op_is_keyed_on_the_moe_gmm_module(monkeypatch):
+    """`_build_op` reads the shared feature `moe_gmm_module` and keys its op on
+    it, and the op's GMM fallback above `max_tokens` gets it: each op's
+    function, run on a 1-device mesh above the cap, hands `_gmm_layer` the
+    module its op was built for."""
+    from unittest.mock import Mock
+
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+
+    monkeypatch.setattr(bridge, "_OPS", {})
+    built = []
+
+    def fake_jax_op(name, fn, **kwargs):
+        built.append(fn)
+        return Mock()
+
+    seen = []
+
+    def gmm(*args, moe_gmm_module, **kwargs):
+        seen.append(moe_gmm_module)
+        return args[0]
+
+    monkeypatch.setattr(bridge, "jax_op", fake_jax_op)
+    monkeypatch.setattr(bridge, "_gmm_layer", gmm)
+    mesh = Mesh(np.array(jax.devices()[:1]), (EP_AXIS_NAME,))
+    default = bridge._build_op(mesh, 1, 2, False, 4)
+    assert bridge._build_op(mesh, 1, 2, False, 4) is default
+    turn_on(monkeypatch, moe_gmm_module="a.module")
+    named = bridge._build_op(mesh, 1, 2, False, 4)
+    assert named is not default
+    assert bridge._build_op(mesh, 1, 2, False, 4) is named
+    assert len(built) == 2
+
+    # The gated FP8 operands (13), 5 tokens: above max_tokens.
+    w = jnp.zeros((1, 1), jnp.float32)
+    operands = (
+        jnp.zeros((5, H), jnp.float32),
+        *([w] * 9),
+        jnp.zeros((5, 2), jnp.float32),
+        jnp.zeros((5, 2), jnp.int32),
+        jnp.zeros((1, 2), jnp.int32),
+    )
+    modules = []
+    for fn in built:
+        seen.clear()
+        fn(*operands)
+        modules.append(set(seen))
+    assert modules == [{""}, {"a.module"}]
+
+
+def _fused_moe_func_keyword(monkeypatch, name, **layer_kwargs):
+    """The values of keyword ``name`` that `_gmm_layer`, the op's GMM fallback
+    above `max_tokens`, passes `fused_moe_func` (which requires it) on 5
+    tokens: an ungated shared expert without scales, and no expert range
+    (start)."""
+    seen = []
+
+    def fused_moe(x, *args, **kwargs):
+        seen.append(kwargs[name])
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_func", fused_moe)
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    w = np.zeros((1, 1), np.float32)
+
+    def body(x):
+        return bridge._gmm_layer(
+            x,
+            *([w] * 4),
+            np.zeros((H, 4), np.float32),
+            None,
+            np.zeros((2, H), np.float32),
+            None,
+            None,
+            np.zeros((5, 2), np.float32),
+            np.zeros((5, 2), np.int32),
+            None,
+            topk=2,
+            shared_gated=False,
+            routed_scale=1.0,
+            **layer_kwargs,
+        )
+
+    jax.vmap(body, axis_name=EP_AXIS_NAME)(np.zeros((1, 5, H), np.float32))
+    return set(seen)
+
+
+def test_gmm_layer_hands_fused_moe_func_its_moe_gmm_module(monkeypatch):
+    """`_gmm_layer`, the op's GMM fallback above `max_tokens`, runs the routed
+    experts with `fused_moe_func` on the `moe_gmm_module` it is given."""
+    got = _fused_moe_func_keyword(
+        monkeypatch, "moe_gmm_module", moe_gmm_module="a.module"
+    )
+    assert got == {"a.module"}
 
 
 class _Bf16Linear(torch.nn.Module):

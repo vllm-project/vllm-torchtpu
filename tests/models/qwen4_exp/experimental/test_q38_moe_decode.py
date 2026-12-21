@@ -25,6 +25,7 @@ import jax
 import numpy as np
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.model_executor.layers.activation import SiluAndMul
 
 from tests.models.qwen4_exp.experimental.qwen38_test_utils import set_features
@@ -109,6 +110,108 @@ def test_token_cap_dispatch(monkeypatch, tokens, expert_parallel):
     # (expert_start="rank"); the GMM path is handed rank[0, 1].
     expected_start = "rank" if path == "kernel" else 192
     assert start == (expected_start if expert_parallel else None)
+
+
+def test_build_op_is_keyed_on_the_moe_gmm_module(monkeypatch):
+    """`_build_op` reads the shared feature `moe_gmm_module` and keys its op on
+    it, and the op's GMM MoE above `max_tokens` gets it: each op's function,
+    run on a 1-device mesh above the cap, hands `_gmm_layer` the module its op
+    was built for."""
+    from unittest.mock import Mock
+
+    import jax.numpy as jnp
+    from jax.sharding import Mesh
+
+    set_features(
+        monkeypatch,
+        FUSED_MOE_DECODE_KERNEL_FOLD="off",
+        FUSED_MOE_DECODE_EXACT_WIDTH=False,
+    )
+    monkeypatch.setattr(bridge, "_OPS", {})
+    built = []
+
+    def fake_pallas_op(name, fn, **kwargs):
+        built.append(fn)
+        return Mock()
+
+    seen = []
+
+    def gmm(*args, moe_gmm_module, **kwargs):
+        seen.append(moe_gmm_module)
+        return args[0]
+
+    monkeypatch.setattr(bridge, "pallas_op", fake_pallas_op)
+    monkeypatch.setattr(bridge, "_gmm_layer", gmm)
+    mesh = Mesh(np.array(jax.devices()[:1]), (EP_AXIS_NAME,))
+    default = bridge._build_op(mesh, 1, 2, False, 4)
+    assert bridge._build_op(mesh, 1, 2, False, 4) is default
+    turn_on(monkeypatch, moe_gmm_module="a.module")
+    named = bridge._build_op(mesh, 1, 2, False, 4)
+    assert named is not default
+    assert bridge._build_op(mesh, 1, 2, False, 4) is named
+    assert len(built) == 2
+
+    # The op's 13 operands, 5 tokens: above max_tokens.
+    w = jnp.zeros((1, 1), jnp.float32)
+    operands = (
+        jnp.zeros((5, H), jnp.float32),
+        *([w] * 9),
+        jnp.zeros((5, 2), jnp.float32),
+        jnp.zeros((5, 2), jnp.int32),
+        jnp.zeros((1, 2), jnp.int32),
+    )
+    modules = []
+    for fn in built:
+        seen.clear()
+        fn(*operands)
+        modules.append(set(seen))
+    assert modules == [{""}, {"a.module"}]
+
+
+def _fused_moe_func_keyword(monkeypatch, name, **layer_kwargs):
+    """The values of keyword ``name`` that `_gmm_layer`, the op's GMM MoE
+    above `max_tokens`, passes `fused_moe_func` (which requires it) on 5
+    tokens: an ungated FP8 shared expert, and no expert range (start)."""
+    seen = []
+
+    def fused_moe(x, *args, **kwargs):
+        seen.append(kwargs[name])
+        return x
+
+    monkeypatch.setattr(bridge, "fused_moe_func", fused_moe)
+    monkeypatch.setattr(bridge, "_quantized_matmul_jax", lambda a, w, s: a @ (w * s))
+    monkeypatch.setattr(bridge, "resolve_onehot_permute_threshold", lambda: 0)
+    w = np.zeros((1, 1), np.float32)
+
+    def body(x):
+        return bridge._gmm_layer(
+            x,
+            *([w] * 4),
+            np.zeros((H, 4), np.float32),
+            np.ones(4, np.float32),
+            np.zeros((2, H), np.float32),
+            np.ones(H, np.float32),
+            None,
+            np.zeros((5, 2), np.float32),
+            np.zeros((5, 2), np.int32),
+            None,
+            topk=2,
+            shared_gated=False,
+            routed_scale=1.0,
+            **layer_kwargs,
+        )
+
+    jax.vmap(body, axis_name=EP_AXIS_NAME)(np.zeros((1, 5, H), np.float32))
+    return set(seen)
+
+
+def test_gmm_layer_hands_fused_moe_func_its_moe_gmm_module(monkeypatch):
+    """`_gmm_layer`, the op's GMM MoE above `max_tokens`, runs the routed
+    experts with `fused_moe_func` on the `moe_gmm_module` it is given."""
+    got = _fused_moe_func_keyword(
+        monkeypatch, "moe_gmm_module", moe_gmm_module="a.module"
+    )
+    assert got == {"a.module"}
 
 
 class DeepseekV2MLP(torch.nn.Module):

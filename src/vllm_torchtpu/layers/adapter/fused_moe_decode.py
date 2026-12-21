@@ -60,6 +60,7 @@ from jax.sharding import PartitionSpec
 from torch.tpu.pallas import jax_op
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
     build_ep_mesh,
@@ -127,6 +128,7 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    moe_gmm_module="",
 ):
     """In-op fallback above `max_tokens` for modules compiled outside backbone
     warmup (such as MTP drafters and `profile_run`'s throwaway HBM-profiling
@@ -154,6 +156,7 @@ def _gmm_layer(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=None,
         skip_padded_tokens=envs.TPU_MOE_SKIP_PADDED_TOKENS,
+        moe_gmm_module=moe_gmm_module,
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
@@ -203,6 +206,7 @@ def _layer(
     max_tokens,
     shared_gated=True,
     routed_scale=1.0,
+    moe_gmm_module="",
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, and the in-op
     GMM fallback above `max_tokens` for modules compiled outside backbone
@@ -233,6 +237,7 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            moe_gmm_module=moe_gmm_module,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -305,6 +310,9 @@ def _build_op(
     routed_scale: float = 1.0,
     shared_quantized: bool = True,
 ):
+    # The op's GMM fallback runs the shared feature `moe_gmm_module`, so it
+    # keys the op.
+    moe_gmm_module = model_features.current().moe_gmm_module
     key = (
         id(mesh),
         n_ranks,
@@ -314,6 +322,7 @@ def _build_op(
         shared_gated,
         routed_scale,
         shared_quantized,
+        moe_gmm_module,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -327,6 +336,7 @@ def _build_op(
         max_tokens=max_tokens,
         shared_gated=shared_gated,
         routed_scale=routed_scale,
+        moe_gmm_module=moe_gmm_module,
     )
     names = _op_operands(shared_gated, shared_quantized)
     # Per-rank operands are sharded on axis 0; the gate is replicated.

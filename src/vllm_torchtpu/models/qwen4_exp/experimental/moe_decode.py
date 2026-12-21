@@ -88,6 +88,7 @@ import torch
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed.ep_mesh import EP_AXIS_NAME, build_ep_mesh, ep_mesh_index
 from vllm_torchtpu.layers.adapter import moe_routing, token_padding
 from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
@@ -180,6 +181,7 @@ def _gmm_layer(
     topk,
     shared_gated,
     routed_scale,
+    moe_gmm_module="",
 ):
     """Above the cap: the layer as the runner computes it with the kernel off,
     shared expert + routed GMM MoE (scaled by routed_scale), all-reduced. Per
@@ -202,6 +204,7 @@ def _gmm_layer(
         onehot_moe_permute_threshold=resolve_onehot_permute_threshold(),
         rhs_quant_dtype=None,
         skip_padded_tokens=True,
+        moe_gmm_module=moe_gmm_module,
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
@@ -258,6 +261,7 @@ def _layer(
     ar2d_min=0,
     exact_width=False,
     padding_mask=False,
+    moe_gmm_module="",
 ):
     """Per-rank body of the op: the kernel up to `max_tokens`, GMM MoE above.
     An ungated layer still passes its placeholder shared_gate_weight operand
@@ -289,6 +293,7 @@ def _layer(
             topk=topk,
             shared_gated=shared_gated,
             routed_scale=routed_scale,
+            moe_gmm_module=moe_gmm_module,
         )
     # Trace-time, once per token bucket: the evidence that the kernel serves
     # this shape, and in which mode (the kernel's name carries it too).
@@ -379,6 +384,9 @@ def _build_op(
     routed_min = FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
     ar2d_min = FUSED_MOE_DECODE_KERNEL_AR2D_MIN_TOKENS
     exact_width = plan.value("FUSED_MOE_DECODE_EXACT_WIDTH")
+    # The op's GMM MoE runs the shared feature `moe_gmm_module`, so it keys
+    # the op.
+    moe_gmm_module = model_features.current().moe_gmm_module
     key = (
         id(mesh),
         n_ranks,
@@ -392,6 +400,7 @@ def _build_op(
         ar2d_min,
         exact_width,
         padding_mask,
+        moe_gmm_module,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -410,6 +419,7 @@ def _build_op(
         ar2d_min=ar2d_min,
         exact_width=exact_width,
         padding_mask=padding_mask,
+        moe_gmm_module=moe_gmm_module,
     )
 
     # torch_tpu infers static arguments from annotations: every operand is a

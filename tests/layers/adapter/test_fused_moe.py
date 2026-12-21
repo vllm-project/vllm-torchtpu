@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 from vllm_torchtpu.layers.adapter import fused_moe
 from vllm_torchtpu.layers.adapter.fused_moe import (
@@ -528,6 +529,30 @@ def test_fused_moe_func_rejects_return_rows_with_global_scales():
             w1_global_scale=w1_gs,
             w2_global_scale=w2_gs,
         )
+
+
+def test_fused_moe_op_binds_and_is_keyed_on_the_moe_gmm_module(monkeypatch):
+    """The op lookup reads the shared feature `moe_gmm_module`, binds it as
+    fused_moe_func's static ``moe_gmm_module`` and keys the op cache on it:
+    another module builds another op, the same module reuses its op."""
+    from unittest.mock import MagicMock, patch
+
+    built = []
+
+    def _fake_jax_op(name, fn):
+        built.append(fn)
+        return MagicMock(name=name)
+
+    with (
+        patch.dict(fused_moe._fused_moe_kernel_cache, {}, clear=True),
+        patch.object(fused_moe.pallas, "jax_op", side_effect=_fake_jax_op),
+    ):
+        fused_moe.prebuild_fused_moe_kernel(topk=2, activation="silu", use_ep=True)
+        turn_on(monkeypatch, moe_gmm_module="a.module")
+        for _ in range(2):
+            fused_moe.prebuild_fused_moe_kernel(topk=2, activation="silu", use_ep=True)
+        assert len(fused_moe._fused_moe_kernel_cache) == 2
+    assert [fn.keywords["moe_gmm_module"] for fn in built] == ["", "a.module"]
 
 
 @pytest.mark.parametrize("with_row_info", [False, True])
