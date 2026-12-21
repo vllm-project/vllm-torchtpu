@@ -1710,7 +1710,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                         "dcp_rank_tensor", rank_tensor, persistent=False
                     )
                 else:
-                    layer.dcp_rank_tensor = rank_tensor
+                    cast(Any, layer).dcp_rank_tensor = rank_tensor
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
