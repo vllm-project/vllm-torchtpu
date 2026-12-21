@@ -17,13 +17,13 @@ from __future__ import annotations
 import collections
 import contextlib
 import json
+import math
 import os
 import random
 import re
 import shutil
 import signal
 import socket
-import statistics
 import string
 import subprocess
 import sys
@@ -871,7 +871,7 @@ def test_qwen35_mtp_logprobs_greedy(
     )
 
     compared_custom = 0
-    non_sampled_diffs: list[float] = []
+    non_sampled_diffs: list[tuple[float, int, int, float, float]] = []
     for ref_output, spec_output in zip(ref_custom_outputs, spec_custom_outputs):
         ref_comp = ref_output.outputs[0]
         spec_comp = spec_output.outputs[0]
@@ -888,41 +888,36 @@ def test_qwen35_mtp_logprobs_greedy(
             assert set(ref_entry.keys()) == expected_keys, (pos, ref_entry)
             assert set(spec_entry.keys()) == expected_keys, (pos, spec_entry)
             for tid in expected_keys:
-                diff = abs(ref_entry[tid].logprob - spec_entry[tid].logprob)
+                ref_lp = ref_entry[tid].logprob
+                spec_lp = spec_entry[tid].logprob
+                diff = abs(ref_lp - spec_lp)
                 if tid == token_id:
                     # Sampled tokens sit near the top logit (1 bf16 ULP = 0.125).
-                    assert diff <= 0.125, (
-                        pos,
-                        tid,
-                        ref_entry[tid].logprob,
-                        spec_entry[tid].logprob,
-                    )
+                    assert diff <= 0.125, (pos, tid, ref_lp, spec_lp)
                 else:
-                    # Deep-tail non-sampled IDs (logprob around -10 to -23)
-                    # accumulate bf16 batch-tiling drift across hybrid GDN and
-                    # attention layers: on v7x, bs=4 vs bs=1 alone shifts tail
-                    # logprobs up to ~0.31, and plain decode vs MTP verify can
-                    # drift in opposite directions up to ~0.56 while the median
-                    # stays ~0.024. Gate both the per-entry ceiling (0.75) and
-                    # the aggregate high median (0.125) below so systematic
-                    # logits shifts still fail while leaving headroom above
-                    # run-to-run bf16 rounding.
-                    assert diff <= 0.75, (
-                        pos,
-                        tid,
-                        ref_entry[tid].logprob,
-                        spec_entry[tid].logprob,
-                    )
-                    non_sampled_diffs.append(diff)
+                    assert math.isfinite(diff), (pos, tid, ref_lp, spec_lp)
+                    non_sampled_diffs.append((diff, pos, tid, ref_lp, spec_lp))
     assert compared_custom > len(prompts) // 2, (
         f"only {compared_custom}/{len(prompts)} custom logprob_token_ids outputs "
         "matched the reference text"
     )
     assert non_sampled_diffs
-    median_non_sampled_diff = statistics.median_high(non_sampled_diffs)
-    assert median_non_sampled_diff <= 0.125, (
-        f"median non-sampled logprob diff {median_non_sampled_diff:.4f} > 0.125 "
-        f"(max={max(non_sampled_diffs):.4f}, n={len(non_sampled_diffs)})"
+    # Deep-tail non-sampled logits accumulate bf16 batch-tiling drift across
+    # verify vs. decode, so batched runs need a wider ceiling paired with a
+    # tight fraction bound to still catch single-slot regressions.
+    max_non_sampled_tol = 0.5 if max_num_seqs == 1 else 0.75
+    worst_diff, worst_pos, worst_tid, worst_ref, worst_spec = max(non_sampled_diffs)
+    assert worst_diff <= max_non_sampled_tol, (
+        worst_pos,
+        worst_tid,
+        worst_ref,
+        worst_spec,
+    )
+    within_tight = sum(diff <= 0.25 for diff, *_ in non_sampled_diffs)
+    assert within_tight >= 0.97 * len(non_sampled_diffs), (
+        within_tight,
+        len(non_sampled_diffs),
+        worst_diff,
     )
 
 
