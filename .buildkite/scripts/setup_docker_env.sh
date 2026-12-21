@@ -144,11 +144,11 @@ fi
 # write back to it so untrusted PRs and feature branches cannot poison it.
 CACHE_REF="${IMAGE_REPO}:buildcache-${TARGET}"
 CACHE_ARGS=(--cache-from "type=registry,ref=${CACHE_REF}")
-if [[ "${BUILDKITE_PULL_REQUEST:-}" == "false" ]] && (
+if [[ "${BUILDKITE_PULL_REQUEST:-}" == "false" ]] && {
   [[ "${BUILDKITE_BRANCH:-}" == "main" ]] \
     || [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] \
     || [[ -n "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]]
-); then
+}; then
   CACHE_ARGS+=(--cache-to "type=registry,ref=${CACHE_REF},mode=max,image-manifest=true,oci-mediatypes=true")
 fi
 
