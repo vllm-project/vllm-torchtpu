@@ -46,6 +46,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels.router_topk import GATHER_LANE_ROWS, select_gather_lanes
+
 # An expert's work is its routed rows plus this many for loading its weights:
 # a load costs about as much as this many rows of its matmuls (fp8 weights at
 # ~1.1 bytes and 2 flops per weight per row, against tpu7x's ~600 flop/byte
@@ -466,8 +468,8 @@ def _rows_exclusive_cumsum(x: jax.Array) -> jax.Array:
 
 def _onehot_routing_kernel(
     group_ref,
-    ids_ref,
-    weights_ref,
+    routes_a_ref,
+    routes_b_ref,
     x_ref,
     *refs,
     groups: int,
@@ -475,6 +477,7 @@ def _onehot_routing_kernel(
     replicas: int,
     rows_per_expert_load: int,
     masks_padding: bool,
+    select: tuple[int, float] | None,
 ):
     """``_whole_expert_placer``'s placement and the counting sort, laid out so
     that the chain from the ids to the sorted rows crosses lanes as rarely as
@@ -482,9 +485,14 @@ def _onehot_routing_kernel(
     of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
     slot on sublanes and the tokens on lanes, the experts as [group, offset],
     and the sums over experts, levels and tokens on the MXU or on sublanes.
-    With ``masks_padding``, the first of ``refs`` is the count of valid
-    leading tokens on every lane of an int32 VMEM row: the others' routes
-    count for no group and run on none.
+
+    The routes are ``routes_a_ref`` / ``routes_b_ref``: the ``[tokens, topk]``
+    ids and weights, or with ``select = (topk, scale)`` the router's
+    ``[tokens, experts]`` choice and scores, whose top-k the kernel selects
+    itself (``select_gather_lanes``, renormalized and scaled), already in this
+    layout. With ``masks_padding``, the first of ``refs`` is the count of
+    valid leading tokens on every lane of an int32 VMEM row: the others'
+    routes count for no group and run on none.
     """
     if masks_padding:
         valid_ref, *refs = refs
@@ -497,11 +505,30 @@ def _onehot_routing_kernel(
         sorted_vmem,
         sems,
     ) = refs
-    rows, topk = ids_ref.shape
+    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
+    if select is None:
+        rows, topk = routes_a_ref.shape
+        # [top-k slot, token]
+        ids = routes_a_ref[...].T
+        weights = routes_b_ref[...].astype(f32).T
+    else:
+        topk, scale = select
+        rows = routes_a_ref.shape[0]
+        weights, ids = select_gather_lanes(
+            routes_a_ref[...],
+            routes_b_ref[...],
+            topk=topk,
+            renormalize=True,
+            scale=scale,
+        )
+        ids = ids[:topk, :rows]
+        # The weights as fused_moe_gmm takes them: rounded to the combine's
+        # dtype, non-finite ones zeroed (tested in f32, which holds them).
+        weights = weights[:topk, :rows].astype(combine_ref.dtype).astype(f32)
+        weights = jnp.where(jnp.isfinite(weights), weights, 0)
     routes = rows * topk
     local_experts = per_group + replicas
     first_replica = per_group - replicas
-    f32, i32, bf16 = jnp.float32, jnp.int32, jnp.bfloat16
 
     def iota(shape, dim):
         return lax.broadcasted_iota(i32, shape, dim)
@@ -517,9 +544,6 @@ def _onehot_routing_kernel(
     def row(x, g):
         return jnp.broadcast_to(x[g : g + 1], x.shape)
 
-    # [top-k slot, token]
-    ids = ids_ref[...].T
-    weights = weights_ref[...].astype(f32).T
     home = _group_of(ids, groups, per_group)
     offset = ids - home * per_group
     if masks_padding:
@@ -723,9 +747,110 @@ def ring_replica_onehot_routing(
         this rank's routes and 0 elsewhere; int32 ``[M]`` ``computed``, 1 on
         this rank's routes (the sorted prefix).
     """
+    return _onehot_routing(
+        topk_ids.astype(jnp.int32),
+        topk_weights,
+        hidden_states,
+        experts_start,
+        topk=topk_ids.shape[1],
+        combine_dtype=topk_weights.dtype,
+        select=None,
+        num_groups=num_groups,
+        experts_per_group=experts_per_group,
+        replicas=replicas,
+        rows_per_expert_load=rows_per_expert_load,
+        valid_tokens=valid_tokens,
+        interpret=interpret,
+    )
+
+
+def ring_replica_onehot_routing_from_scores(
+    choice: jax.Array,
+    scores: jax.Array,
+    hidden_states: jax.Array,
+    experts_start: jax.Array,
+    *,
+    topk: int,
+    scale: float,
+    weights_dtype: jnp.dtype,
+    num_groups: int,
+    experts_per_group: int,
+    replicas: int,
+    rows_per_expert_load: int = ROWS_PER_EXPERT_LOAD,
+    valid_tokens: jax.Array | None = None,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """``ring_replica_onehot_routing`` of the bias-corrected router's routes,
+    selected in the same call: the ids of
+    ``router_topk.select_gather(choice, scores, topk, True, scale)`` and its
+    weights cast to ``weights_dtype``, with non-finite weights zeroed as
+    ``fused_moe_gmm``'s one-hot path does. Bit-identical to that chain
+    (one kernel call instead of three).
+
+    Args:
+        choice: f32 ``[tokens, experts]``, the scores the top-k ranks
+            (bias-corrected), at most ``GATHER_LANE_ROWS`` tokens.
+        scores: f32 ``[tokens, experts]``, the scores gathered as weights.
+        topk: 8, the routes per token (the renormalization sums 8 weights).
+        scale: the router's scale of the renormalized weights.
+        weights_dtype: the routing weights' dtype, that of ``combine``.
+        hidden_states, experts_start, num_groups, experts_per_group, replicas,
+            rows_per_expert_load, valid_tokens, interpret: as
+            ``ring_replica_onehot_routing``.
+
+    Returns:
+        As ``ring_replica_onehot_routing``.
+    """
+    tokens, experts = choice.shape
+    if scores.shape != choice.shape:
+        raise ValueError(f"scores {scores.shape} and choice {choice.shape} differ")
+    if experts != num_groups * experts_per_group:
+        raise ValueError(
+            f"{experts} experts' scores, but {num_groups} groups of "
+            f"{experts_per_group} experts"
+        )
+    if tokens > GATHER_LANE_ROWS or topk != 8 or experts % 128:
+        raise ValueError(
+            f"The routing kernel selects the top 8 of a multiple of 128 experts "
+            f"for at most {GATHER_LANE_ROWS} tokens, got {tokens} x {experts}, "
+            f"top-{topk}."
+        )
+    return _onehot_routing(
+        choice.astype(jnp.float32),
+        scores.astype(jnp.float32),
+        hidden_states,
+        experts_start,
+        topk=topk,
+        combine_dtype=weights_dtype,
+        select=(topk, scale),
+        num_groups=num_groups,
+        experts_per_group=experts_per_group,
+        replicas=replicas,
+        rows_per_expert_load=rows_per_expert_load,
+        valid_tokens=valid_tokens,
+        interpret=interpret,
+    )
+
+
+def _onehot_routing(
+    routes_a: jax.Array,
+    routes_b: jax.Array,
+    hidden_states: jax.Array,
+    experts_start: jax.Array,
+    *,
+    topk: int,
+    combine_dtype: jnp.dtype,
+    select: tuple[int, float] | None,
+    num_groups: int,
+    experts_per_group: int,
+    replicas: int,
+    rows_per_expert_load: int,
+    valid_tokens: jax.Array | None,
+    interpret: bool,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
     if not 0 < replicas <= experts_per_group:
         raise ValueError(f"replicas={replicas} outside (0, {experts_per_group}]")
-    tokens, topk = topk_ids.shape
+    tokens = routes_a.shape[0]
     if tokens >= SPLIT_MIN_TOKENS:
         raise ValueError(
             f"One-hot ring routing takes decode calls (< {SPLIT_MIN_TOKENS} "
@@ -746,6 +871,7 @@ def ring_replica_onehot_routing(
         replicas=replicas,
         rows_per_expert_load=rows_per_expert_load,
         masks_padding=valid_tokens is not None,
+        select=select,
     )
     # A scalar XLA computes in SMEM: no copy at the kernel's entry (an SMEM
     # operand built in VMEM, such as a concatenation, costs a blocking one).
@@ -771,7 +897,7 @@ def ring_replica_onehot_routing(
         out_shape=(
             pltpu.HBM((1, local_experts), jnp.int32),
             pltpu.HBM((routes, hidden), hidden_states.dtype),
-            jax.ShapeDtypeStruct((tokens, routes), topk_weights.dtype),
+            jax.ShapeDtypeStruct((tokens, routes), combine_dtype),
             jax.ShapeDtypeStruct((1, routes), jnp.int32),
         ),
         in_specs=[
@@ -788,7 +914,7 @@ def ring_replica_onehot_routing(
             pltpu.SemaphoreType.DMA((3,)),
         ],
         interpret=interpret,
-    )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states, *padding)
+    )(group, routes_a, routes_b, hidden_states, *padding)
     return sizes.reshape(-1), sorted_rows, combine, computed.reshape(-1)
 
 

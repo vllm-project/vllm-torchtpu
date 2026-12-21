@@ -222,46 +222,45 @@ def _renormalize(w: jax.Array, scale: float, total: jax.Array) -> jax.Array:
     return w * scale if scale != 1.0 else w
 
 
-def _select_gather_lanes_kernel(
-    c_ref,
-    s_ref,
-    w_ref,
-    i_ref,
+def select_gather_lanes(
+    choice: jax.Array,
+    scores: jax.Array,
     *,
     topk: int,
-    slices: int,
     renormalize: bool,
     scale: float,
-):
-    """``_select_gather_kernel`` on all the rows at once, written ``[rows,
-    topk]``.
+) -> tuple[jax.Array, jax.Array]:
+    """``_select_gather_kernel`` on all the rows at once, inside a kernel:
+    ``(weights, ids)`` of ``[rows, n]`` values (``rows <= GATHER_LANE_ROWS``,
+    ``topk <= 8``), as ``[8, 128]`` with pass ``j`` on row ``j`` and input
+    row ``r`` on lane ``r``.
 
     The rows sit on the lanes of one tile, so a pass is elementwise over the
     experts' sublane tiles: each pass carries (score, id, gathered weight)
     through one argmax tree instead of separate max, lowest-id and gather
-    reductions, and the passes' results are transposed once at the end.
+    reductions.
 
-    With ``slices`` > 1, the experts' 128-lane tiles sit side by side on the
-    lanes (stacked before the transpose), so a pass covers ``slices`` times
-    fewer sublane tiles; each slice's top ``topk`` (which hold the row's top
-    ``topk``) are then rotated onto the row's lanes and ranked against each
-    other.
+    When the experts' 128-lane tiles fit side by side on the lanes (stacked
+    before the transpose), a pass covers that many times fewer sublane
+    tiles; each slice's top ``topk`` (which hold the row's top ``topk``) are
+    then rotated onto the row's lanes and ranked against each other.
 
-    ``renormalize`` sums each row's 8 weights halves-folded (``w[j] + w[j +
-    4]`` first), the order of XLA's reduce over them on tpu7x (checked
-    bitwise): the weights the caller would renormalize itself.
+    ``renormalize`` (top-8 only) sums each row's 8 weights halves-folded
+    (``w[j] + w[j + 4]`` first), the order of XLA's reduce over them on
+    tpu7x (checked bitwise): the weights the caller would renormalize itself.
     """
-    rows, n = c_ref.shape
+    rows, n = choice.shape
+    slices = n // 128 if n % 128 == 0 and n // 128 * rows <= 128 else 1
 
-    def lanes_of(ref):
+    def lanes_of(x):
         if slices == 1:
-            return ref[...].T
-        tiles = [ref[:, i * 128 : (i + 1) * 128] for i in range(slices)]
+            return x.T
+        tiles = [x[:, i * 128 : (i + 1) * 128] for i in range(slices)]
         if slices * rows < 128:
-            tiles.append(jnp.zeros((128 - slices * rows, 128), ref.dtype))
+            tiles.append(jnp.zeros((128 - slices * rows, 128), x.dtype))
         return jnp.concatenate(tiles, axis=0).T
 
-    c = lanes_of(c_ref)
+    c = lanes_of(choice)
     x = jnp.where(c > NEG, c, NEG)
     index = jax.lax.broadcasted_iota(jnp.int32, x.shape, 0)
     if slices > 1:
@@ -269,7 +268,7 @@ def _select_gather_lanes_kernel(
         index += 128 * sum(
             (lane >= i * rows).astype(jnp.int32) for i in range(1, slices)
         )
-    _, idx, w = top = _top_rows(x, index, lanes_of(s_ref), topk)
+    _, idx, w = top = _top_rows(x, index, lanes_of(scores), topk)
     if slices > 1:
         idx, w = _merge_slices(
             [
@@ -279,6 +278,10 @@ def _select_gather_lanes_kernel(
             topk,
         )
     if renormalize:
+        if topk != 8:
+            raise ValueError(
+                f"the in-kernel renormalization sums 8 weights, not {topk}"
+            )
         halves = [w[j : j + 1] for j in range(8)]
         while len(halves) > 1:
             halves = [
@@ -288,6 +291,18 @@ def _select_gather_lanes_kernel(
         w = _renormalize(w, scale, halves[0])
     elif scale != 1.0:
         w = w * scale
+    return w, idx
+
+
+def _select_gather_lanes_kernel(
+    c_ref, s_ref, w_ref, i_ref, *, topk: int, renormalize: bool, scale: float
+):
+    """``select_gather_lanes``, written ``[rows, topk]``: the passes' results
+    are transposed once at the end."""
+    rows = c_ref.shape[0]
+    w, idx = select_gather_lanes(
+        c_ref[...], s_ref[...], topk=topk, renormalize=renormalize, scale=scale
+    )
     w_ref[...] = w.T[:rows, :topk]
     i_ref[...] = idx.T[:rows, :topk]
 
@@ -328,12 +343,10 @@ def select_gather(
 
 def _select_gather_lanes(choice, scores, topk, renormalize, scale, interpret):
     rows, n = choice.shape
-    slices = n // 128 if n % 128 == 0 and n // 128 * rows <= 128 else 1
     return pl.pallas_call(
         functools.partial(
             _select_gather_lanes_kernel,
             topk=topk,
-            slices=slices,
             renormalize=renormalize,
             scale=scale,
         ),

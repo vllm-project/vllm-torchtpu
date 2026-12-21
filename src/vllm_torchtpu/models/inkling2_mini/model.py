@@ -108,7 +108,7 @@ from .conv_state import (
 from .hf_config import Inkling2LoopTextConfig
 from .ops import all_reduce, attention, attn_res, q_rel_sink
 from .ops.lm_head import Inkling2LMHeadMethod, fp32_accumulate_matmul_nt
-from .quant import ring_replicated_experts
+from .quant import Inkling2Mxfp8MoEMethod, ring_replicated_experts
 
 WeightLoader = Callable[[torch.Tensor, torch.Tensor], None]
 # The message gates of a core layer, in message order (checkpoint names:
@@ -1083,6 +1083,8 @@ class Inkling2MoE(nn.Module):
             # Given a gate, the runner computes the router logits from x itself.
             return self.experts(hidden_states=x, router_logits=x)
         logits, _ = self.gate(x)
+        if isinstance(method, Inkling2Mxfp8MoEMethod):
+            return method.apply_router_logits(routed, x, logits, valid_tokens)
         topk_weights, topk_ids = method.route(routed, x, logits)
         return method.apply_routed(
             routed, x, topk_weights, topk_ids, row_info=valid_tokens

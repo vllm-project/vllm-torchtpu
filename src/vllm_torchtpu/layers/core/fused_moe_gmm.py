@@ -37,6 +37,7 @@ from vllm_torchtpu.kernels.moe_ring_placement import (
     ring_replica_local_ids,
     ring_replica_onehot_combine,
     ring_replica_onehot_routing,
+    ring_replica_onehot_routing_from_scores,
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce import (
     ragged_gather_reduce as ragged_gather_reduce_v1,
@@ -839,6 +840,136 @@ def moe_gmm_rows(
     return rows.reshape(num_tokens, topk, rows.shape[-1])
 
 
+def ring_onehot_routing_applies(
+    num_tokens: int,
+    topk: int,
+    *,
+    use_sparse_core: bool,
+    onehot_moe_permute_threshold: int,
+    skip_padded_tokens: bool = False,
+    has_row_info: bool = False,
+    return_rows: bool = False,
+) -> bool:
+    """Whether ``fused_moe_func`` runs a ring-replicated EP call of
+    ``num_tokens`` tokens on the decode one-hot path, whose routing operands
+    come from ``ring_replica_onehot_routing`` (given routing weights in the
+    rows' dtype). Skipping padded tokens needs their count (``row_info``)."""
+    routes = num_tokens * topk
+    return (
+        use_sparse_core
+        and routes <= onehot_moe_permute_threshold
+        and routes <= ONEHOT_ROUTING_MAX_ROUTES
+        and (not skip_padded_tokens or has_row_info)
+        and not return_rows
+        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
+        and num_tokens > max(0, _DENSE_EXPERT_THRESHOLD)
+    )
+
+
+def _ring_onehot_moe(
+    routing,
+    w1,
+    w1_scale,
+    w1_bias,
+    w2,
+    w2_scale,
+    w2_bias,
+    *,
+    num_groups: int,
+    hidden_size: int,
+    activation: str,
+    rhs_quant_dtype,
+) -> jax.Array:
+    """The GMMs and combine of the decode one-hot ring path, from the routing
+    kernel's ``(group_sizes, sorted_rows, combine, computed)``."""
+    group_sizes, x, combine, computed = routing
+    gmm2_res = _routed_gmm(
+        x,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        group_sizes,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+    # Reads only this rank's rows: the GMMs leave the rest unwritten.
+    return ring_replica_onehot_combine(
+        combine, computed, gmm2_res, num_groups=num_groups
+    )[:, :hidden_size]
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=("topk", "scale", "activation", "rhs_quant_dtype", "ring_replicas"),
+)
+def fused_moe_from_scores_func(
+    hidden_states: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale: jax.Array | None,
+    w2_scale: jax.Array | None,
+    w1_bias: jax.Array | None,
+    w2_bias: jax.Array | None,
+    choice: jax.Array,
+    scores: jax.Array,
+    experts_start: jax.Array,
+    row_info: jax.Array | None = None,
+    *,
+    topk: int,
+    scale: float,
+    activation: str,
+    ring_replicas: tuple[int, int],
+    rhs_quant_dtype: jnp.dtype | None = None,
+) -> jax.Array:
+    """``fused_moe_func``'s decode one-hot ring path on the bias-corrected
+    router's scores rather than its routes: the top ``topk`` of ``choice``
+    with ``scores`` gathered as weights, renormalized and scaled by
+    ``scale`` (``router_topk.select_gather``), in the rows' dtype, selected
+    inside the routing kernel. Bit-identical to routing first and calling
+    ``fused_moe_func`` (with ``row_info``, the count of valid leading rows:
+    as ``skip_padded_tokens``); the caller checks
+    ``ring_onehot_routing_applies``.
+    """
+    if w1_scale is not None and w1_scale.ndim == 3:
+        w1_scale = jnp.expand_dims(w1_scale, 2)
+    if w2_scale is not None and w2_scale.ndim == 3:
+        w2_scale = jnp.expand_dims(w2_scale, 2)
+    hidden_size = hidden_states.shape[1]
+    padded_hidden_size = w1.shape[1] * get_packing_factor(w1.dtype, rhs_quant_dtype)
+    # As fused_moe_func's one-hot path: a non-finite row stays with its token.
+    hidden_states = jnp.where(jnp.isfinite(hidden_states), hidden_states, 0)
+    num_groups, replicas = ring_replicas
+    routing = ring_replica_onehot_routing_from_scores(
+        choice,
+        scores,
+        jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
+        experts_start,
+        topk=topk,
+        scale=scale,
+        weights_dtype=hidden_states.dtype,
+        num_groups=num_groups,
+        experts_per_group=w1.shape[0] - replicas,
+        replicas=replicas,
+        valid_tokens=row_info,
+    )
+    return _ring_onehot_moe(
+        routing,
+        w1,
+        w1_scale,
+        w1_bias,
+        w2,
+        w2_scale,
+        w2_bias,
+        num_groups=num_groups,
+        hidden_size=hidden_size,
+        activation=activation,
+        rhs_quant_dtype=rhs_quant_dtype,
+    )
+
+
 @functools.partial(
     jax.jit,
     static_argnames=(
@@ -975,20 +1106,22 @@ def fused_moe_func(
         raise ValueError("ring_replicas places experts under EP only")
     if (
         ring_replicas is not None
-        and use_sparse_core
-        and num_tokens * topk <= onehot_moe_permute_threshold
-        and num_tokens * topk <= ONEHOT_ROUTING_MAX_ROUTES
-        and (not skip_padded_tokens or row_info is not None)
-        and not return_rows
         and topk_weights.dtype == hidden_states.dtype
-        and envs.TPU_MOE_OWNER_OUTPUT_MODE.lower() != "on"
-        and num_tokens > max(0, _DENSE_EXPERT_THRESHOLD)
+        and ring_onehot_routing_applies(
+            num_tokens,
+            topk,
+            use_sparse_core=use_sparse_core,
+            onehot_moe_permute_threshold=onehot_moe_permute_threshold,
+            skip_padded_tokens=skip_padded_tokens,
+            has_row_info=row_info is not None,
+            return_rows=return_rows,
+        )
     ):
         # The decode one-hot path with its routing operands and sorted rows
         # from one kernel; the same GMMs and combine as the local-id path
         # below. Padded rows (from ``row_info``) are routed to no group.
         num_groups, replicas = ring_replicas
-        group_sizes, x, combine, computed = ring_replica_onehot_routing(
+        routing = ring_replica_onehot_routing(
             topk_ids,
             topk_weights,
             jnp.pad(hidden_states, ((0, 0), (0, padded_hidden_size - hidden_size))),
@@ -998,22 +1131,19 @@ def fused_moe_func(
             replicas=replicas,
             valid_tokens=row_info if skip_padded_tokens else None,
         )
-        gmm2_res = _routed_gmm(
-            x,
+        return _ring_onehot_moe(
+            routing,
             w1,
             w1_scale,
             w1_bias,
             w2,
             w2_scale,
             w2_bias,
-            group_sizes,
+            num_groups=num_groups,
+            hidden_size=hidden_size,
             activation=activation,
             rhs_quant_dtype=rhs_quant_dtype,
         )
-        # Reads only this rank's rows: the GMMs leave the rest unwritten.
-        return ring_replica_onehot_combine(
-            combine, computed, gmm2_res, num_groups=num_groups
-        )[:, :hidden_size]
     if use_ep and experts_start is not None:
         if ring_replicas is None:
             local_ids = topk_ids - experts_start

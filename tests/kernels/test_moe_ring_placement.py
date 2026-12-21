@@ -27,7 +27,9 @@ from vllm_torchtpu.kernels.moe_ring_placement import (
     ring_replica_local_ids,
     ring_replica_onehot_combine,
     ring_replica_onehot_routing,
+    ring_replica_onehot_routing_from_scores,
 )
+from vllm_torchtpu.kernels.router_topk import select_gather
 
 GROUPS, PER_GROUP, REPLICAS, TOPK = 8, 48, 24, 8
 
@@ -464,6 +466,131 @@ def test_onehot_routing_refuses_more_routes_than_it_sorts():
             jnp.zeros((tokens, HIDDEN), jnp.bfloat16),
             0,
         )
+
+
+SCALE = 2.5
+
+
+def _router_scores(tokens, rng, poison=False):
+    """A bias-corrected sigmoid router's (choice, scores) over the experts,
+    with tied choices; ``poison`` makes one row NaN and one +inf."""
+    experts = GROUPS * PER_GROUP
+    logits = rng.normal(size=(tokens, experts)).astype(np.float32)
+    logits[:, 7] = logits[:, 300]
+    scores = 1 / (1 + np.exp(-logits))
+    choice = scores + (rng.normal(size=experts) * 0.01).astype(np.float32)
+    if poison:
+        scores[0] = np.nan
+        choice[0] = np.nan
+        scores[-1, :] = np.inf
+    return jnp.asarray(choice), jnp.asarray(scores)
+
+
+def _routed_then_placed(choice, scores, hidden, group, valid=None, scale=SCALE):
+    """The chain the scores path replaces: the router's top-k kernel, the
+    cast of its weights to the rows' dtype and fused_moe_gmm's zeroing of
+    non-finite ones, then the routing kernel."""
+
+    def chain(c, s, x, start, v):
+        w, ids = select_gather(c, s, TOPK, True, scale, interpret=True)
+        w = w.astype(x.dtype)
+        w = jnp.where(jnp.isfinite(w), w, 0)
+        return ring_replica_onehot_routing(
+            ids,
+            w,
+            x,
+            start,
+            num_groups=GROUPS,
+            experts_per_group=PER_GROUP,
+            replicas=REPLICAS,
+            valid_tokens=v,
+            interpret=True,
+        )
+
+    v = None if valid is None else jnp.array([valid], jnp.int32)
+    out = jax.jit(chain)(choice, scores, hidden, jnp.int32(group * PER_GROUP), v)
+    return [np.asarray(x) for x in out]
+
+
+def _placed_from_scores(choice, scores, hidden, group, valid=None):
+    fn = jax.jit(
+        lambda c, s, x, start, v: ring_replica_onehot_routing_from_scores(
+            c,
+            s,
+            x,
+            start,
+            topk=TOPK,
+            scale=SCALE,
+            weights_dtype=x.dtype,
+            num_groups=GROUPS,
+            experts_per_group=PER_GROUP,
+            replicas=REPLICAS,
+            valid_tokens=v,
+            interpret=True,
+        )
+    )
+    v = None if valid is None else jnp.array([valid], jnp.int32)
+    out = fn(choice, scores, hidden, jnp.int32(group * PER_GROUP), v)
+    return [np.asarray(x) for x in out]
+
+
+def _assert_bitwise(got, want):
+    sizes, sorted_rows, combine, computed = got
+    np.testing.assert_array_equal(sizes, want[0])
+    valid = want[0].sum()
+    assert valid == np.count_nonzero(computed)
+    np.testing.assert_array_equal(
+        sorted_rows[:valid].view(np.uint16), want[1][:valid].view(np.uint16)
+    )
+    np.testing.assert_array_equal(combine.view(np.uint16), want[2].view(np.uint16))
+    np.testing.assert_array_equal(computed, want[3])
+
+
+@pytest.mark.parametrize(
+    "tokens,valid",
+    [(1, None), (8, None), (16, None), (32, None), (42, None), (127, None)]
+    + [(16, 8), (16, 1), (32, 25), (32, 0), (32, 32)],
+)
+def test_onehot_routing_from_scores_is_the_routed_chain_bit_for_bit(tokens, valid):
+    rng = np.random.default_rng(300 + tokens + (valid or 0))
+    choice, scores = _router_scores(tokens, rng, poison=tokens > 1)
+    if valid is not None:
+        # Padded rows are identical, so they share their routes.
+        choice = choice.at[valid:].set(choice[0])
+        scores = scores.at[valid:].set(scores[0])
+    hidden = jnp.asarray(rng.normal(size=(tokens, HIDDEN)), jnp.bfloat16)
+    for g in range(GROUPS):
+        got = _placed_from_scores(choice, scores, hidden, g, valid)
+        assert got[2].dtype == jnp.bfloat16
+        _assert_bitwise(got, _routed_then_placed(choice, scores, hidden, g, valid))
+
+
+def test_onehot_routing_from_scores_check_sees_the_weights_scale():
+    """The bitwise check above fails on routes whose weights are scaled
+    otherwise (the ids and order alone would agree)."""
+    rng = np.random.default_rng(7)
+    choice, scores = _router_scores(32, rng)
+    hidden = jnp.asarray(rng.normal(size=(32, HIDDEN)), jnp.bfloat16)
+    got = _placed_from_scores(choice, scores, hidden, 2)
+    want = _routed_then_placed(choice, scores, hidden, 2, scale=2.0)
+    with pytest.raises(AssertionError):
+        _assert_bitwise(got, want)
+
+
+def test_onehot_routing_from_scores_check_sees_the_padding():
+    """... and on a call that routes the padded rows too."""
+    rng = np.random.default_rng(8)
+    choice, scores = _router_scores(32, rng)
+    hidden = jnp.asarray(rng.normal(size=(32, HIDDEN)), jnp.bfloat16)
+    got = _placed_from_scores(choice, scores, hidden, 2, valid=20)
+    with pytest.raises(AssertionError):
+        _assert_bitwise(got, _routed_then_placed(choice, scores, hidden, 2))
+
+
+def test_onehot_routing_from_scores_refuses_more_rows_than_lanes():
+    choice, scores = _router_scores(129, np.random.default_rng(0))
+    with pytest.raises(ValueError, match="at most 128 tokens"):
+        _placed_from_scores(choice, scores, jnp.zeros((129, HIDDEN), jnp.bfloat16), 0)
 
 
 def _combine_case(tokens, valid, rng, hidden=HIDDEN):

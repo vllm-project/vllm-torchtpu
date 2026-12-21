@@ -18,6 +18,7 @@ import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.compilation import shape_variants
+from vllm_torchtpu.kernels.router_topk import GATHER_LANE_ROWS
 from vllm_torchtpu.layers.adapter.router_topk import (
     rowmax_select,
     rowmax_select_gather,
@@ -363,12 +364,9 @@ def select_experts(
         bias_shape = [1] * (scores.dim() - 1) + [-1]
         bias = e_score_correction_bias.float().view(bias_shape)
         scores_for_choice = scores + bias
-        if (
-            _ROUTER_TOPK == "rowmax"
-            and shape_variants.can_branch_on_token_count()
-            and scores.shape[0] <= _SELECT_GATHER_MAX_ROWS
-            and scores.shape[-1] % 128 == 0
-        ):
+        # select_gather_scores hands these routes to a kernel that selects
+        # them itself: keep the two decisions alike.
+        if _routes_by_select_gather(scores.shape):
             topk_weights, topk_ids = rowmax_select_gather(
                 scores_for_choice, scores, topk, renormalize, routed_scaling_factor
             )
@@ -388,6 +386,50 @@ def select_experts(
 
     weights_dtype = _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
     return topk_weights.to(weights_dtype), topk_ids.to(torch.int32)
+
+
+def _routes_by_select_gather(scores_shape: torch.Size) -> bool:
+    """Whether ``select_experts`` takes a bias-corrected router's routes and
+    weights from ``rowmax_select_gather`` at these ``[rows, experts]``."""
+    return (
+        _ROUTER_TOPK == "rowmax"
+        and shape_variants.can_branch_on_token_count()
+        and scores_shape[0] <= _SELECT_GATHER_MAX_ROWS
+        and scores_shape[-1] % 128 == 0
+    )
+
+
+def select_gather_scores(
+    layer, router_logits: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """``(scores + e_score_correction_bias, scores)`` of ``router_logits``
+    when ``route`` would take ``layer``'s routes from ``rowmax_select_gather``
+    with the weights renormalized and scaled inside its kernel (top-8, rows on
+    the lanes), else None. A kernel that runs ``router_topk.select_gather_lanes``
+    on them (renormalized, ``layer.routed_scaling_factor``) selects the same
+    routes and weights."""
+    rows, experts = router_logits.shape
+    if (
+        _SIMULATION_STRATEGY is not None
+        or layer.custom_routing_function is not None
+        or layer.capture_fn is not None
+        or getattr(layer, "hash_indices_table", None) is not None
+        or (
+            layer.use_grouped_topk
+            and layer.num_expert_group > 1
+            and layer.topk_group < layer.num_expert_group
+        )
+        or layer.e_score_correction_bias is None
+        or not layer.renormalize
+        or layer.moe_config.experts_per_token != 8
+        # Token-count branches last: only where the trace may take them.
+        or not _routes_by_select_gather(router_logits.shape)
+        or rows > GATHER_LANE_ROWS
+    ):
+        return None
+    scores = _apply_scoring_fn(layer.scoring_func, router_logits.float())
+    bias = layer.e_score_correction_bias.float().view(1, experts)
+    return scores + bias, scores
 
 
 def get_experts_start(layer) -> int | None:

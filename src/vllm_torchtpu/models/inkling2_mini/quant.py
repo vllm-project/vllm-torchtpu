@@ -44,8 +44,14 @@ from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExper
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.utils import set_weight_attrs
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.layers.adapter import moe_routing
-from vllm_torchtpu.layers.adapter.fused_moe import prebuild_fused_moe_kernel
+from vllm_torchtpu.layers.adapter.fused_moe import (
+    fused_moe_gmm_from_scores,
+    get_fused_moe_from_scores_op,
+    prebuild_fused_moe_kernel,
+)
 from vllm_torchtpu.layers.adapter.quantization.fp8 import (
     VllmFp8MoEMethodTPU,
     moe_owns_collectives,
@@ -54,6 +60,10 @@ from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4MoEMethod
 from vllm_torchtpu.layers.adapter.quantization.unquantized import (
     VllmUnquantizedConfig,
 )
+from vllm_torchtpu.layers.core.fused_moe_gmm import (
+    resolve_onehot_permute_threshold,
+    ring_onehot_routing_applies,
+)
 from vllm_torchtpu.layers.core.quantization import e8m0_to_fp32_bits
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.inkling2_mini.config import (
@@ -61,6 +71,9 @@ from vllm_torchtpu.models.inkling2_mini.config import (
     INKLING2_LOOP_QUANT_METHOD,
 )
 from vllm_torchtpu.models.inkling2_mini.hf_config import INKLING2_LOOP_ARCHITECTURE
+from vllm_torchtpu.models.inkling2_mini.ops.all_reduce import (
+    MAX_ROWS as DECODE_MAX_ROWS,
+)
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
 if TYPE_CHECKING:
@@ -478,6 +491,79 @@ class Inkling2Mxfp8MoEMethod(VllmFp8MoEMethodTPU):
                 has_row_info=True,
                 ring_replicas=self.ring_replicas,
             )
+            get_fused_moe_from_scores_op(
+                topk=layer.moe_config.experts_per_token,
+                scale=layer.routed_scaling_factor,
+                activation=activation_str,
+                ring_replicas=self.ring_replicas,
+            )
+        self._onehot_permute_threshold = resolve_onehot_permute_threshold()
+
+    def apply_router_logits(
+        self,
+        layer: RoutedExperts,
+        x: torch.Tensor,
+        router_logits: torch.Tensor,
+        row_info: torch.Tensor,
+    ) -> torch.Tensor:
+        """``apply_routed`` of ``route``'s routes of ``router_logits``, with
+        ``row_info`` the count of valid leading rows. A decode bucket of
+        ring-replicated experts selects those routes inside its routing
+        kernel instead: one call fewer per layer, the same routes and
+        weights."""
+        scores = self._in_kernel_routing(layer, x, router_logits)
+        if scores is None:
+            topk_weights, topk_ids = self.route(layer, x, router_logits)
+            return self.apply_routed(layer, x, topk_weights, topk_ids, row_info)
+        assert self.ring_replicas is not None
+        layer = cast("TpuRoutedExperts", layer)
+        # Parameters in the order route + apply_routed read them (score bias,
+        # w13, w2, their scales, experts_start, then the count): the larger
+        # buckets' trace takes that path and is handed these executables, so
+        # both must lift the same graph inputs in the same order.
+        return fused_moe_gmm_from_scores(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            *scores,
+            layer._experts_start,
+            row_info,
+            topk=layer.moe_config.experts_per_token,
+            scale=layer.routed_scaling_factor,
+            activation=self._checked_activation(),
+            ring_replicas=self.ring_replicas,
+        )
+
+    def _in_kernel_routing(
+        self, layer: RoutedExperts, x: torch.Tensor, router_logits: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor] | None:
+        """The router's ``(choice, scores)`` when ``route`` would take the
+        routes from ``rowmax_select_gather`` and ``apply_routed`` (given a
+        row count) would run the ring one-hot path, else None."""
+        if (
+            self.ring_replicas is None
+            or not self.takes_routes()
+            or x.device.type != "tpu"
+            or self._tpu_topk_weights_float32
+            or envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or layer.capture_fn is not None
+            or not shape_variants.can_branch_on_token_count()
+            # The decode traces' bound, first: a branch at a token count the
+            # model already branches on adds no trace to the warmup.
+            or x.shape[0] > DECODE_MAX_ROWS
+            or not ring_onehot_routing_applies(
+                x.shape[0],
+                layer.moe_config.experts_per_token,
+                use_sparse_core=envs.USE_MOE_SPARSE_CORE,
+                onehot_moe_permute_threshold=self._onehot_permute_threshold,
+                skip_padded_tokens=True,
+                has_row_info=True,
+            )
+        ):
+            return None
+        return moe_routing.select_gather_scores(layer, router_logits)
 
 
 def mxfp8_to_kernel_layout(
