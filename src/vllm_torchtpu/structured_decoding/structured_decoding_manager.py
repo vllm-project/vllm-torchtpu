@@ -23,6 +23,10 @@ from vllm.utils.torch_utils import PIN_MEMORY
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
 from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
+from vllm_torchtpu.layers.core.attention_metadata import (
+    stage_h2d_upload,
+    zeros_h2d_source,
+)
 from vllm_torchtpu.tracing.annotation import TraceAnnotation
 
 if TYPE_CHECKING:
@@ -105,6 +109,37 @@ class StructuredDecodingManager:
         )
         return mask_stride
 
+    def _alloc_mask_buffers(
+        self, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Return zeroed, recycled 1D staging buffers and their 2D CPU views.
+
+        Sampling runs per chunk after the step's input-staging fence is
+        recorded, so each upload takes its own buffer instead of rewriting the
+        shared `*_cpu` tensors (kept for startup precompile and bucket sizing).
+        """
+        num_words = self.grammar_bitmask_cpu.shape[1]
+        require_buf = zeros_h2d_source(self.runner, num_rows, dtype=torch.bool)
+        bitmask_buf = zeros_h2d_source(
+            self.runner, num_rows * num_words, dtype=torch.int32
+        )
+        return (
+            require_buf,
+            require_buf.view(num_rows, 1),
+            bitmask_buf,
+            bitmask_buf.view(num_rows, num_words),
+        )
+
+    def _upload_mask_buffers(
+        self, require_buf: torch.Tensor, bitmask_buf: torch.Tensor, num_rows: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Upload 1D staged mask buffers as 2D tensors to `self.runner.device`."""
+        num_words = self.grammar_bitmask_cpu.shape[1]
+        return (
+            stage_h2d_upload(self.runner, require_buf, shape=(num_rows, 1)),
+            stage_h2d_upload(self.runner, bitmask_buf, shape=(num_rows, num_words)),
+        )
+
     def prepare_structured_decoding_input(
         self,
         logits: torch.Tensor,
@@ -119,7 +154,8 @@ class StructuredDecodingManager:
         rows allocated per request when speculative decoding is enabled.
         Each chunk covers requests [cur_start_idx, cur_end_idx) of the input
         batch, so global batch indices are shifted to chunk-local rows and
-        requests outside the chunk are skipped.
+        requests outside the chunk are skipped. Non-empty chunks reach
+        `self.runner.device` through `stage_h2d_upload`.
         """
         padded_num_reqs = logits.shape[0]
         req_id_to_index = self.runner.input_batch.req_id_to_index
@@ -149,22 +185,22 @@ class StructuredDecodingManager:
 
         # Standard path: handles all structured batches (all-structured,
         # mixed, or permuted).
-        self.grammar_bitmask_cpu[:padded_num_reqs].zero_()
-        self.require_structured_out_cpu[:padded_num_reqs].zero_()
+        require_buf, require_cpu, bitmask_buf, bitmask_cpu = self._alloc_mask_buffers(
+            padded_num_reqs
+        )
 
         if num_local == 1:
-            self.grammar_bitmask_cpu[local_indices[0]].copy_(
-                torch.from_numpy(bitmask[mask_rows[0]])
-            )
+            bitmask_cpu[local_indices[0]].copy_(torch.from_numpy(bitmask[mask_rows[0]]))
         else:
-            self.grammar_bitmask_cpu[local_indices] = torch.from_numpy(
-                bitmask[mask_rows]
-            )
-        self.require_structured_out_cpu[local_indices] = True
+            bitmask_cpu[local_indices] = torch.from_numpy(bitmask[mask_rows])
+        require_cpu[local_indices] = True
 
+        require_dev, bitmask_dev = self._upload_mask_buffers(
+            require_buf, bitmask_buf, padded_num_reqs
+        )
         return (
-            self.require_structured_out_cpu[:padded_num_reqs].to(logits.device),
-            self.grammar_bitmask_cpu[:padded_num_reqs].to(logits.device),
+            require_dev,
+            bitmask_dev,
             self.structured_decode_arange,
         )
 
@@ -192,28 +228,42 @@ class StructuredDecodingManager:
         step and row `s_r` covers the bonus token.
 
         Returns `(require_target, target_bitmask, require_bonus,
-        bonus_bitmask, arange)`; the first two are None when `target_logits`
-        is None.
+        bonus_bitmask, arange)` uploaded to `self.runner.device` through
+        `stage_h2d_upload`; the first two are None when `target_logits` is
+        None.
         """
-        padded_bonus_rows = bonus_logits.shape[0]
-        self.grammar_bitmask_cpu[:padded_bonus_rows].zero_()
-        self.require_structured_out_cpu[:padded_bonus_rows].zero_()
-
-        padded_target_rows = 0
-        target_row_starts = None
-        if target_logits is not None:
-            assert draft_lengths_cpu is not None
-            padded_target_rows = target_logits.shape[0]
-            self.target_grammar_bitmask_cpu[:padded_target_rows].zero_()
-            self.require_structured_out_target_cpu[:padded_target_rows].zero_()
-            # Chunk-local start row of each request's drafts in target_logits.
-            target_row_starts = np.zeros(len(draft_lengths_cpu) + 1, dtype=np.int64)
-            np.cumsum(draft_lengths_cpu, out=target_row_starts[1:])
-
         req_id_to_index = self.runner.input_batch.req_id_to_index
         bitmask = grammar_output.grammar_bitmask
         req_ids = grammar_output.structured_output_request_ids
         mask_stride = self._mask_stride(bitmask, req_ids)
+
+        padded_target_rows = 0
+        target_row_starts = None
+        require_target_buf = None
+        require_target_cpu = None
+        target_bitmask_buf = None
+        target_bitmask_cpu = None
+        if target_logits is not None:
+            assert draft_lengths_cpu is not None
+            padded_target_rows = target_logits.shape[0]
+            (
+                require_target_buf,
+                require_target_cpu,
+                target_bitmask_buf,
+                target_bitmask_cpu,
+            ) = self._alloc_mask_buffers(padded_target_rows)
+            # Chunk-local start row of each request's drafts in target_logits.
+            target_row_starts = np.zeros(len(draft_lengths_cpu) + 1, dtype=np.int64)
+            np.cumsum(draft_lengths_cpu, out=target_row_starts[1:])
+
+        padded_bonus_rows = bonus_logits.shape[0]
+        (
+            require_bonus_buf,
+            require_bonus_cpu,
+            bonus_bitmask_buf,
+            bonus_bitmask_cpu,
+        ) = self._alloc_mask_buffers(padded_bonus_rows)
+
         for grammar_idx, req_id in enumerate(req_ids):
             mask_row = grammar_idx * mask_stride
             num_drafts = len(scheduled_spec_decode_tokens.get(req_id, ()))
@@ -226,6 +276,8 @@ class StructuredDecodingManager:
                     f"chunk without target_logits scheduled drafts for request {req_id}"
                 )
                 assert draft_lengths_cpu is not None
+                assert target_bitmask_cpu is not None
+                assert require_target_cpu is not None
                 if draft_lengths_cpu[local_index] != num_drafts:
                     raise ValueError(
                         f"Draft lengths mismatch for request {req_id}: "
@@ -233,31 +285,33 @@ class StructuredDecodingManager:
                         f"{draft_lengths_cpu[local_index]} drafts."
                     )
                 row = int(target_row_starts[local_index])
-                self.target_grammar_bitmask_cpu[row : row + num_drafts] = (
-                    torch.from_numpy(bitmask[mask_row : mask_row + num_drafts])
+                target_bitmask_cpu[row : row + num_drafts] = torch.from_numpy(
+                    bitmask[mask_row : mask_row + num_drafts]
                 )
-                self.require_structured_out_target_cpu[row : row + num_drafts] = True
+                require_target_cpu[row : row + num_drafts] = True
             # Bonus row.
-            self.grammar_bitmask_cpu[local_index] = torch.from_numpy(
+            bonus_bitmask_cpu[local_index] = torch.from_numpy(
                 bitmask[mask_row + num_drafts]
             )
-            self.require_structured_out_cpu[local_index] = True
+            require_bonus_cpu[local_index] = True
 
         if target_logits is not None:
-            require_target = self.require_structured_out_target_cpu[
-                :padded_target_rows
-            ].to(bonus_logits.device)
-            target_bitmask = self.target_grammar_bitmask_cpu[:padded_target_rows].to(
-                bonus_logits.device
+            assert require_target_buf is not None
+            assert target_bitmask_buf is not None
+            require_target, target_bitmask = self._upload_mask_buffers(
+                require_target_buf, target_bitmask_buf, padded_target_rows
             )
         else:
             require_target = None
             target_bitmask = None
+        require_bonus, bonus_bitmask = self._upload_mask_buffers(
+            require_bonus_buf, bonus_bitmask_buf, padded_bonus_rows
+        )
         return (
             require_target,
             target_bitmask,
-            self.require_structured_out_cpu[:padded_bonus_rows].to(bonus_logits.device),
-            self.grammar_bitmask_cpu[:padded_bonus_rows].to(bonus_logits.device),
+            require_bonus,
+            bonus_bitmask,
             self.structured_decode_arange,
         )
 
