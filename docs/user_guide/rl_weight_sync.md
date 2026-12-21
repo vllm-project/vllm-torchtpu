@@ -95,7 +95,7 @@ Each rule has:
 
 `get_weight_mapping_manifest()` and `apply_converted_weights()` fail closed on configurations that are not supported for in-place post-PWAL weight sync:
 
-- **Parallelism:** Supports TP, DP, EP (`ep_size`, `moe_tp_size`), and decode context parallelism (`DCP > 1`, which only shards the KV cache and leaves weight sharding unchanged). Under EP, DP coordinates are read from `get_dp_group()` so permuted Ray DP labels are handled safely. Raises `NotImplementedError` for:
+- **Parallelism:** Supports TP, DP, EP (`ep_size`, `moe_tp_size`), and DCP (`DCP > 1`). Under EP, DP coordinates are read from `get_dp_group()` so permuted Ray DP labels are handled safely. Raises `NotImplementedError` for:
   - Pipeline parallelism (`PP > 1`) and prefill context parallelism (`PCP > 1`),
   - Expert load balancing (`enable_eplb` or `num_redundant_experts > 0`),
   - `TPU_EXPERT_PLACEMENT` or `TPU_MOE_HIERARCHICAL_EP`,

@@ -263,9 +263,7 @@ def _check_supported(
     vllm_config: Any = None,
 ) -> None:
     if parallel_config is not None:
-        # Note: decode_context_parallel_size (DCP) only shards the KV cache
-        # across sequence positions and does not affect parameter shapes or
-        # weight sharding (which depend only on tp, dp, ep, moe_tp).
+        # DCP does not affect weight sharding for supported layers.
         for attr, label in (
             ("pipeline_parallel_size", "PP"),
             ("prefill_context_parallel_size", "PCP"),

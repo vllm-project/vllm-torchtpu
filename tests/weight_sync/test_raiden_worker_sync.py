@@ -1290,7 +1290,6 @@ def test_raiden_worker_sync_real_tpu_delta_bind_and_rebind() -> None:
 
 
 def test_raiden_collect_variables_and_mesh_shapes_with_dcp() -> None:
-    """DCP > 1 must bind the same Raiden variables and mesh shapes as DCP = 1."""
     model = Qwen2ForCausalLM(tp_size=8)
     coords = ShardingCoords(tp_rank=3, tp_size=8, dp_rank=0, dp_size=1)
     pc_dcp1 = SimpleNamespace(

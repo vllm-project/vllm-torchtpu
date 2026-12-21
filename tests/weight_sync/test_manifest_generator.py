@@ -577,7 +577,6 @@ def test_fail_closed_config_guards(kwargs: dict[str, Any], match: str) -> None:
 
 
 def test_dcp_allowed_and_matches_dcp1() -> None:
-    """DCP > 1 only shards KV cache and must produce an identical weight manifest."""
     for tp_size, dcp_size in ((4, 2), (8, 4)):
         model = Qwen2ForCausalLM(tp_size=tp_size)
         pc_dcp1 = SimpleNamespace(
