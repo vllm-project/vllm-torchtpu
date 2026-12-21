@@ -68,6 +68,19 @@ class SharedFeatures:
     # (models/qwen3_5/README.md, "GDN kernel copy").
     gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
 
+    # The module whose `get_model_all_reduce()` supplies the platform's
+    # `ModelAllReduce` (`distributed/tpu_communicator.install_model_all_reduce`)
+    # for a model class that does not implement `SupportsModelAllReduce`
+    # (`models/qwen3_5`: the hierarchical TP4 all-reduce under the Qwen3.8-2.4T
+    # decode profile). A model that supplies its own as well fails to load.
+    # Off by default: the TP4 all-reduce sums in a fixed order, not XLA's, and
+    # is validated only on Qwen3.8-2.4T decode at DP x TP4. TODO(yinlin09):
+    # removed when the model directory owns its model class and implements
+    # `SupportsModelAllReduce`, or when the kernel moves to a shared home after
+    # a same-rig decode A/B of a second model with TP4 on two chips shows no
+    # slower step.
+    model_all_reduce_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
