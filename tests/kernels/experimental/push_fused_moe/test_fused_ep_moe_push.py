@@ -516,6 +516,73 @@ def test_replica_slots_choose_copies_and_serve_the_same_tokens(replicas, split, 
     assert not np.array_equal(control.view(np.uint16), want.view(np.uint16))
 
 
+@pytest.mark.parametrize("rows", [288, 512, 1024])
+@pytest.mark.parametrize("split_rows", [0, 64], ids=["no_split", "split64"])
+@pytest.mark.parametrize("wide", [False, True])
+def test_large_copy_choice_serves_the_same_tokens(rows, split_rows, wide):
+    """On steps above COPY_CHOICE_TOKENS rows a shard, large_copy_choice runs
+    the routing exchange's copy choice by visit cost after the shards' own
+    split (copy_split_rows): with three prefilling ranks whose rows favour
+    rank 0's experts the output equals the unreplicated layer's bit for bit,
+    and a control whose copies hold zero weights differs, so copies were
+    computed on."""
+    mesh = _mesh()
+    replicas = 2
+    primaries = FP4_SHAPE["e_total"] // EP
+    weights = _fp4_weights(mesh, 61, rhs_qb=512, **FP4_SHAPE)
+    shard = NamedSharding(mesh, P(AXIS))
+    src = jnp.asarray(_replica_slot_source(primaries, replicas, EP))
+    placed = tuple(jax.device_put(jnp.take(w, src, axis=0), shard) for w in weights)
+    is_copy = jnp.asarray(np.arange(len(src)) % (primaries + replicas) >= primaries)
+    zeroed = tuple(
+        jax.device_put(
+            jnp.where(is_copy.reshape((-1,) + (1,) * (w.ndim - 1)), 0, w).astype(
+                w.dtype
+            ),
+            shard,
+        )
+        for w in placed
+    )
+    tokens = EP * rows
+    x, _ = _inputs(
+        mesh, 63, hidden=FP4_SHAPE["hidden"], e_logical=FP4_SHAPE["e_total"],
+        tokens=tokens,
+    )  # fmt: skip
+    rng = np.random.default_rng(65)
+    g = np.full((tokens, FP4_SHAPE["e_total"]), -np.inf, np.float32)
+    for r in (1, 4, 6):
+        for i in range(rows - 8):
+            row = r * rows + i
+            g[row] = -8.0 + rng.normal(0, 0.1, FP4_SHAPE["e_total"])
+            g[row, :primaries] = 8.0 - rng.permutation(primaries)
+    gating = jax.device_put(g, shard)
+    common = dict(
+        topk=TOPK, renormalize=True, mesh=mesh, capacity=CAPACITY,
+        weight_format=WeightFormat.FP4, rhs_qb=512, sharded_plan=True,
+        scoring_fn="sqrtsoftplus", routed_scaling_factor=2.5,
+        act_fn="silu_and_mul_with_clamp", sc_prepush=1, tc_exchange=True,
+        exchange_row_gather=True, table_kernel=True, exchange_tables=True,
+        kernel_plan_tables=True, pair_kernel=True, wide_pair_kernel=wide,
+        onehot_scale_slab=True,
+    )  # fmt: skip
+
+    def layer(x, gating, ws, k):
+        if not k:
+            return fused_ep_moe_push(x, *ws, gating, **common)
+        return fused_ep_moe_push(
+            x, *ws, gating, replica_slots=k, copy_split_rows=split_rows,
+            large_copy_choice=True, **common,
+        )  # fmt: skip
+
+    run = jax.jit(layer, static_argnums=3, compiler_options=_AS_SERVED)
+    want = np.asarray(run(x, gating, weights, 0))
+    got = np.asarray(run(x, gating, placed, replicas))
+    assert np.isfinite(got.astype(np.float32)).all()
+    np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))
+    control = np.asarray(run(x, gating, zeroed, replicas))
+    assert not np.array_equal(control.view(np.uint16), want.view(np.uint16))
+
+
 @pytest.mark.parametrize(
     "rows,routed,topk",
     [(16, 6, TOPK), (32, 30, TOPK), (32, 30, 6), (64, 60, TOPK), (64, 60, 6)],

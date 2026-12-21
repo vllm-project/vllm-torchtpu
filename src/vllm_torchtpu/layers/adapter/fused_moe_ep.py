@@ -309,6 +309,7 @@ def _build_op(
             if envs.MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS:
                 impl_kw["copy_split_rows"] = envs.MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS
                 impl_kw["copy_split_self"] = envs.MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF
+            impl_kw["large_copy_choice"] = envs.MOE_FUSED_EP_PUSH_LARGE_COPY_CHOICE
     elif replica_slots:
         raise ValueError("a replica expert layout needs MOE_FUSED_EP_KERNEL_IMPL=push")
 

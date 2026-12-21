@@ -477,6 +477,7 @@ def fused_ep_moe_push(
     replica_slots=0,
     copy_split_rows=0,
     copy_split_self=False,
+    large_copy_choice=False,
     shared_row_copies=False,
     fused_pair_tables=False,
     exchange_done_in_shared=False,
@@ -598,8 +599,12 @@ def fused_ep_moe_push(
     (plan_kernel.large_step_copy_slots): the odd rows of a hot expert it
     routes at least that many rows to go to the copy, and with
     `copy_split_self` all of those rows of a hot expert the shard owns itself.
-    With 0 those steps compute on the primaries. Every copy holds the same
-    weights, so outputs are those of the unreplicated layout.
+    With 0 those steps compute on the primaries. `large_copy_choice` then
+    runs the exchange kernel's choice in those steps too, after the shards'
+    own split: it moves a hot expert, from every source, onto a copy slot no
+    source routes to when the copy's destination stays below the owner's
+    modelled visit time (plan_kernel._copy_choice's `cost`). Every copy holds
+    the same weights, so outputs are those of the unreplicated layout.
 
     `own_rows_direct` has the HBM-staged expert kernel read a shard's rows for
     its own experts from the sorted rows and write their results from VMEM,
@@ -891,10 +896,14 @@ def fused_ep_moe_push(
         and exchange_tables
         and kernel_plan_tables
         and form.quantized_activations
-        and not wide_pairs
-        and t_local <= COPY_CHOICE_TOKENS
+        and (
+            (t_local <= COPY_CHOICE_TOKENS and not wide_pairs)
+            or (large_copy_choice and t_local > COPY_CHOICE_TOKENS)
+        )
         else 0
     )
+    # Above COPY_CHOICE_TOKENS the choice follows the shards' own split.
+    large_copy_cost = bool(copy_replicas) and t_local > COPY_CHOICE_TOKENS
 
     # The pair tables inside the expert kernel (its `pair_tables`): the
     # decode steps build_pair_tables serves, on the split exchange (whose
@@ -1087,7 +1096,7 @@ def fused_ep_moe_push(
             topk_weights = topk_weights * jnp.float32(routed_scaling_factor)
         topk_weights = jnp.where(row_routes, topk_weights, 0.0)
         topk_idx = jnp.where(row_routes, topk_idx, jnp.int32(e_total))
-        if replica_slots and copy_split_rows and not copy_replicas:
+        if replica_slots and copy_split_rows and (not copy_replicas or large_copy_cost):
             # After the padding rows route nowhere, so only real rows count.
             topk_idx = large_step_copy_slots(
                 topk_idx,
@@ -1354,6 +1363,8 @@ def fused_ep_moe_push(
                 topk=topk,
                 e_total=e_total,
                 shard_stride=ragged_stride,
+                replicas=copy_replicas,
+                moved=copy_moved,
             )
             pair_tables = (pos_k, mirror_k)
         elif fused:
@@ -1801,6 +1812,7 @@ def fused_ep_moe_push(
                 single_barrier=bool(single_barrier),
                 scatter_rows=wide_pairs,
                 replicas=copy_replicas,
+                copy_cost=large_copy_cost,
             )
             if split_shared:
                 start, done = build_exchange_rows_tables_split(
@@ -1839,6 +1851,7 @@ def fused_ep_moe_push(
                             tile_m=capacity,
                             light_prepush=light_prepush,
                             replicas=copy_replicas,
+                            copy_cost=large_copy_cost,
                         )
                         shared_in, side_out = gate_up(
                             shared_in, w13, s13, limit=shared_limit, side=side
@@ -2058,6 +2071,7 @@ def fused_ep_moe_push(
         replica_slots,
         copy_split_rows,
         bool(copy_split_self),
+        bool(large_copy_choice),
         bool(shared_row_copies),
         fused_pairs,
         bool(exchange_done_in_shared),

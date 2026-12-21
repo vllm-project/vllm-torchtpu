@@ -1156,6 +1156,213 @@ def test_tile_height_ladders():
             tile_height_rungs(128, bad)
 
 
+def _visit_units_reference(r):
+    """plan_kernel._visit_units in numpy."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel as pk
+
+    r = np.asarray(r, np.int64)
+    n_full = np.maximum(r - 1, 0) // 128
+    last = r - n_full * 128
+    rung = np.full_like(r, pk._FULL_TILE_UNITS)
+    for h, u in reversed(pk._RUNG_UNITS):
+        rung = np.where(last <= h, u, rung)
+    units = n_full * pk._FULL_TILE_UNITS + rung + pk._VISIT_ISSUE_UNITS
+    return np.where(r > 0, units, 0)
+
+
+def _cost_choice_reference(counts, ep, g, replicas):
+    """The rounds of plan_kernel._cost_rounds in numpy: moved [ep, replicas]."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe import plan_kernel as pk
+
+    hot0, rep0 = pk.replica_layout(g, replicas)
+    total = counts.sum(0).reshape(ep, g).astype(np.int64)
+    units = _visit_units_reference
+    chunk = counts.sum(1) >= pk._CHUNK_PAIRS
+    visits = (total > 0).sum(1)
+    c = units(total).sum(1) + np.where(
+        chunk, pk._CHUNK_UNITS + pk._CHUNK_VISIT_UNITS * visits, 0
+    )
+    moved = np.zeros((ep, replicas), bool)
+    for _ in range(pk.COPY_CHOICE_PASSES):
+        for k in range(replicas):
+            p_rows = total[:, hot0 + k].copy()
+            q_rows = np.roll(total[:, rep0 + k], -(1 + k))
+            dq = units(q_rows + p_rows) - units(q_rows)
+            host_c = np.roll(c, -(1 + k))
+            mv = (p_rows > 0) & (q_rows == 0) & ~moved[:, k] & (host_c + dq < c)
+            c = c - np.where(mv, units(p_rows), 0) + np.roll(np.where(mv, dq, 0), 1 + k)
+            total[:, hot0 + k] = np.where(mv, 0, total[:, hot0 + k])
+            total[:, rep0 + k] += np.roll(np.where(mv, p_rows, 0), 1 + k)
+            moved[:, k] |= mv
+    return moved
+
+
+def _prefill_replica_counts(ep, primaries, replicas, busy, seed):
+    """rows_by_dest [ep, e_total] of a prefill-sized step: `busy` shards with
+    1020 rows of 6 skewed picks over the primaries, the rest 6 rows each; the
+    busy shards split their heavy hot experts onto the copies as
+    large_step_copy_slots does (odd rows), so some copy slots are taken."""
+    g = primaries + replicas
+    e_total = ep * g
+    hot0, rep0 = g - 2 * replicas, g - replicas
+    rng = np.random.default_rng(seed)
+    # The hot slots take the heaviest picks, as a replica layout places them.
+    prim = np.array(
+        [d * g + hot0 + k for k in range(replicas) for d in range(ep)]
+        + [d * g + j for d in range(ep) for j in range(hot0)]
+    )
+    pop = 1.0 / np.arange(1, prim.size + 1) ** 0.9
+    counts = np.zeros((ep, e_total), np.int64)
+    for s in range(ep):
+        rows = 1020 if s < busy else 6
+        for _ in range(rows):
+            counts[s, rng.choice(prim, 6, replace=False, p=pop / pop.sum())] += 1
+        for d in range(ep):
+            for k in range(replicas):
+                h = d * g + hot0 + k
+                if counts[s, h] >= 64:
+                    c = ((d + 1 + k) % ep) * g + rep0 + k
+                    counts[s, c] += counts[s, h] // 2
+                    counts[s, h] -= counts[s, h] // 2
+    return counts.astype(np.int32), e_total
+
+
+@pytest.mark.parametrize("busy", [1, 2, 3, 8])
+@pytest.mark.parametrize("seed", [0, 1])
+def test_copy_choice_by_cost_moves_onto_empty_copies(busy, seed):
+    """plan_kernel._copy_choice with `cost` (interpret mode) moves exactly the
+    numpy rounds' hot experts, each only onto a copy slot no source routes
+    to, every source's run with it; the flags report them."""
+    from jax.experimental import pallas as pl
+
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        LANES,
+        _copy_choice,
+        _moved_flags,
+        _seg3,
+    )
+
+    ep, primaries, replicas = 8, 48, 4
+    g = primaries + replicas
+    counts, e_total = _prefill_replica_counts(ep, primaries, replicas, busy, seed)
+    r3 = np.zeros((ep, ep, LANES), np.int32)
+    r3[:, :, :g] = counts.reshape(ep, ep, g)
+    me = 0
+    seg_start = np.cumsum(counts[me]) - counts[me]
+
+    def kernel(r3_ref, seg_ref, r3_o, seg_o, flags_o):
+        rows, seg, moved = _copy_choice(
+            [r3_ref[s] for s in range(ep)], seg_ref[...], ep=ep, g=g,
+            replicas=replicas, cost=True,
+        )  # fmt: skip
+        for s, x in enumerate(rows):
+            r3_o[s] = x
+        seg_o[...] = seg
+        flags_o[...] = _moved_flags(moved, ep=ep, replicas=replicas)
+
+    got_r3, got_seg, got_flags = (
+        np.asarray(x)
+        for x in pl.pallas_call(
+            kernel,
+            out_shape=(
+                jax.ShapeDtypeStruct((ep, ep, LANES), jnp.int32),
+                jax.ShapeDtypeStruct((ep, LANES), jnp.int32),
+                jax.ShapeDtypeStruct((1, LANES), jnp.int32),
+            ),
+            interpret=True,
+        )(jnp.asarray(r3), _seg3(jnp.asarray(seg_start), ep, g))
+    )
+    moved = _cost_choice_reference(counts, ep, g, replicas)
+    assert moved.any(), "the routing should move some hot experts"
+    np.testing.assert_array_equal(got_flags[0, : ep * replicas], moved.reshape(-1))
+    slot = _chosen_slots(moved, ep, g, replicas)
+    total = counts.sum(0)
+    for p in np.nonzero(slot != np.arange(e_total))[0]:
+        assert total[slot[p]] == 0, "a hot expert moved onto a taken copy slot"
+    want = np.zeros_like(counts)
+    for e in range(e_total):
+        want[:, slot[e]] += counts[:, e]
+    np.testing.assert_array_equal(got_r3[:, :, :g].reshape(ep, e_total), want)
+    want_seg = seg_start.copy()
+    moved_from = np.nonzero(slot != np.arange(e_total))[0]
+    want_seg[slot[moved_from]] = seg_start[moved_from]
+    np.testing.assert_array_equal(np.asarray(got_seg)[:, :g].reshape(-1), want_seg)
+
+
+@pytest.mark.parametrize("seed", [0, 1, 2])
+def test_pair_rows_kernel_follows_the_copy_choice(seed):
+    """plan_kernel.build_pair_rows with the copy choice's flags, on payload
+    words naming primary slots and plan tables whose bases are per payload
+    slot (_pull_moved), equals the plain kernel on words naming the chosen
+    slots: the slab rows land on the copies' owners."""
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.layer import (
+        _exchange_layout,
+        _pack_routing_exchange,
+    )
+    from vllm_torchtpu.kernels.experimental.push_fused_moe.plan_kernel import (
+        LANES,
+        build_local_ranks,
+        build_pair_rows,
+        build_push_tables,
+    )
+
+    ep, primaries, replicas, t_local, topk, block = 8, 48, 4, 1024, 6, 256
+    g = primaries + replicas
+    e_total = ep * g
+    rng = np.random.default_rng(seed)
+    prim = np.array([d * g + j for d in range(ep) for j in range(primaries)])
+    idx = np.full((ep * t_local, topk), e_total, np.int32)
+    for s in range(ep):
+        rows = 1020 if s == 2 else 6
+        for i in range(rows):
+            idx[s * t_local + i] = rng.choice(prim, topk, replace=False)
+    moved = rng.random((ep, replicas)) < 0.5
+    slot = _chosen_slots(moved, ep, g, replicas)
+    routed = idx < e_total
+    chosen_idx = np.where(routed, slot[np.minimum(idx, e_total - 1)], idx)
+    flags = np.zeros((1, LANES), np.int32)
+    flags[0, : ep * replicas] = moved.reshape(-1)
+    layout = _exchange_layout(t_local, topk, e_total, True)
+    bits = jnp.zeros((t_local,), jnp.int32)
+
+    def payload(ids):
+        out = []
+        for s in range(ep):
+            counts, _, _, words = build_local_ranks(
+                jnp.asarray(ids.reshape(ep, -1)[s]), e_total=e_total, topk=topk,
+                block=block, interpret=True,
+            )  # fmt: skip
+            out.append(_pack_routing_exchange(words, bits, counts, layout))
+        rows = -(-layout[2] // 1024) * 8
+        out = jnp.pad(jnp.stack(out), ((0, 0), (0, rows * 128 - layout[2])))
+        return out.reshape(ep, rows, 128)
+
+    kw = dict(ep=ep, t_local=t_local, block=block, e_total=e_total, tile_m=128)
+    counts = _counts(chosen_idx, ep, t_local, e_total)
+    for me in (0, 3, (2 + 1 + 1) % ep):
+        seg_start = jnp.asarray(np.cumsum(counts[me]) - counts[me])
+        rb, mb, run = build_push_tables(
+            _gathered(chosen_idx, me, kw).rows_by_dest, seg_start, jnp.int32(me),
+            ep=ep, n_pre=2, tile_m=128, interpret=True,
+        )[8]  # fmt: skip
+        pull = np.arange(e_total)
+        pull[slot != np.arange(e_total)] = slot[slot != np.arange(e_total)]
+        stride = host.ragged_stride_bound(ep * t_local, topk, e_total, 128)
+        common = dict(
+            ep=ep, t_local=t_local, topk=topk, e_total=e_total, shard_stride=stride,
+            interpret=True,
+        )  # fmt: skip
+        me_ = jnp.int32(me)
+        want = build_pair_rows(payload(chosen_idx), rb, mb, run, me_, **common)
+        rb_p, mb_p = (jnp.asarray(np.asarray(b)[pull]) for b in (rb, mb))
+        got = build_pair_rows(
+            payload(idx), rb_p, mb_p, run, me_, replicas=replicas,
+            moved=jnp.asarray(flags), **common,
+        )  # fmt: skip
+        for g_arr, w_arr in zip(got, want):
+            np.testing.assert_array_equal(np.asarray(g_arr), np.asarray(w_arr))
+
+
 def _large_step_copy_reference(ids, ep, g, replicas, split_rows, me=None):
     """large_step_copy_slots in numpy: the odd rows of a hot expert this
     shard routes at least split_rows rows to go to the expert's copy; with

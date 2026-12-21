@@ -167,6 +167,7 @@ if TYPE_CHECKING:
     MOE_FUSED_EP_PUSH_SHARED_DOWN_IN_KERNEL: bool = True
     MOE_FUSED_EP_PUSH_COPY_SPLIT_ROWS: int = 64
     MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF: bool = True
+    MOE_FUSED_EP_PUSH_LARGE_COPY_CHOICE: bool = True
     TPU_EXPERT_PLACEMENT: str = ""
     TPU_LATENT_PROJ_INTRA_CHIP_TP: bool = False
     TPU_TOKEN_BUCKET_EXTRA: list[int] = []
@@ -1378,6 +1379,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # two-shard layer).
     "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF": env_bool(
         "MOE_FUSED_EP_PUSH_COPY_SPLIT_SELF", True
+    ),
+    # MOE_FUSED_EP_KERNEL_IMPL=push with a replica expert layout: in those
+    # larger steps the routing exchange's copy choice runs too, after each
+    # shard's own split, and moves a hot expert onto a copy no source routes
+    # to when that evens out the owners' modelled visit times
+    # (push_fused_moe.layer `large_copy_choice`). Layer bench on 1020-row real
+    # routed chunks (DSv4.1, EP8): -3.3/-4.1/-3.2 us/layer at the c4/c32/c64
+    # chunk mixes.
+    "MOE_FUSED_EP_PUSH_LARGE_COPY_CHOICE": env_bool(
+        "MOE_FUSED_EP_PUSH_LARGE_COPY_CHOICE", True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push: run the layer's FP8 shared expert as one
     # kernel (kernels/quantized_matmul/shared_expert.py) inside the MoE op,
