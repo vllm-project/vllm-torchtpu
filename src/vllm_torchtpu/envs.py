@@ -99,6 +99,7 @@ if TYPE_CHECKING:
     MIXED_Q_SPLIT: int | None = None
     MIXED_NUM_QUERIES_PER_BLOCK: int | None = None
     MIXED_NUM_KV_PAGES_PER_BLOCK: int | None = None
+    TPU_BATCHED_RPA_VERIFY_BLOCK: str | None = None
     TPU_MLA_MASKED_DENSE_ENABLED: bool = False
     TPU_MLA_MASKED_DENSE_ANALYTIC_MAX_KV_LEN: int | None = None
     TPU_MLA_MASKED_DENSE_MAX_KV_LEN: int | None = None
@@ -152,6 +153,7 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_DCP_FUSED_Q_GATHER: bool = True
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
+    TPU_MOE_RAGGED_A2A: bool = False
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
@@ -856,6 +858,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "MIXED_Q_SPLIT": env_optional_int("MIXED_Q_SPLIT"),
     "MIXED_NUM_QUERIES_PER_BLOCK": env_optional_int("MIXED_NUM_QUERIES_PER_BLOCK"),
     "MIXED_NUM_KV_PAGES_PER_BLOCK": env_optional_int("MIXED_NUM_KV_PAGES_PER_BLOCK"),
+    # Parent switch of the one-query draft path (draft_one_query) in the
+    # decode switch table (models/qwen3_5/experimental/decode_switches.py):
+    # "window" turns that path on unless the tpu_decode_fast_paths section's
+    # off list names it; unset leaves it off.
+    "TPU_BATCHED_RPA_VERIFY_BLOCK": env_with_choices(
+        "TPU_BATCHED_RPA_VERIFY_BLOCK", None, ["window"]
+    ),
     # Opt in to GLM-5.2's measured masked-dense sparse-MLA prefill routing.
     # Off by default until the model and hardware scope of the cost model is
     # broadened or selected automatically from an explicit model profile.
@@ -1131,6 +1140,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_COLLECTION_CHUNK_SIZE": lambda: int(
         os.getenv("TPU_MOE_COLLECTION_CHUNK_SIZE") or "0"
     ),
+    # Grouped-matmul NVFP4 MoE layers under DP + EP: exchange tokens with a ragged
+    # all-to-all inside each DP group (each token once to each member hosting
+    # one of its experts) instead of an all-gather and a reduce-scatter.
+    # Unquantized (bf16) layers without expert biases, such as an MTP draft
+    # layer, take the exchange too. The exchange's paths are on with it;
+    # decode_switches.PATHS lists them and the tpu_decode_fast_paths section's
+    # off list turns single ones off. Where the layer allows it, each token's
+    # owner TP rank sums the expert and shared-expert outputs in f32 and the
+    # engine all-gathers the sums, so the MoE output needs no TP all-reduce;
+    # the expert kernel's tail can do that sum itself (a2a_owner_tail).
+    # a2a_streamed_combine and a2a_owner_combine change the order of a
+    # token's output additions (the owner combine also their precision), and
+    # the unquantized layers' returned partials can round differently, so the
+    # output is not bitwise the all-gather path's. Only a model directory that
+    # names its MoE exchange module (`SharedFeatures.moe_exchange_module`)
+    # acts on it.
+    "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element
     # instead of two while everything downstream of it is unchanged. Costs one
