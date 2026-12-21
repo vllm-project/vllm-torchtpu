@@ -36,6 +36,7 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.models.minimax_m3.kernels import fp4_rows
 
 FP8 = jnp.float8_e4m3fn
@@ -206,7 +207,7 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
         pltpu.SemaphoreType.DMA((PIPELINE_DEPTH, 2)),
         pltpu.SemaphoreType.DMA((2,)),
     ]
-    result = pl.pallas_call(
+    result = tight_vmem.pallas_call(
         functools.partial(
             _pipelined_kernel, eps, n, tm, tuple(outs), len(blocks), interpret
         ),
@@ -216,6 +217,7 @@ def _pipelined(shard, blocks, weight, *, eps, tm, res, rows, words, interpret):
         scratch_shapes=scratch,
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=VMEM_LIMIT),
         interpret=interpret,
+        name="minimax_m3_sp_norm_ring",
     )(
         *(pltpu.with_memory_space_constraint(x, pltpu.HBM) for x in (shard, *blocks)),
         weight.reshape(1, hidden).astype(jnp.float32),
@@ -327,7 +329,7 @@ def add_norm_quant(
             interpret=interpret,
         )
     out = "words" if words else "fp4" if fp4 else None
-    return pl.pallas_call(
+    return tight_vmem.pallas_call(
         functools.partial(_kernel, eps, res, rows, out, len(blocks), interpret),
         grid=(n // tm,),
         in_specs=[
@@ -342,6 +344,7 @@ def add_norm_quant(
             dimension_semantics=("parallel",), vmem_limit_bytes=VMEM_LIMIT
         ),
         interpret=interpret,
+        name="minimax_m3_sp_norm",
     )(shard, *blocks, weight.reshape(1, hidden).astype(jnp.float32))
 
 

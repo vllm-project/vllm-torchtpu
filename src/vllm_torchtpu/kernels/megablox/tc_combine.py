@@ -36,6 +36,8 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import tight_vmem
+
 # Rows per DMA unit: one sublane tile of packed bf16.
 TILE_ROWS = 16
 # Rows per MXU contraction chunk.
@@ -793,7 +795,7 @@ def _tc_combine(
         out_specs=pl.BlockSpec((token_block, hidden), lambda b, *_: (b, 0)),
         scratch_shapes=scratch,
     )
-    combine = pl.pallas_call(
+    combine = tight_vmem.pallas_call(
         functools.partial(_kernel, **kernel_kw),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((num_tokens, hidden), jnp.bfloat16),

@@ -24,6 +24,9 @@ limit above the smallest candidate, the first call per (kernel name, argument
 shapes, limit) compiles the kernel alone at each smaller candidate limit, in
 increasing order, and keeps the first that compiles. Only the limit changes,
 so the kernel body, tiling and results are unchanged.
+
+TPU_TIGHT_VMEM_SKIP (comma-separated pallas_call names) keeps those calls at
+the limit they ask for.
 """
 
 import dataclasses
@@ -43,6 +46,7 @@ _CANDIDATES = tuple(
     for v in os.environ.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52").split(",")
     if v
 )
+_SKIP = frozenset(v for v in os.environ.get("TPU_TIGHT_VMEM_SKIP", "").split(",") if v)
 _picked: dict[Any, int] = {}
 
 
@@ -54,12 +58,40 @@ def _aval(a):
     return jax.ShapeDtypeStruct(a.shape, a.dtype) if hasattr(a, "shape") else a
 
 
+def _variant(kernel, kw) -> str:
+    """What else sets the call's VMEM need besides its arguments: its outputs,
+    blocks, scratch and the kernel's bound arguments (one function, several
+    variants)."""
+    grid_spec = kw.get("grid_spec")
+
+    def spec(name):
+        return kw.get(name, getattr(grid_spec, name, None))
+
+    def blocks(specs):
+        return [
+            (getattr(b, "block_shape", None), getattr(b, "memory_space", None))
+            for b in jax.tree.leaves(specs, is_leaf=lambda x: hasattr(x, "block_shape"))
+        ]
+
+    return repr(
+        (
+            kw.get("out_shape"),
+            blocks(spec("in_specs")),
+            blocks(spec("out_specs")),
+            spec("scratch_shapes"),
+            getattr(kernel, "args", ()),
+            sorted(getattr(kernel, "keywords", {}).items()),
+        )
+    )
+
+
 def _pick(kernel, kw, compiler_params, args) -> int:
     limit = compiler_params.vmem_limit_bytes
     avals = jax.tree.map(_aval, args)
     key = (
         kw.get("name"),
         getattr(kernel, "func", kernel).__qualname__,
+        _variant(kernel, kw),
         str(jax.tree.structure(args)),
         tuple(
             (tuple(a.shape), str(a.dtype)) if hasattr(a, "shape") else repr(a)
@@ -75,9 +107,9 @@ def _pick(kernel, kw, compiler_params, args) -> int:
             break
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=cand)
         try:
-            jax.jit(lambda *a, cp=cp: pl.pallas_call(kernel, compiler_params=cp, **kw)(*a)).lower(
-                *avals
-            ).compile()
+            jax.jit(
+                lambda *a, cp=cp: pl.pallas_call(kernel, compiler_params=cp, **kw)(*a)
+            ).lower(*avals).compile()
         except Exception:  # noqa: BLE001 - VMEM OOM at this limit: try the next one
             continue
         chosen = cand
@@ -94,7 +126,12 @@ def _pick(kernel, kw, compiler_params, args) -> int:
 
 def pallas_call(kernel, *, compiler_params=None, **kw):
     limit = getattr(compiler_params, "vmem_limit_bytes", None)
-    if not _enabled() or limit is None or limit <= _CANDIDATES[0]:
+    if (
+        not _enabled()
+        or limit is None
+        or limit <= _CANDIDATES[0]
+        or kw.get("name") in _SKIP
+    ):
         return pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
 
     def run(*args):

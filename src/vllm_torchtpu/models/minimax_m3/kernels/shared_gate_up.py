@@ -31,6 +31,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.kernels import tight_vmem
+
 FP8 = jnp.float8_e4m3fn
 BLOCK_ROWS = 512
 VMEM_LIMIT = 32 << 20
@@ -124,7 +126,7 @@ def gate_up_act(
         w_spec = pl.BlockSpec((None, k, n), lambda i, j: (j, 0, 0))
         n_map = lambda i, j: (0, j)  # noqa: E731
         out_map = lambda i, j: (i, j)  # noqa: E731
-    return pl.pallas_call(
+    return tight_vmem.pallas_call(
         functools.partial(_kernel, limit=limit, alpha=alpha, beta=beta),
         grid=grid,
         in_specs=[
