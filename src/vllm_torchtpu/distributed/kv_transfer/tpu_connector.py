@@ -1594,11 +1594,15 @@ class TPUConnectorWorker(ZmqShmKvConnectorBase):
     """TPU-specific transport hooks for the generic ZmqShmKvConnectorBase."""
 
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
-        """Whether this step writes directly into KV HBM blocks out-of-band."""
-        return any(
-            not req_meta.fail_only and bool(req_meta.local_block_ids)
-            for req_meta in metadata.reqs_to_load.values()
-        )
+        """Whether this step may scatter or load KV into HBM via the ZMQ/SHM
+        connector.
+
+        In ZmqShmKvConnectorBase, entries with `local_block_ids` initiate the
+        pull into host SHM while follow-up entries with `local_block_ids=None`
+        drain and scatter into KV HBM, so keep the conservative barrier
+        whenever `reqs_to_load` is non-empty.
+        """
+        return bool(metadata.reqs_to_load)
 
     def process_send_load(
         self,
@@ -5793,9 +5797,7 @@ class TPURaidenConnectorWorker:
         if self.is_producer or self._stage3_packed is not None:
             return False
         return any(
-            not req_meta.fail_only
-            and not (isinstance(req_meta, _Stage3LoadMeta) and req_meta.release_only)
-            and bool(req_meta.local_block_ids)
+            not req_meta.fail_only and bool(req_meta.local_block_ids)
             for req_meta in metadata.reqs_to_load.values()
         )
 

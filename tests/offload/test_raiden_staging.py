@@ -662,10 +662,26 @@ class TestStagingKernelsTrace(unittest.TestCase):
         self.assertEqual([(r, v) for r, v, _ in seen_unpack], [(32, 9)])
         seen_pack.clear()
         seen_unpack.clear()
-        buf.precompile(max_pairs=16)
+        orig_to = torch.Tensor.to
+        non_blocking_flags: list[bool] = []
+
+        def spy_to(tensor_self, *args, **kwargs):
+            if tensor_self.dtype == torch.int32 and tuple(tensor_self.shape) == (1,):
+                non_blocking_flags.append(bool(kwargs.get("non_blocking", False)))
+            return orig_to(tensor_self, *args, **kwargs)
+
+        with unittest.mock.patch.object(torch.Tensor, "to", spy_to):
+            buf.precompile(max_pairs=16)
         self.assertEqual([(b, v) for b, v, _ in seen_pack], [(8, 8), (32, 16)])
         self.assertEqual([(r, v) for r, v, _ in seen_unpack], [(8, 8), (32, 16)])
         self.assertIs(seen_pack[0][2], seen_unpack[0][2])
+        # precompile pre-populates all counts 1..16 via blocking uploads.
+        self.assertTrue(set(range(1, 17)).issubset(buf._valid_count_tensors))
+        self.assertTrue(non_blocking_flags and not any(non_blocking_flags))
+        cached_five = buf._valid_count_tensors[5]
+        seen_pack.clear()
+        buf.pack([0, 1, 2, 3, 4], [0, 1, 2, 3, 4])
+        self.assertIs(seen_pack[0][2], cached_five)
 
 
 class TestStagingHelpers(unittest.TestCase):

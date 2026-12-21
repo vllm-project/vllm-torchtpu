@@ -1296,3 +1296,132 @@ def test_drain_cancels_queued_mixed_load_remote_and_local(monkeypatch):
     assert not mgr._queued_loads
     assert not mgr._inflight_loads
     assert store.pinned_hashes() == {}
+
+
+def test_paced_multi_remote_mid_launch_failure_fails_remaining_remote_chunks(
+    monkeypatch,
+):
+    """When a 3+ sub-block remote load fails on its 2nd paced read_remote()
+    launch, every remaining unlaunched remote sub-block is also failed so the
+    admission finalizes without hanging."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=1,
+    )
+    keys = [_key(30), _key(31), _key(32)]
+    for k in keys:
+        seed_global_entries(store, k, 1)
+    hs = [sub_hashes(k, 1)[0] for k in keys]
+    shared_peer = store.global_entries[hs[0]].raiden_id
+    for h in hs[1:]:
+        store.global_entries[h].raiden_id = shared_peer
+
+    req = _ctx("R_3rem")
+    mgr.on_new_request(req)
+    for k in keys:
+        assert mgr.lookup(k, req) == LookupResult.HIT
+    spec = mgr.prepare_load(keys, req)
+    mgr.submit_load_job(91, keys, [1, 2, 3], "R_3rem", remote_slices=spec.remote_slices)
+    assert mgr._inflight_loads == {hs[0]}
+
+    # Fail the 2nd chunk launch (hs[1]); hs[2] is still queued in remote_batches.
+    store.read_remote = lambda *_a, **_kw: False
+    store._remote_done.append(hs[0])
+    finished = mgr.poll_finished_jobs()
+    assert [(j.job_id, j.success) for j in finished] == [(91, False)]
+    assert not mgr._queued_loads
+    assert not mgr._inflight_loads
+    assert mgr.lookup(keys[1], req) == LookupResult.MISS
+    assert mgr.lookup(keys[2], req) == LookupResult.MISS
+
+
+@pytest.mark.parametrize("fail_kind", ["remote", "local"])
+def test_paced_final_piece_launch_failure_preserves_next_queued_job(
+    monkeypatch, fail_kind
+):
+    """When job 1's final piece was already popped from _queued_loads and then
+    fails to launch, _launch_queued_loads must NOT pop job 2 behind it."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=1,
+    )
+    k1_a, k1_b = _key(40), _key(41)
+    k2_a = _key(42)
+    if fail_kind == "remote":
+        for k in (k1_a, k1_b):
+            seed_global_entries(store, k, 1)
+    else:
+        for k in (k1_a, k1_b):
+            seed_host_entries(store, k, 1)
+    seed_host_entries(store, k2_a, 1)
+
+    req1, req2 = _ctx("R_j1"), _ctx("R_j2")
+    mgr.on_new_request(req1)
+    mgr.on_new_request(req2)
+    for k in (k1_a, k1_b):
+        assert mgr.lookup(k, req1) == LookupResult.HIT
+    assert mgr.lookup(k2_a, req2) == LookupResult.HIT
+
+    spec1 = mgr.prepare_load([k1_a, k1_b], req1)
+    spec2 = mgr.prepare_load([k2_a], req2)
+    mgr.submit_load_job(
+        101,
+        [k1_a, k1_b],
+        [1, 2],
+        "R_j1",
+        host_block_ids=spec1.host_block_ids,
+        remote_slices=spec1.remote_slices,
+    )
+    mgr.submit_load_job(
+        102,
+        [k2_a],
+        [3],
+        "R_j2",
+        host_block_ids=spec2.host_block_ids,
+        remote_slices=spec2.remote_slices,
+    )
+    h1_a = sub_hashes(k1_a, 1)[0]
+    h2_a = sub_hashes(k2_a, 1)[0]
+    assert mgr._inflight_loads == {h1_a}
+    assert len(mgr._queued_loads) == 2
+
+    # Job 1's final piece (k1_b) pops job 1 before launch, then fails launch;
+    # job 2 (k2_a) must remain queued and immediately launch in the same loop.
+    if fail_kind == "remote":
+        store.read_remote = lambda *_a, **_kw: False
+        store._remote_done.append(h1_a)
+    else:
+        orig_load = store.load
+        fail_once = [True]
+
+        def flaky_load(hashes, device_ids):
+            if fail_once[0]:
+                fail_once[0] = False
+                return False
+            return orig_load(hashes, device_ids)
+
+        store.load = flaky_load
+        store.complete_load([h1_a])
+
+    finished = mgr.poll_finished_jobs()
+    assert [(j.job_id, j.success) for j in finished] == [(101, False)]
+    assert not mgr._queued_loads
+    assert mgr._inflight_loads == {h2_a}
+
+    store.complete_load([h2_a])
+    finished2 = mgr.poll_finished_jobs()
+    assert [(j.job_id, j.success) for j in finished2] == [(102, True)]
+    assert not mgr._inflight_loads
+    assert store.pinned_hashes() == {}

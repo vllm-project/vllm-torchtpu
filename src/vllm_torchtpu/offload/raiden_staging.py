@@ -975,6 +975,9 @@ class StagingBuffer:
         cap = min(self.layout.rows, self.max_chunk_pairs)
         if max_pairs is not None:
             cap = min(cap, _require_positive_int("max_pairs", max_pairs))
+        if self.layout.dma:
+            for count in range(1, cap + 1):
+                self._valid_count_tensor(count)
         for n in bucket_lengths(cap):
             k = min(n, cap)
             self.pack([0] * k, list(range(k)))

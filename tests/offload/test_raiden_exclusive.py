@@ -1402,7 +1402,9 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     multi.start_load_kv(object())
     assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
 
-    # 6. ZMQ/SHM TPUConnectorWorker direct HBM load vs release/fail_only.
+    # 6. ZMQ/SHM TPUConnectorWorker keeps the conservative barrier whenever
+    #    reqs_to_load is non-empty (both pull entries with block ids and
+    #    follow-up drain/scatter entries with local_block_ids=None).
     zmq_worker = TPUConnectorWorker.__new__(TPUConnectorWorker)
     zmq_worker._stop_event = MagicMock()
     zmq_worker._coord_teardown = lambda: None  # type: ignore[method-assign]
@@ -1411,15 +1413,16 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     )
     zmq_conn = TPUConnector.__new__(TPUConnector)
     zmq_conn.connector_worker = zmq_worker
-    zmq_conn._connector_metadata = TPUConnectorMetadata(
-        reqs_to_load={"r4": legacy_release}
-    )
+    zmq_conn._connector_metadata = TPUConnectorMetadata(reqs_to_load={})
     assert zmq_conn.has_direct_hbm_loads() is False
-    zmq_conn._connector_metadata = TPUConnectorMetadata(
-        reqs_to_load={"r5": legacy_direct}
-    )
-    assert zmq_conn.has_direct_hbm_loads() is True
     events.clear()
     multi._connectors = [_FakeOffload(), zmq_conn]
     multi.start_load_kv(object())
-    assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
+    assert events == ["offload_start", "sibling_start"]
+    for reqs in ({"r4": legacy_release}, {"r5": legacy_direct}):
+        zmq_conn._connector_metadata = TPUConnectorMetadata(reqs_to_load=reqs)
+        assert zmq_conn.has_direct_hbm_loads() is True
+        events.clear()
+        multi._connectors = [_FakeOffload(), zmq_conn]
+        multi.start_load_kv(object())
+        assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
