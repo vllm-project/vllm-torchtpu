@@ -2934,7 +2934,7 @@ def _attention_call(
             carry_full_width=carry_full_width,
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
-            lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
+            lean=bool(pair) and decode_lean(num_tokens),
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
             head_order=dcp_send is not None,
@@ -4845,6 +4845,10 @@ _PAIR_TABLE_MIN_TOKENS = 128
 # (4 KV heads, attention op). 32-token calls keep 4-tile sets, where the
 # extra code was slower in the full-model microbenchmark.
 _LEAN_MIN_TOKENS = 48
+# Paired decode calls of the TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token
+# intervals run sets of this many tiles (`decode_small_sets`).
+DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
+_SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
@@ -4881,6 +4885,42 @@ def decode_qk8_min_tokens() -> int:
     from vllm_torchtpu import envs
 
     return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
+
+
+def decode_small_sets(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens runs the 32-token
+    call's code (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token intervals, read
+    when the program is traced): `_SMALL_SET_TILES`-tile sets, no `lean`
+    sets and the narrow paired widths (`msa_dcp.DECODE_PAIR_STEP_WIDTHS`).
+    The outputs are the same bits; the kernel is about half the code (12191
+    final bundles at 48 tokens against 25568, 12118 at 64 against 25516,
+    deviceless compile), small enough to sit inside one top-level overlay of
+    a program without out-of-line HLO calls (TPU_XLA_DEDUP_MIN_BUNDLES)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS
+    spans = msa_dcp_send_merge._intervals(DECODE_SMALL_SETS_ENV, spec)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def decode_lean(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens runs `lean` sets
+    and the wide paired widths (`_LEAN_MIN_TOKENS`, `decode_small_sets`)."""
+    return num_tokens >= _LEAN_MIN_TOKENS and not decode_small_sets(num_tokens)
+
+
+def decode_tiles_per_body(num_tokens: int) -> int:
+    """Tiles a set of a paired decode call of `num_tokens` tokens runs at most
+    (`_pair_loop`)."""
+    if decode_small_sets(num_tokens):
+        _proof(
+            DECODE_SMALL_SETS_ENV,
+            f"MSA decode tiles run up to {_SMALL_SET_TILES} at a time at "
+            f"{num_tokens} tokens",
+        )
+        return _SMALL_SET_TILES
+    return _DECODE_TILES_PER_BODY
 
 
 def decode_fp8_queries() -> bool:
@@ -5050,12 +5090,13 @@ def _chunked_call(
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
+        body = decode_tiles_per_body(num_tokens)
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
+            f"MSA decode tiles run up to {body} at a time"
             + (", table rows streamed" if rows else ""),
         )
-        call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
+        call = functools.partial(call, pair=body, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         table_rows = None
@@ -5308,10 +5349,12 @@ def _sorted_heads_steps(call, q_per_head: int, block_q: int) -> bool:
     )
 
 
-def decode_heads_per_step(tiles: int, num_heads: int) -> int:
+def decode_heads_per_step(
+    tiles: int, num_heads: int, body: int = _DECODE_TILES_PER_BODY
+) -> int:
     """KV heads per grid step of a sorted one-call decode call of `tiles`
     tiles a head (`_one_call_heads`), within `DECODE_TILES_PER_STEP` tiles. A
-    step's tiles run in `_DECODE_TILES_PER_BODY`-tile sets in page-count
+    step's tiles run in `body`-tile sets in page-count
     order; a step with a tile of two groups runs that tile's groups (and the
     one-group tiles left over from whole sets) one by one (`_pair_loop`).
 
@@ -5325,18 +5368,16 @@ def decode_heads_per_step(tiles: int, num_heads: int) -> int:
     dependency chains no longer interleave), as a grid step costs ~0.4-0.75
     us of its own: four heads a step at 96 / 128 tokens, -0.74% / -0.41% a
     step in the decode microbenchmark (6 runs against 5)."""
-    if tiles <= _DECODE_TILES_PER_BODY // 2:
+    if tiles <= body // 2:
         return 1
     fits = [
         n
         for n in range(1, num_heads + 1)
         if num_heads % n == 0 and n * tiles <= DECODE_TILES_PER_STEP
     ]
-    if tiles <= _DECODE_TILES_PER_BODY:
+    if tiles <= body:
         return max(fits, default=1)
-    return max(
-        (n for n in fits if n * tiles % _DECODE_TILES_PER_BODY == 0), default=1
-    )
+    return max((n for n in fits if n * tiles % body == 0), default=1)
 
 
 def _one_call_heads(
@@ -5384,7 +5425,9 @@ def _one_call_heads(
             and tiles_per_step == tiles
             and _sorted_heads_steps(call, q.shape[0] // num_heads, block_q)
         ):
-            tiles_per_step *= decode_heads_per_step(tiles, num_heads)
+            tiles_per_step *= decode_heads_per_step(
+                tiles, num_heads, body=call.keywords["pair"]
+            )
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         ids = None
         if table_rows is not None:

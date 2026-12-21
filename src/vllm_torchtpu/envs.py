@@ -495,6 +495,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS: bool = True
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3714,6 +3715,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # turns max-free off.
     "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS", 0
+    ),
+    # MiniMax M3 MSA decode attention: paired calls whose token count falls in
+    # one of these `<lo>-<hi>` intervals (`,` or `;`) run the 32-token call's
+    # code: 4-tile sets, no lean sets, the narrow paired step widths (same
+    # bits, about half the kernel's code). "" = off.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights

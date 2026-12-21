@@ -4435,7 +4435,7 @@ def _attend_selected(
     if small:
         pair_widths = (
             DECODE_PAIR_STEP_WIDTHS_LARGE
-            if num_tokens >= msa_attention_lse._LEAN_MIN_TOKENS
+            if msa_attention_lse.decode_lean(num_tokens)
             else DECODE_PAIR_STEP_WIDTHS
         )
         common["step_widths"] = decode_opt.get(

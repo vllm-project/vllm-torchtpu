@@ -409,7 +409,7 @@ def test_heads_per_step_same_bits(served, reqs, ids):
     served.setattr(msa_attention_lse, "_attention_call", spy)
     policy = msa_attention_lse.decode_heads_per_step
     ref = _run_one_call(
-        served, args, reqs, rows, ids, decode_heads_per_step=lambda t, h: 1
+        served, args, reqs, rows, ids, decode_heads_per_step=lambda t, h, body: 1
     )
     got = _run_one_call(served, args, reqs, rows, ids, decode_heads_per_step=policy)
     assert steps == [reqs, reqs * policy(reqs, 4)]
@@ -433,6 +433,48 @@ def test_heads_per_step_needs_sorted_work_list(served):
     ref = _run(args, 16, served, "")
     got = _run_one_call(served, args, 6, 512, False)
     assert steps[-1] == 6, steps
+    _same(ref, got)
+
+
+@pytest.mark.parametrize("reqs", [6, 8, 12])
+def test_small_sets_same_bits(served, reqs):
+    """TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: paired one-call calls of 48 / 64 /
+    96 tokens run 4-tile sets without lean sets on the narrow widths (2 KV
+    heads a grid step at 48): the bits of the default 8-tile lean call on the
+    wide widths."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    tokens = reqs * 8
+    args = _inputs(np.random.default_rng(reqs * 19), 4, 16, reqs, rows, 12)
+    sets = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        sets.append(k.get("pair"))
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+
+    def run(small, widths):
+        served.setenv(msa_attention_lse.DECODE_SMALL_SETS_ENV, small)
+        served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=jnp.asarray(
+                (np.arange(tokens) // 8) * rows, jnp.int32
+            ), row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE)
+    assert msa_attention_lse.decode_small_sets(tokens) is False
+    got = run(f"{tokens}-{tokens}", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
+    assert msa_attention_lse.decode_small_sets(tokens)
+    assert not msa_attention_lse.decode_lean(tokens)
+    assert sets == [8, 4], sets
     _same(ref, got)
 
 
