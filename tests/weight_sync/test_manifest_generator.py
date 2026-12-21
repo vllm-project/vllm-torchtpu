@@ -560,7 +560,6 @@ def test_model_agnostic_reflection_and_config_edge_cases(
         ({"vllm_config": SimpleNamespace(speculative_config=object())}, "Speculative"),
         ({"parallel_config": SimpleNamespace(pipeline_parallel_size=2)}, "PP"),
         ({"parallel_config": SimpleNamespace(prefill_context_parallel_size=2)}, "PCP"),
-        ({"parallel_config": SimpleNamespace(decode_context_parallel_size=2)}, "DCP"),
         ({"parallel_config": SimpleNamespace(enable_eplb=True)}, "EPLB"),
         (
             {
@@ -575,6 +574,35 @@ def test_model_agnostic_reflection_and_config_edge_cases(
 def test_fail_closed_config_guards(kwargs: dict[str, Any], match: str) -> None:
     with pytest.raises(NotImplementedError, match=match):
         generate_manifest(Qwen2ForCausalLM(), **kwargs)
+
+
+def test_dcp_allowed_and_matches_dcp1() -> None:
+    """DCP > 1 only shards KV cache and must produce an identical weight manifest."""
+    for tp_size, dcp_size in ((4, 2), (8, 4)):
+        model = Qwen2ForCausalLM(tp_size=tp_size)
+        pc_dcp1 = SimpleNamespace(
+            tensor_parallel_size=tp_size,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=1,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            eplb_config=None,
+        )
+        pc_dcp = SimpleNamespace(
+            tensor_parallel_size=tp_size,
+            data_parallel_size=1,
+            pipeline_parallel_size=1,
+            prefill_context_parallel_size=1,
+            decode_context_parallel_size=dcp_size,
+            enable_expert_parallel=False,
+            enable_eplb=False,
+            eplb_config=None,
+        )
+        assert generate_manifest(model, parallel_config=pc_dcp) == generate_manifest(
+            model, parallel_config=pc_dcp1
+        )
 
 
 def test_fail_closed_model_and_runtime_guards(monkeypatch: pytest.MonkeyPatch) -> None:
