@@ -785,7 +785,7 @@ class DFlashProposer:
         tokens = torch.arange(
             num_tokens, dtype=query_start_loc.dtype, device=query_start_loc.device
         )
-        req = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1)
+        req = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1, dtype=torch.int32)
         req = torch.clamp(req, max=ends.shape[0] - 1)
         positions = seq_lens[req] - ends[req] + tokens
         # ends[-1] is the chunk's real token count (padded rows repeat it).
