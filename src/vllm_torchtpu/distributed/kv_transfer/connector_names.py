@@ -25,6 +25,15 @@ MULTI_CONNECTORS = ("MultiConnector", "TPUMultiConnector")
 # "is this the Raiden P/D connector?" must accept both.
 RAIDEN_PD_CONNECTOR_NAMES: tuple[str, ...] = ("TPURaidenConnector", "TPUConnector")
 
+BUILTIN_SUPPORTED_TPU_KV_CONNECTORS: frozenset[str] = frozenset(
+    {
+        "DecodeBenchConnector",
+        *RAIDEN_PD_CONNECTOR_NAMES,
+        "TPUMultiConnector",
+        "TPURaidenOffloadingConnector",
+    }
+)
+
 _EXTRA_SUPPORTED_TPU_KV_CONNECTORS: set[str] = set()
 _EXTRA_TPU_KV_CONNECTOR_SPECS: dict[str, tuple[str, str]] = {}
 
@@ -42,9 +51,18 @@ def register_supported_tpu_kv_connector(
     """
     if (module_path is None) != (class_name is None):
         raise ValueError("module_path and class_name must be provided together")
-    _EXTRA_SUPPORTED_TPU_KV_CONNECTORS.add(name)
+    if name in BUILTIN_SUPPORTED_TPU_KV_CONNECTORS:
+        raise ValueError(f"Cannot register built-in TPU KV connector {name!r}")
     if module_path is not None and class_name is not None:
-        _EXTRA_TPU_KV_CONNECTOR_SPECS[name] = (module_path, class_name)
+        spec = (module_path, class_name)
+        existing = _EXTRA_TPU_KV_CONNECTOR_SPECS.get(name)
+        if existing is not None and existing != spec:
+            raise ValueError(
+                f"KV connector {name!r} is already registered with spec "
+                f"{existing!r}, cannot re-register with {spec!r}"
+            )
+        _EXTRA_TPU_KV_CONNECTOR_SPECS[name] = spec
+    _EXTRA_SUPPORTED_TPU_KV_CONNECTORS.add(name)
 
 
 def extra_supported_tpu_kv_connectors() -> frozenset[str]:
