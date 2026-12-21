@@ -193,7 +193,6 @@ def build_dcp_kernels(
     k_scale: float | None,
     v_scale: float | None,
     cp_group_size: int,
-    cp_rank: int | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -201,9 +200,8 @@ def build_dcp_kernels(
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
 
-    ``cp_rank`` is accepted for backward compatibility and ignored; the runtime
-    ``int32[1]`` rank tensor is passed to the returned kernels so every DCP
-    rank shares the same compiled executable.
+    The runtime ``int32[1]`` rank tensor is passed to the returned kernels so
+    every DCP rank shares the same compiled executable.
 
     Returns:
         (cache_kernel, new_kernel) where each is callable as
@@ -211,7 +209,6 @@ def build_dcp_kernels(
                  query_start_loc, request_distribution, cp_rank, q_scale,
                  k_scale, v_scale) -> (output [T,H,D], lse [T,H])``
     """
-    del cp_rank
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
@@ -285,8 +282,6 @@ def forward_with_dcp(
     logits_soft_cap: float | None,
     kv_cache_quantized_dtype,
     dcp_world_size: int,
-    dcp_rank: int,
-    dcp_rank_tensor: torch.Tensor | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -307,13 +302,7 @@ def forward_with_dcp(
     q_scale = None
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
-
-    if dcp_rank_tensor is None:
-        dcp_rank_tensor = getattr(layer, "dcp_rank_tensor", None)
-    if dcp_rank_tensor is None:
-        dcp_rank_tensor = torch.tensor(
-            [dcp_rank], dtype=torch.int32, device=query.device
-        )
+    dcp_rank_tensor: torch.Tensor = layer.dcp_rank_tensor
 
     cache_kernel, new_kernel = build_dcp_kernels(
         sliding_window=sliding_window,
