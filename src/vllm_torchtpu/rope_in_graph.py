@@ -86,8 +86,7 @@ class RopeClassEntry:
 
 
 def mrope_aliases(mrope_cls: type) -> tuple[type, ...]:
-    """Both `MRotaryEmbedding` and any plugin alias (e.g. `vllm_omni/patch.py`
-    replaces `MRotaryEmbedding` with `OmniMRotaryEmbedding`)."""
+    """Both `MRotaryEmbedding` and any plugin subclass alias replacing it."""
     return tuple(
         dict.fromkeys(
             (
@@ -401,8 +400,8 @@ def _build_registry(mrope_cls: type) -> Mapping[type, RopeClassEntry]:
             build_spec=_longrope_spec, tier1=None
         ),
     }
-    # Aliases first so a plugin alias (`OmniMRotaryEmbedding`) precedes
-    # `MRotaryEmbedding` in `TIER1_MROPE_CLASSES`.
+    # Aliases first so a plugin subclass alias precedes `MRotaryEmbedding` in
+    # `TIER1_MROPE_CLASSES`.
     for alias in mrope_aliases(mrope_cls):
         entries[alias] = mrope_entry
     entries.update(

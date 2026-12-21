@@ -456,17 +456,13 @@ def _validate_peer_replay_config(vllm_config: "VllmConfig | None" = None) -> Non
         peer_replay_scheduler,
     )
 
-    scheduler = peer_replay_scheduler(vllm_config)
-    if (
-        scheduler == "claims"
-        and vllm_config is not None
-        and isinstance(vllm_config.additional_config, dict)
-    ):
+    peer_replay_scheduler(vllm_config)
+    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
+        return
+    if vllm_config is not None and isinstance(vllm_config.additional_config, dict):
         vllm_config.additional_config.setdefault(
             PEER_REPLAY_RUN_ID_KEY, uuid.uuid4().hex[:12]
         )
-    if not (envs.TPU_PARALLEL_PRECOMPILE and envs.TPU_PRECOMPILE_PEER_REPLAY):
-        return
     # Parse it now, so a bad value fails the launch rather than the precompile
     # that reads it after the model has loaded.
     envs.TPU_PRECOMPILE_PEER_WAIT_S  # noqa: B018
@@ -1121,13 +1117,22 @@ class TpuPlatform(Platform):
         """Move DP metadata onto the TPU for DP+EP.
 
         vLLM builds ``num_tokens_across_dp_cpu`` on CPU, but TPU compiled
-        forwards require tensor arguments to be on device.
+        forwards require tensor arguments to be on device. The runner's counts
+        (``_dp_num_tokens_across_dp``) stay alive and unchanged, so they are
+        copied without blocking and the host does not wait for the device's
+        queued work before each forward.
         """
         dp_metadata = kwargs.get("dp_metadata")
         if dp_metadata is not None:
             t = dp_metadata.num_tokens_across_dp_cpu
             if t.device.type == "cpu":
-                tpu_t = t.to("tpu")
+                # Lazy: importing vllm_torchtpu.layers loads the model layers,
+                # which need vllm.platforms while it is still loading (a cycle).
+                from vllm_torchtpu.layers.core.attention_metadata import (
+                    is_persistent_h2d_source,
+                )
+
+                tpu_t = t.to("tpu", non_blocking=is_persistent_h2d_source(t))
                 try:
                     dp_metadata.num_tokens_across_dp_cpu = tpu_t
                 except Exception:
@@ -1553,6 +1558,9 @@ class TpuPlatform(Platform):
         parallel_config = vllm_config.parallel_config
         if parallel_config.worker_cls == "auto":
             parallel_config.worker_cls = "vllm_torchtpu.worker.tpu_worker.TPUWorker"
+        # Each TPU worker sees only its own device, not `tpu:<local_rank>`, so
+        # keep DP batch sync on the CPU group even without async scheduling.
+        parallel_config.disable_nccl_for_dp_synchronization = True
         _validate_executable_reload_config(vllm_config)
 
         # Before the branches below: the --nnodes and Ray branches would accept
