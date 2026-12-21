@@ -667,7 +667,8 @@ def _candidates_kernel_dense(
             for level in range(1, topk)
         )
 
-    def group(j, lists, masked=True):
+    def group(j, lists, masked=True, keys_only=False):
+        # `keys_only`: the group's column keys (with `merge_keys`), unmerged.
         base = pl.multiple_of(j * sub, sub)
         cols = s[pl.ds(base, sub), :].reshape(sub, sub, lanes)
         xs = []
@@ -685,9 +686,20 @@ def _candidates_kernel_dense(
                 xs.append(candidate_keys(x, block, key_bits))
             else:
                 lists = (insert_key if key_bits else insert)(lists, x, block)
+        if keys_only:
+            return xs
         return _merge_top_keys(lists, xs) if merge_keys else lists
 
+    # An unmasked pair's 2 * sub keys merge into the lists at once: one
+    # 16-key sorting network and one merge, 206 max / min where two groups
+    # took 220 (8-TC anvil, served shapes, picks alone P6 20.98 -> 20.53,
+    # P7 34.96 -> 33.96 us).
+    pair_keys = merge_keys and 2 * sub <= topk
+
     def clear_pair(j, lists):
+        if pair_keys:
+            xs = group(2 * j, None, False, True) + group(2 * j + 1, None, False, True)
+            return _merge_top_keys(lists, xs)
         return group(2 * j + 1, group(2 * j, lists, False), False)
 
     def clear_pairs_from(start, count, unroll, lists):
