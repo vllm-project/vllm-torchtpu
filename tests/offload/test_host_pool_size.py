@@ -97,3 +97,105 @@ def test_pool_size_publish_and_read_roundtrip(tmp_path):
     assert got["host_blocks"] == 4096
     with pytest.raises(ValueError, match="world size"):
         hps.read_pool_file(path, not_before=0.0, world_size=4)
+
+
+def test_read_host_memory_limit_override_avoids_double_deduction(tmp_path):
+    """Under an unlimited cgroup, limit_override pairs with container anon+shmem
+    rather than MemTotal-MemAvailable so host reserve is not deducted twice."""
+    cg = tmp_path / "cgroup"
+    proc = tmp_path / "proc"
+    cg.mkdir()
+    proc.mkdir()
+    (cg / "memory.max").write_text("max\n")
+    (cg / "memory.stat").write_text(
+        f"anon {210 * hps.GIB}\nshmem {2 * hps.GIB}\nfile {30 * hps.GIB}\n"
+    )
+    mem_total_kb = 945 * 1024 * 1024
+    mem_avail_kb = 668 * 1024 * 1024
+    (proc / "meminfo").write_text(
+        f"MemTotal: {mem_total_kb} kB\nMemAvailable: {mem_avail_kb} kB\n"
+    )
+
+    mem = hps.read_host_memory(
+        cgroup_dir=str(cg),
+        proc_dir=str(proc),
+        limit_override=928 * hps.GIB,
+    )
+    assert mem is not None
+    assert mem.limit == 928 * hps.GIB
+    assert mem.limit_source == hps.LIMIT_BYTES_KEY
+    assert mem.in_use == 212 * hps.GIB
+    assert mem.in_use_source == "cgroup memory.stat anon+shmem"
+    # min(928 - 212, 668) == 668 GiB (not 928 - 277 == 651 GiB).
+    assert mem.available == 668 * hps.GIB
+
+    # Multi-tenant safety: another tenant reduces MemAvailable below limit - in_use.
+    (proc / "meminfo").write_text(
+        f"MemTotal: {mem_total_kb} kB\nMemAvailable: {300 * 1024 * 1024} kB\n"
+    )
+    mem_tight = hps.read_host_memory(
+        cgroup_dir=str(cg),
+        proc_dir=str(proc),
+        limit_override=928 * hps.GIB,
+    )
+    assert mem_tight is not None
+    assert mem_tight.available == 300 * hps.GIB
+
+    # Tight operator override still caps below MemAvailable.
+    (proc / "meminfo").write_text(
+        f"MemTotal: {mem_total_kb} kB\nMemAvailable: {730 * 1024 * 1024} kB\n"
+    )
+    mem_capped = hps.read_host_memory(
+        cgroup_dir=str(cg),
+        proc_dir=str(proc),
+        limit_override=800 * hps.GIB,
+    )
+    assert mem_capped is not None
+    assert mem_capped.available == (800 - 212) * hps.GIB
+
+
+def test_read_host_memory_limit_override_falls_back_when_cgroup_unreadable(tmp_path):
+    cg = tmp_path / "empty_cg"
+    proc = tmp_path / "proc"
+    cg.mkdir()
+    proc.mkdir()
+    (proc / "meminfo").write_text(
+        f"MemTotal: {945 * 1024 * 1024} kB\nMemAvailable: {668 * 1024 * 1024} kB\n"
+    )
+    mem = hps.read_host_memory(
+        cgroup_dir=str(cg),
+        proc_dir=str(proc),
+        limit_override=928 * hps.GIB,
+    )
+    assert mem is not None
+    assert mem.limit == 928 * hps.GIB
+    assert mem.in_use == (945 - 668) * hps.GIB
+    assert mem.in_use_source == "MemTotal-MemAvailable"
+    assert mem.available == (928 - (945 - 668)) * hps.GIB
+
+
+def test_read_host_memory_limit_override_zero_cgroup_stat_uses_proc_rss(tmp_path):
+    cg = tmp_path / "cg"
+    proc = tmp_path / "proc"
+    cg.mkdir()
+    (proc / "self").mkdir(parents=True)
+    (proc / "123").mkdir(parents=True)
+    (cg / "memory.max").write_text("max\n")
+    (cg / "memory.stat").write_text("anon 0\nshmem 0\n")
+    (proc / "meminfo").write_text(
+        f"MemTotal: {945 * 1024 * 1024} kB\nMemAvailable: {668 * 1024 * 1024} kB\n"
+    )
+    (proc / "self" / "cgroup").write_text("0::/kubepods/pod1\n")
+    (proc / "123" / "cgroup").write_text("0::/kubepods/pod1\n")
+    (proc / "123" / "status").write_text(
+        f"RssAnon:\t{150 * 1024 * 1024} kB\nRssShmem:\t{5 * 1024 * 1024} kB\n"
+    )
+    mem = hps.read_host_memory(
+        cgroup_dir=str(cg),
+        proc_dir=str(proc),
+        limit_override=928 * hps.GIB,
+    )
+    assert mem is not None
+    assert mem.in_use == 155 * hps.GIB
+    assert mem.in_use_source == "cgroup processes RssAnon+RssShmem"
+    assert mem.available == 668 * hps.GIB

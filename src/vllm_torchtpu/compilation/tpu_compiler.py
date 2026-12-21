@@ -720,6 +720,14 @@ def xla_compile_options(size: int | None) -> dict[str, str]:
     return options
 
 
+def _evict_file_page_cache(fd: int) -> None:
+    """Advise the kernel to drop clean page-cache pages for a compile artifact."""
+    try:
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except (AttributeError, OSError):
+        pass
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -856,6 +864,9 @@ class TpuCompilerAdaptor(CompilerInterface):
             # of the same path must not interleave into one temp file.
             with open(tmp_path, "wb") as f:
                 pickle.dump(payload, f)
+                if not envs.TPU_PRECOMPILE_PEER_REPLAY:
+                    f.flush()
+                    _evict_file_page_cache(f.fileno())
             os.replace(tmp_path, path)
             logger.info("[TpuCompilerAdaptor] Saved compiled artifact to %s", path)
             return True
@@ -885,6 +896,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         try:
             with open(path, "rb") as f:
                 payload = pickle.load(f)
+                _evict_file_page_cache(f.fileno())
         except Exception as e:
             logger.warning("[TpuCompilerAdaptor] Unreadable artifact %s: %s", path, e)
             return None

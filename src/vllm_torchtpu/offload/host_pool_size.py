@@ -22,12 +22,14 @@ hosts that hide parts of the cgroup interface:
 - limit: cgroup v2 ``memory.max``, else cgroup v1 ``memory.limit_in_bytes``,
   else ``MemTotal`` from ``/proc/meminfo``. A cgroup limit above ``MemTotal``
   (or "max") counts as no limit. ``host_memory_limit_bytes`` lowers it.
-- in use (in the scope of the limit): for a cgroup limit, the cgroup's
-  non-reclaimable bytes (v2 ``memory.stat`` anon + shmem, v1 total_rss +
-  total_shmem), else its ``memory.current`` / ``memory.usage_in_bytes``
-  (which also counts the page cache, so it errs low on what is left), else
-  the anon + shmem RSS of the processes in this cgroup. For the ``MemTotal``
-  limit, ``MemTotal - MemAvailable``, else the same process sum.
+- in use (in the scope of the limit): for a cgroup limit (or
+  ``host_memory_limit_bytes``), the container's non-reclaimable bytes (v2
+  ``memory.stat`` anon + shmem, v1 total_rss + total_shmem), else its
+  ``memory.current`` / ``memory.usage_in_bytes`` (for an active cgroup limit;
+  which also counts the page cache, so it errs low on what is left), else the
+  anon + shmem RSS of the processes in this cgroup. For the ``MemTotal``
+  limit (or ``host_memory_limit_bytes`` when container usage is unreadable),
+  ``MemTotal - MemAvailable``, else the same process sum.
 - available = limit - in use, never above the host's ``MemAvailable``: other
   tenants of the host count even when the container limit would allow more.
 
@@ -204,6 +206,34 @@ def cgroup_process_rss(proc_dir: str = _PROC_DIR) -> int | None:
     return total if found else None
 
 
+def _cgroup_in_use(cgroup_dir: str, proc_dir: str) -> tuple[int | None, str]:
+    """Container non-reclaimable bytes (anon + shmem), independent of limits."""
+    stats = _read_stat(os.path.join(cgroup_dir, "memory.stat"))
+    if "anon" in stats and "shmem" in stats:
+        total = stats["anon"] + stats["shmem"]
+        if total > 0:
+            return total, "cgroup memory.stat anon+shmem"
+        rss_fallback = cgroup_process_rss(proc_dir)
+        if rss_fallback is not None and rss_fallback > 0:
+            return rss_fallback, "cgroup processes RssAnon+RssShmem"
+        return total, "cgroup memory.stat anon+shmem"
+    for base in (os.path.join(cgroup_dir, "memory"), cgroup_dir):
+        v1_stats = _read_stat(os.path.join(base, "memory.stat"))
+        for rss, shmem in (("total_rss", "total_shmem"), ("rss", "shmem")):
+            if rss in v1_stats and shmem in v1_stats:
+                total = v1_stats[rss] + v1_stats[shmem]
+                if total > 0:
+                    return total, f"cgroup v1 {rss}+{shmem}"
+                rss_fallback = cgroup_process_rss(proc_dir)
+                if rss_fallback is not None and rss_fallback > 0:
+                    return rss_fallback, "cgroup processes RssAnon+RssShmem"
+                return total, f"cgroup v1 {rss}+{shmem}"
+    rss_sum = cgroup_process_rss(proc_dir)
+    if rss_sum is not None:
+        return rss_sum, "cgroup processes RssAnon+RssShmem"
+    return None, ""
+
+
 def read_host_memory(
     cgroup_dir: str = _CGROUP_DIR,
     proc_dir: str = _PROC_DIR,
@@ -239,9 +269,10 @@ def read_host_memory(
         and (limit is None or limit_override < limit)
     ):
         limit, limit_source = limit_override, LIMIT_BYTES_KEY
-        if in_use is None:
-            in_use = cgroup_process_rss(proc_dir)
-            in_use_source = "cgroup processes RssAnon+RssShmem"
+        if in_use is None or in_use_source == "MemTotal-MemAvailable":
+            cg_in_use, cg_source = _cgroup_in_use(cgroup_dir, proc_dir)
+            if cg_in_use is not None:
+                in_use, in_use_source = cg_in_use, cg_source
     if limit is None or in_use is None:
         return None
     return HostMemory(limit, limit_source, in_use, in_use_source, mem_available)

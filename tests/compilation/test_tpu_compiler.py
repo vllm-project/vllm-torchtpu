@@ -1181,3 +1181,46 @@ def test_deserialize_entry_does_not_copy_the_entry():
             raise AssertionError("replay must not deepcopy the entry")
 
     assert _deserialize_entry(Entry())(2, 3, 7) == 12
+
+
+def test_save_and_replay_evict_artifact_page_cache(tmp_path, monkeypatch):
+    import torch.fx as fx
+
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.compilation import tpu_compiler
+
+    calls: list[tuple[int, int, int, int]] = []
+
+    def fake_fadvise(fd: int, offset: int, length: int, advice: int) -> None:
+        calls.append((fd, offset, length, advice))
+
+    monkeypatch.setattr(os, "posix_fadvise", fake_fadvise, raising=False)
+    monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
+    monkeypatch.setattr(
+        tpu_compiler, "_deserialize_entry", lambda entry: (lambda *args: entry)
+    )
+
+    graph = fx.GraphModule({}, fx.Graph())
+    adaptor = object.__new__(tpu_compiler.TpuCompilerAdaptor)
+    path = str(tmp_path / "artifact_test")
+
+    # With peer replay off, both save and replay advise DONTNEED.
+    monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", False)
+    assert adaptor._save_handle("k", path, "entry-1", graph, False, None) is True
+    assert len(calls) == 1
+    assert calls[0][1:] == (0, 0, 4)
+
+    replayed = adaptor._replay(path, graph, False)
+    assert replayed is not None
+    assert len(calls) == 2
+    assert calls[1][1:] == (0, 0, 4)
+
+    # With peer replay on, save skips eviction so peer ranks hit hot page cache,
+    # while replay still advises DONTNEED after reading.
+    calls.clear()
+    monkeypatch.setattr(envs, "TPU_PRECOMPILE_PEER_REPLAY", True)
+    assert adaptor._save_handle("k", path, "entry-2", graph, False, "fp") is True
+    assert len(calls) == 0
+    assert adaptor._replay(path, graph, False, fingerprint="fp") is not None
+    assert len(calls) == 1
+    assert calls[0][1:] == (0, 0, 4)
