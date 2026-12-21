@@ -15,7 +15,7 @@
 
 RL and distillation workloads that compare TPU rollouts with an unfused
 bfloat16 MoE (the GPU vLLM path) turn these on. Each changes one rounding
-point and both are off by default. Remove a setting once full-model evals
+point and all are off by default. Remove a setting once full-model evals
 make its rounding the default.
 """
 
@@ -31,16 +31,20 @@ SILU_BF16_KEY = "tpu_moe_silu_bf16"
 # Keep the top-k routing weights and the expert combine in float32 instead of
 # the activation dtype.
 TOPK_WEIGHTS_FLOAT32_KEY = "tpu_moe_topk_weights_float32"
+# Keep the activations of FP8 MoE experts in bfloat16 (W8A16) instead of
+# quantizing them to FP8 (W8A8), as a trainer's FP8 fake quantization does.
+FP8_W8A16_KEY = "tpu_moe_fp8_w8a16"
 
 
 @dataclasses.dataclass(frozen=True)
 class MoEReferenceParity:
     silu_bf16: bool = False
     topk_weights_float32: bool = False
+    fp8_w8a16: bool = False
 
 
 def get_moe_reference_parity(vllm_config: "VllmConfig | None") -> MoEReferenceParity:
-    """Parse both settings; a non-bool value raises."""
+    """Parse the settings; a non-bool value raises."""
     if vllm_config is None:
         return MoEReferenceParity()
     additional_config = cast("dict[str, Any]", vllm_config.additional_config)
@@ -48,6 +52,7 @@ def get_moe_reference_parity(vllm_config: "VllmConfig | None") -> MoEReferencePa
     for field, key in (
         ("silu_bf16", SILU_BF16_KEY),
         ("topk_weights_float32", TOPK_WEIGHTS_FLOAT32_KEY),
+        ("fp8_w8a16", FP8_W8A16_KEY),
     ):
         value = additional_config.get(key, False)
         if not isinstance(value, bool):

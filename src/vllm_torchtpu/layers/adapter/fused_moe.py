@@ -103,6 +103,8 @@ class TpuMoEActivationMixin:
     # additional_config["tpu_moe_topk_weights_float32"], set with the
     # activation at weight load.
     _tpu_topk_weights_float32: bool = False
+    # additional_config["tpu_moe_fp8_w8a16"]; read only by the FP8 method.
+    _tpu_fp8_w8a16: bool = False
 
     def _resolve_tpu_activation(self, layer) -> str:
         """Encode this layer's activation for the kernel.
@@ -121,6 +123,7 @@ class TpuMoEActivationMixin:
         """
         parity = get_moe_reference_parity(get_current_vllm_config_or_none())
         self._tpu_topk_weights_float32 = parity.topk_weights_float32
+        self._tpu_fp8_w8a16 = parity.fp8_w8a16
         activation = self._resolve_tpu_activation(layer)
         resolved = resolve_silu_bf16(activation, parity.silu_bf16)
         if resolved != activation:
@@ -258,6 +261,7 @@ def _build_fused_moe_custom_op(
     rhs_quant_dtype=None,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    quantize_lhs: bool = True,
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     op_name = f"pallas::fused_moe_kernel_{kernel_instance_id}"
@@ -284,6 +288,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        quantize_lhs=quantize_lhs,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -310,6 +315,7 @@ def _get_fused_moe_custom_op(
     has_row_info: bool,
     topk_weights_float32: bool = False,
     return_rows: bool = False,
+    quantize_lhs: bool = True,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
     # takes ``row_info`` (the BF16 row padding mask) is a separate op.
@@ -322,6 +328,7 @@ def _get_fused_moe_custom_op(
         topk_weights_float32,
         has_row_info,
         return_rows,
+        quantize_lhs,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -333,6 +340,7 @@ def _get_fused_moe_custom_op(
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
+            quantize_lhs=quantize_lhs,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel
@@ -348,6 +356,7 @@ def prebuild_fused_moe_kernel(
     topk_weights_float32: bool = False,
     has_row_info: bool = False,
     return_rows: bool = False,
+    quantize_lhs: bool = True,
 ) -> None:
     """Prebuild and cache fused MoE custom op outside compile-time tracing.
 
@@ -365,6 +374,7 @@ def prebuild_fused_moe_kernel(
         has_row_info=has_row_info,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        quantize_lhs=quantize_lhs,
     )
 
 
@@ -386,6 +396,7 @@ def fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    quantize_lhs: bool = True,
 ) -> torch.Tensor:
     """Fused MoE forward pass with precomputed routing.
 
@@ -406,6 +417,8 @@ def fused_moe_gmm(
 
     With ``return_rows`` the result is the unweighted expert rows
     [num_tokens, topk, hidden].
+
+    ``quantize_lhs=False`` runs FP8 weights as W8A16 (see ``fused_moe_func``).
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS
@@ -419,6 +432,7 @@ def fused_moe_gmm(
         has_row_info=row_info is not None,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        quantize_lhs=quantize_lhs,
     )
     if experts_start is None:
         # The compiled program for use_ep=False never reads this operand

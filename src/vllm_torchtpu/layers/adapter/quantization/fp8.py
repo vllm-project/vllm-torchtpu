@@ -121,6 +121,7 @@ from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
 from vllm_torchtpu.layers.core.quant_methods import FP8, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import dequantize_tensor, quantize_tensor
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.moe_reference_parity import FP8_W8A16_KEY
 from vllm_torchtpu.tpu_info import get_chip_version
 from vllm_torchtpu.utils import fresh_buffer, synchronize_tensors
 
@@ -1083,6 +1084,12 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             if envs.USE_MOE_FUSED_EP_KERNEL:
                 fp4_moe_requant.refuse_fused_ep(fp4[0])
         activation_str = self._set_tpu_activation(layer)
+        if self._tpu_fp8_w8a16:
+            if fp4:
+                # FP4 experts already keep bf16 activations (W4A16).
+                self._tpu_fp8_w8a16 = False
+            else:
+                _check_fp8_w8a16_kernels()
 
         is_fp8_serialized = self.quant_config.is_checkpoint_fp8_serialized
         if is_fp8_serialized:
@@ -1163,6 +1170,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             topk=layer.moe_config.experts_per_token,
             activation=activation_str,
             use_ep=layer.moe_config.moe_parallel_config.use_ep,
+            quantize_lhs=not self._tpu_fp8_w8a16,
         )
         if is_fp4:
             fp4_moe_requant.log_fp4_gmm(requant_block_size)
@@ -1334,6 +1342,7 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             "experts_start": layer._experts_start,
             "topk": layer.moe_config.experts_per_token,
             "activation": activation_str,
+            "quantize_lhs": not self._tpu_fp8_w8a16,
         }
         if owns_collectives:
             return pipelined_fused_moe_gmm(
@@ -1342,6 +1351,36 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
             )
 
         return fused_moe_gmm(**kwargs)
+
+
+def _check_fp8_w8a16_kernels() -> None:
+    """Raise for MoE kernels that would quantize the activations under
+    additional_config["tpu_moe_fp8_w8a16"]; log the ones that stand down.
+
+    Runs at weight load, before any requantization. The fused EP and routing
+    MoE kernels run FP8 experts W8A8 only and do not fall back to GMM, so the
+    two settings conflict. The fused decode, TP decode and dense-expert
+    kernels decline the layer, which then runs W8A16 on gmm_v2.
+    """
+    if envs.USE_MOE_FUSED_EP_KERNEL:
+        raise ValueError(
+            f"additional_config[{FP8_W8A16_KEY!r}]=true is not supported with "
+            "USE_MOE_FUSED_EP_KERNEL (or MOE_FUSED_EP_KERNEL_IMPL): the fused EP "
+            "MoE kernel runs FP8 experts W8A8 only. Unset USE_MOE_FUSED_EP_KERNEL "
+            "and MOE_FUSED_EP_KERNEL_IMPL to run these layers W8A16 on GMM."
+        )
+    if envs.TPU_USE_ROUTING_MOE:
+        raise ValueError(
+            f"additional_config[{FP8_W8A16_KEY!r}]=true is not supported with "
+            "TPU_USE_ROUTING_MOE: the routing MoE kernel runs FP8 experts W8A8 "
+            "only. Unset TPU_USE_ROUTING_MOE to run these layers W8A16 on GMM."
+        )
+    logger.info_once(
+        "additional_config[%r]=true: FP8 MoE experts run W8A16 (bf16 "
+        "activations) on gmm_v2; the fused MoE decode, TP decode and "
+        "dense-expert kernels, and the FP8 all-gather, are not used.",
+        FP8_W8A16_KEY,
+    )
 
 
 def moe_owns_collectives() -> bool:

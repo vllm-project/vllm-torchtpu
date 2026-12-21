@@ -145,12 +145,14 @@ Under `TPU_USE_ROUTING_MOE=1`, the routing MoE layers of any model read the sett
 
 ### MoE reference parity
 
-RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on two independent `--additional-config` settings, each of which changes one rounding point:
+RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on independent `--additional-config` settings, each of which changes one rounding point:
 
 - `"tpu_moe_topk_weights_float32": true` keeps the top-k routing weights and the expert combine of the grouped-matmul MoE path (`fused_moe_gmm`) in `float32` instead of the activation dtype. The `FUSED_MOE_DECODE_KERNEL` and `USE_MOE_TP_DECODE_KERNEL` kernels round the weights to `bfloat16`, so they are not used for MoE layers while it is set. It replaces the removed `TPU_MOE_TOPK_WEIGHTS_FLOAT32` environment variable; startup fails if that variable is still set.
 - `"tpu_moe_silu_bf16": true` rounds the `gmm_v2`-fused SwiGLU `gate`, `up`, and `silu(gate)` to `bfloat16`, as upstream `SiluAndMul` does. It applies only to the `silu` activation: other activations, and the clamped SiLU of DeepSeek-V4 MXFP4 layers (`silu_and_mul_with_clamp`), keep `float32` intermediates. SiLU layers then run on `gmm_v2`, so the v2 fused EP (`USE_MOE_FUSED_EP_KERNEL`), `FUSED_MOE_DECODE_KERNEL`, `USE_MOE_TP_DECODE_KERNEL`, and `TPU_MOE_DENSE_EXPERT_THRESHOLD` paths are not used for them, and `MOE_FUSED_EP_KERNEL_IMPL=adaptive` fails at startup.
 
-Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
+- `"tpu_moe_fp8_w8a16": true` runs FP8 MoE experts as W8A16: `gmm_v2` keeps the expert activations in `bfloat16` instead of quantizing them to FP8 (W8A8, the default). This matches a trainer whose FP8 fake quantization rounds only the expert weights. It applies to the FP8 MoE method (FP8 checkpoints and `QUANTIZE_ON_LOAD_PREFIXES` experts); FP4 experts (`MOE_REQUANTIZE_WEIGHT_DTYPE`) already run W4A16 and other methods ignore it. The `FUSED_MOE_DECODE_KERNEL`, `USE_MOE_TP_DECODE_KERNEL`, and `TPU_MOE_DENSE_EXPERT_THRESHOLD` kernels quantize the activations, so they are not used for these layers, and `TPU_MOE_FP8_ALL_GATHER` gathers in `bfloat16`. `USE_MOE_FUSED_EP_KERNEL`, `MOE_FUSED_EP_KERNEL_IMPL`, and `TPU_USE_ROUTING_MOE` run FP8 experts W8A8 only, so model load fails with them. FP8 dense layers still quantize their activations.
+
+All are off by default. Set the first two (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
 
 ---
 

@@ -1208,6 +1208,164 @@ def test_fused_moe_func_topk_weights_dtype_follows_the_setting():
     )
 
 
+@pytest.mark.parametrize(
+    "rhs_dtype,quantize_lhs,expected",
+    [
+        (jnp.float8_e4m3fn, True, True),  # default: W8A8
+        (jnp.float8_e4m3fn, False, False),  # tpu_moe_fp8_w8a16: W8A16
+        (jnp.float4_e2m1fn, True, False),  # FP4 is always W4A16
+        (jnp.float4_e2m1fn, False, False),
+    ],
+)
+def test_gmm_wrapper_quantize_lhs_reaches_gmm_v2(
+    monkeypatch, rhs_dtype, quantize_lhs, expected
+):
+    seen = {}
+
+    def fake_gmm_v2(lhs, rhs, maybe_quantize_lhs, **kwargs):
+        seen["maybe_quantize_lhs"] = maybe_quantize_lhs
+        return lhs
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_v2", fake_gmm_v2)
+    fused_moe_gmm.gmm_wrapper(
+        jnp.ones((8, 128), jnp.bfloat16),
+        jnp.zeros((2, 128, 128), rhs_dtype),
+        jnp.ones((2, 1, 1, 128), jnp.float32),
+        None,
+        jnp.array([4, 4], jnp.int32),
+        jnp.array([0], jnp.int32),
+        quantize_lhs=quantize_lhs,
+    )
+    assert seen["maybe_quantize_lhs"] is expected
+
+
+@pytest.mark.parametrize("return_rows", [False, True])
+@pytest.mark.parametrize("quantize_lhs", [True, False])
+def test_fused_moe_func_threads_quantize_lhs(monkeypatch, quantize_lhs, return_rows):
+    """Every grouped matmul of the routed path gets the setting, and W8A16
+    keeps the routed path when the dense-expert kernel (which quantizes the
+    activations) would otherwise take the bucket."""
+    num_tokens, hidden, inter, num_experts, topk = 8, 128, 128, 4, 2
+    seen = []
+
+    def fake_gmm_wrapper(lhs, rhs, *args, quantize_lhs=True, **kwargs):
+        seen.append(quantize_lhs)
+        return jnp.zeros((lhs.shape[0], rhs.shape[-1]), lhs.dtype)
+
+    def fake_dense_expert(hidden_states, *args):
+        seen.append("dense")
+        return hidden_states
+
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fake_gmm_wrapper)
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 1024)
+    monkeypatch.setattr(fused_moe_gmm, "can_use_dense_expert", lambda *a, **k: True)
+    monkeypatch.setattr(fused_moe_gmm, "dense_expert_moe", fake_dense_expert)
+    topk_ids = (
+        jnp.arange(num_tokens, dtype=jnp.int32)[:, None]
+        + jnp.arange(topk, dtype=jnp.int32)[None, :]
+    ) % num_experts
+    fused_moe_func.clear_cache()
+    try:
+        fused_moe_func(
+            jnp.ones((num_tokens, hidden), jnp.bfloat16),
+            jnp.zeros((num_experts, hidden, 2 * inter), jnp.float8_e4m3fn),
+            jnp.zeros((num_experts, inter, hidden), jnp.float8_e4m3fn),
+            jnp.ones((num_experts, 1, 2 * inter), jnp.float32),
+            jnp.ones((num_experts, 1, hidden), jnp.float32),
+            None,
+            None,
+            jnp.full((num_tokens, topk), 0.5, jnp.float32),
+            topk_ids,
+            topk=topk,
+            activation="silu",
+            use_ep=False,
+            use_sparse_core=False,
+            return_rows=return_rows,
+            quantize_lhs=quantize_lhs,
+        )
+    finally:
+        fused_moe_func.clear_cache()
+    if quantize_lhs and not return_rows:
+        assert seen == ["dense"]
+    else:
+        assert seen == [quantize_lhs, quantize_lhs]
+
+
+def _fp8_per_channel(w):
+    """[E, K, N] float -> FP8 [E, K, N] and float32 scale [E, 1, N], one scale
+    per output channel, as the FP8 MoE method stores the experts."""
+    scale = jnp.max(jnp.abs(w), axis=1, keepdims=True) / 448.0
+    return (w / scale).astype(jnp.float8_e4m3fn), scale.astype(jnp.float32)
+
+
+@pytest.mark.tpu_test
+def test_fused_moe_func_fp8_w8a16_matches_bf16_lhs_reference():
+    """FP8 experts with quantize_lhs=False (W8A16) match an unfused MoE with
+    bfloat16 activations and the dequantized FP8 weights -- the trainer's FP8
+    fake quantization -- more closely than the default W8A8."""
+    _require_tpu()
+
+    num_tokens, hidden, inter, num_experts, topk = 64, 512, 256, 8, 2
+    k_h, k_r, k_w1, k_w2 = jax.random.split(jax.random.key(1200), 4)
+    hidden_states = jax.random.normal(k_h, (num_tokens, hidden), jnp.bfloat16)
+    w1_q, w1_scale = _fp8_per_channel(
+        jax.random.normal(k_w1, (num_experts, hidden, 2 * inter)) * hidden**-0.5
+    )
+    w2_q, w2_scale = _fp8_per_channel(
+        jax.random.normal(k_w2, (num_experts, inter, hidden)) * inter**-0.5
+    )
+    scores = jax.nn.softmax(jax.random.normal(k_r, (num_tokens, num_experts)))
+    topk_weights, topk_ids = jax.lax.top_k(scores, topk)
+    topk_weights = topk_weights / topk_weights.sum(axis=-1, keepdims=True)
+    topk_ids = topk_ids.astype(jnp.int32)
+    expected = np.asarray(
+        _unfused_silu_and_mul_moe(
+            hidden_states,
+            w1_q.astype(jnp.float32) * w1_scale,
+            w2_q.astype(jnp.float32) * w2_scale,
+            topk_weights,
+            topk_ids,
+        ),
+        np.float32,
+    )
+
+    def run(quantize_lhs):
+        return np.asarray(
+            fused_moe_func(
+                hidden_states,
+                w1_q,
+                w2_q,
+                w1_scale,
+                w2_scale,
+                None,
+                None,
+                topk_weights,
+                topk_ids,
+                topk=topk,
+                activation="silu",
+                use_ep=False,
+                use_sparse_core=False,
+                topk_weights_float32=True,
+                quantize_lhs=quantize_lhs,
+            ),
+            np.float32,
+        )
+
+    fused_moe_func.clear_cache()
+    try:
+        w8a8, w8a16 = run(True), run(False)
+    finally:
+        fused_moe_func.clear_cache()
+    err_w8a8 = np.abs(w8a8 - expected).mean()
+    err_w8a16 = np.abs(w8a16 - expected).mean()
+    scale = np.abs(expected).mean()
+    assert np.isfinite(w8a16).all()
+    # W8A16 differs from the reference only by bfloat16 rounding of the
+    # intermediates; W8A8 adds the FP8 rounding of both GEMMs' activations.
+    assert err_w8a16 < 0.5 * err_w8a8, (err_w8a16, err_w8a8, scale)
+    assert err_w8a16 < 0.01 * scale, (err_w8a16, err_w8a8, scale)
+
+
 def _fake_tpu_info(sparse_core):
     # A chip the SparseCore kernels are validated on; only the SparseCore
     # geometry varies across these tests.
