@@ -21,6 +21,7 @@ HBM ring (``<= 512 MiB``), preserving bit-exact selection and publication parity
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from dataclasses import replace
 from typing import Any, NamedTuple, cast
 
@@ -586,7 +587,9 @@ class _FusedQueryBlock(dense_logits_v2._QueryBlock):
         )
 
 
-def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int):
+def _build_tc_kernel(
+    p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int
+) -> Callable[..., tuple[jax.Array]]:
     tokens, num_reqs, num_banks, page_cnt, q_dt, rshift, slens, w_rows = shapes
     info, tile, kt, lanes = p.info, p.tile, p.key_tile, p.info.num_lanes
     block, cfg = (p.max_block if p.given else 0), PACKED_FP8_MQA_CONFIG
@@ -610,7 +613,7 @@ def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int)
     tc_bufs = (_VMEM((w_rows, 32), _f32), *map(_s, (*slens, lanes)))
     scratch: dict[str, Any] = {
         "dbufs": tuple(dbufs),
-        "dsems": tuple(map(_DMA, dsems)),
+        "dsems": tuple(_DMA(s) for s in dsems),
         "sems": (_DMA, _DMA),
         "bufs": tc_bufs,
     }
@@ -653,8 +656,16 @@ def _build_tc_kernel(p: _Plan, layout: PackedFP8Layout, shapes, skip_short: int)
     out_t = (jax.ShapeDtypeStruct((lanes,), _i32),)
     mesh = pltpu.TensorCoreMesh(axis_name="tc", num_cores=1)
     name = "fp8_paged_mqa_logits_dense_v2_fused"
-    return pl.kernel(
-        tc_body, out_t, mesh=mesh, scratch_types=scratch, compiler_params=cp, name=name
+    return cast(
+        Callable[..., tuple[jax.Array]],
+        pl.kernel(
+            tc_body,
+            out_t,
+            mesh=mesh,
+            scratch_types=scratch,
+            compiler_params=cp,
+            name=name,
+        ),
     )
 
 
@@ -1202,7 +1213,9 @@ def _sc_scratch_layout(
     return cache, s_words, cap, fslots, fchunk, awords, total_words
 
 
-def _build_sc_kernel(p: _Plan, rows: int, k: int, publish: int, skip_short: bool):
+def _build_sc_kernel(
+    p: _Plan, rows: int, k: int, publish: int, skip_short: bool
+) -> Callable[..., tuple[jax.Array, ...]]:
     align, sp = p.info.num_lanes, p.sp
     skip = skip_short and can_skip_short_rows(k, sp.fblk, publish)
     cache, s_words, cap, fslots, fchunk, awords, _ = _sc_scratch_layout(p, k, publish)
@@ -1229,13 +1242,16 @@ def _build_sc_kernel(p: _Plan, rows: int, k: int, publish: int, skip_short: bool
         _ScKernel(meta, s_ref, l_ref, refs, bufs, sems, dyn, ack).run()
 
     cp = pltpu.CompilerParams(has_side_effects=False, needs_layout_passes=False)
-    return pl.kernel(
-        sc_body,
-        out_t,
-        mesh=mesh,
-        scratch_types=scratch,
-        compiler_params=cp,
-        name="block_topk",
+    return cast(
+        Callable[..., tuple[jax.Array, ...]],
+        pl.kernel(
+            sc_body,
+            out_t,
+            mesh=mesh,
+            scratch_types=scratch,
+            compiler_params=cp,
+            name="block_topk",
+        ),
     )
 
 
@@ -1348,4 +1364,4 @@ def fused_score_and_block_topk(
     # iterations and reuses the ring scratch instead of doubling temp HBM.
     init_out = tuple(lax.empty(s.shape, s.dtype) for s in out_t)
     _, sc_out = lax.while_loop(lambda s: s[0], launch, (jnp.bool_(True), init_out))
-    return sc_out if publish else sc_out[0]
+    return (sc_out[0], sc_out[1]) if publish else sc_out[0]
