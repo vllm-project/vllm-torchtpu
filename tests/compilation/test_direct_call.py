@@ -59,6 +59,22 @@ def test_compiled_for_reports_the_compiled_specializations():
     assert fn.num_specializations == 1
 
 
+def test_call_if_compiled_runs_only_compiled_specializations():
+    fn = DirectCompiled(_scaled_sum, backend="eager")
+    x, y = torch.arange(6.0), torch.ones(6)
+    compiled, fn._compiled = fn._compiled, _fail
+    assert fn.call_if_compiled(x, y, 3) is None
+    fn._compiled = compiled
+    fn(x, y, 3)
+    fn._compiled = _fail
+    a, b = torch.randn(6), torch.randn(6)
+    got = fn.call_if_compiled(a, b, 3)
+    assert all(torch.equal(g, w) for g, w in zip(got, _scaled_sum(a, b, 3)))
+    assert fn.call_if_compiled(x, y, 2) is None
+    assert fn.call_if_compiled(x, x, 3) is None
+    assert fn.num_specializations == 1
+
+
 def test_unkeyable_arguments_go_through_torch_compile():
     fn = DirectCompiled(lambda x, opts: x * opts["scale"], backend="eager")
     out = fn(torch.ones(2), {"scale": 2.0})

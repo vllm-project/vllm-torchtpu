@@ -3537,17 +3537,20 @@ class TPUModelRunner(GPUModelRunner):
             if step_inputs is not None and warmup is not None:
                 for seen, args in zip(warmup, (step_inputs[:6], step_inputs[6:])):
                     seen.setdefault(_shape_signature(args), args)
-            if step_inputs is not None and (
-                warmup is not None or _spec_step_inputs.compiled_for(*step_inputs)
-            ):
-                # The previous step's lone verify chunk left its next inputs
-                # to this step: compute them, the correction and this chunk's
-                # substitution in one program. Serving runs it only at shapes
-                # the spec-decode warmup compiled (`_warm_spec_step_input_pairs`),
-                # else the separate programs.
-                src, num_rejected, seq_lens, self.position_ids, *substituted = (
+            # The previous step's lone verify chunk left its next inputs to
+            # this step: compute them, the correction and this chunk's
+            # substitution in one program. Serving runs it only at shapes the
+            # spec-decode warmup compiled (`_warm_spec_step_input_pairs`),
+            # else the separate programs.
+            fused = None
+            if step_inputs is not None:
+                fused = (
                     _spec_step_inputs(*step_inputs)
+                    if warmup is not None
+                    else _spec_step_inputs.call_if_compiled(*step_inputs)
                 )
+            if fused is not None:
+                src, num_rejected, seq_lens, self.position_ids, *substituted = fused
                 pre.set_next_inputs(src, num_rejected)
                 self._step_substitution = tuple(substituted)
             else:

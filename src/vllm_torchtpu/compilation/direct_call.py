@@ -116,6 +116,15 @@ class DirectCompiled:
         key = _call_key(args)
         return key is not None and key in self._direct
 
+    def call_if_compiled(self, *args: Any) -> Any:
+        """Run the compiled specialization for these arguments directly, or
+        return None, compiling nothing, when there is none. One key build,
+        where ``compiled_for`` and the call would build it twice; ``fn``
+        must not return None."""
+        key = _call_key(args)
+        direct = self._direct.get(key) if key is not None else None
+        return None if direct is None else direct(*args)
+
     def __call__(self, *args: Any) -> Any:
         key = _call_key(args)
         direct = self._direct.get(key) if key is not None else None
