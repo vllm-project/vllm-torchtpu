@@ -13,29 +13,13 @@
 # limitations under the License.
 """TPU flash-attention for vision encoders (ViT) as an out-of-tree CustomOp.
 
-vLLM's ``MMEncoderAttention`` is a ``CustomOp``. vllm-torchtpu registers its TPU
-platform as an out-of-tree plugin, so ``CustomOp.dispatch_forward`` routes to
-``forward_oot`` (vllm/model_executor/custom_op.py). Following the vLLM
-device-extension design (docs/design/custom_op.md), we register an out-of-tree
-subclass via ``CustomOp.register_oot`` whose ``forward_oot`` routes packed
-variable-length vision attention to Pallas kernels instead of the default SDPA
-(``forward_native``), which torch_tpu lowers to the slow SHLO/MATH path.
-
-Two Pallas paths back ``TpuMMEncoderAttention``:
-
-- **v2 (TPU v7x, BF16, ``head_dim <= 256``)**: Q-block software-pipelined
-  varlen ``flash_attention/v2`` (supports MHA & GQA). Operates directly on
-  token-major ``[tokens, heads, head_dim]`` + ``cu_seqlens``, skipping
-  cross-image and trailing-padding blocks without dense ``segment_ids``
-  expansion or 128-token sequence padding.
-- **v1 fallback (non-v7x / F32 / low head count / MHA-only)**: dense Pallas
-  ``flash_attention`` with ``segment_ids`` derived from ``cu_seqlens``. GQA
-  encoders on non-v7x and cross-attention (``q_len != kv_len``) fall back to
-  ``forward_native``.
-
-Set ``additional_config["tpu_vision_attn_backend"]`` to ``"v1"``, ``"v2"``, or
-``"auto"`` (default) to override backend selection for benchmarking or
-debugging.
+Registers ``TpuMMEncoderAttention`` via ``CustomOp.register_oot`` so packed
+variable-length vision attention runs on Pallas instead of SDPA.
+- **v2**: TPU v7x BF16 varlen ``flash_attention/v2`` (MHA & GQA, ``head_dim <= 256``,
+  ``>= 8`` heads under ``"auto"``, ``bsz == 1`` with ``cu_seqlens``).
+- **v1 / native**: MHA falls back to dense Pallas ``flash_attention``; cross-attention
+  and GQA outside v2 (non-v7x, ``< 8`` heads, ``head_dim > 256``, non-BF16,
+  ``bsz != 1`` with ``cu_seqlens``, or ``"v1"``) fall back to ``forward_native``.
 """
 
 import math
@@ -73,15 +57,9 @@ _VMEM_LIMIT_BYTES = 64 * 1024 * 1024
 # image and four packed 4K images.
 _MIN_V2_AUTO_HEADS = 8
 
-# `--additional-config` key ("auto" | "v1" | "v2", default "auto"): select the
-# vision encoder attention backend for TpuMMEncoderAttention.
-# - "auto": use flash_attention/v2 on TPU v7x when the kernel envelope and
-#   `_MIN_V2_AUTO_HEADS` hold; otherwise fall back to v1 / forward_native.
-# - "v1": force the legacy dense flash_attention kernel.
-# - "v2": force flash_attention/v2 and raise ValueError on unsupported inputs.
-# Remove the "v1" fallback once flash_attention/v2 has shipped a release with
-# validated accuracy and latency across all supported v7x vision encoders
-# (including low-head-count TP ranks).
+# `additional_config` key ("auto" | "v1" | "v2", default "auto"); read once in __init__.
+# Remove the "v1" fallback once flash_attention/v2 has shipped a release with validated
+# accuracy and latency across all supported v7x encoders (including low-head TP ranks).
 VISION_ATTN_BACKEND_KEY = "tpu_vision_attn_backend"
 _VALID_VISION_ATTN_BACKENDS = ("auto", "v1", "v2")
 
@@ -124,14 +102,10 @@ def _vision_flash_core(
 def _vision_flash_v2_core(
     q: jax.Array, k: jax.Array, v: jax.Array, cu_seqlens: jax.Array
 ) -> jax.Array:
-    # q: [tokens, num_q_heads, head_dim], k/v: [tokens, num_kv_heads, head_dim].
-    # Under MMEncoderManager, callers zero-pad unused trailing cu_seqlens slots
-    # ([0, L1, L1+L2, 0, ...]). maximum.accumulate normalizes trailing zeros
-    # into repeated valid_end boundaries (no-op when already monotonic) so
-    # native-IO flash_attention/v2 terminates after the last real image and
-    # skips all trailing bucket padding.
+    # MMEncoderManager zero-pads trailing cu_seqlens slots ([0, L1, ..., 0]).
+    # cummax repeats valid_end so native-IO v2 stops before bucket padding.
     tokens = q.shape[0]
-    cu = jnp.clip(jnp.maximum.accumulate(cu_seqlens.astype(jnp.int32)), 0, tokens)
+    cu = jnp.clip(jax.lax.cummax(cu_seqlens.astype(jnp.int32), axis=0), 0, tokens)
     out = flash_attention_v2(
         q,
         k,
