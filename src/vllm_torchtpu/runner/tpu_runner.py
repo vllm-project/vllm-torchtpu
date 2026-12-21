@@ -1265,12 +1265,20 @@ class TPUModelRunner(GPUModelRunner):
     def kv_connector_no_forward(
         self, scheduler_output, vllm_config
     ) -> ModelRunnerOutput:
-        # Only Raiden inline mode blocks; otherwise the no-forward step returns
-        # immediately and the scheduler re-polls get_finished each step until
-        # the loads land.
-        self.maybe_setup_kv_connector(
-            scheduler_output, wait_for_completion=dist_utils.get_raiden_inline_load()
-        )
+        if TPUModelRunner._kv_sends_deferrable():
+            # A sends-only connector publishes behind a fence over every KV
+            # write enqueued so far: an earlier step's forward may still be
+            # writing the published blocks (async scheduling).
+            kv_fence = self.maybe_setup_kv_connector(scheduler_output, defer_sends=True)
+            get_kv_transfer_group().start_load_kv(None, kv_fence=kv_fence)
+        else:
+            # Only Raiden inline mode blocks; otherwise the no-forward step
+            # returns immediately and the scheduler re-polls get_finished each
+            # step until the loads land.
+            self.maybe_setup_kv_connector(
+                scheduler_output,
+                wait_for_completion=dist_utils.get_raiden_inline_load(),
+            )
         (
             finished_sending,
             finished_recving,
