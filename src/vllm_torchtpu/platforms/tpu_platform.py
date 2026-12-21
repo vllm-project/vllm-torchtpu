@@ -863,6 +863,8 @@ class TpuPlatform(Platform):
         "TPU_EXPERT_PLACEMENT",
         # Every rank must count or not: it changes the compiled MoE graphs.
         "TPU_MOE_ROUTING_COUNTS_DIR",
+        # Every rank must select experts the same way.
+        "TPU_MOE_ROUTER_SOFTMAX_TOPK",
         # Every TP rank must take the same verify path: the candidate program
         # exchanges on a mesh of the group.
         "TPU_CANDIDATE_SAMPLING",
