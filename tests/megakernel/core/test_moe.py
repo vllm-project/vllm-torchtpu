@@ -1586,19 +1586,21 @@ def test_moe_module_debug_forced_routing_and_row_mask_in_pallas():
         "skip_pad",
         "exact_width",
         "local_wn",
+        "row_bucket",
         "E",
         "B",
         "R",
     ),
     [
-        (True, False, False, False, False, 128, 16, 2),
-        (True, False, True, False, False, 128, 16, 2),
-        (False, False, True, False, False, 128, 16, 2),
-        (False, False, False, True, False, 128, 8, 2),
-        (True, False, True, True, True, 256, 8, 2),
-        (False, False, False, False, True, 256, 8, 4),
-        (False, True, False, False, False, 128, 16, 2),
-        (False, True, True, False, False, 128, 16, 2),
+        (True, False, False, False, False, False, 128, 16, 2),
+        (True, False, True, False, False, False, 128, 16, 2),
+        (False, False, True, False, False, False, 128, 16, 2),
+        (False, False, False, True, False, False, 128, 8, 2),
+        (True, False, True, True, True, False, 256, 8, 2),
+        (False, False, False, False, True, False, 256, 8, 4),
+        (False, True, False, False, False, False, 128, 16, 2),
+        (False, True, True, False, False, False, 128, 16, 2),
+        (False, False, True, False, False, True, 128, 32, 2),
     ],
     ids=[
         "dedup_vec_r2",
@@ -1609,6 +1611,7 @@ def test_moe_module_debug_forced_routing_and_row_mask_in_pallas():
         "local_wn_e256_b8_r4",
         "kern_route_vec_r2",
         "kern_route_vec_skip_pad_r2",
+        "row_bucket_skip_pad_r2",
     ],
 )
 def test_moe_route_tunables_in_pallas(
@@ -1617,6 +1620,7 @@ def test_moe_route_tunables_in_pallas(
     skip_pad: bool,
     exact_width: bool,
     local_wn: bool,
+    row_bucket: bool,
     E: int,
     B: int,
     R: int,
@@ -1658,6 +1662,7 @@ def test_moe_route_tunables_in_pallas(
         skip_pad=skip_pad,
         exact_width=exact_width,
         local_wn=local_wn,
+        row_bucket=row_bucket,
     )
     ex_probe = ExecSpec(
         B=B,
@@ -1676,6 +1681,7 @@ def test_moe_route_tunables_in_pallas(
     assert mp_probe.skip_pad is skip_pad
     assert mp_probe.exact_width is exact_width
     assert mp_probe.local_wn is local_wn
+    assert mp_probe.RB is row_bucket
     assert scr_probe["wn"].shape == (ex_probe.MR, 128 if local_wn else E)
 
     p = cp_probe.plan
@@ -2197,8 +2203,11 @@ def test_moe_row_bucket_local_wn_multirank():
     np.testing.assert_allclose(got, ref, atol=2e-2, rtol=2e-2)
 
 
-def test_moe_live_rows_dedup_local_in_pallas():
-    """Verify `ExecSpec(live_rows=1)` skips mid-batch pad rows in `dedup_local`."""
+@pytest.mark.parametrize(
+    "kern_route_vec", [False, True], ids=["scalar", "kern_route_vec"]
+)
+def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
+    """Verify `ExecSpec(live_rows=1)` skips mid-batch pad rows in route dedup."""
     H, IR, E, TOPK, B = 256, 128, 128, 2, 4
     base_tiles = dataclasses.replace(
         TINY_TILES, bank=512 << 10, ebank=32 << 10, nbe=6, mb8=0
@@ -2219,7 +2228,7 @@ def test_moe_live_rows_dedup_local_in_pallas():
     )
     moe = MoEModule(moe_tp=False, e_slots=0)
     ms = ModelSpec("moe_live", config=g, layer_type=LayerType("lt", slots=(moe,)))
-    mt = MoETunables(pipe=False, pipe_ep=True)
+    mt = MoETunables(pipe=False, pipe_ep=True, kern_route_vec=kern_route_vec)
     ex_live = ExecSpec(
         B=B,
         T=1,
@@ -2271,6 +2280,7 @@ def test_moe_live_rows_dedup_local_in_pallas():
         cp_v, scr_v = _build_moe_test_scratch(ms, ex_v)
         p_v = cp_v.plan
         mp_v = cp_v.module("moe")
+        assert mp_v.kern_route_vec is kern_route_vec
         s_names_v = list(scr_v.keys())
 
         def body(pos_ref, hid_ref, *rest):

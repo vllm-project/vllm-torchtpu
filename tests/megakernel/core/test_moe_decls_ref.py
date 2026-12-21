@@ -48,7 +48,7 @@ from vllm_torchtpu.megakernel.core.modules.moe.decls import (
     validate_moe_options,
 )
 from vllm_torchtpu.megakernel.core.modules.moe.params import (
-    _ROUTE_VEC_FALLBACK_LOGGED,
+    _TUNABLE_FALLBACK_LOGGED,
     MoEDebug,
     MoETunables,
     derive_moe_params,
@@ -156,7 +156,7 @@ def test_moe_topk_packed_and_route_vec_compile_time_bounds(
     #   with ER=128 == nb_picks=128 and R*EXTRA+R+1 = 41 <= 128)
     # - `e_slots=0` (only `ecopy` fails)
     tt_rvec = MoETunables(topk=False, route_vec=True)
-    _ROUTE_VEC_FALLBACK_LOGGED.clear()
+    _TUNABLE_FALLBACK_LOGGED.clear()
     for fallback_g, exp_failed in (
         (dataclasses.replace(g_ok, E=512, e_slots=80), "R * extra + R + 1 <= 128"),
         (dataclasses.replace(g_ok, E=512, e_slots=96), "R * extra + R + 1 <= 128"),

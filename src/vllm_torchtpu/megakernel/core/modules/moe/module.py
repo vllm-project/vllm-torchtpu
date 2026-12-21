@@ -34,6 +34,7 @@ from ...decls import (
 )
 from ...errors import MegakernelConfigError
 from ...exec_spec import ExecSpec
+from ...live_rows import live_on, row_live
 from ...module import Module
 from ...ops import BF16, F32, FP8, I32, round_up
 from ...spec import ExtraInput, SmallField, WeightDecl
@@ -399,14 +400,29 @@ class MoEModule(Module):
                     "MoEModule requires input_norm='post_norm' to populate ctx.norm_x"
                 )
                 x = ctx.norm_x
-                logits = stream.dmatmul("router", scr["xb"], E)[0:MR]
-                glog = jnp.sum(x * ctx.sm(slot, "sh_gate"), axis=-1, keepdims=True)
-                sg_val = jax.nn.sigmoid(glog)
                 n_valid: Any = ex.B
                 row_mb: Any = None
                 if mp.skip_pad:
                     n_valid = jnp.clip(ctx.extra["moe_valid_rows"][0], 0, ex.B)
                     row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
+                if mp.skip_pad or (mp.RB and live_on(ctx)):
+                    if row_mb is None:
+                        row_mb = lax.broadcasted_iota(I32, (MB, 1), 0)
+                    xb_keep = row_mb < n_valid
+                    if mp.RB and live_on(ctx):
+                        for b in range(ex.B):
+                            xb_keep = jnp.where(
+                                row_mb == b,
+                                jnp.logical_and(xb_keep, row_live(ctx, b)),
+                                xb_keep,
+                            )
+                    scr["xb"][...] = jnp.where(xb_keep, scr["xb"][...], 0.0).astype(
+                        BF16
+                    )
+                logits = stream.dmatmul("router", scr["xb"], E)[0:MR]
+                glog = jnp.sum(x * ctx.sm(slot, "sh_gate"), axis=-1, keepdims=True)
+                sg_val = jax.nn.sigmoid(glog)
+                if mp.skip_pad:
                     sg_val = jnp.where(row_mb < n_valid, sg_val, 0.0)
                 scr["sg"][...] = jnp.broadcast_to(sg_val, (MB, 128))
                 mx = jnp.max(logits, axis=-1, keepdims=True)

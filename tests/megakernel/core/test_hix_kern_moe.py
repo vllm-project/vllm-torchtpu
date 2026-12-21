@@ -15,14 +15,29 @@
 
 from __future__ import annotations
 
+import dataclasses
 from types import SimpleNamespace
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from tests.megakernel.core.megakernel_fakes import (
+    TINY_TILES,
+    FakeFFNModule,
+    FakeGeometry,
+    FakeMixerModule,
+)
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
+from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.modules.moe import kern_route as kr
+from vllm_torchtpu.megakernel.core.modules.moe.params import (
+    MoEDebug,
+    MoETunables,
+    derive_moe_params,
+)
+from vllm_torchtpu.megakernel.core.planner import plan
+from vllm_torchtpu.megakernel.core.spec import LayerType, ModelSpec
 
 
 def _ref_list(
@@ -67,31 +82,63 @@ def test_vec_list_equals_scalar_walk() -> None:
 
 
 def test_kern_route_vec_preconditions() -> None:
-    def _make_emit(**mp_overrides: object) -> SimpleNamespace:
-        mp_kw: dict[str, object] = dict(
-            kern_route_vec=False,
-            ECOPY=False,
-            route_vec=False,
-            dedup_vec=False,
-            moe_tp=False,
-            ER=64,
-            TOPK=10,
-        )
-        mp_kw.update(mp_overrides)
-        return SimpleNamespace(
-            mp=SimpleNamespace(**mp_kw),
-            ex=SimpleNamespace(B=16, MR=16),
-        )
+    base_tiles = dataclasses.replace(TINY_TILES, bank=512 << 10)
+    dbg = MoEDebug()
 
-    assert not kr.kern_route_vec(_make_emit())
-    assert kr.kern_route_vec(_make_emit(kern_route_vec=True))
-
-    for bad in (
-        {"ECOPY": True},
-        {"route_vec": True},
-        {"dedup_vec": True},
-        {"moe_tp": True},
-        {"ER": 129},
+    def _derive(
+        *,
+        E: int = 512,
+        R: int = 8,
+        B: int = 16,
+        TOPK: int = 8,
+        moe_tp: bool = False,
+        e_slots: int = 0,
+        tt: MoETunables | None = None,
     ):
+        g = FakeGeometry(
+            L=1,
+            att_every=1,
+            H=256,
+            NH=max(2 * R, 2),
+            NKV=R,
+            I=128 * R,
+            IS=128 * R,
+            E=E,
+            TOPK=TOPK,
+            moe_tp=moe_tp,
+            e_slots=e_slots,
+        )
+        ex = ExecSpec(R=R, B=B, T=1, tiles=base_tiles)
+        ms = ModelSpec(
+            "moe_kr",
+            config=g,
+            layer_type=LayerType("lt", slots=(FakeMixerModule(), FakeFFNModule())),
+        )
+        p = plan(ms, ex)
+        return derive_moe_params(
+            g,
+            ex,
+            p,
+            tt if tt is not None else MoETunables(kern_route_vec=True),
+            dbg,
+            moe_tp=moe_tp,
+            e_slots=e_slots,
+            module_name="fake_moe",
+        )
+
+    mp_off = _derive(tt=MoETunables(kern_route_vec=False))
+    mp_on = _derive(tt=MoETunables(kern_route_vec=True))
+    assert not kr.kern_route_vec(SimpleNamespace(mp=mp_off))
+    assert kr.kern_route_vec(SimpleNamespace(mp=mp_on))
+
+    bad_cases = (
+        {"e_slots": 72, "tt": MoETunables(kern_route_vec=True, route_vec=False)},
+        {"e_slots": 72, "tt": MoETunables(kern_route_vec=True, route_vec=True)},
+        {"tt": MoETunables(kern_route_vec=True, dedup_vec=True)},
+        {"moe_tp": True},
+        {"E": 256, "R": 1},
+        {"B": 512, "TOPK": 8},
+    )
+    for bad in bad_cases:
         with pytest.raises(MegakernelConfigError, match="kern_route_vec"):
-            kr.kern_route_vec(_make_emit(kern_route_vec=True, **bad))
+            _derive(**bad)

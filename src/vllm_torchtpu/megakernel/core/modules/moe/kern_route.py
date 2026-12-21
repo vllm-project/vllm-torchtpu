@@ -27,7 +27,6 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
-from ...errors import MegakernelConfigError
 from ...live_rows import live_on, log_moe_live, row_live
 from ...ops import I32
 from .context import MoEEmit
@@ -39,25 +38,7 @@ KERN_ROUTE_TRACES: list[tuple[int, int, int, int]] = []
 
 def kern_route_vec(m: MoEEmit) -> bool:
     """True when `MoETunables.kern_route_vec` is active for this MoE emit."""
-    mp = m.mp
-    if not mp.kern_route_vec:
-        return False
-    if (
-        mp.ECOPY
-        or mp.route_vec
-        or mp.dedup_vec
-        or mp.moe_tp
-        or mp.ER > 128
-        or m.ex.B * mp.TOPK >= BIG
-    ):
-        raise MegakernelConfigError(
-            "MoETunables.kern_route_vec=True requires EP routing without "
-            f"ECOPY / route_vec / dedup_vec, ER <= 128, and B * TOPK < {BIG} "
-            f"(ECOPY={mp.ECOPY}, route_vec={mp.route_vec}, "
-            f"dedup_vec={mp.dedup_vec}, moe_tp={mp.moe_tp}, ER={mp.ER}, "
-            f"B={m.ex.B}, TOPK={mp.TOPK})"
-        )
-    return True
+    return m.mp.kern_route_vec
 
 
 def _row_on(m: MoEEmit, b: Any) -> Any:
