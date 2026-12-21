@@ -4218,6 +4218,19 @@ class TestBootstrapUnits(unittest.TestCase):
                         len(set(prefixes)),
                         (lane, gen.name, prefixes),
                     )
+                for step in uploaded[f"{lane}:{gen.name}"]:
+                    for plugin in step.get("plugins", []):
+                        if not isinstance(plugin, dict):
+                            continue
+                        for name, config in plugin.items():
+                            if (
+                                name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
+                                and config.get("split-by-example")
+                            ):
+                                self.assertTrue(
+                                    (step.get("env") or {}).get("PYTEST_ADDOPTS"),
+                                    (lane, gen.name, step.get("key")),
+                                )
 
 
 if __name__ == "__main__":
