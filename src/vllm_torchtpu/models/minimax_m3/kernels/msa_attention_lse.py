@@ -2551,6 +2551,7 @@ def _attention_call(
     pair_sorted=False,
     pair_ids=False,
     dcp_send=None,
+    work_in_call=None,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2578,6 +2579,14 @@ def _attention_call(
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
     (`_packed_work_kernel` `table_rows`); the table is not read.
 
+    `work_in_call` ``(token_base, rows, table, length, sort_steps)``
+    (`pair_ids` calls; ``work = (None, tiles, tiles_per_step, offsets)``):
+    the call builds its `_packed_work_ids` work list of ``length`` words
+    itself, at its first grid step, from the tiles' keys ``rows [tiles, Bq *
+    K]``, the table ``[rows, row_words]`` and each token's first key
+    ``token_base`` (scalar-prefetched in the work list's place), into VMEM
+    and then SMEM, where the grid steps read it.
+
     `dcp_send` (`DcpSend`; one-call paired decode calls of one KV head a
     grid step; ``head = (0, rank, order[0], .., order[G - 1])``): the call's
     KV head ``h`` is cache-row head ``order[h]``, whose query heads it reads
@@ -2596,6 +2605,18 @@ def _attention_call(
     row_width = 2 * head_dim
     topk = selected.shape[2]
     packed, tiles, tiles_per_step = work[:3]
+    wl_inputs, wl_scratch = (), []
+    if work_in_call is not None:
+        packed, wl_rows, wl_table, wl_length, wl_sort = work_in_call
+        assert pair_ids and len(work) > 3 and out is None, "work_in_call: pair_ids"
+        wl_inputs = (wl_rows, wl_table)
+        # The work list's VMEM (the table, ~256 KiB served, and a window row
+        # a tile) is held for the whole call, beside its page ring.
+        wl_scratch = _work_ids_scratch(*wl_rows.shape, wl_table.shape) + [
+            pltpu.VMEM((1, wl_length), jnp.int32),
+            pltpu.SMEM((1, wl_length), jnp.int32),
+            pltpu.SemaphoreType.DMA((1,)),
+        ]
     groups_per_tile = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
     num_steps = tiles // tiles_per_step
     max_groups = tiles * groups_per_tile
@@ -2611,6 +2632,13 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if work_in_call is not None:  # `_work_ids_scratch` + VMEM / SMEM lists, sem
+            refs, wl_scratch_refs, wl_vmem, wl_smem, wl_sem = (
+                refs[:-8], refs[-8:-3], *refs[-3:]
+            )
+            at = num_inputs - 1  # the call's own operands end here
+            wl_rows_ref, wl_table_hbm = refs[at], refs[at + 1]
+            refs = (*refs[:at], *refs[at + 2:])
         send = None
         if dcp_send is not None:
             pair = None
@@ -2652,6 +2680,21 @@ def _attention_call(
             pl.when(b + 1 < pl.num_programs(0))(lambda: q_copy(b + 1).start())
             refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
             kwargs["q_ready"] = lambda: q_copy(b).wait()
+        if work_in_call is not None:
+            # After the first query block's copy starts: it lands under this.
+            @pl.when(pl.program_id(0) == 0)
+            def _work_list():
+                _work_ids_body(
+                    packed_ref, wl_rows_ref, wl_table_hbm, wl_vmem, *wl_scratch_refs,
+                    block_q=block_q, pages_per_step=pages_per_step,
+                    tiles_per_step=tiles_per_step, offsets=offsets,
+                    sort_steps=wl_sort, tokens=packed_ref.shape[0],
+                )  # fmt: skip
+                copy = pltpu.make_async_copy(wl_vmem, wl_smem, wl_sem.at[0])
+                copy.start()
+                copy.wait()
+
+            packed_ref = wl_smem.at[0]
         _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
@@ -2833,6 +2876,12 @@ def _attention_call(
             *((pl.BlockSpec(memory_space=pl.ANY),) if table_any else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
+            *(
+                (pl.BlockSpec(wl_rows.shape, lambda *_: (0, 0)),
+                 pl.BlockSpec(memory_space=pl.ANY))
+                if wl_inputs
+                else ()
+            ),
             *in_place,
         ],
         out_specs=[
@@ -2904,6 +2953,7 @@ def _attention_call(
                 if dcp_send is not None and dcp_send.pairs
                 else ()
             ),
+            *wl_scratch,
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
@@ -3018,6 +3068,7 @@ def _attention_call(
         *((page_table,) if table_any else ()),
         kv_cache,
         *scale_inputs,
+        *wl_inputs,
         *(out if aliased else ()),
     )
 
@@ -3964,6 +4015,157 @@ def _packed_work_kernel(
     return packed.reshape(num_calls, length), tiles_per_step, offsets
 
 
+def _work_ids_operands(page_table, token_base, row_words):
+    """`_packed_work_ids`' operands from a call's `table_rows`: the first key
+    of each token's request row clipped into the table, and the table as
+    one request row a table row."""
+    # Any key of a row of `page_table` (padding tokens point at the last row).
+    token_base = jnp.clip(
+        token_base.astype(jnp.int32), 0, page_table.shape[0] - row_words
+    )
+    # One request's row per table row (a function of the step's block table:
+    # XLA computes it once per step for every layer).
+    return token_base, page_table.reshape(-1, row_words)
+
+
+def _work_ids_scratch(num_tiles, n, table_shape):
+    """`_work_ids_body`'s scratch: the table, the tiles' windows, their first
+    keys and their `_pack_id` words in VMEM, and a DMA semaphore."""
+    tiles_p = _round_up(num_tiles, 8)
+    return [
+        pltpu.VMEM(table_shape, jnp.int32),
+        pltpu.VMEM((tiles_p, table_shape[1]), jnp.int32),
+        pltpu.VMEM((tiles_p, 128), jnp.int32),
+        pltpu.VMEM((tiles_p, n), jnp.int32),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+
+
+def _work_ids_body(
+    base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
+    sem, *, block_q, pages_per_step, tiles_per_step, offsets, sort_steps, tokens,
+):  # fmt: skip
+    """`_packed_work_ids`' kernel: the work list of the tiles' keys
+    ``rows_ref [tiles, Bq * K]`` into ``o_ref [1, L]``, its union slots the
+    `_pack_id` words of their keys and pages, looked up in the table
+    ``table_hbm [rows, row_words]`` (copied into `table_ref`) at each token's
+    first key ``base_s [tokens]`` (SMEM) with `_work_ids_scratch`."""
+    num_tiles, n = rows_ref.shape
+    row_words = table_hbm.shape[1]
+    tiles_per_head = tokens // block_q
+    topk = n // block_q
+    tiles_p = _round_up(num_tiles, 8)
+    i32 = jnp.int32
+    # Whole sublane tiles a head: every head's tiles read head 0's windows.
+    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
+    # The whole table in one copy (one descriptor; ~0.3 us at 256 KiB),
+    # under the scalar loop below; rows then move within VMEM.
+    table_copy = pltpu.make_async_copy(table_hbm, table_ref, sem.at[0])
+    table_copy.start()
+
+    def fill(k):
+        """Token k's row of every tile into `windows_ref`, its first key
+        into `base_ref`: tile ``h * tiles_per_head + j`` is head ``h``'s
+        tile of tokens ``j * Bq ..``, so the first head's rows are copied
+        for the others."""
+
+        def one(j, carry):
+            b = base_s[j * block_q + k]
+            windows_ref[pl.ds(j, 1), :] = table_ref[pl.ds(b // row_words, 1), :]
+            base_ref[pl.ds(j, 1), :] = jnp.full((1, 128), b, i32)
+            return carry
+
+        jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
+        if shared:
+            return
+        first = pl.ds(0, tiles_per_head)
+        for h in range(1, num_tiles // tiles_per_head):
+            rows = pl.ds(h * tiles_per_head, tiles_per_head)
+            windows_ref[rows, :] = windows_ref[first, :]
+            base_ref[rows, :] = base_ref[first, :]
+
+    def lookup_rows(x, rows, lanes):
+        at = x - base_ref[rows, :]
+        hit = (x >= 0) & (at >= 0) & (at < row_words)
+        if lanes is not None:
+            hit = hit & lanes
+        at = jnp.where(hit, at, 0)
+        lane, chunk = at & 127, at >> 7
+        pages = []
+        for r in range(0, x.shape[0], 8):
+            page = jnp.zeros_like(x[r : r + 8])
+            for c in range(row_words // 128):
+                found = jnp.take_along_axis(
+                    windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
+                    lane[r : r + 8], axis=1, mode="promise_in_bounds",
+                )
+                page = jnp.where(chunk[r : r + 8] == c, found, page)
+            pages.append(page)
+        page = jnp.concatenate(pages, 0)
+        return jnp.where(hit, _pack_id(x, page), -1)
+
+    def lookup(x, lanes=None):
+        """`_pack_id` words of the keys of x in their tile's window (and
+        `lanes`), else -1."""
+        if not shared:
+            return lookup_rows(x, pl.ds(0, tiles_p), lanes)
+
+        def head(a, h):
+            return a[h * tiles_per_head : (h + 1) * tiles_per_head]
+
+        return jnp.concatenate(
+            [
+                lookup_rows(
+                    head(x, h), pl.ds(0, tiles_per_head),
+                    None if lanes is None else head(lanes, h),
+                )
+                for h in range(num_tiles // tiles_per_head)
+            ],
+            axis=0,
+        )
+
+    base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
+
+    def spans(j, need):
+        # Tokens are in request order: a tile whose first and last
+        # tokens share a row holds one request.
+        return need | (base_s[j * block_q] != base_s[(j + 1) * block_q - 1])
+
+    need = jax.lax.fori_loop(
+        0, tiles_per_head, spans, jnp.bool_(False), unroll=min(tiles_per_head, 8)
+    )
+    table_copy.wait()
+
+    def pack(x):
+        fill(0)
+        words_ref[...] = lookup(x)
+        lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+
+        @pl.when(need)
+        def _tokens():
+            def token_k(k, carry):
+                fill(k)
+                mine = (lane >= k * topk) & (lane < (k + 1) * topk)
+                words = lookup(x, mine)
+                words_ref[...] = jnp.where(words >= 0, words, words_ref[...])
+                return carry
+
+            jax.lax.fori_loop(1, block_q, token_k, 0)
+
+        return words_ref[...]
+
+    _work_list_kernel(
+        rows_ref,
+        o_ref,
+        block_q=block_q,
+        pages_per_step=pages_per_step,
+        tiles_per_step=tiles_per_step,
+        offsets=offsets,
+        sort_steps=sort_steps,
+        packed_ids=pack,
+    )
+
+
 def _packed_work_ids(
     rows, table_rows, *, block_q, pages_per_step, tiles_per_step, offsets, length,
     sort_steps, interpret,
@@ -3978,132 +4180,14 @@ def _packed_work_ids(
     page_table, token_base, row_words = table_rows
     num_calls, num_tiles, n = rows.shape
     assert num_calls == 1 and n == 128, rows.shape
-    tokens = token_base.shape[0]
-    tiles_per_head = tokens // block_q
-    topk = n // block_q
-    tiles_p = _round_up(num_tiles, 8)
-    # Any key of a row of `page_table` (padding tokens point at the last row).
-    token_base = jnp.clip(token_base.astype(jnp.int32), 0, page_table.shape[0] - row_words)
-    # One request's row per table row (a function of the step's block table:
-    # XLA computes it once per step for every layer).
-    table = page_table.reshape(-1, row_words)
-    i32 = jnp.int32
-    # Whole sublane tiles a head: every head's tiles read head 0's windows.
-    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
-
-    def kernel(
-        base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
-        sem,
-    ):
-        # The whole table in one copy (one descriptor; ~0.3 us at 256 KiB),
-        # under the scalar loop below; rows then move within VMEM.
-        table_copy = pltpu.make_async_copy(table_hbm, table_ref, sem.at[0])
-        table_copy.start()
-
-        def fill(k):
-            """Token k's row of every tile into `windows_ref`, its first key
-            into `base_ref`: tile ``h * tiles_per_head + j`` is head ``h``'s
-            tile of tokens ``j * Bq ..``, so the first head's rows are copied
-            for the others."""
-
-            def one(j, carry):
-                b = base_s[j * block_q + k]
-                windows_ref[pl.ds(j, 1), :] = table_ref[pl.ds(b // row_words, 1), :]
-                base_ref[pl.ds(j, 1), :] = jnp.full((1, 128), b, i32)
-                return carry
-
-            jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
-            if shared:
-                return
-            first = pl.ds(0, tiles_per_head)
-            for h in range(1, num_tiles // tiles_per_head):
-                rows = pl.ds(h * tiles_per_head, tiles_per_head)
-                windows_ref[rows, :] = windows_ref[first, :]
-                base_ref[rows, :] = base_ref[first, :]
-
-        def lookup_rows(x, rows, lanes):
-            at = x - base_ref[rows, :]
-            hit = (x >= 0) & (at >= 0) & (at < row_words)
-            if lanes is not None:
-                hit = hit & lanes
-            at = jnp.where(hit, at, 0)
-            lane, chunk = at & 127, at >> 7
-            pages = []
-            for r in range(0, x.shape[0], 8):
-                page = jnp.zeros_like(x[r : r + 8])
-                for c in range(row_words // 128):
-                    found = jnp.take_along_axis(
-                        windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
-                        lane[r : r + 8], axis=1, mode="promise_in_bounds",
-                    )
-                    page = jnp.where(chunk[r : r + 8] == c, found, page)
-                pages.append(page)
-            page = jnp.concatenate(pages, 0)
-            return jnp.where(hit, _pack_id(x, page), -1)
-
-        def lookup(x, lanes=None):
-            """`_pack_id` words of the keys of x in their tile's window (and
-            `lanes`), else -1."""
-            if not shared:
-                return lookup_rows(x, pl.ds(0, tiles_p), lanes)
-
-            def head(a, h):
-                return a[h * tiles_per_head : (h + 1) * tiles_per_head]
-
-            return jnp.concatenate(
-                [
-                    lookup_rows(
-                        head(x, h), pl.ds(0, tiles_per_head),
-                        None if lanes is None else head(lanes, h),
-                    )
-                    for h in range(num_tiles // tiles_per_head)
-                ],
-                axis=0,
-            )
-
-        base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
-
-        def spans(j, need):
-            # Tokens are in request order: a tile whose first and last
-            # tokens share a row holds one request.
-            return need | (base_s[j * block_q] != base_s[(j + 1) * block_q - 1])
-
-        need = jax.lax.fori_loop(
-            0, tiles_per_head, spans, jnp.bool_(False), unroll=min(tiles_per_head, 8)
-        )
-        table_copy.wait()
-
-        def pack(x):
-            fill(0)
-            words_ref[...] = lookup(x)
-            lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
-
-            @pl.when(need)
-            def _tokens():
-                def token_k(k, carry):
-                    fill(k)
-                    mine = (lane >= k * topk) & (lane < (k + 1) * topk)
-                    words = lookup(x, mine)
-                    words_ref[...] = jnp.where(words >= 0, words, words_ref[...])
-                    return carry
-
-                jax.lax.fori_loop(1, block_q, token_k, 0)
-
-            return words_ref[...]
-
-        _work_list_kernel(
-            rows_ref,
-            o_ref,
-            block_q=block_q,
-            pages_per_step=pages_per_step,
-            tiles_per_step=tiles_per_step,
-            offsets=offsets,
-            sort_steps=sort_steps,
-            packed_ids=pack,
-        )
-
+    token_base, table = _work_ids_operands(page_table, token_base, row_words)
+    body = functools.partial(
+        _work_ids_body, block_q=block_q, pages_per_step=pages_per_step,
+        tiles_per_step=tiles_per_step, offsets=offsets, sort_steps=sort_steps,
+        tokens=token_base.shape[0],
+    )  # fmt: skip
     packed = pl.pallas_call(
-        kernel,
+        body,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
@@ -4112,13 +4196,7 @@ def _packed_work_ids(
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec((None, 1, length), lambda c, *_: (0, 0, 0)),
-            scratch_shapes=[
-                pltpu.VMEM(table.shape, jnp.int32),
-                pltpu.VMEM((tiles_p, row_words), jnp.int32),
-                pltpu.VMEM((tiles_p, 128), jnp.int32),
-                pltpu.VMEM((tiles_p, n), jnp.int32),
-                pltpu.SemaphoreType.DMA((1,)),
-            ],
+            scratch_shapes=_work_ids_scratch(num_tiles, n, table.shape),
         ),
         out_shape=jax.ShapeDtypeStruct((1, 1, length), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
@@ -4859,6 +4937,11 @@ _DECODE_Q_MANUAL = True
 # Paired one-call decode calls write their lse head-major (`_attention_call`
 # `lse_heads`).
 _DECODE_LSE_HEADS = True
+# Paired one-call decode calls whose work list carries its pages
+# (`_one_call_heads` `table_rows`) build it inside the attention call, at
+# its first grid step, into SMEM (`_attention_call` `work_in_call`), instead
+# of in a kernel of its own whose output the call scalar-prefetches.
+_DECODE_WORK_LIST_IN_CALL = True
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
@@ -5433,11 +5516,22 @@ def _one_call_heads(
         if table_rows is not None:
             token_base, row_words = table_rows
             ids = (page_table, token_base, row_words)
-        packed, tps, offsets = _packed_work_kernel(
-            keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
-            interpret=interpret, sort_steps=sort_steps, table_rows=ids,
-        )
-        assert tps == tiles_per_step
+        if ids is not None and _DECODE_WORK_LIST_IN_CALL:
+            offsets, length = _work_offsets(
+                num_heads * tiles, block_q, topk, pages_per_step, tiles_per_step
+            )
+            base, table = _work_ids_operands(page_table, token_base, row_words)
+            rows = keys.reshape(num_heads * tiles, block_q * topk)
+            call = functools.partial(
+                call, work_in_call=(base, rows, table, length, sort_steps)
+            )
+            packed = (None,)
+        else:
+            packed, tps, offsets = _packed_work_kernel(
+                keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
+                interpret=interpret, sort_steps=sort_steps, table_rows=ids,
+            )
+            assert tps == tiles_per_step
         if sort_steps:
             call = functools.partial(call, pair_sorted=True)
         if ids is not None:

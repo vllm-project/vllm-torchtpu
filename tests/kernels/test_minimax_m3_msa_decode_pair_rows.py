@@ -478,6 +478,33 @@ def test_small_sets_same_bits(served, reqs):
     _same(ref, got)
 
 
+@pytest.mark.parametrize(
+    "reqs,wide", [(2, ()), (6, ()), (8, (0, 5)), (16, ()), (18, (3,)), (24, ())]
+)
+def test_work_list_in_call_same_bits(served, reqs, wide):
+    """Paired one-call calls whose work list carries the pages build it in
+    the attention call (`_DECODE_WORK_LIST_IN_CALL`), not in a kernel of its
+    own: the same bits (16 .. 192 tokens, q copied by the call from 128, tiles
+    of two groups, steps of several KV heads and of one)."""
+    rows = 512
+    rng = np.random.default_rng(reqs * 7 + len(wide))
+    args = _inputs(rng, 4, 16, reqs, rows, 6, wide)
+    kernels = []
+    orig = msa_attention_lse._packed_work_kernel
+
+    def spy(*a, **k):
+        kernels.append(k.get("table_rows") is not None)
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_packed_work_kernel", spy)
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_WORK_LIST_IN_CALL=False)
+    assert kernels == [True], kernels
+    kernels.clear()
+    got = _run_one_call(served, args, reqs, rows, True, _DECODE_WORK_LIST_IN_CALL=True)
+    assert kernels == [], "the call builds its work list itself"
+    _same(ref, got)
+
+
 @pytest.mark.parametrize("reqs", [6, 12, 16, 22])
 def test_qk_ahead_same_bits(served, reqs):
     """Lean paired sets issue each tile's QK dot `_DECODE_QK_AHEAD` tiles ahead
