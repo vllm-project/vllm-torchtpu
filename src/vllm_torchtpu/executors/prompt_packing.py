@@ -105,14 +105,21 @@ def pack_new_request_prompts(scheduler_output: SchedulerOutput) -> None:
         if not isinstance(new_req.prompt_token_ids, list):
             continue
         prompt = new_req.prompt_token_ids
+        n = len(prompt)
+        if packed is not None and 0 < n < len(packed) and packed[n - 1] == prompt[-1]:
+            # A KV connector dropped the prompt's last tokens after it was
+            # packed (the P/D producer stops one token short of the prompt).
+            # Only truncation from the end is assumed: no engine-side code
+            # shortens a prompt any other way.
+            packed = packed[:n]
         if (
             packed is None
-            or len(packed) != len(prompt)
+            or len(packed) != n
             or (prompt and (packed[0] != prompt[0] or packed[-1] != prompt[-1]))
         ):
             # Not packed ahead (a resumable session, the in-process client
             # without engine_core patches) or the prompt changed after it was
-            # packed (e.g. a KV connector truncated it): pack what is sent.
+            # packed: pack what is sent.
             packed = _pack(prompt)
         # Deliberately not the declared list[int]: the same ints, sent as one
         # buffer to consumers `_may_pack_prompts` vetted.
