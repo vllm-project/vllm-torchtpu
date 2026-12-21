@@ -269,6 +269,7 @@ def dsv41_block_strides(
     kv_cache_config: KVCacheConfig,
     raw_tensors: Sequence[Any],
     materialized: Any,
+    max_model_len: int,
 ) -> dict[int, int]:
     """Block stride per physical buffer of the DeepSeek-V4.1 native KV pools.
 
@@ -282,12 +283,19 @@ def dsv41_block_strides(
             SWA pool with its own block count.
     """
     from vllm_torchtpu.distributed.kv_transfer.raiden import pool_manifest as rpm
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        _stage3_dsv4_chunk_groups,
+    )
 
+    groups = tuple(kv_cache_config.kv_cache_groups)
+    # Chunked slab tags (TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES) need the page
+    # counts the P/D connector derives; chunks keep their slab's stride.
     manifest = rpm.build_dsv4_pool_manifest(
         named_kv_caches=named_kv_caches,
-        kv_cache_groups=tuple(kv_cache_config.kv_cache_groups),
+        kv_cache_groups=groups,
         raw_tensors=tuple(raw_tensors),
         dsv41_materialized_kv=materialized,
+        chunk_groups=_stage3_dsv4_chunk_groups(groups, max_model_len),
     )
     strides: dict[int, set[int]] = {}
     for pool in manifest.pools:
@@ -414,6 +422,7 @@ class TPUHostPrefixWorker:
             kv_cache_config=self.kv_cache_config,
             raw_tensors=raw_tensors,
             materialized=materialized,
+            max_model_len=self.vllm_config.model_config.max_model_len,
         )
         self._storages = resolve_block_outer_storages(
             raw_tensors, strides, self.kv_cache_config.num_blocks
@@ -765,3 +774,45 @@ class TPUHostPrefixConnector(SimpleCPUOffloadConnector):
     def register_runner(self, runner: Any) -> None:
         if self.worker_handler is not None:
             self.worker_handler.register_runner(runner)
+
+
+def with_host_prefix_tier(kv_transfer_config: Any, bytes_per_rank: int) -> Any:
+    """`kv_transfer_config` wrapped in TPUMultiConnector with this tier second.
+
+    The first child is the configured connector unchanged (the P/D producer);
+    the second is TPUHostPrefixConnector in lazy mode, which stores a cached
+    block to host only as it nears eviction from HBM.
+    """
+    from vllm.config import KVTransferConfig
+
+    first = {
+        "kv_connector": kv_transfer_config.kv_connector,
+        "kv_connector_module_path": kv_transfer_config.kv_connector_module_path,
+        "kv_role": kv_transfer_config.kv_role,
+        "kv_port": kv_transfer_config.kv_port,
+        "kv_buffer_device": kv_transfer_config.kv_buffer_device,
+        "kv_connector_extra_config": dict(
+            kv_transfer_config.kv_connector_extra_config or {}
+        ),
+    }
+    tier = {
+        "kv_connector": "TPUHostPrefixConnector",
+        "kv_connector_module_path": "vllm_torchtpu.offload.host_prefix_connector",
+        "kv_role": "kv_both",
+        "kv_buffer_device": kv_transfer_config.kv_buffer_device,
+        "kv_connector_extra_config": {
+            "cpu_bytes_to_use_per_rank": int(bytes_per_rank),
+            "lazy_offload": True,
+        },
+    }
+    return KVTransferConfig(
+        kv_connector="TPUMultiConnector",
+        kv_connector_module_path=(
+            "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector"
+        ),
+        kv_role=kv_transfer_config.kv_role,
+        kv_port=kv_transfer_config.kv_port,
+        kv_buffer_device=kv_transfer_config.kv_buffer_device,
+        engine_id=kv_transfer_config.engine_id,
+        kv_connector_extra_config={"connectors": [first, tier]},
+    )

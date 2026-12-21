@@ -268,7 +268,8 @@ if TYPE_CHECKING:
     VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS: int = 0
     VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
-    VLLM_TPU_ASYNC_LOAD_ADMISSION: bool = True
+    VLLM_TPU_ASYNC_LOAD_ADMISSION: bool = False
+    VLLM_TPU_HOST_PREFIX_TIER_BYTES: int = 0
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
     VLLM_TPU_DP_PREFIX_AFFINITY_CHUNK_TOKENS: int = 4096
@@ -1821,17 +1822,25 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH": env_bool(
         "VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH", default=False
     ),
+    # Asynchronous KV load admission (core/async_load_admission.py): reserve
+    # sliding-window blocks of loaded requests correctly, admit a load only
+    # with room for the request's next chunk, and release the blocks of a
+    # loaded request when no request can run. 0 (the default) keeps the
+    # upstream behavior.
+    "VLLM_TPU_ASYNC_LOAD_ADMISSION": env_bool(
+        "VLLM_TPU_ASYNC_LOAD_ADMISSION", default=False
+    ),
+    # Host-DRAM prefix cache tier on a P/D prefill (offload/host_prefix_connector):
+    # wraps a configured TPURaidenConnector in TPUMultiConnector with
+    # TPUHostPrefixConnector holding this many bytes per engine (DP rank). 0
+    # (the default) leaves the connector as configured.
+    "VLLM_TPU_HOST_PREFIX_TIER_BYTES": env_nonnegative_int(
+        "VLLM_TPU_HOST_PREFIX_TIER_BYTES", 0
+    ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
     # off vLLM's choice when that engine's pending prompt tokens exceed the
     # least backlogged engine's by more than MARGIN times the prompt.
-    # Asynchronous KV load admission (core/async_load_admission.py): reserve
-    # sliding-window blocks of loaded requests correctly, admit a load only
-    # with room for the request's next chunk, and release the blocks of a
-    # loaded request when no request can run. 0 keeps the upstream behavior.
-    "VLLM_TPU_ASYNC_LOAD_ADMISSION": env_bool(
-        "VLLM_TPU_ASYNC_LOAD_ADMISSION", default=True
-    ),
     "VLLM_TPU_DP_PROMPT_BACKLOG": env_bool("VLLM_TPU_DP_PROMPT_BACKLOG", default=False),
     "VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN": env_nonnegative_float(
         "VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN", 1.0

@@ -1059,6 +1059,25 @@ class TpuPlatform(Platform):
                 )
 
         kv_transfer_config = vllm_config.kv_transfer_config
+        tier_bytes = envs.VLLM_TPU_HOST_PREFIX_TIER_BYTES
+        if (
+            tier_bytes
+            and kv_transfer_config is not None
+            and kv_transfer_config.kv_connector == "TPURaidenConnector"
+        ):
+            from vllm_torchtpu.offload.host_prefix_connector import (
+                with_host_prefix_tier,
+            )
+
+            kv_transfer_config = with_host_prefix_tier(kv_transfer_config, tier_bytes)
+            vllm_config.kv_transfer_config = kv_transfer_config
+            logger.info(
+                "Host-DRAM prefix tier: %.1f GiB per engine behind %s",
+                tier_bytes / 2**30,
+                kv_transfer_config.kv_connector_extra_config["connectors"][0][
+                    "kv_connector"
+                ],
+            )
         if kv_transfer_config is not None:
             _TPU_SUPPORTED_KV_CONNECTORS = {
                 "DecodeBenchConnector",
