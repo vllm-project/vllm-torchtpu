@@ -951,12 +951,22 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
             ).astype(buf.dtype)
 
         if in_place:
-            for xi in range(buf.shape[0]):
+            # A loop over k-slices, not unrolled: each slice is a few large
+            # matmuls, and the unrolled copies per slot cap were a quarter of
+            # the kernel's code (reloaded at every call in a decode layer).
+            def k_slice(xi, carry):
                 for lo in range(0, chunk, cols):
                     buf[xi, 0:num_tokens, lo : lo + cols] = block(xi, lo)
                 out_copy(xi).start()
-            for xi in range(buf.shape[0]):
+                return carry
+
+            lax.fori_loop(0, buf.shape[0], k_slice, 0)
+
+            def drain(xi, carry):
                 out_copy(xi).wait()
+                return carry
+
+            lax.fori_loop(0, buf.shape[0], drain, 0)
             return
         steps = n // cols
         for ci in range(steps):
