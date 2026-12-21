@@ -13,6 +13,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorMetadat
 
 ReqId = str
 
+# A P/D producer request's SamplingParams.extra_args key, set by the connector
+# scheduler when it drops the prompt's last token for the KV handoff (the
+# consumer recomputes that token); the value is the dropped token id. The
+# worker reads it to know which requests' sampled tokens are not needed.
+P_SIDE_DROPPED_TOKEN = "tpu_p_side_dropped_token"
+
 
 @dataclass
 class SendMeta:

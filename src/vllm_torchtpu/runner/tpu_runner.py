@@ -83,6 +83,9 @@ from vllm_torchtpu import envs, expert_relayout, gc_policy, utils
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.distributed import utils as dist_utils
+from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+    P_SIDE_DROPPED_TOKEN,
+)
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorStats,
 )
@@ -1268,7 +1271,8 @@ class TPUModelRunner(GPUModelRunner):
         if TPUModelRunner._kv_sends_deferrable():
             # A sends-only connector publishes behind a fence over every KV
             # write enqueued so far: an earlier step's forward may still be
-            # writing the published blocks (async scheduling).
+            # writing the published blocks (async scheduling, or a sync step
+            # that skipped its token fetch).
             kv_fence = self.maybe_setup_kv_connector(scheduler_output, defer_sends=True)
             get_kv_transfer_group().start_load_kv(None, kv_fence=kv_fence)
         else:
@@ -3655,6 +3659,64 @@ class TPUModelRunner(GPUModelRunner):
         params = self.requests[req_id].sampling_params
         return params is not None and params.max_tokens == 1
 
+    def _producer_placeholder_tokens(
+        self,
+        request_seq_lens: list,
+        is_spec_step: bool,
+        needs_logprobs: bool,
+        grammar_output: "GrammarOutput | None",
+    ) -> dict[int, int] | None:
+        """With VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH: batch index -> reported
+        token for a sync step whose sampled tokens may stay on the device, else
+        None.
+
+        A request handed off by a pure KV producer stops one token short of
+        its prompt (the connector records the dropped token in
+        P_SIDE_DROPPED_TOKEN) and its sampled token is dropped: the consumer
+        recomputes the final prompt token to get its first logits. Fetching it
+        is the only reason a synchronous producer step waits for its forward,
+        and under DP lockstep the rank that waits delays every rank's next
+        step. Only steps whose sampled requests were all handed off, end with
+        that token and read nothing from it (no logprobs, grammar, or
+        host-side ngram drafts) skip the fetch; each reports the prompt token
+        it dropped, unless that token would stop the request (eos or a stop
+        token) rather than cap its length. Stop strings are not checked: the
+        output processor may still report finish_reason "stop" for one.
+        """
+        if not request_seq_lens:
+            return None
+        kv_transfer_config = self.vllm_config.kv_transfer_config
+        if (
+            self.scheduler_config.async_scheduling
+            or self.is_pooling_model
+            or kv_transfer_config is None
+            or not kv_transfer_config.is_kv_producer
+            or kv_transfer_config.is_kv_consumer
+            # Publication must be fenced, not ordered by this fetch.
+            or not self._kv_sends_deferrable()
+            or is_spec_step
+            or needs_logprobs
+            or grammar_output is not None
+            or (
+                self.speculative_config is not None
+                and self.speculative_config.method == "ngram"
+            )
+        ):
+            return None
+        tokens: dict[int, int] = {}
+        for i, _, _, req_id in request_seq_lens:
+            params = self.requests[req_id].sampling_params
+            token = (params.extra_args or {}).get(P_SIDE_DROPPED_TOKEN)
+            if (
+                token is None
+                or not self._ends_with_first_token(req_id)
+                or token == params.eos_token_id
+                or token in params.all_stop_token_ids
+            ):
+                return None
+            tokens[i] = int(token)
+        return tokens
+
     def _dp_step_max(
         self, t: torch.Tensor, cpu_group: torch.distributed.ProcessGroup
     ) -> torch.Tensor:
@@ -5101,7 +5163,18 @@ class TPUModelRunner(GPUModelRunner):
 
         next_tokens_tpu = None
         copy_state = None
-        if combined_selected_tokens and (request_seq_lens or spec_logprobs_chunks):
+        placeholder_tokens = (
+            self._producer_placeholder_tokens(
+                request_seq_lens, is_spec_step, needs_logprobs, grammar_output
+            )
+            if envs.VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH
+            else None
+        )
+        if (
+            combined_selected_tokens
+            and (request_seq_lens or spec_logprobs_chunks)
+            and placeholder_tokens is None
+        ):
             with self._stage_timing.stage("sampled_token_d2h"):
                 copy_state = AsyncTPUCopyState.from_device_chunks(
                     combined_selected_tokens,
@@ -5343,7 +5416,14 @@ class TPUModelRunner(GPUModelRunner):
             )
 
         if not self.scheduler_config.async_scheduling:
-            final_output = async_output.get_output()
+            if placeholder_tokens is not None:
+                final_output = model_runner_output
+                final_output.sampled_token_ids = [
+                    [placeholder_tokens[i]] if i in placeholder_tokens else []
+                    for i in range(len(req_ids))
+                ]
+            else:
+                final_output = async_output.get_output()
             if not self.is_pooling_model:
                 for i, req_state, seq_len, req_id in request_seq_lens:
                     if i in discard_sampled_tokens_req_indices:

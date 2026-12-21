@@ -72,6 +72,7 @@ import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu.distributed.kv_transfer import kv_scatter
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+    P_SIDE_DROPPED_TOKEN,
     LoadMeta,
     ReqId,
     SendMeta,
@@ -289,6 +290,21 @@ def _stage3_trim_window_pages(
             f"window={window_tokens}"
         )
     return kept
+
+
+def _drop_foreign_dropped_token(request: "Request") -> None:
+    """Removes a P_SIDE_DROPPED_TOKEN the request did not get from this
+    connector (a client can set extra_args), so the worker never treats an
+    untruncated request as handed off."""
+    params = request.kv_transfer_params
+    if isinstance(params, dict) and params.get("_p_side_truncated"):
+        return  # truncated at an earlier admission; the token is ours
+    sampling_params = request.sampling_params
+    extra_args = getattr(sampling_params, "extra_args", None)
+    if isinstance(extra_args, dict) and P_SIDE_DROPPED_TOKEN in extra_args:
+        sampling_params.extra_args = {
+            k: v for k, v in extra_args.items() if k != P_SIDE_DROPPED_TOKEN
+        }
 
 
 def _stage3_recycled_transfer_pages(
@@ -1373,12 +1389,20 @@ class TPUConnectorScheduler:
             return
         if request.prompt_token_ids is None:
             return
-        request.prompt_token_ids.pop()
+        dropped = request.prompt_token_ids.pop()
         request._all_token_ids.pop()
         request.num_prompt_tokens -= 1
         if request.kv_transfer_params is None:
             request.kv_transfer_params = {}
         request.kv_transfer_params["_p_side_truncated"] = True
+        sampling_params = request.sampling_params
+        if sampling_params is not None:
+            # Travels to the worker with the request's sampling params. The key
+            # is reserved: a client's own value is removed at admission
+            # (_drop_foreign_dropped_token).
+            extra_args = dict(sampling_params.extra_args or {})
+            extra_args[P_SIDE_DROPPED_TOKEN] = dropped
+            sampling_params.extra_args = extra_args
 
     def on_new_request(self, request: "Request") -> None:
         """Validates decoder kv_transfer_params once at admission. The Raiden
@@ -1814,6 +1838,8 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
         prefix-cache lookup. The lookup caps its hit at num_tokens - 1 of
         whatever length it sees, so shortening the prompt any later can leave
         zero new tokens to schedule."""
+        if self.is_producer:
+            _drop_foreign_dropped_token(request)
         if (
             self.is_producer
             and _use_raiden_stage3_transport()

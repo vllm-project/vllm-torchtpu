@@ -255,6 +255,7 @@ if TYPE_CHECKING:
     TPU_GC_TRACE: bool = False
     VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS: int = 8
     VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS: int = 0
+    VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG: bool = False
     VLLM_TPU_DP_PROMPT_BACKLOG_MARGIN: float = 1.0
     VLLM_TPU_DP_PREFIX_AFFINITY: bool = False
@@ -1706,6 +1707,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # that has waited N steps goes ahead of that order, in arrival order.
     "VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS": env_nonnegative_int(
         "VLLM_TPU_SRPT_WAITING_MAX_AGE_STEPS", 0
+    ),
+    # Pure KV producer (P/D prefill) with synchronous scheduling: on a step
+    # whose sampled requests were all handed off (the connector dropped their
+    # last prompt token), end with that token (max_tokens=1) and read nothing
+    # from it, do not fetch the sampled tokens from the device; report the
+    # dropped prompt token instead. The consumer recomputes the final prompt
+    # token itself, so the producer's token is dropped either way, and the step
+    # returns to the engine without waiting for its forward. With it on, such a
+    # request's completion token from the prefill server is that prompt token:
+    # probe the server with logprobs. Full conditions:
+    # TPUModelRunner._producer_placeholder_tokens.
+    "VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH": env_bool(
+        "VLLM_TPU_PRODUCER_SKIP_TOKEN_FETCH", default=False
     ),
     # Data-parallel engine choice (core/dp_prompt_backlog.py): engines
     # publish their pending prompt tokens, and the front end moves a request
