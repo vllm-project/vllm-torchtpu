@@ -28,8 +28,8 @@ vouches for a release, checked in this order:
    its runs count through them for a commit of main; its own status is not
    trusted on its own, since it checks no steps. A light perf run of
    vllm-torchtpu-performance (CI_SUITE=perf: light v7x perf steps, no heavy
-   one) is skipped, so the newest build (by build number) that ran heavy perf
-   is the one checked.
+   one) is skipped, and the newest build left, by build number, is checked;
+   a build with no step statuses yet is not skipped.
 2. The newest buildkite/vllm-torchtpu-ci status is success with both a nightly
    unit-test step and a heavy perf step passed on v7x in that build (the
    pipeline those two split from).

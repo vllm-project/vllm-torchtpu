@@ -289,15 +289,23 @@ class TestCiGateNightlyWorkflows(unittest.TestCase):
 
     def test_newer_light_perf_run_skipped(self) -> None:
         # The every-4h light runs don't hide the heavy build before them,
-        # whether they passed or failed.
+        # whether they passed or failed. Each build also has its older pending
+        # statuses, as Buildkite posts them; only the newest one counts.
         for state in ("success", "failure", "pending"):
             with self.subTest(state=state):
                 statuses = [
                     build(9, state, PERFORMANCE),
                     step(9, LIGHT, state, PERFORMANCE),
+                    build(7, "success", PERFORMANCE),
+                    step(7, LIGHT, "success", PERFORMANCE),
+                    build(7, "pending", PERFORMANCE),
+                    step(7, LIGHT, "pending", PERFORMANCE),
                     build(5, "success", PERFORMANCE),
                     step(5, LIGHT, "success", PERFORMANCE),
                     step(5, HEAVY, "success", PERFORMANCE),
+                    build(5, "pending", PERFORMANCE),
+                    step(5, LIGHT, "pending", PERFORMANCE),
+                    step(5, HEAVY, "pending", PERFORMANCE),
                     build(3, "success", FUNCTIONAL),
                     step(3, UNIT, "success", FUNCTIONAL),
                 ]
