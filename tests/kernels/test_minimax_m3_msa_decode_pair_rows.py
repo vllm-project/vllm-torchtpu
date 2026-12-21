@@ -488,9 +488,10 @@ def test_work_list_in_call_intervals(monkeypatch):
     assert got == [True, True, False, True, False, True]
     monkeypatch.setenv(env, "")
     assert not msa_attention_lse.decode_work_list_in_call(16)
-    monkeypatch.setenv(env, "64-32")
-    with pytest.raises(ValueError):
-        msa_attention_lse.decode_work_list_in_call(16)
+    for bad in ("64-32", "16-32;x"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            msa_attention_lse.decode_work_list_in_call(16)
 
 
 @pytest.mark.parametrize(

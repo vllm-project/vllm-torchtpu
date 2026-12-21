@@ -4949,20 +4949,21 @@ WORK_LIST_IN_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL"
 def decode_work_list_in_call(num_tokens: int) -> bool:
     """Whether a decode call of `num_tokens` tokens builds its work list in
     the attention call (TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL token
-    intervals, read when traced). The call grows by the work list's code: in
-    the leg microbenchmark that moved the decode program's instruction
-    overlay loads, -0.4..-1.5% a step at 16 / 32 / 64 / 160 / 256 / 512
-    tokens and +2..+5% at 96 / 128 / 192 / 224 (one run against two)."""
+    intervals, read when traced). The call grows by the work list's code,
+    which moves the decode program's instruction overlay loads: in the leg
+    microbenchmark (two runs against three bases) -1.9 / -0.5 / -0.8 / -0.6 /
+    -1.4% a step at 32 / 64 / 160 / 256 / 512 tokens, +1.6 / +2.6 / +1.1 /
+    +2.5% at 96 / 128 / 192 / 224, none at 16."""
     from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
 
-    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL
-    for item in filter(None, (x.strip() for x in spec.replace(";", ",").split(","))):
-        lo, _, hi = (x.strip() for x in item.partition("-"))
-        if not lo.isdigit() or not hi.isdigit() or int(lo) > int(hi):
-            raise ValueError(f"{WORK_LIST_IN_CALL_ENV}={spec!r}: want <lo>-<hi>[;...]")
-        if int(lo) <= num_tokens <= int(hi):
-            return _DECODE_WORK_LIST_IN_CALL
-    return False
+    spans = msa_dcp_send_merge._intervals(
+        WORK_LIST_IN_CALL_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL
+    )
+    hit = any(lo <= num_tokens <= hi for lo, hi in spans)
+    return hit and _DECODE_WORK_LIST_IN_CALL
+
+
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
