@@ -20,6 +20,7 @@ the final TP-side reduction. Callers must pass equal token counts on each DP
 rank.
 """
 
+import importlib
 from collections.abc import Sequence
 from typing import Protocol, runtime_checkable
 
@@ -32,6 +33,7 @@ from vllm.distributed.device_communicators.base_device_communicator import (
 from vllm.distributed.parallel_state import get_dp_group, get_ep_group
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed.hier_reduce_scatter import (
     _agreed_reason,
     moe_combine_reduce_scatter,
@@ -55,9 +57,10 @@ def moe_collective_group(is_sequence_parallel: bool):
 class ModelAllReduce(Protocol):
     """A model's own all-reduce for the tensors of one process group.
 
-    Off by default: a model opts in through `SupportsModelAllReduce`. Every
-    other all-reduce, and every model that does not opt in, keeps vLLM's
-    all-reduce.
+    Off by default: a model opts in through `SupportsModelAllReduce`, or a
+    model directory names a module whose `get_model_all_reduce()` supplies one
+    (the shared feature `model_all_reduce_module`). Every other all-reduce,
+    and every model that does not opt in, keeps vLLM's all-reduce.
     """
 
     def setup(
@@ -109,25 +112,37 @@ _model_all_reduce: _Installed | None = None
 def install_model_all_reduce(
     model: torch.nn.Module, vllm_config: VllmConfig, device: torch.device
 ) -> bool:
-    """Install the loaded model's `ModelAllReduce`, if it supplies one;
-    returns whether one is in use. Every rank loads the same model; the
-    ranks then agree, so every rank installs or none does."""
+    """Install the loaded model's `ModelAllReduce`, if it supplies one, else
+    the one of the module the model directory names in
+    `model_all_reduce_module`; returns whether one is in use. Every rank loads
+    the same model; the ranks then agree, so every rank installs or none
+    does."""
     global _model_all_reduce
     _model_all_reduce = None
+    impl = None
     # nn.Module.__getattr__ makes the overlap check fire; the protocol
     # only tests for get_model_all_reduce on the model class.
     # pyrefly: ignore[unsafe-overlap]
-    if not isinstance(model, SupportsModelAllReduce):
-        return False
-    impl = model.get_model_all_reduce()
+    if isinstance(model, SupportsModelAllReduce):
+        impl = model.get_model_all_reduce()
+    module = model_features.current().model_all_reduce_module
+    if module:
+        if impl is not None:
+            raise NotImplementedError(
+                f"model_all_reduce_module {module}: the model supplies its own "
+                f"all-reduce ({type(impl).__name__}), and only one can serve the "
+                "TP group. Turn the shared feature model_all_reduce_module off "
+                "for this model."
+            )
+        impl = importlib.import_module(module).get_model_all_reduce()
     if impl is None:
         return False
     ranks = impl.setup(model, vllm_config, device)
     reason = _agreed_reason(None if ranks is not None else "setup() declined")
     if reason is not None:
         logger.warning_once(
-            "The model's own all-reduce is not installed; vLLM's all-reduce "
-            "is used: %s.",
+            "%s is not installed; vLLM's all-reduce is used: %s.",
+            type(impl).__name__,
             reason,
         )
         return False

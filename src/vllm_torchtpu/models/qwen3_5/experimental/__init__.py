@@ -12,5 +12,5 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 """Experimental Qwen3.8-2.4T decode paths of the Qwen3.5 MoE folder; kernels
-live in ``kernels/``. Shared code imports a module here only through the path a
-`SharedFeatures` field names."""
+live in ``kernels/``, the custom-op bridges that run them in ``ops/``. Shared
+code imports a module here only through the path a `SharedFeatures` field names."""

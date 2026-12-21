@@ -12,11 +12,15 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+import types
 from unittest.mock import Mock
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed import tpu_communicator as comm
 
 
@@ -282,6 +286,67 @@ def test_model_all_reduce_compiles_without_a_graph_break(communicator, base_all_
     x = torch.ones(8, 128, dtype=torch.bfloat16)
     assert torch.equal(fn(x), x + 1)
     assert impl.calls == [((0, 1), (8, 128))]
+
+
+def _all_reduce_module(monkeypatch, impl):
+    """A stand-in model directory module whose get_model_all_reduce() returns
+    `impl`: its name, and the list of what each call returned."""
+    module = types.ModuleType("_model_all_reduce_test_module")
+    made = []
+
+    def get_model_all_reduce():
+        made.append(impl)
+        return impl
+
+    module.get_model_all_reduce = get_model_all_reduce
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    return module.__name__, made
+
+
+@pytest.mark.parametrize(
+    "make_model",
+    [
+        pytest.param(lambda: torch.nn.Linear(1, 1), id="plain_model"),
+        pytest.param(lambda: _Model(None), id="model_supplies_none"),
+    ],
+)
+def test_model_all_reduce_module_installs_its_all_reduce(
+    monkeypatch, base_all_reduce, make_model
+):
+    """The module a model directory names in `model_all_reduce_module`
+    supplies the all-reduce when the model supplies none: a plain model, or
+    one whose get_model_all_reduce() returns None. Unset by default, so the
+    module is never asked."""
+    impl = _FakeAllReduce()
+    name, made = _all_reduce_module(monkeypatch, impl)
+    model = make_model()
+    assert model_features.current().model_all_reduce_module == ""
+    assert not comm.install_model_all_reduce(model, "cfg", "dev")
+    assert made == []
+    turn_on(monkeypatch, model_all_reduce_module=name)
+    assert comm.install_model_all_reduce(model, "cfg", "dev")
+    assert made == [impl]
+    assert impl.setups == [(model, "cfg", "dev")]
+    installed = comm._model_all_reduce
+    assert installed is not None
+    assert installed.impl is impl
+    assert installed.ranks == (0, 1)
+
+
+def test_model_all_reduce_module_refuses_a_model_all_reduce(
+    monkeypatch, base_all_reduce
+):
+    """Only one implementation serves the TP group: a model that supplies its
+    own all-reduce while `model_all_reduce_module` is set fails at load,
+    before the module is asked for one."""
+    name, made = _all_reduce_module(monkeypatch, _FakeAllReduce())
+    turn_on(monkeypatch, model_all_reduce_module=name)
+    impl = _FakeAllReduce()
+    with pytest.raises(NotImplementedError, match="model_all_reduce_module"):
+        comm.install_model_all_reduce(_Model(impl), None, "cpu")
+    assert made == []
+    assert impl.setups == []
+    assert comm._model_all_reduce is None
 
 
 def test_load_model_installs_through_the_runner(monkeypatch):

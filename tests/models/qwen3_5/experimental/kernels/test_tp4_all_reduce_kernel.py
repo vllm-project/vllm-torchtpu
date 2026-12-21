@@ -64,6 +64,7 @@ def _vmem_limit_bytes(interpret):
         return INTERPRET_VMEM_LIMIT_BYTES
     from jax.experimental.pallas import tpu as pltpu
 
+    # The serving op's limit (ops/tp4_all_reduce.VMEM_LIMIT_FRACTION).
     return int(pltpu.get_tpu_info().vmem_capacity_bytes * 0.9)
 
 
