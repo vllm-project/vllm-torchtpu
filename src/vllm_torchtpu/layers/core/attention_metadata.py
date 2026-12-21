@@ -313,6 +313,8 @@ def _staged_walk_products(
         for ti, t, bs, prefill_ckpt_spec_blocks in mamba_geom:
             off, n, _ = table_geom[ti]
             tbl = staged_dev[off : off + n * t].view(n, t)
+            # `_mamba_rows` repeats this column arithmetic on the host to decide
+            # walk reuse; change both together.
             state_offsets = torch.clamp((seq_lens - 1) // bs, min=0, max=t - 1).to(
                 torch.int64
             )
