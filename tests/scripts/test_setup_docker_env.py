@@ -203,6 +203,99 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_curl_urls(calls), [])
                 self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
 
+    def test_cleanup_preserves_bounded_buildkit_cache(self) -> None:
+        proc, calls = self._run(target="dev", meta_leg="", manifest_rc=0)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        [prune] = _docker_calls(calls, "builder")
+        self.assertEqual(prune[:3], ["builder", "prune", "-f"])
+        idx = prune.index("--keep-storage")
+        keep = prune[idx + 1]
+        self.assertTrue(keep.endswith("GB"), msg=f"unexpected keep-storage: {keep}")
+        self.assertGreaterEqual(int(keep[:-2]), 10)
+
+    def test_non_canary_untrusted_builds_never_write_shared_cache(self) -> None:
+        cases = [
+            ("pr_dev", "dev", "CI_IMAGE_TAG", {"BUILDKITE_PULL_REQUEST": "4878"}),
+            (
+                "pr_prod",
+                "prod",
+                "CI_IMAGE_TAG-prod",
+                {"BUILDKITE_PULL_REQUEST": "4878"},
+            ),
+            # Unset BUILDKITE_PULL_REQUEST fails closed even on main.
+            ("unset_pr_var", "dev", "CI_IMAGE_TAG", {"BUILDKITE_BRANCH": "main"}),
+            # Non-PR feature branch builds (e.g. vllm-torchtpu-dev) never write.
+            (
+                "feature_branch",
+                "dev",
+                "CI_IMAGE_TAG",
+                {"BUILDKITE_PULL_REQUEST": "false", "BUILDKITE_BRANCH": "feat/test"},
+            ),
+        ]
+        for label, target, expected_key, extra_env in cases:
+            suffix = "" if target == "dev" else f"-{target}"
+            expected_tag = f"{_IMAGE_REPO}:deadbeef-vllmsha123{suffix}"
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    target=target, meta_leg="", manifest_rc=1, extra_env=extra_env
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                [build] = _docker_calls(calls, "build")
+                cache_ref = f"{_IMAGE_REPO}:buildcache-{target}"
+                self.assertIn("--cache-from", build)
+                self.assertIn(f"type=registry,ref={cache_ref}", build)
+                self.assertNotIn("--cache-to", build)
+                self.assertIn("--push", build)
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                self.assertEqual(_docker_calls(calls, "rmi"), [])
+                self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
+
+    def test_non_canary_trusted_build_writes_shared_cache(self) -> None:
+        cases = [
+            ("main_dev", "dev", "CI_IMAGE_TAG", {"BUILDKITE_BRANCH": "main"}),
+            ("main_prod", "prod", "CI_IMAGE_TAG-prod", {"BUILDKITE_BRANCH": "main"}),
+            (
+                "release_dev",
+                "dev",
+                "CI_IMAGE_TAG",
+                {"BUILDKITE_BRANCH": "releases/v0.34.0"},
+            ),
+            (
+                "merge_queue_dev",
+                "dev",
+                "CI_IMAGE_TAG",
+                {
+                    "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-4878-deadbeef",
+                    "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main",
+                },
+            ),
+        ]
+        for label, target, expected_key, branch_env in cases:
+            suffix = "" if target == "dev" else f"-{target}"
+            expected_tag = f"{_IMAGE_REPO}:deadbeef-vllmsha123{suffix}"
+            with self.subTest(case=label):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="",
+                    manifest_rc=1,
+                    extra_env={"BUILDKITE_PULL_REQUEST": "false", **branch_env},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                [build] = _docker_calls(calls, "build")
+                cache_ref = f"{_IMAGE_REPO}:buildcache-{target}"
+                self.assertIn("--cache-from", build)
+                self.assertIn(f"type=registry,ref={cache_ref}", build)
+                self.assertIn("--cache-to", build)
+                self.assertIn(
+                    f"type=registry,ref={cache_ref},mode=max,"
+                    "image-manifest=true,oci-mediatypes=true",
+                    build,
+                )
+                self.assertIn("--push", build)
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                self.assertEqual(_docker_calls(calls, "rmi"), [])
+                self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
+
     def test_single_leg_selection_override_and_metadata(self) -> None:
         cases = [
             # Standard canary pipeline: bootstrap meta-data selects leg.

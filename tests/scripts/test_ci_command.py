@@ -58,9 +58,11 @@ class TestCiCommand(unittest.TestCase):
         gql_error: str | None = None,
         bk_error: int | None = None,
         in_queue: bool = False,
+        initial_comments: list[dict[str, Any]] | None = None,
     ) -> tuple[Any, list[tuple[str, str, dict[str, Any] | None]]]:
         calls: list[tuple[str, str, dict[str, Any] | None]] = []
-        comments: list[dict[str, str]] = []
+        comments: list[dict[str, Any]] = list(initial_comments or [])
+        next_comment_id = [100]
         state: dict[str, Any] = {"auto_merge": auto_merge, "in_queue": in_queue}
         pr_head = head or {
             "sha": "abcdef1234567890",
@@ -83,9 +85,24 @@ class TestCiCommand(unittest.TestCase):
                         url, 404, "Not Found", http.client.HTTPMessage(), io.BytesIO()
                     )
                 return {"permission": role, "role_name": role}
+            if "/issues/comments/" in url and method == "PATCH" and payload is not None:
+                cid = int(url.rsplit("/", 1)[-1])
+                for c in comments:
+                    if c.get("id") == cid:
+                        c["body"] = payload["body"]
+                        return dict(c)
+                return {"id": cid, "body": payload["body"]}
             if "/issues/" in url:
                 if method == "POST" and payload is not None:
-                    comments.append({"body": payload["body"]})
+                    cid = next_comment_id[0]
+                    next_comment_id[0] += 1
+                    comments.append(
+                        {
+                            "id": cid,
+                            "user": {"login": "github-actions[bot]"},
+                            "body": payload["body"],
+                        }
+                    )
                 return list(comments)
             if "/pulls/" in url:
                 return {
@@ -212,18 +229,19 @@ class TestCiCommand(unittest.TestCase):
             reply, calls = self._run("/ci help", role=role)
             assert reply is not None
             for expected in (
-                "`/ci precheck`: re-run all non-TPU checks "
-                "(pre-commit, PR checks, CPU tests).",
-                "`/ci run`: run the TPU tests now. Optionally add `perf-eval`",
+                "**`/ci precheck`**: re-run all non-TPU checks "
+                "(pre-commit, type check, CPU tests, wheel builds).",
+                "**`/ci run`**: run the TPU tests now. Optionally add `perf-eval`",
                 "e.g. `/ci run perf-eval`",
-                "`/ci merge`: queue for merge once approved and green",
+                "**`/ci merge`**: queue for merge once approved and green",
+                "The merge queue runs the TPU suite on top of latest `main`",
                 "e.g. `/ci merge perf-eval`",
-                "`/ci merge precheck-only`",
-                "**Merge when ready** button at the bottom of the GitHub PR page",
-                "`/ci cancel`: stop this PR's running builds, take it out of the "
+                "**`/ci merge precheck-only`**",
+                "**Merge when ready** button on the PR page",
+                "**`/ci cancel`**: stop this PR's running builds, take it out of the "
                 "merge queue, and turn off auto-merge.",
-                "`/ci help`.",
-                "`/ci` commands except help need write access.",
+                "**`/ci help`**: show this list of commands.",
+                "All `/ci` commands except `help` require write access",
             ):
                 self.assertIn(expected, reply)
             self.assertNotIn("[perf-eval]", reply)
@@ -769,36 +787,89 @@ class TestCiCommand(unittest.TestCase):
             second = ci_command.handle_pr_info(REPO, 42, "alice", "gh-tok")
         assert first is not None and second is None
         for expected in (
-            "re-run all non-TPU checks (pre-commit, PR checks, CPU tests)",
-            "comment `/ci run` to run them. Optionally add `perf-eval`",
-            "**Merge when ready** button at the bottom of the GitHub PR page",
-            "`/ci merge perf-eval` or `/ci merge nightly-suite`",
-            "`/ci merge precheck-only`",
+            "How CI works on `main`:",
+            "Comment `/ci precheck` to re-run them.",
+            "click **Merge when ready** or comment `/ci merge`",
+            "The merge queue runs the TPU suite on top of latest `main`",
+            "`/ci merge perf-eval`",
+            "`/ci merge nightly-suite`",
+            "comment `/ci run`",
             "`/ci cancel`",
             "`/ci help`",
             ci_command.INFO_MARKER,
         ):
             self.assertIn(expected, first)
+        self.assertNotIn("precheck-only", first)
         self.assertEqual(sum(1 for m, _, _ in calls if m == "POST"), 1)
 
         fake_ext, _ = self._mock_api(role="404")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_ext):
             ext = ci_command.handle_pr_info(REPO, 43, "ext-dev", "gh-tok")
         assert ext is not None
-        self.assertIn("You don't have write access", ext)
-        self.assertIn(
-            "Your pushes don't build until a reviewer runs `/ci precheck`", ext
-        )
+        self.assertIn("How CI works on `main`:", ext)
+        self.assertIn("Fork PRs don't build on push", ext)
+        self.assertIn("you don't have write access", ext)
         self.assertIn("`/ci help` is open to anyone", ext)
-        self.assertIn(
-            "`/ci precheck`: re-run all non-TPU checks "
-            "(pre-commit, PR checks, CPU tests).",
-            ext,
+        self.assertIn("**`/ci precheck`**: run non-TPU checks", ext)
+        self.assertIn("**Merge when ready**", ext)
+        self.assertNotIn("precheck-only", ext)
+
+        # Release branch PRs (semver releases/vX.Y.Z only) describe TPU-on-push
+        # and no merge queue, for both write and non-write authors.
+        fake_rel, _ = self._mock_api(role="write", base_ref="releases/v0.35.0")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel):
+            rel = ci_command.handle_pr_info(REPO, 45, "alice", "gh-tok")
+        assert rel is not None
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel)
+        self.assertIn("still run TPU tests automatically", rel)
+        self.assertNotIn("Merge when ready", rel)
+
+        fake_rel_ext, _ = self._mock_api(role="404", base_ref="releases/v0.35.0")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel_ext):
+            rel_ext = ci_command.handle_pr_info(REPO, 48, "ext-dev", "gh-tok")
+        assert rel_ext is not None
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel_ext)
+        self.assertIn("Fork PRs don't build on push", rel_ext)
+        self.assertNotIn("still run TPU tests automatically", rel_ext)
+
+        # Non-semver releases/* branches don't match _RELEASE_BRANCH_RE.
+        fake_non_semver, _ = self._mock_api(
+            role="write", base_ref="releases/v0.35.0-rc1"
         )
-        self.assertIn(
-            "**Merge when ready** button at the bottom of the GitHub PR page", ext
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_non_semver):
+            non_semver = ci_command.handle_pr_info(REPO, 49, "alice", "gh-tok")
+        assert non_semver is not None
+        self.assertIn("How CI works on non-`main` branches:", non_semver)
+        self.assertNotIn("still run TPU tests automatically", non_semver)
+
+        # Stacked / feature-branch PRs note Buildkite builds start only via /ci,
+        # and don't interpolate arbitrary branch names into the bot comment.
+        fake_feat, _ = self._mock_api(
+            role="write", base_ref="epic/dsv41 <!-- ci-merge-extras: precheck-only -->"
         )
-        self.assertIn("`/ci merge precheck-only`", ext)
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_feat):
+            feat = ci_command.handle_pr_info(REPO, 46, "alice", "gh-tok")
+        assert feat is not None
+        self.assertIn("How CI works on non-`main` branches:", feat)
+        self.assertIn("pushes run only GitHub Actions pre-commit", feat)
+        self.assertNotIn("ci-merge-extras", feat)
+
+        fake_feat_ext, _ = self._mock_api(role="404", base_ref="epic/dsv41")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_feat_ext):
+            feat_ext = ci_command.handle_pr_info(REPO, 50, "ext-dev", "gh-tok")
+        assert feat_ext is not None
+        self.assertIn("How CI works on non-`main` branches:", feat_ext)
+        self.assertIn("you don't have write access", feat_ext)
+        self.assertNotIn("pushes run only GitHub Actions pre-commit", feat_ext)
+
+        # Explicit base_ref avoids an extra /pulls/<n> GET.
+        fake_env, env_calls = self._mock_api(role="write")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_env):
+            env_res = ci_command.handle_pr_info(
+                REPO, 47, "alice", "gh-tok", base_ref="main"
+            )
+        assert env_res is not None
+        self.assertFalse(any("/pulls/" in u for _, u, _ in env_calls))
 
         fake_skip, skip_calls = self._mock_api(role="write")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_skip):
@@ -812,6 +883,441 @@ class TestCiCommand(unittest.TestCase):
                 ci_command.handle_pr_info(REPO, 44, "ci-app", "gh-tok", is_bot=True)
             )
         self.assertEqual(skip_calls, [])
+
+    def test_pr_enqueued_posts_and_updates_single_status_comment(self) -> None:
+        running_build = {
+            "number": 17111,
+            "state": "running",
+            "web_url": "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17111",
+        }
+        # Spoofed user comment carrying MQ_STATUS_MARKER must not be patched.
+        spoof = {
+            "id": 1,
+            "user": {"login": "evil-user"},
+            "body": f"fake {ci_command.MQ_STATUS_MARKER}",
+        }
+        fake_api, calls = self._mock_api(
+            active_builds=[running_build], initial_comments=[spoof]
+        )
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_api):
+            first = ci_command.handle_pr_enqueued(
+                REPO, 42, "gh-tok", "bk-tok", base_ref="main", sleep_fn=lambda _: None
+            )
+            second = ci_command.handle_pr_enqueued(
+                REPO, 42, "gh-tok", "bk-tok", base_ref="main", sleep_fn=lambda _: None
+            )
+        assert first is not None and second is not None
+        self.assertIn("[Build #17111](https://buildkite.com/", first)
+        self.assertIn(f"https://github.com/{REPO}/queue/main", first)
+        self.assertIn(ci_command.MQ_STATUS_MARKER, first)
+        # First call POSTed a new bot comment (not patching spoof id=1);
+        # second call PATCHed the bot's own comment (id=100).
+        self.assertEqual(sum(1 for m, _, _ in calls if m == "POST"), 1)
+        patch_urls = [u for m, u, _ in calls if m == "PATCH"]
+        self.assertEqual(
+            patch_urls,
+            [f"https://api.github.com/repos/{REPO}/issues/comments/100"],
+        )
+        bk_get = [u for m, u, _ in calls if m == "GET" and u.startswith(BK_URL)]
+        self.assertTrue(bk_get)
+        self.assertIn("gh-readonly-queue%2Fmain%2Fpr-42-%2A", bk_get[0])
+
+    def test_pr_enqueued_polls_skips_inactive_and_handles_lookup_error(self) -> None:
+        sleeps: list[float] = []
+        fake_api, _ = self._mock_api(active_builds=[])
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_api):
+            body = ci_command.handle_pr_enqueued(
+                REPO,
+                42,
+                "gh-tok",
+                "bk-tok",
+                base_ref="main",
+                poll_attempts=3,
+                poll_interval=2.0,
+                sleep_fn=sleeps.append,
+            )
+        assert body is not None
+        self.assertEqual(sleeps, [2.0, 2.0])
+        self.assertIn("Queued for merge", body)
+        self.assertIn("once a merge-queue slot opens", body)
+
+        # Skips inactive builds on attempt 1 and picks up running build on attempt 2.
+        poll_responses = iter(
+            [
+                [
+                    {
+                        "number": 17000,
+                        "state": "canceled",
+                        "web_url": "https://buildkite.com/old",
+                    }
+                ],
+                [
+                    {
+                        "number": 17001,
+                        "state": "running",
+                        "web_url": (
+                            "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17001"
+                        ),
+                    }
+                ],
+            ]
+        )
+        posted: list[str] = []
+
+        def fake_poll_api(url: str, token: str, *, method: str = "GET", payload=None):
+            if url.startswith(BK_URL):
+                return next(poll_responses)
+            if method == "GET" and "/issues/42/comments" in url:
+                return []
+            if method == "POST" and "/issues/42/comments" in url:
+                posted.append(payload["body"])
+                return {"id": 200}
+            raise AssertionError(f"unexpected {method} {url}")
+
+        sleeps2: list[float] = []
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_poll_api):
+            body2 = ci_command.handle_pr_enqueued(
+                REPO,
+                42,
+                "gh-tok",
+                "bk-tok",
+                base_ref="main",
+                poll_attempts=3,
+                poll_interval=1.0,
+                sleep_fn=sleeps2.append,
+            )
+        assert body2 is not None
+        self.assertEqual(sleeps2, [1.0])
+        self.assertIn("[Build #17001](https://buildkite.com/", body2)
+        self.assertEqual(posted, [body2])
+
+        # Buildkite API error produces explicit lookup-failure message.
+        def fake_err_api(url: str, token: str, *, method: str = "GET", payload=None):
+            if url.startswith(BK_URL):
+                raise RuntimeError("boom")
+            if method == "GET" and "/issues/42/comments" in url:
+                return []
+            if method == "POST" and "/issues/42/comments" in url:
+                return {"id": 201}
+            raise AssertionError(f"unexpected {method} {url}")
+
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_err_api):
+            err_body = ci_command.handle_pr_enqueued(
+                REPO,
+                42,
+                "gh-tok",
+                "bk-tok",
+                base_ref="main",
+                poll_attempts=2,
+                poll_interval=0.0,
+            )
+        assert err_body is not None
+        self.assertIn("Could not look up the Buildkite build right now", err_body)
+
+    def test_find_mq_status_comment_id_picks_last_match_across_pages(self) -> None:
+        page1 = [{"id": i, "user": {"login": "alice"}, "body": "hi"} for i in range(99)]
+        page1.append(
+            {
+                "id": 99,
+                "user": {"login": "github-actions[bot]"},
+                "body": f"first\n{ci_command.MQ_STATUS_MARKER}",
+            }
+        )
+        page2 = [
+            {
+                "id": 250,
+                "user": {"login": "github-actions[bot]"},
+                "body": f"second\n{ci_command.MQ_STATUS_MARKER}",
+            }
+        ]
+
+        def fake_api(url: str, token: str, *, method: str = "GET", payload=None):
+            if url.endswith("&page=1"):
+                return page1
+            if url.endswith("&page=2"):
+                return page2
+            raise AssertionError(url)
+
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_api):
+            cid = ci_command._find_mq_status_comment_id(REPO, 42, "gh-tok")
+        self.assertEqual(cid, 250)
+
+    def test_pr_dequeued_merged_and_manual_paths(self) -> None:
+        passed_build = {
+            "number": 17111,
+            "state": "passed",
+            "web_url": "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17111",
+        }
+        existing = {
+            "id": 55,
+            "user": {"login": "github-actions[bot]"},
+            "body": f"running\n\n{ci_command.MQ_STATUS_MARKER}",
+        }
+        # Test merged=True alone and reason="MERGE" alone separately.
+        for label, kwargs in (
+            ("merged_flag_only", {"reason": "", "merged": True}),
+            ("merge_reason_only", {"reason": "MERGE", "merged": False}),
+        ):
+            with self.subTest(case=label):
+                fake_m, m_calls = self._mock_api(
+                    active_builds=[passed_build], initial_comments=[dict(existing)]
+                )
+                with mock.patch.object(ci_command, "_api_json", side_effect=fake_m):
+                    m_body = ci_command.handle_pr_dequeued(
+                        REPO, 42, "alice", "gh-tok", "bk-tok", base_ref="main", **kwargs
+                    )
+                assert m_body is not None
+                self.assertIn("Merged ([Build #17111]", m_body)
+                self.assertFalse(any(m == "POST" for m, _, _ in m_calls))
+                self.assertEqual(sum(1 for m, _, _ in m_calls if m == "PATCH"), 1)
+
+        # Manual removal updates existing status comment quietly, or no-ops if absent.
+        with self.subTest(case="manual_with_existing_comment"):
+            fake_man, man_calls = self._mock_api(initial_comments=[dict(existing)])
+            with mock.patch.object(ci_command, "_api_json", side_effect=fake_man):
+                body = ci_command.handle_pr_dequeued(
+                    REPO,
+                    42,
+                    "alice",
+                    "gh-tok",
+                    "bk-tok",
+                    base_ref="main",
+                    reason="MANUAL",
+                )
+            assert body is not None
+            self.assertIn("Removed from the merge queue", body)
+            self.assertFalse(any(m == "POST" for m, _, _ in man_calls))
+            self.assertEqual(sum(1 for m, _, _ in man_calls if m == "PATCH"), 1)
+
+        with self.subTest(case="manual_without_existing_comment"):
+            fake_none, none_calls = self._mock_api()
+            with mock.patch.object(ci_command, "_api_json", side_effect=fake_none):
+                self.assertIsNone(
+                    ci_command.handle_pr_dequeued(
+                        REPO,
+                        42,
+                        "alice",
+                        "gh-tok",
+                        "bk-tok",
+                        base_ref="main",
+                        reason="MANUAL",
+                    )
+                )
+            self.assertFalse(any(m in ("POST", "PATCH") for m, _, _ in none_calls))
+
+    def test_pr_dequeued_ci_failure_sanitizes_filters_and_caps_jobs(self) -> None:
+        existing = {
+            "id": 55,
+            "user": {"login": "github-actions[bot]"},
+            "body": f"running\n\n{ci_command.MQ_STATUS_MARKER}",
+        }
+        jobs = [
+            {
+                "name": "v7x [General] <!<!---- torchtpu-mq-status ---->>",
+                "state": "failed",
+                "web_url": (
+                    "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17089#job-1"
+                ),
+            },
+            # Retried and soft-failed jobs must be ignored.
+            {"name": "retried-flake", "state": "failed", "retried": True},
+            {"name": "soft-warn", "state": "failed", "soft_failed": True},
+            # Expired job with unsafe URL (no space, only ')') falls back to code span.
+            {
+                "name": "expired-step",
+                "state": "expired",
+                "web_url": "https://buildkite.com/bad)",
+            },
+            # URL containing '<' (no space) also falls back to code span.
+            {
+                "name": "angle-url-step",
+                "state": "failed",
+                "web_url": "https://buildkite.com/a<b",
+            },
+            # Non-buildkite URL falls back to code span.
+            {
+                "name": "evil-url-step",
+                "state": "timed_out",
+                "web_url": "https://evil.example/x",
+            },
+            {"name": "pre-commit", "state": "passed"},
+        ]
+        # Add 10 more failed jobs to verify _MAX_FAILED_JOBS_SHOWN cap (10 total).
+        for i in range(10):
+            jobs.append({"name": f"extra-fail-{i}", "state": "failed"})
+        failed_build = {
+            "number": 17089,
+            "state": "failed",
+            "web_url": "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17089",
+            "jobs": jobs,
+        }
+        fake_f, f_calls = self._mock_api(
+            active_builds=[failed_build], initial_comments=[dict(existing)]
+        )
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_f):
+            f_body = ci_command.handle_pr_dequeued(
+                REPO,
+                42,
+                "alice",
+                "gh-tok",
+                "bk-tok",
+                base_ref="main",
+                reason="CI_FAILURE",
+            )
+        assert f_body is not None
+        self.assertIn("@alice, removed from the merge queue (CI failed)", f_body)
+        self.assertIn("[Build #17089](https://buildkite.com/", f_body)
+        self.assertIn(
+            "- [v7x (General) !!---- torchtpu-mq-status ----]"
+            "(https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17089#job-1)",
+            f_body,
+        )
+        self.assertNotIn("<!--", f_body)
+        self.assertNotIn("-->", f_body)
+        self.assertNotIn("retried-flake", f_body)
+        self.assertNotIn("soft-warn", f_body)
+        self.assertNotIn("pre-commit", f_body)
+        self.assertIn("- `expired-step`", f_body)
+        self.assertIn("- `angle-url-step`", f_body)
+        self.assertIn("- `evil-url-step`", f_body)
+        self.assertNotIn("https://evil.example", f_body)
+        self.assertNotIn("https://buildkite.com/bad", f_body)
+        bullet_lines = [line for line in f_body.splitlines() if line.startswith("- ")]
+        self.assertEqual(len(bullet_lines), ci_command._MAX_FAILED_JOBS_SHOWN)
+        patch_payloads = [p for m, _, p in f_calls if m == "PATCH"]
+        self.assertEqual(len(patch_payloads), 1)
+        self.assertIn("Evicted (CI failed)", patch_payloads[0]["body"])
+        self.assertIn(
+            "[Build #17089](https://buildkite.com/", patch_payloads[0]["body"]
+        )
+        self.assertEqual(sum(1 for m, _, _ in f_calls if m == "POST"), 1)
+
+    def test_pr_dequeued_uses_newest_build_and_skips_bk_for_non_ci_reasons(
+        self,
+    ) -> None:
+        # Newer running build ahead of older failed build must NOT blame the old one.
+        builds = [
+            {
+                "number": 17200,
+                "state": "running",
+                "web_url": "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17200",
+                "jobs": [],
+            },
+            {
+                "number": 17100,
+                "state": "failed",
+                "web_url": "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17100",
+                "jobs": [{"name": "old-step", "state": "failed"}],
+            },
+        ]
+        fake_t, _ = self._mock_api(active_builds=builds)
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_t):
+            t_body = ci_command.handle_pr_dequeued(
+                REPO,
+                42,
+                "alice",
+                "gh-tok",
+                "bk-tok",
+                base_ref="main",
+                reason="CI_TIMEOUT",
+            )
+        assert t_body is not None
+        self.assertIn("Build #17200", t_body)
+        self.assertNotIn("Build #17100", t_body)
+        self.assertNotIn("old-step", t_body)
+
+        # Non-CI reasons never query Buildkite and render clean reason labels.
+        for reason, expected_substr in (
+            ("MERGE_CONFLICT", "Rebase onto the latest target branch"),
+            ("BRANCH_PROTECTIONS", "required reviews and status checks"),
+            ("ROLL_BACK", "queue entry was rolled back"),
+            ("UNKNOWN_WEIRD", "(unknown weird)"),
+            ("", "(unknown reason)"),
+        ):
+            with self.subTest(reason=reason):
+                fake_r, r_calls = self._mock_api(active_builds=builds)
+                with mock.patch.object(ci_command, "_api_json", side_effect=fake_r):
+                    body = ci_command.handle_pr_dequeued(
+                        REPO,
+                        42,
+                        "alice",
+                        "gh-tok",
+                        "bk-tok",
+                        base_ref="main",
+                        reason=reason,
+                    )
+                assert body is not None
+                self.assertIn(expected_substr, body)
+                self.assertNotIn("(removed from the merge queue)", body)
+                self.assertFalse(any(u.startswith(BK_URL) for _, u, _ in r_calls))
+
+    def test_pr_dequeued_suppresses_bot_mentions_and_routes_canary(self) -> None:
+        for label, author, is_bot in (
+            ("is_bot_true", "renovate", True),
+            ("bot_suffix", "dependabot[bot]", False),
+        ):
+            with self.subTest(case=label):
+                fake_b, _ = self._mock_api()
+                with mock.patch.object(ci_command, "_api_json", side_effect=fake_b):
+                    body = ci_command.handle_pr_dequeued(
+                        REPO,
+                        42,
+                        author,
+                        "gh-tok",
+                        "bk-tok",
+                        base_ref="main",
+                        reason="MERGE_CONFLICT",
+                        is_bot=is_bot,
+                    )
+                assert body is not None
+                self.assertNotIn(f"@{author}", body)
+
+        # Inert before cutover on main, active on mq-canary (routing to canary URL).
+        fake_inert, inert_calls = self._mock_api(base_ref="main")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_inert):
+            self.assertIsNone(
+                ci_command.handle_pr_enqueued(
+                    REPO, 42, "gh-tok", "bk-tok", live=False, sleep_fn=lambda _: None
+                )
+            )
+            self.assertIsNone(
+                ci_command.handle_pr_dequeued(
+                    REPO,
+                    42,
+                    "alice",
+                    "gh-tok",
+                    "bk-tok",
+                    reason="CI_FAILURE",
+                    live=False,
+                )
+            )
+        self.assertFalse(any(m in ("POST", "PATCH") for m, _, _ in inert_calls))
+
+        fake_canary, canary_calls = self._mock_api(base_ref="mq-canary")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_canary):
+            enq = ci_command.handle_pr_enqueued(
+                REPO,
+                42,
+                "gh-tok",
+                "bk-tok",
+                base_ref="mq-canary",
+                live=False,
+                poll_attempts=1,
+            )
+            deq = ci_command.handle_pr_dequeued(
+                REPO,
+                42,
+                "alice",
+                "gh-tok",
+                "bk-tok",
+                base_ref="mq-canary",
+                reason="CI_FAILURE",
+                live=False,
+            )
+        assert enq is not None and deq is not None
+        bk_urls = [u for _, u, _ in canary_calls if "api.buildkite.com" in u]
+        self.assertTrue(bk_urls)
+        self.assertTrue(all("vllm-torchtpu-ci-mq-canary" in u for u in bk_urls))
 
 
 if __name__ == "__main__":

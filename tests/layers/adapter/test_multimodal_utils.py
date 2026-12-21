@@ -17,7 +17,10 @@ import pytest
 import torch
 
 from tests.dispatch_test_utils import RecordOps
-from vllm_torchtpu.layers.adapter.multimodal_utils import merge_multimodal_embeddings
+from vllm_torchtpu.layers.adapter.multimodal_utils import (
+    merge_multimodal_embeddings,
+    padded_embeddings,
+)
 
 
 def _inputs():
@@ -57,6 +60,23 @@ def test_merge_rejects_count_mismatch_and_missing_mask():
         merge_multimodal_embeddings(text, media[:1], mask)
     with pytest.raises(ValueError, match="is_multimodal is required"):
         merge_multimodal_embeddings(text, media, None)
+
+
+def test_padded_embeddings_merge_their_valid_rows_and_check_that_count():
+    """Inside `padded_embeddings(n)` the merge reads the first n rows and checks
+    n against the placeholders; after the block, the row count again."""
+    text, media, mask = _inputs()
+    padded = [torch.cat([*media, torch.ones(2, 4)])]
+    with padded_embeddings(3):
+        merged = merge_multimodal_embeddings(text, padded, mask)
+    torch.testing.assert_close(merged, _reference(text, media, mask))
+    with (
+        padded_embeddings(2),
+        pytest.raises(ValueError, match="2 multimodal tokens to 3"),
+    ):
+        merge_multimodal_embeddings(text, padded, mask)
+    with pytest.raises(ValueError, match="5 multimodal tokens to 3"):
+        merge_multimodal_embeddings(text, padded, mask)
 
 
 def test_merge_rejects_unflattened_embeddings_and_mask_length_mismatch():

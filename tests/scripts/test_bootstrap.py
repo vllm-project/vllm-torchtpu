@@ -1304,6 +1304,38 @@ class TestBootstrapUnits(unittest.TestCase):
                 (),
                 "pr+cpu-only",
             ),
+            # Release-branch PR pushes keep TPU when CI_PR_PUSH_CPU_ONLY=1
+            # (releases/* stay off the merge queue during the main trial).
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/v0.34.0",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                },
+                (),
+                "pr",
+            ),
+            # /ci precheck still overrides to CPU-only on a release-branch PR.
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/v0.34.0",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                    "CI_PRECHECK": "1",
+                },
+                (),
+                "pr+cpu-only",
+            ),
+            # Non-semver releases/* branch names are not treated as release branches.
+            (
+                {
+                    "BUILDKITE_PULL_REQUEST": "10",
+                    "BUILDKITE_PULL_REQUEST_BASE_BRANCH": "releases/foo",
+                    "CI_PR_PUSH_CPU_ONLY": "1",
+                },
+                (),
+                "pr+cpu-only",
+            ),
             (
                 {
                     "BUILDKITE_PULL_REQUEST": "10",
@@ -2068,67 +2100,124 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertIn("tpu-pr/oncall@example.com", oncall_stage1.uploads[-1][1])
         for _, content, _ in (*oncall_full.uploads[1:], *oncall_stage1.uploads):
             self.assertNotIn('build.env("NIGHTLY")', content)
-        # A nightly-suite PR build needs every failure.
+        # A nightly-suite PR build reports every failure: it is asked for to see
+        # the whole nightly picture, not just whether the change is OK.
         self._assert_no_fail_fast([*oncall_full.uploads, *oncall_stage1.uploads])
 
-    def test_wheel_smoke_test_runs_only_on_a_build_that_runs_tpu(self) -> None:
+    def test_wheel_smoke_test_runs_only_where_a_release_is_checked(self) -> None:
         # The step is in stage 0, which every suite with the wheel lane uploads,
-        # and holds a TPU chip: its `if` keeps it off the builds that run no TPU.
+        # and holds a TPU chip. It checks the wheels ahead of a release: its `if`
+        # keeps it off PR, /ci run and main's merge-queue builds that do not run
+        # the nightly suite, and off the builds that run no TPU. The vLLM pin's
+        # promotion waits for it too.
         def smoke_step(rec: _RunRecorder) -> dict[str, Any]:
             (content,) = [c for tag, c, _ in rec.uploads if tag == "build_wheels"]
             (group,) = yaml.safe_load(content)["steps"]
             (step,) = [s for s in group["steps"] if s["key"] == "smoke_test_wheels"]
             return step
 
+        def pr_labels(label: str) -> dict[str, str]:
+            return {"BUILDKITE_PULL_REQUEST_LABELS": f"ready,{label}"}
+
         pr = {"BUILDKITE_PULL_REQUEST": "42"}
+        queue = {"BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "main", **pr}
+        main = {"BUILDKITE_BRANCH": "main"}
         post_merge = {
-            "BUILDKITE_BRANCH": "main",
+            **main,
             "BUILDKITE_SOURCE": "webhook",
             "BUILDKITE_MESSAGE": "fix: tweak (#99)",
         }
-        for name, env, labels, runs_tpu in (
-            ("default", {}, (), True),
-            ("nightly", {"NIGHTLY": "1"}, (), True),
-            ("pr", {**pr, "BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}, (), True),
-            ("/ci run", {"CI_RUN_TPU": "1"}, (), True),
-            ("post-merge", post_merge, (), True),
-            # pr+cpu-only.
+        canary = {"BUILDKITE_PIPELINE_SLUG": "vllm-torchtpu-canary-vllm"}
+        nightly = {"NIGHTLY": "1"}
+        default = {"CI_SUITE": "default"}
+        release = {"BUILDKITE_BRANCH": "releases/v0.32.0"}
+        author = {"BUILDKITE_BUILD_AUTHOR_EMAIL": "a@example.com"}
+        for name, env, labels, runs in (
+            ("main after a merge", post_merge, (), True),
+            ("main, started by hand", {**main, "BUILDKITE_SOURCE": "ui"}, (), True),
+            ("release branch", release, (), True),
+            ("release branch with CI_SUITE=default", {**release, **default}, (), True),
+            ("release tag", {"BUILDKITE_TAG": "v0.32.0"}, (), True),
+            ("vLLM canary", canary, (), True),
+            # A suite that promotes the vLLM pin runs it whatever the build is.
             (
-                "skip-tpu-ci",
-                {**pr, "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci"},
-                (),
-                False,
-            ),
-            ("skip-tpu-ci post-merge", post_merge, ("skip-tpu-ci",), False),
-            ("/ci precheck", {"CI_PRECHECK": "1", "CI_RUN_TPU": "1"}, (), False),
-            ("pr push after cutover", {**pr, "CI_PR_PUSH_CPU_ONLY": "1"}, (), False),
-            # CI_SUITE picks the suite whatever the build is: its TPU lanes go
-            # up, and the smoke test with them.
-            (
-                "skip-tpu-ci with CI_SUITE=default",
-                {
-                    **pr,
-                    "BUILDKITE_PULL_REQUEST_LABELS": "ready,skip-tpu-ci",
-                    "CI_SUITE": "default",
-                },
+                "pr with CI_SUITE=vllm-canary",
+                {**pr, **author, "CI_SUITE": "vllm-canary"},
                 (),
                 True,
             ),
+            # It runs what a build of the release branch runs
+            # (test_scope_equivalence_across_channels): the nightly suite.
             (
-                "/ci precheck with CI_SUITE=full",
-                {"CI_PRECHECK": "1", "CI_RUN_TPU": "1", "CI_SUITE": "full"},
+                "merge queue of a release branch",
+                {**queue, "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0"},
                 (),
+                True,
+            ),
+            # release/ci_gate.py accepts a nightly-suite build of any branch,
+            # and of a PR.
+            ("another branch with NIGHTLY=1", nightly, (), True),
+            (
+                "another branch with NIGHTLY=1 and CI_SUITE=default",
+                {**nightly, **default},
+                (),
+                True,
+            ),
+            ("functional suite", {"CI_SUITE": "functional"}, (), True),
+            (
+                "pr with run-full-ci",
+                {**pr, **author, **pr_labels("run-full-ci")},
+                (),
+                True,
+            ),
+            # Not a build a release is checked by.
+            ("another branch", {"BUILDKITE_BRANCH": "feature"}, (), False),
+            (
+                "canary pipeline, no promotion",
+                {**canary, **default},
+                (),
+                False,
+            ),
+            ("pr", pr, (), False),
+            # A PR, /ci run or main's merge-queue build never runs it.
+            ("pr from main", {**pr, **main}, (), False),
+            ("/ci run on main", {"CI_RUN_TPU": "1", **main}, (), False),
+            ("merge queue", queue, (), False),
+            # pr+cpu-only: no TPU lanes, NIGHTLY=1 or not.
+            ("skip-tpu-ci main after a merge", post_merge, ("skip-tpu-ci",), False),
+            (
+                "skip-tpu-ci pr with NIGHTLY=1",
+                {**pr, **nightly, **pr_labels("skip-tpu-ci")},
+                (),
+                False,
+            ),
+            # CI_SUITE picks the suite whatever the build is: its TPU lanes go
+            # up, and on main the smoke test with them.
+            (
+                "skip-tpu-ci main after a merge with CI_SUITE=default",
+                {**post_merge, **default},
+                ("skip-tpu-ci",),
                 True,
             ),
         ):
             with self.subTest(build=name):
                 step = smoke_step(self._run_bootstrap(env, labels=labels))
-                self.assertEqual(step["if"], f'"{int(runs_tpu)}" == "1"')
-                # On a PR it is one of its author's TPU jobs, like a TPU lane's.
+                self.assertEqual(step["if"], f'"{int(runs)}" == "1"')
+                # Where a PR runs it, it is one of its author's TPU jobs, like a
+                # TPU lane's.
+                by_author = "BUILDKITE_BUILD_AUTHOR_EMAIL" in env
                 self.assertEqual(
                     step.get("concurrency_group"),
-                    "tpu-pr/a@example.com" if name == "pr" else None,
+                    "tpu-pr/a@example.com" if by_author else None,
                 )
+
+        # The perf suite has no wheel lane, so no smoke test: on main and with
+        # NIGHTLY=1 too.
+        rec = self._run_bootstrap({**main, **nightly, "CI_SUITE": "perf"})
+        self.assertNotIn("build_wheels", [tag for tag, _, _ in rec.uploads])
+        self.assertEqual(
+            {env["RUN_WHEEL_SMOKE_TEST"] for _, _, env in rec.uploads}, {"0"}
+        )
 
     def test_orchestration_single_stage_and_skip_flows(self) -> None:
         # PR skip-tpu-ci & post-merge main webhook upload ONLY the CPU stage:
@@ -2432,7 +2521,8 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertNotEqual(api_nightly.uploads, [])
 
     def test_orchestration_merge_queue_and_ci_commands(self) -> None:
-        # /ci run with CI_EXTRAS=perf-eval runs pr+perf-eval 2-stage with author group.
+        # /ci run with CI_EXTRAS=perf-eval runs pr+perf-eval in one stage, with the
+        # author's TPU concurrency group, and fails fast.
         ci_run = self._run_bootstrap(
             {
                 "CI_RUN_TPU": "1",
@@ -2442,16 +2532,40 @@ class TestBootstrapUnits(unittest.TestCase):
             }
         )
         self.assertIn(("JOB_PRIORITY", "6"), ci_run.meta)
-        self.assertTrue(ci_run.annotations[0][2].startswith("CI suite: pr+perf-eval: "))
-        ci_run_stage1 = self._run_next_stage(ci_run)
         self.assertEqual(
-            [u[0] for u in ci_run_stage1.uploads],
-            ["verify", *_PERF, *_INTEGRATION, *_TESTS],
+            ci_run.annotations[0][2],
+            "CI suite: pr+perf-eval: /ci run: the CPU checks, test wheels and TPU "
+            "lanes start together; the build stops at the first failure",
         )
-        self.assertIn("tpu-pr/alice@example.com", ci_run_stage1.uploads[-1][1])
-        # A /ci run build is a PR build, so it fails fast in both stages.
-        self.assertIn("upload-stages --fail-fast ", ci_run.uploads[0][1])
-        self._assert_fails_fast([*ci_run.uploads[1:], *ci_run_stage1.uploads])
+        self.assertEqual(
+            [u[0] for u in ci_run.uploads],
+            ["verify", *_PERF, *_INTEGRATION, *_TESTS, "build_wheels", "cpu", "build"],
+        )
+        ci_run_by_lane = {lane: content for lane, content, _ in ci_run.uploads}
+        self.assertIn("tpu-pr/alice@example.com", ci_run_by_lane[_TESTS[0]])
+        self._assert_fails_fast(ci_run.uploads)
+
+        # /ci run nightly-suite also runs in one stage, but reports every
+        # failure, as every nightly-suite build does.
+        ci_full = self._run_bootstrap(
+            {
+                "CI_RUN_TPU": "1",
+                "CI_EXTRAS": "nightly-suite",
+                "BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com",
+            }
+        )
+        ci_full_note = ci_full.annotations[0][2]
+        self.assertTrue(
+            ci_full_note.startswith("CI suite: pr+nightly-suite [NIGHTLY=1]")
+        )
+        self.assertIn(
+            ": /ci run: the CPU checks, test wheels and TPU lanes", ci_full_note
+        )
+        self.assertTrue(ci_full_note.endswith("; every step runs to the end"))
+        ci_full_lanes = [u[0] for u in ci_full.uploads]
+        self.assertNotIn("upload_stages", ci_full_lanes)
+        self.assertIn(_PERF[0], ci_full_lanes)
+        self._assert_no_fail_fast(ci_full.uploads)
 
         # CI_PRECHECK=1 runs pr+cpu-only even on [skip ci] / docs-only.
         pre = self._run_bootstrap(
@@ -2469,7 +2583,7 @@ class TestBootstrapUnits(unittest.TestCase):
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
         # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
-        # runs 2-stage pr suite uncapped.
+        # runs the pr suite's lanes in one stage, failing fast, uncapped.
         mq_main = self._run_bootstrap(
             {
                 "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-42-deadbeef",
@@ -2493,15 +2607,28 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
         self.assertIn(("WORKLOAD_PRIORITY", "post-merge"), mq_main.meta)
-        self.assertTrue(mq_main.annotations[0][2].startswith("CI suite: pr: "))
-        mq_main_stage1 = self._run_next_stage(mq_main)
         self.assertEqual(
-            [u[0] for u in mq_main_stage1.uploads],
-            ["verify", *_INTEGRATION, *_TESTS],
+            mq_main.annotations[0][2],
+            "CI suite: pr: merge queue: the CPU checks, test wheels and TPU lanes "
+            "start together; the build stops at the first failure",
         )
-        for _, content, _ in mq_main_stage1.uploads:
+        # One stage: the TPU lanes go up with the CPU checks, with no stage-1
+        # uploader, and every step is cancelled once the build fails.
+        self.assertEqual(
+            [u[0] for u in mq_main.uploads],
+            [
+                "verify",
+                *_INTEGRATION,
+                *_TESTS,
+                "build_wheels",
+                "cpu",
+                "build",
+                "precommit",
+            ],
+        )
+        for _, content, _ in mq_main.uploads:
             self.assertNotIn("tpu-pr/", content)
-        self._assert_no_fail_fast([*mq_main.uploads, *mq_main_stage1.uploads])
+        self._assert_fails_fast(mq_main.uploads)
 
         # Merge queue on releases/vX.Y.Z always runs pr+nightly-suite [NIGHTLY=1]
         # and does not query GitHub comments for /ci merge extras.
@@ -2513,13 +2640,17 @@ class TestBootstrapUnits(unittest.TestCase):
             mq_marker=(("precheck-only",), "alice", None),
         )
         self.assertEqual(mq_rel.mq_extras_calls, [])
-        self.assertTrue(
-            mq_rel.annotations[0][2].startswith(
-                "CI suite: pr+nightly-suite [NIGHTLY=1]: "
-            )
+        # Like every queue build, it runs in one stage. As a nightly-suite build
+        # it reports every failure rather than stopping at the first.
+        self.assertEqual(
+            mq_rel.annotations[0][2],
+            "CI suite: pr+nightly-suite [NIGHTLY=1]: merge queue: the CPU checks, "
+            "test wheels and TPU lanes start together; every step runs to the end",
         )
-        mq_rel_stage1 = self._run_next_stage(mq_rel)
-        self.assertIn(_PERF[0], [u[0] for u in mq_rel_stage1.uploads])
+        mq_rel_lanes = [u[0] for u in mq_rel.uploads]
+        self.assertNotIn("upload_stages", mq_rel_lanes)
+        self.assertIn(_PERF[0], mq_rel_lanes)
+        self._assert_no_fail_fast(mq_rel.uploads)
 
         # Merge queue without BUILDKITE_MERGE_QUEUE_BASE_COMMIT falls back to
         # fetching the base branch ref, and with precheck-only marker runs pr+cpu-only.
@@ -2546,6 +2677,8 @@ class TestBootstrapUnits(unittest.TestCase):
             ],
         )
         self.assertTrue(mq_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: "))
+        # pr+cpu-only has one stage already, so it keeps its own description.
+        self.assertNotIn("merge queue", mq_pre.annotations[0][2])
         self.assertEqual(
             [u[0] for u in mq_pre.uploads],
             ["build_wheels", "cpu", "build", "precommit"],
@@ -2574,7 +2707,15 @@ class TestBootstrapUnits(unittest.TestCase):
                 )
                 self.assertEqual(
                     [u[0] for u in mq_fail_open.uploads],
-                    ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+                    [
+                        "verify",
+                        *_INTEGRATION,
+                        *_TESTS,
+                        "build_wheels",
+                        "cpu",
+                        "build",
+                        "precommit",
+                    ],
                 )
 
         # An unreadable /ci merge marker (API failure or >5000 comments) is retried,
@@ -2612,6 +2753,12 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertTrue(
             mq_retry.annotations[0][2].startswith("CI suite: pr+perf-eval: ")
         )
+        # A perf-eval queue build also runs in one stage, perf lane included,
+        # and fails fast.
+        mq_retry_lanes = [u[0] for u in mq_retry.uploads]
+        self.assertNotIn("upload_stages", mq_retry_lanes)
+        self.assertTrue(set(_PERF) <= set(mq_retry_lanes))
+        self._assert_fails_fast(mq_retry.uploads)
 
         # Docs-only merge-queue build posts docs-only info annotation and skips upload.
         mq_docs = self._run_bootstrap(
@@ -2666,13 +2813,21 @@ class TestBootstrapUnits(unittest.TestCase):
         docs = self._run_bootstrap({**pr, **cutover}, files=["README.md"])
         self.assertEqual(lanes(docs), ["precommit"])
 
-        # /ci run puts it in stage 0, so the TPU stage waits for it too.
+        # /ci run uploads it in its one stage, with every other lane; failing
+        # fast, a lint failure cancels the TPU steps.
         ci_run = self._run_bootstrap({**pr, **cutover, "CI_RUN_TPU": "1"})
         self.assertEqual(
             lanes(ci_run),
-            ["upload_stages", "build_wheels", "cpu", "build", "precommit"],
+            [
+                "verify",
+                *_INTEGRATION,
+                *_TESTS,
+                "build_wheels",
+                "cpu",
+                "build",
+                "precommit",
+            ],
         )
-        self.assertNotIn("precommit", lanes(self._run_next_stage(ci_run)))
 
         # The lane needs no image: it runs on a cpu agent with no depends_on.
         doc = yaml.safe_load(docs.uploads[0][1])
@@ -2870,7 +3025,7 @@ class TestBootstrapUnits(unittest.TestCase):
 
         def skipped_keys(rec: _RunRecorder) -> dict[str, set[str]]:
             # Only diff-aware skips, under the key before the generation
-            # prefix; the pipeline's own skips (the Omni steps) are left out.
+            # prefix; the pipeline's own skips are left out.
             out: dict[str, set[str]] = {}
             for tag, rendered, _ in rec.uploads:
                 lane = tag.split(":")[0]  # "tests:v7x" -> "tests"
@@ -2958,9 +3113,10 @@ class TestBootstrapUnits(unittest.TestCase):
                 record = json.loads(dict(rec.meta)["diff-aware"])
                 self.assertEqual((record["mode"], record["split"]), (half, True))
                 self.assertIn(f"is in the {half} half", rec.stdout)
-                tests_skips = skipped_keys(self._run_next_stage(rec)).get(
-                    "tests", set()
-                )
+                # A PR push chains its TPU stage; a /ci run build has one stage.
+                chained = rec.uploads[0][0] == "upload_stages"
+                tpu_stage = self._run_next_stage(rec) if chained else rec
+                tests_skips = skipped_keys(tpu_stage).get("tests", set())
                 if half == "on":
                     self.assertIn("unit_tests_general_pr", record["skipped"])
                     self.assertIn("unit_tests_general_pr", tests_skips)
@@ -3026,7 +3182,8 @@ class TestBootstrapUnits(unittest.TestCase):
                 files=[script],
             )
             self.assertNotIn("diff-aware", dict(mq.meta), base)
-            self.assertEqual(skipped_keys(self._run_next_stage(mq)), {}, base)
+            # A queue build uploads every lane in its one stage.
+            self.assertEqual(skipped_keys(mq), {}, base)
         # Nor does a PR build with NIGHTLY=1 set on it, or one that tests
         # another vLLM commit or a canary wheel.
         for extra in (
@@ -3051,12 +3208,12 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         record = json.loads(dict(ci_run.meta)["diff-aware"])
         self.assertIn("unit_tests_general_pr", record["skipped"])
-        ci_stage1 = self._run_next_stage(ci_run)
-        self.assertIn("unit_tests_general_pr", skipped_keys(ci_stage1)["tests"])
+        # One stage: the skip is marked on the TPU lanes uploaded with the rest.
+        self.assertIn("unit_tests_general_pr", skipped_keys(ci_run)["tests"])
         ci_docs = self._run_bootstrap(
             {"CI_RUN_TPU": "1", "CI_DIFF_AWARE_MODE": "on"}, files=["README.md"]
         )
-        self.assertIn("upload_stages", [u[0] for u in ci_docs.uploads])
+        self.assertIn(_TESTS[0], [u[0] for u in ci_docs.uploads])
         # A mistyped mode on a /ci run build is warned about and fetches
         # nothing to diff.
         ci_typo = self._run_bootstrap(
@@ -3182,8 +3339,9 @@ class TestBootstrapUnits(unittest.TestCase):
 
     def test_scope_equivalence_across_channels(self) -> None:
         """All channels for a given scope choose the same Suite and upload the same
-        steps; only priority, concurrency_group, PR fail-fast, and annotation
-        context differ."""
+        steps; only priority, concurrency_group, fail-fast (every build tied to
+        a PR), the stage layout (a queue or /ci run build uploads every lane in
+        one stage), and annotation context differ."""
         bp = self.bp
 
         def _normalize_lane_uploads(
@@ -3212,7 +3370,9 @@ class TestBootstrapUnits(unittest.TestCase):
                                 item.pop("concurrency_method", None)
                                 item.pop("cancel_on_build_failing", None)
                 normalized.append((lane, doc))
-            return normalized
+            # By lane name: a queue build uploads every lane in one stage, a PR
+            # build in two, so the upload order differs but the lanes must not.
+            return sorted(normalized, key=lambda item: item[0])
 
         author = {"BUILDKITE_BUILD_AUTHOR_EMAIL": "Alice@Example.com"}
         mq_base = {
@@ -3332,7 +3492,8 @@ class TestBootstrapUnits(unittest.TestCase):
                         labels=gh_labels,
                         mq_marker=(mq_extras, "alice" if mq_extras else "", None),
                     )
-                    s1 = self._run_next_stage(s0) if len(suite.stages) > 1 else None
+                    chained = s0.uploads and s0.uploads[0][0] == "upload_stages"
+                    s1 = self._run_next_stage(s0) if chained else None
                     lanes = _normalize_lane_uploads(s0, s1)
                     if baseline_lanes is None:
                         baseline_lanes = lanes
@@ -3340,7 +3501,8 @@ class TestBootstrapUnits(unittest.TestCase):
                         self.assertEqual(lanes, baseline_lanes)
 
         # Release-branch merge queue uploads the exact same 6 lanes and steps
-        # (with NIGHTLY=1) as the `full` suite on a direct release branch.
+        # (with NIGHTLY=1) as the `full` suite on a direct release branch, in
+        # one stage like it (and failing fast, which the normalizer drops).
         mq_rel_s0 = self._run_bootstrap(
             {
                 "BUILDKITE_BRANCH": (
@@ -3349,10 +3511,9 @@ class TestBootstrapUnits(unittest.TestCase):
                 "BUILDKITE_MERGE_QUEUE_BASE_BRANCH": "releases/v0.32.0",
             }
         )
-        mq_rel_s1 = self._run_next_stage(mq_rel_s0)
         direct_rel = self._run_bootstrap({"BUILDKITE_BRANCH": "releases/v0.32.0"})
         self.assertEqual(
-            dict(_normalize_lane_uploads(mq_rel_s0, mq_rel_s1)),
+            dict(_normalize_lane_uploads(mq_rel_s0, None)),
             dict(_normalize_lane_uploads(direct_rel, None)),
         )
 
@@ -3812,7 +3973,7 @@ class TestBootstrapUnits(unittest.TestCase):
                     self.assertEqual(refused.uploads, [])
         # Nor would a failing one block the merge queue: a queue build takes
         # its extras from the /ci merge marker, so CI_EXTRAS does not reach its
-        # per-generation lanes, which go up for v7x alone.
+        # per-generation lanes, which go up for v7x alone (in its one stage).
         for extra in gens.TPU_GENERATION_EXTRAS:
             with self.subTest(extra=extra, build="merge-queue"):
                 rec = self._run_bootstrap(
@@ -3825,7 +3986,6 @@ class TestBootstrapUnits(unittest.TestCase):
                 self.assertNotIn(
                     "ci-tpu-generations", [c for _, c, _ in rec.annotations]
                 )
-                rec = self._run_next_stage(rec)
                 uploads = [u[0] for u in rec.uploads]
                 self.assertIn("tests:v7x", uploads)
                 self.assertEqual([u for u in uploads if u.endswith(":v6e")], [])
@@ -4033,20 +4193,31 @@ class TestBootstrapUnits(unittest.TestCase):
                     commands = " ".join(map(str, step.get("commands", [])))
                     if "run_multihost.sh" in commands:
                         self.assertIn(v7x_only, cond, where)
-                # A lane bktec shards plans and uploads under the generation's
-                # prefix, which keeps its recorded durations from the others'.
-                prefixes = {
+                # A lane bktec shards plans and uploads under a generation- and
+                # step-scoped prefix, keeping recorded durations isolated across
+                # generations and suites.
+                prefixes = [
                     config.get("location-prefix")
                     for step in uploaded[f"{lane}:{gen.name}"]
                     for plugin in step.get("plugins", [])
                     if isinstance(plugin, dict)
                     for name, config in plugin.items()
                     if name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
-                }
+                ]
                 if lane == "tests":
                     self.assertTrue(prefixes, "the tests lane has no tests plugin")
                 if prefixes:
-                    self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
+                    for prefix in prefixes:
+                        self.assertIsInstance(prefix, str, (lane, gen.name))
+                        self.assertTrue(
+                            prefix.startswith(f"{gen.name}/") and prefix.endswith("/"),
+                            (lane, gen.name, prefix),
+                        )
+                    self.assertEqual(
+                        len(prefixes),
+                        len(set(prefixes)),
+                        (lane, gen.name, prefixes),
+                    )
 
 
 if __name__ == "__main__":

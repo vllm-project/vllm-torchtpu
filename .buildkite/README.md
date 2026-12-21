@@ -8,11 +8,11 @@ and every step runs in a pod through `.buildkite/kubernetes/run.sh`.
 
 | Pipeline | Trigger / Schedule | Suite / Env | Purpose |
 | --- | --- | --- | --- |
-| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR two-stage suites, `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
+| `vllm-torchtpu-ci` | PRs, merge queue, post-merge `main`, every-4h `CI_SUITE=perf`, daily 02:00 PT `NIGHTLY=1` | PR suites (two stages on a push that runs TPU; one stage for `/ci run` and the merge queue), `default`, `perf`, `full` | Core unit, integration, perf/eval, and model-matrix tests |
 | `vllm-torchtpu-nightly` | Daily 02:00 PT (pending: once `vllm-torchtpu-nightly-image` is renamed) | `pipeline_nightly.yml` | Builds candidate `ci`/`dev`/`prod` images, triggers `vllm-torchtpu-functional` and `vllm-torchtpu-performance` with the candidate `dev` and `prod` digests, promotes the tested digests (`latest`, `nightly-YYYYMMDD`, `lkg`) when both pass |
 | `vllm-torchtpu-functional` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `functional` (auto-selected by slug; trigger sets `CI_SUITE=functional`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`, and `KUBE_OWNS_NIGHTLY=1` for the scheduled run only) | CPU checks, test wheels, unit, integration, verify, and light perf |
 | `vllm-torchtpu-performance` | Triggered by `vllm-torchtpu-nightly`; optional standalone schedule | `performance` (auto-selected by slug; trigger sets `CI_SUITE=performance`, `NIGHTLY=1`, `CI_IMAGE`, `CI_IMAGE_PROD`) | Light and heavy perf/eval |
-| `vllm-torchtpu-canary-vllm` | Daily 16:00 PT | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
+| `vllm-torchtpu-canary-vllm` | Daily 16:00 PT; triggered by `vllm-torchtpu-nightly` after a promotion | `vllm-canary` (auto-selected by slug) | Tests upstream vLLM `HEAD` and promotes LKG |
 | `vllm-torchtpu-canary-torchtpu` | Daily 02:00 UTC; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `torch-tpu` leg (auto-selected by slug); the schedule and the nightly's trigger add `NIGHTLY=1` | Daily `torch-tpu` wheel canary |
 | `vllm-torchtpu-canary-tpu-sync` | Daily + API trigger from `tpu-sync` golden workflow; triggered by `vllm-torchtpu-nightly` after a promotion | `default` + `tpu-sync` leg (auto-selected by slug) | Daily and on-demand `tpu-sync-torch` wheel canary |
 | `vllm-torchtpu-release` | Scheduled `main` (nightly images) and manual `releases/vX.Y.Z` branches (TPU Release cluster) | `release/pipeline.yml` | Publishes nightly `ci`/`dev`/`prod` images on `main` and cuts official releases on `releases/vX.Y.Z` |
@@ -79,23 +79,34 @@ and `vllm-torchtpu-nightly` are not created in Buildkite yet.
 `tests/` in CPU pods (with `JAX_PLATFORMS=cpu` so JAX does not look for a TPU).
 `pipeline_tests.yml` runs tests marked `tpu_test` (or `multichip`) on TPU v7x
 slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
-include them. Both use the CI image built by `pipeline_build.yml`. On PR builds,
-`bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
+include them. Both use the CI image built by `pipeline_build.yml`. On a PR push
+that runs TPU, `bootstrap.py` uploads stage 0 (`pipeline_build.yml`, `pipeline_cpu.yml` and
 `pipeline_build_wheels.yml`) followed by a `wait` and an `upload-stages` step that
 uploads the TPU lanes (`tests`, `integration`, `verify`, plus `perf` with
 `run-perf-eval` or `run-full-ci`) only after every stage-0 step (the image
-builds, the CPU checks and the test wheels) passes.
+builds, the CPU checks and the test wheels) passes. A `/ci run` or merge-queue
+build uploads all of its lanes in one stage (below).
 
-A PR build (a push, `/ci run` or `/ci precheck`) stops early: as soon as one
-step fails, Buildkite cancels its other steps, running or still waiting
-(`cancel_on_build_failing`), and each unit-test shard stops at its first
-failing test (`pytest -x`). So it shows the first failure, not all of them. A
-PR build that runs the nightly suite (`run-full-ci`) or names `tpu-all` or
-`tpu-v6e`, and every other kind of build, runs every test. Retrying a failed
-stage-0 step in Buildkite releases the `wait` once the retry passes and runs
-the uploader step. On a PR build that is not enough: the failure also
-cancelled the other steps, and the `wait` does not run past a cancelled step.
-Rebuild it instead (push again, or **Rebuild** in Buildkite).
+A build tied to a PR stops early: a push, `/ci run`, `/ci precheck` and a
+merge-queue build. As soon as one step fails, Buildkite cancels its other
+steps, running or still waiting (`cancel_on_build_failing`), and each unit-test
+shard stops at its first failing test (`pytest -x`). So they show the first
+failure, not all of them. These builds run every test instead:
+
+- a build not tied to a PR (post-merge, scheduled, release, canary);
+- a nightly-suite build, PR-tied or not (`run-full-ci`, `/ci run nightly-suite`,
+  `/ci merge nightly-suite`). It exists to show every nightly failure, and
+  `main`'s nightly often has failures of its own. The nightly model and feature
+  steps, which `upload_models_and_features.sh` uploads at run time, have no
+  fail-fast in any build;
+- a build that names `tpu-all` or `tpu-v6e`, since its v6e steps do not pass
+  yet.
+
+Retrying a failed stage-0 step in Buildkite releases the `wait` once the retry
+passes and runs the uploader step. On a two-stage PR push that stops early,
+that is not enough: the failure also cancelled the other steps, and the `wait`
+does not run past a cancelled step. Rebuild it instead (push again, or
+**Rebuild** in Buildkite).
 
 The `oncall-fix` label raises job and Kueue workload
 priority without changing the suite. A `NIGHTLY=1` build on `main` runs at the
@@ -113,15 +124,28 @@ in a v7x TPU pod, serves Qwen3-0.6B from it and checks that every request
 completes; the pod runs the CI image, so the step waits for the image build.
 Both steps take the wheels from the build's artifacts. The smoke test is the
 one TPU step of stage 0, kept in this lane so the wheel steps stay one chain.
-It runs only on a build that runs TPU lanes, so `pr+cpu-only` builds still use
-no TPU.
+It checks the wheels ahead of a release, so it runs only where a release is
+checked (`runs_wheel_smoke_test` in `bootstrap.py`):
+
+- on a build of `main` or of a release branch or tag, and in the merge queue
+  of a release branch;
+- on a build that runs the nightly suite (`NIGHTLY=1`, or the `nightly-suite`
+  extra, which the `run-full-ci` label sets), whatever its branch:
+  `release/ci_gate.py` accepts such a build for a release;
+- on a build that promotes the vLLM pin (the `vllm-canary` suite).
+
+No other PR, `/ci run` or merge-queue build runs it, and no build without TPU
+lanes or without this lane does.
+
 vLLM is built at the ref the CI image is built from: the `pyproject.toml` pin,
 unless the build uses another vLLM (upstream HEAD in the
 `vllm-torchtpu-canary-vllm` pipeline, or `VLLM_COMMIT_HASH_OVERRIDE`). The lane
 runs beside the image build in every suite but `perf` and `performance`. No step of another lane
 depends on it. On a build with two stages the TPU lanes still go up only after
 every stage-0 step passes, this lane included; on a one-stage build a failed
-wheel step fails the build and holds back no TPU step. In the
+wheel step fails the build and holds back no TPU step, and a one-stage build
+that stops early (a merge-queue or `/ci run` build without the nightly suite)
+cancels the TPU steps already running. In the
 `vllm-torchtpu-canary-vllm` pipeline the LKG promotion runs after a `wait`, so
 it needs this lane to pass too. The files are artifacts of the build and are
 uploaded nowhere else: their version, `0.0.0+g<commit>`, is a local version,
@@ -175,12 +199,13 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 `pipeline_integration.yml`; `*v7x_only` or `*heavy_v7x_only` in
 `pipeline_perf.yml`), so v6e's upload leaves it out.
 
-The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
-`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
-the generation's name, so the suite records each generation's test durations
-under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
-generation's shards on its own durations. A new generation gets its prefix from
-`TPU_GENERATION`.
+The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
+Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
+(`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
+`v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
+and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
+`cpu-pr/tests/...`) and bktec balances every step's shards on its own
+durations. A new generation gets its prefix from `TPU_GENERATION`.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4
@@ -226,12 +251,21 @@ exclusive (`bootstrap.py` fails the build if more than one is set; `ready` and
 
 GitHub merge-queue builds (`BUILDKITE_MERGE_QUEUE_BASE_BRANCH`) and `/ci run`
 builds (`CI_RUN_TPU=1`, with optional `CI_EXTRAS=perf-eval,nightly-suite`) use
-the same two-stage PR suites; merge-queue builds run at `post-merge` priority
+the same PR suites. A merge-queue or `/ci run` build runs all of its suite's
+lanes in one stage, as a post-merge build does, so the TPU lanes start with the
+CPU checks instead of after them: someone asked for these TPU results, a push
+already ran the CPU checks, the queue's check timeout (360 minutes at most)
+covers the whole build, and a build that stops early (above) still ends at the
+first CPU failure. Only a PR push that runs TPU keeps the CPU gate, since
+pushes are frequent and often broken.
+Merge-queue builds run at `post-merge` priority
 (11, uncapped), read optional `perf-eval`, `nightly-suite`, or `precheck-only`
 extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and
 fail if they can't read it), and always run the `pr+nightly-suite` gate on
 `releases/vX.Y.Z` branches. `/ci precheck` builds (`CI_PRECHECK=1`) and PR
-pushes when `CI_PR_PUSH_CPU_ONLY=1` select `pr+cpu-only` (stage 0 only, no TPU).
+pushes when `CI_PR_PUSH_CPU_ONLY=1` (except PRs targeting `releases/vX.Y.Z`,
+which keep running TPU on push while off the merge queue) select `pr+cpu-only`
+(stage 0 only, no TPU).
 Merge-queue and `/ci` builds ignore PR labels. Once `CI_PR_PUSH_CPU_ONLY=1`,
 PR pushes and post-merge builds ignore them too.
 
@@ -304,6 +338,10 @@ it upload `pipeline_nightly_publish.yml`, which:
   is always `vllm/vllm-torchtpu`, so a CI build can't point the release token
   elsewhere;
 - builds the experimental `rvllm` image from the promoted `dev` digest;
+- triggers the vLLM canary at the promoted commit (it builds its own image
+  with upstream vLLM `HEAD`, so it takes no base image), with
+  `LKG_PROMOTE_ENABLED=false`: a pin pushed on top of `origin/main` would land
+  on merges this canary did not test;
 - triggers the torch-tpu and tpu-sync canaries at the promoted commit with
   `BASE_IMAGE_OVERRIDE` set to that digest, so their pipeline files and base
   image agree (the torch-tpu one with `NIGHTLY=1`, as its schedule runs it);
@@ -315,11 +353,12 @@ rename makes `vllm-torchtpu-nightly-image`'s `main` schedule the new nightly's
 `vllm-torchtpu-release` (it pushes untested images over the qualified ones)
 and the 02:00 PT `NIGHTLY=1` schedule of `vllm-torchtpu-ci` (it also runs
 the nightly suites and, with `KUBE_OWNS_NIGHTLY=1`, pushes the support
-matrices). Turn off the daily schedules of `vllm-torchtpu-canary-torchtpu` and
-`vllm-torchtpu-canary-tpu-sync` too, since the nightly now triggers both after
-each promotion; otherwise their TPU time doubles. (tpu-sync's API trigger from
-the `tpu-sync` golden workflow stays. A night that doesn't promote runs no
-canary; start one by hand if needed.)
+matrices). Turn off the daily schedules of `vllm-torchtpu-canary-vllm`,
+`vllm-torchtpu-canary-torchtpu` and `vllm-torchtpu-canary-tpu-sync` too, since
+the nightly now triggers all three after each promotion; otherwise their TPU
+time doubles. (tpu-sync's API trigger from the `tpu-sync` golden workflow
+stays. A night that doesn't promote runs no canary; start one by hand if
+needed.)
 
 Each nightly and release image carries the commit it was built from in the
 `org.opencontainers.image.revision` label, which maps a tag that names no

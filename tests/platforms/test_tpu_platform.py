@@ -1503,6 +1503,37 @@ class TestTpuPlatform:
 
         assert vllm_config.parallel_config.worker_cls == expected_cls
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_disables_nccl_for_dp_sync(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        for var in (
+            "TORCH_TPU_DP_SIZE",
+            "TORCH_TPU_DP_MASTER_ADDR",
+            "TORCH_TPU_DP_MASTER_PORT",
+        ):
+            # Set before deleting so monkeypatch also removes vars that started unset.
+            monkeypatch.setenv(var, "")
+            monkeypatch.delenv(var)
+        vllm_config.cache_config.block_size = 16
+        vllm_config.scheduler_config.async_scheduling = False
+        vllm_config.parallel_config.data_parallel_size = 2
+        vllm_config.parallel_config.data_parallel_size_local = 2
+        vllm_config.parallel_config.data_parallel_master_ip = ""
+        vllm_config.parallel_config.enable_expert_parallel = False
+        vllm_config.parallel_config.disable_nccl_for_dp_synchronization = False
+
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        assert vllm_config.parallel_config.disable_nccl_for_dp_synchronization is True
+
     @pytest.mark.parametrize(
         ("initial_cls", "expected_cls"),
         [
@@ -2388,6 +2419,32 @@ def test_tpu_platform_accelerator_methods(monkeypatch):
     assert calls[-1] == ("set_stream", fake_stream)
 
 
+def test_dp_metadata_reaches_device_without_blocking():
+    """The runner's per-forward DP token counts, which it keeps alive and never
+    rewrites, reach the device without blocking, so the host does not wait for
+    the device's queued work before each forward. Other host counts are copied
+    blocking."""
+    from vllm_torchtpu.layers.core.attention_metadata import persistent_h2d_source
+
+    calls = []
+
+    class _HostCounts:
+        device = torch.device("cpu")
+
+        def to(self, *args, **kwargs):
+            calls.append((args, kwargs))
+            return "device counts"
+
+    for counts in (persistent_h2d_source(_HostCounts()), _HostCounts()):
+        dp_metadata = SimpleNamespace(num_tokens_across_dp_cpu=counts)
+        assert TpuPlatform.set_additional_forward_context(dp_metadata=dp_metadata) == {}
+        assert dp_metadata.num_tokens_across_dp_cpu == "device counts"
+    assert calls == [
+        (("tpu",), {"non_blocking": True}),
+        (("tpu",), {"non_blocking": False}),
+    ]
+
+
 @pytest.mark.parametrize(
     "parallel, peer_replay, disable_cache, raises",
     [
@@ -2499,12 +2556,17 @@ def test_peer_replay_scheduler_validation(monkeypatch):
 
     monkeypatch.setenv("TPU_PARALLEL_PRECOMPILE", "1")
     monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "1")
-    claims_cfg = SimpleNamespace(additional_config={"peer_replay_scheduler": "claims"})
-    _validate_peer_replay_config(claims_cfg)
-    token = claims_cfg.additional_config.get(PEER_REPLAY_RUN_ID_KEY)
-    assert isinstance(token, str) and len(token) == 12
-    _validate_peer_replay_config(claims_cfg)
-    assert claims_cfg.additional_config[PEER_REPLAY_RUN_ID_KEY] == token
+    for extra in (
+        {"peer_replay_scheduler": "claims"},
+        {"peer_replay_scheduler": "static"},
+        {},
+    ):
+        cfg = SimpleNamespace(additional_config=dict(extra))
+        _validate_peer_replay_config(cfg)
+        token = cfg.additional_config.get(PEER_REPLAY_RUN_ID_KEY)
+        assert isinstance(token, str) and len(token) == 12
+        _validate_peer_replay_config(cfg)
+        assert cfg.additional_config[PEER_REPLAY_RUN_ID_KEY] == token
 
 
 def _make_ep_filter_vllm_config(

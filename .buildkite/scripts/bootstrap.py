@@ -372,8 +372,13 @@ class BuildContext:
             return True
         if "skip-tpu-ci" in self.labels:
             return False
-        # after cutover, PR pushes are CPU-only
-        return not (self.is_pr and self.ci_pr_push_cpu_only)
+        # after cutover, PR pushes are CPU-only except on releases/vX.Y.Z
+        # (which stay off the merge queue during the main trial).
+        return not (
+            self.is_pr
+            and self.ci_pr_push_cpu_only
+            and not _RELEASE_BRANCH_RE.match(self.pr_base_branch)
+        )
 
     # Whether this build runs pre-commit itself (pipeline_precommit.yml), so the
     # required Buildkite status covers it: always in the queue, and on PR and /ci
@@ -475,12 +480,17 @@ class Suite:
     # None follows the build's NIGHTLY.
     heavy_perf: bool | None = None
 
+    @property
+    def lanes(self) -> tuple[str, ...]:
+        """Every lane of the suite, in stage order."""
+        return tuple(lane for stage in self.stages for lane in stage)
+
 
 # Stage 0: the image builds, the CPU checks and the test wheels. cpu steps wait
 # on build_docker themselves, and so does build_wheels' last step, the smoke
 # test. That step holds a TPU chip, the only one of this stage that does, and
-# runs only when the suite has a lane outside this stage (BUILD_RUNS_TPU). No
-# step of another lane depends on build_wheels.
+# runs only where runs_wheel_smoke_test says (RUN_WHEEL_SMOKE_TEST). No step of
+# another lane depends on build_wheels.
 _CPU_STAGE = ("build", "cpu", "build_wheels")
 _DEFAULT_TPU = ("tests", "integration", "verify")
 _FULL_TPU = ("tests", "integration", "perf", "verify")
@@ -586,6 +596,23 @@ def choose_suite(ctx: BuildContext) -> Suite:
     return SUITES["full"] if ctx.nightly_env or ctx.is_release else SUITES["default"]
 
 
+def runs_wheel_smoke_test(ctx: BuildContext, suite: Suite) -> bool:
+    """Whether the build runs the wheel smoke test (pipeline_build_wheels.yml).
+    .buildkite/README.md states the rule."""
+    lanes = suite.lanes
+    if "build_wheels" not in lanes:
+        return False  # no wheel lane, so no smoke test step
+    if all(lane in _CPU_STAGE for lane in lanes):
+        return False  # no TPU lanes: the build holds no chip
+    if "promote" in lanes:
+        return True  # pipeline_promote.yml waits for it before the vLLM pin moves
+    # release/ci_gate.py takes a nightly-suite build of any branch. A release
+    # branch's merge queue is one (BuildContext.extras).
+    if ctx.nightly_env or suite.nightly:
+        return True
+    return not ctx.is_pr_like and (ctx.branch == "main" or ctx.is_release)
+
+
 def tpu_generations_note(ctx: BuildContext, suite: Suite) -> str | None:
     """Check the build's TPU generation extra; return its annotation, if any.
 
@@ -614,7 +641,7 @@ def tpu_generations_note(ctx: BuildContext, suite: Suite) -> str | None:
             "merge-queue, release or vLLM-canary build"
         )
     files = gens.TPU_GENERATION_FILES
-    lanes = [lane for stage in suite.stages for lane in stage]
+    lanes = suite.lanes
     # Each lane of the build in TPU_GENERATION_FILES, with the generations its
     # file lists.
     in_build = {
@@ -1839,10 +1866,43 @@ def run_bootstrap(
     # is no build-level input: CI_SUITE=functional/performance are the ways to
     # ask for one without the other.
     heavy_perf = nightly if suite.heavy_perf is None else suite.heavy_perf
+    # A build tied to a PR (a push, `/ci run`, `/ci precheck` or a merge-queue
+    # build) fails fast: its first failure already answers whether the change
+    # is OK. Other builds report every failure:
+    # - a build not tied to a PR (post-merge, scheduled, release, canary);
+    # - a nightly-suite build, PR-tied or not: it is asked for to see every
+    #   nightly failure, `main`'s nightly often fails on its own, and the
+    #   nightly model and feature steps (upload_models_and_features.sh) are
+    #   uploaded at run time without fail-fast anyway;
+    # - a build that names a TPU generation extra: v6e steps do not pass yet and
+    #   are not soft_fail, so failing fast would cancel the v7x steps too.
+    fail_fast = (
+        (ctx.is_pr or ctx.is_ci_command or ctx.is_merge_queue)
+        and not nightly
+        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
+    )
+    # A merge-queue or `/ci run` build starts its TPU lanes with the CPU checks
+    # (all of the suite's lanes in one stage, as a post-merge build does) rather
+    # than waiting for the CPU checks to pass: someone asked for these TPU
+    # results, a push already ran the CPU checks, the queue's check timeout (360
+    # min at most) covers the whole build, and a fail-fast build still ends at
+    # the first CPU failure. Only a PR push that runs TPU waits for the CPU
+    # checks: pushes are frequent and often broken.
+    start_tpu_with_cpu = len(suite.stages) > 1 and (
+        ctx.is_merge_queue or ctx.ci_run_tpu
+    )
     nightly_tag = " [NIGHTLY=1]" if nightly else ""
     if heavy_perf != nightly:
         nightly_tag += " [heavy perf]" if heavy_perf else " [no heavy perf]"
-    suite_note = f"CI suite: {suite.name}{nightly_tag}: {suite.about}"
+    about = suite.about
+    if start_tpu_with_cpu:
+        build = "merge queue" if ctx.is_merge_queue else "/ci run"
+        about = f"{build}: the CPU checks, test wheels and TPU lanes start together"
+        if fail_fast:
+            about += "; the build stops at the first failure"
+        else:
+            about += "; every step runs to the end"
+    suite_note = f"CI suite: {suite.name}{nightly_tag}: {about}"
     print(f"--- :pipeline: Suite {suite.name}{nightly_tag} (priority {job_priority})")
     print(suite_note)
     _agent(
@@ -1881,30 +1941,19 @@ def run_bootstrap(
 
     # 5. Diff-aware test selection (its record, read by every stage's upload,
     # is the build's `diff-aware` meta-data), then env exports (NIGHTLY,
-    # HEAVY_PERF, BUILD_RUNS_TPU, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
+    # HEAVY_PERF, RUN_WHEEL_SMOKE_TEST, CI_EXTRAS, PR_TPU_CONCURRENCY_GROUP).
     _diff_aware_selection(ctx, suite, changed_files, env=child_env, repo_root=repo_root)
     if nightly:
         child_env["NIGHTLY"] = "1"
     child_env["HEAVY_PERF"] = "1" if heavy_perf else "0"
-    # Read by the `if` of pipeline_build_wheels.yml's smoke test, the one step
-    # of stage 0 that holds a TPU chip. From the suite that goes up, which a
-    # CI_SUITE override picks whatever ctx.runs_tpu says.
-    runs_tpu_lanes = any(
-        lane not in _CPU_STAGE for stage in suite.stages for lane in stage
+    # Read by the `if` of pipeline_build_wheels.yml's smoke test.
+    child_env["RUN_WHEEL_SMOKE_TEST"] = (
+        "1" if runs_wheel_smoke_test(ctx, suite) else "0"
     )
-    child_env["BUILD_RUNS_TPU"] = "1" if runs_tpu_lanes else "0"
     # upload_stages, here and in a later stage's uploader, reads the generations
     # from CI_EXTRAS, so it gets the extras resolved above: a merge-queue
     # build's come from its /ci merge marker, never from CI_EXTRAS.
     child_env["CI_EXTRAS"] = ",".join(sorted(ctx.extras & _VALID_CI_EXTRAS))
-    # Only a PR build (a push, `/ci run` or `/ci precheck`) fails fast.
-    # Merge-queue, post-merge, canary and nightly-suite builds need every
-    # failure, as does a TPU generation extra (v6e steps may fail).
-    fail_fast = (
-        (ctx.is_pr or ctx.is_ci_command)
-        and not nightly
-        and not ctx.extras & set(tpu_generations.TPU_GENERATION_EXTRAS)
-    )
     # Key the concurrency group on the commit author's email: every webhook
     # build carries it, whereas BUILDKITE_BUILD_CREATOR_EMAIL is missing when
     # the GitHub account is not linked to a Buildkite user.
@@ -1919,6 +1968,8 @@ def run_bootstrap(
 
     # 6. Upload stage 0 (multi-stage suites chain later stages via upload-stages).
     stages = suite.stages
+    if start_tpu_with_cpu:
+        stages = (tuple(lane for stage in stages for lane in stage),)
     if ctx.runs_precommit:
         stages = (("precommit", *stages[0]), *stages[1:])
     # A Nightly of main records which code its tests and integration steps run.

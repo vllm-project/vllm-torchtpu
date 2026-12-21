@@ -56,6 +56,7 @@ from vllm_torchtpu.layers import register_layers
 from vllm_torchtpu.layers.adapter import kda_attention, latent_moe
 from vllm_torchtpu.layers.adapter.custom_ops import kda_attention_op as kimi_custom_ops
 from vllm_torchtpu.models.vllm.kimi_k3 import (
+    K3DSparkForCausalLM,
     KimiDeltaAttention,
     KimiK3ForConditionalGeneration,
     KimiLinearForCausalLM,
@@ -81,6 +82,7 @@ def test_kimi_architectures_are_registered() -> None:
     architectures = {
         "KimiLinearForCausalLM": KimiLinearForCausalLM,
         "KimiK3ForConditionalGeneration": KimiK3ForConditionalGeneration,
+        "K3DSparkModel": K3DSparkForCausalLM,
     }
     previous = {
         architecture: ModelRegistry.models.get(architecture)

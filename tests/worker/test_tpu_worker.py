@@ -1010,9 +1010,16 @@ def test_out_of_memory_error_shows_the_routed_experts_reserve(monkeypatch):
     assert "--max-num-batched-tokens or --max-num-seqs" in message
 
 
-def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
-    """Only the megakernel reserve pushes the budget below zero, so the error
-    must show it and suggest turning the megakernel off."""
+@pytest.mark.parametrize(
+    ("reserve", "hint"),
+    [
+        ("megakernel", "turning the megakernel off"),
+        ("encoder_rows", "turning cudagraph_mm_encoder off"),
+    ],
+)
+def test_out_of_memory_error_shows_the_capture_reserves(monkeypatch, reserve, hint):
+    """Only the megakernel's or the encoder rows' reserve pushes the budget
+    below zero, so the error must show it and the setting that shrinks it."""
     worker = _ep_dp_worker(
         monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
     )
@@ -1028,16 +1035,16 @@ def test_out_of_memory_error_shows_the_megakernel_reserve(monkeypatch):
         lora_slot_write=0,
         pp_handoff=0,
         routed_experts=0,
-        megakernel=2 * utils.GBYTES,
+        **{reserve: 2 * utils.GBYTES},
     )
 
     with pytest.raises(ValueError) as error:
         worker.determine_available_memory()
 
     message = str(error.value)
-    assert "megakernel_hbm_reserve_gb=2.0GiB" in message
+    assert f"{reserve}_hbm_reserve_gb=2.0GiB" in message
     assert "by 1.0GiB" in message
-    assert "turning the megakernel off" in message
+    assert hint in message
     assert "--max-loras" not in message
 
 
@@ -1088,6 +1095,37 @@ def test_out_of_memory_error_shows_the_draft_step_reserve(monkeypatch):
     assert "draft_step_hbm_reserve_gb=2.0GiB" in message
     assert "by 1.0GiB" in message
     assert "num_speculative_tokens" in message
+
+
+def test_out_of_memory_error_shows_the_draft_probs_reserve(monkeypatch):
+    """Only probabilistic DSpark drafting's reserve pushes the budget below
+    zero, so the error must show it and the settings that shrink it."""
+    worker = _ep_dp_worker(
+        monkeypatch, dp_size=1, expert_parallel=False, local=0, peer=0
+    )
+    budget = utils.HbmBudget(
+        total_limit=32 * utils.GBYTES,
+        total_used=18 * utils.GBYTES,
+        cap=19 * utils.GBYTES,
+        available=utils.GBYTES,
+    )
+    monkeypatch.setattr(utils, "compute_hbm_budget", lambda *_: budget)
+    worker.model_runner.post_profile_hbm_reserves.return_value = utils.HbmReserves(
+        kv_connector=0,
+        lora_slot_write=0,
+        pp_handoff=0,
+        routed_experts=0,
+        draft_probs=2 * utils.GBYTES,
+    )
+
+    with pytest.raises(ValueError) as error:
+        worker.determine_available_memory()
+
+    message = str(error.value)
+    assert "draft_probs_hbm_reserve_gb=2.0GiB" in message
+    assert "by 1.0GiB" in message
+    assert 'draft_sample_method="greedy"' in message
+    assert "or lowering --max-num-seqs" in message
 
 
 def test_shutdown_stops_the_routed_experts_connector():

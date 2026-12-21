@@ -51,9 +51,9 @@ x-tests-plugin-defaults: &tests_plugin_defaults
   test-file-pattern: "tests/**/{test_*,*_test}.py"
   install-client: false
   oidc-lifetime: 7200
-  # bktec splits a step's files across its shards by recorded duration, which
-  # differs by generation. With the prefix it plans and uploads under
-  # v6e/tests/... or v7x/tests/..., and strips it before running pytest.
+  # Each step sets its own location-prefix under ${TPU_GENERATION:-v7x}/<lane>/
+  # so recorded P90 durations stay isolated across TPU generations and suites
+  # (general vs multichip, PR vs nightly).
   location-prefix: "${TPU_GENERATION:-v7x}/"
 
 # The generation's shapes, from bootstrap.py; the defaults are v7x's, for an
@@ -75,13 +75,14 @@ steps:
         key: "unit_tests_general_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 8
         env:
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/general-pr/"
               test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -89,13 +90,14 @@ steps:
         key: "unit_tests_multichip_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 6
         env:
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/multichip-pr/"
               test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -106,7 +108,7 @@ steps:
         key: "unit_tests_spec_decode_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
-        parallelism: 3
+        parallelism: 4
         env:
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
@@ -118,6 +120,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-pr/"
               split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=1800 -m 'not nightly and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
@@ -126,12 +129,16 @@ steps:
         key: "unit_tests_spec_decode_multichip_pr"
         <<: *tpu_step
         if: 'build.env("NIGHTLY") != "1"'
+        parallelism: 2
         env:
           SHAPE: *shape_multi
+          PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-multichip-pr/"
+              split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=3600 -m 'not nightly and multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -147,6 +154,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-nightly/"
               split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'not multichip' --junit-xml={{resultPath}} {{testExamples}}"
@@ -173,6 +181,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/spec-decode-multichip-nightly/"
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=3600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -187,6 +196,7 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/general-nightly/"
               test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"
 
@@ -200,5 +210,6 @@ steps:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
+              location-prefix: "${TPU_GENERATION:-v7x}/multichip-nightly/"
               test-file-exclude-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
