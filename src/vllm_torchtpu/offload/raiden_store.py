@@ -1511,6 +1511,69 @@ class RaidenOffloadingManager(OffloadingManager):
             parts.append(f"cap_keys={self._capacity_keys}")
         logger.info("KV remote (peer/L3) reads: %s", " ".join(parts))
 
+    def count_resident_prefix_tiers(self, keys: Iterable[OffloadKey]) -> list[bool]:
+        """Per-chunk remote flags for the leading resident prefix of ``keys``.
+
+        Each entry corresponds to one leading resident ``OffloadKey``: ``False``
+        when every sub-hash of the key is locally resident (or pending local
+        admission), and ``True`` when at least one sub-hash requires a remote
+        peer read. Side-effect free (same unpinned probes as
+        ``count_resident_prefix``).
+        """
+        if not self._allow_remote_reads:
+            return [False] * self.count_resident_prefix(keys)
+        all_keys = list(keys)
+        if not all_keys:
+            return []
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        hbm = self._block_status.HBM
+        remote = self._block_status.REMOTE
+        # Probe local host memory first (in-memory, zero network RPC): if
+        # the whole prefix is local we skip the global registry altogether;
+        # otherwise issue one batched global probe over only the remaining
+        # suffix, then continue across any peer->local boundary locally.
+        sub_hashes = self._expand_keys(all_keys)
+        sub_is_remote: list[bool] = []
+        for sub_hash, block in self._probe(sub_hashes):
+            status = block.status
+            if status in host or (
+                status == hbm and sub_hash in self._hash_to_admission
+            ):
+                sub_is_remote.append(False)
+            else:
+                break
+        found = len(sub_is_remote)
+        if found < len(sub_hashes):
+            saw_remote = False
+            for sub_hash, block in self._probe(sub_hashes[found:], enable_global=True):
+                status = block.status
+                if status in host or (
+                    status == hbm and sub_hash in self._hash_to_admission
+                ):
+                    sub_is_remote.append(False)
+                elif status == remote:
+                    sub_is_remote.append(True)
+                    saw_remote = True
+                else:
+                    break
+            found = len(sub_is_remote)
+            if saw_remote and found < len(sub_hashes):
+                for sub_hash, block in self._probe(sub_hashes[found:]):
+                    status = block.status
+                    if status in host or (
+                        status == hbm and sub_hash in self._hash_to_admission
+                    ):
+                        sub_is_remote.append(False)
+                    else:
+                        break
+        factor = self._device_block_size_factor
+        num_keys = len(sub_is_remote) // factor
+        if factor == 1:
+            return sub_is_remote[:num_keys]
+        return [
+            any(sub_is_remote[i * factor : (i + 1) * factor]) for i in range(num_keys)
+        ]
+
     def count_resident_prefix(self, keys: Iterable[OffloadKey]) -> int:
         """Number of leading `keys` whose bytes are (or are being saved) on host
         (or on a peer when remote reads are enabled).
@@ -1523,52 +1586,10 @@ class RaidenOffloadingManager(OffloadingManager):
         `keys` is consumed in doubling batches up to the first miss, so a
         lazy iterable of a long cold prompt costs a few keys, not all of them.
         """
+        if self._allow_remote_reads:
+            return len(self.count_resident_prefix_tiers(keys))
         host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
         hbm = self._block_status.HBM
-        remote = self._block_status.REMOTE
-        allow_remote = self._allow_remote_reads
-        if allow_remote:
-            # Probe local host memory first (in-memory, zero network RPC): if
-            # the whole prefix is local we skip the global registry altogether;
-            # otherwise issue one batched global probe over only the remaining
-            # suffix, then continue across any peer->local boundary locally.
-            all_keys = list(keys)
-            if not all_keys:
-                return 0
-            sub_hashes = self._expand_keys(all_keys)
-            found = 0
-            for sub_hash, block in self._probe(sub_hashes):
-                status = block.status
-                if status in host or (
-                    status == hbm and sub_hash in self._hash_to_admission
-                ):
-                    found += 1
-                else:
-                    break
-            if found == len(sub_hashes):
-                return found // self._device_block_size_factor
-            saw_remote = False
-            for sub_hash, block in self._probe(sub_hashes[found:], enable_global=True):
-                status = block.status
-                if status in host or (
-                    status == hbm and sub_hash in self._hash_to_admission
-                ):
-                    found += 1
-                elif status == remote:
-                    found += 1
-                    saw_remote = True
-                else:
-                    break
-            if saw_remote and found < len(sub_hashes):
-                for sub_hash, block in self._probe(sub_hashes[found:]):
-                    status = block.status
-                    if status in host or (
-                        status == hbm and sub_hash in self._hash_to_admission
-                    ):
-                        found += 1
-                    else:
-                        break
-            return found // self._device_block_size_factor
         it = iter(keys)
         resident = 0
         batch = _RESIDENT_PROBE_FIRST_BATCH

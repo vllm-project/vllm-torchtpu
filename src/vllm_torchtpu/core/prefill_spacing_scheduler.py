@@ -471,8 +471,8 @@ class _PrefillSpacingMixin(_PrefillSpacingBase):
                     continue
                 if self._is_waiting_blocked(r):
                     continue
-                local, external = self._prefix_warmth_parts(r)
-                cold = r.num_tokens - local - self._paw_external_weight * external
+                local, local_ext, remote_ext = self._prefix_warmth_tiers(r)
+                cold = self._weighted_cold_tokens(r, local, local_ext, remote_ext)
                 if cold > floor:
                     oldest, oldest_q = r, q
         if oldest is None or oldest_q is None:

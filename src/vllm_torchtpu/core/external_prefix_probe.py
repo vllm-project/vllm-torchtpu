@@ -46,6 +46,33 @@ class ExternalPrefixProbe(Protocol):
 
 
 @runtime_checkable
+class TieredExternalPrefixProbe(ExternalPrefixProbe, Protocol):
+    """Optional extension returning ``(local_host_tokens, remote_peer_tokens)``
+    separately so schedulers can weight fast local DRAM above slow remote reads."""
+
+    def peek_external_prefix_tokens_by_tier(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """Return ``(local_external_tokens, remote_external_tokens)`` past
+        ``num_local_tokens``. Must be side-effect free and sum to
+        ``peek_external_prefix_tokens(request, num_local_tokens)``."""
+        ...
+
+
+@runtime_checkable
+class ExternalPrefixEligibility(Protocol):
+    """Optional O(1) zero-RPC check for whether an external prefix could exist
+    past ``num_local_tokens`` (skips probe budget burn on 100%-HBM hits)."""
+
+    def has_probeable_external_prefix(
+        self, request: Request, num_local_tokens: int
+    ) -> bool:
+        """True if at least one full external chunk remains past
+        ``num_local_tokens``."""
+        ...
+
+
+@runtime_checkable
 class ExternalErasureTracker(Protocol):
     """Optional connector hook reporting host-tier block hashes erased since
     the previous drain (used by exclusive host tiers to invalidate stale

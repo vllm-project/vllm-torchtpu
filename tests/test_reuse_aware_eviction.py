@@ -57,10 +57,11 @@ class FakeManager:
         self.block_pool.free_blocks(reversed(blocks))
 
 
-def _env(monkeypatch, decode_first=False, hits=0, frac=0.3):
+def _env(monkeypatch, decode_first=False, hits=0, frac=0.3, prefix_blocks=0):
     monkeypatch.setenv("VLLM_TPU_EVICT_DECODE_FIRST", "1" if decode_first else "0")
     monkeypatch.setenv("VLLM_TPU_EVICT_PROTECT_HITS", str(hits))
     monkeypatch.setenv("VLLM_TPU_EVICT_PROTECTED_FRAC", str(frac))
+    monkeypatch.setenv("VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS", str(prefix_blocks))
 
 
 def _ids(queue):
@@ -282,3 +283,65 @@ def test_prefix_aware_scheduler_installs_before_connector(monkeypatch):
         queue = m.block_pool.free_block_queue
         assert isinstance(queue, rae.SegmentedFreeBlockQueue) == on
     assert seen[-1] is rae.SegmentedFreeBlockQueue
+
+
+def test_protect_prefix_blocks_promotes_leading_blocks_earlier_and_resets_on_evict(
+    monkeypatch,
+):
+    # Leading 2 prompt blocks need max(1, 2 - 1) = 1 hit; blocks >= 2 still need 2.
+    # decode_first=False verifies _wrap_free installs for prefix marking alone.
+    _env(monkeypatch, decode_first=False, hits=2, frac=0.5, prefix_blocks=2)
+    m = FakeManager(16)
+    q = rae.install(m)
+    assert isinstance(q, rae.SegmentedFreeBlockQueue)
+
+    r0 = m.alloc("r0", 4, num_prompt_tokens=4 * BS)
+    blocks = list(m.stm.req_to_blocks["r0"])
+    b_ids = [b.block_id for b in blocks]
+    m.free(r0)
+    # One-shot cold blocks (0 hits) are NEVER promoted, even in [0, prefix_blocks).
+    assert q.protected_ids == set()
+    assert q.is_prefix[b_ids[0]] and q.is_prefix[b_ids[1]]
+    assert not q.is_prefix[b_ids[2]] and not q.is_prefix[b_ids[3]]
+    _check(q)
+
+    # First reuse hit: leading [0, 2) enter protected; [2, 4) stay probationary.
+    m.free(m.hit("h1", blocks, num_prompt_tokens=4 * BS))
+    assert q.protected_ids == {b_ids[0], b_ids[1]}
+    _check(q)
+
+    # Second reuse hit: trailing [2, 4) now reach protect_hits=2 and join protected.
+    m.free(m.hit("h2", blocks, num_prompt_tokens=4 * BS))
+    assert q.protected_ids == set(b_ids)
+    _check(q)
+
+    # Drain all free blocks so b_ids[0] is evicted and reallocated; reallocation
+    # must clear is_prefix so a 1-hit tail block is NOT falsely protected.
+    all_free = m.block_pool.get_new_blocks(q.num_free_blocks)
+    reallocated_b0 = next(b for b in all_free if b.block_id == b_ids[0])
+    assert q.hits[reallocated_b0.block_id] == 0
+    assert q.is_prefix[reallocated_b0.block_id] is False
+    # Re-hash reallocated_b0 as index 2 (>= prefix_blocks) of a new request.
+    others = [b for b in all_free if b.block_id != b_ids[0]]
+    new_seq = others[:2] + [reallocated_b0]
+    for b in new_seq:
+        m._n += 1
+        b.set_block_hash(make_block_hash_with_group_id(m._n.to_bytes(8, "little"), 0))
+    m.stm.req_to_blocks["r_new"] = new_seq
+    m.block_pool.free_blocks(reversed(others[2:]))
+    m.free(SimpleNamespace(request_id="r_new", num_prompt_tokens=3 * BS))
+    assert q.is_prefix[reallocated_b0.block_id] is False
+    m.free(m.hit("h_new", new_seq, num_prompt_tokens=3 * BS))
+    assert reallocated_b0.block_id not in q.protected_ids
+    assert {b.block_id for b in new_seq[:2]}.issubset(q.protected_ids)
+    _check(q)
+
+    # protect_hits=1 still requires >= 1 real hit (never promotes 0-hit blocks).
+    _env(monkeypatch, decode_first=False, hits=1, frac=0.5, prefix_blocks=2)
+    m2 = FakeManager(12)
+    q2 = rae.install(m2)
+    assert q2 is not None
+    r_cold = m2.alloc("cold", 3, num_prompt_tokens=3 * BS)
+    m2.free(r_cold)
+    assert q2.protected_ids == set()
+    _check(q2)

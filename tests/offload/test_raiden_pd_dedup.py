@@ -1467,3 +1467,136 @@ def test_paced_final_piece_launch_failure_preserves_next_queued_job(
     assert [(j.job_id, j.success) for j in finished2] == [(102, True)]
     assert not mgr._inflight_loads
     assert store.pinned_hashes() == {}
+
+
+def test_count_resident_prefix_tiers_tracks_local_and_remote_chunks(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _StopAtBoundaryStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    keys = [_key(i) for i in range(6)]
+    seed_host_entries(store, keys[0], 1)
+    seed_global_entries(store, keys[1], 1)
+    seed_global_entries(store, keys[2], 1)
+    seed_host_entries(store, keys[3], 1)
+    # keys[4] missing -> stops at 4 chunks: [local, remote, remote, local].
+    store.calls.clear()
+    assert mgr.count_resident_prefix_tiers(keys) == [False, True, True, False]
+    assert len([c for c in store.calls_named("lookup") if c.args[1] is True]) == 1
+
+    # When allow_remote_reads=False, all resident chunks are local (False).
+    mgr_local = make_manager(
+        store,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.2",
+        allow_remote_reads=False,
+    )
+    assert mgr_local.count_resident_prefix_tiers(keys[:1]) == [False]
+
+
+def test_connector_tiered_probe_clamping_swa_cap_and_eligibility(monkeypatch):
+    from tests.offload.test_raiden_lru_refresh import _bare_scheduler, _group
+    from vllm_torchtpu.offload.draft_swa import DraftSwaSidecarDirectory
+    from vllm_torchtpu.offload.raiden_connector import make_offload_key
+
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _StopAtBoundaryStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    grp = _group(0, tokens_per_block=1024, tokens_per_chunk=1024)
+    grp.hashes_per_chunk = 1
+    sched = _bare_scheduler([grp])
+    sched._raiden_manager = mgr
+    hashes = [f"bh-{i}".encode() for i in range(5)]
+    keys = [make_offload_key(h, 0) for h in hashes]
+    # Chunks 0, 1 remote (Decode DRAM); chunks 2, 3 local (Prefill DRAM).
+    seed_global_entries(store, keys[0], 1)
+    seed_global_entries(store, keys[1], 1)
+    seed_host_entries(store, keys[2], 1)
+    seed_host_entries(store, keys[3], 1)
+
+    req_full = SimpleNamespace(
+        num_tokens=4 * 1024,
+        block_hashes=hashes[:4],
+        skip_reading_prefix_cache=False,
+    )
+    # limit = 4095 -> 2048 remote + 2047 local = 4095 total.
+    assert sched.has_probeable_external_prefix(req_full, 0) is True
+    assert sched.peek_external_prefix_tokens_by_tier(req_full, 0) == (2047, 2048)
+    assert sched.peek_external_prefix_tokens(req_full, 0) == 4095
+    # Already 4096 tokens in HBM (4 full blocks, 0 chunks left): ineligible (0 RPC).
+    store.calls.clear()
+    assert sched.has_probeable_external_prefix(req_full, 4 * 1024) is False
+    assert sched.peek_external_prefix_tokens_by_tier(req_full, 4 * 1024) == (0, 0)
+    assert store.calls == []
+
+    # DraftSwaSidecarDirectory caps chunks [2, 3] (missing draft in SWA window)
+    # -> truncates local tail while preserving exact remote prefix [0, 1].
+    req_swa = SimpleNamespace(
+        num_tokens=5 * 1024,
+        block_hashes=hashes,
+        skip_reading_prefix_cache=False,
+    )
+    sched._draft_sidecar_dir = DraftSwaSidecarDirectory(
+        capacity=8, sliding_window=2048, logical_block_tokens=1024, root_blocks=0
+    )
+    # With sliding_window=2048 and prompt=5120, first_swa=3; chunk 3 is missing
+    # from draft sidecar, so host hit caps at 3 chunks: 2 remote + 1 local.
+    assert sched.peek_external_prefix_tokens_by_tier(req_swa, 0) == (1024, 2048)
+
+    # Also verify capping drops a REMOTE tail chunk (chunk 3 remote, capped to 3).
+    store_r = _StopAtBoundaryStore()
+    mgr_r = make_manager(
+        store_r,
+        device_block_size_factor=1,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    for k in keys[:4]:
+        seed_global_entries(store_r, k, 1)
+    sched._raiden_manager = mgr_r
+    assert sched.peek_external_prefix_tokens_by_tier(req_swa, 0) == (0, 3072)
+
+
+def test_contiguous_alloc_scan_factor_env_override(monkeypatch):
+    from vllm.v1.core.block_pool import BlockPool
+
+    from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+    spec = SimpleNamespace(extra_config={"contiguous_alloc_scan_factor": 5})
+    vllm_cfg = SimpleNamespace()
+    kv_cfg = SimpleNamespace()
+
+    def _fake_super_init(self, _spec, _vllm_cfg, _kv_cfg):
+        self.manager = make_manager(FakeKVCacheStore())
+        self.config = SimpleNamespace(num_workers=1)
+
+    with patch(
+        "vllm_torchtpu.offload.raiden_connector.OffloadingConnectorScheduler.__init__",
+        _fake_super_init,
+    ):
+        monkeypatch.setenv("TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR", "1")
+        s_off = TPURaidenOffloadingScheduler(spec, vllm_cfg, kv_cfg)
+        assert s_off._contiguous_alloc_scan_factor == 1
+        pool_off = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+        s_off.attach_block_pool(pool_off)
+        assert getattr(pool_off, "_tpu_contiguous_alloc", False) is False
+
+        monkeypatch.delenv("TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR", raising=False)
+        s_default = TPURaidenOffloadingScheduler(spec, vllm_cfg, kv_cfg)
+        assert s_default._contiguous_alloc_scan_factor == 5
+        pool_on = BlockPool(num_gpu_blocks=16, enable_caching=True, hash_block_size=16)
+        s_default.attach_block_pool(pool_on)
+        assert getattr(pool_on, "_tpu_contiguous_alloc", False) is True

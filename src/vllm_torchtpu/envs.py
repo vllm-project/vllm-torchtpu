@@ -393,6 +393,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_WB_EXCLUSIVE: str = ""
     TPU_RAIDEN_STAGED_RESCUE: bool = False
     TPU_RAIDEN_STAGING_STORE_RESERVE: int = 0
+    TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR: int = -1
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
     TPU_RAIDEN_STAGING_DMA: bool = False
     TPU_RAIDEN_STAGING_WIDE_PAGE_DMA: bool = False
@@ -433,6 +434,7 @@ if TYPE_CHECKING:
     VLLM_TPU_EVICT_DECODE_FIRST: bool = False
     VLLM_TPU_EVICT_PROTECT_HITS: int = 0
     VLLM_TPU_EVICT_PROTECTED_FRAC: float = 0.3
+    VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS: int = 0
     VLLM_TPU_PREFILL_SPACING_MIN_TOKENS: int = 8192
     VLLM_TPU_PREFILL_TPOT_TARGET_MS: float = 0.0
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
@@ -3024,6 +3026,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_RAIDEN_STAGED_RESCUE packs) find rows during load bursts. Clamped so
     # a full load part can always start. 0 = loads may take every row.
     "TPU_RAIDEN_STAGING_STORE_RESERVE": env_int("TPU_RAIDEN_STAGING_STORE_RESERVE", 0),
+    # Override for `kv_connector_extra_config["contiguous_alloc_scan_factor"]`.
+    # Negative (default -1) leaves the extra_config value (default 3) intact;
+    # <= 1 disables contiguous_alloc so staged offload respects SLRU order.
+    "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR": env_int(
+        "TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR", -1
+    ),
     # With TPU_RAIDEN_STAGED_RESCUE: rescue a flushed queued part block by
     # block. Only its reallocated blocks pack before the forward (a new urgent
     # part); the rest stays queued. Without enough free rows, the blocks that
@@ -3235,6 +3243,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # pool's blocks; past it the oldest protected blocks become probationary.
     "VLLM_TPU_EVICT_PROTECTED_FRAC": env_nonnegative_float(
         "VLLM_TPU_EVICT_PROTECTED_FRAC", 0.3
+    ),
+    # Reuse-aware eviction: full prompt blocks at logical index < N need
+    # max(1, VLLM_TPU_EVICT_PROTECT_HITS - 1) prefix hits to join the protected
+    # SLRU segment (0 disables; preserves 1-shot cold filtering).
+    "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS": env_nonnegative_int(
+        "VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS", 0
     ),
     # PrefillSpacingScheduler: decode-only time owed after a step that runs a
     # chunk of a long prompt, as a fraction of that step's time (0 disables

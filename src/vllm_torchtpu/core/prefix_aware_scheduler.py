@@ -88,14 +88,18 @@ from vllm_torchtpu.core import reuse_aware_eviction
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import (
     ExternalErasureTracker,
+    ExternalPrefixEligibility,
     ExternalPrefixProbe,
+    TieredExternalPrefixProbe,
 )
+from vllm_torchtpu.offload.draft_swa import get_draft_swa_prefix_guard
 from vllm_torchtpu.runner.utils import (
     PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
     PAW_MAX_PROBES_PER_STEP_KEY,
     PAW_MAX_WAIT_S_KEY,
+    PAW_REMOTE_WEIGHT_KEY,
     PAW_WINDOW_KEY,
 )
 
@@ -181,6 +185,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     # Class-level defaults so partially constructed instances (tests) work.
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
     _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
+    _paw_remote_weight: float | None = None
     _paw_max_inflight_loads: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
     _paw_external_probe_refresh_steps: int = DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
     _paw_max_probes_per_step: int = DEFAULT_PAW_MAX_PROBES_PER_STEP
@@ -191,6 +196,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_probe: ExternalPrefixProbe | None = None
     _paw_step: int = 0
     _paw_external_cache: dict[str, tuple[int, int, int, int]] | None = None
+    _paw_external_remote_cache: dict[str, int] | None = None
     _paw_aged: int = 0
     # Sibling hold (VLLM_TPU_SIBLING_HOLD).
     _sib_hold: bool = False
@@ -209,6 +215,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self._paw_max_wait_s = _max_wait_from_config(getattr(self, "vllm_config", None))
         self.WINDOW = _window_from_config(self.vllm_config, default=type(self).WINDOW)
         self._paw_external_weight = _external_weight_from_config(self.vllm_config)
+        self._paw_remote_weight = _remote_weight_from_config(self.vllm_config)
         self._paw_max_inflight_loads = _max_inflight_loads_from_config(self.vllm_config)
         self._paw_external_probe_refresh_steps = (
             _external_probe_refresh_steps_from_config(self.vllm_config)
@@ -232,6 +239,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         if isinstance(connector, EvictionAwareConnector):
             connector.attach_block_pool(self.kv_cache_manager.block_pool)
         self._paw_external_cache = {}
+        self._paw_external_remote_cache = {}
         self._sib_hold = envs.VLLM_TPU_SIBLING_HOLD
         self._sib_max_s = envs.VLLM_TPU_SIBLING_HOLD_MAX_S
         # Request id -> wall time it was first held; request id -> local
@@ -245,32 +253,59 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
-            "external_weight=%.2f, max_inflight_loads=%d, "
+            "external_weight=%.2f, remote_weight=%.2f, max_inflight_loads=%d, "
             "probe_refresh_steps=%d, max_probes_per_step=%d, "
             "connector warmth=%s)",
             self.WINDOW,
             self._paw_max_wait_s,
             self._paw_external_weight,
+            self._effective_remote_weight(),
             self._paw_max_inflight_loads,
             self._paw_external_probe_refresh_steps,
             self._paw_max_probes_per_step,
             self._paw_probe is not None,
         )
 
-    def _prefix_warmth_parts(
+    def _effective_remote_weight(self) -> float:
+        return (
+            self._paw_external_weight
+            if self._paw_remote_weight is None
+            else self._paw_remote_weight
+        )
+
+    def _weighted_cold_tokens(
+        self, request: Request, local: int, local_ext: int, remote_ext: int
+    ) -> float:
+        return float(
+            request.num_tokens
+            - local
+            - self._paw_external_weight * local_ext
+            - self._effective_remote_weight() * remote_ext
+        )
+
+    def _can_have_external_prefix(self, request: Request, local: int) -> bool:
+        """O(1) zero-RPC check: whether ``request`` could have an external hit
+        past ``local`` tokens."""
+        probe = self._paw_probe
+        if probe is None:
+            return False
+        if local >= max(request.num_tokens - 1, 0):
+            return False
+        if isinstance(probe, ExternalPrefixEligibility):
+            return bool(probe.has_probeable_external_prefix(request, local))
+        return True
+
+    def _prefix_warmth_tiers(
         self, request: Request, *, allow_defer: bool = True
-    ) -> tuple[int, int]:
-        """Return ``(local_hbm_tokens, external_tokens)`` cached for ``request``."""
+    ) -> tuple[int, int, int]:
+        """Return ``(local_hbm_tokens, local_ext_tokens, remote_ext_tokens)``."""
         kvm = self.kv_cache_manager
         if not kvm.enable_caching or request.skip_reading_prefix_cache:
-            return 0, 0
+            return 0, 0, 0
         if request.num_computed_tokens > 0:
-            return request.num_computed_tokens, 0
+            return request.num_computed_tokens, 0, 0
         try:
-            result = kvm.coordinator.find_longest_cache_hit(
-                request.block_hashes, max(request.num_tokens - 1, 0)
-            )
-            local = int(result[1])
+            local = self._local_hit(request)
             if self._sib_hold and self._sib_local is not None:
                 self._sib_local[request.request_id] = local
         except Exception:
@@ -279,8 +314,8 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 logger.exception(
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
-            return 0, 0
-        external, deferred = self._external_warmth_with_status(
+            return 0, 0, 0
+        local_ext, remote_ext, deferred = self._external_warmth_tiers_with_status(
             request, local, allow_defer=allow_defer
         )
         if (
@@ -288,28 +323,49 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             and self._paw_step_has_ext is not None
             and not deferred
         ):
-            self._paw_step_has_ext[request.request_id] = external > 0
-        return local, external
+            self._paw_step_has_ext[request.request_id] = (local_ext + remote_ext) > 0
+        return local, local_ext, remote_ext
+
+    def _prefix_warmth_parts(
+        self, request: Request, *, allow_defer: bool = True
+    ) -> tuple[int, int]:
+        """Return ``(local_hbm_tokens, external_tokens)`` cached for ``request``."""
+        local, local_ext, remote_ext = self._prefix_warmth_tiers(
+            request, allow_defer=allow_defer
+        )
+        return local, local_ext + remote_ext
 
     def _external_warmth(
         self, request: Request, local: int, *, allow_defer: bool = True
     ) -> int:
         """Prompt tokens past `local` the KV connector could load (0 if none)."""
-        external, _ = self._external_warmth_with_status(
+        local_ext, remote_ext, _ = self._external_warmth_tiers_with_status(
             request, local, allow_defer=allow_defer
         )
-        return external
+        return local_ext + remote_ext
 
     def _external_warmth_with_status(
         self, request: Request, local: int, *, allow_defer: bool = True
     ) -> tuple[int, bool]:
         """Return ``(external_tokens, deferred)`` for ``request``."""
+        local_ext, remote_ext, deferred = self._external_warmth_tiers_with_status(
+            request, local, allow_defer=allow_defer
+        )
+        return local_ext + remote_ext, deferred
+
+    def _external_warmth_tiers_with_status(
+        self, request: Request, local: int, *, allow_defer: bool = True
+    ) -> tuple[int, int, bool]:
+        """Return ``(local_ext_tokens, remote_ext_tokens, deferred)``."""
         probe = self._paw_probe
-        if probe is None:
-            return 0, False
+        if probe is None or not self._can_have_external_prefix(request, local):
+            return 0, 0, False
         cache = self._paw_external_cache
         if cache is None:
             cache = self._paw_external_cache = {}
+        remote_cache = self._paw_external_remote_cache
+        if remote_cache is None:
+            remote_cache = self._paw_external_remote_cache = {}
         num_hashes = len(request.block_hashes)
         cached = cache.get(request.request_id)
         if (
@@ -318,7 +374,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             and cached[1] == num_hashes
             and self._paw_step - cached[3] < self._paw_external_probe_refresh_steps
         ):
-            return cached[2], False
+            ext = cached[2]
+            rem = min(remote_cache.get(request.request_id, 0), ext)
+            return ext - rem, rem, False
         if (
             allow_defer
             and self._paw_max_probes_per_step > 0
@@ -328,22 +386,40 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 prev_local, _, prev_ext, _ = cached
                 max_ext = max(0, request.num_tokens - local)
                 if local >= prev_local:
-                    return max(0, min(prev_local + prev_ext - local, max_ext)), True
-                return min(prev_ext, max_ext), True
-            return 0, True
+                    est_ext = max(0, min(prev_local + prev_ext - local, max_ext))
+                else:
+                    est_ext = min(prev_ext, max_ext)
+                est_rem = min(remote_cache.get(request.request_id, 0), est_ext)
+                return est_ext - est_rem, est_rem, True
+            return 0, 0, True
         self._paw_step_probes += 1
         try:
-            external = int(probe.peek_external_prefix_tokens(request, local))
+            if isinstance(probe, TieredExternalPrefixProbe):
+                raw_local, raw_remote = probe.peek_external_prefix_tokens_by_tier(
+                    request, local
+                )
+                loc_ext = int(raw_local)
+                rem_ext = int(raw_remote)
+            else:
+                loc_ext = int(probe.peek_external_prefix_tokens(request, local))
+                rem_ext = 0
         except Exception:
             logger.exception(
                 "PrefixAwareScheduler: connector warmth probe failed; "
                 "ranking by local warmth only."
             )
             self._paw_probe = None
-            return 0, False
-        external = max(0, min(external, request.num_tokens - local))
+            return 0, 0, False
+        max_ext = max(0, request.num_tokens - local)
+        rem_ext = max(0, min(rem_ext, max_ext))
+        loc_ext = max(0, min(loc_ext, max_ext - rem_ext))
+        external = loc_ext + rem_ext
         cache[request.request_id] = (local, num_hashes, external, self._paw_step)
-        return external, False
+        if rem_ext > 0:
+            remote_cache[request.request_id] = rem_ext
+        else:
+            remote_cache.pop(request.request_id, None)
+        return loc_ext, rem_ext, False
 
     def _is_waiting_blocked(self, request: Request) -> bool:
         return is_waiting_request_blocked(self, request)
@@ -398,6 +474,19 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         step_cache = self._paw_step_has_ext
         if step_cache is not None and request.request_id in step_cache:
             return step_cache[request.request_id]
+        try:
+            local = self._local_hit(request)
+        except Exception:
+            if not self._paw_scoring_broken:
+                self._paw_scoring_broken = True
+                logger.exception(
+                    "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
+                )
+            return False
+        if not self._can_have_external_prefix(request, local):
+            if step_cache is not None:
+                step_cache[request.request_id] = False
+            return False
         if (
             self._paw_max_probes_per_step > 0
             and self._paw_step_probes >= self._paw_max_probes_per_step
@@ -405,8 +494,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             # Budget exhausted this step: assume an external load conservatively
             # so neither the probe cap nor the in-flight load cap is bypassed.
             return True
-        _, external = self._prefix_warmth_parts(request, allow_defer=False)
-        return external > 0
+        local_ext, remote_ext, _ = self._external_warmth_tiers_with_status(
+            request, local, allow_defer=False
+        )
+        has_ext = (local_ext + remote_ext) > 0
+        if step_cache is not None:
+            step_cache[request.request_id] = has_ext
+        return has_ext
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
         ready = super()._handle_blocked_waiting_request(request)
@@ -482,7 +576,20 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         result = self.kv_cache_manager.coordinator.find_longest_cache_hit(
             request.block_hashes, max(request.num_tokens - 1, 0)
         )
-        return int(result[1])
+        local = int(result[1])
+        if local > 0:
+            guard = get_draft_swa_prefix_guard(self.kv_cache_manager)
+            if guard is not None and guard.missing_block_ids:
+                hit_blocks = result[0]
+                group_blocks = hit_blocks[0] if hit_blocks else ()
+                if group_blocks:
+                    local = guard.safe_local_prefix_tokens(
+                        group_blocks,
+                        num_tokens=guard._effective_request_tokens(request),
+                        matched_tokens=local,
+                        count_stats=False,
+                    )
+        return local
 
     def _sibling_leader_pending(self, request: Request) -> bool:
         """Whether a running request still has to prefill the scheduler
@@ -560,11 +667,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self, request: Request
     ) -> tuple[tuple[int, float, float], int]:
         """Return (sort_key, warmth). Lower sort_key is admitted first."""
-        local, external = self._prefix_warmth_parts(request)
-        warmth = local + external
-        cold_tokens = float(
-            request.num_tokens - local - self._paw_external_weight * external
-        )
+        local, local_ext, remote_ext = self._prefix_warmth_tiers(request)
+        warmth = local + local_ext + remote_ext
+        cold_tokens = self._weighted_cold_tokens(request, local, local_ext, remote_ext)
         if request.num_preemptions > 0:
             tier = _TIER_PREEMPTED
         elif self._is_aged(request):
@@ -580,9 +685,12 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
     def _prune_external_cache(self, live_ids: set[str]) -> None:
         cache = self._paw_external_cache
+        remote_cache = self._paw_external_remote_cache
         if cache and len(cache) > 4 * self.WINDOW:
             for req_id in [k for k in cache if k not in live_ids]:
                 del cache[req_id]
+                if remote_cache is not None:
+                    remote_cache.pop(req_id, None)
 
     def _promote_all_waiting(self) -> None:
         """Promote the warmest request in every non-empty waiting queue.
@@ -610,10 +718,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             return
         erased = probe.take_erased_block_hashes()
         cache = self._paw_external_cache
+        remote_cache = self._paw_external_remote_cache
         if not cache:
             return
         if erased is None:
             cache.clear()
+            if remote_cache is not None:
+                remote_cache.clear()
             return
         if not erased:
             return
@@ -625,11 +736,15 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             request = reqs.get(req_id)
             if request is None:
                 del cache[req_id]
+                if remote_cache is not None:
+                    remote_cache.pop(req_id, None)
                 continue
             lo = local // hash_bs
             hi = (local + external) // hash_bs + 1
             if not erased.isdisjoint(request.block_hashes[lo:hi]):
                 del cache[req_id]
+                if remote_cache is not None:
+                    remote_cache.pop(req_id, None)
 
     def schedule(self, throttle_prefills: bool = False):
         self._promote_all_waiting()
@@ -814,29 +929,36 @@ def _max_probes_per_step_from_config(
     )
 
 
-def _external_weight_from_config(
-    vllm_config: Any, default: float = DEFAULT_PAW_EXTERNAL_WEIGHT
-) -> float:
-    """`paw_external_weight` from `--additional-config` in [0.0, 1.0]."""
+def _unit_weight_from_config(vllm_config: Any, key: str) -> float | None:
+    """Parse an optional ``additional_config[key]`` float in ``[0.0, 1.0]``."""
     additional = vllm_config.additional_config if vllm_config is not None else None
-    if not isinstance(additional, dict) or PAW_EXTERNAL_WEIGHT_KEY not in additional:
-        return default
-    raw = additional[PAW_EXTERNAL_WEIGHT_KEY]
+    if not isinstance(additional, dict) or key not in additional:
+        return None
+    raw = additional[key]
     if isinstance(raw, bool):
         raise ValueError(
-            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be a number in "
-            f"[0, 1], got {raw!r}"
+            f"additional_config[{key!r}] must be a number in [0, 1], got {raw!r}"
         )
     try:
         value = float(raw)
     except (TypeError, ValueError):
         raise ValueError(
-            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be a number in "
-            f"[0, 1], got {raw!r}"
+            f"additional_config[{key!r}] must be a number in [0, 1], got {raw!r}"
         ) from None
     if not math.isfinite(value) or value < 0.0 or value > 1.0:
-        raise ValueError(
-            f"additional_config[{PAW_EXTERNAL_WEIGHT_KEY!r}] must be in [0, 1], "
-            f"got {value}"
-        )
+        raise ValueError(f"additional_config[{key!r}] must be in [0, 1], got {value}")
     return value
+
+
+def _external_weight_from_config(
+    vllm_config: Any, default: float = DEFAULT_PAW_EXTERNAL_WEIGHT
+) -> float:
+    """`paw_external_weight` from `--additional-config` in [0.0, 1.0]."""
+    value = _unit_weight_from_config(vllm_config, PAW_EXTERNAL_WEIGHT_KEY)
+    return default if value is None else value
+
+
+def _remote_weight_from_config(vllm_config: Any) -> float | None:
+    """`paw_remote_weight` from `--additional-config` in [0.0, 1.0], or None
+    to inherit `paw_external_weight`."""
+    return _unit_weight_from_config(vllm_config, PAW_REMOTE_WEIGHT_KEY)

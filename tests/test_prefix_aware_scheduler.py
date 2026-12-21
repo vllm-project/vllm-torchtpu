@@ -728,3 +728,234 @@ def test_max_probes_per_step_bounds_spacing_scheduler_and_stale_gate():
     assert "s0" not in s._paw_step_has_ext
     assert s._would_start_external_load(reqs[0]) is True
     assert probe_calls == ["s7"]
+
+
+def test_remote_weight_config_validation_and_hash_ignored():
+    from vllm_torchtpu.core.prefix_aware_scheduler import _remote_weight_from_config
+    from vllm_torchtpu.runner.utils import PAW_REMOTE_WEIGHT_KEY
+
+    assert PAW_REMOTE_WEIGHT_KEY in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS
+    assert _remote_weight_from_config(None) is None
+    assert _remote_weight_from_config(SimpleNamespace(additional_config={})) is None
+    assert (
+        _remote_weight_from_config(
+            SimpleNamespace(additional_config={PAW_REMOTE_WEIGHT_KEY: "0.65"})
+        )
+        == 0.65
+    )
+    for bad in (True, False, -0.1, 1.05, float("nan"), float("inf"), None, "x"):
+        with pytest.raises(ValueError, match="paw_remote_weight"):
+            _remote_weight_from_config(
+                SimpleNamespace(additional_config={PAW_REMOTE_WEIGHT_KEY: bad})
+            )
+
+
+def test_tiered_probe_weights_local_dram_above_remote_and_handles_erasure_and_rescue():
+    from vllm_torchtpu.core.prefill_spacing_scheduler import SyncPrefillSpacingScheduler
+
+    now = time.time()
+    r_local_dram = _make_request("local_dram", num_tokens=100_000, arrival_time=now - 5)
+    r_mixed = _make_request("mixed", num_tokens=100_000, arrival_time=now - 10)
+    r_remote = _make_request("remote", num_tokens=100_000, arrival_time=now - 15)
+    r_remote.block_hashes = [b"h0", b"h1"]
+    r_local_dram.block_hashes = [b"a0", b"a1"]
+    r_mixed.block_hashes = [b"m0", b"m1"]
+
+    tiers = {
+        "local_dram": (50_000, 0),
+        "mixed": (20_000, 30_000),
+        "remote": (0, 50_000),
+    }
+    erased_batch: list[set[bytes] | None] = [set()]
+
+    class _TieredProbe:
+        def peek_external_prefix_tokens(self, req, local):
+            loc, rem = tiers[req.request_id]
+            return loc + rem
+
+        def peek_external_prefix_tokens_by_tier(self, req, local):
+            return tiers[req.request_id]
+
+        def take_erased_block_hashes(self):
+            return erased_batch[0]
+
+    s = _make_scheduler(
+        [r_remote, r_mixed, r_local_dram],
+        {"remote": 0, "mixed": 0, "local_dram": 0},
+    )
+    s._paw_probe = _TieredProbe()
+    s._paw_external_cache = {}
+    s._paw_external_remote_cache = {}
+    s._paw_external_weight = 0.90
+    s._paw_remote_weight = 0.60
+    s.requests = {r.request_id: r for r in (r_remote, r_mixed, r_local_dram)}
+    s.hash_block_size = 50_000
+    s.block_size = 50_000
+
+    # All three have 50k external tokens, but weighted cold is:
+    # local_dram = 55k, mixed = 64k, remote = 70k -> local_dram promoted first.
+    rank_loc, warmth_loc = s._rank_and_warmth(r_local_dram)
+    rank_mix, warmth_mix = s._rank_and_warmth(r_mixed)
+    rank_rem, warmth_rem = s._rank_and_warmth(r_remote)
+    assert warmth_loc == warmth_mix == warmth_rem == 50_000
+    assert rank_loc[1] == pytest.approx(55_000.0)
+    assert rank_mix[1] == pytest.approx(64_000.0)
+    assert rank_rem[1] == pytest.approx(70_000.0)
+    assert rank_loc < rank_mix < rank_rem
+    assert s._paw_external_remote_cache == {"mixed": 30_000, "remote": 50_000}
+
+    s._promote_all_waiting()
+    assert [r.request_id for r in s.waiting][0] == "local_dram"
+
+    # Erasure invalidates both _paw_external_cache and _paw_external_remote_cache
+    # (for both active requests with erased hashes and departed requests).
+    s._paw_external_cache["gone"] = (0, 2, 10_000, 1)
+    s._paw_external_remote_cache["gone"] = 10_000
+    erased_batch[0] = {b"h0"}
+    s._drop_erased_external_warmth()
+    assert "remote" not in s._paw_external_cache
+    assert "remote" not in s._paw_external_remote_cache
+    assert "gone" not in s._paw_external_cache
+    assert "gone" not in s._paw_external_remote_cache
+    assert "mixed" in s._paw_external_remote_cache
+
+    # Overflow erasure clears both caches.
+    erased_batch[0] = None
+    s._drop_erased_external_warmth()
+    assert s._paw_external_cache == {}
+    assert s._paw_external_remote_cache == {}
+
+    # PrefillSpacingScheduler._update_rescue uses _paw_remote_weight so a remote
+    # request whose weighted cold (70k) > floor (60k) is rescued while local_dram
+    # (55k <= 60k) is not.
+    r_local_dram.arrival_time = now - 200
+    r_remote.arrival_time = now - 150
+    r_local_dram.status = RequestStatus.WAITING
+    r_remote.status = RequestStatus.WAITING
+    sp = object.__new__(SyncPrefillSpacingScheduler)
+    sp.kv_cache_manager = s.kv_cache_manager
+    sp.requests = {"local_dram": r_local_dram, "remote": r_remote}
+    sp._paw_probe = _TieredProbe()
+    sp._paw_external_cache = {}
+    sp._paw_external_remote_cache = {}
+    sp._paw_external_weight = 0.90
+    sp._paw_remote_weight = 0.60
+    sp._paw_scoring_broken = False
+    sp._paw_max_inflight_loads = 0
+    sp._paw_step_has_ext = None
+    sp._paw_step = 1
+    sp._paw_step_probes = 0
+    sp._paw_max_probes_per_step = 0
+    sp._paw_external_probe_refresh_steps = 8
+    sp._sib_hold = False
+    sp._sib_local = None
+    sp._rescue_id = None
+    sp._rescue_tok = 0
+    sp._prefill_tok = 100_000
+    sp._rescue_frac = 0.1
+    sp._rescue_wait_s = 60.0
+    sp._rescues = 0
+    sp._srpt_now = now
+    sp._srpt_aging_floor = 60_000
+    sp.finished_recving_kv_req_ids = set()
+    sp._is_blocked_waiting_status = lambda _st: False
+    q_sp = FCFSRequestQueue()
+    q_sp.add_request(r_local_dram)
+    q_sp.add_request(r_remote)
+    sp._update_rescue((q_sp,))
+    assert sp._rescue_id == "remote"
+
+
+def test_zero_rpc_fast_path_skips_probe_budget_and_never_throttles_full_hbm_hits():
+    now = time.time()
+    r_ext = _make_request("ext", num_tokens=10_000, arrival_time=now - 30)
+    r_hbm_exact = _make_request("hbm_exact", num_tokens=10_000, arrival_time=now - 20)
+    r_hbm_block = _make_request("hbm_block", num_tokens=9_500, arrival_time=now - 10)
+    for r in (r_ext, r_hbm_exact, r_hbm_block):
+        r.status = RequestStatus.WAITING
+
+    probe_calls: list[str] = []
+
+    class _EligibleProbe:
+        def has_probeable_external_prefix(self, req, local):
+            # 1024-token blocks: r_hbm_block at local=9216 has no full chunk left.
+            return (local // 1024 + 1) * 1024 <= req.num_tokens
+
+        def peek_external_prefix_tokens(self, req, local):
+            probe_calls.append(req.request_id)
+            return 8_192 if req.request_id == "ext" else 0
+
+    r_inf = _make_request("inf", num_tokens=10_000, arrival_time=now - 40)
+    r_inf.status = RequestStatus.WAITING_FOR_REMOTE_KVS
+    s = _make_scheduler(
+        [r_ext, r_hbm_exact, r_hbm_block],
+        {"ext": 0, "hbm_exact": 9_999, "hbm_block": 9_216},
+    )
+    s.kv_holding_waiting.add_request(r_inf)
+    s._paw_gated_load_ids = {"inf"}
+    s._paw_probe = _EligibleProbe()
+    s._paw_external_cache = {}
+    s._paw_external_remote_cache = {}
+    s._paw_max_probes_per_step = 1
+    s._paw_max_inflight_loads = 1
+    s._paw_step_has_ext = {}
+
+    s._promote_all_waiting()
+    # Only r_ext consumed the 1-probe budget; both HBM-hit requests took 0-RPC path.
+    assert probe_calls == ["ext"]
+    assert s._paw_step_probes == 1
+    assert s._paw_step_has_ext["hbm_exact"] is False
+    assert s._paw_step_has_ext["hbm_block"] is False
+
+    # Even with _paw_step_has_ext cleared and step budget exhausted (1/1),
+    # _would_start_external_load must return False for both HBM-hit requests so
+    # they are NEVER throttled behind paw_max_inflight_loads.
+    s._paw_step_has_ext.clear()
+    with patch.object(
+        AsyncScheduler, "_handle_blocked_waiting_request", return_value=True
+    ):
+        assert s._would_start_external_load(r_hbm_exact) is False
+        assert s._would_start_external_load(r_hbm_block) is False
+        assert s._handle_blocked_waiting_request(r_hbm_exact) is True
+        assert s._handle_blocked_waiting_request(r_hbm_block) is True
+        assert s._handle_blocked_waiting_request(r_ext) is False
+    assert probe_calls == ["ext"]
+
+
+def test_local_hit_respects_draft_swa_prefix_guard_without_mutating_stats():
+    from vllm_torchtpu.offload.draft_swa import attach_draft_swa_prefix_guard
+
+    class _DummyKvm:
+        enable_caching = True
+
+        def __init__(self, coordinator):
+            self.coordinator = coordinator
+
+        def get_computed_blocks(self, request, max_cache_hit_length=None):
+            return SimpleNamespace(blocks=()), 0, 0
+
+        def get_computed_blocks_for_connector(self, request, max_cache_hit_length=None):
+            return SimpleNamespace(blocks=()), 0, 0, False
+
+        def allocate_slots(self, *args, **kwargs):
+            return None
+
+    blocks = [SimpleNamespace(block_id=i + 1) for i in range(10)]
+    coord = MagicMock()
+    coord.find_longest_cache_hit.return_value = ((blocks,), 10_240, 0)
+    kvm = _DummyKvm(coord)
+    guard = attach_draft_swa_prefix_guard(
+        kvm, sliding_window=4096, logical_block_tokens=1024
+    )
+    # Block at logical index 8 (block_id=9) lacks draft KV and falls inside SWA
+    # window for a 10241-token prompt (first_swa = 6).
+    guard.mark_draft_missing([9])
+
+    req = _make_request("r_swa", num_tokens=10_241)
+    req.kv_transfer_params = None
+    s = _make_scheduler([req], {})
+    s.kv_cache_manager = kvm
+
+    assert s._local_hit(req) == 8_192
+    assert guard.truncations == 0
+    assert guard.truncated_blocks == 0

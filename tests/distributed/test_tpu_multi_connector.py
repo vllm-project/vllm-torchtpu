@@ -886,3 +886,39 @@ def test_worker_barrier_handles_failed_without_finished_and_second_child_failure
     assert not worker._extra_async_recvs
     assert not worker._deferred_finished_recving
     assert not worker._deferred_failed_recving
+
+
+class _TieredChild(_FakeOffloadChild):
+    """Test child implementing TieredExternalPrefixProbe + ExternalPrefixEligibility."""
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        self.tiers = (2048, 4096)
+        self.probeable = True
+
+    def has_probeable_external_prefix(self, request, num_local_tokens):
+        return self.probeable
+
+    def peek_external_prefix_tokens_by_tier(self, request, num_local_tokens):
+        return self.tiers
+
+    def peek_external_prefix_tokens(self, request, num_local_tokens):
+        return sum(self.tiers)
+
+
+def test_multi_connector_forwards_tiered_probe_and_eligibility():
+    cfg = _make_vllm_config(
+        kv_role="kv_producer", children=("_TieredChild", "_TieredChild")
+    )
+    conn = TPUMultiConnector(cfg, KVConnectorRole.SCHEDULER, MagicMock())
+    c0, c1 = conn._connectors
+    # Equal total (6144): tie breaks in favor of fewer remote tokens (c1: 1024 vs 4096).
+    c0.tiers = (2048, 4096)
+    c1.tiers = (5120, 1024)
+    assert conn.peek_external_prefix_tokens_by_tier(object(), 0) == (5120, 1024)
+    # Eligibility returns False only when every probe child reports False.
+    c0.probeable = False
+    c1.probeable = True
+    assert conn.has_probeable_external_prefix(object(), 0) is True
+    c1.probeable = False
+    assert conn.has_probeable_external_prefix(object(), 0) is False

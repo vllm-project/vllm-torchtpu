@@ -70,18 +70,27 @@ class SegmentedFreeBlockQueue(FreeKVCacheBlockQueue):
         num_pool_blocks: int | None = None,
         protect_hits: int = 0,
         protected_frac: float = 0.3,
+        protect_prefix_blocks: int = 0,
     ) -> None:
         super().__init__(blocks)
         n = len(blocks) if num_pool_blocks is None else num_pool_blocks
-        self._init_segments(n, protect_hits, protected_frac)
+        self._init_segments(n, protect_hits, protected_frac, protect_prefix_blocks)
 
     def _init_segments(
-        self, num_pool_blocks: int, protect_hits: int, protected_frac: float
+        self,
+        num_pool_blocks: int,
+        protect_hits: int,
+        protected_frac: float,
+        protect_prefix_blocks: int = 0,
     ) -> None:
         self.protect_hits = protect_hits
+        self.protect_prefix_blocks = protect_prefix_blocks
         self.protected_cap = int(protected_frac * num_pool_blocks)
         # Prefix hits of each block since it was last filled (by block id).
         self.hits = [0] * num_pool_blocks
+        # Whether each block belongs to a request's leading prefix range
+        # [0, protect_prefix_blocks), reset whenever the block is reallocated.
+        self.is_prefix = [False] * num_pool_blocks
         # First block of the protected segment (the fake tail when empty).
         self.boundary: KVCacheBlock = self.fake_free_list_tail
         self.protected_ids: set[int] = set()
@@ -95,6 +104,7 @@ class SegmentedFreeBlockQueue(FreeKVCacheBlockQueue):
         num_pool_blocks: int,
         protect_hits: int,
         protected_frac: float,
+        protect_prefix_blocks: int = 0,
     ) -> SegmentedFreeBlockQueue:
         """Take over `queue`'s linked list in place (its order is kept and
         every block in it starts probationary)."""
@@ -102,7 +112,9 @@ class SegmentedFreeBlockQueue(FreeKVCacheBlockQueue):
         new.num_free_blocks = queue.num_free_blocks
         new.fake_free_list_head = queue.fake_free_list_head
         new.fake_free_list_tail = queue.fake_free_list_tail
-        new._init_segments(num_pool_blocks, protect_hits, protected_frac)
+        new._init_segments(
+            num_pool_blocks, protect_hits, protected_frac, protect_prefix_blocks
+        )
         return new
 
     @property
@@ -136,7 +148,11 @@ class SegmentedFreeBlockQueue(FreeKVCacheBlockQueue):
     # -- insertion -----------------------------------------------------------
     def _is_protected(self, block: KVCacheBlock) -> bool:
         t = self.protect_hits
-        return t > 0 and block.block_hash is not None and self.hits[block.block_id] >= t
+        if t <= 0 or block.block_hash is None:
+            return False
+        if self.protect_prefix_blocks > 0 and self.is_prefix[block.block_id]:
+            t = max(1, t - 1)
+        return self.hits[block.block_id] >= t
 
     def _insert_before(self, nxt: KVCacheBlock, blocks: list[KVCacheBlock]) -> None:
         prev = nxt.prev_free_block
@@ -192,16 +208,17 @@ class SegmentedFreeBlockQueue(FreeKVCacheBlockQueue):
         return list(self.iter_blocks_after(None))
 
 
-def _config() -> tuple[bool, int, float]:
+def _config() -> tuple[bool, int, float, int]:
     return (
         bool(envs.VLLM_TPU_EVICT_DECODE_FIRST),
         int(envs.VLLM_TPU_EVICT_PROTECT_HITS),
         float(envs.VLLM_TPU_EVICT_PROTECTED_FRAC),
+        int(envs.VLLM_TPU_EVICT_PROTECT_PREFIX_BLOCKS),
     )
 
 
 def enabled() -> bool:
-    decode_first, protect_hits, _ = _config()
+    decode_first, protect_hits, _, _ = _config()
     return decode_first or protect_hits > 0
 
 
@@ -209,7 +226,7 @@ def install(kv_cache_manager: Any) -> SegmentedFreeBlockQueue | None:
     """Swap the manager's block pool queue for a `SegmentedFreeBlockQueue`
     per the flags. Must run before anything captures the queue object
     (`contiguous_alloc.install`). Returns the queue, or None when off."""
-    decode_first, protect_hits, frac = _config()
+    decode_first, protect_hits, frac, protect_prefix_blocks = _config()
     if not (decode_first or protect_hits > 0):
         return None
     pool = kv_cache_manager.block_pool
@@ -218,13 +235,19 @@ def install(kv_cache_manager: Any) -> SegmentedFreeBlockQueue | None:
         return None
     if isinstance(pool.free_block_queue, SegmentedFreeBlockQueue):
         return pool.free_block_queue
+    active_prefix_blocks = protect_prefix_blocks if protect_hits > 0 else 0
     queue = SegmentedFreeBlockQueue.adopt(
-        pool.free_block_queue, len(pool.blocks), protect_hits, frac
+        pool.free_block_queue,
+        len(pool.blocks),
+        protect_hits,
+        frac,
+        active_prefix_blocks,
     )
     pool.free_block_queue = queue
 
     if protect_hits > 0:
         hits = queue.hits
+        is_prefix = queue.is_prefix
         pool_touch = pool.touch
 
         def touch(blocks) -> None:
@@ -238,19 +261,28 @@ def install(kv_cache_manager: Any) -> SegmentedFreeBlockQueue | None:
         def maybe_evict_cached_block(block) -> bool:
             # Called on every block the pool hands out: it is refilled.
             hits[block.block_id] = 0
+            is_prefix[block.block_id] = False
             return pool_evict(block)
 
         pool.touch = touch
         pool._maybe_evict_cached_block = maybe_evict_cached_block
 
-    if decode_first:
-        _wrap_free(kv_cache_manager, queue)
+    if decode_first or active_prefix_blocks > 0:
+        _wrap_free(
+            kv_cache_manager,
+            queue,
+            decode_first=decode_first,
+            protect_prefix_blocks=active_prefix_blocks,
+        )
 
     logger.info(
         "reuse-aware eviction: decode-output blocks first=%s, protect blocks "
-        "with >= %d prefix hits (protected segment <= %.2f of %d blocks)",
+        "with >= %d prefix hits (leading %d prompt blocks >= %d hits, "
+        "protected segment <= %.2f of %d blocks)",
         decode_first,
         protect_hits,
+        active_prefix_blocks,
+        max(1, protect_hits - 1) if active_prefix_blocks > 0 else protect_hits,
         frac,
         len(pool.blocks),
     )
@@ -274,19 +306,61 @@ def decode_block_ids(kv_cache_manager: Any, request: Any) -> set[int]:
     return out
 
 
-def _wrap_free(kv_cache_manager: Any, queue: SegmentedFreeBlockQueue) -> None:
+def prefix_block_ids(kv_cache_manager: Any, request: Any, max_blocks: int) -> set[int]:
+    """Ids of `request`'s full prompt blocks at logical index < `max_blocks`."""
+    if max_blocks <= 0:
+        return set()
+    out: set[int] = set()
+    coordinator = kv_cache_manager.coordinator
+    if coordinator is None:
+        return out
+    managers = coordinator.single_type_managers or ()
+    num_prompt = int(request.num_prompt_tokens or 0)
+    for manager in managers:
+        blocks = manager.req_to_blocks.get(request.request_id)
+        if not blocks:
+            continue
+        block_size = int(manager.block_size)
+        first = num_prompt // block_size if block_size > 0 else len(blocks)
+        limit = min(first, max_blocks)
+        out.update(b.block_id for b in blocks[:limit] if not b.is_null)
+    return out
+
+
+def _wrap_free(
+    kv_cache_manager: Any,
+    queue: SegmentedFreeBlockQueue,
+    *,
+    decode_first: bool = True,
+    protect_prefix_blocks: int = 0,
+) -> None:
     manager_free = kv_cache_manager.free
 
     def free(request) -> None:
-        try:
-            ids = decode_block_ids(kv_cache_manager, request)
-        except Exception:  # never let ordering break a free
-            logger.exception("reuse-aware eviction: decode block lookup failed")
-            ids = set()
-        queue.decode_ids = ids
+        if decode_first:
+            try:
+                ids = decode_block_ids(kv_cache_manager, request)
+            except Exception:  # never let ordering break a free
+                logger.exception("reuse-aware eviction: decode block lookup failed")
+                ids = set()
+            queue.decode_ids = ids
+        if protect_prefix_blocks > 0:
+            try:
+                prefix_ids = prefix_block_ids(
+                    kv_cache_manager, request, protect_prefix_blocks
+                )
+            except Exception:  # never let ordering break a free
+                logger.exception("reuse-aware eviction: prefix block lookup failed")
+                prefix_ids = set()
+            is_prefix = queue.is_prefix
+            n_blocks = len(is_prefix)
+            for bid in prefix_ids:
+                if 0 <= bid < n_blocks:
+                    is_prefix[bid] = True
         try:
             manager_free(request)
         finally:
-            queue.decode_ids = set()
+            if decode_first:
+                queue.decode_ids = set()
 
     kv_cache_manager.free = free

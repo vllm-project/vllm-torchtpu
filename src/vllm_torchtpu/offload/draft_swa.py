@@ -569,6 +569,7 @@ class DraftSwaPrefixGuard:
         *,
         num_tokens: int,
         matched_tokens: int,
+        count_stats: bool = True,
     ) -> int:
         """Largest safe prefix token count ``<= matched_tokens`` with valid draft KV
         for every matched block overlapping ``[first_swa(num_tokens), ...)``."""
@@ -589,8 +590,9 @@ class DraftSwaPrefixGuard:
             block_id = int(block) if isinstance(block, int) else int(block.block_id)
             if block_id in self.missing_block_ids:
                 safe_tokens = idx * self.logical_block_tokens
-                self.truncations += 1
-                self.truncated_blocks += matched_blocks - idx
+                if count_stats:
+                    self.truncations += 1
+                    self.truncated_blocks += matched_blocks - idx
                 return safe_tokens
         return matched_tokens
 
@@ -598,6 +600,14 @@ class DraftSwaPrefixGuard:
 _ATTACHED_PREFIX_GUARDS: WeakKeyDictionary[Any, DraftSwaPrefixGuard] = (
     WeakKeyDictionary()
 )
+
+
+def get_draft_swa_prefix_guard(kv_cache_manager: Any) -> DraftSwaPrefixGuard | None:
+    """Return the ``DraftSwaPrefixGuard`` attached to ``kv_cache_manager``, if any."""
+    try:
+        return _ATTACHED_PREFIX_GUARDS.get(kv_cache_manager)
+    except TypeError:
+        return None
 
 
 def attach_draft_swa_prefix_guard(

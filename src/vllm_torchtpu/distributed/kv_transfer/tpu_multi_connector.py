@@ -35,7 +35,9 @@ from vllm.v1.metrics.cache_hit_source import CacheHitSource
 from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
 from vllm_torchtpu.core.external_prefix_probe import (
     ExternalErasureTracker,
+    ExternalPrefixEligibility,
     ExternalPrefixProbe,
+    TieredExternalPrefixProbe,
 )
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     TPUConnectorMetadata,
@@ -502,6 +504,41 @@ class TPUMultiConnector(MultiConnector):
         for c in self._connectors:
             if isinstance(c, EvictionAwareConnector):
                 c.attach_block_pool(block_pool)
+
+    def has_probeable_external_prefix(self, request, num_local_tokens: int) -> bool:
+        # Forward O(1) eligibility checks to offloading children; children that
+        # do not implement ExternalPrefixEligibility stay probeable.
+        for c in self._connectors:
+            if not isinstance(c, ExternalPrefixProbe):
+                continue
+            if not isinstance(c, ExternalPrefixEligibility):
+                return True
+            if c.has_probeable_external_prefix(request, num_local_tokens):
+                return True
+        return False
+
+    def peek_external_prefix_tokens_by_tier(
+        self, request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        # Forward tiered warmth probes to offloading children, breaking equal-
+        # total ties in favor of fewer remote tokens.
+        best_local = 0
+        best_remote = 0
+        for c in self._connectors:
+            if isinstance(c, TieredExternalPrefixProbe):
+                loc, rem = c.peek_external_prefix_tokens_by_tier(
+                    request, num_local_tokens
+                )
+            elif isinstance(c, ExternalPrefixProbe):
+                loc = int(c.peek_external_prefix_tokens(request, num_local_tokens))
+                rem = 0
+            else:
+                continue
+            total = loc + rem
+            best_total = best_local + best_remote
+            if total > best_total or (total == best_total and rem < best_remote):
+                best_local, best_remote = loc, rem
+        return best_local, best_remote
 
     def peek_external_prefix_tokens(self, request, num_local_tokens: int) -> int:
         # Forward ExternalPrefixProbe queries to offloading children so

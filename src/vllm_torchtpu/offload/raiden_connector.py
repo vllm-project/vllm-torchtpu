@@ -646,8 +646,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             )
         # How deep into the oldest free blocks an allocation of n blocks may
         # look for consecutive ids (`contiguous_alloc`); <= 1 turns it off.
-        self._contiguous_alloc_scan_factor = int(
-            extra_config.get("contiguous_alloc_scan_factor", 3)
+        scan_factor_env = tpu_envs.TPU_RAIDEN_CONTIGUOUS_ALLOC_SCAN_FACTOR
+        self._contiguous_alloc_scan_factor = (
+            scan_factor_env
+            if scan_factor_env >= 0
+            else int(extra_config.get("contiguous_alloc_scan_factor", 3))
         )
         # Write-back state: finished requests whose chunks are not stored yet
         # (their finish is deferred), the blocks each one would store, and
@@ -2423,25 +2426,51 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         ):
             self._refresh_chain(req_id)
 
-    def peek_external_prefix_tokens(
+    def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int
-    ) -> int:
-        """Prompt tokens past `num_local_tokens` resident in the host store.
-
-        Side-effect free (see `ExternalPrefixProbe`). Prefix groups only: if a
-        sliding-window group is offloaded the estimate is 0, since its hit is
-        a suffix window that this probe does not model.
-        """
+    ) -> bool:
+        """O(1) zero-RPC check: True iff at least one full external chunk
+        remains past ``num_local_tokens`` for every offloaded prefix group."""
         if request.skip_reading_prefix_cache:
-            return 0
-        block_hashes = request.block_hashes
+            return False
         limit = max(request.num_tokens - 1, 0)
-        hit_end: int | None = None
+        if num_local_tokens >= limit:
+            return False
+        num_hashes = len(request.block_hashes)
+        has_group = False
         for group_config in self.config.kv_group_configs:
             if group_config.is_eagle_group:
                 continue
             if group_config.sliding_window_size_in_chunks is not None:
-                return 0
+                return False
+            has_group = True
+            start_chunk = num_local_tokens // group_config.tokens_per_chunk
+            first_idx = (start_chunk + 1) * group_config.hashes_per_chunk - 1
+            if first_idx >= num_hashes:
+                return False
+        return has_group
+
+    def peek_external_prefix_tokens_by_tier(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """Return ``(local_host_tokens, remote_peer_tokens)`` past
+        ``num_local_tokens`` resident in the offload store.
+
+        Side-effect free (see `TieredExternalPrefixProbe`). Prefix groups only:
+        if a sliding-window group is offloaded the estimate is ``(0, 0)``.
+        """
+        if not self.has_probeable_external_prefix(request, num_local_tokens):
+            return 0, 0
+        block_hashes = request.block_hashes
+        limit = max(request.num_tokens - 1, 0)
+        hit_end: int | None = None
+        group_tiers: list[tuple[int, int, list[bool]]] = []
+        is_raiden_mgr = isinstance(self._raiden_manager, RaidenOffloadingManager)
+        for group_config in self.config.kv_group_configs:
+            if group_config.is_eagle_group:
+                continue
+            if group_config.sliding_window_size_in_chunks is not None:
+                return 0, 0
             tokens_per_chunk = group_config.tokens_per_chunk
             hashes_per_chunk = group_config.hashes_per_chunk
             start_chunk = num_local_tokens // tokens_per_chunk
@@ -2453,7 +2482,12 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     hashes_per_chunk,
                 )
             ]
-            num_chunks = self._raiden_manager.count_resident_prefix(keys)
+            if is_raiden_mgr:
+                is_remote = self._raiden_manager.count_resident_prefix_tiers(keys)
+                num_chunks = len(is_remote)
+            else:
+                num_chunks = self._raiden_manager.count_resident_prefix(keys)
+                is_remote = [False] * num_chunks
             if self._draft_sidecar_dir is not None and num_chunks > 0:
                 num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
                     prompt_tokens=request.num_tokens,
@@ -2461,11 +2495,64 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                     candidate_host_chunks=num_chunks,
                     keys=keys[:num_chunks],
                 )
+                is_remote = is_remote[:num_chunks]
             group_end = (start_chunk + num_chunks) * tokens_per_chunk
             hit_end = group_end if hit_end is None else min(hit_end, group_end)
+            group_tiers.append((start_chunk, tokens_per_chunk, is_remote))
         if hit_end is None:
-            return 0
-        return max(0, min(hit_end, limit) - num_local_tokens)
+            return 0, 0
+        total_end = min(hit_end, limit)
+        total_ext = max(0, total_end - num_local_tokens)
+        if total_ext == 0:
+            return 0, 0
+        if len(group_tiers) == 1:
+            start_chunk, tokens_per_chunk, is_remote = group_tiers[0]
+            remote_tokens = 0
+            for idx, chunk_remote in enumerate(is_remote):
+                if not chunk_remote:
+                    continue
+                lo = max((start_chunk + idx) * tokens_per_chunk, num_local_tokens)
+                hi = min((start_chunk + idx + 1) * tokens_per_chunk, total_end)
+                if hi > lo:
+                    remote_tokens += hi - lo
+            return total_ext - remote_tokens, remote_tokens
+        intervals: list[tuple[int, int]] = []
+        for start_chunk, tokens_per_chunk, is_remote in group_tiers:
+            for idx, chunk_remote in enumerate(is_remote):
+                if not chunk_remote:
+                    continue
+                lo = max((start_chunk + idx) * tokens_per_chunk, num_local_tokens)
+                hi = min((start_chunk + idx + 1) * tokens_per_chunk, total_end)
+                if hi > lo:
+                    intervals.append((lo, hi))
+        if not intervals:
+            return total_ext, 0
+        intervals.sort()
+        remote_tokens = 0
+        cur_lo, cur_hi = intervals[0]
+        for lo, hi in intervals[1:]:
+            if lo <= cur_hi:
+                if hi > cur_hi:
+                    cur_hi = hi
+            else:
+                remote_tokens += cur_hi - cur_lo
+                cur_lo, cur_hi = lo, hi
+        remote_tokens += cur_hi - cur_lo
+        return total_ext - remote_tokens, remote_tokens
+
+    def peek_external_prefix_tokens(
+        self, request: Request, num_local_tokens: int
+    ) -> int:
+        """Prompt tokens past `num_local_tokens` resident in the host store.
+
+        Side-effect free (see `ExternalPrefixProbe`). Prefix groups only: if a
+        sliding-window group is offloaded the estimate is 0, since its hit is
+        a suffix window that this probe does not model.
+        """
+        local_ext, remote_ext = self.peek_external_prefix_tokens_by_tier(
+            request, num_local_tokens
+        )
+        return local_ext + remote_ext
 
     def _build_staged_meta(
         self,
@@ -2749,6 +2836,26 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         (write-back reads its free queue)."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.attach_block_pool(block_pool)
+
+    def has_probeable_external_prefix(
+        self, request: Request, num_local_tokens: int
+    ) -> bool:
+        """`ExternalPrefixEligibility`: True if a full external chunk remains."""
+        if self.connector_scheduler is None:
+            return False
+        return self.connector_scheduler.has_probeable_external_prefix(
+            request, num_local_tokens
+        )
+
+    def peek_external_prefix_tokens_by_tier(
+        self, request: Request, num_local_tokens: int
+    ) -> tuple[int, int]:
+        """`TieredExternalPrefixProbe`: ``(local_host, remote_peer)`` tokens."""
+        if self.connector_scheduler is None:
+            return 0, 0
+        return self.connector_scheduler.peek_external_prefix_tokens_by_tier(
+            request, num_local_tokens
+        )
 
     def peek_external_prefix_tokens(
         self, request: Request, num_local_tokens: int
