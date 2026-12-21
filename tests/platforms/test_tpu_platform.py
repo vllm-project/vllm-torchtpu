@@ -1055,6 +1055,57 @@ class TestTpuPlatform:
 
         TpuPlatform.check_and_update_config(vllm_config)
 
+    @patch("vllm_torchtpu.patch_registry.apply")
+    @patch(
+        "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
+    )
+    def test_check_and_update_config_accepts_registered_extra_kv_connector(
+        self,
+        mock_prepare_env,
+        mock_apply_patches,
+        vllm_config,
+        monkeypatch,
+    ):
+        from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+        from vllm_torchtpu.distributed.kv_transfer import connector_names
+
+        monkeypatch.setattr(
+            connector_names,
+            "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",
+            set(connector_names._EXTRA_SUPPORTED_TPU_KV_CONNECTORS),
+        )
+        monkeypatch.setattr(
+            connector_names,
+            "_EXTRA_TPU_KV_CONNECTOR_SPECS",
+            dict(connector_names._EXTRA_TPU_KV_CONNECTOR_SPECS),
+        )
+        monkeypatch.setattr(
+            KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
+        )
+        monkeypatch.setattr(
+            tpu_platform,
+            "_tpu_kv_connectors_registered",
+            tpu_platform._tpu_kv_connectors_registered,
+        )
+        custom_name = "TestRegisteredModelConnector"
+        connector_names.register_supported_tpu_kv_connector(
+            custom_name,
+            module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            class_name="TPURaidenConnector",
+        )
+        vllm_config.cache_config.block_size = 16
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector=custom_name, kv_role="kv_both"
+        )
+        TpuPlatform.check_and_update_config(vllm_config)
+
+        vllm_config.kv_transfer_config = KVTransferConfig(
+            kv_connector="UnregisteredCustomConnector", kv_role="kv_both"
+        )
+        with pytest.raises(AssertionError, match="TPU only supports"):
+            TpuPlatform.check_and_update_config(vllm_config)
+
     @pytest.mark.parametrize(
         (
             "connector_name",
@@ -2218,6 +2269,53 @@ def test_check_and_update_config_rejects_invalid_raiden_sync_config():
         TpuPlatform.check_and_update_config(vllm_config)
 
 
+def test_register_tpu_kv_connectors_registers_extra_specs_idempotently(monkeypatch):
+    """Model-owned connector specs registered via connector_names are lazily
+    populated into KVConnectorFactory idempotently, even after the built-in
+    connectors are already registered."""
+    from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+
+    from vllm_torchtpu.distributed.kv_transfer import connector_names
+    from vllm_torchtpu.platforms.tpu_platform import _register_tpu_kv_connectors
+
+    monkeypatch.setattr(
+        connector_names,
+        "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",
+        set(connector_names._EXTRA_SUPPORTED_TPU_KV_CONNECTORS),
+    )
+    monkeypatch.setattr(
+        connector_names,
+        "_EXTRA_TPU_KV_CONNECTOR_SPECS",
+        dict(connector_names._EXTRA_TPU_KV_CONNECTOR_SPECS),
+    )
+    monkeypatch.setattr(
+        KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
+    )
+    # Built-in connectors first, so this also exercises late registration.
+    _register_tpu_kv_connectors()
+
+    with pytest.raises(ValueError, match="module_path and class_name"):
+        connector_names.register_supported_tpu_kv_connector(
+            "_BadSpecOnlyModule", module_path="some.module"
+        )
+    with pytest.raises(ValueError, match="module_path and class_name"):
+        connector_names.register_supported_tpu_kv_connector(
+            "_BadSpecOnlyClass", class_name="SomeClass"
+        )
+
+    late_name = "_TestLateRegisteredTPUConnector"
+    connector_names.register_supported_tpu_kv_connector(
+        late_name,
+        module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+        class_name="TPURaidenConnector",
+    )
+    _register_tpu_kv_connectors()
+    _register_tpu_kv_connectors()
+    assert KVConnectorFactory.get_connector_class_by_name(
+        late_name
+    ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
+
+
 def _device_left_unset():
     """Stop ``DeviceConfig`` building ``torch.device("tpu")`` off a TPU."""
     return patch.object(TpuPlatform, "uses_host_device_handling", return_value=True)
@@ -3240,3 +3338,87 @@ def test_default_runai_streamer_memory_limit_survives_dp_collapse_reentry(
     with _device_left_unset():
         TpuPlatform.check_and_update_config(vllm_config)
     assert vllm_config.additional_config == {TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY: 5 << 30}
+
+
+def test_general_plugin_load_registers_model_directory_connectors():
+    """register_layers (vLLM's general plugin load in every process) registers
+    the built-in connectors and the ones a model directory's register() adds,
+    without a VllmConfig."""
+    import os
+    import subprocess
+    import sys
+
+    env = dict(os.environ, TORCH_DEVICE_BACKEND_AUTOLOAD="0", JAX_PLATFORMS="cpu")
+    code = """
+import sys, types
+import vllm_torchtpu.models as models
+from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
+from vllm_torchtpu.distributed.kv_transfer import connector_names
+from vllm_torchtpu.layers import register_layers
+pkg = types.ModuleType('vllm_torchtpu.models._test_kv_model')
+pkg.register = lambda: connector_names.register_supported_tpu_kv_connector(
+    'TestModelConnector',
+    module_path='vllm_torchtpu.distributed.kv_transfer.tpu_connector',
+    class_name='TPURaidenConnector',
+)
+sys.modules[pkg.__name__] = pkg
+models.MODEL_DIRECTORIES = (*models.MODEL_DIRECTORIES, '_test_kv_model')
+assert 'TPURaidenConnector' not in KVConnectorFactory._registry
+register_layers()
+for name in ('TPURaidenConnector', 'TPUMultiConnector',
+             'TPURaidenOffloadingConnector'):
+    assert KVConnectorFactory.get_connector_class_by_name(name).__name__ == name
+assert KVConnectorFactory.get_connector_class_by_name(
+    'TestModelConnector').__name__ == 'TPURaidenConnector'
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", code],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_register_supported_tpu_kv_connector(monkeypatch):
+    from vllm_torchtpu.distributed.kv_transfer import connector_names
+
+    monkeypatch.setattr(
+        connector_names,
+        "_EXTRA_SUPPORTED_TPU_KV_CONNECTORS",
+        set(connector_names._EXTRA_SUPPORTED_TPU_KV_CONNECTORS),
+    )
+    monkeypatch.setattr(
+        connector_names,
+        "_EXTRA_TPU_KV_CONNECTOR_SPECS",
+        dict(connector_names._EXTRA_TPU_KV_CONNECTOR_SPECS),
+    )
+    name = "TestModelOwnedRaidenConnector"
+    assert name not in connector_names.extra_supported_tpu_kv_connectors()
+    connector_names.register_supported_tpu_kv_connector(name)
+    connector_names.register_supported_tpu_kv_connector(name)
+    assert name in connector_names.extra_supported_tpu_kv_connectors()
+    assert isinstance(connector_names.extra_supported_tpu_kv_connectors(), frozenset)
+    assert name not in connector_names.extra_tpu_kv_connector_specs()
+
+    spec_name = "TestModelOwnedSpecConnector"
+    connector_names.register_supported_tpu_kv_connector(
+        spec_name,
+        module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+        class_name="TPURaidenConnector",
+    )
+    assert spec_name in connector_names.extra_supported_tpu_kv_connectors()
+    assert connector_names.extra_tpu_kv_connector_specs()[spec_name] == (
+        "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+        "TPURaidenConnector",
+    )
+
+    with pytest.raises(ValueError, match="module_path and class_name"):
+        connector_names.register_supported_tpu_kv_connector(
+            "BadConnectorOnlyModule", module_path="some.module"
+        )
+    with pytest.raises(ValueError, match="module_path and class_name"):
+        connector_names.register_supported_tpu_kv_connector(
+            "BadConnectorOnlyClass", class_name="SomeClass"
+        )
