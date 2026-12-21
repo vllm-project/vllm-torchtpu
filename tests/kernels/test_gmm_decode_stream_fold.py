@@ -208,6 +208,7 @@ def test_fold_first_hit_group_past_zero(num_tokens, rcap, lo, overlap):
         (128, 4, 0.6, 3, 128, None),  # ~307 valid rows: 3 windows
         (192, 4, 0.9, 2, 256, None),  # ~690 of 768 rows: 3 windows, a short last one
         (256, 4, 0.3, 3, 128, 2),  # a hot expert's 256 rows split over windows
+        (384, 4, 0.3, 3, 256, None),  # every hidden row staged, again per window
     ],
 )
 @pytest.mark.parametrize("overlap", ["", "comb+hid+mask"])

@@ -138,15 +138,15 @@ def eligible(
     return None
 
 
-def _kernel(
-    *refs, rcap: int = 0, overlap: str = "", stage_all: bool = False, **kw
-):
+def _kernel(*refs, rcap: int = 0, overlap: str = "", stage_all: bool = False, **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
         _stream(*refs, fold=None, **kw)
         return
-    if stage_all:  # the accumulators are scoped (_fold_stages_all)
+    if stage_all:
+        # The accumulators are scoped (_fold_stages_all): a_ref, after the 3
+        # scalar-prefetch, 7 input, 1 output refs and x_ref, is not passed.
         refs = (*refs[:12], None, *refs[12:])
     (gs_ref, go_ref, vc_ref, hid_hbm, rev_ref, wt_ref, w1_hbm, s1_hbm, w2_hbm,
      s2_hbm, out_hbm, x_ref, a_ref, buf_ref, comb_ref, ost_ref, w_ref, s_ref,
@@ -556,7 +556,8 @@ def _stream(
             acc_ref = acc
             loop()
 
-        pl.run_scoped(staged, pltpu.VMEM(_fold_stage_shape(fold, mcap, k1), x_ref.dtype))
+        stage = pltpu.VMEM(_fold_stage_shape(fold, mcap, k1), x_ref.dtype)
+        pl.run_scoped(staged, stage)
         pl.run_scoped(scoped_loop, pltpu.VMEM((2, mcap, n), jnp.float32))
 
     def start_ring(num_chunks, lead):
