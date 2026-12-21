@@ -523,16 +523,28 @@ def test_build_image_passes_cache_and_push_flags_to_docker_build(nightly):
         "-t",
         "img:tag",
         "--cache-from",
-        "type=registry,ref=img:cache",
+        "type=registry,ref=img:cache-a",
+        "--cache-from",
+        "type=registry,ref=img:cache-b",
         "--cache-to",
-        "type=registry,ref=img:cache,mode=max",
+        "type=registry,ref=img:cache-a,mode=max",
+        "--cache-to",
+        "type=local,dest=/tmp/cache",
         "--push",
     )
 
     assert completed.returncode == 0, completed.stderr
     (build,) = _builds(calls)
-    assert _option(build, "--cache-from") == "type=registry,ref=img:cache"
-    assert _option(build, "--cache-to") == "type=registry,ref=img:cache,mode=max"
+    cache_from = [build[i + 1] for i, a in enumerate(build) if a == "--cache-from"]
+    cache_to = [build[i + 1] for i, a in enumerate(build) if a == "--cache-to"]
+    assert cache_from == [
+        "type=registry,ref=img:cache-a",
+        "type=registry,ref=img:cache-b",
+    ]
+    assert cache_to == [
+        "type=registry,ref=img:cache-a,mode=max",
+        "type=local,dest=/tmp/cache",
+    ]
     assert "--push" in build
 
 

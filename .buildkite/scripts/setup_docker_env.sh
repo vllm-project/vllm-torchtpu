@@ -140,11 +140,15 @@ if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
 fi
 
 # Shared BuildKit registry cache per Dockerfile target. Every build reads from
-# it; only trusted non-PR builds (main, releases/*, merge queue) write back to
-# it so untrusted PRs cannot poison the shared cache.
+# it; only trusted non-PR builds (main, releases/vX.Y.Z, or GitHub merge queue)
+# write back to it so untrusted PRs and feature branches cannot poison it.
 CACHE_REF="${IMAGE_REPO}:buildcache-${TARGET}"
 CACHE_ARGS=(--cache-from "type=registry,ref=${CACHE_REF}")
-if [[ "${BUILDKITE_PULL_REQUEST:-false}" == "false" ]]; then
+if [[ "${BUILDKITE_PULL_REQUEST:-}" == "false" ]] && (
+  [[ "${BUILDKITE_BRANCH:-}" == "main" ]] \
+    || [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] \
+    || [[ -n "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]]
+); then
   CACHE_ARGS+=(--cache-to "type=registry,ref=${CACHE_REF},mode=max,image-manifest=true,oci-mediatypes=true")
 fi
 
