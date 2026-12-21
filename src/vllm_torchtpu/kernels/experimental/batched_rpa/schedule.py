@@ -1016,12 +1016,21 @@ def generate_rpa_metadata(
     extra_scalars: Sequence[jax.Array] = (),
     interpret=False,
 ) -> RpaSchedule:
-    """Generates RPA metadata schedule using the specified computer_cls."""
+    """Generates RPA metadata schedule using the specified computer_cls.
+
+    The array outputs are typed HBM in `out_shape`: `out_specs` only shapes
+    the kernel's view, and an untyped output may be allocated in VMEM, from
+    which XLA then copies every whole buffer to HBM for the RPA kernel.
+    `actual_steps` stays untyped; the RPA kernel reads it through SMEM.
+    """
     if pad := cfgs.page_window_slot_len - cfgs.page_window_entries:
         page_indices = jnp.pad(page_indices, (0, pad))
     schedule_shaped_dtype = computer_cls.get_rpa_schedule(cfgs)
     schedule_hbm = computer_cls.get_rpa_schedule(
         cfgs, multiplier=cfgs.max_schedule_size_multiplier
+    )
+    out_shape = jax.tree.map(
+        lambda x: pltpu.HBM(x.shape, x.dtype) if x.size > 1 else x, schedule_hbm
     )
     return pl.pallas_call(
         functools.partial(
@@ -1029,7 +1038,7 @@ def generate_rpa_metadata(
             cfgs=cfgs,
             computer_cls=computer_cls,
         ),
-        out_shape=schedule_hbm,
+        out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=6,
             in_specs=[pl.BlockSpec(memory_space=pltpu.HBM)],
