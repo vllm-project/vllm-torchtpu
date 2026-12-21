@@ -43,6 +43,7 @@ import torch
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
+from vllm_torchtpu.runner.mm_encoder_rows import EncoderEmbeds, EncoderRows, Upload
 from vllm_torchtpu.utils import override_attribute, synchronize_tensors
 
 if TYPE_CHECKING:
@@ -130,10 +131,12 @@ def chunked_video_encoding(
 
 
 def embed_multimodal_chunked(
-    embed_fn: Callable[..., "MultiModalEmbeddings"],
+    embed_fn: Callable[..., Any],
     mm_kwargs: dict[str, Any],
     max_patches: int,
-) -> "MultiModalEmbeddings":
+    *,
+    upload: Upload | None = None,
+) -> Any:
     """Run `embed_fn` on multimodal kwargs, splitting large videos into chunks.
 
     When several video items are batched into one encoder call, the batch is
@@ -203,7 +206,14 @@ def embed_multimodal_chunked(
     # Single item: chunk it in place (no batch to split).
     if num_items == 1:
         return [
-            _encode_video_item(embed_fn, pixel_key, grid_key, mm_kwargs, max_patches)
+            _encode_video_item(
+                embed_fn,
+                pixel_key,
+                grid_key,
+                mm_kwargs,
+                max_patches,
+                upload=upload,
+            )
         ]
 
     # Multiple items batched together: split per item, then chunk each.
@@ -231,19 +241,55 @@ def embed_multimodal_chunked(
             if shape and len(shape) >= 1 and shape[0] == num_items:
                 item_kwargs[key] = val[i : i + 1]
         outputs.append(
-            _encode_video_item(embed_fn, pixel_key, grid_key, item_kwargs, max_patches)
+            _encode_video_item(
+                embed_fn,
+                pixel_key,
+                grid_key,
+                item_kwargs,
+                max_patches,
+                upload=upload,
+            )
         )
         row += num_patches
     return outputs
 
 
+def _backing_tensors(chunk_out: Any) -> torch.Tensor | list[torch.Tensor]:
+    """Unwrap `EncoderRows`/`EncoderEmbeds` to the backing device tensor(s)
+    for `synchronize_tensors(..., wait=False)`."""
+    if isinstance(chunk_out, EncoderRows):
+        return chunk_out.source
+    if isinstance(chunk_out, EncoderEmbeds):
+        return [part.source for part in chunk_out.parts]
+    return chunk_out
+
+
+def _materialize_chunk(chunk_out: Any, upload: Upload | None) -> torch.Tensor:
+    """Convert an `EncoderRows`/`EncoderEmbeds` chunk to a plain tensor when
+    another chunk of the same video fell back to eager tensor output."""
+    if isinstance(chunk_out, (EncoderRows, EncoderEmbeds)):
+        if upload is not None:
+            return chunk_out.tensor(upload)
+        if isinstance(chunk_out, EncoderEmbeds) and not chunk_out.parts:
+            return torch.empty((0, 0))
+        device = (
+            chunk_out.source.device
+            if isinstance(chunk_out, EncoderRows)
+            else chunk_out.parts[0].source.device
+        )
+        return chunk_out.tensor(lambda host: host.to(device))
+    return chunk_out
+
+
 def _encode_video_item(
-    embed_fn: Callable[..., "MultiModalEmbeddings"],
+    embed_fn: Callable[..., Any],
     pixel_key: str,
     grid_key: str,
     item_kwargs: dict[str, Any],
     max_patches: int,
-) -> torch.Tensor:
+    *,
+    upload: Upload | None = None,
+) -> Any:
     """Encode one video item, splitting into chunks when patch count exceeds budget.
 
     Args:
@@ -313,10 +359,18 @@ def _encode_video_item(
         out = embed_fn(**chunk_kwargs)
         # Enqueue the chunk to PJRT immediately so device activation
         # buffers can be freed between chunks without blocking the host CPU.
-        synchronize_tensors(out[0], wait=False)
+        synchronize_tensors(_backing_tensors(out[0]), wait=False)
         chunk_outs.append(out[0])
 
-    return torch.cat(chunk_outs, dim=0)
+    if all(isinstance(c, (EncoderRows, EncoderEmbeds)) for c in chunk_outs):
+        parts: list[EncoderRows] = []
+        for c in chunk_outs:
+            if isinstance(c, EncoderEmbeds):
+                parts.extend(c.parts)
+            else:
+                parts.append(c)
+        return EncoderEmbeds(parts)
+    return torch.cat([_materialize_chunk(c, upload) for c in chunk_outs], dim=0)
 
 
 def _select_item_timestamps(timestamps: Any, i: int) -> Any:

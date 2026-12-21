@@ -90,7 +90,11 @@ class EncoderEmbeds:
     """A step's multimodal embeddings in token order, as row handles.
 
     Slicing gives a token range; `gather` materializes it at a token bucket.
+    Also serves as a cached multi-chunk video item (`ndim = 2`, `.shape`,
+    `.modality`, `.tensor`) so chunked videos avoid `torch.cat` across chunks.
     """
+
+    ndim = 2
 
     def __init__(self, parts: Sequence[EncoderRows]) -> None:
         self.parts = list(parts)
@@ -98,6 +102,19 @@ class EncoderEmbeds:
 
     def __len__(self) -> int:
         return int(self.bounds[-1])
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        hidden = self.parts[0].source.shape[1] if self.parts else 0
+        return (len(self), hidden)
+
+    def tensor(self, upload: Upload) -> torch.Tensor:
+        """Materialize all parts as one contiguous tensor (eager fallback)."""
+        if not self.parts:
+            return torch.empty((0, 0))
+        if len(self.parts) == 1:
+            return self.parts[0].tensor(upload)
+        return torch.cat([part.tensor(upload) for part in self.parts], dim=0)
 
     def __getitem__(self, key: slice) -> EncoderEmbeds:
         start, stop, step = key.indices(len(self))
@@ -156,11 +173,20 @@ class EncoderEmbeds:
 
 def concat_embeds(embeds: list, upload: Upload) -> torch.Tensor | EncoderEmbeds:
     """A step's multimodal embeddings in order: row handles when every item is
-    one, else one tensor."""
-    if all(isinstance(e, EncoderRows) for e in embeds):
-        return EncoderEmbeds(embeds)
+    an `EncoderRows` or `EncoderEmbeds`, else one tensor."""
+    if all(isinstance(e, (EncoderRows, EncoderEmbeds)) for e in embeds):
+        parts: list[EncoderRows] = []
+        for e in embeds:
+            if isinstance(e, EncoderEmbeds):
+                parts.extend(e.parts)
+            else:
+                parts.append(e)
+        return EncoderEmbeds(parts)
     return torch.cat(
-        [e.tensor(upload) if isinstance(e, EncoderRows) else e for e in embeds]
+        [
+            e.tensor(upload) if isinstance(e, (EncoderRows, EncoderEmbeds)) else e
+            for e in embeds
+        ]
     )
 
 
