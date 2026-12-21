@@ -5315,13 +5315,16 @@ def decode_heads_per_step(tiles: int, num_heads: int) -> int:
     order; a step with a tile of two groups runs that tile's groups (and the
     one-group tiles left over from whole sets) one by one (`_pair_loop`).
 
-    Heads of 5-8 tiles (one set or less) take the most heads: their sets
-    get tiles of closer page counts (decode microbenchmark, 4 KV heads:
-    -1.8% a step at 48 tokens, -2.5% at 64). Larger heads take the fewest
-    whose tiles fill whole sets (a short set's body costs about a full one:
-    its dependency chains no longer interleave); all four heads a step cost
-    +1.3% at 128 tokens (one step in six ran one by one). Heads of up to 4
-    tiles keep one head a step: two or four cost +3.7% / +2.3% at 32."""
+    Heads of up to 4 tiles keep one head a step: two or four cost +3.7% /
+    +2.3% at 32 tokens in the decode microbenchmark (four: +0.39% on this
+    kernel, 4 runs a side, though the kernel alone ran 12% faster). Heads of
+    5-8 tiles (one set or less) take the most heads: their sets get tiles of
+    closer page counts (decode microbenchmark, 4 KV heads: -1.8% a step at
+    48 tokens, -2.5% at 64). Larger heads take the most heads that fit whose
+    tiles fill whole sets (a short set's body costs about a full one: its
+    dependency chains no longer interleave), as a grid step costs ~0.4-0.75
+    us of its own: four heads a step at 96 / 128 tokens, -0.74% / -0.41% a
+    step in the decode microbenchmark (6 runs against 5)."""
     if tiles <= _DECODE_TILES_PER_BODY // 2:
         return 1
     fits = [
@@ -5331,7 +5334,9 @@ def decode_heads_per_step(tiles: int, num_heads: int) -> int:
     ]
     if tiles <= _DECODE_TILES_PER_BODY:
         return max(fits, default=1)
-    return next((n for n in fits if n * tiles % _DECODE_TILES_PER_BODY == 0), 1)
+    return max(
+        (n for n in fits if n * tiles % _DECODE_TILES_PER_BODY == 0), default=1
+    )
 
 
 def _one_call_heads(

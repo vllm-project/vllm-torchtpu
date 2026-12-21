@@ -360,11 +360,11 @@ def test_pair_tail_unsorted_same_bits(served):
 
 def test_decode_heads_per_step_policy():
     """Heads of up to 4 tiles keep one KV head a grid step; of 5-8 the most
-    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the fewest
+    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the most
     whose tiles fill whole sets."""
     hps = msa_attention_lse.decode_heads_per_step
     assert [hps(t, 4) for t in (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 64)] == [
-        1, 1, 4, 4, 2, 1, 2, 1, 2, 1, 1, 1
+        1, 1, 4, 4, 4, 4, 2, 2, 2, 2, 1, 1
     ]
     assert hps(6, 2) == 2
 
@@ -391,11 +391,11 @@ def _run_one_call(served, args, reqs, rows, ids, **patch):
 
 
 @pytest.mark.parametrize("ids", [False, True])
-@pytest.mark.parametrize("reqs", [6, 8, 12])
+@pytest.mark.parametrize("reqs", [6, 8, 12, 16])
 def test_heads_per_step_same_bits(served, reqs, ids):
-    """Paired one-call calls whose KV head's tiles leave a set short take
-    several heads' tiles a grid step (`decode_heads_per_step`; 4 KV heads at
-    16 / 32 / 48 / 96 tokens): the bits of one head a step, with the table
+    """Paired one-call calls take several KV heads' tiles a grid step
+    (`decode_heads_per_step`; 4 KV heads at 48 / 64 / 96 / 128 tokens, q
+    copied by the call at 128): the bits of one head a step, with the table
     rows streamed or the pages from the work list."""
     rows = 512
     args = _inputs(np.random.default_rng(reqs * 13 + ids), 4, 16, reqs, rows, 10)
