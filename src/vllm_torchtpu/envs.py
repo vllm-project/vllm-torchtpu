@@ -83,6 +83,8 @@ if TYPE_CHECKING:
     TPU_MOE_SEQUENCE_PARALLEL: bool = False
     TPU_MOE_OWNER_OUTPUT_MODE: str = "off"
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
+    TPU_MOE_FUSED_EXPERT_MLP: bool = False
+    TPU_MOE_GMM_WEIGHT_LOOKAHEAD: bool = False
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
     TPU_MOE_SINGLE_SORT: bool = True
@@ -155,6 +157,12 @@ if TYPE_CHECKING:
     TPU_SPARSE_MLA_CHUNK_TOKENS: int | None = None
     TPU_MOE_COLLECTION_CHUNK_SIZE: int = 0
     TPU_MOE_RAGGED_A2A: bool = False
+    TPU_MOE_A2A_CAPACITY: float | None = None
+    TPU_MOE_A2A_FP8_DISPATCH: bool = False
+    TPU_MOE_ROUTE_PLAN_KERNEL: bool = False
+    TPU_MOE_A2A_SC_DISPATCH: bool = False
+    TPU_MOE_A2A_FP8_COMBINE: bool = False
+    TPU_MOE_A2A_ROUTE_CAPACITY: float | None = None
     TPU_MOE_FP8_ALL_GATHER: bool = False
     TPU_PCP_TOPOLOGY_AWARE_MESH: bool = True
     USE_RPA_PIPELINED_DMA_STAGING: bool = False
@@ -385,6 +393,20 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
         return value
 
     return _get_nonnegative_float_env
+
+
+def env_optional_nonnegative_float(env_name: str) -> Callable[[], float | None]:
+    """Optional float knob (finite and >= 0 when set; unset or empty reads as
+    ``None``)."""
+    parse_float = env_nonnegative_float(env_name, 0.0)
+
+    def _get_optional_nonnegative_float_env() -> float | None:
+        value = os.getenv(env_name)
+        if value is None or value.strip() == "":
+            return None
+        return parse_float()
+
+    return _get_optional_nonnegative_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -756,10 +778,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Use one-hot matmuls for MoE permute and unpermute when the routed row
     # count (num_tokens * topk) is <= this threshold. Unset or empty means
     # auto: fused_moe_gmm.resolve_onehot_permute_threshold derives the value
-    # from SparseCore geometry (0 on hosts without SparseCore). 0 keeps every
-    # size on the SparseCore path; a positive value forces that
-    # threshold. The knob and its row-count semantics come from
-    # tpu-inference PR #2674.
+    # from SparseCore geometry (0 on hosts without SparseCore; under the
+    # Qwen3.8-2.4T decode profile, the exchange's own resolver raises it to
+    # the full decode step's routed rows). 0 keeps every size on the
+    # SparseCore path; a positive value forces that threshold. The knob and
+    # its row-count semantics come from tpu-inference PR #2674.
     "ONEHOT_MOE_PERMUTE_THRESHOLD": env_optional_int("ONEHOT_MOE_PERMUTE_THRESHOLD"),
     # Shard tokens over TP between attention and MoE: attention reduce-scatters
     # instead of all-reducing, the router, shared expert, and experts run on
@@ -779,6 +802,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MOE_DENSE_EXPERT_THRESHOLD": env_nonnegative_int(
         "TPU_MOE_DENSE_EXPERT_THRESHOLD", 0
     ),
+    # Run a MoE layer's gate/up and down grouped matmuls as one kernel
+    # (gmm_v2_mlp) for steps of up to 4,096 routed rows, with the same output
+    # bits as the two gmm_v2 calls; layers and steps it does not take keep the
+    # two kernels and log why once. Off by default: timed only on TPU v7x
+    # decode (fp4 experts at block 256, DP8 x TP4 with EP). Making it the
+    # default needs prefill, decode and mixed A/B on the other generations and
+    # on the existing MoE configs it admits. Read only under the Qwen3.8-2.4T
+    # decode profile (models/qwen3_5/README.md).
+    "TPU_MOE_FUSED_EXPERT_MLP": env_bool("TPU_MOE_FUSED_EXPERT_MLP"),
+    # The MoE layer's grouped matmuls (gmm_v2) keep two expert-weight buffers
+    # with lookahead instead of three: the next expert's weights load while the
+    # current expert computes, over all of its row tiles (with K split, plain
+    # double buffering). Same results. Off by default: untimed; making it the
+    # default needs prefill, decode and mixed A/B on two TPU generations and
+    # more than one MoE config. Read only under the Qwen3.8-2.4T decode
+    # profile (models/qwen3_5/README.md).
+    "TPU_MOE_GMM_WEIGHT_LOOKAHEAD": env_bool("TPU_MOE_GMM_WEIGHT_LOOKAHEAD"),
     # Serve eligible MoE layers (VllmMoERunner with TP experts, or EP with TP
     # attention, dp=1, pcp=1) with the fused MoE decode kernel: routed experts,
     # shared expert and all-reduce in one Pallas call
@@ -1173,6 +1213,56 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # names its MoE exchange module (`SharedFeatures.moe_exchange_module`)
     # acts on it.
     "TPU_MOE_RAGGED_A2A": env_bool("TPU_MOE_RAGGED_A2A"),
+    # TPU_MOE_A2A_CAPACITY and TPU_MOE_A2A_ROUTE_CAPACITY are perf tradeoff
+    # dials (R-6.2 case c): a step that overflows runs the full-size exchange,
+    # whose MoE output can differ from the capacity exchange's in rounding (it
+    # may add a token's routes in another order or on another path). Larger
+    # values cost HBM, VMEM and exchange bytes; smaller ones fall back more
+    # often.
+    # Ragged all-to-all exchange: size the per-rank token rows and local routes
+    # at this many times their uniform-routing mean (a step that does not fit
+    # runs the full-size exchange). 0 = always full size. Unset = by the
+    # experts per rank: 2.5 from 16 (2 for a layer TPU_EXPERT_PLACEMENT places),
+    # 4 from 8, 7 below (the exchange's capacity_factors).
+    "TPU_MOE_A2A_CAPACITY": env_optional_nonnegative_float("TPU_MOE_A2A_CAPACITY"),
+    # The local routes' factor (0 = TPU_MOE_A2A_CAPACITY): real routing skews
+    # routes more than rows. Both factors are capped at 2 where the full-size
+    # exchange stays on the one-hot path (its rerun is cheap there). Unset = by
+    # the experts per rank and the layer's placement (see capacity_factors).
+    "TPU_MOE_A2A_ROUTE_CAPACITY": env_optional_nonnegative_float(
+        "TPU_MOE_A2A_ROUTE_CAPACITY"
+    ),
+    # Ragged all-to-all capacity exchange where the SC dispatch is not taken:
+    # send the token rows as fp8 e4m3 with one float32 scale per token
+    # (amax / 448), which travels with the routing all-gather, and dequantize
+    # to bf16 in the row gather. Halves the exchange's bytes; changes the
+    # expert inputs by fp8 rounding. The SC dispatch sends fp8 rows either way.
+    "TPU_MOE_A2A_FP8_DISPATCH": env_bool("TPU_MOE_A2A_FP8_DISPATCH", default=False),
+    # Ragged all-to-all capacity exchange with the plan kernel: order the
+    # local routes (and place the fp8 rows' scales) with one counting-sort
+    # kernel over the gathered routing instead of XLA's sort and scatters.
+    # Same arrays; shortens the work that runs under the all-to-all. The SC
+    # dispatch uses this kernel either way.
+    "TPU_MOE_ROUTE_PLAN_KERNEL": env_bool("TPU_MOE_ROUTE_PLAN_KERNEL", default=False),
+    # Ragged all-to-all with the owner combine and the a2a_sorted_plan /
+    # a2a_plan_kernel / a2a_row_gather / a2a_row_scatter paths, sized for the
+    # whole DP group (no full-size fallback), whatever TPU_MOE_A2A_FP8_DISPATCH
+    # and TPU_MOE_ROUTE_PLAN_KERNEL say: a SparseCore kernel sends each route's
+    # fp8 row into its sender's region of the receiver's buffer, planned from
+    # the sender's own routing, so the dispatch starts right after top-k
+    # instead of after the routing all-gather; the route plan kernel maps the
+    # regions to the route order, and the expert kernel computes on each local
+    # expert's rows as they land, instead of the send copy, the all-to-all and
+    # the row gather. Changes the expert inputs by fp8 rounding.
+    # Needs LIBTPU_INIT_ARGS=--xla_mosaic_unsafe_allow_multicore_remote_dma=true.
+    "TPU_MOE_A2A_SC_DISPATCH": env_bool("TPU_MOE_A2A_SC_DISPATCH", default=False),
+    # With TPU_MOE_A2A_SC_DISPATCH (owner combine with the owner tail): the
+    # expert kernel sends each expert output row to its owner as fp8 e4m3 with
+    # one float32 scale (amax / 448) in the same row DMA, and the tail
+    # dequantizes before its f32 sums. 9 KiB instead of 16 KiB per row at
+    # H 8192; changes the route outputs by fp8 rounding. Wherever the SC
+    # dispatch is not taken, the combine stays bf16.
+    "TPU_MOE_A2A_FP8_COMBINE": env_bool("TPU_MOE_A2A_FP8_COMBINE", default=False),
     # Row-quantize MoE activations to fp8 before the DP/PCP all-gather and
     # restore them on arrival, so the gather moves one byte per element
     # instead of two while everything downstream of it is unchanged. Costs one
