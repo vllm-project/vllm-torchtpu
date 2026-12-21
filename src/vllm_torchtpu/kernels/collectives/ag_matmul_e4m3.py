@@ -105,20 +105,32 @@ def chunks(half: int, want: int = 4) -> int:
     return 1
 
 
+def _select(values, i):
+    """``values[i]`` for static ints and a scalar index: a select chain."""
+    v = jnp.int32(values[-1])
+    for x in range(len(values) - 2, -1, -1):
+        v = jnp.where(i == x, jnp.int32(values[x]), v)
+    return v
+
+
 @functools.cache
 def _fused_call(
     r: int,
     k: int,
     widths: tuple[int, ...],
+    table: tuple[int, ...],
     interpret=None,
     compute: bool = True,
     comm: bool = True,
     n_chunks: int = 4,
     tn: int = 512,
 ):
-    """(rank [1], tab [6, 8], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
+    """(rank [1], q [r, k] e4m3, scale [8 r, 1] f32, w [k, n] e4m3,
     w_scale [1, n] f32) -> (one bf16 [8 r, width] per column group of
-    ``widths``, which split n in order; the gathered rows).
+    ``widths``, which split n in order; the gathered rows). ``table``: the
+    flattened `layout_table` [6, 8], compiled in (no table operand to copy
+    into SMEM at entry): this rank's entries as select chains on the mesh
+    index, the OWNER row (the same for every rank) into an SMEM scratch.
 
     Every half shard travels as ``n_chunks`` row chunks with their own
     semaphores; a chunk is forwarded and multiplied as soon as it lands, so
@@ -133,7 +145,9 @@ def _fused_call(
     groups = len(widths)
     col0 = np.cumsum((0,) + widths)[:-1].tolist()
 
-    def kernel(rank_ref, tab_ref, q_ref, s_ref, w_hbm, ws_ref, *refs):
+    tab = np.asarray(table, np.int32).reshape(-1, _N)
+
+    def kernel(rank_ref, q_ref, s_ref, w_hbm, ws_ref, *refs):
         outs = refs[:groups]
         (
             xg,
@@ -148,13 +162,14 @@ def _fused_call(
             sib_send,
             sib_recv,
             count,
+            owners,
         ) = refs[groups:]
         me = rank_ref[0]
-        core = tab_ref[CORE, me]
-        pos = tab_ref[POS, me]
-        sib = tab_ref[SIB, me]
-        nxt = tab_ref[CW_NEXT, me]
-        prv = tab_ref[CW_PREV, me]
+        core, pos, sib, nxt, prv = (
+            _select(tab[row], me) for row in (CORE, POS, SIB, CW_NEXT, CW_PREV)
+        )
+        for i in range(_N):
+            owners[i] = jnp.int32(tab[OWNER, i])
 
         w_copy = pltpu.make_async_copy(w_hbm, w_vmem, w_sem)
         w_copy.start()
@@ -166,7 +181,7 @@ def _fused_call(
         pl.semaphore_wait(barrier, _N)
 
         def owner(p, c):
-            return tab_ref[OWNER, lax.rem(p + 8, 4) * 2 + c]
+            return owners[lax.rem(p + 8, 4) * 2 + c]
 
         def row0(block, half, c):
             return pl.multiple_of(block * r + half * h2 + c * ch, 32)
@@ -356,7 +371,7 @@ def _fused_call(
         kernel,
         out_shape=out_shape,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=1,
             in_specs=[hbm, vmem, hbm, vmem],
             out_specs=[hbm] * (groups + 1),
             scratch_shapes=[
@@ -371,10 +386,18 @@ def _fused_call(
                 pltpu.SemaphoreType.DMA((8 * nc,)),
                 pltpu.SemaphoreType.DMA((8 * nc,)),
                 pltpu.SMEM((1,), jnp.int32),
+                pltpu.SMEM((_N,), jnp.int32),  # the OWNER row
             ],
         ),
+        # Every DMA is waited before the kernel ends (the sends at the end,
+        # each receive before its chunk is read, the out copies by count) and
+        # every peer and row offset comes from the validated table: no Mosaic
+        # bounds or exit-semaphore checks.
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=_vmem_limit(r, k, n, ch)
+            collective_id=COLLECTIVE_ID,
+            vmem_limit_bytes=_vmem_limit(r, k, n, ch),
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         name=f"ag_matmul_e4m3-r_{r}-k_{k}-n_{n}",
         **kw,
@@ -410,8 +433,9 @@ def ag_matmul(
         raise ValueError(f"ag_matmul_e4m3: column groups {groups} do not split {n}")
     rank = me.reshape(1).astype(jnp.int32)
     ws = w_scale.reshape(1, n).astype(F32)
-    call = _fused_call(r, k, groups, interpret, compute, comm, **tuning)
-    outs = call(rank, jnp.asarray(tab), q, scale.astype(F32), w, ws)[:-1]
+    table = tuple(int(v) for v in np.asarray(tab).ravel())
+    call = _fused_call(r, k, groups, table, interpret, compute, comm, **tuning)
+    outs = call(rank, q, scale.astype(F32), w, ws)[:-1]
     return outs[0] if widths is None else tuple(outs)
 
 
