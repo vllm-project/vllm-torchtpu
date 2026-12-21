@@ -12,11 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
 from vllm.model_executor.layers.fused_moe.router.routing_simulator_router import (
     RoutingSimulatorRouter,
@@ -28,7 +31,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
     vllm_adapter as adaptive_moe,
 )
-from vllm_torchtpu.layers.adapter import moe_routing_counts, moe_tp_decode
+from vllm_torchtpu.layers.adapter import moe_routing, moe_routing_counts, moe_tp_decode
 from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import VllmMoERunner
 from vllm_torchtpu.layers.adapter.fused_moe_ep import FUSED_MOE_EP_OP_ATTR
 from vllm_torchtpu.layers.adapter.routing_moe import ROUTING_MOE_OP_ATTR
@@ -209,8 +212,7 @@ def test_routing_simulation_keeps_real_logits_for_tpu_methods(monkeypatch):
     assert runner.router.prepare_monolithic_logits(logits) is logits
 
 
-@pytest.fixture
-def capture_runner(monkeypatch):
+def _built_runner(monkeypatch):
     """A runner built through VllmMoERunner.__init__, monolithic quant method."""
 
     def base_init(self, *args, **kwargs):
@@ -221,6 +223,29 @@ def capture_runner(monkeypatch):
 
     monkeypatch.setattr(MoERunner, "__init__", base_init)
     return VllmMoERunner()
+
+
+@pytest.fixture
+def capture_runner(monkeypatch):
+    """A runner built through VllmMoERunner.__init__, monolithic quant method."""
+    return _built_runner(monkeypatch)
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_building_a_runner_binds_the_router_topk_module(monkeypatch, named):
+    """A runner binds the router top-k module a model directory names
+    (`SharedFeatures.moe_router_topk_module`) for `select_experts`; without
+    one, `select_experts` scores every layer itself."""
+    stub = types.ModuleType("_moe_router_topk_stub")
+    stub.softmax_select = lambda *args, **kwargs: None
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    if named:
+        turn_on(monkeypatch, moe_router_topk_module=stub.__name__)
+    else:
+        # An earlier runner's binding, which this one replaces.
+        moe_routing._softmax_select = stub.softmax_select
+    _built_runner(monkeypatch)
+    assert moe_routing._softmax_select is (stub.softmax_select if named else None)
 
 
 def test_binder_hooks_the_layer_route_reads(capture_runner):

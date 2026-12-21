@@ -13,10 +13,14 @@
 # limitations under the License.
 """Routing helpers for TPU local MoE kernels."""
 
+import importlib
+from collections.abc import Callable
+
 import torch
 import vllm.envs as vllm_envs
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import moe_routing_counts
 from vllm_torchtpu.layers.adapter.router_topk import rowmax_select
 from vllm_torchtpu.logger import init_logger
@@ -26,6 +30,21 @@ logger = init_logger(__name__)
 # Resolved once, at import, so the compiled forward never reads the
 # environment.
 _ROUTER_TOPK = envs.TPU_MOE_ROUTER_TOPK
+
+# The `softmax_select` of the module a model directory names
+# (`SharedFeatures.moe_router_topk_module`), bound by `bind_router_topk`
+# outside the traced forward. None: `select_experts` scores every layer itself.
+_softmax_select: Callable[..., tuple[torch.Tensor, torch.Tensor] | None] | None = None
+
+
+def bind_router_topk() -> None:
+    """Bind the `softmax_select` of the module named by the shared feature
+    `moe_router_topk_module` (none by default) for `select_experts`. Every MoE
+    runner calls this when it is built, so the compiled forward reads only the
+    bound function, and a module without one fails here."""
+    global _softmax_select
+    name = model_features.current().moe_router_topk_module
+    _softmax_select = importlib.import_module(name).softmax_select if name else None
 
 
 def _get_topk_weights_dtype(
@@ -267,6 +286,30 @@ def _hash_moe_select(
     return topk_weights, topk_ids
 
 
+def _score_topk(
+    router_logits: torch.Tensor,
+    topk: int,
+    renormalize: bool,
+    scoring_fn: str,
+    e_score_correction_bias: torch.Tensor | None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    scores = _apply_scoring_fn(scoring_fn, router_logits.float())
+    if e_score_correction_bias is not None:
+        bias_shape = [1] * (scores.dim() - 1) + [-1]
+        bias = e_score_correction_bias.float().view(bias_shape)
+        scores_for_choice = scores + bias
+        _, topk_ids = _topk(scores_for_choice, topk)
+        topk_weights = scores.gather(-1, topk_ids.long())
+    else:
+        topk_weights, topk_ids = _topk(scores, topk)
+
+    if renormalize:
+        topk_weights = topk_weights / torch.clamp(
+            topk_weights.sum(dim=-1, keepdim=True), min=1e-20
+        )
+    return topk_weights, topk_ids
+
+
 def select_experts(
     hidden_states: torch.Tensor,
     router_logits: torch.Tensor,
@@ -286,7 +329,12 @@ def select_experts(
     1. DeepSeek-V4 hash routing (if `layer.hash_indices_table` is present).
     2. Grouped top-k routing (if `layer.use_grouped_topk` is enabled AND the group
        config actually requires grouped selection).
-    3. Classic top-k routing with configurable scoring_fn (e.g. `sqrtsoftplus` for
+    3. A model directory's router top-k, if `bind_router_topk` bound one: its
+       `softmax_select(router_logits, topk, renormalize=, scoring_fn=,
+       e_score_correction_bias=)` gets every layer that reaches this step and
+       returns None to decline, else the final float32 weights and the ids,
+       before ``routed_scaling_factor``.
+    4. Classic top-k routing with configurable scoring_fn (e.g. `sqrtsoftplus` for
        DeepSeek-V4) and optional `e_score_correction_bias`.
     """
     # Profiling-only override; a no-op unless a routing-simulation strategy is
@@ -343,23 +391,25 @@ def select_experts(
             _get_topk_weights_dtype(hidden_states.dtype, topk_weights_float32)
         ), topk_ids.to(torch.int32)
 
-    scores = _apply_scoring_fn(scoring_fn, router_logits.float())
     e_score_correction_bias = (
         layer.e_score_correction_bias if layer is not None else None
     )
-
-    if e_score_correction_bias is not None:
-        bias_shape = [1] * (scores.dim() - 1) + [-1]
-        bias = e_score_correction_bias.float().view(bias_shape)
-        scores_for_choice = scores + bias
-        _, topk_ids = _topk(scores_for_choice, topk)
-        topk_weights = scores.gather(-1, topk_ids.long())
+    selected = (
+        None
+        if _softmax_select is None
+        else _softmax_select(
+            router_logits,
+            topk,
+            renormalize=renormalize,
+            scoring_fn=scoring_fn,
+            e_score_correction_bias=e_score_correction_bias,
+        )
+    )
+    if selected is not None:
+        topk_weights, topk_ids = selected
     else:
-        topk_weights, topk_ids = _topk(scores, topk)
-
-    if renormalize:
-        topk_weights = topk_weights / torch.clamp(
-            topk_weights.sum(dim=-1, keepdim=True), min=1e-20
+        topk_weights, topk_ids = _score_topk(
+            router_logits, topk, renormalize, scoring_fn, e_score_correction_bias
         )
     routed_scaling_factor = layer.routed_scaling_factor if layer is not None else 1.0
     if routed_scaling_factor != 1.0:
