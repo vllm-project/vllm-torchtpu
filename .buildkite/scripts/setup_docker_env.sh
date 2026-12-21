@@ -217,21 +217,31 @@ if [[ -z "${CANARY_LEG}" && "${CI_IMAGE_REBUILD:-0}" != "1" ]] \
   exit 0
 fi
 
-if [ -z "${CANARY_LEG}" ]; then
-  echo "--- Building Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
-  # Run build_image.sh and pass VLLM_COMMIT_HASH directly as a build argument
-  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
+# Shared BuildKit registry cache per Dockerfile target. Every build reads from
+# it; only trusted non-PR builds (main, releases/vX.Y.Z, or GitHub merge queue)
+# write back to it so untrusted PRs and feature branches cannot poison it.
+CACHE_REF="${IMAGE_REPO}:buildcache-${TARGET}"
+CACHE_ARGS=(--cache-from "type=registry,ref=${CACHE_REF}")
+if [[ "${BUILDKITE_PULL_REQUEST:-}" == "false" ]] && {
+  [[ "${BUILDKITE_BRANCH:-}" == "main" ]] \
+    || [[ "${BUILDKITE_BRANCH:-}" =~ ${RELEASE_BRANCH_REGEX} ]] \
+    || [[ -n "${BUILDKITE_MERGE_QUEUE_BASE_BRANCH:-}" ]]
+}; then
+  CACHE_ARGS+=(--cache-to "type=registry,ref=${CACHE_REF},mode=max,image-manifest=true,oci-mediatypes=true")
+fi
 
-  echo "--- Pushing Docker Image to Registry"
-  docker push "${BASE_IMAGE_TAG}"
+if [ -z "${CANARY_LEG}" ]; then
+  echo "--- Building and Pushing Docker Image: ${BASE_IMAGE_TAG} (target: ${TARGET})"
+  # Run build_image.sh with BuildKit cache and direct --push so BuildKit streams
+  # layers straight to Artifact Registry without unpacking into the local daemon
+  # (avoiding local unpack + separate docker push + docker rmi).
+  ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" \
+    "${BUILD_LABEL_ARGS[@]}" "${CACHE_ARGS[@]}" --push
 
   publish_ci_marker_tag
 
   # Publish image tag metadata for downstream test steps
   buildkite-agent meta-data set "CI_IMAGE_TAG${IMAGE_SUFFIX}" "${BASE_IMAGE_TAG}"
-
-  echo "--- Cleaning up local built image"
-  docker rmi "${BASE_IMAGE_TAG}" || true
 
   echo "--- Done setup_docker_env.sh"
   exit 0
@@ -315,7 +325,8 @@ else
   echo "--- Ensuring Base Docker Image is available: ${BASE_IMAGE_TAG}"
   if ! docker pull "${BASE_IMAGE_TAG}" 2>/dev/null; then
     echo "Base image not found in registry. Building base image: ${BASE_IMAGE_TAG}"
-    ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" "${BUILD_LABEL_ARGS[@]}"
+    ./docker/build_image.sh --target "${TARGET}" -t "${BASE_IMAGE_TAG}" -c "${VLLM_COMMIT_HASH}" \
+      "${BUILD_LABEL_ARGS[@]}" "${CACHE_ARGS[@]}"
     echo "Pushing base image to registry..."
     docker push "${BASE_IMAGE_TAG}"
   else

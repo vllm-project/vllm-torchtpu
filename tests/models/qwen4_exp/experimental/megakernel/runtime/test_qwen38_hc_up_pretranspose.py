@@ -29,16 +29,6 @@ from types import SimpleNamespace as NS
 import pytest
 import torch
 
-# TODO: drop this guard once #2608 is on main. Until then the shared code this
-# module needs is missing there and the module is skipped.
-try:
-    from vllm_torchtpu.worker import cpu_pinning  # noqa: F401
-except ImportError:
-    pytest.skip(
-        "needs #2608 (not on main yet)",
-        allow_module_level=True,
-    )
-
 # set_features patches the HC constants (VLLM_TPU_HC_UP_PRETRANSPOSE,
 # TPU_QWEN4_HC_DECODE_FUSED) only on imported modules: hyperconnection is imported
 # here, before the first test, or the result depends on which test ran first.
@@ -148,7 +138,7 @@ def test_pretranspose_off_by_default(monkeypatch):
 @pytest.mark.usefixtures("cpu_vllm_config")
 @pytest.mark.parametrize("rows", [16, 96, 128])
 @pytest.mark.parametrize("use_combine", [True, False])
-def test_stock_mix_bitwise_with_pretranspose(rows, use_combine, monkeypatch):
+def test_stock_mix_matches_with_pretranspose(rows, use_combine, monkeypatch):
     """The stock (Torch/XLA) mix: F.linear on [W, LR] vs matmul on [LR, W]."""
     set_features(monkeypatch, VLLM_TPU_HC_UP_PRETRANSPOSE=True)
     hc = _module(use_combine, seed=11)
@@ -158,6 +148,8 @@ def test_stock_mix_bitwise_with_pretranspose(rows, use_combine, monkeypatch):
     mixed_off, (res_off, inj_off) = hc.mix(x)
     hc.transpose_up_weight()
     mixed_on, (res_on, inj_on) = hc.mix(x)
-    assert torch.equal(mixed_on, mixed_off)
+    # CPU ATen bf16 mm uses different reduction order for contiguous [LR, W] vs
+    # transposed [W, LR] (up to 1 ULP); residuals do not touch the up weight.
+    torch.testing.assert_close(mixed_on, mixed_off, rtol=1.6e-2, atol=1e-4)
     assert torch.equal(res_on, res_off)
     assert torch.equal(inj_on, inj_off)
