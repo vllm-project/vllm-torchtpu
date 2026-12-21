@@ -166,6 +166,8 @@ def test_transfer_extent_caps_local_hit_below_published_extent(patched):
 def test_single_token_group_hybrid_delegates_to_upstream(patched, monkeypatch):
     manager = _manager(num_attn_groups=1)
     req = _request("r1", list(range(3 * B + 1)))
+    _seed_group(manager, req, gid=0, num_blocks=3)
+    _seed_group(manager, req, gid=1, num_blocks=3)
     called = []
     monkeypatch.setattr(
         dhh,
@@ -173,7 +175,9 @@ def test_single_token_group_hybrid_delegates_to_upstream(patched, monkeypatch):
         lambda m, r, *a: called.append(r.request_id),
     )
     upstream = inspect.unwrap(KVCacheManager.get_computed_blocks_for_connector)
+    assert upstream is not KVCacheManager.get_computed_blocks_for_connector
     expected = upstream(manager, req, 2 * B)
+    assert expected[1] == 2 * B
     assert manager.get_computed_blocks_for_connector(req, 2 * B) == expected
     assert called == []
 
@@ -221,12 +225,16 @@ def test_sliding_window_group_delegates_to_upstream(patched, monkeypatch):
         enable_caching=True,
     )
     req = _request("r1", list(range(4 * B + 1)))
+    for gid in range(4):
+        _seed_group(manager, req, gid=gid, num_blocks=3)
     called = []
     monkeypatch.setattr(
         dhh, "divergent_local_hit", lambda m, r, *a: called.append(r.request_id)
     )
     upstream = inspect.unwrap(KVCacheManager.get_computed_blocks_for_connector)
+    assert upstream is not KVCacheManager.get_computed_blocks_for_connector
     expected = upstream(manager, req, 2 * B)
+    assert expected[1] == 2 * B
     assert manager.get_computed_blocks_for_connector(req, 2 * B) == expected
     assert called == []
 

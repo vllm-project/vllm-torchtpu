@@ -248,14 +248,14 @@ def register_retained_checkpoint_mamba_spec() -> None:
     )
 
 
-def patch_mamba_checkpoint_free_order() -> None:
+def patch_mamba_checkpoint_free_order() -> bool | None:
     """Frees a request's blocks position by position across groups, tail
     first, with state blocks after attention and pinned checkpoints last."""
     # TODO(vllm-project/vllm#61281): Remove this patch and the manager above
     # once the pinned vLLM keeps the prompt-boundary state until the request
     # ends and frees it after its attention blocks (vllm-project/vllm#61282).
     if mode() == OFF:
-        return
+        return False
     from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 
     original_free = KVCacheCoordinator.free
