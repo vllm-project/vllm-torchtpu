@@ -31,11 +31,13 @@ from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
 
 
 def _config(cls, hidden_size):
-    # Partitioning reads only the lane counts: 2 SparseCores x 16 subcores,
-    # 16 SIMD lanes, 128-lane TensorCore tiles.
+    # Partitioning reads the lane counts and SparseCore VMEM (tpu7x): 2
+    # SparseCores x 16 subcores, 16 SIMD lanes, 128-lane TensorCore tiles.
     tpu_info = SimpleNamespace(
         num_lanes=128,
-        sparse_core=SimpleNamespace(num_cores=2, num_subcores=16, num_lanes=16),
+        sparse_core=SimpleNamespace(
+            num_cores=2, num_subcores=16, num_lanes=16, vmem_capacity_bytes=512 << 10
+        ),
     )
     return cls(
         input_size=6 * 8192,
@@ -61,14 +63,17 @@ def test_config_matches_the_shared_config_where_that_is_legal(hidden_size):
 
 def test_config_partitions_an_odd_lane_tile_hidden_size():
     """2688 = 21 x 128: the shared config keeps 32 row partitions for 16 SIMD
-    lanes; the copy splits the columns in two and pads them to 2 x 1408."""
+    lanes; the copy splits the columns in two and pads them past 2 x 1408
+    (11 gather chunks of 128 columns each) to 2 x 1536 (2 chunks of 768)."""
     with pytest.raises(AssertionError):
         _ = _config(shared_config.Config, 2688).num_row_partitions
     cfg = _config(rgr_v2.Config, 2688)
 
     assert cfg.num_column_partitions == 2
     assert cfg.num_row_partitions == 16
-    assert cfg.aligned_hidden_size == 2816
+    assert cfg.aligned_hidden_size == 3072
+    assert cfg.col_size == 1536 and cfg.num_col_chunks == 2
+    assert _config(rgr_v2.Config, 2816).num_col_chunks == 11
 
 
 def _reference_ragged_gather_reduce(
@@ -126,9 +131,9 @@ def test_sc_ragged_gather_reduce_v2_odd_lane_tile_hidden():
 @pytest.mark.tpu_test
 def test_sc_ragged_gather_reduce_v2_gathers_a_prepadded_x_as_is():
     """An x already at the partitioned width (the down projection's output
-    allocated 2816 wide) runs unpadded; its extra columns, never written by
+    allocated 3072 wide) runs unpadded; its extra columns, never written by
     the GEMM (NaN here), reach only output columns past the hidden size."""
-    out_size, hidden, width, rgs = 49152, 2688, 2816, 6
+    out_size, hidden, width, rgs = 49152, 2688, 3072, 6
     key = jax.random.key(1)
     x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
     indices = jax.random.permutation(key, out_size)

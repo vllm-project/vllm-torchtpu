@@ -18,14 +18,17 @@ that divides it, so the shared v2 config ends with more row partitions than
 SIMD lanes. `Config.num_column_partitions` and `ragged_gather_reduce_v2` are
 copied from `kernels/sparse_core/ragged_gather_reduce_v2/` (config.py and
 wrapper.py) at 498a0df735; changes: the legal-partitioning loop drops its
-lane-alignment condition, and the wrapper pads x's columns to
-`aligned_hidden_size`. The kernel itself is the shared one.
+lane-alignment condition, a hidden size that needs padding pads to a width
+with few column chunks (`aligned_hidden_size`), and the wrapper pads x's
+columns to that width. The kernel itself is the shared one.
 """
 
+import dataclasses
 import functools
 
 import jax
 import jax.numpy as jnp
+from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 from jax.experimental.pallas import tpu_sc as plsc
 
@@ -89,6 +92,38 @@ class Config(config.Config):
         ):
             num_column_partitions *= 2
         return num_column_partitions
+
+    # How much wider than lane alignment a padded column partition may get.
+    MAX_PAD_FRACTION = 0.25
+
+    @property
+    def aligned_hidden_size(self) -> int:
+        """Pads to whole lane tiles per column partition and, when that pads,
+        on to the width (at most `MAX_PAD_FRACTION` wider) whose config gathers
+        each partition in the fewest column chunks, narrowest first.
+
+        Each column chunk is one gather pipeline pass, and a partition width
+        with no large lane-multiple divisor runs many small ones: 1408 = 11 x
+        128 columns go in 11 chunks of 128, 1536 in 2 of 768.
+        """
+        num_lanes = self.tpu_info.num_lanes
+        num_partitions = self.num_column_partitions
+        col_size = pl.cdiv(self.hidden_size, num_lanes * num_partitions) * num_lanes
+        if col_size * num_partitions == self.hidden_size:
+            return self.hidden_size
+        max_col_size = int(col_size * (1 + self.MAX_PAD_FRACTION))
+
+        def num_col_chunks(width: int) -> int:
+            # The config the combine builds for an x this wide.
+            cfg = dataclasses.replace(self, hidden_size=width)
+            return cfg.num_col_chunks
+
+        widths = range(
+            col_size * num_partitions,
+            max_col_size * num_partitions + 1,
+            num_lanes * num_partitions,
+        )
+        return min(widths, key=lambda width: (num_col_chunks(width), width))
 
 
 def unpadded_input_width(hidden_size: int, input_size: int, dtype: jnp.dtype) -> int:

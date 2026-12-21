@@ -101,7 +101,7 @@ def patch_gmm_combine_width() -> None:
     """Allocate moe_gmm's down projection at the EP combine's row width.
 
     The SparseCore combine (`kernels/ragged_gather_reduce_v2.py`) gathers rows
-    padded to a whole number of column partitions (2688 -> 2816). A down
+    padded to whole column partitions of few gather chunks (2688 -> 3072). A down
     projection output allocated that wide needs no pad copy of the whole routed
     buffer; its extra columns are never written, every consumer in `moe_gmm`
     keeps columns apart, and `fused_moe_func` slices the result to hidden. Only

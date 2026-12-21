@@ -199,15 +199,17 @@ def _reference_non_gated_moe(hidden_states, w1, w2, topk_weights, topk_ids):
 
 
 def _sparse_core_tpu_info():
-    # The combine's partitioning reads only the lane counts: 2 SparseCores x
-    # 16 subcores, 16 SIMD lanes, 128-lane TensorCore tiles.
+    # The combine's partitioning reads the lane counts and SparseCore VMEM
+    # (tpu7x): 2 SparseCores x 16 subcores, 16 SIMD lanes, 128-lane tiles.
     return SimpleNamespace(
         num_lanes=128,
-        sparse_core=SimpleNamespace(num_cores=2, num_subcores=16, num_lanes=16),
+        sparse_core=SimpleNamespace(
+            num_cores=2, num_subcores=16, num_lanes=16, vmem_capacity_bytes=512 << 10
+        ),
     )
 
 
-@pytest.mark.parametrize(("hidden", "width"), [(2688, 2816), (2048, 2048)])
+@pytest.mark.parametrize(("hidden", "width"), [(2688, 3072), (2048, 2048)])
 def test_unpadded_input_width_is_a_width_the_combine_takes_as_is(
     monkeypatch, hidden, width
 ):
@@ -287,8 +289,8 @@ def test_moe_gmm_down_projection_writes_the_combine_width(monkeypatch, use_ep):
         onehot_moe_permute_threshold=threshold,
     )
 
-    assert calls == [("relu2_no_mul", None), (None, 2816)]
-    assert actual.shape == (num_tokens, 2816)
+    assert calls == [("relu2_no_mul", None), (None, 3072)]
+    assert actual.shape == (num_tokens, 3072)
     np.testing.assert_allclose(
         np.asarray(actual[:, :hidden]),
         np.asarray(
