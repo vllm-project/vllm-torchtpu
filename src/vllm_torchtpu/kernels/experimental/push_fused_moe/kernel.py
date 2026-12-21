@@ -20,7 +20,6 @@ module does not redefine -- the expert FFN bodies, the wire epilogue, the
 barrier, the table counts -- is v2's, imported unchanged.
 """
 
-import functools
 import threading
 from typing import cast
 
@@ -269,12 +268,6 @@ def _build_push_moe_kernel(
     # w1_copy moves only the live columns, so no output chunk the FFN reads
     # may straddle the logical size.
     assert not trim_gate_up_padding or effective_inter % FP4_OUTPUT_CHUNK == 0
-    # The trimmed gate/up slab is two copies, the gate columns then the up
-    # columns, and the contraction reads every gate column before the first
-    # up column: each half has its own semaphore and is waited where its
-    # first column is read, so the gate columns are contracted while the up
-    # half is still landing.
-    split_gate_up = rhs_packed4 and trim_gate_up_padding
 
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
@@ -608,7 +601,6 @@ def _build_push_moe_kernel(
         out_vm = next(it)
         oscl_vm = next(it)  # [parities, tile blocks, ROWBLK] f32
         lhs_sems, w1_sems, w2_sems = (next(it) for _ in range(3))
-        w1_up_sems = next(it) if split_gate_up else None
         w1s_sems = next(it) if has_scales else None
         w2s_sems = next(it) if has_scales else None
         cp_sem = next(it)
@@ -643,26 +635,23 @@ def _build_push_moe_kernel(
             copy.start()
             copy.wait()
 
-        def w1_copy(expert, slot, half=None):
-            """The gate/up weight slab of `expert`, into weight slot `slot`;
-            with `half` (0 gate, 1 up) only that half's copy."""
-            if split_gate_up:
+        def w1_copy(expert, slot):
+            """The gate/up weight slab of `expert`, into weight slot `slot`."""
+            if rhs_packed4 and trim_gate_up_padding:
                 # The gate and up halves' padded columns past the logical
                 # intermediate are never read (expert_ffn_blockscale skips
-                # them), so only the two live column ranges move.
-                assert w1_up_sems is not None
-                halves = ((0, w1_sems), (inter, w1_up_sems))
-                if half is not None:
-                    halves = halves[half : half + 1]
-                copies = tuple(
-                    pltpu.make_async_copy(
-                        w1_hbm.at[expert, :, pl.ds(c0, effective_inter)],
-                        w1_vm.at[slot, :, pl.ds(c0, effective_inter)],
-                        sems.at[slot],
+                # them), so only the two live column ranges move, on the
+                # slot's one semaphore: a wait on the pair waits both.
+                return _CopyPair(
+                    *(
+                        pltpu.make_async_copy(
+                            w1_hbm.at[expert, :, pl.ds(c0, effective_inter)],
+                            w1_vm.at[slot, :, pl.ds(c0, effective_inter)],
+                            w1_sems.at[slot],
+                        )
+                        for c0 in (0, inter)
                     )
-                    for c0, sems in halves
                 )
-                return copies[0] if half is not None else _CopyPair(*copies)
             return _slot_copy(w1_hbm.at[expert], w1_vm, w1_sems, slot)
 
         def w2_copy(expert, slot):
@@ -841,11 +830,7 @@ def _build_push_moe_kernel(
 
             def w1_block(b, n_start, n_end):
                 # N.B. b is the contraction-block index.
-                if wait_slab is not None and split_gate_up:
-                    if n_start in (0, inter):
-                        half = int(n_start == inter)
-                        wait_slab(functools.partial(w1_copy, half=half), b)
-                elif wait_slab is not None and n_start == 0:
+                if wait_slab is not None and n_start == 0:
                     wait_slab(w1_copy, b)
                 block = pltpu.bitcast(
                     w1_vm[
@@ -1699,7 +1684,6 @@ def _build_push_moe_kernel(
             pltpu.SemaphoreType.DMA((nbuf,)),  # w1_sems
             pltpu.SemaphoreType.DMA((nbuf,)),  # w2_sems
         ]
-        + ([pltpu.SemaphoreType.DMA((nbuf,))] if split_gate_up else [])  # w1_up_sems
         + (
             [
                 # The scale tables travel with the slabs they scale, so they are
