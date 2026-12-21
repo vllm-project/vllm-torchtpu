@@ -368,26 +368,16 @@ class DenseQueryBlock(ABC):
 
 
 class DenseOutput(NamedTuple):
-    """Shape of a dense query window and optional indexer outputs."""
+    """Shape of a dense query window."""
 
     rows: int
     length: int
-    block: int
 
     def empty_result(self):
-        tokens, length, block = self
-        if block and (block < 0 or block & (block - 1) or PAGE_RECORDS % block):
-            raise ValueError(
-                f"block_maxima must be a power of two dividing {PAGE_RECORDS}"
-            )
+        tokens, length = self
         if tokens and length:
             return None
-        scores = jnp.empty((tokens, length), jnp.float32)
-        return (
-            (scores, jnp.empty((tokens, pl.cdiv(length, block)), jnp.float32))
-            if block
-            else scores
-        )
+        return jnp.empty((tokens, length), jnp.float32)
 
 
 def _call_dense(
@@ -404,14 +394,12 @@ def _call_dense(
 ):
     """Launch a dense scorer and trim its lane-aligned outputs."""
     config, info = static[:2]
-    tokens, max_model_len, block = output
+    tokens, max_model_len = output
     q, _, banks, table = inputs
     tile, key_tile = config.query_tile, config.key_tile
     heads, dim = q.shape[1:]
     width = table.shape[1] * key_tile
     key_rows = key_tile // PAGE_RECORDS * PAGE_ROWS
-    lanes = info.num_lanes
-    maxima_tile = pl.cdiv(key_tile, block * lanes) * lanes if block else 0
     buffers = (
         pltpu.VMEM((2 * tile, heads, dim), q.dtype),
         pltpu.VMEM((config.key_buffers, key_rows, dim), jnp.int32),
@@ -423,23 +411,11 @@ def _call_dense(
     if pad_tail:
         buffers += (pltpu.VMEM((tile, key_tile), jnp.float32),)
         sems += ((2,),)
-    if block:
-        buffers += (pltpu.VMEM((4, tile, maxima_tile), jnp.float32),)
-        sems += (write_shape,)
     if sanitize_rows:
         buffers += (pltpu.VMEM((2, sanitize_rows, PAGE_RECORDS), jnp.int32),)
         sems += ((1,),)
     hbm, vmem = (pl.BlockSpec(memory_space=s) for s in (pltpu.HBM, pltpu.VMEM))
     score_out = jax.ShapeDtypeStruct((tokens, width), jnp.float32)
-    outputs = (
-        (
-            score_out,
-            jax.ShapeDtypeStruct((tokens, table.shape[1] * maxima_tile), jnp.float32),
-        )
-        if block
-        else (score_out,)
-    )
-    out_specs = (hbm,) * len(outputs)
     scratch = (buffers, tuple(pltpu.SemaphoreType.DMA(s) for s in sems))
 
     def kernel(metadata, inputs, *refs):
@@ -448,12 +424,12 @@ def _call_dense(
 
     result = pl.pallas_call(
         kernel,
-        out_shape=outputs if block else outputs[0],
+        out_shape=score_out,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
             in_specs=((hbm, vmem, (hbm,) * len(banks), hbm),),
-            out_specs=out_specs if block else hbm,
+            out_specs=hbm,
             scratch_shapes=(scratch,),
         ),
         compiler_params=pltpu.CompilerParams(
@@ -463,11 +439,6 @@ def _call_dense(
         ),
         name=name,
     )(smem, inputs)
-    if block:
-        scores, maxima = result[:2]
-        maxima = maxima.reshape(tokens, -1, maxima_tile)[..., : key_tile // block]
-        maxima = maxima.reshape(tokens, width // block)
-        return scores[:, :max_model_len], maxima[:, : pl.cdiv(max_model_len, block)]
     if max_model_len == width:
         return result
     return result[:, :max_model_len]

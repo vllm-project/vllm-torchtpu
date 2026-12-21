@@ -280,7 +280,7 @@ def streaming_topk(
         block_size,
         reconstruct_threshold,
         mapping_width,
-        pltpu.get_tpu_info(),
+        tpu_info,
         info,
     )
     (

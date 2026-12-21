@@ -13,10 +13,13 @@
 # limitations under the License.
 """FP8 candidate metadata: SparseCore bitmaps against a NumPy reference."""
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
+from jax.experimental.pallas import tpu_sc as plsc
 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection import publication
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import (
@@ -195,10 +198,6 @@ def test_gather_rejects_invalid_geometry(block, width, error):
     ],
 )
 def test_gather_rejects_insufficient_sparsecore_vmem(monkeypatch, vmem_bytes, match):
-    from types import SimpleNamespace
-
-    from jax.experimental.pallas import tpu_sc as plsc
-
     fake_sc = SimpleNamespace(
         num_lanes=16,
         num_cores=2,

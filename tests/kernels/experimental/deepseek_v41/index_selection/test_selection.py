@@ -74,7 +74,9 @@ def test_select_topk_tiles(monkeypatch, case):
     monkeypatch.setattr(selection, "paged_mqa_key_tile", lambda *args: 128)
     monkeypatch.setattr(selection, "indexer_query_rows", lambda *args: 6)
     monkeypatch.setattr(selection.streaming_topk, "is_supported", lambda *a, **kw: True)
-    monkeypatch.setattr(selection.block_topk, "is_supported", lambda *a, **kw: True)
+    monkeypatch.setattr(
+        selection.fused_score_topk, "is_supported", lambda *a, **kw: False
+    )
     starts = []
 
     def score(
@@ -104,12 +106,11 @@ def test_select_topk_tiles(monkeypatch, case):
             [rows, lens, jnp.full_like(rows, max_model_len), pages[owner, 0]], axis=1
         ).astype(jnp.int32)
 
-    def pick(scores, lengths, *, skip_short_rows, **kwargs):
-        assert skip_short_rows
+    def pick(scores, *, valid_lengths, k, **kwargs):
         return scores
 
     monkeypatch.setattr(selection, "fp8_paged_mqa_logits", score)
-    monkeypatch.setattr(selection.block_topk, "block_topk", pick)
+    monkeypatch.setattr(selection.streaming_topk, "streaming_topk", pick)
 
     def serial(scores, lengths, *, start):
         return scores, None
@@ -149,8 +150,6 @@ def test_select_topk_tiles(monkeypatch, case):
         assert starts == [6, 0]
     if case == "padded":
         lengths[-1] = 0
-    else:
-        lengths[lengths <= 4] = 0
     expected = np.column_stack(
         (
             np.arange(tokens),
@@ -162,13 +161,15 @@ def test_select_topk_tiles(monkeypatch, case):
     np.testing.assert_array_equal(got, expected)
 
 
-@pytest.mark.parametrize("mode", ["streaming_blocks", "folded_block_topk_blocks"])
+@pytest.mark.parametrize(
+    "mode", ["fused_skip_short", "fused_finalize", "streaming_blocks"]
+)
 def test_select_topk_blocks_publishing(monkeypatch, mode):
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     monkeypatch.setattr(jax, "default_backend", lambda: "tpu")
     monkeypatch.setattr(pltpu, "get_tpu_info", lambda: info)
     # Large enough that rows == tokens == 12 on this decode batch, so only
-    # `blocks is not None` forces the bounded pipeline (and scheduling groups).
+    # `blocks is not None` forces the bounded pipeline on the streaming fallback.
     monkeypatch.setattr(selection, "_INDEX_UNTILED_SCORE_ELEMENTS", 12 * 256)
     monkeypatch.setattr(selection, "paged_mqa_key_tile", lambda *args: 128)
     monkeypatch.setattr(selection, "indexer_query_rows", lambda *args: 6)
@@ -182,18 +183,54 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
     monkeypatch.setattr(
         selection.streaming_topk, "is_supported", fake_streaming_supported
     )
-    if mode == "streaming_blocks":
-        monkeypatch.setattr(
-            selection.block_topk, "is_supported", lambda *a, **kw: False
+    use_fused = mode != "streaming_blocks"
+    monkeypatch.setattr(
+        selection.fused_score_topk,
+        "is_supported",
+        lambda *a, **kw: use_fused,
+    )
+
+    fused_calls = []
+
+    def fake_fused(
+        q,
+        banks,
+        pages,
+        weights,
+        lengths,
+        query_start_loc,
+        *,
+        layout,
+        topk,
+        width,
+        query_size,
+        maxima_block,
+        publish,
+        skip_short_rows,
+    ):
+        fused_calls.append(
+            dict(
+                pages_cols=pages.shape[1],
+                lengths=np.asarray(lengths),
+                offsets=np.asarray(query_start_loc),
+                topk=topk,
+                width=width,
+                query_size=query_size,
+                maxima_block=maxima_block,
+                publish=publish,
+                skip_short_rows=skip_short_rows,
+            )
         )
-    else:
-        monkeypatch.setattr(
-            selection.block_topk,
-            "is_supported",
-            lambda rows, width, k, block_size, given_maxima=False, **kw: (
-                given_maxima and block_size == 4
-            ),
-        )
+        rows = q[:, 0, 0].astype(jnp.int32)
+        vals = jnp.stack(
+            [rows, lengths, jnp.full_like(rows, width), rows + 100], axis=1
+        ).astype(jnp.int32)
+        pub = vals[:, :publish] + 500
+        return (vals, pub) if publish else vals
+
+    monkeypatch.setattr(
+        selection.fused_score_topk, "fused_score_and_block_topk", fake_fused
+    )
 
     score_calls = []
 
@@ -208,7 +245,6 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         query_start,
         query_count,
         max_model_len,
-        block_maxima=0,
         **kwargs,
     ):
         score_calls.append(
@@ -216,20 +252,17 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
                 query_start=int(query_start),
                 query_count=query_count,
                 max_model_len=max_model_len,
-                block_maxima=block_maxima,
             )
         )
         rows = jax.lax.dynamic_slice_in_dim(q[:, 0, 0], query_start, query_count)
         lens = jax.lax.dynamic_slice_in_dim(lengths, query_start, query_count)
-        vals = jnp.stack(
+        return jnp.stack(
             [rows, lens, jnp.full_like(rows, max_model_len), rows + 100], axis=1
         ).astype(jnp.int32)
-        return (vals, vals + 1000) if block_maxima else vals
 
     monkeypatch.setattr(selection, "fp8_paged_mqa_logits", score)
 
     publish_calls = []
-    block_topk_calls = []
     streaming_calls = []
 
     def fake_streaming_topk(
@@ -237,32 +270,6 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
     ):
         streaming_calls.append(scheduling_group_id)
         return scores
-
-    def fake_block_topk(
-        scores,
-        row_lengths,
-        *,
-        k,
-        block_size,
-        publish,
-        maxima,
-        maxima_block,
-        publish_maxima,
-        skip_short_rows,
-        scheduling_group_id=None,
-    ):
-        block_topk_calls.append(
-            dict(
-                block_size=block_size,
-                publish=publish,
-                maxima_block=maxima_block,
-                publish_maxima=publish_maxima,
-                skip_short_rows=skip_short_rows,
-                group=scheduling_group_id,
-                has_maxima=maxima is not None,
-            )
-        )
-        return scores, scores[:, :publish] + 500
 
     def stub_publish(
         scores, row_lengths, count, block_size, unordered, *, scheduling_group_id=None
@@ -278,27 +285,33 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         return scores[:, :count] + 200
 
     monkeypatch.setattr(selection.streaming_topk, "streaming_topk", fake_streaming_topk)
-    monkeypatch.setattr(selection.block_topk, "block_topk", fake_block_topk)
 
     tokens, split = 12, 6
     offsets = jnp.array([0, split, tokens], jnp.int32)
     requests = (jnp.arange(tokens) >= split).astype(jnp.int32).at[-1].set(-1)
     lengths = np.arange(tokens, dtype=np.int32) + 10
     rows = jnp.arange(tokens)
-    blocks = (
-        selection.TileBlocks(count=2, block_size=2, publish=stub_publish)
-        if mode == "streaming_blocks"
-        else selection.TileBlocks(
+    if mode == "streaming_blocks":
+        blocks = selection.TileBlocks(count=2, block_size=2, publish=stub_publish)
+    elif mode == "fused_skip_short":
+        blocks = selection.TileBlocks(
+            count=2,
+            block_size=2,
+            publish=lambda *a, **kw: pytest.fail("fused path publishes directly"),
+        )
+    else:
+        # publish=1 < cdiv(topk=4, block_size=2)=2 -> skip_short_rows=False and
+        # finalize() masks invalid rows in published output.
+        blocks = selection.TileBlocks(
             count=1,
             block_size=2,
-            publish=lambda *a, **kw: pytest.fail("block_topk should publish directly"),
+            publish=lambda *a, **kw: pytest.fail("fused path publishes directly"),
         )
-    )
     # Pass raw width=200 (not 128-aligned) to verify is_supported sees capacity=256.
     token_ids, published = selection.select_topk_indices(
         jnp.broadcast_to(rows[:, None, None], (tokens, 32, 128)),
         (),
-        jnp.array([[2, 0], [3, 1]], jnp.int32),
+        jnp.array([[2, 0, 1], [3, 1, 0]], jnp.int32),
         jnp.ones((tokens, 32)),
         jnp.asarray(lengths),
         requests,
@@ -315,42 +328,61 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
     assert supported_widths == [(256, 4)]
     expected_lengths = lengths.copy()
     expected_lengths[-1] = 0
-    expected_tokens = np.column_stack(
-        (
-            np.arange(tokens),
-            expected_lengths,
-            np.full(tokens, 256),
-            np.arange(tokens) + 100,
-        )
-    )
-    np.testing.assert_array_equal(token_ids, expected_tokens)
 
     if mode == "streaming_blocks":
-        assert all(c["block_maxima"] == 0 for c in score_calls)
+        assert fused_calls == []
+        assert len(score_calls) == 2
         assert len(publish_calls) == 2
         assert publish_calls[0]["group"] is not None
         assert streaming_calls[0] == publish_calls[0]["group"]
         assert publish_calls[1]["group"] is None
+        for call in publish_calls:
+            assert call["count"] == 2
+            assert call["block_size"] == 2
+            assert call["unordered"] is True
+        expected_tokens = np.column_stack(
+            (
+                np.arange(tokens),
+                expected_lengths,
+                np.full(tokens, 256),
+                np.arange(tokens) + 100,
+            )
+        )
+        np.testing.assert_array_equal(token_ids, expected_tokens)
         expected_pub = expected_tokens[:, :2] + 200
         expected_pub[-1] = -1
         np.testing.assert_array_equal(published, expected_pub)
     else:
-        assert all(c["block_maxima"] == 2 for c in score_calls)
-        assert len(block_topk_calls) == 2
-        # publish_block must be maxima_block=2 (cdiv(4, 2)=2 > publish=1 ->
-        # skip_short_rows=False), not selection_block=4 (cdiv(4, 4)=1 <= 1).
-        for call in block_topk_calls:
-            assert call["block_size"] == 4
-            assert call["maxima_block"] == 2
+        assert score_calls == []
+        assert len(fused_calls) == 1
+        call = fused_calls[0]
+        assert call["pages_cols"] == 2  # ceil(200 / 128)
+        np.testing.assert_array_equal(call["lengths"], expected_lengths)
+        np.testing.assert_array_equal(call["offsets"], [0, 6, 12])
+        assert call["topk"] == 4
+        assert call["width"] == 200
+        assert call["maxima_block"] == 2
+        expected_tokens = np.column_stack(
+            (
+                np.arange(tokens),
+                expected_lengths,
+                np.full(tokens, 200),
+                np.arange(tokens) + 100,
+            )
+        )
+        np.testing.assert_array_equal(token_ids, expected_tokens)
+        if mode == "fused_skip_short":
+            assert call["publish"] == 2
+            assert call["skip_short_rows"] is True
+            # When skip_short_rows is True, select_topk_indices returns the
+            # fused output directly without running finalize().
+            np.testing.assert_array_equal(published, expected_tokens[:, :2] + 500)
+        else:
             assert call["publish"] == 1
-            assert call["publish_maxima"] is True
             assert call["skip_short_rows"] is False
-            assert call["has_maxima"] is True
-        assert block_topk_calls[0]["group"] is not None
-        assert block_topk_calls[1]["group"] is None
-        expected_pub = expected_tokens[:, :1] + 500
-        expected_pub[-1] = -1
-        np.testing.assert_array_equal(published, expected_pub)
+            expected_pub = expected_tokens[:, :1] + 500
+            expected_pub[-1] = -1
+            np.testing.assert_array_equal(published, expected_pub)
 
 
 def test_select_topk_width_below_topk_uses_serial_path(monkeypatch):
@@ -363,6 +395,11 @@ def test_select_topk_width_below_topk_uses_serial_path(monkeypatch):
         selection.streaming_topk,
         "is_supported",
         lambda *a, **kw: pytest.fail("must not enable stream_select when width < topk"),
+    )
+    monkeypatch.setattr(
+        selection.fused_score_topk,
+        "is_supported",
+        lambda *a, **kw: pytest.fail("must not route fused when width < topk"),
     )
     monkeypatch.setattr(
         selection,

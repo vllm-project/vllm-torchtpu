@@ -115,6 +115,9 @@ def test_resident_detection_uses_only_the_requested_range():
     lengths = jnp.ones(24, jnp.int32)
     assert not bool(_detect_resident(offsets, lengths, 6, 18, 6))
     assert bool(_detect_resident(offsets, lengths, 5, 18, 6))
+    # num_reqs bounds the request scan, and min_active_len skips short rows.
+    assert not bool(_detect_resident(offsets, lengths, 0, 24, 6, num_reqs=0))
+    assert not bool(_detect_resident(offsets, lengths, 0, 24, 6, min_active_len=1))
 
 
 def test_tiling_helpers(monkeypatch):
@@ -274,11 +277,11 @@ def test_paged_mqa_logits_matches_vllm_reference(batch_size, next_n, page_size):
 
 
 @pytest.mark.parametrize(
-    "weight_sign,page_size,max_model_len,block",
-    [(-1, 128, 262144, 8), (1, 256, 262144, 4), (1, 256, 262144, 16)],
+    "weight_sign,page_size,max_model_len",
+    [(-1, 128, 262144), (1, 256, 262144)],
 )
 @pytest.mark.tpu_test
-def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block):
+def test_visible_only_matches_plain_scores(weight_sign, page_size, max_model_len):
     _require_tpu_v7()
     rng = np.random.default_rng(7)
     # At width 262144 the K tile is 65536. Request 0 splits in tile 1
@@ -310,7 +313,7 @@ def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block)
         weight_sign * rng.uniform(0.01, 0.1, (tokens, 32)), jnp.float32
     )
 
-    def run(block_maxima, *, visible_only):
+    def run(*, visible_only):
         return fp8_paged_mqa_logits(
             q,
             jnp.asarray(pool),
@@ -324,28 +327,16 @@ def test_block_maxima_match_scores(weight_sign, page_size, max_model_len, block)
             q_scale=jnp.ones_like(weights),
             query_size=6,
             cache_layout=layout,
-            block_maxima=block_maxima,
             visible_only=visible_only,
         )
 
-    plain = np.asarray(run(0, visible_only=False))
-    trimmed = np.asarray(run(0, visible_only=True))
-    scores, maxima = (np.asarray(x) for x in run(block, visible_only=True))
-    assert maxima.shape == (tokens, max_model_len // block)
+    plain = np.asarray(run(visible_only=False))
+    trimmed = np.asarray(run(visible_only=True))
     for row, length in enumerate(lengths):
         np.testing.assert_array_equal(trimmed[row, :length], plain[row, :length])
-        blocks = -(-length // block)
-        assert not np.isnan(plain[row, : blocks * block]).any()
-        assert np.isneginf(plain[row, length : blocks * block]).all()
-        # Scores are unchanged; maxima cover every block a reader may load.
-        np.testing.assert_array_equal(
-            scores[row, : blocks * block], plain[row, : blocks * block]
-        )
-        expected = scores[row, : blocks * block].reshape(blocks, block).max(-1)
-        np.testing.assert_array_equal(maxima[row, :blocks], expected)
 
 
-def _assert_scores_and_maxima(
+def _assert_scores_match_reference(
     q,
     pool,
     dequantized,
@@ -356,7 +347,6 @@ def _assert_scores_and_maxima(
     layout,
     max_model_len,
     query_size,
-    block=8,
     *,
     padded_reqs=0,
 ):
@@ -377,15 +367,8 @@ def _assert_scores_and_maxima(
         query_size=query_size,
         cache_layout=layout,
     )
-    plain = np.asarray(
-        fp8_paged_mqa_logits(*args, block_maxima=0, visible_only=False, **kw)
-    )
-    scores, maxima = (
-        np.asarray(x)
-        for x in fp8_paged_mqa_logits(
-            *args, block_maxima=block, visible_only=True, **kw
-        )
-    )
+    plain = np.asarray(fp8_paged_mqa_logits(*args, visible_only=False, **kw))
+    trimmed = np.asarray(fp8_paged_mqa_logits(*args, visible_only=True, **kw))
     page_size = layout.page_size
     position = np.arange(max_model_len)
     starts = np.concatenate(([0], np.cumsum(counts)))
@@ -417,12 +400,8 @@ def _assert_scores_and_maxima(
             atol=2e-2 * expected.max(),
         )
         for r in range(r0, r1):
-            blocks = -(-int(lengths[r]) // block)
-            np.testing.assert_array_equal(
-                scores[r, : blocks * block], plain[r, : blocks * block]
-            )
-            expected_max = scores[r, : blocks * block].reshape(blocks, block).max(-1)
-            np.testing.assert_array_equal(maxima[r, :blocks], expected_max)
+            length = int(lengths[r])
+            np.testing.assert_array_equal(trimmed[r, :length], plain[r, :length])
 
 
 @pytest.mark.parametrize("page_size,query_size", [(128, 6), (256, 8)])
@@ -476,7 +455,7 @@ def test_snap_tail_masked_windows_match_reference(page_size, query_size):
     ] = 0x7F7F7F7F
     q = jnp.asarray(rng.normal(size=(len(lengths), 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (len(lengths), 32)), jnp.float32)
-    _assert_scores_and_maxima(
+    _assert_scores_match_reference(
         q,
         pool,
         dequantized,
@@ -517,7 +496,7 @@ def test_resident_single_tile_key_reuse_matches_reference(query_size):
     ] = 0x7F7F7F7F
     q = jnp.asarray(rng.normal(size=(len(lengths), 32, 128)), jnp.float8_e4m3fn)
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (len(lengths), 32)), jnp.float32)
-    _assert_scores_and_maxima(
+    _assert_scores_match_reference(
         q,
         pool,
         dequantized,

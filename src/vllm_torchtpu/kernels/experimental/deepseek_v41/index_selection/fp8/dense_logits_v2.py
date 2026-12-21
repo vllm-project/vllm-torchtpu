@@ -34,93 +34,17 @@ _DENSE_V2_STATIC_ARGS = (
     "max_model_len",
     "query_size",
     "query_count",
-    "block_maxima",
     "visible_only",
     "issue_depth",
 )
-
-
-def _gather_lanes(values, indices):
-    """Gather along axis 1 of a 2D [rows, lanes] vector, including rows == 1."""
-    return lax.gather(
-        values,
-        indices[..., None],
-        dimension_numbers=lax.GatherDimensionNumbers(
-            offset_dims=(),
-            collapsed_slice_dims=(1,),
-            start_index_map=(1,),
-            operand_batching_dims=(0,),
-            start_indices_batching_dims=(0,),
-        ),
-        slice_sizes=(1, 1),
-        mode=lax.GatherScatterMode.PROMISE_IN_BOUNDS,
-    )
-
-
-def _merge_pair(a, b, lanes, half):
-    even = (lanes & half) == 0
-    other = jnp.where(even, b, a)
-    other = _gather_lanes(other, lanes ^ half)
-    return jnp.maximum(jnp.where(even, a, b), other)
-
-
-def _store_maxima(k, slot, page, step):
-    """Reduce score pages in pairs, encoding the source page in the low lane bits."""
-    block = k.block
-    lanes = jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS))
-
-    def merge(page, size):
-        if size == 1:
-            return k.scores[slot, :, pl.ds(page * PAGE_RECORDS, PAGE_RECORDS)]
-        half = size // 2
-        return _merge_pair(merge(page, half), merge(page + half, half), lanes, half)
-
-    values = merge(page, step)
-    for bit in range(step.bit_length() - 1, block.bit_length() - 1):
-        values = jnp.maximum(values, pltpu.roll(values, 1 << bit, axis=1))
-    count = PAGE_RECORDS // block
-    ends = lanes % count * block + block - step + lanes // count % step
-    window = pl.ds(page // block * PAGE_RECORDS, PAGE_RECORDS)
-    maxima = _gather_lanes(values, ends)
-    mask = lanes // (step * count) == page % block // step
-    pltpu.store(k.maxima.at[slot, :, window], maxima, mask=mask)
-
-
-def _reduce_maxima_block8(parts, lanes):
-    """Reduce 8 score pages (1024 keys) in registers to 128 linear block-8 maxima."""
-    r01 = _merge_pair(parts[0], parts[1], lanes, 1)
-    r23 = _merge_pair(parts[2], parts[3], lanes, 1)
-    r03 = _merge_pair(r01, r23, lanes, 2)
-    r45 = _merge_pair(parts[4], parts[5], lanes, 1)
-    r67 = _merge_pair(parts[6], parts[7], lanes, 1)
-    r47 = _merge_pair(r45, r67, lanes, 2)
-
-    # Fuse the stride-4 butterfly merge with the linear [page, block] transpose.
-    even4 = (lanes & 4) == 0
-    x = jnp.where(even4, r03, r47)
-    y = jnp.where(even4, r47, r03)
-    count = PAGE_RECORDS // 8
-    idx_x = (lanes % count) * 8 + (lanes // count)
-    idx_y = idx_x ^ 4
-    return jnp.maximum(_gather_lanes(x, idx_x), _gather_lanes(y, idx_y))
-
-
-def _store_maxima_block8(k, slot, page):
-    """Reduce 8 score pages (1024 keys) to 128 linear block-8 maxima in 8 XLU ops."""
-    lanes = jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS))
-    parts = tuple(
-        k.scores[slot, :, pl.ds((page + i) * PAGE_RECORDS, PAGE_RECORDS)]
-        for i in range(8)
-    )
-    window = pl.ds(page // 8 * PAGE_RECORDS, PAGE_RECORDS)
-    k.maxima[slot, :, window] = _reduce_maxima_block8(parts, lanes)
 
 
 # Score the outer K fragments first and combine leftover rows of the inner pair.
 _OUTER, _INNER = (0, 3), (1, 2)
 _GROUP = len(_OUTER) + len(_INNER)
 # Groups batched per shared-LHS wave when a 3-dot plan has distinct outer/inner LHS.
-_PLAN_BATCH_GROUPS = 4
+# Batch size 2 bounds live register-held inner-pair tails while keeping LHS reuse.
+_PLAN_BATCH_GROUPS = 2
 # Fine fragment windows (1K, 4K, 8K keys) for short tiles and coarse tails.
 _FINE_WINDOW_SIZES = (_GROUP, 16, 32)
 # Max remainder appended after a coarse window before snapping to the next coarse.
@@ -129,7 +53,9 @@ _COARSE_TAIL_CAP = 16
 _INVALID_SCAN_CHUNK = 8
 
 
-def _detect_resident(offsets, lengths, begin, end, q_tile):
+def _detect_resident(
+    offsets, lengths, begin, end, q_tile, num_reqs=None, min_active_len=0
+):
     """Return True when any request has active queries beyond its first group."""
 
     def _has_multi_group(r, found):
@@ -140,16 +66,21 @@ def _detect_resident(offsets, lengths, begin, end, q_tile):
             lo + q_tile,
             hi,
         )
-        return lax.fori_loop(start, hi, lambda i, ok: ok | (lengths[i] > 0), found)
+        return lax.fori_loop(
+            start, hi, lambda i, ok: ok | (lengths[i] > min_active_len), found
+        )
 
-    return lax.fori_loop(0, offsets.shape[0] - 1, _has_multi_group, jnp.bool_(False))
+    limit = offsets.shape[0] - 1 if num_reqs is None else num_reqs
+    return lax.fori_loop(0, limit, _has_multi_group, jnp.bool_(False))
 
 
 class _DenseKernel(common.DenseKernel):
     """Refs and static tiling of one TPU v7 packed FP8 scoring call."""
 
-    def __init__(self, smem, inputs, refs, config, info, layout, modes, row_shift):
-        block, self.plan, self.trim = modes
+    def __init__(
+        self, smem, inputs, refs, config, info, layout, modes, row_shift, block=0
+    ):
+        self.plan, self.trim = modes
         self.resident: bool | jax.Array = False
         self.pad_tail = not (block or self.trim)
         super().__init__(
@@ -168,8 +99,6 @@ class _DenseKernel(common.DenseKernel):
         self.frag_parts = self.mxu_size // PAGE_RECORDS
         self.group_parts = _GROUP * self.frag_parts
         self.transfers = [(self.scores, self.out, self.write_sem)]
-        if block:
-            self.transfers.append((self.maxima, self.maxima_out, self.maxima_sem))
         self.issue_step = tuned.PACKED_FP8_DENSE_SHORT_KEY_TILE // self.mxu_size
 
     def copy_queries(self, query, slot, wait=False):
@@ -182,9 +111,8 @@ class _DenseKernel(common.DenseKernel):
         pl.when(query.count > 0)(dma.wait if wait else dma.start)
 
     def output_width(self, buf, fragments):
-        keys = fragments * self.mxu_size
-        lane_block = self.block * self.lanes
-        return keys if buf is self.scores else pl.cdiv(keys, lane_block) * self.lanes
+        del buf
+        return fragments * self.mxu_size
 
     def wait_slot(self, slot, rows):
         """Wait once for every row that signalled the shared output slot."""
@@ -220,10 +148,13 @@ class _DenseKernel(common.DenseKernel):
         src = self.keys.at[slot, pl.ds(0, pages * self.layout.page_rows + extra_rows)]
         pltpu.make_async_copy(src, src, self.read_sem.at[slot]).wait()
 
+    def row_length(self, row):
+        return self.lengths[row]
+
     def rows(self, query):
         for i in range(self.q_tile):
             row = jnp.minimum(query.start + i, self.tokens - 1)
-            yield row, jnp.where(i < query.count, self.lengths[row], 0)
+            yield row, jnp.where(i < query.count, self.row_length(row), 0)
 
     def limit(self, query):
         length = reduce(jnp.maximum, (n for _, n in self.rows(query)), jnp.int32(0))
@@ -334,15 +265,6 @@ class _QueryBlock(common.DenseQueryBlock):
         start = self.key_row + (page * k.layout.page_rows + field * k.parts + part)
         return k.keys[self.key_slot(tile), pl.ds(start, count, k.parts)]
 
-    def _recompute_maxima_group(self, slot, first_part):
-        k = self.k
-        if k.block == 8 and k.group_parts == 8:
-            _store_maxima_block8(k, slot, first_part)
-        else:
-            step = min(k.block, k.group_parts, 4)
-            for i in range(0, k.group_parts, step):
-                _store_maxima(k, slot, first_part + i, step)
-
     def _for_each_invalid_page(self, tile, first_invalid, pages, action):
         """Invoke `action(p)` for invalid (-1) pages in [first_invalid, pages)."""
         k, p_slot = self.k, self.page_slot(tile)
@@ -419,6 +341,16 @@ class _QueryBlock(common.DenseQueryBlock):
         def zero_group_tail(p):
             zero_page_at(p)
 
+    # Hooks overridden by _FusedQueryBlock for inline block-maxima updates.
+    def _on_store_complete(self, slot, first):
+        del slot, first
+
+    def _on_mask_invalid_page(self, output, base):
+        del output, base
+
+    def _on_mask_tail_group(self, output, g, base, masked):
+        del output, g, base, masked
+
     def mask_outputs(self, tile, pages, count, scored_frags, first_invalid):
         """Apply -inf masks for invalid pages and per-row tails in VMEM post-pass."""
         k, output = self.k, self.output_slot(tile)
@@ -429,10 +361,7 @@ class _QueryBlock(common.DenseQueryBlock):
             for h in range(k.parts):
                 col = (base + h) * PAGE_RECORDS
                 k.scores[output, :, pl.ds(col, PAGE_RECORDS)] = neg_inf
-            if k.block:
-                first_grp = (base // k.group_parts) * k.group_parts
-                for off in range(0, max(k.parts, k.group_parts), k.group_parts):
-                    self._recompute_maxima_group(output, first_grp + off)
+            self._on_mask_invalid_page(output, base)
 
         pl.when(first_invalid < pages)(
             partial(
@@ -447,18 +376,8 @@ class _QueryBlock(common.DenseQueryBlock):
         tile_remaining = self.remaining - tile * k.key_tile
         min_live_tile = jnp.clip(self.min_live - tile * k.key_tile, 0, k.key_tile)
         start_grp = min_live_tile // (k.group_parts * PAGE_RECORDS)
-        if k.trim and not k.block:
-            end_parts = count * k.frag_parts
-        elif k.trim and k.block:
-            end_parts = pl.cdiv(count, _GROUP) * k.group_parts
-        else:
-            end_parts = scored_frags * k.frag_parts
+        end_parts = count * k.frag_parts if k.trim else scored_frags * k.frag_parts
         end_grp = pl.cdiv(end_parts, k.group_parts)
-        lanes = (
-            jnp.broadcast_to(jnp.arange(PAGE_RECORDS), (k.q_tile, PAGE_RECORDS))
-            if k.block == 8 and k.group_parts == 8
-            else None
-        )
 
         @pl.loop(start_grp, end_grp)
         def mask_tail_group(g):
@@ -469,13 +388,9 @@ class _QueryBlock(common.DenseQueryBlock):
                 ref = k.scores.at[output, :, pl.ds(col, PAGE_RECORDS)]
                 val = jnp.where(tile_remaining > col, ref[...], -jnp.inf)
                 ref.set(val)
-                masked.append(val)
-            if k.block:
-                if lanes is not None:
-                    window = pl.ds(g * PAGE_RECORDS, PAGE_RECORDS)
-                    k.maxima[output, :, window] = _reduce_maxima_block8(masked, lanes)
-                else:
-                    self._recompute_maxima_group(output, base)
+                if k.block:
+                    masked.append(val)
+            self._on_mask_tail_group(output, g, base, masked)
 
     def qk(self, tile, group, which):
         k = self.k
@@ -496,10 +411,11 @@ class _QueryBlock(common.DenseQueryBlock):
         logits = lax.dot(cast(jax.Array, lhs), keys, preferred_element_type=jnp.float32)
         return jnp.maximum(logits.astype(jnp.bfloat16), jnp.bfloat16(0))
 
-    def store(self, tile, fragment, values, row=0, complete=False):
+    def store(self, tile, fragment, values, row=0, complete=False, prescaled=False):
         k, slot = self.k, self.output_slot(tile)
         window = pl.ds(row, values.shape[0])
-        values = values * self.weight_scale[window]
+        if not prescaled:
+            values = values * self.weight_scale[window]
         parts = jnp.split(values, k.frag_parts, axis=1)
         first = fragment * k.frag_parts
         for local_page, part in enumerate(parts, first):
@@ -509,10 +425,7 @@ class _QueryBlock(common.DenseQueryBlock):
                 part * scale
             )
         if k.block and complete:
-            first_part = (
-                self.column // PAGE_RECORDS + first // k.group_parts * k.group_parts
-            )
-            self._recompute_maxima_group(slot, first_part)
+            self._on_store_complete(slot, first)
 
     def emit(self, tile, count, start=0, *, prefetch=False):
         k, pending = self.k, {}
@@ -549,6 +462,11 @@ class _QueryBlock(common.DenseQueryBlock):
         def page(i):
             return pl.cdiv((i * count // tasks) * k.mxu_size, k.layout.page_size)
 
+        # In 3-dot plans, hold high rows of inner fragments (1, 2) in registers
+        # until dot 2 finishes so each inner fragment writes once as a full tile.
+        hold_inner_tails = bool(k.plan) and len(k.plan) == 3
+        inner_tails: dict[tuple[int, int], jax.Array] = {}
+
         for stage in range(tasks + depth):
             if prefetch and stage < tasks:
                 first = page(stage)
@@ -569,8 +487,32 @@ class _QueryBlock(common.DenseQueryBlock):
                 (a, b), left, right = k.plan[dot]
                 scores = _paired_scores(logits, self.weights[dot], k.heads, k.sublanes)
                 base = _GROUP * group
-                store(base + a, scores[:left])
-                store(base + b, scores[left:], right.start, is_complete)
+                if hold_inner_tails:
+                    if dot < 2:
+                        store(base + a, scores[:left])
+                        inner_tails[(group, dot)] = (
+                            scores[left:] * self.weight_scale[right]
+                        )
+                    else:
+                        f1 = jnp.concatenate(
+                            [
+                                scores[:left] * self.weight_scale[:left],
+                                inner_tails.pop((group, 0)),
+                            ],
+                            axis=0,
+                        )
+                        f2 = jnp.concatenate(
+                            [
+                                scores[left:] * self.weight_scale[right],
+                                inner_tails.pop((group, 1)),
+                            ],
+                            axis=0,
+                        )
+                        store(base + a, f1, prescaled=True)
+                        store(base + b, f2, complete=is_complete, prescaled=True)
+                else:
+                    store(base + a, scores[:left])
+                    store(base + b, scores[left:], right.start, is_complete)
             else:
                 scores = _paired_scores(logits, self.weights, k.heads, k.sublanes)
                 store(done, scores, complete=(done % _GROUP == _GROUP - 1))
@@ -641,11 +583,6 @@ class _QueryBlock(common.DenseQueryBlock):
             @pl.loop(scored_frags // _GROUP, k.fragments // _GROUP)
             def clear_scores(g):
                 k.scores[output, :, pl.ds(g * chunk, chunk)] = fill_scores
-
-            if k.block:
-                k.maxima[output] = jnp.full(
-                    k.maxima.shape[1:], -jnp.inf, k.maxima.dtype
-                )
 
         active = (
             jnp.logical_not(k.resident) & (future < self.total_tiles)
@@ -805,10 +742,9 @@ def fp8_paged_mqa_logits(
     cache_layout: PackedFP8Layout | None = None,
     query_start: jax.Array | int = 0,
     query_count: int | None = None,
-    block_maxima: int = 0,
     visible_only: bool = False,
     issue_depth: int | None = None,
-) -> jax.Array | tuple[jax.Array, ...]:
+) -> jax.Array:
     """Score request-ordered FP8 E4M3 queries [T,32,128] against paged FP8 keys.
 
     TPU v7-only (requires 4-fragment aligned key tiles). One or two int32 KV
@@ -818,14 +754,11 @@ def fp8_paged_mqa_logits(
     query_start/query_count select the output rows. Single-tile multi-group
     requests automatically retain resident keys across query groups. With
     visible_only, read only the first context_lens scores per row.
-    block_maxima=b adds FP32 [rows, ceil(max_model_len/b)] maxima for
-    power-of-two b dividing 128; read only blocks containing visible keys.
     """
     total, heads, dim = q.shape
-    block = block_maxima
     tokens = total if query_count is None else query_count
     banks, layout = common._dense_cache(kv_cache, cache_layout)
-    output = common.DenseOutput(tokens, max_model_len, block)
+    output = common.DenseOutput(tokens, max_model_len)
     if (empty := output.empty_result()) is not None:
         return empty
     info = cast(pltpu.TpuInfo, pltpu.get_tpu_info())
@@ -871,7 +804,7 @@ def fp8_paged_mqa_logits(
         tiling,
         info,
         layout,
-        (block, plan, visible_only),
+        (plan, visible_only),
         row_shift,
     )
     scaled_weights = weights if q_scale is None else weights * q_scale
@@ -884,7 +817,7 @@ def fp8_paged_mqa_logits(
         output,
         write_shape=(4,),
         name="fp8_paged_mqa_logits_dense_v2",
-        pad_tail=not (block or visible_only),
+        pad_tail=not visible_only,
         sanitize_rows=(PAGE_ROWS - 1) * (layout.page_size // PAGE_RECORDS)
         if plan
         else 0,
