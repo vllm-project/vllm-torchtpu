@@ -77,6 +77,26 @@ Qwen3.8-2.4T, and so do every other model and the PCP prefills.
   checkpoint is keyed by its hidden size and GDN geometry, because the GDN
   geometry alone is shared (Qwen3.5-122B-A10B has Qwen3.5-397B-A17B's).
 
+## Experimental kernel copies
+
+`experimental/kernels/` holds the Qwen3.8-2.4T decode profile's kernels:
+copies of shared kernels with that profile's changes (`batched_rpa/` from
+`kernels/experimental/batched_rpa`, `barrier.py` from
+`kernels/collectives/util.py`) and the kernels only this folder runs.
+The shared originals keep main's code, and only the profile's shared features
+reach the copies.
+
+- **Copy again.** Each copy's header names its source path and the main
+  commit it was copied at; main's later changes to the source are not picked
+  up. Moving a copy to a newer source is a change of its own, with end-to-end
+  TPU results on Qwen3.8-2.4T decode.
+- **Fold back.** A change moves into the shared kernel, through a review by
+  that kernel's owners, once it is gated by shape or keeps every value, and a
+  same-rig A/B on a second model shows no slower step (each feature's
+  `TODO(yinlin09)` in `model_features.py` names the condition).
+- **Delete.** When a copy equals its source again apart from its header, it is
+  deleted together with the shared feature that names it.
+
 ## Production Configs
 
 | Config | Layout | Current entry |
