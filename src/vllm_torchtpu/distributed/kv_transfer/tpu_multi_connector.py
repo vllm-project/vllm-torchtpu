@@ -32,7 +32,10 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
 )
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu.core.eviction_aware_connector import EvictionAwareConnector
+from vllm_torchtpu.core.eviction_aware_connector import (
+    EvictionAwareConnector,
+    FreeQueueReorderNotifier,
+)
 from vllm_torchtpu.core.external_prefix_probe import (
     ExternalErasureTracker,
     ExternalPrefixEligibility,
@@ -504,6 +507,13 @@ class TPUMultiConnector(MultiConnector):
         for c in self._connectors:
             if isinstance(c, EvictionAwareConnector):
                 c.attach_block_pool(block_pool)
+
+    def mark_free_queue_reordered(self) -> None:
+        # Forward external free-queue LRU rotation notifications to offloading
+        # children so write-back rescans its eviction window.
+        for c in self._connectors:
+            if isinstance(c, FreeQueueReorderNotifier):
+                c.mark_free_queue_reordered()
 
     def has_probeable_external_prefix(self, request, num_local_tokens: int) -> bool:
         # Forward O(1) eligibility checks to offloading children; children that

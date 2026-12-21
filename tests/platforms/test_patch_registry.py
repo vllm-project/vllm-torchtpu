@@ -241,6 +241,7 @@ def test_manifest_preserves_lifecycle_dependencies():
         "install_compact_prompt_tokens",
         "install_compact_sched_output",
         "apply_engine_core_pacing",
+        "install_arrival_touch",
     ]
     assert stages["platform_activation"] == (
         stages["worker_init"] + stages["model_load"]

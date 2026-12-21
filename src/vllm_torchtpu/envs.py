@@ -459,6 +459,7 @@ if TYPE_CHECKING:
     VLLM_TPU_SIBLING_HOLD: bool = False
     VLLM_TPU_SIBLING_HOLD_MAX_S: float = 4.0
     VLLM_TPU_KV_LOAD_STARTS_PER_STEP: int = 0
+    VLLM_TPU_ARRIVAL_TOUCH: bool = False
     TPU_MINIMAX_M3_DCP_MERGE_A2A_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_QCAND_GATHER_MAX_TOKENS: int = 0
     TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS: int = 0
@@ -3407,6 +3408,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_KV_LOAD_STARTS_PER_STEP": env_nonnegative_int(
         "VLLM_TPU_KV_LOAD_STARTS_PER_STEP", 0
     ),
+    # Refresh cached HBM prefix blocks (and resident compact draft SWA tail
+    # slots) to MRU in the free queue when a request arrives in waiting
+    # (`core/arrival_touch.py`). Non-pinning, zero DMA, zero remote RPC.
+    # Scheduler-side, host-only. Off (default).
+    "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH"),
     # MiniMax M3 DCP steps of at most this many tokens merge the attention
     # partials with one packed all-to-all instead of an LSE all-gather plus an
     # output reduce-scatter (`models.minimax_m3.dcp_pack`). 0 keeps the

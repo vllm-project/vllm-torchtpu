@@ -830,6 +830,16 @@ class DraftHbmSlotDirectory:
         if not req_pins:
             self._req_pinned_blocks.pop(req_id, None)
 
+    def touch_existing_blocks(self, block_ids: Sequence[int]) -> int:
+        """Move already-resident draft slots to MRU without allocating or pinning."""
+        touched = 0
+        for block_id in block_ids:
+            bid = int(block_id)
+            if bid != 0 and bid in self._block_to_slot:
+                self._block_to_slot.move_to_end(bid)
+                touched += 1
+        return touched
+
     def unpin_request(self, req_id: str) -> None:
         self._async_load_reserves.pop(req_id, None)
         pins = self._req_pinned_blocks.pop(req_id, None)

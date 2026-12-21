@@ -30,3 +30,10 @@ class EvictionAwareConnector(Protocol):
     def attach_block_pool(self, block_pool: Any) -> None:
         """Called once by the scheduler with its `BlockPool`."""
         ...
+
+
+@runtime_checkable
+class FreeQueueReorderNotifier(Protocol):
+    def mark_free_queue_reordered(self) -> None:
+        """Called when external LRU rotation changes free-queue order."""
+        ...

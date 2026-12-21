@@ -863,6 +863,10 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             self._watch_free_queue(block_pool)
             block_pool._tpu_raiden_queue_watch = True
 
+    def mark_free_queue_reordered(self) -> None:
+        """Mark the per-block write-back window stale after external LRU rotation."""
+        self._wb_window_stale = True
+
     def _watch_free_queue(self, block_pool) -> None:
         """Mark the write-back window stale when it may hold a held block
         the last scan did not take: a block left the free queue (an
@@ -2921,6 +2925,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
         (write-back reads its free queue)."""
         if self.connector_scheduler is not None:
             self.connector_scheduler.attach_block_pool(block_pool)
+
+    def mark_free_queue_reordered(self) -> None:
+        """Notify the scheduler-side write-back tracker of external LRU rotation."""
+        if self.connector_scheduler is not None:
+            self.connector_scheduler.mark_free_queue_reordered()
 
     def has_probeable_external_prefix(
         self, request: Request, num_local_tokens: int

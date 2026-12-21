@@ -156,6 +156,11 @@ PATCHES = (
         "vllm_torchtpu.core.kv_load_pacing:apply_engine_core_pacing",
         ("engine_core",),
     ),
+    # No-op unless VLLM_TPU_ARRIVAL_TOUCH.
+    Patch(
+        "vllm_torchtpu.core.arrival_touch:install_arrival_touch",
+        ("engine_core",),
+    ),
     Patch("vllm_torchtpu.layers.adapter.vision_attention", _ACTIVE),
     # Out-of-tree FP32 rotary embedding (CUDA numerics). Must be registered
     # before any RotaryEmbedding is constructed at model load.
