@@ -138,6 +138,8 @@ from vllm_torchtpu.offload.raiden_staging import (
 if TYPE_CHECKING:
     import torch
 
+    from vllm_torchtpu.offload.slru import SlruStats, SlruTracker
+
 logger = init_logger(__name__)
 
 # Keys in `count_resident_prefix`'s first probe; each later probe doubles it.
@@ -685,6 +687,8 @@ class RaidenOffloadingManager(OffloadingManager):
     _excl_evicted_keys: set[OffloadKey] | None = None
     _ERASED_KEYS_CAP: int = 1 << 19
     _ERASED_BLOCK_HASHES_CAP: int = 1 << 16
+    # Scan-resistant host-tier SLRU shadow tracker (None when off).
+    _slru: SlruTracker | None = None
 
     def __init__(
         self,
@@ -715,6 +719,9 @@ class RaidenOffloadingManager(OffloadingManager):
         # Most save sub-blocks in flight at once (0: no bound); see
         # `_launch_queued_stores`.
         max_inflight_store_sub_blocks: int = 0,
+        # Optional scan-resistant eviction policy layered over stock KVCacheStore
+        # LRU (None: off; float in (0, 1): two-segment SLRU via offload/slru.py).
+        slru_probation_frac: float | None = None,
         # Test overrides: allow injecting mock store instance and type bindings.
         store: Any = None,
         store_types: Any = None,
@@ -900,6 +907,32 @@ class RaidenOffloadingManager(OffloadingManager):
         self._piece_parent: dict[int, int] = {}
         self._piece_sub_blocks: dict[int, int] = {}
         self._next_piece_id = -1
+
+        # Scan-resistant SLRU controller (default OFF: None). All reads/writes
+        # run under self._eviction_lock; NEVER hold the lock across calls into
+        # self._store so a synchronous eviction callback cannot deadlock.
+        self._slru = None
+        if slru_probation_frac is not None:
+            from vllm_torchtpu.offload.slru import SlruTracker
+
+            self._slru = SlruTracker(
+                offload_logical_blocks_capacity,
+                slru_probation_frac,
+            )
+            if not self._supports_eviction_callback:
+                logger.warning(
+                    "TPURaidenOffloadingConnector: SLRU enabled without "
+                    "set_eviction_callback(); shadow eviction tracking will prune "
+                    "stale entries lazily on rescue misses."
+                )
+            logger.info(
+                "TPURaidenOffloadingConnector: SLRU eviction enabled for %s "
+                "(capacity=%d, protected_cap=%d, probation_frac=%.2f)",
+                raiden_job_name,
+                offload_logical_blocks_capacity,
+                self._slru.protected_cap,
+                slru_probation_frac,
+            )
 
     # -- sub-hash / block-id expansion ----------------------------------
 
@@ -1493,7 +1526,8 @@ class RaidenOffloadingManager(OffloadingManager):
 
     def _maybe_log_l3(self, interval_s: float = 30.0) -> None:
         """Emit one cumulative line per interval once any L3/peer counter moved."""
-        has_pool_activity = self._enable_global and (
+        slru = self._slru
+        has_pool_activity = (self._enable_global or slru is not None) and (
             self._stored_key_count > 0 or self._evicted_key_count > 0
         )
         if not self._l3_stats and not has_pool_activity:
@@ -1503,12 +1537,20 @@ class RaidenOffloadingManager(OffloadingManager):
             return
         self._l3_last_log = now
         parts = [f"{k}={v}" for k, v in sorted((self._l3_stats or {}).items())]
-        if self._enable_global:
+        if self._enable_global or slru is not None:
             with self._eviction_lock:
                 evicted = self._evicted_key_count
+                slru_st = slru.stats() if slru is not None else None
             parts.append(f"stored_keys={self._stored_key_count}")
             parts.append(f"evicted_keys={evicted}")
             parts.append(f"cap_keys={self._capacity_keys}")
+            if slru_st is not None:
+                parts.append(f"slru_prob={slru_st.probation}")
+                parts.append(f"slru_prot={slru_st.protected}/{slru_st.protected_cap}")
+                parts.append(f"slru_prom={slru_st.promotes}")
+                parts.append(f"slru_dem={slru_st.demotes}")
+                parts.append(f"slru_resc={slru_st.rescues}")
+                parts.append(f"slru_pruned={slru_st.pruned}")
         logger.info("KV remote (peer/L3) reads: %s", " ".join(parts))
 
     def count_resident_prefix_tiers(self, keys: Iterable[OffloadKey]) -> list[bool]:
@@ -1772,6 +1814,64 @@ class RaidenOffloadingManager(OffloadingManager):
             if held:
                 self._store.release(held)
 
+    def slru_stats(self) -> SlruStats | None:
+        """Point-in-time ``SlruStats``, or ``None`` when SLRU is disabled."""
+        slru = self._slru
+        if slru is None:
+            return None
+        with self._eviction_lock:
+            return slru.stats()
+
+    def _slru_rescue_before_insert(self, keys: list[OffloadKey]) -> None:
+        """Move protected SLRU entries sitting at the C++ LRU tail back to MRU
+        via pin-balanced ``lookup`` + ``release`` (``Δpin == 0``) before
+        ``insert()`` evicts cold probation entries.
+
+        Probes each candidate independently because ``KVCacheStore.lookup``
+        stops at the first miss; a single stale entry therefore cannot cancel
+        or prune live protected candidates behind it.
+        """
+        slru = self._slru
+        if slru is None or not keys:
+            return
+        with self._eviction_lock:
+            new_count = sum(1 for key in keys if not slru.contains(key))
+            if new_count <= 0:
+                return
+            # Cap rescues per batch so a single insert cannot spin across the
+            # whole protected segment when probation is temporarily empty.
+            to_rescue = slru.rescue_candidates(
+                new_count,
+                exclude=set(keys),
+                max_rescues=max(64, new_count * 16),
+            )
+        if not to_rescue:
+            return
+        factor = max(self._device_block_size_factor, 1)
+        host = (self._block_status.HOST, self._block_status.HOST_AND_HBM)
+        skip = (self._block_status.REMOTE, self._block_status.SHARED_STORAGE)
+        outcomes: list[tuple[OffloadKey, bool]] = []
+        for key in to_rescue:
+            sub_hashes = self._sub_hashes(key)
+            host_count = 0
+            held: list[bytes] = []
+            try:
+                for sub_hash, block in self._store.lookup(sub_hashes):
+                    if block.status not in skip:
+                        held.append(sub_hash)
+                    if block.status in host:
+                        host_count += 1
+            finally:
+                if held:
+                    self._store.release(held)
+            outcomes.append((key, host_count >= factor))
+        with self._eviction_lock:
+            for key, ok in outcomes:
+                if ok:
+                    slru.mark_rescued(key)
+                else:
+                    slru.mark_missing(key)
+
     def refresh_resident(self, keys: Sequence[OffloadKey]) -> int:
         """Move the host-resident leading run of `keys` to the LRU's MRU end.
 
@@ -1804,12 +1904,18 @@ class RaidenOffloadingManager(OffloadingManager):
             held.append(sub_hash)
         if held:
             self._store.release(held[::-1])
+            refreshed_keys = list(keys)[
+                : len(held) // max(self._device_block_size_factor, 1)
+            ]
             if self._key_refreshed is not None:
                 now = time.monotonic()
-                for key in list(keys)[
-                    : len(held) // max(self._device_block_size_factor, 1)
-                ]:
+                for key in refreshed_keys:
                     self._key_refreshed[key] = now
+            slru = self._slru
+            if slru is not None and refreshed_keys:
+                with self._eviction_lock:
+                    for key in reversed(refreshed_keys):
+                        slru.record_lru_refresh(key)
         stats = self._stats
         if stats is not None:
             stats["refreshed_entries"] += len(held)
@@ -2004,10 +2110,25 @@ class RaidenOffloadingManager(OffloadingManager):
             stats["store_keys_new"] += len(keys_to_store)
         if remote_skipped:
             self._l3_count("store_keys_remote_skipped", remote_skipped)
-        if self._lru_refresh_on_store and resident_keys:
+        slru = self._slru
+        if resident_keys and (
+            self._lru_refresh_on_store
+            or (slru is not None and self._exclusive_mode == "off")
+        ):
             # The store skips these, and nothing else refreshes them while HBM
-            # serves the chain; this flush is the last look before HBM evicts it.
+            # serves the chain; this flush is the last look before HBM evicts
+            # it. Under SLRU (non-exclusive) we also refresh even when
+            # TPU_RAIDEN_LRU_REFRESH=0 so physical C++ LRU order stays aligned
+            # with the SLRU promotion below.
             self.refresh_resident(resident_keys)
+        if slru is not None and resident_keys and self._exclusive_mode == "off":
+            # A key already resident in local host DRAM on a subsequent
+            # prepare_store is a true multi-turn reuse (Turn 1 inserts go into
+            # keys_to_store, not resident_keys). Promote in reverse order so
+            # chain head #0 remains newest in both C++ LRU and SLRU shadow.
+            with self._eviction_lock:
+                for key in reversed(resident_keys):
+                    slru.record_hit(key)
         if len(keys_to_store) > self._capacity_keys:
             return None
         # Atomic admission happens at job-submit time via insert; in-flight
@@ -2051,6 +2172,9 @@ class RaidenOffloadingManager(OffloadingManager):
                 if parsed is None:
                     continue
                 key, sub_idx = parsed
+                slru = self._slru
+                if slru is not None:
+                    slru.on_evict(key)
                 if sub_hash in discarding:
                     self._trace((key,), "erased")
                     if evicted_sink is not None:
@@ -2276,6 +2400,8 @@ class RaidenOffloadingManager(OffloadingManager):
             )
             for dev_id in device_ids
         ]
+        if self._slru is not None:
+            self._slru_rescue_before_insert(keys)
         if not self._store.insert(sub_hashes, slices, on_host=False):
             # Atomically rolled back inside Raiden; no DMA save was issued.
             logger.warning(
@@ -2341,6 +2467,13 @@ class RaidenOffloadingManager(OffloadingManager):
         self._admissions[job_id] = admission
         for sub_hash in to_save:
             self._hash_to_admission[sub_hash] = admission
+        slru = self._slru
+        if slru is not None:
+            saved_set = set(to_save)
+            with self._eviction_lock:
+                for key in keys:
+                    if any(h in saved_set for h in self._sub_hashes(key)):
+                        slru.record_insert(key)
 
     def submit_load_job(
         self,
@@ -2606,6 +2739,14 @@ class RaidenOffloadingManager(OffloadingManager):
             self._trace(admission.keys, "stored" if success else "store_failed")
             if success:
                 self._stored_key_count += len(admission.keys)
+            else:
+                slru = self._slru
+                if slru is not None and admission.saved_sub_hashes:
+                    saved_set = set(admission.saved_sub_hashes)
+                    with self._eviction_lock:
+                        for key in admission.keys:
+                            if any(h in saved_set for h in self._sub_hashes(key)):
+                                slru.on_evict(key)
             if self._stats is not None:
                 self._stats["store_jobs_ok" if success else "store_jobs_failed"] += 1
             self._finished.append(
@@ -2620,6 +2761,20 @@ class RaidenOffloadingManager(OffloadingManager):
                 self.drop_pending_exclusive(admission.req_id)
             if admission.failed:
                 self._mark_unloadable(admission)
+            slru = self._slru
+            if success and slru is not None and self._exclusive_mode == "off":
+                local_keys = [
+                    key
+                    for key in admission.keys
+                    if all(
+                        h not in admission.remote_sub_hashes
+                        for h in self._sub_hashes(key)
+                    )
+                ]
+                if local_keys:
+                    with self._eviction_lock:
+                        for key in reversed(local_keys):
+                            slru.record_hit(key)
             self._finished.append(
                 FinishedJob(
                     job_id=admission.job_id,
@@ -4657,6 +4812,19 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     ),
                     dict(storage.properties) or "none",
                 )
+            from vllm_torchtpu.offload.slru import (
+                normalize_evict_policy,
+                validate_probation_frac,
+            )
+
+            evict_policy = normalize_evict_policy(
+                envs.VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY
+            )
+            slru_frac = (
+                validate_probation_frac(envs.VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC)
+                if evict_policy == "slru"
+                else None
+            )
             self._manager = RaidenOffloadingManager(
                 kernel_physical_blocks_capacity=self.kernel_physical_blocks_capacity,
                 offload_logical_blocks_capacity=self.offload_logical_blocks_capacity,
@@ -4679,6 +4847,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB
                 ),
                 max_inflight_load_runs=envs.VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS,
+                slru_probation_frac=slru_frac,
             )
         return self._manager
 

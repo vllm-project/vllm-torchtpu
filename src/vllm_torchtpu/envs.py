@@ -381,6 +381,8 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_STORE_MIB: int = 64
     VLLM_TPU_OFFLOAD_MAX_INFLIGHT_LOAD_RUNS: int = 0
     VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH: bool = False
+    VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY: str = ""
+    VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC: float = 0.30
     TPU_RAIDEN_LRU_REFRESH: int = 0
     TPU_HOST_HEAP_REPORT: int = 0
     TPU_HOST_HEAP_USAGE_AFTER_S: int = 900
@@ -2925,6 +2927,17 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # copy only matters once HBM evicts it). Scheduler-side, host-only.
     # Same refresh as TPU_RAIDEN_LRU_REFRESH=2, but timed by the offload mode.
     "VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH": env_bool("VLLM_TPU_OFFLOAD_TOUCH_ON_FINISH"),
+    # Scan-resistant host-tier eviction policy layered over stock Raiden LRU
+    # via offload/slru.py ("" / "lru": off; "slru": two-segment
+    # probation/protected SLRU). Scheduler-side, host-only.
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY": env_str(
+        "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY", ""
+    ),
+    # Fraction of host-tier capacity reserved for the SLRU probation segment
+    # (strictly in (0, 1); default 0.30 -> 70% protected).
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC": env_float(
+        "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC", 0.30
+    ),
     # Raiden host-pool LRU refresh of chains a request already finds resident.
     # The store skips a resident key without touching it, and a key served
     # from HBM is never looked up on the host, so the head of a long-lived

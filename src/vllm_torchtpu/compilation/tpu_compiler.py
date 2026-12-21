@@ -278,6 +278,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "TPU_RAIDEN_TRANSFER_NUM_SLOTS",
     "TPU_RAIDEN_WB_DROP_COVERED",
     "TPU_RAIDEN_WB_EXCLUSIVE",
+    "VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY",
+    "VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC",
     "TPU_SIDE_CHANNEL_PORT",
     # The HBM reserve that feeds block-count sizing comes from
     # kv_transfer_config, not from this variable.
