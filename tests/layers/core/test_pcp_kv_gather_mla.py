@@ -104,6 +104,7 @@ def _fake_runner(num_computed, num_prompt, q_lens, seq_lens):
     lens[: len(seq_lens)] = seq_lens
     return SimpleNamespace(
         device=torch.device("cpu"),
+        uses_mrope=False,
         input_batch=SimpleNamespace(
             num_computed_tokens_cpu=np.asarray(num_computed, dtype=np.int32),
             num_prompt_tokens=np.asarray(num_prompt, dtype=np.int32),
@@ -141,7 +142,6 @@ def _plan_step(pcp, num_computed, num_prompt, q_lens):
             num_reqs=len(q_lens),
             num_scheduled_tokens_per_req=q_lens,
             total_num_scheduled_tokens=sum(q_lens),
-            use_max_model_len=False,
             target_num_reqs=LOCAL_REQS,
             padded_num_reqs=MAX_REQS,
         )

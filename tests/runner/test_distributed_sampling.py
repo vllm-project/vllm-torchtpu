@@ -36,7 +36,7 @@ from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -187,7 +187,12 @@ def _run_across_ranks(fn_per_rank, tp_size: int, monkeypatch):
     return [out for out in outputs if out is not None]
 
 
-def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=100000):
+def _make_batch(
+    *params: SamplingParams,
+    max_num_logprobs=None,
+    logprob_token_ids=None,
+    vocab_size=100000,
+):
     requests = {
         f"r{i}": SimpleNamespace(sampling_params=p) for i, p in enumerate(params)
     }
@@ -196,6 +201,7 @@ def _make_batch(*params: SamplingParams, max_num_logprobs=None, vocab_size=10000
         num_reqs=len(params),
         all_greedy=all(p.temperature == 0 for p in params),
         max_num_logprobs=max_num_logprobs,
+        logprob_token_ids={} if logprob_token_ids is None else logprob_token_ids,
         req_ids=[*requests, None],
         req_id_to_index={r: i for i, r in enumerate(requests)},
         temperature_cpu_tensor=torch.tensor(
@@ -738,12 +744,12 @@ def test_probe_enforces_exact_head_bias_and_allows_vllm_torchtpu_passthrough():
     assert distributed_sampling.resolve_head_owner(bias_ok, dp_lockstep=False) is (
         bias_ok
     )
-    # Greedy top-tokens ignores head bias until upstream forwarding lands.
+    # top_tokens forwards lm_head.bias, so the greedy path admits this head.
     assert (
         distributed_sampling.resolve_greedy_head_owner(
             bias_ok, dp_lockstep=False, config=Config.GREEDY
         )
-        is None
+        is bias_ok
     )
     # Omitting head.bias or passing a different tensor is rejected.
     assert (
@@ -784,6 +790,12 @@ def test_step_eligible_and_mixed_chunk_routing():
     assert not distributed_sampling.step_eligible(*_make_batch(grammar))
     assert not distributed_sampling.step_eligible(
         *_make_batch(SamplingParams(temperature=1.0), max_num_logprobs=1)
+    )
+    assert not distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": [1, 2]})
+    )
+    assert distributed_sampling.step_eligible(
+        *_make_batch(SamplingParams(temperature=1.0), logprob_token_ids={"r0": []})
     )
 
     ib_k, reqs_k = _make_batch(
@@ -852,6 +864,28 @@ def test_runner_distributed_sampling_step_gating():
     assert not runner._distributed_sampling_step_eligible()
     runner._thinking_budget = None
 
+    # A traced request gates it off while in input_batch, not while preempted.
+    replay = trace_replay.TraceReplayTracker(
+        max_num_reqs=4, device=torch.device("cpu"), upload=lambda _key, host: host
+    )
+    runner._trace_replay = replay
+
+    def new_req(req_id):
+        params = SimpleNamespace(trace_decode_token_ids=[7])
+        return SimpleNamespace(req_id=req_id, sampling_params=params)
+
+    replay.update_states(
+        SimpleNamespace(
+            scheduled_new_reqs=[new_req("preempted_req")], finished_req_ids=set()
+        )
+    )
+    assert runner._distributed_sampling_step_eligible()
+    replay.update_states(
+        SimpleNamespace(scheduled_new_reqs=[new_req("r0")], finished_req_ids=set())
+    )
+    assert not runner._distributed_sampling_step_eligible()
+    runner._trace_replay = None
+
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: True)
     assert not runner._distributed_sampling_step_eligible()
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
@@ -875,6 +909,9 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -970,9 +1007,11 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         )
 
     runner = SimpleNamespace(
+        model_adapter=None,
         _pp_handoff=None,
         _dp_step_other_decode=False,
         _thinking_budget=None,
+        _trace_replay=None,
         _routed_experts=None,
         _pp_is_first=True,
         _pp_is_last=True,
@@ -1072,6 +1111,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

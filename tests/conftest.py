@@ -72,6 +72,32 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _reset_compile_cache_key_registry():
+    """`compute_tpu_compilation_hash` marks the compile cache key registry as
+    in use for the life of the process, so without this a test that registers
+    a model directory passes or fails depending on what ran before it.
+
+    Looked up in sys.modules rather than imported, so tests that never touch
+    the compiler do not pay for (or depend on) its torch_tpu and vLLM imports;
+    a module first imported during the test is restored to its import state.
+    """
+    name = "vllm_torchtpu.compilation.tpu_compiler"
+    before = sys.modules.get(name)
+    paths = dict(before._MODEL_CACHE_KEY_PATHS) if before else {}
+    factors = dict(before._MODEL_ENV_FACTORS) if before else {}
+    computed = before._COMPILE_HASH_COMPUTED if before else False
+    yield
+    tpu_compiler = sys.modules.get(name)
+    if tpu_compiler is None:
+        return
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.clear()
+    tpu_compiler._MODEL_CACHE_KEY_PATHS.update(paths)
+    tpu_compiler._MODEL_ENV_FACTORS.clear()
+    tpu_compiler._MODEL_ENV_FACTORS.update(factors)
+    tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True)
 def _reset_warning_once():
     """`warning_once` dedups by message for the life of the process, so without
     this a test passes or fails depending on what ran before it."""
@@ -114,6 +140,26 @@ def _reset_ep_device_placement():
         if ep_mesh is not None:
             ep_mesh._GATHERED_DEVICE_IDS.clear()
             ep_mesh._PLACEMENT_KEY_READ = False
+
+    reset()
+    yield
+    reset()
+
+
+@pytest.fixture(autouse=True)
+def _reset_model_features():
+    """`model_features.configure` keeps the first config with a model for the
+    rest of the process, and `TpuPlatform.check_and_update_config` and
+    `TPUWorker.__init__` call it. Start and end every test with no features
+    collected, so one test's config does not set another's features.
+
+    Resets directly instead of through `monkeypatch`, for the reason given in
+    `_reset_ep_device_placement`."""
+
+    def reset():
+        features = sys.modules.get("vllm_torchtpu.model_features")
+        if features is not None:
+            features.reset()
 
     reset()
     yield
@@ -273,7 +319,7 @@ def make_fp8_experts(monkeypatch):
     """CPU `RoutedExperts` under `quant`, holding TP rank `tp_rank` of the experts."""
     # Here rather than in tests/layers/adapter/quantization/: see dist_ctx.
 
-    def make(quant, shard_size, *, tp_size=2, tp_rank=1):
+    def make(quant, shard_size, *, tp_size=2, tp_rank=1, load_format=None):
         from types import SimpleNamespace
 
         from vllm.config import set_current_vllm_config
@@ -337,6 +383,7 @@ def make_fp8_experts(monkeypatch):
         quant.vllm_config = SimpleNamespace(
             parallel_config=SimpleNamespace(enable_expert_parallel=False),
             model_config=SimpleNamespace(hf_config=SimpleNamespace(expert_dtype="fp8")),
+            load_config=SimpleNamespace(load_format=load_format),
         )
         with set_current_vllm_config(quant.vllm_config):
             return RoutedExperts(
@@ -348,6 +395,90 @@ def make_fp8_experts(monkeypatch):
             )
 
     return make
+
+
+@pytest.fixture
+def aliasing_clone(monkeypatch):
+    """Returns a function that makes `Tensor.clone` alias as torch_tpu may.
+
+    torch_tpu may satisfy a clone of a view that covers its whole base by
+    aliasing the base's buffer; CPU torch always copies. After the call, and
+    for the rest of the test, such a clone returns a view of the same buffer;
+    other clones still copy. Take expected values before the call.
+    """
+    real_clone = torch.Tensor.clone
+
+    def clone(self, *args, **kwargs):
+        base = self._base if self._base is not None else self
+        if self.is_contiguous() and self.numel() == base.numel():
+            return self.view(self.shape)
+        return real_clone(self, *args, **kwargs)
+
+    return lambda: monkeypatch.setattr(torch.Tensor, "clone", clone)
+
+
+@pytest.fixture
+def h2d_copies(monkeypatch):
+    """Returns a function that records host-to-device copies.
+
+    After `copies = h2d_copies("pkg/module.py")`, and for the rest of the
+    test, `copies.staged` collects each upload that a source file whose path
+    ends with that suffix makes through `stage_h2d_upload`, which keeps the
+    host tensor alive until the copy completes. Of the copies that file makes
+    itself, `copies.non_blocking` collects each `Tensor.to(<device>)` of a CPU
+    tensor with `non_blocking=True`, and `copies.blocking` each one without it
+    and each `torch.tensor(..., device=...)`; a `stage_h2d_upload` copy without
+    `non_blocking=True` goes to `copies.blocking` as well. On torch_tpu 0.2.1
+    and 0.3.0 a blocking copy waits for every program already queued on the
+    device.
+    """
+    real_to = torch.Tensor.to
+    real_tensor = torch.tensor
+    staging = "vllm_torchtpu/layers/core/attention_metadata.py"
+
+    def is_device(target):
+        return isinstance(target, torch.device) or (
+            isinstance(target, str) and target != "cpu"
+        )
+
+    def record(path):
+        copies = SimpleNamespace(blocking=[], non_blocking=[], staged=[])
+
+        def to(self, *args, **kwargs):
+            if not torch.compiler.is_compiling() and (
+                self.device.type == "cpu"
+                and is_device(kwargs.get("device", args[0] if args else None))
+            ):
+                caller = sys._getframe(1).f_code
+                if caller.co_name == "stage_h2d_upload" and caller.co_filename.endswith(
+                    staging
+                ):
+                    if sys._getframe(2).f_code.co_filename.endswith(path):
+                        if kwargs.get("non_blocking", False):
+                            copies.staged.append(tuple(self.shape))
+                        else:
+                            copies.blocking.append(("staged", tuple(self.shape)))
+                elif caller.co_filename.endswith(path):
+                    if kwargs.get("non_blocking", False):
+                        copies.non_blocking.append(("to", tuple(self.shape)))
+                    else:
+                        copies.blocking.append(("to", tuple(self.shape)))
+            return real_to(self, *args, **kwargs)
+
+        def tensor(*args, **kwargs):
+            if (
+                not torch.compiler.is_compiling()
+                and is_device(kwargs.get("device"))
+                and sys._getframe(1).f_code.co_filename.endswith(path)
+            ):
+                copies.blocking.append(("tensor", kwargs["device"]))
+            return real_tensor(*args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", to)
+        monkeypatch.setattr(torch, "tensor", tensor)
+        return copies
+
+    return record
 
 
 @pytest.fixture
@@ -369,6 +500,185 @@ def device(request):
         except Exception as e:
             pytest.fail(f"TPU requested but failed to initialize: {e}")
     return torch.device("cpu")
+
+
+@pytest.fixture
+def fp8_moe_runner_kit(monkeypatch):
+    """CPU harness for vLLM `MoERunner`s over `VllmFp8MoEMethodTPU`.
+
+    It patches the MoERunner module's forward-context, layer-registry and
+    all-reduce hooks, the DP group, and `get_tpu_info` (a tpu7x chip). It
+    returns a kit that builds the MoE config, quant method, stand-in routed
+    experts and runner. Shared by the fused MoE decode and MoE TP decode tests,
+    so a vLLM `MoERunner` change needs one edit here.
+    """
+    from types import SimpleNamespace
+
+    import vllm.distributed.parallel_state as parallel_state
+    from jax.experimental.pallas import tpu as pltpu
+    from vllm.model_executor.layers.fused_moe.fused_moe_method_base import (
+        FusedMoEMethodBase,
+    )
+    from vllm.model_executor.layers.fused_moe.routed_experts import RoutedExperts
+    from vllm.model_executor.layers.fused_moe.runner import (
+        moe_runner as moe_runner_mod,
+    )
+    from vllm.model_executor.layers.fused_moe.runner.moe_runner import MoERunner
+
+    from vllm_torchtpu.layers.adapter import moe_routing
+    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8MoEMethodTPU
+
+    class _StandInRoutedExperts(torch.nn.Module):
+        forward_monolithic = RoutedExperts.forward_monolithic
+
+        def __init__(
+            self,
+            moe_config,
+            quant_method,
+            *,
+            local_experts,
+            global_experts,
+            hidden,
+            inter,
+            scoring_func,
+            use_grouped_topk,
+            random_weights,
+        ):
+            super().__init__()
+            self.moe_config = moe_config
+            self.quant_method = quant_method
+            self.global_num_experts = global_experts
+            self.scoring_func = scoring_func
+            self.renormalize = True
+            self.use_grouped_topk = use_grouped_topk
+            self.num_expert_group = 1
+            self.topk_group = 1
+            self.custom_routing_function = None
+            self.capture_fn = None
+            self.routed_scaling_factor = 1.0
+            self.expert_placement_strategy = "linear"
+            f8 = torch.float8_e4m3fn
+
+            def param(t):
+                return torch.nn.Parameter(t, requires_grad=False)
+
+            e = local_experts
+            if random_weights:
+                self.w13_weight = param(torch.randn(e, hidden, 2 * inter).to(f8))
+                self.w2_weight = param(torch.randn(e, inter, hidden).to(f8))
+                self.w13_weight_scale_inv = param(torch.rand(e, 1, 1, 2 * inter))
+                self.w2_weight_scale_inv = param(torch.rand(e, 1, 1, hidden))
+                self.e_score_correction_bias = param(torch.rand(global_experts) * 0.1)
+            else:
+                self.w13_weight = param(torch.zeros((e, hidden, 2 * inter), dtype=f8))
+                self.w2_weight = param(torch.zeros((e, inter, hidden), dtype=f8))
+                self.w13_weight_scale_inv = param(torch.ones((e, 1, 1, 2 * inter)))
+                self.w2_weight_scale_inv = param(torch.ones((e, 1, 1, hidden)))
+                self.e_score_correction_bias = None
+            moe_routing.register_experts_start_buffer(self, device=torch.device("cpu"))
+
+        def _ensure_moe_quant_config_init(self):
+            pass
+
+    class Kit:
+        def __init__(self):
+            self.layers = {}
+            self.all_reduces = 0
+
+        def all_reduce(self, t):
+            self.all_reduces += 1
+            return t
+
+        @staticmethod
+        def moe_config(
+            *, use_ep, n_ranks, topk, hidden, in_dtype=None, skip_final_all_reduce=False
+        ):
+            par = SimpleNamespace(
+                use_ep=use_ep,
+                ep_size=n_ranks if use_ep else 1,
+                ep_rank=0,
+                tp_size=1 if use_ep else n_ranks,
+                dp_size=1,
+                pcp_size=1,
+                enable_eplb=False,
+                is_sequence_parallel=False,
+                all2all_backend="allgather_reducescatter",
+                use_fi_nvl_two_sided_kernels=False,
+                use_all2all_kernels=False,
+            )
+            return SimpleNamespace(
+                moe_parallel_config=par,
+                experts_per_token=topk,
+                in_dtype=in_dtype,
+                is_sequence_parallel=False,
+                skip_final_all_reduce=skip_final_all_reduce,
+                tp_size=par.tp_size,
+                ep_size=par.ep_size,
+                ep_rank=0,
+                dp_size=1,
+                pcp_size=1,
+                sp_size=1,
+                hidden_dim=hidden,
+                hidden_dim_unpadded=hidden,
+            )
+
+        @staticmethod
+        def fp8_method(moe_config):
+            qm = VllmFp8MoEMethodTPU.__new__(VllmFp8MoEMethodTPU)
+            FusedMoEMethodBase.__init__(qm, moe_config)
+            qm._tpu_activation_str = "silu"
+            return qm
+
+        @staticmethod
+        def routed_experts(moe_config, quant_method, **kw):
+            return _StandInRoutedExperts(moe_config, quant_method, **kw)
+
+        def runner(
+            self,
+            name,
+            moe_config,
+            routed_experts,
+            *,
+            gate=None,
+            shared_experts=None,
+            routed_scaling_factor=1.0,
+        ):
+            runner = MoERunner(
+                layer_name=name,
+                moe_config=moe_config,
+                router=SimpleNamespace(prepare_monolithic_logits=lambda logits: logits),
+                routed_experts=routed_experts,
+                gate=gate,
+                shared_experts=shared_experts,
+                routed_scaling_factor=routed_scaling_factor,
+            )
+            self.layers[name] = runner
+            return runner
+
+    kit = Kit()
+    monkeypatch.setattr(
+        pltpu,
+        "get_tpu_info",
+        lambda: pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1),
+    )
+    monkeypatch.setattr(moe_runner_mod, "get_current_vllm_config", lambda: None)
+    monkeypatch.setattr(
+        moe_runner_mod, "register_layer_for_moe_forward_op", lambda config, layer: None
+    )
+    monkeypatch.setattr(moe_runner_mod, "get_layer_from_name", kit.layers.__getitem__)
+    monkeypatch.setattr(
+        moe_runner_mod,
+        "get_forward_context",
+        lambda: SimpleNamespace(dp_metadata=None, all_moe_layers=None),
+    )
+    monkeypatch.setattr(moe_runner_mod, "is_forward_context_available", lambda: False)
+    monkeypatch.setattr(
+        moe_runner_mod, "tensor_model_parallel_all_reduce", kit.all_reduce
+    )
+    monkeypatch.setattr(
+        parallel_state, "get_dp_group", lambda: SimpleNamespace(world_size=1)
+    )
+    return kit
 
 
 def pytest_collection_finish(session):

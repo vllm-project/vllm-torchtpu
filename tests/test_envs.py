@@ -24,6 +24,7 @@ import pytest
 from vllm.config import CacheConfig, VllmConfig
 from vllm.config.aux_output import AuxOutputConfig
 
+from vllm_torchtpu import patch_registry
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 REMOVED = "USE_MOE_EP_KERNEL"
@@ -81,7 +82,17 @@ def test_startup_rejects_topk_weights_float32_env(monkeypatch, vllm_config, valu
 
 
 @pytest.mark.parametrize(
-    "key", ["tpu_moe_silu_bf16", "tpu_moe_topk_weights_float32", "tpu_rope_in_graph"]
+    "key",
+    [
+        "tpu_moe_silu_bf16",
+        "tpu_moe_topk_weights_float32",
+        "tpu_rope_in_graph",
+        "tpu_dense_sequence_parallel",
+        "tpu_defer_kv_connector_init",
+        "tpu_moe_remote_scatter",
+        "tpu_attn_batched_rpa",
+        "tpu_emit_placement",
+    ],
 )
 def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, key):
     monkeypatch.delenv(REMOVED, raising=False)
@@ -89,4 +100,35 @@ def test_startup_rejects_non_bool_additional_config(monkeypatch, vllm_config, ke
     vllm_config.additional_config = {key: "true"}
 
     with pytest.raises(ValueError, match=key):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+def test_startup_rejects_non_bool_emit_placement_after_its_patch_ran(
+    monkeypatch, vllm_config
+):
+    """The registry runs the placement patch once per process; later configs skip it."""
+    target = "vllm_torchtpu.telemetry.placement_hook:_patch_api_server_placement_hook"
+    assert any(entry.target == target for entry in patch_registry.PATCHES)
+    monkeypatch.setattr(patch_registry, "_applied", {*patch_registry._applied, target})
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    vllm_config.additional_config = {"tpu_emit_placement": "true"}
+
+    with pytest.raises(ValueError, match="tpu_emit_placement"):
+        TpuPlatform.check_and_update_config(vllm_config)
+
+
+@pytest.mark.parametrize(
+    "fused_ep_env",
+    [("USE_MOE_FUSED_EP_KERNEL", "1"), ("MOE_FUSED_EP_KERNEL_IMPL", "adaptive")],
+)
+def test_startup_rejects_routing_moe_with_fused_ep(
+    monkeypatch, vllm_config, fused_ep_env
+):
+    monkeypatch.delenv(REMOVED, raising=False)
+    monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
+    monkeypatch.setenv("TPU_USE_ROUTING_MOE", "1")
+    monkeypatch.setenv(*fused_ep_env)
+
+    with pytest.raises(ValueError, match="TPU_USE_ROUTING_MOE is exclusive"):
         TpuPlatform.check_and_update_config(vllm_config)

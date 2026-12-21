@@ -21,9 +21,6 @@ on:
     types: [created]
   pull_request_target:
     types: [opened, ready_for_review, auto_merge_disabled]
-    # Until cutover, only the canary branch, so PRs on main show no extra check.
-    # Remove this filter when setting CI_COMMANDS_LIVE=true.
-    branches: [mq-canary]
 
 permissions:
   actions: write
@@ -61,6 +58,7 @@ jobs:
           GITHUB_REPOSITORY: ${{ github.repository }}
           PR_NUMBER: ${{ github.event.issue.number || github.event.pull_request.number }}
           PR_DRAFT: ${{ github.event.pull_request.draft }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
           ACTOR_LOGIN: ${{ github.event.comment.user.login || github.event.pull_request.user.login }}
           ACTOR_TYPE: ${{ github.event.comment.user.type || github.event.pull_request.user.type }}
           COMMENT_BODY: ${{ github.event.comment.body }}

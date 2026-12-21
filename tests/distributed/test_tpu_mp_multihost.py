@@ -13,12 +13,14 @@
 # limitations under the License.
 
 import os
+import socket
 from datetime import timedelta
 from types import SimpleNamespace
-from unittest.mock import Mock, call
+from unittest.mock import ANY, Mock, call
 
 import pytest
 
+from vllm_torchtpu.distributed import pp_slices
 from vllm_torchtpu.distributed import tpu_mp_multihost as mp
 from vllm_torchtpu.platforms import tpu_platform
 
@@ -35,6 +37,8 @@ def isolated_environment(monkeypatch):
         "TORCH_TPU_XPROF_SESSION_ID",
         "TPU_NUM_HOSTS",
         "NODE_RANK",
+        "LWS_LEADER_ADDRESS",
+        "LWS_WORKER_INDEX",
         mp._DONE_SENTINEL,
         mp._DP_DONE_SENTINEL,
     ):
@@ -51,26 +55,39 @@ def test_rendezvous_port(monkeypatch, override, expected):
     assert mp._rendezvous_port(9000) == expected
 
 
+@pytest.mark.parametrize(
+    "slices", [None, [], [4, 2]], ids=["unset", "one_slice", "agreed"]
+)
 @pytest.mark.parametrize("rank", [0, 1])
-def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank):
+def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank, slices):
     values = {
         "test_ip_0": b"10.0.0.1",
         "test_ip_1": b"10.0.0.2",
-        "test_xprof_session_id": b"12345",
+        "test_sb_host_0": b"10.0.0.1",
+        "test_sb_host_1": b"10.0.0.2",
     }
+    if slices is not None:
+        # Every host publishes the same cut.
+        published = ",".join(map(str, slices))
+        values |= {
+            "test_slices_0": published.encode(),
+            "test_slices_1": published.encode(),
+        }
+    values["test_xprof_session_id"] = b"12345"
     store = Mock()
     store.get.side_effect = values.__getitem__
     create_store = Mock(return_value=store)
     monkeypatch.setattr(mp.dist, "TCPStore", create_store)
     monkeypatch.setattr(mp, "get_ip", lambda: f"10.0.0.{rank + 1}")
     monkeypatch.setattr(mp.time, "time_ns", lambda: 12345)
-    assert mp._rendezvous_host_ips(
+    assert mp._rendezvous_hosts(
         num_peers=2,
         peer_index=rank,
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="test",
-    ) == (["10.0.0.1", "10.0.0.2"], "12345")
+        slices=slices,
+    ) == (["10.0.0.1", "10.0.0.2"], ["10.0.0.1", "10.0.0.2"], "12345")
     create_store.assert_called_once_with(
         host_name="10.0.0.1",
         port=9001,
@@ -78,7 +95,12 @@ def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank):
         is_master=rank == 0,
         timeout=timedelta(seconds=300),
     )
-    expected_sets = [call(f"test_ip_{rank}", f"10.0.0.{rank + 1}")]
+    expected_sets = [
+        call(f"test_ip_{rank}", f"10.0.0.{rank + 1}"),
+        call(f"test_sb_host_{rank}", f"10.0.0.{rank + 1}"),
+    ]
+    if slices is not None:
+        expected_sets.append(call(f"test_slices_{rank}", ",".join(map(str, slices))))
     if rank == 0:
         expected_sets.append(call("test_xprof_session_id", "12345"))
     assert store.set.call_args_list == expected_sets
@@ -86,11 +108,38 @@ def test_rendezvous_orders_peers_and_shares_session(monkeypatch, rank):
     assert mp._keepalive_stores == ([store] if rank == 0 else [])
 
 
+def test_rendezvous_rejects_duplicate_slicebuilder_hosts(monkeypatch):
+    values = {
+        "test_ip_0": b"2001:db8::1",
+        "test_ip_1": b"2001:db8::2",
+        "test_sb_host_0": b"shared-host.internal",
+        "test_sb_host_1": b"shared-host.internal",
+        "test_xprof_session_id": b"12345",
+    }
+    store = Mock()
+    store.get.side_effect = values.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "2001:db8::1")
+    monkeypatch.setattr(
+        mp, "resolve_local_slicebuilder_host", lambda _ip: "shared-host.internal"
+    )
+    with pytest.raises(ValueError, match="same slicebuilder host"):
+        mp._rendezvous_hosts(
+            num_peers=2,
+            peer_index=0,
+            master_addr="2001:db8::1",
+            port=9001,
+            key_prefix="test",
+        )
+
+
 @pytest.fixture
 def bootstrap(monkeypatch):
-    rendezvous = Mock(return_value=(["10.0.0.1", "10.0.0.2"], "session"))
+    rendezvous = Mock(
+        return_value=(["10.0.0.1", "10.0.0.2"], ["10.0.0.1", "10.0.0.2"], "session")
+    )
     topology = Mock(return_value="1,2,2,2")
-    monkeypatch.setattr(mp, "_rendezvous_host_ips", rendezvous)
+    monkeypatch.setattr(mp, "_rendezvous_hosts", rendezvous)
     monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
     return rendezvous, topology
 
@@ -115,6 +164,7 @@ def test_mp_bootstrap_and_reentry(monkeypatch, bootstrap, rank, base_port):
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_nnodes",
+        slices=[],
     )
     topology.assert_called_once_with(8)
     ports = "8500,8501,8502,8503" if base_port else "8070,8071,8072,8073"
@@ -168,6 +218,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         data_parallel_rpc_port=9000,
         data_parallel_master_ip="10.0.0.1",
         world_size=2,
+        local_world_size=2,
     )
     assert mp.prepare_mp_multihost_dp_env(config, 8)
     rendezvous.assert_called_once_with(
@@ -176,6 +227,7 @@ def test_dp_bootstrap_sets_slice_and_reapplies_master_ports(
         master_addr="10.0.0.1",
         port=9001,
         key_prefix="tpu_mp_dp",
+        check_host_ips=ANY,
     )
     topology.assert_called_once_with(8)
     assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == (
@@ -208,3 +260,355 @@ def test_failed_bootstrap_can_retry(bootstrap):
     rendezvous.side_effect = None
     mp.prepare_mp_multihost_env(config)
     assert os.environ[mp._DONE_SENTINEL] == "2"
+
+
+def test_dp_master_port_list_is_derived_from_the_rpc_port():
+    ports = mp.dp_master_port_list(29550)
+    assert ports == [29650, 29651, 29652, 29653, 29654]
+    # vLLM pops ports off the list it holds; the next caller still gets five.
+    ports.pop()
+    assert mp.dp_master_port_list(29550) == [29650, 29651, 29652, 29653, 29654]
+
+
+def test_dp_bootstrap_takes_the_ports_from_the_helper(monkeypatch, bootstrap):
+    """The multi-port DP child calls the same helper (test_tpu_multiport_dp.py)."""
+    monkeypatch.setattr(mp, "dp_master_port_list", lambda rpc_port: [rpc_port, -1])
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_size_local=2,
+        data_parallel_rank=0,
+        data_parallel_rpc_port=9000,
+        data_parallel_master_ip="10.0.0.1",
+        world_size=2,
+        local_world_size=2,
+        cpu_distributed_timeout=None,
+    )
+    assert mp.prepare_mp_multihost_dp_env(config, 8)
+    assert config._data_parallel_master_port_list == [9000, -1]
+
+
+@pytest.mark.parametrize(
+    "host_ips,repeated",
+    [
+        # The four ranks of a multi-port DP server with the option off: four
+        # one-rank slices, all on this host.
+        (["10.0.0.1"] * 4, "['10.0.0.1']"),
+        (["10.0.0.1", "10.0.0.2", "10.0.0.1", "10.0.0.3"], "['10.0.0.1']"),
+        # A repeat that does not involve the first host.
+        (["10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.2"], "['10.0.0.2']"),
+    ],
+)
+def test_dp_refuses_two_slices_on_one_host(monkeypatch, host_ips, repeated):
+    """Through the real rendezvous: an IPv4 peer publishes its IP as its
+    slicebuilder host, so repeated IPs are repeated slicebuilder hosts too, and
+    this error, which names the option, must come before that check's."""
+    published = {"tpu_mp_dp_xprof_session_id": b"session"}
+    for i, ip in enumerate(host_ips):
+        published[f"tpu_mp_dp_ip_{i}"] = ip.encode()
+        published[f"tpu_mp_dp_sb_host_{i}"] = ip.encode()
+    store = Mock()
+    store.get.side_effect = published.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: host_ips[2])
+    topology = Mock(return_value="1,2,2,2")
+    monkeypatch.setattr(tpu_platform, "get_tpu_multihost_topology", topology)
+    config = SimpleNamespace(
+        data_parallel_size=4,
+        data_parallel_size_local=1,
+        data_parallel_rank=2,
+        data_parallel_rpc_port=9000,
+        data_parallel_master_ip="127.0.0.1",
+        world_size=2,
+        cpu_distributed_timeout=None,
+    )
+    with pytest.raises(ValueError) as error:
+        mp.prepare_mp_multihost_dp_env(config, 8)
+    message = str(error.value)
+    assert f"with {repeated} more than once" in message
+    assert '{"tpu_multiport_dp": {"enabled": true}}' in message
+    topology.assert_not_called()
+    assert "TORCH_TPU_SLICEBUILDER_ADDRESSES" not in os.environ
+    assert mp._DP_DONE_SENTINEL not in os.environ
+
+
+@pytest.mark.parametrize(
+    "tp_size, dp_size, dp_local, nnodes, expected",
+    [
+        (1, 1, 1, 1, 1),  # single rank
+        (2, 4, 4, 1, 8),  # TP ranks of every local DP engine
+        (16, 1, 1, 2, 8),  # nnodes > 1: only this node's TP ranks
+        (8, 8, 0, 1, 0),  # no local DP engine
+    ],
+)
+def test_local_tpu_worker_count(tp_size, dp_size, dp_local, nnodes, expected):
+    from vllm.config import ParallelConfig
+
+    pc = ParallelConfig(
+        tensor_parallel_size=tp_size,
+        data_parallel_size=dp_size,
+        data_parallel_size_local=dp_local,
+        nnodes=nnodes,
+        distributed_executor_backend="mp" if nnodes > 1 else None,
+    )
+    assert mp.local_tpu_worker_count(pc) == expected
+
+
+@pytest.mark.parametrize("mode", ["nnodes", "dp"])
+def test_mp_ipv6_slicebuilder_uses_self_published_hosts(monkeypatch, bootstrap, mode):
+    rendezvous, topology = bootstrap
+    leader_dns = "vllm-lws-0.vllm-lws.default.svc.cluster.local"
+    worker1_dns = "vllm-lws-0-1.vllm-lws.default.svc.cluster.local"
+    rendezvous.return_value = (
+        ["2001:db8::9", "2001:db8::a"],
+        [leader_dns, worker1_dns],
+        "session",
+    )
+
+    if mode == "nnodes":
+        mp.prepare_mp_multihost_env(
+            SimpleNamespace(
+                nnodes=2,
+                node_rank=0,
+                local_world_size=4,
+                master_addr=leader_dns,
+                master_port=9000,
+            )
+        )
+    else:
+        assert mp.prepare_mp_multihost_dp_env(
+            SimpleNamespace(
+                data_parallel_size=4,
+                data_parallel_size_local=2,
+                data_parallel_rank=0,
+                data_parallel_rpc_port=9000,
+                data_parallel_master_ip=leader_dns,
+                world_size=2,
+                local_world_size=2,
+            ),
+            8,
+        )
+
+    topology.assert_called_once_with(8)
+    expected = ",".join(
+        f"{host}:{8070 + slot}"
+        for host in (leader_dns, worker1_dns)
+        for slot in range(4)
+    )
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == expected
+
+
+def test_rendezvous_publishes_local_lws_ipv6_hostname(monkeypatch):
+    leader_dns = "vllm-lws-0.vllm-lws.default.svc.cluster.local"
+    worker1_dns = "vllm-lws-0-1.vllm-lws.default.svc.cluster.local"
+    monkeypatch.setenv("LWS_LEADER_ADDRESS", leader_dns)
+    monkeypatch.setenv("LWS_WORKER_INDEX", "1")
+    dns_map = {leader_dns: "2001:db8::9", worker1_dns: "2001:db8::a"}
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, *a, **kw: (
+            [(socket.AF_INET6, socket.SOCK_STREAM, 6, "", (dns_map[host], 0, 0, 0))]
+            if host in dns_map
+            else (_ for _ in ()).throw(socket.gaierror(f"unknown {host}"))
+        ),
+    )
+    stored: dict[str, bytes] = {
+        "test_ip_0": b"2001:db8::9",
+        "test_sb_host_0": leader_dns.encode(),
+        "test_xprof_session_id": b"99",
+    }
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "fd00:1::a")
+
+    host_ips, sb_hosts, session = mp._rendezvous_hosts(
+        num_peers=2,
+        peer_index=1,
+        master_addr=leader_dns,
+        port=9001,
+        key_prefix="test",
+    )
+    assert host_ips == ["2001:db8::9", "fd00:1::a"]
+    assert sb_hosts == [leader_dns, worker1_dns]
+    assert session == "99"
+
+
+def test_the_rendezvous_store_is_vllms_cached_client_of_the_master(monkeypatch):
+    from vllm.distributed import utils as vllm_utils
+
+    client = Mock(return_value=object())
+    monkeypatch.setattr(vllm_utils, "get_cached_tcp_store_client", client)
+    config = SimpleNamespace(master_addr="10.0.0.1", master_port=9000)
+    assert mp.rendezvous_store(config) is client.return_value
+    client.assert_called_once_with("10.0.0.1", 9001)
+
+
+def test_a_worker_reads_a_hosts_address_from_the_rendezvous():
+    store = Mock()
+    store.get.return_value = b"10.0.0.3"
+    assert mp.node_ip(store, 2) == "10.0.0.3"
+    store.get.assert_called_once_with("tpu_mp_nnodes_ip_2")
+
+
+def test_hosts_that_cut_the_pipeline_differently_stop_at_the_rendezvous(monkeypatch):
+    stored = {
+        "test_ip_0": b"10.0.0.1",
+        "test_sb_host_0": b"10.0.0.1",
+        "test_slices_0": b"4,4",
+        "test_xprof_session_id": b"99",
+    }
+    store = Mock()
+    store.set.side_effect = lambda k, v: stored.__setitem__(k, v.encode())
+    store.get.side_effect = stored.__getitem__
+    monkeypatch.setattr(mp.dist, "TCPStore", Mock(return_value=store))
+    monkeypatch.setattr(mp, "get_ip", lambda: "10.0.0.2")
+    # Host 1 was launched without pp_slices.
+    with pytest.raises(ValueError, match=r"node 0: \[4,4\], node 1: one slice"):
+        mp._rendezvous_hosts(
+            num_peers=2,
+            peer_index=1,
+            master_addr="10.0.0.1",
+            port=9001,
+            key_prefix="test",
+            slices=[],
+        )
+    assert stored["test_slices_1"] == b""
+
+
+def _sliced_config(rank, nnodes, local_world_size, pp):
+    return SimpleNamespace(
+        nnodes=nnodes,
+        node_rank=rank,
+        local_world_size=local_world_size,
+        master_addr="10.0.0.1",
+        master_port=9000,
+        pipeline_parallel_size=pp,
+        world_size=nnodes * local_world_size,
+    )
+
+
+def _layout(stages, nnodes, local_world_size):
+    """The cut of ``stages`` stages per slice, a stage spanning
+    ``world_size // sum(stages)`` workers."""
+    config = SimpleNamespace(
+        additional_config={"pp_slices": list(stages)},
+        parallel_config=_sliced_config(0, nnodes, local_world_size, sum(stages)),
+    )
+    return pp_slices.pipeline_slices(config)
+
+
+def _hosts(count):
+    ips = [f"10.0.0.{i + 1}" for i in range(count)]
+    return ips, [f"sb-{i}" for i in range(count)], "session"
+
+
+@pytest.mark.parametrize("rank", [0, 1, 2, 3])
+def test_a_slice_of_two_hosts_describes_its_own_hosts(bootstrap, rank):
+    rendezvous, topology = bootstrap
+    rendezvous.return_value = _hosts(4)
+    layout = _layout((4, 4), 4, 4)
+    mp.prepare_mp_multihost_env(_sliced_config(rank, 4, 4, pp=8), layout)
+    # The rendezvous spans every host of the engine, which compare slices.
+    rendezvous.assert_called_once_with(
+        num_peers=4,
+        peer_index=rank,
+        master_addr="10.0.0.1",
+        port=9001,
+        key_prefix="tpu_mp_nnodes",
+        slices=[4, 4],
+    )
+    first = rank // 2 * 2
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+        f"sb-{host}:{8070 + port}" for host in (first, first + 1) for port in range(4)
+    )
+    topology.assert_called_once_with(8)
+    assert os.environ["TORCH_TPU_TOPOLOGY"] == "1,2,2,2"
+    assert os.environ["MASTER_ADDR"] == f"10.0.0.{first + 1}"
+    assert os.environ["MASTER_PORT"] == "9000"
+    assert os.environ["TPU_NUM_HOSTS"] == "2"
+    assert os.environ["NODE_RANK"] == str(rank % 2)
+    assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session"
+    assert os.environ[mp._DONE_SENTINEL] == "4"
+
+
+_LAUNCHER_ENV = {
+    "MASTER_ADDR": "10.9.9.9",
+    "MASTER_PORT": "1234",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES": "elsewhere:1",
+    "TORCH_TPU_TOPOLOGY": "9,9,9",
+    "TPU_NUM_HOSTS": "9",
+    "NODE_RANK": "9",
+}
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+@pytest.mark.parametrize("exported", [False, True], ids=["clean", "launcher_env"])
+def test_a_slice_of_one_host_starts_like_a_one_host_deployment(
+    monkeypatch, bootstrap, rank, exported
+):
+    rendezvous, topology = bootstrap
+    rendezvous.return_value = _hosts(2)
+    if exported:
+        for key, value in _LAUNCHER_ENV.items():
+            monkeypatch.setenv(key, value)
+    seen = {}
+
+    def single_host(world_size):
+        seen["world_size"] = world_size
+        seen["env"] = {key: os.environ.get(key) for key in _LAUNCHER_ENV}
+
+    monkeypatch.setattr(
+        tpu_platform.TpuPlatform, "_prepare_singlehost_tpu_env", single_host
+    )
+    mp.prepare_mp_multihost_env(
+        _sliced_config(rank, 2, 8, pp=16), _layout((8, 8), 2, 8)
+    )
+    rendezvous.assert_called_once()
+    topology.assert_not_called()
+    # It starts from none of what describes a mesh of several hosts, as a
+    # one-host deployment that set none of them would.
+    assert seen == {"world_size": 8, "env": dict.fromkeys(_LAUNCHER_ENV)}
+    assert os.environ["TORCH_TPU_XPROF_SESSION_ID"] == "session"
+    assert os.environ[mp._DONE_SENTINEL] == "2"
+
+
+@pytest.mark.parametrize(
+    ("stages", "rank", "hosts"),
+    [
+        ((2, 1), 0, (0, 1)),
+        ((2, 1), 1, (0, 1)),
+        ((1, 2), 1, (1, 2)),
+        ((1, 2), 2, (1, 2)),
+    ],
+)
+def test_a_slice_of_two_hosts_next_to_a_slice_of_one(bootstrap, stages, rank, hosts):
+    """Three hosts of four ranks, a stage a host, as stages [2, 1] or [1, 2]."""
+    rendezvous, topology = bootstrap
+    rendezvous.return_value = _hosts(3)
+    mp.prepare_mp_multihost_env(_sliced_config(rank, 3, 4, pp=3), _layout(stages, 3, 4))
+    assert os.environ["TORCH_TPU_SLICEBUILDER_ADDRESSES"] == ",".join(
+        f"sb-{host}:{8070 + port}" for host in hosts for port in range(4)
+    )
+    topology.assert_called_once_with(8)
+    assert os.environ["MASTER_ADDR"] == f"10.0.0.{hosts[0] + 1}"
+    assert os.environ["TPU_NUM_HOSTS"] == "2"
+    assert os.environ["NODE_RANK"] == str(rank - hosts[0])
+
+
+@pytest.mark.parametrize(("stages", "rank"), [((2, 1), 2), ((1, 2), 0)])
+def test_the_slice_of_one_host_next_to_a_larger_one_starts_alone(
+    monkeypatch, bootstrap, stages, rank
+):
+    rendezvous, topology = bootstrap
+    rendezvous.return_value = _hosts(3)
+    single_host = Mock()
+    monkeypatch.setattr(
+        tpu_platform.TpuPlatform, "_prepare_singlehost_tpu_env", single_host
+    )
+    mp.prepare_mp_multihost_env(_sliced_config(rank, 3, 4, pp=3), _layout(stages, 3, 4))
+    single_host.assert_called_once_with(4)
+    topology.assert_not_called()
+    for key in ("MASTER_ADDR", "TORCH_TPU_SLICEBUILDER_ADDRESSES", "TPU_NUM_HOSTS"):
+        assert key not in os.environ

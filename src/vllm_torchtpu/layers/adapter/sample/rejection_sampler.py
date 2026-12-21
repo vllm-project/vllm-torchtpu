@@ -16,8 +16,8 @@
 from typing import TYPE_CHECKING
 
 import torch
-from vllm.v1.spec_decode.utils import unconditional_to_conditional_rates
 
+from vllm_torchtpu.compilation.helper_cache import helper_compile
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
 from vllm_torchtpu.logger import init_logger
 
@@ -25,6 +25,16 @@ if TYPE_CHECKING:
     from vllm.config.speculative import SpeculativeConfig
 
 logger = init_logger(__name__)
+
+
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+# Copied from vLLM v0.33.0 vllm/v1/spec_decode/utils.py, which v0.34.0 deletes;
+# its successor lives in Model Runner V2's GPU rejection sampler.
+def unconditional_to_conditional_rates(rates: list[float]) -> list[float]:
+    """Convert per-position unconditional rates to per-position conditional
+    rates for the early-terminating rejection loop (c_i = p_i / p_{i-1})."""
+    return [p / q if q > 0.0 else 0.0 for p, q in zip(rates, [1.0, *rates[:-1]])]
+
 
 # Placeholder token ID for rejected tokens
 PLACEHOLDER_TOKEN_ID = -1
@@ -140,8 +150,8 @@ class RejectionSampler:
             target_logits on the greedy path (TPU_GREEDY_TOP_TOKENS).
           apply_topk_topp: False skips `apply_top_k_top_p` on the non-greedy
             path. The caller passes False only when no request sets top-k or
-            top-p, where the two 32-step bisections over the vocabulary are
-            the identity (7.5 ms per 512 rows on Flash). A separate graph.
+            top-p, where the two vocabulary searches are the identity. A
+            separate graph.
           draft_probs: float32 distribution each draft token was sampled
             from (probabilistic drafting), shaped like target_logits. None
             treats the draft as one-hot (greedy drafting). Used by the
@@ -270,7 +280,7 @@ def _get_segment_info(num_draft_tokens: torch.Tensor, total_tokens: int):
     return segment_ids, group_indices
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("greedy_rejection_sample_with_segment")
 def _greedy_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,
@@ -298,7 +308,7 @@ def _greedy_rejection_sample_with_segment(
     )
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("greedy_rejection_sample_from_argmax")
 def _greedy_rejection_sample_from_argmax(
     draft_token_ids: torch.Tensor,
     target_argmax: torch.Tensor,
@@ -464,7 +474,7 @@ def _greedy_rejection_sample(
     return selected_tokens[:batch_size]
 
 
-@torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+@helper_compile("random_rejection_sample_with_segment")
 def _random_rejection_sample_with_segment(
     draft_token_ids: torch.Tensor,
     target_logits: torch.Tensor,

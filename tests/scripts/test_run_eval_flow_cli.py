@@ -15,37 +15,51 @@
 
 Every test runs against a hermetic copy of ``scripts/vllm/benchmarking`` under
 ``tmp_path`` with fixture configs, stubbed client CLIs (``lm_eval``,
-``evalscope``, ``vllm``, ``curl``), and a stubbed ``cleanup_server.sh``. Nothing
-writes to the repository tree or kills host processes.
+``evalscope``, ``vllm``, ``curl``), and a stubbed ``cleanup_server.sh``. The
+``json_schema`` suite runs the real ``eval_json_schema.py`` against the fixture
+gateway. Nothing writes to the repository tree or kills host processes.
 """
 
 from __future__ import annotations
 
-import http.server
 import importlib.util
 import json
+import os
 import pathlib
 import shutil
 import socket
 import stat
 import subprocess
-import threading
+import sys
 from typing import Any
 
 import pytest
+import yaml
 from jax.experimental.pallas import tpu as pltpu
+
+from tests.scripts.conftest import _Gateway, chat_completion
 
 _REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 _BENCHMARKING_SRC = _REPO_ROOT / "scripts" / "vllm" / "benchmarking"
 _COPIED_FILES = (
     "endpoint_url.py",
+    "eval_json_schema.py",
     "run_eval_flow.sh",
     "run_benchmarks.sh",
     "upload_results.py",
+    "agentx_points.py",
+    "bench_metrics.py",
     "bq_utils.py",
     "check_regression.py",
+    "baseline_policy.py",
+    "roofline_gate.py",
+    "agentx_gate.py",
     "publish_perf_dashboard.py",
 )
+# Data the flow's suites read: lm_eval task definitions, and the json_schema
+# suite's task configs with the schemas and the dataset they point at.
+_COPIED_DIRS = ("lm_eval_tasks", "task_configs", "structured_schemas", "datasets")
+_JSON_SCHEMA_PASS_RULE = "baselines/eval/json_schema.pass_rule.baseline.json"
 
 _FIXTURE_CONFIG = "fixture-model"
 _MULTIMODAL_CONFIG = "fixture-multimodal"
@@ -111,14 +125,20 @@ fi
 """
 
 # Stands in for a repo Python script, so a test can read the arguments the flow
-# gave it and the script never reaches a database or the network.
+# gave it and the script never reaches a database or the network. Guarded by
+# __main__ so importing a stubbed script from a sibling (such as
+# upload_results.py importing check_regression) never records the importer's
+# argv into the stub's log.
 _PYTHON_RECORD_ARGV = """import os
 import pathlib
 import sys
 
-log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (pathlib.Path(__file__).stem + ".args")
-with log.open("a") as f:
-    f.writelines(arg + "\\n" for arg in sys.argv[1:])
+if __name__ == "__main__":
+    log = pathlib.Path(os.environ["STUB_LOG_DIR"]) / (
+        pathlib.Path(__file__).stem + ".args"
+    )
+    with log.open("a") as f:
+        f.writelines(arg + "\\n" for arg in sys.argv[1:])
 """
 
 # evalscope must leave a report behind, or the flow fails the suite.
@@ -133,95 +153,6 @@ mkdir -p "$work_dir/reports/stub"
 echo '{"score": 0.5, "num": 4}' > "$work_dir/reports/stub/mmmu_pro.json"
 """
 )
-
-
-class _Gateway:
-    """Lists ``model_ids`` at ``<prefix>/v1/models`` with optional bearer auth.
-
-    ``models_reply`` replaces the model list with a raw ``(status, body)``.
-    """
-
-    def __init__(
-        self,
-        prefix: str,
-        model_ids: list[str],
-        required_api_key: str | None = None,
-        models_reply: tuple[int, bytes] | None = None,
-    ):
-        self.prefix = prefix
-        self.model_ids = model_ids
-        self.required_api_key = required_api_key
-        self.models_reply = models_reply
-        self.seen_auth_headers: list[str | None] = []
-        gateway = self
-
-        class Handler(http.server.BaseHTTPRequestHandler):
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                return
-
-            def _reply(self, status: int, obj: Any) -> None:
-                self._reply_raw(status, json.dumps(obj).encode("utf-8"))
-
-            def _reply_raw(self, status: int, body: bytes) -> None:
-                self.send_response(status)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(body)))
-                self.end_headers()
-                self.wfile.write(body)
-
-            def do_GET(self) -> None:
-                auth = self.headers.get("Authorization")
-                gateway.seen_auth_headers.append(auth)
-                if (
-                    gateway.required_api_key is not None
-                    and auth != f"Bearer {gateway.required_api_key}"
-                ):
-                    self._reply(401, {"error": "unauthorized"})
-                    return
-                if self.path != f"{gateway.prefix}/v1/models":
-                    self._reply(404, {})
-                elif gateway.models_reply is not None:
-                    self._reply_raw(*gateway.models_reply)
-                else:
-                    ids = [{"id": model_id} for model_id in gateway.model_ids]
-                    self._reply(200, {"data": ids})
-
-        self._server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        self.port = self._server.server_address[1]
-        self.url = f"http://127.0.0.1:{self.port}{prefix}"
-        # A short poll, so closing a gateway after each test does not wait 0.5 s.
-        threading.Thread(
-            target=self._server.serve_forever, args=(0.05,), daemon=True
-        ).start()
-
-    def close(self) -> None:
-        self._server.shutdown()
-        self._server.server_close()
-
-
-@pytest.fixture
-def make_gateway():
-    gateways = []
-
-    def _make(
-        prefix: str,
-        model_ids: list[str],
-        required_api_key: str | None = None,
-        models_reply: tuple[int, bytes] | None = None,
-    ) -> _Gateway:
-        gateways.append(
-            _Gateway(
-                prefix,
-                model_ids,
-                required_api_key=required_api_key,
-                models_reply=models_reply,
-            )
-        )
-        return gateways[-1]
-
-    yield _make
-    for gateway in gateways:
-        gateway.close()
 
 
 class _Flow:
@@ -239,11 +170,9 @@ class _Flow:
         self._configs_dir.mkdir(parents=True)
         (self._bench_dir / "baselines" / "eval").mkdir(parents=True)
         (self._bench_dir / "baselines" / "perf").mkdir(parents=True)
-        shutil.copytree(
-            _BENCHMARKING_SRC / "lm_eval_tasks",
-            self._bench_dir / "lm_eval_tasks",
-        )
-        for name in _COPIED_FILES:
+        for name in _COPIED_DIRS:
+            shutil.copytree(_BENCHMARKING_SRC / name, self._bench_dir / name)
+        for name in (*_COPIED_FILES, _JSON_SCHEMA_PASS_RULE):
             shutil.copy2(_BENCHMARKING_SRC / name, self._bench_dir / name)
 
         cleanup_script = self._bench_dir / "cleanup_server.sh"
@@ -282,19 +211,41 @@ class _Flow:
         """Replaces ``<name>.py`` with a stub; ``argv(name)`` reads its calls."""
         (self._bench_dir / f"{name}.py").write_text(_PYTHON_RECORD_ARGV)
 
-    def write_perf_baseline(self, config: str = _FIXTURE_CONFIG) -> str:
-        """Writes an empty v7x perf baseline; returns the path the flow passes on."""
+    def write_perf_baseline(
+        self,
+        config: str = _FIXTURE_CONFIG,
+        payload: dict[str, Any] | None = None,
+        chip: str = "v7x",
+    ) -> str:
+        """Writes a per-chip perf baseline; returns the path the flow passes on."""
         relative = (
-            f"scripts/vllm/benchmarking/baselines/perf/v7x/{config}.baseline.json"
+            f"scripts/vllm/benchmarking/baselines/perf/{chip}/{config}.baseline.json"
         )
-        (self._repo / relative).parent.mkdir()
-        (self._repo / relative).write_text("{}")
+        (self._repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (self._repo / relative).write_text(json.dumps(payload or {}))
         return relative
 
+    def write_roofline_targets(self, payload: dict[str, Any], chip: str = "v7x") -> str:
+        """Writes a per-chip roofline_targets.json; returns its repo-relative path."""
+        relative = (
+            f"scripts/vllm/benchmarking/baselines/perf/{chip}/roofline_targets.json"
+        )
+        (self._repo / relative).parent.mkdir(parents=True, exist_ok=True)
+        (self._repo / relative).write_text(json.dumps(payload))
+        return relative
+
+    def write_perf_result(self, cell_key: str, payload: dict[str, Any]) -> pathlib.Path:
+        """Writes a bench_serve cell JSON inside ``self.results_dir``."""
+        self.results_dir.mkdir(parents=True, exist_ok=True)
+        path = self.results_dir / f"{cell_key}.json"
+        path.write_text(json.dumps(payload))
+        return path
+
     def _base_env(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        py_bin = pathlib.Path(sys.executable).parent
         return {
-            "PYTHONPATH": str(self._site),
-            "PATH": f"{self._bin}:/usr/bin:/bin",
+            "PYTHONPATH": f"{self._site}{os.pathsep}{_REPO_ROOT / 'src'}",
+            "PATH": f"{self._bin}{os.pathsep}{py_bin}{os.pathsep}/usr/bin:/bin",
             "STUB_LOG_DIR": str(self._stub_logs),
             "LM_EVAL_REQUEST_CACHE_ROOT": str(self._tmp_path / "cache"),
             **(extra or {}),
@@ -371,6 +322,10 @@ class _Flow:
         """The arguments of every call to ``client``, or [] if it never ran."""
         log = self._stub_logs / f"{client}.args"
         return log.read_text().splitlines() if log.exists() else []
+
+    def clear_argv(self, client: str) -> None:
+        """Clears recorded arguments for ``client`` between calls in one test."""
+        (self._stub_logs / f"{client}.args").unlink(missing_ok=True)
 
     def values(self, client: str, flag: str) -> list[str]:
         """Each value ``client`` was given for ``flag``, in call order."""
@@ -580,6 +535,59 @@ def test_choose_served_model_raises_for_a_name_the_endpoint_does_not_list(
         )
 
     assert str(excinfo.value) == message
+
+
+def test_resolve_model_info_and_cli_subcommand(make_gateway, monkeypatch, capsys):
+    gw = make_gateway(
+        "/gw",
+        ["model-a", "model-b"],
+        required_api_key="gw-secret",
+        max_model_len=65536,
+    )
+    assert endpoint_url.resolve_model_info(gw.url, api_key="gw-secret") == (
+        "model-a",
+        65536,
+    )
+    assert endpoint_url.resolve_model_info(
+        gw.url, model="model-b", api_key="gw-secret"
+    ) == ("model-b", 65536)
+
+    monkeypatch.setenv("OPENAI_API_KEY", "gw-secret")
+    assert endpoint_url.main(["model-info", gw.url, "--model", "model-b"]) == 0
+    assert capsys.readouterr().out.strip() == "model-b\t65536"
+
+    assert endpoint_url.main(["model-info", gw.url, "--model", "missing"]) == 3
+    err = capsys.readouterr().err
+    assert "missing" in err and "model-a, model-b" in err
+
+
+@pytest.mark.parametrize(
+    ("raw_cards", "expected_len"),
+    [
+        pytest.param([{"id": "m"}], None, id="absent"),
+        pytest.param([{"id": "m", "max_model_len": 0}], None, id="zero"),
+        pytest.param([{"id": "m", "max_model_len": -1}], None, id="negative"),
+        pytest.param([{"id": "m", "max_model_len": True}], None, id="bool"),
+        pytest.param([{"id": "m", "max_model_len": "4096"}], None, id="string"),
+        pytest.param([{"id": "m", "max_model_len": 32768}], 32768, id="valid_int"),
+    ],
+)
+def test_resolve_model_info_validates_max_model_len(
+    make_gateway, raw_cards, expected_len
+):
+    body = json.dumps({"data": raw_cards}).encode("utf-8")
+    gw = make_gateway("", [], models_reply=(200, body))
+    assert endpoint_url.resolve_model_info(gw.url) == ("m", expected_len)
+
+
+def test_model_info_cli_exits_1_on_empty_or_malformed_models(make_gateway, capsys):
+    empty_gw = make_gateway("", [])
+    assert endpoint_url.main(["model-info", empty_gw.url]) == 1
+    assert "no model ids" in capsys.readouterr().err
+
+    bad_gw = make_gateway("", [], models_reply=(200, b"{not json"))
+    assert endpoint_url.main(["model-info", bad_gw.url]) == 1
+    assert "Could not list the served models" in capsys.readouterr().err
 
 
 # --- Direct run_benchmarks.sh validation tests ---
@@ -1665,6 +1673,7 @@ def _run_with_perf_check(
 ) -> subprocess.CompletedProcess[str]:
     """Runs the flow on an ``accelerator_type`` chip with its perf check on."""
     flow.stub_python_script("check_regression")
+    flow.stub_python_script("upload_results")
     return flow.run_unchecked(
         "--skip-db-upload",
         *args,
@@ -1718,12 +1727,29 @@ def test_eval_only_local_boot_uses_skip_bench_cells_and_runs_cleanup(flow):
     proc = flow.run("--perf-suites", "none", "--eval-suites", "mmlu_pro")
 
     assert "Skipping vllm bench serve cells (--skip-bench-cells)." in proc.stdout
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
     vllm_argv = flow.argv("vllm")
     assert vllm_argv[:2] == ["serve", _CONFIG_MODEL]
     assert "bench" not in vllm_argv
     assert flow.values("lm_eval", "--tasks") == ["mmlu_pro"]
     # Initial cleanup before booting + EXIT trap cleanup on finish.
     assert flow.argv("cleanup_server") == ["cleanup", "cleanup"]
+
+
+def test_upload_results_runs_cleanly_in_flow_sandbox(flow):
+    proc = flow.run(
+        "--perf-suites",
+        "none",
+        "--eval-suites",
+        "mmmu_pro",
+        env={"BUILDKITE_COMMIT": "deadbeef"},
+    )
+
+    assert "Warning: results upload failed" not in proc.stdout
+    assert "Warning: results upload failed" not in proc.stderr
+    assert "SQL for BigQuery (accuracy):" in proc.stdout
+    assert "=== Skipping BigQuery upload ===" in proc.stdout
 
 
 def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):
@@ -1742,3 +1768,598 @@ def test_gsm8k_uses_plain_chat_gen_kwargs_without_continue_final_message(flow):
         '"chat_template_kwargs": {"enable_thinking": false}}',
     ]
     assert flow.values("lm_eval", "--fewshot_as_multiturn") == ["true"]
+
+
+# --- json_schema suite ---
+
+_ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {"answer": {"type": "integer"}},
+    "required": ["answer"],
+    "additionalProperties": False,
+}
+
+
+def _write_answer_task_config(tmp_path: pathlib.Path, prompts: list[str]) -> str:
+    """Writes a one-case task config; a valid answer is ``{"answer": <int>}``."""
+    case = {
+        "name": "answer",
+        "max_tokens": 64,
+        "schema": _ANSWER_SCHEMA,
+        "prompts": prompts,
+    }
+    path = tmp_path / "answer_task.yaml"
+    path.write_text(json.dumps({"cases": [case]}))
+    return str(path)
+
+
+def _run_json_schema(
+    flow, gateway, *extra_args: str, **kwargs
+) -> subprocess.CompletedProcess[str]:
+    return flow.run_unchecked(
+        "--base-url",
+        gateway.url,
+        "--eval-suites",
+        "json_schema",
+        "--perf-suites",
+        "none",
+        *extra_args,
+        **kwargs,
+    )
+
+
+def _json_schema_results(flow) -> dict[str, Any]:
+    return json.loads((flow.results_dir / "results_json_schema.json").read_text())
+
+
+def test_json_schema_suite_passes_when_every_response_is_valid(flow, make_gateway):
+    gateway = make_gateway("/gw", ["router-served-name"])
+
+    proc = _run_json_schema(flow, gateway, "--served-model-name", "router-served-name")
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert _json_schema_results(flow) == {
+        "results": {"json_schema": {"acc,none": 1.0, "acc_stderr,none": 0.0}},
+        "meta": {
+            "model": "router-served-name",
+            "total_trials": 24,
+            "successful_trials": 24,
+            "failed_trials": [],
+        },
+    }
+    assert (
+        "| `json_schema` | acc,none | 1.0000 | 1.0000 | 0.0000 | 0.0000 | +0.0000 "
+        "| PASS |" in (flow.results_dir / "eval_check_json_schema.md").read_text()
+    )
+    assert {request["model"] for request in gateway.chat_requests} == {
+        "router-served-name"
+    }
+
+
+def test_json_schema_suite_fails_and_reports_each_invalid_response(
+    flow, make_gateway, tmp_path
+):
+    replies = {
+        "valid": chat_completion('{"answer": 42}'),
+        "wrong type": chat_completion('{"answer": "forty-two"}'),
+        "truncated": chat_completion('{"answer": 42}', finish_reason="length"),
+        "not json": chat_completion("The answer is 42."),
+        "refused": (400, {"error": "schema not supported"}),
+    }
+    task_config = _write_answer_task_config(tmp_path, list(replies))
+    config = flow.write_config(
+        "answer-task",
+        _FIXTURE_CONFIG_BODY + f'JSON_SCHEMA_TASK_CONFIG="{task_config}"\n',
+    )
+    gateway = make_gateway(
+        "",
+        [_CONFIG_MODEL],
+        chat_reply=lambda payload: replies[payload["messages"][0]["content"]],
+    )
+
+    proc = _run_json_schema(flow, gateway, config=config)
+
+    assert proc.returncode == 1
+    assert _json_schema_results(flow) == {
+        "results": {"json_schema": {"acc,none": 0.2, "acc_stderr,none": 0.0}},
+        "meta": {
+            "model": _CONFIG_MODEL,
+            "total_trials": 5,
+            "successful_trials": 1,
+            "failed_trials": [
+                {
+                    "case_name": "answer",
+                    "sample_id": "1",
+                    "finish_reason": "stop",
+                    "error": "Property 'answer': Expected JSON type integer, got str",
+                },
+                {
+                    "case_name": "answer",
+                    "sample_id": "2",
+                    "finish_reason": "length",
+                    "error": "Completion hit max_tokens (finish_reason=length)",
+                },
+                {
+                    "case_name": "answer",
+                    "sample_id": "3",
+                    "finish_reason": "stop",
+                    "error": "JSONDecodeError: Expecting value: line 1 column 1 "
+                    "(char 0)",
+                },
+                {
+                    "case_name": "answer",
+                    "sample_id": "4",
+                    "finish_reason": None,
+                    "error": 'HTTP 400: {"error": "schema not supported"}',
+                },
+            ],
+        },
+    }
+    assert "| `json_schema` | acc,none | 0.2000 | 1.0000 |" in proc.stdout
+    assert "::error::Eval regression check failed for json_schema!" in proc.stdout
+
+
+@pytest.mark.parametrize(
+    ("reply", "error_parts"),
+    [
+        pytest.param(
+            (401, {"error": "unauthorized"}),
+            ("ERROR: HTTP 401 for case ", '{"error": "unauthorized"}'),
+            id="http_401",
+        ),
+        pytest.param(
+            (403, {"error": "forbidden"}),
+            ("ERROR: HTTP 403 for case ", '{"error": "forbidden"}'),
+            id="http_403",
+        ),
+        pytest.param(
+            (404, {"error": "not found"}),
+            ("ERROR: HTTP 404 for case ", '{"error": "not found"}'),
+            id="http_404",
+        ),
+        pytest.param(
+            (429, {"error": "rate limited"}),
+            ("ERROR: HTTP 429 for case ", '{"error": "rate limited"}'),
+            id="http_429",
+        ),
+        pytest.param(
+            (503, {"error": "overloaded"}),
+            ("ERROR: HTTP 503 for case ", '{"error": "overloaded"}'),
+            id="http_503",
+        ),
+        pytest.param(
+            (200, {"object": "error"}),
+            ("ERROR: Request for case ", "KeyError('choices')"),
+            id="not_a_chat_completion",
+        ),
+    ],
+)
+def test_json_schema_suite_has_no_result_when_the_endpoint_cannot_be_evaluated(
+    flow, make_gateway, reply, error_parts
+):
+    flow.results_dir.mkdir(parents=True, exist_ok=True)
+    stale_results = flow.results_dir / "results_json_schema.json"
+    stale_results.write_text('{"results": {"json_schema": {"acc,none": 1.0}}}\n')
+    gateway = make_gateway("", [_CONFIG_MODEL], chat_reply=lambda payload: reply)
+
+    proc = _run_json_schema(flow, gateway)
+
+    assert proc.returncode == 1
+    for part in error_parts:
+        assert part in proc.stderr
+    assert "::error::eval_json_schema.py could not evaluate json_schema." in proc.stdout
+    assert not stale_results.exists()
+    assert not (flow.results_dir / "eval_check_json_schema.md").exists()
+
+
+def test_openai_api_key_reaches_the_json_schema_client(flow, make_gateway):
+    gateway = make_gateway("", [_CONFIG_MODEL], required_api_key="gw-key-123")
+
+    proc = _run_json_schema(flow, gateway, env={"OPENAI_API_KEY": "gw-key-123"})
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    meta = _json_schema_results(flow)["meta"]
+    assert (meta["total_trials"], meta["successful_trials"]) == (24, 24)
+
+
+def test_config_names_the_json_schema_task_config(flow, make_gateway, tmp_path):
+    task_config = _write_answer_task_config(tmp_path, ["What is 6 times 7?"])
+    config = flow.write_config(
+        "answer-task",
+        _FIXTURE_CONFIG_BODY + f'JSON_SCHEMA_TASK_CONFIG="{task_config}"\n',
+    )
+    gateway = make_gateway(
+        "",
+        [_CONFIG_MODEL],
+        chat_reply=lambda payload: chat_completion('{"answer": 42}'),
+    )
+
+    proc = _run_json_schema(flow, gateway, config=config)
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert gateway.chat_requests == [
+        {
+            "model": _CONFIG_MODEL,
+            "messages": [{"role": "user", "content": "What is 6 times 7?"}],
+            "temperature": 0.0,
+            "max_tokens": 64,
+            "chat_template_kwargs": {"enable_thinking": False, "thinking": False},
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {
+                    "name": "answer",
+                    "strict": True,
+                    "schema": _ANSWER_SCHEMA,
+                },
+            },
+        }
+    ]
+
+
+def test_json_schema_task_config_in_the_environment_is_ignored(
+    flow, make_gateway, tmp_path
+):
+    task_config = _write_answer_task_config(tmp_path, ["What is 6 times 7?"])
+    gateway = make_gateway("", [_CONFIG_MODEL])
+
+    proc = _run_json_schema(flow, gateway, env={"JSON_SCHEMA_TASK_CONFIG": task_config})
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert _json_schema_results(flow)["meta"]["total_trials"] == 24
+
+
+def test_missing_json_schema_task_config_fails_before_cleanup(flow):
+    config = flow.write_config(
+        "missing-task",
+        _FIXTURE_CONFIG_BODY + 'JSON_SCHEMA_TASK_CONFIG="/nonexistent/task.yaml"\n',
+    )
+
+    # No endpoint flag: this run would boot a server for the suite.
+    proc = flow.run_unchecked(
+        "--eval-suites", "mmlu_pro,json_schema", "--perf-suites", "none", config=config
+    )
+
+    assert proc.returncode == 1
+    assert (
+        "ERROR: JSON_SCHEMA_TASK_CONFIG of missing-task is not a file: "
+        "/nonexistent/task.yaml" in proc.stdout
+    )
+    assert "Running benchmarks" not in proc.stdout
+    assert flow.argv("cleanup_server") == []
+    assert flow.argv("vllm") == []
+    assert flow.argv("lm_eval") == []
+
+
+def test_eval_suites_all_runs_json_schema_after_the_other_suites(flow):
+    proc = flow.run(*flow.host_args, "--eval-suites", "all", "--perf-suites", "none")
+
+    assert _json_schema_results(flow)["meta"]["total_trials"] == 24
+    assert len(flow.server.chat_requests) == 24
+    assert proc.stdout.index("Running lm_eval for task: mbpp_plus_tpu") < (
+        proc.stdout.index("Running eval_json_schema.py for task: json_schema")
+    )
+
+
+def test_shipped_flat_json_config_gates_the_default_task_config(flow, make_gateway):
+    name = "qwen3-0.6b-structured-flat-json"
+    config = flow.write_config(
+        name, (_BENCHMARKING_SRC / "configs" / f"{name}.sh").read_text()
+    )
+    gateway = make_gateway("", ["Qwen/Qwen3-0.6B"])
+
+    # No --eval-suites: the config's EVAL_SUITES selects json_schema.
+    flow.run("--base-url", gateway.url, "--perf-suites", "none", config=config)
+
+    meta = _json_schema_results(flow)["meta"]
+    assert (meta["total_trials"], meta["successful_trials"]) == (24, 24)
+    assert {
+        request["response_format"]["json_schema"]["name"]
+        for request in gateway.chat_requests
+    } == {"flat_json", "character_schema", "tool_call_arguments"}
+
+
+@pytest.mark.parametrize(
+    ("max_num_seqs_line", "expected_concurrency"),
+    [
+        pytest.param("MAX_NUM_SEQS=8\n", "8", id="below_cap"),
+        pytest.param("MAX_NUM_SEQS=16\n", "16", id="at_cap"),
+        pytest.param("MAX_NUM_SEQS=128\n", "16", id="above_cap"),
+        pytest.param("", "16", id="default_512"),
+    ],
+)
+def test_json_schema_concurrency_is_capped_by_config_max_num_seqs(
+    flow, make_gateway, max_num_seqs_line, expected_concurrency
+):
+    flow.stub_python_script("eval_json_schema")
+    flow.stub_python_script("check_regression")
+    config = flow.write_config("low-max-seqs", _FIXTURE_CONFIG_BODY + max_num_seqs_line)
+    gateway = make_gateway("", [_CONFIG_MODEL])
+
+    proc = _run_json_schema(flow, gateway, config=config)
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert flow.values("eval_json_schema", "--concurrency") == [expected_concurrency]
+
+
+def test_pipeline_perf_schedules_nightly_single_chip_structured_flat_json():
+    pipeline = yaml.safe_load(
+        (_REPO_ROOT / ".buildkite" / "pipeline_perf.yml").read_text(encoding="utf-8")
+    )
+    steps = [
+        step
+        for group in pipeline["steps"]
+        for step in group.get("steps", [group])
+        if isinstance(step, dict)
+    ]
+    matching = [
+        step
+        for step in steps
+        if any(
+            "--config qwen3-0.6b-structured-flat-json" in cmd
+            for cmd in step.get("commands", [])
+        )
+    ]
+    assert len(matching) == 1
+    step = matching[0]
+    assert step["if"] == 'build.env("HEAVY_PERF") == "1"'
+    assert step["env"]["SHAPE"] == "${KUBE_SHAPE_SINGLE:-tpu7x-standard-1t/1x1x1}"
+    assert step["env"]["TPU_ACCELERATOR_TYPE"] == "${TPU_ACCELERATOR_TYPE:-tpu7x}"
+    command = " ".join(step["commands"])
+    assert "run_eval_flow.sh --config qwen3-0.6b-structured-flat-json" in command
+    assert "--run-lm-eval" not in command
+
+
+# --- Advisory roofline wiring in run_eval_flow.sh ---
+
+_ROOFLINE_CELL = "isl128_osl64_c1"
+
+
+def _sample_roofline_targets(config_name: str = _FIXTURE_CONFIG) -> dict[str, Any]:
+    return {
+        "schema_version": 1,
+        "targets": {
+            config_name: {
+                "num_chips": 4,
+                "cells": {
+                    _ROOFLINE_CELL: {
+                        "output_token_throughput_per_chip": 1000.0,
+                        "status": "ok",
+                    }
+                },
+            }
+        },
+        "not_modeled": {
+            "fixture-not-modeled": {
+                "reason": "speculative_decoding_not_modeled",
+                "detail": "Fixture speculative decoding config.",
+            }
+        },
+    }
+
+
+def _sample_perf_baseline(output_throughput: float = 400.0) -> dict[str, Any]:
+    return {
+        _ROOFLINE_CELL: {
+            "output_throughput": output_throughput,
+        }
+    }
+
+
+def test_advisory_roofline_emits_table_with_baseline_and_never_gates_ratio(flow):
+    """Modeled config prints advisory roofline table at low ratio and exits 0."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    expected_header = (
+        f"## Roofline speed check (`{_FIXTURE_CONFIG}`, 4 physical chips, advisory)"
+    )
+    expected_row = (
+        f"| `{_ROOFLINE_CELL}` | output_token_throughput_per_chip "
+        "| 100.00 | 1000.00 | 10.00% | ADVISORY |"
+    )
+    assert expected_header in proc.stdout
+    assert expected_row in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "PASS: all gated metrics within tolerance." in perf_log
+    assert expected_header not in perf_log
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert expected_header in roofline_log
+    assert expected_row in roofline_log
+
+
+def test_advisory_roofline_runs_without_perf_baseline(flow):
+    """Chip with roofline_targets.json emits advisory table even without a baseline."""
+    flow.stub_python_script("upload_results")
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::warning::No perf baseline for v7x" in proc.stdout
+    assert "=== Checking Advisory Roofline ===" in proc.stdout
+    expected_header = (
+        f"## Roofline speed check (`{_FIXTURE_CONFIG}`, 4 physical chips, advisory)"
+    )
+    assert expected_header in proc.stdout
+    assert "10.00% | ADVISORY |" in proc.stdout
+    assert not (flow.results_dir / "regression_check.md").exists()
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert expected_header in roofline_log
+    assert "10.00% | ADVISORY |" in roofline_log
+
+
+def test_roofline_flags_use_config_name_and_stay_advisory(flow):
+    """Runs baseline and advisory roofline as separate check_regression.py calls."""
+    flow.write_config("fixture-variant", _FIXTURE_CONFIG_BODY)
+    baseline = flow.write_perf_baseline(config=_FIXTURE_CONFIG)
+    targets = flow.write_roofline_targets(_sample_roofline_targets())
+
+    proc = _run_with_perf_check(
+        flow,
+        "tpu7x",
+        *flow.host_args,
+        "--baseline-config",
+        _FIXTURE_CONFIG,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert flow.argv("check_regression") == [
+        "--mode",
+        "perf",
+        "--tolerance",
+        "0.05",
+        "--results-dir",
+        str(flow.results_dir),
+        "--baseline",
+        baseline,
+        "--mode",
+        "perf",
+        "--results-dir",
+        str(flow.results_dir),
+        "--roofline-targets",
+        targets,
+        "--config-name",
+        _FIXTURE_CONFIG,
+    ]
+
+    # Verify --config-name follows --config rather than --baseline-config.
+    flow.clear_argv("check_regression")
+    proc2 = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        "--baseline-config",
+        _FIXTURE_CONFIG,
+        config="fixture-variant",
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+    assert proc2.returncode == 0, proc2.stderr
+    assert flow.values("check_regression", "--config-name") == ["fixture-variant"]
+    assert flow.values("check_regression", "--baseline") == [baseline]
+
+
+def test_perf_baseline_regression_still_fails_with_advisory_roofline(flow):
+    """Baseline regressions exit 1 while still printing the advisory roofline table."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(_sample_roofline_targets())
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 200.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 1, proc.stdout
+    assert "::error::Perf regression check failed!" in proc.stdout
+    assert "5.00% | ADVISORY |" in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "FAILED: 1 metric(s) regressed" in perf_log
+    assert "5.00% | ADVISORY |" not in perf_log
+    assert "PASS: advisory roofline check complete." not in perf_log
+    roofline_log = (flow.results_dir / "roofline_check.md").read_text()
+    assert "5.00% | ADVISORY |" in roofline_log
+
+
+_BROKEN_ROOFLINE_TARGETS = [
+    pytest.param(
+        {
+            "schema_version": 1,
+            "targets": {
+                _FIXTURE_CONFIG: {
+                    "cells": {
+                        _ROOFLINE_CELL: {
+                            "output_token_throughput_per_chip": 1000.0,
+                            "status": "ok",
+                        }
+                    }
+                }
+            },
+        },
+        id="missing_num_chips",
+    ),
+    pytest.param(
+        {"schema_version": 1, "targets": "not-an-object"},
+        id="schema_error",
+    ),
+]
+
+
+@pytest.mark.parametrize("broken_targets", _BROKEN_ROOFLINE_TARGETS)
+def test_broken_roofline_targets_does_not_skip_or_fail_passing_baseline(
+    flow, broken_targets
+):
+    """A broken roofline_targets.json warns without failing a passing baseline gate."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(broken_targets)
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 400.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "PASS: all gated metrics within tolerance." in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+    assert "::error::" not in proc.stdout
+    perf_log = (flow.results_dir / "regression_check.md").read_text()
+    assert "PASS: all gated metrics within tolerance." in perf_log
+
+
+@pytest.mark.parametrize("broken_targets", _BROKEN_ROOFLINE_TARGETS)
+def test_broken_roofline_targets_preserves_failing_baseline_gate(flow, broken_targets):
+    """A broken roofline_targets.json still fails exit 1 when the baseline regresses."""
+    flow.stub_python_script("upload_results")
+    flow.write_perf_baseline(payload=_sample_perf_baseline(output_throughput=400.0))
+    flow.write_roofline_targets(broken_targets)
+    flow.write_perf_result(_ROOFLINE_CELL, {"output_throughput": 200.0})
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 1, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::error::Perf regression check failed!" in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+
+
+def test_advisory_roofline_without_baseline_warns_when_results_missing(flow):
+    """Missing bench_serve results under advisory-only roofline warn and exit 0."""
+    flow.stub_python_script("upload_results")
+    flow.write_roofline_targets(_sample_roofline_targets())
+
+    proc = flow.run_unchecked(
+        "--skip-db-upload",
+        *flow.host_args,
+        env={"TPU_ACCELERATOR_TYPE": "tpu7x"},
+        skip_upload_and_perf_check=False,
+    )
+
+    assert proc.returncode == 0, f"STDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    assert "::warning::No perf baseline for v7x" in proc.stdout
+    assert "::warning::Advisory roofline check exited non-zero" in proc.stdout
+    assert "::error::" not in proc.stdout

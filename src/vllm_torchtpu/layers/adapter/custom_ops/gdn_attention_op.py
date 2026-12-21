@@ -14,14 +14,14 @@
 
 import dataclasses
 import functools
-from typing import TYPE_CHECKING, Any, Protocol, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Protocol, cast
 
 import jax
 import jax.numpy as jnp
 import torch
 from einops import rearrange
 from jax.sharding import PartitionSpec
-from torch_tpu._internal import pallas
+from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.forward_context import get_forward_context
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
@@ -64,13 +64,11 @@ from vllm_torchtpu.layers.core.gdn_attention import (
     run_jax_gdn_attention_pooled,
     run_jax_gdn_attention_pooled_pcp_prefill_projection,
 )
-from vllm_torchtpu.layers.core.sequence_layout import (
-    is_pcp_streaming_attention_metadata,
-)
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     get_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.pcp_sharding_plan import PcpShardingPlanName
 from vllm_torchtpu.utils import fresh_buffer
 
 _GDN_PCP_AXIS_NAME = "pcp"
@@ -91,6 +89,7 @@ if TYPE_CHECKING:
 
         mamba_prefill_ckpt_offsets: torch.Tensor | None
         mamba_prefill_ckpt_indices: torch.Tensor | None
+        use_pcp_streaming: bool
 
 
 logger = init_logger(__name__)
@@ -351,6 +350,9 @@ def _localize_gdn_mamba_spec_for_pcp(
 
 @QwenGatedDeltaNetAttention.register_oot
 class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBindable):
+    supported_pcp_sharding_plans: ClassVar[frozenset[PcpShardingPlanName]] = frozenset(
+        {PcpShardingPlanName.INTERLEAVED}
+    )
     # `_bm_kernel`, `_bm_region`, `set_block_major_pool` and `_bm_state_ids`
     # come from BlockMajorPoolBindable.
     _checkpoint_alignment: int | None = None
@@ -521,7 +523,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
 
     def get_state_dtype(self) -> tuple[torch.dtype, ...]:
         conv_state_dtype, temporal_state_dtype = super().get_state_dtype()
-        # TODO(kyuyeunk): Add support for performant bf16 conv state.
+        # TODO: Add support for performant bf16 conv state.
         if conv_state_dtype != torch.float32:
             logger.info(
                 "Overriding conv_state_dtype=%s to fp32 due to performance "
@@ -531,7 +533,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         conv_state_dtype = torch.float32
         return conv_state_dtype, temporal_state_dtype
 
-    def process_weights_after_loading(self, act_dtype: torch.dtype) -> None:
+    def process_weights_after_loading(self) -> None:
         """Back the conv weight with a buffer of its own 3-D shape.
 
         The upstream layer rebinds `conv1d.weight` to an `unsqueeze(1)` view
@@ -542,7 +544,6 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         standalone `tt_jit_as_strided` program before every forward. One
         `fresh_buffer` copy at load time removes that per-step program.
         """
-        del act_dtype
         w = self.conv1d.weight
         self.conv1d.weight.data = fresh_buffer(w)
 
@@ -1059,7 +1060,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         self, hidden_states: torch.Tensor, state_pool: torch.Tensor, attn_metadata
     ) -> torch.Tensor:
         """Run the mandatory fused path for an allocated pooled PCP call."""
-        if not is_pcp_streaming_attention_metadata(attn_metadata):
+        if not attn_metadata.use_pcp_streaming:
             raise RuntimeError(
                 "PCP is configured with a unified pool, but attention "
                 "metadata does not use the PCP streaming sequence layout."
@@ -1241,7 +1242,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 slot_read_offsets = getattr(
                     attn_metadata, "mamba_slot_read_offsets", None
                 )
-                use_pcp_streaming = is_pcp_streaming_attention_metadata(attn_metadata)
+                use_pcp_streaming = attn_metadata.use_pcp_streaming
                 if not use_pcp_streaming and self.num_spec > 0:
                     assert slot_read_offsets is not None, (
                         "Speculative decoding with GDN layers requires "

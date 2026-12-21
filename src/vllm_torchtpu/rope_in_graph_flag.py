@@ -17,7 +17,9 @@ Kept apart from `rope_in_graph` so the platform can validate the value at
 startup without importing vLLM's rotary layers.
 """
 
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING
+
+from vllm_torchtpu.additional_config_flags import additional_config_bool
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
@@ -26,17 +28,10 @@ if TYPE_CHECKING:
 # precomputed [max_position, rotary_dim] HBM table. Off by default.
 # TODO(#2747): flip the default to true once serving and nightly coverage are
 # validated; remove this key together with TPU_ROPE_CACHE_TRUNCATE and
-# TPU_ROPE_CACHE_ROW_MAJOR once the DeepSeek-V4 Pallas kernels no longer read
-# the table.
+# TPU_ROPE_CACHE_ROW_MAJOR one release after the default flips to true.
 KEY = "tpu_rope_in_graph"
 
 
 def in_graph_enabled(vllm_config: "VllmConfig | None") -> bool:
     """Returns the setting; a non-bool value raises."""
-    if vllm_config is None:
-        return False
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
-    value = additional_config.get(KEY, False)
-    if not isinstance(value, bool):
-        raise ValueError(f"additional_config[{KEY!r}] must be a bool, got {value!r}")
-    return value
+    return additional_config_bool(vllm_config, KEY)

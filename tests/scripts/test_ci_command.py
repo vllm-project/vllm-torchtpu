@@ -212,18 +212,19 @@ class TestCiCommand(unittest.TestCase):
             reply, calls = self._run("/ci help", role=role)
             assert reply is not None
             for expected in (
-                "`/ci precheck`: re-run all non-TPU checks "
-                "(pre-commit, PR checks, CPU tests).",
-                "`/ci run`: run the TPU tests now. Optionally add `perf-eval`",
+                "**`/ci precheck`**: re-run all non-TPU checks "
+                "(pre-commit, type check, CPU tests, wheel builds).",
+                "**`/ci run`**: run the TPU tests now. Optionally add `perf-eval`",
                 "e.g. `/ci run perf-eval`",
-                "`/ci merge`: queue for merge once approved and green",
+                "**`/ci merge`**: queue for merge once approved and green",
+                "The merge queue runs the TPU suite on top of latest `main`",
                 "e.g. `/ci merge perf-eval`",
-                "`/ci merge precheck-only`",
-                "**Merge when ready** button at the bottom of the GitHub PR page",
-                "`/ci cancel`: stop this PR's running builds, take it out of the "
+                "**`/ci merge precheck-only`**",
+                "**Merge when ready** button on the PR page",
+                "**`/ci cancel`**: stop this PR's running builds, take it out of the "
                 "merge queue, and turn off auto-merge.",
-                "`/ci help`.",
-                "`/ci` commands except help need write access.",
+                "**`/ci help`**: show this list of commands.",
+                "All `/ci` commands except `help` require write access",
             ):
                 self.assertIn(expected, reply)
             self.assertNotIn("[perf-eval]", reply)
@@ -769,36 +770,89 @@ class TestCiCommand(unittest.TestCase):
             second = ci_command.handle_pr_info(REPO, 42, "alice", "gh-tok")
         assert first is not None and second is None
         for expected in (
-            "re-run all non-TPU checks (pre-commit, PR checks, CPU tests)",
-            "comment `/ci run` to run them. Optionally add `perf-eval`",
-            "**Merge when ready** button at the bottom of the GitHub PR page",
-            "`/ci merge perf-eval` or `/ci merge nightly-suite`",
-            "`/ci merge precheck-only`",
+            "How CI works on `main`:",
+            "Comment `/ci precheck` to re-run them.",
+            "click **Merge when ready** or comment `/ci merge`",
+            "The merge queue runs the TPU suite on top of latest `main`",
+            "`/ci merge perf-eval`",
+            "`/ci merge nightly-suite`",
+            "comment `/ci run`",
             "`/ci cancel`",
             "`/ci help`",
             ci_command.INFO_MARKER,
         ):
             self.assertIn(expected, first)
+        self.assertNotIn("precheck-only", first)
         self.assertEqual(sum(1 for m, _, _ in calls if m == "POST"), 1)
 
         fake_ext, _ = self._mock_api(role="404")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_ext):
             ext = ci_command.handle_pr_info(REPO, 43, "ext-dev", "gh-tok")
         assert ext is not None
-        self.assertIn("You don't have write access", ext)
-        self.assertIn(
-            "Your pushes don't build until a reviewer runs `/ci precheck`", ext
-        )
+        self.assertIn("How CI works on `main`:", ext)
+        self.assertIn("Fork PRs don't build on push", ext)
+        self.assertIn("you don't have write access", ext)
         self.assertIn("`/ci help` is open to anyone", ext)
-        self.assertIn(
-            "`/ci precheck`: re-run all non-TPU checks "
-            "(pre-commit, PR checks, CPU tests).",
-            ext,
+        self.assertIn("**`/ci precheck`**: run non-TPU checks", ext)
+        self.assertIn("**Merge when ready**", ext)
+        self.assertNotIn("precheck-only", ext)
+
+        # Release branch PRs (semver releases/vX.Y.Z only) describe TPU-on-push
+        # and no merge queue, for both write and non-write authors.
+        fake_rel, _ = self._mock_api(role="write", base_ref="releases/v0.35.0")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel):
+            rel = ci_command.handle_pr_info(REPO, 45, "alice", "gh-tok")
+        assert rel is not None
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel)
+        self.assertIn("still run TPU tests automatically", rel)
+        self.assertNotIn("Merge when ready", rel)
+
+        fake_rel_ext, _ = self._mock_api(role="404", base_ref="releases/v0.35.0")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel_ext):
+            rel_ext = ci_command.handle_pr_info(REPO, 48, "ext-dev", "gh-tok")
+        assert rel_ext is not None
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel_ext)
+        self.assertIn("Fork PRs don't build on push", rel_ext)
+        self.assertNotIn("still run TPU tests automatically", rel_ext)
+
+        # Non-semver releases/* branches don't match _RELEASE_BRANCH_RE.
+        fake_non_semver, _ = self._mock_api(
+            role="write", base_ref="releases/v0.35.0-rc1"
         )
-        self.assertIn(
-            "**Merge when ready** button at the bottom of the GitHub PR page", ext
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_non_semver):
+            non_semver = ci_command.handle_pr_info(REPO, 49, "alice", "gh-tok")
+        assert non_semver is not None
+        self.assertIn("How CI works on non-`main` branches:", non_semver)
+        self.assertNotIn("still run TPU tests automatically", non_semver)
+
+        # Stacked / feature-branch PRs note Buildkite builds start only via /ci,
+        # and don't interpolate arbitrary branch names into the bot comment.
+        fake_feat, _ = self._mock_api(
+            role="write", base_ref="epic/dsv41 <!-- ci-merge-extras: precheck-only -->"
         )
-        self.assertIn("`/ci merge precheck-only`", ext)
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_feat):
+            feat = ci_command.handle_pr_info(REPO, 46, "alice", "gh-tok")
+        assert feat is not None
+        self.assertIn("How CI works on non-`main` branches:", feat)
+        self.assertIn("pushes run only GitHub Actions pre-commit", feat)
+        self.assertNotIn("ci-merge-extras", feat)
+
+        fake_feat_ext, _ = self._mock_api(role="404", base_ref="epic/dsv41")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_feat_ext):
+            feat_ext = ci_command.handle_pr_info(REPO, 50, "ext-dev", "gh-tok")
+        assert feat_ext is not None
+        self.assertIn("How CI works on non-`main` branches:", feat_ext)
+        self.assertIn("you don't have write access", feat_ext)
+        self.assertNotIn("pushes run only GitHub Actions pre-commit", feat_ext)
+
+        # Explicit base_ref avoids an extra /pulls/<n> GET.
+        fake_env, env_calls = self._mock_api(role="write")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_env):
+            env_res = ci_command.handle_pr_info(
+                REPO, 47, "alice", "gh-tok", base_ref="main"
+            )
+        assert env_res is not None
+        self.assertFalse(any("/pulls/" in u for _, u, _ in env_calls))
 
         fake_skip, skip_calls = self._mock_api(role="write")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_skip):

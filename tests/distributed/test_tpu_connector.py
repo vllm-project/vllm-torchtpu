@@ -441,7 +441,7 @@ def test_pd_completion_preserves_hash_only_additional_config():
     )
 
     cfg = _make_vllm_config()
-    cfg.additional_config = SimpleNamespace(compute_hash=lambda: "test")
+    cfg.additional_config = SimpleNamespace(compile_factors=lambda: {"name": "test"})
     assert send_completion_enabled(cfg) is False
 
 
@@ -3099,8 +3099,21 @@ class TestTPURaidenConnectorWorker:
                 patch(
                     f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 8, create=True
                 ),
+                patch(f"{_MOD}.logger.info") as info_log,
             ):
                 worker.register_runner(runner)
+
+            (registered,) = [
+                call.args[0] % call.args[1:]
+                for call in info_log.call_args_list
+                if "Raiden work unit registered" in call.args[0]
+            ]
+            assert registered.endswith(
+                'layout_fingerprint_payload={"element_size_in_bits": 8, '
+                '"libtpu": "test-libtpu", "minor_to_major": [4, 3, 2, 1, 0], '
+                '"schema": "qwen35-fa-raw-layout-fingerprint-v1", '
+                '"tiles": [[4, 128], [4, 1]], "torch_tpu": "test-torch-tpu"}'
+            )
 
             assert len(facade.register_work_unit_calls) == 1
             call = facade.register_work_unit_calls[0]
@@ -4710,7 +4723,8 @@ class TestTPURaidenConnectorWorker:
         log.assert_called_once()
         message = log.call_args.args[0] % log.call_args.args[1:]
         assert "before receiver arming" in message
-        assert "compare layout_fingerprint" in message
+        assert "tpu_rope_in_graph" in message
+        assert "compare layout_fingerprint and layout_fingerprint_payload" in message
 
     def test_stage3_missing_registration_then_cancelled_does_not_retry(self):
         worker = _make_raiden_worker(
@@ -6883,8 +6897,96 @@ def test_stage3_layout_measures_the_block_major_pool():
     ):
         result = worker._measure_stage3_layout(manifest)
 
-    measure.assert_called_once_with(manifest, block_major=True)
+    measure.assert_called_once_with(manifest, block_major=True, rope_in_graph=False)
     assert result == ("fingerprint", payload, 256)
+
+
+@pytest.mark.parametrize("in_graph", [True, False])
+@pytest.mark.parametrize("family", ["fa", "dsv4", "glm", "kimi", "sol"])
+def test_stage3_layout_forwards_rope_in_graph(family, in_graph):
+    worker, runner = _block_major_admission_worker()
+    worker.runner = runner
+    worker.vllm_config.additional_config = {"tpu_rope_in_graph": in_graph}
+    manifest = object()
+    sol_mod = "vllm_torchtpu.distributed.kv_transfer.raiden.seq_on_lane"
+    payload = {"rope_in_graph": in_graph}
+
+    if family == "dsv4":
+        with (
+            patch(f"{_MOD}._use_raiden_dsv4_admission", return_value=True),
+            patch(
+                f"{_FINGERPRINT}.measured_dsv4_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(manifest, rope_in_graph=in_graph)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+    elif family == "kimi":
+        worker._stage3_kimi = True
+        worker.vllm_config.model_config.hf_text_config.linear_attn_config = {
+            "num_heads": 8
+        }
+        with (
+            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_TRANSFER_PARALLELISM", 4),
+            patch(
+                f"{_FINGERPRINT}.measured_kimi_k3_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+        measure.assert_called_once_with(
+            manifest,
+            page_tokens=expected_tokens,
+            state_fragment_heads=2,
+            state_fragments=4,
+            rope_in_graph=in_graph,
+        )
+    elif family == "glm":
+        with (
+            patch(f"{_MOD}._use_raiden_glm_admission", return_value=True),
+            patch(f"{_MOD}._use_per_layer_pool_tags", return_value=False),
+            patch(
+                f"{_FINGERPRINT}.measured_glm_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        expected_tokens = int(worker.vllm_config.cache_config.block_size)
+        measure.assert_called_once_with(
+            manifest,
+            page_tokens=expected_tokens,
+            rope_in_graph=in_graph,
+            hash_indexer=True,
+        )
+    elif family == "sol":
+        with (
+            patch(f"{_MOD}._raiden_seq_on_lane_layout", return_value=True),
+            patch(
+                f"{sol_mod}.measured_sol_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+            patch(f"{sol_mod}.sol_fa_page_tokens", return_value=128),
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(manifest, rope_in_graph=in_graph)
+        expected_tokens = 128
+    else:
+        with (
+            patch(
+                f"{_FINGERPRINT}.measured_fa_layout_fingerprint",
+                return_value=("fp", payload),
+            ) as measure,
+            patch(f"{_FINGERPRINT}.fa_page_tokens", return_value=256),
+        ):
+            result = worker._measure_stage3_layout(manifest)
+        measure.assert_called_once_with(
+            manifest, block_major=True, rope_in_graph=in_graph
+        )
+        expected_tokens = 256
+
+    assert result == ("fp", payload, expected_tokens)
 
 
 class TestGlmPipelineParallelProducer:
@@ -7048,7 +7150,7 @@ def _scheduler_output(
 
     new_reqs: (req_id, per-group block ids, num_computed_tokens) triples.
     cached_reqs: (req_id, per-group new block ids or None,
-    num_computed_tokens, resumed) tuples.
+    num_computed_tokens) triples.
     """
     return SimpleNamespace(
         scheduled_new_reqs=[
@@ -7059,7 +7161,6 @@ def _scheduler_output(
         ],
         scheduled_cached_reqs=SimpleNamespace(
             req_ids=[entry[0] for entry in cached_reqs],
-            resumed_req_ids={entry[0] for entry in cached_reqs if entry[3]},
             new_block_ids=[entry[1] for entry in cached_reqs],
             num_computed_tokens=[entry[2] for entry in cached_reqs],
         ),
@@ -7136,7 +7237,7 @@ class TestPipelineParallelRegisterAhead:
             )
             second = producer.build_connector_meta(
                 _scheduler_output(
-                    cached_reqs=[("chunked", ([101],), 16, False)],
+                    cached_reqs=[("chunked", ([101],), 16)],
                     num_scheduled_tokens={"chunked": 16},
                 )
             )
@@ -7177,8 +7278,9 @@ class TestPipelineParallelRegisterAhead:
             )
             assert producer._stage3_finished_sends == {}
             resumed = producer.build_connector_meta(
+                # vLLM >= 0.34 re-sends a resumed request as a new one.
                 _scheduler_output(
-                    cached_reqs=[("preempted", ([200, 201],), 0, True)],
+                    new_reqs=[("preempted", ([200, 201],), 0)],
                     num_scheduled_tokens={"preempted": self.PROMPT},
                 )
             )
@@ -7562,7 +7664,7 @@ class TestContextParallelRegisterAhead:
             )
             second = producer.build_connector_meta(
                 _scheduler_output(
-                    cached_reqs=[("chunked", ([101],), 32_768, False)],
+                    cached_reqs=[("chunked", ([101],), 32_768)],
                     num_scheduled_tokens={"chunked": self.PROMPT - 32_768},
                 )
             )

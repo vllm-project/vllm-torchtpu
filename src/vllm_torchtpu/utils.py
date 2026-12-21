@@ -11,10 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import contextlib
 import importlib
 import os
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from functools import wraps
 from typing import Any, NamedTuple, cast
 
@@ -107,7 +108,7 @@ def hbm_usage_bytes(devices: Any) -> list[tuple[int, int]]:
     if multihost_backend == "ray":
         # MemoryStats is only supported for addressable PjRt devices.
         # Assume all the devices have similar memory usage for now.
-        # TODO(ranlihao): find a proper way to get the memory usage of each device.
+        # TODO: find a proper way to get the memory usage of each device.
         for device in devices:
             try:
                 hbm_used = device.memory_stats()["bytes_in_use"]
@@ -236,12 +237,26 @@ class HbmReserves(NamedTuple):
       lora_slot_write: what an adapter swap holds while it runs.
       pp_handoff:      what the buffered pipeline hand-off's buffers take.
       routed_experts:  what the routed-experts capture tables take.
+      megakernel:      what the megakernel's compiled steps and bind buffers
+                       take (allocated at capture_model).
+      draft_step:      the transients of a DFlash2 draft step, whose warmup
+                       runs only after the KV cache is sized.
+      draft_probs:     what probabilistic DSpark drafting holds: the buffer
+                       of draft distributions q, kept from precompile on,
+                       and while a step runs, one chunk's q, noise and draft
+                       logits and the q a verify chunk gathers.
+      encoder_rows:    what encoder outputs held by row handles take
+                       beyond vLLM's per-item outputs (their padding).
     """
 
     kv_connector: int
     lora_slot_write: int
     pp_handoff: int
     routed_experts: int
+    megakernel: int = 0
+    draft_step: int = 0
+    draft_probs: int = 0
+    encoder_rows: int = 0
 
 
 def compute_hbm_budget(devices: Any, gpu_memory_utilization: float) -> HbmBudget:
@@ -366,6 +381,24 @@ def tpu_bind_kv_cache(
         forward_context[layer_name].kv_cache = kv_cache
 
 
+_UNSET = object()
+
+
+@contextlib.contextmanager
+def override_attribute(obj: Any, name: str, value: Any) -> Iterator[None]:
+    """Shadow `obj.<name>` with `value` on the instance while the block runs,
+    then restore the instance's own value or, without one, its class's."""
+    previous = obj.__dict__.get(name, _UNSET)
+    setattr(obj, name, value)
+    try:
+        yield
+    finally:
+        if previous is _UNSET:
+            del obj.__dict__[name]
+        else:
+            setattr(obj, name, previous)
+
+
 def synchronize_device() -> None:
     """Synchronize the TPU hardware execution stream (Device Stream Barrier).
 
@@ -440,6 +473,9 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
     substitute: the result is a dtype view, and a model loaded that way halted
     at its first warmup step in torch_tpu's `tt_jit_execute_as_strided`
     programs.
+
+    TODO: a plain clone once the pinned torch_tpu has the fix for
+    https://github.com/google-pytorch/torch_tpu/issues/7425.
     """
     out = torch.clone(t, memory_format=torch.contiguous_format)
     if out.device.type == "tpu":
@@ -448,3 +484,35 @@ def fresh_buffer(t: torch.Tensor) -> torch.Tensor:
         else:
             out = out + 0
     return out
+
+
+class HostScheduleModel:
+    """Mixin for models that read ``AttentionMetadata.host_schedule``.
+
+    ``TPUModelRunner`` constructs ``HostScheduleSnapshot`` on
+    ``SequenceLayoutKind.ALL`` steps (and all-zero snapshots on idle
+    ``dp_lockstep`` ALL-layout dummy runs) only when the loaded model
+    subclasses ``HostScheduleModel``.
+    """
+
+
+class TokenLookbackModel:
+    """Mixin requesting per-step host token lookback windows.
+
+    Set ``token_lookback_depth`` to the number of preceding token IDs per
+    request that ``TPUModelRunner`` stages and passes to ``model.forward`` as
+    ``lookback_token_ids`` (``int32[max_num_reqs, token_lookback_depth]``).
+    ``0`` disables lookback staging and omits the kwarg.
+
+    For each active request row at ``num_computed_tokens`` position ``start``,
+    column ``k`` (``0 <= k < token_lookback_depth``) holds the token ID at
+    position ``start - (k + 1)`` (reverse offset order). Positions outside
+    ``[0, max(num_prompt_tokens, replay_start))`` — including generated tokens
+    during normal decode — are filled with ``-1`` (``LOOKBACK_PAD_TOKEN_ID``);
+    unlike upstream vLLM v0.34.0's stateless path, models using this mixin are
+    expected to resolve generated history from device-side cache and only use
+    host lookback for prompt tokens and pre-``replay_start`` tokens skipped
+    during bounded replay.
+    """
+
+    token_lookback_depth: int = 0

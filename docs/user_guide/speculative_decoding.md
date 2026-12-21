@@ -105,6 +105,73 @@ The startup profile times decode-shaped verify steps at several request counts, 
 - Not supported with LoRA, pipeline parallelism, prefill context parallelism, or `--enforce-eager`.
 - vLLM's acceptance-rate metric counts unverified drafts as rejected; the mean acceptance length stays comparable.
 
+#### Probabilistic drafting
+
+DSpark drafts greedily by default. With `"draft_sample_method": "probabilistic"`, each Markov step of a sampled request draws its draft token at the request's temperature, and the drafter keeps the distribution q it drew from. Verification then accepts a draft with probability min(1, p / q) and resamples a rejected one from max(0, p - q), where p is the target distribution. Requests at temperature 0 still draft and verify greedily. Top-k and top-p apply to the target, not to the draft, so q is the exact proposal.
+
+This command was run on one TPU v7x 2x2x1 host, where it reserved 12.46 GiB per rank (see [HBM reserve](#hbm-reserve)):
+
+```bash
+vllm serve Qwen/Qwen3-4B \
+  --tensor-parallel-size 2 \
+  --max-model-len 10240 \
+  --max-num-seqs 512 \
+  --max-num-batched-tokens 8192 \
+  --gpu-memory-utilization 0.85 \
+  --async-scheduling \
+  --speculative-config '{
+    "method": "dspark",
+    "model": "deepseek-ai/dspark_qwen3_4b_block7",
+    "num_speculative_tokens": 7,
+    "draft_tensor_parallel_size": 2,
+    "draft_sample_method": "probabilistic"
+  }'
+```
+
+Limits:
+
+- It needs a full-vocab drafter. A drafter whose `draft_vocab_size` differs from the target's vocabulary drafts greedily, and the server logs a warning.
+- Under tensor parallelism, the drafter must be sharded like the target (`draft_tensor_parallel_size` equal to `--tensor-parallel-size`). A replicated drafter (`"draft_tensor_parallel_size": 1`) drafts greedily, and the server logs a warning.
+- Adaptive verification turns off, with a warning: the confidence head scores only greedy drafts.
+- A draft chunk with more rows than the HBM reserve counted drafts greedily, and the server warns once. This happens when the KV-cache setup raises the per-step request caps after the reserve was sized. Those drafts still verify exactly, with lower acceptance.
+
+##### HBM reserve
+
+The startup memory profile never drafts, so the server sets HBM aside for probabilistic drafting before it sizes the KV cache, and logs it as `draft_probs_hbm_reserve_gb` in the `Memory statistics` line. With vocabulary V, K = `num_speculative_tokens`, R = `--max-num-seqs` (raised to 8 if lower), B the query block (K tokens for a dense checkpoint, K + 1 for a speculators-format one), `rows` the largest draft bucket's tokens divided by B, and L the longest verify chunk's padded logits length, the reserve holds:
+
+| Term | Shape | dtype |
+|---|---|---|
+| q buffer, kept from precompile on | `[R + rows, K, V]` | float32 |
+| one draft chunk's q, before it is written to the buffer | `[rows, K, V]` | float32 |
+| one draft chunk's uniform noise | `[K, rows, V]` | float32 |
+| the q one verify chunk gathers | `[L, V]` | float32 |
+| one draft chunk's draft logits, held until sampling ends | `[rows * B, V]` | model dtype |
+
+For the command above (`Qwen/Qwen3-4B` with `deepseek-ai/dspark_qwen3_4b_block7`, a dense checkpoint: V = 151,936, K = B = 7, R = 512, bfloat16), assuming the default token buckets (powers of two from 16 up to `--max-num-batched-tokens`) and that every chunk holds up to 512 requests at `--max-model-len 10240`:
+
+- A full chunk drafts 512 × 7 = 3,584 tokens, which pads to the 4,096-token bucket, so rows = 4,096 // 7 = 585.
+- The longest verify chunk samples 512 × (K + 1) = 4,096 positions, so L = 4,096.
+
+| Term | Rows × V × bytes | GiB |
+|---|---|---|
+| q buffer | 7 × (512 + 585) = 7,679 × 151,936 × 4 | 4.35 |
+| one chunk's q | 7 × 585 = 4,095 × 151,936 × 4 | 2.32 |
+| noise | 4,095 × 151,936 × 4 | 2.32 |
+| gathered q | 4,096 × 151,936 × 4 | 2.32 |
+| draft logits | 585 × 7 = 4,095 × 151,936 × 2 | 1.16 |
+| **Total** | | **12.46** |
+
+Every term grows with `--max-num-seqs`. If the reserve does not fit, lower `--max-num-seqs` or draft greedily.
+
+### DFlash and DSpark with decode context parallelism
+
+With `--decode-context-parallel-size` (DCP) above 1, each draft attention layer keeps its KV whole on every rank: the draft attends over the full context with its own (non-causal) mask, as without DCP, and reads its KV through the target's block table.
+
+- Requires `--disable-hybrid-kv-cache-manager`. The draft layer must share the target's single KV cache group, so the server rejects at startup: the hybrid KV cache manager (on by default), models with Mamba or linear-attention layers (for example GDN hybrids such as `Qwen3.5`, which cannot turn the hybrid manager off), and the unified KV block pool.
+- The draft layer's KV page must match the target's at `--block-size` (same KV heads per rank and head size). Otherwise the attention layers' page sizes differ and the server rejects at startup, for example a `draft_tensor_parallel_size` 1 draft that holds more KV heads on each rank than the target.
+- The draft KV takes more HBM: a draft page holds a whole DCP block (`--block-size` × DCP tokens) on every rank, so the draft KV bytes per rank grow by the DCP factor, and fewer KV blocks fit in the same memory.
+- A draft model may instead keep a layer's KV DCP-sharded like the target's and supply the attention of that layer itself (`DraftDcpAttentionProvider` in `vllm_torchtpu/layers/adapter/draft_dcp_attention.py`). Its page is then `--block-size` tokens of every KV head of the DCP group (`max(1, DCP / kv_head_replicas)` KV heads, where `kv_head_replicas` is the tensor-parallel ranks per draft KV head) on each rank, instead of a whole DCP block (`--block-size` × DCP tokens) of the rank's own KV heads.
+
 ---
 
 ## 4. Draft-Model-Free Speculative Decoding (`ngram` & `suffix`)
@@ -133,3 +200,30 @@ vllm serve meta-llama/Llama-3.1-8B-Instruct \
     "num_speculative_tokens": 5
   }'
 ```
+
+---
+
+## 5. Grammar-as-a-Drafter (GaaD)
+
+Grammar-as-a-Drafter (GaaD) combines speculative decoding with structured outputs (JSON schemas, regex, or EBNF grammars via `xgrammar`). When a request's grammar uniquely forces the next token sequence, the scheduler plans those grammar-forced tokens directly into the request's speculative draft row alongside model-drafted tokens.
+
+Enable GaaD by passing a `"gaad"` entry in `--additional-config` together with `--speculative-config`. For example:
+
+```bash
+vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
+  --tensor-parallel-size 4 \
+  --enable-expert-parallel \
+  --speculative-config '{
+    "method": "mtp",
+    "num_speculative_tokens": 7
+  }' \
+  --additional-config '{
+    "gaad": {
+      "draft_tokens": 3
+    }
+  }'
+```
+
+- **`"gaad"`**: Enables GaaD. Must be a JSON object (empty `{}` is valid) and requires `--speculative-config`.
+- **`"draft_tokens"`** (optional integer in `[1, num_speculative_tokens]`, defaults to `num_speculative_tokens`): Maximum number of slots in each draft row filled by the model drafter. Any remaining slots up to `num_speculative_tokens` can still be filled by grammar-forced tokens, letting a wider row amortize longer forced spans without extra draft-model work.
+- **Async scheduling**: Because GaaD plans each draft row on the host from the committed grammar state after the previous step, `vllm-torchtpu` automatically disables unrequested async scheduling when GaaD is enabled. Passing `--async-scheduling` explicitly with GaaD raises an error (`NotImplementedError`); pass `--no-async-scheduling` or omit `--async-scheduling`.

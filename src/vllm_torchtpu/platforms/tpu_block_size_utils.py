@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, Protocol, TypedDict, cast
 
 import torch
 
+from vllm_torchtpu.dtype_utils import to_torch_dtype
 from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
@@ -65,18 +66,6 @@ def unified_kv_layout_enabled(vllm_config: "VllmConfig") -> bool:
     )
 
 
-_TPU_CACHE_DTYPE_TO_TORCH_DTYPE = {
-    "half": torch.half,
-    "bfloat16": torch.bfloat16,
-    "float": torch.float,
-    "fp8": torch.float8_e4m3fn,
-    "fp8_e4m3": torch.float8_e4m3fn,
-    "fp8_e5m2": torch.float8_e5m2,
-    "fp8_ds_mla": torch.uint8,
-    "int8": torch.int8,
-    "uint8": torch.uint8,
-}
-
 _SLOT_ALIGNMENT_BYTES = 16
 
 
@@ -109,21 +98,42 @@ def _resolve_tpu_cache_dtype(vllm_config: VllmConfig) -> torch.dtype:
     if isinstance(cache_dtype, torch.dtype):
         return cache_dtype
 
-    dtype = _TPU_CACHE_DTYPE_TO_TORCH_DTYPE.get(cache_dtype.lower().strip())
-    if dtype is None:
-        raise ValueError(f"Unsupported TPU KV cache dtype: {cache_dtype}")
-    return dtype
+    return to_torch_dtype(cache_dtype)
+
+
+def _tpu_attention_kv_geometry(vllm_config: VllmConfig, backend_cls) -> tuple[int, int]:
+    """TP-local ``(num_kv_heads, head_size)`` of the first decoder ``Attention``
+    layer on ``backend_cls``: the geometry its page registers, which a packed
+    (e.g. lane-folded fp8) layer changes. Falls back to ``ModelConfig``."""
+    from vllm.config import get_layers_from_vllm_config
+    from vllm.model_executor.layers.attention import Attention
+    from vllm.v1.attention.backend import AttentionType
+
+    for layer in get_layers_from_vllm_config(vllm_config, Attention).values():
+        if (
+            layer.attn_type == AttentionType.DECODER
+            and layer.get_attn_backend() is backend_cls
+        ):
+            return layer.num_kv_heads, layer.head_size
+    model_config = vllm_config.model_config
+    return (
+        model_config.get_num_kv_heads(vllm_config.parallel_config),
+        model_config.get_head_size(),
+    )
 
 
 def _tpu_attention_slot_size_bytes(
-    vllm_config: VllmConfig, backend_cls, block_size: int
+    vllm_config: VllmConfig,
+    backend_cls,
+    block_size: int,
+    kv_geometry: tuple[int, int],
 ) -> int:
-    model_config = vllm_config.model_config
     cache_dtype = _resolve_tpu_cache_dtype(vllm_config)
+    num_kv_heads, head_size = kv_geometry
     page_size = backend_cls.get_kv_cache_page_size_bytes(
         block_size,
-        model_config.get_num_kv_heads(vllm_config.parallel_config),
-        model_config.get_head_size(),
+        num_kv_heads,
+        head_size,
         cache_dtype,
     )
     if isinstance(page_size, torch.Tensor):
@@ -131,11 +141,15 @@ def _tpu_attention_slot_size_bytes(
     return page_size
 
 
-def _tpu_attention_page_size_bytes(vllm_config: VllmConfig, backend_cls) -> int:
-    return _tpu_attention_slot_size_bytes(vllm_config, backend_cls, 1)
+def _tpu_attention_page_size_bytes(
+    vllm_config: VllmConfig, backend_cls, kv_geometry: tuple[int, int]
+) -> int:
+    return _tpu_attention_slot_size_bytes(vllm_config, backend_cls, 1, kv_geometry)
 
 
-def _pool_row_tokens(vllm_config: VllmConfig, backend_cls) -> int:
+def _pool_row_tokens(
+    vllm_config: VllmConfig, backend_cls, kv_geometry: tuple[int, int]
+) -> int:
     """Tokens per physical pool row (the pool's `shape[1]` unit).
 
     GQA/RPA pools keep tokens on their own axis, so a row is one token. The
@@ -146,8 +160,8 @@ def _pool_row_tokens(vllm_config: VllmConfig, backend_cls) -> int:
     """
     p = 1
     while _tpu_attention_slot_size_bytes(
-        vllm_config, backend_cls, 2 * p
-    ) != 2 * _tpu_attention_slot_size_bytes(vllm_config, backend_cls, p):
+        vllm_config, backend_cls, 2 * p, kv_geometry
+    ) != 2 * _tpu_attention_slot_size_bytes(vllm_config, backend_cls, p, kv_geometry):
         p *= 2
         if p > 128:
             raise ValueError(
@@ -307,17 +321,14 @@ def _hybrid_mamba_state_layout(
     )
 
 
-def _tpu_attention_raw_payload_bytes_per_token(vllm_config: VllmConfig) -> int:
-    model_config = vllm_config.model_config
+def _tpu_attention_raw_payload_bytes_per_token(
+    vllm_config: VllmConfig, kv_geometry: tuple[int, int]
+) -> int:
     dtype_size = torch.empty(
         (), dtype=_resolve_tpu_cache_dtype(vllm_config)
     ).element_size()
-    return (
-        model_config.get_num_kv_heads(vllm_config.parallel_config)
-        * 2
-        * model_config.get_head_size()
-        * dtype_size
-    )
+    num_kv_heads, head_size = kv_geometry
+    return num_kv_heads * 2 * head_size * dtype_size
 
 
 class _TpuBlockSlotDerivation(TypedDict):
@@ -354,17 +365,18 @@ def _derive_tpu_block_slot_config(
     input_block_size: int,
 ) -> _TpuBlockSlotDerivation:
     supported = backend_cls.get_supported_kernel_block_sizes()
+    kv_geometry = _tpu_attention_kv_geometry(vllm_config, backend_cls)
     # The pool row (the pool tensor's shape[1] unit) is the quantum the GDN
     # state regions are measured in. GQA/RPA pools hold one token per row;
     # the MLA pool packs the token axis, holding `fa_pool_row_tokens` tokens
     # per row, so the manager block must cover the state regions times that
     # packing — and stay a multiple of it.
-    fa_pool_row_tokens = _pool_row_tokens(vllm_config, backend_cls)
+    fa_pool_row_tokens = _pool_row_tokens(vllm_config, backend_cls, kv_geometry)
     fa_physical_bytes_per_pool_row = _tpu_attention_page_size_bytes(
-        vllm_config, backend_cls
+        vllm_config, backend_cls, kv_geometry
     )
     fa_raw_payload_bytes_per_token = _tpu_attention_raw_payload_bytes_per_token(
-        vllm_config
+        vllm_config, kv_geometry
     )
     fa_layout_padding_bytes_per_pool_row = (
         fa_physical_bytes_per_pool_row
@@ -409,7 +421,7 @@ def _derive_tpu_block_slot_config(
             block_size_source = "mamba_state_fit"
 
     fa_physical_slot_bytes = _tpu_attention_slot_size_bytes(
-        vllm_config, backend_cls, final_block_size
+        vllm_config, backend_cls, final_block_size, kv_geometry
     )
     final_block_slot_bytes = fa_physical_slot_bytes
     assert final_block_slot_bytes % _SLOT_ALIGNMENT_BYTES == 0, (

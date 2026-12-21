@@ -47,6 +47,7 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 from vllm.v1.structured_output import StructuredOutputManager
+from vllm.v1.worker.gpu.spec_decode.ngram.config import NgramSpeculatorConfig
 
 from vllm_torchtpu import _patch_vllm_dcp_fine_prefix_hits
 
@@ -65,11 +66,19 @@ def patched(monkeypatch):
         cls, "find_longest_cache_hit", inspect.unwrap(cls.find_longest_cache_hit)
     )
     monkeypatch.setattr(cls, "_tpu_dcp_fine_prefix_patch", False, raising=False)
-    monkeypatch.setattr(
-        kv_cache_utils,
-        "resolve_kv_cache_block_sizes",
-        inspect.unwrap(kv_cache_utils.resolve_kv_cache_block_sizes),
-    )
+    resolve = inspect.unwrap(kv_cache_utils.resolve_kv_cache_block_sizes)
+    monkeypatch.setattr(kv_cache_utils, "resolve_kv_cache_block_sizes", resolve)
+    # The scheduler tests build a VllmConfig, which activates the TPU platform
+    # and so applies the hybrid PCP patch on top of this resolver. Restore that
+    # patch's marker and saved resolver too, or a later test finds it marked
+    # applied while upstream's resolver is back in place.
+    for name, default in (
+        ("_tpu_hybrid_pcp_block_sizes_patch", False),
+        ("_tpu_original_resolve_kv_cache_block_sizes", resolve),
+    ):
+        monkeypatch.setattr(
+            kv_cache_utils, name, getattr(kv_cache_utils, name, default), raising=False
+        )
     _patch_vllm_dcp_fine_prefix_hits()
 
 
@@ -176,6 +185,16 @@ def _scheduler(monkeypatch, *, prefix_match_unit, use_mtp=False, lookahead_hashe
         monkeypatch.setattr(SpeculativeConfig, "use_eagle", lambda self: True)
         monkeypatch.setattr(
             SpeculativeConfig, "use_multi_module_mtp", lambda self: True
+        )
+        # The scheduler reads the drafter's lookahead and hidden-state use from
+        # its speculator config, so give the ngram one MTP's values.
+        monkeypatch.setattr(NgramSpeculatorConfig, "uses_target_hidden_states", True)
+        mtp_lookahead = property(lambda self: self.num_speculative_tokens)
+        monkeypatch.setattr(
+            NgramSpeculatorConfig, "num_lookahead_tokens", mtp_lookahead
+        )
+        monkeypatch.setattr(
+            NgramSpeculatorConfig, "num_prefill_lookahead_tokens", mtp_lookahead
         )
         speculative_config = SpeculativeConfig(
             model="ngram",

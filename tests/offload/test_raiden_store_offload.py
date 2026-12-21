@@ -513,6 +513,7 @@ class TestConstructionGuards(unittest.TestCase):
         vllm_config = MagicMock()
         vllm_config.kv_events_config.enable_kv_cache_events = True
         vllm_config.model_config.is_hybrid = False
+        vllm_config.additional_config = {}
         kv_cache_config = MagicMock()
         kv_cache_config.kv_cache_groups = []
         config = MagicMock()
@@ -1325,11 +1326,15 @@ class TestSchedulerFenceFlow(unittest.TestCase):
 class _FakeFinishedRequest:
     """Request stand-in for the finished-request store path."""
 
-    def __init__(self, req_id, num_tokens, num_computed_tokens, status):
+    def __init__(
+        self, req_id, num_tokens, num_computed_tokens, status, num_prompt_tokens=None
+    ):
         self.request_id = req_id
         self.num_tokens = num_tokens
         self.num_computed_tokens = num_computed_tokens
-        self.num_prompt_tokens = num_tokens
+        self.num_prompt_tokens = (
+            num_tokens if num_prompt_tokens is None else num_prompt_tokens
+        )
         self.status = status
         self.kv_transfer_params = None
 
@@ -1484,12 +1489,16 @@ class TestFinishedRequestStoreBuild(unittest.TestCase):
         self.assertIn("r1", sched._req_status)
 
     def test_normally_finished_request_keys_untouched(self):
-        # Normal completion: computed = num_tokens - 1, both chunks backed by blocks.
+        # Normal completion: an 8-token prompt and one output token, computed =
+        # num_tokens - 1, both chunks backed by blocks. Upstream caps a finished
+        # request at num_computed_tokens, so the prompt must be fully computed.
         from vllm.v1.request import RequestStatus
 
         store = FakeKVCacheStore()
         sched = self._make_sched(make_manager(store))
-        req = _FakeFinishedRequest("r1", 8, 7, RequestStatus.FINISHED_STOPPED)
+        req = _FakeFinishedRequest(
+            "r1", 9, 8, RequestStatus.FINISHED_STOPPED, num_prompt_tokens=8
+        )
         keys = [_key(0), _key(1)]
         self._track(sched, req, keys, [1, 2])
         jobs = sched._build_store_jobs(self._sched_output("r1"))
@@ -2778,6 +2787,10 @@ class TestNamespace(unittest.TestCase):
             num_kv_cache_groups=1,
             num_kv_cache_tensors=64,
         )
+        # A caller that omits rope_in_graph must not get the table namespace.
+        with self.assertRaises(TypeError):
+            derive_offload_namespace(cfg(), **kwargs)
+        kwargs["rope_in_graph"] = False
         ns = derive_offload_namespace(cfg(), **kwargs)
         self.assertEqual(len(ns), 16)
         self.assertEqual(ns, derive_offload_namespace(cfg(), **kwargs))
@@ -2798,6 +2811,10 @@ class TestNamespace(unittest.TestCase):
         self.assertNotEqual(
             pcp_ns, derive_offload_namespace(cfg(), **kwargs, cp_geometry=(8, 1, 16))
         )
+        # In-graph RoPE salts the namespace.
+        self.assertNotEqual(
+            ns, derive_offload_namespace(cfg(), **{**kwargs, "rope_in_graph": True})
+        )
 
     def test_namespace_is_salted_only_when_a_group_is_not_offloaded(self):
         from vllm_torchtpu.offload.raiden_store import derive_offload_namespace
@@ -2815,6 +2832,7 @@ class TestNamespace(unittest.TestCase):
             world_size=4,
             num_kv_cache_groups=5,
             num_kv_cache_tensors=64,
+            rope_in_graph=False,
         )
         ns = derive_offload_namespace(c, **kwargs)
         # Offloading every group keeps existing namespaces unchanged.
@@ -3332,7 +3350,12 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         )
 
     def _spec(
-        self, kv_cache_config, recorded_configs, world_size=4, speculative_config=None
+        self,
+        kv_cache_config,
+        recorded_configs,
+        world_size=4,
+        speculative_config=None,
+        additional_config=None,
     ):
         from vllm_torchtpu.offload import raiden_store as rs
 
@@ -3351,6 +3374,7 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
                 tokens_per_block=self.BLOCK_SIZE,
                 patch_geometry=False,
                 speculative_config=speculative_config,
+                additional_config=additional_config,
             )
 
     def test_vllm_planned_tensors_hold_every_leaf_page(self):
@@ -3598,6 +3622,23 @@ class TestMultiShapesFullAttentionLeaf(unittest.TestCase):
         self.assertNotEqual(
             base, self._spec(scheduler_config, [worker_config] * 4).key_namespace
         )
+
+    def test_rope_in_graph_reaches_the_namespace(self):
+        from vllm.v1.core.kv_cache_utils import generate_scheduler_kv_cache_config
+
+        worker_config = self._worker_config()
+        scheduler_config = generate_scheduler_kv_cache_config([worker_config])
+
+        def namespace(additional_config):
+            return self._spec(
+                scheduler_config,
+                [worker_config] * 4,
+                additional_config=additional_config,
+            ).key_namespace
+
+        table = namespace({})
+        self.assertEqual(table, namespace({"tpu_rope_in_graph": False}))
+        self.assertNotEqual(table, namespace({"tpu_rope_in_graph": True}))
 
 
 class TestRaidenStoreWorkerStub(unittest.TestCase):
@@ -3862,6 +3903,7 @@ def _build_spec(
     tokens_per_block=64,
     patch_geometry=True,
     speculative_config=None,
+    additional_config=None,
 ):
     """A real TPURaidenStoreOffloadingSpec over stub configs. With
     `patch_geometry`, kernel geometry, the block-major contract, and the
@@ -3901,6 +3943,7 @@ def _build_spec(
     vllm_config.model_config.quantization = None
     vllm_config.cache_config.prefix_caching_hash_algo = "sha256"
     vllm_config.speculative_config = speculative_config
+    vllm_config.additional_config = additional_config or {}
     vllm_config.parallel_config.data_parallel_rank = (
         (0 if dp_rank_local is None else dp_rank_local) if dp_rank is None else dp_rank
     )
@@ -4928,7 +4971,7 @@ class TestDivergedHybridHitLookup(unittest.TestCase):
         self.assertEqual(list(job.dst_spec.block_ids), [11, 12, 13, 23])
         (status,) = self.scheduler._jobs.values()
         loaded = {self._key(self.ATTN, chunk) for chunk in (1, 2, 3)}
-        self.assertEqual(status.keys, loaded | {self._key(self.MAMBA, 3)})
+        self.assertEqual(set(status.keys), loaded | {self._key(self.MAMBA, 3)})
         # prepare_load pinned the Mamba state's host blocks for the transfer.
         for sub_hash in sub_hashes(self._key(self.MAMBA, 3)):
             self.assertEqual(self.store.entries[sub_hash].pin_count, 1)
@@ -4963,28 +5006,67 @@ class TestDenseDpIndex(unittest.TestCase):
         self.assertEqual(manager_kwargs["dp_rank"], 2)
         self.assertEqual(manager_kwargs["raiden_job_name"], "vllm-offload-engine-dp2")
 
-        store_kwargs: list[dict] = []
-
-        class RecordingKVCacheStore:
-            def __init__(self, **kwargs):
-                store_kwargs.append(kwargs)
-                self.raiden_id = object()
-                self.raiden_controller_address = "127.0.0.1:0"
-                self.store_server_address = ""
-
-        impl = SimpleNamespace(
-            KVCacheStore=RecordingKVCacheStore,
-            RaidenId=lambda *args: args,
-            BlockStatus=FakeBlockStatus,
-            RaidenBlockId=FakeRaidenBlockId,
-        )
-        with _fake_tpu_sync(impl):
-            # Replay the spec's exact manager kwargs into the real manager.
-            rs.RaidenOffloadingManager(**manager_kwargs)
-        (kwargs,) = store_kwargs
+        kwargs = _replay_store_kwargs(manager_kwargs)
         job_name, _, _, data_replica_idx = kwargs["raiden_id"]
         self.assertEqual(data_replica_idx, 2)
         self.assertEqual(job_name, "vllm-offload-engine-dp2")
+
+
+class TestIpv6StoreServerIp(unittest.TestCase):
+    """`store_server_ip` reaches both call sites in the form each needs: the
+    workers' controller dial address and the store's controller bind ip.
+    IPv6 literals get brackets; IPv4, hostnames and already bracketed IPv6
+    stay as they are; an empty value falls back to loopback."""
+
+    def setUp(self):
+        _isolate_storage_env(self)
+
+    def test_every_address_form_at_the_dial_and_bind_call_sites(self):
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        port = rs._DEFAULT_CONTROLLER_PORT
+        # store_server_ip -> (worker dial address, KVCacheStore bind ip)
+        cases = {
+            "fd00::5": (f"[fd00::5]:{port}", "[fd00::5]"),
+            "::1": (f"[::1]:{port}", "[::1]"),
+            "[::1]": (f"[::1]:{port}", "[::1]"),
+            "10.0.0.1": (f"10.0.0.1:{port}", "10.0.0.1"),
+            "head-0.svc": (f"head-0.svc:{port}", "head-0.svc"),
+            "": (f"127.0.0.1:{port}", "127.0.0.1"),
+        }
+        for store_server_ip, (dial, bind) in cases.items():
+            with self.subTest(store_server_ip=store_server_ip):
+                spec = _build_spec({"store_server_ip": store_server_ip})
+                manager_kwargs, worker_kwargs = _get_manager_and_worker(spec)
+                self.assertEqual(worker_kwargs["controller_address"], dial)
+                kwargs = _replay_store_kwargs(manager_kwargs)
+                self.assertEqual(kwargs["store_server_ip"], bind)
+
+
+def _replay_store_kwargs(manager_kwargs):
+    """Replay the spec's exact manager kwargs into the real manager over a
+    recording KVCacheStore, and return the kwargs the store was built with."""
+    from vllm_torchtpu.offload import raiden_store as rs
+
+    store_kwargs: list[dict] = []
+
+    class RecordingKVCacheStore:
+        def __init__(self, **kwargs):
+            store_kwargs.append(kwargs)
+            self.raiden_id = object()
+            self.raiden_controller_address = "127.0.0.1:0"
+            self.store_server_address = ""
+
+    impl = SimpleNamespace(
+        KVCacheStore=RecordingKVCacheStore,
+        RaidenId=lambda *args: args,
+        BlockStatus=FakeBlockStatus,
+        RaidenBlockId=FakeRaidenBlockId,
+    )
+    with _fake_tpu_sync(impl):
+        rs.RaidenOffloadingManager(**manager_kwargs)
+    (kwargs,) = store_kwargs
+    return kwargs
 
 
 def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False):
@@ -5048,6 +5130,7 @@ def _make_scheduler_args(manager, *, block_size: int = 16, hybrid: bool = False)
             prefix_cache_retention_interval=None, enable_prefix_caching=True
         ),
         speculative_config=None,
+        num_hash_lookahead_tokens=0,
         parallel_config=SimpleNamespace(world_size=2, decode_context_parallel_size=1),
     )
     return spec, vllm_config, kv_cache_config
@@ -5485,6 +5568,228 @@ class TestPrepareLoadKeySources(unittest.TestCase):
                 mixed: ((host, 2), (p2p, 1), (disk, 1)),
             },
         )
+
+
+class TestExternalPrefixProbe(unittest.TestCase):
+    """count_resident_prefix and the scheduler's side-effect-free peek."""
+
+    def setUp(self):
+        self.store = FakeKVCacheStore()
+        self.manager = make_manager(self.store)
+
+    def test_counts_leading_host_keys_without_pins(self):
+        for n in (0, 1, 3):
+            seed_host_entries(self.store, _key(n))
+        keys = [_key(n) for n in range(4)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 2)
+        self.assertEqual(self.manager.count_resident_prefix([]), 0)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+        lookups = [c for c in self.store.calls if c.name == "lookup"]
+        # Doubling batches: key 0, then keys 1-2, which stops at key 2.
+        self.assertEqual(
+            [len(c.args[0]) for c in lookups],
+            [len(sub_hashes(_key(0))), 2 * len(sub_hashes(_key(0)))],
+        )
+        self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
+
+    def test_storage_and_peer_keys_end_the_count_on_a_global_manager(self):
+        # Key 0 on host, key 1 only in the storage tier, key 2 only on a peer.
+        # The store answers storage hits past the first host miss, so only a
+        # host-or-HBM status may count; the registry is never asked, since
+        # `schedule()` must not wait on it.
+        manager = make_global_manager(self.store)
+        seed_host_entries(self.store, _key(0))
+        seed_storage_entries(self.store, _key(1))
+        seed_global_entries(self.store, _key(2))
+        keys = [_key(n) for n in range(4)]
+        self.assertEqual(manager.count_resident_prefix(keys), 1)
+        lookups = self.store.calls_named("lookup")
+        self.assertTrue(lookups)
+        self.assertTrue(all(not c.args[1] for c in lookups))  # enable_global=False
+        self.assertTrue(all(not c.args[2] for c in lookups))  # pin_found=False
+
+    def test_cold_prompt_costs_one_small_probe(self):
+        keys = [_key(n) for n in range(64)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 0)
+        lookups = [c for c in self.store.calls if c.name == "lookup"]
+        self.assertEqual([len(c.args[0]) for c in lookups], [len(sub_hashes(keys[0]))])
+
+    def test_doubling_batches_count_a_long_resident_run(self):
+        for n in range(11):
+            seed_host_entries(self.store, _key(n))
+        keys = [_key(n) for n in range(20)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 11)
+        self.assertEqual(self.manager.count_resident_prefix(keys[:11]), 11)
+
+    def test_save_in_flight_counts_and_failed_residue_stops(self):
+        for h in sub_hashes(_key(0)):
+            self.store.entries[h] = _Entry(status=FakeBlockStatus.HBM)
+            self.manager._hash_to_admission[h] = object()
+        for h in sub_hashes(_key(1)):
+            self.store.entries[h] = _Entry(status=FakeBlockStatus.HBM)
+        seed_host_entries(self.store, _key(2))
+        keys = [_key(0), _key(1), _key(2)]
+        self.assertEqual(self.manager.count_resident_prefix(keys), 1)
+
+    def test_partial_key_is_not_counted(self):
+        seed_host_entries(self.store, _key(0))
+        seed_host_entries(self.store, _key(1))
+        del self.store.entries[sub_hashes(_key(1))[3]]
+        self.assertEqual(self.manager.count_resident_prefix([_key(0), _key(1)]), 1)
+
+    def _scheduler(self, groups):
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+
+        sched = object.__new__(TPURaidenOffloadingScheduler)
+        sched.config = SimpleNamespace(kv_group_configs=groups)
+        sched._raiden_manager = self.manager
+        return sched
+
+    @staticmethod
+    def _group(
+        group_idx=0, sliding=None, eagle=False, tokens_per_chunk=128, hashes_per_chunk=1
+    ):
+        return SimpleNamespace(
+            group_idx=group_idx,
+            tokens_per_chunk=tokens_per_chunk,
+            hashes_per_chunk=hashes_per_chunk,
+            sliding_window_size_in_chunks=sliding,
+            is_eagle_group=eagle,
+        )
+
+    @staticmethod
+    def _request(num_tokens, num_hashes, skip=False):
+        return SimpleNamespace(
+            num_tokens=num_tokens,
+            block_hashes=[_key(n) for n in range(num_hashes)],
+            skip_reading_external_kv=skip,
+        )
+
+    def test_peek_counts_from_local_boundary(self):
+        # Keys are (block hash, group) as the offloading scheduler builds them.
+        for n in range(6):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        # Local hit covers 2 chunks; host holds chunks 2..5 -> 4 chunks more.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 256), 4 * 128)
+        # Local hit already past the host run.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 7 * 128), 0)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+
+    def test_peek_caps_at_num_tokens_minus_one(self):
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+        req = self._request(num_tokens=4 * 128, num_hashes=4)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 0), 4 * 128 - 1)
+
+    def test_peek_conservative_cases(self):
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        req = self._request(num_tokens=1000, num_hashes=4)
+        # A windowed group (sliding window, or Mamba with a one-chunk
+        # window) after a prefix group: 0, with no store probe at all.
+        for window in (4, 1):
+            self.store.calls.clear()
+            windowed = self._scheduler([self._group(), self._group(1, sliding=window)])
+            self.assertEqual(windowed.peek_external_prefix_tokens(req, 0), 0)
+            self.assertEqual([c for c in self.store.calls if c.name == "lookup"], [])
+        eagle_only = self._scheduler([self._group(eagle=True)])
+        self.assertEqual(eagle_only.peek_external_prefix_tokens(req, 0), 0)
+        skip = self._request(num_tokens=1000, num_hashes=4, skip=True)
+        full = self._scheduler([self._group()])
+        self.assertEqual(full.peek_external_prefix_tokens(skip, 0), 0)
+        # Two prefix groups: the shorter run bounds the hit.
+        seed_host_entries(self.store, _group_key(0, 1))
+        two = self._scheduler([self._group(), self._group(1)])
+        self.assertEqual(two.peek_external_prefix_tokens(req, 0), 128)
+
+    def test_peek_keys_each_chunk_by_its_last_hash(self):
+        # Four hashes per 128-token chunk (fine prefix hashes): the store
+        # holds each chunk under its last hash only.
+        for chunk in range(5):
+            seed_host_entries(self.store, _group_key(4 * chunk + 3, 0))
+        sched = self._scheduler([self._group(hashes_per_chunk=4)])
+        req = self._request(num_tokens=6 * 128 + 5, num_hashes=4 * 6)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128), 3 * 128)
+        # A local hit inside a chunk still counts the host chunks from that
+        # chunk on (here to the end of chunk 4): vLLM >= 0.34 hands the
+        # connector the block-aligned hit, and a longer host hit replaces the
+        # local tail.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 128 + 1), 511)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 2 * 128 + 32), 352)
+
+    def test_peek_groups_with_different_chunk_sizes(self):
+        # Group 0: one hash per 128-token chunk, chunks 0..5 on the host.
+        # Group 1: 256-token chunks keyed by their second hash, chunks 0..1.
+        for n in range(6):
+            seed_host_entries(self.store, _group_key(n, 0))
+        for chunk in range(2):
+            seed_host_entries(self.store, _group_key(2 * chunk + 1, 1))
+        sched = self._scheduler(
+            [
+                self._group(),
+                self._group(1, tokens_per_chunk=256, hashes_per_chunk=2),
+            ]
+        )
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        # Group 1 ends at 512 tokens, group 0 at 768: the shorter bounds it.
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 0), 512)
+        self.assertEqual(sched.peek_external_prefix_tokens(req, 256), 256)
+
+    def test_peek_takes_a_vllm_request(self):
+        # The probe reads the scheduler's own Request type: a field vLLM drops
+        # or renames must fail here, not silently disable the probe.
+        from vllm import SamplingParams
+        from vllm.v1.request import Request
+
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        sched = self._scheduler([self._group()])
+
+        def request(**params):
+            req = Request("r", list(range(4 * 128 + 5)), SamplingParams(**params), None)
+            req.block_hashes = [_key(n) for n in range(4)]
+            return req
+
+        self.assertEqual(sched.peek_external_prefix_tokens(request(), 0), 4 * 128)
+        skip = request(skip_reading_prefix_cache=True)
+        self.assertEqual(sched.peek_external_prefix_tokens(skip, 0), 0)
+
+    def test_connector_implements_protocol(self):
+        from vllm_torchtpu.core.external_prefix_probe import ExternalPrefixProbe
+        from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingConnector
+
+        conn = object.__new__(TPURaidenOffloadingConnector)
+        self.assertIsInstance(conn, ExternalPrefixProbe)
+        conn.connector_scheduler = None
+        self.assertEqual(conn.peek_external_prefix_tokens(object(), 0), 0)
+
+        # A scheduler-side connector forwards to its scheduler's peek.
+        for n in range(4):
+            seed_host_entries(self.store, _group_key(n, 0))
+        conn.connector_scheduler = self._scheduler([self._group()])
+        req = self._request(num_tokens=8 * 128 + 5, num_hashes=8)
+        self.assertEqual(conn.peek_external_prefix_tokens(req, 128), 3 * 128)
+
+    def test_peek_matches_the_real_schedulers_matched_tokens(self):
+        """On the real Raiden scheduler (its own group configs and the pinned
+        offloading lookup), the peek reports what `get_num_new_matched_tokens`
+        then loads, and leaves no pins."""
+        block = 16
+        manager = make_global_manager(self.store)
+        sched = _make_real_scheduler(manager, block_size=block)
+        req = _make_hashed_request("req", 6 * block + 1, block)
+        sched.on_new_request(req)
+        for i in (1, 2, 3):
+            seed_host_entries(self.store, make_offload_key(req.block_hashes[i], 0))
+
+        peek = sched.peek_external_prefix_tokens(req, block)
+        self.assertTrue(all(e.pin_count == 0 for e in self.store.entries.values()))
+        ext_tokens, _ = sched.get_num_new_matched_tokens(req, block)
+        self.assertEqual(ext_tokens, 3 * block)
+        self.assertEqual(peek, ext_tokens)
 
 
 if __name__ == "__main__":

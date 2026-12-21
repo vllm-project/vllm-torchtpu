@@ -33,7 +33,7 @@ jnp = jax.numpy
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel  # noqa: E402
 
-pytestmark = pytest.mark.tpu_test
+pytestmark = [pytest.mark.tpu_test, pytest.mark.nightly]
 
 # (ep, t_local, g_local, topk): Qwen3.8's EP32 layout at a decode and a prefill
 # step, and the 397B layout over eight shards.

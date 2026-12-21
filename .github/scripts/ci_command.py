@@ -36,21 +36,25 @@ EXPECTED_PR_WORKFLOWS = (
     (".github/workflows/pr-text.yml", "PR Text"),
 )
 HELP_TEXT = (
-    "- `/ci precheck`: re-run all non-TPU checks "
-    "(pre-commit, PR checks, CPU tests).\n"
-    "- `/ci run`: run the TPU tests now. Optionally add `perf-eval` (perf and "
-    "eval lanes) and/or `nightly-suite` (the full nightly suite, ~3–4h of TPU), "
-    "e.g. `/ci run perf-eval`.\n"
-    "- `/ci merge`: queue for merge once approved and green, same as the "
-    "**Merge when ready** button at the bottom of the GitHub PR page. "
-    "Optionally add `perf-eval` and/or `nightly-suite` to run them in the queue "
-    "too, e.g. `/ci merge perf-eval`.\n"
-    "- `/ci merge precheck-only`: queue for merge with prechecks only "
-    "(no TPU; not on `releases/*`).\n"
-    "- `/ci cancel`: stop this PR's running builds, take it out of the merge "
-    "queue, and turn off auto-merge.\n"
-    "- `/ci help`.\n\n"
-    "`/ci` commands except help need write access."
+    "- **`/ci precheck`**: re-run all non-TPU checks "
+    "(pre-commit, type check, CPU tests, wheel builds).\n"
+    "- **`/ci run`**: run the TPU tests now. Optionally add `perf-eval` "
+    "(perf and eval lanes) and/or `nightly-suite` (the full nightly suite, "
+    "~3–4h of TPU), e.g. `/ci run perf-eval`.\n"
+    "- **`/ci merge`**: queue for merge once approved and green (same as the "
+    "**Merge when ready** button on the PR page). The merge queue runs the TPU "
+    "suite on top of latest `main` before merging. Optionally add `perf-eval` "
+    "and/or `nightly-suite`, e.g. `/ci merge perf-eval`.\n"
+    "- **`/ci merge precheck-only`**: queue for merge with prechecks only "
+    "(no TPU; not allowed on `releases/*`).\n"
+    "- **`/ci cancel`**: stop this PR's running builds, take it out of the "
+    "merge queue, and turn off auto-merge.\n"
+    "- **`/ci help`**: show this list of commands.\n\n"
+    "All `/ci` commands except `help` require write access (for fork PRs, a "
+    "reviewer runs them for you). On PRs targeting branches other than `main` "
+    "and `releases/*`, pushes run only GitHub Actions pre-commit; Buildkite "
+    "builds (CPU tests, wheels, TPU) start only when someone comments "
+    "`/ci precheck` or `/ci run`."
 )
 BUILDKITE_BUILDS_URL = (
     "https://api.buildkite.com/v2/organizations/vllm/pipelines/vllm-torchtpu-ci/builds"
@@ -81,6 +85,11 @@ _DISABLE_AUTO_MERGE_MUTATION = (
     "{ pullRequest { number } } }"
 )
 _CI_LINE_RE = re.compile(r"^/ci(?:\s|$)")
+# Kept in sync with `_RELEASE_BRANCH_RE` in `.buildkite/scripts/bootstrap.py`
+# and `RELEASE_BRANCH_REGEX` in `.buildkite/release/lib.sh`.
+_RELEASE_BRANCH_RE = re.compile(
+    r"^releases/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
 
 
 def find_ci_line(body: str) -> str | None:
@@ -379,6 +388,7 @@ def handle_pr_info(
     *,
     draft: bool = False,
     is_bot: bool = False,
+    base_ref: str = "",
     live: bool = True,
 ) -> str | None:
     """Post the one-time CI info comment on non-draft, non-bot PRs."""
@@ -395,41 +405,87 @@ def handle_pr_info(
         if len(items) < 100:
             break
         page += 1
-    if has_write_access(repo, author, gh_token):
-        guidance = (
-            "- Every push runs non-TPU checks; comment `/ci precheck` to re-run "
-            "all non-TPU checks (pre-commit, PR checks, CPU tests).\n"
-            "- TPU tests don't run on push: comment `/ci run` to run them. Optionally "
-            "add `perf-eval` and/or `nightly-suite` (~3–4h of TPU), e.g. "
-            "`/ci run perf-eval`.\n"
-            "- To merge, click the **Merge when ready** button at the bottom of the "
-            "GitHub PR page. To run extra tests in the queue too, comment "
-            "`/ci merge perf-eval` or `/ci merge nightly-suite` instead.\n"
-            "- `/ci merge precheck-only`: queue for merge with prechecks only "
-            "(no TPU; not on `releases/*`).\n"
-            "- `/ci cancel` stops running builds and takes the PR out of the merge "
-            "queue; `/ci help` lists commands."
+    if not base_ref:
+        pr = _api_json(
+            f"https://api.github.com/repos/{repo}/pulls/{pr_number}", gh_token
         )
+        base_ref = _base_ref(pr)
+    can_write = has_write_access(repo, author, gh_token)
+    if base_ref in ("main", CANARY_BASE, ""):
+        scope = "on `main`"
+        if can_write:
+            guidance = (
+                "- **On push (prechecks only):** runs pre-commit, type check, CPU "
+                "tests, and wheel builds (no TPU). Comment `/ci precheck` to re-run "
+                "them.\n"
+                "- **To merge:** once approved and green, click **Merge when ready** "
+                "or comment `/ci merge`. The merge queue runs the TPU suite on top "
+                "of latest `main` and merges automatically.\n"
+                "  - Extra suites in the queue: `/ci merge perf-eval` or "
+                "`/ci merge nightly-suite` (~3–4h TPU).\n"
+                "- **TPU tests before merging:** comment `/ci run` (optionally add "
+                "`perf-eval` and/or `nightly-suite`).\n"
+                "- **Control & help:** `/ci cancel` stops running builds and leaves "
+                "the merge queue; `/ci help` lists all commands."
+            )
+        else:
+            guidance = (
+                "- **Fork PRs don't build on push:** you don't have write access, "
+                "so a reviewer needs to run `/ci` commands for you (`/ci help` is "
+                "open to anyone):\n"
+                "  - **`/ci precheck`**: run non-TPU checks (pre-commit, type check, "
+                "CPU tests, wheel builds).\n"
+                "  - **`/ci run`**: run the TPU tests now (optionally add "
+                "`perf-eval` and/or `nightly-suite`).\n"
+                "  - **`/ci merge`**: queue for merge once approved and green (same "
+                "as **Merge when ready**; the merge queue runs the TPU suite on top "
+                "of latest `main` before merging). Optionally add `perf-eval` "
+                "and/or `nightly-suite`.\n"
+                "  - **`/ci cancel`**: stop running builds and leave the merge queue."
+            )
+    elif _RELEASE_BRANCH_RE.match(base_ref):
+        scope = "on `releases/vX.Y.Z`"
+        if can_write:
+            guidance = (
+                "- **On push:** release PRs still run TPU tests automatically (no "
+                "merge queue on `releases/vX.Y.Z`).\n"
+                "- **On-demand commands:** `/ci precheck` (non-TPU checks only), "
+                "`/ci run` (optionally add `perf-eval` and/or `nightly-suite`), "
+                "`/ci cancel` (stop running builds), and `/ci help`."
+            )
+        else:
+            guidance = (
+                "- **Fork PRs don't build on push:** you don't have write access, "
+                "so a reviewer can run `/ci precheck` (non-TPU checks) or `/ci run` "
+                "(TPU tests; optionally add `perf-eval` and/or `nightly-suite`) "
+                "for you.\n"
+                "- **Control & help:** `/ci cancel` stops running builds; "
+                "`/ci help` is open to anyone."
+            )
     else:
-        guidance = (
-            "- Your pushes don't build until a reviewer runs `/ci precheck` (CPU "
-            "checks) or `/ci run` (TPU tests).\n"
-            "- You don't have write access, so a reviewer can run `/ci` commands "
-            "for you (`/ci help` is open to anyone):\n"
-            "  - `/ci precheck`: re-run all non-TPU checks "
-            "(pre-commit, PR checks, CPU tests).\n"
-            "  - `/ci run`: run the TPU tests now; optionally add `perf-eval` "
-            "and/or `nightly-suite`.\n"
-            "  - `/ci merge`: queue for merge once approved and green, same as the "
-            "**Merge when ready** button at the bottom of the GitHub PR page; "
-            "optionally add `perf-eval` and/or `nightly-suite`.\n"
-            "  - `/ci merge precheck-only`: queue for merge with prechecks only "
-            "(no TPU; not on `releases/*`).\n"
-            "  - `/ci cancel`: stop this PR's running builds and take it out of the "
-            "merge queue."
-        )
+        scope = "on non-`main` branches"
+        if can_write:
+            guidance = (
+                "- **On push:** pushes run only GitHub Actions pre-commit; "
+                "Buildkite builds (CPU tests, wheels, TPU) start only when someone "
+                "comments `/ci precheck` or `/ci run`.\n"
+                "- **On-demand commands:** comment `/ci precheck` (pre-commit, type "
+                "check, CPU tests, wheel builds) or `/ci run` (TPU tests; optionally "
+                "add `perf-eval` and/or `nightly-suite`).\n"
+                "- **Control & help:** `/ci cancel` stops running builds; `/ci help` "
+                "lists all commands."
+            )
+        else:
+            guidance = (
+                "- **On push:** Buildkite builds don't start automatically on "
+                "non-`main` branches, and you don't have write access—a reviewer "
+                "can run `/ci precheck` (non-TPU checks) or `/ci run` (TPU tests; "
+                "optionally add `perf-eval` and/or `nightly-suite`) for you.\n"
+                "- **Control & help:** `/ci cancel` stops running builds; "
+                "`/ci help` is open to anyone."
+            )
     body = (
-        f"✅ @{author}, thanks for the PR. How CI works here:\n\n"
+        f"✅ @{author}, thanks for the PR. How CI works {scope}:\n\n"
         f"{guidance}\n\n"
         f"{INFO_MARKER}"
     )
@@ -626,6 +682,7 @@ if __name__ == "__main__":
                 gh_tok,
                 draft=os.environ.get("PR_DRAFT", "").lower() == "true",
                 is_bot=os.environ.get("ACTOR_TYPE") == "Bot",
+                base_ref=os.environ.get("PR_BASE_REF", ""),
                 live=live,
             )
     else:

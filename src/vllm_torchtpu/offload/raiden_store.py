@@ -90,6 +90,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, cast
 
 from vllm.config import VllmConfig
+from vllm.utils.network_utils import is_valid_ipv6_address, join_host_port
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     FullAttentionSpec,
@@ -117,7 +118,7 @@ from vllm.v1.kv_offload.base import (
 from vllm.v1.kv_offload.config import OffloadingConfig
 from vllm.v1.metrics.cache_hit_source import CacheHitSource
 
-from vllm_torchtpu import envs
+from vllm_torchtpu import envs, rope_in_graph_flag
 from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.offload.block_major_layout import (
@@ -146,6 +147,32 @@ _SAVE_RETRIES = envs.VLLM_TPU_OFFLOAD_SAVE_RETRIES
 # sockets cannot claim the port or trigger TCP loopback self-connects while
 # workers poll before KVCacheStore binds.
 _DEFAULT_CONTROLLER_PORT = 27800
+
+
+def _store_server_ip(store_server_ip: str) -> str:
+    """store_server_ip as KVCacheStore needs it.
+
+    The C++ RaidenController binds its gRPC server on
+    `store_server_ip + ":" + port` without bracketing, so a bare IPv6 literal
+    becomes `::1:27800`, which gRPC resolves as a DNS name. The bind fails
+    with only a log line, and construction then times out waiting for
+    workers. Bracketing (`[::1]`) makes it bind `[::1]:27800`. Local-only runs
+    default to 127.0.0.1 to satisfy the C++ non-empty check.
+
+    TODO: `ComposeControllerAddress` in google/tpu-sync
+    `kv_cache_store.cc` joins `store_server_ip`, ":" and the port with
+    `StrCat`. Once it brackets IPv6 hosts itself, drop the brackets here;
+    the same fix covers the bare host that `ReshardStore`
+    (`distributed/kv_transfer/tpu_connector.py`) passes today.
+    Tracked in https://github.com/google/tpu-sync/issues/1704.
+    """
+    if not store_server_ip:
+        return "127.0.0.1"
+    if is_valid_ipv6_address(store_server_ip):
+        return f"[{store_server_ip}]"
+    return store_server_ip
+
+
 _IP_LOCAL_PORT_RANGE_PATH = "/proc/sys/net/ipv4/ip_local_port_range"
 _DEFAULT_EPHEMERAL_PORT_RANGE = (32768, 60999)
 
@@ -508,8 +535,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 shard_size_bytes=1,
                 raiden_controller_port=raiden_controller_port,
                 global_registry_address=global_registry_address,
-                # Local-only runs default to 127.0.0.1 to satisfy C++ non-empty check.
-                store_server_ip=store_server_ip or "127.0.0.1",
+                store_server_ip=_store_server_ip(store_server_ip),
                 # Pool group this store's KV cache flows within (spec
                 # publication and eviction placement).
                 kv_pool_group=kv_pool_group,
@@ -747,15 +773,16 @@ class RaidenOffloadingManager(OffloadingManager):
         remote_slices: dict[bytes, object] = {}
         for sub_hash, block in matches:
             status = block.status
-            if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            local = self._local_block_status(sub_hash, block)
+            if local is LookupResult.HIT:
                 continue
-            if status == self._block_status.HBM:
-                if sub_hash in self._hash_to_admission:
-                    # A save for this sub-hash is genuinely in flight; the
-                    # scheduler should come back for it. (The common case is
-                    # already caught by the per-key in-flight set above; this
-                    # is the sub-hash-level net.)
-                    return LookupResult.HIT_PENDING
+            if local is LookupResult.HIT_PENDING:
+                # A save for this sub-hash is genuinely in flight; the
+                # scheduler should come back for it. (The common case is
+                # already caught by the per-key in-flight set above; this
+                # is the sub-hash-level net.)
+                return LookupResult.HIT_PENDING
+            if local is LookupResult.MISS:
                 # HBM with no live job behind it is not a pending save. It is
                 # the residue of a save that failed and exhausted its retries
                 # -- `prepare_store` documents the same state from the store
@@ -786,6 +813,56 @@ class RaidenOffloadingManager(OffloadingManager):
         if not all_local:
             self._remote_slices.update(remote_slices)
         return LookupResult.HIT
+
+    def _local_block_status(self, sub_hash: bytes, block: Any) -> LookupResult | None:
+        """How a local (host or HBM) block answers a lookup; None for a peer's
+        or a storage tier's block, which the caller handles.
+
+        HIT: the bytes are on host. HIT_PENDING: on HBM, with a save in flight.
+        MISS: on HBM with no job behind it, the residue of a failed save.
+        """
+        status = block.status
+        if status in (self._block_status.HOST, self._block_status.HOST_AND_HBM):
+            return LookupResult.HIT
+        if status == self._block_status.HBM:
+            if sub_hash in self._hash_to_admission:
+                return LookupResult.HIT_PENDING
+            return LookupResult.MISS
+        return None
+
+    def count_resident_prefix(self, keys: Sequence[OffloadKey]) -> int:
+        """Number of leading `keys` whose bytes are (or are being saved) on host.
+
+        For admission ranking only (`ExternalPrefixProbe`): unpinned probes,
+        so it leaves no pins, no LRU reorder and no per-request state. A block
+        counts as `lookup` answers it (`_local_block_status`): on host, or on
+        HBM with its save in flight. A key whose save still waits on the fence
+        is not in the store yet, so it ends the count here, where `lookup`
+        would answer HIT_PENDING. Peer and storage-tier entries are not
+        counted. The keys are probed in doubling batches (1, 2, 4, ...), and
+        the count stops at the first batch that is not fully resident, so a
+        cold prompt costs one small probe.
+        """
+        resident_keys = 0
+        start = 0
+        batch = 1
+        while start < len(keys):
+            batch_keys = list(keys[start : start + batch])
+            sub_hashes = self._expand_keys(batch_keys)
+            resident = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                if self._local_block_status(sub_hash, block) not in (
+                    LookupResult.HIT,
+                    LookupResult.HIT_PENDING,
+                ):
+                    break
+                resident += 1
+            if resident < len(sub_hashes):
+                return resident_keys + resident // self._device_block_size_factor
+            resident_keys += len(batch_keys)
+            start += len(batch_keys)
+            batch *= 2
+        return resident_keys
 
     def touch(self, keys, req_context: ReqContext) -> None:
         # A lookup pins what it finds and releasing drops the entry back at
@@ -1596,6 +1673,7 @@ def derive_offload_namespace(
     world_size: int,
     num_kv_cache_groups: int,
     num_kv_cache_tensors: int,
+    rope_in_graph: bool,
     cp_geometry: tuple[int, ...] = (),
     block_major_contract: BlockMajorContract | None = None,
     offloaded_group_ids: tuple[int, ...] | None = None,
@@ -1619,6 +1697,8 @@ def derive_offload_namespace(
       geometry (`multi_shapes_kv_leaf_counts`), when there are any.
     - Speculative decoding: the drafter model and revision, whose K/V layers
       are stored with the target's.
+    - Rotary mode: whether `tpu_rope_in_graph` is on, which changes the
+      cos/sin values that rotate K before it is stored.
 
     Returns:
         A 16-byte SHA-256 digest unique to this engine and layout configuration.
@@ -1677,6 +1757,10 @@ def derive_offload_namespace(
     if drafter_model is not None:
         # Two drafters of one geometry store different K/V.
         material_fields += ("tpu-raiden-offload-ns5-drafter", drafter_model)
+    if rope_in_graph:
+        # In-graph cos/sin are not bit-identical to the table, so K rotated in
+        # one mode must not be loaded by an engine running the other.
+        material_fields += ("tpu-raiden-offload-ns6-rope-in-graph",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 
@@ -1904,8 +1988,17 @@ def resolve_attention_geometry(
     """
     from vllm.v1.kv_cache_interface import AttentionSpec
 
+    from vllm_torchtpu.kv_cache_materializer import compresses_rows
+
     groups = kv_cache_config.kv_cache_groups
     assert groups, "TPURaidenOffloadingConnector: no KV cache groups"
+    # The geometry below is derived from the full `block_size`, while a
+    # row-compressing spec's page stores block_size // tokens_per_state rows.
+    if any(compresses_rows(g.kv_cache_spec) for g in groups):
+        raise NotImplementedError(
+            "TPURaidenOffloadingConnector does not support attention specs whose "
+            "page stores block_size // tokens_per_state rows"
+        )
 
     if len(groups) == 1:
         spec0 = groups[0].kv_cache_spec
@@ -2299,13 +2392,13 @@ class RaidenStoreOffloadingWorker(OffloadingWorker):
             self._stop_registration.wait(delay)
             delay = min(delay * 2, 5.0)
 
-    def submit_store(self, job_id, src_spec, dst_spec) -> bool:
+    def submit_store(self, job_id, device_ptrs, dst_spec) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_store reached a worker; "
             "transfers are controller-driven and jobs must be stripped scheduler-side"
         )
 
-    def submit_load(self, job_id, src_spec, dst_spec, expedited=False) -> bool:
+    def submit_load(self, job_id, src_spec, device_ptrs, expedited=False) -> bool:
         raise AssertionError(
             "TPURaidenOffloadingConnector: submit_load reached a worker; transfers are "
             "controller-driven and jobs must be stripped scheduler-side"
@@ -2887,6 +2980,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                 if speculative_config is None
                 else (speculative_config.model, speculative_config.revision)
             ),
+            rope_in_graph=rope_in_graph_flag.in_graph_enabled(vllm_config),
         )
 
         # Shared-memory host pools (RAIDEN_SHM_KEY) are currently unsupported.
@@ -3025,8 +3119,8 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
             rank = coords.engine_rank
             # Direct workers to dial the controller on store_server_ip when configured
             # (bind-and-advertise), falling back to loopback (127.0.0.1) for local runs.
-            controller_address = (
-                f"{self.store_server_ip or '127.0.0.1'}:{self.raiden_controller_port}"
+            controller_address = join_host_port(
+                self.store_server_ip or "127.0.0.1", self.raiden_controller_port
             )
             backend_configs: list[object] = []
             if self.storage_config is not None:

@@ -14,7 +14,7 @@
 """Pipelined Fused MoE wrapper with collective communication chunking.
 
 This module provides `pipelined_fused_moe_gmm`, which acts as a wrapper around
-`fused_moe_gmm` (or a custom MoE kernel) to manage and overlap DP or PCP
+`fused_moe_gmm` (or a custom MoE kernel) to manage and overlap DP, PCP, or EP
 collective communications (AllGather and ReduceScatter) with MoE computation.
 """
 
@@ -24,12 +24,13 @@ from collections.abc import Sequence
 from typing import cast
 
 import torch
-from vllm.distributed.parallel_state import get_dp_group
+from vllm.distributed.parallel_state import get_tp_group
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed.collectives import quantized_all_gather
 from vllm_torchtpu.distributed.hier_reduce_scatter import moe_combine_reduce_scatter
 from vllm_torchtpu.distributed.pcp import get_pcp_group
+from vllm_torchtpu.distributed.tpu_communicator import moe_collective_group
 from vllm_torchtpu.layers.adapter.fused_moe import fused_moe_gmm
 from vllm_torchtpu.logger import init_logger
 
@@ -62,30 +63,57 @@ def fixed_moe_collection_chunks(buckets: Sequence[int]):
 
 
 def fixed_chunk_count(
-    buckets: Sequence[int], parallel_size: int, chunk_size: int
+    buckets: Sequence[int],
+    parallel_size: int,
+    chunk_size: int,
+    min_chunk_rows: int = 1,
 ) -> int:
     """Chunk count that keeps every gather at or under ``chunk_size``.
 
-    Every bucket must split into equal chunks, so the count is the smallest
-    common divisor of the buckets that is at least what the largest bucket
-    needs. When no common divisor is that large, the greatest one is used
-    and the largest bucket's gather exceeds ``chunk_size``.
+    Every bucket must split into equal chunks of at least ``min_chunk_rows``
+    rows, so the count is the smallest such common divisor of the buckets
+    that is at least what the largest bucket needs. When none is that large,
+    the greatest one is used and the largest bucket's gather exceeds
+    ``chunk_size``.
     """
     if chunk_size <= 0 or parallel_size <= 1 or not buckets:
         return 1
     needed = -(-max(buckets) * parallel_size // chunk_size)
     common = math.gcd(*buckets)
-    count = needed
-    while count < common and common % count:
-        count += 1
-    return min(count, common)
+    # The smallest bucket sets the row floor, not the common divisor: buckets
+    # [16, 24] share only 8, yet 8 chunks still leave 2 and 3 rows.
+    most = min(common, min(buckets) // min_chunk_rows)
+    counts = [c for c in range(1, most + 1) if common % c == 0]
+    if not counts:
+        return 1
+    return next((c for c in counts if c >= needed), counts[-1])
 
 
-def collection_chunks(seq_len: int, parallel_size: int) -> tuple[int, int]:
+def collection_chunks(
+    seq_len: int, parallel_size: int, *, is_sequence_parallel: bool = False
+) -> tuple[int, int]:
     """Chunk count and local chunk size for this rank's ``seq_len`` tokens."""
     if _fixed_chunk_buckets is not None and parallel_size > 1:
+        buckets: Sequence[int] = _fixed_chunk_buckets
+        min_chunk_rows = 1
+        if is_sequence_parallel:
+            # `_fixed_chunk_buckets` holds unsharded per-DP-rank step buckets B;
+            # under sequence-parallel MoE each TP rank owns B // tp_size rows.
+            tp_group = get_tp_group()
+            tp_size = int(tp_group.world_size) if tp_group is not None else 1
+            # `_configure_sequence_parallel_moe` keeps only the compile sizes
+            # that split evenly across TP.
+            assert all(b % tp_size == 0 for b in buckets), (buckets, tp_size)
+            buckets = [b // tp_size for b in buckets]
+            # The smallest shard is a couple of rows. A one-row chunk makes
+            # the trace specialize the gather's reshape to that bucket, and
+            # the draft has one trace for every bucket.
+            min_chunk_rows = 2
         num_chunks = fixed_chunk_count(
-            _fixed_chunk_buckets, parallel_size, envs.TPU_MOE_COLLECTION_CHUNK_SIZE
+            buckets,
+            parallel_size,
+            envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
+            min_chunk_rows,
         )
         return num_chunks, seq_len // num_chunks
     return calculate_moe_chunks(
@@ -118,7 +146,7 @@ def calculate_moe_chunks(
 
     Args:
         seq_len: Number of local tokens on this rank (S).
-        parallel_size: World size of the active DP or PCP collective group.
+        parallel_size: World size of the active DP, PCP, or EP collective group.
         chunk_size: Maximum post-gather chunk size threshold in tokens (C).
 
     Returns:
@@ -142,35 +170,44 @@ def calculate_moe_chunks(
     return num_chunks, chunk_size_local
 
 
-def _get_moe_collective_group():
+def _get_moe_collective_group(is_sequence_parallel: bool = False):
     """Select the collective group whose expert shards the kernel combines."""
     pcp_group = get_pcp_group()
-    dp_group = get_dp_group()
     pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
-    dp_size = int(dp_group.world_size) if dp_group is not None else 1
-
-    if pcp_size > 1 and dp_size > 1:
-        raise NotImplementedError(
-            "MoE collective chunking does not yet support simultaneous "
-            f"PCP ({pcp_size}) and DP ({dp_size})."
-        )
     if pcp_size > 1:
+        dp_group = moe_collective_group(is_sequence_parallel=False)
+        if dp_group is not None:
+            raise NotImplementedError(
+                "MoE collective chunking does not yet support simultaneous "
+                f"PCP ({pcp_size}) and DP ({int(dp_group.world_size)})."
+            )
+        # Sequence-parallel MoE with PCP is rejected at startup
+        # (`_configure_sequence_parallel_moe`).
         return pcp_group, "PCP"
-    return dp_group, "DP"
+    # The naive dispatch and combine (TpuDeviceCommunicator) use the same rule.
+    group = moe_collective_group(is_sequence_parallel)
+    return group, "EP" if is_sequence_parallel else "DP"
 
 
 @torch.compiler.assume_constant_result
-def _log_active_chunk_pipeline() -> None:
+def _log_active_chunk_pipeline(collective_kind: str, parallel_size: int) -> None:
     """Emit trace-time evidence without passing symbolic values to logging."""
-    collective_group, collective_kind = _get_moe_collective_group()
-    parallel_size = (
-        int(collective_group.world_size) if collective_group is not None else 1
-    )
     logger.info_once(
         "MoE multi-chunk pipeline branch active: group=%s, world_size=%d, threshold=%d",
         collective_kind,
         parallel_size,
         envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
+    )
+
+
+@torch.compiler.assume_constant_result
+def _log_fp4_keeps_bf16_gather(collective_kind: str, parallel_size: int) -> None:
+    """Trace-time note that TPU_MOE_FP8_ALL_GATHER is skipped for this layer."""
+    logger.info_once(
+        "TPU_MOE_FP8_ALL_GATHER=1 is skipped for native fp4 MoE weights (W4A16 "
+        "keeps bf16 activations): the %s all-gather over %d ranks stays bf16.",
+        collective_kind,
+        parallel_size,
     )
 
 
@@ -192,11 +229,12 @@ def pipelined_fused_moe_gmm(
     topk_weights_float32: bool = False,
     row_info: torch.Tensor | None = None,
     return_rows: bool = False,
+    is_sequence_parallel: bool = False,
 ) -> torch.Tensor:
-    """Wrapper around fused_moe_gmm to pipeline DP/PCP collectives and compute.
+    """Wrapper around fused_moe_gmm to pipeline DP/PCP/EP collectives and compute.
 
-    This function wraps `fused_moe_gmm` by taking control of the active DP or
-    PCP collective communications (AllGather of activations/routing tensors
+    This function wraps `fused_moe_gmm` by taking control of the active DP, PCP,
+    or EP collective communications (AllGather of activations/routing tensors
     and ReduceScatter of outputs) and staging them in chunks to overlap network
     communication with TPU matrix multiplication compute.
 
@@ -225,9 +263,14 @@ def pipelined_fused_moe_gmm(
         activation: Gated activation function string (e.g., "silu" for SwiGLU).
         rhs_quant_dtype: Optional RHS quantization data type.
         skip_padded_tokens: Optional flag to skip padded tokens.
-        row_info: Unsupported in pipelined mode; must be None.
+        row_info: Optional 1-D bool local padding mask (``True`` = padded) of
+            length ``hidden_states.shape[0]``. When provided, gathered once
+            across the collective group (encoded as ``int8``) and sliced per
+            chunk for ``fused_moe_gmm``.
         return_rows: Not supported here: the rows of each expert are reduced
             after this wrapper's reduce-scatter would already have run.
+        is_sequence_parallel: Whether the enclosing MoE layer is token-sharded
+            (sequence parallel), in which case collectives run over the EP group.
 
     Returns:
         torch.Tensor: Reduced local output activations [S, H].
@@ -238,23 +281,47 @@ def pipelined_fused_moe_gmm(
             "(return_rows=True) need the caller's own collectives"
         )
     if row_info is not None:
-        # Each chunk holds rows gathered from several ranks, so one local
-        # valid-row count would drop real rows of the other ranks.
-        raise NotImplementedError(
-            "pipelined_fused_moe_gmm does not support row_info (chunked DP/PCP "
-            "layouts cannot reuse a single local valid-row count)."
-        )
-    collective_group, _ = _get_moe_collective_group()
+        if is_sequence_parallel:
+            raise NotImplementedError(
+                "pipelined_fused_moe_gmm does not support row_info with "
+                "is_sequence_parallel=True."
+            )
+        if row_info.ndim != 1 or row_info.shape[0] != hidden_states.shape[0]:
+            raise ValueError(
+                "pipelined_fused_moe_gmm expects a 1-D local row_info mask "
+                f"of length {hidden_states.shape[0]}, got shape "
+                f"{tuple(row_info.shape)}."
+            )
+    collective_group, collective_kind = _get_moe_collective_group(
+        is_sequence_parallel=is_sequence_parallel
+    )
 
     seq_len = hidden_states.shape[0]
     parallel_size = (
         int(collective_group.world_size) if collective_group is not None else 1
     )
-    num_chunks, chunk_size_local = collection_chunks(seq_len, parallel_size)
+    num_chunks, chunk_size_local = collection_chunks(
+        seq_len, parallel_size, is_sequence_parallel=is_sequence_parallel
+    )
 
     # There is no gather to make cheaper on a single rank, so quantizing there
-    # would only round the activations for nothing.
-    quantize_ag = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+    # would only round the activations for nothing. Native fp4 weights run
+    # W4A16: gmm_wrapper keeps their activations in bf16, because FP8
+    # activations lose accuracy there, so their gather stays bf16 too.
+    fp8_ag_requested = parallel_size > 1 and envs.TPU_MOE_FP8_ALL_GATHER
+    skip_fp8_ag_for_fp4 = fp8_ag_requested and w1.dtype == torch.float4_e2m1fn_x2
+    quantize_ag = fp8_ag_requested and not skip_fp8_ag_for_fp4
+    if skip_fp8_ag_for_fp4:
+        _log_fp4_keeps_bf16_gather(collective_kind, parallel_size)
+
+    # Gather per-rank padding masks once (encoded as int8 because TPU
+    # collectives may not support bool); single-chunk forwards pass it directly
+    # and multi-chunk forwards slice per chunk.
+    ag_row_info = (
+        collective_group.all_gather(row_info.to(torch.int8), dim=0).ne(0)
+        if row_info is not None and collective_group is not None and parallel_size > 1
+        else row_info
+    )
 
     if num_chunks == 1 or parallel_size == 1:
         if parallel_size > 1:
@@ -296,6 +363,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=ag_row_info,
         )
 
         if parallel_size > 1:
@@ -303,7 +371,7 @@ def pipelined_fused_moe_gmm(
             return moe_combine_reduce_scatter(collective_group, out)
         return out
 
-    _log_active_chunk_pipeline()
+    _log_active_chunk_pipeline(collective_kind, parallel_size)
     assert collective_group is not None
 
     # Slice local inputs into num_chunks chunks along dim 0
@@ -346,6 +414,12 @@ def pipelined_fused_moe_gmm(
         else None
     )
 
+    ag_row_info_chunks = (
+        ag_row_info.reshape(parallel_size, num_chunks, chunk_size_local)
+        if ag_row_info is not None
+        else None
+    )
+
     rs_outputs = []
 
     for i in range(num_chunks):
@@ -367,6 +441,12 @@ def pipelined_fused_moe_gmm(
                 else None
             )
 
+        chunk_row_info = (
+            ag_row_info_chunks[:, i, :].reshape(-1)
+            if ag_row_info_chunks is not None
+            else None
+        )
+
         # Compute MoE kernel for current gathered chunk
         out_i = fused_moe_gmm(
             hidden_states=ag_hs_curr,
@@ -384,6 +464,7 @@ def pipelined_fused_moe_gmm(
             rhs_quant_dtype=rhs_quant_dtype,
             skip_padded_tokens=skip_padded_tokens,
             topk_weights_float32=topk_weights_float32,
+            row_info=chunk_row_info,
         )
 
         # Reduce-scatter partial output for current chunk. The group's

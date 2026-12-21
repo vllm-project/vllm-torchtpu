@@ -13,7 +13,8 @@
 # limitations under the License.
 
 # CPU checks (full typecheck and unmarked unit tests) on the Kueue fleet's cpu
-# queue; PR builds wait for this stage to pass before uploading TPU steps.
+# queue; a PR push that runs TPU waits for this stage to pass before uploading
+# TPU steps.
 
 x-kube-plugin: &kube_plugin
   kubernetes:
@@ -26,8 +27,6 @@ x-cpu-unit-test-defaults: &cpu_unit_test_defaults
   timeout_in_minutes: 120
   agents:
     queue: "kube"
-  # Plain bktec: the nightly step sets fail-on-no-tests, so an empty collection
-  # is a failure there rather than a shard emptied by a marker.
   commands:
     - .buildkite/kubernetes/run.sh bktec run
   env:
@@ -78,9 +77,14 @@ steps:
         key: "unit_tests_cpu_nightly"
         <<: *cpu_unit_test_defaults
         if: 'build.env("NIGHTLY") == "1"'
+        # The PR suite plus every nightly-marked case: in one job it outgrew the
+        # 120-minute step timeout. Sharded like the PR step, with exit 5 (no
+        # tests collected) tolerated per shard.
+        parallelism: 8
+        commands:
+          - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
-              fail-on-no-tests: true
               test-cmd: "pytest -sv --timeout=600 -m 'not tpu_test and not multichip' --junit-xml={{resultPath}} {{testExamples}}"

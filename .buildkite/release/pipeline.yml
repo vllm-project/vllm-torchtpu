@@ -28,7 +28,7 @@
 steps:
   - label: ":docker: Nightly images (GAR, and Docker Hub nightly)"
     key: nightly_images
-    if: build.branch == "main"
+    if: build.branch == "main" && build.env("NIGHTLY_DOCKERHUB_IMAGE") == null
     agents:
       queue: release-vllm-torchtpu
     env:
@@ -39,6 +39,30 @@ steps:
       - DOCKERHUB_TOKEN_VLLM_TORCHTPU
     commands:
       - bash .buildkite/scripts/publish_nightly_images.sh
+
+  - label: ":docker: Publish Nightly Experimental Dev Image (GAR only)"
+    key: publish_nightly_experimental_gar
+    depends_on: nightly_images
+    if: build.branch == "main" && build.env("NIGHTLY_DOCKERHUB_IMAGE") == null
+    soft_fail: true
+    agents:
+      queue: release-vllm-torchtpu
+    commands:
+      - bash .buildkite/scripts/publish_nightly_experimental_gar.sh
+
+  # vllm-torchtpu-nightly triggers this with the dev image it qualified and
+  # promoted in GAR; only this queue can read the Docker Hub token.
+  - label: ":docker: Docker Hub nightly (qualified by vllm-torchtpu-nightly)"
+    key: nightly_dockerhub
+    if: build.branch == "main" && build.env("NIGHTLY_DOCKERHUB_IMAGE") != null
+    concurrency: 1
+    concurrency_group: vllm-torchtpu-dockerhub-nightly
+    agents:
+      queue: release-vllm-torchtpu
+    secrets:
+      - DOCKERHUB_TOKEN_VLLM_TORCHTPU
+    commands:
+      - bash .buildkite/release/promote_nightly_dockerhub.sh
 
   # --- A release ------------------------------------------------------------
 
@@ -78,12 +102,7 @@ steps:
     agents:
       queue: release-vllm-torchtpu
     commands:
-      - |
-        set -euo pipefail
-        VERSION="$$(buildkite-agent meta-data get release-version)"
-        bash .buildkite/scripts/build_vllm_torchtpu.sh "$$VERSION"
-        buildkite-agent artifact upload "dist/vllm_torchtpu-*.whl"
-        buildkite-agent artifact upload "dist/vllm_torchtpu-*.tar.gz"
+      - bash .buildkite/release/build_vllm_torchtpu_wheel.sh
 
   - label: ":mag: Check the wheels install from PyPI"
     key: check_wheels

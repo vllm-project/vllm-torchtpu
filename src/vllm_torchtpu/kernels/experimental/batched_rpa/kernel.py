@@ -219,7 +219,11 @@ def get_scale_factors(
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class StitchMetadata:
-    """Scalars needed to merge newly arrived KV into the cached KV window."""
+    """Scalars that merge newly arrived KV into the cached KV window.
+
+    Their sum is also the tile's valid KV count, which bounds the V mask and
+    the non-causal QK mask (see `_tile_kv_len`).
+    """
 
     bkv_sz_frm_cache: list[jax.Array]
     bkv_sz_frm_new: list[jax.Array]
@@ -236,6 +240,16 @@ class ComputeMetadata:
     local_k_end: list[jax.Array] | None = None
 
 
+def _tile_kv_len(stitch_meta: StitchMetadata, b_idx: int) -> jax.Array:
+    """Number of valid KV tokens in this lane's KV tile.
+
+    That is `min(kv_len - k_id, bkv_sz)` clamped at 0: the whole tile, or in a
+    sequence's last tile, where its KV ends. Both the V mask and the non-causal
+    QK mask bound keys with it.
+    """
+    return stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
+
+
 def _compute_valid_kv_mask(
     token: jax.Array,
     b_idx: int,
@@ -245,9 +259,7 @@ def _compute_valid_kv_mask(
     """Builds a boolean mask for valid token slices before PV."""
     # PV reduces over the whole tile: zero probabilities do not isolate NaNs
     # from stale VMEM or another request in a fetched new-KV page.
-    valid = token < (
-        stitch_meta.bkv_sz_frm_cache[b_idx] + stitch_meta.bkv_sz_frm_new[b_idx]
-    )
+    valid = token < _tile_kv_len(stitch_meta, b_idx)
     if step_meta.local_k_start is not None:
         valid &= token >= step_meta.local_k_start[b_idx]
     if step_meta.local_k_end is not None:
@@ -373,12 +385,25 @@ def generate_mask(
     *,
     bq_start: int,
     step_meta: ComputeMetadata,
+    stitch_meta: StitchMetadata,
     cfgs: configs.RpaConfigs,
-) -> jax.Array:
-    """Generates causal, sliding window, and attention scope mask for QK computation."""
+) -> list[jax.Array]:
+    """Generates the per-batch-lane QK masks.
+
+    Causal attention combines the causal, sliding-window and attention-scope
+    masks. Non-causal attention bounds keys by the tile's valid KV count and,
+    with a sliding window, covers keys with `|q - k| < sliding_window`.
+    """
     b, k_heads, tq, s = shape
 
     kv_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 2)
+    sliding_window = cfgs.model.sliding_window
+    if not cfgs.model.causal and sliding_window is None:
+        # The causal mask stops keys at each query's position, which also keeps
+        # them off the stale tail of a partial last tile; this bound does that
+        # instead. Attention scopes are rejected in `RpaConfigs.validate_inputs`.
+        return [kv_iota < _tile_kv_len(stitch_meta, b_idx) for b_idx in range(b)]
+
     q_iota = lax.broadcasted_iota(jnp.int32, (k_heads, tq, s), 1)
     q_iota //= cfgs.aligned_num_q_heads_per_kv_head
     q_kv_diff = q_iota - kv_iota
@@ -396,9 +421,15 @@ def generate_mask(
         # Step 2
         #   offset = causal_offset - bq_start
         offset = step_meta.causal_offset[b_idx] - bq_start
-        mask_b = q_kv_diff >= offset
-        if (sliding_window := cfgs.model.sliding_window) is not None:
+        if cfgs.model.causal:
+            mask_b = q_kv_diff >= offset
+        else:
+            mask_b = kv_iota < _tile_kv_len(stitch_meta, b_idx)
+
+        if sliding_window is not None:
             mask_b = jnp.logical_and(mask_b, q_kv_diff < sliding_window + offset)
+            if not cfgs.model.causal:
+                mask_b = jnp.logical_and(mask_b, q_kv_diff > -sliding_window + offset)
 
         if step_meta.local_k_start is not None:
             mask_b = jnp.logical_and(mask_b, kv_iota >= step_meta.local_k_start[b_idx])
@@ -442,8 +473,9 @@ def rpa_body(
     # pyrefly: ignore[bad-assignment]
     kv_in_vref = pltpu.annotate(kv_in_vref, no_hazard_no_deps=True)
 
-    # Step 1: Fetch the metadata the stitch needs. Everything the mask needs is
-    # deferred until after the fence below, so it does not gate the writeback.
+    # Step 1: Fetch the metadata the stitch needs. Everything else the masks
+    # need is deferred until after the fence below, so it does not gate the
+    # writeback.
     stitch_meta = fetch_stitch_metadata(
         step,
         schedule_ref,
@@ -640,6 +672,7 @@ def rpa_body(
             ),
             bq_start=bq_start,
             step_meta=step_meta,
+            stitch_meta=stitch_meta,
             cfgs=cfgs,
         )
 
@@ -802,6 +835,8 @@ def get_kernel_name(cfgs: configs.RpaConfigs) -> str:
     name += f"-b{cfgs.batch_size}-q{cfgs.bq_sz}-k{cfgs.bkv_sz}"
     if cfgs.model.sliding_window:
         name += f"-sw{cfgs.model.sliding_window}"
+    if not cfgs.model.causal:
+        name += "-nc"
     return name
 
 
@@ -911,37 +946,44 @@ def rpa_kernel(
             ),
         )
         def _run(final_allocs, schedule_ref, dma_sem, scratches):
-            # Initialize Q to zeros to prevent NaN pollution.
-            #
-            # When a query block is partially filled, tail slots in uninitialized VMEM
-            # may contain residual NaNs. In our implementation, invalid Q rows bypass
-            # invalid row masking and produce NaNs in p_rowsum and later pollute
-            # l_scratch and acc_scratch. Once l_scratch / acc_scratch becomes NaN,
-            # subsequent iterations cannot recover (0 * NaN = NaN).
-
-            # Initialize KV cache to zeros.
-            # When perfomring p * v, we perform causal masking on lhs (p) by zeroing
-            # out columns that should not be processed for a given row. Even if we
-            # don't perform masking on rows of rhs (v), the output is still correct
-            # since reuslt of multiplication will be zero thanks zero on lhs. However,
-            # this assumption does not hold if a row of rhs has NaNs. To avoid this,
-            # we initiallize scratch memory with non-zero values. Even if the scratch
-            # memory is storing kv cache from previous step, as long as the data is
-            # not NaNs, there will be no numeric concerns.
-
-            scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
-
             q_alloc, kv_cache_alloc, o_alloc, lse_alloc = final_allocs
 
-            num_lanes = pltpu.get_tpu_info().num_lanes
-            q_ref_flat = q_alloc.window_ref.bitcast(jnp.uint32).reshape(-1, num_lanes)
-            kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
-                -1, num_lanes
-            )
+            # Skip dead VMEM initialization when the kernel has no scheduled steps
+            # (e.g. RPAm on pure-decode steps).
+            @pl.when(actual_steps > 0)
+            def _init_vmem():
+                # Initialize Q to zeros to prevent NaN pollution.
+                #
+                # When a query block is partially filled, tail slots in
+                # uninitialized VMEM may contain residual NaNs. In our
+                # implementation, invalid Q rows bypass invalid row masking and
+                # produce NaNs in p_rowsum and later pollute l_scratch and
+                # acc_scratch. Once l_scratch / acc_scratch becomes NaN,
+                # subsequent iterations cannot recover (0 * NaN = NaN).
 
-            # Explicitly zero out scratches and Q/KV buffers.
-            for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
-                ref[...] = jnp.zeros_like(ref)
+                # Initialize KV cache to zeros.
+                # When performing p * v, we perform causal masking on lhs (p) by
+                # zeroing out columns that should not be processed for a given
+                # row. Even if we don't perform masking on rows of rhs (v), the
+                # output is still correct since the result of multiplication will
+                # be zero thanks to zero on lhs. However, this assumption does
+                # not hold if a row of rhs has NaNs. To avoid this, we initialize
+                # scratch memory with finite values. Even if the scratch memory
+                # is storing kv cache from previous step, as long as the data is
+                # not NaNs, there will be no numeric concerns.
+                scratches[0][...] = jnp.full_like(scratches[0], -jnp.inf)
+
+                num_lanes = pltpu.get_tpu_info().num_lanes
+                q_ref_flat = q_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                    -1, num_lanes
+                )
+                kv_ref_flat = kv_cache_alloc.window_ref.bitcast(jnp.uint32).reshape(
+                    -1, num_lanes
+                )
+
+                # Explicitly zero out scratches and Q/KV buffers.
+                for ref in (scratches[1], scratches[2], q_ref_flat, kv_ref_flat):
+                    ref[...] = jnp.zeros_like(ref)
 
             def execute_schedule_chunk(start_step, num_steps):
                 # All reads are aligned to 128 and some extra steps are copied in the
