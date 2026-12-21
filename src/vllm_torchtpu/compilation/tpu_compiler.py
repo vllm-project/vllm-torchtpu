@@ -160,6 +160,7 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND",
     "VLLM_TPU_INCREMENTAL_BLOCK_HASH",
     "VLLM_TPU_ADMIT_OFF",
+    "VLLM_TPU_PACKED_PROMPT_WIRE",
     # Which API server process accepts a connection, and keep-alive.
     "VLLM_TPU_API_SERVER_BALANCE",
     # Host CPU placement of the serving processes (worker/cpu_partition.py).

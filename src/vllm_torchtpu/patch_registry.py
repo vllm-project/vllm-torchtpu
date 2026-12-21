@@ -138,6 +138,11 @@ PATCHES = (
     ),
     # Inert unless VLLM_TPU_ADMIT_OFF > 0.
     Patch("vllm_torchtpu.core.admit_off:install", ("engine_core",)),
+    # Inert unless VLLM_TPU_PACKED_PROMPT_WIRE: the engine core decodes the
+    # packed prompts its API servers send.
+    Patch(
+        "vllm_torchtpu.core.packed_prompt_wire:install_engine_core", ("engine_core",)
+    ),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
@@ -156,6 +161,8 @@ PATCHES = (
     Patch("vllm_torchtpu.detok_prime_suffix:patch_detokenizer_prime_suffix", _ACTIVE),
     # Requests spread over the API servers (VLLM_TPU_API_SERVER_BALANCE).
     Patch("vllm_torchtpu.api_server_balance:install_if_enabled", _ACTIVE),
+    # API servers: send long ADD prompts packed (VLLM_TPU_PACKED_PROMPT_WIRE).
+    Patch("vllm_torchtpu.core.packed_prompt_wire:install_client", _ACTIVE),
     # Data-parallel engine choice (VLLM_TPU_DP_PROMPT_BACKLOG): the engine
     # core publishes pending prompt tokens, the API server's client routes.
     Patch("vllm_torchtpu.core.dp_prompt_backlog:install_if_enabled", _ENGINE),

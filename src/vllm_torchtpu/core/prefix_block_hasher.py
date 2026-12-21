@@ -119,7 +119,9 @@ def make_request_block_hasher(
             if start:
                 running.update(pack_tokens(request.all_token_ids[:start]))
         if building:
-            packed_prompt = pack_tokens(request.prompt_token_ids, release_gil=True)
+            packed_prompt = prompt_packing.take_packed(request.prompt_token_ids)
+            if packed_prompt is None:
+                packed_prompt = pack_tokens(request.prompt_token_ids, release_gil=True)
             if prompt_packing.prompts_packed():
                 # The executor sends this same array (install_prompt_prepack).
                 request._tpu_packed_prompt = packed_prompt

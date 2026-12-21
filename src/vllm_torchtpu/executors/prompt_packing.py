@@ -46,6 +46,30 @@ _MAIN = threading.main_thread()
 # as lists.
 _prepacked: "weakref.WeakValueDictionary[str, array] | None" = None
 
+# (prompt list, its int32 array) that arrived packed (core/packed_prompt_wire.py),
+# per thread: the input thread offers it right before vLLM builds the Request.
+_offered = threading.local()
+
+
+def offer_packed(tokens: list[int], packed: array) -> None:
+    """Hand ``packed`` (the same ints as ``tokens``) to this thread's next
+    ``take_packed(tokens)``."""
+    _offered.item = (tokens, packed)
+
+
+def take_packed(tokens: list[int]) -> array | None:
+    """The array offered with this very list object, once; else None."""
+    item = getattr(_offered, "item", None)
+    if item is None or item[0] is not tokens:
+        return None
+    _offered.item = None
+    return item[1]
+
+
+def withdraw_packed() -> None:
+    """Drop this thread's offer, taken or not."""
+    _offered.item = None
+
 
 def pack_tokens(tokens: list[int], release_gil: bool = False) -> array:
     """`array("i", tokens)`, converted a slice at a time.
@@ -64,6 +88,18 @@ def pack_tokens(tokens: list[int], release_gil: bool = False) -> array:
             time.sleep(0)
         packed.fromlist(tokens[start : start + _PACK_SLICE])
     return packed
+
+
+def unpack_tokens(packed: array, release_gil: bool = False) -> list[int]:
+    """``packed.tolist()``, converted a slice at a time; ``release_gil`` as
+    in `pack_tokens`."""
+    release_gil = release_gil and threading.current_thread() is not _MAIN
+    tokens: list[int] = []
+    for start in range(0, len(packed), _PACK_SLICE):
+        if release_gil and start:
+            time.sleep(0)
+        tokens.extend(packed[start : start + _PACK_SLICE].tolist())
+    return tokens
 
 
 def prompts_packed() -> bool:
@@ -102,9 +138,12 @@ def install_prompt_prepack() -> None:
         ):
             # VLLM_TPU_INCREMENTAL_BLOCK_HASH packed it already for the hash.
             packed = getattr(req, "_tpu_packed_prompt", None)
+            if packed is None:
+                # VLLM_TPU_PACKED_PROMPT_WIRE: it arrived packed.
+                packed = take_packed(req.prompt_token_ids)
             if packed is None or len(packed) != len(req.prompt_token_ids):
                 packed = pack_tokens(req.prompt_token_ids, release_gil=True)
-                req._tpu_packed_prompt = packed
+            req._tpu_packed_prompt = packed
             _prepacked[req.request_id] = packed
         return req, wave
 
