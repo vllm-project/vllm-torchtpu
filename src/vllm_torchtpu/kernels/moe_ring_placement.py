@@ -469,14 +469,7 @@ def _onehot_routing_kernel(
     ids_ref,
     weights_ref,
     x_ref,
-    sizes_ref,
-    sorted_ref,
-    combine_ref,
-    computed_ref,
-    sizes_vmem,
-    sorted_vmem,
-    sems,
-    *,
+    *refs,
     groups: int,
     per_group: int,
     replicas: int,
@@ -489,9 +482,21 @@ def _onehot_routing_kernel(
     of ~100-200 cycles, a sublane rotation a few): the routes with the top-k
     slot on sublanes and the tokens on lanes, the experts as [group, offset],
     and the sums over experts, levels and tokens on the MXU or on sublanes.
-    With ``masks_padding``, ``group_ref[1]`` is the count of valid leading
-    tokens: the others' routes count for no group and run on none.
+    With ``masks_padding``, the first of ``refs`` is the count of valid
+    leading tokens on every lane of an int32 VMEM row: the others' routes
+    count for no group and run on none.
     """
+    if masks_padding:
+        valid_ref, *refs = refs
+    (
+        sizes_ref,
+        sorted_ref,
+        combine_ref,
+        computed_ref,
+        sizes_vmem,
+        sorted_vmem,
+        sems,
+    ) = refs
     rows, topk = ids_ref.shape
     routes = rows * topk
     local_experts = per_group + replicas
@@ -520,7 +525,7 @@ def _onehot_routing_kernel(
     if masks_padding:
         # A group past every [group, offset] row: counted nowhere, placed on
         # no group.
-        padding = iota(ids.shape, 1) >= group_ref[1]
+        padding = iota(ids.shape, 1) >= valid_ref[:, :rows]
         home = jnp.where(padding, _round_up(groups, 8), home)
 
     # Each expert's routes as [group, offset], one matmul per top-k slot of
@@ -742,10 +747,21 @@ def ring_replica_onehot_routing(
         rows_per_expert_load=rows_per_expert_load,
         masks_padding=valid_tokens is not None,
     )
+    # A scalar XLA computes in SMEM: no copy at the kernel's entry (an SMEM
+    # operand built in VMEM, such as a concatenation, costs a blocking one).
     group = lax.div(experts_start.astype(jnp.int32), experts_per_group).reshape(1)
-    if valid_tokens is not None:
-        # One SMEM operand: each costs a copy before the kernel starts.
-        group = jnp.concatenate([group, valid_tokens.astype(jnp.int32).reshape(1)])
+    # The count on every lane of a VMEM row, compared with the token lanes as
+    # they are: one broadcast per step, shared by the layers' calls.
+    padding = (
+        ()
+        if valid_tokens is None
+        else (
+            jnp.broadcast_to(
+                valid_tokens.astype(jnp.int32).reshape(1, 1),
+                (1, _round_up(tokens, 128)),
+            ),
+        )
+    )
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
     # The grouped matmuls read the group sizes and the sorted rows from HBM:
     # the kernel writes both there, so XLA copies neither out of VMEM.
@@ -763,6 +779,7 @@ def ring_replica_onehot_routing(
             vmem,
             vmem,
             vmem,
+            *(vmem for _ in padding),
         ],
         out_specs=(hbm, hbm, vmem, vmem),
         scratch_shapes=[
@@ -771,7 +788,7 @@ def ring_replica_onehot_routing(
             pltpu.SemaphoreType.DMA((3,)),
         ],
         interpret=interpret,
-    )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states)
+    )(group, topk_ids.astype(jnp.int32), topk_weights, hidden_states, *padding)
     return sizes.reshape(-1), sorted_rows, combine, computed.reshape(-1)
 
 
