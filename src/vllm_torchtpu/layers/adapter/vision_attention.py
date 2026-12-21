@@ -66,9 +66,10 @@ _VALID_VISION_ATTN_BACKENDS = ("auto", "v1", "v2")
 
 def vision_attn_backend(vllm_config: VllmConfig | None) -> str:
     """Return `tpu_vision_attn_backend` from additional_config; invalid raises."""
-    if vllm_config is None:
+    extra = getattr(vllm_config, "additional_config", None)
+    if not isinstance(extra, dict):
         return "auto"
-    additional_config = cast("dict[str, Any]", vllm_config.additional_config)
+    additional_config = cast("dict[str, Any]", extra)
     value = additional_config.get(VISION_ATTN_BACKEND_KEY, "auto")
     if not isinstance(value, str) or value.lower() not in _VALID_VISION_ATTN_BACKENDS:
         raise ValueError(
