@@ -454,7 +454,7 @@ def requantize_fp8_colscale(
     block_scale: jax.Array,  # f32 [tile_k // qbs, 1, tile_n]
     qbs: int,
     work_dtype: jnp.dtype,
-    ratio_buf: Any = None,  # f32 VMEM [tile_k // qbs, 1, tile_n]
+    ratio_buf: Any = None,  # 32-bit VMEM [tile_k // qbs, 1, tile_n]
     halves: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Re-expresses per-K-block scaled fp4 as e4m3 with one scale per column.
@@ -491,8 +491,23 @@ def requantize_fp8_colscale(
     else:
         rows = pltpu.get_tpu_info().get_sublane_tiling(work_dtype)
         assert qbs % rows == 0, (qbs, rows)
-        ratio_buf[...] = ratio
-        ratio_rows = ratio_buf[:, pl.ds(0, rows, 0), :].astype(work_dtype)
+        per_word = 32 // jax.dtypes.itemsize_bits(work_dtype)
+        if per_word == 1:
+            ratio_buf[...] = ratio
+            ratio_rows = ratio_buf[:, pl.ds(0, rows, 0), :].astype(work_dtype)
+        else:
+            # Each 32-bit word holds the work_dtype ratio in both halves, so a
+            # zero-stride load of rows // 2 words is already a packed vreg of
+            # identical rows: the f32 -> work_dtype rounding runs once per
+            # ratio instead of once per loaded vreg (rows x the ratios).
+            assert per_word == 2, f"16- or 32-bit work dtypes only: {work_dtype}"
+            words_ref = ratio_buf.bitcast(jnp.uint32)
+            words_ref[...] = pltpu.pack_elementwise(
+                [ratio, ratio], packed_dtype=work_dtype
+            )
+            ratio_rows = pltpu.bitcast(
+                words_ref[:, pl.ds(0, rows // 2, 0), :], work_dtype
+            )
         ratio_rows = to_w_order(ratio_rows)
         w_blocks = w_work.reshape(num_blocks, qbs // rows, rows, tile_n) * (
             ratio_rows[:, None]

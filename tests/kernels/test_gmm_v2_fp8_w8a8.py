@@ -22,6 +22,7 @@ kernel lowers for tpu7x with the switch on and only prefill calls change.
 
 import base64
 import dataclasses
+import functools
 import re
 from types import SimpleNamespace
 
@@ -30,6 +31,7 @@ import jax.numpy as jnp
 import numpy as np
 import pytest
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels.megablox import gmm_v2 as G
 
@@ -121,6 +123,37 @@ def test_requantize_colscale_halves(tpu7x):
         np.asarray(w8_h, np.float32), np.asarray(w8, np.float32)
     )
     np.testing.assert_array_equal(cs_h, cs)
+
+
+@pytest.mark.skipif(
+    jax.default_backend() != "tpu", reason="zero-stride loads need a TPU"
+)
+@pytest.mark.parametrize("halves", [False, True])
+def test_requantize_staged_ratios_tpu(halves):
+    """Ratios staged in VMEM (ratio_buf: bf16 work dtype as doubled words)
+    give the same e4m3 tile and column scales as the broadcast ratio value."""
+    wq, scale = _fp4_weights(jax.random.key(4), 512, 512)
+    scale = scale.at[1, :, 7].set(0.0)  # a zero block
+
+    def kern(w_ref, s_ref, w8_ref, cs_ref, w8v_ref, csv_ref, ratio_buf):
+        w, s = w_ref[...], s_ref[...]
+        req = functools.partial(
+            G.requantize_fp8_colscale, qbs=128, work_dtype=jnp.bfloat16, halves=halves
+        )
+        w8_ref[...], cs_ref[...] = req(w, s, ratio_buf=ratio_buf)
+        w8v_ref[...], csv_ref[...] = req(w, s)
+
+    w8 = jax.ShapeDtypeStruct(wq.shape, jnp.float8_e4m3fn)
+    cs = jax.ShapeDtypeStruct((1, 512), jnp.float32)
+    w8a, csa, w8b, csb = pl.pallas_call(
+        kern,
+        out_shape=(w8, cs, w8, cs),
+        scratch_shapes=[pltpu.VMEM(scale.shape, jnp.float32)],
+    )(wq, scale)
+    np.testing.assert_array_equal(
+        np.asarray(w8a, np.float32), np.asarray(w8b, np.float32)
+    )
+    np.testing.assert_array_equal(np.asarray(csa), np.asarray(csb))
 
 
 def test_quantize_rows():
