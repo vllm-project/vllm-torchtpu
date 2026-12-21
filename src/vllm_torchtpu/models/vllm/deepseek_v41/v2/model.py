@@ -5,7 +5,7 @@
 from dataclasses import dataclass, replace
 from functools import cached_property
 from itertools import islice
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import torch
 from torch.utils._pytree import tree_leaves
@@ -1181,13 +1181,17 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             bounds, replay_starts, decoder_padding = _replay_bounds(
                 plan, positions, self._replay_upload
             )
-            decoder_metadata = {
-                key: replace(
-                    value, input_positions=decoder_positions, query_start_loc=bounds
-                )
-                # pyrefly: ignore[unbound-name]
-                for key, value in metadata.items()
-            }
+            # Layers of one KV cache group share a metadata object: narrow
+            # each object once rather than once per layer.
+            narrowed: dict[int, Any] = {}
+            decoder_metadata = {}
+            # pyrefly: ignore[unbound-name]
+            for key, value in metadata.items():
+                if id(value) not in narrowed:
+                    narrowed[id(value)] = replace(
+                        value, input_positions=decoder_positions, query_start_loc=bounds
+                    )
+                decoder_metadata[key] = narrowed[id(value)]
         decoder_context = replace(
             context,
             dp_metadata=(
