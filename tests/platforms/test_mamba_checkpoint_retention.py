@@ -26,7 +26,10 @@ from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.core.kv_cache_utils import init_none_hash
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    KVCacheSpecRegistry,
+    MambaManager,
+)
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
     KVCacheConfig,
@@ -71,6 +74,13 @@ def _unpatch(monkeypatch):
 def _enable(monkeypatch, mode: str) -> None:
     _unpatch(monkeypatch)
     turn_on(monkeypatch, mamba_checkpoint_retention=mode)
+    # Prime vLLM's built-in spec registry before registering our custom spec so
+    # a fresh process / xdist worker does not leave built-in specs unregistered.
+    KVCacheSpecRegistry.get_manager_class(
+        FullAttentionSpec(
+            block_size=B, num_kv_heads=1, head_size=1, dtype=torch.float32
+        )
+    )
     mcr.register_retained_checkpoint_mamba_spec()
     mcr.patch_mamba_checkpoint_free_order()
 
