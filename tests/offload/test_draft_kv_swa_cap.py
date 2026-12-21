@@ -2889,6 +2889,10 @@ class TestDraftSwaCapOnlyMode:
 
     def test_cap_only_scheduler_skips_draft_store_candidate_collection(self):
         from vllm_torchtpu.offload.raiden_connector import TPURaidenOffloadingScheduler
+        from vllm_torchtpu.offload.raiden_store import RaidenOffloadingManager
+
+        mgr = RaidenOffloadingManager.__new__(RaidenOffloadingManager)
+        mgr._allow_remote_reads = True
 
         sched = TPURaidenOffloadingScheduler.__new__(TPURaidenOffloadingScheduler)
         sched._draft_sidecar_dir = DraftSwaSidecarDirectory(
@@ -2896,7 +2900,7 @@ class TestDraftSwaCapOnlyMode:
         )
         sched._store_chunk_min = 0
         sched._store_chunk_max = 56
-        sched._raiden_manager = SimpleNamespace(remote_reads_enabled=True)
+        sched._raiden_manager = mgr
         assert sched._draft_sidecar_stores_enabled() is False
         assert sched._allow_out_of_range_draft_stores() is False
 
@@ -2904,3 +2908,4 @@ class TestDraftSwaCapOnlyMode:
             capacity=4, sliding_window=4096, logical_block_tokens=1024, root_blocks=1
         )
         assert sched._draft_sidecar_stores_enabled() is True
+        assert sched._allow_out_of_range_draft_stores() is True
