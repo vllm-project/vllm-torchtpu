@@ -879,14 +879,7 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
         staging_kwargs = self._qwen_staging_kwargs(
             manifest, int(cache.layout.block_size)
         )
-        try:
-            summary = dict(
-                engine.register_pools(manifest.pool_dicts(), **staging_kwargs)
-            )
-        except TypeError as exc:
-            if not staging_kwargs:
-                raise
-            summary = self._qwen_staging_fallback(engine, manifest, exc)
+        summary = dict(engine.register_pools(manifest.pool_dicts(), **staging_kwargs))
         self._log_qwen_host_staging(summary, staging_kwargs)
         summary["stage3_registration"] = self._register_raiden_stage3_work_unit(
             engine=engine, manifest=manifest, controller_address=address
@@ -918,16 +911,6 @@ class Qwen4ExpRaidenWorker(TPURaidenConnectorWorker):
             int(self.vllm_config.model_config.max_model_len),
         )
         return {"staging_leases": leases, "staging_blocks_per_pool": hints}
-
-    def _qwen_staging_fallback(self, engine, manifest, exc) -> dict:
-        """A tpu_sync without bounded staging: keep the full host mirror."""
-        logger.warning(
-            "Qwen PD producer rank%d: bounded host staging unavailable in the "
-            "installed tpu_sync (%s); keeping the full host mirror",
-            self.tp_rank,
-            exc,
-        )
-        return dict(engine.register_pools(manifest.pool_dicts()))
 
     def _log_qwen_host_staging(self, summary: dict, staging_kwargs: dict) -> None:
         """The engagement line a gate reads (only when bounded staging was asked)."""

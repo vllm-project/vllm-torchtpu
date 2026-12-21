@@ -342,15 +342,10 @@ def pc():
 
 
 def register(w, engine, m):
-    """register_runner's registration step, line for line (its source is checked below)."""
+    """register_runner's registration step (source verified below)."""
     W = pc().Qwen4ExpRaidenWorker
     staging_kwargs = W._qwen_staging_kwargs(w, m, BLOCK)
-    try:
-        summary = dict(engine.register_pools(m.pool_dicts(), **staging_kwargs))
-    except TypeError as exc:
-        if not staging_kwargs:
-            raise
-        summary = W._qwen_staging_fallback(w, engine, m, exc)
+    summary = dict(engine.register_pools(m.pool_dicts(), **staging_kwargs))
     W._log_qwen_host_staging(w, summary, staging_kwargs)
     return summary
 
@@ -363,11 +358,10 @@ def test_register_runner_registers_through_the_staging_kwargs():
     src = inspect.getsource(pc().Qwen4ExpRaidenWorker.register_runner)
     flat = re.sub(r"\s+", " ", src).replace("( ", "(").replace(" )", ")")
     for snippet in (
-        "staging_kwargs = self._qwen_staging_kwargs(manifest, int(cache.layout.block_size))",
-        "summary = dict(engine.register_pools(manifest.pool_dicts(), **staging_kwargs))",
-        "except TypeError as exc:",
-        "if not staging_kwargs:",
-        "summary = self._qwen_staging_fallback(engine, manifest, exc)",
+        "staging_kwargs = self._qwen_staging_kwargs("
+        "manifest, int(cache.layout.block_size))",
+        "summary = dict(engine.register_pools("
+        "manifest.pool_dicts(), **staging_kwargs))",
         "self._log_qwen_host_staging(summary, staging_kwargs)",
     ):
         assert snippet in flat, snippet
@@ -406,19 +400,6 @@ def test_consumer_is_never_bounded(monkeypatch):
         engine, m = FakeEngine(), manifest()
         register(w, engine, m)
         assert engine.calls == [(m.pool_dicts(), {})]
-
-
-def test_old_tpu_sync_falls_back_to_the_full_mirror(monkeypatch, caplog):
-    """C4: a tpu_sync without the keywords: warn, then register as before."""
-    monkeypatch.setenv("QWEN4_EXP_PD_STAGING_LEASES", "16")
-    engine, m = FakeEngine(keyword_support=False), manifest()
-    with caplog.at_level(logging.WARNING):
-        register(worker(), engine, m)
-    assert [kw for _, kw in engine.calls] == [
-        {"staging_leases": 16, "staging_blocks_per_pool": [168] * len(m.pools)},
-        {},
-    ]
-    assert "bounded host staging unavailable" in caplog.text
 
 
 def test_summary_line_reports_the_arena(monkeypatch, caplog):
