@@ -1943,6 +1943,10 @@ class _FakeRaidenEngine:
             return self.poll_results.pop(0)
         return [], [], []
 
+    def cancel(self, uuid):
+        self.calls.append(("cancel", int(uuid)))
+        return True
+
 
 class _FakeAdmissionRaidenEngine:
     def __init__(
@@ -5248,21 +5252,28 @@ class TestTPURaidenConnectorWorker:
         assert worker.get_block_ids_with_load_errors() == {51, 53}
 
     @pytest.mark.parametrize(
-        ("terminal_poll", "expected_errors"),
+        "terminal_poll",
         [
-            (([], ["aborted-load-prefill"], []), set()),
-            (([], [], ["aborted-load-prefill"]), {61, 63}),
+            ([], ["aborted-load-prefill"], []),
+            ([], [], ["aborted-load-prefill"]),
         ],
-        ids=("success", "failure"),
+        ids=("late_done", "late_failure"),
     )
-    def test_v4_stage3_aborted_load_retains_state_until_native_terminal(
-        self, terminal_poll, expected_errors
+    def test_v4_stage3_aborted_load_retains_state_until_cancel_settles(
+        self, terminal_poll
     ):
         worker = _make_raiden_worker(
             tp_rank=0, tp_size=1, is_producer=False, dp_size=8, pcp_size=1
         )
         engine = _FakeRaidenEngine()
         engine.poll_results = [([], [], []), terminal_poll]
+        cancel_results = [False, True]
+
+        def _draining_cancel(uuid):
+            engine.calls.append(("cancel", int(uuid)))
+            return cancel_results.pop(0)
+
+        engine.cancel = _draining_cancel
         worker._raiden_transfer_engine = engine
         worker._stage3_submitted_loads["aborted-load-decode"] = 911
         worker._stage3_submitted_load_tokens["aborted-load-decode"] = 1536
@@ -5272,10 +5283,11 @@ class TestTPURaidenConnectorWorker:
         worker._load_block_ids["aborted-load-decode"] = [61, 63]
 
         # vLLM has marked the request finished, but its delayed block free
-        # still needs a connector terminal. The first manager poll has no
-        # result, so every field required to recognize a late terminal is
-        # retained.
+        # still needs a connector terminal. While native cancel(911) reports
+        # DMA still in flight (False), every field required to drain and
+        # free blocks safely is retained.
         assert worker.get_finished({"aborted-load-decode"}) == (set(), set())
+        assert ("cancel", 911) in engine.calls
         assert worker._stage3_submitted_loads == {"aborted-load-decode": 911}
         assert worker._stage3_load_start_times == {"aborted-load-decode": 100.0}
         assert worker._stage3_controller_accepted == {"aborted-load-decode"}
@@ -5287,10 +5299,12 @@ class TestTPURaidenConnectorWorker:
             "aborted-load-prefill": "aborted-load-decode"
         }
         assert worker._stage3_finished_loads_pending_cleanup == {"aborted-load-decode"}
+        assert worker._stage3_draining_cancelled_loads == {"aborted-load-decode": 911}
         assert worker.get_block_ids_with_load_errors() == set()
 
-        # Native completion is accepted despite the earlier abort, is
-        # reported exactly once so the scheduler frees delayed blocks,
+        # Once native cancel(911) reports settled (True), even if a late
+        # done_recving or failed_recving races in, the cancelled load reports
+        # once with its failed blocks so the scheduler frees delayed blocks,
         # and only then retires the retained state.
         assert worker.get_finished() == (set(), {"aborted-load-decode"})
 
@@ -5300,10 +5314,11 @@ class TestTPURaidenConnectorWorker:
         assert worker._stage3_controller_accepted == set()
         assert worker._load_block_ids == {}
         assert worker._stage3_finished_loads_pending_cleanup == set()
+        assert worker._stage3_draining_cancelled_loads == {}
         assert worker._stage3_terminal_loads == set()
         assert worker._stage3_source_req_ids == {}
         assert worker._stage3_destination_req_ids == {}
-        assert worker.get_block_ids_with_load_errors() == expected_errors
+        assert worker.get_block_ids_with_load_errors() == {61, 63}
         assert worker.get_finished() == (set(), set())
 
     @pytest.mark.parametrize(
@@ -7972,30 +7987,13 @@ class _DmaDrainEngine(_FakeRaidenEngine):
     def __init__(self):
         super().__init__()
         self.poll_results = []
-        self.cancel_receive_calls = []
-        self.cancel_receive_settled = False
-        self.receive_settled = False
-        self.cancel_send_calls = []
-        self.cancel_send_settled: bool | None = None
-        self.send_settled = False
+        self.cancel_calls = []
+        self.settled = False
 
-    def cancel_receive(self, uuid):
-        self.cancel_receive_calls.append(int(uuid))
-        return self.cancel_receive_settled
-
-    def is_receive_settled(self, uuid):
-        self.calls.append(("is_receive_settled", int(uuid)))
-        return self.receive_settled
-
-    def cancel_send(self, uuid):
-        self.cancel_send_calls.append(int(uuid))
-        if self.cancel_send_settled is not None:
-            return self.cancel_send_settled
-        return self.send_settled
-
-    def is_send_settled(self, uuid):
-        self.calls.append(("is_send_settled", int(uuid)))
-        return self.send_settled
+    def cancel(self, uuid):
+        self.cancel_calls.append(int(uuid))
+        self.calls.append(("cancel", int(uuid)))
+        return self.settled
 
 
 class TestStage3DmaDrainSafety:
@@ -8078,7 +8076,7 @@ class TestStage3DmaDrainSafety:
 
         # Poll 1: Python wait timeout expires while H2D is still in flight.
         assert worker.get_finished() == (set(), set())
-        assert engine.cancel_receive_calls == [601]
+        assert engine.cancel_calls == [601]
         assert worker._stage3_draining_cancelled_loads == {"dst-timeout-late-done": 601}
         assert worker._load_block_ids["dst-timeout-late-done"] == [0, 2]
         assert worker.get_block_ids_with_load_errors() == set()
@@ -8087,12 +8085,14 @@ class TestStage3DmaDrainSafety:
         # the connector withholds completion and preserves the failure outcome.
         engine.poll_results.append(([], ["src-timeout-late-done"], []))
         assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [601, 601]
         assert worker.get_block_ids_with_load_errors() == set()
 
         # Poll 3: Once H2D settles, the expired load surfaces as failed->done
         # once and records failed blocks for recompute.
-        engine.receive_settled = True
+        engine.settled = True
         assert worker.get_finished() == (set(), {"dst-timeout-late-done"})
+        assert engine.cancel_calls == [601, 601, 601]
         assert worker.get_block_ids_with_load_errors() == {0, 2}
         assert worker._stage3_draining_cancelled_loads == {}
 
@@ -8127,15 +8127,14 @@ class TestStage3DmaDrainSafety:
 
         worker1._stage3_inflight_submits.discard("dst-def-fail")
         worker1._stage3_controller_accepted.add("dst-def-fail")
-        engine1.cancel_receive_settled = True
-        engine1.receive_settled = True
+        engine1.settled = True
         assert worker1.get_finished() == (set(), {"dst-def-fail"})
         assert worker1.get_block_ids_with_load_errors() == {1, 2}
-        assert engine1.cancel_receive_calls == [640]
+        assert engine1.cancel_calls == [640]
 
-        # Case 2: Native failed_recving calls cancel_receive(root_uuid) and
-        # holds destination blocks in _stage3_draining_cancelled_loads until
-        # is_receive_settled returns True.
+        # Case 2: Native failed_recving calls cancel(root_uuid) and holds
+        # destination blocks in _stage3_draining_cancelled_loads until
+        # cancel(root_uuid) returns True.
         worker2, engine2 = self._seeded_decode_worker(
             dst_req_id="dst-native-fail-drain",
             src_req_id="src-native-fail-drain",
@@ -8145,14 +8144,15 @@ class TestStage3DmaDrainSafety:
         worker2._stage3_controller_accepted.add("dst-native-fail-drain")
         engine2.poll_results.append(([], [], ["src-native-fail-drain"]))
         assert worker2.get_finished() == (set(), set())
-        assert engine2.cancel_receive_calls == [641]
+        assert engine2.cancel_calls == [641]
         assert worker2._stage3_draining_cancelled_loads == {
             "dst-native-fail-drain": 641
         }
         assert worker2.get_block_ids_with_load_errors() == set()
 
-        engine2.receive_settled = True
+        engine2.settled = True
         assert worker2.get_finished() == (set(), {"dst-native-fail-drain"})
+        assert engine2.cancel_calls == [641, 641]
         assert worker2.get_block_ids_with_load_errors() == {3, 4}
         assert worker2._stage3_draining_cancelled_loads == {}
 
@@ -8165,8 +8165,7 @@ class TestStage3DmaDrainSafety:
             blocks=[5],
         )
         worker3._stage3_controller_accepted.add("dst-same-poll-both")
-        engine3.cancel_receive_settled = True
-        engine3.receive_settled = True
+        engine3.settled = True
         engine3.poll_results.append(
             ([], ["src-same-poll-both"], ["src-same-poll-both"])
         )
@@ -8177,7 +8176,7 @@ class TestStage3DmaDrainSafety:
             for call in info_log.call_args_list
         )
         assert worker3.get_block_ids_with_load_errors() == {5}
-        assert engine3.cancel_receive_calls == [642]
+        assert engine3.cancel_calls == [642]
 
     def test_decode_draining_receive_and_immediate_settle(self, monkeypatch):
         monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
@@ -8192,24 +8191,25 @@ class TestStage3DmaDrainSafety:
 
         assert worker.get_finished() == (set(), set())
         assert worker.get_finished() == (set(), set())
-        assert engine.cancel_receive_calls == [602]
+        assert engine.cancel_calls == [602, 602]
         assert worker._load_block_ids["dst-drain-settle"] == [4, 5]
 
-        engine.receive_settled = True
+        engine.settled = True
         engine.poll_results.append(([], [], ["src-drain-settle"]))
         assert worker.get_finished() == (set(), {"dst-drain-settle"})
+        assert engine.cancel_calls == [602, 602, 602]
         assert worker.get_block_ids_with_load_errors() == {4, 5}
         assert worker.get_finished() == (set(), set())
 
-        # Also exercise immediate settlement when cancel_receive returns True.
+        # Also exercise immediate settlement when cancel returns True.
         worker2, engine2 = self._seeded_decode_worker(
             dst_req_id="dst-settled", src_req_id="src-settled", uuid=603, blocks=[7]
         )
-        engine2.cancel_receive_settled = True
-        engine2.receive_settled = True
+        engine2.settled = True
         worker2._stage3_controller_accepted.add("dst-settled")
         worker2._stage3_pending_controller_failures["dst-settled"] = 0.0
         assert worker2.get_finished() == (set(), {"dst-settled"})
+        assert engine2.cancel_calls == [603]
         assert worker2.get_block_ids_with_load_errors() == {7}
 
     def test_decode_scheduler_abort_holds_blocks_until_h2d_settled(self, monkeypatch):
@@ -8221,17 +8221,19 @@ class TestStage3DmaDrainSafety:
 
         # Abort while H2D is unsettled: blocks remain pinned and unreported.
         assert worker.get_finished({"dst-abort"}) == (set(), set())
-        assert engine.cancel_receive_calls == [604]
+        assert engine.cancel_calls == [604]
         assert worker._load_block_ids == {"dst-abort": [9, 10]}
         assert worker._stage3_draining_cancelled_loads == {"dst-abort": 604}
 
         # Repeat finished_req_ids while still draining keeps blocks pinned.
         assert worker.get_finished({"dst-abort"}) == (set(), set())
+        assert engine.cancel_calls == [604, 604]
         assert worker._load_block_ids == {"dst-abort": [9, 10]}
 
         # Once DMA settles, delayed block free completes and cleans up state.
-        engine.receive_settled = True
+        engine.settled = True
         assert worker.get_finished() == (set(), {"dst-abort"})
+        assert engine.cancel_calls == [604, 604, 604]
         assert worker.get_block_ids_with_load_errors() == {9, 10}
         assert worker._load_block_ids == {}
         assert worker._stage3_draining_cancelled_loads == {}
@@ -8244,13 +8246,13 @@ class TestStage3DmaDrainSafety:
             uuid=605,
             blocks=[11],
         )
-        engine_now.cancel_receive_settled = True
-        engine_now.receive_settled = True
+        engine_now.settled = True
         worker_now._stage3_controller_accepted.add("dst-abort-now")
         assert worker_now.get_finished({"dst-abort-now"}) == (
             set(),
             {"dst-abort-now"},
         )
+        assert engine_now.cancel_calls == [605]
         assert worker_now.get_block_ids_with_load_errors() == {11}
         assert worker_now._load_block_ids == {}
 
@@ -8267,25 +8269,19 @@ class TestStage3DmaDrainSafety:
                 self.armed = True
                 self.draining_polls_left = draining_polls
 
-            def cancel_receive(self, uuid):
-                self.cancel_receive_calls.append(int(uuid))
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
                 if self.armed:
                     self.armed = False
-                    return self.draining_polls_left == 0
-                return True
-
-            def is_receive_settled(self, uuid):
-                self.calls.append(("is_receive_settled", int(uuid)))
-                if self.armed:
-                    return False
                 if self.draining_polls_left > 0:
                     self.draining_polls_left -= 1
                     return False
                 return True
 
         # Case 1 (TP=1): abort while start_transfer is in flight, then RPC arms
-        # the receiver and succeeds; post-RPC poll must re-issue cancel_receive
-        # and hold blocks until the cancelled session finishes draining.
+        # the receiver and succeeds; post-RPC poll must re-issue cancel and
+        # hold blocks until the cancelled session finishes draining.
         worker1, _ = self._seeded_decode_worker(
             dst_req_id="dst-recancel-tp1",
             src_req_id="src-recancel-tp1",
@@ -8297,7 +8293,7 @@ class TestStage3DmaDrainSafety:
         worker1._stage3_inflight_submits.add("dst-recancel-tp1")
 
         assert worker1.get_finished({"dst-recancel-tp1"}) == (set(), set())
-        assert eng1.cancel_receive_calls == [608]
+        assert eng1.cancel_calls == [608]
 
         eng1.arm_post_prearm_cancel(draining_polls=1)
         pending1 = SimpleNamespace(
@@ -8322,12 +8318,13 @@ class TestStage3DmaDrainSafety:
 
         # Post-RPC poll re-cancels (clearing armed), sees 1 draining poll left.
         assert worker1.get_finished() == (set(), set())
-        assert eng1.cancel_receive_calls == [608, 608]
+        assert eng1.cancel_calls == [608, 608]
         assert not eng1.armed
         assert worker1._load_block_ids == {"dst-recancel-tp1": [16, 17]}
 
         # Next poll observes settled DMA and releases the aborted load cleanly.
         assert worker1.get_finished() == (set(), {"dst-recancel-tp1"})
+        assert eng1.cancel_calls == [608, 608, 608]
         assert worker1.get_block_ids_with_load_errors() == {16, 17}
         assert worker1._load_block_ids == {}
 
@@ -8375,8 +8372,8 @@ class TestStage3DmaDrainSafety:
             assert leader.get_finished({"dst-recancel-tp2"}) == (set(), set())
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
             assert follower.get_finished({"dst-recancel-tp2"}) == (set(), set())
-        assert leader_eng.cancel_receive_calls == [609]
-        assert follower_eng.cancel_receive_calls == [609]
+        assert leader_eng.cancel_calls == [609]
+        assert follower_eng.cancel_calls == [609]
 
         leader_eng.arm_post_prearm_cancel(draining_polls=0)
         follower_eng.arm_post_prearm_cancel(draining_polls=1)
@@ -8404,20 +8401,20 @@ class TestStage3DmaDrainSafety:
             assert leader.get_finished() == (set(), {"dst-recancel-tp2"})
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
             assert follower.get_finished() == (set(), set())
-        assert leader_eng.cancel_receive_calls == [609, 609]
-        assert follower_eng.cancel_receive_calls == [609, 609]
+        assert leader_eng.cancel_calls == [609, 609]
+        assert follower_eng.cancel_calls == [609, 609]
         assert not follower_eng.armed
         assert follower._load_block_ids == {"dst-recancel-tp2": [19]}
 
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
             assert follower.get_finished() == (set(), {"dst-recancel-tp2"})
+        assert follower_eng.cancel_calls == [609, 609, 609]
         assert follower.get_block_ids_with_load_errors() == {19}
         assert follower._load_block_ids == {}
 
-        # Case 3: native cancel_receive raising RuntimeError logs error and
-        # keeps the load parked (even if is_receive_settled turns True) until
-        # a native cancel_receive succeeds rather than crashing or releasing
-        # without poisoning late sub-plans.
+        # Case 3: native cancel raising RuntimeError logs error once and
+        # keeps the load parked until a native cancel succeeds rather than
+        # crashing or releasing without poisoning late sub-plans.
         worker_err, eng_err = self._seeded_decode_worker(
             dst_req_id="dst-cancel-err",
             src_req_id="src-cancel-err",
@@ -8428,24 +8425,24 @@ class TestStage3DmaDrainSafety:
         fail_cancel = [True]
 
         def _raising_cancel(uuid):
-            eng_err.cancel_receive_calls.append(int(uuid))
+            eng_err.cancel_calls.append(int(uuid))
             if fail_cancel[0]:
-                raise RuntimeError("injected native cancel_receive failure")
+                raise RuntimeError("injected native cancel failure")
             return True
 
-        eng_err.cancel_receive = _raising_cancel
+        eng_err.cancel = _raising_cancel
         with patch(f"{_MOD}.logger.error") as err_log:
             assert worker_err.get_finished({"dst-cancel-err"}) == (set(), set())
-        assert eng_err.cancel_receive_calls == [611]
-        assert err_log.call_count == 1
-        assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
-        eng_err.receive_settled = True
-        assert worker_err.get_finished() == (set(), set())
-        assert eng_err.cancel_receive_calls == [611, 611]
-        assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
-        fail_cancel[0] = False
-        assert worker_err.get_finished() == (set(), {"dst-cancel-err"})
-        assert eng_err.cancel_receive_calls == [611, 611, 611]
+            assert eng_err.cancel_calls == [611]
+            assert err_log.call_count == 1
+            assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
+            assert worker_err.get_finished() == (set(), set())
+            assert eng_err.cancel_calls == [611, 611]
+            assert err_log.call_count == 1
+            assert worker_err._load_block_ids == {"dst-cancel-err": [22]}
+            fail_cancel[0] = False
+            assert worker_err.get_finished() == (set(), {"dst-cancel-err"})
+        assert eng_err.cancel_calls == [611, 611, 611]
         assert worker_err.get_block_ids_with_load_errors() == {22}
         assert worker_err._load_block_ids == {}
 
@@ -8491,8 +8488,8 @@ class TestStage3DmaDrainSafety:
             assert leader.get_finished({"dst-tp"}) == (set(), set())
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
             assert follower.get_finished({"dst-tp"}) == (set(), set())
-        assert leader_engine.cancel_receive_calls == [606]
-        assert follower_engine.cancel_receive_calls == [606]
+        assert leader_engine.cancel_calls == [606]
+        assert follower_engine.cancel_calls == [606]
 
         # Step 2: Leader RPC posts outcome; TP sync drains _stage3_tp_submits
         # while follower DMA remains unsettled until Step 3.
@@ -8517,7 +8514,7 @@ class TestStage3DmaDrainSafety:
                 attempted_at=1.0,
             )
         )
-        leader_engine.receive_settled = True
+        leader_engine.settled = True
         with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
             assert leader.get_finished() == (set(), {"dst-tp"})
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
@@ -8525,7 +8522,7 @@ class TestStage3DmaDrainSafety:
         assert follower._stage3_tp_submits == set()
         assert follower._load_block_ids == {"dst-tp": [13]}
 
-        follower_engine.receive_settled = True
+        follower_engine.settled = True
         with patch(f"{_MOD}.get_tp_group", return_value=follower_group):
             assert follower.get_finished() == (set(), {"dst-tp"})
         assert follower.get_block_ids_with_load_errors() == {13}
@@ -8553,8 +8550,7 @@ class TestStage3DmaDrainSafety:
         )
         # Follower reports locally settled (e.g., receiver not yet armed while
         # leader's start_transfer RPC is still in flight).
-        follower_engine.cancel_receive_settled = True
-        follower_engine.receive_settled = True
+        follower_engine.settled = True
         for rank_worker in (leader, follower):
             rank_worker._stage3_inflight_submits.add("dst-tp-early")
             rank_worker._stage3_tp_submits.add("dst-tp-early")
@@ -8617,7 +8613,7 @@ class TestStage3DmaDrainSafety:
                 attempted_at=1.0,
             )
         )
-        leader_engine.receive_settled = True
+        leader_engine.settled = True
         with patch(f"{_MOD}.get_tp_group", return_value=leader_group):
             assert leader.get_finished() == (set(), {"dst-tp-early"})
         assert broadcast_box["states"] == {"dst-tp-early": "uncertain"}
@@ -8648,13 +8644,14 @@ class TestStage3DmaDrainSafety:
             now_s[0] += 1.0
             return now_s[0]
 
-        def _fake_is_receive_settled(uuid):
-            engine.calls.append(("is_receive_settled", int(uuid)))
+        def _fake_cancel(uuid):
+            engine.cancel_calls.append(int(uuid))
+            engine.calls.append(("cancel", int(uuid)))
             settle_checks[0] += 1
             # Remain unsettled past _wait_for_recving's deadline, then settle.
             return settle_checks[0] >= 4
 
-        engine.is_receive_settled = _fake_is_receive_settled
+        engine.cancel = _fake_cancel
         monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
         monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
         monkeypatch.setattr(f"{_MOD}.time.sleep", lambda _s: None)
@@ -8662,7 +8659,7 @@ class TestStage3DmaDrainSafety:
         with patch(f"{_MOD}.logger.warning") as warn_log:
             worker._wait_for_recving({"dst-inline-drain"})
 
-        assert engine.cancel_receive_calls == [610]
+        assert engine.cancel_calls == [610, 610, 610, 610]
         assert settle_checks[0] == 4
         assert "dst-inline-drain" in worker._failed_recving
         assert worker._stage3_draining_cancelled_loads == {}
@@ -8695,8 +8692,7 @@ class TestStage3DmaDrainSafety:
             worker._stage3_pending_controller_failures["dst-inline-armed"] = (
                 pending_failure_deadline
             )
-        engine.cancel_receive_settled = settle_on_cancel
-        engine.receive_settled = settle_on_cancel
+        engine.settled = settle_on_cancel
 
         now_s = [100.0]
 
@@ -8706,7 +8702,7 @@ class TestStage3DmaDrainSafety:
 
         def _fake_sleep(_s):
             # The in-flight H2D lands while the wait loop drains it.
-            engine.receive_settled = True
+            engine.settled = True
 
         monkeypatch.setattr(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", lambda: 2.0)
         monkeypatch.setattr(f"{_MOD}.time.time", _fake_time)
@@ -8714,7 +8710,8 @@ class TestStage3DmaDrainSafety:
 
         worker._wait_for_recving({"dst-inline-armed"})
 
-        assert engine.cancel_receive_calls == [611]
+        expected_calls = [611] if settle_on_cancel else [611, 611]
+        assert engine.cancel_calls == expected_calls
         assert "dst-inline-armed" in worker._failed_recving
         assert "dst-inline-armed" in worker._stage3_terminal_loads
         assert worker._stage3_draining_cancelled_loads == {}
@@ -8738,8 +8735,7 @@ class TestStage3DmaDrainSafety:
         )
         worker._raiden_work_unit = MagicMock()
         engine = _DmaDrainEngine()
-        engine.cancel_receive_settled = True
-        engine.receive_settled = True
+        engine.settled = True
         worker._raiden_transfer_engine = engine
         facade = MagicMock()
         facade.start_transfer.return_value = True
@@ -8783,7 +8779,7 @@ class TestStage3DmaDrainSafety:
                 meta, wait_for_completion=True, report_completion=False
             )
 
-        assert engine.cancel_receive_calls == [612]
+        assert engine.cancel_calls == [612]
         assert worker.get_block_ids_with_load_errors() == {32, 33}
 
         # Step 1: suppressed once and recorded in _reported_recving.
@@ -8854,21 +8850,22 @@ class TestStage3DmaDrainSafety:
         assert kwargs["dst_window_blocks"] == [2]
 
         # Abort while sub-plans are still draining: root uuid 1997 is passed to
-        # cancel_receive and is_receive_settled, pinning destination blocks
-        # until the full sub-plan chain settles.
+        # cancel(uuid), pinning destination blocks until the full sub-plan
+        # chain settles.
         assert worker.get_finished({"dst-window"}) == (set(), set())
-        assert engine.cancel_receive_calls == [1997]
+        assert engine.cancel_calls == [1997]
         assert worker._load_block_ids == {"dst-window": [50, 51, 52, 53]}
         assert worker._stage3_draining_cancelled_loads == {"dst-window": 1997}
 
-        # Next poll queries is_receive_settled(1997) and keeps blocks pinned
+        # Next poll queries cancel(1997) and keeps blocks pinned
         # while any sub-plan remains unsettled.
         assert worker.get_finished() == (set(), set())
-        assert ("is_receive_settled", 1997) in engine.calls
+        assert engine.cancel_calls == [1997, 1997]
         assert worker._load_block_ids == {"dst-window": [50, 51, 52, 53]}
 
-        engine.receive_settled = True
+        engine.settled = True
         assert worker.get_finished() == (set(), {"dst-window"})
+        assert engine.cancel_calls == [1997, 1997, 1997]
         assert worker.get_block_ids_with_load_errors() == {50, 51, 52, 53}
         assert worker._load_block_ids == {}
         assert worker._stage3_draining_cancelled_loads == {}
@@ -8916,7 +8913,7 @@ class TestStage3DmaDrainSafety:
             assert decode_worker.get_finished() == (set(), set())
             assert decode_err.call_count == 1
 
-        decode_engine.receive_settled = True
+        decode_engine.settled = True
         assert decode_worker.get_finished() == (set(), {"dst-stuck"})
         assert decode_worker._stage3_draining_cancelled_load_since == {}
         assert decode_worker._stage3_draining_cancelled_load_logged == set()
@@ -8954,7 +8951,7 @@ class TestStage3DmaDrainSafety:
             assert prefill_worker.get_finished() == (set(), set())
             assert prefill_err.call_count == 1
 
-        prefill_engine.send_settled = True
+        prefill_engine.settled = True
         assert prefill_worker.get_finished() == ({"send-stuck"}, set())
         assert prefill_worker._stage3_draining_send_since == {}
         assert prefill_worker._stage3_draining_send_logged == set()
@@ -8971,7 +8968,7 @@ class TestStage3DmaDrainSafety:
         worker, engine, facade = self._seeded_prefill_worker(
             req_id="prefill-probe-status", uuid=701
         )
-        engine.send_settled = True
+        engine.settled = True
         facade.request_block_statuses[("prefill-probe-status", 701)] = (
             _STAGE3_REGISTRY_STATUS_UNKNOWN
         )
@@ -8982,6 +8979,7 @@ class TestStage3DmaDrainSafety:
         assert worker.get_finished() == (set(), set())
         assert len(facade.get_request_block_status_calls) == 2
         assert "prefill-probe-status" in worker._stage3_registered_sends
+        assert engine.cancel_calls == []
         assert worker.take_pd_send_results() is None
 
         # Explicit STATUS_CANCELLED(4) retires once DMA is settled.
@@ -8989,6 +8987,7 @@ class TestStage3DmaDrainSafety:
             _STAGE3_REGISTRY_STATUS_CANCELLED
         )
         assert worker.get_finished() == ({"prefill-probe-status"}, set())
+        assert engine.cancel_calls == [701]
         results = worker.take_pd_send_results()
         assert results is not None
         assert results.outcomes == {
@@ -9010,6 +9009,7 @@ class TestStage3DmaDrainSafety:
         # Poll 1: failed_sending arrives while D2H is still unsettled.
         engine.poll_results.append(([], [], ["send-fail-drain"]))
         assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [705]
         assert worker._stage3_draining_sends == {"send-fail-drain": "failed"}
         assert worker.take_pd_send_results() is None
 
@@ -9017,14 +9017,16 @@ class TestStage3DmaDrainSafety:
         # overwrite the draining "failed" outcome.
         engine.poll_results.append((["send-fail-drain"], [], []))
         assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [705, 705]
         assert worker._stage3_draining_sends == {"send-fail-drain": "failed"}
         assert worker.take_pd_send_results() is None
 
         # Poll 3: Once D2H settles (even with another late done_sending),
         # report SEND_FAILURE rather than SUCCESS.
         engine.poll_results.append((["send-fail-drain"], [], []))
-        engine.send_settled = True
+        engine.settled = True
         assert worker.get_finished() == ({"send-fail-drain"}, set())
+        assert engine.cancel_calls == [705, 705, 705]
         results = worker.take_pd_send_results()
         assert results is not None
         assert results.outcomes == {"send-fail-drain": RaidenSendOutcome.SEND_FAILURE}
@@ -9044,7 +9046,7 @@ class TestStage3DmaDrainSafety:
         worker1, engine1, facade1 = self._seeded_prefill_worker(
             req_id="send-rel-outcome", uuid=790
         )
-        engine1.send_settled = True
+        engine1.settled = True
         worker1._stage3_send_outcomes["send-rel-outcome"] = "done"
         worker1._stage3_terminal_cleanup["send-rel-outcome"] = True
         worker1.process_send_load(
@@ -9053,6 +9055,7 @@ class TestStage3DmaDrainSafety:
         assert "send-rel-outcome" not in worker1._stage3_send_outcomes
         assert "send-rel-outcome" not in worker1._stage3_terminal_cleanup
         assert worker1.get_finished() == (set(), set())
+        assert engine1.cancel_calls == []
         assert worker1.take_pd_send_results() is None
         assert facade1.release_request_blocks_calls == [
             {"req_id": "send-rel-outcome", "uuid": 790}
@@ -9064,7 +9067,7 @@ class TestStage3DmaDrainSafety:
         worker2, engine2, facade2 = self._seeded_prefill_worker(
             req_id="send-cleanup-retry", uuid=791
         )
-        engine2.send_settled = True
+        engine2.settled = True
         fail_once = [True]
         orig_complete = facade2.complete_request_blocks
 
@@ -9078,11 +9081,13 @@ class TestStage3DmaDrainSafety:
         engine2.poll_results.append((["send-cleanup-retry"], [], []))
         with pytest.raises(RuntimeError, match="transient controller RPC error"):
             worker2.get_finished()
+        assert engine2.cancel_calls == []
         assert worker2._stage3_terminal_cleanup == {"send-cleanup-retry": True}
 
-        engine2.send_settled = False
+        engine2.settled = False
         engine2.poll_results.append(([], [], ["send-cleanup-retry"]))
         assert worker2.get_finished() == ({"send-cleanup-retry"}, set())
+        assert engine2.cancel_calls == []
         assert worker2._stage3_draining_sends == {}
         assert worker2._stage3_send_outcomes == {}
         assert worker2._stage3_terminal_cleanup == {}
@@ -9104,7 +9109,7 @@ class TestStage3DmaDrainSafety:
             f"{_MOD}.dist_utils.get_stage3_status_probe_s", lambda: 1e-9
         )
 
-        # Case A: STATUS_CANCELLED(4) held while is_send_settled is False.
+        # Case A: STATUS_CANCELLED(4) held while cancel(uuid) returns False.
         worker, engine, facade = self._seeded_prefill_worker(
             req_id="send-cancel-drain", uuid=702
         )
@@ -9113,14 +9118,16 @@ class TestStage3DmaDrainSafety:
         )
         assert worker.get_finished() == (set(), set())
         assert worker.get_finished() == (set(), set())
+        assert engine.cancel_calls == [702]
         assert worker._stage3_draining_sends == {"send-cancel-drain": "cancelled"}
         assert "send-cancel-drain" in worker._stage3_registered_sends
         assert worker.take_pd_send_results() is None
         # While draining, status probe is not re-issued.
         assert len(facade.get_request_block_status_calls) == 1
 
-        engine.send_settled = True
+        engine.settled = True
         assert worker.get_finished() == ({"send-cancel-drain"}, set())
+        assert engine.cancel_calls == [702, 702]
         results = worker.take_pd_send_results()
         assert results is not None
         assert results.outcomes == {
@@ -9138,11 +9145,13 @@ class TestStage3DmaDrainSafety:
         )
         assert worker2.get_finished() == (set(), set())
         assert len(facade2.cancel_request_blocks_calls) == 1
+        assert engine2.cancel_calls == [703]
         assert worker2._stage3_draining_sends == {"send-restart-drain": "cancelled"}
         assert "send-restart-drain" in worker2._stage3_registered_sends
-        # Subsequent poll while draining does not spam cancel RPCs.
+        # Subsequent poll while draining does not spam cancel_request_blocks RPCs.
         assert worker2.get_finished() == (set(), set())
         assert len(facade2.cancel_request_blocks_calls) == 1
+        assert engine2.cancel_calls == [703, 703]
 
         # Late native done_sending while still draining must not downgrade
         # "cancelled" to "done".
@@ -9150,7 +9159,7 @@ class TestStage3DmaDrainSafety:
         assert worker2.get_finished() == (set(), set())
         assert worker2._stage3_draining_sends == {"send-restart-drain": "cancelled"}
 
-        engine2.send_settled = True
+        engine2.settled = True
         assert worker2.get_finished() == ({"send-restart-drain"}, set())
         results2 = worker2.take_pd_send_results()
         assert results2 is not None
@@ -9160,7 +9169,7 @@ class TestStage3DmaDrainSafety:
         assert facade2.complete_request_blocks_calls == []
 
         # Case C: Draining "cancelled" send followed by native failed_sending
-        # (e.g., active D2H aborted by cancel_send) upgrades monotonically to
+        # (e.g., active D2H aborted by cancel) upgrades monotonically to
         # SEND_FAILURE and force-releases via complete_request_blocks.
         worker3, engine3, facade3 = self._seeded_prefill_worker(
             req_id="send-cancel-then-fail", uuid=805, expiration_time=0.0
@@ -9170,7 +9179,7 @@ class TestStage3DmaDrainSafety:
         engine3.poll_results.append(([], [], ["send-cancel-then-fail"]))
         assert worker3.get_finished() == (set(), set())
         assert worker3._stage3_draining_sends == {"send-cancel-then-fail": "failed"}
-        engine3.send_settled = True
+        engine3.settled = True
         assert worker3.get_finished() == ({"send-cancel-then-fail"}, set())
         results3 = worker3.take_pd_send_results()
         assert results3 is not None
@@ -9191,7 +9200,6 @@ class TestStage3DmaDrainSafety:
         worker2._stage3_draining_sends["send-restart-drain"] = "cancelled"
         worker2._stage3_draining_send_since["send-restart-drain"] = 1.0
         worker2._stage3_draining_send_logged.add("send-restart-drain")
-        worker2._stage3_cancelled_sends.add("send-restart-drain")
 
         worker2._stage3_registered_sends["send-release-drain"] = _Stage3RegisteredSend(
             uuid=704,
@@ -9203,7 +9211,6 @@ class TestStage3DmaDrainSafety:
         worker2._stage3_draining_sends["send-release-drain"] = "cancelled"
         worker2._stage3_draining_send_since["send-release-drain"] = 2.0
         worker2._stage3_draining_send_logged.add("send-release-drain")
-        worker2._stage3_cancelled_sends.add("send-release-drain")
 
         worker2.process_send_load(
             TPUConnectorMetadata(reqs_to_release={"send-release-drain": 704})
@@ -9211,19 +9218,15 @@ class TestStage3DmaDrainSafety:
         assert "send-restart-drain" not in worker2._stage3_draining_sends
         assert "send-restart-drain" not in worker2._stage3_draining_send_since
         assert "send-restart-drain" not in worker2._stage3_draining_send_logged
-        assert "send-restart-drain" not in worker2._stage3_cancelled_sends
         assert "send-release-drain" not in worker2._stage3_draining_sends
         assert "send-release-drain" not in worker2._stage3_draining_send_since
         assert "send-release-drain" not in worker2._stage3_draining_send_logged
-        assert "send-release-drain" not in worker2._stage3_cancelled_sends
         assert "send-release-drain" not in worker2._stage3_registered_sends
         assert facade2.release_request_blocks_calls == [
             {"req_id": "send-release-drain", "uuid": 704}
         ]
 
-    def test_prefill_cancel_send_unblocks_stalled_drain_and_skips_done(
-        self, monkeypatch
-    ):
+    def test_prefill_cancel_unblocks_stalled_drain_and_skips_done(self, monkeypatch):
         from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
             RaidenSendOutcome,
         )
@@ -9233,20 +9236,13 @@ class TestStage3DmaDrainSafety:
             f"{_MOD}.dist_utils.get_stage3_status_probe_s", lambda: 1e-9
         )
 
-        # Case 1: Stalled expired send only settles once cancel_send(uuid) runs.
+        # Case 1: Stalled expired send drains while cancel(uuid) returns False,
+        # then retires once cancel(uuid) returns True.
         class _StalledUntilCancelEngine(_DmaDrainEngine):
-            def __init__(self):
-                super().__init__()
-                self._cancelled_uuids: set[int] = set()
-
-            def cancel_send(self, uuid):
-                self.cancel_send_calls.append(int(uuid))
-                self._cancelled_uuids.add(int(uuid))
-                return False
-
-            def is_send_settled(self, uuid):
-                self.calls.append(("is_send_settled", int(uuid)))
-                return int(uuid) in self._cancelled_uuids
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                return len(self.cancel_calls) >= 2
 
         worker1, _, _ = self._seeded_prefill_worker(
             req_id="send-stalled-cancel", uuid=777, expiration_time=0.0
@@ -9255,70 +9251,66 @@ class TestStage3DmaDrainSafety:
         worker1._raiden_transfer_engine = engine1
 
         assert worker1.get_finished() == (set(), set())
-        assert engine1.cancel_send_calls == [777]
+        assert engine1.cancel_calls == [777]
         assert worker1._stage3_draining_sends == {"send-stalled-cancel": "cancelled"}
 
         assert worker1.get_finished() == ({"send-stalled-cancel"}, set())
-        assert engine1.cancel_send_calls == [777]
-        assert worker1._stage3_cancelled_sends == set()
+        assert engine1.cancel_calls == [777, 777]
         results1 = worker1.take_pd_send_results()
         assert results1 is not None
         assert results1.outcomes == {
             "send-stalled-cancel": RaidenSendOutcome.UNCLAIMED_TIMEOUT
         }
 
-        # Case 2: Failed send calls cancel_send once (not spammed across polls).
+        # Case 2: Failed send calls cancel(uuid) on each draining poll until
+        # True, and never again after retiring.
         worker2, engine2, _ = self._seeded_prefill_worker(
             req_id="send-failed-cancel", uuid=778
         )
         engine2.poll_results.append(([], [], ["send-failed-cancel"]))
         assert worker2.get_finished() == (set(), set())
         assert worker2.get_finished() == (set(), set())
-        assert engine2.cancel_send_calls == [778]
+        assert engine2.cancel_calls == [778, 778]
 
-        engine2.send_settled = True
+        engine2.settled = True
         assert worker2.get_finished() == ({"send-failed-cancel"}, set())
-        assert engine2.cancel_send_calls == [778]
-        assert worker2._stage3_cancelled_sends == set()
+        assert engine2.cancel_calls == [778, 778, 778]
         results2 = worker2.take_pd_send_results()
         assert results2 is not None
         assert results2.outcomes == {
             "send-failed-cancel": RaidenSendOutcome.SEND_FAILURE
         }
+        assert worker2.get_finished() == (set(), set())
+        assert engine2.cancel_calls == [778, 778, 778]
 
-        # Case 3: Healthy done_sending draining D2H must NOT call cancel_send.
+        # Case 3: Healthy done_sending must NEVER call engine.cancel(...),
+        # retiring immediately even when engine.settled is False.
         worker3, engine3, _ = self._seeded_prefill_worker(
             req_id="send-done-drain", uuid=779
         )
+        engine3.settled = False
         engine3.poll_results.append((["send-done-drain"], [], []))
-        assert worker3.get_finished() == (set(), set())
-        assert engine3.cancel_send_calls == []
-        assert worker3._stage3_draining_sends == {"send-done-drain": "done"}
-
-        engine3.send_settled = True
         assert worker3.get_finished() == ({"send-done-drain"}, set())
-        assert engine3.cancel_send_calls == []
+        assert engine3.cancel_calls == []
+        assert worker3._stage3_draining_sends == {}
         results3 = worker3.take_pd_send_results()
         assert results3 is not None
         assert results3.outcomes == {"send-done-drain": RaidenSendOutcome.SUCCESS}
 
-        # Case 4: Unclaimed STATUS_CANCELLED still calls cancel_send once even
+        # Case 4: Unclaimed STATUS_CANCELLED still calls cancel(uuid) even
         # when already settled, poisoning late sub-plan dispatches.
         worker4, engine4, facade4 = self._seeded_prefill_worker(
             req_id="send-probe-poison", uuid=780
         )
-        engine4.send_settled = True
+        engine4.settled = True
         facade4.request_block_statuses[("send-probe-poison", 780)] = (
             _STAGE3_REGISTRY_STATUS_CANCELLED
         )
         assert worker4.get_finished() == (set(), set())
         assert worker4.get_finished() == ({"send-probe-poison"}, set())
-        assert engine4.cancel_send_calls == [780]
-        assert worker4._stage3_cancelled_sends == set()
+        assert engine4.cancel_calls == [780]
 
-    def test_prefill_cancel_send_runtime_error_preserves_batch_and_prewarms_engine(
-        self, monkeypatch
-    ):
+    def test_prefill_cancel_runtime_error_preserves_batch(self, monkeypatch):
         from vllm_torchtpu.distributed.kv_transfer.raiden_pd_completion import (
             RaidenSendOutcome,
         )
@@ -9333,79 +9325,51 @@ class TestStage3DmaDrainSafety:
             finish_pending=False,
         )
 
-        settled_by_uuid = {751: False, 752: True}
-        cancel_send_calls: list[int] = []
+        cancel_calls: list[int] = []
         fail_cancel_751 = [True]
 
-        def _raising_cancel_send(uuid):
-            cancel_send_calls.append(int(uuid))
+        def _raising_cancel(uuid):
+            cancel_calls.append(int(uuid))
             if int(uuid) == 751 and fail_cancel_751[0]:
-                raise RuntimeError("injected native cancel_send failure")
+                raise RuntimeError("injected native cancel failure")
             return True
 
-        def _is_send_settled(uuid):
-            engine.calls.append(("is_send_settled", int(uuid)))
-            return settled_by_uuid[int(uuid)]
-
-        engine.cancel_send = _raising_cancel_send
-        engine.is_send_settled = _is_send_settled
+        engine.cancel = _raising_cancel
         worker._stage3_send_outcomes["send-err"] = "failed"
         worker._stage3_send_outcomes["send-ok"] = "done"
 
-        # Poll 1: cancel_send(751) raising RuntimeError must log an error once,
-        # keep send-err parked in _stage3_draining_sends, and still report send-ok.
+        # Poll 1: cancel(751) raising RuntimeError must log an error once,
+        # keep send-err parked in _stage3_draining_sends, and still report send-ok
+        # without calling cancel(752).
         with patch(f"{_MOD}.logger.error") as err_log:
             assert worker.get_finished() == ({"send-ok"}, set())
-            assert cancel_send_calls == [751]
+            assert cancel_calls == [751]
             assert err_log.call_count == 1
-            assert "Stage-3 cancel_send failed" in err_log.call_args.args[0]
+            assert "Stage-3 cancel %s failed" in err_log.call_args.args[0]
+            assert err_log.call_args.args[1] == "send"
             assert worker._stage3_draining_sends == {"send-err": "failed"}
             assert "send-err" in worker._stage3_cancel_send_error_logged
             results1 = worker.take_pd_send_results()
             assert results1 is not None
             assert results1.outcomes == {"send-ok": RaidenSendOutcome.SUCCESS}
 
-            # Poll 2: even when is_send_settled(751) is True, a raised cancel_send
-            # must keep send-err parked until a cancel call succeeds (to poison
-            # late windowed sub-plans), and must not log a duplicate error.
-            settled_by_uuid[751] = True
+            # Poll 2: a second raised cancel keeps send-err parked without
+            # duplicating the error log.
             assert worker.get_finished() == (set(), set())
-            assert cancel_send_calls == [751, 751]
+            assert cancel_calls == [751, 751]
             assert err_log.call_count == 1
             assert worker._stage3_draining_sends == {"send-err": "failed"}
-            assert "send-err" not in worker._stage3_cancelled_sends
 
-            # Poll 3: once cancel_send(751) succeeds, send-err retires as
+            # Poll 3: once cancel(751) succeeds, send-err retires as
             # SEND_FAILURE and clears the log-once tracker.
             fail_cancel_751[0] = False
             assert worker.get_finished() == ({"send-err"}, set())
-        assert cancel_send_calls == [751, 751, 751]
+        assert cancel_calls == [751, 751, 751]
         results2 = worker.take_pd_send_results()
         assert results2 is not None
         assert results2.outcomes == {"send-err": RaidenSendOutcome.SEND_FAILURE}
         assert worker._stage3_draining_sends == {}
         assert worker._stage3_cancel_send_error_logged == set()
-
-        # Also verify _construct_raiden_transfer_engine pre-warms Stage-3 drain APIs
-        # at engine construction time (covering the cold-engine path).
-        cold_worker = _make_raiden_worker(
-            tp_rank=0, tp_size=1, is_producer=False, dp_size=4, pcp_size=1
-        )
-        cold_engine = _FakeRaidenEngine()
-        with (
-            patch(f"{_MOD}._reshard_store_mode", return_value=False),
-            patch(f"{_MOD}.tpu_envs.TPU_RAIDEN_CONTROLLER_ADDRESS", "", create=True),
-            patch.object(
-                cold_worker,
-                "_new_raiden_manager",
-                return_value=cold_engine,
-            ),
-            patch(f"{_MOD}.logger.warning_once") as prewarm_warn,
-        ):
-            built = cold_worker._construct_raiden_transfer_engine([])
-        assert built is cold_engine
-        assert cold_worker._stage3_drain_engine_ref is cold_engine
-        assert prewarm_warn.call_count == 1
 
     def test_transient_cancel_errors_retry_on_prefill_inline_and_async_decode(
         self, monkeypatch
@@ -9416,22 +9380,14 @@ class TestStage3DmaDrainSafety:
 
         monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
 
-        # Prefill: send only settles after cancel_send succeeds; first call raises.
+        # Prefill: first cancel raises, second returns False (draining), third settles.
         class _TransientCancelSendEngine(_DmaDrainEngine):
-            def __init__(self):
-                super().__init__()
-                self.cancelled: set[int] = set()
-
-            def cancel_send(self, uuid):
-                self.cancel_send_calls.append(int(uuid))
-                if len(self.cancel_send_calls) == 1:
-                    raise RuntimeError("transient cancel_send")
-                self.cancelled.add(int(uuid))
-                return False
-
-            def is_send_settled(self, uuid):
-                self.calls.append(("is_send_settled", int(uuid)))
-                return int(uuid) in self.cancelled
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                if len(self.cancel_calls) == 1:
+                    raise RuntimeError("transient cancel send")
+                return len(self.cancel_calls) >= 3
 
         prefill_worker, _, _ = self._seeded_prefill_worker(
             req_id="send-retry", uuid=802, expiration_time=0.0
@@ -9440,40 +9396,30 @@ class TestStage3DmaDrainSafety:
         prefill_worker._raiden_transfer_engine = prefill_engine
 
         assert prefill_worker.get_finished() == (set(), set())
-        assert prefill_engine.cancel_send_calls == [802]
-        assert "send-retry" not in prefill_worker._stage3_cancelled_sends
+        assert prefill_engine.cancel_calls == [802]
+        assert prefill_worker._stage3_draining_sends == {"send-retry": "cancelled"}
 
         assert prefill_worker.get_finished() == (set(), set())
-        assert prefill_engine.cancel_send_calls == [802, 802]
-        assert "send-retry" in prefill_worker._stage3_cancelled_sends
+        assert prefill_engine.cancel_calls == [802, 802]
 
         assert prefill_worker.get_finished() == ({"send-retry"}, set())
-        assert prefill_engine.cancel_send_calls == [802, 802]
-        assert prefill_worker._stage3_cancelled_sends == set()
+        assert prefill_engine.cancel_calls == [802, 802, 802]
         prefill_res = prefill_worker.take_pd_send_results()
         assert prefill_res is not None
         assert prefill_res.outcomes == {
             "send-retry": RaidenSendOutcome.UNCLAIMED_TIMEOUT
         }
 
-        # Decode engine where receive only settles after cancel_receive succeeds.
+        # Decode engine where first cancel raises, second succeeds and settles.
         class _TransientCancelRecvEngine(_DmaDrainEngine):
-            def __init__(self):
-                super().__init__()
-                self.cancelled: set[int] = set()
-
-            def cancel_receive(self, uuid):
-                self.cancel_receive_calls.append(int(uuid))
-                if len(self.cancel_receive_calls) == 1:
-                    raise RuntimeError("transient cancel_receive")
-                self.cancelled.add(int(uuid))
+            def cancel(self, uuid):
+                self.cancel_calls.append(int(uuid))
+                self.calls.append(("cancel", int(uuid)))
+                if len(self.cancel_calls) == 1:
+                    raise RuntimeError("transient cancel receive")
                 return True
 
-            def is_receive_settled(self, uuid):
-                self.calls.append(("is_receive_settled", int(uuid)))
-                return int(uuid) in self.cancelled
-
-        # Inline decode: _wait_for_recving retries cancel_receive without hanging.
+        # Inline decode: _wait_for_recving retries cancel without hanging.
         inline_worker, _ = self._seeded_decode_worker(
             dst_req_id="dst-inline-retry",
             src_req_id="src-inline-retry",
@@ -9501,13 +9447,12 @@ class TestStage3DmaDrainSafety:
         monkeypatch.setattr(f"{_MOD}.time.sleep", _bounded_sleep)
 
         inline_worker._wait_for_recving({"dst-inline-retry"})
-        assert inline_engine.cancel_receive_calls == [803, 803]
+        assert inline_engine.cancel_calls == [803, 803]
         assert "dst-inline-retry" in inline_worker._failed_recving
         assert inline_worker._stage3_draining_cancelled_loads == {}
-        assert inline_worker._stage3_draining_load_recancel == set()
         assert inline_worker.get_block_ids_with_load_errors() == {5}
 
-        # Async decode: expired uncertain load retries cancel_receive on next poll.
+        # Async decode: expired uncertain load retries cancel on next poll.
         monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
         async_worker, _ = self._seeded_decode_worker(
             dst_req_id="dst-async-retry",
@@ -9521,21 +9466,17 @@ class TestStage3DmaDrainSafety:
         async_worker._stage3_pending_controller_failures["dst-async-retry"] = 0.0
 
         assert async_worker.get_finished() == (set(), set())
-        assert async_engine.cancel_receive_calls == [804]
-        assert "dst-async-retry" in async_worker._stage3_draining_load_recancel
+        assert async_engine.cancel_calls == [804]
+        assert async_worker._stage3_draining_cancelled_loads == {"dst-async-retry": 804}
 
         assert async_worker.get_finished() == (set(), {"dst-async-retry"})
-        assert async_engine.cancel_receive_calls == [804, 804]
+        assert async_engine.cancel_calls == [804, 804]
         assert async_worker._stage3_draining_cancelled_loads == {}
-        assert async_worker._stage3_draining_load_recancel == set()
         assert async_worker.get_block_ids_with_load_errors() == {6}
 
-    def test_raised_cancel_receive_keeps_settled_load_parked_until_cancel_succeeds(
-        self, monkeypatch
-    ):
-        """A raised cancel_receive is treated as not settled even when
-        is_receive_settled already returns True, keeping the load parked on
-        both the initial cancel and retry polls until cancel_receive succeeds."""
+    def test_raised_cancel_keeps_load_parked_until_cancel_succeeds(self, monkeypatch):
+        """A raised cancel keeps the load parked across the initial cancel
+        and retry polls, logging once per request until cancel succeeds."""
         monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
         monkeypatch.setattr(f"{_MOD}.dist_utils.get_raiden_inline_load", lambda: False)
         worker, engine = self._seeded_decode_worker(
@@ -9544,82 +9485,41 @@ class TestStage3DmaDrainSafety:
             uuid=805,
             blocks=[7],
         )
-        engine.receive_settled = True
 
-        def _flaky_cancel_receive(uuid):
-            engine.cancel_receive_calls.append(int(uuid))
-            if len(engine.cancel_receive_calls) <= 2:
-                raise RuntimeError("transient cancel_receive on settled engine")
+        def _flaky_cancel(uuid):
+            engine.cancel_calls.append(int(uuid))
+            if len(engine.cancel_calls) <= 2:
+                raise RuntimeError("transient cancel failure")
             return True
 
-        engine.cancel_receive = _flaky_cancel_receive
+        engine.cancel = _flaky_cancel
         worker._stage3_controller_accepted.add("dst-settled-err")
         worker._stage3_pending_controller_failures["dst-settled-err"] = 0.0
 
         # Poll 1 (_cancel_or_drain_stage3_load): cancel raises -> logs once and
-        # stays parked despite is_receive_settled(805) == True.
+        # stays parked.
         with patch(f"{_MOD}.logger.error") as err_log:
             assert worker.get_finished() == (set(), set())
-            assert engine.cancel_receive_calls == [805]
+            assert engine.cancel_calls == [805]
             assert err_log.call_count == 1
-            assert "Stage-3 cancel_receive failed" in err_log.call_args.args[0]
+            assert "Stage-3 cancel %s failed" in err_log.call_args.args[0]
+            assert err_log.call_args.args[1] == "receive"
             assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
-            assert "dst-settled-err" in worker._stage3_draining_load_recancel
             assert "dst-settled-err" in worker._stage3_cancel_receive_error_logged
             assert worker.get_block_ids_with_load_errors() == set()
 
-            # Poll 2 (_poll_finished recancel retry): cancel raises again ->
-            # still parked despite is_receive_settled(805) == True, without
-            # logging a duplicate error.
+            # Poll 2 (_poll_finished retry): cancel raises again -> still parked
+            # without logging a duplicate error.
             assert worker.get_finished() == (set(), set())
-            assert engine.cancel_receive_calls == [805, 805]
+            assert engine.cancel_calls == [805, 805]
             assert err_log.call_count == 1
             assert worker._stage3_draining_cancelled_loads == {"dst-settled-err": 805}
-            assert "dst-settled-err" in worker._stage3_draining_load_recancel
             assert worker.get_block_ids_with_load_errors() == set()
 
-            # Poll 3: cancel_receive succeeds -> settles, reports failed blocks,
+            # Poll 3: cancel succeeds -> settles, reports failed blocks,
             # and clears the log-once tracker.
             assert worker.get_finished() == (set(), {"dst-settled-err"})
-        assert engine.cancel_receive_calls == [805, 805, 805]
+        assert engine.cancel_calls == [805, 805, 805]
         assert worker._stage3_draining_cancelled_loads == {}
-        assert worker._stage3_draining_load_recancel == set()
         assert worker._stage3_cancel_receive_error_logged == set()
         assert worker.get_block_ids_with_load_errors() == {7}
-
-    def test_missing_drain_apis_warns_once_and_caches_per_engine(self, monkeypatch):
-        monkeypatch.setitem(vars(tpu_envs), "TPU_KV_RESHARD_TRANSPORT", "raiden")
-
-        # Decode worker with legacy engine lacking cancel_receive/is_receive_settled.
-        decode_worker, _ = self._seeded_decode_worker(
-            dst_req_id="dst-legacy", src_req_id="src-legacy", uuid=630, blocks=[8]
-        )
-        legacy_decode_engine = _FakeRaidenEngine()
-        legacy_decode_engine.poll_results = []
-        decode_worker._raiden_transfer_engine = legacy_decode_engine
-        decode_worker._stage3_controller_accepted.add("dst-legacy")
-        decode_worker._stage3_pending_controller_failures["dst-legacy"] = 0.0
-
-        with patch(f"{_MOD}.logger.warning_once") as warn_once:
-            assert decode_worker.get_finished() == (set(), {"dst-legacy"})
-            assert decode_worker.get_finished() == (set(), set())
-        assert warn_once.call_count == 1
-        assert "cancel_receive, is_receive_settled" in warn_once.call_args.args[1]
-        assert decode_worker._stage3_drain_engine_ref is legacy_decode_engine
-        assert decode_worker._stage3_drain_apis == (None, None, None, None)
-
-        # Prefill worker with legacy engine lacking cancel_send/is_send_settled.
-        prefill_worker, _, _ = self._seeded_prefill_worker(
-            req_id="send-legacy", uuid=730, expiration_time=0.0
-        )
-        legacy_prefill_engine = _FakeRaidenEngine()
-        legacy_prefill_engine.poll_results = []
-        prefill_worker._raiden_transfer_engine = legacy_prefill_engine
-
-        with patch(f"{_MOD}.logger.warning_once") as warn_once:
-            assert prefill_worker.get_finished() == ({"send-legacy"}, set())
-            assert prefill_worker.get_finished() == (set(), set())
-        assert warn_once.call_count == 1
-        assert warn_once.call_args.args[1] == "cancel_send, is_send_settled"
-        assert prefill_worker._stage3_drain_engine_ref is legacy_prefill_engine
-        assert prefill_worker._stage3_drain_apis == (None, None, None, None)

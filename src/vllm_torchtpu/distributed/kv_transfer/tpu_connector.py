@@ -27,7 +27,7 @@ import queue
 import threading
 import time
 from collections import OrderedDict
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 from typing import TYPE_CHECKING, Any, cast
@@ -2089,12 +2089,11 @@ class TPURaidenConnectorWorker:
         # the scheduler report exactly once.
         self._stage3_send_outcomes: dict[str, str] = {}
         # Cancelled/expired sends held until native D2H/push ops settle
-        # (engine.is_send_settled(uuid) == True).
+        # (engine.cancel(uuid) == True).
         self._stage3_draining_sends: dict[str, str] = {}
         self._stage3_draining_send_since: dict[str, float] = {}
         self._stage3_draining_send_logged: set[str] = set()
         self._stage3_cancel_send_error_logged: set[str] = set()
-        self._stage3_cancelled_sends: set[str] = set()
         # req_id -> next registry status probe time (Unix seconds).
         self._stage3_status_probe_next: dict[str, float] = {}
         # vLLM independently randomizes the internal request ID on the
@@ -2116,25 +2115,11 @@ class TPURaidenConnectorWorker:
         # timeout has elapsed after the RPC returned.
         self._stage3_pending_controller_failures: dict[str, float] = {}
         # Cancelled/timed-out receives held until native H2D DMA settles
-        # (engine.is_receive_settled(uuid) == True).
+        # (engine.cancel(uuid) == True).
         self._stage3_draining_cancelled_loads: dict[str, int | None] = {}
         self._stage3_draining_cancelled_load_since: dict[str, float] = {}
         self._stage3_draining_cancelled_load_logged: set[str] = set()
         self._stage3_cancel_receive_error_logged: set[str] = set()
-        self._stage3_draining_load_recancel: set[str] = set()
-        # Cached native Stage-3 DMA drain bindings resolved once per engine
-        # instance:
-        # (cancel_receive, is_receive_settled, cancel_send, is_send_settled).
-        self._stage3_drain_engine_ref: Any = None
-        self._stage3_drain_apis: (
-            tuple[
-                Callable[[int], Any] | None,
-                Callable[[int], Any] | None,
-                Callable[[int], Any] | None,
-                Callable[[int], Any] | None,
-            ]
-            | None
-        ) = None
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
@@ -4263,126 +4248,54 @@ class TPURaidenConnectorWorker:
         self._failed_block_ids.update(block_ids)
         self._stage3_terminal_loads.add(req_id)
 
-    def _stage3_engine_drain_apis(
-        self, engine: Any
-    ) -> tuple[
-        Callable[[int], Any] | None,
-        Callable[[int], Any] | None,
-        Callable[[int], Any] | None,
-        Callable[[int], Any] | None,
-    ]:
-        """Resolves and caches Stage-3 DMA drain bindings once per engine instance.
-
-        Logs a single warning when the installed ``tpu-sync-torch`` wheel lacks
-        the native cancel/settle methods so a missing drain gate never silently
-        no-ops while waiting for a newer ``tpu-sync-torch`` pin.
-        """
-        if (
-            engine is not self._stage3_drain_engine_ref
-            or self._stage3_drain_apis is None
-        ):
-            cancel_receive = getattr(engine, "cancel_receive", None)
-            is_receive_settled = getattr(engine, "is_receive_settled", None)
-            cancel_send = getattr(engine, "cancel_send", None)
-            is_send_settled = getattr(engine, "is_send_settled", None)
-            cancel_fn = (
-                cast(Callable[[int], Any], cancel_receive)
-                if callable(cancel_receive)
-                else None
-            )
-            recv_settled_fn = (
-                cast(Callable[[int], Any], is_receive_settled)
-                if callable(is_receive_settled)
-                else None
-            )
-            cancel_send_fn = (
-                cast(Callable[[int], Any], cancel_send)
-                if callable(cancel_send)
-                else None
-            )
-            send_settled_fn = (
-                cast(Callable[[int], Any], is_send_settled)
-                if callable(is_send_settled)
-                else None
-            )
-            missing: list[str] = []
-            if not self.is_producer:
-                if cancel_fn is None:
-                    missing.append("cancel_receive")
-                if recv_settled_fn is None:
-                    missing.append("is_receive_settled")
-            else:
-                if cancel_send_fn is None:
-                    missing.append("cancel_send")
-                if send_settled_fn is None:
-                    missing.append("is_send_settled")
-            if missing and engine is not None:
-                logger.warning_once(
-                    "Stage-3 DMA drain gate disabled: transfer engine lacks %s "
-                    "(upgrade tpu-sync-torch to enable native DMA drain "
-                    "barriers before KV block release).",
-                    ", ".join(missing),
-                )
-            self._stage3_drain_engine_ref = engine
-            self._stage3_drain_apis = (
-                cancel_fn,
-                recv_settled_fn,
-                cancel_send_fn,
-                send_settled_fn,
-            )
-        return self._stage3_drain_apis
-
     def _clear_stage3_draining_cancelled_load(self, req_id: str) -> None:
         self._stage3_draining_cancelled_loads.pop(req_id, None)
         self._stage3_draining_cancelled_load_since.pop(req_id, None)
         self._stage3_draining_cancelled_load_logged.discard(req_id)
         self._stage3_cancel_receive_error_logged.discard(req_id)
-        self._stage3_draining_load_recancel.discard(req_id)
 
     def _clear_stage3_draining_send(self, req_id: str) -> None:
         self._stage3_draining_sends.pop(req_id, None)
         self._stage3_draining_send_since.pop(req_id, None)
         self._stage3_draining_send_logged.discard(req_id)
         self._stage3_cancel_send_error_logged.discard(req_id)
-        self._stage3_cancelled_sends.discard(req_id)
 
-    def _cancel_stage3_receive(
-        self, engine: Any, uuid: int | None, req_id: str
+    def _cancel_stage3_transfer(
+        self,
+        engine: Any,
+        uuid: int | None,
+        req_id: str,
+        *,
+        error_logged: set[str],
+        label: str,
     ) -> bool | None:
-        """Cancels an armed/pending native receive.
+        """Cancels an armed/pending native transfer via ``engine.cancel(uuid)``.
 
-        Returns True iff DMA is already settled, False if cancel was accepted
-        and DMA is still draining, or None if the native call raised and should
-        be retried on a subsequent poll.
+        Returns True iff no native transfer remains pending or active for ``uuid``,
+        False if cancellation was recorded and native ops are still draining, or
+        None if ``engine.cancel`` raised so the caller keeps the request parked
+        and retries on the next poll.
 
-        For windowed loads (``dst_window_blocks``), passing the request's root
-        ``uuid`` covers every sub-plan (``SubPlanUuid(uuid, k)``) because
+        For windowed transfers (``dst_window_blocks``), passing the request's
+        root ``uuid`` covers every sub-plan (``SubPlanUuid(uuid, k)``) because
         ``tpu_sync`` propagates ``root_uuid`` across the sub-plan chain and
         cancels/blocks all sub-plans under that root UUID.
         """
-        cancel_fn, _, _, _ = self._stage3_engine_drain_apis(engine)
-        if uuid is None or cancel_fn is None:
+        if uuid is None:
             return True
         try:
-            return bool(cancel_fn(int(uuid)))
+            return bool(engine.cancel(int(uuid)))
         except Exception as exc:  # pylint: disable=broad-except
-            if req_id not in self._stage3_cancel_receive_error_logged:
-                self._stage3_cancel_receive_error_logged.add(req_id)
+            if req_id not in error_logged:
+                error_logged.add(req_id)
                 logger.error(
-                    "Stage-3 cancel_receive failed for req_id=%s uuid=%d: %s",
+                    "Stage-3 cancel %s failed for req_id=%s uuid=%d: %s",
+                    label,
                     req_id,
                     int(uuid),
                     exc,
                 )
             return None
-
-    def _is_stage3_receive_settled(self, engine: Any, uuid: int | None) -> bool:
-        """Returns True iff no native H2D/receive op remains in flight for the
-        request's root ``uuid`` (covering all windowed sub-plans in ``tpu_sync``)."""
-        _, recv_settled_fn, _, _ = self._stage3_engine_drain_apis(engine)
-        if uuid is None or recv_settled_fn is None:
-            return True
-        return bool(recv_settled_fn(int(uuid)))
 
     def _cancel_or_drain_stage3_load(self, engine: Any, req_id: str) -> bool:
         """Cancels a Stage-3 load's native receive and either records immediate
@@ -4392,9 +4305,15 @@ class TPURaidenConnectorWorker:
         submit_pending = (
             req_id in self._stage3_inflight_submits or req_id in self._stage3_tp_submits
         )
-        cancel_settled = self._cancel_stage3_receive(engine, uuid, req_id)
-        settled = cancel_settled is True and self._is_stage3_receive_settled(
-            engine, uuid
+        settled = (
+            self._cancel_stage3_transfer(
+                engine,
+                uuid,
+                req_id,
+                error_logged=self._stage3_cancel_receive_error_logged,
+                label="receive",
+            )
+            is True
         )
         if settled and not submit_pending:
             self._record_stage3_load_failure(
@@ -4403,46 +4322,7 @@ class TPURaidenConnectorWorker:
             return True
         self._stage3_draining_cancelled_loads[req_id] = uuid
         self._stage3_draining_cancelled_load_since.setdefault(req_id, time.time())
-        if submit_pending or cancel_settled is None:
-            self._stage3_draining_load_recancel.add(req_id)
         return False
-
-    def _cancel_stage3_send(self, engine: Any, uuid: int, req_id: str) -> bool | None:
-        """Cancels an armed/pending native send.
-
-        Returns True iff D2H/push is already settled, False if cancel was
-        accepted and D2H/push is still draining, or None if the native call
-        raised and should be retried on a subsequent poll.
-
-        For windowed transfers (``dst_window_blocks``), passing the request's
-        root ``uuid`` covers every sub-plan (``SubPlanUuid(uuid, k)``) because
-        ``tpu_sync`` propagates ``root_uuid`` across the sub-plan chain and
-        cancels/blocks all sub-plans under that root UUID.
-        """
-        _, _, cancel_send_fn, _ = self._stage3_engine_drain_apis(engine)
-        if cancel_send_fn is None:
-            return True
-        try:
-            return bool(cancel_send_fn(int(uuid)))
-        except Exception as exc:  # pylint: disable=broad-except
-            if req_id not in self._stage3_cancel_send_error_logged:
-                self._stage3_cancel_send_error_logged.add(req_id)
-                logger.error(
-                    "Stage-3 cancel_send failed for req_id=%s uuid=%d: %s",
-                    req_id,
-                    int(uuid),
-                    exc,
-                )
-            return None
-
-    def _is_stage3_send_settled(self, engine: Any, uuid: int) -> bool:
-        """Returns True iff no native D2H/push send op remains in flight for
-        the request's root ``uuid`` (covering all windowed sub-plans in
-        ``tpu_sync``)."""
-        _, _, _, send_settled_fn = self._stage3_engine_drain_apis(engine)
-        if send_settled_fn is None:
-            return True
-        return bool(send_settled_fn(int(uuid)))
 
     def _stage3_fa_token_bytes(self, page_tokens: int) -> int:
         """Bytes per token of the admitted FA pools, measured from the
@@ -4755,23 +4635,18 @@ class TPURaidenConnectorWorker:
         drain_timeout_s = float(dist_utils.get_p2p_wait_pull_timeout())
         for req_id, outcome in pending_outcomes.items():
             registration = self._stage3_registered_sends.get(req_id)
-            if registration is not None:
-                settled = True
-                if (
-                    outcome in ("cancelled", "failed")
-                    and req_id not in self._stage3_cancelled_sends
-                ):
-                    cancel_settled = self._cancel_stage3_send(
-                        engine, registration.uuid, req_id
+            if registration is not None and outcome in ("cancelled", "failed"):
+                settled = (
+                    self._cancel_stage3_transfer(
+                        engine,
+                        registration.uuid,
+                        req_id,
+                        error_logged=self._stage3_cancel_send_error_logged,
+                        label="send",
                     )
-                    if cancel_settled is None:
-                        settled = False
-                    else:
-                        self._stage3_cancelled_sends.add(req_id)
-                        settled = cancel_settled
-                if not settled or not self._is_stage3_send_settled(
-                    engine, registration.uuid
-                ):
+                    is True
+                )
+                if not settled:
                     self._stage3_draining_sends[req_id] = outcome
                     parked_at = self._stage3_draining_send_since.setdefault(req_id, now)
                     if (
@@ -6239,19 +6114,17 @@ class TPURaidenConnectorWorker:
                     if (
                         req_id not in self._stage3_inflight_submits
                         and req_id not in self._stage3_tp_submits
+                        and self._cancel_stage3_transfer(
+                            engine,
+                            uuid,
+                            req_id,
+                            error_logged=self._stage3_cancel_receive_error_logged,
+                            label="receive",
+                        )
+                        is True
                     ):
-                        if (
-                            req_id in self._stage3_draining_load_recancel
-                            and self._cancel_stage3_receive(engine, uuid, req_id)
-                            is not None
-                        ):
-                            self._stage3_draining_load_recancel.discard(req_id)
-                        if (
-                            req_id not in self._stage3_draining_load_recancel
-                            and self._is_stage3_receive_settled(engine, uuid)
-                        ):
-                            settled_cancelled.append(req_id)
-                            continue
+                        settled_cancelled.append(req_id)
+                        continue
                     parked_at = self._stage3_draining_cancelled_load_since.setdefault(
                         req_id, now
                     )
@@ -6287,19 +6160,17 @@ class TPURaidenConnectorWorker:
             for req_id in expired_uncertain:
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
-            cancel_receive_fn, _, _, _ = self._stage3_engine_drain_apis(engine)
-            if cancel_receive_fn is not None:
-                aborted_active = [
-                    req_id
-                    for req_id in self._stage3_finished_loads_pending_cleanup
-                    if req_id not in terminal_recvs
-                    and req_id not in self._stage3_terminal_loads
-                    and req_id not in self._stage3_draining_cancelled_loads
-                    and req_id not in self._stage3_pending_submits
-                ]
-                for req_id in aborted_active:
-                    if self._cancel_or_drain_stage3_load(engine, req_id):
-                        failed_recving.append(req_id)
+            aborted_active = [
+                req_id
+                for req_id in self._stage3_finished_loads_pending_cleanup
+                if req_id not in terminal_recvs
+                and req_id not in self._stage3_terminal_loads
+                and req_id not in self._stage3_draining_cancelled_loads
+                and req_id not in self._stage3_pending_submits
+            ]
+            for req_id in aborted_active:
+                if self._cancel_or_drain_stage3_load(engine, req_id):
+                    failed_recving.append(req_id)
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
         if self.is_producer:
@@ -6601,7 +6472,6 @@ class TPURaidenConnectorWorker:
                     worker_id=f"worker_{self._local_raiden_transfer_rank()}",
                 )
         engine = self._new_raiden_manager(**manager_kwargs)
-        self._stage3_engine_drain_apis(engine)
         logger.info(
             "TPURaidenConnectorWorker rank%d --> Raiden engine enabled | "
             "local_control_port=%d data_endpoint=%s listener_endpoint=%s "
