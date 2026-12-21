@@ -165,7 +165,7 @@ FUSED_ENV = "TPU_MINIMAX_M3_DCP_FUSED_DECODE_MAX_TOKENS"
 #     merges them itself (`_merge_parts`, ahead of the barrier) instead of
 #     the XLA `msa_dcp.split_merge` between the lane exchange and the call:
 #     the same candidates, so bitwise. Not with ai / cs (`takes_parts`).
-#   pes (with pair; off without it): early send under "pair" ("et"'s sends,
+#   pes (with pair; "et" on no_pair steps): early send under "pair" ("et"'s sends,
 #     which pair mode drops): each tile's partial rows of the partner's heads
 #     and its lse row go to the partner as soon as `_pair_loop` stores them
 #     (a pair's two tiles after their one store, a tile run alone after its
@@ -1200,8 +1200,13 @@ def fused_attend_and_merge(
     parts: bool = False,
     layer: jax.Array | int | None = None,
     scale_share: int | None = None,
+    no_pair: bool = False,
 ) -> jax.Array | tuple[jax.Array, jax.Array]:
-    """`layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
+    """`no_pair`: the step runs without "pair" (its "pes" becomes "et"), the
+    rest of `effective_opt` as is (same values: pair mode only schedules two
+    tiles' bodies together).
+
+    `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,
     static row0 as for that layer alone) an ``[L / scale_share, ...]`` stack
     read at row ``layer // scale_share`` (`scale_share` default
@@ -1256,6 +1261,11 @@ def fused_attend_and_merge(
     local_limit = pos % block_size + 1
     base = jnp.where(valid, seq_id * pages_per_seq, -1)
     opt = effective_opt(num_tokens)
+    if no_pair:  # "pes" rides on "pair"; the items pair mode dropped stay off
+        # "pes" asks for early partial sends; unpaired, those are "et"'s
+        # (the same copies and semaphores).
+        early = {"et"} if {"pair", "pes"} <= opt else set()
+        opt = (opt - {"pair", "pes"}) | early
     pages_per_step, step_widths = _groups(opt)
     tiles, _, _, length = _layout(num_tokens, topk, pages_per_step)
     _, rows_per_page, packing, _ = kv_cache.shape

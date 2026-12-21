@@ -497,6 +497,7 @@ def _slot_candidates_kernel(
     dcp,
     depth,
     pair,
+    loop_blocks=False,
 ):
     """`_candidates_kernel_t`'s picks in about one pass instead of `topk`.
 
@@ -515,7 +516,11 @@ def _slot_candidates_kernel(
     runs only while some row of the block is unfinished. `pair` blocks pick
     together (their dependent reductions interleave).
 
-    ``out_ref [rows, 2 * topk]``: `pack_candidates` of the picks."""
+    ``out_ref [rows, 2 * topk]``: `pack_candidates` of the picks.
+
+    `loop_blocks` (pair 1, whole blocks): the blocks run in a loop rather than
+    unrolled, so the code holds one block's passes (a parent kernel whose code is
+    reloaded at every call). The same picks."""
     rank = rank_ref[0]
     num_cols = scores_hbm.shape[1]
     max_chunks = num_cols // _SLOT_CHUNK
@@ -526,18 +531,32 @@ def _slot_candidates_kernel(
     iota = jax.lax.broadcasted_iota(jnp.int32, (_SLOTS, _SLOT_ROWS), 0)
     out_row = jax.lax.broadcasted_iota(jnp.int32, (topk, _SLOT_ROWS), 0)
 
+    assert not loop_blocks or (pair == 1 and num_rows % _SLOT_ROWS == 0), (
+        pair,
+        num_rows,
+    )
+
+    def row0_of(b):
+        """A block's first row (lane), aligned for a static or a loop index b."""
+        if isinstance(b, int):
+            return b * _SLOT_ROWS
+        return pl.multiple_of(b * _SLOT_ROWS, _SLOT_ROWS)
+
+    def lanes_of(b):
+        return pl.ds(row0_of(b), _SLOT_ROWS)
+
     for b in range(num_blocks):
-        lanes = pl.ds(b * _SLOT_ROWS, _SLOT_ROWS)
+        lanes = lanes_of(b)
         nv = pos_ref[:, lanes] // block_size + 1
         cols = jnp.maximum(nv - rank + dcp - 1, 0) // dcp
         chunks = jnp.minimum(-(-cols // _SLOT_CHUNK), max_chunks)
         chunks_ref[b] = jnp.max(chunks)
 
     def copy(b, j):
-        rows = min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
+        rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         base = pl.multiple_of(j * _SLOT_CHUNK, _SLOT_CHUNK)
         return pltpu.make_async_copy(
-            scores_hbm.at[pl.ds(b * _SLOT_ROWS, rows), pl.ds(base, _SLOT_CHUNK)],
+            scores_hbm.at[pl.ds(row0_of(b), rows), pl.ds(base, _SLOT_CHUNK)],
             raw_ref.at[j, pl.ds(0, rows)],
             sem.at[j],
         )
@@ -642,7 +661,7 @@ def _slot_candidates_kernel(
 
     def first_pass(b):
         num_chunks = chunks_ref[b]
-        nv = pos_ref[:, pl.ds(b * _SLOT_ROWS, _SLOT_ROWS)] // block_size + 1
+        nv = pos_ref[:, lanes_of(b)] // block_size + 1
         par = b % pair
 
         def first(j, lists):
@@ -672,8 +691,10 @@ def _slot_candidates_kernel(
         pos_state_ref[b, 0] = jnp.full((topk, _SLOT_ROWS), -1, jnp.int32)
         pos_state_ref[b, 1] = jnp.zeros((topk, _SLOT_ROWS), jnp.int32)
         lists = jax.lax.fori_loop(0, num_chunks, first, empty)
-        if b + 1 < num_blocks:
-            # The raw chunks are all read: copy the next block's meanwhile.
+        # The raw chunks are all read: copy the next block's meanwhile.
+        if loop_blocks:
+            pl.when(b + 1 < num_blocks)(lambda: start(b + 1))
+        elif b + 1 < num_blocks:
             start(b + 1)
         return lists
 
@@ -701,7 +722,7 @@ def _slot_candidates_kernel(
             return carry
 
         jax.lax.fori_loop(1, max_passes, again, 0)
-        rows = min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
+        rows = _SLOT_ROWS if loop_blocks else min(_SLOT_ROWS, num_rows - b * _SLOT_ROWS)
         picks = jnp.concatenate(
             [
                 state_ref[b, 0],
@@ -710,9 +731,17 @@ def _slot_candidates_kernel(
             ],
             axis=0,
         ).T
-        out_ref[pl.ds(b * _SLOT_ROWS, rows), :] = picks[:rows, : 2 * topk]
+        out_ref[pl.ds(row0_of(b), rows), :] = picks[:rows, : 2 * topk]
 
     start(0)
+    if loop_blocks:
+        def block(b, carry):
+            emit([(first_pass(b), b)])
+            finish(b)
+            return carry
+
+        jax.lax.fori_loop(0, num_blocks, block, 0)
+        return
     for b0 in range(0, num_blocks, pair):
         blocks = list(range(b0, min(b0 + pair, num_blocks)))
         emit([(first_pass(b), b) for b in blocks])
@@ -810,12 +839,15 @@ def decode_candidates_parts(
     dcp: int,
     depth: int,
     pair: int = 2,
+    loop_blocks: bool = False,
 ) -> dict:
     """`decode_candidates_packed`'s body for a parent kernel (MKB stage.run): kern(rank_smem [1], pos VMEM
     [1, pos_lanes] i32 (lanes past num_rows = -block_size), scores HBM/ANY [num_rows, num_cols],
-    out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch."""
+    out VMEM [num_rows, 2 * topk] f32, *scratch). The served call uses the same body and scratch.
+    loop_blocks: the blocks in a loop, one at a time (`_slot_candidates_kernel`;
+    pair 1)."""
     num_blocks = -(-num_rows // _SLOT_ROWS)
-    pair = max(1, min(pair, num_blocks))
+    pair = 1 if loop_blocks else max(1, min(pair, num_blocks))
     kernel = functools.partial(
         _slot_candidates_kernel,
         num_rows=num_rows,
@@ -826,6 +858,7 @@ def decode_candidates_parts(
         dcp=dcp,
         depth=depth,
         pair=pair,
+        loop_blocks=loop_blocks,
     )
     max_chunks = num_cols // _SLOT_CHUNK
     scratch = (
@@ -2442,8 +2475,9 @@ def _attend_selected(
     if isinstance(q, _PairHeads):
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q",
-            "MSA prefill pairs kernel copies the DCP pair's query heads from "
-            "this rank's and the peer's arrays (no joined query array)",
+            "MSA prefill pairs kernel takes the DCP pair's query heads as "
+            "this rank's and the peer's arrays (staged by the kernel, or "
+            "joined in its call)",
         )
     pairs = functools.partial(
         _attend_pairs,
@@ -2454,6 +2488,8 @@ def _attend_selected(
         layer=layer,
         scale_share=scale_share,
     )
+    if msa_prefill_pairs.always(threshold):
+        return pairs(q, kv_cache, keys, scale_cache, args)
     if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC:
         msa_attention_lse._proof(
             "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC",

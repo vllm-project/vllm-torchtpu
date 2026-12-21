@@ -144,10 +144,14 @@ def test_reference_catches_a_wrong_order():
     assert not np.array_equal(got[:, TOPK - 1 :: -1], base[:, :TOPK])
 
 
-@pytest.mark.parametrize("num_rows,num_cols,rank,dcp", [(64, 256, 5, 8), (128, 384, 2, 8), (96, 256, 1, 2)])
-def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp):
+@pytest.mark.parametrize("num_rows,num_cols,rank,dcp,loop_blocks", [
+    (64, 256, 5, 8, False), (128, 384, 2, 8, False), (96, 256, 1, 2, False),
+    (256, 256, 3, 8, True), (384, 384, 6, 8, True),  # c32 split T64 / T96: the blocks in a loop
+])
+def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks):
     """decode_candidates_parts run as an MKB stage (stage.run, scratch in run_scoped, output copied to HBM) =
-    decode_candidates_packed, bit for bit (c32 split: vrank = lane * 2 + dcp rank, vdcp = 8)."""
+    decode_candidates_packed, bit for bit (c32 split: vrank = lane * 2 + dcp rank, vdcp = 8), with the blocks
+    unrolled in pairs or in a loop (loop_blocks)."""
     import jax
     from jax.experimental import pallas as pl
     from jax.experimental.pallas import tpu as pltpu
@@ -158,7 +162,7 @@ def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp):
     kw = dict(block_size=BLOCK_SIZE, topk=TOPK, init_blocks=1, local_blocks=4, dcp=dcp, depth=6)
     want = msa_dcp.decode_candidates_packed(jnp.asarray(scores[:, None, :]), jnp.asarray(pos), rank=rank,
                                             interpret=True, **kw)
-    parts = msa_dcp.decode_candidates_parts(num_rows, num_cols, **kw)
+    parts = msa_dcp.decode_candidates_parts(num_rows, num_cols, loop_blocks=loop_blocks, **kw)
     p = np.full((1, parts["pos_lanes"]), -BLOCK_SIZE, np.int32)
     p[0, :num_rows] = pos
 

@@ -230,13 +230,13 @@ def ws_period_fn(o, cfg, nl, moe="ep", bskip=None, pre=None):
 
 
 def _ep_stage(o, cfg, t, h, nq, gate, form):
-    from vllm_torchtpu.kernels.experimental.mkb import ep_layer
+    from vllm_torchtpu.kernels.experimental.mkb import ep_layer, ws_period
     return ep_layer.ep_stage(n=cfg.n, t=t, h=h, f=o["ep_w2_stk"].shape[2], e=gate.shape[1],
                            is2=o["sh_w1_stk"].shape[2], num_experts=B.E32, local=B.LOCAL32, groups=B.G32,
                            num_moves=o["ep_rx_moves_stk"].shape[1] // 2, rank_axis="x", gate_dtype=gate.dtype,
                            sw_dtype=o["sh_w1_stk"].dtype, nq=nq, scale_pairs=o["ep_s13_stk"].dtype == I32,
                            refine=1, skip_padded=True, slots=SLOTS.get(t, 3), chunk=min(1536, B.F_EP), hier=form,
-                           interpret=cfg.interpret, qkvn_late=True)
+                           interpret=cfg.interpret, qkvn_late=True, max_bucket=ws_period.STREAM_MAX_BUCKET)
 
 
 def _period_call(o, cfg, nl, sn, kv, idx, sc, plan, meta, me, s_table, geom, ep, ep_ops, tab, r, h, nq, bskip=None,

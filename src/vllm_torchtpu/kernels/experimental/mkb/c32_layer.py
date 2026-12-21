@@ -5,7 +5,8 @@ gridless parent pallas_call (grid=(1,)) per layer, per rank of the 8-rank TP mes
 Served composition replaced (mkb.c32_attn.served_attention_c32 + o_proj; ops/msa.py split branch):
   qk_norm_rope -> group gather of index q over the lane's 4 ranks -> fp4 write -> split_candidates (rotate + fold
   index q, small-class block scores, score-row gather, slot candidates) -> group all-to-all of the parts ->
-  rotate q -> fused DCP attention (OPT pair+rows+mt+rls+one+pv1+g32+ip+pes: lanes' lists merged in the body) -> o_proj.
+  rotate q -> fused DCP attention (OPT pair+rows+mt+rls+one+pv1+g32+ip+pes: lanes' lists merged in the body; unpaired
+  below FUSED_PAIR_MIN_TOKENS) -> o_proj.
 
 Stages in the parent (each the served kernel body through stage.run, except the rotations / fold / o_proj, which
 are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
@@ -15,7 +16,8 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
   4 gather.finish
   5 q rows               per lane slab: rotate_stage.rotate_rows (bf16 rounded), then the served K25 fold as a
                          one-hot matmul by the prologue's fold_src (exact), f32, zero pad rows
-  6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores
+  6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores;
+                         its prologue split around 4 / 5 (table runs before 4, first page groups between 4 and 5)
   7 row gather           scores[i] = out[col_rows[i]] for the H * T folded rows
   8 candidates           msa_dcp.decode_candidates_parts body (vrank of vdcp 8)
   9 a2a.start            group_parts(all-to-all) start of the [4, T, 32] parts
@@ -87,6 +89,27 @@ class C32Geom:
         return self.n // self.dcp
 
 
+# VMEM limit headroom over the declared scratch (Mosaic's internal scratch).
+VMEM_MARGIN = 6 << 20
+# The fused stage pairs its 8-row tiles ("pair") from this many rows (every step below it runs unpaired). The paired
+# bodies are ~7k of the call's 26-33k bundles, code the program loads at every call (xprof overlay-wait at the call's
+# start, ~0.37 ns per bundle in the 60-layer program): ~2.6 us per call, more than pairing saves in the fused stage
+# (bench: 0 at T16, +0.5..2.9 us at T96).
+FUSED_PAIR_MIN_TOKENS = 128
+
+# The slot candidates loop over their whole 128-row blocks (msa_dcp loop_blocks; the row count a multiple of
+# msa_dcp._SLOT_ROWS) from this many folded rows (T64 at 4 lanes) instead of pairing unrolled blocks: the same
+# picks, less code.
+CANDIDATES_LOOP_MIN_ROWS = 256
+
+# Rows of the score-row gather (stage 7) per loop step: each row is a dependent SMEM read -> address -> load -> store
+# chain, so one row per step leaves the chain exposed on every row.
+ROW_GATHER_UNROLL = 8
+
+# The o_proj's column chunks, run in a loop (oproj_stage.oproj_split_cols): unrolled over all 6144 columns its dot
+# was ~2.2k of the call's ~22k bundles, code the program loads at every call.
+OPROJ_CHUNKS = 4
+
 # The small class takes requests of at most this many folded index rows (msa_indexer class plan, decode tiles).
 LARGE_CLASS_ROWS = 128
 
@@ -148,11 +171,15 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     fp = msa_dcp_fused.fused_attend_and_merge(
         plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
         msa_fp4.with_row0(sc, row0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-        interpret=interpret, parts=True)
+        interpret=interpret, parts=True, no_pair=t < FUSED_PAIR_MIN_TOKENS)
     assert fp.num_sp == 3 and len(fp.operands) == 12, (fp.num_sp, len(fp.operands))
+    # From T64 (CANDIDATES_LOOP_MIN_ROWS folded rows) the 128-row blocks run in a loop: their unrolled pair bodies
+    # were 4.2k of the call's 26.4k bundles at T96, code the program loads at every call.
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
                                          local_blocks=1, dcp=g.dcp * lanes,
-                                         depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
+                                         depth=envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+                                         loop_blocks=nrows >= CANDIDATES_LOOP_MIN_ROWS
+                                         and nrows % msa_dcp._SLOT_ROWS == 0)
     assert cp["pos_lanes"] == plan.cand_pos.shape[1], (cp["pos_lanes"], plan.cand_pos.shape)
     idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
         idx.shape, idx.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
@@ -300,29 +327,40 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         need("runs")
         stage.run(wp["kern"], [k_v, v_v, ik_v, kv_r, idx_r, sc_r], [kv_r, idx_r, sc_r], wp["scratch"],
                   lead=tuple(runs_s))
-        # 4.
-        sc.enter("mk_s04_gather_finish")
-        if "nogather" not in _PROBE:
-            gpart.finish(me_s, gat_v, grecv, gsends)
-        # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
-        # served K25 one-hot (one product per row: exact), f32, zero padding rows.
-        sc.enter("mk_s05_qrows")
-        rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
-        w_src.wait()
-        onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
-        qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
-        qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+        idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
-        # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather
+        def gather_qrows(idx_bufs):
+            # 4.
+            sc.enter("mk_s04_gather_finish")
+            if "nogather" not in _PROBE:
+                gpart.finish(me_s, gat_v, grecv, gsends)
+            # the indexer's first page groups (they read the index cache: after the write), under the q rows
+            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
+            # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
+            # served K25 one-hot (one product per row: exact), f32, zero padding rows.
+            sc.enter("mk_s05_qrows")
+            rot = jnp.concatenate([rotate_stage.rotate_rows(gat_v[a], hmat) for a in range(lanes)], axis=0)
+            w_src.wait()
+            onehot = (src_v[...] == lax.broadcasted_iota(I32, (nrows, nrows), 1)).astype(BF16)
+            qrows_v[pl.ds(0, nrows), :] = jnp.dot(onehot, rot, preferred_element_type=F32)
+            qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
+
+        # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather. Steps 4 and 5 run inside its
+        # scope, between the two halves of its prologue (ws_period's WS_IDX_EARLY): the table-run copies start before
+        # the gather finish, the first page groups after it.
         def idx_region(out_v, *scr):
-            indexer_loop.block_scores_loop_body(work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab, out_v,
-                                                *scr, block_q=plan.block_q, **v3)
+            sc.enter("mk_s03b_idx_runs")
+            indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
+            gather_qrows((out_v, *scr))
+            sc.enter("mk_s06_indexer")
+            indexer_loop.block_scores_loop_body(*idx_ops, out_v, *scr, block_q=plan.block_q, prologue=False, **v3)
 
             def row(i, carry):
                 scores_v[pl.ds(i, 1), :] = out_v[pl.ds(col_s[i], 1), :]
                 return carry
-            lax.fori_loop(0, nrows, row, 0)
-        sc.enter("mk_s06_indexer")
+            lax.fori_loop(0, nrows, row, 0, unroll=ROW_GATHER_UNROLL)
+            sc.close()  # the scopes opened in the region close in it
+        sc.close()
         need("idx")
         need("col")
         pl.run_scoped(idx_region, idx_out, *idx_scratch)
@@ -379,7 +417,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         for c in pf:
             c.wait()
         if in_kernel:
-            xa_v[...] = oproj_stage.oproj_split(attn_v[...], ow_v[...], os_v[...], tab_v[...], scale=oscale)
+            oproj_stage.oproj_split_cols(attn_v[...], ow_v, os_v, tab_v[...], xa_v, scale=oscale,
+                                         chunks=OPROJ_CHUNKS)
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
                 sc.enter("mk_s14_tail")
                 tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
@@ -420,9 +459,14 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch
-    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + (_bytes(fused_bufs) if entry else 0)
+    persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + _bytes(fused_bufs)
     idx_bytes = idx_scr_bytes + prod(idx_out.shape) * 4
-    vmem = persist_bytes + max(idx_bytes, fp.vmem_limit, cp["vmem_bytes"], tail.vmem_scoped if tail else 0) + (8 << 20)
+    # The largest stage scratch scoped inside the body. The fused stage's is its own scratch, scoped unless the parent
+    # holds it (fused_bufs): fp.vmem_limit is its standalone call's limit, not a need, and a VMEM limit above the need
+    # costs time on every call (kernels/tight_vmem.py).
+    fused_scoped = 0 if fused_bufs else _bytes(stage.shapes([], [], fp.scratch))
+    vmem = (persist_bytes + max(idx_bytes, fused_scoped, cp["vmem_bytes"], tail.vmem_scoped if tail else 0)
+            + VMEM_MARGIN)
 
     anyspec = pl.BlockSpec(memory_space=pl.ANY)
     t_out = [jax.ShapeDtypeStruct((t, g.h) if in_kernel else (t, hl * d), BF16)] if tail is None else list(t_outs)

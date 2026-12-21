@@ -47,12 +47,25 @@ warmest-first admission, each step this scheduler:
   horizon gates only whether to hold, not the priced bins below). At most
   ``VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S`` of steps in a row are deferred this way,
   and none while a pending prefill arrived more than
-  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set).
+  ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S`` ago (when set). A request already
+  past its target is no longer protected, unless it is less than
+  ``VLLM_TPU_PREFILL_TPOT_LATE_S`` past it: then it holds prefill, so a
+  request decoding near the target rate is not abandoned to a train of long
+  chunks after its first stall. When priced, such a hold step runs only whole
+  remaining prefills of up to ``VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS``
+  tokens in total (0: none). Without ``VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S``,
+  ``VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S`` is then the only bound on such holds.
   With ``VLLM_TPU_PREFILL_TPOT_PRICED`` such a step is not decode-only when a
   shorter step fits: it runs, in the scheduler's order
   (running chunks, then the waiting window, each shortest first), the whole
   remaining prefills that fit the largest prefill-token bin whose measured
   step time stays within every decoding request's slack (no chunk is cut).
+  The bins are the powers of two from 512 to
+  ``VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS``; a bin is used once a step of its
+  size has been timed, and only steps without a long prompt's chunk are. A bin
+  fits when ``VLLM_TPU_PREFILL_TPOT_FIT_HORIZON`` times its extra time over a
+  decode step is within the slack, so above 1 one step spends only that
+  fraction of the smallest slack.
 * with ``VLLM_TPU_PREFILL_SRPT`` set, ranks the waiting window, the running
   prefill chunks and the reserve above by one aged shortest-remaining key:
   uncached prompt tokens left minus ``VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S``
@@ -79,7 +92,11 @@ warmest-first admission, each step this scheduler:
   separate steps the way a fixed prefill-decode interval does: after a step
   that runs prefill, N decode-only steps per full step of prefill tokens
   (``max_num_batched_tokens``; a partial step owes its share, rounded up) go
-  before the next prefill step, while requests decode.
+  before the next prefill step, while requests decode. With
+  ``VLLM_TPU_PREFILL_CADENCE_REF_DECODERS`` = R the steps owed are scaled by
+  (requests decoding now / R) ^ ``VLLM_TPU_PREFILL_CADENCE_REF_POWER``,
+  re-evaluated every step: a prefill step stalls every decoding request, so
+  prefill waits longer while many decode and less while few do.
 * with ``VLLM_TPU_PREFILL_COALESCE_TOKENS`` set, while requests decode, holds
   prefill until the pending prefill tokens (uncached tokens of the waiting
   prompts the free running slots can admit, plus the running chunks' tokens
@@ -99,6 +116,7 @@ Select with ``--scheduler-cls``
 """
 
 import json
+import math
 import time
 from itertools import chain, islice
 
@@ -260,9 +278,10 @@ def step_mix(
         mix.items.append(f"{ctx}:{new}:{repeat}")
         mix.rows.append((ctx, new, repeat))
     return mix
-# Prefill tokens per step a deferred step may still carry (priced TPOT hold),
-# each timed by its own moving average.
-_FIT_BINS = (512, 1024, 2048, 4096)
+# Smallest prefill-token bin a deferred step may still carry (priced TPOT
+# hold); the bins double up to VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS, each timed
+# by its own moving average.
+_FIT_MIN_TOKENS = 512
 # Tail-aware prefill: admission tier of critical waiting prompts (after the
 # preempted / aged tiers, ahead of the normal one), and the prefill-time
 # estimate of a waiting prompt's own projection (fixed + per 1k uncached
@@ -271,6 +290,20 @@ _TIER_TAIL_CRIT = _TIER_NORMAL - 0.5
 _TAIL_PREFILL_FIXED_S = 0.05
 _TAIL_PREFILL_PER_1K_S = 0.02
 _TAIL_GUARD_PREFILL_S = 0.1
+
+
+def fit_bins(max_tokens: int) -> tuple[int, ...]:
+    """Priced-hold prefill-token bins: powers of two from _FIT_MIN_TOKENS up
+    to ``max_tokens``."""
+    if max_tokens < _FIT_MIN_TOKENS:
+        raise ValueError(
+            f"VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS={max_tokens}: "
+            f"need >= {_FIT_MIN_TOKENS}"
+        )
+    bins = [_FIT_MIN_TOKENS]
+    while bins[-1] * 2 <= max_tokens:
+        bins.append(bins[-1] * 2)
+    return tuple(bins)
 
 
 def parse_tpot_band(spec: str) -> tuple[int, int, float] | None:
@@ -303,8 +336,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self.max_starved_steps = envs.VLLM_TPU_SRPT_MAX_CONSECUTIVE_HOLDS
         self.tpot_target_s = envs.VLLM_TPU_PREFILL_TPOT_TARGET_MS / 1e3
         self.tpot_band = parse_tpot_band(envs.VLLM_TPU_PREFILL_TPOT_BAND)
+        self.tpot_late_s = envs.VLLM_TPU_PREFILL_TPOT_LATE_S
+        self.tpot_late_fit_tokens = envs.VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS
         self.max_hold_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S
         self.priced = envs.VLLM_TPU_PREFILL_TPOT_PRICED
+        self.fit_bins = fit_bins(envs.VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS)
+        self.fit_horizon = envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON
         self.hold_horizon = envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON
         self.max_wait_s = envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S
         self.srpt_aging = envs.VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S
@@ -316,6 +353,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # Longest-output-first rides the aged key, so it turns that key on.
         self.srpt = envs.VLLM_TPU_PREFILL_SRPT or self.lof > 0
         self.cadence = envs.VLLM_TPU_PREFILL_DECODE_CADENCE
+        self.cadence_ref = envs.VLLM_TPU_PREFILL_CADENCE_REF_DECODERS
+        self.cadence_power = envs.VLLM_TPU_PREFILL_CADENCE_REF_POWER
         self.cadence_max_wait_s = envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S
         self.coalesce_tokens = envs.VLLM_TPU_PREFILL_COALESCE_TOKENS
         self.coalesce_max_wait_s = envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S
@@ -362,6 +401,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         # steps deferred by the cadence / coalescing / let through by the
         # TTFT bound.
         self._cadence_left = 0
+        # Decoder-scaled cadence: decode-only steps owed at the reference
+        # decoder count, and decode-only steps run since the last prefill step.
+        self._cadence_base = 0.0
+        self._cadence_done = 0
         self._cadence_steps = 0
         self._coalesce_steps = 0
         self._bound_steps = 0
@@ -376,8 +419,10 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         self._tokens_per_step = 1.0
         # Start of the current run of steps deferred by the TPOT target.
         self._held_since: float | None = None
-        # Smallest positive TPOT slack of a decoding request at the last check.
+        # Smallest positive TPOT slack of a decoding request at the last check,
+        # and whether a request inside VLLM_TPU_PREFILL_TPOT_LATE_S held.
         self._slack_s = float("inf")
+        self._late_hold = False
         # Priced hold: step time by prefill-token bin, the prefill tokens this
         # step may carry (None: no limit) and how many it has taken.
         self._bin_s: dict[int, float] = {}
@@ -427,9 +472,12 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
         if self.cadence or self.coalesce_tokens:
             logger.info(
-                "PrefillSpacingScheduler decode cadence=%d coalesce_tokens=%d "
-                "coalesce_max_wait_s=%.2f cadence_max_wait_s=%.1f",
+                "PrefillSpacingScheduler decode cadence=%d ref_decoders=%d "
+                "ref_power=%.2f coalesce_tokens=%d coalesce_max_wait_s=%.2f "
+                "cadence_max_wait_s=%.1f",
                 self.cadence,
+                self.cadence_ref,
+                self.cadence_power,
                 self.coalesce_tokens,
                 self.coalesce_max_wait_s,
                 self.cadence_max_wait_s,
@@ -653,6 +701,8 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             self._tail_begin_step(decoders)
         if queue is not None:
             self._promote_warmest(queue)
+        if self.cadence_ref and self._cadence_base:
+            self._scale_cadence(len(decoders))
         decoding = bool(decoders)
         if not decoding:
             self._debt_s = 0.0
@@ -792,6 +842,13 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             return True
         return False
 
+    def _scale_cadence(self, num_decoders: int) -> None:
+        """Decode-only steps still owed at the current decoder count."""
+        scale = (num_decoders / self.cadence_ref) ** self.cadence_power
+        owed = math.ceil(self._cadence_base * scale)
+        self._cadence_full = int(owed)
+        self._cadence_left = max(int(owed) - self._cadence_done, 0)
+
     def _pending_prefill_tokens(self) -> int:
         """Uncached tokens of the waiting prompts the free running slots can
         admit plus the tokens left of the running prefill chunks."""
@@ -855,9 +912,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
         decode_s = self._step_s.get(_DECODE)
         long_s = self._step_s.get(_LONG)
         self._slack_s = float("inf")
+        self._late_hold = False
         if decode_s is None or long_s is None:
             return False
         target_s = self._tpot_target_for(len(decoders))
+        late_s = getattr(self, "tpot_late_s", 0.0)
         for r in decoders:
             t0 = self._decode_t0.get(r.request_id)
             if t0 is None or r.max_tokens <= 1:
@@ -867,21 +926,34 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
             )
             projected_s = now - t0 + steps_left * decode_s
             slack_s = target_s * (r.max_tokens - 1) - projected_s
-            # A request already past the target is not protected: holding
-            # prefill for it cannot bring it back under.
+            # A request already past the target is not protected (holding
+            # prefill for it cannot bring it back under) unless it is less
+            # than late_s past it: then it holds (see _fit_tokens).
             if slack_s > 0:
                 self._slack_s = min(self._slack_s, slack_s)
-        return self._slack_s < self.hold_horizon * (long_s - decode_s)
+            elif slack_s > -late_s:
+                self._late_hold = True
+        return self._late_hold or (
+            self._slack_s < self.hold_horizon * (long_s - decode_s)
+        )
 
     def _fit_tokens(self) -> int:
-        """Largest prefill-token bin whose measured step fits the slack."""
+        """Largest prefill-token bin whose measured step fits the slack; a late
+        request's hold caps it at VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS."""
         decode_s = self._step_s[_DECODE]
+        late_fit = getattr(self, "tpot_late_fit_tokens", 0)
+        late = getattr(self, "_late_hold", False)
+        if late and self._slack_s == float("inf"):
+            return late_fit
         fit = 0
-        for tokens in _FIT_BINS:
+        for tokens in self.fit_bins:
             step_s = self._bin_s.get(tokens)
-            if step_s is not None and step_s - decode_s < self._slack_s:
+            if (
+                step_s is not None
+                and self.fit_horizon * (step_s - decode_s) < self._slack_s
+            ):
                 fit = tokens
-        return fit
+        return min(fit, late_fit) if late else fit
 
     def _plan_reserve(self, prefilling: list[Request]) -> dict[str, int]:
         """Order RUNNING and size each prefill chunk's reserve for the
@@ -982,11 +1054,11 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                 kind = _DECODE
         if kind is None:
             return
-        if self.priced and kind == _PREFILL and prefill_tokens <= _FIT_BINS[-1]:
+        if self.priced and kind == _PREFILL and prefill_tokens <= self.fit_bins[-1]:
             if len(self._pending_bins) >= _MAX_PENDING_STEPS:
                 self._pending_bins.clear()
             self._pending_bins[id(output)] = next(
-                b for b in _FIT_BINS if prefill_tokens <= b
+                b for b in self.fit_bins if prefill_tokens <= b
             )
         if self.cadence:
             if prefill_tokens:
@@ -996,8 +1068,14 @@ class PrefillSpacingScheduler(PrefixAwareScheduler):
                     -self.cadence * prefill_tokens // self.max_num_scheduled_tokens
                 )
                 self._cadence_full = self._cadence_left
-            elif self._cadence_left > 0:
-                self._cadence_left -= 1
+                self._cadence_base = (
+                    self.cadence * prefill_tokens / self.max_num_scheduled_tokens
+                )
+                self._cadence_done = 0
+            else:
+                self._cadence_done += 1
+                if self._cadence_left > 0:
+                    self._cadence_left -= 1
         if not decoding:
             self._debt_s = 0.0
         elif kind == _LONG:

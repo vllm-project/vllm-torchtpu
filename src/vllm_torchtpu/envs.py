@@ -103,6 +103,8 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_SP_FP8_ATTN_GATHER: bool = False
     TPU_MINIMAX_M3_SP_NORM_V2: bool = False
     TPU_MINIMAX_M3_SP_FUSED_NORM: bool = False
+    TPU_MINIMAX_M3_DECODE_ADD_NORM: str = ""
+    TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM: bool = False
     TPU_MINIMAX_M3_SP_E4M3_QKV: bool = False
     TPU_MINIMAX_M3_SP_E4M3_SHARED: bool = False
     TPU_MOE_SP_E4M3_LHS: bool = False
@@ -442,15 +444,21 @@ if TYPE_CHECKING:
     VLLM_TPU_PREFILL_TPOT_BAND: str = ""
     VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S: float = 10.0
     VLLM_TPU_PREFILL_TPOT_PRICED: bool = False
+    VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS: int = 4096
+    VLLM_TPU_PREFILL_TPOT_FIT_HORIZON: float = 1.0
     TPU_FP8_LM_HEAD: bool = False
     TPU_MINIMAX_M3_FP8_DRAFT_LINEARS: bool = False
     VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON: float = 1.0
     VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_LATE_S: float = 0.0
+    VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS: int = 0
     VLLM_TPU_PREFILL_SRPT: bool = False
     VLLM_TPU_PREFILL_SRPT_AGING_TOKENS_PER_S: float = 256.0
     VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT: float = 0.0
     VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT: int = 0
     VLLM_TPU_PREFILL_DECODE_CADENCE: int = 0
+    VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: int = 0
+    VLLM_TPU_PREFILL_CADENCE_REF_POWER: float = 1.0
     VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S: float = 10.0
     VLLM_TPU_PREFILL_COALESCE_TOKENS: int = 0
     VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S: float = 0.5
@@ -484,6 +492,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS: float = 0.0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_CHUNK: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_TURN: str = ""
+    TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_PM2: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC: bool = False
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q: bool = False
@@ -1297,6 +1306,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_SP_NORM_V2": env_bool("TPU_MINIMAX_M3_SP_NORM_V2", default=False),
     "TPU_MINIMAX_M3_SP_FUSED_NORM": env_bool(
         "TPU_MINIMAX_M3_SP_FUSED_NORM", default=False
+    ),
+    # Decode steps whose residual add + Gemma RMSNorm runs as one Pallas pass
+    # over VMEM rows (models/minimax_m3/kernels/decode_add_norm.py) instead of
+    # XLA's fusions: "name@lo-hi" entries ("," or ";" separated), name one of
+    # the decoder layer's input_layernorm / post_attention_layernorm, lo-hi
+    # the step's token range, lo < hi (e.g. "post_attention_layernorm@65-128":
+    # a single-size range would specialize the traced token count).
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM": env_str("TPU_MINIMAX_M3_DECODE_ADD_NORM", ""),
+    # With TPU_MINIMAX_M3_DECODE_ADD_NORM: the kernel writes the new residual
+    # to HBM itself, block by block under its own compute, instead of handing
+    # XLA a VMEM buffer to evict.
+    "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM": env_bool(
+        "TPU_MINIMAX_M3_DECODE_ADD_NORM_RES_HBM", default=False
     ),
     # "full" SP with the e4m3 gathers: qkv_proj and a dense layer's MLP gate_up
     # contract the gathered e4m3 rows against their e4m3 weight (e4m3 x e4m3,
@@ -3254,9 +3276,23 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "VLLM_TPU_PREFILL_TPOT_MAX_HOLD_S", 10.0
     ),
     # PrefillSpacingScheduler: while the TPOT target defers prefill, still run
-    # whole remaining prefills up to the largest prefill-token bin (512-4096)
-    # whose measured step time fits every decoding request's slack.
+    # whole remaining prefills up to the largest prefill-token bin (512 to
+    # VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS) whose measured step time fits every
+    # decoding request's slack.
     "VLLM_TPU_PREFILL_TPOT_PRICED": env_bool("VLLM_TPU_PREFILL_TPOT_PRICED"),
+    # PrefillSpacingScheduler with VLLM_TPU_PREFILL_TPOT_PRICED: the largest
+    # prefill-token bin a deferred step may carry (bins double from 512, so a
+    # value is rounded down to a power of two; must be >= 512).
+    "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS", 4096
+    ),
+    # PrefillSpacingScheduler with VLLM_TPU_PREFILL_TPOT_PRICED: a prefill bin
+    # fits a deferred step when this many times its extra step time (over a
+    # decode step) is within every decoding request's slack. 1: the extra
+    # time alone.
+    "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON", 1.0
+    ),
     # MiniMax-M3's LM head (the target's, and the DSpark draft's that shares it)
     # runs on an e4m3 copy of its weight with one scale per vocabulary row
     # (kernels/fp8_lm_head.py): half the bytes per decode step. Changes the
@@ -3281,6 +3317,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # ago, which bounds how long holds starve a prompt's TTFT. 0 turns it off.
     "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S": env_nonnegative_float(
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S", 0.0
+    ),
+    # PrefillSpacingScheduler: a decoding request up to this many seconds past
+    # its TPOT budget still holds prefill under VLLM_TPU_PREFILL_TPOT_TARGET_MS
+    # (priced by VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS, not by its slack). 0:
+    # only requests that can still meet the target are protected.
+    "VLLM_TPU_PREFILL_TPOT_LATE_S": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_TPOT_LATE_S", 0.0
+    ),
+    # PrefillSpacingScheduler, with VLLM_TPU_PREFILL_TPOT_PRICED: a hold step
+    # kept by a request inside VLLM_TPU_PREFILL_TPOT_LATE_S still runs whole
+    # remaining prefills of up to this many tokens in total. 0: decode-only.
+    "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_TPOT_LATE_FIT_TOKENS", 0
     ),
     # PrefillSpacingScheduler: order the waiting window and the running prefill
     # chunks by one aged shortest-remaining key, uncached prompt tokens left
@@ -3320,6 +3369,18 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # turns it off.
     "VLLM_TPU_PREFILL_DECODE_CADENCE": env_nonnegative_int(
         "VLLM_TPU_PREFILL_DECODE_CADENCE", 0
+    ),
+    # With VLLM_TPU_PREFILL_DECODE_CADENCE: the decode-only steps owed scale
+    # with the requests decoding now, N x (decoding / this many) ^ _REF_POWER
+    # (a prefill step stalls every decoding request). Re-evaluated every step
+    # against the decode-only steps already run. 0 (default): fixed cadence.
+    "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS": env_nonnegative_int(
+        "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS", 0
+    ),
+    # With VLLM_TPU_PREFILL_CADENCE_REF_DECODERS: the scale is
+    # (decoding / ref) to this power.
+    "VLLM_TPU_PREFILL_CADENCE_REF_POWER": env_nonnegative_float(
+        "VLLM_TPU_PREFILL_CADENCE_REF_POWER", 1.0
     ),
     # With VLLM_TPU_PREFILL_DECODE_CADENCE or VLLM_TPU_PREFILL_COALESCE_TOKENS:
     # neither defers prefill while a waiting prompt not started yet arrived
@@ -3562,11 +3623,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS", default=False
     ),
+    # MiniMax M3 page-major MSA prefill: run the 1P1D prefill campaign's
+    # kernel (`msa_prefill_pairs`, forge campaign a6b6f8c789 / 5f17a164ea: no
+    # XLA sorts, 96-block turns with K^T on the XLU and a sum accumulator,
+    # 2048-token chunks, split pair queries staged in-kernel) with its callers'
+    # dispatch: a PAIRS threshold below 1 sends every call to it with no
+    # union-inflation cond (`msa_prefill_pairs.always`), the head-parallel
+    # calls honour TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC and pass identity
+    # page tables. _TURN / _CHUNK do not apply to it. Default off: the
+    # unified tree's kernel (`msa_prefill_pairs_v1`) and dispatch.
+    "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_PM2": env_bool(
+        "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_PM2", default=False
+    ),
     # MiniMax M3 DCP candidate merge (`msa_dcp.merge_candidates`, the dense
     # ranking used below 64 candidates per token, i.e. DCP 2) picks each
     # output slot with a max over the candidate (lane) axis instead of over
     # a middle axis. Same values; avoids a slow XLA layout at some row counts.
-    # MiniMax M3 DCP prefill attention (`msa_dcp._attend_selected`): with
+    # MiniMax M3 DCP prefill attention (`msa_dcp._attend_selected`, and the
+    # head-parallel calls of `msa_dcp_heads.pairs_or_tiles`): with
     # TPU_MINIMAX_M3_MSA_PREFILL_PAIRS on, run the page-major pairs kernel
     # directly (no union-inflation test, no conditional, no tile branch in the
     # program). Same kernel and outputs as a threshold every step exceeds.
@@ -3582,12 +3656,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_MIN_TOKENS", 0
     ),
-    # MiniMax M3 DCP 2 prefill attention (`msa_dcp.attend_and_merge`): the
-    # page-major pairs kernel copies this rank's query heads and the peer's
-    # (after the collective permute) into the two halves of its VMEM query
-    # buffer, so the group's 16-head query array is not built in HBM. The
-    # tile branch, and kernel variants the split does not cover, still build
-    # it. Same bits.
+    # MiniMax M3 DCP 2 prefill attention (`msa_dcp.attend_and_merge`): this
+    # rank's query heads and the peer's (after the collective permute) reach
+    # the page-major pairs kernel as two arrays, which its call joins (the
+    # same join the caller does without it: a call-signature convenience
+    # only). Same bits.
     "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q": env_bool(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_SPLIT_Q", default=False
     ),

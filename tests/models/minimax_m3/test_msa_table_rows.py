@@ -31,13 +31,14 @@ INTERPRET = os.environ.get("INTERPRET", "1") == "1"
 S, D, K, HG, POOL = 128, 128, 16, 16, 48
 
 
-def make(T, table_size, span, seed, packed=False):
+def make(T, table_size, span, seed, packed=False, at_end=False):
     """Inputs whose tiles each select keys from their own `span` keys (a
-    window holds 16 * 128 words), the last tile padding."""
+    window holds 16 * 128 words; `at_end`: the table's last `span` keys), the
+    last tile padding."""
     rng = np.random.default_rng(seed)
     sel = np.full((T, K), -1, np.int64)
     for t0 in range(0, T - 8, 8):
-        lo = int(rng.integers(0, table_size - span + 1))
+        lo = table_size - span if at_end else int(rng.integers(0, table_size - span + 1))
         union = lo + rng.choice(span, size=10, replace=False)
         if packed:
             # Keys in both halves, the last one's word next to the first's: a
@@ -98,6 +99,11 @@ def oracle(q, raw):
 
 CASES = {
     "window": (4096, 1500, False),
+    # unions spanning fewer words: the 512 / 1024-word copies (`_ROW_WINDOWS`)
+    "tight": (4096, 300, False),
+    "mid": (4096, 900, False),
+    # a small window clamped to the table's end
+    "end": (4096, 300, False, True),
     "rows": (8192, 8192, False),
     "packed": (8192, 8192, True),
     "short": (100, 100, False),
@@ -106,8 +112,8 @@ CASES = {
 
 @pytest.mark.parametrize("case", list(CASES))
 def test_table_rows_vs_oracle(case):
-    table_size, span, packed = CASES[case]
-    args, scales, raw = make(32, table_size, span, seed=len(case), packed=packed)
+    table_size, span, packed, *at_end = CASES[case]
+    args, scales, raw = make(32, table_size, span, seed=len(case), packed=packed, at_end=bool(at_end))
     out, lse = msa_attention_lse.msa_sparse_attention_lse(
         *args,
         sm_scale=1 / np.sqrt(D),

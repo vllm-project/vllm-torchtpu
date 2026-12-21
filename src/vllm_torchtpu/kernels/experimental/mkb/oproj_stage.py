@@ -103,13 +103,9 @@ def row_scale_table(amax, tbl):
     return jnp.sum(jnp.where(hit, tbl, 0.0), axis=1, keepdims=True)
 
 
-def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
-    """Value-level drop-in for layer.oproj_split: fp8_split.split_e4m3_matmul of bf16 x [T, K], e4m3 w [K, N],
-    power-of-two w_scale f32 [1, N] -> bf16 [T, N]. s_table: scale_table() (needed by the default, bitwise,
-    scale="table"); scale="pow2" / "xla" without it (not bitwise on TPU, see module doc). ntile: the dot as that many
-    N column tiles (same K contraction per output; TPU-bitwise, j-b89e8610: ntile 2 0.52 us vs 1.03 us VMEM-resident
-    at T16). w may be a VMEM ref (sliced per tile) or a value."""
-    scale = scale or "table"
+def _split_terms(x, s_table, scale):
+    """The row scales s f32 [T, 1] of bf16 x [T, K] and its split e4m3 terms [2 T, K] ([hi; lo]), as
+    fp8_split.split_e4m3_terms."""
     rows = x.shape[0]
     x2 = x.astype(F32)
     amax = jnp.max(jnp.abs(x2), axis=-1, keepdims=True)
@@ -123,7 +119,20 @@ def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
     xs = jnp.concatenate([xs, xs], axis=0)
     lo = (xs - xs.astype(E4M3).astype(F32)) * _SPLIT_LO
     is_hi = lax.broadcasted_iota(jnp.int32, xs.shape, 0) < rows
-    terms = jnp.where(is_hi, xs, lo).astype(E4M3)
+    return jnp.where(is_hi, xs, lo).astype(E4M3), s
+
+
+def _combine(y, s, rows):
+    return (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
+
+
+def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
+    """Value-level drop-in for layer.oproj_split: fp8_split.split_e4m3_matmul of bf16 x [T, K], e4m3 w [K, N],
+    power-of-two w_scale f32 [1, N] -> bf16 [T, N]. s_table: scale_table() (needed by the default, bitwise,
+    scale="table"); scale="pow2" / "xla" without it (not bitwise on TPU, see module doc). ntile: the dot as that many
+    N column tiles (same K contraction per output; TPU-bitwise, j-b89e8610: ntile 2 0.52 us vs 1.03 us VMEM-resident
+    at T16). w may be a VMEM ref (sliced per tile) or a value."""
+    terms, s = _split_terms(x, s_table, scale or "table")
     if ntile == 1:
         y = jnp.dot(terms, w[...], preferred_element_type=F32)
     else:
@@ -132,8 +141,24 @@ def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
         cw = n // ntile
         y = jnp.concatenate([jnp.dot(terms, w[:, j * cw:(j + 1) * cw], preferred_element_type=F32)
                              for j in range(ntile)], axis=1)
-    out = (y[:rows] + y[rows:] * (1.0 / _SPLIT_LO)) * s
-    return out.astype(BF16) * w_scale.astype(BF16)
+    return _combine(y, s, x.shape[0]).astype(BF16) * w_scale.astype(BF16)
+
+
+def oproj_split_cols(x, w_ref, ws_ref, s_table, o_ref, *, scale=None, chunks=1):
+    """`oproj_split` of x [T, K] into o_ref [T, N] with the dot over `chunks` column chunks of the VMEM weight
+    ref in a loop: the row scales and split terms once, then each chunk's dot (the same K contraction per output
+    column as `ntile`, so the same bits) and epilogue. The code holds one chunk's dot instead of all N columns."""
+    terms, s = _split_terms(x, s_table, scale or "table")
+    n = w_ref.shape[1]
+    assert n % (128 * chunks) == 0, (n, chunks)
+    cw = n // chunks
+
+    def chunk(j, carry):
+        cols = pl.ds(pl.multiple_of(j * cw, cw), cw)
+        y = jnp.dot(terms, w_ref[:, cols], preferred_element_type=F32)
+        o_ref[:, cols] = _combine(y, s, x.shape[0]).astype(BF16) * ws_ref[:, cols].astype(BF16)
+        return carry
+    lax.fori_loop(0, chunks, chunk, 0)
 
 
 def oproj_body(x_ref, w_ref, ws_ref, *refs, scale="table", ntile=1):

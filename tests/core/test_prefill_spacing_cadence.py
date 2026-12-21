@@ -10,7 +10,7 @@ scheduler's wall clock is a fake, so waits are deterministic.
 
 import pytest
 from vllm import SamplingParams
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 
 from tests.core.test_prefill_spacing_srpt import (  # noqa: F401
     T0,
@@ -23,6 +23,8 @@ from vllm_torchtpu.compilation import tpu_compiler
 
 _KEYS = (
     "VLLM_TPU_PREFILL_DECODE_CADENCE",
+    "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS",
+    "VLLM_TPU_PREFILL_CADENCE_REF_POWER",
     "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S",
     "VLLM_TPU_PREFILL_COALESCE_TOKENS",
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S",
@@ -85,6 +87,8 @@ def test_envs_default_off_and_skip_compile_cache(monkeypatch):
         assert k in tpu_compiler._TPU_COMPILE_ENV_IGNORED
         assert k not in tpu_compiler._tpu_compile_env_factors()
     assert envs.VLLM_TPU_PREFILL_DECODE_CADENCE == 0
+    assert envs.VLLM_TPU_PREFILL_CADENCE_REF_DECODERS == 0
+    assert envs.VLLM_TPU_PREFILL_CADENCE_REF_POWER == 1.0
     assert envs.VLLM_TPU_PREFILL_COALESCE_TOKENS == 0
     assert envs.VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S == 10.0
     assert envs.VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S == 0.5
@@ -305,3 +309,44 @@ def test_ttft_bound_ignores_running_chunks(model_config, monkeypatch, clock):
     s._cadence_left = 2
     s.add_request(_req("old", 16, h, 3, clock.t - 11.0))
     assert "old" in _step(s)
+
+
+def _with_decoders(model_config, monkeypatch, clock, n, *, ref, power=1.0, **kw):
+    """n decoding requests, nothing owed, decoder-scaled cadence (ref, power)."""
+    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_REF_DECODERS", str(ref))
+    monkeypatch.setenv("VLLM_TPU_PREFILL_CADENCE_REF_POWER", str(power))
+    s, h = _sched(model_config, monkeypatch, **kw)
+    for i in range(n):
+        s.add_request(_req(f"dec{i}", 16, h, 1 + i, clock.t))
+    assert _step(s) == {f"dec{i}": 16 for i in range(n)}
+    s._cadence_left, s._cadence_base = 0, 0.0
+    return s, h
+
+
+def test_scaled_cadence_env_read(model_config, monkeypatch, clock):
+    s, _ = _with_decoders(model_config, monkeypatch, clock, 1, ref=6, power=2.0)
+    assert (s.cadence_ref, s.cadence_power) == (6, 2.0)
+
+
+def test_scaled_cadence_one_decoder_half_reference(model_config, monkeypatch, clock):
+    """N=2 at reference 2 with one decoder: a full chunk (63 tokens) owes
+    ceil(2 * 63 / 64 * 1 / 2) = 1 decode-only step, not 2."""
+    s, h = _with_decoders(model_config, monkeypatch, clock, 1, cadence=2, ref=2)
+    s.add_request(_req("long", 200, h, 9, clock.t))
+    pattern = [set(_step(s)) for _ in range(6)]
+    assert pattern == [{"dec0", "long"}, {"dec0"}] * 3
+
+
+def test_scaled_cadence_power_and_reevaluation(model_config, monkeypatch, clock):
+    """Two decoders at reference 1, power 2: the 62-token chunk owes
+    ceil(2 * 62 / 64 * 4) = 8 decode-only steps; when one decoder finishes the
+    owed steps fall to ceil(2 * 62 / 64 * 1) = 2, already paid, so prefill runs."""
+    s, h = _with_decoders(model_config, monkeypatch, clock, 2, cadence=2, ref=1,
+                          power=2.0)
+    s.add_request(_req("long", 200, h, 9, clock.t))
+    assert set(_step(s)) == {"dec0", "dec1", "long"}
+    for _ in range(3):
+        assert set(_step(s)) == {"dec0", "dec1"}
+    assert (s._cadence_full, s._cadence_left, s._cadence_done) == (8, 5, 3)
+    s.finish_requests("dec1", RequestStatus.FINISHED_ABORTED)
+    assert set(_step(s)) == {"dec0", "long"}

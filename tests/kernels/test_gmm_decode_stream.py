@@ -43,6 +43,35 @@ def test_plan():
     assert S.plan(192, 48) == ((16, 32, 64), None)
     assert S.plan(512, 128) == ((16, 32, 64, 128), None)
     assert S.plan(1024, 256) == ((16, 32, 48, 128), 128)
+    assert S.plan(256, 64) == ((16, 32, 64, 80), None)
+    assert S.plan(256, 64, 64) == ((16, 32, 64), None)
+    assert S.plan(256, 64, 32) == ((16, 32), None)
+    assert S.plan(192, 48, 64) == S.plan(192, 48)
+    assert S.plan(1024, 256, 64) == S.plan(1024, 256)  # bf16-tile plans keep gmm_v2's tiles
+
+
+@pytest.mark.parametrize("group_sizes,m,max_group,max_bucket", [
+    ([3, 0, 61, 9, 0, 1], 80, 64, 64),  # a 61-row group starting mid-slab: one entry at 80, two at 64
+    ([40, 0, 20, 0, 0, 3], 64, 64, 32),  # groups split into several 32-row entries
+    ([3, 0, 5, 9, 0, 1], 32, 64, 16),  # every group within one 16-row bucket
+])
+def test_stream_max_bucket_bitwise(group_sizes, m, max_group, max_bucket):
+    """A smaller largest bucket only splits groups into more entries: the same bits as the default plan."""
+    k, f, g = 512, 512, 6
+    keys = jax.random.split(jax.random.key(1), 5)
+    w1 = (jax.random.normal(keys[0], (g, k, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    w2 = (jax.random.normal(keys[1], (g, f, 2 * f)) * 2).astype(jnp.float4_e2m1fn)
+    s1 = jax.random.uniform(keys[2], (g, k // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    s2 = jax.random.uniform(keys[3], (g, f // 128, 1, 2 * f), jnp.float32, 0.01, 0.03)
+    lhs = jax.random.uniform(keys[4], (m, k), jnp.float32, -1, 1).astype(jnp.bfloat16)
+    gs = jnp.asarray(group_sizes, jnp.int32)
+    run = lambda cap: S.gmm_decode_stream_mlp(  # noqa: E731
+        lhs, w1, w2, gs, s1, s2, jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", out_dtype=jnp.bfloat16,
+        chunk_rows=256, slots=3, max_group_size=max_group, max_bucket=cap, row_mask=True, interpret=True)
+    (out_d, mask_d), (out_c, mask_c) = run(None), run(max_bucket)
+    valid = sum(group_sizes)
+    np.testing.assert_array_equal(np.asarray(mask_d), np.asarray(mask_c))
+    np.testing.assert_array_equal(np.asarray(out_d[:valid]).view(np.uint16), np.asarray(out_c[:valid]).view(np.uint16))
 
 
 def test_eligible_rejects():

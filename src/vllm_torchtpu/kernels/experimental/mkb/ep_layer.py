@@ -85,7 +85,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
              eps=1e-6, act="swigluoai", chunk=1536, slots=3, nq=0, qkvn_eps=1e-6, gate_dtype=F32,
              sw_dtype=jnp.float8_e4m3fn, moe_offset=0, scale_pairs=False, refine=0, skip_padded=False,
              hier=None, interpret=False, router_prec="bf16", qkvn_late=None, scope=None, row_chunk=None,
-             ka_scope=None, qkvn_form="ka"):
+             ka_scope=None, qkvn_form="ka", max_bucket=None):
     """Build the EP MoE stage (nq > 0: with the next layer's add + norm + qkv in the second all-reduce, qkvn).
     router_prec "bf16" (default): the router dot on bf16 rows x bf16(gate) with f32 accumulation, the bits of the
     served EP router (GateLinear F.linear(x.float(), W_f32) at torch_tpu's default precision = one bf16 pass;
@@ -99,7 +99,8 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     ka_scope: Kernel A's phase layout (ka_scope_knobs spec for this T; None = MKB_KA_SCOPE), same bits.
     qkvn_form (nq > 0): the next layer's norm + qkv arithmetic, mega_moe QKVN_FORMS: "ka" Kernel A's own,
     "split_bf16" / "widen" the served c48 / c56 decode forms (serving_qkvn_form gives the bucket's).
-    num_moves 0: no redundant experts (no replica-moves table; the logical ids are the slots, groups == local)."""
+    num_moves 0: no redundant experts (no replica-moves table; the logical ids are the slots, groups == local).
+    max_bucket: the routed stream's largest entry bucket (EpGeom.max_bucket)."""
     assert router_prec in ("bf16", "f32"), router_prec
     assert hier is None or hier in ("full", "ag") or mk.rh_form(hier), hier  # the parent passes ar_tab
     mp = mk.padded_rows(t)
@@ -117,7 +118,7 @@ def ep_stage(*, n, t, h, f, e, is2, num_experts, local, groups, num_moves, rank_
     geom = epr.EpGeom(t=tc, topk=topk, h=h, f=f, num_experts=num_experts, ep=n, local=local, groups=groups,
                       num_moves=num_moves, chunk=chunk, slots=slots, scale_pairs=bool(scale_pairs),
                       refine=int(refine), skip_padded=bool(skip_padded),
-                      scope=frozenset(k for k in sk if k[0] != "c"))
+                      scope=frozenset(k for k in sk if k[0] != "c"), max_bucket=max_bucket)
     sparts = epr.stream_parts(geom, interpret)
     # scope k: the router weight in Kernel A's part + output rows (mega_moe gate_borrow); needs the bf16 gate copy
     # (router_prec bf16 reads bf16(gate) either way: same bits) and E <= 2 T; otherwise k is a no-op

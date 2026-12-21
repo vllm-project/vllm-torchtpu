@@ -114,6 +114,17 @@ def test_explicit_placement_and_fitted_builtin():
         assert len(set(plan.rep_logical)) == 64, key
 
 
+@pytest.mark.parametrize("slots", [3, 4])
+def test_c16_builtins_extend_rx2(slots):
+    rx2 = rx._load_source("builtin:minimax_m31_agentx_perm_rx2")
+    ext = rx._load_source(f"builtin:minimax_m31_agentx_perm_rx{slots}_c16")
+    assert ext.keys() == rx2.keys()
+    for key, value in ext.items():
+        plan = rx.explicit_placement(128, 8, slots, value["rep"])
+        kept = [plan.rep_logical[r * slots + j] for r in range(8) for j in range(2)]
+        assert kept == rx2[key]["rep"], key
+
+
 # --------------------------------------------------------------------------
 # Router remap
 # --------------------------------------------------------------------------

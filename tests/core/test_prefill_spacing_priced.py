@@ -13,9 +13,9 @@ import pytest
 from vllm_torchtpu.core import prefill_spacing_scheduler as pss
 from vllm_torchtpu.core.prefill_spacing_scheduler import (
     _DECODE,
-    _FIT_BINS,
     _LONG,
     PrefillSpacingScheduler,
+    fit_bins,
 )
 
 
@@ -24,6 +24,8 @@ def _sched(target_ms=6.0, horizon=1.0, priced=False, max_wait_s=0.0):
     s.tpot_target_s = target_ms / 1e3
     s.hold_horizon = horizon
     s.priced = priced
+    s.fit_bins = fit_bins(4096)
+    s.fit_horizon = 1.0
     s.max_wait_s = max_wait_s
     s._decode_t0 = {}
     s._tokens_per_step = 1.0
@@ -104,7 +106,41 @@ def test_fit_tokens_picks_largest_fitting_bin():
     s._bin_s = {2048: 0.05}  # unmeasured bins never fit
     s._slack_s = 0.1
     assert s._fit_tokens() == 2048
-    assert _FIT_BINS == (512, 1024, 2048, 4096)
+
+
+def test_fit_bins_double_up_to_the_max():
+    assert fit_bins(4096) == (512, 1024, 2048, 4096)
+    assert fit_bins(8192) == (512, 1024, 2048, 4096, 8192)
+    assert fit_bins(6000) == (512, 1024, 2048, 4096)
+    assert fit_bins(512) == (512,)
+    with pytest.raises(ValueError):
+        fit_bins(256)
+
+
+def test_fit_max_tokens_admits_the_larger_bin():
+    s = _sched(priced=True)
+    s._step_s = {_DECODE: 0.005}
+    s._bin_s = {512: 0.03, 4096: 0.1, 8192: 0.17}
+    s._slack_s = 0.2
+    assert s._fit_tokens() == 4096  # 8192 is not a bin at the default max
+    s.fit_bins = fit_bins(8192)
+    assert s._fit_tokens() == 8192
+    s._slack_s = 0.15
+    assert s._fit_tokens() == 4096
+
+
+def test_fit_horizon_spends_a_fraction_of_the_slack():
+    s = _sched(priced=True)
+    s._step_s = {_DECODE: 0.005}
+    s._bin_s = {512: 0.03, 1024: 0.06, 2048: 0.11, 4096: 0.25}
+    s._slack_s = 0.3
+    assert s._fit_tokens() == 4096  # extra 0.245 < 0.3
+    s.fit_horizon = 2.0
+    assert s._fit_tokens() == 2048  # 2 x 0.105 < 0.3 <= 2 x 0.245
+    s.fit_horizon = 4.0
+    assert s._fit_tokens() == 1024  # 4 x 0.055 < 0.3 <= 4 x 0.105
+    s.fit_horizon = 20.0
+    assert s._fit_tokens() == 0
 
 
 def test_time_step_ema_and_outlier():
@@ -142,8 +178,12 @@ def test_new_envs_default_off(monkeypatch):
         "VLLM_TPU_PREFILL_TPOT_PRICED",
         "VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON",
         "VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S",
+        "VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS",
+        "VLLM_TPU_PREFILL_TPOT_FIT_HORIZON",
     ):
         monkeypatch.delenv(k, raising=False)
     assert envs.VLLM_TPU_PREFILL_TPOT_PRICED is False
+    assert envs.VLLM_TPU_PREFILL_TPOT_FIT_MAX_TOKENS == 4096
+    assert envs.VLLM_TPU_PREFILL_TPOT_FIT_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_HOLD_HORIZON == 1.0
     assert envs.VLLM_TPU_PREFILL_TPOT_MAX_WAIT_S == 0.0

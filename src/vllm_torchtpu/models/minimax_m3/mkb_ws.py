@@ -299,7 +299,7 @@ def ws_body(c: WsCfg):
                                    num_moves=int(o["moves"].shape[1]) // 2, rank_axis=c.axis, gate_dtype=gate.dtype,
                                    sw_dtype=w1s.dtype, nq=int(qkv0.shape[1]), scale_pairs=o["s13"].dtype == I32,
                                    refine=refine, skip_padded=skip_padded, slots=slots, chunk=chunk, hier=form,
-                                   interpret=c.interpret, qkvn_late=True)
+                                   interpret=c.interpret, qkvn_late=True, max_bucket=ws_period.STREAM_MAX_BUCKET)
             ep_ops = dict(small, w13=o["w13"], s13=o["s13"], w2=o["w2"], s2e=o["s2e"], moves=o["moves"])
         else:
             tm = ws_tp_tail.tp_stage(n=c.n, t=t, h=h, e=int(gate.shape[1]), is2=int(w1s.shape[-1]),

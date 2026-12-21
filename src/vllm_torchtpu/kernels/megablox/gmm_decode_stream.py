@@ -65,7 +65,9 @@ _VMEM_MARGIN = 2 << 20  # Mosaic internal scratch over vmem_bytes()
 STREAM_MAX_M = 16384
 
 
-def plan(size_m: int, max_group_size: int | None) -> tuple[tuple[int, ...], int | None]:
+def plan(
+    size_m: int, max_group_size: int | None, max_bucket: int | None = None
+) -> tuple[tuple[int, ...], int | None]:
     """(row buckets of one entry, first bucket fed bf16-dequantized or None).
 
     An entry is a group's rows, split as gmm_v2 splits groups into tiles of
@@ -74,10 +76,14 @@ def plan(size_m: int, max_group_size: int | None) -> tuple[tuple[int, ...], int 
     independent, so any bucket gives its results). Above it, gmm_v2's tiles
     are 128 rows with buckets 16/32/48 on the fp8 feed and 128 dequantized to
     bf16 before the matmul; the same split and feeds are used here.
+    max_bucket (fp8 feed only) caps the largest bucket: fewer compiled bucket
+    bodies, and a group past it is split into more entries (same values, its
+    expert streamed once per entry).
     """
     max_rows = min(max_group_size or size_m, size_m)
     if size_m <= _gmm.FP8_SMALL_DECODE_MAX_M:
-        cap = min(_gmm.align_to(max_rows + _SUB - 1, _SUB), 128)
+        cap = min(_gmm.align_to(max_rows + _SUB - 1, _SUB), 128, max_bucket or 128)
+        assert cap % _SUB == 0, f"max_bucket {max_bucket}: a multiple of {_SUB}"
         return (*[b for b in (16, 32, 64) if b < cap], cap), None
     return tuple(_gmm.FP8_DECODE_BUCKETS), _gmm.FP8_DECODE_TILE_M
 
@@ -812,6 +818,7 @@ def gmm_decode_stream_mlp(
     chunk_rows: int,
     slots: int,
     max_group_size: int | None = None,
+    max_bucket: int | None = None,
     interpret: bool = False,
     w_load: str = "tile",
     zero_tail: bool = False,
@@ -833,7 +840,7 @@ def gmm_decode_stream_mlp(
     size_m, k1 = lhs.shape
     g, _, n = rhs1.shape[-3:]
     f = rhs2.shape[-2]
-    buckets, bf16_from = plan(size_m, max_group_size)
+    buckets, bf16_from = plan(size_m, max_group_size, max_bucket)
     mcap = buckets[-1]
     max_ent = g + pl.cdiv(size_m, _SUB)
     out_dtype = jnp.dtype(out_dtype or lhs.dtype)

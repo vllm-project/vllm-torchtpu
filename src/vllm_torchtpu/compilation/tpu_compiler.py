@@ -207,6 +207,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_PREFILL_LOF_TOKENS_PER_OUTPUT",
     "VLLM_TPU_PREFILL_LOF_EXEMPT_MIN_OUTPUT",
     "VLLM_TPU_PREFILL_DECODE_CADENCE",
+    "VLLM_TPU_PREFILL_CADENCE_REF_DECODERS",
+    "VLLM_TPU_PREFILL_CADENCE_REF_POWER",
     "VLLM_TPU_PREFILL_CADENCE_MAX_WAIT_S",
     "VLLM_TPU_PREFILL_COALESCE_TOKENS",
     "VLLM_TPU_PREFILL_COALESCE_MAX_WAIT_S",
@@ -406,6 +408,8 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # the all-to-all o_proj's JAX bodies (TPU_MINIMAX_M3_SP_*).
     "vllm_torchtpu/models/minimax_m3/ops/qk_norm_rope.py",
     "vllm_torchtpu/models/minimax_m3/ops/sp_norm.py",
+    # The decode add + norm op's torch entry (TPU_MINIMAX_M3_DECODE_ADD_NORM).
+    "vllm_torchtpu/models/minimax_m3/ops/decode_add_norm.py",
     "vllm_torchtpu/models/minimax_m3/sp_o_proj.py",
 )
 

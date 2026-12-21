@@ -1589,8 +1589,19 @@ def k27_pairs(attend, keys) -> bool:
 
 
 def pairs_or_tiles(
-    attend, q, kv, keys, local, limit, page_table, *, sm_scale, scale_cache, interpret,
+    attend,
+    q,
+    kv,
+    keys,
+    local,
+    limit,
+    page_table,
+    *,
+    sm_scale,
+    scale_cache,
+    interpret,
     tiles=None,
+    identity_table=False,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
@@ -1599,7 +1610,14 @@ def pairs_or_tiles(
 
     With TPU_MINIMAX_M3_MSA_PREFILL_K27_PAIRS, every call runs ``attend``
     when its K27 page-major path applies (`k27_pairs`): K27 scores only the
-    selected (page, token) pairs too, so it needs no union-inflation cond."""
+    selected (page, token) pairs too, so it needs no union-inflation cond.
+
+    With TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_PM2 (`msa_prefill_pairs.pm2`) and no
+    ``tiles``: TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC, or a threshold below 1
+    that every call exceeds (`msa_prefill_pairs.always`), runs the page-major
+    kernel always. ``identity_table``: ``page_table`` maps every key to
+    itself. ``tiles`` (TPU_MINIMAX_M3_DCP_HP_PAIRS_MAX_CTX): a bool that keeps
+    the tiles whatever the selections."""
     if k27_pairs(attend, keys):
         return attend(q, kv, keys, local, limit, page_table)
     threshold = msa_prefill_pairs.threshold()
@@ -1640,9 +1658,24 @@ def pairs_or_tiles(
                 interpret=interpret,
             )
         return msa_prefill_pairs.msa_sparse_attention_lse_pairs(
-            *ops, sm_scale=sm_scale, scale_cache=scale_cache, interpret=interpret
+            *ops,
+            sm_scale=sm_scale,
+            scale_cache=scale_cache,
+            identity_table=identity_table,
+            interpret=interpret,
         )
 
+    operands = (q, kv, keys, local, limit, page_table)
+    if tiles is None and msa_prefill_pairs.pm2():
+        if msa_prefill_pairs.always(threshold):
+            return pairs(operands)
+        if envs.TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC:
+            msa_attention_lse._proof(
+                "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS_STATIC",
+                "head-parallel MSA prefill attention page-major in every call "
+                "(no union test, no conditional)",
+            )
+            return pairs(operands)
     use_pairs = msa_attention_lse.union_inflation(
         keys[:, None], msa_prefill_pairs.PAIR_BLOCK, threshold
     )
@@ -1652,7 +1685,7 @@ def pairs_or_tiles(
         use_pairs,
         pairs,
         lambda ops: attend(*ops),
-        (q, kv, keys, local, limit, page_table),
+        operands,
     )
 
 
@@ -1859,6 +1892,7 @@ def _head_parallel_attend(
                     if max_ctx
                     else None
                 ),
+                identity_table=True,  # the round's arange page_table
             )
         split = replicas > 1 and hp_row_split()
 
