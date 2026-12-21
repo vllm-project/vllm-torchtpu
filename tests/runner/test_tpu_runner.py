@@ -24,7 +24,12 @@ from unittest.mock import MagicMock, Mock, patch
 import numpy as np
 import pytest
 import torch
-from runner_input_test_utils import _FakeTpuEvent, attention_layer_mock
+from runner_input_test_utils import (
+    _FakeTpuEvent,
+    _make_runner,
+    _scheduler_output,
+    attention_layer_mock,
+)
 from runner_output_test_utils import (
     _assert_same_logprobs_lists,
     _blocking_logprobs_lists,
@@ -1038,7 +1043,6 @@ def test_only_the_last_pipeline_stage_hosts_a_drafter():
     assert middle._static_verify_q_len is None
 
 
-<<<<<<< HEAD
 @pytest.mark.parametrize(
     "archs, expected_cls",
     [
@@ -1161,14 +1165,19 @@ def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
 
 
 def test_init_speculative_decoding_standalone_gaad_and_unsupported_custom_class():
+    from vllm.config import SpeculativeConfig
+
     from vllm_torchtpu.structured_decoding import gaad
 
-    standalone_spec = SimpleNamespace(
-        method="custom_class",
-        model=gaad.GAAD_PROPOSER,
+    gaad.register_speculative_method()
+    target_mc = MagicMock()
+    target_mc.max_model_len = 2048
+    target_mc.hf_overrides = None
+    standalone_spec = SpeculativeConfig(
+        method=gaad.GAAD_METHOD,
         num_speculative_tokens=3,
-        rejection_sample_method="strict",
-        synthetic_acceptance_rates=None,
+        target_model_config=target_mc,
+        target_parallel_config=SimpleNamespace(decode_context_parallel_size=1),
     )
     runner = SimpleNamespace(
         speculative_config=standalone_spec,
@@ -1183,7 +1192,8 @@ def test_init_speculative_decoding_standalone_gaad_and_unsupported_custom_class(
     assert runner.rejection_sampler is not None
 
     other_spec = SimpleNamespace(
-        method="custom_class",
+        method="other_custom",
+        custom_method=None,
         model="some.other.CustomProposer",
         num_speculative_tokens=3,
         rejection_sample_method="strict",
@@ -1225,6 +1235,7 @@ def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
     sampler_runner = SimpleNamespace(
         _is_async_drafter=False,
         _mtp_prefill_only=False,
+        drafter=None,
         rejection_sampler=MagicMock(
             synthetic_mode=False,
             side_effect=lambda **kw: calls.append(kw.get("draft_flags")),
@@ -1245,11 +1256,99 @@ def test_capture_model_precompiles_verify_for_sync_spec_drafter(monkeypatch):
     sampler_runner._spec_verify_bucket_reachable = functools.partial(
         TPUModelRunner._spec_verify_bucket_reachable, sampler_runner
     )
+    sampler_runner._max_spec_verify_len = functools.partial(
+        TPUModelRunner._max_spec_verify_len, sampler_runner
+    )
     sampler_runner._spec_verify_warm_pairs = functools.partial(
         TPUModelRunner._spec_verify_warm_pairs, sampler_runner
     )
     TPUModelRunner._precompile_rejection_sampler(sampler_runner)
     assert len(calls) > 0
+
+
+def test_prepare_inputs_and_verify_forward_gaad_draft_flags_across_cache_hit():
+    """Runner -> manager -> verify wiring passes draft_flags on miss and cache hit."""
+    from vllm_torchtpu.runner.speculative_decoding_manager import (
+        SpeculativeDecodingManager,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_EMPTY as E,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_GRAMMAR as G,
+    )
+    from vllm_torchtpu.structured_decoding.gaad import (
+        DRAFT_FLAG_MODEL as M,
+    )
+
+    scheduled = [1, 3, 3]
+    runner = _make_runner(
+        num_computed_tokens=[8, 8, 8],
+        prompt_tokens=[8, 8, 8],
+        scheduled_tokens=scheduled,
+        token_paddings=[8, 16],
+        pcp_size=1,
+    )
+    runner.vllm_config.additional_config = {"gaad": {}}
+    runner.speculative_config = SimpleNamespace(num_speculative_tokens=2)
+    runner.spec_decode_manager = SpeculativeDecodingManager(runner)
+
+    seen_flags: list[torch.Tensor | None] = []
+
+    def fake_rejection_sampler(**kwargs):
+        seen_flags.append(kwargs["draft_flags"])
+        return torch.zeros((2, 3), dtype=torch.int32)
+
+    runner.rejection_sampler = MagicMock(
+        synthetic_mode=False, side_effect=fake_rejection_sampler
+    )
+    runner.spec_bonus_and_target_logits = lambda logits, b_idx, _t_idx: (
+        logits[: b_idx.shape[0]],
+        None,
+    )
+    runner._build_padded_sampling_params = lambda *_args: None
+    runner._sample_chunk_logits = TPUModelRunner._sample_chunk_logits.__get__(runner)
+
+    def run_step(flags_by_req):
+        sched = _scheduler_output(scheduled)
+        sched.scheduled_spec_decode_tokens = {"req1": [10, 11], "req2": [12, 13]}
+        sched.scheduled_spec_decode_flags = flags_by_req
+        prepared = TPUModelRunner._prepare_inputs(
+            runner,
+            sched,
+            start_index=1,
+            num_decode_reqs=1,
+            num_windowed_reqs=3,
+        )
+        md = prepared[7]
+        assert md is not None
+        logits = torch.zeros((8, 4), dtype=torch.bfloat16)
+        TPUModelRunner._sample_spec_verify_chunk(
+            runner,
+            logits,
+            md,
+            cur_start_idx=1,
+            cur_end_idx=3,
+            all_greedy=True,
+            grammar_output=None,
+            scheduler_output=sched,
+            sampling_generator=None,
+        )
+        return md
+
+    # 1. Cache miss: flags come from scheduled_spec_decode_flags[start_index:].
+    md1 = run_step({"req0": [G, G], "req1": [G, M], "req2": [G, G]})
+    assert seen_flags[-1] is md1.draft_flags
+    assert md1.draft_flags is not None
+    assert md1.draft_flags.tolist() == [G, M, G, G, E, E, E, E]
+
+    # 2. Cache hit (same shapes/counts, different flags): cached metadata keeps
+    #    reused indices while draft_flags reflects the new step's plan.
+    md2 = run_step({"req0": [G, G], "req1": [M, G], "req2": [M, M]})
+    assert md2.target_logits_indices is md1.target_logits_indices
+    assert seen_flags[-1] is md2.draft_flags
+    assert md2.draft_flags is not None
+    assert md2.draft_flags.tolist() == [M, G, M, M, E, E, E, E]
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():

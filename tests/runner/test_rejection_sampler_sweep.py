@@ -428,6 +428,11 @@ def _exchange(x: torch.Tensor) -> torch.Tensor:
     return x.clone()
 
 
+@_exchange.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
 class _FlagsRecorder(_Sampler):
     """Records (do_sampling, top_tokens, draft_token_ids.shape[0], draft_flags)."""
 
@@ -478,11 +483,6 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
             assert flags is not None
             assert flags.dtype == torch.int32
             assert flags.shape == (num_tokens,)
-
-
-@_exchange.register_fake
-def _(x):
-    return torch.empty_like(x)
 
 
 def test_check_flags_a_traced_collective(tmp_path):

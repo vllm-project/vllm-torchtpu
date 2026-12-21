@@ -884,7 +884,9 @@ def _warm_draft_flags(
     """With GaaD every verify passes flags (a separate graph)."""
     if not gaad.is_enabled(vllm_config):
         return None
-    return torch.ones(num_tokens, dtype=torch.int32).to(device)
+    return torch.full((num_tokens,), gaad.DRAFT_FLAG_MODEL, dtype=torch.int32).to(
+        device
+    )
 
 
 class TPUModelRunner(GPUModelRunner):
@@ -1767,9 +1769,12 @@ class TPUModelRunner(GPUModelRunner):
                 # architecture; none registered builds the shared one.
                 self.drafter = build_draft_proposer(self, self.vllm_config)
             else:
+                method = (
+                    self.speculative_config.method
+                    or self.speculative_config.custom_method
+                )
                 raise NotImplementedError(
-                    "Unsupported speculative decoding method: "
-                    f"{self.speculative_config.method}"
+                    f"Unsupported speculative decoding method: {method}"
                 )
 
     def _patch_rope_in_graph(self, *models: torch.nn.Module | None) -> None:

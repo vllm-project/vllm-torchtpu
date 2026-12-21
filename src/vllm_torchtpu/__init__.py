@@ -1846,6 +1846,10 @@ def _patch_vllm_tpu_runner_validation() -> None:
     """
     from vllm.config.vllm import VllmConfig
 
+    from vllm_torchtpu.structured_decoding import gaad
+
+    gaad.register_speculative_method()
+
     if getattr(VllmConfig, "_tpu_runner_validation_patch", False):
         return
 

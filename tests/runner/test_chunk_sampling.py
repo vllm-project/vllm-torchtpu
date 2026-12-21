@@ -272,6 +272,7 @@ def _two_request_verify_md(drafts: tuple[int, int]):
         bonus_logits_indices=torch.tensor([1, 3, 0, 0], dtype=torch.int32),
         segment_ids=torch.tensor([0, 1, 2, 2], dtype=torch.int64),
         group_indices=torch.tensor([0, 0, 0, 0], dtype=torch.int32),
+        draft_flags=None,
     )
 
 

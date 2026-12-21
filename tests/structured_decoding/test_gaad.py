@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 from types import SimpleNamespace
+from unittest.mock import MagicMock
 
 import numpy as np
 import pytest
@@ -260,7 +261,7 @@ def _vllm_config(speculative_config=None, async_scheduling=True, gaad=None):
 
 
 _STANDALONE = SimpleNamespace(
-    method="custom_class", model=gaad.GAAD_PROPOSER, num_speculative_tokens=7
+    method=gaad.GAAD_METHOD, model=None, num_speculative_tokens=7
 )
 _DRAFTER = SimpleNamespace(method="mtp", model=None, num_speculative_tokens=7)
 
@@ -305,6 +306,28 @@ def test_check_config_leaves_other_configs_alone():
     config = _vllm_config(SimpleNamespace(method="ngram", model=None))
     gaad.check_config(config)
     assert config.scheduler_config.async_scheduling is True
+
+
+def test_register_speculative_method_accepts_standalone_gaad():
+    from vllm.config import SpeculativeConfig
+
+    gaad.register_speculative_method()
+    target_mc = MagicMock()
+    target_mc.max_model_len = 2048
+    target_mc.hf_overrides = None
+    target_pc = SimpleNamespace(decode_context_parallel_size=1)
+    spec_cfg = SpeculativeConfig(
+        method="gaad",
+        num_speculative_tokens=4,
+        target_model_config=target_mc,
+        target_parallel_config=target_pc,
+    )
+    assert spec_cfg.custom_method == "gaad"
+    assert spec_cfg.method is None
+    assert spec_cfg.draft_model_config is target_mc
+    assert not spec_cfg.use_eagle()
+    assert gaad.is_standalone(spec_cfg)
+    gaad.check_config(_vllm_config(spec_cfg, async_scheduling=False, gaad={}))
 
 
 def _manager_for(req_ids, enabled):
