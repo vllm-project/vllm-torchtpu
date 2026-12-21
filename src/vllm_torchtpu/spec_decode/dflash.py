@@ -754,10 +754,14 @@ class DFlashProposer:
         positions = chunk.position_ids
         if positions.dim() == 1:
             return positions
-        ctx = chunk.attn_ctx
-        return self._tpu_sequential_token_positions(
-            ctx.query_start_loc, ctx.seq_lens, positions.shape[-1]
-        )
+        # The context-KV update and the query-block build both read these for
+        # the same chunk in one step; compute them once and keep them on it.
+        if chunk.sequence_positions is None:
+            ctx = chunk.attn_ctx
+            chunk.sequence_positions = self._tpu_sequential_token_positions(
+                ctx.query_start_loc, ctx.seq_lens, positions.shape[-1]
+            )
+        return chunk.sequence_positions
 
     @tpu_compile
     def _tpu_sequential_token_positions(
@@ -769,8 +773,12 @@ class DFlashProposer:
         """`seq_len - (query_end - token)` for each token's request.
 
         Padded requests repeat the last query end, so the strict `>=`
-        count maps every real token to its own request. Padding tokens land
-        on the last request row and are clamped to stay non-negative.
+        count maps every real token to its own request. Padding tokens past
+        the last real one get position 0, as the runner pads positions: the
+        request row they land on may be padded, and the runner only writes
+        live rows of seq_lens, so its value can be left over from an earlier
+        batch. The final clamp keeps every position a valid RoPE index, as
+        `_layout_draft_block` does.
         """
         ends = query_start_loc[1:][: seq_lens.shape[0]]
         seq_lens = seq_lens[: ends.shape[0]]
@@ -780,7 +788,10 @@ class DFlashProposer:
         req = (tokens.unsqueeze(1) >= ends.unsqueeze(0)).sum(dim=1)
         req = torch.clamp(req, max=ends.shape[0] - 1)
         positions = seq_lens[req] - ends[req] + tokens
-        return torch.clamp(positions, min=0).to(torch.int32)
+        # ends[-1] is the chunk's real token count (padded rows repeat it).
+        positions = torch.where(tokens < ends[-1], positions, 0)
+        positions = torch.clamp(positions, min=0, max=self._max_model_len - 1)
+        return positions.to(torch.int32)
 
     def _update_draft_kv_cache_from_target(self, chunk: DraftChunkInputs) -> None:
         """

@@ -953,16 +953,17 @@ def _mrope_positions(first_axis: list[int], device) -> torch.Tensor:
 def test_sequential_token_positions(device):
     """Per-token sequence indices from seq_lens / query_start_loc."""
     proposer = _make_proposer(draft_tp=1)
-    # Two live requests (3 and 2 tokens) and two padded request rows.
+    # Two live requests (3 and 2 tokens) and two padded request rows whose
+    # seq_lens are left over from an earlier batch (the runner only writes
+    # live rows); padding tokens must still get position 0.
     query_start_loc = torch.tensor([0, 3, 5, 5, 5], dtype=torch.int32, device=device)
-    seq_lens = torch.tensor([13, 42, 0, 0], dtype=torch.int32, device=device)
+    seq_lens = torch.tensor([13, 42, 2047, 2047], dtype=torch.int32, device=device)
 
     positions = proposer._tpu_sequential_token_positions(query_start_loc, seq_lens, 8)
 
     assert positions.shape == (8,)
     assert positions.dtype == torch.int32
-    assert positions.cpu()[:5].tolist() == [10, 11, 12, 40, 41]
-    assert int(positions.cpu().min()) >= 0
+    assert positions.cpu().tolist() == [10, 11, 12, 40, 41, 0, 0, 0]
 
 
 @pytest.mark.tpu_test
