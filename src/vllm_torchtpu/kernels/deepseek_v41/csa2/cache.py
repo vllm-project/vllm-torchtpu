@@ -1080,11 +1080,28 @@ def resolve_main_records(
     live: jax.Array,
     *,
     page_size: int,
+    bounded_lookup: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """`prepare_main_records` of rows whose [T] request and liveness are given,
-    so any row range of a batch resolves on its own."""
+    so any row range of a batch resolves on its own. ``bounded_lookup`` (prefill
+    score tiles) scans the page table only up to each block's largest page
+    (`records.lookup_main_records`), and needs ``requests`` non-decreasing;
+    decode buckets keep the window gather (their step programs measured slower
+    with the kernel)."""
     width = selected.shape[1]
     valid = (selected >= 0) & live[:, None]
+    counts = jnp.sum(valid, axis=1, dtype=jnp.int32)
+    if bounded_lookup and jax.default_backend() == "tpu":
+        from vllm_torchtpu.kernels.deepseek_v41.csa2 import records as main_records
+
+        if main_records.supported(physical_pages, page_size):
+            records = main_records.lookup_main_records(
+                jnp.where(valid, selected, -1),
+                physical_pages,
+                requests,
+                page_size=page_size,
+            )
+            return records, counts
     logical = jnp.maximum(selected, 0)
     if jax.default_backend() == "tpu":
         from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
@@ -1102,4 +1119,4 @@ def resolve_main_records(
         pages = physical_pages[requests[:, None], logical // page_size]
     records = jnp.where(valid, pages * page_size + logical % page_size, -1)
     records = jnp.pad(records, ((0, 0), (0, 512 - width)), constant_values=-1)
-    return records.astype(jnp.int32), jnp.sum(valid, axis=1, dtype=jnp.int32)
+    return records.astype(jnp.int32), counts

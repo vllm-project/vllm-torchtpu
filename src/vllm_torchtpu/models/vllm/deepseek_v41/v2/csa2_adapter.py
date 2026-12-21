@@ -547,6 +547,7 @@ def _source_attention(
                 requests[rows],
                 live[rows],
                 page_size=main_page_size,
+                bounded_lookup=True,
             )
             counts.append(valid)
             return records, valid
