@@ -5414,7 +5414,7 @@ class TestTPURaidenConnectorWorker:
             ([], [], ["aborted-load-prefill"]),
             ([], [], []),
         ],
-        ids=("late_done", "late_failure", "timeout"),
+        ids=("late_done", "late_failure", "no_native_terminal"),
     )
     def test_v4_stage3_aborted_load_retains_state_until_cancel_settles(
         self, monkeypatch, terminal_poll
@@ -5436,8 +5436,7 @@ class TestTPURaidenConnectorWorker:
         worker._stage3_submitted_load_tokens["aborted-load-decode"] = 1536
         worker._stage3_load_start_times["aborted-load-decode"] = 100.0
         worker._bind_stage3_request_ids("aborted-load-decode", "aborted-load-prefill")
-        now = [100.0]
-        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: now[0])
+        monkeypatch.setattr(f"{_MOD}.time.perf_counter", lambda: 100.0)
         with patch(f"{_MOD}.dist_utils.get_p2p_wait_pull_timeout", return_value=10):
             worker._track_stage3_receive("aborted-load-decode", uncertain=False)
         worker._load_block_ids["aborted-load-decode"] = [61, 63]
@@ -5445,9 +5444,11 @@ class TestTPURaidenConnectorWorker:
         # vLLM has marked the request finished, but its delayed block free
         # still needs a connector terminal. While native cancel(911) reports
         # DMA still in flight (False), every field required to drain and
-        # free blocks safely is retained.
+        # free blocks safely is retained, while the receive wait is cleared
+        # immediately when cancellation starts.
         assert worker.get_finished({"aborted-load-decode"}) == (set(), set())
         assert ("cancel", 911) in engine.calls
+        assert worker._stage3_receive_waits == {}
         assert worker._stage3_submitted_loads == {"aborted-load-decode": 911}
         assert worker._stage3_load_start_times == {"aborted-load-decode": 100.0}
         assert worker._stage3_controller_accepted == {"aborted-load-decode"}
@@ -5466,7 +5467,6 @@ class TestTPURaidenConnectorWorker:
         # done_recving or failed_recving races in, the cancelled load reports
         # once with its failed blocks so the scheduler frees delayed blocks,
         # and only then retires the retained state.
-        now[0] = 110.0
         assert worker.get_finished() == (set(), {"aborted-load-decode"})
         assert worker._stage3_receive_waits == {}
 
