@@ -242,6 +242,7 @@ if TYPE_CHECKING:
     VLLM_TPU_STREAM_INTERVAL: int | None = None
     VLLM_TPU_DP_SYNC_INTERVAL: int | None = None
     VLLM_TPU_INCREMENTAL_BLOCK_HASH: bool = False
+    VLLM_TPU_RELEASE_FINISHED_AFTER_SEND: bool = False
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1621,6 +1622,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # without extra hash keys (core/prefix_block_hasher.py). Same hits; the
     # hash values (also in KV cache events) differ from vLLM's.
     "VLLM_TPU_INCREMENTAL_BLOCK_HASH": env_bool("VLLM_TPU_INCREMENTAL_BLOCK_HASH"),
+    # Ray executor (multihost): deallocate a finished request after the next
+    # step is sent instead of while the engine core prepares it
+    # (executors/finished_request_release.py). Pays off with async scheduling,
+    # where the engine core sends a step before it waits. Off: vLLM's timing.
+    "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND": env_bool(
+        "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND"
+    ),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:

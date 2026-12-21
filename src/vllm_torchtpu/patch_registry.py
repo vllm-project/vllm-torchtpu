@@ -130,6 +130,12 @@ PATCHES = (
         "vllm_torchtpu.executors.prompt_packing:install_prompt_prepack",
         ("engine_core",),
     ),
+    # Inert until an executor that releases them enables it
+    # (VLLM_TPU_RELEASE_FINISHED_AFTER_SEND).
+    Patch(
+        "vllm_torchtpu.executors.finished_request_release:install",
+        ("engine_core",),
+    ),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE
