@@ -517,7 +517,6 @@ def test_eager_get_cos_sin_matches_cpu_table_and_compiled_on_tpu(
 ) -> None:
     """Eager `get_cos_sin` on TPU transfers contiguous CPU halves across seqlens."""
     import torch_tpu  # noqa: F401
-    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
 
     monkeypatch.setattr(rope_lib, "_ROPE_DICT", {})
     config = VllmConfig(device_config=DeviceConfig(device="cpu"))
@@ -532,12 +531,18 @@ def test_eager_get_cos_sin_matches_cpu_table_and_compiled_on_tpu(
     }
 
     with set_current_vllm_config(config):
-        config.additional_config[rope_in_graph_flag.KEY] = False
-        with torch.device("cpu"):
-            ref = RotaryEmbedding(**kwargs)
+        # One thread: a multi-threaded CPU table can flip bf16 rounding ties.
+        previous_threads = torch.get_num_threads()
+        try:
+            torch.set_num_threads(1)
+            config.additional_config[rope_in_graph_flag.KEY] = False
+            with torch.device("cpu"):
+                ref = rope_lib.RotaryEmbedding(**kwargs)
+        finally:
+            torch.set_num_threads(previous_threads)
         config.additional_config[rope_in_graph_flag.KEY] = True
         with dev:
-            uut = RotaryEmbedding(**kwargs)
+            uut = rope_lib.RotaryEmbedding(**kwargs)
 
     assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
     for seqlen in (0, 8, 33, 256):

@@ -1525,6 +1525,14 @@ def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
             assert a_cos.is_contiguous() and a_sin.is_contiguous()
             assert a_cos.shape == (seqlen, 18) and a_sin.shape == (seqlen, 18)
 
+        # While compiling, an accelerator evaluates directly on its device.
+        with monkeypatch.context() as m:
+            m.setattr(torch.compiler, "is_compiling", lambda: True)
+            eval_devices.clear()
+            c_cos, c_sin = accel_uut.get_cos_sin(16)
+            assert eval_devices == [accel_dev]
+            assert c_cos.device == accel_dev and c_sin.device == accel_dev
+
     # Real torch.compile(fullgraph=True): traces cleanly without graph breaks
     # and matches the independent upstream reference.
     monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", orig_eval)

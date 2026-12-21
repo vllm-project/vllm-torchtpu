@@ -657,14 +657,15 @@ def in_graph_spec_get_cos_sin(
         "meta",
     )
     # Eager callers (e.g. VL vision encoders) pass dynamic grid sizes outside
-    # torch.compile. Evaluate on CPU and transfer contiguous halves so varying
-    # seqlen never triggers eager TPU compilations.
+    # torch.compile. Evaluate on CPU and copy the halves to the device (the
+    # copy of a chunk view is contiguous), so varying seqlen never triggers
+    # eager TPU compilations.
     eval_device = torch.device("cpu") if eager_accel else device
     positions = torch.arange(seqlen, dtype=torch.int32, device=eval_device)
     cos_sin = eval_spec_cos_sin(spec, positions, target_dtype)
     cos, sin = cos_sin.chunk(2, dim=-1)
     if eager_accel:
-        return cos.contiguous().to(device), sin.contiguous().to(device)
+        return cos.to(device), sin.to(device)
     return cos, sin
 
 
