@@ -67,7 +67,7 @@ The experimental Qwen3.8-Flash tier (`models/qwen4_exp/experimental`) serves a Q
 ```
 
 - `model_plan` is an object with one optional key, `profile`. `{}` selects the default profile, `agentx-c32`. Any other key, a non-object value or an unknown profile fails at startup. `"model_plan": null` counts as no plan.
-- Profiles: `agentx-c1`, `agentx-c4`, `agentx-c8`, `agentx-c16`, `agentx-c32` and `agentx-c48`. Each one fixes the feature values of one served agentx point (TP8, EP, MTP K=3, 256K context). There is one profile per client concurrency, because the points differ in values that no config field tells apart.
+- Profiles: `agentx-c1`, `agentx-c4`, `agentx-c8`, `agentx-c16`, `agentx-c32` and `agentx-c48`. Each one fixes the feature values of one served agentx point (TP8, EP, MTP K=3, 256K context), except for two departures that `test_profile_equivalence.py` lists: c1-c32 leave the Mamba tail fold off, since it breaks prefix-cache hits on vLLM 0.34 without the served reference's scheduler patch, and c32 pins the sequence-parallel microbatch overlap off, which keeps the served behavior (the fold kept it off there). There is one profile per client concurrency, because the points differ in values that no config field tells apart.
 - Limits: the tier admits only the block128 FP8 checkpoint, BF16 activations and 128-token KV blocks. Startup also fails for pipeline or context parallelism, DBO, EPLB or elastic EP (`experimental/config.py`).
 - With the architecture override and no `model_plan`, startup fails. With a `model_plan` and no override, startup also fails: core qwen4_exp would serve the checkpoint and ignore the plan.
 - The plan is part of the compile cache key.
