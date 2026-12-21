@@ -121,3 +121,32 @@ def test_sc_ragged_gather_reduce_v2_odd_lane_tile_hidden():
         x, indices, topk_weights, valid_rows_mask, rgs
     )
     np.testing.assert_allclose(actual, desired, atol=1e-2, rtol=1e-2)
+
+
+@pytest.mark.tpu_test
+def test_sc_ragged_gather_reduce_v2_gathers_a_prepadded_x_as_is():
+    """An x already at the partitioned width (the down projection's output
+    allocated 2816 wide) runs unpadded; its extra columns, never written by
+    the GEMM (NaN here), reach only output columns past the hidden size."""
+    out_size, hidden, width, rgs = 49152, 2688, 2816, 6
+    key = jax.random.key(1)
+    x = jax.random.normal(key, (out_size, hidden), jnp.float32).astype(jnp.bfloat16)
+    indices = jax.random.permutation(key, out_size)
+    topk_weights = jax.random.normal(key, (out_size,), jnp.bfloat16)
+    valid_rows_mask = jnp.logical_and(indices >= 6144, indices < 12288)
+    if get_sparse_core_info(pltpu.get_tpu_info()) is None:
+        pytest.skip("no SparseCore on this TPU")
+    assert rgr_v2.unpadded_input_width(hidden, out_size, x.dtype) == width
+    wide = jnp.pad(x, ((0, 0), (0, width - hidden)), constant_values=jnp.nan)
+
+    expected = rgr_v2.ragged_gather_reduce_v2(
+        x, indices, topk_weights, valid_rows_mask, rgs
+    )
+    actual = rgr_v2.ragged_gather_reduce_v2(
+        wide, indices, topk_weights, valid_rows_mask, rgs
+    )
+
+    assert actual.shape == (out_size // rgs, width)
+    np.testing.assert_array_equal(
+        np.asarray(actual[:, :hidden], np.float32), np.asarray(expected, np.float32)
+    )

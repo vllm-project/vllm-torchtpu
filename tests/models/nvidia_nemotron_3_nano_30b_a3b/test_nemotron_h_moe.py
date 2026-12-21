@@ -39,6 +39,9 @@ from vllm_torchtpu.layers.core.fused_moe_gmm import (
     prepare_routed_gmm_inputs,
 )
 from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import moe
+from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+    ragged_gather_reduce_v2 as rgr_v2,
+)
 
 
 def _require_tpu() -> None:
@@ -195,29 +198,61 @@ def _reference_non_gated_moe(hidden_states, w1, w2, topk_weights, topk_ids):
     return jnp.einsum("tk,tkh->th", topk_weights.astype(jnp.float32), down)
 
 
-def test_moe_gmm_non_gated_passes_the_activation_to_gmm(monkeypatch):
-    """relu2_no_mul reaches the first GEMM, which fuses it (gmm_v2's
-    NON_GATED_ACTS), and relu^2 feeds the second."""
-    num_tokens, hidden, inter, experts, topk = 6, 16, 8, 4, 2
+def _sparse_core_tpu_info():
+    # The combine's partitioning reads only the lane counts: 2 SparseCores x
+    # 16 subcores, 16 SIMD lanes, 128-lane TensorCore tiles.
+    return SimpleNamespace(
+        num_lanes=128,
+        sparse_core=SimpleNamespace(num_cores=2, num_subcores=16, num_lanes=16),
+    )
+
+
+@pytest.mark.parametrize(("hidden", "width"), [(2688, 2816), (2048, 2048)])
+def test_unpadded_input_width_is_a_width_the_combine_takes_as_is(
+    monkeypatch, hidden, width
+):
+    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", _sparse_core_tpu_info)
+
+    assert rgr_v2.unpadded_input_width(hidden, 6 * 8192, jnp.bfloat16) == width
+
+
+@pytest.mark.parametrize("use_ep", [False, True])
+def test_moe_gmm_down_projection_writes_the_combine_width(monkeypatch, use_ep):
+    """With the combine copy installed, the down projection is allocated at the
+    combine's width and its extra columns, never written (NaN here), stay out of
+    the result once fused_moe_func's slice to hidden drops them. The activation
+    reaches gmm_v2, which fuses it."""
+    num_tokens, hidden, inter, experts, topk = 6, 2688, 8, 4, 2
     key = jax.random.key(3)
     k_x, k_w1, k_w2, k_ids = jax.random.split(key, 4)
     hidden_states = jax.random.normal(k_x, (num_tokens, hidden), jnp.float32)
-    w1 = jax.random.normal(k_w1, (experts, hidden, inter), jnp.float32) / 4
+    w1 = jax.random.normal(k_w1, (experts, hidden, inter), jnp.float32) / 50
     w2 = jax.random.normal(k_w2, (experts, inter, hidden), jnp.float32) / 4
     topk_ids = jax.random.permutation(k_ids, experts)[:topk][None, :].repeat(
         num_tokens, axis=0
     )
     topk_weights = jnp.full((num_tokens, topk), 0.5, jnp.float32)
 
-    fuse_acts = []
+    calls = []
 
     def fake_gmm(lhs, rhs, _scale, _bias, group_sizes, _offset, **kwargs):
-        fuse_acts.append(kwargs.get("fuse_act"))
-        return apply_act_fn(
-            _grouped_matmul(lhs, rhs, group_sizes), kwargs.get("fuse_act")
+        calls.append((kwargs.get("fuse_act"), kwargs.get("padded_out_size_n")))
+        out = _grouped_matmul(lhs, rhs, group_sizes)
+        out = apply_act_fn(out, kwargs.get("fuse_act"))
+        width = kwargs.get("padded_out_size_n") or out.shape[-1]
+        return jnp.pad(
+            out, ((0, 0), (0, width - out.shape[-1])), constant_values=jnp.nan
         )
 
     monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fake_gmm)
+    monkeypatch.setattr(
+        fused_moe_gmm, "ragged_gather_reduce", rgr_v2.ragged_gather_reduce_v2
+    )
+    monkeypatch.setattr(rgr_v2.pltpu, "get_tpu_info", _sparse_core_tpu_info)
+    moe.patch_gmm_combine_width()
+    # The EP case runs the one-hot combine (every routed row under the
+    # threshold), the other the plain gather: both read the padded rows.
+    threshold = num_tokens * topk if use_ep else 0
     x, group_sizes, revert, weights_flat, valid, token_indices = (
         prepare_routed_gmm_inputs(
             hidden_states,
@@ -225,9 +260,9 @@ def test_moe_gmm_non_gated_passes_the_activation_to_gmm(monkeypatch):
             topk_weights,
             local_num_experts=experts,
             topk=topk,
-            use_ep=False,
-            use_sparse_core=False,
-            onehot_moe_permute_threshold=0,
+            use_ep=use_ep,
+            use_sparse_core=use_ep,
+            onehot_moe_permute_threshold=threshold,
             skip_padded_tokens=False,
         )
     )
@@ -247,18 +282,20 @@ def test_moe_gmm_non_gated_passes_the_activation_to_gmm(monkeypatch):
         activation="relu2_no_mul",
         num_tokens=num_tokens,
         topk=topk,
-        use_ep=False,
-        use_sparse_core=False,
+        use_ep=use_ep,
+        use_sparse_core=use_ep,
+        onehot_moe_permute_threshold=threshold,
     )
 
-    assert fuse_acts == ["relu2_no_mul", None]
+    assert calls == [("relu2_no_mul", None), (None, 2816)]
+    assert actual.shape == (num_tokens, 2816)
     np.testing.assert_allclose(
-        np.asarray(actual),
+        np.asarray(actual[:, :hidden]),
         np.asarray(
             _reference_non_gated_moe(hidden_states, w1, w2, topk_weights, topk_ids)
         ),
-        rtol=1e-5,
-        atol=1e-5,
+        rtol=1e-4,
+        atol=1e-4,
     )
 
 
@@ -269,9 +306,11 @@ def test_fused_moe_non_gated_relu2_matches_reference(monkeypatch, use_ep, num_to
     """Nemotron-3-Nano's experts on one EP shard: hidden 2688, intermediate 1856
     padded to 1920 with zeros, 128 experts over 8 shards (16 local), top-6."""
     _require_tpu()
+    monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", fused_moe_gmm.gmm_wrapper)
     monkeypatch.setattr(
         fused_moe_gmm, "ragged_gather_reduce", fused_moe_gmm.ragged_gather_reduce
     )
+    moe.patch_gmm_combine_width()
     moe.patch_ragged_gather_reduce_v2()
     hidden, inter, padded_inter, local_experts, topk = 2688, 1856, 1920, 16, 6
     global_experts = local_experts * (8 if use_ep else 1)

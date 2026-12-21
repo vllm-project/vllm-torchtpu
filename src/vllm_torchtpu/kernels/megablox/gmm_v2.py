@@ -1406,6 +1406,7 @@ def get_metadata(cfgs: GmmConfigs) -> dict[str, str | int | float]:
         "zero_initialize",
         "fuse_act",
         "rhs_quant_dtype",
+        "padded_out_size_n",
     ]
 )
 def gmm_v2(
@@ -1426,6 +1427,7 @@ def gmm_v2(
     fuse_act: str | None = None,
     rhs_quant_dtype: jnp.dtype | None = None,
     rhs_global_scale: jax.Array | None = None,
+    padded_out_size_n: int | None = None,
 ) -> jax.Array:
     """GMM kernel implemented with emit_pipeline.
 
@@ -1457,9 +1459,12 @@ def gmm_v2(
         rhs_global_scale: Optional FP32 [size_group, 1, out_size]
             per-output-channel multiplier, applied to the FP32 accumulator once
             per output tile.
+        padded_out_size_n: Optional lane-aligned width to allocate the output
+            with, for a consumer that reads wider rows. The kernel never writes
+            the columns past the computed ones.
 
     Returns:
-        Output of shape [size_m, size_n].
+        Output of shape [size_m, size_n], or [size_m, padded_out_size_n].
     """
 
     del precision
@@ -1588,7 +1593,15 @@ def gmm_v2(
     else:
         scratch_shapes += [None, None]
 
-    aligned_n = align_to(cfgs.out_size_n, num_lanes)
+    out_n = cfgs.out_size_n
+    aligned_n = align_to(out_n, num_lanes)
+    if padded_out_size_n is not None:
+        if padded_out_size_n < out_n or padded_out_size_n % num_lanes != 0:
+            raise ValueError(
+                f"{padded_out_size_n=} must be a multiple of {num_lanes} lanes and "
+                f"at least the output width {out_n}"
+            )
+        out_n = aligned_n = padded_out_size_n
     out_init = jax.ShapeDtypeStruct((dims.size_m, aligned_n), cfgs.out_dtype)
     rhs_weights = WeightsRef(
         weight=rhs, scale=rhs_scale, bias=rhs_bias, global_scale=rhs_global_scale
@@ -1618,4 +1631,4 @@ def gmm_v2(
         name=get_scope_name(cfgs),
         cost_estimate=get_cost_estimate(cfgs),
         metadata=get_metadata(cfgs),
-    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, : cfgs.out_size_n]
+    )(group_sizes, group_offset, lhs, rhs_weights)[:size_m, :out_n]

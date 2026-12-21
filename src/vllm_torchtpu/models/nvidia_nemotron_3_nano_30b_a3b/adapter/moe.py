@@ -97,6 +97,40 @@ def patch_fused_moe_non_gated_activation() -> None:
     FusedMoEConfig._tpu_non_gated_patch = True
 
 
+def patch_gmm_combine_width() -> None:
+    """Allocate moe_gmm's down projection at the EP combine's row width.
+
+    The SparseCore combine (`kernels/ragged_gather_reduce_v2.py`) gathers rows
+    padded to a whole number of column partitions (2688 -> 2816). A down
+    projection output allocated that wide needs no pad copy of the whole routed
+    buffer; its extra columns are never written, every consumer in `moe_gmm`
+    keeps columns apart, and `fused_moe_func` slices the result to hidden. Only
+    while that combine is installed (`patch_ragged_gather_reduce_v2`); the up
+    projection (the call with the activation) is unchanged. Without EP,
+    `moe_gmm` combines with no pad to save, so it reads the wider rows.
+    """
+    from vllm_torchtpu.layers.core import fused_moe_gmm
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.kernels import (
+        ragged_gather_reduce_v2 as rgr_v2,
+    )
+
+    original = fused_moe_gmm.gmm_wrapper
+    if original in _WRAPPERS:
+        return
+
+    @functools.wraps(original)
+    def gmm_wrapper(lhs, rhs, *args, fuse_act: str | None = None, **kwargs):
+        combine = fused_moe_gmm.ragged_gather_reduce
+        if fuse_act is None and combine is rgr_v2.ragged_gather_reduce_v2:
+            kwargs["padded_out_size_n"] = rgr_v2.unpadded_input_width(
+                rhs.shape[-1], lhs.shape[0], lhs.dtype
+            )
+        return original(lhs, rhs, *args, fuse_act=fuse_act, **kwargs)
+
+    _WRAPPERS.add(gmm_wrapper)
+    fused_moe_gmm.gmm_wrapper = gmm_wrapper
+
+
 def patch_ragged_gather_reduce_v2() -> None:
     """Run the EP combine on this directory's ragged_gather_reduce_v2 copy.
 

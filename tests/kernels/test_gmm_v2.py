@@ -510,6 +510,23 @@ def test_gmm_fused_relu2_no_mul_matches_unfused_bitwise():
 
 
 @pytest.mark.tpu_test
+def test_gmm_padded_out_size_n_keeps_the_computed_columns():
+    _require_tpu()
+
+    batch_size, in_size, out_size, num_groups = 256, 256, 384, 4
+    lhs_key, rhs_key = jax.random.split(jax.random.key(1))
+    lhs = jax.random.normal(lhs_key, (batch_size, in_size), jnp.bfloat16)
+    rhs = jax.random.normal(rhs_key, (num_groups, in_size, out_size), jnp.bfloat16)
+    group_sizes = get_group_sizes(batch_size, num_groups)
+
+    expected = gmm_v2(lhs, rhs, group_sizes, zero_initialize=False)
+    actual = gmm_v2(lhs, rhs, group_sizes, zero_initialize=False, padded_out_size_n=512)
+
+    assert actual.shape == (batch_size, 512)
+    _assert_bitwise_equal(actual[:, :out_size], expected)
+
+
+@pytest.mark.tpu_test
 def test_gmm_weight_quantized_block_larger_than_tile_k():
     _require_tpu()
 
@@ -959,6 +976,21 @@ def test_gmm_v2_rejects_partial_m_buckets_with_split_k(monkeypatch):
             jnp.full((2,), 256, dtype=jnp.int32),
             maybe_quantize_lhs=False,
             tile_info=TileSizes(tile_m=256, tile_k=1024, tile_n=256, bucket_base=64),
+        )
+
+
+@pytest.mark.parametrize("padded_out_size_n", [128, 320])
+def test_gmm_v2_rejects_a_padded_width_that_cannot_hold_the_output(
+    monkeypatch, padded_out_size_n
+):
+    _validation_tpu_info(monkeypatch)
+    with pytest.raises(ValueError, match="padded_out_size_n"):
+        gmm_v2(
+            jnp.zeros((256, 256), jnp.bfloat16),
+            jnp.zeros((2, 256, 256), jnp.bfloat16),
+            jnp.full((2,), 128, dtype=jnp.int32),
+            maybe_quantize_lhs=False,
+            padded_out_size_n=padded_out_size_n,
         )
 
 

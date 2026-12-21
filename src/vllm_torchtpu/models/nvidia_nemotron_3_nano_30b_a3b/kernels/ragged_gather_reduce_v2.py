@@ -91,6 +91,30 @@ class Config(config.Config):
         return num_column_partitions
 
 
+def unpadded_input_width(hidden_size: int, input_size: int, dtype: jnp.dtype) -> int:
+    """Smallest width >= ``hidden_size`` of an ``x`` the combine takes unpadded.
+
+    For ``input_size`` rows of ``dtype``; columns past ``hidden_size`` then only
+    reach output columns that the caller slices off.
+    """
+    tpu_info = pltpu.get_tpu_info()
+    width = hidden_size
+    while True:
+        aligned = Config(
+            input_size=input_size,
+            hidden_size=width,
+            source_rows=input_size,
+            reduce_group_size=1,
+            in_dtype=dtype,
+            core_axis_name="core",
+            subcore_axis_name="subcore",
+            tpu_info=tpu_info,
+        ).aligned_hidden_size
+        if aligned == width:
+            return width
+        width = aligned
+
+
 @jax.jit(static_argnames=("reduce_group_size",))
 def ragged_gather_reduce_v2(
     x: jax.Array,
@@ -176,8 +200,10 @@ def ragged_gather_reduce_v2(
         name="sc_ragged_gather_reduce_v2",
     )(scalar, x, topk_weights_f32)
 
-    # Step 5: Post-process the output (drop padding, zero empty groups, cast).
-    out = out[: cfg.output_size, : cfg.hidden_size]
+    # Step 5: Post-process the output (zero empty groups, cast, drop padding).
+    # Rows are dropped last, so a caller that slices x's own padding columns
+    # off the result fuses both slices into this pass.
     # TODO: Use zero initialization instead of masking.
-    out = jnp.where(mask[: cfg.output_size, None], out, jnp.zeros_like(out))
-    return out.astype(x.dtype)
+    mask = jnp.pad(mask[: cfg.output_size], (0, out.shape[0] - cfg.output_size))
+    out = jnp.where(mask[:, None], out, jnp.zeros_like(out)).astype(x.dtype)
+    return out[: cfg.output_size, : cfg.hidden_size]
