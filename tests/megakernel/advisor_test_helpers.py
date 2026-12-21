@@ -68,7 +68,11 @@ def minimal_valid_core_layout(
 def build_preset_workload(
     model_slug: str, phase: advisor.Phase, **overrides: object
 ) -> advisor.WorkloadSpec:
-    """Build a DP-aligned WorkloadSpec projected from a shipped deployment preset."""
+    """Build a DP-aligned WorkloadSpec projected from a shipped deployment preset.
+
+    Maps `"mixed"` through `models.preset_layout_for` (the decode or saturation
+    layout) rather than the prefill layout.
+    """
     allowed = {
         "per_replica_batch",
         "use_decode_layout",

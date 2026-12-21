@@ -4000,7 +4000,7 @@ def test_microbatched_pp_stages_sum_per_stage_not_slowest() -> None:
         max_rows_per_call=rows,
     )
     ev = evaluate_scopes_with_context(q35, wl, chip)
-    ewl, plan = ev.eval_workload, build_stage_plan(q35, ev.eval_workload)
+    ewl, plan = ev.eval_workload, build_stage_plan(q35, ev.eval_workload, chip)
     swl = dataclasses.replace(
         ewl, batch=rows, max_rows_per_call=0, host_head_fused_us=0.0
     )

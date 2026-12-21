@@ -149,8 +149,8 @@ class ChipSpec:
 
     @property
     def cores_per_host(self) -> int:
-        """Derived TPU tensor cores per physical host."""
-        return CHIPS_PER_HOST * self.devices_per_chip * self.cores_per_device
+        """Derived physical TPU tensor cores per host."""
+        return CHIPS_PER_HOST * self.devices_per_chip
 
     def peak_flops(self, dtype: str, act_dtype: str | None = None) -> float:
         """Return peak dense matrix FLOP/s for `dtype` and `act_dtype`."""

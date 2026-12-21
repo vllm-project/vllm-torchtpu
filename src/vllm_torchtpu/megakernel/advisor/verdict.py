@@ -1285,7 +1285,8 @@ def _compute_gains_and_throughput(
         )
         po_band_in = (po_band[0], po_tag)
         per_op_ovl_e2e_us = (
-            round(min(per_op_ovl_us * scale, base_gain_us), ROUND_US_DECIMALS)
+            # per_op_ovl_us <= assumed_diff_us <= pure_diff_us keeps <= base_gain_us.
+            round(per_op_ovl_us * scale, ROUND_US_DECIMALS)
             if per_op_ovl_us > 0.0
             else 0.0
         )
@@ -3003,11 +3004,12 @@ def _candidate_layer_partitions(
     raw = _pp_equal_group_candidates(
         num_layers, workload.pp, policy.equal_split_group_counts
     )
-    all_cuts = tuple(
-        sorted({*stage_layer_cuts(num_layers, workload.pp), *break_layers})
-    )
-    if break_groups := fusion_break_layer_groups(num_layers, all_cuts):
-        raw.append((f"fusion-break {len(break_groups)} groups", break_groups))
+    if break_layers:
+        all_cuts = tuple(
+            sorted({*stage_layer_cuts(num_layers, workload.pp), *break_layers})
+        )
+        if break_groups := fusion_break_layer_groups(num_layers, all_cuts):
+            raw.append((f"fusion-break {len(break_groups)} groups", break_groups))
     if sum(listed_groups) == num_layers:
         raw.append((f"listed {len(listed_groups)} groups", listed_groups))
     raw.append(("1 per layer", (1,) * num_layers))

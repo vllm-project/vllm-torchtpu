@@ -600,6 +600,7 @@ class HostTableBreakSpec:
     state_bytes_per_request: int = 0
     dense_proj_params: int = 0
     replicated_projection: bool = False
+    lookup_elem_bytes: float = 1.0
 
     def __post_init__(self) -> None:
         """Validate host-table name, layer indices, byte counts, and shard axis."""
@@ -628,6 +629,9 @@ class HostTableBreakSpec:
         )
         checked_int(self.dense_proj_params, f"{pfx}.dense_proj_params", lo=0)
         scalar_bool(self.replicated_projection, f"{pfx}.replicated_projection")
+        _checked_float(
+            self.lookup_elem_bytes, f"{pfx}.lookup_elem_bytes", lo=0.0, strict_lo=True
+        )
 
 
 def as_mapping(val: object) -> Mapping[str, object] | None:

@@ -31,7 +31,6 @@ from tests.megakernel.advisor_test_helpers import (
     UNBOUNDED_RATE,
     build_engram_host_table,
     build_host_table_profile,
-    build_override_sweep_pair,
     build_preset_workload,
     build_tp_flip_profiles,
     compute_decoder_param_count,
@@ -46,6 +45,7 @@ from tests.megakernel.advisor_test_helpers import (
 )
 from vllm_torchtpu.megakernel import advisor
 from vllm_torchtpu.megakernel.advisor import (
+    chips,
     cli,
     constants,
     models,
@@ -361,9 +361,68 @@ def test_layout_override_precedence() -> None:
         "qwen3.5-397b", "decode", host_table_hbm_overrides=(("engram_l1", False),)
     ).host_table_hbm_overrides == (("engram_l1", False),)
 
-    _, _, _, ced_sw, no_sw = build_override_sweep_pair("override-core-sweep-pair")
-    assert ced_sw.parallelism.host_table_hbm_overrides == (("engram_l1", True),)
-    assert no_sw.parallelism.host_table_hbm_overrides == ()
+    fwd_profile = build_host_table_profile(
+        "override-core-sweep-pair",
+        ced_boundary=20,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=128,
+            window_bytes_per_token=1024.0,
+            select_tokens=512,
+        ),
+        host_tables=(build_engram_host_table(),),
+    )
+    tpu7x = advisor.resolve_chip_spec("tpu7x")
+    lay_ovr = advisor.advise_regimes(
+        fwd_profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            deployment_preset=False,
+            layout=models.ParallelLayout(
+                tp=1,
+                dp=8,
+                ep=8,
+                execution="ced",
+                host_table_hbm_overrides=(("engram_l1", True),),
+            ),
+        ),
+    )
+    lay_plain = advisor.advise_regimes(
+        fwd_profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            deployment_preset=False,
+            layout=models.ParallelLayout(tp=1, dp=8, ep=8),
+        ),
+    )
+    assert lay_ovr.parallelism.execution == "ced"
+    assert lay_ovr.parallelism.host_table_hbm_overrides == (("engram_l1", True),)
+    assert lay_plain.parallelism.host_table_hbm_overrides == ()
+    assert lay_ovr.parallelism.hbm_used_gb > lay_plain.parallelism.hbm_used_gb
+    assert (
+        lay_ovr.regimes[0].recommended_scope != lay_plain.regimes[0].recommended_scope
+    )
+    assert lay_ovr.vmem_reference_scope == "whole_step"
+    assert lay_plain.vmem_reference_scope == "layer_group"
+    wl_wins = advisor.advise_regimes(
+        fwd_profile,
+        tpu7x,
+        options=advisor.RegimeSweepOptions(
+            deployment_preset=False,
+            base_workload=make_workload(
+                execution="full", host_table_hbm_overrides=(("engram_l1", False),)
+            ),
+            layout=models.ParallelLayout(
+                tp=1,
+                dp=8,
+                ep=8,
+                execution="ced",
+                host_table_hbm_overrides=(("engram_l1", True),),
+            ),
+        ),
+    )
+    assert wl_wins.parallelism.execution == "full"
+    assert wl_wins.parallelism.host_table_hbm_overrides == (("engram_l1", False),)
 
 
 def test_stage_cuts_and_segment_layers() -> None:
@@ -551,6 +610,88 @@ def _assert_pp2_ring_peak_hbm(
     assert (p1.peak_hbm_bytes or 0.0) > max(nr_s0[2], nr_s1[2])
 
 
+def _make_hybrid_csa_pp2_profile() -> specs.ModelProfile:
+    """Build hybrid CSA + host-table PP=2 test profile."""
+    s1_idx = tuple(
+        specs.SparseCacheOwner(
+            layer=i, record_tokens=1.0, record_elems=128, elem_bytes=1.0, users=(i,)
+        )
+        for i in range(4, 8)
+    )
+    return make_profile(
+        "hyb-pp2",
+        num_layers=8,
+        hidden_size=1024,
+        num_attention_heads=8,
+        num_kv_heads=2,
+        head_dim=128,
+        intermediate_size=2048,
+        sparse_attn=make_sparse_spec(
+            kind="csa",
+            window_tokens=0,
+            select_tokens=256,
+            index_heads=4,
+            index_dim=64,
+            kv_owners=(
+                specs.SparseCacheOwner(
+                    layer=0,
+                    record_tokens=4.0,
+                    record_elems=256,
+                    elem_bytes=1.0,
+                    users=(0, 1, 2, 3),
+                ),
+            ),
+            index_owners=(
+                specs.SparseCacheOwner(
+                    layer=0,
+                    record_tokens=4.0,
+                    record_elems=128,
+                    elem_bytes=1.0,
+                    users=(0, 1, 2, 3),
+                ),
+                *s1_idx,
+            ),
+        ),
+        host_tables=(
+            build_engram_host_table(
+                name="s0_t",
+                layers=(1, 2),
+                h2d_bytes_per_token=64_000_000.0,
+                dense_proj_params=200_000_000,
+            ),
+        ),
+    )
+
+
+def _assert_pp2_div_and_small_cap(
+    hyb_p: specs.ModelProfile, h_wl: specs.WorkloadSpec, chip: advisor.ChipSpec
+) -> None:
+    """Assert divisible-batch remainder and small max_rows_per_call PP=2 coverage."""
+    div_wl = replace(h_wl, batch=5, max_rows_per_call=2, dp=1)
+    div_plan = roofline.build_stage_plan(hyb_p, div_wl, chip)
+    assert div_plan.peak_hbm_bytes is not None
+    div_target = _StageEvalTarget(
+        div_plan.stages[0], include_pp_handoff=True, stage_plan=div_plan
+    )
+    unsplit_div = replace(div_wl, max_rows_per_call=0, host_head_fused_us=0.0)
+    r_full = _stage_per_op_io_rank(
+        div_target, hyb_p, replace(unsplit_div, batch=2), chip
+    )
+    r_rest = _stage_per_op_io_rank(
+        div_target, hyb_p, replace(unsplit_div, batch=1), chip
+    )
+    div_rank = _stage_per_op_io_rank(div_target, hyb_p, div_wl, chip)
+    assert div_rank[0] > 2 * r_full[0]
+    assert div_rank[0] == pytest.approx(2 * r_full[0] + r_rest[0])
+
+    small_cap_wl = make_workload(
+        "verify", batch=4, spec_tokens=3, max_rows_per_call=2, tp=1, dp=1, pp=2
+    )
+    assert (
+        roofline.build_stage_plan(hyb_p, small_cap_wl, chip).peak_hbm_bytes is not None
+    )
+
+
 def test_heterogeneous_pp_stage_ranking_and_peak_hbm() -> None:
     """Verify PP>1 asymmetric stage ranking, peak HBM, final handoff, and row caps."""
     chip = make_chip()
@@ -598,55 +739,7 @@ def test_heterogeneous_pp_stage_ranking_and_peak_hbm() -> None:
     assert s1_rank[0] < s1_yes.step_bound_us
 
     # Hybrid CSA + host-table picks slower Stage 0 over Stage 1 owner count.
-    s1_idx = tuple(
-        specs.SparseCacheOwner(
-            layer=i, record_tokens=1.0, record_elems=128, elem_bytes=1.0, users=(i,)
-        )
-        for i in range(4, 8)
-    )
-    hyb_p = make_profile(
-        "hyb-pp2",
-        num_layers=8,
-        hidden_size=1024,
-        num_attention_heads=8,
-        num_kv_heads=2,
-        head_dim=128,
-        intermediate_size=2048,
-        sparse_attn=make_sparse_spec(
-            kind="csa",
-            window_tokens=0,
-            select_tokens=256,
-            index_heads=4,
-            index_dim=64,
-            kv_owners=(
-                specs.SparseCacheOwner(
-                    layer=0,
-                    record_tokens=4.0,
-                    record_elems=256,
-                    elem_bytes=1.0,
-                    users=(0, 1, 2, 3),
-                ),
-            ),
-            index_owners=(
-                specs.SparseCacheOwner(
-                    layer=0,
-                    record_tokens=4.0,
-                    record_elems=128,
-                    elem_bytes=1.0,
-                    users=(0, 1, 2, 3),
-                ),
-                *s1_idx,
-            ),
-        ),
-        host_tables=(
-            build_engram_host_table(
-                name="s0_t",
-                layers=(1, 2),
-                h2d_bytes_per_token=64_000_000.0,
-                dense_proj_params=200_000_000,
-            ),
-        ),
-    )
+    hyb_p = _make_hybrid_csa_pp2_profile()
     h_wl = make_workload(
         "decode", batch=8, isl=2048, tp=1, pp=2, dispatch_regime="zero_floor"
     )
@@ -658,14 +751,7 @@ def test_heterogeneous_pp_stage_ranking_and_peak_hbm() -> None:
     )
 
     # Coverage: rest_reqs > 0, per_call == 0, & empty HBM-resident layers=().
-    div_wl = replace(h_wl, batch=5, max_rows_per_call=2, dp=1)
-    assert roofline.build_stage_plan(hyb_p, div_wl, chip).peak_hbm_bytes is not None
-    small_cap_wl = make_workload(
-        "verify", batch=4, spec_tokens=3, max_rows_per_call=2, tp=1, dp=1, pp=2
-    )
-    assert (
-        roofline.build_stage_plan(hyb_p, small_cap_wl, chip).peak_hbm_bytes is not None
-    )
+    _assert_pp2_div_and_small_cap(hyb_p, h_wl, chip)
 
     empty_hbm_tbl = build_engram_host_table(
         name="emb",
@@ -674,15 +760,14 @@ def test_heterogeneous_pp_stage_ranking_and_peak_hbm() -> None:
         h2d_bytes_per_token=64.0,
         hbm_resident=True,
     )
+    eh_base = build_host_table_profile("empty-hbm-pp2-base", num_layers=8)
     eh_p = build_host_table_profile(
         "empty-hbm-pp2", num_layers=8, host_tables=(empty_hbm_tbl,)
     )
-    assert (
-        advisor.advise(
-            eh_p, make_workload("decode", batch=4, tp=2, pp=2), chip
-        ).hbm_used_gb
-        > 0.0
-    )
+    eh_wl = make_workload("decode", batch=4, tp=2, pp=2)
+    assert advisor.advise(eh_p, eh_wl, chip).hbm_used_gb - advisor.advise(
+        eh_base, eh_wl, chip
+    ).hbm_used_gb == pytest.approx((800_000_000 / 2) / BYTES_PER_GB, abs=GB_TOL)
 
     # has_final_mixer + window_layers + CSA ring trigger peak_hbm_bytes.
     hc_fin = make_profile(
@@ -996,60 +1081,75 @@ def _assert_shard_axes_and_collectives(
         exp_ple_st / BYTES_PER_MB, abs=ROUND_HALF_UNIT_HANDOFF_MB
     )
 
-    # PP>1 E2E overlap clamp: per_op_collective_overlap <= min(pure_pp, comm * scale).
-    ovl_pp2 = advisor.advise(
-        make_profile(
-            "pp2-clamp",
-            num_layers=8,
-            num_attention_layers=8,
-            hidden_size=2048,
-            num_attention_heads=16,
-            num_kv_heads=2,
-            head_dim=128,
-            intermediate_size=2048,
-            host_tables=(
-                build_engram_host_table(
-                    name="t0", layers=(0,), h2d_bytes_per_token=100.0
-                ),
+    # PP>1 E2E overlap bound: per_op_ovl_us <= assumed_diff_us and <= base_gain_us.
+    ovl_prof = make_profile(
+        "pp2-clamp",
+        num_layers=8,
+        num_attention_layers=8,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_kv_heads=2,
+        head_dim=128,
+        intermediate_size=2048,
+        host_tables=(
+            build_engram_host_table(
+                name="t5",
+                layers=(5,),
+                table_bytes_total=100_000_000,
+                h2d_bytes_per_token=100_000.0,
             ),
         ),
-        make_workload("decode", batch=8, tp=8, pp=2, context=1024),
-        tpu7x,
     )
+    ovl_wl = make_workload("decode", batch=8, tp=8, pp=2, context=1024)
+    ovl_pp2 = advisor.advise(ovl_prof, ovl_wl, tpu7x)
     ovl_items = [
         a
         for a in ovl_pp2.unresolved_assumptions
         if a["name"] == "per_op_collective_overlap"
     ]
-    if ovl_items:
-        ovl_v = cast("float", ovl_items[0]["value"])
-        tot_po = roofline.evaluate_pipeline_stage_totals(
-            make_profile(
-                "pp2-clamp",
-                num_layers=8,
-                num_attention_layers=8,
-                hidden_size=2048,
-                num_attention_heads=16,
-                num_kv_heads=2,
-                head_dim=128,
-                intermediate_size=2048,
-                host_tables=(
-                    build_engram_host_table(
-                        name="t0", layers=(0,), h2d_bytes_per_token=100.0
-                    ),
-                ),
-            ),
-            make_workload("decode", batch=8, tp=8, pp=2, context=1024),
-            tpu7x,
-            ovl_pp2.scopes,
+    assert ovl_items
+    ovl_v = cast("float", ovl_items[0]["value"])
+    eval_res = roofline.evaluate_scopes_with_context(ovl_prof, ovl_wl, tpu7x)
+    inputs = verdict._build_eval_inputs(
+        ovl_prof, tpu7x, eval_res, verdict.ScopeEvalOptions()
+    )
+    pp_totals = verdict._resolve_pp_totals(inputs)
+    assert pp_totals is not None
+    po_base, _ = verdict._resolve_measured_per_op(inputs, pp_totals)
+    sel = verdict._select_scopes(inputs, measured_per_op_us=None, pp_totals=pp_totals)
+    fastest = sel.fastest
+    gap_floor = (
+        0.0
+        if inputs.eval_workload.op_overhead_us is None
+        else inputs.eval_workload.op_overhead_us
+    )
+    pure_diff_us = max(
+        0.0,
+        po_base.base_per_op_us
+        - (
+            fastest.step_bound_us
+            - fastest.ops_per_step * gap_floor
+            - fastest.host_head_us
+        ),
+    )
+    _, assumed_diff_us = verdict._zero_hop_gain_split(inputs, fastest, pure_diff_us)
+    ovl_1stg = verdict._compute_per_op_overlap_us(
+        inputs, fastest, po_base.tag, pure_diff_us, assumed_diff_us
+    )
+    assert 0.0 < ovl_1stg <= assumed_diff_us
+    assert (
+        verdict._compute_per_op_overlap_us(
+            inputs, fastest, po_base.tag, pure_diff_us, 1.0
         )
-        rec = ovl_pp2.recommended_scope
-        pure = max(
-            0.0,
-            (tot_po["per_op"].e2e_bound_us - tot_po["per_op"].host_head_us)
-            - (tot_po[rec].e2e_bound_us - tot_po[rec].host_head_us),
-        )
-        assert ovl_v <= round(pure, verdict.ROUND_US_DECIMALS)
+        == 1.0
+    )
+    po_view = verdict._ScopeTotalsView.from_totals(pp_totals["per_op"], gap_floor)
+    f_view = verdict._ScopeTotalsView.from_totals(pp_totals[fastest.scope], gap_floor)
+    _, _, base_gain_us, scale = verdict._pp_pure_and_scale(
+        po_view, f_view, fastest, pure_diff_us
+    )
+    assert ovl_v == pytest.approx(round(ovl_1stg * scale, verdict.ROUND_US_DECIMALS))
+    assert ovl_v <= round(base_gain_us, verdict.ROUND_US_DECIMALS)
 
 
 # HF and preset PLE/Engram parsing and validation.
@@ -1102,7 +1202,10 @@ def test_hf_and_preset_ple_engram_parsing(
         ),
         name="ple-prime",
     )
-    assert ple_p.host_tables[0].table_bytes_total == exp_bytes
+    assert ple_p.host_tables[0].table_bytes_total == exp_bytes * constants.BF16_BYTES
+    assert ple_p.host_tables[0].h2d_bytes_per_token == pytest.approx(
+        float(ple_dim * constants.BF16_BYTES)
+    )
     assert ple_p.host_tables[0].replicated_projection is True
 
     # Dilated conv window state & dtype sensitivity + unsupported dtype rejection.
@@ -1228,6 +1331,7 @@ def test_hf_and_preset_ple_engram_parsing(
     assert sm_engram.host_tables[0].h2d_bytes_per_token == pytest.approx(
         float(3 * 8 * exp_row_b)
     )
+    assert sm_engram.host_tables[0].dense_proj_params == 3 * 8 * 16 * (4 + 1) * 2048
     with pytest.raises(
         models.UnsupportedArchitectureError, match="engram_num_embeddings"
     ):
@@ -1280,6 +1384,14 @@ def test_host_table_validation_and_empty_offload(
             table_bytes_total=0,
             h2d_bytes_per_token=0.0,
             shard_axis=cast("constants.HostTableShardAxis", "bad"),
+        )
+    with pytest.raises(errors.MegakernelConfigError, match="lookup_elem_bytes"):
+        specs.HostTableBreakSpec(
+            name="ple",
+            layers=(1,),
+            table_bytes_total=0,
+            h2d_bytes_per_token=0.0,
+            lookup_elem_bytes=0.0,
         )
     with pytest.raises(errors.MegakernelConfigError, match=">= 0"):
         specs.HostTableBreakSpec(
@@ -1442,7 +1554,24 @@ def test_cli_host_table_flags_listing_explain_and_errors(
         )
         == 0
     )
-    assert json.loads(capsys.readouterr().out)["regimes"]
+    sw_hbm = json.loads(capsys.readouterr().out)
+    assert sw_hbm["regimes"]
+    assert (
+        cli.main(
+            [
+                "--model",
+                m_name,
+                "--regime-sweep",
+                "--host-table-hbm",
+                "ple=false",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    sw_cpu = json.loads(capsys.readouterr().out)
+    assert sw_cpu["vmem_reference_scope"] == "layer_group"
+    assert sw_hbm["regimes"] != sw_cpu["regimes"]
     assert (
         cli.main(
             [
@@ -1456,7 +1585,23 @@ def test_cli_host_table_flags_listing_explain_and_errors(
         )
         == 0
     )
-    assert json.loads(capsys.readouterr().out)["candidates"]
+    sg_cpu = json.loads(capsys.readouterr().out)
+    assert sg_cpu["candidates"]
+    assert (
+        cli.main(
+            [
+                "--model",
+                m_name,
+                "--search-layer-groups",
+                "--host-table-hbm",
+                "ple=true",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    sg_hbm = json.loads(capsys.readouterr().out)
+    assert sg_cpu["candidates"] != sg_hbm["candidates"]
 
 
 def test_host_table_recommend_and_advise_regimes_forwarding(
@@ -1626,6 +1771,15 @@ def test_search_layer_groups_beats_per_op_matches_achievable_and_measured() -> N
         ).recommended_scope
         == "per_op"
     )
+
+    no_break_p = make_profile("pp2-no-breaks", num_layers=8)
+    no_break_wl = make_workload("decode", tp=8, pp=2)
+    for pol in (
+        specs.DEFAULT_SEARCH_POLICY,
+        specs.SearchPolicy(equal_split_group_counts=(2,)),
+    ):
+        sg_nb = advisor.search_layer_groups(no_break_p, no_break_wl, chip, policy=pol)
+        assert not any(c.label.startswith("fusion-break") for c in sg_nb.candidates)
 
 
 def test_pp_stage_ranking_per_scope_matches_layer_group_bottleneck() -> None:
@@ -1801,10 +1955,20 @@ def test_microbatch_split_requests_rejects_oversized_token_per_req() -> None:
     assert oversized_scopes["whole_step"].step_bound_us > 0.0
 
     split_wl = make_workload(
-        "prefill", batch=4, isl=8, tp=1, chunk_size=0, max_rows_per_call=16
+        "verify", batch=4, spec_tokens=7, tp=1, max_rows_per_call=16
     )
-    split_scopes = scope_map(advisor.evaluate_scopes(prof, split_wl, chip))
-    assert split_scopes["layer_group"].step_bound_us > 0.0
+    split_lg = scope_map(advisor.evaluate_scopes(prof, split_wl, chip))["layer_group"]
+    half_lg = scope_map(
+        advisor.evaluate_scopes(
+            prof, make_workload("verify", batch=2, spec_tokens=7, tp=1), chip
+        )
+    )["layer_group"]
+    exp_splits = 2
+    assert split_lg.ops_per_step == exp_splits
+    assert split_lg.num_vmem_splits == exp_splits
+    assert split_lg.step_bound_us == pytest.approx(
+        2.0 * half_lg.step_bound_us, abs=US_TOL2
+    )
 
 
 def test_host_table_tp_dp_local_sharding_non_degenerate() -> None:
@@ -1859,15 +2023,6 @@ def test_preset_layout_for_single_owner_consistency() -> None:
             advisor.preset_layout_for(preset, phase=typed_phase, dp=2)
             == preset.saturation
         )
-        assert (
-            advisor.preset_layout_for(preset, phase=typed_phase, mesh=preset.saturation)
-            == preset.saturation
-        )
-    non_matching_sat = replace(preset.saturation, tp=max(1, preset.saturation.tp * 2))
-    assert (
-        advisor.preset_layout_for(preset, phase="decode", mesh=non_matching_sat)
-        == preset.decode
-    )
     with pytest.raises(errors.MegakernelConfigError, match="Unsupported phase"):
         advisor.preset_layout_for(preset, phase=cast("advisor.Phase", "bogus"))
 
@@ -1895,3 +2050,318 @@ def test_preset_layout_for_single_owner_consistency() -> None:
     listing = advisor.format_model_listing()
     for role, layout in preset.named_layouts():
         assert f"{role}: {layout.label()}" in listing
+
+
+def test_custom_megacore_cores_per_host_and_host_table_sharding() -> None:
+    """Verify Megacore cores_per_host and logical device host-table sharding."""
+    t7 = chips.resolve_chip_spec("tpu7x")
+    custom_mc = replace(t7, name="custom_mc", supports_megacore=True)
+    dual_mc = chips.resolve_chip_spec(custom_mc, megacore=True)
+    exp_cores_per_host = constants.CHIPS_PER_HOST * dual_mc.devices_per_chip
+    assert dual_mc.cores_per_host == exp_cores_per_host
+
+    base_p = build_host_table_profile("mc-shard-base", num_layers=8)
+    dp8_wl = make_workload("decode", batch=8, tp=1, dp=8, context=1024)
+    tp2_dp8_wl = make_workload("decode", batch=8, tp=2, dp=8, context=1024)
+    tbl_bytes = 80_000_000_000
+    for axis, wl, exp_div in (
+        ("dp_local", dp8_wl, 4),
+        ("tp_dp_local", dp8_wl, 4),
+        ("dp_local", tp2_dp8_wl, 2),
+        ("tp_dp_local", tp2_dp8_wl, 4),
+    ):
+        tbl = build_engram_host_table(
+            name=f"mc-{axis}",
+            layers=(1,),
+            table_bytes_total=tbl_bytes,
+            h2d_bytes_per_token=0.0,
+            hbm_resident=True,
+            shard_axis=cast("constants.HostTableShardAxis", axis),
+        )
+        ax_p = replace(base_p, host_tables=(tbl,))
+        delta_gb = (
+            advisor.advise(ax_p, wl, dual_mc).hbm_used_gb
+            - advisor.advise(base_p, wl, dual_mc).hbm_used_gb
+        )
+        assert delta_gb == pytest.approx((tbl_bytes / exp_div) / 1e9, abs=2.0 * GB_TOL)
+
+
+def test_ple_and_engram_reuse_hyper_connection_num_streams_and_ple_dtype() -> None:
+    """Verify PLE/Engram reuse hyper_connection streams and FP8/BF16 PLE bytes."""
+    ple_dim, ng_sz, h_per, div = 2560, 3, 8, 128
+    base_ple_ov: dict[str, object] = {
+        "intermediate_size": 7680,
+        "vocab_size": 248320,
+        "ple_layer_ids": [2],
+        "ple_embed_dim": ple_dim,
+        "ple_conv_kernel_size": 4,
+        "ngram_vocab_size_base": 100,
+        "ngram_size": ng_sz,
+        "heads_per_ngram": h_per,
+        "make_ngram_vocab_size_divisible_by": div,
+    }
+    ple_mhc = models.parse_hf_config_profile(
+        make_hf_config(
+            "dense",
+            num_layers=8,
+            hidden_size=2560,
+            text_overrides={**base_ple_ov, "hc_mult": 4, "hc_sinkhorn_iters": 10},
+        ),
+        name="ple-mhc",
+    )
+    int32_b = 4
+    exp_mhc_state = 3 * ng_sz * 2560 * 4 * constants.BF16_BYTES + (ng_sz - 1) * int32_b
+    assert ple_mhc.host_tables[0].state_bytes_per_request == exp_mhc_state
+    assert ple_mhc.host_tables[0].dense_proj_params == 1 * (4 + 1) * 2560 * ple_dim
+
+    eng_lr = models.parse_hf_config_profile(
+        make_hf_config(
+            "dense",
+            num_layers=4,
+            text_overrides={
+                "engram_layer_ids": [1],
+                "engram_num_embeddings": [1024],
+                "engram_head_dim": 16,
+                "hc_count": 4,
+                "hc_lowrank": 64,
+            },
+        ),
+        name="eng-lowrank",
+    )
+    assert eng_lr.host_tables[0].dense_proj_params == 3 * 8 * 16 * (4 + 1) * 2048
+
+    raw_1b_bytes = models.compute_ple_table_bytes(base_ple_ov, 1, ple_dim)
+    text_ple_path = "model.layers.1.ple.ple_embedding.ngram_embedding"
+    full_ple_path = "model.language_model.layers.1.ple.ple_embedding.ngram_embedding"
+    for tag, q_ov, t_ov in (
+        (
+            "qwen38_fp8_convert_ignored",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "modules_to_convert": ["ple.ple_embedding.ngram_embedding"],
+            },
+            {},
+        ),
+        (
+            "fp8_regex_exact_match_only",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "modules_to_not_convert": ["re:.*ngram_embedding.*"],
+            },
+            {},
+        ),
+        (
+            "bare_ngram_embedding",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": ["ngram_embedding"],
+            },
+            {},
+        ),
+        (
+            "short_ple_path_not_skipped",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "modules_to_not_convert": ["ple.ple_embedding.ngram_embedding"],
+            },
+            {},
+        ),
+        (
+            "other_non_ple_layer_ignored",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [
+                    "model.layers.2.ple.ple_embedding.ngram_embedding",
+                    "model.language_model.layers.7.ple.ple_embedding.ngram_embedding",
+                ],
+            },
+            {},
+        ),
+        ("explicit_float8_e4m3fn", None, {"ple_embedding_dtype": "float8_e4m3fn"}),
+    ):
+        fp8_ple_p = models.parse_hf_config_profile(
+            make_hf_config(
+                "dense",
+                num_layers=8,
+                hidden_size=2560,
+                text_overrides={**base_ple_ov, **t_ov},
+                quant_overrides=q_ov,
+            ),
+            name=f"ple-fp8-{tag}",
+        )
+        assert fp8_ple_p.host_tables[0].lookup_elem_bytes == 1.0
+        assert fp8_ple_p.host_tables[0].table_bytes_total == raw_1b_bytes
+        assert fp8_ple_p.host_tables[0].h2d_bytes_per_token == pytest.approx(
+            float(ple_dim)
+        )
+
+    nvfp4_ple_p = models.parse_hf_config_profile(
+        make_hf_config(
+            "dense",
+            num_layers=8,
+            hidden_size=2560,
+            text_overrides={**base_ple_ov, "ple_embedding_dtype": "nvfp4"},
+        ),
+        name="ple-nvfp4",
+    )
+    nvfp4_elem_b = constants.DTYPE_BYTES["nvfp4"]
+    assert nvfp4_ple_p.host_tables[0].lookup_elem_bytes == nvfp4_elem_b
+    assert nvfp4_ple_p.host_tables[0].table_bytes_total == round(
+        raw_1b_bytes * nvfp4_elem_b
+    )
+    assert nvfp4_ple_p.host_tables[0].h2d_bytes_per_token == pytest.approx(
+        float(ple_dim) * nvfp4_elem_b
+    )
+
+    with pytest.raises(
+        models.UnsupportedArchitectureError, match="ple_embedding_dtype"
+    ):
+        models.parse_hf_config_profile(
+            make_hf_config(
+                "dense",
+                num_layers=8,
+                hidden_size=2560,
+                text_overrides={**base_ple_ov, "ple_embedding_dtype": "bfloat16"},
+            ),
+            name="ple-bad-bf16",
+        )
+
+    for tag, q_ov in (
+        ("unquantized", None),
+        (
+            "full_path_vlm_ignored_layers",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [full_ple_path],
+            },
+        ),
+        (
+            "full_path_text_modules_to_not_convert",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": None,
+                "modules_to_not_convert": [text_ple_path],
+            },
+        ),
+        (
+            "empty_ignored_layers_falls_back_to_modules_to_not_convert",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [],
+                "modules_to_not_convert": [text_ple_path],
+            },
+        ),
+        (
+            "shard_0_ignored_layers",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [f"{text_ple_path}.shard_0"],
+            },
+        ),
+        (
+            "vlm_shard_0_ignored_layers",
+            {
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [f"{full_ple_path}.shard_0"],
+            },
+        ),
+        (
+            "compressed_tensors",
+            {
+                "quant_method": "compressed-tensors",
+                "format": "mxfp4-pack-quantized",
+                "config_groups": {
+                    "group_0": {"weights": {"num_bits": 4, "group_size": 32}}
+                },
+            },
+        ),
+        ("mxfp8", {"quant_method": "mxfp8"}),
+    ):
+        bf16_ple_p = models.parse_hf_config_profile(
+            make_hf_config(
+                "dense",
+                num_layers=8,
+                hidden_size=2560,
+                text_overrides=base_ple_ov,
+                quant_overrides=q_ov,
+            ),
+            name=f"ple-bf16-{tag}",
+        )
+        assert bf16_ple_p.host_tables[0].lookup_elem_bytes == float(
+            constants.BF16_BYTES
+        )
+        assert (
+            bf16_ple_p.host_tables[0].table_bytes_total
+            == raw_1b_bytes * constants.BF16_BYTES
+        )
+        assert bf16_ple_p.host_tables[0].h2d_bytes_per_token == pytest.approx(
+            float(ple_dim * constants.BF16_BYTES)
+        )
+
+    mixed_ple_p = models.parse_hf_config_profile(
+        make_hf_config(
+            "dense",
+            num_layers=8,
+            hidden_size=2560,
+            text_overrides={**base_ple_ov, "ple_layer_ids": [2, 4]},
+            quant_overrides={
+                "quant_method": "fp8",
+                "activation_scheme": "dynamic",
+                "ignored_layers": [text_ple_path],
+            },
+        ),
+        name="ple-mixed-fp8-bf16",
+    )
+    two_layer_1b_bytes = models.compute_ple_table_bytes(base_ple_ov, 2, ple_dim)
+    exp_mixed_table_bytes = raw_1b_bytes * constants.BF16_BYTES + (
+        two_layer_1b_bytes - raw_1b_bytes
+    )
+    assert mixed_ple_p.host_tables[0].layers == (1, 3)
+    assert mixed_ple_p.host_tables[0].lookup_elem_bytes == pytest.approx(
+        (float(constants.BF16_BYTES) + 1.0) / 2.0
+    )
+    assert mixed_ple_p.host_tables[0].h2d_bytes_per_token == pytest.approx(
+        float(ple_dim) * (float(constants.BF16_BYTES) + 1.0)
+    )
+    assert mixed_ple_p.host_tables[0].table_bytes_total == exp_mixed_table_bytes
+
+    # TP-sharded PLE AllReduce casts FP8 1B->2B BF16 and keeps BF16 at 2B/elem.
+    tpu7x = make_chip()
+    fp8_tbl = specs.HostTableBreakSpec(
+        name="ple",
+        layers=(1,),
+        table_bytes_total=800_000_000,
+        h2d_bytes_per_token=8_000_000.0,
+        hbm_resident=True,
+        shard_axis="tp",
+        lookup_elem_bytes=1.0,
+    )
+    bf16_tbl = replace(
+        fp8_tbl,
+        table_bytes_total=1_600_000_000,
+        h2d_bytes_per_token=16_000_000.0,
+        lookup_elem_bytes=float(constants.BF16_BYTES),
+    )
+    base_tp_p = build_host_table_profile("ple-ar-parity", num_layers=4)
+    tp4_wl = make_workload("decode", batch=4, tp=4, dp=1)
+    comm_fp8 = scope_map(
+        advisor.evaluate_scopes(
+            replace(base_tp_p, host_tables=(fp8_tbl,)), tp4_wl, tpu7x
+        )
+    )["per_op"].comm_us
+    comm_bf16 = scope_map(
+        advisor.evaluate_scopes(
+            replace(base_tp_p, host_tables=(bf16_tbl,)), tp4_wl, tpu7x
+        )
+    )["per_op"].comm_us
+    assert comm_bf16 == pytest.approx(comm_fp8, abs=US_TOL2)

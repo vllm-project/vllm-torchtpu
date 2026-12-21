@@ -31,7 +31,7 @@ from functools import lru_cache
 from math import ceil, gcd
 from pathlib import Path
 from types import MappingProxyType
-from typing import NamedTuple, NoReturn, Protocol, TypedDict, Unpack, get_args
+from typing import NamedTuple, NoReturn, TypedDict, Unpack, get_args
 
 from vllm_torchtpu.megakernel.core import errors
 
@@ -280,6 +280,7 @@ PRESET_HOST_TABLE_KEYS: frozenset[str] = frozenset(
         "state_bytes_per_request",
         "dense_proj_params",
         "replicated_projection",
+        "lookup_elem_bytes",
     }
 )
 HF_SPARSE_ATTENTION_CONFIG_KEYS: frozenset[str] = frozenset(
@@ -339,6 +340,7 @@ class _QuantFields:
     dense_unquantized: bool
     activation_scheme: str
     expert_weight_block_k: int | None = None
+    quant_map: Mapping[str, object] = MappingProxyType({})
 
 
 @dataclass(frozen=True)
@@ -1246,6 +1248,7 @@ def _extract_quant_fields(
         has_explicit_torch_dtype=has_torch_dtype,
         dense_unquantized=dense_unquantized,
         activation_scheme=activation_scheme,
+        quant_map=quant_map,
     )
 
 
@@ -1722,6 +1725,7 @@ def _parse_hf_hyper_connection(
     return None
 
 
+@lru_cache(maxsize=4096)
 def _is_prime(value: int) -> bool:
     """Return True when integer `value` is prime."""
     p2, p3 = 2, 3
@@ -1732,12 +1736,14 @@ def _is_prime(value: int) -> bool:
     )
 
 
-def compute_ple_table_bytes(
-    text_config: Mapping[str, object], ple_layer_count: int, ple_dim: int
-) -> int:
-    """Derive total Per-Layer Embedding (PLE) table bytes from n-gram config."""
+def _ple_layer_row_counts(
+    text_config: Mapping[str, object],
+    ple_layer_count: int,
+    ple_dim: int,
+) -> tuple[tuple[int, ...], int]:
+    """Return `(per_layer_padded_rows, col_dim)` for PLE n-gram tables."""
     if ple_layer_count <= 0 or ple_dim <= 0:
-        return 0
+        return (), 0
     base = _hf_int_scalar(text_config, "ngram_vocab_size_base", default=0, lo=0)
     ngram_size = _hf_int_scalar(text_config, "ngram_size", default=3, lo=2)
     heads_per_ngram = _hf_int_scalar(text_config, "heads_per_ngram", default=8, lo=1)
@@ -1745,11 +1751,12 @@ def compute_ple_table_bytes(
     if ple_dim % ngram_heads != 0:
         _arch_err(f"ple_embed_dim ({ple_dim}) must be divisible by {ngram_heads}")
     if base <= 0:
-        return 0
+        return (0,) * ple_layer_count, ple_dim // ngram_heads
     div = _hf_int_scalar(
         text_config, "make_ngram_vocab_size_divisible_by", default=128, lo=1
     )
-    total_rows, prime = 0, base - 1
+    layer_rows: list[int] = []
+    prime = base - 1
     for _ in range(ple_layer_count):
         layer_sum = 0
         for _ in range(ngram_heads):
@@ -1757,8 +1764,22 @@ def compute_ple_table_bytes(
             while not _is_prime(prime):
                 prime += 1
             layer_sum += prime
-        total_rows += ceil(layer_sum / div) * div
-    return total_rows * (ple_dim // ngram_heads)
+        layer_rows.append(ceil(layer_sum / div) * div)
+    return tuple(layer_rows), ple_dim // ngram_heads
+
+
+def compute_ple_table_bytes(
+    text_config: Mapping[str, object],
+    ple_layer_count: int,
+    ple_dim: int,
+    *,
+    elem_bytes: float = 1.0,
+) -> int:
+    """Derive PLE table bytes from n-gram primes (see `models/qwen4_exp`)."""
+    if elem_bytes <= 0.0 or not math.isfinite(elem_bytes):
+        _arch_err(f"PLE elem_bytes must be positive and finite, got {elem_bytes!r}")
+    layer_rows, col_dim = _ple_layer_row_counts(text_config, ple_layer_count, ple_dim)
+    return round(sum(layer_rows) * col_dim * elem_bytes)
 
 
 def _model_dtype_elem_bytes(model_dtype: str) -> int:
@@ -1770,46 +1791,130 @@ def _model_dtype_elem_bytes(model_dtype: str) -> int:
     return int(eb)
 
 
+def _is_ple_fp8_skipped(quant_map: Mapping[str, object], layer_idx: int) -> bool:
+    """Return whether FP8 `ignored_layers` / `modules_to_not_convert` skips PLE."""
+    raw = quant_map.get("ignored_layers")
+    if not raw:
+        raw = quant_map.get("modules_to_not_convert")
+    ignored_seq = as_sequence(raw) or ()
+    ignored = tuple(entry for entry in ignored_seq if type(entry) is str)
+    if not ignored:
+        return False
+    ignored_set = frozenset(ignored)
+    for root in ("model.layers", "model.language_model.layers"):
+        prefix = f"{root}.{layer_idx}.ple.ple_embedding.ngram_embedding"
+        shard_prefix = f"{prefix}.shard_"
+        if prefix in ignored_set or any(
+            entry.startswith(shard_prefix) for entry in ignored
+        ):
+            return True
+    return False
+
+
+def _resolve_ple_elem_bytes(
+    text_config: Mapping[str, object],
+    quant_map: Mapping[str, object],
+    quant_method: str,
+    *,
+    layer_idx: int,
+) -> float:
+    """Resolve PLE n-gram table element bytes matching `from_quant_config`."""
+    raw_ple_dt = text_config.get("ple_embedding_dtype")
+    if raw_ple_dt is not None:
+        if raw_ple_dt == "nvfp4":
+            return DTYPE_BYTES["nvfp4"]
+        if raw_ple_dt == "float8_e4m3fn":
+            return 1.0
+        _arch_err(
+            f"Unsupported ple_embedding_dtype={raw_ple_dt!r}; "
+            "expected 'nvfp4' or 'float8_e4m3fn'"
+        )
+    if not quant_map and not quant_method:
+        return float(BF16_BYTES)
+    q_method = quant_method.strip().lower()
+    if q_method == "fp8":
+        return float(BF16_BYTES) if _is_ple_fp8_skipped(quant_map, layer_idx) else 1.0
+    # CompressedTensorsConfig, MXFP8, and other supported schemes stay unquantized BF16.
+    return float(BF16_BYTES)
+
+
+@dataclass(frozen=True, slots=True)
+class _HfHostTableContext:
+    """Geometry, stream, and quantization context for HF host tables."""
+
+    num_layers: int
+    hidden_size: int
+    model_dtype: str = "bf16"
+    streams: int = 1
+    quant_map: Mapping[str, object] = MappingProxyType({})
+    quant_method: str = ""
+
+
 def _parse_hf_ple_table(
     text_config: Mapping[str, object],
-    num_layers: int,
-    hidden_size: int,
-    *,
-    model_dtype: str = "bf16",
+    ctx: _HfHostTableContext,
 ) -> HostTableBreakSpec | None:
     """Parse optional 1-based Per-Layer Embedding (PLE) table spec from HF config."""
     raw_ids = _hf_int_tuple(text_config.get("ple_layer_ids"), "ple_layer_ids")
-    valid_ids = _validated_layer_indices(raw_ids, "ple_layer_ids", num_layers, base=1)
+    valid_ids = _validated_layer_indices(
+        raw_ids, "ple_layer_ids", ctx.num_layers, base=1
+    )
     if valid_ids is None:
         return None
     layers = tuple(sorted(lid - 1 for lid in valid_ids))
-    dim = _hf_int_scalar(text_config, "ple_embed_dim", default=hidden_size, lo=1)
+    dim = _hf_int_scalar(text_config, "ple_embed_dim", default=ctx.hidden_size, lo=1)
     conv_k = _hf_int_scalar(text_config, "ple_conv_kernel_size", default=4, lo=1)
     ngram = _hf_int_scalar(text_config, "ngram_size", default=3, lo=2)
-    streams = _hf_int_scalar(text_config, "hc_count", default=1, lo=1)
     n_ple = len(layers)
+    layer_elem_bytes = tuple(
+        _resolve_ple_elem_bytes(
+            text_config, ctx.quant_map, ctx.quant_method, layer_idx=lid
+        )
+        for lid in layers
+    )
+    elem_b = (
+        layer_elem_bytes[0]
+        if len(set(layer_elem_bytes)) == 1
+        else sum(layer_elem_bytes) / n_ple
+    )
+    layer_rows, col_dim = _ple_layer_row_counts(text_config, n_ple, dim)
+    table_bytes_total = (
+        round(sum(layer_rows) * col_dim * elem_b)
+        if len(set(layer_elem_bytes)) == 1
+        else round(
+            sum(
+                rows * col_dim * layer_eb
+                for rows, layer_eb in zip(layer_rows, layer_elem_bytes, strict=True)
+            )
+        )
+    )
     conv_b = (
         (conv_k - 1)
         * ngram
-        * hidden_size
-        * streams
-        * _model_dtype_elem_bytes(model_dtype)
+        * ctx.hidden_size
+        * ctx.streams
+        * _model_dtype_elem_bytes(ctx.model_dtype)
     )
     return HostTableBreakSpec(
         name="ple",
         layers=layers,
-        table_bytes_total=compute_ple_table_bytes(text_config, n_ple, dim),
-        h2d_bytes_per_token=float(n_ple * dim),
+        table_bytes_total=table_bytes_total,
+        h2d_bytes_per_token=float(dim) * sum(layer_elem_bytes),
         hbm_resident=True,
         shard_axis="tp",
         state_bytes_per_request=n_ple * (conv_b + (ngram - 1) * INT32_BYTES),
-        dense_proj_params=n_ple * (streams + 1) * hidden_size * dim,
+        dense_proj_params=n_ple * (ctx.streams + 1) * ctx.hidden_size * dim,
         replicated_projection=True,
+        lookup_elem_bytes=elem_b,
     )
 
 
 def _parse_hf_engram_tables(
-    text_config: Mapping[str, object], num_layers: int, hidden_size: int
+    text_config: Mapping[str, object],
+    num_layers: int,
+    hidden_size: int,
+    *,
+    streams: int = 1,
 ) -> tuple[HostTableBreakSpec, ...]:
     """Parse optional 0-based Engram embedding table specs from HF config."""
     raw_ids = _hf_int_tuple(text_config.get("engram_layer_ids"), "engram_layer_ids")
@@ -1827,7 +1932,6 @@ def _parse_hf_engram_tables(
     orders = _hf_int_scalar(text_config, "engram_max_ngram_size", default=4, lo=2) - 1
     heads = _hf_int_scalar(text_config, "engram_n_heads", default=8, lo=1)
     hdim = _hf_int_scalar(text_config, "engram_head_dim", default=256, lo=1)
-    streams = _hf_int_scalar(text_config, "hc_mult", default=1, lo=1)
     proj_p = orders * heads * hdim * (streams + 1) * hidden_size
     row_b = hdim + ceil(hdim / ENGRAM_SCALE_BLOCK_SIZE)
     h2d_b = float(orders * heads * row_b)
@@ -1847,17 +1951,12 @@ def _parse_hf_engram_tables(
 
 def _parse_hf_host_tables(
     text_config: Mapping[str, object],
-    num_layers: int,
-    hidden_size: int,
-    *,
-    model_dtype: str = "bf16",
+    ctx: _HfHostTableContext,
 ) -> tuple[HostTableBreakSpec, ...]:
     """Parse PLE and Engram embedding lookup tables from HF `text_config`."""
-    ple = _parse_hf_ple_table(
-        text_config, num_layers, hidden_size, model_dtype=model_dtype
-    )
+    ple = _parse_hf_ple_table(text_config, ctx)
     return ((ple,) if ple is not None else ()) + _parse_hf_engram_tables(
-        text_config, num_layers, hidden_size
+        text_config, ctx.num_layers, ctx.hidden_size, streams=ctx.streams
     )
 
 
@@ -2002,7 +2101,15 @@ def parse_hf_config_profile(
     )
     hyper_connection = _parse_hf_hyper_connection(text_config)
     host_tables = _parse_hf_host_tables(
-        text_config, num_layers, hidden_size, model_dtype=quant.torch_dtype
+        text_config,
+        _HfHostTableContext(
+            num_layers=num_layers,
+            hidden_size=hidden_size,
+            model_dtype=quant.torch_dtype,
+            streams=hyper_connection.num_streams if hyper_connection is not None else 1,
+            quant_map=quant.quant_map,
+            quant_method=quant.quant_method,
+        ),
     )
     idx_topk, index_head_dim, idx_nheads, idx_layers = (
         (0, 0, 0, 0)
@@ -2400,49 +2507,15 @@ def load_deployment_presets() -> Mapping[str, DeploymentPreset]:
 DEPLOYMENT_PRESETS = load_deployment_presets()
 
 
-class _MeshAxes(Protocol):
-    """Structural 6-axis parallelism shape accepted by `preset_layout_for`."""
-
-    @property
-    def tp(self) -> int:
-        """Return tensor-parallel rank degree."""
-
-    @property
-    def ep(self) -> int:
-        """Return expert-parallel rank degree."""
-
-    @property
-    def dp(self) -> int:
-        """Return data-parallel replica count."""
-
-    @property
-    def pp(self) -> int:
-        """Return pipeline-parallel stage count."""
-
-    @property
-    def dcp(self) -> int:
-        """Return decode context-parallel rank count."""
-
-    @property
-    def pcp(self) -> int:
-        """Return prefill context-parallel rank count."""
-
-
 def get_deployment_preset(model_name: str) -> DeploymentPreset | None:
     """Return the shipped `DeploymentPreset` matching `model_name`, ignoring case."""
     return DEPLOYMENT_PRESETS.get(model_name.strip().lower())
-
-
-def _mesh_tuple(axes: _MeshAxes) -> tuple[int, int, int, int, int, int]:
-    """Return `(tp, ep, dp, pp, dcp, pcp)` axes for preset saturation matching."""
-    return (axes.tp, axes.ep, axes.dp, axes.pp, axes.dcp, axes.pcp)
 
 
 def preset_layout_for(
     preset: DeploymentPreset,
     *,
     phase: Phase,
-    mesh: _MeshAxes | None = None,
     dp: int = 1,
 ) -> ParallelLayout:
     """Select the canonical `prefill`, `saturation`, or `decode` layout for `phase`."""
@@ -2450,9 +2523,7 @@ def preset_layout_for(
         return preset.prefill
     if phase in ("decode", "verify", "mixed"):
         sat = preset.saturation
-        if sat is not None and (
-            (_mesh_tuple(mesh) == _mesh_tuple(sat)) if mesh is not None else dp > 1
-        ):
+        if sat is not None and dp > 1:
             return sat
         return preset.decode
     msg = (

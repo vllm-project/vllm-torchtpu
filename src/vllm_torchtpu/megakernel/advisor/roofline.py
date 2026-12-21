@@ -147,6 +147,7 @@ HOST_TABLE_SHARD_DIVISORS: Mapping[str, Callable[[int, int, int], int]] = (
     MappingProxyType(
         {
             "tp": lambda tp, _dp, _host: tp,
+            # Per-host replica sharding across logical devices left after TP.
             "dp_local": lambda tp, dp, host: max(1, min(dp, max(1, host // tp))),
             "tp_dp_local": lambda tp, dp, host: max(1, min(tp * dp, host)),
         }
@@ -2737,7 +2738,9 @@ class _ScopeContextBuilder:
         if not prof.host_tables:
             return _OpCost(), 0, 0
         pp, tp = max(1, wl.pp), max(1, self.eff_tp)
-        host_cores = max(1, self.chip_spec.cores_per_host)
+        host_devices = max(
+            1, self.chip_spec.cores_per_host // self.chip_spec.cores_per_device
+        )
         cost, stage_proj, ar_calls = _OpCost(), 0, 0
         for tbl in prof.host_tables:
             is_hbm = effective_host_table_hbm_resident(tbl, wl)
@@ -2749,7 +2752,7 @@ class _ScopeContextBuilder:
             )
             if s_frac <= 0.0:
                 continue
-            div = HOST_TABLE_SHARD_DIVISORS[tbl.shard_axis](tp, wl.dp, host_cores)
+            div = HOST_TABLE_SHARD_DIVISORS[tbl.shard_axis](tp, wl.dp, host_devices)
             raw_p = tbl.dense_proj_params * s_frac
             proj = ceil(raw_p if tbl.replicated_projection else raw_p / tp)
             stage_proj += proj
@@ -2762,7 +2765,11 @@ class _ScopeContextBuilder:
                 res_b += (float(tbl.table_bytes_total) / div) * s_frac
                 read_b = lookup_b / float(div) if tbl.shard_axis == "tp" else lookup_b
                 if tbl.shard_axis == "tp" and tp > 1 and lookup_b > 0.0:
-                    ar_b, ar_calls = lookup_b * float(BF16_BYTES), ar_calls + s_layers
+                    # Looked-up rows are dequantized to BF16 before TP all-reduce.
+                    ar_b, ar_calls = (
+                        lookup_b * (float(BF16_BYTES) / tbl.lookup_elem_bytes),
+                        ar_calls + s_layers,
+                    )
             else:
                 h2d_b = lookup_b
             cost = cost + _OpCost(

@@ -1439,6 +1439,7 @@ def _resolve_requested_layout(
     sweep_options: RegimeSweepOptions,
     phase: Phase,
     base_execution: ExecutionMode | None = None,
+    base_host_overrides: tuple[tuple[str, bool], ...] | None = None,
 ) -> ParallelismSearchOptions:
     """Extract requested 6-axis mesh options from `RegimeSweepOptions`."""
     layout_source = (
@@ -1455,6 +1456,11 @@ def _resolve_requested_layout(
         execution=(
             sweep_options.layout.execution
             if sweep_options.layout is not None and base_execution is None
+            else None
+        ),
+        host_table_hbm_overrides=(
+            sweep_options.layout.host_table_hbm_overrides
+            if sweep_options.layout is not None and base_host_overrides is None
             else None
         ),
         policy=sweep_options.policy,
@@ -1478,7 +1484,10 @@ def advise_regimes(
     model_profile = resolve_model_profile(profile)
     chip_spec = resolve_chip_spec(chip)
     requested_layout = _resolve_requested_layout(
-        sweep_options, base_workload.phase, base_workload.execution
+        sweep_options,
+        base_workload.phase,
+        base_workload.execution,
+        base_workload.host_table_hbm_overrides,
     )
     if (
         requested_layout.tp == 1

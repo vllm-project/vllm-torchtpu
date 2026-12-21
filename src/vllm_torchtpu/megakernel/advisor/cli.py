@@ -1479,7 +1479,7 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
-            host_table_hbm_overrides=_parse_host_table_hbm(args.host_table_hbm),
+            host_table_hbm_overrides=base_workload.host_table_hbm_overrides,
             kv_page_size=args.kv_page_size,
             measurements=measurements_path,
         )

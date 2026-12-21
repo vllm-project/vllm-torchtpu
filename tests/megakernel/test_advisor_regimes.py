@@ -32,6 +32,8 @@ if TYPE_CHECKING:
 import pytest
 
 from tests.megakernel.advisor_test_helpers import (
+    build_engram_host_table,
+    build_host_table_profile,
     find_regime_by_label_prefix,
     load_hf_snapshot,
     load_hf_snapshot_config,
@@ -4013,14 +4015,13 @@ def test_tailoring_guide_rule2_handles_compute_saturated_and_unequal_ceilings() 
     assert "for both" not in ring_rule_two
 
 
-@pytest.mark.parametrize("model_slug", sorted(models.MODEL_PRESETS))
-def test_sweep_header_and_rule1_distinguish_adaptive_ring_from_min_static(
-    model_slug: str,
+def _assert_sweep_header_and_rule1(
+    profile_or_slug: advisor.ModelProfile | str,
+    *,
+    expect_adaptive: bool,
 ) -> None:
-    """Verify header and Rule 1 track adaptive-ring vs fixed-slot static budgets."""
-    profile = advisor.resolve_model_profile(model_slug)
-    expect_adaptive = not any(not table.hbm_resident for table in profile.host_tables)
-    sweep = advisor.advise_regimes(model_slug, "tpu7x")
+    """Assert sweep header and Rule 1 track adaptive-ring vs fixed-slot budgets."""
+    sweep = advisor.advise_regimes(profile_or_slug, "tpu7x")
     min_static_mib = sweep.vmem_min_static_mib
     assert min_static_mib is not None
 
@@ -4078,6 +4079,26 @@ def test_sweep_header_and_rule1_distinguish_adaptive_ring_from_min_static(
         int(fit_mib * (1 << 20)) - int(parsed_static_mib * (1 << 20))
     ) // sweep.per_token_vmem_bytes
     assert expected_tokens == sweep.max_vmem_tokens
+
+
+@pytest.mark.parametrize("model_slug", sorted(models.MODEL_PRESETS))
+def test_sweep_header_and_rule1_distinguish_adaptive_ring_from_min_static(
+    model_slug: str,
+) -> None:
+    """Verify header and Rule 1 track adaptive-ring vs fixed-slot static budgets."""
+    profile = advisor.resolve_model_profile(model_slug)
+    expect_adaptive = not any(not table.hbm_resident for table in profile.host_tables)
+    _assert_sweep_header_and_rule1(profile, expect_adaptive=expect_adaptive)
+
+
+def test_sweep_header_and_rule1_offloaded_host_table_fixed_slot() -> None:
+    """Verify offloaded host-table profiles exercise fixed-slot header and Rule 1."""
+    offloaded_prof = build_host_table_profile(
+        "offload-fixed-slot",
+        num_layers=8,
+        host_tables=(build_engram_host_table(),),
+    )
+    _assert_sweep_header_and_rule1(offloaded_prof, expect_adaptive=False)
 
 
 def test_sweep_header_keeps_min_static_when_regimes_empty() -> None:
