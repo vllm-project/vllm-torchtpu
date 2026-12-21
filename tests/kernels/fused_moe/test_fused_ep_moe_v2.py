@@ -511,7 +511,7 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
     where `kernel.combine_step_tokens(t_local) > 0` dispatches to the Pallas
     DMA/reduce combine kernel (`_build_combine_kernel`), with `arrivals` and
     `arrival_scales` explicitly poisoned with `NaN` at all sentinel positions,
-    followed by the layer's `jnp.where(row_routes, combined, jnp.zeros_like(combined))`.
+    and checks the combine's own output: padded rows must come out zero.
     """
     t_local = kernel.COMBINE_MIN_TOKENS
     assert kernel.combine_step_tokens(t_local) > 0

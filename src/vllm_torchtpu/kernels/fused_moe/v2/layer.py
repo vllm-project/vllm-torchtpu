@@ -892,9 +892,7 @@ def fused_ep_moe_v2(
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, _, _ = unpack_operands(
-            scales_gating_biases
-        )
+        _, _, gate_l, hash_l, score_bias_l, _, _ = unpack_operands(scales_gating_biases)
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
         topk_weights, packed, *_ = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l
