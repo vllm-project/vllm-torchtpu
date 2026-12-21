@@ -326,9 +326,6 @@ def _qnorm_rope_kernel(
     in_index_map = (
         (lambda i: (i, 0, 0)) if len(in_block_shape) == 3 else (lambda i: (i, 0))
     )
-    out_index_map = (
-        (lambda i: (i, 0, 0)) if len(out_block_shape) == 3 else (lambda i: (i, 0))
-    )
     in_spec = pl.BlockSpec(
         block_shape=in_block_shape,
         memory_space=pltpu.VMEM,
@@ -337,7 +334,7 @@ def _qnorm_rope_kernel(
     out_spec = pl.BlockSpec(
         block_shape=out_block_shape,
         memory_space=pltpu.VMEM,
-        index_map=out_index_map,
+        index_map=lambda i: (i, 0, 0),
     )
     cos_sin_spec = pl.BlockSpec(
         block_shape=(tile_n, rotary_dim),
@@ -597,9 +594,14 @@ def qnorm_rope(
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
         input_output_aliases = {0: 0}
     else:
-        assert head_dim is not None, "head_dim is required for 2D qnorm_rope input"
+        if head_dim is None:
+            raise ValueError("head_dim is required for 2D qnorm_rope input")
         resolved_head_dim = head_dim
-        assert x.shape[1] % resolved_head_dim == 0
+        if x.shape[1] % resolved_head_dim != 0:
+            raise ValueError(
+                f"channels {x.shape[1]} must be divisible by "
+                f"head_dim {resolved_head_dim}"
+            )
         rows_per_token = x.shape[1] // resolved_head_dim
         in_block_shape = (tile_n, x.shape[1])
         out_block_shape = (tile_n, rows_per_token, resolved_head_dim)

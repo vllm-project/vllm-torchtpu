@@ -222,6 +222,44 @@ class RopeQuantTest(parameterized.TestCase):
         np.testing.assert_array_equal(np.asarray(s_2d), np.asarray(s_3d))
         assert_bits_equal(q_2d, q_3d)
 
+    @parameterized.product(
+        num_tokens=(8, 64, 256),
+        inverse=(False, True),
+    )
+    def test_matches_reference_2d_single_head(self, num_tokens, inverse):
+        """2D [T, 128] without head_dim preserves the ([T, 128], [T]) contract."""
+        shape = (num_tokens, 128)
+        rng = np.random.default_rng(3)
+        x = rng.normal(size=shape).astype(jnp.bfloat16)
+        positions = rng.integers(0, 4096, size=(num_tokens,)).astype(np.int32)
+        cos_sin_cache = make_cos_sin_cache(4096, ROTARY_DIM, 3)
+
+        q_expected, scales_expected = quant_ref_impl(
+            rope_ref_impl(
+                x.astype(np.float32), positions, cos_sin_cache, inverse=inverse
+            ),
+            jnp.float8_e4m3fn,
+        )
+        q, scales = rope_quant(
+            jnp.asarray(x),
+            jnp.asarray(cos_sin_cache[positions]),
+            inverse=inverse,
+            quant_dtype=jnp.float8_e4m3fn,
+        )
+        assert q.shape == shape
+        assert scales.shape == (num_tokens,)
+        np.testing.assert_allclose(
+            np.asarray(scales), np.asarray(scales_expected), rtol=1e-6, atol=1e-6
+        )
+        assert_bits_equal(q, q_expected)
+
+    def test_2d_without_head_dim_rejects_non_lane_width(self):
+        """2D input wider than 128 without head_dim still raises ValueError."""
+        x = jnp.zeros((8, 256), dtype=jnp.bfloat16)
+        cos_sin = jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32)
+        with pytest.raises(ValueError, match="quantization requires head_dim == 128"):
+            rope_quant(x, cos_sin, quant_dtype=jnp.float8_e4m3fn)
+
 
 class QNormRopeTest(parameterized.TestCase):
     """RoPE fused with the per-head RMSNorm that precedes it on ``q``."""
