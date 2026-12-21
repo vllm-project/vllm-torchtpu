@@ -705,8 +705,8 @@ class RaidenOffloadingManager(OffloadingManager):
         # `build_store_storage_backend_config`. Empty keeps the store DRAM-only.
         secondary_backend_configs: Sequence[object] = (),
         dp_rank: int = 0,
-        # Most local load sub-blocks in flight at once (0: no bound); see
-        # `_launch_queued_loads`.
+        # Most load sub-blocks (local and remote) in flight at once (0: no
+        # bound); see `_launch_queued_loads`.
         max_inflight_load_sub_blocks: int = 0,
         # Most local load copies (runs of host- and HBM-consecutive
         # sub-blocks) in flight at once, with the sub-block bound on (0: no
@@ -877,8 +877,8 @@ class RaidenOffloadingManager(OffloadingManager):
         self._hash_to_admission: dict[bytes, Admission] = {}
         self._finished: list[FinishedJob] = []
 
-        # Load pacing: launched-but-unresolved local load sub-hashes, and the
-        # local loads still waiting for room.
+        # Load pacing: launched-but-unresolved load sub-hashes (local and
+        # remote), and the loads still waiting for room.
         self._max_inflight_loads = max_inflight_load_sub_blocks
         self._inflight_loads: set[bytes] = set()
         self._queued_loads: deque[_QueuedLoad] = deque()
@@ -2831,7 +2831,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 head.run_starts = head.run_starts[take:]
             hashes, device_ids = head.hashes[:take], head.device_ids[:take]
             head.hashes, head.device_ids = head.hashes[take:], head.device_ids[take:]
-            if not head.hashes and not head.remote_batches:
+            if not head.hashes:
                 self._queued_loads.popleft()
             if self._store.load(hashes, device_ids):
                 self._inflight_loads.update(hashes)
@@ -2841,7 +2841,7 @@ class RaidenOffloadingManager(OffloadingManager):
                     )
                     self._load_stats.add(len(hashes), sum(starts))
                 continue
-            unlaunched = hashes + self._queued_remaining_hashes(head)
+            unlaunched = hashes + head.hashes
             logger.error(
                 "TPURaidenOffloadingConnector: load job %d: load() launch failed "
                 "for %d sub-blocks",

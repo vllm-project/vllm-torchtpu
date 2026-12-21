@@ -44,7 +44,6 @@ from __future__ import annotations
 import collections
 import functools
 import hashlib
-import inspect
 import math
 import time
 from collections import Counter, deque
@@ -720,7 +719,9 @@ def layout_from_tensors(
 
 
 @functools.cache
-def _device_programs(layout: StagingLayout):
+def _device_programs(
+    layout: StagingLayout,
+) -> tuple[Callable[..., Any], Callable[..., Any]]:
     """The compiled pack and unpack of one layout (torch_tpu only)."""
     import torch
     from torch_tpu._internal import pallas
@@ -861,6 +862,10 @@ class StagingBuffer:
                 self.layout.staging_shape, dtype=torch.int8, device=device
             )
         self._programs = programs or _device_programs
+        # Cached device scalar tensors `[count]` (int32) for DMA `num_valid`,
+        # uploaded once with a blocking copy so no temporary CPU buffer is ever
+        # read asynchronously after returning.
+        self._valid_count_tensors: dict[int, torch.Tensor] = {}
 
     @property
     def row_bytes(self) -> int:
@@ -872,6 +877,15 @@ class StagingBuffer:
         return torch.tensor(values, dtype=torch.int32).to(
             self.device, non_blocking=True
         )
+
+    def _valid_count_tensor(self, count: int) -> torch.Tensor:
+        t = self._valid_count_tensors.get(count)
+        if t is None:
+            import torch
+
+            t = torch.tensor([count], dtype=torch.int32).to(self.device)
+            self._valid_count_tensors[count] = t
+        return t
 
     def pack(self, blocks: Sequence[int], rows: Sequence[int]) -> None:
         """Staging row `rows[i]` <- every page of block `blocks[i]`."""
@@ -886,20 +900,19 @@ class StagingBuffer:
         import torch
 
         run_pack, _ = self._programs(self.layout)
-        pass_valid = len(inspect.signature(run_pack).parameters) >= 5
         chunk = self.max_chunk_pairs
         with torch.no_grad():
             for start in range(0, len(blocks), chunk):
                 chunk_blocks = blocks[start : start + chunk]
                 chunk_rows = rows[start : start + chunk]
                 blocks_p, rows_p = pad_pairs(chunk_blocks, chunk_rows)
-                if pass_valid:
+                if self.layout.dma:
                     run_pack(
                         self.tensor,
                         self.pools,
                         self._indices(blocks_p),
                         self._indices(rows_p),
-                        self._indices([len(chunk_blocks)]),
+                        self._valid_count_tensor(len(chunk_blocks)),
                     )
                 else:
                     run_pack(
@@ -932,16 +945,15 @@ class StagingBuffer:
         import torch
 
         _, run_unpack = self._programs(self.layout)
-        pass_valid = len(inspect.signature(run_unpack).parameters) >= 5
         with torch.no_grad():
-            if pass_valid:
+            if self.layout.dma:
                 valid = len(rows) if num_valid is None else num_valid
                 run_unpack(
                     self.pools,
                     self.tensor,
                     self._indices(rows),
                     self._indices(blocks),
-                    self._indices([valid]),
+                    self._valid_count_tensor(valid),
                 )
             else:
                 run_unpack(

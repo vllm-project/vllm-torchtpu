@@ -1261,6 +1261,7 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     )
     from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
         TPUConnector,
+        TPUConnectorWorker,
         TPURaidenConnectorWorker,
         _Stage3LoadMeta,
     )
@@ -1293,14 +1294,12 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     def _make_sibling(
         *,
         is_producer: bool = False,
-        stage3_enabled: bool = True,
         packed: bool = True,
         reqs_to_load: dict | None = None,
     ) -> TPUConnector:
         worker = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
         worker.is_producer = is_producer
         worker._stage3_packed = object() if packed else None
-        worker._raiden_stage3_enabled = lambda: stage3_enabled  # type: ignore[method-assign]
         worker.process_send_load = (  # type: ignore[method-assign]
             lambda *_a, **_kw: events.append("sibling_start")
         )
@@ -1394,15 +1393,33 @@ def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_lo
     assert sib_prod.has_direct_hbm_loads() is False
 
     # 5. Legacy Raiden empty release vs direct HBM read.
-    sib_leg_rel = _make_sibling(
-        stage3_enabled=False, packed=False, reqs_to_load={"r4": legacy_release}
-    )
+    sib_leg_rel = _make_sibling(packed=False, reqs_to_load={"r4": legacy_release})
     assert sib_leg_rel.has_direct_hbm_loads() is False
-    sib_leg_dir = _make_sibling(
-        stage3_enabled=False, packed=False, reqs_to_load={"r5": legacy_direct}
-    )
+    sib_leg_dir = _make_sibling(packed=False, reqs_to_load={"r5": legacy_direct})
     assert sib_leg_dir.has_direct_hbm_loads() is True
     events.clear()
     multi._connectors = [_FakeOffload(), sib_leg_dir]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
+
+    # 6. ZMQ/SHM TPUConnectorWorker direct HBM load vs release/fail_only.
+    zmq_worker = TPUConnectorWorker.__new__(TPUConnectorWorker)
+    zmq_worker._stop_event = MagicMock()
+    zmq_worker._coord_teardown = lambda: None  # type: ignore[method-assign]
+    zmq_worker.process_send_load = (  # type: ignore[method-assign]
+        lambda *_a, **_kw: events.append("sibling_start")
+    )
+    zmq_conn = TPUConnector.__new__(TPUConnector)
+    zmq_conn.connector_worker = zmq_worker
+    zmq_conn._connector_metadata = TPUConnectorMetadata(
+        reqs_to_load={"r4": legacy_release}
+    )
+    assert zmq_conn.has_direct_hbm_loads() is False
+    zmq_conn._connector_metadata = TPUConnectorMetadata(
+        reqs_to_load={"r5": legacy_direct}
+    )
+    assert zmq_conn.has_direct_hbm_loads() is True
+    events.clear()
+    multi._connectors = [_FakeOffload(), zmq_conn]
     multi.start_load_kv(object())
     assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]

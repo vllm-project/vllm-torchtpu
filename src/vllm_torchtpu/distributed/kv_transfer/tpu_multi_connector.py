@@ -62,6 +62,14 @@ class UrgentPackSyncConnector(Protocol):
 
 
 @runtime_checkable
+class DirectHbmLoadConnector(Protocol):
+    """Protocol for sibling connectors that report whether the current step
+    submits out-of-band transfers directly into KV HBM blocks."""
+
+    def has_direct_hbm_loads(self) -> bool: ...
+
+
+@runtime_checkable
 class SuffixComposableConnector(Protocol):
     """Protocol for P/D consumer connectors that can load a suffix past a
     prefix loaded by another MultiConnector child."""
@@ -404,13 +412,13 @@ class TPUMultiConnector(MultiConnector):
         ]
         for c in offload_children:
             c.start_load_kv(forward_context, **kwargs)
-        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
-
         has_sibling_direct_loads = any(
             c.has_direct_hbm_loads()
-            if isinstance(c, TPUConnector)
-            else isinstance(c._connector_metadata, TPUConnectorMetadata)
-            and bool(c._connector_metadata.reqs_to_load)
+            if isinstance(c, DirectHbmLoadConnector)
+            else (
+                isinstance(c._connector_metadata, TPUConnectorMetadata)
+                and bool(c._connector_metadata.reqs_to_load)
+            )
             for c in other_children
         )
         if has_sibling_direct_loads:

@@ -625,17 +625,21 @@ class TestStagingKernelsTrace(unittest.TestCase):
                 self.assertTrue(np.array_equal(db[b], want), f"pool={k} block={b}")
 
     def test_staging_buffer_passes_num_valid_to_five_arg_programs(self):
-        """StagingBuffer passes the exact unpadded pair count to 5-arg DMA
+        """StagingBuffer passes cached device num_valid tensors to DMA
         programs across pack, unpack, and precompile."""
-        seen_pack: list[tuple[int, int]] = []
-        seen_unpack: list[tuple[int, int]] = []
+        seen_pack: list[tuple[int, int, torch.Tensor]] = []
+        seen_unpack: list[tuple[int, int, torch.Tensor]] = []
 
         def spy_five_arg(_layout):
             def run_pack(staging, pools, blocks, rows, num_valid):
-                seen_pack.append((int(blocks.shape[0]), int(num_valid.item())))
+                seen_pack.append(
+                    (int(blocks.shape[0]), int(num_valid.item()), num_valid)
+                )
 
             def run_unpack(pools, staging, rows, blocks, num_valid):
-                seen_unpack.append((int(rows.shape[0]), int(num_valid.item())))
+                seen_unpack.append(
+                    (int(rows.shape[0]), int(num_valid.item()), num_valid)
+                )
 
             return run_pack, run_unpack
 
@@ -650,14 +654,18 @@ class TestStagingKernelsTrace(unittest.TestCase):
             wide=True,
         )
         buf.pack([1, 2, 3], [0, 1, 2])
+        buf.pack([4, 5, 6], [3, 4, 5])
         buf.unpack([0, 1, 2, 3, 4, 5, 6, 7, 8], [0, 1, 2, 3, 4, 5, 6, 7, 8])
-        self.assertEqual(seen_pack, [(8, 3)])
-        self.assertEqual(seen_unpack, [(32, 9)])
+        self.assertEqual([(b, v) for b, v, _ in seen_pack], [(8, 3), (8, 3)])
+        # Repeated count reuses the exact cached device tensor (zero per-call H2D).
+        self.assertIs(seen_pack[0][2], seen_pack[1][2])
+        self.assertEqual([(r, v) for r, v, _ in seen_unpack], [(32, 9)])
         seen_pack.clear()
         seen_unpack.clear()
         buf.precompile(max_pairs=16)
-        self.assertEqual(seen_pack, [(8, 8), (32, 16)])
-        self.assertEqual(seen_unpack, [(8, 8), (32, 16)])
+        self.assertEqual([(b, v) for b, v, _ in seen_pack], [(8, 8), (32, 16)])
+        self.assertEqual([(r, v) for r, v, _ in seen_unpack], [(8, 8), (32, 16)])
+        self.assertIs(seen_pack[0][2], seen_unpack[0][2])
 
 
 class TestStagingHelpers(unittest.TestCase):
