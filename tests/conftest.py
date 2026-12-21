@@ -30,10 +30,15 @@ os.environ.setdefault("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 os.environ.setdefault("VLLM_NO_USAGE_STATS", "1")
 os.environ.setdefault("VLLM_DO_NOT_TRACK", "1")
 
+from collections.abc import Iterator
 from types import SimpleNamespace
 
 import pytest
 import torch
+
+from tests.cpu_memory import (
+    _reclaim_cpu_jax_memory,
+)
 
 
 def pytest_collection_modifyitems(items):
@@ -95,6 +100,23 @@ def _reset_compile_cache_key_registry():
     tpu_compiler._MODEL_ENV_FACTORS.clear()
     tpu_compiler._MODEL_ENV_FACTORS.update(factors)
     tpu_compiler._COMPILE_HASH_COMPUTED = computed
+
+
+@pytest.fixture(autouse=True, scope="module")
+def _reclaim_cpu_memory_per_module() -> Iterator[None]:
+    """After every module on CPU, JAX's caches are cleared and the heap
+    trimmed (on TPU it only collects garbage). A CPU CI shard runs about a
+    third of the test files in one pytest process, and interpret-mode kernels
+    leave their compiled executables in JAX's process-wide caches, so without
+    this a later module can run out of XLA:CPU JIT space ("Failed to
+    materialize symbols"). Several qwen4_exp modules also start an 8-device
+    worker subprocess whose peak adds to what the parent still holds.
+
+    Defined here rather than in a subdirectory conftest: pytest 9.1 drops a
+    subdirectory conftest's fixtures when the file arguments go back into
+    that directory."""
+    yield
+    _reclaim_cpu_jax_memory()
 
 
 @pytest.fixture(autouse=True)
