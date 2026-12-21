@@ -20,6 +20,7 @@ engine core's input thread packs each prompt ahead (`install_prompt_prepack`).
 It calls `pack_new_request_block_ids` on every step too.
 """
 
+import time
 import weakref
 from array import array
 from importlib.metadata import entry_points
@@ -33,8 +34,8 @@ from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
 
-# Tokens converted per call when packing a prompt, so the input thread yields
-# the GIL to the engine loop between slices.
+# Tokens converted per call when packing a prompt (~0.4 ms), so the input
+# thread can release the GIL to the engine loop between slices.
 _PACK_SLICE = 16384
 
 # Request id -> its prompt packed by `install_prompt_prepack`. The vLLM Request
@@ -44,9 +45,18 @@ _PACK_SLICE = 16384
 _prepacked: "weakref.WeakValueDictionary[str, array] | None" = None
 
 
-def _pack(tokens: list[int]) -> array:
+def pack_tokens(tokens: list[int], release_gil: bool = False) -> array:
+    """`array("i", tokens)`, converted a slice at a time.
+
+    With `release_gil`, for the input thread: the GIL is released between
+    slices. Otherwise the thread holds it for the interpreter's whole switch
+    interval (5 ms) while the engine loop, which DP lockstep waits for, needs
+    it.
+    """
     packed = array("i")
     for start in range(0, len(tokens), _PACK_SLICE):
+        if release_gil and start:
+            time.sleep(0)
         packed.fromlist(tokens[start : start + _PACK_SLICE])
     return packed
 
@@ -80,7 +90,7 @@ def install_prompt_prepack() -> None:
             and not req.resumable
             and isinstance(req.prompt_token_ids, list)
         ):
-            req._tpu_packed_prompt = _pack(req.prompt_token_ids)
+            req._tpu_packed_prompt = pack_tokens(req.prompt_token_ids, release_gil=True)
             _prepacked[req.request_id] = req._tpu_packed_prompt
         return req, wave
 
@@ -120,7 +130,7 @@ def pack_new_request_prompts(scheduler_output: SchedulerOutput) -> None:
             # Not packed ahead (a resumable session, the in-process client
             # without engine_core patches) or the prompt changed after it was
             # packed: pack what is sent.
-            packed = _pack(prompt)
+            packed = pack_tokens(prompt)
         # Deliberately not the declared list[int]: the same ints, sent as one
         # buffer to consumers `_may_pack_prompts` vetted.
         new_req.prompt_token_ids = cast(list[int], packed)
