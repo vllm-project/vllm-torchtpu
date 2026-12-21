@@ -136,6 +136,8 @@ PATCHES = (
         "vllm_torchtpu.executors.finished_request_release:install",
         ("engine_core",),
     ),
+    # Inert unless VLLM_TPU_ADMIT_OFF > 0.
+    Patch("vllm_torchtpu.core.admit_off:install", ("engine_core",)),
     # Platform runtime configuration.
     Patch(
         "vllm_torchtpu.platforms.tpu_platform:_configure_torchtpu_eager_mode", _ACTIVE

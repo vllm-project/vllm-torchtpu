@@ -243,6 +243,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DP_SYNC_INTERVAL: int | None = None
     VLLM_TPU_INCREMENTAL_BLOCK_HASH: bool = False
     VLLM_TPU_RELEASE_FINISHED_AFTER_SEND: bool = False
+    VLLM_TPU_ADMIT_OFF: int = 0
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     MM_ENCODER_FRAME_CHUNK_PATCH_SIZE: int = 0
     TPU_GC_POLICY: str = "freeze"
@@ -1629,6 +1630,10 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND": env_bool(
         "VLLM_TPU_RELEASE_FINISHED_AFTER_SEND"
     ),
+    # Decode engine (KV consumer): admit up to N new remote-KV requests per step
+    # while the engine core waits for a step's output instead of in schedule()
+    # (core/admit_off.py). 0: vLLM's admission.
+    "VLLM_TPU_ADMIT_OFF": env_nonnegative_int("VLLM_TPU_ADMIT_OFF", 0),
     # Run an MTP draft's loop steps 1..K-1 as one compiled program
     # (spec_decode/mtp_fused_loop.py). Off by default: one program per step.
     # TODO: support the two cases that still take the per-step loop:
