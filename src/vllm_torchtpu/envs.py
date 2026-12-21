@@ -1590,3 +1590,8 @@ def use_raiden_glm_admission() -> bool:
 def is_indexer_kv_cache_mode_explicit() -> bool:
     """True when VLLM_TPU_INDEXER_KV_CACHE_MODE was explicitly set."""
     return "VLLM_TPU_INDEXER_KV_CACHE_MODE" in os.environ
+
+
+def is_moe_skip_padded_tokens_explicit() -> bool:
+    """True when TPU_MOE_SKIP_PADDED_TOKENS is set to a non-empty value."""
+    return bool(os.environ.get("TPU_MOE_SKIP_PADDED_TOKENS", "").strip())

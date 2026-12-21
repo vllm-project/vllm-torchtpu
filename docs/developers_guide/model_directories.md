@@ -188,7 +188,8 @@ optional function next to `register()` in the package `__init__.py`. It keys off
 the architectures the directory registers itself, or, for a directory listed
 only for its `shared_features()` before it takes over its model's registration,
 the architectures `models/vllm.register_models()` registers for that model
-(`models/qwen3_5`, whose `register()` does nothing yet):
+(`models/qwen3_5`, whose `register()` registers only a runner setup and
+model hooks):
 
 ```python
 _ARCHITECTURES = frozenset({"MyModelForCausalLM"})

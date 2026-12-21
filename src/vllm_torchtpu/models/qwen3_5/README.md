@@ -53,7 +53,8 @@ tensor-parallel size match an entry of `GDN_KERNEL_COPY_CONFIGS`:
 Qwen3.5-397B-A17B at TP1, TP2 and TP8, and Qwen3.5-35B-A3B at TP4. Every
 configuration that matches no entry runs `kernels/gdn/v3`, including
 Qwen3.5-122B-A10B (Qwen3.5-397B-A17B's GDN geometry, hidden size 3072) and
-Qwen3.8-2.4T, and so do every other model and the PCP prefills.
+Qwen3.8-2.4T (outside its decode profile), and so do every other model and the
+PCP prefills.
 
 - **Copy again.** Main's changes to `kernels/gdn/v3` are not picked up
   automatically, and a merge or rebase onto main does not take the copy again:
@@ -98,6 +99,63 @@ reach the copies.
   `TODO(yinlin09)` in `model_features.py` names the condition).
 - **Delete.** When a copy equals its source again apart from its header, it is
   deleted together with the shared feature that names it.
+
+## Qwen3.8-2.4T decode profile
+
+```text
+TPU_MOE_RAGGED_A2A=1 TPU_MOE_SKIP_PADDED_TOKENS=1 vllm serve <checkpoint> ... \
+  --additional-config '{"model_plan": {"profile": "qwen3.8-2.4t-decode"}}'
+```
+
+The profile turns on the features below for Qwen3.8-2.4T (the text config
+`QWEN3_8_2_4T` in `__init__.py`), each served by `experimental/`:
+`shared_features()` turns on the shared features, and the model hooks
+`register()` registers give `model_all_reduce`. `"off": ["<feature>", ...]` in
+`model_plan` leaves the listed features at their defaults. The profile on
+another Qwen3.5 MoE checkpoint, another profile name, an unknown feature, or an
+`off` list that leaves `gdn_two_slot_ckpts` or `batched_rpa_kv_page_runs` on
+without `gdn_kernel_module` or `batched_rpa_kernel_module` fails at startup;
+for other architectures the folder asks for nothing. Without `model_plan`,
+shared code runs main's paths.
+
+| Feature | Served by | What it turns on |
+| --- | --- | --- |
+| `moe_exchange_module` | `experimental/ops/exchange.py` | The ragged all-to-all MoE exchange under DP + EP (`TPU_MOE_RAGGED_A2A`) |
+| `moe_gmm_module` | `experimental/ops/gmm.py` (on `experimental/kernels/gmm_v2.py`) | The fused expert MLP and the expert weight lookahead (`TPU_MOE_FUSED_EXPERT_MLP`, `TPU_MOE_GMM_WEIGHT_LOOKAHEAD`) |
+| `moe_router_topk_module` | `experimental/ops/router_topk.py` (on `experimental/kernels/router_topk.py`) | The softmax top-k router kernel (`TPU_MOE_ROUTER_SOFTMAX_TOPK`) |
+| `gdn_kernel_module` | `experimental/kernels/gdn/` | The GDN verify-window paths (`gdn_*` decode paths) |
+| `gdn_two_slot_ckpts` | `True` | Two GDN state blocks per request under speculative decoding |
+| `batched_rpa_kernel_module` | `experimental/kernels/batched_rpa/` | One-pass verify windows, one-query drafts, interior blocks, full-block copies |
+| `batched_rpa_kv_page_runs` | `True` | One DMA for each manager block's kernel pages in batched RPA decode steps |
+| `model_all_reduce` | `experimental/ops/tp4_all_reduce.py` (`Tp4AllReduceHooks`) | The hierarchical TP4 all-reduce as the TP all-reduce |
+
+Needs, per feature; where they do not hold, add the feature to `off`:
+
+- `moe_exchange_module` (acts with `TPU_MOE_RAGGED_A2A=1`):
+  `TPU_MOE_SKIP_PADDED_TOKENS` set (`1` keeps padded tokens out of the exchange
+  and the routing, `0` exchanges and routes them) and the layout the
+  `TPU_MOE_RAGGED_A2A` row of `docs/reference/env_vars.md` names; startup fails
+  otherwise.
+- `batched_rpa_kv_page_runs`: the batched RPA attention backend
+  (`--attention-backend CUSTOM`), HND KV cache pages, the unified KV pool and
+  no PCP or DCP; startup fails otherwise.
+- `gdn_two_slot_ckpts`: the unified KV pool and no megakernel
+  (`VLLM_TPU_MEGAKERNEL`); startup fails otherwise. With fewer than 2 draft
+  tokens it does nothing (logged once).
+- `model_all_reduce`: a TP group of four cores on two chips (TP rank
+  `2 * chip + core`); other layouts keep vLLM's all-reduce and log why. Every
+  rank sums in the fixed order `(P0 + P1) + (P2 + P3)`, rounding each pair sum
+  to bf16, not in XLA's order; `off` keeps XLA's.
+
+Under the profile, the decode switches named in the table keep their knobs:
+the `tpu_decode_fast_paths` section (`experimental/decode_switches.py`) and
+the environment variables in `docs/reference/env_vars.md`. The `gdn_*` paths
+that section turns on reach the GDN copy as the shared features
+`gdn_kernel_options` and `gdn_pooled_kernel_options`. `register()` registers
+the model hooks of `model_all_reduce` and a runner setup
+(`experimental/hooks.py`) that, under the profile, resolves those switches
+before the model loads and adds the whole `experimental/` folder, and the
+layers an expert placement places under the exchange, to the compile cache key.
 
 ## Production Configs
 
