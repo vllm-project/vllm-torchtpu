@@ -265,8 +265,8 @@ boundaries) reads a graph-neutral field, since that file builds a program.
 ### MoE exchange module
 
 `SharedFeatures.moe_exchange_module` names a module that owns the EP token
-exchange of the MoE layers it takes. The shared MoE code calls these functions
-of it:
+exchange of the MoE layers it takes. The shared MoE code and the model runner
+call these functions of it:
 
 - `offer_nvfp4(layer, method)` and `offer_unquantized(layer, method)`: whether
   it takes the layer of the NVFP4 or the unquantized MoE method, asked before
@@ -287,6 +287,11 @@ of it:
   all-reduce.
 - `apply_owner_combine(runner, *args, **kwargs)`: runs such a layer in place
   of `MoERunner._apply_quant_method`, with that method's arguments.
+- `padding_mask_needed(*models)`: whether a layer it armed in the loaded
+  models (target and draft, `None` skipped) leaves padded tokens unrouted by
+  its own setting rather than by `TPU_MOE_SKIP_PADDED_TOKENS`; the model
+  runner then keeps its mask of padded token rows
+  (`layers/adapter/token_padding`).
 
 ## Two-slot GDN checkpoints
 

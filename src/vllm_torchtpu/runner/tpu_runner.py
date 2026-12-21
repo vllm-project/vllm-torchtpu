@@ -20,6 +20,7 @@ import bisect
 import contextlib
 import copy
 import dataclasses
+import importlib
 import itertools
 import math
 import os
@@ -7381,9 +7382,23 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
-        # Routing counts leave padded rows out by the same mask.
+        # Routing counts leave padded rows out by the same mask, and so does a
+        # model directory's MoE exchange whose armed layers, the drafter's too,
+        # leave them unrouted by its own setting (`padding_mask_needed`).
         counts_dir = moe_routing_counts_dir(self.vllm_config)
-        if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe or counts_dir:
+        exchange_name = model_features.current().moe_exchange_module
+        if (
+            envs.TPU_MOE_SKIP_PADDED_TOKENS
+            or uses_mxfp4_moe
+            or counts_dir
+            or (
+                bool(exchange_name)
+                and importlib.import_module(exchange_name).padding_mask_needed(
+                    self.model,
+                    getattr(getattr(self, "drafter", None), "draft_model", None),
+                )
+            )
+        ):
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
