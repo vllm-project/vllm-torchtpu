@@ -29,8 +29,4 @@ def register_layers() -> None:
     patch_registry.apply("plugin_load")
     register_models()
     register_model_directories()
-    # After the model directories' register(), which may add KV connectors.
-    from vllm_torchtpu.platforms.tpu_platform import _register_tpu_kv_connectors
-
-    _register_tpu_kv_connectors()
     register_tokenizers()

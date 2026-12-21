@@ -25,37 +25,6 @@ MULTI_CONNECTORS = ("MultiConnector", "TPUMultiConnector")
 # "is this the Raiden P/D connector?" must accept both.
 RAIDEN_PD_CONNECTOR_NAMES: tuple[str, ...] = ("TPURaidenConnector", "TPUConnector")
 
-_EXTRA_SUPPORTED_TPU_KV_CONNECTORS: set[str] = set()
-_EXTRA_TPU_KV_CONNECTOR_SPECS: dict[str, tuple[str, str]] = {}
-
-
-def register_supported_tpu_kv_connector(
-    name: str,
-    module_path: str | None = None,
-    class_name: str | None = None,
-) -> None:
-    """Register a model-owned KV connector name as supported on TPU.
-
-    When ``module_path`` and ``class_name`` are provided, the connector is also
-    registered lazily in vLLM's ``KVConnectorFactory`` so multi-connector
-    metrics collection can resolve it by name.
-    """
-    if (module_path is None) != (class_name is None):
-        raise ValueError("module_path and class_name must be provided together")
-    _EXTRA_SUPPORTED_TPU_KV_CONNECTORS.add(name)
-    if module_path is not None and class_name is not None:
-        _EXTRA_TPU_KV_CONNECTOR_SPECS[name] = (module_path, class_name)
-
-
-def extra_supported_tpu_kv_connectors() -> frozenset[str]:
-    """Return model-owned KV connector names registered for TPU."""
-    return frozenset(_EXTRA_SUPPORTED_TPU_KV_CONNECTORS)
-
-
-def extra_tpu_kv_connector_specs() -> dict[str, tuple[str, str]]:
-    """Return lazy ``(module_path, class_name)`` specs for model-owned connectors."""
-    return dict(_EXTRA_TPU_KV_CONNECTOR_SPECS)
-
 
 def kv_connector_names(
     kv_transfer_config: Any, multi_connectors: Container[str] = MULTI_CONNECTORS

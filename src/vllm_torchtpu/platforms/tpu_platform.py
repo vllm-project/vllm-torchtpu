@@ -44,8 +44,6 @@ from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
     RAIDEN_PD_CONNECTOR_NAMES,
-    extra_supported_tpu_kv_connectors,
-    extra_tpu_kv_connector_specs,
     kv_connector_names,
 )
 from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
@@ -760,37 +758,32 @@ def _register_tpu_kv_connectors() -> None:
     exception in the AsyncLLM output handler, causing HTTP 500 errors on
     subsequent requests.
 
-    Called from check_and_update_config() and from register_layers(), which
-    vLLM runs in every process that loads general plugins, after the model
-    directories register theirs. Connector imports remain lazy.
+    Invoked from check_and_update_config() in every process that builds a VllmConfig
+    (including the API server). Defers imports lazily until connector names
+    are accessed.
     """
     global _tpu_kv_connectors_registered
+    if _tpu_kv_connectors_registered:
+        return
+    _tpu_kv_connectors_registered = True
+
     from vllm.distributed.kv_transfer.kv_connector.factory import KVConnectorFactory
 
-    if not _tpu_kv_connectors_registered:
-        _tpu_kv_connectors_registered = True
-
-        # Every Raiden P/D name (TPUConnector is an alias) loads the one class.
-        for name in RAIDEN_PD_CONNECTOR_NAMES:
-            if name not in KVConnectorFactory._registry:
-                KVConnectorFactory.register_connector(
-                    name,
-                    "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
-                    "TPURaidenConnector",
-                )
-        for name, module_path in (
-            (
-                "TPUMultiConnector",
-                "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
-            ),
-            ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
-        ):
-            if name not in KVConnectorFactory._registry:
-                KVConnectorFactory.register_connector(name, module_path, name)
-
-    for name, (module_path, class_name) in extra_tpu_kv_connector_specs().items():
-        if name not in KVConnectorFactory._registry:
-            KVConnectorFactory.register_connector(name, module_path, class_name)
+    # Every Raiden P/D name (TPUConnector is an alias) loads the one class.
+    for name in RAIDEN_PD_CONNECTOR_NAMES:
+        KVConnectorFactory.register_connector(
+            name,
+            "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+            "TPURaidenConnector",
+        )
+    for name, module_path in (
+        (
+            "TPUMultiConnector",
+            "vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+        ),
+        ("TPURaidenOffloadingConnector", "vllm_torchtpu.offload.raiden_connector"),
+    ):
+        KVConnectorFactory.register_connector(name, module_path, name)
 
 
 def _register_tpu_weight_transfer_engines() -> None:
@@ -1802,12 +1795,9 @@ class TpuPlatform(Platform):
                 "TPUMultiConnector",
                 "TPURaidenOffloadingConnector",
             }
-            supported_kv_connectors = (
-                _TPU_SUPPORTED_KV_CONNECTORS | extra_supported_tpu_kv_connectors()
-            )
-            assert kv_transfer_config.kv_connector in supported_kv_connectors, (
+            assert kv_transfer_config.kv_connector in _TPU_SUPPORTED_KV_CONNECTORS, (
                 f"TPU only supports the following KV connectors: "
-                f"{supported_kv_connectors}, but got "
+                f"{_TPU_SUPPORTED_KV_CONNECTORS}, but got "
                 f"'{kv_transfer_config.kv_connector}'."
             )
             if any(
@@ -1992,18 +1982,13 @@ class TpuPlatform(Platform):
 
     @classmethod
     def register_custom_kv_cache_specs(cls, vllm_config: VllmConfig) -> None:
-        # Unconditional: the managers are only used for the specs the runner
-        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py)
-        # or retains Mamba checkpoints (core/mamba_checkpoint_retention.py).
-        from vllm_torchtpu.core.mamba_checkpoint_retention import (
-            register_retained_checkpoint_mamba_spec,
-        )
+        # Unconditional: the manager is only used for the specs the runner
+        # emits where it owns the GDN/KDA state slots (core/runner_slot_mamba.py).
         from vllm_torchtpu.core.runner_slot_mamba import (
             register_runner_slot_mamba_spec,
         )
 
         register_runner_slot_mamba_spec()
-        register_retained_checkpoint_mamba_spec()
 
 
 def _get_exponential_token_paddings(
