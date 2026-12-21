@@ -948,8 +948,15 @@ class TestTpuRayDistributedExecutorV2:
                 "assigned_physical_gpu_ids"
             ] == [4, 5]
 
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
     def test_init_executor_rejects_tpu_ray_rendezvous_with_dp(
         self,
+        mock_mq,
+        mock_driver_env,
         mock_wait_until_pg_ready,
         mock_get_ip,
         mock_platform,
