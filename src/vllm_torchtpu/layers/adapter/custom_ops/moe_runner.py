@@ -29,7 +29,11 @@ from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.kernels.experimental.adaptive_fused_moe.vllm_adapter import (
     adaptive_fused_moe_supported,
 )
-from vllm_torchtpu.layers.adapter import expert_placement, moe_routing_counts
+from vllm_torchtpu.layers.adapter import (
+    expert_placement,
+    moe_routing,
+    moe_routing_counts,
+)
 from vllm_torchtpu.layers.adapter.fused_moe_decode import (
     RUNNER_ARMED_ATTR,
     RUNNER_MAX_TOKENS_ATTR,
@@ -92,6 +96,9 @@ class VllmMoERunner(MoERunner):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._take_over_moe_quant_config_init()
+        # A model directory's router top-k module, imported outside the
+        # traced forward.
+        moe_routing.bind_router_topk()
         if isinstance(self.router, RoutingSimulatorRouter):
             # With VLLM_MOE_ROUTING_SIMULATION_STRATEGY set, the simulator
             # replaces the logits before a monolithic kernel (or raises for

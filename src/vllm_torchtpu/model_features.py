@@ -117,6 +117,16 @@ class SharedFeatures:
     # shows no slower step with them.
     moe_gmm_module: str = "vllm_torchtpu.kernels.megablox.gmm_v2"
 
+    # The module whose `softmax_select` picks the experts of a softmax-scored
+    # MoE layer from its logits before `moe_routing.select_experts` scores
+    # them itself ("": none). `moe_routing.bind_router_topk` imports it when a
+    # MoE runner is built, outside the traced forward.
+    # Off by default: the softmax top-k kernel was timed only on Qwen3.8-2.4T
+    # decode. TODO(yinlin09): removed once the kernel moves to
+    # kernels/router_topk.py after a same-rig decode A/B of a second
+    # softmax-scored MoE model shows no slower step with it.
+    moe_router_topk_module: str = ""
+
     # The module whose `get_model_all_reduce()` supplies the platform's
     # `ModelAllReduce` (`distributed/tpu_communicator.install_model_all_reduce`)
     # for a model class that does not implement `SupportsModelAllReduce`
