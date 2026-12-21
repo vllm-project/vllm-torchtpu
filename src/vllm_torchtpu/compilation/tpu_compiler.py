@@ -356,6 +356,8 @@ _TPU_COMPILE_ENV_IGNORED = {
     # _pp_warmup_barrier); they change no compiled program.
     "TPU_PP_WARMUP_BARRIER",
     "TPU_PP_MTP_WARMUP_BARRIER",
+    # Scheduler remote KV load pacing (host-only).
+    "VLLM_TPU_KV_LOAD_STARTS_PER_STEP",
     # Packed H2D upload for mamba seed-copy index tensors (host-only; values
     # and compiled programs are unchanged).
     "VLLM_TPU_GDN_SEED_COPY_PACKED",
