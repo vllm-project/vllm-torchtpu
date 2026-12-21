@@ -100,6 +100,13 @@ if [[ -z ${AGENTX:-} ]]; then
   fi
 fi
 export HF_HOME=${HF_HOME:-/root/hf-cache}
+# A download cut short leaves a truncated traces.jsonl that every later run on the pod fails to parse
+# (bc-w20d/e, 12-21): drop a cached trace set that does not parse, so the client fetches it again.
+for f in "$HF_HOME"/hub/datasets--semianalysisai--*/snapshots/*/*.jsonl; do
+  [[ -f $f ]] || continue
+  python3 -c 'import json,sys
+for line in open(sys.argv[1]): json.loads(line)' "$f" 2>/dev/null || { log "dropping unreadable cached trace $f"; rm -rf "${f%%/snapshots/*}"; }
+done
 "$AGENTX" --version > /dev/null 2>&1 || { log "agentx unavailable"; exit 3; }
 client_url=$url
 if [[ -n ${AGENTX_ROUTER_DP:-} ]]; then
