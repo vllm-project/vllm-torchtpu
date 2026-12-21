@@ -256,6 +256,41 @@
       "concise_description": "Object of class `NoneType` has no attribute `vmem_capacity_bytes`"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/kernel.py",
+      "name": "unbound-name",
+      "concise_description": "`m_next` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/schedule.py",
+      "name": "bad-override",
+      "concise_description": "Class member `SmemArrayOfStructs.create_shape_dtype` overrides parent class `SmemWrapper` in an inconsistent manner"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `float | None` is not assignable to parameter `scale_q` with type `int | None` in function `vllm_torchtpu.models.qwen3_5.experimental.kernels.batched_rpa.configs.ServingConfigs.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `float | None` is not assignable to parameter `scale_k` with type `int | None` in function `vllm_torchtpu.models.qwen3_5.experimental.kernels.batched_rpa.configs.ServingConfigs.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/wrapper.py",
+      "name": "bad-argument-type",
+      "concise_description": "Argument `float | None` is not assignable to parameter `scale_v` with type `int | None` in function `vllm_torchtpu.models.qwen3_5.experimental.kernels.batched_rpa.configs.ServingConfigs.__init__`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/wrapper.py",
+      "name": "unbound-name",
+      "concise_description": "`aligned_num_q_heads_per_kv_head` may be uninitialized"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/batched_rpa/wrapper.py",
+      "name": "unbound-name",
+      "concise_description": "`num_lanes` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/models/vllm/kimi_k3/model.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `object` has no attribute `ndim`"
