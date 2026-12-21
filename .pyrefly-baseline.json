@@ -291,6 +291,16 @@
       "concise_description": "`num_lanes` may be uninitialized"
     },
     {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/gmm_v2.py",
+      "name": "bad-assignment",
+      "concise_description": "`FusedWeightsRef` is not assignable to variable `rhs_ref` with type `WeightsRef`"
+    },
+    {
+      "path": "src/vllm_torchtpu/models/qwen3_5/experimental/kernels/gmm_v2.py",
+      "name": "unbound-name",
+      "concise_description": "`zero_size` may be uninitialized"
+    },
+    {
       "path": "src/vllm_torchtpu/models/vllm/kimi_k3/model.py",
       "name": "missing-attribute",
       "concise_description": "Object of class `object` has no attribute `ndim`"
