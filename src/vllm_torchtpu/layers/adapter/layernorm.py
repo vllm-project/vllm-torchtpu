@@ -34,6 +34,7 @@ from vllm import ir
 from vllm.model_executor.custom_op import CustomOp
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNormGated
 
+from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -77,9 +78,27 @@ class _PreparedF32Weight:
 
 @CustomOp.register_oot(name="GemmaRMSNorm")
 class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
-    """``GemmaRMSNorm`` multiplying by a prepared fp32 ``1 + weight``."""
+    """``GemmaRMSNorm`` multiplying by a prepared fp32 ``1 + weight``.
+
+    With TPU_FUSED_ADD_RMSNORM_MAX_ROWS set, the residual form runs as one
+    op (kernels/fused_add_rmsnorm.py) with the ``tpu`` IR provider's rounding
+    points: steps of at most that many rows in a VMEM-resident Pallas call.
+    """
 
     weight_offset = 1.0
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self.fused_add_op = None
+        if envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS:
+            # Deferred: the custom_ops package imports this module.
+            from vllm_torchtpu.layers.adapter.custom_ops.fused_add_rmsnorm_op import (  # noqa: E501
+                build_fused_add_rmsnorm_op,
+            )
+
+            self.fused_add_op = build_fused_add_rmsnorm_op(
+                self.variance_epsilon, envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS
+            )
 
     def forward_native(
         self,
@@ -89,6 +108,12 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
         weight = self._get_f32_weight()
         if residual is None:
             return ir.ops.rms_norm(x, weight, self.variance_epsilon)
+        if self.fused_add_op is not None:
+            shape = x.shape
+            out, residual = self.fused_add_op(
+                x.reshape(-1, shape[-1]), residual.reshape(-1, shape[-1]), weight
+            )
+            return out.view(shape), residual.view(shape)
         return ir.ops.fused_add_rms_norm(x, residual, weight, self.variance_epsilon)
 
     forward_oot = forward_native

@@ -107,6 +107,7 @@ if TYPE_CHECKING:
     VLLM_TPU_MOST_MODEL_LEN: int | None = None
     TPU_GDN_CONV_QK_PAIR_LAYOUT: bool = False
     TPU_GDN_QKVZ_KERNEL_LAYOUT: bool = False
+    TPU_FUSED_ADD_RMSNORM_MAX_ROWS: int = 0
     TPU_ENABLE_GDN_DYNAMIC_TILING: bool = False
     TPU_GDN_PREFILL_CHECKPOINT: bool = True
     TPU_MOE_SKIP_PADDED_TOKENS: bool = False
@@ -526,6 +527,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # checkpoint-FP8 and per-channel paths are verified and the export mapper
     # reads the layer's layout marker, make it the default and delete the flag.
     "TPU_GDN_QKVZ_KERNEL_LAYOUT": env_bool("TPU_GDN_QKVZ_KERNEL_LAYOUT", default=False),
+    # Opt-in. Gemma RMSNorm's residual-add form runs as one op whose steps of
+    # at most this many padded rows take a VMEM-resident Pallas call
+    # (kernels/fused_add_rmsnorm.py) instead of XLA's sum-of-squares and
+    # normalize fusions. The new residual is bit-identical; the normed rows
+    # can differ in the last bf16 bit (the kernel's sum of squares is the
+    # more accurate one). 0 (default) keeps the IR op.
+    "TPU_FUSED_ADD_RMSNORM_MAX_ROWS": env_nonnegative_int(
+        "TPU_FUSED_ADD_RMSNORM_MAX_ROWS", 0
+    ),
     # Size GDN v3 decode tiles and prefill chunks from per-rank heads, active
     # sequences and the VMEM estimate (kernels/gdn/v3/tiling.py) instead of
     # the fixed defaults.
