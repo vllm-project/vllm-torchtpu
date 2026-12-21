@@ -31,12 +31,15 @@ from vllm_torchtpu.envs import (
     env_bool,
     env_float,
     env_int,
+    env_int_at_least,
     env_local_path,
     env_nonnegative_float,
     env_nonnegative_int,
     env_nonnegative_int_or_auto,
+    env_optional_nonnegative_float,
     env_optional_nonnegative_int,
     env_str,
+    env_wave_stages,
 )
 
 VAR = "TPU_TEST_ONLY_KNOB"
@@ -160,6 +163,28 @@ def test_nonnegative_rejects_negatives(monkeypatch, builder):
         builder(VAR, 0)()
 
 
+def test_int_at_least_reads_its_default_and_accepts_its_minimum(monkeypatch):
+    assert env_int_at_least(VAR, 3, minimum=2)() == 3
+    monkeypatch.setenv(VAR, "2")
+    assert env_int_at_least(VAR, 3, minimum=2)() == 2
+
+
+@pytest.mark.parametrize("value", ["1", "0", "-1"])
+def test_int_at_least_rejects_values_below_its_minimum(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=f"{VAR}: must be >= 2"):
+        env_int_at_least(VAR, 3, minimum=2)()
+
+
+@pytest.mark.parametrize("value", ["1", "0", "-2"])
+def test_scatter_stage_slots_below_two_raise(monkeypatch, value):
+    """gmm_v2_mlp_scatter needs 2 or more row stage slots: a smaller value
+    fails where the knob is read, naming it, not when the model compiles."""
+    monkeypatch.setenv("TPU_MOE_SCATTER_STAGE_SLOTS", value)
+    with pytest.raises(ValueError, match="TPU_MOE_SCATTER_STAGE_SLOTS"):
+        envs.environment_variables["TPU_MOE_SCATTER_STAGE_SLOTS"]()
+
+
 @pytest.mark.parametrize("value", ["nan", "inf", "-inf"])
 def test_nonnegative_float_rejects_non_finite(monkeypatch, value):
     """As a timeout, nan compares false against everything and inf never
@@ -178,6 +203,27 @@ def test_float_rejects_non_numbers(monkeypatch):
     monkeypatch.setenv(VAR, "soon")
     with pytest.raises(ValueError, match=VAR):
         env_float(VAR, 1.0)()
+
+
+@pytest.mark.parametrize("value", [None, "", "  "])
+def test_optional_nonnegative_float_reads_none_for_unset_or_empty(monkeypatch, value):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_optional_nonnegative_float(VAR)() is None
+
+
+def test_optional_nonnegative_float_parses_numbers(monkeypatch):
+    monkeypatch.setenv(VAR, "0")
+    assert env_optional_nonnegative_float(VAR)() == 0.0
+    monkeypatch.setenv(VAR, "3.5")
+    assert env_optional_nonnegative_float(VAR)() == 3.5
+
+
+@pytest.mark.parametrize("value", ["soon", "-1", "nan", "inf"])
+def test_optional_nonnegative_float_rejects_others(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_optional_nonnegative_float(VAR)()
 
 
 @pytest.mark.parametrize("value", [None, "", "  ", "auto", "AUTO", " Auto "])
@@ -230,6 +276,33 @@ def test_local_path_rejects_uris(monkeypatch, value):
     monkeypatch.setenv(VAR, value)
     with pytest.raises(ValueError, match=f"{VAR}: must be a local path"):
         env_local_path(VAR, "")()
+
+
+# ---------------------------------------------------------------------------
+# Wave stages.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "value,expected",
+    [
+        (None, ()),
+        ("", ()),
+        ("2:12000", ((2, 12000),)),
+        (" 1:8000,3:5 ", ((1, 8000), (3, 5))),
+    ],
+)
+def test_wave_stages_parse_integer_pairs(monkeypatch, value, expected):
+    if value is not None:
+        monkeypatch.setenv(VAR, value)
+    assert env_wave_stages(VAR)() == expected
+
+
+@pytest.mark.parametrize("value", ["2", "2:x", ":5", "1:8000,", "1:2:3"])
+def test_wave_stages_reject_malformed_pairs(monkeypatch, value):
+    monkeypatch.setenv(VAR, value)
+    with pytest.raises(ValueError, match=VAR):
+        env_wave_stages(VAR)()
 
 
 # ---------------------------------------------------------------------------
