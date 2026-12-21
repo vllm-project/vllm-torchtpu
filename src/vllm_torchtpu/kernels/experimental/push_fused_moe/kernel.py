@@ -768,7 +768,10 @@ def _build_push_moe_kernel(
                 def one_d(d, c_d):
                     return one(base_p + lax.rem(d + me + 1, ep), c_d)
 
-                return lax.fori_loop(0, ep, one_d, c_v)
+                # Unrolled, so the scalar chain of one destination's copy
+                # (three table loads, the address arithmetic, the start)
+                # overlaps the next one's.
+                return lax.fori_loop(0, ep, one_d, c_v, unroll=min(ep, 16))
 
             lax.fori_loop(lo_v, hi_v, one_v, jnp.int32(0))
 
