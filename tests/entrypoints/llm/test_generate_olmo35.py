@@ -330,16 +330,16 @@ def test_olmo35_prefix_cache_hit_matches_miss(
         assert generate(shared + tail_a).num_cached_tokens == 0
         hit = generate(shared + tail_b)
         resume = hit.num_cached_tokens
-        assert 8 < resume <= len(shared)
+        assert 16 < resume <= len(shared)
         assert llm.reset_prefix_cache()
         miss = generate(shared + tail_b)
-        # Another prefix that matches only in the last 8 tokens before the
-        # resume point (more than the 3-token conv window) and after it. The
-        # attention output is zero, so it can change the tokens only through
-        # the KDA state carried across the resume point.
-        other = [(19 * j + 5) % 1000 + 10 for j in range(resume - 8)]
+        # Another prefix that matches only in the last 16 tokens before the
+        # resume point and after it. The three stacked 4-tap convs see 9 tokens
+        # back and the attention output is zero, so it can change the tokens
+        # only through the KDA recurrent state carried across the resume point.
+        other = [(19 * j + 5) % 1000 + 10 for j in range(resume - 16)]
         assert llm.reset_prefix_cache()
-        other_miss = generate(other + shared[resume - 8 :] + tail_b)
+        other_miss = generate(other + shared[resume - 16 :] + tail_b)
     finally:
         _shutdown(llm)
 
