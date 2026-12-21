@@ -24,7 +24,7 @@ concrete class annotation so ``config_section.get`` can validate types directly.
 import dataclasses
 from typing import Any
 
-from vllm_torchtpu import config_section
+from vllm_torchtpu import config_section, envs
 
 SECTION = "tpu_ray_rendezvous"
 
@@ -59,10 +59,17 @@ def get(vllm_config: Any) -> RayRendezvousOptions:
     return opts
 
 
-def validate(vllm_config: Any) -> RayRendezvousOptions:
-    """Validate ``tpu_ray_rendezvous`` at startup against parallel config."""
+def validate(
+    vllm_config: Any, *, require_ray_backend: bool = True
+) -> RayRendezvousOptions:
+    """Validate ``tpu_ray_rendezvous`` against backend and parallel config."""
     opts = get(vllm_config)
     if (opts.master_addr or opts.master_port) and vllm_config is not None:
+        if require_ray_backend and envs.TPU_MULTIHOST_BACKEND != "ray":
+            raise ValueError(
+                f"additional_config.{SECTION} requires "
+                f"TPU_MULTIHOST_BACKEND=ray (got {envs.TPU_MULTIHOST_BACKEND!r})."
+            )
         from vllm_torchtpu.utils import get_dp_size
 
         dp_size = get_dp_size(vllm_config.parallel_config)

@@ -863,7 +863,7 @@ class RayDistributedExecutorV2(RayExecutorV2):
                     f"(one per TPU device across {len(host_order)} host(s)), "
                     f"got {preset_sb!r}."
                 )
-            slicebuilder_addresses = preset_sb
+            slicebuilder_addresses = ",".join(sb_entries)
             logger.info(
                 "RayDistributedExecutorV2 | "
                 "Preserving pre-set TORCH_TPU_SLICEBUILDER_ADDRESSES: %s",
@@ -884,15 +884,10 @@ class RayDistributedExecutorV2(RayExecutorV2):
 
         node_rank_by_ip = {ip: rank for rank, ip in enumerate(host_order)}
         num_nodes = len(host_order)
-        rendezvous = ray_rendezvous.get(self.vllm_config)
+        rendezvous = ray_rendezvous.validate(
+            self.vllm_config, require_ray_backend=False
+        )
         if dp_size > 1:
-            if rendezvous.master_addr or rendezvous.master_port:
-                raise ValueError(
-                    f"additional_config.{ray_rendezvous.SECTION} is not "
-                    f"supported with data_parallel_size={dp_size} (> 1): Ray DP "
-                    "derives the shared slice rendezvous from host_order[0] and "
-                    "TORCH_TPU_DP_MASTER_PORT."
-                )
             master_addr = host_order[0]
             # Every worker of every DP engine joins one TorchTPU world, so the
             # rendezvous port must be agreed on without a side channel. The
