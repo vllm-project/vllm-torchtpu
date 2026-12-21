@@ -1290,11 +1290,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
         "MOE_FUSED_EP_PUSH_SPLIT_EXCHANGE", default=True
     ),
     # MOE_FUSED_EP_KERNEL_IMPL=push with the in-op FP8 shared expert, on a host
-    # whose chips have two cores in the EP mesh: in steps of 16, 32 or 64
-    # tokens a shard, each chip's two cores split the shared expert's
-    # gate_up projection (shared_expert.fp8_swiglu_gate_up_pair), each
-    # streaming half of w13. Same outputs; every shard must run the same step
-    # size, as the push layer's collectives already require.
+    # whose chips have two cores in the EP mesh: in steps of a multiple of 16
+    # tokens a shard up to shared_expert.PAIR_MAX_ROWS, each chip's two cores
+    # split the shared expert's gate_up projection
+    # (shared_expert.fp8_swiglu_gate_up_pair), each streaming half of w13.
+    # Same outputs; every shard must run the same step size, as the push
+    # layer's collectives already require.
     "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT": env_bool(
         "MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT", default=False
     ),

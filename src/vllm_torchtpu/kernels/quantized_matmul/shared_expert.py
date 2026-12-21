@@ -379,10 +379,10 @@ def fp8_swiglu_down(h: jax.Array, w2: jax.Array, s2: jax.Array) -> jax.Array:
 
 # Chip-pair split of the gate_up projection (``fp8_swiglu_gate_up_pair``): the
 # two TensorCores of a chip each multiply both cores' rows by half of w13's
-# columns, so each streams half of it. Rows per core: 16, or FP8 row-tile
-# multiples up to PAIR_MAX_ROWS (half h's rows land at row h * T of an FP8
-# scratch).
-PAIR_MAX_ROWS = 64
+# columns, so each streams half of it. Rows per core: multiples of 16 up to
+# PAIR_MAX_ROWS (the DEP16 decode server's 48- and 96-token buckets). Half h's
+# rows land at row h * S of an FP8 scratch, S = _pair_stride(rows).
+PAIR_MAX_ROWS = 96
 _PAIR_ROW_TILE = 16
 _FP8_ROW_TILE = 32
 # The weight stream: every window of a core's 2304 columns issued at entry,
@@ -407,7 +407,7 @@ def is_pair_supported(
     tokens, k = x.shape
     inter = w2.shape[0]
     return (
-        (tokens == _PAIR_ROW_TILE or tokens % _FP8_ROW_TILE == 0)
+        tokens % _PAIR_ROW_TILE == 0
         and 0 < tokens <= PAIR_MAX_ROWS
         and w13.shape == (k, 2 * inter)
         and inter % PAIR_WIDTH == 0
@@ -419,6 +419,15 @@ def is_pair_supported(
     )
 
 
+def _pair_stride(tokens):
+    """Rows between the two halves' rows in the FP8 scratch: an FP8 row-tile
+    multiple, so the second half's slice starts on a tile, except at 16 rows
+    (one half-tile each, as the 16-row build always ran)."""
+    if tokens == _PAIR_ROW_TILE:
+        return tokens
+    return -(-tokens // _FP8_ROW_TILE) * _FP8_ROW_TILE
+
+
 def _matmul_pair_kernel(
     ids,  # SMEM [2] i32: the chip-mate's mesh index, this core's half (0, 1)
     q,  # [T, k] fp8: this core's quantized rows
@@ -426,11 +435,11 @@ def _matmul_pair_kernel(
     w,  # HBM [k, n] fp8
     s,  # HBM [1, n] f32
     out,  # HBM [T, n] bf16: this core's rows
-    qb,  # [2T, k] fp8: half h's rows at rows h * T
-    xsb,  # [2T, 1] f32
+    qb,  # [2S, k] fp8: half h's rows at rows h * S (S = _pair_stride(T))
+    xsb,  # [2S, 1] f32
     wb,  # [depth, k, width] fp8
     sb,  # [1, n / 2] f32: this half's column scales
-    ob,  # [windows, 2T, width] bf16
+    ob,  # [windows, 2S, width] bf16
     rsem,  # DMA [2]: local row copies
     ssem,  # DMA
     wsem,  # DMA [depth]
@@ -443,13 +452,16 @@ def _matmul_pair_kernel(
     k_split,
 ):
     tokens = q.shape[0]
+    stride = qb.shape[0] // 2
     half_n = sb.shape[1]
     depth, width = wb.shape[0], wb.shape[2]
     windows = half_n // width
     mate, half = ids[0], ids[1]
     peer = dict(device_id=(mate,), device_id_type=pl.DeviceIdType.MESH)
-    mine = pl.multiple_of(half * tokens, _PAIR_ROW_TILE)
-    theirs = pl.multiple_of(tokens - mine, _PAIR_ROW_TILE)
+    # Rows between the halves (stride > tokens) are never written: the dot's
+    # rows are independent and those rows' results are never copied out.
+    mine = pl.multiple_of(half * stride, _PAIR_ROW_TILE)
+    theirs = pl.multiple_of(stride - mine, _PAIR_ROW_TILE)
     col0 = pl.multiple_of(half * half_n, width)
 
     def stream(i):
@@ -546,7 +558,7 @@ def _quantized_matmul_pair(x, w, s, ids):
     rows by half of the columns and sends the mate its rows of them."""
     tokens, k = x.shape
     n = w.shape[1]
-    rows = 2 * tokens
+    rows = 2 * _pair_stride(tokens)
     half_n = n // 2
     width, depth = PAIR_WIDTH, min(PAIR_DEPTH, half_n // PAIR_WIDTH)
     windows = half_n // width
