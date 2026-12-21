@@ -2020,3 +2020,95 @@ def test_moe_gmm_combines_the_rows_of_the_module_a_model_directory_names(
     )
     assert out.dtype == jnp.bfloat16
     np.testing.assert_array_equal(np.asarray(out, np.float32), expected)
+
+
+@pytest.mark.parametrize(
+    ("threshold", "max_local_routes", "owner_output", "handed"),
+    [
+        (8, 4, "off", 4),
+        # The local routes, not all 8 routes, decide the one-hot admission.
+        (4, 4, "off", 4),
+        # A promise above the 8 routes there are is cut to them.
+        (8, 16, "off", 8),
+        # The owner-output one-hot unpermute keeps the routed path.
+        (8, 4, "on", None),
+        # So do local routes past the one-hot threshold.
+        (3, 4, "off", None),
+    ],
+)
+@pytest.mark.usefixtures("plain_ragged_gather")
+def test_fused_moe_func_hands_its_local_routes_to_the_callers_moe(
+    monkeypatch, threshold, max_local_routes, owner_output, handed
+):
+    """With ``max_local_routes`` and ``local_routes_module``, the one-hot EP
+    step runs that module's ``onehot_moe_local_routes`` on the routing in local
+    expert ids (routes to other ranks' experts dropped), with non-finite hidden
+    states and routing weights zeroed, and returns its rows cut to the tokens
+    and the hidden size."""
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    monkeypatch.setenv("TPU_MOE_OWNER_OUTPUT_MODE", owner_output)
+    routed = []
+
+    def routed_moe_gmm(x, *args, num_tokens, **kwargs):
+        routed.append(num_tokens)
+        return jnp.zeros((num_tokens, x.shape[-1]), x.dtype)
+
+    monkeypatch.setattr(fused_moe_gmm, "moe_gmm", routed_moe_gmm)
+    seen = {}
+
+    def local_routes_moe(hidden_states, *weights, **kwargs):
+        topk_weights, topk_ids = weights[-2], weights[-1]
+        seen.update(kwargs)
+        # Rows carry each token's local ids and weights, summed, then whether
+        # every hidden state and routing weight handed over is finite.
+        row = (topk_ids.sum(-1) * 10 + topk_weights.sum(-1)).astype(jnp.float32)
+        finite = jnp.isfinite(hidden_states).all() & jnp.isfinite(topk_weights).all()
+        rows = jnp.broadcast_to(
+            row[:, None], (hidden_states.shape[0], kwargs["padded_hidden_size"])
+        )
+        return rows.at[:, 1].set(finite.astype(jnp.float32))
+
+    stub = types.ModuleType("_local_routes_moe_stub")
+    stub.onehot_moe_local_routes = local_routes_moe
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    ids = jnp.asarray([[0, 2], [1, 3], [2, 0], [3, 1]], jnp.int32)
+    # Token 1's hidden state and its route to local expert 1 are NaN.
+    hidden = jnp.ones((4, 128), jnp.bfloat16).at[1].set(jnp.nan)
+    weights = jnp.full((4, 2), 0.5, jnp.bfloat16).at[1, 0].set(jnp.nan)
+    fused_moe_func.clear_cache()
+    try:
+        out = fused_moe_func(
+            hidden,
+            jnp.zeros((2, 128, 256), jnp.bfloat16),
+            jnp.zeros((2, 128, 128), jnp.bfloat16),
+            None,
+            None,
+            None,
+            None,
+            weights,
+            ids,
+            experts_start=jnp.int32(0),
+            topk=2,
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=threshold,
+            max_local_routes=max_local_routes,
+            local_routes_module=stub.__name__,
+        )
+    finally:
+        fused_moe_func.clear_cache()
+    assert out.shape == (4, 128)
+    if handed is None:
+        assert not seen
+        assert routed == [4]
+        return
+    assert not routed
+    assert seen["max_local_routes"] == handed
+    assert seen["padded_hidden_size"] == 128
+    # The caller's MoE gets token 1's NaNs as zeros.
+    np.testing.assert_array_equal(np.asarray(out[:, 1]), np.ones(4, np.float32))
+    # Experts 2 and 3 live on another rank: id -1, weight 0. Token 1 keeps
+    # only its zeroed weight; the other tokens' rows are unchanged.
+    np.testing.assert_array_equal(
+        np.asarray(out[:, 0]), np.asarray([-9.5, 0.0, -9.5, 0.5], np.float32)
+    )
