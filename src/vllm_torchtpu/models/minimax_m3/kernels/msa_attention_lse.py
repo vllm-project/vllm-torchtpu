@@ -2517,6 +2517,9 @@ class DcpSend(NamedTuple):
 DCP_SEND_COLLECTIVE_ID = 0
 # The DMA queue of `dcp_send`'s head-block copies.
 DCP_SEND_PRIORITY = 0
+# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
+# chunk is merged (and leaves for its owner) while the next ones land.
+DCP_PAIR_CHUNKS = 4
 
 
 def _attention_call(
@@ -2854,7 +2857,8 @@ def _attention_call(
             num_q_heads, num_heads, dcp_send)
         assert not dcp_send.pairs or (
             num_heads == 2 * local and num_q_heads // num_heads * 2 == dcp_send.dcp
-        ), "dcp_send pairs: two head blocks a KV head, a KV head a chip"
+            and local % DCP_PAIR_CHUNKS == 0
+        ), "dcp_send pairs: two head blocks a KV head, a KV head a chip, whole chunks"
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (steps_per_head or heads_per_step > 1)
@@ -3134,15 +3138,17 @@ def _dcp_pair_scratch(
         pltpu.VMEM(block + (lse_cols,), jnp.float32),
         pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
         pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
-        pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy received
+        # Sibling copy received: its lse, then each head chunk of its o.
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + DCP_PAIR_CHUNKS)),
     )
 
 
-def _dcp_pair_merge(va, la, vb, lb, out, out_lse, fac_ref, num_tokens):
-    """The LSE merge of two partials of a head block (refs ``[Hl, T, D]``
-    bf16, LSE rows ``[Hl, >= T]`` f32) into ``out`` (normalized, bf16) and
-    its LSE rows: `msa_dcp_merge_rh`'s pairwise merge."""
-    local = out.shape[0]
+def _dcp_pair_weights(la, lb, out_lse, fac_ref, num_tokens):
+    """The weights of the LSE merge of two partials of a head block
+    (`msa_dcp_merge_rh`'s pairwise merge) from their LSE rows ``[Hl, >= T]``
+    f32: writes the merged LSE rows and returns ``[T padded, 2 Hl]``, a weight
+    column per (partial, head) (`_dcp_pair_heads`)."""
+    local = out_lse.shape[0]
     t = num_tokens
     la, lb = la[...], lb[...]
     m = jnp.maximum(la, lb)
@@ -3153,8 +3159,15 @@ def _dcp_pair_merge(va, la, vb, lb, out, out_lse, fac_ref, num_tokens):
     fac_ref[:local, :t] = (wa * inv)[:, :t]
     fac_ref[local:, :t] = (wb * inv)[:, :t]
     out_lse[...] = m + jnp.log(total)
-    fac = fac_ref[...].T  # [T padded, 2 Hl]: a weight column per (partial, head)
-    for h in range(local):
+    return fac_ref[...].T
+
+
+def _dcp_pair_heads(va, vb, out, fac, heads, num_tokens):
+    """The pairwise merge of heads `heads` of two partials ``[Hl, T, D]``
+    bf16 into ``out`` (normalized, bf16) with `_dcp_pair_weights`' columns
+    `fac`."""
+    local, t = out.shape[0], num_tokens
+    for h in heads:
         # A zero weight meets a zero partial (a rank that attended nothing for
         # a token writes zeros), never NaN.
         o = (va[h].astype(jnp.float32) * fac[:t, h:h + 1]
@@ -3174,6 +3187,8 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
     sib_o, sib_l, mrg_o, mrg_l, fac_ref, sib_send, sib_recv = pair
     me = head_ref[1]
     local = recv.shape[1]
+    n_chunk = local // DCP_PAIR_CHUNKS
+    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(DCP_PAIR_CHUNKS)]
     chip, core = jax.lax.div(me, 2), jax.lax.rem(me, 2)
     sib = me + 1 - 2 * core
     parity = jax.lax.rem(step, 2)
@@ -3199,12 +3214,30 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
             return [remote(o_ref.at[theirs], dst, ssem.at[0], rsem[0], sib),
                     remote(lse_ref.at[theirs], dst_l, ssem.at[1], rsem[1], sib)]
 
+        def chunks_to_sib(i=i, theirs=theirs):
+            """The raw block bound for the sibling's same-index owner: its
+            lse, then its o by head chunk, each landing on its own
+            semaphore."""
+            ssem, rsem = sib_send.at[parity, i], sib_recv.at[parity, i]
+            out = [remote(lse_ref.at[theirs], sib_l.at[parity, i], ssem.at[1],
+                          rsem.at[0], sib)]
+            for c, heads in enumerate(chunks):
+                at = pl.multiple_of(theirs.start + heads.start, n_chunk)
+                out.append(remote(o_ref.at[pl.ds(at, n_chunk)],
+                                  sib_o.at[parity, i, heads], ssem.at[0],
+                                  rsem.at[1 + c], sib))
+            return out
+
         def to_owner(i=i, head=head):
+            """The merged block to this rank's same-index owner on the head's
+            chip: its lse, then its o by head chunk."""
             owner = head * 2 + core
-            return [remote(mrg_o.at[parity, i], recv.at[me], send_sem.at[parity, 0],
-                           recv_sem, owner),
-                    remote(mrg_l.at[parity, i], recv_lse.at[me], send_sem.at[parity, 1],
-                           recv_lse_sem, owner)]
+            return [remote(mrg_l.at[parity, i], recv_lse.at[me], send_sem.at[parity, 1],
+                           recv_lse_sem, owner)] + [
+                remote(mrg_o.at[parity, i, heads], recv.at[me, heads],
+                       send_sem.at[parity, 0], recv_sem, owner)
+                for heads in chunks
+            ]
 
         if mode == "retire":
 
@@ -3228,19 +3261,26 @@ def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
                 c.start()
 
         @pl.when(jnp.logical_not(own))
-        def _pair(i=i, mine=mine, raw_to_sib=raw_to_sib, to_owner=to_owner):
-            dst = (sib_o.at[parity, i], sib_l.at[parity, i])
-            sems = (sib_recv.at[parity, i, 0], sib_recv.at[parity, i, 1])
-            raws = raw_to_sib(*dst, sib_send.at[parity, i], sems)
+        def _pair(i=i, mine=mine, chunks_to_sib=chunks_to_sib, to_owner=to_owner):
+            raws = chunks_to_sib()
             for c in raws:
                 c.start()
-            for ref, sem in zip(dst, sems):  # the sibling's block for my owner
-                pltpu.make_async_copy(ref, ref, sem).wait()
-            _dcp_pair_merge(o_ref.at[mine], lse_ref.at[mine], dst[0], dst[1],
-                            mrg_o.at[parity, i], mrg_l.at[parity, i], fac_ref,
-                            o_ref.shape[1])
-            for c in to_owner():
-                c.start()
+            # The sibling's block for my owner, merged a head chunk at a time
+            # as its chunks land; each merged chunk leaves at once.
+            rsem = sib_recv.at[parity, i]
+            sib_lse, sib_out = sib_l.at[parity, i], sib_o.at[parity, i]
+            pltpu.make_async_copy(sib_lse, sib_lse, rsem.at[0]).wait()
+            fac = _dcp_pair_weights(lse_ref.at[mine], sib_lse, mrg_l.at[parity, i],
+                                    fac_ref, o_ref.shape[1])
+            sends = to_owner()
+            sends[0].start()
+            for c, heads in enumerate(chunks):
+                part = sib_out.at[heads]
+                pltpu.make_async_copy(part, part, rsem.at[1 + c]).wait()
+                _dcp_pair_heads(o_ref.at[mine], sib_out, mrg_o.at[parity, i], fac,
+                                range(heads.start, heads.start + n_chunk),
+                                o_ref.shape[1])
+                sends[1 + c].start()
             for c in raws:
                 c.wait_send()
 
