@@ -62,11 +62,25 @@ class SharedFeatures:
     # (`layers/core/gdn_attention.gdn_kernel_wrapper`); the PCP prefills always
     # run the default. A model directory with its own copy of the kernel names
     # the copy for the configurations it was validated on (`models/qwen3_5`).
+    # The module may also provide the optional entry points `kernel_options`
+    # (`gdn_attention.gdn_kernel_options`) and `two_slot_ckpts_fit`
+    # (`gdn_two_slot_ckpts`).
     # Off by default: a copy is validated only on its own model's
     # configurations. TODO(mshrihari3): removed once that copy's changes are
     # folded back into kernels/gdn/v3 and the copy is deleted
     # (models/qwen3_5/README.md, "GDN kernel copy").
     gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
+    # GDN layers and the runner (speculative decoding of at least 2 tokens on
+    # the unified pool): keep two state blocks per request, the verify
+    # window's start state and its last state, instead of one per window
+    # position (`gdn_pool_layout.gdn_two_slot_ckpts`, `runner/gdn_two_slot.py`).
+    # Needs a `gdn_kernel_module` that runs them (its `two_slot_ckpts_fit`).
+    # Off by default: no kernel in kernels/gdn/v3 runs them, and they were
+    # timed only on Qwen3.8-2.4T. TODO(yinlin09): removed once two-slot
+    # checkpoints move into kernels/gdn/v3 and a same-rig decode A/B of
+    # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
+    gdn_two_slot_ckpts: bool = False
 
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):

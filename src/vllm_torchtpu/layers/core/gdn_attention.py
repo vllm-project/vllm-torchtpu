@@ -19,6 +19,7 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 import functools
 import importlib
 from types import ModuleType
+from typing import TYPE_CHECKING
 
 import jax
 import jax.numpy as jnp
@@ -37,7 +38,15 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.utils import get_mesh_shape_product
 
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+
 _GDN_TP_AXIS_NAME = "tp"
+
+# Keyword arguments a GDN op passes to its kernel module's `fused_conv1d_gdn`
+# on top of the shared kernel's, as sorted (name, value) pairs, so an op key
+# can hold them (`gdn_kernel_options`).
+GdnKernelOptions = tuple[tuple[str, bool], ...]
 
 
 def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
@@ -56,6 +65,28 @@ def gdn_kernel_wrapper(kernel_module: str | None = None) -> ModuleType:
     if kernel_module is None or kernel_module == gdn_v3_wrapper.__name__:
         return gdn_v3_wrapper
     return importlib.import_module(kernel_module)
+
+
+def gdn_kernel_options(
+    kernel_module: str | None,
+    vllm_config: "VllmConfig | None",
+    *,
+    pooled: bool,
+    num_spec_tokens: int,
+) -> GdnKernelOptions:
+    """The extra keyword arguments the GDN layer's dense (`pooled=False`) or
+    pooled op passes to `gdn_kernel_wrapper(kernel_module).fused_conv1d_gdn`,
+    decided once when the op is built under `vllm_config`.
+
+    A wrapper module whose kernel takes more than kernels/gdn/v3's arguments
+    defines `kernel_options(vllm_config, *, pooled, num_spec_tokens)`, which
+    returns them by name. kernels/gdn/v3 defines none, so its ops pass none.
+    """
+    provider = getattr(gdn_kernel_wrapper(kernel_module), "kernel_options", None)
+    if provider is None:
+        return ()
+    options = provider(vllm_config, pooled=pooled, num_spec_tokens=num_spec_tokens)
+    return tuple(sorted(options.items()))
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -94,6 +125,7 @@ def run_jax_gdn_attention(
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -129,6 +161,8 @@ def run_jax_gdn_attention(
         mesh: The device mesh for distributed computation.
         kernel_module: The GDN v3 wrapper module to run, by name
           (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+        kernel_options: More keyword arguments of the module's
+          `fused_conv1d_gdn` (`gdn_kernel_options`).
 
     Returns:
         A tuple containing:
@@ -177,6 +211,7 @@ def run_jax_gdn_attention(
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
+        **dict(kernel_options),
     )
 
     mapped_fn = jax.shard_map(
@@ -872,6 +907,7 @@ def run_jax_gdn_attention_pooled_local(
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -910,6 +946,7 @@ def run_jax_gdn_attention_pooled_local(
         num_spec_tokens=num_spec_tokens,
         prefill_ckpt_offsets=prefill_ckpt_offsets,
         prefill_ckpt_indices=prefill_ckpt_indices,
+        **dict(kernel_options),
     )
     return pool.reshape(pool_shape), output
 
@@ -942,6 +979,7 @@ def run_jax_gdn_attention_pooled(
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
     kernel_module: str | None = None,
+    kernel_options: GdnKernelOptions = (),
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -980,6 +1018,10 @@ def run_jax_gdn_attention_pooled(
           for prefill checkpoints (-1 for none).
         kernel_module: The GDN v3 wrapper module to run, by name
           (`gdn_kernel_wrapper`); None runs `kernels/gdn/v3`.
+        kernel_options: More keyword arguments of the module's
+          `fused_conv1d_gdn` (`gdn_kernel_options`). Under two-slot
+          checkpoints (shared feature `gdn_two_slot_ckpts`) `ckpt_indices`
+          has four columns and `slot_read_offsets` holds read codes.
 
     Returns:
         A tuple containing:
@@ -1006,8 +1048,9 @@ def run_jax_gdn_attention_pooled(
     extra_args: tuple = ()
     if slot_read_offsets is not None:
         # `slot_read_offsets` is the per-slot offset buffer indexed by manager
-        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` for
-        # the request whose state block is `block`. Index it by
+        # block id: `slot_read_offsets[block]` holds `num_accepted - 1` (a
+        # read code under two-slot checkpoints) for the request whose state
+        # block is `block`. Index it by
         # `state_indices` (each sequence's state block) to get the
         # per-sequence read offsets the kernel expects (shape (num_seqs,));
         # it then reads each request's initial state from checkpoint
@@ -1017,9 +1060,10 @@ def run_jax_gdn_attention_pooled(
         extra_args = extra_args + (slot_read_offsets[state_indices],)
         in_specs = in_specs + (P(None),)
     if ckpt_indices is not None:
-        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint. Already
-        # per-sequence (row s names sequence s's checkpoint blocks), so it
-        # needs no gather by state_indices.
+        # `(num_seqs, num_spec_tokens + 1)` block id per checkpoint (four
+        # columns under two-slot checkpoints). Already per-sequence (row s names
+        # sequence s's checkpoint blocks), so it needs no gather by
+        # state_indices.
         assert slot_read_offsets is not None, (
             "ckpt_indices selects a checkpoint per sequence, which needs "
             "slot_read_offsets to say which one"
@@ -1054,6 +1098,7 @@ def run_jax_gdn_attention_pooled(
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
         kernel_module=kernel_module,
+        kernel_options=kernel_options,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
