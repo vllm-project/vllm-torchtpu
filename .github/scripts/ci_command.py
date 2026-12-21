@@ -20,9 +20,11 @@ import json
 import os
 import re
 import sys
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from collections.abc import Callable
 from typing import Any
 
 VALID_SUBCOMMANDS = ("precheck", "run", "merge", "cancel", "help")
@@ -31,6 +33,20 @@ RUN_EXTRAS = ("perf-eval", "nightly-suite")
 MERGE_EXTRAS = ("perf-eval", "nightly-suite", "precheck-only")
 WRITE_ROLES = {"write", "maintain", "admin"}
 INFO_MARKER = "<!-- torchtpu-ci-info -->"
+MQ_STATUS_MARKER = "<!-- torchtpu-mq-status -->"
+_BOT_LOGIN = "github-actions[bot]"
+_MQ_MERGED_REASONS = {"MERGE", "ALREADY_MERGED"}
+_MQ_QUIET_REASONS = {"MANUAL", "QUEUE_CLEARED"}
+_MQ_REASON_LABELS = {
+    "CI_FAILURE": "CI failed",
+    "CI_TIMEOUT": "CI timed out",
+    "MERGE_CONFLICT": "merge conflict with the target branch",
+    "BRANCH_PROTECTIONS": "branch protection requirements were no longer met",
+    "GIT_TREE_INVALID": "GitHub could not construct the merge tree",
+    "INVALID_MERGE_COMMIT": "GitHub could not construct the merge commit",
+    "ROLL_BACK": "queue entry was rolled back",
+}
+_MAX_FAILED_JOBS_SHOWN = 10
 EXPECTED_PR_WORKFLOWS = (
     (".github/workflows/pre-commit.yml", "pre-commit"),
     (".github/workflows/pr-text.yml", "PR Text"),
@@ -170,8 +186,12 @@ def _base_ref(pr: dict[str, Any]) -> str:
     return (pr.get("base") or {}).get("ref") or ""
 
 
+def _builds_url_for_base(base_ref: str) -> str:
+    return CANARY_BUILDS_URL if base_ref == CANARY_BASE else BUILDKITE_BUILDS_URL
+
+
 def _builds_url(pr: dict[str, Any]) -> str:
-    return CANARY_BUILDS_URL if _base_ref(pr) == CANARY_BASE else BUILDKITE_BUILDS_URL
+    return _builds_url_for_base(_base_ref(pr))
 
 
 def _is_inert(repo: str, pr_number: int, gh_token: str, *, live: bool) -> bool:
@@ -507,6 +527,228 @@ def handle_auto_merge_disabled(
     return body
 
 
+def _find_mq_status_comment_id(repo: str, pr_number: int, gh_token: str) -> int | None:
+    """Return the last bot-authored merge-queue status comment ID on the PR."""
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    found: int | None = None
+    page = 1
+    while True:
+        items = _api_json(f"{comments_url}?per_page=100&page={page}", gh_token)
+        for c in items:
+            user = c.get("user") if isinstance(c, dict) else None
+            login = user.get("login") if isinstance(user, dict) else ""
+            if (
+                login == _BOT_LOGIN
+                and MQ_STATUS_MARKER in (c.get("body") or "")
+                and isinstance(c.get("id"), int)
+            ):
+                found = c["id"]
+        if len(items) < 100:
+            break
+        page += 1
+    return found
+
+
+def _upsert_mq_status_comment(
+    repo: str, pr_number: int, body: str, gh_token: str, *, create: bool = True
+) -> str | None:
+    """Update the existing merge-queue status comment, or create one if `create`."""
+    comment_id = _find_mq_status_comment_id(repo, pr_number, gh_token)
+    if comment_id is not None:
+        url = f"https://api.github.com/repos/{repo}/issues/comments/{comment_id}"
+        _api_json(url, gh_token, method="PATCH", payload={"body": body})
+        return body
+    if not create:
+        return None
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    _api_json(comments_url, gh_token, method="POST", payload={"body": body})
+    return body
+
+
+def _list_mq_builds(
+    base_ref: str, pr_number: int, bk_token: str
+) -> list[dict[str, Any]]:
+    """Return recent Buildkite merge-queue builds for `pr_number` on `base_ref`."""
+    if not bk_token or not base_ref:
+        return []
+    branch_pat = urllib.parse.quote(
+        f"gh-readonly-queue/{base_ref}/pr-{pr_number}-*", safe=""
+    )
+    url = f"{_builds_url_for_base(base_ref)}?per_page=5&branch[]={branch_pat}"
+    try:
+        items = _api_json(url, bk_token)
+    except Exception as exc:
+        print(
+            f"WARNING: merge-queue build lookup failed ({_err_summary(exc)})",
+            file=sys.stderr,
+        )
+        return []
+    return items if isinstance(items, list) else []
+
+
+def _format_build_link(build: dict[str, Any]) -> str:
+    num = build.get("number")
+    url = str(build.get("web_url") or "")
+    label = f"Build #{num}" if num is not None else "Buildkite build"
+    if url.startswith("https://buildkite.com/"):
+        return f"[{label}]({url})"
+    return label
+
+
+def _format_failed_jobs(build: dict[str, Any]) -> list[str]:
+    """Return sanitized markdown bullet items for failed/timed-out jobs."""
+    lines: list[str] = []
+    for job in build.get("jobs") or []:
+        if job.get("state") not in ("failed", "timed_out"):
+            continue
+        raw_name = str(job.get("name") or job.get("step_key") or "unnamed step")
+        name = (
+            raw_name.replace("\n", " ")
+            .replace("\r", " ")
+            .replace("<!--", "")
+            .replace("-->", "")
+            .replace("[", "(")
+            .replace("]", ")")
+            .strip()
+        )
+        url = str(job.get("web_url") or "")
+        if url.startswith("https://buildkite.com/"):
+            lines.append(f"- [{name}]({url})")
+        else:
+            lines.append(f"- `{name}`")
+        if len(lines) >= _MAX_FAILED_JOBS_SHOWN:
+            break
+    return lines
+
+
+def _resolve_base_ref(repo: str, pr_number: int, gh_token: str, base_ref: str) -> str:
+    if base_ref:
+        return base_ref
+    pr = _api_json(f"https://api.github.com/repos/{repo}/pulls/{pr_number}", gh_token)
+    return _base_ref(pr)
+
+
+def handle_pr_enqueued(
+    repo: str,
+    pr_number: int,
+    gh_token: str,
+    bk_token: str,
+    *,
+    base_ref: str = "",
+    live: bool = True,
+    poll_attempts: int = 4,
+    poll_interval: float = 5.0,
+    sleep_fn: Callable[[float], None] = time.sleep,
+) -> str | None:
+    """Post or update the PR's merge-queue status comment when enqueued."""
+    if _is_inert(repo, pr_number, gh_token, live=live):
+        return None
+    base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
+    queue_url = f"https://github.com/{repo}/queue/{urllib.parse.quote(base, safe='/')}"
+    active: dict[str, Any] | None = None
+    for attempt in range(max(1, poll_attempts)):
+        builds = _list_mq_builds(base, pr_number, bk_token)
+        active = next(
+            (b for b in builds if b.get("state") in ("running", "scheduled")),
+            None,
+        )
+        if active is not None or not bk_token:
+            break
+        if attempt + 1 < poll_attempts and poll_interval > 0:
+            sleep_fn(poll_interval)
+    if active is not None:
+        text = (
+            f"🚦 **Merge Queue:** Running {_format_build_link(active)} "
+            f"([view merge queue]({queue_url})).\n\n{MQ_STATUS_MARKER}"
+        )
+    else:
+        text = (
+            f"🚦 **Merge Queue:** Queued for merge "
+            f"([view merge queue]({queue_url})). The Buildkite build will start "
+            f"once a merge-queue slot opens.\n\n{MQ_STATUS_MARKER}"
+        )
+    return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=True)
+
+
+def handle_pr_dequeued(
+    repo: str,
+    pr_number: int,
+    author: str,
+    gh_token: str,
+    bk_token: str,
+    *,
+    base_ref: str = "",
+    reason: str = "",
+    merged: bool = False,
+    is_bot: bool = False,
+    live: bool = True,
+) -> str | None:
+    """Update merge-queue status on dequeue and ping author on eviction."""
+    if _is_inert(repo, pr_number, gh_token, live=live):
+        return None
+    base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
+    norm_reason = reason.strip().upper()
+    if merged or norm_reason in _MQ_MERGED_REASONS:
+        builds = _list_mq_builds(base, pr_number, bk_token)
+        passed = next((b for b in builds if b.get("state") == "passed"), None)
+        suffix = f" ({_format_build_link(passed)})" if passed else ""
+        text = f"✅ **Merge Queue:** Merged{suffix}.\n\n{MQ_STATUS_MARKER}"
+        return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
+    if norm_reason in _MQ_QUIET_REASONS:
+        text = (
+            f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
+        )
+        return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
+
+    reason_text = _MQ_REASON_LABELS.get(norm_reason, "removed from the merge queue")
+    build: dict[str, Any] | None = None
+    failed_lines: list[str] = []
+    if norm_reason not in ("MERGE_CONFLICT", "BRANCH_PROTECTIONS"):
+        builds = _list_mq_builds(base, pr_number, bk_token)
+        build = next(
+            (b for b in builds if b.get("state") in ("failed", "failing", "timed_out")),
+            builds[0] if builds else None,
+        )
+        if build is not None:
+            failed_lines = _format_failed_jobs(build)
+
+    build_note = f" — {_format_build_link(build)}" if build is not None else ""
+    status_body = (
+        f"❌ **Merge Queue:** Evicted ({reason_text}){build_note}.\n\n"
+        f"{MQ_STATUS_MARKER}"
+    )
+    _upsert_mq_status_comment(repo, pr_number, status_body, gh_token, create=False)
+
+    mention = (
+        f"@{author}, "
+        if author and not is_bot and not author.endswith("[bot]")
+        else ""
+    )
+    if norm_reason == "MERGE_CONFLICT":
+        next_step = (
+            "Rebase onto the latest target branch to resolve conflicts, wait for "
+            "prechecks to pass, then click **Merge when ready** or comment `/ci merge`."
+        )
+    elif norm_reason == "BRANCH_PROTECTIONS":
+        next_step = (
+            "Check that required reviews and status checks are satisfied, then "
+            "click **Merge when ready** or comment `/ci merge` to re-queue."
+        )
+    else:
+        next_step = (
+            "Fix the failure—or if it looks like a flake, click **Merge when ready** "
+            "or comment `/ci merge` to re-queue."
+        )
+    parts = [f"❌ {mention}removed from the merge queue ({reason_text}){build_note}."]
+    if failed_lines:
+        parts.append("Failed step(s):\n" + "\n".join(failed_lines))
+    parts.append(next_step)
+    eviction_body = "\n\n".join(parts)
+    comments_url = f"https://api.github.com/repos/{repo}/issues/{pr_number}/comments"
+    _api_json(comments_url, gh_token, method="POST", payload={"body": eviction_body})
+    return eviction_body
+
+
 def handle_comment(
     repo: str,
     pr_number: int,
@@ -672,8 +914,31 @@ if __name__ == "__main__":
     actor, gh_tok = os.environ["ACTOR_LOGIN"], os.environ["GH_TOKEN"]
     live = os.environ.get("CI_COMMANDS_LIVE", "").lower() == "true"
     if os.environ.get("GITHUB_EVENT_NAME") == "pull_request_target":
-        if os.environ.get("GITHUB_EVENT_ACTION") == "auto_merge_disabled":
+        action = os.environ.get("GITHUB_EVENT_ACTION", "")
+        if action == "auto_merge_disabled":
             handle_auto_merge_disabled(repo, pr_num, gh_tok, live=live)
+        elif action == "enqueued":
+            handle_pr_enqueued(
+                repo,
+                pr_num,
+                gh_tok,
+                os.environ.get("BUILDKITE_API_TOKEN", ""),
+                base_ref=os.environ.get("PR_BASE_REF", ""),
+                live=live,
+            )
+        elif action == "dequeued":
+            handle_pr_dequeued(
+                repo,
+                pr_num,
+                actor,
+                gh_tok,
+                os.environ.get("BUILDKITE_API_TOKEN", ""),
+                base_ref=os.environ.get("PR_BASE_REF", ""),
+                reason=os.environ.get("DEQUEUE_REASON", ""),
+                merged=os.environ.get("PR_MERGED", "").lower() == "true",
+                is_bot=os.environ.get("ACTOR_TYPE") == "Bot",
+                live=live,
+            )
         else:
             handle_pr_info(
                 repo,
