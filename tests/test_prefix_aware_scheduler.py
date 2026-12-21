@@ -551,7 +551,9 @@ def test_probe_refresh_steps_and_max_probes_per_step_config():
     assert _max_probes_per_step_from_config(None) == DEFAULT_PAW_MAX_PROBES_PER_STEP
     assert (
         _external_probe_refresh_steps_from_config(
-            SimpleNamespace(additional_config={PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY: 32})
+            SimpleNamespace(
+                additional_config={PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY: 32}
+            )
         )
         == 32
     )

@@ -1548,9 +1548,7 @@ class RaidenOffloadingManager(OffloadingManager):
             if found == len(sub_hashes):
                 return found // self._device_block_size_factor
             saw_remote = False
-            for sub_hash, block in self._probe(
-                sub_hashes[found:], enable_global=True
-            ):
+            for sub_hash, block in self._probe(sub_hashes[found:], enable_global=True):
                 status = block.status
                 if status in host or (
                     status == hbm and sub_hash in self._hash_to_admission
@@ -4263,6 +4261,11 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
                     )
                 self.draft_sliding_window = draft_window
                 self.draft_bytes_per_block_all_ranks = draft_bytes
+                if self._explicit_draft_sidecar_blocks == 0:
+                    # Publish 0 immediately (including under cpu_bytes_to_use="auto")
+                    # so workers skip draft sidecar HBM/RAM allocation during
+                    # register_kv_caches() before the scheduler publishes pool size.
+                    self.draft_sidecar_capacity_blocks = 0
             bytes_per_block_all_ranks -= draft_bytes
         assert bytes_per_block_all_ranks > 0
         # What one worker moves per sub-block of a load.

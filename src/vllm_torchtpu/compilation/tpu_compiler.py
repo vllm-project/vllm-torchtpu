@@ -722,10 +722,8 @@ def xla_compile_options(size: int | None) -> dict[str, str]:
 
 def _evict_file_page_cache(fd: int) -> None:
     """Advise the kernel to drop clean page-cache pages for a compile artifact."""
-    try:
+    with contextlib.suppress(AttributeError, OSError):
         os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-    except (AttributeError, OSError):
-        pass
 
 
 class TpuCompilerAdaptor(CompilerInterface):

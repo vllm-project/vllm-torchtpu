@@ -2842,11 +2842,16 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
             assert self._staging is not None
             target_staging_hbm = self._staging.layout.rows * self._staging.row_bytes
 
-        if draft_swa_cap:
+        if draft_swa_cap and self._draft_sidecar_capacity != 0:
             self._init_draft_sidecar(
                 list(draft_natives.values()),
                 num_blocks=num_blocks,
                 target_staging_hbm=target_staging_hbm,
+            )
+        elif draft_swa_cap:
+            logger.info(
+                "TPURaidenOffloadingConnector: draft_kv_swa_cap cap-only mode "
+                "(sidecar_capacity=0): skipping worker draft sidecar allocation"
             )
 
         # One ref list per offloaded group, as vLLM's own registration builds:
@@ -3061,6 +3066,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                         batch_id, pairs, urgent=True
                     ):
                         self._draft_saved_batches[done_id] = 1
+        elif self._draft_kv_swa_cap:
+            assert not meta.draft_urgent_stores and not meta.draft_loads, (
+                "TPURaidenOffloadingConnector: cap-only worker received draft "
+                "sidecar metadata"
+            )
         if self._early_unpack and meta.staging_unpacks:
             # eager_load_refill: unpack now, after the late-store packs (an
             # unpack may write blocks those packs read) and before this
@@ -3119,6 +3129,11 @@ class TPURaidenOffloadingConnector(OffloadingConnector):
                 for batch_id, pairs in meta.draft_stores.items():
                     for done_id in self._draft_sidecar.store_batch(batch_id, pairs):
                         self._draft_saved_batches[done_id] = 1
+        elif self._draft_kv_swa_cap:
+            assert not meta.draft_loads and not meta.draft_stores, (
+                "TPURaidenOffloadingConnector: cap-only worker received draft "
+                "sidecar metadata"
+            )
 
         if meta.fence_job_ids:
             # Establish an asynchronous device fence before acknowledging store jobs:

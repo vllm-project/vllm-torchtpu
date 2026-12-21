@@ -103,6 +103,12 @@ def _parse_non_negative_int(value: Any, *, default: int, what: str) -> int:
     return parsed
 
 
+def _parse_optional_non_negative_int(value: Any, *, what: str) -> int | None:
+    if value is None or value == "":
+        return None
+    return _parse_non_negative_int(value, default=0, what=what)
+
+
 def _parse_optional_positive_int(value: Any, *, what: str) -> int | None:
     if value is None or value == "":
         return None
@@ -139,9 +145,14 @@ def parse_draft_kv_swa_root_blocks(extra_config: Mapping[str, Any] | None) -> in
 def parse_draft_kv_swa_sidecar_blocks(
     extra_config: Mapping[str, Any] | None,
 ) -> int | None:
-    """Optional explicit capacity (in logical blocks) of the offload draft sidecar."""
+    """Optional explicit capacity (in logical blocks) of the offload draft sidecar.
+
+    ``0`` enables cap-only mode: target KV gets 100% of host DRAM, no worker
+    draft sidecar is allocated, and hits strictly below ``first_swa_block`` are
+    served target-only while blocks at or above ``first_swa_block`` are capped.
+    """
     raw = extra_config.get(DRAFT_KV_SWA_SIDECAR_BLOCKS_KEY) if extra_config else None
-    return _parse_optional_positive_int(
+    return _parse_optional_non_negative_int(
         raw,
         what=f"kv_connector_extra_config.{DRAFT_KV_SWA_SIDECAR_BLOCKS_KEY}",
     )
@@ -385,9 +396,10 @@ def compute_draft_sidecar_capacity(
             f"target={target_bytes_per_block}, draft={draft_bytes_per_block}"
         )
     if explicit_blocks is not None:
-        if explicit_blocks <= 0:
+        if explicit_blocks < 0:
             raise ValueError(
-                f"draft_kv_swa_sidecar_blocks must be positive, got {explicit_blocks}"
+                "draft_kv_swa_sidecar_blocks must be non-negative, got "
+                f"{explicit_blocks}"
             )
         sidecar_bytes = explicit_blocks * draft_bytes_per_block
         remaining = total_host_bytes - sidecar_bytes
@@ -741,8 +753,8 @@ class DraftSwaSidecarDirectory:
         logical_block_tokens: int,
         root_blocks: int = DEFAULT_DRAFT_SWA_ROOT_BLOCKS,
     ) -> None:
-        if capacity <= 0:
-            raise ValueError(f"capacity must be positive, got {capacity}")
+        if capacity < 0:
+            raise ValueError(f"capacity must be non-negative, got {capacity}")
         if sliding_window <= 0 or logical_block_tokens <= 0:
             raise ValueError(
                 "sliding_window and logical_block_tokens must be positive: "
@@ -883,7 +895,7 @@ class DraftSwaSidecarDirectory:
         ``[0, root_blocks)``, skipping any block whose HBM draft KV is missing
         and touching already-ready keys in LRU without redundant D2H copies.
         """
-        if not store_keys or not req_keys or req_num_tokens <= 0:
+        if self.capacity == 0 or not store_keys or not req_keys or req_num_tokens <= 0:
             return []
         if len(store_keys) != len(store_blocks):
             raise ValueError(
@@ -944,7 +956,7 @@ class DraftSwaSidecarDirectory:
         self, entries: Sequence[tuple[OffloadKey, int]]
     ) -> tuple[int, list[tuple[int, int]]] | None:
         """Reserve sidecar slots; returns ``(batch_id, [(block, slot)])``."""
-        if not entries:
+        if self.capacity == 0 or not entries:
             return None
         reserved_keys: list[tuple[OffloadKey, int]] = []
         block_slot_pairs: list[tuple[int, int]] = []

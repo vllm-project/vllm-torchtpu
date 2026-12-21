@@ -2626,3 +2626,263 @@ class TestDraftSwaHardeningAndCoverage:
         )
         with pytest.raises(ValueError, match="sliding_window mismatch"):
             resolve_draft_swa_window(cfg_mismatch, worker_kv_cfg)
+
+
+class TestDraftSwaCapOnlyMode:
+    def test_zero_sidecar_blocks_parsing_capacity_and_directory_semantics(self):
+        from vllm_torchtpu.offload.draft_swa import parse_draft_kv_swa_sidecar_blocks
+
+        assert (
+            parse_draft_kv_swa_sidecar_blocks({"draft_kv_swa_sidecar_blocks": 0}) == 0
+        )
+        assert (
+            parse_draft_kv_swa_sidecar_blocks({"draft_kv_swa_sidecar_blocks": "0"}) == 0
+        )
+        with pytest.raises(ValueError, match="non-negative"):
+            parse_draft_kv_swa_sidecar_blocks({"draft_kv_swa_sidecar_blocks": -1})
+
+        target_bytes = 4_700_160 * 8
+        draft_bytes = 655_360 * 8
+        total_host_bytes = 680_000_000_000
+        target_blocks, sidecar_blocks = compute_draft_sidecar_capacity(
+            total_host_bytes=total_host_bytes,
+            target_bytes_per_block=target_bytes,
+            draft_bytes_per_block=draft_bytes,
+            sliding_window=4096,
+            logical_block_tokens=1024,
+            explicit_blocks=0,
+        )
+        assert sidecar_blocks == 0
+        assert target_blocks == total_host_bytes // target_bytes
+        with pytest.raises(ValueError, match="non-negative"):
+            compute_draft_sidecar_capacity(
+                total_host_bytes=total_host_bytes,
+                target_bytes_per_block=target_bytes,
+                draft_bytes_per_block=draft_bytes,
+                sliding_window=4096,
+                logical_block_tokens=1024,
+                explicit_blocks=-1,
+            )
+
+        directory = DraftSwaSidecarDirectory(
+            capacity=0,
+            sliding_window=4096,
+            logical_block_tokens=1024,
+            root_blocks=12,
+        )
+        # Stores are fast no-ops with zero skipped-full noise.
+        req_keys = [_key(i) for i in range(60)]
+        assert (
+            directory.select_store_entries(
+                req_keys=req_keys,
+                req_num_tokens=60 * 1024,
+                store_keys=req_keys,
+                store_blocks=list(range(1, 61)),
+                missing_block_ids=set(),
+            )
+            == []
+        )
+        assert directory.reserve_store_batch([(req_keys[0], 1)]) is None
+        assert directory.store_skipped_full == 0
+
+        # Long prompt (75 blocks, first_swa=71): Decode [0..56) is strictly below
+        # first_swa, so ALL 56 host blocks hit target-only with 0 branch caps!
+        long_keys = [_key(i) for i in range(56)]
+        assert (
+            directory.cap_host_hit_chunks(
+                prompt_tokens=75 * 1024,
+                local_chunks=0,
+                candidate_host_chunks=56,
+                keys=long_keys,
+            )
+            == 56
+        )
+        prepared = directory.prepare_load(
+            load_id=1,
+            keys=long_keys,
+            device_block_ids=list(range(10, 66)),
+            prompt_tokens=75 * 1024,
+            local_chunks=0,
+        )
+        assert prepared == ([], list(range(10, 66)))
+
+        # Short prompt (20 blocks, first_swa=16): hits strictly below 16 are kept;
+        # blocks >= 16 are capped (lossless) and prepare_load fails closed if >=16.
+        short_keys = [_key(i) for i in range(20)]
+        assert (
+            directory.cap_host_hit_chunks(
+                prompt_tokens=20 * 1024,
+                local_chunks=0,
+                candidate_host_chunks=20,
+                keys=short_keys,
+            )
+            == 16
+        )
+        assert (
+            directory.prepare_load(
+                load_id=2,
+                keys=short_keys,
+                device_block_ids=list(range(10, 30)),
+                prompt_tokens=20 * 1024,
+                local_chunks=0,
+            )
+            is None
+        )
+
+    def test_cap_only_worker_skips_sidecar_allocation_and_rejects_draft_meta(
+        self, monkeypatch
+    ):
+        from vllm_torchtpu.offload.raiden_connector import (
+            RaidenOffloadingConnectorMetadata,
+            TPURaidenOffloadingConnector,
+        )
+
+        kv_cfg = _minimax_unified_kv_cache_config(num_blocks=8, sliding_window=4096)
+        conn = object.__new__(TPURaidenOffloadingConnector)
+        conn._draft_kv_swa_cap = True
+        conn._skip_draft_kv = False
+        conn._draft_sidecar_capacity = 0
+        conn._draft_sidecar = None
+        conn._staging_blocks = 0
+        conn._staging = None
+        conn._staging_ran_for = None
+        conn._early_unpack = False
+        conn._pool_sync_tensors = []
+        conn._pending_fences = []
+        conn._pending_unpacks = []
+        conn._fenced_jobs = {}
+        conn._completed_jobs = {}
+        conn._unpacked_jobs = {}
+        conn._draft_saved_batches = None
+        conn._draft_loads_ran_for = None
+
+        init_calls: list[int] = []
+        monkeypatch.setattr(
+            conn, "_init_draft_sidecar", lambda *a, **kw: init_calls.append(1)
+        )
+        worker = MagicMock()
+        worker.kv_cache_config = kv_cfg
+        conn.connector_worker = worker
+
+        kv_caches = {
+            "model.layers.0.self_attn": torch.zeros((8, 128, 576), dtype=torch.uint8),
+            "model.layers.1.self_attn": torch.zeros((8, 128, 576), dtype=torch.uint8),
+            "draft.layers.0.self_attn": torch.zeros(
+                (8, 128, 4, 128), dtype=torch.float8_e4m3fn
+            ),
+        }
+        conn.register_kv_caches(kv_caches)
+        # Worker must strip draft arrays from Raiden AND skip _init_draft_sidecar.
+        assert init_calls == []
+        assert conn._draft_sidecar is None
+        registered = worker._init_worker.call_args.args[0]
+        assert len(registered.tensors) == 2
+
+        # Empty draft metadata succeeds cleanly; non-empty draft metadata asserts.
+        empty_meta = RaidenOffloadingConnectorMetadata(load_jobs=[], store_jobs=[])
+        conn._connector_metadata = empty_meta
+        worker.get_finished.return_value = (set(), set())
+        worker.get_transfer_results.return_value = MagicMock(
+            finished_sending=set(), finished_recving=set(), failed_recving=set()
+        )
+        conn.start_load_kv(MagicMock())
+        conn.get_transfer_results(set())
+
+        bad_meta = RaidenOffloadingConnectorMetadata(
+            load_jobs=[], store_jobs=[], draft_loads=[(0, 1)]
+        )
+        conn._connector_metadata = bad_meta
+        with pytest.raises(AssertionError, match="cap-only worker"):
+            conn.start_load_kv(MagicMock())
+        with pytest.raises(AssertionError, match="cap-only worker"):
+            conn.get_transfer_results(set())
+
+    def test_auto_pool_spec_publishes_zero_sidecar_capacity_immediately(self):
+        from unittest.mock import patch
+
+        from vllm_torchtpu.offload import raiden_store as rs
+
+        kv_cfg = _minimax_unified_kv_cache_config(num_blocks=8, sliding_window=4096)
+        draft_hf_cfg = SimpleNamespace(
+            num_hidden_layers=5,
+            layer_types=["sliding_attention"] * 5,
+            sliding_window=4096,
+        )
+        vllm_cfg = SimpleNamespace(
+            model_config=SimpleNamespace(
+                model="MiniMax-M3",
+                revision="main",
+                quantization="fp8",
+                is_hybrid=False,
+            ),
+            cache_config=SimpleNamespace(prefix_caching_hash_algo="sha256"),
+            speculative_config=SimpleNamespace(
+                draft_model_config=SimpleNamespace(hf_config=draft_hf_cfg)
+            ),
+            parallel_config=SimpleNamespace(
+                data_parallel_rank=0,
+                data_parallel_rank_local=0,
+                data_parallel_index=0,
+                cp_kv_cache_interleave_size=128,
+            ),
+            kv_events_config=SimpleNamespace(enable_kv_cache_events=False),
+        )
+
+        def _make_spec(extra: dict[str, object]) -> rs.TPURaidenStoreOffloadingSpec:
+            offload_cfg = SimpleNamespace(
+                extra_config=dict(extra),
+                enable_kv_cache_events=False,
+                groups=[SimpleNamespace(group_id=0, tokens_per_block=1024)],
+                cache=SimpleNamespace(tokens_per_hash=1024, blocks_per_chunk=1),
+                parallel=SimpleNamespace(
+                    tp_size=8,
+                    pp_size=1,
+                    pcp_size=1,
+                    dcp_size=8,
+                    world_size=8,
+                ),
+                worker_kv_bytes_per_block=45_000_000 // 8,
+                engine_id="engine",
+            )
+            with (
+                patch.object(
+                    rs,
+                    "resolve_kernel_geometry",
+                    return_value=(
+                        128,
+                        {(128, 1, 576), (128, 1, 64)},
+                        {torch.bfloat16, torch.float8_e4m3fn},
+                        128,
+                    ),
+                ),
+                patch.object(rs, "resolve_block_major_contract", return_value=None),
+                patch.object(
+                    rs, "all_ranks_kv_bytes_per_block", return_value=45_000_000
+                ),
+                patch.object(
+                    rs, "all_ranks_draft_kv_bytes_per_block", return_value=5_000_000
+                ),
+                patch.object(rs, "_engine_nnodes", return_value=1),
+            ):
+                return rs.TPURaidenStoreOffloadingSpec(offload_cfg, vllm_cfg, kv_cfg)
+
+        spec_auto_zero = _make_spec(
+            {
+                "cpu_bytes_to_use": "auto",
+                "staging_blocks": 32,
+                "draft_kv_swa_cap": True,
+                "draft_kv_swa_sidecar_blocks": 0,
+            }
+        )
+        spec_auto_default = _make_spec(
+            {
+                "cpu_bytes_to_use": "auto",
+                "staging_blocks": 32,
+                "draft_kv_swa_cap": True,
+            }
+        )
+        # Workers see 0 immediately during register_kv_caches() even under auto.
+        assert spec_auto_zero.draft_sidecar_capacity_blocks == 0
+        assert spec_auto_default.draft_sidecar_capacity_blocks is None
+        # Both share the exact same RDMA target-KV global registry namespace.
+        assert spec_auto_zero.key_namespace == spec_auto_default.key_namespace

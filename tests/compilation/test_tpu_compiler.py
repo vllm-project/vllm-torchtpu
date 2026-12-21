@@ -1197,7 +1197,7 @@ def test_save_and_replay_evict_artifact_page_cache(tmp_path, monkeypatch):
     monkeypatch.setattr(os, "posix_fadvise", fake_fadvise, raising=False)
     monkeypatch.setattr(os, "POSIX_FADV_DONTNEED", 4, raising=False)
     monkeypatch.setattr(
-        tpu_compiler, "_deserialize_entry", lambda entry: (lambda *args: entry)
+        tpu_compiler, "_deserialize_entry", lambda entry: lambda *args: entry
     )
 
     graph = fx.GraphModule({}, fx.Graph())
