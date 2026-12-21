@@ -3447,7 +3447,7 @@ class TPURaidenConnectorWorker:
         submitted_loads = {
             req_id
             for req_id, req_meta in metadata.reqs_to_load.items()
-            if not getattr(req_meta, "release_only", False)
+            if not req_meta.release_only
         }
         if wait_for_completion:
             self._wait_for_recving(submitted_loads)
