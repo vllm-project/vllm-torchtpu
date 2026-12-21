@@ -1228,6 +1228,8 @@ def _fused_moe_decode(
         if expert_start not in (None, "rank"):
             raise ValueError('fold takes expert_start from rank: pass "rank"')
     else:
+        if expert_start == "rank":
+            raise ValueError('expert_start="rank" needs fold=True')
         topk_weights, topk_ids = routes
         if expert_start is not None:
             topk_ids = topk_ids - expert_start
