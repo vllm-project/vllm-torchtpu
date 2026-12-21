@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from vllm.v1.outputs import DraftTokenIds
 
+from vllm_torchtpu.layers.core.attention_metadata import stage_h2d_upload
 from vllm_torchtpu.runner.vllm_v1.spec_decode.ngram_proposer import NgramProposer
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 
@@ -60,10 +61,10 @@ class SpecDecodeMetadata:
     # uploads this only for a chunk with nothing substituted.
     deferred_draft_token_ids_cpu: np.ndarray | None = None
 
-    def upload_deferred_draft_token_ids(self, device: torch.device) -> torch.Tensor:
+    def upload_deferred_draft_token_ids(self, runner: TPUModelRunner) -> torch.Tensor:
         assert self.deferred_draft_token_ids_cpu is not None
-        return torch.from_numpy(self.deferred_draft_token_ids_cpu).to(
-            device, non_blocking=True
+        return stage_h2d_upload(
+            runner, torch.from_numpy(self.deferred_draft_token_ids_cpu)
         )
 
 
@@ -318,8 +319,8 @@ class SpeculativeDecodingManager:
                 draft_token_ids=(
                     None
                     if defer_draft_token_ids
-                    else torch.from_numpy(padded_draft_token_ids).to(
-                        self.runner.device, non_blocking=True
+                    else stage_h2d_upload(
+                        self.runner, torch.from_numpy(padded_draft_token_ids)
                     )
                 ),
                 draft_lengths=self._meta_cache.draft_lengths,
@@ -421,36 +422,23 @@ class SpeculativeDecodingManager:
         padded_group_indices = np.zeros(padded_logits_length, dtype=np.int32)
         padded_group_indices[: group_indices.shape[0]] = group_indices
 
-        # CPU -> TPU copy.
-        device = self.runner.device
+        # CPU -> TPU copy. Each source is a host array built for this call;
+        # staging holds it until the wait on the first fence recorded after
+        # the upload.
+        def upload(host: np.ndarray) -> torch.Tensor:
+            return stage_h2d_upload(self.runner, torch.from_numpy(host))
 
         metadata = SpecDecodeMetadata(
             draft_token_ids=(
-                None
-                if defer_draft_token_ids
-                else torch.from_numpy(padded_draft_token_ids).to(
-                    device, non_blocking=True
-                )
+                None if defer_draft_token_ids else upload(padded_draft_token_ids)
             ),
-            draft_lengths=torch.from_numpy(padded_num_draft_tokens).to(
-                device, non_blocking=True
-            ),
+            draft_lengths=upload(padded_num_draft_tokens),
             draft_lengths_cpu=num_draft_tokens,
-            target_logits_indices=torch.from_numpy(padded_target_logits_indices).to(
-                device, non_blocking=True
-            ),
-            bonus_logits_indices=torch.from_numpy(padded_bonus_logits_indices).to(
-                device, non_blocking=True
-            ),
-            final_logits_indices=torch.from_numpy(padded_logits_indices).to(
-                device, non_blocking=True
-            ),
-            segment_ids=torch.from_numpy(padded_segment_ids).to(
-                device, non_blocking=True
-            ),
-            group_indices=torch.from_numpy(padded_group_indices).to(
-                device, non_blocking=True
-            ),
+            target_logits_indices=upload(padded_target_logits_indices),
+            bonus_logits_indices=upload(padded_bonus_logits_indices),
+            final_logits_indices=upload(padded_logits_indices),
+            segment_ids=upload(padded_segment_ids),
+            group_indices=upload(padded_group_indices),
             deferred_draft_token_ids_cpu=(
                 padded_draft_token_ids if defer_draft_token_ids else None
             ),

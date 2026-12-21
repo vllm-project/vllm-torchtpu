@@ -36,6 +36,8 @@ Per prompt length L, three passes over the SAME prompt:
          cached_tokens == the hbm arm's), output identical to cold.
 """
 
+from __future__ import annotations
+
 import argparse
 import json
 import random
@@ -44,13 +46,18 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from typing import Any
 
+DISK_HITS_METRIC = 'prompt_tokens_cached_by_source_total{source="disk"}'
 COUNTERS = (
     "prefix_cache_queries_total",
     "prefix_cache_hits_total",
     "external_prefix_cache_queries_total",
     "external_prefix_cache_hits_total",
+    DISK_HITS_METRIC,
 )
+_METRIC_LINE_RE = re.compile(r"vllm:([a-z_0-9]+)(?:\{([^}]*)\})?\s+([0-9.eE+-]+)$")
+_DISK_SOURCE_LABEL_RE = re.compile(r'(?:^|,)\s*source="disk"\s*(?:,|$)')
 SHOW = (
     "tag",
     "status",
@@ -105,13 +112,20 @@ def _post(base, path, payload, timeout, headers=None):
 def _metrics(base):
     with urllib.request.urlopen(base + "/metrics", timeout=60) as r:
         text = r.read().decode()
-    out = {}
+    out: dict[str, float] = {}
     for line in text.splitlines():
         if line.startswith("#"):
             continue
-        mo = re.match(r"vllm:([a-z_0-9]+)(?:\{.*\})? ([0-9.e+-]+)$", line)
-        if mo:
-            out[mo.group(1)] = out.get(mo.group(1), 0.0) + float(mo.group(2))
+        mo = _METRIC_LINE_RE.match(line)
+        if not mo:
+            continue
+        name, labels, val = mo.group(1), mo.group(2) or "", float(mo.group(3))
+        out[name] = out.get(name, 0.0) + val
+        if name in (
+            "prompt_tokens_cached_by_source_total",
+            "prompt_tokens_cached_by_source",
+        ) and _DISK_SOURCE_LABEL_RE.search(labels):
+            out[DISK_HITS_METRIC] = out.get(DISK_HITS_METRIC, 0.0) + val
     return out
 
 
@@ -257,14 +271,16 @@ class Client:
             self.base, "/v1/chat/completions", payload, self.timeout, self.headers
         )
 
-    def ask(self, tag, prompt):
+    def ask(self, tag, prompt) -> dict[str, Any]:
         before = _metrics(self.base)
         t = time.time()
         status, body = self._generate(prompt, self.max_tokens)
         elapsed = time.time() - t
         after = _metrics(self.base)
-        delta = {k: int(after.get(k, 0) - before.get(k, 0)) for k in COUNTERS}
-        res = {
+        delta = {
+            k: int(round(after.get(k, 0.0) - before.get(k, 0.0))) for k in COUNTERS
+        }
+        res: dict[str, Any] = {
             "tag": tag,
             "status": status,
             "elapsed_s": round(elapsed, 3),
@@ -272,6 +288,7 @@ class Client:
             "local_queries": delta["prefix_cache_queries_total"],
             "ext_hits": delta["external_prefix_cache_hits_total"],
             "ext_queries": delta["external_prefix_cache_queries_total"],
+            "disk_hits": delta[DISK_HITS_METRIC],
             "cached_tokens": None,
             "token_ids": None,
             "prompt_tokens": None,
@@ -345,22 +362,52 @@ def compare(ref, other):
     return {"tokens_equal": ref.get("token_ids") == other.get("token_ids")}
 
 
-def run_length(client, salt, want_blocks, settle_s, hit_block):
-    """One cold/hbm/store triple over a prompt that recalls `want_blocks`
-    whole hit blocks. Returns a list of failure strings."""
-    failures = []
-    namespace = f"{salt}-b{want_blocks}"
-    code = manifest_code(namespace)
+def target_prompt_tokens(blocks: int, hit_block_size: int) -> int:
+    """Return the target prompt length just past `blocks` whole blocks."""
+    return blocks * hit_block_size + hit_block_size // 8
 
-    aim = want_blocks * hit_block + hit_block // 8
-    prompt, sized = size_prompt(client, namespace, code, aim, hit_block)
-    print(f"  sized: {sized} tokens (aim {aim}), manifest code {code}", flush=True)
 
-    cold = client.ask("cold", prompt)
-    print("  " + json.dumps({k: cold.get(k) for k in SHOW}), flush=True)
-    print(f"  generated={cold.get('text')!r}", flush=True)
+def select_prefix_ladder(
+    client: Client, hit_block_size: int, max_tokens: int
+) -> list[int]:
+    """Return prefix-block rungs whose prompts plus generation fit max_model_len."""
+    # A rung also has to leave room for the generation, or the engine rejects
+    # the request and the triple never runs at all.
+    ladder = list(PREFIX_BLOCKS)
+    limit = client.max_model_len()
+    if limit is not None:
+        room = limit - max_tokens
+        dropped = [b for b in ladder if target_prompt_tokens(b, hit_block_size) > room]
+        ladder = [b for b in ladder if b not in dropped]
+        if dropped:
+            print(
+                f"skipping the {dropped}-block rungs: max_model_len="
+                f"{limit} leaves room for only {room} prompt tokens",
+                flush=True,
+            )
+    if not ladder:
+        raise SystemExit(
+            f"no prompt of more than one {hit_block_size}-token block fits this "
+            f"server's max_model_len ({limit}), so no arm could hit anything"
+        )
+    return ladder
+
+
+def check_cold_arm(
+    cold: dict[str, Any], want_blocks: int, hit_block: int
+) -> tuple[int | None, int | None, list[str]]:
+    """Validate the cold pass and return ``(length, expected_hit, failures)``.
+
+    Raises ``SystemExit`` if the server omits fields required to gate recall.
+    Returns ``expected_hit=None`` on a hard cold failure (non-200 HTTP status
+    or prompt sizing outside the requested block band).
+    """
     if cold["status"] != 200:
-        return [f"{want_blocks}-block prompt: cold pass failed: {cold.get('error')}"]
+        return (
+            None,
+            None,
+            [f"{want_blocks}-block prompt: cold pass failed: {cold.get('error')}"],
+        )
     if cold["cached_tokens"] is None:
         # Every quantity gate below reads this field, so a server without
         # --enable-prompt-tokens-details cannot be measured, only guessed at.
@@ -369,14 +416,14 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
             "the server with --enable-prompt-tokens-details, or no arm can "
             "prove how much of the prompt was actually recalled"
         )
-    if cold["token_ids"] is None:
+    if not cold["token_ids"]:
         # compare() reads token_ids on both sides, so a server that does not
-        # honour return_token_ids would report None == None as equal and
-        # every arm would pass without comparing anything.
+        # honour return_token_ids (or emits an empty sequence) would compare
+        # nothing and let equality gates pass vacuously.
         raise SystemExit(
-            "the engine did not report choices[0].token_ids: without the "
-            "generated ids the arms cannot be compared, and the equality "
-            "gates would pass vacuously"
+            "the engine did not report non-empty choices[0].token_ids: without "
+            "generated ids the arms cannot be compared, and the equality gates "
+            "would pass vacuously"
         )
     length = prompt_len(cold)
     if length is None:
@@ -390,38 +437,54 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
     # the length the engine actually saw, never from the sizing aim.
     expected_hit = ((length - 1) // hit_block) * hit_block
     if expected_hit // hit_block != want_blocks:
-        return failures + [
-            f"{want_blocks}-block prompt: the ledger tokenized to {length} "
-            f"tokens, a whole-prefix hit of {expected_hit} tokens = "
-            f"{expected_hit // hit_block} x {hit_block}, where {want_blocks} "
-            f"x {hit_block} was asked for. The sizing missed its band, so "
-            "this triple would test a different prefix length than the run "
-            "reports"
-        ]
+        return (
+            length,
+            None,
+            [
+                f"{want_blocks}-block prompt: the ledger tokenized to {length} "
+                f"tokens, a whole-prefix hit of {expected_hit} tokens = "
+                f"{expected_hit // hit_block} x {hit_block}, where {want_blocks} "
+                f"x {hit_block} was asked for. The sizing missed its band, so "
+                "this triple would test a different prefix length than the run "
+                "reports"
+            ],
+        )
+    failures: list[str] = []
     if cold["local_hits"] > 0 or cold["ext_hits"] > 0 or cold["cached_tokens"]:
         failures.append(
             f"L={length}: the cold pass already hit "
             f"(local={cold['local_hits']} ext={cold['ext_hits']} "
             f"cached_tokens={cold['cached_tokens']}): the prompt is not "
-            "fresh, so both warm arms are vacuous"
+            "fresh, so warm arms are vacuous"
         )
+    return length, expected_hit, failures
 
-    # Let the speculative store jobs for this prompt actually land before the
-    # HBM cache is pulled out from under them.
-    time.sleep(settle_s)
 
-    hbm = client.ask("hbm", prompt)
-    floor = compare(cold, hbm)
-    print("  " + json.dumps({**{k: hbm.get(k) for k in SHOW}, **floor}), flush=True)
+def check_hbm_arm(
+    cold: dict[str, Any],
+    hbm: dict[str, Any],
+    length: int,
+    expected_hit: int,
+    hit_block: int,
+    floor: dict[str, Any] | None = None,
+) -> tuple[list[str], bool]:
+    """Validate the immediate HBM repeat arm.
+
+    Returns ``(failures, abort)`` where ``abort`` is True if the request failed
+    or tokenized differently so downstream arms cannot compare against it.
+    """
+    if floor is None:
+        floor = compare(cold, hbm)
     if hbm["status"] != 200:
-        return failures + [f"L={length}: hbm pass failed: {hbm.get('error')}"]
+        return [f"L={length}: hbm pass failed: {hbm.get('error')}"], True
     if not same_prompt(cold, hbm):
-        return failures + [
+        return [
             f"L={length}: the HBM arm tokenized to {prompt_len(hbm)} tokens "
-            f"against cold's {length}. The three arms must send the engine "
-            "an identical token sequence or every comparison below is "
-            "between two different requests, not two recall paths"
-        ]
+            f"against cold's {length}. The arms must send the engine an "
+            "identical token sequence or every comparison below is between two "
+            "different requests, not two recall paths"
+        ], True
+    failures: list[str] = []
     if hbm["ext_hits"] or hbm["cached_tokens"] != hbm["local_hits"]:
         # cached_tokens is local + external for this one request, so it
         # disagreeing with the local counter is the same finding arriving by
@@ -431,8 +494,7 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
             f"(ext_hits={hbm['ext_hits']}, cached_tokens="
             f"{hbm['cached_tokens']} vs local_hits={hbm['local_hits']}). It "
             "is the offload-free reference: once the store feeds it, it is a "
-            "second store test and gating the store arm against it is "
-            "circular"
+            "second store test and gating the store arm against it is circular"
         )
     elif hbm["local_hits"] <= 0:
         failures.append(
@@ -454,6 +516,97 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
             f"L={length}: HBM recall changed the output "
             f"(cold={cold['text']!r} hbm={hbm['text']!r})"
         )
+    return failures, False
+
+
+def check_store_arm(
+    cold: dict[str, Any],
+    store: dict[str, Any],
+    length: int,
+    want: int | None,
+    *,
+    arm_name: str = "store",
+    label: str | None = None,
+    gate: dict[str, Any] | None = None,
+    require_disk_source: bool = False,
+) -> list[str]:
+    """Validate the external-recall arm (host store or post-restart storage)."""
+    prefix = label if label is not None else f"L={length}"
+    if gate is None:
+        gate = compare(cold, store)
+    if store["status"] != 200:
+        return [f"{prefix}: {arm_name} pass failed: {store.get('error')}"]
+    if not same_prompt(cold, store):
+        return [
+            f"{prefix}: the {arm_name} arm tokenized to {prompt_len(store)} "
+            f"tokens against cold's {length}. The arms must send the engine "
+            "an identical token sequence or every comparison below is between "
+            "two different requests, not two recall paths"
+        ]
+    failures: list[str] = []
+    if store["local_hits"]:
+        failures.append(
+            f"{prefix}: {store['local_hits']} local HBM hits — the HBM cache "
+            f"was not empty, so this arm did not test {arm_name} recall"
+        )
+    if store["ext_hits"] <= 0:
+        failures.append(
+            f"{prefix}: no external hits — the {arm_name} either never "
+            "admitted the blocks or cannot resolve them; nothing was loaded, "
+            "so the equality below proves nothing"
+        )
+    elif store["ext_hits"] != want or store["cached_tokens"] != want:
+        failures.append(
+            f"{prefix}: partial {arm_name} recall cached_tokens="
+            f"{store['cached_tokens']} (ext_hits={store['ext_hits']}, want "
+            f"{want}): the {arm_name} resolved only part of the offloaded "
+            "column and the engine recomputed the remainder, so the equality "
+            "below covers only the part that was loaded"
+        )
+    if require_disk_source and store["disk_hits"] != want:
+        failures.append(
+            f"{prefix}: disk source hit delta={store['disk_hits']} (want {want})"
+        )
+    if not gate["tokens_equal"]:
+        failures.append(
+            f"{prefix}: {arm_name} recall diverged from cold output "
+            f"(cold={cold.get('text')!r} {arm_name}={store.get('text')!r})"
+        )
+    return failures
+
+
+def run_length(client, salt, want_blocks, settle_s, hit_block):
+    """One cold/hbm/store triple over a prompt that recalls `want_blocks`
+    whole hit blocks. Returns a list of failure strings."""
+    failures = []
+    namespace = f"{salt}-b{want_blocks}"
+    code = manifest_code(namespace)
+
+    aim = target_prompt_tokens(want_blocks, hit_block)
+    prompt, sized = size_prompt(client, namespace, code, aim, hit_block)
+    print(f"  sized: {sized} tokens (aim {aim}), manifest code {code}", flush=True)
+
+    cold = client.ask("cold", prompt)
+    print("  " + json.dumps({k: cold.get(k) for k in SHOW}), flush=True)
+    print(f"  generated={cold.get('text')!r}", flush=True)
+    length, expected_hit, cold_failures = check_cold_arm(cold, want_blocks, hit_block)
+    failures += cold_failures
+    if length is None or expected_hit is None:
+        return failures
+
+    # Let the speculative store jobs for this prompt actually land before the
+    # HBM cache is pulled out from under them.
+    time.sleep(settle_s)
+
+    hbm = client.ask("hbm", prompt)
+    floor = compare(cold, hbm)
+    print("  " + json.dumps({**{k: hbm.get(k) for k in SHOW}, **floor}), flush=True)
+    hbm_failures, hbm_abort = check_hbm_arm(
+        cold, hbm, length, expected_hit, hit_block, floor=floor
+    )
+    failures += hbm_failures
+    if hbm_abort:
+        return failures
 
     if not client.reset_prefix_cache():
         return failures + [f"L={length}: /reset_prefix_cache never succeeded"]
@@ -461,42 +614,8 @@ def run_length(client, salt, want_blocks, settle_s, hit_block):
     store = client.ask("store", prompt)
     gate = compare(cold, store)
     print("  " + json.dumps({**{k: store.get(k) for k in SHOW}, **gate}), flush=True)
-    if store["status"] != 200:
-        return failures + [f"L={length}: store pass failed: {store.get('error')}"]
-    if not same_prompt(cold, store):
-        return failures + [
-            f"L={length}: the store arm tokenized to {prompt_len(store)} "
-            f"tokens against cold's {length}. The three arms must send the "
-            "engine an identical token sequence or every comparison below is "
-            "between two different requests, not two recall paths"
-        ]
-    if store["local_hits"]:
-        failures.append(
-            f"L={length}: {store['local_hits']} local hits after the reset — "
-            "the HBM cache was not actually cleared, so this arm did not "
-            "test the store"
-        )
     want = hbm["cached_tokens"]
-    if store["ext_hits"] <= 0:
-        failures.append(
-            f"L={length}: no external hits after the reset — the store either "
-            "never admitted the blocks or cannot resolve them; nothing was "
-            "loaded, so the equality below proves nothing"
-        )
-    elif store["ext_hits"] != want or store["cached_tokens"] != want:
-        failures.append(
-            f"L={length}: the store arm recalled cached_tokens="
-            f"{store['cached_tokens']} (ext_hits={store['ext_hits']}) against "
-            f"the HBM control arm's {want}: the store resolved only part of "
-            "the offloaded column and the engine recomputed the remainder, so "
-            "the equality below covers only the part that was loaded"
-        )
-    if not gate["tokens_equal"]:
-        failures.append(
-            f"L={length}: store recall changed the output "
-            f"(cold={cold['text']!r} store={store['text']!r}) while the HBM "
-            "control arm reproduced cold exactly, so this is the store's"
-        )
+    failures += check_store_arm(cold, store, length, want, gate=gate)
     return failures
 
 
@@ -565,25 +684,7 @@ def main() -> int:
     client = Client(args.base, args.model, args.timeout, args.max_tokens, dp_rank)
     failures = []
 
-    # A rung also has to leave room for the generation, or the engine rejects
-    # the request and the triple never runs at all.
-    ladder = list(PREFIX_BLOCKS)
-    limit = client.max_model_len()
-    if limit is not None:
-        room = limit - args.max_tokens
-        dropped = [b for b in ladder if b * hit_block + hit_block // 8 > room]
-        ladder = [b for b in ladder if b not in dropped]
-        if dropped:
-            print(
-                f"skipping the {dropped}-block rungs: max_model_len="
-                f"{limit} leaves room for only {room} prompt tokens",
-                flush=True,
-            )
-    if not ladder:
-        raise SystemExit(
-            f"no prompt of more than one {hit_block}-token block fits this "
-            f"server's max_model_len ({limit}), so no arm could hit anything"
-        )
+    ladder = select_prefix_ladder(client, hit_block, args.max_tokens)
 
     print(
         f"=== offload store/load correctness, salt={salt}, "

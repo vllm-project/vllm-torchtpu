@@ -13,7 +13,6 @@
 # limitations under the License.
 """Process-wide defaults required before torch_tpu autoloads."""
 
-import importlib
 import importlib.abc
 import importlib.machinery
 import os
@@ -32,9 +31,6 @@ os.environ.setdefault("TORCHINDUCTOR_AUTOGRAD_CACHE", "0")
 def maybe_run_experimental_rust() -> bool:
     """Runs rvllm for `serve` when VLLM_TPU_EXPERIMENTAL_USE_RUST is set."""
     if len(sys.argv) <= 1 or sys.argv[1] != "serve":
-        return False
-    prog = os.path.basename(sys.argv[0])
-    if prog.endswith("-omni"):
         return False
 
     from vllm_torchtpu import envs
@@ -59,7 +55,7 @@ def maybe_run_experimental_rust() -> bool:
 
 
 class _PostExecLoader(importlib.abc.Loader):
-    """Wraps a module loader to attach compatibility aliases after execution."""
+    """Wraps a module loader to run a hook after module execution."""
 
     def __init__(
         self,
@@ -83,111 +79,6 @@ class _PostExecLoader(importlib.abc.Loader):
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._loader, name)
-
-
-class _VllmOmniCompatFinder(importlib.abc.MetaPathFinder, importlib.abc.Loader):
-    """Lazy compatibility shim for vllm-omni==0.32.0rc1 against vLLM v0.33.0.
-
-    vllm-omni 0.32.0rc1 references three vLLM paths that were relocated in
-    upstream vLLM after v0.32.0:
-    1. `vllm.entrypoints.launchers.cli_args` -> moved to
-       `vllm.entrypoints.common.cli_args` in vllm#62151 (imported by
-       `vllm_omni.config.omni_config`, `vllm_omni.entrypoints.cli.serve`, and
-       `vllm_omni.entrypoints.openai.api_server`).
-    2. `vllm.v1.core.kv_cache_utils.get_kv_cache_configs` -> moved to
-       `vllm.v1.core.kv_cache_planning` in vllm#61183 (imported by
-       `vllm_omni.diffusion.diffusion_kv.initialization` in both the
-       orchestrator and spawned worker/stage processes).
-    3. `vllm.entrypoints.serve.utils.api_utils` (`VLLM_SUBCMD_PARSER_EPILOG`,
-       `cli_env_setup`) -> moved to `vllm.entrypoints.common.startup` in
-       vllm#62151 (imported by `vllm_omni.entrypoints.cli.{main,serve}` and
-       `vllm_omni.entrypoints.cli.benchmark.main`).
-
-    TODO: Remove _VllmOmniCompatFinder once
-    src/vllm_torchtpu/experimental/export/cli.py stops importing
-    `vllm.entrypoints.launchers.cli_args` (vllm-omni-torchtpu already moved
-    off vllm-omni==0.32.0rc1 in vllm-project/vllm-omni-torchtpu#84 / v0.34.0).
-    """
-
-    _LAUNCHERS_PKG = "vllm.entrypoints.launchers"
-    _LAUNCHERS_CLI_ARGS = "vllm.entrypoints.launchers.cli_args"
-    _KV_CACHE_UTILS = "vllm.v1.core.kv_cache_utils"
-    _SERVE_API_UTILS = "vllm.entrypoints.serve.utils.api_utils"
-
-    @staticmethod
-    def _alias_lazily(module: Any, source: str, names: tuple[str, ...]) -> None:
-        """Serve the missing ``names`` from ``source`` on first access (PEP 562).
-
-        ``source`` is not imported here: ``module`` may still be executing as
-        an import of ``source``, which would then be partially initialized.
-        """
-        missing = frozenset(name for name in names if name not in vars(module))
-        previous = vars(module).get("__getattr__")
-        if not missing or getattr(previous, "_vllm_omni_compat", False):
-            return
-
-        def __getattr__(name: str) -> Any:
-            if name in missing:
-                return getattr(importlib.import_module(source), name)
-            if previous is not None:
-                return previous(name)
-            raise AttributeError(
-                f"module {module.__name__!r} has no attribute {name!r}"
-            )
-
-        __getattr__._vllm_omni_compat = True  # type: ignore[attr-defined]
-        module.__getattr__ = __getattr__
-
-    @classmethod
-    def _patch_kv_cache_utils(cls, module: Any) -> None:
-        cls._alias_lazily(
-            module, "vllm.v1.core.kv_cache_planning", ("get_kv_cache_configs",)
-        )
-
-    @classmethod
-    def _patch_serve_api_utils(cls, module: Any) -> None:
-        cls._alias_lazily(
-            module,
-            "vllm.entrypoints.common.startup",
-            ("VLLM_SUBCMD_PARSER_EPILOG", "cli_env_setup"),
-        )
-
-    @classmethod
-    def apply_to_loaded_modules(cls) -> None:
-        kv_cache_utils = sys.modules.get(cls._KV_CACHE_UTILS)
-        if kv_cache_utils is not None:
-            cls._patch_kv_cache_utils(kv_cache_utils)
-        serve_api_utils = sys.modules.get(cls._SERVE_API_UTILS)
-        if serve_api_utils is not None:
-            cls._patch_serve_api_utils(serve_api_utils)
-
-    def find_spec(
-        self,
-        fullname: str,
-        path: Sequence[str] | None,
-        target: types.ModuleType | None = None,
-    ) -> importlib.machinery.ModuleSpec | None:
-        if fullname == self._LAUNCHERS_CLI_ARGS:
-            return importlib.machinery.ModuleSpec(fullname, self, is_package=False)
-        if fullname == self._KV_CACHE_UTILS:
-            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-            if spec is not None and spec.loader is not None:
-                spec.loader = _PostExecLoader(spec.loader, self._patch_kv_cache_utils)
-            return spec
-        if fullname == self._SERVE_API_UTILS:
-            spec = importlib.machinery.PathFinder.find_spec(fullname, path, target)
-            if spec is not None and spec.loader is not None:
-                spec.loader = _PostExecLoader(spec.loader, self._patch_serve_api_utils)
-            return spec
-        return None
-
-    def exec_module(self, module: types.ModuleType) -> None:
-        target = importlib.import_module("vllm.entrypoints.common.cli_args")
-        sys.modules[module.__name__] = target
-        launchers_pkg = sys.modules.get(self._LAUNCHERS_PKG)
-        if launchers_pkg is not None:
-            launchers_pkg_any: Any = launchers_pkg
-            launchers_pkg_any.cli_args = target
 
 
 class _ExperimentalRustFinder(importlib.abc.MetaPathFinder):
@@ -239,10 +130,6 @@ class _ExperimentalRustFinder(importlib.abc.MetaPathFinder):
         if startup is not None:
             cls.patch_startup(startup)
 
-
-if not any(type(f).__name__ == "_VllmOmniCompatFinder" for f in sys.meta_path):
-    sys.meta_path.insert(0, _VllmOmniCompatFinder())
-_VllmOmniCompatFinder.apply_to_loaded_modules()
 
 if not any(type(f).__name__ == "_ExperimentalRustFinder" for f in sys.meta_path):
     sys.meta_path.insert(0, _ExperimentalRustFinder())

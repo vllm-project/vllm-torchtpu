@@ -56,10 +56,17 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
 # models/vllm/gemma4_patch.py.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
-# Opt-in remote token-owner scatter in tokamax routing MoE
-# (`TPU_USE_ROUTING_MOE=1` with per-device tokens), off by default: read with
-# additional_config_flags.additional_config_bool by platforms/tpu_platform.py and
-# layers/adapter/routing_moe.py.
+# Opt-in startup log line with the engine's parallel configuration, off by
+# default. It changes no compiled graph, so it is listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS. Read with
+# additional_config_flags.additional_config_bool by platforms/tpu_platform.py
+# and telemetry/placement_hook.py.
+EMIT_PLACEMENT_KEY = "tpu_emit_placement"
+# Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
+# with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens, off
+# by default: read with additional_config_flags.additional_config_bool by
+# platforms/tpu_platform.py, layers/adapter/routing_moe.py and
+# models/qwen4_exp/layers/moe.py.
 # TODO: Which choice is faster depends on the TPU generation. Once each
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
@@ -92,6 +99,9 @@ TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY = "tpu_auto_runai_memory_limit"
 TPU_COMPILE_KEY = "tpu_compile"
 # worker/cpu_pinning.py
 TPU_CPU_PINNING_KEY = "tpu_cpu_pinning"
+# distributed/tpu_multiport_dp.py: single-host multi-port DP. Launch topology
+# only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+TPU_MULTIPORT_DP_KEY = "tpu_multiport_dp"
 # layers/adapter/quantization/online_fp8.py
 TPU_ONLINE_FP8_KEY = "tpu_online_fp8"
 # rope_in_graph_flag.py
@@ -106,6 +116,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         ATTN_BATCHED_RPA_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         DENSE_SEQUENCE_PARALLEL_KEY,
+        EMIT_PLACEMENT_KEY,
         MOE_REMOTE_SCATTER_KEY,
         QWEN4_EXP_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
@@ -119,6 +130,7 @@ KNOWN_SECTIONS: frozenset[str] = frozenset(
         TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY,
         TPU_COMPILE_KEY,
         TPU_CPU_PINNING_KEY,
+        TPU_MULTIPORT_DP_KEY,
         TPU_ONLINE_FP8_KEY,
         TPU_ROPE_IN_GRAPH_KEY,
         VOCAB_PARALLEL_SAMPLING_KEY,

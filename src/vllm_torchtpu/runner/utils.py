@@ -28,8 +28,12 @@ from vllm.model_executor.layers.rotary_embedding.base import RotaryEmbeddingBase
 from vllm.v1.core.sched.output import SchedulerOutput as VllmSchedulerOutput
 
 from vllm_torchtpu import envs, profiler_trace
-from vllm_torchtpu.additional_config_flags import DEFER_KV_CONNECTOR_INIT_KEY
+from vllm_torchtpu.additional_config_flags import (
+    DEFER_KV_CONNECTOR_INIT_KEY,
+    PAW_CONNECTOR_WARMTH_KEY,
+)
 from vllm_torchtpu.additional_config_sections import (
+    EMIT_PLACEMENT_KEY,
     RAIDEN_RL_AUTO_H2D_KEY,
     RAIDEN_RL_BIND_IP_KEY,
     RAIDEN_RL_PARALLELISM_KEY,
@@ -39,6 +43,7 @@ from vllm_torchtpu.additional_config_sections import (
     TPU_CPU_PINNING_KEY,
     VOCAB_PARALLEL_SAMPLING_KEY,
 )
+from vllm_torchtpu.distributed import tpu_multiport_dp
 from vllm_torchtpu.logger import init_logger
 
 logger = init_logger(__name__)
@@ -72,6 +77,8 @@ RAIDEN_TELEMETRY_BACKENDS_CONFIG_KEY = "raiden_telemetry_backends"
 # downstream KV block-count shift is hashed through cache_config.num_gpu_blocks),
 # so `_patch_vllm_config_hash_ignore_diagnostics` keeps them out of the TPU
 # compile cache key.
+# The single-host multi-port DP section only sets the launch topology, under
+# which each engine compiles the same programs as under internal-LB DP.
 HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
     {
         PHASED_PROFILER_DECODE_ONLY_KV_LEN_THRESHOLD_KEY,
@@ -89,11 +96,14 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         # TpuCompilerAdaptor._store_path), not what is compiled.
         TPU_ARTIFACT_STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
+        EMIT_PLACEMENT_KEY,
+        PAW_CONNECTOR_WARMTH_KEY,
         TPU_CPU_PINNING_KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
         RAIDEN_RL_PARALLELISM_KEY,
         RAIDEN_RL_BIND_IP_KEY,
         RAIDEN_RL_VERIFY_WEIGHTS_KEY,
+        tpu_multiport_dp.SECTION,
     }
 )
 
