@@ -776,13 +776,13 @@ class TestCiCommand(unittest.TestCase):
             "The merge queue runs the TPU suite on top of latest `main`",
             "`/ci merge perf-eval`",
             "`/ci merge nightly-suite`",
-            "`/ci merge precheck-only`",
             "comment `/ci run`",
             "`/ci cancel`",
             "`/ci help`",
             ci_command.INFO_MARKER,
         ):
             self.assertIn(expected, first)
+        self.assertNotIn("precheck-only", first)
         self.assertEqual(sum(1 for m, _, _ in calls if m == "POST"), 1)
 
         fake_ext, _ = self._mock_api(role="404")
@@ -795,7 +795,7 @@ class TestCiCommand(unittest.TestCase):
         self.assertIn("`/ci help` is open to anyone", ext)
         self.assertIn("**`/ci precheck`**: run non-TPU checks", ext)
         self.assertIn("**Merge when ready**", ext)
-        self.assertIn("`precheck-only`", ext)
+        self.assertNotIn("precheck-only", ext)
 
         # Release branch PRs describe TPU-on-push and no merge queue.
         fake_rel, _ = self._mock_api(role="write", base_ref="releases/v0.35.0")

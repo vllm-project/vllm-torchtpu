@@ -415,9 +415,8 @@ def handle_pr_info(
                 "- **To merge:** once approved and green, click **Merge when ready** "
                 "or comment `/ci merge`. The merge queue runs the TPU suite on top "
                 "of latest `main` and merges automatically.\n"
-                "  - Extra suites in the queue: `/ci merge perf-eval`, "
-                "`/ci merge nightly-suite` (~3–4h TPU), or "
-                "`/ci merge precheck-only` (no TPU).\n"
+                "  - Extra suites in the queue: `/ci merge perf-eval` or "
+                "`/ci merge nightly-suite` (~3–4h TPU).\n"
                 "- **TPU tests before merging:** comment `/ci run` (optionally add "
                 "`perf-eval` and/or `nightly-suite`).\n"
                 "- **Control & help:** `/ci cancel` stops running builds and leaves "
@@ -434,8 +433,8 @@ def handle_pr_info(
                 "`perf-eval` and/or `nightly-suite`).\n"
                 "  - **`/ci merge`**: queue for merge once approved and green (same "
                 "as **Merge when ready**; the merge queue runs the TPU suite on top "
-                "of latest `main` before merging). Optionally add `perf-eval`, "
-                "`nightly-suite`, or `precheck-only`.\n"
+                "of latest `main` before merging). Optionally add `perf-eval` "
+                "and/or `nightly-suite`.\n"
                 "  - **`/ci cancel`**: stop running builds and leave the merge queue."
             )
     elif base_ref.startswith("releases/"):
