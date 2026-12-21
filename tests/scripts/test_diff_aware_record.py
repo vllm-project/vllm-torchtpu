@@ -201,6 +201,26 @@ class RecordEnvTest(unittest.TestCase):
         self.assertTrue(expected.is_dir())
         self.assertEqual(got["diff_aware_upload"], "diff_aware_recordings")
 
+    def test_diff_aware_run_returns_rc_and_clears_its_term_trap(self) -> None:
+        # Left armed, the trap would turn a SIGTERM during multihost_entry.sh's
+        # publish_results into exit 143 and skip publishing; as PID 1 without a
+        # trap, the script ignores SIGTERM there, as it does when not recording.
+        script = (
+            f". {_REPO_ROOT / _RECORD_ENV}\n"
+            "diff_aware_run sh -c 'exit 3'\n"
+            'echo "rc=$?"\n'
+            "trap -p TERM\n"
+        )
+        proc = subprocess.run(
+            ["bash", "-c", script],
+            cwd=self.tmp,
+            env=self.base_env,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertEqual(proc.stdout.splitlines(), ["rc=3"], proc.stderr)
+
 
 class WiringTest(unittest.TestCase):
     def _pod_program(self) -> str:
@@ -349,10 +369,8 @@ class MultihostRecordingTest(unittest.TestCase):
         env = {"PATH": os.pathsep.join([str(bin_dir), "/usr/bin", "/bin"])}
         return root, env
 
-    def _slice_env(
-        self, root: pathlib.Path, env: dict[str, str], index: int
-    ) -> dict[str, str]:
-        """What multihost_entry.sh reads on host `index` of a 2-host slice."""
+    def _slice_env(self, root: pathlib.Path, env: dict[str, str], index: int) -> None:
+        """Set what multihost_entry.sh reads on host `index` of a 2-host slice."""
         env.update(
             {
                 "REPO_DIR": str(root),
@@ -362,7 +380,6 @@ class MultihostRecordingTest(unittest.TestCase):
                 "BUILDKITE_STEP_KEY": _MH_STEP,
             }
         )
-        return env
 
     def _wait_file(self, path: pathlib.Path, timeout: float = 5.0) -> None:
         deadline = time.monotonic() + timeout
@@ -384,29 +401,31 @@ class MultihostRecordingTest(unittest.TestCase):
 
         With `sigterm_when`, send the script SIGTERM once that file exists.
         The group is killed afterwards, so a child the script leaves behind
-        (as Kubernetes would kill it) never outlives the test.
+        (as Kubernetes would kill it) never outlives the test. stderr goes to
+        a file rather than a pipe: such a child would hold a pipe open, and
+        an unread pipe could fill and block the script.
         """
-        proc = subprocess.Popen(
-            ["bash", *args],
-            cwd=root,
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.PIPE,
-            text=True,
-            start_new_session=True,
-        )
-        try:
-            if sigterm_when is not None:
-                self._wait_file(sigterm_when)
-                proc.send_signal(signal.SIGTERM)
-            rc = proc.wait(timeout=15)
-        finally:
-            with contextlib.suppress(ProcessLookupError):
-                os.killpg(proc.pid, signal.SIGKILL)
-            if proc.poll() is None:
-                proc.wait()
-            _, stderr = proc.communicate(timeout=10)
-        return rc, stderr
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as err:
+            proc = subprocess.Popen(
+                ["bash", *args],
+                cwd=root,
+                env=env,
+                stdout=subprocess.DEVNULL,
+                stderr=err,
+                start_new_session=True,
+            )
+            try:
+                if sigterm_when is not None:
+                    self._wait_file(sigterm_when)
+                    proc.send_signal(signal.SIGTERM)
+                rc = proc.wait(timeout=15)
+            finally:
+                with contextlib.suppress(ProcessLookupError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+                if proc.poll() is None:
+                    proc.wait()
+            err.seek(0)
+            return rc, err.read()
 
     def test_single_host_engine_off_and_unrecorded_fallbacks(self) -> None:
         # Off: never calls install.py or creates diff_aware_recordings.
@@ -542,9 +561,14 @@ class MultihostRecordingTest(unittest.TestCase):
         ).stdout.split()
         if tuple(int(v) for v in version) < (4, 4):
             self.skipTest(f"bash {'.'.join(version)} cannot reset SIGINT")
+        # A shell started with SIGINT already ignored can never reset it, so
+        # the check means nothing if this test process ignores it.
+        if signal.getsignal(signal.SIGINT) == signal.SIG_IGN:
+            self.skipTest("this test process ignores SIGINT")
         probe = (
-            "import signal, sys; open(sys.argv[1], 'w').write("
-            "str(signal.getsignal(signal.SIGINT) is signal.default_int_handler))"
+            "import signal, sys; open(sys.argv[1], 'w').write(str("
+            "signal.getsignal(signal.SIGINT) is signal.default_int_handler"
+            " and signal.getsignal(signal.SIGQUIT) == signal.SIG_DFL))"
         )
         for script in (_SINGLE, _MULTI):
             with self.subTest(script=script):
