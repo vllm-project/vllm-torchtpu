@@ -270,9 +270,12 @@ class TPUWorker(WorkerBase):
         # Before the worker patches: some install only for the features the
         # served model directory turns on.
         model_features.configure(vllm_config)
-        patch_registry.apply("worker_init")
+        patch_registry.apply("worker_init", vllm_config=vllm_config)
         # This process creates the worker's reply ring to the engine.
-        from vllm_torchtpu.distributed.pp_engine import widen_message_rings
+        if envs.TPU_PP_HANDOFF == "buffered":
+            from vllm_torchtpu.distributed.pp_engine import widen_message_rings
+        else:
+            from vllm_torchtpu.distributed.pp_push import widen_message_rings
 
         widen_message_rings(vllm_config)
 
@@ -773,9 +776,9 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off,
-        # the megakernel, and DFlash2 draft-step transients allocate HBM after
-        # profile_run too. vLLM's normal accounting misses those bytes, so
+        # holds HBM only while it runs, and the pipeline hand-off (buffered or
+        # ring), the megakernel, and DFlash2 draft-step transients allocate HBM
+        # after profile_run too. vLLM's normal accounting misses those bytes, so
         # subtract them from the KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
         local_available = budget.available - sum(reserves)
@@ -910,6 +913,15 @@ class TPUWorker(WorkerBase):
 
     def sample_tokens(self, grammar_output):
         return self.model_runner.sample_tokens(grammar_output)
+
+    def pp_push(self) -> None:
+        self.model_runner.pp_push()
+
+    def pp_settle(self) -> None:
+        self.model_runner.pp_settle()
+
+    def pp_drains_before_handoff(self) -> bool:
+        return self.model_runner.pp_drains_before_handoff()
 
     def profile_pipeline_chunks(self) -> dict:
         return self.model_runner.profile_pipeline_chunks()

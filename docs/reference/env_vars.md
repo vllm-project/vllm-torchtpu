@@ -205,6 +205,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `VLLM_TPU_QSA_DCP_FINE_PREFIX_CONNECTOR` | `False` | With it: keep VLLM_TPU_QSA_DCP_FINE_PREFIX on when the KV connector is a CPU offloading one. Off: any KV connector turns the fine hits off. |
 | `VLLM_TPU_QSA_DCP_FINE_PREFIX_SEQ_TAIL` | `False` | With it: at request free, also register partial entries at the hash boundaries inside the request's last block (next turns resuming past the previous output), not only at the prompt's last boundary. |
 | `VLLM_TPU_KV_LOAD_STARTS_PER_STEP` | `0` | Scheduler: at most this many remote KV loads start in one schedule pass of a KV-consumer engine; the other waiting requests keep their queue order for the next pass (core/kv_load_pacing.py). 0 = no cap. Host-only. |
+| `VLLM_TPU_AFFINITY_RAIDEN` | `""` | See `envs.py`. |
 
 ---
 
@@ -407,3 +408,7 @@ Host or kernel options of the prefill/decode configuration validated for Qwen3.8
 | `VLLM_TPU_WARMED_SUBSTITUTE_SOURCE` | `False` | Async substitution: pad next_tokens to a precompiled source length. |
 | `VLLM_TPU_WARMUP_HOST_RELEASE` | `False` | Emit per-rank HOSTRELEASE memory diagnostics around load and warm-up, collect garbage before releasing post-load host heap, and enable VLLM_TPU_WARMUP_DROP_FILES cleanup (worker/host_release.py). Host-only. |
 | `VLLM_TPU_WARM_SPEC_LOGITS_LENGTHS` | `True` | Precompile compute_selected_logits under no_grad and at spec-verify logits lengths (num_tokens_paddings up to max_num_reqs * (K + 1)). |
+| `VLLM_TPU_AFFINITY_API` | `""` | See `envs.py`. |
+| `VLLM_TPU_AFFINITY_ENGINE` | `""` | See `envs.py`. |
+| `VLLM_TPU_AFFINITY_MAIN` | `""` | Placement hook (worker/cpu_pinning.py affinity_config; all unset by default). A CPU set is a cpulist with "+" between ranges ("24-31+136-143"); a per-rank key holds one set per local rank joined by ";", or one set for every rank. MAIN: every worker thread except raiden's socket threads, applied when the worker process is created and at the end of warmup in place of VLLM_TPU_CPU_PIN's plan. STEP: the step thread alone. RAIDEN: raiden's socket threads, found as they appear. ENGINE / API: the EngineCore (at its start) and the API server (at platform activation); both need MAIN. Host affinity only. |
+| `VLLM_TPU_AFFINITY_STEP` | `""` | See `envs.py`. |

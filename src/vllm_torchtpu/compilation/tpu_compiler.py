@@ -370,6 +370,15 @@ _TPU_COMPILE_ENV_IGNORED = {
     "VLLM_TPU_CPU_PIN_SKIP_CPUS",
     "VLLM_TPU_CPU_IRQ_DUMP_S",
     "VLLM_TPU_CPU_PROBE_S",
+    # Placement hook: process and thread CPU affinity only, read solely by
+    # worker/cpu_pinning.py (affinity_config). MAIN is applied at worker
+    # creation, before anything compiles, but a mask decides where threads run,
+    # never what is compiled.
+    "VLLM_TPU_AFFINITY_MAIN",
+    "VLLM_TPU_AFFINITY_STEP",
+    "VLLM_TPU_AFFINITY_RAIDEN",
+    "VLLM_TPU_AFFINITY_ENGINE",
+    "VLLM_TPU_AFFINITY_API",
     "VLLM_TPU_AFFINITY_TOPOLOGY",
     "VLLM_TPU_AFFINITY_POOL_WIDTH",
     "VLLM_TPU_STAGE_TIMING_OFF",
