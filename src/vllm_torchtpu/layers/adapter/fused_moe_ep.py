@@ -47,6 +47,7 @@ from typing import Any
 import jax
 import jax.numpy as jnp
 import torch
+from jax import lax
 from jax.sharding import PartitionSpec
 from torch_tpu._internal.pallas import jax_op
 
@@ -363,6 +364,18 @@ def _build_op(
         )
     _OPS[key] = op
     return op
+
+
+def _f32_block_scale(scale):
+    """A four-bit weight's grouped-matmul block scale [E, K/block, 1, N] as
+    the [E, K/block, N] f32 table the kernel takes; bf16 pairs (`scale_pairs`,
+    MOE_REQUANTIZE_SCALE_DTYPE=bfloat16, [E, K/block, 1, N/2]) are widened
+    first, exactly."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    if scale_pairs.is_packed(scale):
+        scale = scale_pairs.unpack(scale)
+    return scale.reshape(scale.shape[0], scale.shape[1], scale.shape[-1])
 
 
 class _SortedGatherOp:
@@ -980,6 +993,206 @@ def prebuild_fused_moe_ep(
             envs.TPU_MOE_COLLECTION_CHUNK_SIZE,
         )
     return op
+
+
+def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
+    """The fused-EP op for a sequence-parallel step of a four-bit MoE layer,
+    or None on a refusal.
+
+    Under sequence parallelism each rank's rows are its own (no token
+    replicas), so the op returns every rank its own rows' routed sum: no
+    all-gather before it and no reduce-scatter after it. The caller routes
+    (`moe_routing.route`, the step's own selection) and hands the picks over
+    as hash ids in physical slot order, with each slot's router logit
+    (`fused_moe_ep_sp`). The op runs on the Pallas TP all-reduce's
+    rank-ordered mesh with its rank tensor, takes the layer's weights and
+    block scales as installed for the grouped-matmul path (bf16-pair scales
+    widened inside, `_f32_block_scale`), redundant slots included, ships the
+    results back on a bf16 wire and requantizes each weight chunk to e4m3 per
+    column (`fused_ep_moe_v2`'s ``fp4_colscale``), as the grouped matmul's
+    fp8 x fp8 prefill path does.
+    """
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.kernels.fused_moe.v2 import WeightFormat, fused_ep_moe_v2
+    from vllm_torchtpu.layers.adapter import moe_routing
+
+    armed = pallas_all_reduce.armed_for(get_tp_group().ranks)
+    if (
+        not layer.moe_config.moe_parallel_config.use_ep
+        or layer.w13_weight.dtype != torch.float4_e2m1fn_x2
+        or armed is None
+        or not armed.rank_ordered
+    ):
+        logger.warning_once(
+            "Fused EP SP MoE not engaged: needs NVFP4 expert-parallel experts and "
+            "the Pallas TP all-reduce armed on a rank-ordered mesh"
+        )
+        return None
+    needed_smem = _SMEM_OVERHEAD_BYTES + token_gather_smem_bytes(_TILE_M)
+    if needed_smem > _smem_capacity_bytes():
+        logger.warning_once(
+            "Fused EP SP MoE not engaged: %d B of SMEM needed", needed_smem
+        )
+        return None
+    mesh = armed.mesh
+    hidden = layer.w13_weight.shape[1]
+    inter = layer.w2_weight.shape[1]
+    rhs_qb = hidden // layer.w13_weight_scale.shape[1]
+    # The kernel rescores the picks from the logits, which equals the
+    # caller's weights only for a plain top-k router.
+    reason = _unsupported_routing_reason(layer, supplies_hash_ids=True)
+    if layer.moe_config.moe_parallel_config.ep_size != mesh.shape[EP_AXIS_NAME]:
+        reason = "the EP group is not the TP group the op's mesh spans"
+    if rhs_qb % (U32_SUBLANE_TILE * PACK4) or hidden % rhs_qb or inter % rhs_qb:
+        reason = f"weight block {rhs_qb} is not one the four-bit kernel takes"
+    if reason is None and moe_routing._SIMULATION_STRATEGY is not None:
+        reason = "VLLM_MOE_ROUTING_SIMULATION_STRATEGY is set"
+    if reason is not None:
+        logger.warning_once("Fused EP SP MoE not engaged: %s", reason)
+        return None
+    scoring_fn, _, routed_scale = _routing_config(layer)
+    topk = layer.moe_config.experts_per_token
+    renormalize = layer.renormalize
+    spec, whole = PartitionSpec(EP_AXIS_NAME), PartitionSpec()
+
+    # Operands in the order the shared-in-combine SP path first reads the
+    # module tensors after its router (minimax_m3 moe.py `sp_ep`): padding
+    # mask, replica table, w13, w2, their scales, experts_start; the table and
+    # experts_start are unread here.
+    def moe(
+        x: jax.Array,
+        gating: jax.Array,
+        slot_ids: jax.Array,
+        is_padding: jax.Array,
+        rx_table: jax.Array,
+        w1: jax.Array,
+        w2: jax.Array,
+        w1_scale: jax.Array,
+        w2_scale: jax.Array,
+        experts_start: jax.Array,
+        rank: jax.Array,
+    ) -> jax.Array:
+        del rx_table, experts_start
+        gating = jax.shard_map(
+            _mask_padded_rows,
+            mesh=mesh,
+            in_specs=(spec, whole, spec),
+            out_specs=spec,
+            check_vma=False,
+        )(gating, is_padding, rank)
+        return fused_ep_moe_v2(
+            x,
+            w1,
+            w2,
+            _f32_block_scale(w1_scale),
+            _f32_block_scale(w2_scale),
+            gating,
+            topk=topk,
+            renormalize=renormalize,
+            mesh=mesh,
+            capacity=_TILE_M,
+            weight_format=WeightFormat.FP4,
+            rhs_qb=rhs_qb,
+            act_fn=activation,
+            rank=rank,
+            scoring_fn=scoring_fn,
+            hash_topk_ids=slot_ids.astype(jnp.int32),
+            routed_scaling_factor=routed_scale,
+            wire_dtype=jnp.bfloat16,
+            fp4_colscale=True,
+        )
+
+    key = (topk, renormalize, activation, rhs_qb, scoring_fn, routed_scale)
+    op = _SP_OPS.get(key)
+    if op is None:
+        op = jax_op(
+            f"{FUSED_MOE_EP_OP_NAME}_sp_{len(_SP_OPS)}",
+            moe,
+            mesh=mesh,
+            input_partition_specs=(spec, spec, spec, whole, whole)
+            + (spec,) * 4
+            + (whole, spec),
+            output_partition_specs=spec,
+        )
+        op.register_fake(lambda x, *_args, **_kwargs: torch.empty_like(x))
+        _SP_OPS[key] = op
+    logger.info_once(
+        "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
+        "scoring=%s routed_scale=%s",
+        hidden,
+        layer.w13_weight.shape[0] * mesh.shape[EP_AXIS_NAME],
+        topk,
+        rhs_qb,
+        activation,
+        scoring_fn,
+        routed_scale,
+    )
+    return op
+
+
+def _mask_padded_rows(gating, is_padding, rank):
+    """One shard's gating rows with the step's padded rows set to NaN (they
+    then route nowhere). The mesh is in rank order, so this shard's rows are
+    rows [rank * t, (rank + 1) * t) of the step's mask; the rank comes as
+    data, as the kernel's does."""
+    t = gating.shape[0]
+    rows = lax.dynamic_slice(is_padding.reshape(-1), (rank[0, 0] * t,), (t,))
+    return jnp.where(rows[:, None], jnp.nan, gating.astype(jnp.float32))
+
+
+# `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
+_SP_OPS: dict[tuple, Any] = {}
+
+
+def fused_moe_ep_sp(
+    op,
+    layer,
+    rows: torch.Tensor,
+    gating: torch.Tensor,
+    slot_ids: torch.Tensor,
+) -> torch.Tensor:
+    """`prebuild_fused_moe_ep_sp`'s op on this rank's own rows [T, H]: the
+    routed sum for those rows. ``gating`` [T, slots] f32 holds each slot's
+    router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
+    picked slots; the weights are the renormalized, scaled sigmoid scores at
+    the picks, and padded rows route nowhere."""
+    from vllm.distributed import get_tp_group
+
+    from vllm_torchtpu.distributed import pallas_all_reduce
+    from vllm_torchtpu.layers.adapter import moe_redundant
+
+    device = rows.device
+    state = token_padding._padding_state
+    if (
+        state is not None
+        and envs.TPU_MOE_NVFP4_SKIP_PADDED
+        and envs.TPU_MOE_SKIP_PADDED_TOKENS
+    ):
+        # The whole buffer, unsliced: a slice would read it ahead of the op.
+        is_padding = state.local_padding_mask
+    else:
+        is_padding = torch.zeros((rows.shape[0],), dtype=torch.bool, device=device)
+    rx = moe_redundant.served_table(layer)
+    if rx is None:
+        rx = torch.zeros((1,), dtype=torch.int32, device=device)
+    start = getattr(layer, "_experts_start", None)
+    if start is None:
+        start = torch.zeros((), dtype=torch.int32, device=device)
+    return op(
+        rows,
+        gating,
+        slot_ids,
+        is_padding,
+        rx,
+        layer.w13_weight,
+        layer.w2_weight,
+        layer.w13_weight_scale,
+        layer.w2_weight_scale,
+        start,
+        pallas_all_reduce.armed_rank(get_tp_group().ranks),
+    )
 
 
 def fused_moe_ep_unsupported_reason(

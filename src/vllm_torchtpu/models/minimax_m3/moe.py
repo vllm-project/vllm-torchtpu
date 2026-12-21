@@ -32,7 +32,13 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.distributed import pallas_all_reduce
 from vllm_torchtpu.kernels.collectives import combine_reduce_scatter as combine_rs
 from vllm_torchtpu.kernels.megablox import tc_combine
-from vllm_torchtpu.layers.adapter import moe_permute, moe_route_select, moe_routing
+from vllm_torchtpu.layers.adapter import (
+    fused_moe_ep,
+    moe_permute,
+    moe_redundant,
+    moe_route_select,
+    moe_routing,
+)
 from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
     optimization_barrier_pair_op,
 )
@@ -272,6 +278,8 @@ class MiniMaxM3MoE(nn.Module):
         # Set by `arm_combine_rs` once this layer's fused combine
         # reduce-scatter op is built: the fewest tokens its steps take it at.
         self._combine_rs_min_tokens: int | None = None
+        # Set by `arm_sp_ep`: the fused EP op SP steps run (`sp_ep`).
+        self._sp_ep_op = None
 
     def router_logits(self, x: torch.Tensor) -> torch.Tensor:
         """f32 router logits of bf16 rows ``x``. A bf16 gate weight
@@ -501,6 +509,68 @@ class MiniMaxM3MoE(nn.Module):
             return None
         return armed
 
+    def arm_sp_ep(self) -> bool:
+        """TPU_MINIMAX_M3_SP_EP_MOE, outside a traced forward: build the
+        fused EP op `sp_ep` runs, on a layer whose shared expert
+        TPU_MINIMAX_M3_SP_LOCAL_SHARED already replicated (`sp_ep` runs it
+        on the rank's own rows as that path does); returns whether it did."""
+        routed = self.experts.routed_experts
+        # A permuted layer whose router still emits logical ids would need
+        # the per-step id gather (`moe_permute.to_physical`).
+        logical_router = getattr(
+            routed, "_perm_logical_to_physical", None
+        ) is not None and not getattr(routed, "_perm_router", False)
+        if (
+            not sp_local_shared.prepared(self.shared_experts)
+            or not self._shared_in_combine_layer()
+            or logical_router
+        ):
+            return False
+        op = fused_moe_ep.prebuild_fused_moe_ep_sp(
+            routed, routed.quant_method._tpu_activation_str
+        )
+        if op is None:
+            return False
+        self._sp_ep_op = op
+        return True
+
+    def sp_ep_applies(self, num_tokens: int, num_rows: int) -> bool:
+        """Whether an SP step of ``num_tokens`` (``num_rows`` per rank) runs
+        `sp_ep`. Reads no tensor."""
+        return (
+            self._sp_ep_op is not None
+            and num_tokens >= envs.TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS
+            and sp_local_shared.supported(self.shared_experts, num_rows)
+        )
+
+    def sp_ep(
+        self, q8: torch.Tensor, row_scale: torch.Tensor, residual: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """(``residual`` plus the shared expert's output, the routed experts'
+        sum) for this rank's own rows of an SP step, from its e4m3 rows
+        ``q8`` [T / TP, H] and their f32 scales [T / TP, 1]: the shared
+        expert runs on these rows as `route_before_gather` runs it under
+        TPU_MINIMAX_M3_SP_LOCAL_SHARED, and the fused EP kernel computes the
+        routed sum where the experts live and returns each row to its owner,
+        so no all-gather or reduce-scatter brackets the layer
+        (`sp_ep_applies`).
+
+        Module tensors are read in `route_before_gather`'s order (gate
+        weight, shared gate_up, shared down_proj, routing bias), then the
+        routed experts' in the order of the routed-only combine path, so
+        this trace takes its graph inputs in the order of the others."""
+        routed = self.experts.routed_experts
+        x = (q8.float() * row_scale).to(torch.bfloat16)
+        router_logits = self.router_logits(x)
+        residual = sp_local_shared.shared_residual(
+            self.shared_experts, q8, row_scale, residual
+        )
+        _, ids = moe_routing.route(routed, x, router_logits)
+        gating, slot_ids = _slot_routing(routed, router_logits, ids)
+        return residual, fused_moe_ep.fused_moe_ep_sp(
+            self._sp_ep_op, routed, x, gating, slot_ids
+        )
+
     def output_col_blocks(self, num_tokens: int, hidden: int) -> int:
         """Hidden-column blocks in which the shared-in-combine combine writes
         this step's output (`combine_col_blocks`), each of which the caller
@@ -603,6 +673,44 @@ class MiniMaxM3MoE(nn.Module):
             shared_w,
             shared_scale,
         )
+
+
+def _slot_routing(
+    routed: nn.Module, router_logits: torch.Tensor, ids: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """(gating [T, slots], slot ids [T, K]) for the fused EP kernel from the
+    router's logits [T, E] and picks [T, K]: under redundant experts
+    (`moe_redundant`) each rank's slots are its native experts then its
+    replica slots; these picks go to the native copies, so the replica
+    columns get -inf."""
+    native = moe_redundant.native_experts(routed)
+    slots = routed.w13_weight.shape[0]
+    if native is None or native == slots:
+        return router_logits, ids.to(torch.int32)
+    tokens, experts = router_logits.shape
+    ep = experts // native
+    gating = nn.functional.pad(
+        router_logits.view(tokens, ep, native),
+        (0, slots - native),
+        value=float("-inf"),
+    ).view(tokens, ep * slots)
+    ids = ids.to(torch.int32)
+    return gating, (ids // native) * slots + ids % native
+
+
+def arm_sp_ep(model: nn.Module) -> int:
+    """TPU_MINIMAX_M3_SP_EP_MOE: build every MoE layer's fused EP op for SP
+    steps (`MiniMaxM3MoE.arm_sp_ep`); returns the count."""
+    layers = [m for m in model.modules() if isinstance(m, MiniMaxM3MoE)]
+    count = sum(layer.arm_sp_ep() for layer in layers)
+    logger.info(
+        "TPU_MINIMAX_M3_SP_EP_MOE: fused EP SP MoE armed on %d of %d MoE layers "
+        "(steps of >= %d tokens)",
+        count,
+        len(layers),
+        envs.TPU_MINIMAX_M3_SP_EP_MOE_MIN_TOKENS,
+    )
+    return count
 
 
 def arm_combine_rs(model: nn.Module) -> int:

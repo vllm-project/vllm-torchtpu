@@ -6888,6 +6888,11 @@ class TPUModelRunner(GPUModelRunner):
                 from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
 
                 minimax_m3_moe.arm_combine_rs(self.model)
+            if envs.TPU_MINIMAX_M3_SP_EP_MOE:
+                # After the Pallas all-reduce: the op runs over its mesh.
+                from vllm_torchtpu.models.minimax_m3 import moe as minimax_m3_moe
+
+                minimax_m3_moe.arm_sp_ep(self.model)
             if (
                 envs.TPU_MINIMAX_M3_SP_OPROJ_EXCHANGE_MIN_TOKENS > 0
                 and envs.TPU_MINIMAX_M3_SP_A2A_OPROJ == "replicate"
