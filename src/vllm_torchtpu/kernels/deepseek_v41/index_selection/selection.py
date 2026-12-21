@@ -230,10 +230,11 @@ def select_topk_indices(
         )
 
         def score(start, rows, group=None):
-            """Score `rows` queries from `start`; decode tiles share the inputs."""
-            shared = use_pipeline and prefill_chunk_rows is None
+            """Score `rows` queries from `start`; pipelined tiles share the inputs
+            (the scorer reads its rows from `query_start`), so no tile copies
+            its queries, weights and lengths out first."""
             queries, row_weights, row_lengths = inputs
-            if not shared:
+            if not use_pipeline:
                 queries, row_weights, row_lengths = (
                     jax.lax.dynamic_slice_in_dim(x, start, rows) for x in inputs
                 )
@@ -257,13 +258,13 @@ def select_topk_indices(
                 pages,
                 query_start_loc=(
                     query_offsets
-                    if shared
+                    if use_pipeline
                     else jnp.clip(query_offsets - start, 0, rows)
                 ),
                 max_model_len=capacity if stream_select else width,
                 query_size=query_tile,
                 cache_layout=layout,
-                query_start=start if shared else 0,
+                query_start=start if use_pipeline else 0,
                 query_count=rows,
                 # The scorer holds every score; reducing them there saves block
                 # top-k a SparseCore pass over the whole visible row.
