@@ -18,7 +18,7 @@ import inspect
 import weakref
 from collections import defaultdict
 from types import SimpleNamespace
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock, Mock, patch
 
 import numpy as np
 import pytest
@@ -89,6 +89,7 @@ from vllm_torchtpu.runner.tpu_runner_async_output import (
 from vllm_torchtpu.runner.vllm_v1.worker.gpu_model_runner import GPUModelRunner
 from vllm_torchtpu.spec_decode.dflash import DFlashProposer
 from vllm_torchtpu.spec_decode.dflash2 import DFlash2Proposer
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 from vllm_torchtpu.spec_decode.eagle3 import Eagle3Proposer
 
 
@@ -1093,7 +1094,7 @@ def test_init_speculative_decoding_dispatches_dflash_and_dspark(monkeypatch):
         _run("dflash", SimpleNamespace(architectures=["LiLiCorrDraftModel"]))
 
 
-def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
+def test_post_profile_hbm_reserves_counts_each_draft_reserve_for_its_proposer(
     monkeypatch,
 ):
     monkeypatch.setattr(
@@ -1102,6 +1103,7 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
     monkeypatch.setattr(
         tpu_runner.routed_experts, "hbm_reserve_bytes", lambda *_, **__: 0
     )
+    monkeypatch.setattr(tpu_runner.mm_encoder_rows, "hbm_reserve_bytes", lambda _: 0)
 
     def _reserves(drafter):
         runner = SimpleNamespace(
@@ -1117,16 +1119,27 @@ def test_post_profile_hbm_reserves_counts_draft_step_only_for_dflash2_proposer(
         return TPUModelRunner.post_profile_hbm_reserves(runner)
 
     assert _reserves(None).draft_step == 0
+    assert _reserves(None).draft_probs == 0
     mock_drafter = MagicMock()
     mock_drafter.draft_step_hbm_bytes.return_value = 999
+    mock_drafter.probabilistic_hbm_reserve_bytes.return_value = 777
     assert _reserves(mock_drafter).draft_step == 0
+    assert _reserves(mock_drafter).draft_probs == 0
 
     dflash1 = object.__new__(DFlashProposer)
     assert _reserves(dflash1).draft_step == 0
+    assert _reserves(dflash1).draft_probs == 0
 
     dflash2 = object.__new__(DFlash2Proposer)
     dflash2.draft_step_hbm_bytes = lambda: 12345
     assert _reserves(dflash2).draft_step == 12345
+    assert _reserves(dflash2).draft_probs == 0
+
+    # The q buffer reserve, which the KV cache would otherwise take.
+    dspark = object.__new__(DSparkProposer)
+    dspark.probabilistic_hbm_reserve_bytes = lambda: 777
+    assert _reserves(dspark).draft_probs == 777
+    assert _reserves(dspark).draft_step == 0
 
 
 def test_dp_idle_pairing_replays_the_draft_only_where_a_drafter_lives():
@@ -3870,6 +3883,27 @@ class TestInputStagingFence:
         assert seen == [True]
         assert not megakernel_adapter.is_suppressed(runner)
 
+    @pytest.mark.parametrize("uses_mrope", [False, True])
+    def test_dummy_run_inputs_reach_device_without_blocking(
+        self, monkeypatch, h2d_copies, uses_mrope
+    ):
+        """Idle EP-DP engines run a dummy forward every step: its host-built
+        inputs and logits index reach the device without blocking, so the host
+        does not wait for the device's queued work."""
+        runner = _dummy_run_stand_in(
+            monkeypatch, lambda **kw: (torch.zeros((4, 8)), None)
+        )
+        runner.uses_mrope = uses_mrope
+        runner._has_mamba_state = True
+        runner.mamba_slot_read_offsets = torch.zeros(4, dtype=torch.int32)
+        copies = h2d_copies("vllm_torchtpu/runner/tpu_runner.py")
+        TPUModelRunner._dummy_run(
+            runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=True
+        )
+        assert copies.blocking == []
+        assert copies.non_blocking == []
+        assert copies.staged
+
     def test_dummy_run_fences_its_uploads_before_the_forward(self, monkeypatch):
         """Warmup and idle-DP dummy runs stage block tables too: each run must
         release the previous run's host sources and fence its own before the
@@ -3884,14 +3918,20 @@ class TestInputStagingFence:
 
         runner = _dummy_run_stand_in(monkeypatch, forward_model)
 
+        held = []
         for dp_lockstep in (False, True, False):
+            left_over = len(runner._unfenced_h2d_sources)
             TPUModelRunner._dummy_run(
                 runner, num_tokens=16, num_reqs=4, num_blocks=4, dp_lockstep=dp_lockstep
             )
-            # Only this run's staged table is still held, by its own fence.
-            assert runner._unfenced_h2d_sources == []
-            assert len(runner._fenced_h2d_sources) == 1
+            # This run's inputs, and an upload left over from the run before,
+            # are held by its own fence; an idle-DP run's logits index,
+            # uploaded after the forward, waits for the next fence.
+            assert len(runner._unfenced_h2d_sources) == int(dp_lockstep)
+            held.append(len(runner._fenced_h2d_sources) - left_over)
             assert runner._input_staging_fence is _FakeTpuEvent.instances[-1]
+        # Each run releases the sources of the run before.
+        assert held[0] == held[2] > 0
         assert len(_FakeTpuEvent.instances) == 3
         assert all(fence.synchronized == 1 for fence in _FakeTpuEvent.instances[:-1])
 
@@ -3913,6 +3953,60 @@ class TestInputStagingFence:
             runner, num_tokens=16, num_reqs=4, num_blocks=4, through_handoff=True
         )
         assert handoff_checked == [16]
+
+    def test_dp_token_counts_are_persistent_host_tensors(self, monkeypatch):
+        """The platform copies the per-forward DP token counts to the device
+        without blocking, so the runner keeps one host tensor per token count
+        and never rewrites it; vLLM's DPMetadata hands that tensor itself to the
+        platform."""
+        from vllm.forward_context import DPMetadata
+
+        from vllm_torchtpu.layers.core.attention_metadata import (
+            is_persistent_h2d_source,
+        )
+
+        monkeypatch.delenv("TORCH_TPU_DP_SIZE", raising=False)
+        runner = SimpleNamespace(
+            _dp_lockstep_enabled=lambda: True,
+            parallel_config=SimpleNamespace(data_parallel_size=2),
+            _dp_token_counts={},
+        )
+        counts = TPUModelRunner._dp_num_tokens_across_dp(runner, 8)
+        assert counts.tolist() == [8, 8]
+        assert is_persistent_h2d_source(counts)
+        assert TPUModelRunner._dp_num_tokens_across_dp(runner, 8) is counts
+        other = TPUModelRunner._dp_num_tokens_across_dp(runner, 16)
+        assert other.tolist() == [16, 16] and counts.tolist() == [8, 8]
+        parallel_config = SimpleNamespace(
+            data_parallel_size=2,
+            use_sequence_parallel_moe=False,
+            is_moe_model=True,
+            data_parallel_rank=1,
+        )
+        dp_metadata = DPMetadata.make(parallel_config, 8, counts)
+        assert dp_metadata.num_tokens_across_dp_cpu is counts
+        assert counts.tolist() == [8, 8]
+
+        # Sequence-parallel MoE at DP1 has vLLM build DP metadata as well.
+        sp_runner = SimpleNamespace(
+            _dp_lockstep_enabled=lambda: False,
+            parallel_config=SimpleNamespace(
+                data_parallel_size=1,
+                use_sequence_parallel_moe=True,
+                is_moe_model=True,
+                data_parallel_rank=0,
+            ),
+            _dp_token_counts={},
+        )
+        sp_counts = TPUModelRunner._dp_num_tokens_across_dp(sp_runner, 8)
+        assert sp_counts.tolist() == [8]
+        assert is_persistent_h2d_source(sp_counts)
+        assert TPUModelRunner._dp_num_tokens_across_dp(sp_runner, 8) is sp_counts
+        sp_metadata = DPMetadata.make(sp_runner.parallel_config, 8, sp_counts)
+        assert sp_metadata.num_tokens_across_dp_cpu is sp_counts
+        # Uncoupled engines without sequence-parallel MoE leave the counts to vLLM.
+        sp_runner.parallel_config.use_sequence_parallel_moe = False
+        assert TPUModelRunner._dp_num_tokens_across_dp(sp_runner, 16) is None
 
 
 class TestAsyncSpecDecodeTokenAccounting:
@@ -4891,6 +4985,7 @@ def test_runner_sampling_paths_draw_float32_uniform_noise(monkeypatch):
         _build_padded_sampling_params=lambda start, end, logits: sampling_params,
         _sampler_topk_candidates=lambda start, end, grammar: 0,
         _sampler_applies_topk_topp=lambda: True,
+        _gather_spec_draft_probs=lambda md, start, end: None,
         sample_from_logits_func=fake_sample_from_logits,
         speculative_config=SimpleNamespace(num_speculative_tokens=1),
     )
@@ -5447,30 +5542,75 @@ class TestLogitsAtDpVocabRows:
             )
 
 
-def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
+def _step_embeds(rows, outputs):
+    """`rows` as a step's multimodal embeddings: the tensor (0 outputs), or two
+    row handles splitting them, built by `concat_embeds`, into one encoder
+    output or one each of two."""
+    from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows, concat_embeds
+
+    if not outputs:
+        return rows
+    n, pad = len(rows), torch.full_like(rows, -1.0)
+    # Each output with `rows` at its own offset.
+    sources = [(torch.cat([pad, rows]), n), (torch.cat([rows, pad]), 0)]
+    items = [
+        EncoderRows(sources[i % outputs][0], part + sources[i % outputs][1])
+        for i, part in enumerate(np.array_split(np.arange(n), 2))
+    ]
+    return concat_embeds(items, upload=lambda host: host)
+
+
+def _materialize(embeds):
+    """A step's embeddings as one tensor, gathered as the runner merges them."""
+    if isinstance(embeds, torch.Tensor):
+        return embeds
+    return embeds.gather(len(embeds), len(embeds), upload=lambda host: host)
+
+
+@pytest.mark.parametrize("outputs", [0, 1, 2])
+def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence(
+    monkeypatch, outputs
+):
     """Models may upload `is_multimodal` with `non_blocking=True`, and TorchTPU
     does not hold the host source of an async copy, so the padded host mask
-    stays registered until the next input-staging fence."""
+    stays registered until the next input-staging fence. Row handles reach
+    the real merge gathered at the token bucket, each output's index staged
+    for upload too."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+    from vllm_torchtpu.runner import mm_encoder_rows
+
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
     runner = object.__new__(TPUModelRunner)
     runner.supports_mm_inputs = True
+    runner.device = torch.device("cpu")
+    runner.max_num_tokens = 16
+    runner._registered_h2d_sources = set()
     runner._unfenced_h2d_sources = []
     seen = {}
 
     def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
         seen["mask"] = is_multimodal
-        return torch.zeros(input_ids.shape[0], 4)
+        embeds = torch.zeros(input_ids.shape[0], 4)
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
 
     runner.model = SimpleNamespace(embed_input_ids=embed_input_ids)
     mask = torch.tensor([False, True, True, False, False])
     input_ids = torch.zeros(8, dtype=torch.int32)
-    runner._get_model_inputs(input_ids, ([torch.ones(2, 4)], mask))
+    rows = torch.arange(1.0, 9.0).reshape(2, 4)
+    _, got = runner._get_model_inputs(input_ids, ([_step_embeds(rows, outputs)], mask))
 
     assert seen["mask"].device.type == "cpu"
     assert seen["mask"].tolist() == [False, True, True] + [False] * 5
-    [(source, _)] = runner._unfenced_h2d_sources
-    assert source is seen["mask"]
+    assert torch.equal(got[1:3], rows)
+    assert not got[[0, *range(3, 8)]].any()
+    # Each output's row index, then the mask.
+    sources = [source for source, _ in runner._unfenced_h2d_sources]
+    assert len(sources) == outputs + 1 and sources[-1] is seen["mask"]
 
 
+@pytest.mark.parametrize("outputs", [0, 1, 2])
 @pytest.mark.parametrize(
     ("tokens", "want"),
     [
@@ -5481,22 +5621,85 @@ def test_model_inputs_keep_the_host_multimodal_mask_alive_until_the_fence():
         ((3, 5), (slice(1, 2), slice(3, 5))),  # an interior chunk
     ],
 )
-def test_chunk_mm_inputs_skip_chunks_without_embeddings(tokens, want):
+def test_chunk_mm_inputs_skip_chunks_without_embeddings(
+    monkeypatch, tokens, want, outputs
+):
     """A chunk gets the embeddings and mask of its own tokens, and none when
-    it has no embeddings."""
+    it has no embeddings; row handles slice on the host."""
+    from vllm_torchtpu.runner import mm_encoder_rows
     from vllm_torchtpu.runner.tpu_runner import _chunk_mm_inputs
 
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
     mask = torch.tensor([False, False, True, False, True, True, False])
     embeds = torch.arange(6.0).reshape(3, 2)
     cumsum = np.concatenate([[0], np.cumsum(mask.numpy())])
-    got = _chunk_mm_inputs(embeds, mask, cumsum, *tokens)
+    got = _chunk_mm_inputs(_step_embeds(embeds, outputs), mask, cumsum, *tokens)
     if want is None:
         assert got is None
     else:
         assert got is not None
         (chunk_embeds,), chunk_mask = got
-        assert torch.equal(chunk_embeds, embeds[want[0]])
+        assert torch.equal(_materialize(chunk_embeds), embeds[want[0]])
         assert torch.equal(chunk_mask, mask[want[1]])
+
+
+@pytest.mark.parametrize("row_handles", [True, False])
+def test_row_handle_warmup_merges_fit_each_token_bucket(monkeypatch, row_handles):
+    """Warm-up copies items into each smaller output size and merges row
+    handles through the real merge at every encoder budget and token bucket,
+    two outputs only where two placeholders fit, and only where the encoder
+    keeps row handles; each merge ends with the model's warm-up hook."""
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
+    from vllm_torchtpu.runner import mm_encoder_manager, mm_encoder_rows
+    from vllm_torchtpu.runner.mm_encoder_manager import MMEncoderManager
+
+    manager = object.__new__(MMEncoderManager)
+    manager.row_handles = row_handles
+    manager.output_rows = {4: 4, 8: 8}
+    manager.upload = lambda host: host
+    manager.config = SimpleNamespace(out_hidden_size=2)
+    manager.dtype = torch.float32
+    merges, gathered = [], []
+    gather = mm_encoder_rows.EncoderEmbeds.gather
+
+    def record_gather(self, *args, **kwargs):
+        gathered.append([part.source.shape[0] for part in self.parts])
+        return gather(self, *args, **kwargs)
+
+    monkeypatch.setattr(mm_encoder_rows.EncoderEmbeds, "gather", record_gather)
+
+    def embed_input_ids(input_ids, multimodal_embeddings=None, *, is_multimodal=None):
+        merges.append((input_ids.shape[0], int(is_multimodal.sum())))
+        embeds = torch.ones(input_ids.shape[0], 2)
+        return merge_multimodal_embeddings(embeds, multimodal_embeddings, is_multimodal)
+
+    runner = object.__new__(TPUModelRunner)
+    runner.encoder_cudagraph_manager = manager
+    finish = Mock()
+    runner.model = SimpleNamespace(
+        embed_input_ids=embed_input_ids, finish_warmup_merge=finish
+    )
+    runner.supports_mm_inputs = True
+    runner.num_tokens_paddings = [1, 8, 16]
+    runner.max_num_tokens = 16
+    runner.device = torch.device("cpu")
+    runner._registered_h2d_sources = set()
+    runner._unfenced_h2d_sources = []
+    runner._wait_input_staging_fence = runner._record_input_staging_fence = Mock()
+    monkeypatch.setattr(mm_encoder_rows, "synchronize_tensors", Mock())
+    copies = Mock()  # `own_rows` flushes each copy alone.
+    monkeypatch.setattr(mm_encoder_manager, "synchronize_tensors", copies)
+    mm_encoder_rows.precompile(runner)
+    per_output = [(1, 1), (8, 1), (16, 1), (8, 2)]
+    assert merges == (per_output * 2 + [(16, 2)] if row_handles else [])
+    # The output rows each merge reads: every budget's own, then the smallest.
+    sources = [[4]] * 3 + [[4, 4]] + [[8]] * 3 + [[8, 8]] + [[4, 4]]
+    assert gathered == (sources if row_handles else [])
+    assert [args for args, _ in finish.call_args_list] == [(n,) for n, _ in merges]
+    shapes = {args[0][0].shape for args, _ in copies.call_args_list}
+    assert shapes == ({(4, 2)} if row_handles else set())
 
 
 @pytest.mark.parametrize("fatal", [False, True])

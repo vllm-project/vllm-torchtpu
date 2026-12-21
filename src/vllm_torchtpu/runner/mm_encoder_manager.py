@@ -23,6 +23,7 @@ from vllm.model_executor.models.interfaces import (
     SupportsEncoderCudaGraph,
     supports_encoder_cudagraph,
 )
+from vllm.model_executor.models.utils import scatter_output_slices
 from vllm.utils.jsontree import json_map_leaves
 from vllm.v1.worker.encoder_cudagraph import (
     CaptureAxisKeys,
@@ -33,12 +34,13 @@ from vllm.v1.worker.encoder_cudagraph_defs import EncoderItemSpec
 from vllm_torchtpu.distributed.collectives import isolated_collective
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.multimodal.mm_host_copy_patch import concat_rows
+from vllm_torchtpu.runner.mm_encoder_rows import EncoderRows
 from vllm_torchtpu.runner.mm_video_chunking import (
     embed_multimodal_chunked,
     get_video_chunk_patch_size,
 )
 from vllm_torchtpu.runner.vllm_v1.worker import gpu_model_runner
-from vllm_torchtpu.utils import align_to, synchronize_tensors
+from vllm_torchtpu.utils import align_to, override_attribute, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -69,7 +71,9 @@ class HostRowSlices:
 class SupportsEncoderBudgetInputs(Protocol):
     """Capability of a model that builds a budget graph's inputs at the
     budget's shapes, so their device ops compile once per budget, not once
-    per item layout (see `MMEncoderManager._run_budget_graph`)."""
+    per item layout (see `MMEncoderManager._run_budget_graph`). It also
+    declares that every encoder output comes from the budget graphs, which
+    row handles need (`row_handles_reason`)."""
 
     def prepare_encoder_budget_inputs(
         self,
@@ -365,6 +369,11 @@ class MMEncoderManager(EncoderCudaGraphManager):
         self.takes_host_batches = False
         self.host_batches = False
         self.keep_on_cpu: Collection[str] = ()
+        # Whether outputs are row handles (`runner.mm_encoder_rows`), which
+        # the runner decides and reserves HBM for; else vLLM's per-item outputs.
+        self.row_handles = False
+        # Each warmed budget's output rows: the sources row handles index.
+        self.output_rows: dict[int, int] = {}
         # CUDA graph metadata owns CUDA replay buffers. Track XLA warmup
         # separately rather than storing template dicts in that upstream map.
         self.compiled_budgets: dict[str, set[int]] = {
@@ -504,6 +513,7 @@ class MMEncoderManager(EncoderCudaGraphManager):
                 )
             out = self._compiled_budget_forward(dict(inputs), path=path)
             synchronize_tensors(out, wait=True)
+            self.output_rows[token_budget] = out.shape[0]
             self.compiled_budgets[path].add(token_budget)
         except Exception as e:
             logger.warning(
@@ -589,6 +599,58 @@ class MMEncoderManager(EncoderCudaGraphManager):
         self.takes_host_batches = reason is None
         return reason
 
+    def own_rows(self, item: EncoderRows) -> EncoderRows:
+        """`item` in an output of the smallest warmed size that holds it: its
+        batch output if that is the size, else a copy, flushed alone so that
+        its program depends on the two sizes only, which warm-up compiles. A
+        live item thus keeps that size in HBM, and merges run warmed programs.
+
+        That size is at most twice the item's rows, which bounds the padding
+        cached items hold by the encoder cache size (`hbm_reserve_bytes`). An
+        item without one (under half the smallest warmed output, or between
+        budgets more than double apart) is copied at its own size instead, as
+        vLLM keeps it: its copy and merges compile per size, at serving time.
+        """
+        size = min((n for n in self.output_rows.values() if n >= len(item)), default=0)
+        if not size or size > 2 * len(item):
+            size = len(item)
+        if size == item.source.shape[0]:
+            return item
+        table = np.zeros(size, dtype=np.int64)
+        table[: len(item)] = item.rows
+        source = item.source[self.upload(torch.from_numpy(table))]
+        synchronize_tensors([source], wait=False)
+        return EncoderRows(source, np.arange(len(item)))
+
+    # TODO(https://github.com/vllm-project/vllm/issues/74364):
+    # override upstream's scatter step instead of the model's
+    # `postprocess_encoder_output` once `EncoderCudaGraphManager` has one.
+    def _execute_rows(self, mm_kwargs: dict[str, Any]) -> list[Any]:
+        """Upstream's `_execute_local` with outputs as row handles
+        (`runner.mm_encoder_rows`), each in an output of its own size
+        (`own_rows`): an item does not keep its whole batch output in HBM.
+        """
+
+        def to_rows(
+            outputs: dict[str, torch.Tensor],
+            indices: list[int],
+            per_item_out_tokens: list[int],
+            dest: dict[int, torch.Tensor] | list[torch.Tensor | None],
+            clone: bool = False,
+            batch_mm_kwargs: dict[str, Any] | None = None,
+        ) -> None:
+            output = outputs["default"]
+            # A budget graph returns a fresh output per call, so the handles
+            # alias no replay buffer (upstream's reason to `clone`).
+            handles: Any = EncoderRows(output, np.arange(output.shape[0]))
+            items = cast(Any, dest)
+            scatter_output_slices(handles, indices, per_item_out_tokens, items)
+            for index in indices:
+                items[index] = self.own_rows(items[index])
+
+        with override_attribute(self.model, "postprocess_encoder_output", to_rows):
+            return super()._execute_local(mm_kwargs)
+
     def _execute_local(
         self,
         mm_kwargs: dict[str, Any],
@@ -663,6 +725,8 @@ class MMEncoderManager(EncoderCudaGraphManager):
                     )
                 )
             mm_kwargs = self._eager_inputs(mm_kwargs)
+        if self.row_handles:
+            return self._execute_rows(mm_kwargs)
         return super()._execute_local(mm_kwargs)
 
     @torch.no_grad()
@@ -861,23 +925,34 @@ def maybe_create_mm_encoder_manager(
         the runner falls back to the eager multimodal path
         (``model.embed_multimodal(**mm_kwargs)``) without budget padding.
     """
+    reason = encoder_replay_reason(vllm_config, vllm_model)
+    if reason is None:
+        return MMEncoderManager(vllm_config, device, vllm_model)
+    if vllm_config.compilation_config.cudagraph_mm_encoder:
+        logger.info("Multimodal encoder runs eagerly: %s.", reason)
+    return None
+
+
+def encoder_replay_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+    """Why `model` encodes eagerly, without an `MMEncoderManager`; None if it
+    replays budget graphs."""
     if not vllm_config.compilation_config.cudagraph_mm_encoder:
-        return None
-    if not supports_encoder_cudagraph(vllm_model):
-        return None
-    config = vllm_model.get_encoder_cudagraph_config()
+        return "cudagraph_mm_encoder is off"
+    # Upstream keeps the flag under enforce_eager; capture_model then returns
+    # before it builds a manager.
+    if vllm_config.model_config.enforce_eager:
+        return "enforce_eager is set"
+    if not supports_encoder_cudagraph(model):
+        return "the model has no encoder replay"
+    config = model.get_encoder_cudagraph_config()
     if config.capture_axes:
-        logger.info("Using eager encoding for a model with encoder capture axes.")
-        return None
+        return "the encoder has capture axes"
     # With every replayed modality disabled (--limit-mm-per-prompt 0 or
     # --language-model-only), the model may not have built that encoder.
     mm_config = vllm_config.model_config.get_multimodal_config()
     if all(mm_config.get_limit_per_prompt(m) == 0 for m in config.modalities):
-        logger.info(
-            "No encoder replay: its modalities %s are disabled.", config.modalities
-        )
-        return None
-    return MMEncoderManager(vllm_config, device, vllm_model)
+        return f"its modalities {config.modalities} are disabled"
+    return None
 
 
 def encodes_data_parallel(vllm_config: VllmConfig, model: Any) -> bool:
@@ -898,3 +973,22 @@ def _local_path_reason(vllm_config: VllmConfig, model: Any) -> str | None:
     if paths != ("default",) or encodes_data_parallel(vllm_config, model):
         return "it has several encoder paths or encodes data-parallel"
     return None
+
+
+def row_handles_reason(vllm_config: VllmConfig, model: Any) -> str | None:
+    """Why the encoder's outputs stay vLLM's per-item tensors, or None if they
+    can be row handles (`runner.mm_encoder_rows`).
+
+    The config and the loaded model decide it, so profiling reserves their HBM
+    (`mm_encoder_rows.hbm_reserve_bytes`) before a manager exists.
+    """
+    reason = encoder_replay_reason(vllm_config, model)
+    if reason is not None:
+        return reason
+    postprocess = type(model).postprocess_encoder_output
+    if postprocess is not SupportsEncoderCudaGraph.postprocess_encoder_output:
+        return f"the model post-processes encoder outputs ({postprocess.__qualname__})"
+    # pyrefly: ignore[unsafe-overlap]
+    if not isinstance(model, SupportsEncoderBudgetInputs):
+        return "not every encoder output comes from the budget graphs"
+    return _local_path_reason(vllm_config, model)

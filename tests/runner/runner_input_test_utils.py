@@ -173,6 +173,7 @@ def _make_runner(
     runner._fenced_h2d_sources = []
     runner._free_h2d_sources = {}
     runner._registered_h2d_sources = set()
+    runner._dp_token_counts = {}
     runner._wait_input_staging_fence = types.MethodType(
         TPUModelRunner._wait_input_staging_fence, runner
     )
@@ -529,6 +530,7 @@ def _make_sample_runner(
         TPUModelRunner._sample_plain_chunk,
         TPUModelRunner._plain_chunk_processors,
         TPUModelRunner._sample_spec_verify_chunk,
+        TPUModelRunner._gather_spec_draft_probs,
         TPUModelRunner.spec_bonus_and_target_logits,
         TPUModelRunner.spec_bonus_and_target_tokens,
         TPUModelRunner.spec_gather_bonus_and_target_logits,
