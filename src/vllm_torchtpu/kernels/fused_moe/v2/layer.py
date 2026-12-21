@@ -315,18 +315,6 @@ def _relabel_expert_ids_to_mesh_order(topk_idx, *, g_local, mesh_ep_ranks):
     return mesh_block * g_local + topk_idx % g_local
 
 
-def _relabel_expert_ids_to_ep_rank_order(expert_ids, *, g_local, mesh_ep_ranks):
-    """Maps expert ids from device-mesh order back to EP-rank order. It
-    undoes `_relabel_expert_ids_to_mesh_order`."""
-    if mesh_ep_ranks is None:
-        return expert_ids
-    mesh_block = expert_ids // g_local
-    rank_block = jnp.zeros_like(expert_ids)
-    for mesh_index, ep_rank in enumerate(mesh_ep_ranks):
-        rank_block = jnp.where(mesh_block == mesh_index, jnp.int32(ep_rank), rank_block)
-    return rank_block * g_local + expert_ids % g_local
-
-
 def xla_route_plan(
     exchange,
     local_blocks,
@@ -1313,12 +1301,17 @@ def fused_ep_moe_v2(
             gathered_ids.reshape(ep * t_local, topk), me
         )
         # The run-copy payload already holds the router's ids. The default
-        # payload holds them relabeled to mesh order, so they are relabeled
-        # back to EP-rank order here.
+        # payload holds them relabeled to mesh order, so we relabel them back
+        # with the inverse permutation.
         if tables_by_run_copy:
             return restored
-        router_ids = _relabel_expert_ids_to_ep_rank_order(
-            restored, g_local=g_local, mesh_ep_ranks=mesh_ep_ranks
+        inverse = (
+            None
+            if mesh_ep_ranks is None
+            else tuple(mesh_ep_ranks.index(rank) for rank in range(ep))
+        )
+        router_ids = _relabel_expert_ids_to_mesh_order(
+            restored, g_local=g_local, mesh_ep_ranks=inverse
         )
         # select_local sends e_total, which is not an expert's id, for a
         # row with NaN router logits. That row gets expert 0.

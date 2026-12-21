@@ -1595,18 +1595,9 @@ def _router_top_k(gating, topk):
 def test_returned_expert_ids_are_the_routers_top_k(
     monkeypatch, routing_exchange, mesh_order
 ):
-    """With return_expert_ids, the layer returns each row's top-k experts as
-    the router picked them, and its output does not change. This holds for
-    the default payload, the route-plan kernel and the run-copy payload, with
-    the EP ranks in mesh order and in a different order. A row whose router
-    logits are NaN gets expert 0. Each shard holds its own rows, so returning
-    the ids leaves every all-gather the same size.
-
-    The run copy is turned on or off for each case, because the chip and the
-    step size would otherwise decide. The test also checks that the compiled
-    program runs the exchange under test and no other, so a fallback cannot
-    pass by accident.
-    """
+    """Each shard routes all of its own rows, so the ids come from the router
+    and returning them leaves every all-gather the same size. The exchange is
+    pinned and checked in the program, so a fallback cannot pass."""
     pin_routing_exchange(monkeypatch, routing_exchange)
     mesh = _mesh()
     weights = _make_weights(

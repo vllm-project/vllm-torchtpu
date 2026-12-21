@@ -310,13 +310,9 @@ def test_return_routed_experts_reaches_the_built_op(enabled):
 def test_an_op_built_to_return_expert_ids_declares_both_outputs(
     monkeypatch, sorted_gather, extra
 ):
-    """The function of an op built with `return_expert_ids` is annotated to
-    return two arrays, because jax_op reads the number of outputs from the
-    return annotation. The op's fake returns two tensors with those outputs'
-    shapes and dtypes. Under MOE_FUSED_EP_SORTED_GATHER the compute op
-    returns the layer's outputs, so the test checks the compute op. A layer
-    with a score-correction bias or hash ids gets a function that takes that
-    operand too, so each of those is checked as well."""
+    """jax_op reads the number of outputs from the return annotation, so an op
+    built with `return_expert_ids` must be annotated to return two arrays.
+    Under MOE_FUSED_EP_SORTED_GATHER the compute op returns them."""
     from vllm_torchtpu.kernels.fused_moe import v2
 
     monkeypatch.setattr(bridge, "_OPS", {})
@@ -671,30 +667,6 @@ def test_selected_expert_ids_move_each_rank_block_to_its_mesh_index():
         np.int32,
     )
     np.testing.assert_array_equal(got, want)
-
-
-def test_ep_rank_order_relabel_undoes_the_mesh_order_relabel():
-    """`_relabel_expert_ids_to_ep_rank_order` undoes
-    `_relabel_expert_ids_to_mesh_order`."""
-    from vllm_torchtpu.kernels.fused_moe.v2.layer import (
-        _relabel_expert_ids_to_ep_rank_order,
-        _relabel_expert_ids_to_mesh_order,
-    )
-
-    ep, per_shard = 4, 2
-    selected = jnp.arange(ep * per_shard, dtype=jnp.int32).reshape(2, 4)
-    # Under (0, 2, 3, 1) the mesh-order relabel is not its own inverse, so
-    # applying it twice instead of undoing it would fail this test.
-    for order in (None, (0, 2, 3, 1), (3, 2, 1, 0)):
-        in_mesh_order = _relabel_expert_ids_to_mesh_order(
-            selected, g_local=per_shard, mesh_ep_ranks=order
-        )
-        np.testing.assert_array_equal(
-            _relabel_expert_ids_to_ep_rank_order(
-                in_mesh_order, g_local=per_shard, mesh_ep_ranks=order
-            ),
-            selected,
-        )
 
 
 def test_forward_passes_router_logits_without_a_full_expert_gather():
