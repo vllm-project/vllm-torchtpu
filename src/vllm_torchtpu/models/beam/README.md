@@ -7,7 +7,7 @@ and its FP8 checkpoint
 (`BeamForCausalLM`).
 
 - **Support tier**: `Experimental`
-- **Owners**: `@foxxyanya`, `@HazyRaven`
+- **Owners**: `@foxxyanya`, `@HazyRaven`, `@Nanfang-Li`
 - **Tracking issue**:
   [#3602](https://github.com/vllm-project/vllm-torchtpu/issues/3602)
 
