@@ -1074,8 +1074,14 @@ def local_candidates(
             *e.runs,
             jnp.reshape(e.num_seqs, (1,)).astype(jnp.int32),
         )
-        out_specs.append(pl.BlockSpec(memory_space=pl.ANY))
-        out_shape.append(jax.ShapeDtypeStruct((n, topk, part), jnp.int32))
+        # The keys are read only where the keys exchange does not apply (the
+        # words exchange): written to HBM block by block, they are not evicted
+        # from VMEM after the call (a 4.3 MB copy-done right after it at 8K
+        # tokens). The received keys stay in VMEM for the merge, whose single
+        # block otherwise copies them in first (merge 4.9 vs 3.0 us in situ).
+        out_shape[0] = pltpu.HBM(out_dims, jnp.float32)
+        out_specs.append(pl.BlockSpec(memory_space=pltpu.VMEM))
+        out_shape.append(pltpu.VMEM((n, topk, part), jnp.int32))
         scratch = scratch + [
             pltpu.VMEM((topk, num_tokens + pad), jnp.float32),
             pltpu.SMEM((2,), jnp.int32),
