@@ -197,7 +197,49 @@ def test_count_resident_prefix_spans_remote_to_local_boundary_in_one_global_rpc(
     global_lookups = [c for c in store.calls_named("lookup") if c.args[1] is True]
     local_lookups = [c for c in store.calls_named("lookup") if c.args[1] is False]
     assert len(global_lookups) == 1
+    assert len(local_lookups) == 2
+
+
+def test_count_resident_prefix_skips_global_rpc_when_all_local(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _StopAtBoundaryStore()
+    mgr = make_manager(
+        store,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    keys = [_key(i) for i in range(6)]
+    for k in keys:
+        seed_host_entries(store, k)
+    store.calls.clear()
+    assert mgr.count_resident_prefix(keys) == 6
+    global_lookups = [c for c in store.calls_named("lookup") if c.args[1] is True]
+    local_lookups = [c for c in store.calls_named("lookup") if c.args[1] is False]
+    assert len(global_lookups) == 0
     assert len(local_lookups) == 1
+
+
+def test_count_resident_prefix_trims_local_prefix_before_global_rpc(monkeypatch):
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = _StopAtBoundaryStore()
+    mgr = make_manager(
+        store,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        allow_remote_reads=True,
+    )
+    keys = [_key(i) for i in range(6)]
+    for k in keys[:3]:
+        seed_host_entries(store, k)
+    for k in keys[3:5]:
+        seed_global_entries(store, k)
+    store.calls.clear()
+    assert mgr.count_resident_prefix(keys) == 5
+    global_lookups = [c for c in store.calls_named("lookup") if c.args[1] is True]
+    assert len(global_lookups) == 1
+    # Global RPC receives only the uncached suffix (keys[3:6]), not keys[:3].
+    assert len(global_lookups[0].args[0]) == len(sub_hashes(keys[3])) * 3
 
 
 def test_staged_remote_slices_scoped_per_job_no_theft_pin_leak_or_livelock(

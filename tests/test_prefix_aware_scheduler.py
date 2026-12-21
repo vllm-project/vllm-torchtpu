@@ -530,3 +530,102 @@ def test_max_inflight_loads_caps_external_starts_and_allows_hbm_and_finished():
         assert s._handle_blocked_waiting_request(r_preempt_ext) is False
         # HBM-only request still proceeds immediately.
         assert s._handle_blocked_waiting_request(r_hbm) is True
+
+
+def test_probe_refresh_steps_and_max_probes_per_step_config():
+    from vllm_torchtpu.core.prefix_aware_scheduler import (
+        DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS,
+        DEFAULT_PAW_MAX_PROBES_PER_STEP,
+        _external_probe_refresh_steps_from_config,
+        _max_probes_per_step_from_config,
+    )
+    from vllm_torchtpu.runner.utils import (
+        PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
+        PAW_MAX_PROBES_PER_STEP_KEY,
+    )
+
+    assert (
+        _external_probe_refresh_steps_from_config(None)
+        == DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
+    )
+    assert _max_probes_per_step_from_config(None) == DEFAULT_PAW_MAX_PROBES_PER_STEP
+    assert (
+        _external_probe_refresh_steps_from_config(
+            SimpleNamespace(additional_config={PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY: 32})
+        )
+        == 32
+    )
+    assert (
+        _max_probes_per_step_from_config(
+            SimpleNamespace(additional_config={PAW_MAX_PROBES_PER_STEP_KEY: "8"})
+        )
+        == 8
+    )
+    for bad in (0, -1, True, 1.5, "x"):
+        with pytest.raises(ValueError, match="paw_external_probe_refresh_steps"):
+            _external_probe_refresh_steps_from_config(
+                SimpleNamespace(
+                    additional_config={PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY: bad}
+                )
+            )
+    for bad in (-1, False, 1.5, "x"):
+        with pytest.raises(ValueError, match="paw_max_probes_per_step"):
+            _max_probes_per_step_from_config(
+                SimpleNamespace(additional_config={PAW_MAX_PROBES_PER_STEP_KEY: bad})
+            )
+
+
+def test_max_probes_per_step_bounds_ranking_rpcs_and_preserves_admission_gate():
+    now = time.time()
+    reqs = [
+        _make_request(f"r{i}", num_tokens=10_000, arrival_time=now - (10 - i))
+        for i in range(5)
+    ]
+    for r in reqs:
+        r.status = RequestStatus.WAITING
+    probe_calls: list[str] = []
+
+    def fake_probe(req, local):
+        probe_calls.append(req.request_id)
+        return 8_000 if req.request_id in {"r1", "r4"} else 2_000
+
+    s = _make_scheduler(reqs, {r.request_id: 0 for r in reqs})
+    s._paw_probe = SimpleNamespace(peek_external_prefix_tokens=fake_probe)
+    s._paw_external_cache = {}
+    s._paw_external_probe_refresh_steps = 4
+    s._paw_max_probes_per_step = 2
+    s._paw_max_inflight_loads = 1
+    s._paw_step_has_ext = {}
+
+    # Step 1: only 2 probes allowed during ranking (r0, r1); r2..r4 deferred.
+    s._promote_all_waiting()
+    assert len(probe_calls) == 2
+    assert set(probe_calls) == {"r0", "r1"}
+    # Deferred uncached r4 must NOT be cached as external=False in _paw_step_has_ext,
+    # so _would_start_external_load probes it exactly without deferring.
+    assert "r4" not in s._paw_step_has_ext
+    assert s._would_start_external_load(reqs[4]) is True
+    assert probe_calls[-1] == "r4"
+
+    # Step 2: budget resets; r0/r1/r4 are fresh in cache, so r2/r3 get probed.
+    probe_calls.clear()
+    s._promote_all_waiting()
+    assert len(probe_calls) == 2
+    assert set(probe_calls) == {"r2", "r3"}
+
+    # Step 3: all 5 are fresh -> 0 probes issued.
+    probe_calls.clear()
+    s._promote_all_waiting()
+    assert probe_calls == []
+
+    # Step 5: r0/r1/r4 expire (step 5 - 1 >= 4), capped at 2 refreshes per step,
+    # and the deferred stale entry retains its cached warmth (adjusted for local).
+    probe_calls.clear()
+    s._paw_step = 4  # _promote_all_waiting increments to 5
+    s._promote_all_waiting()
+    assert len(probe_calls) == 2
+    # Check local growth adjustment when deferred on stale cache:
+    s._paw_step_probes = s._paw_max_probes_per_step
+    s._paw_external_cache["r1"] = (1_000, len(reqs[1].block_hashes), 7_000, 0)
+    assert s._external_warmth(reqs[1], local=3_000, allow_defer=True) == 5_000
+    assert s._external_warmth(reqs[1], local=0, allow_defer=True) == 7_000

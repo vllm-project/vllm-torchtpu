@@ -84,8 +84,10 @@ from vllm_torchtpu.core.external_prefix_probe import (
     ExternalPrefixProbe,
 )
 from vllm_torchtpu.runner.utils import (
+    PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
     PAW_EXTERNAL_WEIGHT_KEY,
     PAW_MAX_INFLIGHT_LOADS_KEY,
+    PAW_MAX_PROBES_PER_STEP_KEY,
     PAW_MAX_WAIT_S_KEY,
     PAW_WINDOW_KEY,
 )
@@ -150,6 +152,8 @@ def active_waiting_queues(scheduler: Any) -> tuple[RequestQueue, ...]:
 # scheduler steps: the host tier changes slowly, and the window is re-scored
 # every step.
 _EXTERNAL_PROBE_REFRESH_STEPS = 8
+DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS = _EXTERNAL_PROBE_REFRESH_STEPS
+DEFAULT_PAW_MAX_PROBES_PER_STEP = 0
 
 # Sibling hold: first-held time of a request whose hold ran out.
 _HOLD_EXPIRED = float("-inf")
@@ -171,6 +175,9 @@ class _PrefixAwareMixin(_PrefixAwareBase):
     _paw_max_wait_s: float = DEFAULT_PAW_MAX_WAIT_S
     _paw_external_weight: float = DEFAULT_PAW_EXTERNAL_WEIGHT
     _paw_max_inflight_loads: int = DEFAULT_PAW_MAX_INFLIGHT_LOADS
+    _paw_external_probe_refresh_steps: int = DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
+    _paw_max_probes_per_step: int = DEFAULT_PAW_MAX_PROBES_PER_STEP
+    _paw_step_probes: int = 0
     _paw_inflight_loads: int = 0
     _paw_gated_load_ids: set[str] | None = None
     _paw_step_has_ext: dict[str, bool] | None = None
@@ -196,6 +203,13 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         self.WINDOW = _window_from_config(self.vllm_config, default=type(self).WINDOW)
         self._paw_external_weight = _external_weight_from_config(self.vllm_config)
         self._paw_max_inflight_loads = _max_inflight_loads_from_config(self.vllm_config)
+        self._paw_external_probe_refresh_steps = (
+            _external_probe_refresh_steps_from_config(self.vllm_config)
+        )
+        self._paw_max_probes_per_step = _max_probes_per_step_from_config(
+            self.vllm_config
+        )
+        self._paw_step_probes = 0
         self._paw_inflight_loads = 0
         self._paw_gated_load_ids = set()
         self._paw_step_has_ext = {}
@@ -224,15 +238,21 @@ class _PrefixAwareMixin(_PrefixAwareBase):
 
         logger.info(
             "PrefixAwareScheduler ACTIVE (window=%d, max_wait=%.0fs, "
-            "external_weight=%.2f, max_inflight_loads=%d, connector warmth=%s)",
+            "external_weight=%.2f, max_inflight_loads=%d, "
+            "probe_refresh_steps=%d, max_probes_per_step=%d, "
+            "connector warmth=%s)",
             self.WINDOW,
             self._paw_max_wait_s,
             self._paw_external_weight,
             self._paw_max_inflight_loads,
+            self._paw_external_probe_refresh_steps,
+            self._paw_max_probes_per_step,
             self._paw_probe is not None,
         )
 
-    def _prefix_warmth_parts(self, request: Request) -> tuple[int, int]:
+    def _prefix_warmth_parts(
+        self, request: Request, *, allow_defer: bool = True
+    ) -> tuple[int, int]:
         """Return ``(local_hbm_tokens, external_tokens)`` cached for ``request``."""
         kvm = self.kv_cache_manager
         if not kvm.enable_caching or request.skip_reading_prefix_cache:
@@ -253,16 +273,33 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                     "PrefixAwareScheduler: warmth scoring failed; falling back to FCFS."
                 )
             return 0, 0
-        external = self._external_warmth(request, local)
-        if self._paw_max_inflight_loads > 0 and self._paw_step_has_ext is not None:
+        external, deferred_uncached = self._external_warmth_with_status(
+            request, local, allow_defer=allow_defer
+        )
+        if (
+            self._paw_max_inflight_loads > 0
+            and self._paw_step_has_ext is not None
+            and not deferred_uncached
+        ):
             self._paw_step_has_ext[request.request_id] = external > 0
         return local, external
 
-    def _external_warmth(self, request: Request, local: int) -> int:
+    def _external_warmth(
+        self, request: Request, local: int, *, allow_defer: bool = True
+    ) -> int:
         """Prompt tokens past `local` the KV connector could load (0 if none)."""
+        external, _ = self._external_warmth_with_status(
+            request, local, allow_defer=allow_defer
+        )
+        return external
+
+    def _external_warmth_with_status(
+        self, request: Request, local: int, *, allow_defer: bool = True
+    ) -> tuple[int, bool]:
+        """Return ``(external_tokens, deferred_uncached)`` for ``request``."""
         probe = self._paw_probe
         if probe is None:
-            return 0
+            return 0, False
         cache = self._paw_external_cache
         if cache is None:
             cache = self._paw_external_cache = {}
@@ -272,9 +309,22 @@ class _PrefixAwareMixin(_PrefixAwareBase):
             cached is not None
             and cached[0] == local
             and cached[1] == num_hashes
-            and self._paw_step - cached[3] < _EXTERNAL_PROBE_REFRESH_STEPS
+            and self._paw_step - cached[3] < self._paw_external_probe_refresh_steps
         ):
-            return cached[2]
+            return cached[2], False
+        if (
+            allow_defer
+            and self._paw_max_probes_per_step > 0
+            and self._paw_step_probes >= self._paw_max_probes_per_step
+        ):
+            if cached is not None and cached[1] == num_hashes:
+                prev_local, _, prev_ext, _ = cached
+                max_ext = max(0, request.num_tokens - local)
+                if local >= prev_local:
+                    return max(0, min(prev_local + prev_ext - local, max_ext)), False
+                return min(prev_ext, max_ext), False
+            return 0, True
+        self._paw_step_probes += 1
         try:
             external = int(probe.peek_external_prefix_tokens(request, local))
         except Exception:
@@ -283,10 +333,10 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 "ranking by local warmth only."
             )
             self._paw_probe = None
-            return 0
+            return 0, False
         external = max(0, min(external, request.num_tokens - local))
         cache[request.request_id] = (local, num_hashes, external, self._paw_step)
-        return external
+        return external, False
 
     def _is_waiting_blocked(self, request: Request) -> bool:
         return is_waiting_request_blocked(self, request)
@@ -317,6 +367,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         return len(still_loading)
 
     def _refresh_inflight_loads(self) -> None:
+        self._paw_step_probes = 0
         self._drop_erased_external_warmth()
         if self._paw_step_has_ext is not None:
             self._paw_step_has_ext.clear()
@@ -340,7 +391,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         step_cache = self._paw_step_has_ext
         if step_cache is not None and request.request_id in step_cache:
             return step_cache[request.request_id]
-        _, external = self._prefix_warmth_parts(request)
+        _, external = self._prefix_warmth_parts(request, allow_defer=False)
         return external > 0
 
     def _handle_blocked_waiting_request(self, request: Request) -> bool:
@@ -489,7 +540,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
         ):
             return False
         # The connector loads it: a DMA, not a prefill, so do not wait.
-        return local + self._external_warmth(request, local) < end
+        return local + self._external_warmth(request, local, allow_defer=False) < end
 
     def _rank_and_warmth(
         self, request: Request
@@ -725,6 +776,27 @@ def _max_inflight_loads_from_config(
     """`paw_max_inflight_loads` from `--additional-config` (default 0 = off)."""
     return _int_from_config(
         vllm_config, PAW_MAX_INFLIGHT_LOADS_KEY, default=default, min_value=0
+    )
+
+
+def _external_probe_refresh_steps_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_EXTERNAL_PROBE_REFRESH_STEPS
+) -> int:
+    """`paw_external_probe_refresh_steps` from `--additional-config` (>= 1)."""
+    return _int_from_config(
+        vllm_config,
+        PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
+        default=default,
+        min_value=1,
+    )
+
+
+def _max_probes_per_step_from_config(
+    vllm_config: Any, default: int = DEFAULT_PAW_MAX_PROBES_PER_STEP
+) -> int:
+    """`paw_max_probes_per_step` from `--additional-config` (default 0 = off)."""
+    return _int_from_config(
+        vllm_config, PAW_MAX_PROBES_PER_STEP_KEY, default=default, min_value=0
     )
 
 

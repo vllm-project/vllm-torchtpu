@@ -1528,16 +1528,29 @@ class RaidenOffloadingManager(OffloadingManager):
         remote = self._block_status.REMOTE
         allow_remote = self._allow_remote_reads
         if allow_remote:
-            # Global probes cross the network: issue one batched probe over the
-            # whole prefix instead of doubling-batch sequential gRPC round trips,
-            # then continue across a peer->local boundary with one local probe.
+            # Probe local host memory first (in-memory, zero network RPC): if
+            # the whole prefix is local we skip the global registry altogether;
+            # otherwise issue one batched global probe over only the remaining
+            # suffix, then continue across any peer->local boundary locally.
             all_keys = list(keys)
             if not all_keys:
                 return 0
             sub_hashes = self._expand_keys(all_keys)
             found = 0
+            for sub_hash, block in self._probe(sub_hashes):
+                status = block.status
+                if status in host or (
+                    status == hbm and sub_hash in self._hash_to_admission
+                ):
+                    found += 1
+                else:
+                    break
+            if found == len(sub_hashes):
+                return found // self._device_block_size_factor
             saw_remote = False
-            for sub_hash, block in self._probe(sub_hashes, enable_global=True):
+            for sub_hash, block in self._probe(
+                sub_hashes[found:], enable_global=True
+            ):
                 status = block.status
                 if status in host or (
                     status == hbm and sub_hash in self._hash_to_admission

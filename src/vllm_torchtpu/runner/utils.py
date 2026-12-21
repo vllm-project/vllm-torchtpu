@@ -62,6 +62,8 @@ PAW_MAX_INFLIGHT_LOADS_KEY = "paw_max_inflight_loads"
 PAW_SRPT_AGING_FLOOR_KEY = "paw_srpt_aging_floor"
 PAW_RESCUE_WAIT_S_KEY = "paw_rescue_wait_s"
 PAW_RESCUE_PERMILLE_KEY = "paw_rescue_permille"
+PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY = "paw_external_probe_refresh_steps"
+PAW_MAX_PROBES_PER_STEP_KEY = "paw_max_probes_per_step"
 
 # Persistent compile cache for the runner's helper graphs
 # (vllm_torchtpu.compilation.helper_cache).
@@ -82,6 +84,8 @@ HASH_IGNORED_ADDITIONAL_CONFIG_KEYS = frozenset(
         PAW_SRPT_AGING_FLOOR_KEY,
         PAW_RESCUE_WAIT_S_KEY,
         PAW_RESCUE_PERMILLE_KEY,
+        PAW_EXTERNAL_PROBE_REFRESH_STEPS_KEY,
+        PAW_MAX_PROBES_PER_STEP_KEY,
         HELPER_COMPILE_CACHE_KEY,
     }
 )
