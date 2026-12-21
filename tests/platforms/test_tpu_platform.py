@@ -587,8 +587,12 @@ class TestTpuPlatform:
         "vllm_torchtpu.platforms.tpu_platform.TpuPlatform._prepare_singlehost_tpu_env"
     )
     def test_valid_tpu_num_chips_configures_device_count(
-        self, _mock_prepare_env, _mock_apply_patches, vllm_config
+        self, _mock_prepare_env, _mock_apply_patches, monkeypatch, vllm_config
     ):
+        from vllm_torchtpu import tpu_info
+
+        monkeypatch.setattr(tpu_info, "_accel_device_files", lambda: [])
+        monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 1)
         vllm_config.additional_config = {"tpu_num_chips": 4}
         TpuPlatform.check_and_update_config(vllm_config)
         assert TpuPlatform.device_count() == 4

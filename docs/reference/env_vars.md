@@ -50,7 +50,7 @@ At startup, `vllm-torchtpu` reports set environment variables that neither vLLM 
 
 ### Local TPU chip count override (`additional_config`)
 
-`--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
+`--additional-config '{"tpu_num_chips": <N>}'` (a positive `int`, unset by default; an explicit `null` also counts as unset; normal deployments use `/dev/accel*` and `/dev/vfio*` auto-detection) overrides the host-local TPU chip count used when device node visibility does not match the allocated slice. It sets `TpuPlatform.device_count()` (used by vLLM's same-host rank check and `device_id_to_physical_device_id()` device-index wrapping) and the local usable-device count checked by `RayDistributedExecutorV2` at driver startup. Non-integer, boolean, or non-positive values fail at startup in `TpuPlatform.check_and_update_config()`; the key does not change any compiled graph and is excluded from the compile cache key.
 
 ---
 

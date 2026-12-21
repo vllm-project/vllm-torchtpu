@@ -32,13 +32,6 @@ _TPU7X_PCI_IDS = ("0x1ae0", "0x0076")
 _NIC_PCI_IDS = ("0x15b3", "0xa2dc")
 
 
-@pytest.fixture(autouse=True)
-def _reset_num_chips_override():
-    tpu_info.reset_num_chips_override()
-    yield
-    tpu_info.reset_num_chips_override()
-
-
 @contextlib.contextmanager
 def _captured_warnings(module_name: str = tpu_vfio.__name__):
     """Collect the WARNING and above messages that ``module_name`` logs.
@@ -569,6 +562,8 @@ def test_get_num_chips_honors_tpu_num_chips_override(monkeypatch):
     )
     assert tpu_info.get_num_chips() == 1
 
+    assert tpu_info.configure_num_chips(cfg) == 4
+    assert tpu_info.get_num_chips() == 4
     assert (
         tpu_info.configure_num_chips(types.SimpleNamespace(additional_config={}))
         is None

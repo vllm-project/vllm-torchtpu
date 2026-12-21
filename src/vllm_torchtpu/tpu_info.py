@@ -18,7 +18,6 @@ import importlib.util
 import os
 import re
 import socket
-from collections.abc import Mapping
 from dataclasses import dataclass
 from importlib import metadata as importlib_metadata
 from typing import Any
@@ -274,8 +273,8 @@ def parse_num_chips_override(vllm_config: Any) -> int | None:
     """Parse and validate ``additional_config['tpu_num_chips']`` if set."""
     if vllm_config is None:
         return None
-    extra = getattr(vllm_config, "additional_config", None)
-    if not isinstance(extra, Mapping) or TPU_NUM_CHIPS_KEY not in extra:
+    extra = vllm_config.additional_config
+    if not isinstance(extra, dict) or TPU_NUM_CHIPS_KEY not in extra:
         return None
     value = extra[TPU_NUM_CHIPS_KEY]
     if value is None:
@@ -306,8 +305,8 @@ def reset_num_chips_override() -> None:
 def get_num_chips() -> int:
     num_chips = _num_chips_override
     if num_chips is not None:
-        # scope="process": get_num_chips() also runs during `import vllm`
-        # (_log_tpu_info), before vllm.distributed.parallel_state can import.
+        # scope="process": callers can invoke get_num_chips() before
+        # vllm.distributed.parallel_state is initialized.
         logger.warning_once(
             "tpu_info | Using additional_config[%r]=%d override; skipping "
             "/dev/accel* and /dev/vfio* device detection.",

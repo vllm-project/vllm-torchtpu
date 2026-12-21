@@ -429,7 +429,7 @@ def run_cpu_load_worker(args: argparse.Namespace) -> None:
     from vllm.config import set_current_vllm_config
     from vllm.distributed import init_distributed_environment
 
-    from vllm_torchtpu import model_features, patch_registry, tpu_info
+    from vllm_torchtpu import model_features, patch_registry
     from vllm_torchtpu.experimental.export import universal_adapter
 
     rank = int(os.environ["RANK"])
@@ -442,7 +442,6 @@ def run_cpu_load_worker(args: argparse.Namespace) -> None:
     # Collect the model directory's features first, as the TPU platform does:
     # some patches install only for the features it turns on.
     model_features.configure(vllm_config)
-    tpu_info.configure_num_chips(vllm_config)
     patch_registry.apply(
         "platform_activation",
         model_config=vllm_config.model_config,
