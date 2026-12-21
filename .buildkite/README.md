@@ -199,12 +199,13 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 `pipeline_integration.yml`; `*v7x_only` or `*heavy_v7x_only` in
 `pipeline_perf.yml`), so v6e's upload leaves it out.
 
-The sharded steps of `pipeline_tests.yml` report to one Test Engine suite,
-`tpu-ci`, for every generation. Its `tests` plugin sets `location-prefix` to
-the generation's name, so the suite records each generation's test durations
-under its own paths (`v6e/tests/...`, `v7x/tests/...`) and bktec balances a
-generation's shards on its own durations. A new generation gets its prefix from
-`TPU_GENERATION`.
+The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
+Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
+(`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
+`v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
+and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
+`cpu-pr/tests/...`) and bktec balances every step's shards on its own
+durations. A new generation gets its prefix from `TPU_GENERATION`.
 
 The `integration` and `perf` lanes go up the same way as `tests`, once per
 generation in `TPU_GENERATION_FILES`: their eight-core steps take a v6e 2x4

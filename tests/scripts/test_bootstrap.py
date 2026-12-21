@@ -4193,20 +4193,31 @@ class TestBootstrapUnits(unittest.TestCase):
                     commands = " ".join(map(str, step.get("commands", [])))
                     if "run_multihost.sh" in commands:
                         self.assertIn(v7x_only, cond, where)
-                # A lane bktec shards plans and uploads under the generation's
-                # prefix, which keeps its recorded durations from the others'.
-                prefixes = {
+                # A lane bktec shards plans and uploads under a generation- and
+                # step-scoped prefix, keeping recorded durations isolated across
+                # generations and suites.
+                prefixes = [
                     config.get("location-prefix")
                     for step in uploaded[f"{lane}:{gen.name}"]
                     for plugin in step.get("plugins", [])
                     if isinstance(plugin, dict)
                     for name, config in plugin.items()
                     if name.partition("#")[0] == self.bp._TESTS_PLUGIN_SOURCE
-                }
+                ]
                 if lane == "tests":
                     self.assertTrue(prefixes, "the tests lane has no tests plugin")
                 if prefixes:
-                    self.assertEqual(prefixes, {f"{gen.name}/"}, (lane, gen.name))
+                    for prefix in prefixes:
+                        self.assertIsInstance(prefix, str, (lane, gen.name))
+                        self.assertTrue(
+                            prefix.startswith(f"{gen.name}/") and prefix.endswith("/"),
+                            (lane, gen.name, prefix),
+                        )
+                    self.assertEqual(
+                        len(prefixes),
+                        len(set(prefixes)),
+                        (lane, gen.name, prefixes),
+                    )
 
 
 if __name__ == "__main__":
