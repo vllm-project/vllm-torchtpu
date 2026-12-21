@@ -780,8 +780,11 @@ class DFlashProposer:
         batch. The final clamp keeps every position a valid RoPE index, as
         `_layout_draft_block` does.
         """
-        ends = query_start_loc[1:][: seq_lens.shape[0]]
-        seq_lens = seq_lens[: ends.shape[0]]
+        assert query_start_loc.shape[0] == seq_lens.shape[0] + 1, (
+            f"query_start_loc ({query_start_loc.shape[0]}) must be "
+            f"seq_lens ({seq_lens.shape[0]}) + 1"
+        )
+        ends = query_start_loc[1:]
         tokens = torch.arange(
             num_tokens, dtype=query_start_loc.dtype, device=query_start_loc.device
         )
