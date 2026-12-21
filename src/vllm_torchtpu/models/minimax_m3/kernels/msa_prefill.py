@@ -33,7 +33,12 @@ def pallas_prefill_sparse_attn(
     num_kv_heads: int,
     scale: float,
 ) -> jax.Array:
-    """TPU Pallas block-sparse FlashAttention kernel for long-context prefill."""
+    """TPU Pallas block-sparse FlashAttention kernel for long-context prefill.
+
+    Fetches only the active KV pages listed in `active_blks` / `num_active`
+    via direct paged HBM DMA indexed through scalar-prefetched `block_tables_0`
+    using double-buffered page pairs, applying causal and top-k block masking.
+    """
     T, Hq, D = q.shape
     _, bs, Hkv, _, _ = main_pool.shape
     group_size = Hq // Hkv
