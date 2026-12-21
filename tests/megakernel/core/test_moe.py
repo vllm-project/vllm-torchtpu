@@ -2369,3 +2369,145 @@ def test_moe_live_rows_dedup_local_in_pallas(kern_route_vec: bool):
     assert got_el[:got_nh].tolist() == [0, 1]
     live_idx = jnp.array([0, 2, 3])
     np.testing.assert_array_equal(got_h[live_idx], ref_h[live_idx])
+
+
+def test_moe_row_bucket_live_rows_nan_pad_in_pallas():
+    """Verify `row_bucket=True` + `live_rows=1` zeroes mid-batch NaN pad rows."""
+    H, IR, E, TOPK, B = 256, 128, 128, 2, 32
+    base_tiles = dataclasses.replace(
+        TINY_TILES, bank=512 << 10, ebank=32 << 10, nbe=6, mb8=0
+    )
+    g = FakeGeometry(
+        L=1,
+        att_every=1,
+        H=H,
+        NH=2,
+        NKV=1,
+        HD=128,
+        E=E,
+        TOPK=TOPK,
+        I=IR,
+        IS=128,
+        moe_tp=False,
+        e_slots=0,
+    )
+    moe = MoEModule(moe_tp=False, e_slots=0)
+    ms = ModelSpec("moe_rb_live", config=g, layer_type=LayerType("lt", slots=(moe,)))
+    mt_rb = MoETunables(pipe=False, pipe_ep=True, row_bucket=True)
+    ex_rb = ExecSpec(
+        B=B,
+        T=1,
+        R=1,
+        ctx=128,
+        stack_e=True,
+        live_rows=1,
+        tiles=dataclasses.replace(base_tiles, modules={"moe": mt_rb}),
+        interpret=True,
+    )
+    cp_rb, _ = _build_moe_test_scratch(ms, ex_rb)
+    assert cp_rb.module("moe").RB is True
+    p = cp_rb.plan
+    wsh = planner.weight_shapes(ms, ex_rb, p)
+
+    keys = jax.random.split(jax.random.PRNGKey(4746), 6)
+    hid = jax.random.normal(keys[0], (ex_rb.M, H), dtype=BF16) * 0.4
+    router = jax.random.normal(keys[1], (1, H, E), dtype=BF16) * 0.15
+    e13 = (jax.random.normal(keys[2], (1, E, H, 2 * IR), dtype=F32) * 0.3).astype(FP8)
+    e2 = (jax.random.normal(keys[3], (1, E, IR, H), dtype=F32) * 0.3).astype(FP8)
+    e13_s = jax.random.uniform(
+        keys[4], (1, E, 2 * IR), dtype=F32, minval=0.1, maxval=0.3
+    )
+    e2_s = jax.random.uniform(keys[5], (1, E, H), dtype=F32, minval=0.1, maxval=0.3)
+    sm = jnp.zeros((1, 1, p.smalls_width), dtype=F32)
+    o_pn, w_pn = p.smalls_layout["post_norm"]
+    sm = sm.at[:, 0, o_pn : o_pn + w_pn].set(0.1)
+
+    w_by_name = {k: jnp.zeros(wsh[k][0], dtype=wsh[k][1]) for k in p.w_names}
+    w_by_name["router"] = router.reshape(wsh["router"][0])
+    w_by_name["e13"] = e13.reshape(wsh["e13"][0])
+    w_by_name["e2"] = e2.reshape(wsh["e2"][0])
+    w_by_name["smalls"] = sm
+    w_by_name["es"] = jnp.concatenate([e13_s, e2_s], axis=-1).reshape(wsh["es"][0])
+
+    pad_rows = (1, 17)
+    live_mask = np.ones((B,), dtype=np.int32)
+    for r_i in pad_rows:
+        live_mask[r_i] = 0
+    live_idx = jnp.array([i for i in range(B) if live_mask[i] == 1])
+    hid_nan = hid.at[jnp.array(pad_rows)].set(jnp.nan)
+
+    def _run(mt_v: MoETunables, hid_in: jax.Array, use_live: bool) -> jax.Array:
+        ex_v = dataclasses.replace(
+            ex_rb,
+            live_rows=1 if use_live else 0,
+            tiles=dataclasses.replace(base_tiles, modules={"moe": mt_v}),
+        )
+        cp_v, scr_v = _build_moe_test_scratch(ms, ex_v)
+        p_v = cp_v.plan
+        s_names_v = list(scr_v.keys())
+
+        def body(pos_ref, hid_ref, *rest):
+            n_w, n_o = len(p_v.w_names), len(p_v.o_names)
+            W = dict(zip(p_v.w_names, rest[:n_w]))
+            k_ = n_w
+            extra = {"live_rows": rest[k_]} if use_live else {}
+            k_ += int(use_live)
+            out_refs = dict(zip(p_v.o_names, rest[k_ : k_ + n_o]))
+            scr = dict(zip(s_names_v, rest[k_ + n_o :]))
+            ring = _FakeMoEStream(cp_v.stream, W, scr)
+            ctx = MiniCtx(
+                g=g,
+                ex=ex_v,
+                core_plan=cp_v,
+                pos_ref=pos_ref,
+                W=W,
+                ST={},
+                O=out_refs,
+                extra=extra,
+                scr=scr,
+                me=jnp.int32(0),
+                stream=ring,
+                comm=None,
+            )
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).start()
+            moe.prologue(ctx)
+            scr["res"][...] = hid_ref[: ex_v.MB].astype(F32)
+            scr["mix"][...] = jnp.zeros(scr["mix"].shape, F32)
+            moe.init_buffers(ctx)
+            pltpu.make_async_copy(
+                W["smalls"].at[0], scr["sm"].at[0], scr["sm_sem"].at[0]
+            ).wait()
+            moe.on_layer_start(ctx, jnp.int32(0), jnp.int32(0))
+            ctx.apply_input_norm(moe.input_norm, jnp.int32(0))
+            part = moe.emit(ctx, jnp.int32(0), jnp.int32(0))
+            out_refs["hidden"][: ex_v.MB] = part.astype(BF16)
+
+        in_specs = (
+            [
+                pl.BlockSpec(memory_space=pltpu.SMEM),
+                pl.BlockSpec(memory_space=pltpu.VMEM),
+            ]
+            + [pl.BlockSpec(memory_space=pltpu.HBM) for _ in p_v.w_names]
+            + ([pl.BlockSpec(memory_space=pltpu.SMEM)] if use_live else [])
+        )
+        call = pl.pallas_call(
+            body,
+            out_shape=[jax.ShapeDtypeStruct((ex_v.M, H), BF16)],
+            in_specs=in_specs,
+            out_specs=[pl.BlockSpec(memory_space=pltpu.VMEM)],
+            scratch_shapes=[scr_v[k] for k in s_names_v],
+            interpret=pltpu.InterpretParams(),
+        )
+        pos = jnp.zeros((B,), dtype=I32)
+        live_arg = [jnp.asarray(live_mask, dtype=I32)] if use_live else []
+        return jax.jit(call)(
+            pos, hid_in, *[w_by_name[k] for k in p_v.w_names], *live_arg
+        )[0][:B].astype(F32)
+
+    ref = _run(MoETunables(pipe=False, pipe_ep=True, row_bucket=False), hid, False)
+    got = _run(mt_rb, hid_nan, True)
+    assert float(jnp.max(jnp.abs(ref[live_idx]))) >= 0.05
+    assert not np.any(np.isnan(np.asarray(got[live_idx])))
+    np.testing.assert_allclose(got[live_idx], ref[live_idx], atol=2e-2, rtol=2e-2)
