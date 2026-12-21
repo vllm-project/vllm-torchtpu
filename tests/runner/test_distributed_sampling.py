@@ -1005,10 +1005,9 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         )
 
     runner = SimpleNamespace(
-        _pp_last_async_output=False,
-        _shard_head_owner=None,
         model_adapter=None,
         _pp_handoff=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _thinking_budget=None,
         _trace_replay=None,
@@ -1031,6 +1030,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         phase_based_profiler=None,
         _is_async_drafter=False,
         _greedy_head_owner=None,
+        _shard_head_owner=None,
         _distributed_sampling_owner=owner,
         vocab_size=128,
         _min_tokens=SimpleNamespace(any_in=lambda _idx: False),
@@ -1107,6 +1107,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_any_decode",
         "_readmit_trimmed_drafts",
         "_greedy_top_tokens_this_step",
+        "_shard_candidates_this_step",
         "_distributed_sampling_step_eligible",
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",

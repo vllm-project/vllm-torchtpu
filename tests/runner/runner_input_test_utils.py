@@ -378,8 +378,6 @@ def _make_sample_runner(
     is_eagle3 = spec_k is not None and spec_method == "eagle3"
     runner = SimpleNamespace(
         _pad_rejected=lambda num_rejected: num_rejected,
-        _pp_last_async_output=False,
-        _shard_head_owner=None,
         device=torch.device("cpu"),
         model_config=SimpleNamespace(max_logprobs=2, seed=7),
         execute_model_state=None,
@@ -409,6 +407,7 @@ def _make_sample_runner(
         _free_h2d_sources={},
         _registered_h2d_sources=set(),
         _pre_async_results=None,
+        _pp_last_async_output=False,
         _dp_step_other_decode=False,
         _min_tokens=min_tracker,
         _thinking_budget=tracker,
@@ -421,6 +420,7 @@ def _make_sample_runner(
         ),
         _routed_experts=None,
         _greedy_head_owner=object() if top_tokens else None,
+        _shard_head_owner=None,
         _distributed_sampling_owner=None,
         speculative_config=spec_cfg,
         rejection_sampler=(
@@ -466,6 +466,7 @@ def _make_sample_runner(
         TPUModelRunner._settle_draft_placeholders_for_min_tokens,
         TPUModelRunner._num_output_tokens,
         TPUModelRunner._greedy_top_tokens_this_step,
+        TPUModelRunner._shard_candidates_this_step,
         TPUModelRunner._distributed_sampling_step_eligible,
         TPUModelRunner._apply_temperature,
         TPUModelRunner._sampler_applies_topk_topp,
