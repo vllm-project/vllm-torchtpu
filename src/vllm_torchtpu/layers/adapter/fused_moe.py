@@ -24,6 +24,7 @@ from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import expert_placement, moe_routing
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -46,7 +47,7 @@ logger = init_logger(__name__)
 
 _kernel_instance_counter = 0
 _fused_moe_kernel_cache: dict[
-    tuple[int, str, bool, Any, bool, bool, bool, bool, bool], Callable
+    tuple[int, str, bool, Any, bool, bool, bool, bool, bool, str], Callable
 ] = {}
 _load_kmajor_fp4_op = None
 _requant_kmajor_fp4_ops: dict[int, Callable] = {}
@@ -293,6 +294,7 @@ def _build_fused_moe_custom_op(
     topk_weights_float32: bool = False,
     return_rows: bool = False,
     has_global_scale: bool = False,
+    moe_gmm_module: str = "",
 ) -> Callable:
     kernel_instance_id = _allocate_kernel_instance_id()
     if has_global_scale:
@@ -322,6 +324,7 @@ def _build_fused_moe_custom_op(
         skip_padded_tokens=skip_padded_tokens,
         topk_weights_float32=topk_weights_float32,
         return_rows=return_rows,
+        moe_gmm_module=moe_gmm_module,
     )
 
     fused_moe_kernel_impl = pallas.jax_op(op_name, wrapped_fn)
@@ -351,7 +354,9 @@ def _get_fused_moe_custom_op(
     has_global_scale: bool = False,
 ) -> Callable:
     # A custom op is always called with the same operands, so the variant that
-    # takes ``row_info`` (the BF16 row padding mask) is a separate op.
+    # takes ``row_info`` (the BF16 row padding mask) is a separate op. The op
+    # binds the shared feature `moe_gmm_module`, so it keys the op too.
+    moe_gmm_module = model_features.current().moe_gmm_module
     cache_key = (
         topk,
         activation,
@@ -362,6 +367,7 @@ def _get_fused_moe_custom_op(
         has_row_info,
         return_rows,
         has_global_scale,
+        moe_gmm_module,
     )
     kernel = _fused_moe_kernel_cache.get(cache_key)
     if kernel is None:
@@ -374,6 +380,7 @@ def _get_fused_moe_custom_op(
             topk_weights_float32=topk_weights_float32,
             return_rows=return_rows,
             has_global_scale=has_global_scale,
+            moe_gmm_module=moe_gmm_module,
         )
         _fused_moe_kernel_cache[cache_key] = kernel
     return kernel

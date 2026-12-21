@@ -92,6 +92,12 @@ class SharedFeatures:
     # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
     gdn_two_slot_ckpts: bool = False
 
+    # The module whose `expert_mlp` replaces `fused_moe_gmm.expert_mlp` ("": none).
+    # Off by default: the fused expert kernels were timed only on Qwen3.8-2.4T
+    # decode. TODO(yinlin09): removed once they move into kernels/megablox after
+    # a same-rig decode A/B of a second NVFP4 MoE model shows no slower step.
+    moe_gmm_module: str = ""
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

@@ -48,6 +48,7 @@ from torch_tpu._internal.pallas import pallas as pallas_impl
 from vllm.distributed import parallel_state
 
 import vllm_torchtpu.envs as envs
+from vllm_torchtpu import model_features
 from vllm_torchtpu.distributed.ep_mesh import build_ep_mesh, ep_mesh_index, get_ep_group
 from vllm_torchtpu.kernels.experimental import moe_tp_decode as kernel
 from vllm_torchtpu.kernels.experimental.moe_tp_decode import all_reduce
@@ -98,6 +99,8 @@ class _OpStatics:
     activation: str
     use_sparse_core: bool
     onehot_threshold: int
+    # The shared feature `moe_gmm_module`, for the usual path's fused_moe_func.
+    moe_gmm_module: str = ""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -291,6 +294,7 @@ def _admit(runner, n_ranks: int) -> _Admitted | str:
         activation=qm._tpu_activation_str,
         use_sparse_core=envs.USE_MOE_SPARSE_CORE,
         onehot_threshold=resolve_onehot_permute_threshold(),
+        moe_gmm_module=model_features.current().moe_gmm_module,
     )
     return _Admitted(shared=shared, rows=rows, hidden=hidden, statics=statics)
 
@@ -325,6 +329,7 @@ def _tp_chain(x, scores, bias, is_pad, w13, w2, s13, s2, sw13, ss13, sw2, ss2, s
         onehot_moe_permute_threshold=st.onehot_threshold,
         rhs_quant_dtype=None,
         skip_padded_tokens=True,  # admission requires TPU_MOE_SKIP_PADDED_TOKENS
+        moe_gmm_module=st.moe_gmm_module,
     )
     gate_up = xla_quantized_matmul(x, sw13, ss13)
     fs = sw2.shape[0]

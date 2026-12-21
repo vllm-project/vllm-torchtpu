@@ -23,8 +23,11 @@ scale, add and all-reduce decisions.
 import math
 from types import SimpleNamespace
 
+import jax
+import jax.numpy as jnp
 import pytest
 import torch
+from model_features_test_utils import turn_on
 from vllm.model_executor.layers.fused_moe.runner import moe_runner as moe_runner_mod
 
 import vllm_torchtpu.envs as envs
@@ -258,6 +261,53 @@ def test_arming_moves_shared_expert_scale_and_all_reduce_into_the_op(harness):
     assert "armed 2/3 target and 1/1 drafter" in harness.logs[-1]
     assert "kernel token counts [16, 32, 64]" in harness.logs[-1]
     assert "routing is not sigmoid" in harness.logs[-1]
+
+
+def test_op_statics_carry_the_moe_gmm_module(harness, monkeypatch):
+    """Arming reads the shared feature `moe_gmm_module` into the op's statics,
+    which key the op and give its usual path's fused_moe_func the module:
+    `_tp_chain` with the armed statics hands it to fused_moe_func."""
+    turn_on(monkeypatch, moe_gmm_module="a.module")
+    statics = []
+
+    def get_op(mesh, st):
+        statics.append(st)
+        return harness.op
+
+    monkeypatch.setattr(moe_tp_decode, "_get_op", get_op)
+    assert moe_tp_decode.arm(harness.model({})) == 1
+    assert [st.moe_gmm_module for st in statics] == ["a.module"]
+
+    seen = []
+
+    def fake_fused_moe(x, *args, **kwargs):
+        seen.append(kwargs.get("moe_gmm_module"))
+        return jnp.zeros_like(x)
+
+    # Stand-ins for the router kernel (a TPU kernel), the routed GMMs and the
+    # shared expert's quantized linears.
+    monkeypatch.setattr(
+        moe_tp_decode, "router_select", lambda s, k: jax.lax.top_k(s, k)
+    )
+    monkeypatch.setattr(moe_tp_decode, "fused_moe_func", fake_fused_moe)
+    monkeypatch.setattr(
+        moe_tp_decode,
+        "xla_quantized_matmul",
+        lambda x, w, s: jnp.zeros((x.shape[0], w.shape[1]), x.dtype),
+    )
+    n = 2
+    weights = [jnp.zeros((1, 1))] * 4
+    shared = (jnp.zeros((H, 2 * FS)), None, jnp.zeros((FS, H)), None)
+    moe_tp_decode._tp_chain(
+        jnp.zeros((n, H), jnp.bfloat16),
+        jnp.ones((n, E), jnp.float32),
+        jnp.zeros((E,), jnp.float32),
+        jnp.zeros((n,), bool),
+        *weights,
+        *shared,
+        statics[0],
+    )
+    assert seen == ["a.module"]
 
 
 def test_armed_runner_with_skip_final_all_reduce_is_not_reduced(harness):
