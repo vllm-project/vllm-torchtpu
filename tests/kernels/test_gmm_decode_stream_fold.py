@@ -104,6 +104,7 @@ def _unfolded(hidden, revert, w, gs, valid, order, wts, slots):
         (256, 4, 0.15, 2, 512, None, None),  # > 512 routed rows: 2 token blocks
         (256, 4, 0.15, 3, 512, 2, None),  # one hot expert: bf16 128-row tiles
         (128, 4, 0.0, 3, 256, None, None),  # no local route: zeros
+        (128, 4, 0.2, 3, 512, 2, None),  # a hot expert's ~100 rows: two 64-row tiles
         (384, 4, 0.12, 3, 256, None, 300),  # 3 token blocks, cap < routed rows
         (192, 4, 0.12, 3, 512, None, 150),  # T % 128 != 0: a 64-token last block
         (288, 4, 0.1, 3, 256, 3, None),  # 32-token last block, a hot expert

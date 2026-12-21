@@ -73,6 +73,22 @@ def plan(size_m: int, max_group_size: int | None) -> tuple[tuple[int, ...], int 
     return tuple(_gmm.FP8_DECODE_BUCKETS), _gmm.FP8_DECODE_TILE_M
 
 
+# Largest fp8-fed tile of the fold's small-m plan: an entry past it splits
+# (rows are independent, so the values are the same) and streams its expert
+# again, which a decode step rarely needs; the 128-row tile's unrolled code
+# was a third of the kernel, loaded again at every call.
+_FOLD_SMALL_MCAP = 64
+
+
+def _fold_plan(size_m: int, num_tokens: int) -> tuple[tuple[int, ...], int | None]:
+    """plan() for gmm_decode_stream_fold, its small-m tiles capped at
+    _FOLD_SMALL_MCAP rows."""
+    buckets, bf16_from = plan(size_m, num_tokens)
+    if bf16_from is None and buckets[-1] > _FOLD_SMALL_MCAP:
+        buckets = (*[b for b in buckets if b < _FOLD_SMALL_MCAP], _FOLD_SMALL_MCAP)
+    return buckets, bf16_from
+
+
 def parse_spec(raw: str) -> tuple[int, int, int] | None:
     """'<chunk_rows>:<slots>[@<max size_m>]' -> (chunk_rows, slots, max_m).
 
@@ -1139,7 +1155,7 @@ def fold_rcap(
     # take routes, so the cap is sized on the picks; a step past it runs in
     # further windows (rcap < T * topk compiles them).
     size_m = num_tokens * topk // sub
-    buckets, _ = plan(size_m, num_tokens)  # as gmm_decode_stream_fold
+    buckets, _ = _fold_plan(size_m, num_tokens)  # as gmm_decode_stream_fold
     mcap = buckets[-1]
     if num_tokens % _SUB or n != k1 or (size_m % _SLOT_BLOCK and not pad_rows):
         return None
@@ -1209,7 +1225,7 @@ def gmm_decode_stream_fold(
     sub = k1 // k1w
     f = rhs2.shape[1]
     # Units (sub 2) route each pick twice: tile their rows as the picks'.
-    buckets, bf16_from = plan(size_m // sub, num_tokens)
+    buckets, bf16_from = _fold_plan(size_m // sub, num_tokens)
     mcap = buckets[-1]
     assert num_tokens % _SUB == 0 and rcap % _SLOT_BLOCK == 0
     assert slots >= 2  # the early first chunk is taken up in the ring prologue
