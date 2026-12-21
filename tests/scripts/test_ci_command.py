@@ -1167,6 +1167,11 @@ class TestCiCommand(unittest.TestCase):
         assert f_body is not None
         self.assertIn("@alice, removed from the merge queue (CI failed)", f_body)
         self.assertIn("[Build #17089](https://buildkite.com/", f_body)
+        self.assertIn(
+            "- [v7x (General) !!---- torchtpu-mq-status ----]"
+            "(https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17089#job-1)",
+            f_body,
+        )
         self.assertNotIn("<!--", f_body)
         self.assertNotIn("-->", f_body)
         self.assertNotIn("retried-flake", f_body)
