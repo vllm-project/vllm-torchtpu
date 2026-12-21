@@ -203,6 +203,61 @@ class TestSetupDockerEnv(unittest.TestCase):
                 self.assertEqual(_curl_urls(calls), [])
                 self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
 
+    def test_cleanup_preserves_bounded_buildkit_cache(self) -> None:
+        proc, calls = self._run(target="dev", meta_leg="", manifest_rc=0)
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        [prune] = _docker_calls(calls, "builder")
+        self.assertEqual(prune[:3], ["builder", "prune", "-f"])
+        self.assertIn("--keep-storage", prune)
+
+    def test_non_canary_pr_build_reads_cache_and_pushes_directly(self) -> None:
+        for target, expected_key, expected_tag in (
+            ("dev", "CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123"),
+            ("prod", "CI_IMAGE_TAG-prod", f"{_IMAGE_REPO}:deadbeef-vllmsha123-prod"),
+        ):
+            with self.subTest(target=target):
+                proc, calls = self._run(
+                    target=target,
+                    meta_leg="",
+                    manifest_rc=1,
+                    extra_env={"BUILDKITE_PULL_REQUEST": "4878"},
+                )
+                self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+                [build] = _docker_calls(calls, "build")
+                cache_ref = f"{_IMAGE_REPO}:buildcache-{target}"
+                self.assertIn("--cache-from", build)
+                self.assertIn(f"type=registry,ref={cache_ref}", build)
+                self.assertNotIn("--cache-to", build)
+                self.assertIn("--push", build)
+                self.assertEqual(_docker_calls(calls, "push"), [])
+                self.assertEqual(_docker_calls(calls, "rmi"), [])
+                self.assertEqual(_meta_sets(calls), [(expected_key, expected_tag)])
+
+    def test_non_canary_trusted_build_writes_shared_cache(self) -> None:
+        proc, calls = self._run(
+            target="dev",
+            meta_leg="",
+            manifest_rc=1,
+            extra_env={"BUILDKITE_PULL_REQUEST": "false"},
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr)
+        [build] = _docker_calls(calls, "build")
+        cache_ref = f"{_IMAGE_REPO}:buildcache-dev"
+        self.assertIn("--cache-from", build)
+        self.assertIn(f"type=registry,ref={cache_ref}", build)
+        self.assertIn("--cache-to", build)
+        self.assertIn(
+            f"type=registry,ref={cache_ref},mode=max,"
+            "image-manifest=true,oci-mediatypes=true",
+            build,
+        )
+        self.assertIn("--push", build)
+        self.assertEqual(_docker_calls(calls, "push"), [])
+        self.assertEqual(_docker_calls(calls, "rmi"), [])
+        self.assertEqual(
+            _meta_sets(calls), [("CI_IMAGE_TAG", f"{_IMAGE_REPO}:deadbeef-vllmsha123")]
+        )
+
     def test_single_leg_selection_override_and_metadata(self) -> None:
         cases = [
             # Standard canary pipeline: bootstrap meta-data selects leg.

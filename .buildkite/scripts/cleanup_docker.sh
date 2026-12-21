@@ -63,6 +63,14 @@ done
 
 echo "========================================"
 echo "Pruning old Docker build cache..."
-docker builder prune -f >/dev/null 2>&1 || true
+# Preserve warm BuildKit layers (Rust router, uv deps, base OS) across builds on
+# this runner while bounding disk usage to ~20% of the root filesystem (minimum
+# 10GB), matching the host periodic cache cleanup policy.
+ROOT_SIZE_GB=$(df -BG --output=size / 2>/dev/null | tail -n 1 | tr -dc '0-9' || true)
+KEEP_CACHE_GB=$(( ${ROOT_SIZE_GB:-100} * 20 / 100 ))
+if (( KEEP_CACHE_GB < 10 )); then
+  KEEP_CACHE_GB=10
+fi
+docker builder prune -f --keep-storage "${KEEP_CACHE_GB}GB" >/dev/null 2>&1 || true
 
 echo "=== Cleanup complete ==="
