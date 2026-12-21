@@ -1097,24 +1097,16 @@ def test_qwen35_mtp_logprobs_greedy(
     assert sampled_diffs and requested_diffs
     max_sampled = max(sampled_diffs)
     max_requested = max(requested_diffs)
-    within_quarter = sum(diff[0] <= 0.25 for diff in requested_diffs)
     within_half = sum(diff[0] <= 0.5 for diff in requested_diffs)
-    top_requested = sorted(requested_diffs, reverse=True)[:5]
-    print(
-        f"qwen35_mtp_logprobs[bs{max_num_seqs}-"
-        f"{'async' if async_scheduling else 'sync'}]: "
-        f"compared={compared_custom}/{len(prompts)} "
-        f"max_sampled={max_sampled} max_requested={max_requested} "
-        f"within_0.25={within_quarter}/{len(requested_diffs)} "
-        f"within_0.5={within_half}/{len(requested_diffs)} "
-        f"top5={top_requested}",
-        flush=True,
-    )
     # Sampled tokens sit near the top logit (1 bf16 step of logsumexp = 0.125);
     # deep-tail requested IDs expose full logit-gap drift across verify vs.
-    # plain-decode kernels, so they use a wider bound sized to observed drift.
+    # plain-decode kernels, so isolated outliers get a wider max bound.
     assert max_sampled[0] <= 0.125, max_sampled
     assert max_requested[0] <= 1.0, max_requested
+    assert within_half >= 0.97 * len(requested_diffs), (
+        within_half,
+        len(requested_diffs),
+    )
 
 
 def _direct_calls(self) -> int:
