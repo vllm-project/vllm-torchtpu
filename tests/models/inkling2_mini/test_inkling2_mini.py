@@ -1080,8 +1080,19 @@ _ATTENTION_METADATA = (
 def _host_attention(*args, sm_scale, sliding_window, **meta):
     """``attention.inkling2_attention`` on the host; ``args`` = (q, k, v,
     rel, rel_proj_reversed, sink, kv_cache)."""
-    args = (*args[:4], args[4].flip(-1), *args[5:])
-    kv_cache = args[-1]
+    q, k, v, rel, rel_proj_reversed, sink, kv_cache = args
+    if sink is None:
+        # The decode q_rel_sink kernel's rel | sink rows, split as the model
+        # did before the attention kernel took them whole.
+        num_tokens, heads = q.shape[:2]
+        rel_width = rel.shape[-1] - heads
+        sink = rel[:, 0, rel_width:]
+        rel = (
+            rel[:, 0, :rel_width]
+            .view(num_tokens, heads, -1)
+            .to(rel_proj_reversed.dtype)
+        )
+    args = (q, k, v, rel, rel_proj_reversed.flip(-1), sink, kv_cache)
     fn = _jitted(
         attention.rel_sink_paged_attention,
         sm_scale=sm_scale,

@@ -46,6 +46,8 @@ consecutive tokens of one request. Every segment reads
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 import jax
 import jax.numpy as jnp
 import torch
@@ -341,7 +343,7 @@ def inkling2_attention(
     v: torch.Tensor,
     rel_states: torch.Tensor,
     rel_proj_reversed: torch.Tensor,
-    sink: torch.Tensor,
+    sink: torch.Tensor | None,
     kv_cache: torch.Tensor,
     *,
     block_tables: torch.Tensor,
@@ -355,7 +357,9 @@ def inkling2_attention(
     ``kv_cache`` in place and returns the attention output. Arguments as
     ``rel_sink_paged_attention`` but ``rel_proj_reversed``, ``rel_proj`` with
     its columns reversed once at weight load (a per-call reverse costs ~0.7 us
-    a layer)."""
+    a layer). With ``sink`` None, ``rel_states`` holds the decode kernel's
+    ``rel | sink`` rows (``ops/q_rel_sink.py``), which the attention kernel
+    reads as they are."""
     new_kv_cache, out = _attention_op(
         kv_cache,
         q,
@@ -363,7 +367,7 @@ def inkling2_attention(
         v,
         rel_states,
         rel_proj_reversed,
-        sink,
+        [] if sink is None else [sink],
         block_tables,
         seq_lens,
         query_start_loc,
@@ -384,7 +388,7 @@ def _attention_op(
     v: jax.Array,
     rel_states: jax.Array,
     rel_proj_reversed: jax.Array,
-    sink: jax.Array,
+    sinks: Sequence[jax.Array],
     block_tables: jax.Array,
     seq_lens: jax.Array,
     query_start_loc: jax.Array,
@@ -398,7 +402,7 @@ def _attention_op(
         v,
         rel_states,
         rel_proj_reversed,
-        sink,
+        sinks[0] if sinks else None,
         kv_cache,
         block_tables,
         seq_lens,

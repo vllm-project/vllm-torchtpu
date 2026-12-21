@@ -1827,7 +1827,7 @@ def rel_sink_paged_attention(
     v: jax.Array,
     rel_states: jax.Array,
     rel_proj: jax.Array,
-    sink: jax.Array,
+    sink: jax.Array | None,
     kv_cache: jax.Array,
     block_tables: jax.Array,
     seq_lens: jax.Array,
@@ -1854,7 +1854,11 @@ def rel_sink_paged_attention(
     ``rel_extent - 1 - j``), as the model stores it.
 
     bf16 ``rel_states`` (as the model passes them) run the bias matmul in one
-    bf16 pass with an fp32 accumulator; fp32 ones at HIGHEST precision.
+    bf16 pass with an fp32 accumulator; fp32 ones at HIGHEST precision. With
+    ``sink`` None, ``rel_states`` is the operand the kernel reads, fp32
+    ``[T, 1, Hq * (R + 1)]`` rows ``rel | sink`` (the decode kernel's,
+    ``kernels/q_rel_sink.py``), whose bias runs as for rel in ``rel_proj``'s
+    dtype (the model's).
     """
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
@@ -1880,6 +1884,8 @@ def rel_sink_paged_attention(
         )
     if sliding_window is not None and sliding_window < 1:
         raise ValueError(f"sliding_window must be positive, got {sliding_window}.")
+    if sink is None and rel_states.shape != (num_tokens, 1, num_q_heads * (rank + 1)):
+        raise ValueError(f"Bad rel | sink rows {rel_states.shape}.")
     pages_per_seq = block_tables.shape[0] // max_num_seqs
     kv_token_bytes = kv_rows * kv_packing * padded_dim * kv_cache.dtype.itemsize
     defaults = default_block_sizes(
@@ -1957,7 +1963,12 @@ def rel_sink_paged_attention(
         sm_scale=sm_scale,
         compute_dtype=k.dtype,
         kv_dtype=jnp.float8_e4m3fn if kv_cache.dtype == jnp.float8_e4m3fn else k.dtype,
-        bias_dtype=jnp.bfloat16 if rel_states.dtype == jnp.bfloat16 else jnp.float32,
+        # Rows without a sink hold the model's rel, cast to its dtype.
+        bias_dtype=(
+            jnp.bfloat16
+            if (rel_proj.dtype if sink is None else rel_states.dtype) == jnp.bfloat16
+            else jnp.float32
+        ),
         resident=False,
     )
     f32 = jnp.float32
@@ -2098,7 +2109,9 @@ def rel_sink_paged_attention(
         merge_kv(k.astype(kv_cache.dtype), v.astype(kv_cache.dtype))
         if interpret
         else packed_kv(k, v, kv_cache.dtype),
-        jnp.concatenate(
+        rel_states
+        if sink is None
+        else jnp.concatenate(
             [rel_states.reshape(num_tokens, -1).astype(f32), sink.astype(f32)], axis=1
         )[:, None],
         _padded_reversed_proj(

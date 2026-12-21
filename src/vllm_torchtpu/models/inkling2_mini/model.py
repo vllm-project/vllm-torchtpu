@@ -642,10 +642,10 @@ class Inkling2Attention(nn.Module):
 
     def _q_rel_sink(
         self, xq: torch.Tensor, tau: torch.Tensor | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """``forward``'s q, rel and sink from the decode kernel. q stays fp32
-        (bf16 values), the dtype the attention kernel reads it in."""
-        num_tokens = xq.shape[0]
+    ) -> tuple[torch.Tensor, torch.Tensor, None]:
+        """``forward``'s q, rel and sink from the decode kernel, in the fp32
+        layouts the attention kernel reads (``_attend``): q and the ``rel |
+        sink`` rows (bf16 values), no separate sink."""
         q, rel_sink = q_rel_sink.q_rel_sink(
             xq,
             self.qrs_weight,
@@ -657,13 +657,7 @@ class Inkling2Attention(nn.Module):
             qk_clip=self.qk_clip,
             rel_clip=self.rel_clip,
         )
-        rel_width = self.num_heads * self.d_rel
-        rel = rel_sink[:, 0, :rel_width].view(num_tokens, self.num_heads, -1)
-        return (
-            q.view(num_tokens, self.num_heads, -1),
-            rel.to(xq.dtype),
-            rel_sink[:, 0, rel_width:],
-        )
+        return q.view(xq.shape[0], self.num_heads, -1), rel_sink, None
 
     def _clipped_q_rel(
         self,
@@ -833,6 +827,7 @@ class Inkling2Attention(nn.Module):
         # decode buckets' executables are handed to the trace that serves the
         # larger ones (compilation/shape_variants.py), which calls them with
         # its own inputs, so both traces must take the same ones.
+        sink: torch.Tensor | None
         if self.qrs_weight is None:
             q, rel, sink = self._q_rel_sink_unstacked(xq, tau)
         elif q_rel_sink.kernel_applies(xq, self.qrs_weight):
@@ -957,9 +952,10 @@ class Inkling2Attention(nn.Module):
         k: torch.Tensor,
         v: torch.Tensor,
         rel: torch.Tensor,
-        sink: torch.Tensor,
+        sink: torch.Tensor | None,
         caches: Inkling2VisitCaches,
     ) -> torch.Tensor:
+        """With ``sink`` None, ``rel`` is ``_q_rel_sink``'s ``rel | sink``."""
         kv_cache = caches.attn.kv_cache
         metadata = runtime_metadata(caches.attn.layer_name)
         if metadata is None or kv_cache.numel() == 0:

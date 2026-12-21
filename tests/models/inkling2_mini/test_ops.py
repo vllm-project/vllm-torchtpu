@@ -504,6 +504,42 @@ def test_pallas_attention_window_decodes_past_short_block_table() -> None:
     )  # fmt: skip
 
 
+@pytest.mark.parametrize("window", [64, None], ids=["sliding", "global"])
+def test_pallas_attention_takes_rel_sink_rows(window: int | None) -> None:
+    """The decode q_rel_sink kernel's ``rel | sink`` rows passed as they are
+    (``sink`` None) give the output and cache of the model's split: bf16 rel
+    and fp32 sink, bitwise."""
+    rng = np.random.default_rng(3)
+    t, heads, kv_heads, page_size, pages_per_seq = 16, 3, 1, 128, 4
+    reqs = [Req(5, 1), Req(127, 1), Req(128, 1), Req(300, 1), Req(0, 1)]
+    qsl, seq_lens, dist = _metadata(reqs, 8)
+    tables = np.zeros((8, pages_per_seq), np.int32)
+    tables[: len(reqs)] = rng.permutation(np.arange(1, 1 + 8 * pages_per_seq))[
+        : len(reqs) * pages_per_seq
+    ].reshape(len(reqs), pages_per_seq)
+    cache = _bf16(rng, (1 + 8 * pages_per_seq, page_size, 1, 4, _HEAD_DIM)).astype(
+        jnp.float8_e4m3fn
+    )
+    q = jnp.asarray(_bf16(rng, (t, heads, _HEAD_DIM), 0.6), jnp.float32)
+    k = _bf16(rng, (t, kv_heads, _HEAD_DIM), 0.6)
+    v = _bf16(rng, (t, kv_heads, _HEAD_DIM))
+    # Rows as the kernel returns them: fp32 holding bf16 values.
+    rel_sink = jnp.asarray(_bf16(rng, (t, 1, heads * (_D_REL + 1)), 2.0), jnp.float32)
+    rel = rel_sink[:, 0, : heads * _D_REL].astype(jnp.bfloat16)
+    sink = rel_sink[:, 0, heads * _D_REL :]
+    # In the model's dtype, which its rel is cast to.
+    rel_proj = jnp.asarray(rng.standard_normal((_D_REL, 96)), jnp.bfloat16)
+    common = (cache, tables.reshape(-1), seq_lens, qsl, dist)
+    kwargs = dict(sm_scale=_HEAD_DIM**-0.5, sliding_window=window)
+    attend = jax.jit(functools.partial(_PALLAS, **kwargs))
+    want = attend(q, k, v, rel.reshape(t, heads, _D_REL), rel_proj, sink, *common)
+    got = attend(q, k, v, rel_sink, rel_proj, None, *common)
+    for a, b in zip(got, want, strict=True):
+        np.testing.assert_array_equal(
+            np.asarray(a).view(np.uint8), np.asarray(b).view(np.uint8)
+        )
+
+
 @pytest.mark.parametrize("kv_dtype", [jnp.float8_e4m3fn, jnp.bfloat16])
 @pytest.mark.parametrize("kv_heads", [1, 2, 3])
 def test_packed_kv_matches_merge_kv(kv_dtype, kv_heads: int) -> None:
