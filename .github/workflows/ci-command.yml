@@ -31,6 +31,9 @@ permissions:
 jobs:
   ci-command:
     name: Handle /ci command
+    concurrency:
+      group: ci-command-${{ github.event.issue.number || github.event.pull_request.number || github.run_id }}
+      cancel-in-progress: false
     if: >-
       github.repository == 'vllm-project/vllm-torchtpu' &&
       ((github.event_name == 'issue_comment' &&

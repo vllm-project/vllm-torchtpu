@@ -567,8 +567,8 @@ def _upsert_mq_status_comment(
 
 def _list_mq_builds(
     base_ref: str, pr_number: int, bk_token: str
-) -> list[dict[str, Any]]:
-    """Return recent Buildkite merge-queue builds for `pr_number` on `base_ref`."""
+) -> list[dict[str, Any]] | None:
+    """Return recent Buildkite merge-queue builds, or None on lookup failure."""
     if not bk_token or not base_ref:
         return []
     branch_pat = urllib.parse.quote(
@@ -582,37 +582,45 @@ def _list_mq_builds(
             f"WARNING: merge-queue build lookup failed ({_err_summary(exc)})",
             file=sys.stderr,
         )
-        return []
+        return None
     return items if isinstance(items, list) else []
+
+
+def _is_safe_buildkite_url(url: str) -> bool:
+    return url.startswith("https://buildkite.com/") and not any(
+        ch.isspace() or ch in "()<>" for ch in url
+    )
 
 
 def _format_build_link(build: dict[str, Any]) -> str:
     num = build.get("number")
     url = str(build.get("web_url") or "")
     label = f"Build #{num}" if num is not None else "Buildkite build"
-    if url.startswith("https://buildkite.com/"):
+    if _is_safe_buildkite_url(url):
         return f"[{label}]({url})"
     return label
 
 
 def _format_failed_jobs(build: dict[str, Any]) -> list[str]:
-    """Return sanitized markdown bullet items for failed/timed-out jobs."""
+    """Return sanitized markdown bullet items for blocking failed jobs."""
     lines: list[str] = []
     for job in build.get("jobs") or []:
-        if job.get("state") not in ("failed", "timed_out"):
+        if job.get("state") not in ("failed", "timed_out", "expired"):
+            continue
+        if job.get("retried") or job.get("soft_failed"):
             continue
         raw_name = str(job.get("name") or job.get("step_key") or "unnamed step")
         name = (
             raw_name.replace("\n", " ")
             .replace("\r", " ")
-            .replace("<!--", "")
-            .replace("-->", "")
+            .replace("<", "")
+            .replace(">", "")
             .replace("[", "(")
             .replace("]", ")")
             .strip()
         )
         url = str(job.get("web_url") or "")
-        if url.startswith("https://buildkite.com/"):
+        if _is_safe_buildkite_url(url):
             lines.append(f"- [{name}]({url})")
         else:
             lines.append(f"- `{name}`")
@@ -646,12 +654,17 @@ def handle_pr_enqueued(
     base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
     queue_url = f"https://github.com/{repo}/queue/{urllib.parse.quote(base, safe='/')}"
     active: dict[str, Any] | None = None
+    lookup_failed = False
     for attempt in range(max(1, poll_attempts)):
         builds = _list_mq_builds(base, pr_number, bk_token)
-        active = next(
-            (b for b in builds if b.get("state") in ("running", "scheduled")),
-            None,
-        )
+        if builds is None:
+            lookup_failed = True
+        else:
+            lookup_failed = False
+            active = next(
+                (b for b in builds if b.get("state") in ("running", "scheduled")),
+                None,
+            )
         if active is not None or not bk_token:
             break
         if attempt + 1 < poll_attempts and poll_interval > 0:
@@ -660,6 +673,12 @@ def handle_pr_enqueued(
         text = (
             f"🚦 **Merge Queue:** Running {_format_build_link(active)} "
             f"([view merge queue]({queue_url})).\n\n{MQ_STATUS_MARKER}"
+        )
+    elif lookup_failed:
+        text = (
+            f"🚦 **Merge Queue:** Queued for merge "
+            f"([view merge queue]({queue_url})). Could not look up the Buildkite "
+            f"build right now.\n\n{MQ_STATUS_MARKER}"
         )
     else:
         text = (
@@ -689,24 +708,26 @@ def handle_pr_dequeued(
     base = _resolve_base_ref(repo, pr_number, gh_token, base_ref) or "main"
     norm_reason = reason.strip().upper()
     if merged or norm_reason in _MQ_MERGED_REASONS:
-        builds = _list_mq_builds(base, pr_number, bk_token)
+        builds = _list_mq_builds(base, pr_number, bk_token) or []
         passed = next((b for b in builds if b.get("state") == "passed"), None)
         suffix = f" ({_format_build_link(passed)})" if passed else ""
         text = f"✅ **Merge Queue:** Merged{suffix}.\n\n{MQ_STATUS_MARKER}"
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
     if norm_reason in _MQ_QUIET_REASONS:
-        text = f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
+        text = (
+            f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
+        )
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
 
-    reason_text = _MQ_REASON_LABELS.get(norm_reason, "removed from the merge queue")
+    fallback_reason = (
+        norm_reason.lower().replace("_", " ") if norm_reason else "unknown reason"
+    )
+    reason_text = _MQ_REASON_LABELS.get(norm_reason, fallback_reason)
     build: dict[str, Any] | None = None
     failed_lines: list[str] = []
-    if norm_reason not in ("MERGE_CONFLICT", "BRANCH_PROTECTIONS"):
-        builds = _list_mq_builds(base, pr_number, bk_token)
-        build = next(
-            (b for b in builds if b.get("state") in ("failed", "failing", "timed_out")),
-            builds[0] if builds else None,
-        )
+    if norm_reason in ("CI_FAILURE", "CI_TIMEOUT"):
+        builds = _list_mq_builds(base, pr_number, bk_token) or []
+        build = builds[0] if builds else None
         if build is not None:
             failed_lines = _format_failed_jobs(build)
 
