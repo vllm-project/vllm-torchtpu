@@ -18,6 +18,7 @@ prompts are token ids, so no tokenizer is needed."""
 
 import json
 import math
+import os
 
 import pytest
 import torch
@@ -285,11 +286,38 @@ def _shutdown(llm: LLM) -> None:
     cleanup_dist_env_and_memory()
 
 
+# TpuPlatform writes these into the parent process for a TP > 1 engine. Left
+# behind, a 2-chip TORCH_TPU_TOPOLOGY breaks the next TP8 engine in the same
+# pytest process ("Expected 2 worker addresses, got 8").
+_TPU_LAUNCH_ENV_KEYS = (
+    "TORCH_TPU_TOPOLOGY",
+    "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+    "TORCH_TPU_XPROF_SESSION_ID",
+    "MASTER_ADDR",
+    "MASTER_PORT",
+    "WORLD_SIZE",
+)
+
+
+@pytest.fixture
+def restore_tpu_launch_env():
+    saved = {k: os.environ.get(k) for k in _TPU_LAUNCH_ENV_KEYS}
+    for k in ("TORCH_TPU_TOPOLOGY", "TORCH_TPU_SLICEBUILDER_ADDRESSES"):
+        os.environ.pop(k, None)
+    yield
+    for k, v in saved.items():
+        if v is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = v
+
+
 @pytest.mark.timeout(1800)
 # TP2 splits the KDA heads and replicates the single KV head.
 @pytest.mark.parametrize(
     "tensor_parallel_size", [1, pytest.param(2, marks=pytest.mark.multichip)]
 )
+@pytest.mark.usefixtures("restore_tpu_launch_env")
 def test_olmo35_prefix_cache_hit_matches_miss(
     monkeypatch, random_olmo3moe: str, tensor_parallel_size: int
 ):
