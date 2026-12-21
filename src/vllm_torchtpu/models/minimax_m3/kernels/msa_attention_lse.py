@@ -5090,12 +5090,12 @@ def _chunked_call(
         )
     if decode and decode_pair():
         rows = decode_pair_rows() and num_tokens < _PAIR_TABLE_MIN_TOKENS
-        body = decode_tiles_per_body(num_tokens)
         _proof(
             DECODE_OPT_ENV,
-            f"MSA decode tiles run up to {body} at a time"
+            f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
             + (", table rows streamed" if rows else ""),
         )
+        body = decode_tiles_per_body(num_tokens)
         call = functools.partial(call, pair=body, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")

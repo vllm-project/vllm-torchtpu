@@ -436,12 +436,12 @@ def test_heads_per_step_needs_sorted_work_list(served):
     _same(ref, got)
 
 
-@pytest.mark.parametrize("reqs", [6, 8, 12])
+@pytest.mark.parametrize("reqs", [6, 8, 12, 16])
 def test_small_sets_same_bits(served, reqs):
     """TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: paired one-call calls of 48 / 64 /
-    96 tokens run 4-tile sets without lean sets on the narrow widths (2 KV
-    heads a grid step at 48): the bits of the default 8-tile lean call on the
-    wide widths."""
+    96 / 128 tokens run 4-tile sets without lean sets on the narrow widths (2
+    KV heads a grid step at 48; at 128 the whole table and several-set heads):
+    the bits of the default 8-tile lean call on the wide widths."""
     from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
 
     rows = 512
