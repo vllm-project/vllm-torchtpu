@@ -11,24 +11,21 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Mamba "align" checkpoints outlive their KV in the prefix cache.
-
-See `vllm_torchtpu.core.mamba_checkpoint_retention`. A hybrid hit needs the
-attention KV of the prefix and the state block at the hit boundary; these
-tests drive the scheduler-side KV cache manager through prefill and decode
-the way the scheduler does and check both halves stay usable together.
-"""
+"""Unit tests for core/mamba_checkpoint_retention.py: a hybrid hit needs the
+attention KV of the prefix and the state block at the hit boundary, so both
+must stay usable together through prefill, decode and free."""
 
 import inspect
 
 import pytest
 import torch
-from vllm import SamplingParams
+from mamba_manager_test_utils import Geometry, make_kv_cache_manager, make_request
+from model_features_test_utils import turn_on
 from vllm.utils.hashing import sha256
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_coordinator import KVCacheCoordinator
 from vllm.v1.core.kv_cache_manager import KVCacheManager
-from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+from vllm.v1.core.kv_cache_utils import init_none_hash
 from vllm.v1.core.single_type_kv_cache_manager import MambaManager
 from vllm.v1.kv_cache_interface import (
     FullAttentionSpec,
@@ -38,24 +35,30 @@ from vllm.v1.kv_cache_interface import (
 )
 from vllm.v1.request import Request
 
-from vllm_torchtpu.core import mamba_checkpoint_retention
+from vllm_torchtpu.core import mamba_checkpoint_retention as mcr
+from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 
 B = 16
+ATTN, STATE = 0, 1  # Group ids in make_kv_cache_manager.
 PROMPT = list(range(40))
-_PATCHED = (
-    (MambaManager, "cache_blocks"),
-    (MambaManager, "_remove_blocks_in_range"),
-    (MambaManager, "remove_skipped_blocks"),
-    (MambaManager, "pop_blocks_for_free"),
-    (KVCacheCoordinator, "free"),
-    (KVCacheCoordinator, "pop_blocks_for_free"),
+# Replay boundary of a 40-token prompt: (40 - 1) // 16 * 16 = 32.
+BOUNDARY = 32
+PLAIN = Geometry(
+    block=B, hash_block=B, spec_blocks=0, eagle=False, budget=512, retention=0
 )
+GEOMETRIES = [
+    PLAIN,
+    Geometry(
+        block=B, hash_block=B, spec_blocks=2, eagle=False, budget=512, retention=0
+    ),
+    Geometry(block=B, hash_block=B, spec_blocks=1, eagle=True, budget=512, retention=0),
+]
+_PATCHED = ((KVCacheCoordinator, "free"), (KVCacheCoordinator, "pop_blocks_for_free"))
 
 
 def _unpatch(monkeypatch):
     # Start from upstream. The same-step hit patch, if another test in this
     # process installed it, would hide every hit since no `schedule()` runs.
-    monkeypatch.setattr(mamba_checkpoint_retention, "_pin_hit_checkpoint", False)
     for owner, name in (
         *_PATCHED,
         (BlockPool, "get_cached_block"),
@@ -64,66 +67,45 @@ def _unpatch(monkeypatch):
         monkeypatch.setattr(owner, name, inspect.unwrap(getattr(owner, name)))
 
 
-@pytest.fixture
-def patched(monkeypatch):
+def _enable(monkeypatch, mode: str) -> None:
     _unpatch(monkeypatch)
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
-    monkeypatch.delenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", raising=False)
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
-    yield
+    turn_on(monkeypatch, mamba_checkpoint_retention=mode)
+    mcr.register_retained_checkpoint_mamba_spec()
+    mcr.patch_mamba_checkpoint_free_order()
 
 
-def _manager(num_speculative_blocks: int = 0) -> KVCacheManager:
-    init_none_hash(sha256)
-    attention = FullAttentionSpec(
-        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
+@pytest.fixture
+def own(monkeypatch):
+    _enable(monkeypatch, mcr.OWN)
+
+
+@pytest.fixture
+def own_and_hit(monkeypatch):
+    _enable(monkeypatch, mcr.OWN_AND_HIT)
+
+
+def _manager(geometry: Geometry = PLAIN) -> KVCacheManager:
+    manager = make_kv_cache_manager(
+        geometry, num_blocks=96, mamba_spec_cls=mcr.RetainedCheckpointMambaSpec
     )
-    state = MambaSpec(
-        block_size=B,
-        shapes=((1, 64),),
-        dtypes=(torch.float32,),
-        mamba_cache_mode="align",
-        page_size_padded=attention.page_size_bytes,
-        num_speculative_blocks=num_speculative_blocks,
-    )
-    config = KVCacheConfig(
-        num_blocks=96,
-        kv_cache_tensors=[],
-        # State group first, as in Qwen4Exp (GDN groups precede QSA).
-        kv_cache_groups=[
-            KVCacheGroupSpec(["state"], state),
-            KVCacheGroupSpec(["attention"], attention),
-        ],
-        prefix_cache_retention_interval=0,
-    )
-    return KVCacheManager(
-        config,
-        max_model_len=1024,
-        scheduler_block_size=B,
-        hash_block_size=B,
-        enable_caching=True,
-    )
+    assert isinstance(_state(manager), mcr.RetainedCheckpointMambaManager)
+    return manager
 
 
 def _request(request_id: str, tokens: list[int]) -> Request:
-    return Request(
-        request_id,
-        tokens,
-        SamplingParams(max_tokens=200),
-        None,
-        block_hasher=get_request_block_hasher(B, sha256),
-    )
+    return make_request(request_id, tokens, B)
 
 
-def _run(manager: KVCacheManager, request: Request, num_decode: int) -> int:
-    """Admit, prefill in block-aligned chunks, then decode one token a step."""
+def _run(
+    manager: KVCacheManager, request: Request, num_decode: int, chunk: int = 0
+) -> int:
+    """Admit, prefill in chunks of `chunk` tokens (0: one chunk), then decode
+    one token a step. Returns the prefix hit."""
     manager.new_step_starts()
     blocks, hit = manager.get_computed_blocks(request)[:2]
-    prompt = request.num_tokens
     start, first = hit, True
-    while start < prompt:
-        # The align split stops at the last block boundary below the end.
-        end = prompt if prompt // B * B <= start else prompt // B * B
+    while start < request.num_tokens:
+        end = min(request.num_tokens, start + chunk) if chunk else request.num_tokens
         manager.new_step_starts()
         assert (
             manager.allocate_slots(
@@ -146,15 +128,13 @@ def _run(manager: KVCacheManager, request: Request, num_decode: int) -> int:
 
 
 def _state(manager: KVCacheManager) -> MambaManager:
-    state = manager.coordinator.single_type_managers[0]
-    assert isinstance(state, MambaManager)
-    return state
+    return manager.coordinator.single_type_managers[STATE]
 
 
 def _cached_state_block(manager: KVCacheManager, request: Request, tokens: int):
     """The state block cached at token boundary `tokens`, if any."""
     blocks = manager.block_pool.get_cached_block(
-        request.block_hashes[tokens // B - 1], [0]
+        request.block_hashes[tokens // B - 1], [STATE]
     )
     return None if blocks is None else blocks[0]
 
@@ -165,40 +145,64 @@ def _free_queue_ids(manager: KVCacheManager) -> list[int]:
     ]
 
 
-def test_prompt_checkpoint_stays_pinned_through_decode(patched):
-    manager = _manager()
+def _attention_ids(manager: KVCacheManager, request_id: str) -> list[int]:
+    blocks = manager.coordinator.single_type_managers[ATTN].req_to_blocks[request_id]
+    return [b.block_id for b in blocks if b.block_hash is not None]
+
+
+@pytest.mark.parametrize("geometry", GEOMETRIES)
+def test_published_checkpoints_stay_pinned_and_leave_after_the_kv(own, geometry):
+    manager = _manager(geometry)
     request = _request("r", PROMPT)
     _run(manager, request, num_decode=5)
+    pinned = list(_state(manager)._pinned_checkpoints["r"])
+    assert pinned
+    for block in pinned:
+        assert block.block_hash is not None and block.ref_cnt == 1
+        assert block.block_id not in _free_queue_ids(manager)
+    kv = _attention_ids(manager, "r")
 
-    # Replay boundary of a 40-token prompt: (40 - 1) // 16 * 16 = 32.
-    checkpoint = _cached_state_block(manager, request, 32)
+    manager.free(request)
+
+    queue = _free_queue_ids(manager)
+    for block in pinned:
+        assert block.block_hash is not None
+        assert all(queue.index(block.block_id) > queue.index(k) for k in kv)
+    # Tail first: the prompt's last cached KV block goes before its first.
+    assert queue.index(kv[-1]) < queue.index(kv[0])
+
+
+@pytest.mark.parametrize("chunk", [0, B])
+def test_prompt_checkpoint_stays_pinned_through_decode(own, chunk):
+    manager = _manager()
+    request = _request("r", PROMPT)
+    _run(manager, request, num_decode=5, chunk=chunk)
+    checkpoint = _cached_state_block(manager, request, BOUNDARY)
     assert checkpoint is not None
     # Upstream frees it at decode start (ref_cnt 0, evictable).
     assert checkpoint.ref_cnt == 1
     assert checkpoint.block_id not in _free_queue_ids(manager)
 
 
-def test_checkpoint_is_evicted_after_its_kv(patched):
-    manager = _manager()
+@pytest.mark.parametrize("retention", [None, 2 * B])
+def test_nonzero_retention_interval_pins_nothing(own, retention):
+    geometry = Geometry(
+        block=B,
+        hash_block=B,
+        spec_blocks=0,
+        eagle=False,
+        budget=512,
+        retention=retention,
+    )
+    manager = _manager(geometry)
     request = _request("r", PROMPT)
     _run(manager, request, num_decode=5)
-    checkpoint = _cached_state_block(manager, request, 32)
-    kv_ids = [
-        b.block_id
-        for b in manager.coordinator.single_type_managers[1].req_to_blocks["r"]
-        if b.block_hash is not None
-    ]
-
-    manager.free(request)
-
-    queue = _free_queue_ids(manager)
-    assert checkpoint.block_hash is not None
-    assert all(queue.index(checkpoint.block_id) > queue.index(k) for k in kv_ids)
-    # Tail first: the prompt's last cached KV block goes before its first.
-    assert queue.index(kv_ids[-1]) < queue.index(kv_ids[0])
+    assert not _state(manager)._pinned_checkpoints
+    checkpoint = _cached_state_block(manager, request, BOUNDARY)
+    assert checkpoint is None or checkpoint.ref_cnt == 0
 
 
-def test_pop_for_free_matches_free_order(patched):
+def test_pop_for_free_matches_free_order(own):
     freed, popped = _manager(), _manager()
     for manager in (freed, popped):
         _run(manager, _request("r", PROMPT), num_decode=5)
@@ -207,61 +211,103 @@ def test_pop_for_free_matches_free_order(patched):
     assert _free_queue_ids(freed) == _free_queue_ids(popped)
 
 
-def test_retry_of_previous_prompt_still_hits_prompt_checkpoint(patched):
+def test_retry_of_previous_prompt_still_hits_prompt_checkpoint(own):
     manager = _manager()
     first = _request("turn1", PROMPT)
     _run(manager, first, num_decode=30)
     manager.free(first)
 
     retry = _request("retry", PROMPT + [5])
-    assert _run(manager, retry, num_decode=1) == 32
+    assert _run(manager, retry, num_decode=1) == BOUNDARY
 
 
-def test_patch_is_inert_by_default_and_when_disabled(monkeypatch):
+def test_groups_with_different_block_sizes_free_by_block_end(own):
+    """Attention groups with 16- and 32-token blocks interleave by the token
+    each block ends at, so the common hit shrinks evenly from the tail."""
+    init_none_hash(sha256)
+    small = FullAttentionSpec(
+        block_size=B, num_kv_heads=1, head_size=1, dtype=torch.float32
+    )
+    large = FullAttentionSpec(
+        block_size=2 * B, num_kv_heads=1, head_size=2, dtype=torch.float32
+    )
+    state = mcr.RetainedCheckpointMambaSpec(
+        block_size=2 * B,
+        shapes=((1,),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+    )
+    config = KVCacheConfig(
+        num_blocks=96,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["state"], state),
+            KVCacheGroupSpec(["small"], small),
+            KVCacheGroupSpec(["large"], large),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    manager = KVCacheManager(
+        config,
+        max_model_len=1024,
+        scheduler_block_size=2 * B,
+        hash_block_size=B,
+        enable_caching=True,
+    )
+    request = _request("r", list(range(130)))
+    _run(manager, request, num_decode=0)
+    managers = manager.coordinator.single_type_managers
+    end_token = {
+        block.block_id: (i + 1) * managers[gid].block_size
+        for gid in (1, 2)
+        for i, block in enumerate(managers[gid].req_to_blocks["r"])
+    }
+
+    manager.free(request)
+
+    ends = [end_token[b] for b in _free_queue_ids(manager) if b in end_token]
+    assert len(ends) == len(end_token)
+    assert ends == sorted(ends, reverse=True)
+
+
+def test_spec_swap_follows_the_feature(monkeypatch):
+    align = MambaSpec(
+        block_size=B, shapes=((1,),), dtypes=(torch.float32,), mamba_cache_mode="align"
+    )
+    none = MambaSpec(block_size=B, shapes=((1,),), dtypes=(torch.float32,))
+    runner_slot = RunnerSlotMambaSpec(
+        block_size=B, shapes=((1,),), dtypes=(torch.float32,)
+    )
+    assert mcr.maybe_retained_checkpoint_mamba_spec(align) is align
+
+    turn_on(monkeypatch, mamba_checkpoint_retention=mcr.OWN)
+    swapped = mcr.maybe_retained_checkpoint_mamba_spec(align)
+    assert type(swapped) is mcr.RetainedCheckpointMambaSpec
+    assert swapped.page_size_bytes == align.page_size_bytes
+    assert mcr.maybe_retained_checkpoint_mamba_spec(none) is none
+    assert mcr.maybe_retained_checkpoint_mamba_spec(runner_slot) is runner_slot
+
+
+def test_free_order_patch_is_inert_when_off(monkeypatch):
     _unpatch(monkeypatch)
-    monkeypatch.delenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", raising=False)
-    monkeypatch.delenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", raising=False)
     before = [getattr(owner, name) for owner, name in _PATCHED]
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    mcr.patch_mamba_checkpoint_free_order()
     assert [getattr(owner, name) for owner, name in _PATCHED] == before
 
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "0")
-    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "0")
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
-    assert [getattr(owner, name) for owner, name in _PATCHED] == before
 
-
-def test_pin_hit_checkpoint_alone_activates_patch(monkeypatch):
-    """Setting VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 alone must activate the
-    patch even when VLLM_TPU_MAMBA_CHECKPOINT_RETENTION is unset/0."""
-    _unpatch(monkeypatch)
-    monkeypatch.delenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", raising=False)
-    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1")
-    before = [getattr(owner, name) for owner, name in _PATCHED]
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
-    assert [getattr(owner, name) for owner, name in _PATCHED] != before
-    assert mamba_checkpoint_retention._pin_hit_checkpoint is True
-    checkpoint, kv, queue, held = _resumed_order(_manager())
-    assert held
-    assert all(queue.index(checkpoint.block_id) > queue.index(k) for k in kv)
-
-
-def test_patch_is_idempotent(patched):
+def test_free_order_patch_is_idempotent(own):
     methods = [getattr(owner, name) for owner, name in _PATCHED]
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    mcr.patch_mamba_checkpoint_free_order()
     assert [getattr(owner, name) for owner, name in _PATCHED] == methods
 
 
-# -- VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT: the checkpoint a request resumed from ----
+def test_unknown_mode_is_rejected(monkeypatch):
+    turn_on(monkeypatch, mamba_checkpoint_retention="always")
+    with pytest.raises(ValueError, match="mamba_checkpoint_retention"):
+        mcr.mode()
 
 
-@pytest.fixture
-def pinned_hit(monkeypatch):
-    _unpatch(monkeypatch)
-    monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
-    monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", "1")
-    mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
-    yield
+# -- "own_and_hit": the checkpoint a request resumed from ---------------------
 
 
 # A producer turn: prefill only. The next turn ends in the same 16-token block,
@@ -283,20 +329,15 @@ def _previous_turn(manager: KVCacheManager):
     first = _request("turn1", PROMPT)
     _run(manager, first, num_decode=0)
     _finish(manager, first)
-    checkpoint = _cached_state_block(manager, first, 32)
+    checkpoint = _cached_state_block(manager, first, BOUNDARY)
     assert checkpoint is not None and checkpoint.ref_cnt == 0
     return checkpoint
-
-
-def _attention_ids(manager: KVCacheManager, request_id: str) -> list[int]:
-    blocks = manager.coordinator.single_type_managers[1].req_to_blocks[request_id]
-    return [b.block_id for b in blocks if b.block_hash is not None]
 
 
 def _resumed_order(manager: KVCacheManager):
     checkpoint = _previous_turn(manager)
     turn = _request("turn2", NEXT_IN_BLOCK)
-    assert _run(manager, turn, num_decode=0) == 32
+    assert _run(manager, turn, num_decode=0) == BOUNDARY
     kv = _attention_ids(manager, "turn2")
     manager.remove_skipped_blocks(
         "turn2", turn.num_computed_tokens, turn.num_prompt_tokens
@@ -307,28 +348,25 @@ def _resumed_order(manager: KVCacheManager):
     return checkpoint, kv, queue, held_after_finish
 
 
-def test_resumed_checkpoint_leaves_after_the_turns_kv(pinned_hit):
+def test_resumed_checkpoint_leaves_after_the_turns_kv(own_and_hit):
     checkpoint, kv, queue, held = _resumed_order(_manager())
     assert held
     assert all(queue.index(checkpoint.block_id) > queue.index(k) for k in kv)
     assert checkpoint.ref_cnt == 0 and checkpoint.block_hash is not None
 
 
-def test_flag_off_keeps_the_resumed_checkpoint_ahead_of_the_kv(patched):
-    """Without the flag the order is the patch's: the resumed checkpoint is
-    freed at finish, before the KV, which waits for the free."""
+def test_own_mode_keeps_the_resumed_checkpoint_ahead_of_the_kv(own):
+    """With "own" the resumed checkpoint is freed at finish, before the KV,
+    which waits for the free."""
     checkpoint, kv, queue, held = _resumed_order(_manager())
     assert not held
     assert all(queue.index(checkpoint.block_id) < queue.index(k) for k in kv)
 
 
-def test_flag_changes_nothing_for_a_request_without_a_resumed_checkpoint(monkeypatch):
+def test_hit_mode_changes_nothing_without_a_resumed_checkpoint(monkeypatch):
     queues = []
-    for flag in ("0", "1"):
-        _unpatch(monkeypatch)
-        monkeypatch.setenv("VLLM_TPU_MAMBA_CHECKPOINT_RETENTION", "1")
-        monkeypatch.setenv("VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT", flag)
-        mamba_checkpoint_retention.patch_mamba_checkpoint_retention()
+    for mode in (mcr.OWN, mcr.OWN_AND_HIT):
+        _enable(monkeypatch, mode)
         manager = _manager()
         request = _request("r", PROMPT)
         _run(manager, request, num_decode=30)
@@ -337,13 +375,13 @@ def test_flag_changes_nothing_for_a_request_without_a_resumed_checkpoint(monkeyp
     assert queues[0] == queues[1]
 
 
-def test_resumed_checkpoint_reference_after_abort_while_waiting(pinned_hit):
+def test_resumed_checkpoint_reference_after_abort_while_waiting(own_and_hit):
     manager = _manager()
     checkpoint = _previous_turn(manager)
     turn = _request("turn2", NEXT_IN_BLOCK)
     manager.new_step_starts()
     blocks, hit = manager.get_computed_blocks(turn)[:2]
-    assert hit == 32
+    assert hit == BOUNDARY
     assert manager.allocate_slots(turn, turn.num_tokens - hit, hit, blocks) is not None
     assert checkpoint.ref_cnt == 1
     manager.free(turn)  # aborted before its first forward
@@ -355,29 +393,28 @@ def _first_chunk_then_pass(manager: KVCacheManager, turn: Request):
     past the resumed checkpoint, which then leaves the table."""
     manager.new_step_starts()
     blocks, hit = manager.get_computed_blocks(turn)[:2]
-    assert hit == 32
+    assert hit == BOUNDARY
     assert manager.allocate_slots(turn, 64 - hit, hit, blocks) is not None
     turn.num_computed_tokens = 64
     manager.new_step_starts()
     assert manager.allocate_slots(turn, turn.num_prompt_tokens - 64) is not None
 
 
-def test_resumed_checkpoint_reference_after_abort_mid_prefill(pinned_hit):
+def test_resumed_checkpoint_reference_after_abort_mid_prefill(own_and_hit):
     manager = _manager()
     checkpoint = _previous_turn(manager)
     turn = _request("turn2", PROMPT + list(range(500, 530)))
     _first_chunk_then_pass(manager, turn)
     state = _state(manager)
-    assert checkpoint in mamba_checkpoint_retention._pinned(state)["turn2"]
-    assert checkpoint.ref_cnt == 1 and checkpoint.block_id not in _free_queue_ids(
-        manager
-    )
+    assert checkpoint in state._pinned_checkpoints["turn2"]
+    assert checkpoint.ref_cnt == 1
+    assert checkpoint.block_id not in _free_queue_ids(manager)
     manager.free(turn)
     assert checkpoint.ref_cnt == 0 and checkpoint.block_id in _free_queue_ids(manager)
-    assert "turn2" not in mamba_checkpoint_retention._pinned(state)
+    assert "turn2" not in state._pinned_checkpoints
 
 
-def test_resumed_checkpoint_reference_after_preemption(pinned_hit):
+def test_resumed_checkpoint_reference_after_preemption(own_and_hit):
     manager = _manager()
     checkpoint = _previous_turn(manager)
     turn = _request("turn2", PROMPT + list(range(500, 530)))
@@ -389,42 +426,57 @@ def test_resumed_checkpoint_reference_after_preemption(pinned_hit):
     assert _run(manager, turn, num_decode=0) == 64
     _finish(manager, turn)
     assert checkpoint.ref_cnt == 0 and checkpoint.block_id in _free_queue_ids(manager)
-    assert "turn2" not in mamba_checkpoint_retention._pinned(_state(manager))
+    assert "turn2" not in _state(manager)._pinned_checkpoints
 
 
-def test_two_requests_resuming_from_one_checkpoint_free_it_once(pinned_hit):
+def test_two_requests_resuming_from_one_checkpoint_free_it_once(own_and_hit):
     manager = _manager()
     checkpoint = _previous_turn(manager)
     a, b = _request("a", PROMPT + [1, 2, 3]), _request("b", PROMPT + [4, 5, 6])
-    assert _run(manager, a, num_decode=0) == 32
-    assert _run(manager, b, num_decode=0) == 32
+    assert _run(manager, a, num_decode=0) == BOUNDARY
+    assert _run(manager, b, num_decode=0) == BOUNDARY
     assert checkpoint.ref_cnt == 2
     _finish(manager, a)
-    assert checkpoint.ref_cnt == 1 and checkpoint.block_id not in _free_queue_ids(
-        manager
-    )
+    assert checkpoint.ref_cnt == 1
+    assert checkpoint.block_id not in _free_queue_ids(manager)
     _finish(manager, b)
     assert checkpoint.ref_cnt == 0
     assert _free_queue_ids(manager).count(checkpoint.block_id) == 1
 
 
-def test_pinned_checkpoints_leave_older_boundary_first(pinned_hit):
-    """A turn that publishes its own checkpoint (64) frees it after the one it
-    resumed from (32), whatever order they left the table in, and both after
-    its KV."""
+@pytest.mark.parametrize("mode", [mcr.OWN, mcr.OWN_AND_HIT])
+@pytest.mark.parametrize("use_pop", [False, True])
+def test_pinned_checkpoints_leave_older_boundary_first(monkeypatch, mode, use_pop):
+    """Pinned checkpoints leave older boundary first, whatever order they left
+    the table in (one range removal releases its blocks highest first), and
+    after the request's KV."""
+    _enable(monkeypatch, mode)
     manager = _manager()
     resumed = _previous_turn(manager)
     turn = _request("turn2", PROMPT + list(range(500, 530)))
-    assert _run(manager, turn, num_decode=0) == 32
+    assert _run(manager, turn, num_decode=0) == BOUNDARY
     own = _cached_state_block(manager, turn, 64)
     kv = _attention_ids(manager, "turn2")
     manager.remove_skipped_blocks(
         "turn2", turn.num_computed_tokens, turn.num_prompt_tokens
     )
-    pinned = mamba_checkpoint_retention._pinned(_state(manager))["turn2"]
-    assert pinned == [resumed, own]
-    pinned.reverse()  # one range removal releases its blocks highest first
-    manager.free(turn)
+    pinned = _state(manager)._pinned_checkpoints["turn2"]
+    if mode == mcr.OWN:
+        # Only the request's own checkpoint is pinned; hold the resumed one
+        # too, newest first, as one range removal would.
+        assert pinned == [own]
+        resumed.ref_cnt += 1
+        if resumed in manager.block_pool.free_block_queue.get_all_free_blocks():
+            manager.block_pool.free_block_queue.remove(resumed)
+        pinned.append(resumed)
+    else:
+        assert {b.block_id for b in pinned} == {resumed.block_id, own.block_id}
+        pinned.sort(key=lambda b: -b.block_hash_num_tokens)
+    if use_pop:
+        blocks = manager.coordinator.pop_blocks_for_free("turn2")
+        manager.block_pool.free_blocks(reversed(blocks))
+    else:
+        manager.free(turn)
     queue = _free_queue_ids(manager)
     assert queue.index(resumed.block_id) < queue.index(own.block_id)
     assert all(queue.index(resumed.block_id) > queue.index(k) for k in kv)

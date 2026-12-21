@@ -29,6 +29,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheConfig,
     KVCacheGroupSpec,
     MambaSpec,
+    SlidingWindowSpec,
 )
 from vllm.v1.request import Request
 
@@ -171,7 +172,62 @@ def test_single_token_group_hybrid_delegates_to_upstream(patched, monkeypatch):
         "divergent_local_hit",
         lambda m, r, *a: called.append(r.request_id),
     )
-    manager.get_computed_blocks_for_connector(req, None)
+    upstream = inspect.unwrap(KVCacheManager.get_computed_blocks_for_connector)
+    expected = upstream(manager, req, 2 * B)
+    assert manager.get_computed_blocks_for_connector(req, 2 * B) == expected
+    assert called == []
+
+
+def test_sliding_window_group_delegates_to_upstream(patched, monkeypatch):
+    """A sliding-window hit is not downward-closed; upstream reconciles it."""
+    init_none_hash(sha256)
+    attn = FullAttentionSpec(
+        block_size=B, num_kv_heads=1, head_size=64, dtype=torch.float32
+    )
+    other = FullAttentionSpec(
+        block_size=B, num_kv_heads=1, head_size=32, dtype=torch.float32
+    )
+    window = SlidingWindowSpec(
+        block_size=B,
+        num_kv_heads=1,
+        head_size=64,
+        dtype=torch.float32,
+        sliding_window=2 * B,
+    )
+    state = MambaSpec(
+        block_size=B,
+        shapes=((1, 64),),
+        dtypes=(torch.float32,),
+        mamba_cache_mode="align",
+        page_size_padded=attn.page_size_bytes,
+    )
+    config = KVCacheConfig(
+        num_blocks=64,
+        kv_cache_tensors=[],
+        kv_cache_groups=[
+            KVCacheGroupSpec(["state"], state),
+            KVCacheGroupSpec(["attn_0"], attn),
+            KVCacheGroupSpec(["attn_1"], other),
+            KVCacheGroupSpec(["window"], window),
+        ],
+        prefix_cache_retention_interval=0,
+    )
+    assert dhh.token_groups(config, None) is None
+    manager = KVCacheManager(
+        config,
+        max_model_len=512,
+        scheduler_block_size=B,
+        hash_block_size=B,
+        enable_caching=True,
+    )
+    req = _request("r1", list(range(4 * B + 1)))
+    called = []
+    monkeypatch.setattr(
+        dhh, "divergent_local_hit", lambda m, r, *a: called.append(r.request_id)
+    )
+    upstream = inspect.unwrap(KVCacheManager.get_computed_blocks_for_connector)
+    expected = upstream(manager, req, 2 * B)
+    assert manager.get_computed_blocks_for_connector(req, 2 * B) == expected
     assert called == []
 
 
@@ -327,9 +383,30 @@ def test_non_prefix_cacheable_group_returns_empty_blocks(patched):
 def test_non_mamba_manager_delegates_to_upstream(patched, monkeypatch):
     manager = _manager(num_attn_groups=2, num_state_groups=0)
     req = _request("r1", list(range(3 * B + 1)))
+    _seed_group(manager, req, gid=0, num_blocks=3)
+    _seed_group(manager, req, gid=1, num_blocks=3)
     called = []
     monkeypatch.setattr(
         dhh, "divergent_local_hit", lambda m, r, *a: called.append(r.request_id)
     )
-    manager.get_computed_blocks_for_connector(req, None)
+    blocks, hit, _, diverged = manager.get_computed_blocks_for_connector(req, 2 * B)
+    # Upstream's lookup, capped at 2 blocks.
+    assert (hit, diverged) == (2 * B, False)
+    assert [len(g) for g in blocks.blocks] == [2, 2]
     assert called == []
+
+
+def test_draft_module_is_resolved_once_at_patch_time(monkeypatch):
+    monkeypatch.setattr(
+        KVCacheManager,
+        "get_computed_blocks_for_connector",
+        inspect.unwrap(KVCacheManager.get_computed_blocks_for_connector),
+    )
+    loads = []
+    monkeypatch.setattr(dhh, "_load_draft_module", lambda: loads.append(1))
+    dhh.patch_divergent_hybrid_hits()
+    manager = _manager(num_attn_groups=2)
+    req = _request("r1", list(range(4 * B + 1)))
+    for _ in range(3):
+        manager.get_computed_blocks_for_connector(req)
+    assert loads == [1]
