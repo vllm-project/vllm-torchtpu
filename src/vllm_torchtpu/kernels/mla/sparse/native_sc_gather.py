@@ -573,9 +573,105 @@ def _ring_kernel(
         def _():
             rope_write(num_atoms - 2).wait_read()
 
-        # One write fence for every write-back, before the HBM consumer runs.
+        # A push stream ignores its destination semaphore (jax's SparseCore
+        # `_dma_start_lowering_rule` warns that it does), so a write wait
+        # cannot name one copy: it waits for the subcore's outstanding stream
+        # writes. The per-atom `.wait()` this ring used before relied on the
+        # same wait; here one per stream, after the last copy, orders every
+        # write-back before the HBM consumer runs.
         nope_write(num_atoms - 1).wait_write()
         rope_write(num_atoms - 1).wait_write()
+
+
+@dataclasses.dataclass(frozen=True)
+class _RingPlan:
+    num_cores: int
+    num_subcores: int
+    atoms_per_batch: int  # clamped to the owners' share of out_size
+    use_ring: bool
+    fallback: tuple[Any, ...] | None  # warning_once args when the ring falls back
+
+    @property
+    def num_owners(self) -> int:
+        return self.num_cores * self.num_subcores
+
+
+def _ring_plan(
+    out_size: int, atoms_per_batch: int, ring_slots: int, rope_words: int
+) -> _RingPlan:
+    """Whether `dsa_gather_native_sc` serves these static shapes with the ring."""
+    tpu_info = pltpu.get_tpu_info()
+    sc_info = tpu_info.sparse_core if tpu_info is not None else None
+    if sc_info is not None and sc_info.num_lanes != NUM_LANES:
+        raise ValueError(
+            f"dsa_gather_native_sc requires a {NUM_LANES}-lane SparseCore, "
+            f"got {sc_info.num_lanes}"
+        )
+    num_cores = sc_info.num_cores if sc_info is not None else NUM_CORES
+    num_subcores = sc_info.num_subcores if sc_info is not None else NUM_SUBCORES
+    num_owners = num_cores * num_subcores
+
+    max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
+    if atoms_per_batch > max_possible_atoms > 0:
+        atoms_per_batch = max_possible_atoms
+    occurrences_per_batch = atoms_per_batch * OCCURRENCES_PER_ATOM
+    ring_scratch_bytes = 4 * (
+        ring_slots * OCCURRENCES_PER_ATOM * (128 + rope_words)
+        + 2 * QUADS_PER_ATOM * 128
+        + 2 * occurrences_per_batch
+    )
+    ring_vmem_budget = (
+        int(sc_info.vmem_capacity_bytes * 0.8) if sc_info is not None else None
+    )
+    use_ring = False
+    fallback = None
+    if ring_slots >= 2 and atoms_per_batch > ring_slots:
+        if atoms_per_batch & (atoms_per_batch - 1) != 0:
+            fallback = (
+                (
+                    "dsa_gather_native_sc falling back to emit_pipeline: "
+                    "clamped atoms_per_batch=%d is not a power of two "
+                    "(ring_slots=%d, out_size=%d)."
+                ),
+                atoms_per_batch,
+                ring_slots,
+                out_size,
+            )
+        elif tpu_info is not None and tpu_info.generation != 7:
+            fallback = (
+                (
+                    "dsa_gather_native_sc falling back to emit_pipeline: "
+                    "DMA ring is only validated on generation-7 TPUs "
+                    "(got generation=%s, ring_slots=%d, atoms_per_batch=%d)."
+                ),
+                tpu_info.generation,
+                ring_slots,
+                atoms_per_batch,
+            )
+        elif ring_vmem_budget is not None and ring_scratch_bytes > ring_vmem_budget:
+            fallback = (
+                (
+                    "dsa_gather_native_sc falling back to emit_pipeline: "
+                    "ring_scratch_bytes=%d exceeds 80%% subcore VMEM budget=%d "
+                    "(ring_slots=%d, atoms_per_batch=%d, rope_words=%d)."
+                ),
+                ring_scratch_bytes,
+                ring_vmem_budget,
+                ring_slots,
+                atoms_per_batch,
+                rope_words,
+            )
+        else:
+            use_ring = True
+    return _RingPlan(num_cores, num_subcores, atoms_per_batch, use_ring, fallback)
+
+
+def serves_with_ring(
+    out_size: int, atoms_per_batch: int, ring_slots: int, rope_words: int
+) -> bool:
+    """Whether `dsa_gather_native_sc` takes the DMA-ring path (and so accepts
+    `stage`) for these static arguments on this chip."""
+    return _ring_plan(out_size, atoms_per_batch, ring_slots, rope_words).use_ring
 
 
 @functools.partial(
@@ -673,20 +769,10 @@ def dsa_gather_native_sc(
         )
     rope_rows_view = rope_cache.reshape(-1, rope_words)
 
-    tpu_info = pltpu.get_tpu_info()
-    sc_info = tpu_info.sparse_core if tpu_info is not None else None
-    if sc_info is not None and sc_info.num_lanes != NUM_LANES:
-        raise ValueError(
-            f"dsa_gather_native_sc requires a {NUM_LANES}-lane SparseCore, "
-            f"got {sc_info.num_lanes}"
-        )
-    num_cores = sc_info.num_cores if sc_info is not None else NUM_CORES
-    num_subcores = sc_info.num_subcores if sc_info is not None else NUM_SUBCORES
-    num_owners = num_cores * num_subcores
-
-    max_possible_atoms = out_size // (num_owners * OCCURRENCES_PER_ATOM)
-    if atoms_per_batch > max_possible_atoms > 0:
-        atoms_per_batch = max_possible_atoms
+    plan = _ring_plan(out_size, atoms_per_batch, ring_slots, rope_words)
+    num_owners = plan.num_owners
+    num_cores, num_subcores = plan.num_cores, plan.num_subcores
+    atoms_per_batch = plan.atoms_per_batch
     if atoms_per_batch <= 0:
         raise ValueError(
             f"atoms_per_batch ({atoms_per_batch}) must be > 0 "
@@ -703,47 +789,9 @@ def dsa_gather_native_sc(
     num_batches = out_size // occurrences_per_batch
     batches_per_owner = num_batches // num_owners
     live = num_live_indices is not None
-    ring_scratch_bytes = 4 * (
-        ring_slots * OCCURRENCES_PER_ATOM * (128 + rope_words)
-        + 2 * QUADS_PER_ATOM * 128
-        + 2 * occurrences_per_batch
-    )
-    ring_vmem_budget = (
-        int(sc_info.vmem_capacity_bytes * 0.8) if sc_info is not None else None
-    )
-    use_ring = False
-    if ring_slots >= 2 and atoms_per_batch > ring_slots:
-        if atoms_per_batch & (atoms_per_batch - 1) != 0:
-            logger.warning_once(
-                "dsa_gather_native_sc falling back to emit_pipeline: "
-                "clamped atoms_per_batch=%d is not a power of two "
-                "(ring_slots=%d, out_size=%d).",
-                atoms_per_batch,
-                ring_slots,
-                out_size,
-            )
-        elif tpu_info is not None and tpu_info.generation != 7:
-            logger.warning_once(
-                "dsa_gather_native_sc falling back to emit_pipeline: "
-                "DMA ring is only validated on generation-7 TPUs "
-                "(got generation=%s, ring_slots=%d, atoms_per_batch=%d).",
-                tpu_info.generation,
-                ring_slots,
-                atoms_per_batch,
-            )
-        elif ring_vmem_budget is not None and ring_scratch_bytes > ring_vmem_budget:
-            logger.warning_once(
-                "dsa_gather_native_sc falling back to emit_pipeline: "
-                "ring_scratch_bytes=%d exceeds 80%% subcore VMEM budget=%d "
-                "(ring_slots=%d, atoms_per_batch=%d, rope_words=%d).",
-                ring_scratch_bytes,
-                ring_vmem_budget,
-                ring_slots,
-                atoms_per_batch,
-                rope_words,
-            )
-        else:
-            use_ring = True
+    use_ring = plan.use_ring
+    if plan.fallback is not None:
+        logger.warning_once(*plan.fallback)
     stage_layout = None
     if stage is not None:
         stage_pages, stage_num_pages, stage_rows = stage

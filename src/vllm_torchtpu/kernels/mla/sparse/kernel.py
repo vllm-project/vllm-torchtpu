@@ -1056,6 +1056,27 @@ def _chunk_kernel_batch_size(
     return small_chunk, _largest_divisor(chunk_size, batch_cap)
 
 
+def _chunk_gather_atoms(
+    chunk_size: int,
+    attention_kernel_batch_size: int,
+    small_chunk_tokens: int,
+    small_chunk_batch_size: int | None,
+    small_chunk_live_gather: bool,
+    small_chunk_gather_atoms: int,
+    sparsecore_atoms_per_batch: int,
+) -> int:
+    """The native gather's `atoms_per_batch` -- as `sparse_attention_chunk`."""
+    small_chunk, _ = _chunk_kernel_batch_size(
+        chunk_size,
+        attention_kernel_batch_size,
+        small_chunk_tokens,
+        small_chunk_batch_size,
+    )
+    if small_chunk and small_chunk_live_gather:
+        return small_chunk_gather_atoms
+    return sparsecore_atoms_per_batch
+
+
 def supports_split_q(q_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether `(q_nope, q_pe)` satisfies the `q_pe=` split-Q kernel envelope."""
     return (
@@ -1435,7 +1456,20 @@ def sparse_ragged_paged_attention(
         start_pos = i * gather_and_attention_chunk_size
         end_pos = min(start_pos + gather_and_attention_chunk_size, q.shape[0])
         stage = None
-        if stage_pages_per_seq:
+        if stage_pages_per_seq and native_sc_gather.serves_with_ring(
+            (end_pos - start_pos) * topk,
+            _chunk_gather_atoms(
+                end_pos - start_pos,
+                attention_kernel_batch_size,
+                small_chunk_tokens,
+                small_chunk_batch_size,
+                small_chunk_live_gather,
+                small_chunk_gather_atoms,
+                sparsecore_atoms_per_batch,
+            ),
+            sparsecore_gather_ring_slots,
+            rope_words,
+        ):
             assert physical_indices is not None and page_indices is not None
             assert seq_ids is not None
             stage = _chunk_sequence_stage(
@@ -1957,14 +1991,16 @@ def sparse_attention_chunk(
         )
     elif sparsecore_layout:
         live_kwargs = {}
-        gather_atoms = sparsecore_atoms_per_batch
-        if small_chunk and small_chunk_live_gather:
-            gather_atoms = small_chunk_gather_atoms
-            live_kwargs = dict(
-                num_live_indices=num_valid_indices,
-                live_multiple=kernel_batch_size * topk,
-            )
-        elif live_gather_all_chunks:
+        gather_atoms = _chunk_gather_atoms(
+            chunk_size,
+            attention_kernel_batch_size,
+            small_chunk_tokens,
+            small_chunk_batch_size,
+            small_chunk_live_gather,
+            small_chunk_gather_atoms,
+            sparsecore_atoms_per_batch,
+        )
+        if (small_chunk and small_chunk_live_gather) or live_gather_all_chunks:
             live_kwargs = dict(
                 num_live_indices=num_valid_indices,
                 live_multiple=kernel_batch_size * topk,
