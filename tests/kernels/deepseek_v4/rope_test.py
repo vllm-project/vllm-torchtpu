@@ -256,12 +256,12 @@ class QNormRopeTest(parameterized.TestCase):
         np.testing.assert_allclose(actual, expected, rtol=1e-2, atol=1e-2)
 
     @parameterized.product(
-        num_tokens=(8, 64, 256),
+        num_tokens=(8, 64, 120, 256),
+        num_heads=(64, 128),
+        head_dim=(256, HEAD_DIM),
     )
-    def test_matches_reference_2d(self, num_tokens):
+    def test_matches_reference_2d(self, num_tokens, num_heads, head_dim):
         """2D [tokens, heads * head_dim] input matches 3D qnorm_rope bit-for-bit."""
-        num_heads = 64
-        head_dim = 256
         shape_3d = (num_tokens, num_heads, head_dim)
         rng = np.random.default_rng(2)
         x_3d = jnp.asarray(rng.normal(size=shape_3d), dtype=jnp.bfloat16)

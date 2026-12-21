@@ -119,7 +119,7 @@ def _rope_body(
     ``(q_ref, scale_ref)`` outputs instead.
     """
     x = x_ref[...].astype(jnp.float32)
-    if x.ndim == 2 and quant_dtype is not None:
+    if x.ndim == 2 and quant_dtype is not None and out_refs[0].ndim == 3:
         assert head_dim is not None
         x = x.reshape(x.shape[0], -1, head_dim)
     cos, sin = _cos_sin_lanes(cos_sin_ref[...], rotary_dim=rotary_dim, inverse=inverse)
@@ -260,8 +260,6 @@ def _qnorm_rope_body(
     out = _qnorm_rope_values(
         x, cos_sin_ref[...], rotary_dim=rotary_dim, eps=eps, inverse=inverse
     ).astype(out_dtype)
-    if out_ref.ndim == 2:
-        out = out.reshape(out.shape[0], -1)
     out_ref[...] = out
 
 
@@ -399,12 +397,17 @@ def _rope_call(
     assert num_tokens % tile_n == 0
 
     if x.ndim == 3:
-        head_dim = x.shape[-1] if head_dim is None else head_dim
+        if head_dim is not None and head_dim != x.shape[-1]:
+            raise ValueError(
+                f"head_dim={head_dim} does not match 3D x.shape[-1]={x.shape[-1]}"
+            )
+        resolved_head_dim = int(x.shape[-1])
         rows_per_token = x.shape[1]
         in_block_shape: tuple[int, ...] = (tile_n, rows_per_token, LANE)
         out_block_shape: tuple[int, ...] = in_block_shape
         scale_block_shape: tuple[int, ...] = (tile_n, rows_per_token)
-        lane_block = head_dim // LANE - 1
+        # Last lane block holds the roped channels.
+        lane_block = resolved_head_dim // LANE - 1
         if quant_dtype is None:
             out_shape: Any = jax.ShapeDtypeStruct(x.shape, x.dtype)
             out_specs: Any = pl.BlockSpec(memory_space=pltpu.HBM)
@@ -421,25 +424,47 @@ def _rope_call(
             input_output_aliases = {}
     else:
         if quant_dtype is None:
-            head_dim = x.shape[-1] if head_dim is None else head_dim
+            resolved_head_dim = int(x.shape[-1]) if head_dim is None else head_dim
             in_block_shape = (tile_n, LANE)
             out_block_shape = in_block_shape
-            scale_block_shape = (tile_n,)
-            lane_block = head_dim // LANE - 1
+            scale_block_shape = ()
+            # Last lane block holds the roped channels.
+            lane_block = resolved_head_dim // LANE - 1
             out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
             out_specs = pl.BlockSpec(memory_space=pltpu.HBM)
             input_output_aliases = {0: 0}
+        elif head_dim is None:
+            # Single-head 2D input: preserve the [T, LANE] -> ([T, LANE], [T]) contract.
+            resolved_head_dim = int(x.shape[-1])
+            in_block_shape = (tile_n, LANE)
+            out_block_shape = in_block_shape
+            scale_block_shape = (tile_n,)
+            lane_block = 0
+            out_shape = (
+                jax.ShapeDtypeStruct(x.shape, quant_dtype),
+                jax.ShapeDtypeStruct((num_tokens,), jnp.float32),
+            )
+            out_specs = (
+                pl.BlockSpec(memory_space=pltpu.HBM),
+                pl.BlockSpec(memory_space=pltpu.HBM),
+            )
+            input_output_aliases = {}
         else:
-            head_dim = LANE if head_dim is None else head_dim
-            assert x.shape[1] % head_dim == 0
-            rows_per_token = x.shape[1] // head_dim
+            # Multi-head 2D input [T, H * head_dim]: reshape in VMEM to 3D.
+            resolved_head_dim = head_dim
+            if x.shape[1] % resolved_head_dim != 0:
+                raise ValueError(
+                    f"channels {x.shape[1]} must be divisible by "
+                    f"head_dim {resolved_head_dim}"
+                )
+            rows_per_token = x.shape[1] // resolved_head_dim
             in_block_shape = (tile_n, x.shape[1])
-            out_block_shape = (tile_n, rows_per_token, head_dim)
+            out_block_shape = (tile_n, rows_per_token, resolved_head_dim)
             scale_block_shape = (tile_n, rows_per_token)
             lane_block = 0
             out_shape = (
                 jax.ShapeDtypeStruct(
-                    (num_tokens, rows_per_token, head_dim), quant_dtype
+                    (num_tokens, rows_per_token, resolved_head_dim), quant_dtype
                 ),
                 jax.ShapeDtypeStruct((num_tokens, rows_per_token), jnp.float32),
             )
@@ -449,10 +474,14 @@ def _rope_call(
             )
             input_output_aliases = {}
 
-    assert head_dim % LANE == 0
+    assert resolved_head_dim % LANE == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
-    if quant_dtype is not None and head_dim != LANE:
-        raise ValueError(f"quantization requires head_dim == {LANE}, got {head_dim}")
+    # Quantization reduces per-head abs_max over the LANE-wide rotated block
+    # (the indexer's head_dim is exactly LANE), so head_dim must match LANE.
+    if quant_dtype is not None and resolved_head_dim != LANE:
+        raise ValueError(
+            f"quantization requires head_dim == {LANE}, got {resolved_head_dim}"
+        )
 
     kernel = functools.partial(
         _kernel,
@@ -461,7 +490,7 @@ def _rope_call(
         in_block_shape=in_block_shape,
         out_block_shape=out_block_shape,
         scale_block_shape=scale_block_shape,
-        head_dim=head_dim,
+        head_dim=resolved_head_dim,
         lane_block=lane_block,
         rotary_dim=rotary_dim,
         inverse=inverse,
@@ -529,6 +558,8 @@ def rope(
     )
 
 
+# Cannot use donate_argnames=("x",) here because 2D [T, H * D] inputs have a
+# different rank than the 3D [T, H, D] output (JAX rejects shape-mismatched donation).
 @functools.partial(
     jax.jit,
     static_argnames=("eps", "inverse", "name", "head_dim"),
@@ -542,7 +573,11 @@ def qnorm_rope(
     name: str = "qnorm_rope",
     head_dim: int | None = None,
 ) -> jax.Array:
-    """Per-head RMSNorm (no weight) fused with DeepSeek-V4 RoPE."""
+    """Per-head RMSNorm (no weight) fused with DeepSeek-V4 RoPE.
+
+    Accepts either 3D ``[T, H, D]`` or 2D ``[T, H * D]`` (with ``head_dim=D``),
+    always returning 3D ``[T, H, D]``.
+    """
     assert x.ndim in (2, 3)
     assert cos_sin.ndim == 2 and cos_sin.shape[0] == x.shape[0]
 
@@ -551,24 +586,29 @@ def qnorm_rope(
     tile_n = largest_divisor(num_tokens, cap=64)
 
     if x.ndim == 3:
-        head_dim = x.shape[-1] if head_dim is None else head_dim
+        if head_dim is not None and head_dim != x.shape[-1]:
+            raise ValueError(
+                f"head_dim={head_dim} does not match 3D x.shape[-1]={x.shape[-1]}"
+            )
+        resolved_head_dim = int(x.shape[-1])
         rows_per_token = x.shape[1]
-        in_block_shape: tuple[int, ...] = (tile_n, rows_per_token, head_dim)
+        in_block_shape: tuple[int, ...] = (tile_n, rows_per_token, resolved_head_dim)
         out_block_shape: tuple[int, ...] = in_block_shape
         out_shape = jax.ShapeDtypeStruct(x.shape, x.dtype)
         input_output_aliases = {0: 0}
     else:
         assert head_dim is not None, "head_dim is required for 2D qnorm_rope input"
-        assert x.shape[1] % head_dim == 0
-        rows_per_token = x.shape[1] // head_dim
+        resolved_head_dim = head_dim
+        assert x.shape[1] % resolved_head_dim == 0
+        rows_per_token = x.shape[1] // resolved_head_dim
         in_block_shape = (tile_n, x.shape[1])
-        out_block_shape = (tile_n, rows_per_token, head_dim)
+        out_block_shape = (tile_n, rows_per_token, resolved_head_dim)
         out_shape = jax.ShapeDtypeStruct(
-            (num_tokens, rows_per_token, head_dim), x.dtype
+            (num_tokens, rows_per_token, resolved_head_dim), x.dtype
         )
         input_output_aliases = {}
 
-    assert head_dim % LANE == 0
+    assert resolved_head_dim % LANE == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= LANE
 
     kernel = functools.partial(
@@ -577,7 +617,7 @@ def qnorm_rope(
         tile_n=tile_n,
         in_block_shape=in_block_shape,
         out_block_shape=out_block_shape,
-        head_dim=head_dim,
+        head_dim=resolved_head_dim,
         rotary_dim=rotary_dim,
         eps=eps,
         inverse=inverse,
@@ -755,7 +795,7 @@ def qnorm_rope_pair(
     jax.jit, static_argnames=("inverse", "quant_dtype", "name", "head_dim")
 )
 def rope_quant(
-    x: jax.Array,  # [num_tokens, head_dim] | [num_tokens, num_heads, head_dim]
+    x: jax.Array,  # [T, D], [T, H, D], or [T, H * D] (with head_dim=D)
     cos_sin: jax.Array,  # [num_tokens, rotary_dim] float32
     *,
     inverse: bool = False,
@@ -766,7 +806,11 @@ def rope_quant(
     """RoPE fused with per-row dynamic quantization of the rotated values.
 
     Same rotation as ``rope``, but the result is quantized to ``quant_dtype``
-    inside the kernel.
+    inside the kernel. When ``x`` is 2D ``[T, H * head_dim]`` and ``head_dim``
+    is provided, the kernel reshapes in VMEM and returns 3D quantized queries
+    ``[T, H, head_dim]`` and ``[T, H]`` scales. When ``x`` is 2D ``[T, LANE]``
+    and ``head_dim`` is ``None``, it preserves the 2D ``([T, LANE], [T])``
+    single-head contract.
     """
     return cast(
         tuple[jax.Array, jax.Array],
