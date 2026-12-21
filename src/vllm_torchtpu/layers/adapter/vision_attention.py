@@ -66,7 +66,10 @@ _VALID_VISION_ATTN_BACKENDS = ("auto", "v1", "v2")
 
 def vision_attn_backend(vllm_config: VllmConfig | None) -> str:
     """Return `tpu_vision_attn_backend` from additional_config; invalid raises."""
-    extra = getattr(vllm_config, "additional_config", None)
+    if vllm_config is None:
+        return "auto"
+    extra = vllm_config.additional_config
+    # Treat None or non-dict test stubs (e.g. MagicMock) as unset.
     if not isinstance(extra, dict):
         return "auto"
     additional_config = cast("dict[str, Any]", extra)

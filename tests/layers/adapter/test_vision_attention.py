@@ -59,7 +59,6 @@ def make_attention(
 
 def test_vision_attn_backend_additional_config():
     assert vision_attn_backend(None) == "auto"
-    assert vision_attn_backend(SimpleNamespace()) == "auto"
     assert vision_attn_backend(SimpleNamespace(additional_config=None)) == "auto"
     assert vision_attn_backend(SimpleNamespace(additional_config={})) == "auto"
     assert (
