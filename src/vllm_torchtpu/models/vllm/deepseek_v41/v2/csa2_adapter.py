@@ -420,6 +420,7 @@ def _select_gather_attend(
             jnp.clip(main_starts - start, 0, rows),
             page_size=main_page_size,
             onehot_requests=envs.TPU_ONEHOT_TABLE_LOOKUP,
+            bounded_lookup=True,
         )
         if following is not None:
             # Records before the pipeline's next step, so the gather is

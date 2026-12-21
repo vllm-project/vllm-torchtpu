@@ -752,7 +752,9 @@ def prepare_swa_metadata(
     return metadata, jnp.stack((left, right), axis=1), records.astype(jnp.int32)
 
 
-@functools.partial(jax.jit, static_argnames=("page_size", "onehot_requests"))
+@functools.partial(
+    jax.jit, static_argnames=("page_size", "onehot_requests", "bounded_lookup")
+)
 def prepare_main_records(
     selected: jax.Array,
     physical_pages: jax.Array,
@@ -760,6 +762,7 @@ def prepare_main_records(
     *,
     page_size: int,
     onehot_requests: bool = False,
+    bounded_lookup: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Resolve already-compacted logical selections; preserve stage gather reuse.
 
@@ -767,6 +770,9 @@ def prepare_main_records(
     guarantees all nonnegative selections are in range and form a valid prefix.
     Returns fixed [T,512] physical IDs and authoritative [T] valid-prefix counts.
     This operation belongs to the first gather for a source/index group only.
+    ``bounded_lookup`` (prefill score tiles) scans the page table only up to each
+    block's largest page (`records.lookup_main_records`); decode buckets keep the
+    window gather (their step programs measured slower with the kernel).
     """
     if selected.ndim != 2 or selected.shape[1] > 512 or page_size < 1:
         raise ValueError("CSA2 main selection width must be at most 512")
@@ -791,6 +797,18 @@ def prepare_main_records(
     tokens, width = selected.shape
     req = _requests(starts, tokens, onehot=onehot_requests)
     valid = (selected >= 0) & (jnp.arange(tokens)[:, None] < starts[-1])
+    counts = jnp.sum(valid, axis=1, dtype=jnp.int32)
+    if bounded_lookup and jax.default_backend() == "tpu":
+        from vllm_torchtpu.kernels.deepseek_v41.csa2 import records as main_records
+
+        if main_records.supported(physical_pages, page_size):
+            records = main_records.lookup_main_records(
+                jnp.where(valid, selected, -1),
+                physical_pages,
+                req,
+                page_size=page_size,
+            )
+            return records, counts
     logical = jnp.maximum(selected, 0)
     if jax.default_backend() == "tpu":
         from vllm_torchtpu.kernels.deepseek_v4.core_attention import sparse_mla
@@ -808,4 +826,4 @@ def prepare_main_records(
         pages = physical_pages[req[:, None], logical // page_size]
     records = jnp.where(valid, pages * page_size + logical % page_size, -1)
     records = jnp.pad(records, ((0, 0), (0, 512 - width)), constant_values=-1)
-    return records.astype(jnp.int32), jnp.sum(valid, axis=1, dtype=jnp.int32)
+    return records.astype(jnp.int32), counts
