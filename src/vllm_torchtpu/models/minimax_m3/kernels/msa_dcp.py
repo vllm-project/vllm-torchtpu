@@ -776,6 +776,27 @@ def _send_from_picks(
     pl.when(last)(lambda: exchange.finish(steps - 1, steps))
 
 
+def _one_smem_operand(kernel, operands):
+    """`local_candidates`' streamed `kernel` and `operands` with its SMEM
+    operands (the 1-D int32 arrays ``operands[:2]`` and ``operands[4:]``)
+    packed into one: the kernel's prologue copies each SMEM operand in and
+    waits for it (seven copies with the keys exchange's), each copy's
+    latency adding to the call. The kernel sees the same refs, as views of
+    the packed one."""
+    smem_ops = [*operands[:2], *operands[4:]]
+    sizes = [o.shape[0] for o in smem_ops]
+
+    def packed_kernel(smem_ref, scores_ref, pos_ref, *refs):
+        views, offset = [], 0
+        for size in sizes:
+            views.append(smem_ref.at[pl.ds(offset, size)])
+            offset += size
+        return kernel(views[0], views[1], scores_ref, pos_ref, *views[2:], *refs)
+
+    packed = jnp.concatenate([o.astype(jnp.int32) for o in smem_ops])
+    return packed_kernel, (packed, operands[2], operands[3])
+
+
 def _pick_chunk(num_cols: int, pretransposed: bool) -> int:
     """`_candidates_kernel_t`'s scan step: `_PICK_CHUNK` columns, or for
     pretransposed scores the widest sublane-aligned step dividing
@@ -1093,22 +1114,22 @@ def local_candidates(
         x_params = dict(collective_id=e.collective_id)
         if interpret:
             interpret = pltpu.InterpretParams()
+    scores_spec = (
+        pl.BlockSpec(memory_space=pl.ANY)
+        if stream
+        else pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
+        if pretransposed
+        else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
+    )
+    in_specs = [smem, *widths_spec, scores_spec, pos_spec, *x_specs]
+    operands = (*operands, *x_operands)
+    if transposed and stream and block_rows == _DENSE_ROWS:
+        kernel, operands = _one_smem_operand(kernel, operands)
+        in_specs = [smem, scores_spec, pos_spec]
     picked = tight_vmem.pallas_call(
         kernel,
         grid=grid,
-        in_specs=[
-            smem,
-            *widths_spec,
-            (
-                pl.BlockSpec(memory_space=pl.ANY)
-                if stream
-                else pl.BlockSpec((num_cols, block_rows), lambda i: (0, i))
-                if pretransposed
-                else pl.BlockSpec((block_rows, num_cols), lambda i: (i, 0))
-            ),
-            pos_spec,
-            *x_specs,
-        ],
+        in_specs=in_specs,
         out_specs=out_specs,
         out_shape=out_shape,
         scratch_shapes=scratch,
@@ -1119,7 +1140,7 @@ def local_candidates(
         ),
         interpret=interpret,
         name="minimax_m3_msa_dcp_candidates",
-    )(*operands, *x_operands)
+    )(*operands)
     sent = () if not with_exchange else (picked[1] if exchange is not None else None,)
     if keys_out:
         if not transposed_out:
