@@ -294,6 +294,42 @@ def test_single_host_replicas_return_every_rows_expert_ids(
     np.testing.assert_array_equal(np.asarray(out), np.asarray(run()))
 
 
+@pytest.mark.parametrize("routing_exchange", ROUTING_EXCHANGES)
+def test_single_host_replicas_return_expert_0_for_a_nan_row_with_hash_ids(
+    monkeypatch, single_host_mesh, routing_exchange
+):
+    """Hash ids are never 0 here, so the NaN row's ids are 0 only if the layer
+    masks them."""
+    pin_routing_exchange(monkeypatch, routing_exchange)
+    mesh = single_host_mesh
+    groups, rows, nan_row = _TP2_PERMUTED, 24, 1
+    rank, inputs = _make_inputs(mesh, groups, rows, WeightFormat.FP8)
+    ep = mesh.shape[AXIS]
+    sharding = NamedSharding(mesh, P(AXIS))
+    # Every member of a group holds the same rows, so we set the same local
+    # row on every shard.
+    gate = np.array(inputs[-1])
+    gate[nan_row::rows] = np.nan
+    slots = np.arange(rows * _TOPK).reshape(rows, _TOPK)
+    hash_ids = np.tile(1 + slots % (2 * ep - 1), (ep, 1)).astype(np.int32)
+    out, expert_ids = _run_layer(
+        mesh,
+        rank,
+        (*inputs[:-1], jax.device_put(gate, sharding)),
+        groups,
+        WeightFormat.FP8,
+        sharded_plan=True,
+        hash_topk_ids=jax.device_put(hash_ids, sharding),
+        return_expert_ids=True,
+        use_route_kernel=routing_exchange == "route_kernel",
+        program_check=lambda program: assert_program_runs(program, routing_exchange),
+    )
+    want = hash_ids.copy()
+    want[nan_row::rows] = 0
+    np.testing.assert_array_equal(np.asarray(expert_ids), want)
+    assert np.isfinite(np.asarray(out).astype(np.float32)).all()
+
+
 @pytest.mark.nightly
 @pytest.mark.parametrize(
     "weight_format", [WeightFormat.FP8, WeightFormat.FP4], ids=["fp8", "fp4"]
