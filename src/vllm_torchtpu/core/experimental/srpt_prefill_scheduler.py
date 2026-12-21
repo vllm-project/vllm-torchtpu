@@ -62,7 +62,7 @@ from itertools import chain
 
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.sched.async_scheduler import AsyncScheduler
-from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.output import CachedRequestData, SchedulerOutput
 from vllm.v1.core.sched.request_queue import SchedulingPolicy
 from vllm.v1.request import Request, RequestStatus
 
@@ -137,6 +137,46 @@ class SrptPrefillScheduler(AsyncScheduler):
         if target is not None:
             self._record_hold_outcome(target)
         return output
+
+    def _make_cached_request_data(
+        self,
+        running_reqs: list[Request],
+        resumed_reqs: list[Request],
+        num_scheduled_tokens: dict[str, int],
+        spec_decode_tokens: dict[str, list[int]],
+        req_to_new_blocks: dict[str, KVCacheBlocks],
+    ) -> CachedRequestData:
+        """vLLM's builder, minus the token ids no worker reads.
+
+        vLLM copies a request's whole token list into `all_token_ids` whenever
+        the request was not scheduled in the previous step. The worker reads
+        that entry only to restore the output tokens of a request it re-adds
+        (`GPUModelRunner._update_states`: async scheduling and
+        num_output_tokens > 0). A held or crowded-out prefill chunk has no
+        output tokens, yet resent its whole prompt when it ran again, which
+        the engine pickles and the worker unpickles before that step's
+        forward. The builder skips ids it takes as scheduled last step, so
+        those requests are added to that set for the call (vLLM 0.31: nothing
+        else in the builder reads it).
+        """
+        prev = self.prev_step_scheduled_req_ids
+        unread = {
+            r.request_id
+            for r in chain(running_reqs, resumed_reqs)
+            if r.num_output_tokens + r.num_output_placeholders == 0
+            and r.request_id not in prev
+        }
+        prev |= unread
+        try:
+            return super()._make_cached_request_data(
+                running_reqs,
+                resumed_reqs,
+                num_scheduled_tokens,
+                spec_decode_tokens,
+                req_to_new_blocks,
+            )
+        finally:
+            prev -= unread
 
     @staticmethod
     def _remaining(request: Request) -> int:
