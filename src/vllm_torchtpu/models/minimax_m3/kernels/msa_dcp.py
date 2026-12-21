@@ -787,7 +787,9 @@ def _send_from_picks(
             return (q + 1 < num) & (dst_ref[_clamp(q + 1, dst_ref)] < end)
 
         q = _clamp(jax.lax.while_loop(later, lambda q: q + 1, q), dst_ref)
-        return spec.heads * (src_ref[q] - dst_ref[q] + end) + 128 <= (i + 1) * rows
+        off = spec.heads * (src_ref[q] - dst_ref[q])
+        margin = jnp.where(off % 128 == 0, 0, 128)
+        return off + spec.heads * end + margin <= (i + 1) * rows
 
     def source(q, start):
         r = start & 127
