@@ -1205,6 +1205,9 @@ class TpuPlatform(Platform):
         # A malformed tpu_compile section fails here, where the config is first
         # known, not in each worker that arms the options.
         compile_options.get(vllm_config)
+        from vllm_torchtpu import tpu_info
+
+        tpu_info.parse_num_chips_override(vllm_config)
         if "USE_MOE_EP_KERNEL" in os.environ:
             raise ValueError(
                 "USE_MOE_EP_KERNEL is no longer supported and enables "
@@ -1247,6 +1250,7 @@ class TpuPlatform(Platform):
         # Before the activation patches: some install only for the features
         # the served model directory turns on.
         model_features.configure(vllm_config)
+        tpu_info.configure_num_chips(vllm_config)
         patch_registry.apply(
             "platform_activation",
             model_config=vllm_config.model_config,

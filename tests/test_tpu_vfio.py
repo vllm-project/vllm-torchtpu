@@ -32,6 +32,13 @@ _TPU7X_PCI_IDS = ("0x1ae0", "0x0076")
 _NIC_PCI_IDS = ("0x15b3", "0xa2dc")
 
 
+@pytest.fixture(autouse=True)
+def _reset_num_chips_override():
+    tpu_info.reset_num_chips_override()
+    yield
+    tpu_info.reset_num_chips_override()
+
+
 @contextlib.contextmanager
 def _captured_warnings(module_name: str = tpu_vfio.__name__):
     """Collect the WARNING and above messages that ``module_name`` logs.
@@ -528,30 +535,54 @@ def test_get_num_chips_unknown_google_pci_id_warns_and_falls_back(monkeypatch):
     assert tpu_info.get_num_chips() == 0
 
 
-def test_get_num_chips_honors_vllm_tpu_num_chips_override(monkeypatch):
+def test_get_num_chips_honors_tpu_num_chips_override(monkeypatch):
     # get_num_chips() also runs while vLLM resolves its platform, before
     # vllm.distributed.parallel_state can be imported.
     monkeypatch.setitem(sys.modules, "vllm.distributed.parallel_state", None)
     monkeypatch.setattr(tpu_info.glob, "glob", lambda pattern: ["/dev/accel0"])
     monkeypatch.setattr(tpu_info.os.path, "isdir", lambda path: False)
     monkeypatch.setattr(tpu_info, "count_vfio_tpu_chips", lambda: 2)
-    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "4")
+
+    cfg = types.SimpleNamespace(additional_config={tpu_info.TPU_NUM_CHIPS_KEY: 4})
+    assert tpu_info.configure_num_chips(cfg) == 4
 
     with _captured_warnings(tpu_info.__name__) as messages:
         assert tpu_info.get_num_chips() == 4
         assert tpu_info.get_num_chips() == 4
 
     assert len(messages) == 1
-    assert "VLLM_TPU_NUM_CHIPS=4" in messages[0]
+    assert tpu_info.TPU_NUM_CHIPS_KEY in messages[0]
+    assert "4" in messages[0]
     assert "/dev/accel*" in messages[0]
     assert "/dev/vfio*" in messages[0]
 
-    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "")
+    # None is a no-op so callers without a VllmConfig keep the active setting.
+    assert tpu_info.configure_num_chips(None) == 4
+    assert tpu_info.get_num_chips() == 4
+
+    # An explicit None or omitted key restores auto-detection.
+    assert (
+        tpu_info.configure_num_chips(
+            types.SimpleNamespace(additional_config={tpu_info.TPU_NUM_CHIPS_KEY: None})
+        )
+        is None
+    )
     assert tpu_info.get_num_chips() == 1
 
-    monkeypatch.setenv("VLLM_TPU_NUM_CHIPS", "0")
-    with pytest.raises(ValueError, match="VLLM_TPU_NUM_CHIPS"):
-        _ = tpu_info.get_num_chips()
+    assert (
+        tpu_info.configure_num_chips(types.SimpleNamespace(additional_config={}))
+        is None
+    )
+    assert tpu_info.get_num_chips() == 1
+
+    for bad_value in ("four", True, False, 0, -1, 2.5):
+        bad_cfg = types.SimpleNamespace(
+            additional_config={tpu_info.TPU_NUM_CHIPS_KEY: bad_value}
+        )
+        with pytest.raises(ValueError, match=tpu_info.TPU_NUM_CHIPS_KEY):
+            tpu_info.parse_num_chips_override(bad_cfg)
+        with pytest.raises(ValueError, match=tpu_info.TPU_NUM_CHIPS_KEY):
+            tpu_info.configure_num_chips(bad_cfg)
 
 
 def test_env_override_sc_offload_resolves_vfio_tpu_type(monkeypatch):
