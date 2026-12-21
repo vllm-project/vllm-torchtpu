@@ -98,15 +98,10 @@ if [[ -z ${AGENTX:-} ]]; then
     uv venv -q --clear -p 3.11 /root/agentx-venv >> "$out/stage.log" 2>&1 \
       && uv pip install -q -p /root/agentx-venv/bin/python agentx-harness==1.0.14 >> "$out/stage.log" 2>&1
   fi
+  # pyarrow 27.0.0 (2026-12-21) cannot parse the trace set's longest lines ("CAPACITY: ... document that big").
+  uv pip install -q -p /root/agentx-venv/bin/python pyarrow==26.0.1 >> "$out/stage.log" 2>&1
 fi
 export HF_HOME=${HF_HOME:-/root/hf-cache}
-# A download cut short leaves a truncated traces.jsonl that every later run on the pod fails to parse
-# (bc-w20d/e, 12-21): drop a cached trace set that does not parse, so the client fetches it again.
-for f in "$HF_HOME"/hub/datasets--semianalysisai--*/snapshots/*/*.jsonl; do
-  [[ -f $f ]] || continue
-  python3 -c 'import json,sys
-for line in open(sys.argv[1]): json.loads(line)' "$f" 2>/dev/null || { log "dropping unreadable cached trace $f"; rm -rf "${f%%/snapshots/*}"; }
-done
 "$AGENTX" --version > /dev/null 2>&1 || { log "agentx unavailable"; exit 3; }
 client_url=$url
 if [[ -n ${AGENTX_ROUTER_DP:-} ]]; then
