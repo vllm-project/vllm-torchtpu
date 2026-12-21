@@ -1545,6 +1545,7 @@ def test_workbench_js_pin_regime_preserves_eval_and_threads_workload_fields() ->
         "vmem_fit_headroom",
         "prefix_hit_rate",
         "dispatch_regime",
+        "op_overhead_us",
     ):
         assert field_name in read_body
 
@@ -5878,3 +5879,93 @@ def test_workbench_displays_confidence_flags_and_upload_js(tmp_path: Path) -> No
     assert raw_on["scope"] == "per_op"
     assert sorted(precal_body.keys()) == ["content_base64", "filename"]
     assert sorted(raw_off.keys()) == ["content_base64", "filename"]
+
+
+def test_serve_op_overhead_us_nullable_reset_and_read_payload_null(
+    tmp_path: Path,
+) -> None:
+    """Verify server op_overhead_us omit/null reset and JS readPayload null default."""
+    profile = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    custom_gap_us = 5.0
+    base_wl = advisor.WorkloadSpec(op_overhead_us=custom_gap_us)
+    state = _WorkbenchServerState(profile, chip_spec, base_workload=base_wl)
+
+    adv_req = {"phase": "decode", "batch": 16, "tp": 8, "ep": 8, "dcp": 1}
+    _, inherited_resp = _dispatch_post_route(state, "/api/advise", adv_req)
+    inherited_rep = _expect_dict(inherited_resp["report"])
+    inherited_gap = _expect_dict(
+        _expect_dict(inherited_rep["metrics"])["launch_gap_us"]
+    )
+    assert float(cast("float", inherited_gap["value"])) == pytest.approx(custom_gap_us)
+
+    _, reset_resp = _dispatch_post_route(
+        state, "/api/advise", {**adv_req, "op_overhead_us": None}
+    )
+    reset_rep = _expect_dict(reset_resp["report"])
+    reset_gap = _expect_dict(_expect_dict(reset_rep["metrics"])["launch_gap_us"])
+    assert float(cast("float", reset_gap["value"])) == pytest.approx(
+        advisor.constants.DEFAULT_LAUNCH_GAP_VAL_US
+    )
+    assert reset_gap["value"] != custom_gap_us
+
+    js_bin = _require_js_runtime()
+    sweep = advisor.advise_regimes(profile, chip_spec)
+    wb_html = advisor.render_workbench_html(profile, chip_spec, sweep, mode="live")
+    match = ADVISOR_DATA_RE.search(wb_html)
+    assert match is not None
+    seed = _expect_dict(json.loads(match.group(1).replace("<\\/", "</")))
+    regimes_list = [_expect_dict(r) for r in _expect_list(seed["regimes"])]
+    default_eval = dict(_expect_dict(seed["default_eval"]))
+    reg0 = dict(regimes_list[0])
+    reg0_wl = dict(_expect_dict(reg0["workload"]))
+    reg0_wl.pop("op_overhead_us", None)
+    reg0["workload"] = reg0_wl
+    reg1 = dict(regimes_list[1])
+    reg1_wl = dict(_expect_dict(reg1["workload"]))
+    explicit_gap_us = 3.5
+    reg1_wl["op_overhead_us"] = explicit_gap_us
+    reg1["workload"] = reg1_wl
+    reg2 = dict(regimes_list[2])
+    reg2_wl = dict(_expect_dict(reg2["workload"]))
+    reg2_wl["op_overhead_us"] = 0.0
+    reg2["workload"] = reg2_wl
+    regimes_list[0], regimes_list[1], regimes_list[2] = reg0, reg1, reg2
+    seed["regimes"] = regimes_list
+    seed["default_eval"] = default_eval
+
+    default_eval_json = json.dumps(default_eval)
+    mock_fetch_js = "\n".join(
+        [
+            "const adviseBodies = [];",
+            "var fetch = async (route, opts) => {",
+            "  const body = opts && opts.body ? JSON.parse(opts.body) : {};",
+            "  if (route === '/api/advise') adviseBodies.push(body);",
+            f"  return {{ ok: true, json: async () => ({default_eval_json}) }};",
+            "};",
+        ]
+    )
+    driver = tmp_path / "gjs_read_payload_op_overhead.js"
+    driver.write_text(
+        "\n".join(
+            [
+                *_browser_dom_preamble(seed, wb_html, mock_fetch_js=mock_fetch_js),
+                advisor.assets.load_workbench_js(),
+                "(async () => {",
+                "  window.wbPinRegime(0, 'A');",
+                "  window.wbSetDispatchRegime('auto');",
+                "  window.wbPinRegime(1, 'A');",
+                "  window.wbSetDispatchRegime('auto');",
+                "  window.wbPinRegime(2, 'A');",
+                "  window.wbSetDispatchRegime('auto');",
+                "  print(JSON.stringify(adviseBodies.map((b) => b.op_overhead_us)));",
+                "})().catch((err) => { print('ERR:' + err); });",
+            ]
+        ),
+        encoding="utf-8",
+    )
+    posted_gaps = _expect_list(json.loads(_run_workbench_js(js_bin, driver)))
+    assert len(posted_gaps) == CONFIDENCE_REGIME_COUNT
+    assert posted_gaps[0] is None
+    assert posted_gaps[1] == pytest.approx(explicit_gap_us)
+    assert posted_gaps[2] == 0.0

@@ -21,7 +21,7 @@ import json
 import math
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import cast, get_args
 
@@ -56,7 +56,10 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.__main__ import _run_cli_entrypoint
 from vllm_torchtpu.megakernel.advisor.cli import _disallowed_flags_for_mode
-from vllm_torchtpu.megakernel.advisor.regimes import _select_layouts
+from vllm_torchtpu.megakernel.advisor.regimes import (
+    _EvalTarget,
+    _select_layouts_for_target,
+)
 from vllm_torchtpu.megakernel.advisor.roofline import (
     EvaluatedScopes,
     ScopeEvalOptions,
@@ -182,7 +185,7 @@ def _build_workload_from_point(point: dict[str, object]) -> advisor.WorkloadSpec
 
 
 def _install_counting_eval(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    """Patch `verdict._evaluate_scopes_with_context` and return mutable call counter."""
+    """Patch `verdict.evaluate_scopes_with_context` and return mutable call counter."""
     call_counts = [0]
 
     def _counting_eval(
@@ -1738,7 +1741,7 @@ def test_uncalibrated_how_to_settle_mentions_no_unlanded_cli_flags() -> None:
 def test_advise_matches_evaluate_scopes_with_measurements_ring_plan(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Verify advise shares _evaluate_scopes_with_context once with evaluate_scopes."""
+    """Verify advise shares evaluate_scopes_with_context once with evaluate_scopes."""
     qwen_profile = advisor.resolve_model_profile("qwen3.5-397b")
     workload = advisor.WorkloadSpec(
         phase="decode", batch=16, tp=8, ep=8, moe_mode_explicit=True
@@ -3826,26 +3829,24 @@ def _assert_canonical_sharding_helpers() -> None:
     assert rec.hbm_used_gb == ref_advise.hbm_used_gb
 
     expected_dcp_four = 4
-    sel = _select_layouts(
-        q35,
-        chip,
+    eval_target = _EvalTarget(q35, chip)
+    sel = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
         advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=2),
         None,
     )
     assert sel.decode.tp == expected_dcp_four
     assert sel.decode.dcp == expected_dcp_four
-    sel_pcp1 = _select_layouts(
-        q35,
-        chip,
+    sel_pcp1 = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
         advisor.ParallelismSearchOptions(phase="decode", tp=1, dcp=4, pcp=1),
         None,
     )
     assert sel_pcp1.decode.tp == expected_dcp_four
-    sel_tp8 = _select_layouts(
-        q35,
-        chip,
+    sel_tp8 = _select_layouts_for_target(
+        eval_target,
         specs.WorkloadSpec(phase="decode"),
         advisor.ParallelismSearchOptions(phase="decode", tp=8, dcp=4, pcp=2),
         None,
@@ -3871,9 +3872,8 @@ def _assert_canonical_sharding_helpers() -> None:
     with pytest.raises(
         errors.MegakernelConfigError, match=r"tp=1 shorthand.*invalid when pcp > 1"
     ):
-        _select_layouts(
-            q35,
-            chip,
+        _select_layouts_for_target(
+            eval_target,
             specs.WorkloadSpec(phase="mixed"),
             advisor.ParallelismSearchOptions(phase="mixed", tp=1, dcp=4, pcp=2),
             None,
@@ -4246,8 +4246,10 @@ def test_vmem_budget_above_core_fit_emits_warning_and_v6e_headroom() -> None:
     assert vmem.fit_vmem_budget_bytes(chip_spec=v6e_spec) / mib_bytes == pytest.approx(
         expected_v6e_fit_mib
     )
-    assert "14 MiB" in constants.DEFAULT_SOURCES_PUBLIC["vmem_fit_headroom_bytes"]
-    assert "112.0 MiB" in constants.DEFAULT_SOURCES_PUBLIC["vmem_fit_headroom_bytes"]
+    assert constants.DEFAULT_SOURCES_PUBLIC["vmem_fit_headroom_bytes"].startswith(
+        "DERIVED:"
+    )
+    assert "tpu7x" in constants.DEFAULT_SOURCES_PUBLIC["vmem_fit_headroom_bytes"]
     assert vmem.fit_vmem_budget_bytes(
         tiles=Tiles(vmem_mib=62), chip_spec=tpu7x_spec
     ) / mib_bytes == pytest.approx(expected_tpu7x_fit_mib)
@@ -4366,3 +4368,64 @@ def test_tiles_vmem_exceeding_chip_usable_rejected() -> None:
         v6e_spec,
     )
     assert ok_v6e.vmem_budget_mib == pytest.approx(120.0)
+
+
+@pytest.mark.parametrize(
+    ("chip_name", "over_mib"),
+    [("tpu7x", 63), ("v6e", 127)],
+)
+def test_vmem_tiles_usable_plus_one_rejected(chip_name: str, over_mib: int) -> None:
+    """Verify Tiles.vmem_mib at usable_mib + 1 is rejected per chip."""
+    qwen = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec(chip_name)
+    usable_mib = chip_spec.vmem_usable_bytes // (1 << 20)
+    assert over_mib == usable_mib + 1
+    wl = advisor.WorkloadSpec(
+        phase="decode", batch=16, tp=8, ep=8, tiles=Tiles(vmem_mib=over_mib)
+    )
+    reasons, hard = vmem.collect_validation_reasons(qwen, wl, chip_spec)
+    assert hard is True
+    assert "tiles_vmem_exceeds_chip" in reasons
+    with pytest.raises(errors.MegakernelConfigError, match=r"tiles\.vmem_mib"):
+        advisor.advise(qwen, wl, chip_spec)
+
+
+def test_per_op_step_us_caller_override_never_promotes_validated_e2e(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify caller per_op_step_us never promotes confidence via source text."""
+    qwen = advisor.resolve_model_profile("qwen3.5-397b")
+    chip_spec = advisor.resolve_chip_spec("tpu7x")
+    cal_launch_only = advisor.load_measurements(
+        {
+            "schema": constants.MEASUREMENTS_SCHEMA,
+            "source": {"kind": "xprof_trace", "file": "cal.xplane.pb"},
+            "launch_gap_us": {"p50": 1.5, "p90": 2.0, "n": 10},
+        },
+        chip_name="tpu7x",
+    )
+    orig_resolve = verdict._resolve_per_op_baseline
+
+    def _renamed_source(
+        inputs: object, pp_totals: object
+    ) -> verdict._ResolvedPerOpBaseline:
+        """Return caller per_op baseline with non-standard source label."""
+        res = orig_resolve(
+            cast("verdict._EvalInputs", inputs),
+            cast(
+                "Mapping[advisor.FusionScope, verdict._PPStageTotals] | None", pp_totals
+            ),
+        )
+        return dataclasses.replace(res, source="reworded-source-text")
+
+    monkeypatch.setattr(verdict, "_resolve_per_op_baseline", _renamed_source)
+    caller_per_op_us = 250.0
+    rep = advisor.advise(
+        qwen,
+        advisor.WorkloadSpec(
+            phase="decode", batch=16, tp=8, ep=8, per_op_step_us=caller_per_op_us
+        ),
+        chip_spec,
+        measurements=cal_launch_only,
+    )
+    assert rep.confidence == "bounded"

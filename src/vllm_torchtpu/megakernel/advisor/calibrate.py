@@ -81,6 +81,7 @@ XPLANE_ANNOTATION_LINE_MARKERS: tuple[str, ...] = (
     "traceme",
     "framework",
 )
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Mapping, Sequence
@@ -309,9 +310,6 @@ class CalibrationSourceMeta(TypedDict, total=False):
     step_unit: str
 
 
-logger = logging.getLogger(__name__)
-
-
 class CalibrationPayload(TypedDict, total=False):
     """Schema `advisor.measurements.v1` JSON payload returned by `calibrate_trace`."""
 
@@ -501,11 +499,13 @@ def _build_compute_event(
 ) -> _ComputeEvent:
     """Construct a `_ComputeEvent` from microsecond timing and event metadata."""
     group_size_raw = _int_or_none(args.get("group_size"))
+    group_size = (
+        None if (group_size_raw is not None and group_size_raw <= 0) else group_size_raw
+    )
     raw_bytes = None
     for byte_key in (
         "bytes",
         "byte_size",
-        "bytes_accessed",
         "tensor_bytes",
         "all_reduce_bytes",
     ):
@@ -518,7 +518,7 @@ def _build_compute_event(
         end_us=start_us + duration_us,
         duration_us=duration_us,
         collective_op=_classify_collective(name),
-        group_size=group_size_raw,
+        group_size=group_size,
         byte_size=max(0, _int_or_none(raw_bytes) or 0),
     )
 

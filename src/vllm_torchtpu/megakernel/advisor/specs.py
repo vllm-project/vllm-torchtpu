@@ -196,7 +196,6 @@ __all__ = [
     "GainBasis",
     "HyperConnectionKind",
     "HyperConnectionSpec",
-    "KnobDomain",
     "LayerGroupCandidate",
     "LayerGroupSearchReport",
     "MeasurementsData",
@@ -214,10 +213,7 @@ __all__ = [
     "SearchPolicy",
     "StepFloorKind",
     "SupportStatus",
-    "WorkloadGeometryView",
     "WorkloadMeshView",
-    "WorkloadPriorsView",
-    "WorkloadScheduleView",
     "WorkloadSpec",
     "align_batch_to_dp",
     "as_mapping",
@@ -1467,36 +1463,8 @@ def resolve_scoped_measurements(
 
 
 @dataclass(frozen=True, slots=True)
-class KnobDomain:
-    """Bounded prior/search domain descriptor for BO/TVM parameter tuning."""
-
-    name: str
-    lo: float | None = None
-    hi: float | None = None
-    choices: tuple[object, ...] = ()
-    step: float | None = None
-    prior_source: str = ""
-
-
-COST_MODEL_DOMAIN_SPECS: tuple[tuple[str, float, str], ...] = (
-    ("default_launch_gap_val_us", 50.0, "constants.DEFAULT_LAUNCH_GAP_VAL_US"),
-    ("default_launch_gap_upper_us", 50.0, "constants.DEFAULT_LAUNCH_GAP_UPPER_US"),
-    ("compiled_xla_gap_p50_us", 20.0, "constants.COMPILED_XLA_GAP_P50_US"),
-    ("compiled_xla_gap_p90_us", 20.0, "constants.COMPILED_XLA_GAP_P90_US"),
-    ("unfused_eager_gap_us", 50.0, "constants.UNFUSED_EAGER_GAP_US"),
-)
-
-
-@dataclass(frozen=True, slots=True)
 class CostModelPriors:
     """Explicit tunable cost-model priors replacing hidden module constants."""
-
-    DOMAINS: ClassVar[Mapping[str, KnobDomain]] = MappingProxyType(
-        {
-            name: KnobDomain(name=name, lo=0.0, hi=hi, prior_source=src)
-            for name, hi, src in COST_MODEL_DOMAIN_SPECS
-        }
-    )
 
     default_launch_gap_val_us: float = DEFAULT_LAUNCH_GAP_VAL_US
     default_launch_gap_upper_us: float = DEFAULT_LAUNCH_GAP_UPPER_US
@@ -1509,7 +1477,13 @@ class CostModelPriors:
 
     def __post_init__(self) -> None:
         """Validate non-negative finite cost priors and ordered brackets."""
-        for name, _, _ in COST_MODEL_DOMAIN_SPECS:
+        for name in (
+            "default_launch_gap_val_us",
+            "default_launch_gap_upper_us",
+            "compiled_xla_gap_p50_us",
+            "compiled_xla_gap_p90_us",
+            "unfused_eager_gap_us",
+        ):
             _checked_float(getattr(self, name), f"CostModelPriors.{name}")
         if self.compiled_xla_gap_p90_us < self.compiled_xla_gap_p50_us:
             msg = "CostModelPriors.compiled_xla_gap_p90_us must be >= p50"
@@ -1640,21 +1614,6 @@ class HyperConnectionSpec:
 
 
 @dataclass(frozen=True, slots=True)
-class WorkloadGeometryView:
-    """Read-only sequence and batch geometry sub-view of `WorkloadSpec`."""
-
-    phase: Phase
-    batch: int
-    isl: int
-    osl: int
-    context: int
-    prefix_hit_rate: float
-    spec_tokens: int
-    chunk_size: int
-    batch_explicit: bool
-
-
-@dataclass(frozen=True, slots=True)
 class WorkloadMeshView:
     """Read-only 6-axis mesh parallelism sub-view of `WorkloadSpec`."""
 
@@ -1666,41 +1625,6 @@ class WorkloadMeshView:
     dcp: int
     pcp: int
     latent_proj_tp: int
-
-
-@dataclass(frozen=True, slots=True)
-class WorkloadScheduleView:
-    """Read-only schedule, tiling, and memory-plan sub-view of `WorkloadSpec`."""
-
-    microbatches: int
-    segment_layers: int
-    layer_groups: tuple[int, ...]
-    moe_mode: MoEMode
-    moe_mode_explicit: bool
-    vmem_alias: bool
-    vmem_fit_headroom: bool
-    dma_buffers: int
-    max_rows_per_call: int
-    kv_page_size: int
-    objective: ObjectiveMode
-    tiles: Tiles | None
-    ring_plan: RingPlan | None
-
-
-@dataclass(frozen=True, slots=True)
-class WorkloadPriorsView:
-    """Read-only overhead, budget, and efficiency prior sub-view of `WorkloadSpec`."""
-
-    op_overhead_us: float | None
-    vmem_budget_mib: float | None
-    hbm_utilization_cap: float
-    dispatch_regime: DispatchRegime
-    efficiency: EfficiencySpec
-    host_head_per_op_us: float
-    host_head_fused_us: float
-    host_head_explicit: bool
-    per_op_step_us: float | None
-    step_coverage: float | None
 
 
 @dataclass(frozen=True)
@@ -1847,24 +1771,9 @@ class WorkloadSpec:
         )
 
     @property
-    def geometry(self) -> WorkloadGeometryView:
-        """Return immutable batch and sequence geometry sub-view."""
-        return self._view(WorkloadGeometryView)
-
-    @property
     def mesh(self) -> WorkloadMeshView:
         """Return immutable 6-axis sharding degree sub-view."""
         return self._view(WorkloadMeshView)
-
-    @property
-    def schedule(self) -> WorkloadScheduleView:
-        """Return immutable scheduling and VMEM-tiling sub-view."""
-        return self._view(WorkloadScheduleView)
-
-    @property
-    def priors(self) -> WorkloadPriorsView:
-        """Return immutable overhead, headroom, and efficiency prior sub-view."""
-        return self._view(WorkloadPriorsView)
 
     def with_layout(
         self,

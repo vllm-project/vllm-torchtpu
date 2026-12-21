@@ -173,8 +173,8 @@ DEFAULT_SOURCES_PUBLIC: Mapping[str, str] = MappingProxyType(
         **SHARED_DEFAULT_CHIP_SOURCES,
         "vmem_usable_bytes": "CHOSEN: physical VMEM capacity minus 2 MiB reserve",
         "vmem_fit_headroom_bytes": (
-            "CHOSEN: 14 MiB below 126 MiB usable "
-            "(112.0 MiB fit budget = 87.5% of 128 MiB)"
+            "DERIVED: scaled from tpu7x usable-VMEM fit-to-capacity ratio "
+            "(fit_vmem_headroom_mib relative to total capacity minus reserve)"
         ),
         "ici_egress_bw_bytes_per_s": (
             "ASSUMED: Cloud TPU unidirectional ICI egress prior"

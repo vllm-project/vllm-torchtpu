@@ -727,7 +727,17 @@ def test_expert_block_k_mxfp4_dense_block_and_override_cascades() -> None:
     hyb = make_profile("hyb", **h1, **h2, **h3, **h4_d)
     assert RES(hyb, act_dtype="bf16").expert_act_dtype == "fp8"
     assert RES(hyb, act_dtype="bf16", kv_dtype="int8").expert_act_dtype == "fp8"
-    wu = RES(replace(hyb, state_dtype="bf16"), weight_dtype="fp8")
+    wu_cascade = RES(replace(hyb, state_dtype="bf16"), weight_dtype="fp8")
+    assert (wu_cascade.weight_dtype, wu_cascade.act_dtype, wu_cascade.expert_dtype) == (
+        "fp8",
+        "fp8",
+        "fp8",
+    )
+    assert (wu_cascade.expert_act_dtype, wu_cascade.dtype_source) == (
+        "",
+        "flag (weight_dtype, act_dtype, expert_act_dtype)",
+    )
+    wu = RES(replace(hyb, state_dtype="bf16"), weight_dtype="fp8", act_dtype="bf16")
     assert (wu.weight_dtype, wu.act_dtype, wu.expert_dtype) == ("fp8", "bf16", "fp8")
     assert (wu.expert_act_dtype, wu.dtype_source) == ("fp8", "flag (weight_dtype)")
     for fld, val in (("kv_dtype", "int8"), ("state_dtype", "fp16")):
@@ -1177,10 +1187,11 @@ def test_quant_sweep_spec_tokens_dcp_mesh_and_mxfp4_hf() -> None:
     s7 = advisor.advise_regimes(
         "qwen3.5-397b", "tpu7x", options=rso(base_workload=WL(spec_tokens=stok))
     )
+    assert any(e.phase == "mixed" for e in s7.regimes)
     for e in s7.regimes:
-        if e.phase != "verify":
+        if e.phase in ("decode", "prefill"):
             assert e.workload["spec_tokens"] == 0
-        elif not e.label.startswith("Spec Verify Saturated"):
+        elif e.phase == "mixed" or not e.label.startswith("Spec Verify Saturated"):
             assert e.workload["spec_tokens"] == stok
 
     sk = advisor.advise_regimes(

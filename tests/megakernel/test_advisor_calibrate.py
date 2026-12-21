@@ -4695,9 +4695,7 @@ def test_calibrate_warns_dropped_collectives_and_matches_zero_byte_ar(
     assert cal_zero.scopes[0].comm_us > uncal.scopes[0].comm_us
 
     # Verify byte stat alias extraction across trace event args.
-    for stat_idx, stat_key in enumerate(
-        ("bytes_accessed", "tensor_bytes", "all_reduce_bytes")
-    ):
+    for stat_idx, stat_key in enumerate(("tensor_bytes", "all_reduce_bytes")):
         alias_events = [
             *no_group_events[:5],
             {
@@ -4926,3 +4924,274 @@ def test_calibrate_perfetto_multihost_dedupes_steps_and_caps_xplane_size(
     monkeypatch.setattr(calibrate, "MAX_TRACE_BYTES", 64)
     with pytest.raises(errors.MegakernelConfigError, match="exceeds maximum size"):
         advisor.calibrate_trace(oversized_pb)
+
+
+def test_calibrate_group_size_zero_falls_back_and_bytes_accessed_ignored(
+    tmp_path: Path,
+) -> None:
+    """Verify group_size <= 0 falls back or warns and bytes_accessed is ignored."""
+    base_events: list[dict[str, object]] = [
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 1,
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 1,
+            "args": {"name": "python"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+        {
+            "ph": "X",
+            "name": "step",
+            "cat": "step",
+            "pid": 1,
+            "tid": 1,
+            "ts": 0.0,
+            "dur": 100.0,
+            "args": {"step_num": 0, "phase": "decode"},
+        },
+        {
+            "ph": "X",
+            "name": "step",
+            "cat": "step",
+            "pid": 1,
+            "tid": 1,
+            "ts": 200.0,
+            "dur": 100.0,
+            "args": {"step_num": 1, "phase": "decode"},
+        },
+        {
+            "ph": "X",
+            "name": "all-reduce.zero_gs",
+            "cat": "xla_op",
+            "pid": 1,
+            "tid": 2,
+            "ts": 210.0,
+            "dur": 25.0,
+            "args": {"group_size": 0, "bytes": ALL_REDUCE_BYTES},
+        },
+        {
+            "ph": "X",
+            "name": "all-reduce.neg_gs",
+            "cat": "xla_op",
+            "pid": 1,
+            "tid": 2,
+            "ts": 240.0,
+            "dur": 25.0,
+            "args": {"group_size": -1, "bytes": ALL_REDUCE_BYTES},
+        },
+    ]
+    zero_gs_trace = _write_json_trace(
+        tmp_path, "group_size_zero.json", _build_perfetto_trace(events=base_events)
+    )
+    dropped_count = 2
+    no_tp_payload = advisor.calibrate_trace(zero_gs_trace)
+    assert no_tp_payload["collectives"] == []
+    assert len(no_tp_payload["warnings"]) == 1
+    assert (
+        f"Dropped {dropped_count} collective event(s)" in no_tp_payload["warnings"][0]
+    )
+
+    with_tp_payload = advisor.calibrate_trace(
+        zero_gs_trace, options=advisor.CalibrateOptions(tp=TP_GROUP_SIZE)
+    )
+    assert len(with_tp_payload["collectives"]) == 1
+    assert with_tp_payload["collectives"][0]["group_size"] == TP_GROUP_SIZE
+    assert with_tp_payload["collectives"][0]["bytes"] == ALL_REDUCE_BYTES
+    assert with_tp_payload["collectives"][0]["n"] == dropped_count
+
+    bytes_acc_trace = _write_json_trace(
+        tmp_path,
+        "bytes_accessed_ignored.json",
+        _build_perfetto_trace(
+            events=[
+                *base_events[:5],
+                {
+                    "ph": "X",
+                    "name": "all-reduce.rw_stat",
+                    "cat": "xla_op",
+                    "pid": 1,
+                    "tid": 2,
+                    "ts": 210.0,
+                    "dur": 25.0,
+                    "args": {
+                        "group_size": TP_GROUP_SIZE,
+                        "bytes_accessed": ALL_REDUCE_BYTES,
+                    },
+                },
+            ]
+        ),
+    )
+    bytes_acc_payload = advisor.calibrate_trace(bytes_acc_trace)
+    assert len(bytes_acc_payload["collectives"]) == 1
+    assert bytes_acc_payload["collectives"][0]["bytes"] == 0
+
+
+def test_calibrate_perfetto_multihost_dedup_skewed_step_num_and_xla_modules(
+    tmp_path: Path,
+) -> None:
+    """Verify multi-host dedup with skewed step_num windows and XLA Modules spans."""
+    num_steps = 4
+    expected_steady_steps_total = (num_steps - 1) * EXPECTED_PAIR_COUNT
+    skewed_events: list[dict[str, object]] = [
+        {"ph": "M", "name": "process_name", "pid": 10, "args": {"name": "/host:CPU:0"}},
+        {"ph": "M", "name": "process_name", "pid": 11, "args": {"name": "/host:CPU:1"}},
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 1,
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 2,
+            "args": {"name": "/device:TPU:1"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 10,
+            "tid": 1,
+            "args": {"name": "python"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 11,
+            "tid": 1,
+            "args": {"name": "python"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 1,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+        {
+            "ph": "M",
+            "name": "thread_name",
+            "pid": 2,
+            "tid": 2,
+            "args": {"name": "XLA Ops"},
+        },
+    ]
+    step_dur = 40.0
+    skew_offset = 60.0
+    second_dev_offset = 70.0
+    for step_idx in range(num_steps):
+        ts_base = step_idx * 200.0
+        for op_name, op_offset in (
+            (f"fusion.{step_idx}", 5.0),
+            (f"skew_op.{step_idx}", second_dev_offset),
+        ):
+            skewed_events.extend(
+                {
+                    "ph": "X",
+                    "name": op_name,
+                    "cat": "xla_op",
+                    "pid": dev_pid,
+                    "tid": 2,
+                    "ts": ts_base + op_offset,
+                    "dur": 15.0,
+                }
+                for dev_pid in (1, 2)
+            )
+        skewed_events.extend(
+            {
+                "ph": "X",
+                "name": "step",
+                "cat": "step",
+                "pid": host_pid,
+                "tid": 1,
+                "ts": ts_base + shift,
+                "dur": step_dur,
+                "args": {"step_num": step_idx, "phase": "decode"},
+            }
+            for host_pid, shift in ((10, 0.0), (11, skew_offset))
+        )
+    skewed_trace = _write_json_trace(
+        tmp_path,
+        "multihost_skewed_step_num.json",
+        _build_perfetto_trace(events=skewed_events),
+    )
+    skewed_payload = advisor.calibrate_trace(skewed_trace)
+    assert skewed_payload["step_time_us"]["n"] == expected_steady_steps_total
+
+    # Two host PIDs emitting overlapping XLA Modules spans must not double-count.
+    mod_spec = _XlaModuleSpec(
+        num_layers=XLA_MODULE_DEFAULT_LAYERS, ranks=(1, 2), host_wraps=True
+    )
+    single_host_events = _xla_module_perfetto_events(mod_spec)
+    dup_host_events: list[dict[str, object]] = [
+        {"ph": "M", "name": "process_name", "pid": 0, "args": {"name": "/host:CPU:0"}},
+        {"ph": "M", "name": "process_name", "pid": 99, "args": {"name": "/host:CPU:1"}},
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 1,
+            "args": {"name": "/device:TPU:0"},
+        },
+        {
+            "ph": "M",
+            "name": "process_name",
+            "pid": 2,
+            "args": {"name": "/device:TPU:1"},
+        },
+        *single_host_events,
+    ]
+    dup_shift_us = XLA_MODULE_FIRST_OP_OFFSET_US - XLA_MODULE_START_OFFSET_US + 200.0
+    dup_dur_us = (
+        XLA_MODULE_AUX_OFFSET_US
+        + XLA_MODULE_AUX_DUR_US
+        - XLA_MODULE_START_OFFSET_US
+        - dup_shift_us
+    )
+    dup_host_events.extend(
+        {
+            **ev,
+            "pid": 99,
+            "ts": float(cast("float", ev["ts"])) + dup_shift_us,
+            "dur": dup_dur_us,
+        }
+        if ev.get("name") == mod_spec.module_name
+        else {**ev, "pid": 99, "ts": float(cast("float", ev["ts"])) + 2.0}
+        for ev in single_host_events
+        if ev.get("pid") == 0
+    )
+    expected_mod_steady = (XLA_MODULE_NUM_STEPS - 1) * EXPECTED_PAIR_COUNT
+    _, _, _, _, expected_span_us, _ = _xla_module_step_geometry(
+        XLA_MODULE_DEFAULT_LAYERS
+    )
+    expected_host_head_us = XLA_MODULE_FIRST_OP_OFFSET_US - XLA_MODULE_START_OFFSET_US
+    mod_trace = _write_json_trace(
+        tmp_path,
+        "multihost_xla_modules.json",
+        _build_perfetto_trace(events=dup_host_events),
+    )
+    mod_payload = advisor.calibrate_trace(
+        mod_trace,
+        options=advisor.CalibrateOptions(
+            chip="tpu7x", num_layers=XLA_MODULE_DEFAULT_LAYERS
+        ),
+    )
+    assert mod_payload["step_time_us"]["n"] == expected_mod_steady
+    assert mod_payload["host_head_us"]["n"] == expected_mod_steady
+    assert mod_payload["step_time_us"]["p50"] == pytest.approx(
+        expected_span_us, abs=QUANTILE_TOL_US
+    )
+    assert mod_payload["host_head_us"]["p50"] == pytest.approx(
+        expected_host_head_us, abs=QUANTILE_TOL_US
+    )

@@ -451,25 +451,6 @@ def score_parallelism_candidate(
     )
 
 
-def _evaluate_parallelism_candidate(
-    profile: ModelProfile,
-    chip_spec: ChipSpec,
-    workload: WorkloadSpec,
-    *,
-    opts: _SearchEvalOpts | None = None,
-) -> tuple[ParallelismRecommendation, bool] | None:
-    """Evaluate default/32K HBM fit and default-batch single-pass fusion fit."""
-    score = score_parallelism_candidate(
-        profile,
-        chip_spec,
-        workload,
-        opts=opts,
-    )
-    if score.invalid_reasons or score.recommendation is None:
-        return None
-    return score.recommendation, score.meets_pref
-
-
 def _search_spec_tokens(search: ParallelismSearchOptions, base: WorkloadSpec) -> int:
     """Return draft tokens per request for the layout candidates of `search`."""
     if search.phase not in ("verify", "mixed"):
@@ -849,19 +830,6 @@ def _select_layouts_for_target(
     )
 
 
-def _select_layouts(
-    profile: ModelProfile,
-    chip_spec: ChipSpec,
-    base: WorkloadSpec,
-    requested: ParallelismSearchOptions,
-    layout_preset: DeploymentPreset | None = None,
-) -> _SelectedLayouts:
-    """Return decode, prefill, and saturation layouts: preset, user, or auto-pick."""
-    return _select_layouts_for_target(
-        _EvalTarget(profile, chip_spec), base, requested, layout_preset
-    )
-
-
 def _build_disagg_handoff(
     profile: ModelProfile,
     chip_spec: ChipSpec,
@@ -1060,7 +1028,11 @@ def _build_reference_workloads(
             isl=spec.isl,
             osl=base.osl if spec.osl is None else spec.osl,
             context=base.context if spec.context is None else spec.context,
-            spec_tokens=spec_tokens if spec.use_spec_tokens else 0,
+            spec_tokens=(
+                spec_tokens
+                if spec.use_spec_tokens
+                else (base.spec_tokens if spec.phase == "mixed" else 0)
+            ),
             chunk_size=base.chunk_size if spec.chunk_size is None else spec.chunk_size,
             prefix_hit_rate=(
                 base.prefix_hit_rate

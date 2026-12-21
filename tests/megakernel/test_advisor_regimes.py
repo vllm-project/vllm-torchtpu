@@ -62,7 +62,6 @@ from vllm_torchtpu.megakernel.advisor.regimes import (
     _build_disagg_handoff,
     _build_reference_workloads,
     _EvalTarget,
-    _evaluate_parallelism_candidate,
     _SearchEvalOpts,
     _select_layouts_for_target,
     _with_preset_prefill,
@@ -4986,9 +4985,10 @@ def test_oom_regime_entry_zero_splits_preserves_infeasible_scope_bound() -> None
         context=4096,
         vmem_budget_mib=4.0,
     )
-    cand = _evaluate_parallelism_candidate(q35, chip, low_wl)
-    assert cand is not None
-    assert cand[1] is False
+    cand = regimes.score_parallelism_candidate(q35, chip, low_wl)
+    assert not cand.invalid_reasons
+    assert cand.recommendation is not None
+    assert cand.meets_pref is False
     low_ws = next(
         s for s in advisor.advise(q35, low_wl, chip).scopes if s.scope == "whole_step"
     )
@@ -5159,10 +5159,11 @@ def test_regime_search_measurements_dedup_and_tailoring_gaps(tmp_path: Path) -> 
         advisor.resolve_model_profile("qwen3.5-397b"),
         resolve_chip_spec("tpu7x"),
     )
-    assert (
-        _evaluate_parallelism_candidate(qwen, chip, specs.WorkloadSpec(tp=3, ep=1))
-        is None
+    bad_score = regimes.score_parallelism_candidate(
+        qwen, chip, specs.WorkloadSpec(tp=3, ep=1)
     )
+    assert bad_score.invalid_reasons
+    assert bad_score.recommendation is None
 
     pf_wl, exp_kv_split = specs.WorkloadSpec(phase="prefill", kv_split=2), 2
     pf_s = advisor.ParallelismSearchOptions(phase="prefill", base_workload=pf_wl)
@@ -5549,3 +5550,71 @@ def test_sweep_objective_both_preserves_split_flags(
     assert any(
         "layout_not_comparable" in entry.flags for entry in unequal_sweep.regimes
     )
+
+
+def test_mixed_regime_preserves_explicit_spec_tokens(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify Mixed Decode+Prefill keeps explicit spec_tokens across sweeps."""
+    explicit_spec = 5
+    sweep = advisor.advise_regimes(
+        "qwen3.5-397b",
+        "tpu7x",
+        options=advisor.RegimeSweepOptions(
+            base_workload=specs.WorkloadSpec(spec_tokens=explicit_spec)
+        ),
+    )
+    mixed_entry = next(e for e in sweep.regimes if e.phase == "mixed")
+    assert mixed_entry.workload["spec_tokens"] == explicit_spec
+    for entry in sweep.regimes:
+        if entry.phase in ("decode", "prefill"):
+            assert entry.workload["spec_tokens"] == 0
+
+    default_sweep = advisor.advise_regimes("qwen3.5-397b", "tpu7x")
+    default_mixed = next(e for e in default_sweep.regimes if e.phase == "mixed")
+    assert default_mixed.workload["spec_tokens"] == 0
+
+    batch = 16
+    cli_mixed = _main_json(
+        capsys,
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--phase",
+            "mixed",
+            "--batch",
+            str(batch),
+            "--chunk-size",
+            "256",
+            "--spec-tokens",
+            str(explicit_spec),
+        ],
+    )
+    cli_zero = _main_json(
+        capsys,
+        [
+            "--model",
+            "qwen3.5-397b",
+            "--phase",
+            "mixed",
+            "--batch",
+            str(batch),
+            "--chunk-size",
+            "256",
+            "--spec-tokens",
+            "0",
+        ],
+    )
+    assert (
+        int(cast("int", cli_mixed["active_tokens"]))
+        - int(cast("int", cli_zero["active_tokens"]))
+        == batch * explicit_spec
+    )
+    rec = advisor.recommend_parallelism(
+        advisor.resolve_model_profile("qwen3.5-397b"),
+        "tpu7x",
+        options=advisor.ParallelismSearchOptions(
+            phase="mixed", base_workload=specs.WorkloadSpec(spec_tokens=explicit_spec)
+        ),
+    )
+    assert rec.spec_tokens == explicit_spec

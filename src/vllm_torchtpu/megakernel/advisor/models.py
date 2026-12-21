@@ -1001,11 +1001,21 @@ def _extract_quant_fields(
         and eff_exp_bk == MXFP4_BLOCK_K
     ):
         raw_expert_dtype = "mxfp4"
-    if dense_unquantized and block_k > 0:
-        expert_weight_block_k = (
-            block_k if expert_weight_block_k is None else expert_weight_block_k
-        )
-        block_k = 0
+    if dense_unquantized:
+        if block_k > 0:
+            if expert_weight_block_k is None:
+                expert_weight_block_k = block_k
+            block_k = 0
+        elif (
+            expert_weight_block_k is None
+            and (
+                not raw_expert_dtype
+                or raw_expert_dtype in (QUANT_SUB_8BIT_WEIGHT_DTYPES | INT_QUANT_DTYPES)
+            )
+            and (q_spec := _quant_method_specs().get(q_method)) is not None
+            and q_spec.default_block_k > 0
+        ):
+            expert_weight_block_k = q_spec.default_block_k
     return _QuantFields(
         torch_dtype=torch_dtype,
         quant_method=q_method,
@@ -1297,13 +1307,6 @@ def _validate_hf_profile(
             and (profile.linear_key_heads < 1 or profile.linear_value_heads < 1),
             "Model with linear-attention layers missing GDN/KDA key/value head counts",
         ),
-        (
-            profile.q_lora_rank > 0
-            and profile.kv_lora_rank == 0
-            and profile.o_lora_rank == 0,
-            f"q_lora_rank ({profile.q_lora_rank}) requires kv_lora_rank > 0 or "
-            "o_lora_rank > 0",
-        ),
     )
     for bad, msg in checks:
         if bad:
@@ -1479,7 +1482,12 @@ def parse_hf_config_profile(
         hyper_connection=hyper_connection,
     )
     _validate_hf_profile(profile, raw_layer_types)
-    return finalize_model_profile(profile)
+    try:
+        return finalize_model_profile(profile)
+    except errors.MegakernelConfigError as exc:
+        if isinstance(exc, UnsupportedArchitectureError):
+            raise
+        raise UnsupportedArchitectureError(str(exc)) from exc
 
 
 def parse_preset_hyper_connection(raw_entry: object) -> HyperConnectionSpec | None:
@@ -1762,6 +1770,45 @@ def _validated_precision_overrides(overrides: DtypeOverrides) -> dict[str, str]:
     return {k: _require_known_dtype(v, k) for k, v in normalized.items()}
 
 
+def _resolve_precision_dtypes(
+    model_profile: ModelProfile, normalized: Mapping[str, str]
+) -> tuple[str, str, str, str]:
+    """Resolve effective weight, expert, activation, and expert-act dtypes."""
+    cur_weight = model_profile.weight_dtype.strip().lower()
+    cur_expert = (model_profile.expert_dtype or cur_weight).strip().lower()
+    cur_act = model_profile.act_dtype.strip().lower()
+    cur_expert_act = model_profile.expert_act_dtype.strip().lower()
+    resolved_weight = normalized.get("weight_dtype", cur_weight)
+    weight_changed = resolved_weight != cur_weight
+    distinct_exp = bool(model_profile.expert_dtype and cur_expert != cur_weight)
+    if (expert_override := normalized.get("expert_dtype")) is not None:
+        resolved_expert = expert_override
+    elif weight_changed and not distinct_exp:
+        resolved_expert = resolved_weight
+    else:
+        resolved_expert = cur_expert
+    if (act_override := normalized.get("act_dtype")) is not None:
+        resolved_act = act_override
+    elif weight_changed:
+        resolved_act = (
+            "fp8"
+            if resolved_weight in QUANT_SUB_8BIT_WEIGHT_DTYPES
+            else resolved_weight
+        )
+    else:
+        resolved_act = cur_act
+    if (expert_act_override := normalized.get("expert_act_dtype")) is not None:
+        resolved_expert_act = expert_act_override
+    elif resolved_act != cur_act or (
+        resolved_expert != cur_expert
+        and resolved_expert not in (QUANT_SUB_8BIT_WEIGHT_DTYPES | INT_QUANT_DTYPES)
+    ):
+        resolved_expert_act = ""
+    else:
+        resolved_expert_act = cur_expert_act
+    return resolved_weight, resolved_expert, resolved_act, resolved_expert_act
+
+
 def resolve_precision(
     model_profile: ModelProfile, overrides: DtypeOverrides
 ) -> ModelProfile:
@@ -1771,35 +1818,16 @@ def resolve_precision(
         return model_profile
     cur_weight = model_profile.weight_dtype.strip().lower()
     cur_expert = (model_profile.expert_dtype or cur_weight).strip().lower()
-    cur_act = model_profile.act_dtype.strip().lower()
-    cur_expert_act = model_profile.expert_act_dtype.strip().lower()
-    resolved_weight = normalized.get("weight_dtype", cur_weight)
+    resolved_weight, resolved_expert, resolved_act, resolved_expert_act = (
+        _resolve_precision_dtypes(model_profile, normalized)
+    )
     weight_changed = resolved_weight != cur_weight
-    distinct_exp = bool(model_profile.expert_dtype and cur_expert != cur_weight)
-    expert_override = normalized.get("expert_dtype")
-    if expert_override is not None:
-        resolved_expert = expert_override
-    elif weight_changed and not distinct_exp:
-        resolved_expert = resolved_weight
-    else:
-        resolved_expert = cur_expert
     expert_changed = resolved_expert != cur_expert
-    resolved_act = normalized.get("act_dtype", cur_act)
-    act_changed = resolved_act != cur_act
-    if (expert_act_override := normalized.get("expert_act_dtype")) is not None:
-        resolved_expert_act = expert_act_override
-    elif act_changed or (
-        expert_changed
-        and resolved_expert not in (QUANT_SUB_8BIT_WEIGHT_DTYPES | INT_QUANT_DTYPES)
-    ):
-        resolved_expert_act = ""
-    else:
-        resolved_expert_act = cur_expert_act
     prev_fields = {
         "weight_dtype": cur_weight,
         "expert_dtype": cur_expert,
-        "act_dtype": cur_act,
-        "expert_act_dtype": cur_expert_act,
+        "act_dtype": model_profile.act_dtype.strip().lower(),
+        "expert_act_dtype": model_profile.expert_act_dtype.strip().lower(),
         "kv_dtype": model_profile.kv_dtype.strip().lower(),
         "state_dtype": model_profile.state_dtype.strip().lower(),
     }

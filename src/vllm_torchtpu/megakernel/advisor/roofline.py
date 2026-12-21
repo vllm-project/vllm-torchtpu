@@ -2991,8 +2991,10 @@ def resolve_launch_gap_spec(
         0.0,
         priors.default_launch_gap_upper_us,
         "ASSUMED",
-        "uncalibrated TPU host/device launch gap prior [0.0, 8.0] us "
-        "(0.0 us applied to floor; 2.0 us nominal dispatch prior)",
+        f"uncalibrated TPU host/device launch gap prior "
+        f"[0.0, {priors.default_launch_gap_upper_us:.1f}] us "
+        f"(0.0 us applied to floor; "
+        f"{priors.default_launch_gap_val_us:.1f} us nominal dispatch prior)",
         apply_override=False,
     )
 

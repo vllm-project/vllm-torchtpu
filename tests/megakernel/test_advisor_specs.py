@@ -25,7 +25,7 @@ import pkgutil
 import re
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, cast, get_args
+from typing import TYPE_CHECKING, Any, cast, get_args
 
 import jax.numpy as jnp
 import pytest
@@ -37,6 +37,7 @@ from tests.megakernel.advisor_test_helpers import (
     load_hf_snapshot,
     load_hf_snapshot_config,
     load_preset_hf_snapshots,
+    make_vector_chip,
     scope_by_name,
 )
 from vllm_torchtpu import tpu_info
@@ -75,7 +76,7 @@ NEGATIVE_CONTROL_SNAPSHOTS = frozenset({"kimi-k3.1-pro", "qwen3.8-2.4t", "deepse
 
 
 def _supports_hf_config(raw_config: Mapping[str, object]) -> None:
-    """Validate that an HF config mapping parses cleanly and matches a preset."""
+    """Validate that an HF config mapping parses cleanly."""
     models.model_profile_from_hf_config(raw_config, name="model")
 
 
@@ -501,8 +502,9 @@ def test_dtype_source_provenance_and_default_fallback() -> None:
     assert qwen_profile.dtype_source == "preset (qwen3.5-397b)"
 
     flag_profile = models.resolve_model_profile("qwen3.5-397b", weight_dtype="bf16")
-    assert flag_profile.dtype_source == "flag (weight_dtype, expert_dtype)"
+    assert flag_profile.dtype_source == "flag (weight_dtype, expert_dtype, act_dtype)"
     assert flag_profile.weight_dtype == "bf16"
+    assert flag_profile.act_dtype == "bf16"
 
     qwen_cfg = load_hf_snapshot_config("qwen3.5-397b")
     quant_profile = models.model_profile_from_hf_config(qwen_cfg)
@@ -1137,7 +1139,8 @@ def test_resolve_model_profile_dict_and_distinct_expert_dtype_overrides() -> Non
     assert dict_override.name == "qwen3.5-397b"
     assert dict_override.weight_dtype == "bf16"
     assert dict_override.expert_dtype == "bf16"
-    assert dict_override.dtype_source == "flag (weight_dtype, expert_dtype)"
+    assert dict_override.act_dtype == "bf16"
+    assert dict_override.dtype_source == "flag (weight_dtype, expert_dtype, act_dtype)"
 
     direct_override = models.model_profile_from_hf_config(qwen_cfg, weight_dtype="bf16")
     assert direct_override.name == "qwen3.5-397b"
@@ -1161,10 +1164,10 @@ def test_resolve_model_profile_dict_and_distinct_expert_dtype_overrides() -> Non
         (
             "kimi-k3",
             {"weight_dtype": "fp8"},
-            ("mxfp4", 0, 32, "bf16", "flag (weight_dtype)"),
+            ("mxfp4", 0, 32, "fp8", "flag (weight_dtype, act_dtype)"),
         ),
         ("kimi-k3", {"expert_dtype": "fp8"}, ("fp8", 0, 0, "bf16", None)),
-        ("qwen3.5-397b", {"weight_dtype": "bf16"}, ("bf16", 0, 0, "fp8", None)),
+        ("qwen3.5-397b", {"weight_dtype": "bf16"}, ("bf16", 0, 0, "bf16", None)),
         ("qwen3.5-397b", {"expert_dtype": "mxfp4"}, ("mxfp4", 128, 32, "fp8", None)),
     ],
 )
@@ -1403,16 +1406,25 @@ def test_cli_accepts_act_dtype_and_hf_repo_flags(
     mp = sweep["model_profile"]
     assert (mp["act_dtype"], mp["dtype_source"]) == ("fp8", "flag (act_dtype)")
 
-    hf_home = tmp_path / "hf_cache"
+    non_preset_repo = "testorg/q35-copy"
+    fake_home = tmp_path / "hf_home"
+    monkeypatch.setattr(Path, "home", lambda: fake_home)
+    with pytest.raises(models.UnsupportedArchitectureError):
+        models.resolve_model_profile(non_preset_repo)
     snap_dir = (
-        hf_home / "hub" / "models--Qwen--Qwen3.5-397B-A17B-FP8" / "snapshots" / "rev1"
+        fake_home
+        / ".cache"
+        / "huggingface"
+        / "hub"
+        / "models--testorg--q35-copy"
+        / "snapshots"
+        / "rev1"
     )
     snap_dir.mkdir(parents=True)
     (snap_dir / "config.json").write_text(
         json.dumps(load_hf_snapshot_config("qwen3.5-397b")), encoding="utf-8"
     )
-    monkeypatch.setenv("HF_HOME", str(hf_home))
-    hf_args = ["--hf-repo", "Qwen/Qwen3.5-397B-A17B-FP8", "--tp", "8", "--ep", "8"]
+    hf_args = ["--hf-repo", non_preset_repo, "--tp", "8", "--ep", "8"]
     assert cli.main([*hf_args, "--json", "-"]) == 0
     assert json.loads(capsys.readouterr().out)["model"] == "qwen3.5-397b"
 
@@ -2202,3 +2214,105 @@ def test_chipspec_to_dict_json_round_trip() -> None:
     sw_d = regimes.advise_regimes("qwen3.5-397b", cs).to_dict()
     assert json.dumps(rep_d, allow_nan=False)
     assert json.dumps(sw_d, allow_nan=False)
+
+
+def test_hf_mxfp8_skipped_attention_omitted_block_k_prices_experts() -> None:
+    """Verify MXFP8 skipped-attention HF config without block_k prices experts."""
+    cfg = copy.deepcopy(load_hf_snapshot_config("qwen3.5-397b"))
+    text_cfg = cast("dict[str, object]", cfg["text_config"])
+    layer_types = cast("list[str]", text_cfg["layer_types"])
+    cfg["quantization_config"] = {
+        "quant_method": "mxfp8",
+        "modules_to_not_convert": [
+            f"model.language_model.layers.{idx}.self_attn.q_proj"
+            for idx, tok in enumerate(layer_types)
+            if tok == "full_attention"
+        ],
+    }
+    prof = models.parse_hf_config_profile(cfg, name="q35-mxfp8-skip")
+    assert (prof.weight_dtype, prof.expert_dtype) == ("bf16", "fp8")
+    assert prof.weight_block_k == 0
+    assert prof.expert_weight_block_k == constants.MXFP8_BLOCK_K
+    assert models.effective_expert_weight_block_k(prof) == constants.MXFP8_BLOCK_K
+
+    wl = specs.WorkloadSpec(phase="decode", batch=16, tp=8, ep=8)
+    chip = make_vector_chip()
+    priced = scope_by_name(roofline.evaluate_scopes(prof, wl, chip), "per_op")
+    unblocked = scope_by_name(
+        roofline.evaluate_scopes(
+            dataclasses.replace(prof, expert_weight_block_k=0), wl, chip
+        ),
+        "per_op",
+    )
+    assert priced.compute_us > unblocked.compute_us
+
+
+def test_resolve_precision_weight_dtype_bf16_lowers_unoverridden_act_dtype() -> None:
+    """Verify weight_dtype=bf16 lowers un-overridden fp8 act_dtype to bf16."""
+    qwen = models.resolve_model_profile("qwen3.5-397b")
+    assert (qwen.weight_dtype, qwen.act_dtype) == ("fp8", "fp8")
+
+    lowered = models.resolve_precision(qwen, {"weight_dtype": "bf16"})
+    assert (lowered.weight_dtype, lowered.expert_dtype, lowered.act_dtype) == (
+        "bf16",
+        "bf16",
+        "bf16",
+    )
+    assert lowered.dtype_source == "flag (weight_dtype, expert_dtype, act_dtype)"
+
+    explicit_act = models.resolve_precision(
+        qwen, {"weight_dtype": "bf16", "act_dtype": "fp8"}
+    )
+    assert (explicit_act.weight_dtype, explicit_act.act_dtype) == ("bf16", "fp8")
+
+    kimi = models.resolve_model_profile("kimi-k3")
+    raised = models.resolve_precision(kimi, {"weight_dtype": "fp8"})
+    assert (raised.weight_dtype, raised.act_dtype) == ("fp8", "fp8")
+
+    prefill_wl = specs.WorkloadSpec(phase="prefill", batch=1, isl=512, tp=8, ep=8)
+    tpu7x = chips.resolve_chip_spec("tpu7x")
+    explicit_bf16 = models.resolve_precision(
+        qwen, {"weight_dtype": "bf16", "act_dtype": "bf16"}
+    )
+    lowered_ctx = _build_scope_context(lowered, prefill_wl, tpu7x)
+    assert lowered_ctx.peak_attn == pytest.approx(tpu7x.bf16_flops_per_s)
+    assert scope_by_name(
+        roofline.evaluate_scopes(lowered, prefill_wl, tpu7x), "per_op"
+    ).compute_us == pytest.approx(
+        scope_by_name(
+            roofline.evaluate_scopes(explicit_bf16, prefill_wl, tpu7x), "per_op"
+        ).compute_us
+    )
+
+
+@pytest.mark.parametrize(
+    ("bad_kwargs", "match_pat"),
+    [
+        ({"default_launch_gap_val_us": -0.5}, "default_launch_gap_val_us"),
+        ({"default_launch_gap_val_us": float("nan")}, "default_launch_gap_val_us"),
+        ({"default_launch_gap_upper_us": -1.0}, "default_launch_gap_upper_us"),
+        ({"default_launch_gap_upper_us": 1.0}, "default_launch_gap_upper_us"),
+        ({"compiled_xla_gap_p50_us": -0.1}, "compiled_xla_gap_p50_us"),
+        ({"compiled_xla_gap_p90_us": 0.5}, "compiled_xla_gap_p90_us"),
+        ({"unfused_eager_gap_us": float("inf")}, "unfused_eager_gap_us"),
+        ({"unfused_eager_gap_us": -2.0}, "unfused_eager_gap_us"),
+        (
+            {"collective_latency_us_bracket": (-0.1, 2.0)},
+            r"collective_latency_us_bracket\[0\]",
+        ),
+        (
+            {"collective_latency_us_bracket": (3.0, 2.0)},
+            r"collective_latency_us_bracket\[1\]",
+        ),
+        (
+            {"collective_latency_us_bracket": (0.0, float("nan"))},
+            r"collective_latency_us_bracket\[1\]",
+        ),
+    ],
+)
+def test_cost_model_priors_post_init_validation_errors(
+    bad_kwargs: dict[str, object], match_pat: str
+) -> None:
+    """Verify CostModelPriors rejects negative, non-finite, and unordered brackets."""
+    with pytest.raises(errors.MegakernelConfigError, match=match_pat):
+        specs.CostModelPriors(**cast("dict[str, Any]", bad_kwargs))

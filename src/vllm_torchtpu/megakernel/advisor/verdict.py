@@ -2317,7 +2317,7 @@ def _apply_throughput_and_divisibility(
     has_measured_e2e_per_op = (
         is_cal
         and gains.per_op_tag == "MEASURED"
-        and gains.per_op_source != "caller WorkloadSpec.per_op_step_us"
+        and inputs.effective_workload.per_op_step_us is None
         and not (per_stage_scaled and gains.per_op_is_per_stage)
     )
     has_e2e = (
