@@ -1003,3 +1003,91 @@ def test_fp4_agrees_across_every_weight_schedule(at_prefetch_depth):
             deepest,
             err_msg=f"depth {depth} disagrees with the deepest schedule",
         )
+
+
+def test_sp_build_options_match_the_plain_build():
+    """The MiniMax-M3 SP op's build (bf16 wire, per-column e4m3 weights,
+    256-row slab tiles, caller's picks) with its two input forms: the
+    grouped matmul's bf16-pair block scales (`packed_scales`) and rows that
+    arrive quantized (`x_scale`) give the plain build's bits, routeless rows
+    included, and both track the dense reference."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS  # the Mosaic combine's path
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 46, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    # Served scales are bf16-exact (MOE_REQUANTIZE_SCALE_DTYPE=bfloat16).
+    scales = [s.astype(jnp.bfloat16).astype(jnp.float32) for s in scales]
+
+    def colscale_decoded(w, s):
+        """The weight the kernel contracts: each column requantized to e4m3
+        with one scale (`kernel.requant_colscale_chunk`, per column)."""
+        col = jnp.max(s, axis=1, keepdims=True) * (6.0 / float(jnp.finfo(FP8).max))
+        ratio = (s / jnp.where(col == 0, 1.0, col)).astype(jnp.bfloat16)
+        blocks = w.astype(jnp.bfloat16).reshape(w.shape[0], s.shape[1], qb, -1)
+        w8 = (blocks * ratio[:, :, None, :]).astype(FP8).astype(jnp.float32)
+        return (w8 * col[:, :, None, :]).reshape(w.shape)
+
+    decoded = [colscale_decoded(w, s) for w, s in zip(weights, scales)]
+    pairs = [scale_pairs.pack(s[:, :, None, :]) for s in scales]
+    x, gating = _make_inputs(mesh, 47, tokens=tokens, hidden=hidden, e_total=e_total)
+    # Every fourth row of the first shard routes nowhere (a padded row).
+    rows = jnp.arange(tokens)[:, None]
+    gating = jnp.where((rows % 4 == 0) & (rows < tokens // EP), jnp.nan, gating)
+    _, ids = lax.top_k(jnp.nan_to_num(gating, nan=0.0), topk)
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=256,
+        height_rungs=2,
+        commit_slab=True,
+        weight_format=WeightFormat.FP4,
+        rhs_qb=qb,
+        hash_topk_ids=ids.astype(jnp.int32),
+        wire_dtype=jnp.bfloat16,
+        fp4_colscale=True,
+    )
+    plain = np.asarray(fused_ep_moe_v2(x, *weights, *scales, gating, **common))
+    q, q_scale = kernel.rowquant_fp8(x)
+    sp = np.asarray(
+        fused_ep_moe_v2(
+            q,
+            *weights,
+            *pairs,
+            gating,
+            packed_scales=True,
+            x_scale=q_scale,
+            sharded_plan=True,
+            **common,
+        )
+    )
+    assert sp.dtype == plain.dtype == jnp.bfloat16
+    np.testing.assert_array_equal(sp, plain)
+    routeless = np.asarray((rows[:, 0] % 4 == 0) & (rows[:, 0] < tokens // EP))
+    np.testing.assert_array_equal(sp[routeless].astype(np.float32), 0.0)
+
+    live = ~routeless
+    ref = np.asarray(
+        _dense_reference(mesh, x, *decoded, None, None, gating, topk=topk, hash_ids=ids)
+    )
+    error = _relative_l2(sp[live], ref[live])
+    assert error < FP8_RELATIVE_BOUND, f"relative L2 {error}"
+    assert _worst_token_relative_l2(sp[live], ref[live]) < FP8_TOKEN_BOUND
+    wrong = np.asarray(
+        _dense_reference(
+            mesh,
+            x,
+            jnp.roll(decoded[0], 1, axis=0),
+            jnp.roll(decoded[1], 1, axis=0),
+            None,
+            None,
+            gating,
+            topk=topk,
+            hash_ids=ids,
+        )
+    )
+    assert _relative_l2(sp[live], wrong[live]) > ROTATED_CONTROL_FACTOR * error
