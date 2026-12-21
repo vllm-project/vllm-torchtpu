@@ -699,12 +699,14 @@ def _select_fp8_indexer_jax(
     def score(
         start, rows, inputs, *, pipelined, group=None, maxima=False, outputs="maxima"
     ):
-        """Scores of `rows` queries from `start`; decode tiles share the inputs.
+        """Scores of `rows` queries from `start`; pipelined tiles share the
+        inputs (the scorer reads its rows from `query_start`), so no tile
+        copies its queries, weights and lengths out first.
 
         `maxima` also returns the scores' block maxima for block top-k, and/or
         publication keys, per `outputs` (fp8_paged_mqa_logits block_outputs).
         """
-        shared = pipelined and prefill_chunk_rows is None
+        shared = pipelined
         queries, row_weights, row_lengths = (
             inputs[:3]
             if shared
