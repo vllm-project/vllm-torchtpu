@@ -1065,6 +1065,14 @@ class RayDistributedExecutorV2(RayExecutorV2):
                         local_world_size=local_world_size,
                     )
                 )
+            else:
+                # TpuPlatform.ray_noset_device_env_vars stops Ray from writing
+                # TPU_HOST_BOUNDS=1,1,1, which also stops Ray from setting
+                # TPU_VISIBLE_CHIPS. Propagate Ray's allocated physical chip id
+                # explicitly so sub-host placements (where engine_local_rank is
+                # 0..) do not collide on chip 0.. in TPUWorker.init_device().
+                worker_env_vars["TPU_VISIBLE_CHIPS"] = str(slice_local_rank)
+                worker_env_vars["TPU_VISIBLE_DEVICES"] = str(slice_local_rank)
             self.ray_worker_handles[i].local_rank = engine_local_rank
             logger.info(
                 "RayDistributedExecutorV2 | Worker rank=%d dp_rank=%d "

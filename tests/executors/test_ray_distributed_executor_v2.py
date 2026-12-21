@@ -515,6 +515,8 @@ class TestTpuRayDistributedExecutorV2:
             assert worker_env_w0["NODE_RANK"] == "0"
             assert worker_env_w0["MASTER_ADDR"] == "10.0.0.1"
             assert worker_env_w0["TORCH_TPU_TOPOLOGY"] == "2x2"
+            assert worker_env_w0["TPU_VISIBLE_CHIPS"] == "0"
+            assert worker_env_w0["TPU_VISIBLE_DEVICES"] == "0"
             assert "10.0.0.1:8070" in worker_env_w0["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
             assert "10.0.0.2:8070" in worker_env_w0["TORCH_TPU_SLICEBUILDER_ADDRESSES"]
             assert kwargs_w0["assigned_physical_gpu_ids"] == [0]
@@ -532,6 +534,8 @@ class TestTpuRayDistributedExecutorV2:
             assert worker_env_w1["NODE_RANK"] == "1"
             assert worker_env_w1["MASTER_ADDR"] == "10.0.0.1"
             assert worker_env_w1["TORCH_TPU_TOPOLOGY"] == "2x2"
+            assert worker_env_w1["TPU_VISIBLE_CHIPS"] == "0"
+            assert worker_env_w1["TPU_VISIBLE_DEVICES"] == "0"
             assert kwargs_w1["assigned_physical_gpu_ids"] == [0]
 
             executor.ray_worker_handles = []
@@ -841,6 +845,108 @@ class TestTpuRayDistributedExecutorV2:
             env = actor.initialize_worker.remote.call_args[0][1]
             assert env["MASTER_ADDR"] == "127.0.0.1"
             assert env["MASTER_PORT"] == "12345"
+
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_driver_env_vars",
+        return_value={},
+    )
+    @patch(
+        "vllm_torchtpu.executors.ray_distributed_executor_v2.get_open_port",
+        return_value=9000,
+    )
+    @patch("vllm_torchtpu.executors.ray_distributed_executor_v2.MessageQueue")
+    def test_init_executor_dp1_subhost_assigns_ray_chips(
+        self,
+        mock_mq,
+        mock_port,
+        mock_driver_env,
+        mock_wait_until_pg_ready,
+        mock_get_ip,
+        mock_platform,
+        mock_ray,
+        monkeypatch,
+    ):
+        # Sub-host dp_size == 1 placement: 2 workers placed by Ray onto chips
+        # 4 and 5 of an 8-chip host while RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS
+        # is active. Workers must receive their Ray-assigned chips rather than
+        # falling back to engine-local rank 0 and 1.
+        monkeypatch.setenv("VLLM_RAY_BUNDLE_INDICES", "")
+        self.vllm_config.additional_config = {}
+        mock_platform.ray_device_key = "TPU"
+        mock_platform.device_control_env_var = "TPU_VISIBLE_CHIPS"
+        mock_platform.ray_noset_device_env_vars = TpuPlatform.ray_noset_device_env_vars
+        mock_ray.is_initialized.return_value = True
+        pg = MagicMock()
+        pg.bundle_specs = [{"TPU": 1.0}, {"TPU": 1.0}]
+        mock_ray.util.placement_group.return_value = pg
+        mock_ray.nodes.return_value = [
+            {
+                "NodeID": "node_1",
+                "NodeManagerAddress": "10.0.0.1",
+                "Resources": {"TPU": 8.0},
+            }
+        ]
+        with (
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_bundles_sorted_by_node",
+                return_value=[(0, "node_1", "10.0.0.1"), (1, "node_1", "10.0.0.1")],
+            ),
+            patch(
+                "vllm_torchtpu.executors.ray_distributed_executor_v2."
+                "get_tpu_multihost_topology",
+                return_value="1x2",
+            ),
+        ):
+            mock_ray.get_runtime_context().get_node_id.return_value = "node_1"
+            self.parallel_config.world_size = 2
+            self.parallel_config.tensor_parallel_size = 2
+            self.parallel_config.pipeline_parallel_size = 1
+            self.parallel_config.local_world_size = 2
+            self.parallel_config.data_parallel_size = 1
+
+            actors = [MagicMock(), MagicMock()]
+            mock_remote_class = MagicMock()
+            mock_remote_class.options.return_value.remote.side_effect = actors
+            mock_ray.remote.return_value = mock_remote_class
+            mock_ray.get.side_effect = [
+                [("node_1", [4]), ("node_1", [5])],
+                "tcp://10.0.0.1:9000",
+                [None, None],
+                [
+                    {"status": "READY", "handle": "h1"},
+                    {"status": "READY", "handle": "h2"},
+                ],
+            ]
+
+            executor = RayDistributedExecutorV2(self.vllm_config)
+            executor.vllm_config = self.vllm_config
+            executor.parallel_config = self.parallel_config
+            try:
+                executor._init_executor()
+            finally:
+                executor.ray_worker_handles = []
+
+            for call in mock_remote_class.options.call_args_list:
+                assert (
+                    call.kwargs["runtime_env"]["env_vars"][
+                        "RAY_EXPERIMENTAL_NOSET_TPU_VISIBLE_CHIPS"
+                    ]
+                    == "1"
+                )
+            args_0 = actors[0].initialize_worker.remote.call_args[0]
+            args_1 = actors[1].initialize_worker.remote.call_args[0]
+            assert args_0[0] == 0
+            assert args_1[0] == 1
+            assert args_0[1]["LOCAL_WORLD_SIZE"] == "8"
+            assert args_0[1]["TPU_VISIBLE_CHIPS"] == "4"
+            assert args_0[1]["TPU_VISIBLE_DEVICES"] == "4"
+            assert args_1[1]["LOCAL_WORLD_SIZE"] == "8"
+            assert args_1[1]["TPU_VISIBLE_CHIPS"] == "5"
+            assert args_1[1]["TPU_VISIBLE_DEVICES"] == "5"
+            assert actors[0].initialize_worker.remote.call_args.kwargs[
+                "assigned_physical_gpu_ids"
+            ] == [4, 5]
 
     def test_init_executor_rejects_tpu_ray_rendezvous_with_dp(
         self,
