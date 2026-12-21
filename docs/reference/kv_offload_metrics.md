@@ -21,6 +21,21 @@ A hit can come from more than one tier:
 - **Blocks in different tiers.** Each tier counts the tokens of its own blocks. For example, the first 1024 tokens of a 2048-token hit are in host DRAM and the other 1024 are in storage: `host` and `disk` each grow by 1024.
 - **Two kinds of cached data for the same tokens.** A hybrid model caches attention KV and linear-attention state, and a hit needs both. Such tokens are counted once, under the slowest tier that holds a part of them: `disk` is slower than `p2p`, and `p2p` is slower than `host`. For example, the attention KV of a 2048-token hit is in host DRAM and its linear-attention state is in storage: `disk` grows by 2048, and `host` does not grow.
 
+## `vllm:tpu_kv_recall_blocked_seconds`
+
+When `VLLM_TPU_AGENTIC_TELEMETRY=1`, `TPURaidenOffloadingConnector` exports a Prometheus histogram (in seconds) over vLLM's existing `KVConnectorStats` ZMQ channel, so it works across single-host and multi-node DP without `/dev/shm` files:
+
+- **`vllm:tpu_kv_recall_blocked_seconds`** (one sample per completed recall cycle): wall-clock duration a request spent blocked on an async offload recall from admission (including any `deferred_loads` wait and worker completion echo round-trip) until the request is next scheduled onto a forward step (or terminates on a failed load when `kv_load_failure_policy` aborts). Excludes client aborts before rescheduling and deferred-load aborts before submission.
+
+It uses second-denominated buckets (`[0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0]`) and labels:
+
+| Label | Values |
+| :--- | :--- |
+| `tier` | Outermost offload tier involved in that recall load (`host`, `p2p`, `disk`, or `external_unspecified`), derived from the load job's own `key_sources` via `CacheHitSource.outermost`. |
+| `outcome` | `ok` when the load completed, or `failed` when the load failed and fell back to recompute/failure policy. |
+
+The histogram is strictly flag-gated on `VLLM_TPU_AGENTIC_TELEMETRY=1` (nothing is tracked or registered when off). On `llm_request` OpenTelemetry spans, the per-request recall summary is packed into `vllm.kv` (`ro` outcome, `dt`/`pt`/`st` per-tier recalled tokens, and `rb` blocked ms; farthest tier is derivable offline from `dt`/`pt`/`st`) for `EngineCore`-terminated finishes; API-server stop-string finishes, mid-decode aborts, and `kv_load_failure_policy="fail"` terminations omit those span keys (because upstream `Scheduler` only populates `kv_transfer_params` on `EngineCore` finishes and discards it on abort/fail), while `vllm:tpu_kv_recall_blocked_seconds` still captures all completed recall cycles reaching scheduling or load-failure termination. The API server opts each traced request in via `sampling_params.extra_args["_tpu_obs"] = 1` only when both `VLLM_TPU_AGENTIC_TELEMETRY=1` and OTel tracing (`--otlp-traces-endpoint`) are enabled (and strips any client-supplied `_tpu_obs` otherwise); when that marker is absent, `EngineCore` omits `_tpu_agentic_recall` from `kv_transfer_params` so it cannot reach HTTP responses.
+
 ## `tpu_raiden_*` Metrics
 
 When `additional_config.raiden_telemetry_backends` is unset (defaulting to `["buffered"]`) or includes `"buffered"` without `"cloud_logging"`, C++ `BufferedMetricsExporter` samples from both the `EngineCore` scheduler (`KVCacheStore` recall, save, eviction, host-pool block, and storage lookup metrics) and TPU worker processes (`KVCacheManager` H2D/D2H DMA, host memory, and storage I/O metrics) are drained onto vLLM's `/metrics` endpoint alongside `vllm:kv_offload_*`. When `TPURaidenOffloadingConnector` runs alone, it drains both processes; under `TPUMultiConnector`, `TPURaidenConnector` drains the worker processes and `TPURaidenOffloadingConnector` drains the scheduler.
