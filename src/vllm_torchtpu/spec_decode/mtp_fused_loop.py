@@ -259,10 +259,12 @@ class _MkDraftStep0Loop(_MtpFusedLoop):
     one [width] int32 tensor per step, token 0 first."""
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "", mtp: MtpDraftModel,
-                 num_steps: int, rows_per_request: int) -> None:
+                 num_steps: int, rows_per_request: int,
+                 loop_rows: int | None = None) -> None:
         super().__init__(vllm_config=vllm_config, prefix=prefix, mtp=mtp,
                          num_steps=num_steps)
         self.rows_per_request = rows_per_request
+        self.loop_rows = loop_rows
 
     def forward(  # type: ignore[override]
         self,
@@ -278,14 +280,21 @@ class _MkDraftStep0Loop(_MtpFusedLoop):
     ) -> tuple[torch.Tensor, ...]:
         # The fresh selection (VLLM_TPU_MK_DRAFT_FRESH_SELECTION) goes straight to the
         # greedy-tail loop steps of this program; the stock loop steps read the draft's
-        # carried rows.
+        # carried rows. When `loop_rows < draft_rows.shape[0]`, slice `draft_rows`
+        # inside the compiled graph (avoiding any eager host strided-view dispatch),
+        # run the K-1 loop steps at `loop_rows`, and pad the K int32 token columns back
+        # to `draft_rows.shape[0]` so downstream spec-tail shapes stay constant.
+        full_width = draft_rows.shape[0]
+        cfg_rows = getattr(self, "loop_rows", None)
+        loop_rows = full_width if cfg_rows is None else min(cfg_rows, full_width)
+        carry_rows = draft_rows[:loop_rows] if loop_rows < full_width else draft_rows
         has_greedy = getattr(self.mtp, "has_mk_tail_greedy", None)
         carry, tokens, shared = self.mtp.mk_draft_step(  # type: ignore[attr-defined]
             input_ids, positions, hidden_states, self.rows_per_request,
-            starts=step0_starts, seq_lens=step0_seq_lens, carry_rows=draft_rows,
+            starts=step0_starts, seq_lens=step0_seq_lens, carry_rows=carry_rows,
             write_carried=not (has_greedy is not None and has_greedy()),
         )
-        rows = draft_rows.clamp_min(0)
+        rows = carry_rows.clamp_min(0)
         token0 = torch.index_select(tokens, 0, rows)
         loop = _MtpFusedLoop.forward(
             self,
@@ -295,7 +304,11 @@ class _MkDraftStep0Loop(_MtpFusedLoop):
             seq_lens,
             shared=shared,
         )
-        return (token0, *loop)
+        outs = (token0, *loop)
+        if loop_rows < full_width:
+            pad = full_width - loop_rows
+            outs = tuple(torch.nn.functional.pad(t, (0, pad)) for t in outs)
+        return outs
 
 
 def build_mk_draft_step0_loop(
@@ -306,6 +319,7 @@ def build_mk_draft_step0_loop(
     num_steps: int,
     rows_per_request: int,
     dynamic_arg_dims: dict,
+    loop_rows: int | None = None,
 ) -> nn.Module:
     """Compile `_MkDraftStep0Loop` as `build_mk_draft_step0` compiles step 0: the
     draft's own dynamic dims, and the backend pinned to `vllm_config` (the MK
@@ -317,4 +331,4 @@ def build_mk_draft_step0_loop(
     )
     with set_current_vllm_config(vllm_config):
         return cls(vllm_config=vllm_config, prefix=prefix, mtp=mtp, num_steps=num_steps,
-                   rows_per_request=rows_per_request)
+                   rows_per_request=rows_per_request, loop_rows=loop_rows)

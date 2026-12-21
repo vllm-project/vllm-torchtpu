@@ -333,6 +333,56 @@ def _select_top(keys: jax.Array, k: int) -> jax.Array:
     return chosen[:, None, :] & (slot[:, None, :] == slots)
 
 
+def _pick_exact_mxu(
+    onehot: jax.Array, vals: jax.Array, ids: jax.Array
+) -> tuple[jax.Array, jax.Array]:
+    """Exact MXU gather for full-rank one-hot [R, k, M] (M >= k, exactly one True
+    per (r, j)): gathers bf16 `vals [R, M]` and non-negative int32 `ids [R, M]`
+    (< 2**24) in a single [R, k, M] x [R, M, 4] bf16->f32 matmul instead of two
+    3D VPU where+max reductions."""
+    oh = onehot.astype(jnp.bfloat16)
+    b0 = (ids & 0xFF).astype(jnp.bfloat16)
+    b1 = ((ids >> 8) & 0xFF).astype(jnp.bfloat16)
+    b2 = ((ids >> 16) & 0xFF).astype(jnp.bfloat16)
+    packed = jnp.stack([vals.astype(jnp.bfloat16), b0, b1, b2], axis=-1)
+    out = jnp.einsum(
+        "rkm,rmc->rkc", oh, packed, preferred_element_type=jnp.float32
+    )
+    out_vals = out[..., 0].astype(vals.dtype)
+    i0 = jnp.rint(out[..., 1]).astype(jnp.int32)
+    i1 = jnp.rint(out[..., 2]).astype(jnp.int32)
+    i2 = jnp.rint(out[..., 3]).astype(jnp.int32)
+    out_ids = i0 | (i1 << 8) | (i2 << 16)
+    return out_vals, out_ids
+
+
+def _trim_gathered_candidates(
+    vals: jax.Array, ids: jax.Array, u: jax.Array, kc: int
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """Narrow `[R, kc * tp]` gathered candidates to the global top `kc` (`[R, kc]`)
+    before pairwise top-k / top-p (`[R, 512, 512] -> [R, 64, 64]`, 64x smaller
+    pairwise VPU tables), returning `(vals_kc, ids_kc, u_kc, min_val_kc)`."""
+    if vals.shape[-1] <= kc:
+        return vals, ids, u, jnp.min(vals, axis=-1)
+    oh = _select_top(_order_key(vals), kc)
+    vals_kc, ids_kc = _pick_exact_mxu(oh, vals, ids)
+    if u.dtype == jnp.bfloat16:
+        u_kc = jnp.einsum(
+            "rkm,rm->rk",
+            oh.astype(jnp.bfloat16),
+            u,
+            preferred_element_type=jnp.float32,
+        ).astype(jnp.bfloat16)
+    else:
+        u_kc = jnp.einsum(
+            "rkm,rm->rk",
+            oh.astype(jnp.float32),
+            u.astype(jnp.float32),
+            preferred_element_type=jnp.float32,
+        ).astype(u.dtype)
+    return vals_kc, ids_kc, u_kc, jnp.min(vals_kc, axis=-1)
+
+
 def _pick(onehot: jax.Array, values: jax.Array, fill) -> jax.Array:
     """values[r, n] at each one-hot slot [R, k, N] -> [R, k], by a max."""
     return jnp.max(jnp.where(onehot, values[:, None, :], fill), axis=-1)
@@ -401,10 +451,15 @@ def shard_candidates(logits, bounds, kc):
     pos2 = (
         base[:, :, None] + lax.broadcasted_iota(jnp.int32, (1, 1, _SUB), 2)
     ).reshape(rows, kc * _SUB)
-    # Level 3: the kc largest of the 16 kc logits left.
+    # Level 3: the kc largest of the 16 kc logits left (when width >= kc * _LANES,
+    # every level-1/2 slot is populated so pos2 >= 0 everywhere).
     oh3 = _select_top(_order_key(s2), kc)
-    vals = _pick(oh3, s2, floor)
-    ids = start + _pick(oh3, pos2, -1)
+    if width >= kc * _LANES:
+        vals, picked_pos2 = _pick_exact_mxu(oh3, s2, pos2)
+        ids = start + picked_pos2
+    else:
+        vals = _pick(oh3, s2, floor)
+        ids = start + _pick(oh3, pos2, -1)
     return x[:, :width0], vals, ids, jnp.min(vals, axis=-1), top, start + first
 
 
@@ -471,19 +526,29 @@ def verify_local(
 
     (vb, vt), (ib, it) = split(c_vals), split(c_ids)
     (bb, bt), (greedy_b, greedy_t) = split(c_bound), split(greedy)
+    if c_vals.shape[1] > kc:
+        vb_s, ib_s, bonus_u_s, min_b = _trim_gathered_candidates(vb, ib, bonus_u, kc)
+        vt_s, it_s, recover_u_s, min_t = _trim_gathered_candidates(
+            vt, it, recover_u, kc
+        )
+        bb = jnp.concatenate([bb, min_b[:, None]], axis=1)
+        bt = jnp.concatenate([bt, min_t[:, None]], axis=1)
+    else:
+        vb_s, ib_s, bonus_u_s = vb, ib, bonus_u
+        vt_s, it_s, recover_u_s = vt, it, recover_u
     bonus, cut_b, ok_b = sample_bonus(
-        vb, ib, greedy_b, temps_b, top_k_b, top_p_b, bonus_u, pairwise=True
+        vb_s, ib_s, greedy_b, temps_b, top_k_b, top_p_b, bonus_u_s, pairwise=True
     )
     accepted, recovered, cut_t, ok_t = verify_targets(
-        vt,
-        it,
+        vt_s,
+        it_s,
         greedy_t,
         draft,
         temps_t,
         top_k_t,
         top_p_t,
         accept_u,
-        recover_u,
+        recover_u_s,
         rates,
         synthetic,
         pairwise=True,

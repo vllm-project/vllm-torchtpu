@@ -83,6 +83,7 @@ if TYPE_CHECKING:
     TPU_MOE_DENSE_EXPERT_THRESHOLD: int = 0
     FUSED_MOE_DECODE_KERNEL: bool = False
     FUSED_MOE_DECODE_KERNEL_MAX_TOKENS: int = 256
+    FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP: bool = False
     FUSED_MOE_DECODE_KERNEL_FOLD: str = "off"
     FUSED_MOE_DECODE_EXACT_WIDTH: bool = False
     FUSED_MOE_DECODE_KERNEL_PADDING_MASK: bool = False
@@ -477,7 +478,7 @@ if TYPE_CHECKING:
     VLLM_TPU_DRAFT_LM_HEAD_FP8: bool = False
     VLLM_TPU_DRAFT_VOCAB: int = 0
     VLLM_TPU_MTP_REPLICATED_EMBED: bool = False
-    VLLM_TPU_MTP_EMBED_FC_TABLE: bool = False
+    VLLM_TPU_MTP_EMBED_FC_TABLE: bool | None = None
     VLLM_TPU_MTP_DRAFT_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_DECODE_ROWS: bool = False
     VLLM_TPU_MTP_DRAFT_PADDING_MASK: bool = False
@@ -1907,7 +1908,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # With QWEN4_EXP_PREFILL_SP=1: the sequence-parallel graph pads each
     # rank's shard to the HC kernels' row tile, so buckets whose shard does
     # not divide it (1024 and 3072 at TP8) take sequence parallelism too.
-    "QWEN4_EXP_PREFILL_SP_PAD_HC": env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC"),
+    "QWEN4_EXP_PREFILL_SP_PAD_HC": (
+        lambda: env_bool("QWEN4_EXP_PREFILL_SP_PAD_HC")()
+        if os.getenv("QWEN4_EXP_PREFILL_SP_PAD_HC") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
+    ),
     # With QWEN4_EXP_PREFILL_SP=1: split the attention side of every layer of the
     # sequence-parallel graph into two static token halves (input all-gather, GDN or
     # QSA core, output projection, reduce-scatter), so the SparseCore runs the second
@@ -1930,7 +1935,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # embedding straight to this rank's rows instead of all-reducing the whole
     # step and keeping 1/TP of it. Every element has one non-zero owner, so the
     # rows are bitwise the same; half the collective bytes.
-    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS"),
+    "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS": (
+        lambda: env_bool("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS")()
+        if os.getenv("VLLM_TPU_QWEN4_EXP_SP_EMBED_RS") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
+    ),
     # Largest --max-num-batched-tokens Qwen4Exp admits. The kernels were sized and
     # tuned at 8192-token steps; a larger step budget (12288 / 16384) is experimental.
     "QWEN4_EXP_MAX_STEP_TOKENS": env_int("QWEN4_EXP_MAX_STEP_TOKENS", 8192),
@@ -1955,6 +1964,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "FUSED_MOE_DECODE_KERNEL": env_bool("FUSED_MOE_DECODE_KERNEL"),
     "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS": env_int(
         "FUSED_MOE_DECODE_KERNEL_MAX_TOKENS", 256
+    ),
+    "FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP": (
+        lambda: env_bool("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP")()
+        if os.getenv("FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP") is not None
+        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
     ),
     # Run the fused MoE decode kernel's routing prologue (row padding, route
     # weights to per-expert coefficients, active experts, shared-gate
@@ -3037,7 +3051,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # `fc_embedding(pre_fc_norm_embedding(row))`, computed once after load, so a draft
     # step's token input is one row gather (no norm, no fc matmul). Row-local math
     # computed in another batch shape: may round differently (draft tokens only).
-    "VLLM_TPU_MTP_EMBED_FC_TABLE": env_bool("VLLM_TPU_MTP_EMBED_FC_TABLE"),
+    # Tri-state: unset defaults to enabled when VLLM_TPU_MTP_REPLICATED_EMBED=1;
+    # explicit 0 disables, explicit 1 requires VLLM_TPU_MTP_REPLICATED_EMBED=1.
+    "VLLM_TPU_MTP_EMBED_FC_TABLE": env_optional_bool("VLLM_TPU_MTP_EMBED_FC_TABLE"),
     # MTP draft step 0 on a draft declaring `supports_draft_rows` (Qwen4Exp):
     # write the draft layer's caches for every token of the target's step but
     # run attention, MoE and hyper-connections only at each request's last

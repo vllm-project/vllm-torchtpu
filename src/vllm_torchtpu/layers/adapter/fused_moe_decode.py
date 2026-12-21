@@ -52,6 +52,7 @@ and a rank serving a layer with the GMM path leaves its peers waiting. Arming
 compares a signature across the EP group and raises on any mismatch.
 """
 
+from dataclasses import dataclass
 import functools
 from typing import Any, cast
 
@@ -90,6 +91,18 @@ FUSED_MOE_DECODE_OP_ATTR = "_fused_moe_decode_op"
 _RUNNER_ARMED_ATTR = "_fused_moe_decode_armed"
 # On an armed runner and its quant method: the op masks the padded rows itself.
 _PADDING_MASK_ATTR = "_fused_moe_decode_padding_mask"
+# On an armed quant method: buckets above max_tokens dispatch to adaptive_fused_moe.
+_ADAPTIVE_ABOVE_CAP_ATTR = "_fused_moe_decode_adaptive_above_cap"
+
+
+@dataclass(frozen=True)
+class AdaptiveAboveCap:
+    """Configuration for dispatching > max_tokens buckets to adaptive_fused_moe."""
+
+    renormalize: bool
+    mesh_expert_order: tuple[int, ...] | None
+    token_replica_groups: tuple[tuple[int, ...], ...] | None
+
 # The shared expert's tensors become non-persistent buffers of the routed layer,
 # so they stay module state Dynamo traces like any weight (a tensor reached
 # through a plain attribute makes traces of the same graph disagree on inputs).
@@ -121,12 +134,52 @@ def fused_moe_decode_masks_padding(quant_method: Any) -> bool:
     return getattr(quant_method, _PADDING_MASK_ATTR, False)
 
 
+def fused_moe_decode_adaptive_above_cap(quant_method: Any) -> bool:
+    """Whether the armed op serves buckets above max_tokens with adaptive_fused_moe."""
+    return getattr(quant_method, _ADAPTIVE_ABOVE_CAP_ATTR, False)
+
+
 def kernel_masks_padding(moe_block: Any) -> bool:
     """Whether the MoE block's runner (its `experts`, as vLLM's MoE blocks name
     the MoERunner) is armed with FUSED_MOE_DECODE_KERNEL_PADDING_MASK, so the
     caller may pass padded rows unmasked. The runner is then the block's only
     consumer of its input: arming requires the runner to own the shared expert."""
     return getattr(getattr(moe_block, "experts", None), _PADDING_MASK_ATTR, False)
+
+
+def _shared_expert_jax(
+    x,
+    shared_w1,
+    shared_w1_scale,
+    shared_w2,
+    shared_w2_scale,
+    shared_gate_weight,
+    *,
+    shared_gated: bool,
+):
+    """Per-rank TP slice of the shared expert (FP8 per-channel or padded BF16)."""
+    i_s = shared_w2.shape[0]
+    if shared_w1.dtype == jnp.bfloat16:
+        gate_up = jnp.dot(x, shared_w1)
+        shared = jnp.dot(
+            (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x.dtype),
+            shared_w2,
+        )
+    else:
+        gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
+        shared = _quantized_matmul_jax(
+            jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
+            shared_w2,
+            shared_w2_scale.reshape(-1),
+        )
+    if shared_gated:
+        shared = (
+            jax.nn.sigmoid(
+                jnp.dot(x, shared_gate_weight.reshape(-1, 1).astype(x.dtype))
+            )
+            * shared
+        )
+    return shared
 
 
 def _gmm_layer(
@@ -172,31 +225,115 @@ def _gmm_layer(
     )
     if routed_scale != 1.0:
         routed = routed * routed_scale
-    # Qwen2MoeMLP.forward: FP8 (or, unquantized in the checkpoint, BF16)
-    # gate_up / down linears, SiluAndMul, and the sigmoid of the replicated
-    # expert_gate linear (DeepseekV2MLP: no gate).
-    i_s = shared_w2.shape[0]
-    if shared_w1.dtype == jnp.bfloat16:
-        gate_up = jnp.dot(x, shared_w1)
-        shared = jnp.dot(
-            (jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:]).astype(x.dtype),
-            shared_w2,
-        )
-    else:
-        gate_up = _quantized_matmul_jax(x, shared_w1, shared_w1_scale.reshape(-1))
-        shared = _quantized_matmul_jax(
-            jax.nn.silu(gate_up[:, :i_s]) * gate_up[:, i_s:],
-            shared_w2,
-            shared_w2_scale.reshape(-1),
-        )
-    if shared_gated:
-        shared = (
-            jax.nn.sigmoid(
-                jnp.dot(x, shared_gate_weight.reshape(-1, 1).astype(x.dtype))
-            )
-            * shared
-        )
+    shared = _shared_expert_jax(
+        x,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight,
+        shared_gated=shared_gated,
+    )
     return jax.lax.psum(shared + routed, EP_AXIS_NAME)
+
+
+def _adaptive_above_cap_call(
+    mesh,
+    x: jax.Array,
+    w1: jax.Array,
+    w2: jax.Array,
+    w1_scale_2d: jax.Array,
+    w2_scale_2d: jax.Array,
+    shared_w1: jax.Array,
+    shared_w1_scale: jax.Array,
+    shared_w2: jax.Array,
+    shared_w2_scale: jax.Array,
+    shared_gate_weight: jax.Array,
+    router_logits: jax.Array,
+    rank: jax.Array,
+    *,
+    topk: int,
+    shared_gated: bool,
+    routed_scale: float,
+    padding_mask: bool,
+    adaptive_cfg: AdaptiveAboveCap,
+) -> jax.Array:
+    """Above the cap when adaptive_fused_moe is armed: token-replica-split
+    adaptive EP routed experts plus the all-reduced TP shared expert."""
+    from vllm_torchtpu.kernels.experimental import (
+        adaptive_fused_moe as adaptive_kernel,
+    )
+    from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
+        vllm_adapter as adaptive_moe,
+    )
+
+    spec = PartitionSpec(EP_AXIS_NAME)
+
+    def _prepare(x_l, gating_l, rank_l):
+        gating_f32 = gating_l.astype(jnp.float32)
+        if padding_mask:
+            keep = (jnp.arange(x_l.shape[0]) < rank_l[0, 2])[:, None]
+            x_l = jnp.where(keep, x_l, jnp.zeros_like(x_l))
+            gating_f32 = jnp.where(keep, gating_f32, jnp.nan)
+        return x_l, gating_f32, rank_l[:, :1]
+
+    x_masked, gating_f32, rank_1x1 = jax.shard_map(
+        _prepare,
+        mesh=mesh,
+        in_specs=(spec, spec, spec),
+        out_specs=(spec, spec, spec),
+        check_vma=False,
+    )(x, router_logits, rank)
+    routed = adaptive_kernel.adaptive_fused_moe(
+        x_masked,
+        w1,
+        w2,
+        w1_scale_2d,
+        w2_scale_2d,
+        gating_f32,
+        rank=rank_1x1,
+        topk=topk,
+        renormalize=adaptive_cfg.renormalize,
+        mesh=mesh,
+        capacity=adaptive_moe._TILE_M,
+        block=None,
+        ragged_stride=None,
+        weight_format=adaptive_moe.host.WeightFormat.FP8,
+        rhs_qb=None,
+        act_fn="silu",
+        mesh_ep_ranks=adaptive_cfg.mesh_expert_order,
+        token_replica_groups=adaptive_cfg.token_replica_groups,
+    )
+
+    def _combine_shared(x_l, sw1_l, ss1_l, sw2_l, ss2_l, sgate, routed_l):
+        if routed_scale != 1.0:
+            routed_l = routed_l * routed_scale
+        shared = _shared_expert_jax(
+            x_l,
+            sw1_l,
+            ss1_l,
+            sw2_l,
+            ss2_l,
+            sgate,
+            shared_gated=shared_gated,
+        )
+        return jax.lax.psum(shared, EP_AXIS_NAME) + routed_l
+
+    return jax.shard_map(
+        _combine_shared,
+        mesh=mesh,
+        in_specs=(spec, spec, spec, spec, spec, PartitionSpec(), spec),
+        out_specs=spec,
+        check_vma=False,
+    )(
+        x_masked,
+        shared_w1,
+        shared_w1_scale,
+        shared_w2,
+        shared_w2_scale,
+        shared_gate_weight,
+        routed,
+    )
 
 
 def _layer(
@@ -341,6 +478,7 @@ def _build_op(
     shared_gated: bool = True,
     routed_scale: float = 1.0,
     padding_mask: bool = False,
+    adaptive_above_cap: AdaptiveAboveCap | None = None,
 ):
     fold = envs.FUSED_MOE_DECODE_KERNEL_FOLD
     routed_min = envs.FUSED_MOE_DECODE_KERNEL_ROUTED_MIN_TOKENS
@@ -359,6 +497,7 @@ def _build_op(
         ar2d_min,
         exact_width,
         padding_mask,
+        adaptive_above_cap,
     )
     op = _OPS.get(key)
     if op is not None:
@@ -381,43 +520,116 @@ def _build_op(
 
     # torch_tpu infers static arguments from annotations: every operand is a
     # jax.Array. Per-rank operands are sharded on axis 0; the gate is replicated.
-    def fn(
-        x: jax.Array,
-        w1: jax.Array,
-        w2: jax.Array,
-        w1_scale: jax.Array,
-        w2_scale: jax.Array,
-        shared_w1: jax.Array,
-        shared_w1_scale: jax.Array,
-        shared_w2: jax.Array,
-        shared_w2_scale: jax.Array,
-        shared_gate_weight: jax.Array,
-        tw: jax.Array,
-        ti: jax.Array,
-        rank: jax.Array,
-    ) -> jax.Array:
-        body = jax.shard_map(
-            lambda *a: local(a[-1], *a[:-1]),
-            mesh=mesh,
-            in_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
-            out_specs=spec,
-            check_vma=False,
+    if adaptive_above_cap is not None:
+
+        def fn_adaptive(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            router_logits: jax.Array,
+            w1_scale_2d: jax.Array,
+            w2_scale_2d: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            if x.shape[0] // n_ranks > max_tokens:
+                return _adaptive_above_cap_call(
+                    mesh,
+                    x,
+                    w1,
+                    w2,
+                    w1_scale_2d,
+                    w2_scale_2d,
+                    shared_w1,
+                    shared_w1_scale,
+                    shared_w2,
+                    shared_w2_scale,
+                    shared_gate_weight,
+                    router_logits,
+                    rank,
+                    topk=topk,
+                    shared_gated=shared_gated,
+                    routed_scale=routed_scale,
+                    padding_mask=padding_mask,
+                    adaptive_cfg=adaptive_above_cap,
+                )
+            body = jax.shard_map(
+                lambda *a: local(a[-1], *a[:-1]),
+                mesh=mesh,
+                in_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+            return body(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti.astype(jnp.int32),
+                rank,
+            )
+
+        target_fn: Any = fn_adaptive
+        in_specs: tuple[PartitionSpec, ...] = (
+            (spec,) * 9 + (PartitionSpec(),) + (spec,) * 6
         )
-        return body(
-            x,
-            w1,
-            w2,
-            w1_scale,
-            w2_scale,
-            shared_w1,
-            shared_w1_scale,
-            shared_w2,
-            shared_w2_scale,
-            shared_gate_weight,
-            tw,
-            ti.astype(jnp.int32),
-            rank,
-        )
+    else:
+
+        def fn(
+            x: jax.Array,
+            w1: jax.Array,
+            w2: jax.Array,
+            w1_scale: jax.Array,
+            w2_scale: jax.Array,
+            shared_w1: jax.Array,
+            shared_w1_scale: jax.Array,
+            shared_w2: jax.Array,
+            shared_w2_scale: jax.Array,
+            shared_gate_weight: jax.Array,
+            tw: jax.Array,
+            ti: jax.Array,
+            rank: jax.Array,
+        ) -> jax.Array:
+            body = jax.shard_map(
+                lambda *a: local(a[-1], *a[:-1]),
+                mesh=mesh,
+                in_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
+                out_specs=spec,
+                check_vma=False,
+            )
+            return body(
+                x,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                shared_w1,
+                shared_w1_scale,
+                shared_w2,
+                shared_w2_scale,
+                shared_gate_weight,
+                tw,
+                ti.astype(jnp.int32),
+                rank,
+            )
+
+        target_fn = fn
+        in_specs = (spec,) * 9 + (PartitionSpec(), spec, spec, spec)
 
     name = "pallas::fused_moe_decode" + (f"_{len(_OPS)}" if _OPS else "")
     # torch_tpu types the partition specs as tuples of axis names, but takes
@@ -425,9 +637,9 @@ def _build_op(
     # pyrefly: ignore[no-matching-overload]
     op = jax_op(
         name,
-        fn,
+        target_fn,
         mesh=mesh,
-        input_partition_specs=(spec,) * 9 + (PartitionSpec(), spec, spec, spec),
+        input_partition_specs=in_specs,
         output_partition_specs=spec,
     )
 
@@ -732,6 +944,65 @@ def _check_same_arming_on_every_rank(signature: tuple, what: str) -> None:
         )
 
 
+def _resolve_adaptive_above_cap(
+    runner,
+    *,
+    n_ranks: int,
+    expert_parallel: bool,
+    routed_scale: float,
+    what: str,
+) -> AdaptiveAboveCap | None:
+    """Return AdaptiveAboveCap when an armed target-model layer has
+    adaptive_fused_moe prebuilt with cached 2-D channel scales, else None."""
+    if (
+        not envs.FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP
+        or what != "target model"
+        or not expert_parallel
+        or routed_scale != 1.0
+    ):
+        return None
+    if (
+        envs.VLLM_TPU_QSA_PREFILL_REPLICATED_TOKEN_SHARD
+        and int(envs.VLLM_TPU_QSA_MAIN_KV_DCP) <= 1
+    ):
+        from vllm_torchtpu.models.vllm.qwen4_exp.sequence_parallel import (
+            replicated_token_shard_enabled,
+        )
+
+        if replicated_token_shard_enabled():
+            # Qwen4ExpBackboneRP on DCP=1 (c1..c16) runs token-sharded QSA
+            # selection all_gather_into_tensor (256 KiB at 512 rows) alongside
+            # SparseCoreTopK; pairing that graph with TokenReplicaLayout.restore
+            # lax.all_gather in adaptive_fused_moe halts SparseCore 3 at 512
+            # tokens. Keep DCP=1 intermediate buckets (384, 512) on _gmm_layer
+            # while >=1024 takes Qwen4ExpBackboneSP (_adaptive_fused_moe_op_sp).
+            return None
+    from vllm_torchtpu.distributed.ep_mesh import ep_token_replica_groups
+    from vllm_torchtpu.kernels.experimental.adaptive_fused_moe import (
+        vllm_adapter as adaptive_moe,
+    )
+
+    qm = runner._quant_method
+    if not adaptive_moe.adaptive_fused_moe_supported(qm):
+        return None
+    layer = runner.routed_experts
+    w1_2d, w2_2d = (
+        getattr(layer, name, None) for name in adaptive_moe.CHANNEL_SCALE_2D_ATTRS
+    )
+    if (
+        not isinstance(w1_2d, torch.Tensor)
+        or not isinstance(w2_2d, torch.Tensor)
+        or w1_2d.ndim != 2
+        or w2_2d.ndim != 2
+    ):
+        return None
+    return AdaptiveAboveCap(
+        renormalize=bool(getattr(layer, "renormalize", True)),
+        mesh_expert_order=adaptive_moe._mesh_expert_order(n_ranks),
+        token_replica_groups=ep_token_replica_groups(is_sequence_parallel=False),
+    )
+
+
 def _padding_mask_declined() -> str | None:
     """Why FUSED_MOE_DECODE_KERNEL_PADDING_MASK cannot apply, or None."""
     if envs.FUSED_MOE_DECODE_KERNEL_FOLD == "off":
@@ -784,7 +1055,15 @@ def arm_fused_moe_decode(
         why: list = []
         admitted = _admit(runner, n_ranks, why)
         if admitted is not None:
-            plan.append((runner, *admitted))
+            shared_tensors, ep, scale = admitted
+            adaptive_cfg = _resolve_adaptive_above_cap(
+                runner,
+                n_ranks=n_ranks,
+                expert_parallel=ep,
+                routed_scale=scale,
+                what=what,
+            )
+            plan.append((runner, shared_tensors, ep, scale, adaptive_cfg))
         else:
             reason = "; ".join(why)
             rejected[reason] = rejected.get(reason, 0) + 1
@@ -803,8 +1082,14 @@ def arm_fused_moe_decode(
     signature = (
         n_ranks,
         tuple(
-            (getattr(r, "layer_name", "?"), ep, shared[4] is not None, scale)
-            for r, shared, ep, scale in plan
+            (
+                getattr(r, "layer_name", "?"),
+                ep,
+                shared[4] is not None,
+                scale,
+                adaptive_cfg is not None,
+            )
+            for r, shared, ep, scale, adaptive_cfg in plan
         ),
     )
     _check_same_arming_on_every_rank(signature, what)
@@ -818,7 +1103,8 @@ def arm_fused_moe_decode(
             )
             padding_mask = False
     armed = 0
-    for runner, shared, expert_parallel, routed_scale in plan:
+    adaptive_armed = 0
+    for runner, shared, expert_parallel, routed_scale, adaptive_cfg in plan:
         layer = runner.routed_experts
         w13_weight = cast(torch.Tensor, layer.w13_weight)
         _check_vmem(max_tokens, layer, shared[2].shape[0], n_ranks)
@@ -860,9 +1146,15 @@ def arm_fused_moe_decode(
                 shared_gated,
                 routed_scale,
                 padding_mask,
+                adaptive_above_cap=adaptive_cfg,
             ),
         )
         setattr(runner._quant_method, _PADDING_MASK_ATTR, padding_mask)
+        setattr(
+            runner._quant_method,
+            _ADAPTIVE_ABOVE_CAP_ATTR,
+            adaptive_cfg is not None,
+        )
         for name, tensor in zip(_SHARED_BUFFERS, shared):
             layer.register_buffer(name, tensor, persistent=False)
         runner._shared_experts = None
@@ -873,11 +1165,20 @@ def arm_fused_moe_decode(
         object.__setattr__(runner, _RUNNER_ARMED_ATTR, True)
         object.__setattr__(runner, _PADDING_MASK_ATTR, padding_mask)
         armed += 1
+        if adaptive_cfg is not None:
+            adaptive_armed += 1
+    above_cap_desc = (
+        "adaptive MoE above"
+        if armed and adaptive_armed == armed
+        else f"adaptive MoE above on {adaptive_armed}/{armed}"
+        if adaptive_armed
+        else "GMM MoE above"
+    )
     # Every rank logs: the evidence that all ranks armed the same layers.
     logger.info(
         "Armed the fused MoE decode kernel on %d of %d MoE layers of the %s "
         "(ep_mesh_index %s, experts_start %s, %d ranks, shared gate %s, "
-        "routed_scale %s, up to %d tokens; GMM MoE above; padding mask %s)",
+        "routed_scale %s, up to %d tokens; %s; padding mask %s)",
         armed,
         len(runners),
         what,
@@ -887,19 +1188,26 @@ def arm_fused_moe_decode(
         sorted({s[2] for s in signature[1]}),
         sorted({s[3] for s in signature[1]}),
         max_tokens,
+        above_cap_desc,
         "in the op" if padding_mask and armed else "outside",
     )
     return armed
 
 
 def fused_moe_decode(
-    quant_method: Any, layer: Any, x: torch.Tensor, topk_weights, topk_ids
+    quant_method: Any,
+    layer: Any,
+    x: torch.Tensor,
+    topk_weights,
+    topk_ids,
+    *,
+    router_logits: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Forward for an armed layer: the all-reduced (shared + routed) output.
 
     One torch op for every token count; above the cap the exported program
-    runs the GMM MoE path (with its own all-reduce), so an armed layer always
-    returns the reduced sum.
+    runs adaptive_fused_moe (when armed on the layer) or the GMM MoE path, so
+    an armed layer always returns the reduced sum.
     """
     shared_w1, shared_w1_scale, shared_w2, shared_w2_scale, shared_gate_weight = (
         getattr(layer, name) for name in _SHARED_BUFFERS
@@ -910,6 +1218,28 @@ def fused_moe_decode(
         # The same two ops in every layer, so XLA's CSE leaves one per step.
         count = token_padding.local_valid_count(x.shape[0])
         rank = torch.cat([rank, count.view(1, 1)], dim=1)
+    if fused_moe_decode_adaptive_above_cap(quant_method):
+        assert router_logits is not None, (
+            "router_logits is required when adaptive_above_cap is armed"
+        )
+        return op(
+            x,
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale_inv,
+            layer.w2_weight_scale_inv,
+            shared_w1,
+            shared_w1_scale,
+            shared_w2,
+            shared_w2_scale,
+            shared_gate_weight,
+            topk_weights,
+            topk_ids,
+            router_logits,
+            layer.w13_channel_scale_2d,
+            layer.w2_channel_scale_2d,
+            rank,
+        )
     return op(
         x,
         layer.w13_weight,
