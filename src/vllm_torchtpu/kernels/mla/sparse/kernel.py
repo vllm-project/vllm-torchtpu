@@ -735,14 +735,49 @@ def _attention_kernel(
             pick = lax.broadcasted_iota(jnp.int32, tile_ref.shape, 0) == batch_idx
             tile_ref[...] = jnp.where(pick, row, tile_ref[...])
 
+    # SparseCore-layout tails are zeroed in VMEM before the batch is read
+    # (`zero_kv_tails`), so the main loop carries no per-row mask.
+    tails_zeroed_in_vmem = sparsecore_layout and capped_windows is None
+
     def load_bkv(bkv_sem_idx, batch_idx):
         return unpack_bkv(
             bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx],
             bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
             lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
+            mask_tail=not tails_zeroed_in_vmem,
         )
 
-    def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len):
+    def zero_kv_tails(bkv_sem_idx):
+        """Zeroes the SparseCore-layout rows past each token's live count.
+
+        Only tokens with fewer than `bkv_sz` live rows (the first `bkv_sz`
+        positions of a sequence, padding tokens) take the branch. NOPE holds
+        one u32 row per token; ROPE packs token 4r + b in byte b of row r.
+        """
+
+        def zero_token(batch_idx, carry):
+            kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
+
+            @pl.when(kv_len < bkv_sz)
+            def _():
+                nope_ref = bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx]
+                rows = lax.broadcasted_iota(jnp.int32, nope_ref.shape, 0)
+                nope_ref[...] = jnp.where(rows < kv_len, nope_ref[...], 0)
+                rope_ref = bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx]
+                tokens = lax.broadcasted_iota(jnp.int32, rope_ref.shape, 0) * 4
+                live_bytes = jnp.clip(kv_len - tokens, 0, 4).astype(jnp.uint32)
+                keep = jnp.where(
+                    live_bytes == 4,
+                    jnp.uint32(0xFFFFFFFF),
+                    (jnp.uint32(1) << (live_bytes * 8)) - 1,
+                )
+                rope_ref[...] = rope_ref[...] & keep
+
+            return carry
+
+        lax.fori_loop(0, batch_size, zero_token, 0)
+
+    def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len, mask_tail=True):
         bkv_nope = bkv_nope_ref[...]
         if sparsecore_layout:
             # Native SC returns one uint32[128] row per token. Bitcasting
@@ -770,6 +805,8 @@ def _attention_kernel(
         # Zero keys beyond kv_len: the "-1" tail is gathered from scattered
         # pages and can decode to fp8 NaN; score masking zeroes the weights,
         # but 0 * NaN = NaN in the PV einsum, so the data must be finite too.
+        if not mask_tail:
+            return bkv
         kv_len = get_kv_len()
         k_span = lax.broadcasted_iota(jnp.int32, bkv.shape, 0)
         bkv = jnp.where(k_span < kv_len, bkv, 0)
@@ -922,6 +959,8 @@ def _attention_kernel(
         # Wait for cur blocks if not ready yet
         wait_fetch_bq_batch(batch_start_seq_idx, bi_sem_idx)
         wait_fetch_bkv_batch(batch_start_seq_idx, bi_sem_idx)
+        if tails_zeroed_in_vmem:
+            zero_kv_tails(bi_sem_idx)
 
         @pl.when(pl.program_id(0) >= 2)
         def _wait_send():
