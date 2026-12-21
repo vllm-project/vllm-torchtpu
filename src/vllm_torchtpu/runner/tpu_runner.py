@@ -7287,6 +7287,15 @@ class TPUModelRunner(GPUModelRunner):
         # After the drafter: every placed MoE layer, the drafter's too, must
         # have had its router renumbered with its experts.
         expert_placement.check_routers_permuted()
+        # After the drafter: each MoE layer, the drafter's too, has one EP
+        # exchange owner.
+        from vllm_torchtpu.layers.adapter.custom_ops.moe_runner import (
+            check_one_ep_exchange_owner,
+        )
+
+        check_one_ep_exchange_owner(
+            self.model, getattr(getattr(self, "drafter", None), "draft_model", None)
+        )
 
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
