@@ -106,6 +106,19 @@ class SharedFeatures:
     # is folded back into kernels/experimental/batched_rpa.
     batched_rpa_kv_page_runs: bool = False
 
+    # The module of a model directory's ragged all-to-all MoE exchange ("":
+    # none; every MoE layer keeps its main path). The NVFP4 and unquantized
+    # MoE methods offer their layers to it at weight load and run the admitted
+    # ones with it, the MoE runner asks it for each layer's owner combine, and
+    # the Eagle3 drafter marks its padded rows for it; the token padding mask
+    # then skips writing a row range it already holds (`token_padding`).
+    # Off by default: the exchange is validated only on Qwen3.8-2.4T decode
+    # under DP + EP. TODO(yinlin09): removed once a same-rig decode A/B of a
+    # second DP + EP MoE model (NVFP4 Qwen3.5-397B or GLM-5) shows no slower
+    # step with it; the exchange then moves into layers/ as a shared EP path
+    # and the folder's copy is deleted.
+    moe_exchange_module: str = ""
+
     # The module whose `expert_mlp` runs the MoE expert GMMs
     # (`fused_moe_gmm.expert_mlp`). The default runs gmm_v2's two GMMs in
     # fused_moe_gmm; another value names a model directory's module with an

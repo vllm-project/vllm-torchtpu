@@ -1947,3 +1947,57 @@ def test_expert_mlp_runs_the_module_a_model_directory_names(monkeypatch):
     )
     assert expert_mlp(*range(9), **kwargs) == "stub"
     assert seen == dict(args=tuple(range(9)), kwargs=kwargs)
+
+
+def test_fused_moe_func_hands_its_local_routes_to_the_callers_moe(monkeypatch):
+    """With ``max_local_routes`` and ``local_routes_module``, the one-hot EP
+    step runs that module's ``onehot_moe_local_routes`` on the routing in local
+    expert ids (routes to other ranks' experts dropped) and returns its rows
+    cut to the tokens and the hidden size."""
+    monkeypatch.setattr(fused_moe_gmm, "_DENSE_EXPERT_THRESHOLD", 0)
+    monkeypatch.delenv("TPU_MOE_OWNER_OUTPUT_MODE", raising=False)
+    seen = {}
+
+    def local_routes_moe(hidden_states, *weights, **kwargs):
+        topk_weights, topk_ids = weights[-2], weights[-1]
+        seen.update(kwargs)
+        # Rows carry each token's local ids and weights, summed.
+        row = (topk_ids.sum(-1) * 10 + topk_weights.sum(-1)).astype(jnp.float32)
+        return jnp.broadcast_to(
+            row[:, None], (hidden_states.shape[0], kwargs["padded_hidden_size"])
+        )
+
+    stub = types.ModuleType("_local_routes_moe_stub")
+    stub.onehot_moe_local_routes = local_routes_moe
+    monkeypatch.setitem(sys.modules, stub.__name__, stub)
+    ids = jnp.asarray([[0, 2], [1, 3], [2, 0], [3, 1]], jnp.int32)
+    weights = jnp.full((4, 2), 0.5, jnp.bfloat16)
+    fused_moe_func.clear_cache()
+    try:
+        out = fused_moe_func(
+            jnp.ones((4, 128), jnp.bfloat16),
+            jnp.zeros((2, 128, 256), jnp.bfloat16),
+            jnp.zeros((2, 128, 128), jnp.bfloat16),
+            None,
+            None,
+            None,
+            None,
+            weights,
+            ids,
+            experts_start=jnp.int32(0),
+            topk=2,
+            use_ep=True,
+            use_sparse_core=True,
+            onehot_moe_permute_threshold=8,
+            max_local_routes=4,
+            local_routes_module=stub.__name__,
+        )
+    finally:
+        fused_moe_func.clear_cache()
+    assert out.shape == (4, 128)
+    assert seen["max_local_routes"] == 4
+    assert seen["padded_hidden_size"] == 128
+    # Experts 2 and 3 live on another rank: id -1, weight 0.
+    np.testing.assert_array_equal(
+        np.asarray(out[:, 0]), np.asarray([-9.5, 0.5, -9.5, 0.5], np.float32)
+    )

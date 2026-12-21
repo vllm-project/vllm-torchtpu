@@ -34,6 +34,8 @@ and uses our native TorchTPU + Pallas kernels.
 4. apply() routes to our TPU Pallas local-topk MoE kernels
 """
 
+import importlib
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, cast
 
 import torch
@@ -55,6 +57,7 @@ from vllm.model_executor.layers.vocab_parallel_embedding import (
 )
 from vllm.model_executor.utils import replace_parameter
 
+from vllm_torchtpu import model_features
 from vllm_torchtpu.layers.adapter import moe_routing, moe_skip_policy, token_padding
 from vllm_torchtpu.layers.adapter.fused_moe import (
     TpuMoEActivationMixin,
@@ -282,6 +285,11 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     CUDA-only router.select_experts() path.
     """
 
+    # Set at weight load when a model directory's MoE exchange
+    # (`SharedFeatures.moe_exchange_module`) armed this layer: that module's
+    # `forward`, which owns the layer's EP exchange.
+    _moe_exchange_forward: Callable[..., torch.Tensor] | None = None
+
     def __init__(self, moe: FusedMoEConfig):
         super().__init__(moe)
         # Parent sets _is_monolithic=False on TPU and skips wiring
@@ -292,12 +300,23 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # (only unit tests do) runs the stock path.
         policy = moe_skip_policy.get_active_bf16_policy()
         self._skip_padded_tokens = policy is not None and policy.enabled
-        if policy is not None and policy.fallback_reason is not None:
+        if (
+            policy is not None
+            and policy.fallback_reason is not None
+            and not self._offered_to_moe_exchange()
+        ):
             logger.warning_once(
                 "TPU_MOE_SKIP_PADDED_TOKENS is not applied to the bf16 MoE "
                 "(%s); falling back to the stock path.",
                 policy.fallback_reason,
             )
+
+    def _offered_to_moe_exchange(self) -> bool:
+        """Whether a model directory's MoE exchange
+        (`SharedFeatures.moe_exchange_module`) takes this method's layer; it
+        leaves the layer's padded tokens unrouted itself."""
+        name = model_features.current().moe_exchange_module
+        return bool(name) and importlib.import_module(name).offers_unquantized(self)
 
     @property
     def is_monolithic(self) -> bool:
@@ -307,7 +326,10 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
     def supports_internal_mk(self) -> bool:
         # We need to take control of collective communication (AllGather/ReduceScatter)
         # to pipeline them with MoE computation when chunking is enabled.
-        return enable_pipelined_collective_and_compute()
+        return (
+            enable_pipelined_collective_and_compute()
+            or getattr(self, "_moe_exchange_forward", None) is not None
+        )
 
     def _select_monolithic(self):
         return self._forward_monolithic_tpu
@@ -326,6 +348,12 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
         # enum in v0.17.1 but the Pallas kernel expects a plain string.
         # Resolve here, outside torch.compile.
         activation_str = self._set_tpu_activation(layer)
+        # A model directory's MoE exchange (`SharedFeatures.moe_exchange_module`)
+        # admits the layer before its weights are installed; None: off it.
+        exchange_name = model_features.current().moe_exchange_module
+        exchange = importlib.import_module(exchange_name) if exchange_name else None
+        if exchange is not None and not exchange.offer_unquantized(layer, self):
+            exchange = None
 
         w13_weight = layer.w13_weight.data
         w2_weight = layer.w2_weight.data
@@ -409,6 +437,9 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             # Skipping filters by the boolean padding mask, passed as row_info.
             has_row_info=self._skip_padded_tokens,
         )
+        if exchange is not None:
+            exchange.prebuild(layer, self, activation=activation_str, scaled=False)
+            self._moe_exchange_forward = exchange.forward
 
     def _forward_monolithic_tpu(
         self,
@@ -433,6 +464,16 @@ class VllmUnquantizedFusedMoEMethod(TpuMoEActivationMixin, UnquantizedFusedMoEMe
             router_logits,
             topk_weights_float32=self._tpu_topk_weights_float32,
         )
+        if self._moe_exchange_forward is not None:
+            return self._moe_exchange_forward(
+                layer,
+                x,
+                topk_weights,
+                topk_ids,
+                activation=activation_str,
+                w1_scale=None,
+                w2_scale=None,
+            )
 
         use_pipelined = enable_pipelined_collective_and_compute()
         row_info = None
