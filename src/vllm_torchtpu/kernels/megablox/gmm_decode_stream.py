@@ -138,12 +138,16 @@ def eligible(
     return None
 
 
-def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
+def _kernel(
+    *refs, rcap: int = 0, overlap: str = "", stage_all: bool = False, **kw
+):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
         _stream(*refs, fold=None, **kw)
         return
+    if stage_all:  # the accumulators are scoped (_fold_stages_all)
+        refs = (*refs[:12], None, *refs[12:])
     (gs_ref, go_ref, vc_ref, hid_hbm, rev_ref, wt_ref, w1_hbm, s1_hbm, w2_hbm,
      s2_hbm, out_hbm, x_ref, a_ref, buf_ref, comb_ref, ost_ref, w_ref, s_ref,
      ent_ref, cnt_ref, wsem, xsem, osem) = refs
@@ -151,7 +155,8 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
         gs_ref, go_ref, None, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm, x_ref,
         a_ref, None, None, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem,
         fold=_Fold(
-            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap
+            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap,
+            overlap, stage_all,
         ),
         **kw,
     )
@@ -168,6 +173,8 @@ class _Fold(NamedTuple):
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
+    # Every token's hidden row staged at once for the gather (_fold_stages_all)
+    stage_all: bool = False
 
 
 def _stream(
@@ -184,7 +191,7 @@ def _stream(
     out_hbm,  # [Mp, N] out dtype ([T, N] with fold)
     # Scratch
     x_ref,  # VMEM [3, K1 / chunk, MCAP, chunk] bf16: lhs rows of 2 entries, h ([1, ...]: h, fold)
-    a_ref,  # VMEM [2, MCAP, N] f32: gate_up acc, down acc
+    a_ref,  # VMEM [2, MCAP, N] f32: gate_up acc, down acc (None: scoped, fold)
     o_ref,  # VMEM [2, MCAP + 16, N] out dtype: output rows of 2 entries (None, fold)
     cs_ref,  # VMEM [16, N] out dtype: the open 16-row output slab (None, fold)
     w_ref,  # VMEM [slots, chunk, N] fp4
@@ -333,6 +340,8 @@ def _stream(
             out_copy(slot, 0, size).wait()
             cnt_ref[1 + slot] = 0
 
+    acc_ref = a_ref  # the stream's accumulators (run_stream may scope them)
+
     def compute(t, mb):
         slot = t % slots
         j = t // ce
@@ -353,7 +362,7 @@ def _stream(
 
         @pl.when(cc == 0)
         def _():
-            a_ref[ai, 0:mb, :] = jnp.zeros((mb, n), jnp.float32)
+            acc_ref[ai, 0:mb, :] = jnp.zeros((mb, n), jnp.float32)
 
         def lhs(ks):
             """The chunk's lhs rows: h's k-slice cc (down) or the rows' k-slice
@@ -387,7 +396,7 @@ def _stream(
             # columns [i * N1, (i + 1) * N1): partial sums, added at the
             # activation.
             x = xsub[c0 // n1]
-            acc = a_ref[ai, 0:mb, c0 : c0 + _NCOL]
+            acc = acc_ref[ai, 0:mb, c0 : c0 + _NCOL]
             if bf16:
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
                 # in bf16, one matmul over the slice (f32 sums per slice).
@@ -408,16 +417,16 @@ def _stream(
                     )
                     # [1, 256] row, broadcast over the rows (same products).
                     acc = acc + blk * scales(c0, slice(kb, kb + 1))
-            a_ref[ai, 0:mb, c0 : c0 + _NCOL] = acc
+            acc_ref[ai, 0:mb, c0 : c0 + _NCOL] = acc
 
         @pl.when(c == c1 - 1)
         def _():
             # h = act(gate, up), rounded to the lhs dtype (gmm_v2's h).
             def acc_cols(c0):
-                acc = a_ref[0, 0:mb, c0 : c0 + act_cols]
+                acc = acc_ref[0, 0:mb, c0 : c0 + act_cols]
                 for i in range(1, sub):
                     lo = i * n1 + c0
-                    acc = acc + a_ref[0, 0:mb, lo : lo + act_cols]
+                    acc = acc + acc_ref[0, 0:mb, lo : lo + act_cols]
                 return acc
 
             for c0 in range(0, f, act_cols):
@@ -438,7 +447,7 @@ def _stream(
             for c0 in range(0, n, act_cols):
                 xi, lo = divmod(c0, chunk)
                 idx = (xi, pl.ds(a, span), pl.ds(lo, act_cols))
-                y = a_ref[1, 0:mb, c0 : c0 + act_cols]
+                y = acc_ref[1, 0:mb, c0 : c0 + act_cols]
                 if shifted:
                     y = jnp.concatenate([y, jnp.zeros((_SUB, act_cols), y.dtype)])
                     y = pltpu.roll(y, off, 0)
@@ -453,7 +462,7 @@ def _stream(
             lo = m_off - a
             hi = lo + rows
             for c0 in range(0, n, _ACT_COLS):
-                y = a_ref[1, 0:mb, c0 : c0 + _ACT_COLS].astype(o_ref.dtype)
+                y = acc_ref[1, 0:mb, c0 : c0 + _ACT_COLS].astype(o_ref.dtype)
                 y = jnp.where(i < hi, y, jnp.zeros_like(y))
                 # Rows before the entry in its first slab: earlier entries'.
                 carry = cs_ref[:, c0 : c0 + _ACT_COLS]
@@ -517,8 +526,41 @@ def _stream(
 
     def run_stream(num_ent, prologue=None, lead=None):
         """``lead``: (live, group, copies) of a chunk 0 already in flight
-        (fold), used when that group is this stream's first entry."""
+        (fold), used when that group is this stream's first entry. With
+        ``fold.stage_all`` the prologue takes the hidden-row stage, which
+        shares VMEM with the accumulators: it is dead before the first
+        compute."""
         num_chunks = num_ent * ce
+        loop = functools.partial(
+            lax.fori_loop,
+            0,
+            num_chunks,
+            functools.partial(body, num_ent=num_ent, num_chunks=num_chunks),
+            0,
+        )
+        if fold is None or not fold.stage_all:
+            start_ring(num_chunks, lead)
+            if prologue is not None:
+                prologue()
+            loop()
+            return
+
+        def staged(stage):
+            for cp in _fold_stage_copies(fold, stage, xsem.at[0]):
+                cp.start()
+            start_ring(num_chunks, lead)
+            prologue(stage)
+
+        def scoped_loop(acc):
+            nonlocal acc_ref
+            acc_ref = acc
+            loop()
+
+        pl.run_scoped(staged, pltpu.VMEM(_fold_stage_shape(fold, mcap, k1), x_ref.dtype))
+        pl.run_scoped(scoped_loop, pltpu.VMEM((2, mcap, n), jnp.float32))
+
+    def start_ring(num_chunks, lead):
+        """The ring's first chunks (taking up an early chunk 0, ``lead``)."""
         if lead is not None:
             live, group, copies = lead
             hit = jnp.logical_and(live, ent_ref[0, 0] == group)
@@ -538,13 +580,6 @@ def _stream(
             @pl.when(i < num_chunks)
             def _():
                 start_chunk(i)
-
-        if prologue is not None:
-            prologue()
-        lax.fori_loop(
-            0, num_chunks,
-            functools.partial(body, num_ent=num_ent, num_chunks=num_chunks), 0,
-        )
 
     if fold is None:
         num_ent = scan_entries()
@@ -596,7 +631,8 @@ def _stream(
         later = w > 0 if windowed else False
         num_ent = scan_entries(w_lo, w_lo + fold.rcap) if windowed else scan_entries()
         first = jnp.logical_not(later) if windowed else True
-        ahead = first if "hid" in fold.overlap else False
+        # (stage_all: run_stream issues every hidden row ahead of the ring)
+        ahead = first if "hid" in fold.overlap and not fold.stage_all else False
         lead_live = jnp.logical_and(first, lead_on)
 
         @pl.when(num_ent > 0)
@@ -610,9 +646,12 @@ def _stream(
 
             _when(ahead, first_hidden)
 
-            def prologue():
+            def prologue(stage=None):
                 _fold_prep(fold, gathered=True, w_lo=w_lo)
-                _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
+                if fold.stage_all:
+                    _fold_gather_staged(fold, stage, xsem.at[0], chunk, w_lo)
+                else:
+                    _fold_gather(fold, x_ref.at[h_slot], xsem.at[0], chunk, w_lo, ahead)
 
             run_stream(num_ent, prologue, (lead_live, lead_group, lead_copies))
 
@@ -789,6 +828,85 @@ def _fold_gather(
             return carry
 
         lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
+
+
+def _fold_stages_all(num_tokens: int, mcap: int, k1: int, n: int) -> bool:
+    """Whether the gather stages every token's hidden row at once
+    (_fold_gather_staged): for more than two MCAP-token blocks, the blocked
+    gather's serial copies, one-hot passes and merges outlast the first
+    weight chunks' DMA; the [T, K1] bf16 stage fits in the accumulators'
+    [2, MCAP, N] f32 (shared through run_scoped) while T <= 4 MCAP."""
+    return 2 * mcap < num_tokens <= 4 * mcap and k1 == n
+
+
+def _fold_stage_shape(fold: _Fold, mcap: int, k1: int) -> tuple[int, int, int]:
+    """[blocks, 2 MCAP, K1]: token t at [t // (2 MCAP), t % (2 MCAP)]."""
+    return (pl.cdiv(fold.ost_ref.shape[1], 2 * mcap), 2 * mcap, k1)
+
+
+def _fold_stage_copies(fold: _Fold, stage, sem):
+    """Every hidden row into ``stage``, one copy per stage block."""
+    num_tokens = fold.ost_ref.shape[1]
+    rows = stage.shape[1]
+    return [
+        pltpu.make_async_copy(
+            fold.hid_hbm.at[pl.ds(j * rows, min(rows, num_tokens - j * rows))],
+            stage.at[j, pl.ds(0, min(rows, num_tokens - j * rows))],
+            sem,
+        )
+        for j in range(stage.shape[0])
+    ]
+
+
+def _fold_gather_staged(fold: _Fold, stage, sem, chunk: int, w_lo=0) -> None:
+    """_fold_gather with every hidden row already in flight into ``stage``
+    (_fold_stage_copies): one one-hot pass per routed-row block over all
+    tokens, its stage blocks' products summed. Each routed row is still its
+    one exact product plus exact zeros."""
+    buf = fold.buf_ref
+    topk = fold.rev_ref.shape[0]
+    num_tokens = fold.ost_ref.shape[1]
+    nblk, rows, _ = stage.shape
+    sizes = [min(rows, num_tokens - j * rows) for j in range(nblk)]
+    valid = _fold_valid(fold, w_lo)
+    for cp in _fold_stage_copies(fold, stage, sem):
+        cp.wait()
+    for j, size in enumerate(sizes):
+
+        def clean(r, carry, j=j):
+            r0 = pl.multiple_of(r * _SUB, _SUB)
+            v = stage[j, pl.ds(r0, _SUB), :]
+            # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
+            stage[j, pl.ds(r0, _SUB), :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
+            return carry
+
+        lax.fori_loop(0, size // _SUB, clean, 0)
+
+    def block(b, carry):
+        s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
+        onehots = []
+        for j, size in enumerate(sizes):
+            rev = fold.rev_ref[:, j * rows : j * rows + size]
+            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, size), 0) + (
+                s0 + w_lo
+            )
+            onehot = jnp.zeros((_SLOT_BLOCK, size), jnp.float32)
+            for k in range(topk):
+                onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
+            onehots.append(onehot.astype(stage.dtype))
+        for i in range(buf.shape[0]):
+            g = None
+            for j, size in enumerate(sizes):
+                part = jnp.dot(
+                    onehots[j],
+                    stage[j, 0:size, i * chunk : (i + 1) * chunk],
+                    preferred_element_type=jnp.float32,
+                )
+                g = part if g is None else g + part
+            buf[i, pl.ds(s0, _SLOT_BLOCK), :] = g.astype(buf.dtype)
+        return carry
+
+    lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
 
 
 def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> None:
@@ -1003,7 +1121,7 @@ def fold_vmem_bytes(
     combine matrix instead of the output rows, a [T, ACT] output stage (two
     when the combine cannot write in place)."""
     x = mcap * k1 * 2
-    acc = 2 * mcap * n * 4
+    acc = 2 * mcap * n * 4  # also holds _fold_gather_staged's stage
     buf = (rcap + mcap) * k1 * 2
     comb = _gmm.align_to(num_tokens, 128) * _gmm.align_to(rcap, 128) * 2
     ost_slots = 1 if _fold_in_place(num_tokens, rcap + mcap) else 2
@@ -1120,10 +1238,12 @@ def gmm_decode_stream_fold(
     ost_slots = 1 if _fold_in_place(num_tokens, rcap + mcap) else 2
     hbm = pl.BlockSpec(memory_space=pltpu.HBM)
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
+    stage_all = _fold_stages_all(num_tokens, mcap, k1, n)
     kernel = functools.partial(
         _kernel,
         rcap=rcap,
         overlap=overlap,
+        stage_all=stage_all,
         num_groups=g,
         chunk=chunk_rows,
         slots=slots,
@@ -1158,7 +1278,7 @@ def gmm_decode_stream_fold(
             out_specs=hbm,
             scratch_shapes=[
                 pltpu.VMEM((1, k1 // chunk_rows, mcap, chunk_rows), dtype),
-                pltpu.VMEM((2, mcap, n), jnp.float32),
+                *([] if stage_all else [pltpu.VMEM((2, mcap, n), jnp.float32)]),
                 pltpu.VMEM((k1 // chunk_rows, rcap + mcap, chunk_rows), dtype),
                 pltpu.VMEM((tp, rcap), dtype),
                 pltpu.VMEM((ost_slots, num_tokens, cols), dtype),
