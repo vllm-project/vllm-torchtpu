@@ -1360,8 +1360,8 @@ class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
         a model that routes its tokens apart from where it runs the experts;
         the layer must ``takes_routes()``. A runner armed for fused_moe_decode
         does not see these calls, so they run the GMM whatever the token
-        count. With ``rows_packed``, ``x`` holds bf16 row pairs as int32
-        (``fused_moe_gmm.fused_moe_func``)."""
+        count. With ``rows_packed``, ``x`` holds bf16 rows packed as int32
+        column halves (``fused_moe_gmm.fused_moe_func``)."""
         if not self.takes_routes():
             raise NotImplementedError(
                 "Precomputed routes run on the GMM path, but this layer is "

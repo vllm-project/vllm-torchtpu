@@ -25,7 +25,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 import vllm_torchtpu.envs as envs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
-from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import pack_row_pairs
+from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import pack_row_halves
 from vllm_torchtpu.layers.core import fused_moe_gmm
 from vllm_torchtpu.layers.core.fused_moe_gmm import (
     fused_moe_func,
@@ -1751,15 +1751,15 @@ def test_ring_onehot_routing_kernel_matches_local_id_path(
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("num_tokens", [16, 256])
 @pytest.mark.parametrize("group", [0, 3])
-def test_ring_moe_reads_rows_packed_in_pairs(num_tokens, group):
-    """bf16 rows packed in pairs as int32 give bit-identical outputs: on the
+def test_ring_moe_reads_rows_packed_as_halves(num_tokens, group):
+    """bf16 rows packed as int32 column halves give bit-identical outputs: on the
     SparseCore dispatch (256 tokens x top-4 is past the one-hot threshold) and
     unpacked again on the one-hot decode path (16 tokens)."""
     _require_tpu()
     kwargs = _ring_onehot_inputs(num_tokens)
     start = jnp.int32(group * _RING_PER_GROUP)
     want = np.asarray(fused_moe_func(experts_start=start, **kwargs))
-    kwargs["hidden_states"] = pack_row_pairs(kwargs["hidden_states"])
+    kwargs["hidden_states"] = pack_row_halves(kwargs["hidden_states"])
     got = np.asarray(fused_moe_func(experts_start=start, rows_packed=True, **kwargs))
     assert got.shape == want.shape and np.isfinite(want).all()
     np.testing.assert_array_equal(got.view(np.uint16), want.view(np.uint16))

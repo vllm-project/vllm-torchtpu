@@ -95,19 +95,20 @@ def test_ragged_gather_v2_falls_back_on_unvalidated_chip(monkeypatch):
     np.testing.assert_array_equal(np.asarray(out), np.asarray(x)[[3, 1, 7, 0]])
 
 
-def test_packed_row_pairs_round_trip_and_cpu_gather(monkeypatch):
+def test_packed_row_halves_round_trip_and_cpu_gather(monkeypatch):
     # Every bf16 bit pattern survives packing, sign bits and NaN payloads too;
     # without a SparseCore the gather unpacks the rows.
     monkeypatch.setattr(ragged_gather_v2_mod, "get_sparse_core_info", lambda: None)
     bits = np.arange(1 << 16, dtype=np.uint32).astype(np.uint16).reshape(512, 128)
     x = jax.device_put(bits.view(jnp.bfloat16), jax.devices("cpu")[0])
-    packed = ragged_gather_v2_mod.pack_row_pairs(x)
-    assert packed.dtype == jnp.int32 and packed.shape == (256, 128)
+    packed = ragged_gather_v2_mod.pack_row_halves(x)
+    assert packed.dtype == jnp.int32 and packed.shape == (512, 64)
     words = np.asarray(packed).view(np.uint32)
-    np.testing.assert_array_equal(words & 0xFFFF, bits[0::2])
-    np.testing.assert_array_equal(words >> 16, bits[1::2])
+    np.testing.assert_array_equal(words & 0xFFFF, bits[:, :64])
+    np.testing.assert_array_equal(words >> 16, bits[:, 64:])
     np.testing.assert_array_equal(
-        np.asarray(ragged_gather_v2_mod.unpack_row_pairs(packed)).view(np.uint16), bits
+        np.asarray(ragged_gather_v2_mod.unpack_row_halves(packed)).view(np.uint16),
+        bits,
     )
 
     indices = jnp.array([511, 0, 7, 8, 300], dtype=jnp.int32)

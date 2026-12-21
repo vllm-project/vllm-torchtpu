@@ -52,7 +52,7 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v3 import (
 )
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
     ragged_gather_v2,
-    unpack_row_pairs,
+    unpack_row_halves,
 )
 from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 from vllm_torchtpu.logger import init_logger
@@ -408,8 +408,8 @@ def prepare_routed_gmm_inputs(
     """Prepare the local-only routing layout using already-local expert ids.
 
     With ``rows_packed``, ``hidden_states_local`` holds the bf16 rows packed
-    in pairs (``ragged_gather_v2.pack_row_pairs``); only the SparseCore
-    ragged permute reads them.
+    as int32 column halves (``ragged_gather_v2.pack_row_halves``); only the
+    SparseCore ragged permute reads them.
 
     With ``skip_padded_tokens=True`` the valid mask also drops the padded rows'
     routes. With ``row_info`` (BF16 MoE: a 1-element int32 array holding the
@@ -426,7 +426,7 @@ def prepare_routed_gmm_inputs(
     negative id which the mask filters out. Always running the masked branch
     keeps a single code path.
     """
-    num_tokens_local = hidden_states_local.shape[0] * (2 if rows_packed else 1)
+    num_tokens_local = hidden_states_local.shape[0]
     topk_indices_flat = topk_indices_local.flatten()
     topk_weights_flat = topk_weights_local.flatten()
     token_indices_flat = jnp.arange(num_tokens_local, dtype=jnp.int32).repeat(topk)
@@ -909,9 +909,9 @@ def fused_moe_func(
     linear ``experts_start`` remap; on the one-hot decode path,
     ``ring_replica_onehot_routing`` also builds the sorted routing operands.
 
-    With ``rows_packed``, ``hidden_states`` is int32 ``[num_tokens / 2,
-    hidden]`` holding bf16 rows packed in pairs
-    (``ragged_gather_v2.pack_row_pairs``): a gather of a 32-bit array keeps the
+    With ``rows_packed``, ``hidden_states`` is int32 ``[num_tokens,
+    hidden / 2]`` holding bf16 rows packed as column halves
+    (``ragged_gather_v2.pack_row_halves``): a gather of a 32-bit array keeps the
     tiling the SparseCore dispatch reads, where a bf16 one can come out in a
     tiling that costs a relayout copy of every gathered row. The SparseCore
     ragged dispatch reads them as they are; at shapes that take another path
@@ -929,18 +929,21 @@ def fused_moe_func(
         return_rows
         or not use_ep
         or not use_sparse_core
-        or 2 * hidden_states.shape[0] * topk <= onehot_moe_permute_threshold
-        or 2 * hidden_states.shape[0] <= _DENSE_EXPERT_THRESHOLD
+        or hidden_states.shape[0] * topk <= onehot_moe_permute_threshold
+        or hidden_states.shape[0] <= _DENSE_EXPERT_THRESHOLD
+        or hidden_states.shape[1] % 128
     ):
-        # A path other than the SparseCore dispatch runs at this shape: the
+        # Only the SparseCore dispatch reads packed rows, at a packed width
+        # it takes (ragged_gather_v2): unpack where another path runs (the
         # conditions of `ragged_permute` in prepare_routed_gmm_inputs and of
-        # the dense-expert and return_rows branches below.
-        hidden_states = unpack_row_pairs(hidden_states)
+        # the dense-expert and return_rows branches below) or the width is
+        # not one.
+        hidden_states = unpack_row_halves(hidden_states)
         rows_packed = False
     num_tokens, hidden_size = hidden_states.shape
     act_dtype = hidden_states.dtype
     if rows_packed:
-        num_tokens *= 2
+        hidden_size *= 2
         act_dtype = jnp.bfloat16
 
     # NVFP4 weights arrive as native float4_e2m1fn in gmm_v2's K-major layout

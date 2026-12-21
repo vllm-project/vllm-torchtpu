@@ -297,8 +297,8 @@ def _build_fused_moe_custom_op(
     def _fake_fused_moe(hidden_states, *args, **kwargs):
         num_tokens, hidden_size = hidden_states.shape
         dtype = hidden_states.dtype
-        if rows_packed:  # int32 bf16 row pairs
-            num_tokens, dtype = 2 * num_tokens, torch.bfloat16
+        if rows_packed:  # int32 bf16 column halves
+            hidden_size, dtype = 2 * hidden_size, torch.bfloat16
         if return_rows:
             return hidden_states.new_empty((num_tokens, topk, hidden_size), dtype=dtype)
         return hidden_states.new_empty((num_tokens, hidden_size), dtype=dtype)
@@ -427,8 +427,8 @@ def fused_moe_gmm(
     [num_tokens, topk, hidden].
 
     ``ring_replicas`` places routes over ring-replicated experts, and
-    ``rows_packed`` takes int32 ``hidden_states`` holding bf16 row pairs (see
-    ``fused_moe_gmm.fused_moe_func``).
+    ``rows_packed`` takes int32 ``hidden_states`` holding bf16 rows packed as
+    column halves (see ``fused_moe_gmm.fused_moe_func``).
     """
     if skip_padded_tokens is None:
         skip_padded_tokens = envs.TPU_MOE_SKIP_PADDED_TOKENS

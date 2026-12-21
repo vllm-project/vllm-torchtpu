@@ -23,7 +23,7 @@ from jax._src import test_util as jtu
 
 from vllm_torchtpu.kernels.sparse_core.ragged_gather import ragged_gather
 from vllm_torchtpu.kernels.sparse_core.ragged_gather_v2 import (
-    pack_row_pairs,
+    pack_row_halves,
     ragged_gather_v2,
 )
 
@@ -72,7 +72,8 @@ class GatherTest(jtu.JaxTestCase):
         hidden_size=[512, 4608],
     )
     def test_sc_gather_packed_rows(self, in_out_size, hidden_size):
-        """bf16 rows packed in pairs gather bit-identically to the bf16 rows."""
+        """bf16 rows packed as column halves gather bit-identically to the
+        bf16 rows."""
         in_size, out_size = in_out_size
         key = jax.random.key(1)
         x = jax.random.normal(key, (in_size, hidden_size), jnp.float32)
@@ -83,7 +84,7 @@ class GatherTest(jtu.JaxTestCase):
 
         expected = ragged_gather_v2(x, indices, start, end)
         actual = ragged_gather_v2(
-            pack_row_pairs(x), indices, start, end, rows_packed=True
+            pack_row_halves(x), indices, start, end, rows_packed=True
         )
 
         self.assertEqual(actual.dtype, jnp.bfloat16)

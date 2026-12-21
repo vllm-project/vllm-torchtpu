@@ -57,28 +57,24 @@ def main_kernel_v2(
     out_hbm_ref: jax.Ref,
     start_vmem_ref: jax.Ref,
     end_vmem_ref: jax.Ref,
+    idx_vmem_ref: jax.Ref,
     sem_ref: jax.Ref,
     *,
     core_axis_name: str,
     subcore_axis_name: str,
-    num_row_subchunks: int,
+    col_size: int,
+    rows_packed: bool,
 ):
     tpu_info = pltpu.get_tpu_info()
     sc_info = tpu_info.sparse_core
     assert sc_info is not None
     num_simd_lanes = sc_info.num_lanes
     hidden_size = in_hbm_ref.shape[-1]
-    dtype_bits = jax.dtypes.itemsize_bits(out_hbm_ref.dtype)
-    packing = 32 // dtype_bits
-    col_size = calculate_col_size(hidden_size, packing)
-
     assert isinstance(hidden_size, int), (
         f"hidden_size must be int, got {type(hidden_size)}"
     )
     num_cores = jax.lax.axis_size((core_axis_name, subcore_axis_name))
     row_subchunk_size = num_simd_lanes
-    row_chunk_size = row_subchunk_size * num_row_subchunks
-    block_size = row_chunk_size * num_cores
 
     recv_sem = sem_ref.at[0]
 
@@ -92,42 +88,61 @@ def main_kernel_v2(
     start = start_vmem_ref[...][0]
     end = end_vmem_ref[...][0]
 
-    block_start = start // block_size
-    block_end = pl.cdiv(end, block_size)
-    num_blocks = block_end - block_start
-    num_blocks = jnp.where(end <= start, 0, num_blocks)
-
-    num_cols = pl.cdiv(hidden_size, col_size)
-
     dtype = out_hbm_ref.dtype
     dtype_bits = jax.dtypes.itemsize_bits(dtype)
     packing = 32 // dtype_bits
+    num_cols = pl.cdiv(hidden_size, col_size)
+    unpack_col_chunk = 128
+    assert col_size % unpack_col_chunk == 0
 
     core_index = lax.axis_index((core_axis_name, subcore_axis_name))
+
+    # One pipeline per subcore over a contiguous run of the 16-row subchunks
+    # that cover [start, end), with the run's indices loaded up front.
+    sub_start = start // row_subchunk_size
+    sub_end = pl.cdiv(end, row_subchunk_size)
+    num_subchunks = jnp.maximum(sub_end - sub_start, 0)
+    per_core = pl.cdiv(num_subchunks, num_cores)
+    first = sub_start + core_index * per_core
+    count = jnp.clip(sub_end - first, 0, per_core)
+    # The scratch holds `per_core` subchunks' indices; a run that ends near the
+    # end of `indices` loads from an earlier offset to stay in bounds.
+    num_loaded = idx_vmem_ref.shape[0]
+    load_offset = jnp.minimum(
+        first * row_subchunk_size, indices_hbm_ref.shape[0] - num_loaded
+    )
+    load_offset = pl.multiple_of(load_offset, row_subchunk_size)
+    skew = first * row_subchunk_size - load_offset
+    copy_idx = pltpu.make_async_copy(
+        indices_hbm_ref.at[pl.ds(load_offset, num_loaded)], idx_vmem_ref, recv_sem
+    )
+    copy_idx.start()
+    copy_idx.wait()
+
+    def subchunk_idxs(r):
+        return idx_vmem_ref[pl.ds(skew + r * row_subchunk_size, row_subchunk_size)]
 
     # SparseCore `.bitcast()` leverages hardware Row-Packing for
     # 16-bit -> 32-bit conversion.
     # The logical row count halves, while physical column dimensions remain unchanged.
-    # An int32 input already holds the rows packed that way (`pack_row_pairs`).
-    in_hbm_i32 = (
-        in_hbm_ref if in_hbm_ref.dtype == jnp.int32 else in_hbm_ref.bitcast(jnp.int32)
-    )
     out_hbm_i32 = out_hbm_ref.bitcast(jnp.int32)
 
-    num_phys_cols = col_size
+    if rows_packed:
+        _gather_packed_rows(
+            in_hbm_ref,
+            out_hbm_i32,
+            subchunk_idxs,
+            first,
+            count,
+            num_simd_lanes=num_simd_lanes,
+            col_size=col_size,
+            unpack_col_chunk=unpack_col_chunk,
+        )
+        return
 
-    # The outer pipeline runs on the Vector Core, hoisting the integer arithmetic
-    # required to decode the row-packed indices. This prevents scalar-core instruction
-    # starvation during the execution of the indirect `in_specs` block lambdas.
+    in_hbm_i32 = in_hbm_ref.bitcast(jnp.int32)
 
-    # TODO: The nested `emit_pipeline` design creates a pipeline bubble
-    # (DMA wait) when the inner pipeline empties and restarts with new indices. This is
-    # a known high-level API limitation, currently amortized by setting a large
-    # num_row_subchunks and shouldn't be an issue for most use cases. We should still
-    # monitor the bubble's impact on E2E performance and, if needed, manually
-    # reimplement this using primitive operations to eliminate the bubble entirely.
-
-    def col_loop(col_base, gather_ref, out_ref, idx_rem, unpack_col_chunk):
+    def col_loop(col_base, gather_ref, out_ref, idx_rem):
         col_slice = pl.ds(col_base, unpack_col_chunk)
         if packing == 1:
             gather_dt = gather_ref.bitcast(dtype)
@@ -154,82 +169,105 @@ def main_kernel_v2(
                     )
                 out_ref[pl.ds(i, 1), col_slice] = packed_row
 
-    def inner_pipeline(gather_ref, out_ref, idx_ref, unpack_col_chunk):
-        row_slice = pl.ds(pl.program_id(0) * row_subchunk_size, row_subchunk_size)
-        subchunk_idxs = idx_ref[row_slice]
-        if packing > 1:
-            # Equivalent to `subchunk_idxs % packing`
-            idx_rem = jnp.bitwise_and(subchunk_idxs, packing - 1)
-        else:
-            idx_rem = jnp.zeros_like(subchunk_idxs)
-
-        col_loop_fn = functools.partial(
-            col_loop,
-            gather_ref=gather_ref,
-            out_ref=out_ref,
-            idx_rem=idx_rem,
-            unpack_col_chunk=unpack_col_chunk,
-        )
-        plsc.parallel_loop(0, num_phys_cols, step=unpack_col_chunk)(col_loop_fn)
-
-    def outer_pipeline(idx_ref):
-        b = pl.program_id(0)
-        b_global = b + block_start
-
-        unpack_col_chunk = 128
-        assert num_phys_cols % unpack_col_chunk == 0
-        shift_amount = packing.bit_length() - 1
-        pltpu.emit_pipeline(
+    def body(gather_ref, out_ref):
+        # Equivalent to `idxs % packing`
+        idx_rem = jnp.bitwise_and(subchunk_idxs(pl.program_id(0)), packing - 1)
+        plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(
             functools.partial(
-                inner_pipeline, idx_ref=idx_ref, unpack_col_chunk=unpack_col_chunk
+                col_loop, gather_ref=gather_ref, out_ref=out_ref, idx_rem=idx_rem
+            )
+        )
+
+    shift_amount = packing.bit_length() - 1
+    pltpu.emit_pipeline(
+        body,
+        grid=(count, num_cols),
+        in_specs=pl.BlockSpec(
+            (pl.Indirect(row_subchunk_size), col_size),
+            lambda r, col_id: (
+                jnp.bitwise_right_shift(subchunk_idxs(r), shift_amount),
+                col_id,
             ),
-            grid=(num_row_subchunks, num_cols),
-            in_specs=pl.BlockSpec(
-                (pl.Indirect(row_subchunk_size), num_phys_cols),
-                lambda r, col_id: (
-                    jnp.bitwise_right_shift(
-                        idx_ref[pl.ds(r * row_subchunk_size, row_subchunk_size)],
-                        shift_amount,
-                    ),
-                    col_id,
-                ),
-            ),
-            out_specs=pl.BlockSpec(
-                (row_subchunk_size // packing, num_phys_cols),
-                lambda r, col_id: (
-                    (b_global * num_cores + core_index) * num_row_subchunks + r,
-                    col_id,
-                ),
-            ),
-        )(in_hbm_i32, out_hbm_i32)
+        ),
+        out_specs=pl.BlockSpec(
+            (row_subchunk_size // packing, col_size),
+            lambda r, col_id: (first + r, col_id),
+        ),
+    )(in_hbm_i32, out_hbm_i32)
+
+
+def _gather_packed_rows(
+    in_hbm_ref,
+    out_hbm_i32,
+    subchunk_idxs,
+    first,
+    count,
+    *,
+    num_simd_lanes,
+    col_size,
+    unpack_col_chunk,
+):
+    """The subchunks of ``pack_row_halves`` rows: a gathered word holds a
+    row's bf16 columns ``c`` and ``c + h/2``; two rows' words make the bf16
+    row pair of output columns ``c`` (low halves) and ``c + h/2`` (high)."""
+    num_cols = in_hbm_ref.shape[-1] // col_size
+
+    def col_loop(col_base, gather_ref, lo_ref, hi_ref):
+        col_slice = pl.ds(col_base, unpack_col_chunk)
+        for i in range(num_simd_lanes // 2):
+            a = gather_ref[pl.ds(2 * i, 1), col_slice]
+            b = gather_ref[pl.ds(2 * i + 1, 1), col_slice]
+            lo_ref[pl.ds(i, 1), col_slice] = jnp.bitwise_or(
+                jnp.bitwise_and(a, 0xFFFF), jnp.left_shift(b, 16)
+            )
+            hi_ref[pl.ds(i, 1), col_slice] = jnp.bitwise_or(
+                jnp.bitwise_and(jnp.right_shift(a, 16), 0xFFFF),
+                jnp.bitwise_and(b, -0x10000),
+            )
+
+    def body(gather_ref, lo_ref, hi_ref):
+        plsc.parallel_loop(0, col_size, step=unpack_col_chunk)(
+            functools.partial(
+                col_loop, gather_ref=gather_ref, lo_ref=lo_ref, hi_ref=hi_ref
+            )
+        )
+
+    def out_spec(half):
+        return pl.BlockSpec(
+            (num_simd_lanes // 2, col_size),
+            lambda r, col_id: (first + r, col_id + half * num_cols),
+        )
 
     pltpu.emit_pipeline(
-        outer_pipeline,
-        grid=(num_blocks,),
+        body,
+        grid=(count, num_cols),
         in_specs=pl.BlockSpec(
-            (row_chunk_size,),
-            lambda b: ((b + block_start) * num_cores + core_index,),
+            (pl.Indirect(num_simd_lanes), col_size),
+            lambda r, col_id: (subchunk_idxs(r), col_id),
         ),
-    )(indices_hbm_ref)
+        out_specs=[out_spec(0), out_spec(1)],
+    )(in_hbm_ref, out_hbm_i32, out_hbm_i32)
 
 
-def pack_row_pairs(x: jax.Array) -> jax.Array:
-    """bf16 ``[2n, h]`` -> int32 ``[n, h]``: row ``2i`` in the low and row
-    ``2i + 1`` in the high half of word ``[i, :]``, the row packing
+def pack_row_halves(x: jax.Array) -> jax.Array:
+    """bf16 ``[n, h]`` -> int32 ``[n, h/2]``: column ``c`` of a row in the low
+    and column ``c + h/2`` in the high half of word ``[:, c]``, the packing
     ``ragged_gather_v2`` reads (``rows_packed=True``). A 32-bit array keeps one
     tiling through a collective, so a gather of the packed rows needs no
-    relayout of its output before the SparseCore reads it."""
-    if x.dtype != jnp.bfloat16 or x.ndim != 2 or x.shape[0] % 2:
-        raise ValueError(f"Packs bf16 [2n, h] rows, got {x.dtype}{list(x.shape)}")
+    relayout of its output before the SparseCore reads it, and a gathered row
+    is the row's own bytes."""
+    if x.dtype != jnp.bfloat16 or x.ndim != 2 or x.shape[1] % 2:
+        raise ValueError(f"Packs bf16 [n, 2k] rows, got {x.dtype}{list(x.shape)}")
     u = lax.bitcast_convert_type(x, jnp.uint16).astype(jnp.uint32)
-    return lax.bitcast_convert_type(u[0::2] | (u[1::2] << 16), jnp.int32)
+    half = x.shape[1] // 2
+    return lax.bitcast_convert_type(u[:, :half] | (u[:, half:] << 16), jnp.int32)
 
 
-def unpack_row_pairs(x: jax.Array) -> jax.Array:
-    """Inverse of ``pack_row_pairs``."""
+def unpack_row_halves(x: jax.Array) -> jax.Array:
+    """Inverse of ``pack_row_halves``."""
     u = lax.bitcast_convert_type(x, jnp.uint32)
-    halves = jnp.stack([u & 0xFFFF, u >> 16], axis=1).astype(jnp.uint16)
-    return lax.bitcast_convert_type(halves, jnp.bfloat16).reshape(-1, x.shape[-1])
+    halves = jnp.concatenate([u & 0xFFFF, u >> 16], axis=1).astype(jnp.uint16)
+    return lax.bitcast_convert_type(halves, jnp.bfloat16)
 
 
 @functools.partial(jax.jit, static_argnames=("rows_packed",))
@@ -243,9 +281,8 @@ def ragged_gather_v2(
 ) -> jax.Array:
     """Perform gather on indices within dynamic array start and end using BlockSpec.
 
-    With ``rows_packed``, ``x`` is int32 ``[n, h]`` holding bf16 rows ``2n``
-    (``pack_row_pairs``); ``indices`` index the bf16 rows and the result is
-    bf16."""
+    With ``rows_packed``, ``x`` is int32 ``[n, h/2]`` holding bf16 rows
+    ``[n, h]`` (``pack_row_halves``) and the result is bf16."""
 
     assert x.ndim == 2, "Ragged gather only supports 2d inputs."
     assert indices.ndim == 1, "Ragged gather only supports 1d indices."
@@ -266,32 +303,31 @@ def ragged_gather_v2(
 
     sc_info = get_sparse_core_info()
     if sc_info is None:
-        return (unpack_row_pairs(x) if rows_packed else x)[indices]
+        return (unpack_row_halves(x) if rows_packed else x)[indices]
 
-    hidden_size = x.shape[-1]
     out_size = indices.size
-
-    dtype_bits = jax.dtypes.itemsize_bits(dtype)
-    packing = 32 // dtype_bits
-    col_size = calculate_col_size(hidden_size, packing)
-
-    aligned_hidden_size = ((hidden_size + col_size - 1) // col_size) * col_size
-
     num_simd_lanes = sc_info.num_lanes
     num_cores = sc_info.num_cores * sc_info.num_subcores
-    base_block_size = num_simd_lanes * num_cores
+    if rows_packed:
+        if x.shape[1] % 128:
+            raise ValueError(f"Packed rows need h/2 % 128 == 0, got {list(x.shape)}")
+        # 16 gathered words and 2 x 8 output words per column, as packing 1.
+        hidden_size = 2 * x.shape[1]
+        col_size = calculate_col_size(x.shape[1], 1)
+        aligned_hidden_size = hidden_size
+    else:
+        hidden_size = x.shape[1]
+        col_size = calculate_col_size(
+            hidden_size, 32 // jax.dtypes.itemsize_bits(dtype)
+        )
+        aligned_hidden_size = pl.cdiv(hidden_size, col_size) * col_size
 
-    # Calculate ideal num_row_subchunks to avoid too much padding overhead.
-    num_row_subchunks = max(
-        1, min(4, (out_size + base_block_size - 1) // base_block_size)
-    )
-
-    row_subchunk_size = num_simd_lanes
-    row_chunk_size = row_subchunk_size * num_row_subchunks
-    block_size = row_chunk_size * num_cores
-
-    out_pad_size = ((out_size + block_size - 1) // block_size) * block_size - out_size
+    out_pad_size = pl.cdiv(out_size, num_simd_lanes) * num_simd_lanes - out_size
     indices = jnp.pad(indices, ((0, out_pad_size)))
+    # Each subcore loads the indices of its run of subchunks into VMEM.
+    num_loaded = pl.cdiv(indices.size // num_simd_lanes, num_cores) * num_simd_lanes
+    if 4 * num_loaded > 0.2 * sc_info.vmem_capacity_bytes:
+        raise ValueError(f"{out_size} indices exceed the SparseCore index scratch")
 
     vector_mesh = plsc.VectorSubcoreMesh(
         num_cores=sc_info.num_cores,
@@ -304,7 +340,8 @@ def ragged_gather_v2(
             main_kernel_v2,
             core_axis_name=vector_mesh.core_axis_name,
             subcore_axis_name=vector_mesh.subcore_axis_name,
-            num_row_subchunks=num_row_subchunks,
+            col_size=col_size,
+            rows_packed=rows_packed,
         ),
         out_type=jax.ShapeDtypeStruct(
             (out_size + out_pad_size, aligned_hidden_size), dtype
@@ -317,6 +354,7 @@ def ragged_gather_v2(
         scratch_types=[
             pltpu.VMEM((16,), jnp.int32),
             pltpu.VMEM((16,), jnp.int32),
+            pltpu.VMEM((num_loaded,), jnp.int32),
             pltpu.SemaphoreType.DMA((1,)),
         ],
         mesh=vector_mesh,

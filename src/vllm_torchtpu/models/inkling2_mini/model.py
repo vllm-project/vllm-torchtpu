@@ -191,19 +191,14 @@ class TokenShard:
         return self.sorted_rows.gather(x).narrow(0, 0, self.num_tokens)
 
     def gather_moe_packed(self, x: torch.Tensor) -> torch.Tensor:
-        """``gather_moe`` of bf16 rows packed in pairs as int32
-        (``ragged_gather_v2.pack_row_pairs``): the SparseCore dispatch reads
+        """``gather_moe`` of bf16 rows packed as int32 column halves
+        (``ragged_gather_v2.pack_row_halves``): the SparseCore dispatch reads
         the gathered 32-bit rows in the tiling the collective leaves them in,
         where gathered bf16 rows take a relayout copy first."""
-        torch._check(self.num_tokens % (2 * self.size) == 0)
-        # The layout must match ragged_gather_v2.pack_row_pairs bit for bit.
+        # The layout must match ragged_gather_v2.pack_row_halves bit for bit.
         u = x.view(torch.int16).to(torch.int32)
-        packed = (u[0::2] & 0xFFFF) | (u[1::2] << 16)
-        if self.sorted_rows is None:
-            return dense_sequence_parallel.all_gather_tokens(
-                packed, self.num_tokens // 2
-            )
-        return self.sorted_rows.gather(packed).narrow(0, 0, self.num_tokens // 2)
+        half = x.shape[1] // 2
+        return self.gather_moe((u[:, :half] & 0xFFFF) | (u[:, half:] << 16))
 
     def gather_routes(
         self, topk_weights: torch.Tensor, topk_ids: torch.Tensor
@@ -1428,10 +1423,9 @@ class Inkling2LoopModel(nn.Module):
         sequence-parallel, in ``Inkling2LoopModelSP``: a large prefill or
         mixed bucket. Arithmetic only, so the router, both modules' compile
         filters and retraces read the same rule in any context."""
-        # Even shards: the MoE gathers its rows in pairs (gather_moe_packed).
         return (
             self.sequence_parallel
-            and num_tokens % (2 * self.tp_size) == 0
+            and num_tokens % self.tp_size == 0
             and num_tokens // self.tp_size
             >= dense_sequence_parallel.MIN_TOKENS_PER_RANK
         )

@@ -662,10 +662,12 @@ def test_moe_gathers_rows_and_routes_over_the_sorted_group(monkeypatch):
 
 @pytest.mark.parametrize("sorted_group", [False, True])
 @pytest.mark.parametrize("takes_packed", [False, True])
-def test_moe_gathers_bf16_rows_packed_in_pairs(monkeypatch, sorted_group, takes_packed):
-    """bf16 rows go to experts that take them as int32 row pairs (row 2i in
-    the low half), every bit pattern intact, over the group that gathers the
-    routes; to other experts as they are."""
+def test_moe_gathers_bf16_rows_packed_as_halves(
+    monkeypatch, sorted_group, takes_packed
+):
+    """bf16 rows go to experts that take them as int32 column halves (column c
+    in the low, c + h/2 in the high half), every bit pattern intact, over the
+    group that gathers the routes; to other experts as they are."""
     calls = {}
 
     class Method(model_mod.VllmFp8MoEMethodTPU):
@@ -719,11 +721,11 @@ def test_moe_gathers_bf16_rows_packed_in_pairs(monkeypatch, sorted_group, takes_
             packed.view(torch.int16), torch.cat([bits, bits])
         )
         return
-    assert rows_packed and packed.dtype == torch.int32 and packed.shape == (4, 8)
-    halves = torch.cat([bits, bits]).numpy().view(np.uint16)
+    assert rows_packed and packed.dtype == torch.int32 and packed.shape == (8, 4)
+    rows = torch.cat([bits, bits]).numpy().view(np.uint16)
     words = packed.numpy().view(np.uint32)
-    np.testing.assert_array_equal(words & 0xFFFF, halves[0::2])
-    np.testing.assert_array_equal(words >> 16, halves[1::2])
+    np.testing.assert_array_equal(words & 0xFFFF, rows[:, :4])
+    np.testing.assert_array_equal(words >> 16, rows[:, 4:])
 
 
 # --- Expert formats ------------------------------------------------------------
