@@ -51,9 +51,10 @@ HELP_TEXT = (
     "merge queue, and turn off auto-merge.\n"
     "- **`/ci help`**: show this list of commands.\n\n"
     "All `/ci` commands except `help` require write access (for fork PRs, a "
-    "reviewer runs them for you). PRs targeting branches other than `main` "
-    "and `releases/*` only build when someone comments `/ci precheck` or "
-    "`/ci run`."
+    "reviewer runs them for you). On PRs targeting branches other than `main` "
+    "and `releases/*`, pushes run only GitHub Actions pre-commit; Buildkite "
+    "builds (CPU tests, wheels, TPU) start only when someone comments "
+    "`/ci precheck` or `/ci run`."
 )
 BUILDKITE_BUILDS_URL = (
     "https://api.buildkite.com/v2/organizations/vllm/pipelines/vllm-torchtpu-ci/builds"
@@ -84,6 +85,11 @@ _DISABLE_AUTO_MERGE_MUTATION = (
     "{ pullRequest { number } } }"
 )
 _CI_LINE_RE = re.compile(r"^/ci(?:\s|$)")
+# Kept in sync with `_RELEASE_BRANCH_RE` in `.buildkite/scripts/bootstrap.py`
+# and `RELEASE_BRANCH_REGEX` in `.buildkite/release/lib.sh`.
+_RELEASE_BRANCH_RE = re.compile(
+    r"^releases/v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$"
+)
 
 
 def find_ci_line(body: str) -> str | None:
@@ -437,12 +443,12 @@ def handle_pr_info(
                 "and/or `nightly-suite`.\n"
                 "  - **`/ci cancel`**: stop running builds and leave the merge queue."
             )
-    elif base_ref.startswith("releases/"):
-        scope = "on `releases/*`"
+    elif _RELEASE_BRANCH_RE.match(base_ref):
+        scope = "on `releases/vX.Y.Z`"
         if can_write:
             guidance = (
                 "- **On push:** release PRs still run TPU tests automatically (no "
-                "merge queue on `releases/*`).\n"
+                "merge queue on `releases/vX.Y.Z`).\n"
                 "- **On-demand commands:** `/ci precheck` (non-TPU checks only), "
                 "`/ci run` (optionally add `perf-eval` and/or `nightly-suite`), "
                 "`/ci cancel` (stop running builds), and `/ci help`."
@@ -460,8 +466,9 @@ def handle_pr_info(
         scope = "on non-`main` branches"
         if can_write:
             guidance = (
-                "- **On push:** PRs targeting branches other than `main` and "
-                "`releases/*` don't trigger CI automatically.\n"
+                "- **On push:** pushes run only GitHub Actions pre-commit; "
+                "Buildkite builds (CPU tests, wheels, TPU) start only when someone "
+                "comments `/ci precheck` or `/ci run`.\n"
                 "- **On-demand commands:** comment `/ci precheck` (pre-commit, type "
                 "check, CPU tests, wheel builds) or `/ci run` (TPU tests; optionally "
                 "add `perf-eval` and/or `nightly-suite`).\n"
@@ -470,11 +477,10 @@ def handle_pr_info(
             )
         else:
             guidance = (
-                "- **On push:** PRs targeting branches other than `main` and "
-                "`releases/*` don't trigger CI automatically, and you don't have "
-                "write access—a reviewer can run `/ci precheck` (non-TPU checks) or "
-                "`/ci run` (TPU tests; optionally add `perf-eval` and/or "
-                "`nightly-suite`) for you.\n"
+                "- **On push:** Buildkite builds don't start automatically on "
+                "non-`main` branches, and you don't have write access—a reviewer "
+                "can run `/ci precheck` (non-TPU checks) or `/ci run` (TPU tests; "
+                "optionally add `perf-eval` and/or `nightly-suite`) for you.\n"
                 "- **Control & help:** `/ci cancel` stops running builds; "
                 "`/ci help` is open to anyone."
             )

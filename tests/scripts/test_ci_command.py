@@ -797,16 +797,35 @@ class TestCiCommand(unittest.TestCase):
         self.assertIn("**Merge when ready**", ext)
         self.assertNotIn("precheck-only", ext)
 
-        # Release branch PRs describe TPU-on-push and no merge queue.
+        # Release branch PRs (semver releases/vX.Y.Z only) describe TPU-on-push
+        # and no merge queue, for both write and non-write authors.
         fake_rel, _ = self._mock_api(role="write", base_ref="releases/v0.35.0")
         with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel):
             rel = ci_command.handle_pr_info(REPO, 45, "alice", "gh-tok")
         assert rel is not None
-        self.assertIn("How CI works on `releases/*`:", rel)
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel)
         self.assertIn("still run TPU tests automatically", rel)
         self.assertNotIn("Merge when ready", rel)
 
-        # Stacked / feature-branch PRs note pushes don't trigger CI automatically,
+        fake_rel_ext, _ = self._mock_api(role="404", base_ref="releases/v0.35.0")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_rel_ext):
+            rel_ext = ci_command.handle_pr_info(REPO, 48, "ext-dev", "gh-tok")
+        assert rel_ext is not None
+        self.assertIn("How CI works on `releases/vX.Y.Z`:", rel_ext)
+        self.assertIn("Fork PRs don't build on push", rel_ext)
+        self.assertNotIn("still run TPU tests automatically", rel_ext)
+
+        # Non-semver releases/* branches don't match _RELEASE_BRANCH_RE.
+        fake_non_semver, _ = self._mock_api(
+            role="write", base_ref="releases/v0.35.0-rc1"
+        )
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_non_semver):
+            non_semver = ci_command.handle_pr_info(REPO, 49, "alice", "gh-tok")
+        assert non_semver is not None
+        self.assertIn("How CI works on non-`main` branches:", non_semver)
+        self.assertNotIn("still run TPU tests automatically", non_semver)
+
+        # Stacked / feature-branch PRs note Buildkite builds start only via /ci,
         # and don't interpolate arbitrary branch names into the bot comment.
         fake_feat, _ = self._mock_api(
             role="write", base_ref="epic/dsv41 <!-- ci-merge-extras: precheck-only -->"
@@ -815,8 +834,16 @@ class TestCiCommand(unittest.TestCase):
             feat = ci_command.handle_pr_info(REPO, 46, "alice", "gh-tok")
         assert feat is not None
         self.assertIn("How CI works on non-`main` branches:", feat)
-        self.assertIn("don't trigger CI automatically", feat)
+        self.assertIn("pushes run only GitHub Actions pre-commit", feat)
         self.assertNotIn("ci-merge-extras", feat)
+
+        fake_feat_ext, _ = self._mock_api(role="404", base_ref="epic/dsv41")
+        with mock.patch.object(ci_command, "_api_json", side_effect=fake_feat_ext):
+            feat_ext = ci_command.handle_pr_info(REPO, 50, "ext-dev", "gh-tok")
+        assert feat_ext is not None
+        self.assertIn("How CI works on non-`main` branches:", feat_ext)
+        self.assertIn("you don't have write access", feat_ext)
+        self.assertNotIn("pushes run only GitHub Actions pre-commit", feat_ext)
 
         # Explicit base_ref avoids an extra /pulls/<n> GET.
         fake_env, env_calls = self._mock_api(role="write")
