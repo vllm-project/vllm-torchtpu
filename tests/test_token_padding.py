@@ -15,6 +15,7 @@ import contextlib
 
 import pytest
 import torch
+from model_features_test_utils import turn_on
 
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.token_padding import TokenPaddingState
@@ -578,4 +579,67 @@ def test_padding_of_rows_under_torch_compile_fullgraph():
         assert token_padding._padding_state is state
     finally:
         torch._dynamo.reset()
+        token_padding.set_padding_state(None)
+
+
+def _count_writes(monkeypatch, state):
+    writes = []
+    real_copy = state.local_padding_mask.copy_
+
+    def counting_copy(src, **kwargs):
+        writes.append(src.clone())
+        return real_copy(src, **kwargs)
+
+    monkeypatch.setattr(state.local_padding_mask, "copy_", counting_copy)
+    return writes
+
+
+def test_update_writes_every_call_by_default(monkeypatch):
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    writes = _count_writes(monkeypatch, state)
+    state.update(3, 6)
+    state.update(3, 6)
+    state.update(6, 6)
+    state.update(2, 2)
+    assert len(writes) == 4
+
+
+def test_update_writes_only_changed_counts_with_a_moe_exchange(monkeypatch):
+    """With a model directory's MoE exchange (`moe_exchange_module`), whose
+    drafts mark their own rows before every forward, a repeated padded row
+    range writes nothing."""
+    turn_on(monkeypatch, moe_exchange_module="_moe_exchange_stub")
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    writes = _count_writes(monkeypatch, state)
+    state.update(3, 6)
+    state.update(3, 6)
+    state.update(1, 4)
+    state.update(3, 6)
+    assert len(writes) == 3
+    # No padded row: the same mask whatever the counts.
+    state.update(6, 6)
+    state.update(2, 2)
+    state.update(4, 3)
+    assert len(writes) == 4
+    state.update(3, 6)
+    assert len(writes) == 5
+    assert (
+        state.get_local_padding_mask(8).tolist()
+        == [False] * 3 + [True] * 3 + [False] * 2
+    )
+
+
+def test_mark_padding_describes_a_draft_forward():
+    """A drafter marks its own rows before it runs; the next target step's
+    mark replaces them."""
+    state = TokenPaddingState(local_padding_mask=torch.zeros(8, dtype=torch.bool))
+    token_padding.set_padding_state(state)
+    try:
+        token_padding.mark_padding(5, 8)
+        assert state.get_local_padding_mask(8).tolist() == [False] * 5 + [True] * 3
+        token_padding.mark_padding(2, 6)
+        assert state.get_local_padding_mask(8).tolist() == (
+            [False] * 2 + [True] * 4 + [False] * 2
+        )
+    finally:
         token_padding.set_padding_state(None)
