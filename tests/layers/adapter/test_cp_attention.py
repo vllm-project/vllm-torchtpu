@@ -200,3 +200,135 @@ def test_dcp_hnd_rejects_backends_that_allocate_nhd(
         pytest.raises(NotImplementedError, match="DCP with HND requires"),
     ):
         impl.initialize_kernel(layer)
+
+
+def test_cp_lse_ag_out_rs_rank_tensor_matches_slice():
+    from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs
+
+    torch.manual_seed(0)
+    dcp_size = 4
+    num_tokens, local_heads, head_dim = 5, 3, 8
+    out_all = torch.randn(num_tokens, local_heads * dcp_size, head_dim)
+    lse_all = torch.randn(num_tokens, local_heads * dcp_size)
+
+    for rank in range(dcp_size):
+        group = SimpleNamespace(
+            world_size=dcp_size,
+            rank_in_group=rank,
+            all_gather=lambda t, dim: torch.cat([t] * dcp_size, dim=dim),
+            reduce_scatter=lambda t, dim, r=rank: t.chunk(dcp_size, dim)[r],
+        )
+        out_ref, lse_ref = cp_lse_ag_out_rs(out_all, lse_all, group, return_lse=True)
+        out_dyn, lse_dyn = cp_lse_ag_out_rs(
+            out_all,
+            lse_all,
+            group,
+            return_lse=True,
+            rank_tensor=torch.tensor([rank], dtype=torch.int32),
+        )
+        torch.testing.assert_close(out_dyn, out_ref)
+        torch.testing.assert_close(lse_dyn, lse_ref)
+
+
+def test_dcp_forward_identical_fx_fingerprint_across_ranks(
+    monkeypatch, cpu_vllm_config_context
+):
+    """All DCP ranks must produce the same FX graph fingerprint so
+    TPU_PRECOMPILE_PEER_REPLAY can share compiled artifacts across local ranks."""
+    from vllm_torchtpu.compilation.graph_fingerprint import _graph_fingerprint
+
+    dcp_size = 8
+    recorded_ranks = []
+
+    def build_op(_name, fn):
+        def kernel(
+            _cache,
+            query,
+            key,
+            value,
+            seq_lens,
+            block_tables,
+            query_start_loc,
+            request_distribution,
+            cp_rank,
+            q_scale,
+            k_scale,
+            v_scale,
+        ):
+            recorded_ranks.append((fn.keywords["attention_scope"], cp_rank))
+            return torch.ones_like(query), torch.zeros(query.shape[:2])
+
+        return kernel
+
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", build_op)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    class _FakeLayer(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self._k_scale_float = 0.5
+            self._v_scale_float = 0.25
+            self.register_buffer("_k_scale", torch.tensor(0.5), persistent=False)
+
+    class _Wrapper(torch.nn.Module):
+        def __init__(self, impl, layer):
+            super().__init__()
+            self.impl = impl
+            self.layer = layer
+
+        def forward(self, q, k, v, kv_cache, meta):
+            return self.impl._run_dcp_forward(self.layer, q, k, v, kv_cache, meta)
+
+    fingerprints = []
+    q = torch.ones(3, 4, 16)
+    k = torch.ones(3, 1, 16)
+    kv_cache = torch.empty(1)
+    meta = SimpleNamespace(
+        seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        query_start_loc=torch.arange(4, dtype=torch.int32),
+        request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+    )
+
+    for rank in (0, 1, 5, 7):
+        group = SimpleNamespace(
+            world_size=dcp_size,
+            rank_in_group=rank,
+            all_gather=lambda t, dim: torch.cat([t] * dcp_size, dim=dim),
+            reduce_scatter=lambda t, dim: t.chunk(dcp_size, dim)[0],
+        )
+        monkeypatch.setattr(attention, "_get_dcp_group", lambda g=group: g)
+        monkeypatch.setattr(cp_attention, "get_dcp_group", lambda g=group: g)
+
+        layer = _FakeLayer()
+        impl = _impl(head_size=16)
+        cfg = SimpleNamespace(
+            model_config=None,
+            parallel_config=SimpleNamespace(
+                tensor_parallel_size=8,
+                prefill_context_parallel_size=1,
+                decode_context_parallel_size=dcp_size,
+            ),
+        )
+        with set_vllm_model_wrapper_context(mesh=None, vllm_config=cfg):
+            impl.initialize_kernel(layer)
+        assert hasattr(layer, "dcp_rank_tensor")
+        assert layer.dcp_rank_tensor.tolist() == [rank]
+
+        seen_fp = []
+
+        def capture_backend(gm, _example_inputs, out=seen_fp):
+            out.append(_graph_fingerprint(gm))
+            return gm.forward
+
+        torch._dynamo.reset()
+        wrapper = _Wrapper(impl, layer)
+        compiled = torch.compile(wrapper, backend=capture_backend, fullgraph=True)
+        compiled(q, k, k, kv_cache, meta)
+        assert len(seen_fp) == 1 and seen_fp[0] is not None
+        fingerprints.append(seen_fp[0])
+
+    assert len(set(fingerprints)) == 1, (
+        f"Fingerprints differed across ranks: {fingerprints}"
+    )

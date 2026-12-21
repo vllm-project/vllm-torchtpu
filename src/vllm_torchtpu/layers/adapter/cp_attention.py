@@ -86,6 +86,7 @@ def _pallas_rpa_kernel_dcp(
     block_tables: jax.Array,
     query_start_loc: jax.Array,
     request_distribution: jax.Array,
+    cp_rank: jax.Array,
     q_scale: float | None,
     k_scale: float | None,
     v_scale: float | None,
@@ -94,7 +95,6 @@ def _pallas_rpa_kernel_dcp(
     sm_scale: float | None = None,
     soft_cap: float | None = None,
     cp_group_size: int,
-    cp_rank_val: int,
     attention_scope: _batched_rpa_configs.AttentionScope,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
@@ -109,10 +109,9 @@ def _pallas_rpa_kernel_dcp(
     compute this rank's local cache length, NEW_TOKENS_ONLY to land the
     write on the right physical page of this rank's DCP-interleaved
     kv_cache (its own write offset is otherwise global, not rank-local).
+    ``cp_rank`` is passed as a runtime ``int32[1]`` array so all DCP ranks
+    lower to an identical XLA executable for peer-artifact replay.
     """
-    import jax.numpy as jnp
-
-    cp_rank_arr = jnp.array([cp_rank_val], dtype=jnp.int32)
     output, new_kv_cache, lse = _batched_rpa_wrapper.ragged_paged_attention(
         queries=query,
         keys=key,
@@ -129,7 +128,7 @@ def _pallas_rpa_kernel_dcp(
         k_scale=k_scale,
         v_scale=v_scale,
         cp_group_size=cp_group_size,
-        cp_rank=cp_rank_arr,
+        cp_rank=cp_rank,
         attention_scope=attention_scope,
         decode_query_size=decode_query_size,
         return_lse=True,
@@ -194,7 +193,7 @@ def build_dcp_kernels(
     k_scale: float | None,
     v_scale: float | None,
     cp_group_size: int,
-    cp_rank: int,
+    cp_rank: int | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -202,12 +201,17 @@ def build_dcp_kernels(
 ) -> tuple:
     """Build and cache the CACHE_ONLY and NEW_TOKENS_ONLY jax_ops.
 
+    ``cp_rank`` is accepted for backward compatibility and ignored; the runtime
+    ``int32[1]`` rank tensor is passed to the returned kernels so every DCP
+    rank shares the same compiled executable.
+
     Returns:
         (cache_kernel, new_kernel) where each is callable as
         ``kernel(kv_cache, query, key, value, seq_lens, block_tables,
-                 query_start_loc, request_distribution, q_scale, k_scale,
-                 v_scale) -> (output [T,H,D], lse [T,H])``
+                 query_start_loc, request_distribution, cp_rank, q_scale,
+                 k_scale, v_scale) -> (output [T,H,D], lse [T,H])``
     """
+    del cp_rank
     # The adapter uses batched_rpa's equivalent enum. Normalize here so both
     # entry points bind LONGCTX's enum and share ops for the same layout.
     kv_layout = _batched_rpa_configs.KVLayout(kv_layout)
@@ -219,7 +223,6 @@ def build_dcp_kernels(
         k_scale,
         v_scale,
         cp_group_size,
-        cp_rank,
         kv_layout,
         decode_query_size,
     )
@@ -238,7 +241,6 @@ def build_dcp_kernels(
             sm_scale=sm_scale,
             soft_cap=logits_soft_cap,
             cp_group_size=cp_group_size,
-            cp_rank_val=cp_rank,
             attention_scope=_batched_rpa_configs.AttentionScope.CACHE_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
@@ -254,7 +256,6 @@ def build_dcp_kernels(
             sm_scale=sm_scale,
             soft_cap=logits_soft_cap,
             cp_group_size=cp_group_size,
-            cp_rank_val=cp_rank,
             attention_scope=_batched_rpa_configs.AttentionScope.NEW_TOKENS_ONLY,
             kv_layout=kv_layout,
             decode_query_size=decode_query_size,
@@ -285,6 +286,7 @@ def forward_with_dcp(
     kv_cache_quantized_dtype,
     dcp_world_size: int,
     dcp_rank: int,
+    dcp_rank_tensor: torch.Tensor | None = None,
     kv_layout: _batched_rpa_configs.KVLayout = (
         _batched_rpa_configs.KVLayout.HEAD_ALONG_SUBLANE
     ),
@@ -306,6 +308,13 @@ def forward_with_dcp(
     k_scale = layer._k_scale_float if kv_cache_quantized_dtype else None
     v_scale = layer._v_scale_float if kv_cache_quantized_dtype else None
 
+    if dcp_rank_tensor is None:
+        dcp_rank_tensor = getattr(layer, "dcp_rank_tensor", None)
+    if dcp_rank_tensor is None:
+        dcp_rank_tensor = torch.tensor(
+            [dcp_rank], dtype=torch.int32, device=query.device
+        )
+
     cache_kernel, new_kernel = build_dcp_kernels(
         sliding_window=sliding_window,
         sm_scale=sm_scale,
@@ -314,7 +323,6 @@ def forward_with_dcp(
         k_scale=k_scale,
         v_scale=v_scale,
         cp_group_size=dcp_world_size,
-        cp_rank=dcp_rank,
         kv_layout=kv_layout,
         decode_query_size=decode_query_size,
     )
@@ -328,6 +336,7 @@ def forward_with_dcp(
         attn_metadata.block_tables,
         attn_metadata.query_start_loc,
         attn_metadata.request_distribution,
+        dcp_rank_tensor,
         q_scale,
         k_scale,
         v_scale,
@@ -336,7 +345,11 @@ def forward_with_dcp(
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
     ctx_output, ctx_lse = cp_lse_ag_out_rs(
-        ctx_output, ctx_lse, dcp_group, return_lse=True
+        ctx_output,
+        ctx_lse,
+        dcp_group,
+        return_lse=True,
+        rank_tensor=dcp_rank_tensor,
     )
 
     new_output, new_lse = new_kernel(kv_cache, query, *shared_args)

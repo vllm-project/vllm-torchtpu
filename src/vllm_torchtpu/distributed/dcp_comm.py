@@ -52,6 +52,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[False] = False,
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor: ...
 
 
@@ -62,6 +63,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: Literal[True],
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]: ...
 
 
@@ -71,6 +73,7 @@ def cp_lse_ag_out_rs(
     group: Any | None,
     return_lse: bool = False,
     rs_dtype: torch.dtype | None = None,
+    rank_tensor: torch.Tensor | None = None,
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """Mirror vllm.v1.attention.ops.dcp.cp_lse_ag_out_rs.
 
@@ -80,6 +83,9 @@ def cp_lse_ag_out_rs(
       return_lse: also return the merged LSE.
       rs_dtype: dtype the weighted terms cross the reduce-scatter in; None
         keeps f32.
+      rank_tensor: optional 1-element int32 tensor holding this rank's index in
+        ``group``. When supplied, the local LSE slice is selected dynamically so
+        every DCP rank traces an identical FX graph for peer-artifact replay.
 
     Returns:
       merged_output [T, H, D] in output.dtype, plus merged_lse [T, H] in f32
@@ -100,5 +106,14 @@ def cp_lse_ag_out_rs(
         return merged
 
     heads = merged.shape[1]
+    if rank_tensor is not None:
+        dcp_size = int(group.world_size)
+        local_lse = (
+            merged_lse.reshape(merged_lse.shape[0], dcp_size, heads)
+            .index_select(1, rank_tensor)
+            .squeeze(1)
+        )
+        return merged, local_lse
+
     start = int(group.rank_in_group) * heads
     return merged, merged_lse[:, start : start + heads]

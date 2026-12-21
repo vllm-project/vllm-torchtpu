@@ -1696,6 +1696,21 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
+                k_scale_tensor = getattr(layer, "_k_scale", None)
+                rank_device = (
+                    k_scale_tensor.device
+                    if isinstance(k_scale_tensor, torch.Tensor)
+                    else torch.device("cpu")
+                )
+                rank_tensor = torch.tensor(
+                    [self.dcp_rank], dtype=torch.int32, device=rank_device
+                )
+                if isinstance(layer, torch.nn.Module):
+                    layer.register_buffer(
+                        "dcp_rank_tensor", rank_tensor, persistent=False
+                    )
+                else:
+                    layer.dcp_rank_tensor = rank_tensor
                 self.rpa_dcp_cache_kernel, self.rpa_dcp_new_kernel = _build_dcp_kernels(
                     sliding_window=self.sliding_window,
                     sm_scale=self.scale,
@@ -1704,7 +1719,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     k_scale=k_scale,
                     v_scale=v_scale,
                     cp_group_size=self.dcp_world_size,
-                    cp_rank=self.dcp_rank,
                     kv_layout=self.kv_layout,
                     decode_query_size=self.decode_query_size,
                 )
