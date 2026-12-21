@@ -426,7 +426,7 @@ def test_xlayer_prefetch_switch_slot_and_hc_sublayer(mode: str):
                         ctx.scr["part"] is ctx.scr["hc_part"],
                     )
                 )
-            ctx.scr["pf_cnt"][0] = ctx.scr["pf_cnt"][0] + (l + self._offset)
+            ctx.scr["pf_cnt"][0] = ctx.scr["pf_cnt"][0] + (l * self._offset)
 
         def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
             del l, slot
@@ -455,7 +455,7 @@ def test_xlayer_prefetch_switch_slot_and_hc_sublayer(mode: str):
             branch_counts=(1,),
         )
         slot1: Any = _TriggerSlot1()
-        expected_on = 23.0  # nl=1 -> 11, nl=2 -> 12
+        expected_on = 30.0  # nl=1 -> 1*10, nl=2 -> 2*10
     elif mode == "switch_slot_2":
         g_cfg = gi
         slot0 = SwitchSlot(
@@ -467,8 +467,9 @@ def test_xlayer_prefetch_switch_slot_and_hc_sublayer(mode: str):
             branch_counts=(1, 1),
         )
         slot1 = _TriggerSlot1()
-        # nl=1 selects branch 1 (1 + 100 = 101); nl=2 selects branch 0 (2 + 10 = 12).
-        expected_on = 113.0
+        # nl=1 selects branch 1 (1 * 100 = 100); nl=2 selects branch 0 (2 * 10 = 20).
+        # Swapping branches would yield 1 * 10 + 2 * 100 = 210 != 120.
+        expected_on = 120.0
     else:
         g_cfg = dataclasses.replace(gi, H=256)
         hc_s0 = HCSublayer(
@@ -491,7 +492,7 @@ def test_xlayer_prefetch_switch_slot_and_hc_sublayer(mode: str):
         assert hc_s1.emits_xlayer_prefetch is True
         slot0 = hc_s0
         slot1 = hc_s1
-        expected_on = 23.0
+        expected_on = 30.0  # nl=1 -> 1*10, nl=2 -> 2*10
 
     ms_pf = ModelSpec(
         f"xlayer_pf_{mode}",
@@ -890,8 +891,11 @@ def test_hc_sublayer_emit_matches_reference_in_pallas(
         xn = hc_normalize(x_in, p_ref["norm"], nhc=nhc, eps=g_outer.eps)
         ref_res = hc_combine(_sub_fn(x_in[:, :h]), x_in, xn, p_ref, nhc=nhc)
 
-    assert float(jnp.max(jnp.abs(ref_res - x_in))) > 0.01
-    np.testing.assert_allclose(got_res, ref_res, rtol=5e-2, atol=5e-2)
+    # `mix=True` uses FP8 matmul + F32 post-scaling in the kernel vs. BF16-rounded
+    # pre-scaled weights in `hc_sublayer_reference`, so allow a slightly wider margin.
+    tol = 5e-2 if mix else 2e-2
+    assert float(jnp.max(jnp.abs(ref_res - x_in))) > 0.1
+    np.testing.assert_allclose(got_res, ref_res, rtol=tol, atol=tol)
 
 
 def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():
@@ -1020,65 +1024,28 @@ def test_hc_sublayer_ar_parity_single_vs_two_comm_slots(
         interpret=True,
     )
 
-    # Two communicating HC slots -> `_single_comm_slot` must be False on both.
-    blk0 = HCSublayer(
-        FakeMixerModule(),
-        inner_geometry=g_inner,
-        nhc=nhc,
-        lowrank=lr,
-        allreduce=True,
-        ar_slot=0,
-    )
-    blk1 = HCSublayer(
-        FakeFFNModule(),
-        inner_geometry=g_inner,
-        nhc=nhc,
-        lowrank=lr,
-        allreduce=True,
-        ar_slot=1,
-    )
-    ms_two = ModelSpec(
-        "hc_two_comm",
-        config=g_outer,
-        layer_type=LayerType("lt", slots=(blk0, blk1)),
-    )
-    planner.plan(ms_two, ex)
-    assert blk0._single_comm_slot is False
-    assert blk1._single_comm_slot is False
-
-    # Single communicating HC slot with R=2, L=3 -> `ar_parity` passes `slot=l%2`
-    # and `first=(l < 2)` to `AllReduceRing.allreduce`.
     class _TinyLinear(Module):
-        name = "hc_parity_lin"
         reduction = "allreduce"
         input_norm = None
+
+        def __init__(self, mod_name: str, weight_name: str) -> None:
+            self.name = mod_name
+            self._weight_name = weight_name
 
         def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
             del ex
             return [
-                WeightDecl("pl_w1", K=g.H, N=128, dtype=BF16, stream_ring="static"),
+                WeightDecl(
+                    self._weight_name, K=g.H, N=128, dtype=BF16, stream_ring="static"
+                ),
             ]
 
         def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
             del l, slot
             ctx.scr["xb"][...] = ctx.scr["res"][:, : ctx.g.H].astype(BF16)
             with ctx.stream.segment(lazy=True):
-                return ctx.stream.dmatmul("pl_w1", ctx.scr["xb"], ctx.g.H)
+                return ctx.stream.dmatmul(self._weight_name, ctx.scr["xb"], ctx.g.H)
 
-    hc_one = HCSublayer(
-        _TinyLinear(),
-        inner_geometry=g_inner,
-        nhc=nhc,
-        lowrank=lr,
-        mix=False,
-        allreduce=True,
-        ar_slot=0,
-    )
-    ms_one = ModelSpec(
-        "hc_one_comm",
-        config=g_outer,
-        layer_type=LayerType("lt", slots=(hc_one,)),
-    )
     recorded: list[tuple[int, bool]] = []
     orig_allreduce = AllReduceRing.allreduce
 
@@ -1092,16 +1059,70 @@ def test_hc_sublayer_ar_parity_single_vs_two_comm_slots(
 
     monkeypatch.setattr(AllReduceRing, "allreduce", _spy_allreduce)
     mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
-    step_fn, info = kernel.make_step(mesh, ms_one, ex, donate_states=False)
-    assert hc_one._single_comm_slot is True
 
-    pos = jnp.zeros((B,), I32)
-    hid = jnp.zeros((R * ex.M, width), BF16)
-    weights = {k: jnp.zeros((R, *sh), dt) for k, (sh, dt) in info["wshape"].items()}
-    out_hid, _ = step_fn(pos, hid, weights, {})
-    jax.block_until_ready(out_hid)
-    jax.effects_barrier()
+    def _run(ms: ModelSpec) -> list[tuple[int, bool]]:
+        recorded.clear()
+        step_fn, info = kernel.make_step(mesh, ms, ex, donate_states=False)
+        pos = jnp.zeros((B,), I32)
+        hid = jnp.zeros((R * ex.M, width), BF16)
+        weights = {k: jnp.zeros((R, *sh), dt) for k, (sh, dt) in info["wshape"].items()}
+        out_hid, _ = step_fn(pos, hid, weights, {})
+        jax.block_until_ready(out_hid)
+        jax.effects_barrier()
+        return list(recorded)
+
+    # Two communicating HC slots with R=2, L=2 -> `_single_comm_slot` is False and
+    # emit keeps each slot's fixed `ar_slot` with `first=(l == 0)`.
+    g_inner_two = dataclasses.replace(g_inner, L=2)
+    g_outer_two = dataclasses.replace(g_inner_two, H=width)
+    blk0 = HCSublayer(
+        _TinyLinear("hc_parity_lin0", "pl_w0"),
+        inner_geometry=g_inner_two,
+        nhc=nhc,
+        lowrank=lr,
+        mix=False,
+        allreduce=True,
+        ar_slot=0,
+    )
+    blk1 = HCSublayer(
+        _TinyLinear("hc_parity_lin1", "pl_w1"),
+        inner_geometry=g_inner_two,
+        nhc=nhc,
+        lowrank=lr,
+        mix=False,
+        allreduce=True,
+        ar_slot=1,
+    )
+    ms_two = ModelSpec(
+        "hc_two_comm",
+        config=g_outer_two,
+        layer_type=LayerType("lt", slots=(blk0, blk1)),
+    )
+    got_two = _run(ms_two)
+    assert blk0._single_comm_slot is False
+    assert blk1._single_comm_slot is False
+    expected_two = [(0, True), (1, True), (0, False), (1, False)]
+    assert sorted(got_two) == sorted(expected_two * R)
+
+    # Single communicating HC slot with R=2, L=3 -> `ar_parity` passes `slot=l%2`
+    # and `first=(l < 2)` to `AllReduceRing.allreduce`.
+    hc_one = HCSublayer(
+        _TinyLinear("hc_parity_lin", "pl_w1"),
+        inner_geometry=g_inner,
+        nhc=nhc,
+        lowrank=lr,
+        mix=False,
+        allreduce=True,
+        ar_slot=0,
+    )
+    ms_one = ModelSpec(
+        "hc_one_comm",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(hc_one,)),
+    )
+    got_one = _run(ms_one)
+    assert hc_one._single_comm_slot is True
 
     # Each of the R=2 ranks runs l=0, 1, 2 -> (0, True), (1, True), (0, False).
     expected_per_rank = [(0, True), (1, True), (0, False)]
-    assert sorted(recorded) == sorted(expected_per_rank * R)
+    assert sorted(got_one) == sorted(expected_per_rank * R)
