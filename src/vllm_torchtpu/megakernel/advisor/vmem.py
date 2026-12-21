@@ -566,7 +566,9 @@ def _attention_vmem_bytes(
             sparse_attn, profile, profile.num_attention_layers
         )
         if index_owners:
-            local_index_heads = local_sparse_index_heads(sparse_attn, tp_ranks)
+            local_index_heads = local_sparse_index_scoring_heads(
+                sparse_attn, tp_ranks, kv_split
+            )
             index_kv_elem_bytes = SPARSE_ATTN_POLICIES[
                 sparse_attn.kind
             ].index_kv_vmem_elem_bytes

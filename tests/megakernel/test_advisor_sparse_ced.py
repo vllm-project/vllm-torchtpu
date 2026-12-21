@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import re
 from dataclasses import replace
@@ -65,7 +66,8 @@ from vllm_torchtpu.megakernel.advisor import (
 )
 from vllm_torchtpu.megakernel.advisor.regimes import (
     ParallelismSearchOptions,
-    _select_layouts,
+    _EvalTarget,
+    _select_layouts_for_target,
 )
 from vllm_torchtpu.megakernel.advisor.roofline import (
     _build_scope_context,
@@ -171,14 +173,18 @@ def test_csa_shared_owner_and_qsa_budget_semantics() -> None:
     unshared = float(csa_p.num_layers * (csa_p.head_dim + csa_sp.index_dim + 8.0))
     assert slope < unshared
 
+    nondiv_budget, compress_ratio = 1001, 4
     qsa_cfg = make_hf_config(
         "dense",
         num_layers=4,
-        text_overrides={"indexer_budget": 1000, "indexer_compress_ratio": 4},
+        text_overrides={
+            "indexer_budget": nondiv_budget,
+            "indexer_compress_ratio": compress_ratio,
+        },
     )
     qsa_hf = models.parse_hf_config_profile(qsa_cfg, name="qsa-nondiv")
     assert qsa_hf.sparse_attn is not None
-    expected_select = (1000 // 4 + 1) * 4 - 1
+    expected_select = (nondiv_budget // compress_ratio + 1) * compress_ratio - 1
     assert qsa_hf.sparse_attn.select_tokens == expected_select
 
 
@@ -318,12 +324,36 @@ def test_msa_verify_mixed_and_prefill_query_blocks() -> None:
     assert est.hbm_us == pytest.approx(exp_us, abs=US_TOL2)
 
     msa_p = make_msa_profile()
-    wl_v = _zwl("verify", batch=4, spec_tokens=3, tp=4, context=16384)
-    wl_m = _zwl(
-        "mixed", batch=4, spec_tokens=3, isl=2048, chunk_size=512, tp=4, context=16384
+    msa_sp = cast("specs.SparseAttnSpec", msa_p.sparse_attn)
+    msa_attended = msa_sp.window_tokens + msa_sp.select_tokens
+    msa_rec_bytes = (
+        constants.ATTN_TILE_TOKENS * 2 * msa_p.head_dim * constants.DTYPE_BYTES["fp8"]
     )
-    assert _build_scope_context(msa_p, wl_v, hbm_chip).dsa_kv_gather_bytes > 0.0
-    assert _build_scope_context(msa_p, wl_m, hbm_chip).dsa_kv_gather_bytes > 0.0
+    msa_rec_chunks = msa_attended / constants.ATTN_TILE_TOKENS
+    verify_batch, verify_spec = 4, 3
+    verify_blk = verify_batch * math.ceil(
+        (verify_spec + 1) / constants.MSA_VERIFY_BLOCK_TOKENS
+    )
+    mixed_chunk = 512
+    mixed_blk = verify_blk + math.ceil(mixed_chunk / constants.ATTN_TILE_TOKENS)
+    wl_v = _zwl(
+        "verify", batch=verify_batch, spec_tokens=verify_spec, tp=4, context=16384
+    )
+    wl_m = _zwl(
+        "mixed",
+        batch=verify_batch,
+        spec_tokens=verify_spec,
+        isl=2048,
+        chunk_size=mixed_chunk,
+        tp=4,
+        context=16384,
+    )
+    assert _build_scope_context(msa_p, wl_v, hbm_chip).dsa_kv_gather_bytes == (
+        pytest.approx(msa_p.num_layers * verify_blk * msa_rec_chunks * msa_rec_bytes)
+    )
+    assert _build_scope_context(msa_p, wl_m, hbm_chip).dsa_kv_gather_bytes == (
+        pytest.approx(msa_p.num_layers * mixed_blk * msa_rec_chunks * msa_rec_bytes)
+    )
     b1 = _build_scope_context(
         msa_p, _zwl("decode", batch=4, tp=4, context=16384), hbm_chip
     )
@@ -449,14 +479,50 @@ def test_sparse_vector_ops_exact_and_msa_int4_disagg(
     """Verify exact sparse vector op math and INT4 MSA disagg wire payload."""
     vector_chip = make_vector_chip()
     msa_p = make_msa_profile()
-    wl = _zwl("decode", batch=8, tp=8, dcp=4, context=8192)
+    msa_sp = cast("specs.SparseAttnSpec", msa_p.sparse_attn)
+    batch_dec, tp_dec, dcp_dec, ctx_dec = 8, 8, 4, 8192
+    wl = _zwl("decode", batch=batch_dec, tp=tp_dec, dcp=dcp_dec, context=ctx_dec)
     ctx = _build_scope_context(msa_p, wl, vector_chip)
-    assert ctx.vec_ops_pre_dsa_extra > 0.0
-    assert ctx.vec_ops_dsa > 0.0
-    assert ctx.sparse.vec_ops_indexer_radix > 0.0
+    scanned_local = msa_p.num_layers * (ctx_dec / dcp_dec)
+    loc_idx_h = vmem.local_sparse_index_scoring_heads(msa_sp, tp_dec, dcp_dec)
+    exp_radix = (
+        constants.INDEXER_RADIX_PASSES
+        * constants.INDEXER_RADIX_PASS_VEC_OPS
+        * batch_dec
+        * scanned_local
+    )
+    exp_pre = (
+        constants.INDEXER_HEAD_REDUCE_VEC_OPS * loc_idx_h
+        + constants.INDEXER_SCALE_VEC_OPS
+    ) * batch_dec * scanned_local + exp_radix
+    attended = msa_sp.window_tokens + msa_sp.select_tokens
+    sel_pad = (
+        math.ceil((attended / dcp_dec) / constants.ATTN_TILE_TOKENS)
+        * constants.ATTN_TILE_TOKENS
+    )
+    nh_local = msa_p.num_attention_heads // tp_dec
+    h_dcp = nh_local * dcp_dec
+    kvh_local = vmem.wide_dcp_kv_heads_per_rank(
+        msa_p.num_kv_heads, tp_dec, dcp_dec, msa_p.dcp_span
+    )
+    kv_tok_width = 2 * msa_p.head_dim
+    exp_unpack = (
+        msa_p.num_layers
+        * batch_dec
+        * constants.DSA_UNPACK_MASK_VEC_OPS
+        * sel_pad
+        * (kv_tok_width * kvh_local)
+    )
+    exp_dsa = exp_unpack + msa_p.num_layers * batch_dec * (
+        constants.DSA_SOFTMAX_VEC_OPS * h_dcp * sel_pad
+        + constants.DSA_OUTPUT_RESCALE_VEC_OPS * h_dcp * msa_p.head_dim
+        + constants.DCP_LSE_MERGE_VEC_OPS * dcp_dec * nh_local * msa_p.head_dim
+    )
+    assert ctx.vec_ops_pre_dsa_extra == pytest.approx(exp_pre)
+    assert ctx.vec_ops_dsa == pytest.approx(exp_dsa)
+    assert ctx.sparse.vec_ops_indexer_radix == pytest.approx(exp_radix)
 
     # INT4 MSA disagg payload includes per-token scale page tiles.
-    msa_sp = cast("specs.SparseAttnSpec", msa_p.sparse_attn)
     win_b = float(
         2 * msa_p.num_kv_heads * msa_p.head_dim * constants.DTYPE_BYTES["fp8"]
     )
@@ -475,7 +541,36 @@ def test_sparse_vector_ops_exact_and_msa_int4_disagg(
     _unit_preset(monkeypatch, msa_int4.name)
     handoff = advisor.advise_regimes(msa_int4, make_chip()).disagg_handoff
     assert handoff is not None
-    assert handoff.kv_wire_mb > 0.0
+    handoff_isl = constants.DEFAULT_PREFILL_ISL
+    scale_groups = math.ceil(
+        msa_int4.num_kv_heads / constants.INT4_SCALE_PAGE_MAX_KV_HEADS
+    )
+    kv_wire_b = (
+        msa_int4.num_attention_layers
+        * handoff_isl
+        * (
+            msa_int4.num_kv_heads
+            * 2
+            * msa_int4.head_dim
+            * constants.DTYPE_BYTES["int4_per_token_head"]
+            + scale_groups * constants.INT4_SCALE_PAGE_BYTES_PER_TOK
+        )
+    )
+    idx_wire_b = (
+        msa_int4.num_attention_layers
+        * handoff_isl
+        * (
+            msa_sp.index_kv_heads
+            * msa_sp.index_dim
+            * constants.DTYPE_BYTES["int4_per_token_head"]
+            + constants.INT4_INDEX_SCALE_OVERHEAD_BYTES
+        )
+    )
+    win_wire_b = (
+        msa_int4.num_attention_layers * min(handoff_isl, msa_sp.window_tokens) * win_b
+    )
+    exp_wire_mb = round((kv_wire_b + idx_wire_b + win_wire_b) / 1e6, 2)
+    assert handoff.kv_wire_mb == pytest.approx(exp_wire_mb, abs=HANDOFF_TOL2)
 
 
 @pytest.mark.parametrize(
@@ -753,6 +848,104 @@ def test_shared_kv_mqa_without_olora_halves_kv_weights() -> None:
     assert (e_std - e_mqa) == pytest.approx(exp_saved_bytes / BYTES_PER_GB, abs=WT_TOL2)
 
 
+def _assert_ced_subchannel_strict_scaling(
+    phase: advisor.Phase,
+    execution: constants.ExecutionMode,
+    vector_chip: advisor.ChipSpec,
+) -> None:
+    """Verify subchannel CED scaling, collective prior, and MoE strict floor."""
+    zero_lat = make_chip(**ZERO_LAT_CHIP_KW)
+    sub_p = make_ced_profile(
+        "ced-sub-vec",
+        num_layers=16,
+        ced_boundary=8,
+        weight_block_k=32,
+        moe_intermediate_size=1024,
+        num_experts=32,
+        top_k=2,
+        num_moe_layers=16,
+        expert_dtype="fp8",
+    )
+    wl_b1 = _zwl(
+        phase, execution=execution, batch=1, isl=4096, chunk_size=1, tp=8, ep=8
+    )
+    ctx_v = _build_scope_context(sub_p, wl_b1, vector_chip)
+    ctx_0 = _build_scope_context(sub_p, wl_b1, zero_lat)
+    est_v = scope_map(advisor.evaluate_scopes(sub_p, wl_b1, vector_chip))["per_op"]
+    b_vec = est_v.compute_us
+    b_ar = scope_map(advisor.evaluate_scopes(sub_p, wl_b1, zero_lat))["per_op"].comm_us
+    vec_rate = vector_chip.vector_f32_ops_per_s
+    dense_rmsnorm_ops = (
+        constants.RMSNORM_RESIDUAL_VEC_OPS_PER_ELEM
+        * ctx_v.active_tokens
+        * ctx_v.ced_token_scale
+        * (sub_p.hidden_size / wl_b1.tp)
+        * ctx_v.local_attn_layers
+    )
+    vec_ops_dense = dense_rmsnorm_ops + ctx_v.vec_ops_pre_dsa_extra + ctx_v.vec_ops_dsa
+    dense_sub_s = (
+        (
+            constants.SUBCHANNEL_VPU_OPS_PER_BLOCK
+            * ctx_v.active_tokens
+            * ctx_v.ced_token_scale
+            * ctx_v.weights.base_dense_params
+        )
+        / sub_p.weight_block_k
+    ) / vec_rate
+    miss_p = (1.0 - min(1.0, sub_p.top_k / sub_p.num_experts)) ** (
+        ctx_v.active_tokens * ctx_v.ced_token_scale * ctx_v.ep_dp
+    )
+    e_hit = max(1.0, ctx_v.experts_local * (1.0 - miss_p))
+    routed_b = ctx_v.local_moe_layers * e_hit * ctx_v.exp_bytes
+    moe_sub_s = min(
+        routed_b / (constants.VECTOR_MAX_ELEMENTS_PER_WORD * vec_rate),
+        (ctx_v.flops_moe / sub_p.weight_block_k) / vec_rate,
+    )
+    exp_vec_us = (
+        vec_ops_dense / vec_rate
+        + dense_sub_s
+        + (
+            2.0
+            * ctx_v.local_moe_layers
+            * ctx_v.active_tokens
+            * ctx_v.ced_token_scale
+            * (2 * sub_p.num_experts + 3 * sub_p.top_k + 3 * sub_p.hidden_size)
+        )
+        / vec_rate
+        + moe_sub_s
+    ) * 1e6
+    exp_ar_us = (
+        ctx_0.num_ar * ctx_0.ar_transfer_time_s
+        + (2.0 * ctx_0.num_ar * ctx_0.token_residual_bytes * ctx_0.ced_token_scale)
+        / ctx_0.bw_hbm
+    ) * 1e6
+    t_eff_s = max(0.0, ctx_v.active_tokens * ctx_v.ced_token_scale * ctx_v.ep_dp)
+    tok_scale = min(1.0, t_eff_s)
+    e_strict = min(
+        float(ctx_v.experts_local),
+        max(
+            tok_scale,
+            sub_p.top_k * tok_scale * ctx_v.experts_local / sub_p.num_experts,
+        ),
+    )
+    exp_strict_gb = (
+        ctx_v.w_static + ctx_v.local_moe_layers * e_strict * ctx_v.exp_bytes
+    ) / BYTES_PER_GB
+    assert b_vec == pytest.approx(exp_vec_us, abs=US_TOL2)
+    assert b_ar == pytest.approx(exp_ar_us, abs=US_TOL2)
+    assert est_v.step_weight_strict_gb == pytest.approx(exp_strict_gb, abs=WT_TOL2)
+    if execution == "ced":
+        ctx_c = _build_scope_context(sub_p, wl_b1, zero_lat)
+        assert ctx_c.ced_token_scale < 1.0
+        full_ar = scope_map(
+            advisor.evaluate_scopes(sub_p, replace(wl_b1, execution="full"), zero_lat)
+        )["per_op"].comm_us
+        assert b_ar == pytest.approx(ctx_c.ced_token_scale * full_ar, abs=US_TOL2)
+        t_eff = ctx_c.active_tokens * ctx_c.ced_token_scale * ctx_c.ep_dp
+        if phase == "prefill":
+            assert t_eff < 1.0
+
+
 @pytest.mark.parametrize("phase", ["prefill", "mixed"])
 @pytest.mark.parametrize("execution", ["full", "ced"])
 @pytest.mark.parametrize("chunk_size", [0, 256])
@@ -798,43 +991,8 @@ def test_ced_scaling_implicit_owners_moe_and_pp(
         assert pp_tot.e2e_bound_us > 0.0
         assert pp_tot.e2e_bound_us < full_pp_tot.e2e_bound_us
 
-    # Strategy-B subchannel CED scaling, collective prior, & MoE strict floor.
     if chunk_size == 0 and pp == 1:
-        zero_lat = make_chip(**ZERO_LAT_CHIP_KW)
-        sub_p = make_ced_profile(
-            "ced-sub-vec",
-            num_layers=16,
-            ced_boundary=8,
-            weight_block_k=32,
-            moe_intermediate_size=1024,
-            num_experts=32,
-            top_k=2,
-            num_moe_layers=16,
-            expert_dtype="fp8",
-        )
-        wl_b1 = _zwl(
-            phase, execution=execution, batch=1, isl=4096, chunk_size=1, tp=8, ep=8
-        )
-        b_vec = scope_map(advisor.evaluate_scopes(sub_p, wl_b1, vector_chip))[
-            "per_op"
-        ].compute_us
-        b_ar = scope_map(advisor.evaluate_scopes(sub_p, wl_b1, zero_lat))[
-            "per_op"
-        ].comm_us
-        assert b_vec > 0.0
-        assert b_ar > 0.0
-        if execution == "ced":
-            ctx_c = _build_scope_context(sub_p, wl_b1, zero_lat)
-            assert ctx_c.ced_token_scale < 1.0
-            full_ar = scope_map(
-                advisor.evaluate_scopes(
-                    sub_p, replace(wl_b1, execution="full"), zero_lat
-                )
-            )["per_op"].comm_us
-            assert b_ar == pytest.approx(ctx_c.ced_token_scale * full_ar, abs=US_TOL2)
-            t_eff = ctx_c.active_tokens * ctx_c.ced_token_scale * ctx_c.ep_dp
-            if phase == "prefill":
-                assert t_eff < 1.0
+        _assert_ced_subchannel_strict_scaling(phase, execution, vector_chip)
 
 
 def test_ced_owner_precedence_guards_and_cli_forwarding(
@@ -920,10 +1078,9 @@ def test_ced_owner_precedence_guards_and_cli_forwarding(
     with pytest.raises(errors.MegakernelConfigError, match="zero CED savings"):
         vmem.validate_advise_inputs(no_red_ced, mixed_no_red)
 
-    # Gap: requested.execution forwarded into _select_layouts auto decode search.
-    sel = _select_layouts(
-        wp,
-        make_chip(),
+    # Verify requested.execution is forwarded into _select_layouts_for_target.
+    sel = _select_layouts_for_target(
+        _EvalTarget(wp, make_chip()),
         make_workload("prefill", execution="full", tp=1, isl=1024),
         ParallelismSearchOptions(phase="prefill", execution="ced"),
     )
@@ -1237,7 +1394,7 @@ def test_sparse_specs_and_workload_validation(
         builder()
 
 
-def test_sparse_profile_bounds_scope_count_and_cli_flags(tmp_path: Path) -> None:
+def test_sparse_profile_bounds_scope_count_and_cli_flags() -> None:
     """Verify profile scalar checks, FusionScope count, and CLI flags."""
     scope_count = 4
     assert len(get_args(specs.FusionScope)) == scope_count
@@ -1267,8 +1424,6 @@ def test_sparse_profile_bounds_scope_count_and_cli_flags(tmp_path: Path) -> None
     with pytest.raises(errors.MegakernelConfigError, match="--execution"):
         cli.main(["--model", "qwen3.5-397b", "--phase", "decode", "--execution", "ced"])
     assert "--execution" in cli.FLAG_APPLICABILITY_TABLE["calibrate"]
-    out_json = tmp_path / "dummy.json"
-    assert not out_json.exists()
 
 
 def test_turboquant_sparse_owner_mixed_moe_ced_and_pcp_edges(
@@ -1600,3 +1755,316 @@ def test_csa_rejects_dcp_or_kv_split(dcp: int, kv_split: int) -> None:
     ok_wl = make_workload("decode", batch=8, tp=8, dcp=1, kv_split=1)
     assert vmem.collect_validation_reasons(csa, ok_wl, chip) == ([], False)
     vmem.validate_advise_inputs(csa, ok_wl, chip)
+
+
+def test_ced_dense_prefix_moe_pp2_boundary_clamps_non_moe_scale() -> None:
+    """Verify dense_prefix_moe clamps enc_moe so non_moe_s stays in [0, 1]."""
+    total_layers, moe_layers, ced_b, win_tok, isl = 16, 12, 6, 128, 4096
+    p = make_profile(
+        "dense-prefix-pp2-clamp",
+        num_layers=total_layers,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_kv_heads=4,
+        head_dim=128,
+        intermediate_size=4096,
+        num_experts=16,
+        top_k=2,
+        moe_intermediate_size=1024,
+        num_moe_layers=moe_layers,
+        layer_families=("dense_prefix_moe",),
+        ced_boundary=ced_b,
+        sparse_attn=make_sparse_spec(
+            "csa",
+            window_tokens=win_tok,
+            window_bytes_per_token=512.0,
+            window_layers=tuple(range(total_layers)),
+            select_tokens=512,
+            kv_owners=(make_cache_owner(0, users=tuple(range(total_layers))),),
+        ),
+    )
+    chip = make_chip()
+    wl_pp2 = _zwl("prefill", batch=1, isl=isl, tp=1, pp=2, execution="ced")
+    plan = roofline.build_stage_plan(p, wl_pp2)
+    b0 = roofline._ScopeContextBuilder(p, wl_pp2, chip, stage_slice=plan.stages[0])
+    scale0 = b0._build_ced_scale_factors()
+    assert 0.0 <= scale0.non_moe <= 1.0
+    assert 0.0 <= scale0.moe <= 1.0
+    assert scale0.non_moe == pytest.approx(1.0)
+
+    # Explicit StageSlice where lm > (s + enc_l - moe_start) + dec_l still clamps.
+    explicit_stage = roofline.StageSlice(
+        stage_index=0,
+        start_layer=0,
+        end_layer=10,
+        num_layers=10,
+        attn_layers=10,
+        moe_layers=7,
+        linear_layers=0,
+        indexer_layers=0,
+        ced_encoder_layers=6,
+        ced_decoder_layers=4,
+    )
+    b_exp = roofline._ScopeContextBuilder(
+        p,
+        _zwl("prefill", batch=1, isl=isl, tp=1, execution="ced"),
+        chip,
+        stage_slice=explicit_stage,
+    )
+    scale_exp = b_exp._build_ced_scale_factors()
+    assert 0.0 <= scale_exp.non_moe <= 1.0
+    assert 0.0 <= scale_exp.moe <= 1.0
+    assert scale_exp.non_moe == pytest.approx(1.0)
+
+
+def test_sparse_idx_owners_zero_users_rejected() -> None:
+    """Verify compress_ratios giving an index owner zero users is rejected."""
+    bad_cfg = make_hf_config(
+        "csa",
+        num_layers=4,
+        text_overrides={
+            "kv_source_layer_ids": [0],
+            "index_source_layer_ids": [0, 2],
+            "compress_ratios": [1, 1, 0, 0],
+        },
+    )
+    with pytest.raises(
+        models.UnsupportedArchitectureError, match="index_source_layer_ids"
+    ):
+        models.parse_hf_config_profile(bad_cfg, name="csa-idx-zero-users")
+
+
+def test_advise_regimes_preserves_explicit_layout_execution_and_overrides(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify explicit layout execution persists unless base_workload overrides it."""
+    ced_p = make_ced_profile("ced-layout-exec")
+    _unit_preset(monkeypatch, ced_p.name)
+    chip = make_chip()
+    sweep_ced = advisor.advise_regimes(
+        ced_p,
+        chip,
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=1, ep=1, execution="ced")
+        ),
+    )
+    sweep_full = advisor.advise_regimes(
+        ced_p,
+        chip,
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=1, ep=1, execution="full")
+        ),
+    )
+    assert sweep_ced.parallelism.execution == "ced"
+    assert sweep_full.parallelism.execution == "full"
+    pf_ced = next(e for e in sweep_ced.regimes if e.phase == "prefill")
+    pf_full = next(e for e in sweep_full.regimes if e.phase == "prefill")
+    assert pf_ced.workload["layout_execution"] == "ced"
+    assert pf_full.workload["layout_execution"] == "full"
+    assert pf_ced.step_bound_us < pf_full.step_bound_us
+
+    # Explicit base_workload.execution overrides layout.execution in both directions.
+    sweep_override_full = advisor.advise_regimes(
+        ced_p,
+        chip,
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=1, ep=1, execution="ced"),
+            base_workload=specs.WorkloadSpec(execution="full"),
+        ),
+    )
+    assert sweep_override_full.parallelism.execution == "full"
+    pf_ov_full = next(e for e in sweep_override_full.regimes if e.phase == "prefill")
+    assert pf_ov_full.workload["execution"] == "full"
+    assert pf_ov_full.step_bound_us == pytest.approx(pf_full.step_bound_us)
+    sweep_override_ced = advisor.advise_regimes(
+        ced_p,
+        chip,
+        options=advisor.RegimeSweepOptions(
+            layout=models.ParallelLayout(tp=1, ep=1, execution="full"),
+            base_workload=specs.WorkloadSpec(execution="ced"),
+        ),
+    )
+    assert sweep_override_ced.parallelism.execution == "ced"
+    pf_ov_ced = next(e for e in sweep_override_ced.regimes if e.phase == "prefill")
+    assert pf_ov_ced.workload["execution"] == "ced"
+    assert pf_ov_ced.step_bound_us == pytest.approx(pf_ced.step_bound_us)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "field_value"),
+    [
+        ("index_topk", 512),
+        ("index_head_dim", 128),
+        ("index_n_heads", 32),
+        ("num_indexer_layers", 4),
+        ("kv_compress_factor", 0.5),
+    ],
+)
+def test_finalize_model_profile_rejects_conflicting_sparse_and_legacy_fields(
+    field_name: str, field_value: float
+) -> None:
+    """Verify finalize_model_profile rejects legacy DSA fields with sparse_attn."""
+    csa_p, _ = build_csa_shared_owner_profile()
+    bad_p = replace(csa_p, **{field_name: field_value})
+    with pytest.raises(errors.MegakernelConfigError, match=field_name):
+        models.finalize_model_profile(bad_p)
+
+
+def test_dense_gqa_pcp_ring_uses_kvh_local_under_kv_heads_dcp() -> None:
+    """Verify dense GQA PCP ring uses kvh_local when dcp_span='kv_heads'."""
+    kv_heads, tp_deg, pcp_deg, dcp_deg = 4, 8, 2, 4
+    base_kw: dict[str, object] = {
+        "num_layers": 4,
+        "hidden_size": 2048,
+        "num_attention_heads": 32,
+        "num_kv_heads": kv_heads,
+        "head_dim": 128,
+    }
+    p_kvh = make_profile("gqa-pcp-kvh", dcp_span="kv_heads", **base_kw)
+    p_tpg = make_profile("gqa-pcp-tpg", dcp_span="tp_group", **base_kw)
+    wl = _zwl(
+        "mixed",
+        batch=4,
+        isl=2048,
+        chunk_size=512,
+        tp=tp_deg,
+        pcp=pcp_deg,
+        dcp=dcp_deg,
+    )
+    chip = make_chip()
+    ctx_kvh = _build_scope_context(p_kvh, wl, chip)
+    ctx_tpg = _build_scope_context(p_tpg, wl, chip)
+    # Under dcp_span='kv_heads', kvh_local = ceil(4 / (8//4)) = 2 vs proj_kvh = 1.
+    assert ctx_kvh.pcp_ring_time == pytest.approx(2.0 * ctx_tpg.pcp_ring_time)
+
+
+def test_msa_vmem_indexer_query_scratch_uses_kv_split_scoring_heads() -> None:
+    """Verify MSA VMEM indexer query scratch scales with kv_split scoring heads."""
+    idx_heads, idx_dim, tp_deg, dcp_deg, sel_tok = 8, 128, 8, 4, 2048
+    msa_sp = make_sparse_spec(
+        "msa",
+        window_tokens=128,
+        select_tokens=sel_tok,
+        index_heads=idx_heads,
+        index_kv_heads=1,
+        index_dim=idx_dim,
+    )
+    msa_p = make_msa_profile("msa-vmem-scoring", sparse_attn=msa_sp)
+    wl_split = make_workload("decode", batch=8, tp=tp_deg, dcp=dcp_deg, context=8192)
+    wl_nosplit = make_workload("decode", batch=8, tp=tp_deg, dcp=1, context=8192)
+    v_split = vmem.compute_per_token_vmem_bytes(msa_p, wl_split)
+    v_nosplit = vmem.compute_per_token_vmem_bytes(msa_p, wl_nosplit)
+    # With tp=8, dcp=4 (kv_split=4): scoring heads=4 vs 1 at dcp=1 (+3 * 128 * 2 B).
+    kvh_delta = vmem.wide_dcp_kv_heads_per_rank(
+        msa_p.num_kv_heads, tp_deg, dcp_deg, msa_p.dcp_span
+    ) - vmem.wide_dcp_kv_heads_per_rank(msa_p.num_kv_heads, tp_deg, 1, msa_p.dcp_span)
+    idx_h_delta = vmem.local_sparse_index_scoring_heads(
+        msa_sp, tp_deg, dcp_deg
+    ) - vmem.local_sparse_index_scoring_heads(msa_sp, tp_deg, 1)
+    exp_attn_delta = (
+        4 * kvh_delta * msa_p.head_dim
+        + idx_h_delta * idx_dim * constants.BF16_BYTES
+        + constants.WORD_ALIGN_BYTES * (math.ceil(sel_tok / dcp_deg) - sel_tok)
+    )
+    assert v_split["attn_scratch_bytes"] - v_nosplit["attn_scratch_bytes"] == (
+        pytest.approx(exp_attn_delta)
+    )
+
+
+def test_cli_single_run_prefill_execution_ced_beats_full(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Verify CLI single prefill run with --execution ced beats --execution full."""
+    model_id = "synthetic-cli-ced-prefill"
+    register_synthetic_config(
+        monkeypatch,
+        tmp_path,
+        model_id,
+        make_hf_config(
+            "csa",
+            num_layers=8,
+            ced_boundary=4,
+            sliding_window=128,
+            text_overrides={"num_key_value_heads": 8},
+        ),
+    )
+    _patch_proxy_map(
+        monkeypatch, models, "REGISTERED_MODEL_ALIASES", {model_id: model_id}
+    )
+    _unit_preset(monkeypatch, model_id)
+    base_args = [
+        "--model",
+        model_id,
+        "--phase",
+        "prefill",
+        "--batch",
+        "2",
+        "--isl",
+        "4096",
+        "--json",
+    ]
+    for extra in (["--tp", "8"], []):
+        assert cli.main([*base_args, *extra, "--execution", "ced"]) == 0
+        ced_rep = json.loads(capsys.readouterr().out)
+        assert cli.main([*base_args, *extra, "--execution", "full"]) == 0
+        full_rep = json.loads(capsys.readouterr().out)
+        ced_sc = {s["scope"]: s for s in ced_rep["scopes"]}["per_op"]
+        full_sc = {s["scope"]: s for s in full_rep["scopes"]}["per_op"]
+        assert ced_sc["step_bound_us"] < full_sc["step_bound_us"]
+        assert ced_sc["act_hbm_mb"] < full_sc["act_hbm_mb"]
+
+
+def test_vmem_ced_pp2_decoder_stage_without_kv_owners() -> None:
+    """Verify PP=2 CED decoder stage with no local kv_owners still lowers VMEM."""
+    p = make_ced_profile("ced-pp2-dec-no-owners", num_layers=8, ced_boundary=4)
+    chip = make_chip()
+    wl_ced = _zwl("prefill", batch=1, isl=4096, tp=1, pp=2, execution="ced")
+    wl_full = replace(wl_ced, execution="full")
+    plan = roofline.build_stage_plan(p, wl_ced)
+    dec_stage = plan.stages[1]
+    assert dec_stage.ced_encoder_layers == 0
+    assert dec_stage.ced_decoder_layers == p.num_layers // 2
+    assert dec_stage.kv_owners == ()
+    ctx_ced = _ScopeContextBuilder(p, wl_ced, chip, stage_slice=dec_stage).build()
+    ctx_full = _ScopeContextBuilder(p, wl_full, chip, stage_slice=dec_stage).build()
+    assert ctx_ced.vmem_active_tokens < ctx_full.vmem_active_tokens
+    vm_ced = vmem.scope_vmem_and_ops("single_layer", ctx_ced, p, wl_ced)
+    vm_full = vmem.scope_vmem_and_ops("single_layer", ctx_full, p, wl_full)
+    assert vm_ced.dynamic_vmem_bytes < vm_full.dynamic_vmem_bytes
+
+
+def test_legacy_dsa_prefill_gather_blocks_per_request_batch4_isl1100() -> None:
+    """Verify unchunked legacy DSA prefill computes per-request gather blocks."""
+    isl, batch, topk = 1100, 4, 256
+    dsa_p = make_profile(
+        "legacy-dsa-gather-b4",
+        num_layers=2,
+        hidden_size=2048,
+        num_attention_heads=16,
+        num_kv_heads=16,
+        head_dim=128,
+        kv_lora_rank=512,
+        q_lora_rank=1536,
+        qk_nope_head_dim=128,
+        qk_rope_head_dim=64,
+        index_topk=topk,
+        index_head_dim=64,
+        index_n_heads=8,
+        num_indexer_layers=2,
+    )
+    wl = _zwl("prefill", batch=batch, isl=isl, chunk_size=0, tp=1)
+    chip = make_hbm_chip()
+    builder = roofline._ScopeContextBuilder(dsa_p, wl, chip)
+    # 4 reqs * ceil(1100 / 128) = 36 blocks vs ceil(4400 / 128) = 35 pooled.
+    exp_blocks = batch * math.ceil(isl / constants.ATTN_TILE_TOKENS)
+    assert builder._prefill_gather_blocks() == float(exp_blocks)
+    kv_b = constants.DTYPE_BYTES[dsa_p.kv_dtype.lower()]
+    entry_b = roofline._align_up(
+        dsa_p.kv_lora_rank * kv_b, constants.HBM_CACHELINE_BYTES
+    ) + roofline._align_up(dsa_p.qk_rope_head_dim * kv_b, constants.HBM_CACHELINE_BYTES)
+    ctx = _build_scope_context(dsa_p, wl, chip)
+    assert ctx.dsa_kv_gather_bytes == pytest.approx(
+        float(exp_blocks) * float(topk) * entry_b * float(dsa_p.num_layers)
+    )

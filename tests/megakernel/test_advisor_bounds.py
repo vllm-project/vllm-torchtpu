@@ -3969,7 +3969,10 @@ def test_homogeneous_stack_scales_with_layer_count() -> None:
 
 def _synthetic_primitive_profile(profile_key: str) -> models.ModelProfile:
     """Return one synthetic non-homogeneous profile for primitive-stripping tests."""
-    csa_p, _ = build_csa_shared_owner_profile()
+    csa_base, _ = build_csa_shared_owner_profile()
+    csa_p = models.finalize_model_profile(
+        dataclasses.replace(csa_base, ced_boundary=csa_base.num_layers // 2)
+    )
     _, (qsa_p, _), (msa_p, _) = build_saturation_test_profiles()
     hc_p = models.finalize_model_profile(
         dataclasses.replace(
@@ -3994,6 +3997,8 @@ def test_strip_non_homogeneous_primitives_restores_linear_layer_scaling(
     """Verify stripping non-homogeneous primitives restores linear layer scaling."""
     chip = advisor.resolve_chip_spec("tpu7x")
     raw = _synthetic_primitive_profile(profile_key)
+    if profile_key == "csa":
+        assert raw.ced_boundary > 0
     st = _strip_non_homogeneous_primitives(raw)
     assert st.ced_boundary == 0
     if raw.hyper_connection is not None:

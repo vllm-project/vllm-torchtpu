@@ -1400,7 +1400,9 @@ def _sublayer_labels(
 
 
 def _resolve_requested_layout(
-    sweep_options: RegimeSweepOptions, phase: Phase
+    sweep_options: RegimeSweepOptions,
+    phase: Phase,
+    base_execution: ExecutionMode | None = None,
 ) -> ParallelismSearchOptions:
     """Extract requested 6-axis mesh options from `RegimeSweepOptions`."""
     layout_source = (
@@ -1414,6 +1416,11 @@ def _resolve_requested_layout(
         dcp=0 if layout_source.dcp is None else layout_source.dcp,
         pcp=layout_source.pcp,
         phase=phase,
+        execution=(
+            sweep_options.layout.execution
+            if sweep_options.layout is not None and base_execution is None
+            else None
+        ),
         policy=sweep_options.policy,
         priors=sweep_options.priors,
     )
@@ -1434,7 +1441,9 @@ def advise_regimes(
     base_workload = sweep_options.base_workload or WorkloadSpec()
     model_profile = resolve_model_profile(profile)
     chip_spec = resolve_chip_spec(chip)
-    requested_layout = _resolve_requested_layout(sweep_options, base_workload.phase)
+    requested_layout = _resolve_requested_layout(
+        sweep_options, base_workload.phase, base_workload.execution
+    )
     if (
         requested_layout.tp == 1
         and requested_layout.dcp > 1

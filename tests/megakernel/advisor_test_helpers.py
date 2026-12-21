@@ -465,9 +465,6 @@ def make_csa_profile(
         "q_lora_rank": 1280,
         "o_lora_rank": 1024,
         "o_groups": 8,
-        "index_topk": 512,
-        "index_n_heads": 32,
-        "index_head_dim": 128,
         "sparse_attn": default_sp,
     }
     return make_profile(name, **{**defaults, **overrides})

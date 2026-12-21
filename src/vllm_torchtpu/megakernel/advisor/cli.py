@@ -1414,7 +1414,6 @@ def _run_single_command(
             ep=ep_degree,
             phase=phase,
             base_workload=base_workload,
-            execution=args.execution,
             kv_page_size=args.kv_page_size,
             measurements=measurements_path,
         )

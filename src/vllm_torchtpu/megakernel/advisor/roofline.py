@@ -2465,7 +2465,7 @@ class _ScopeContextBuilder:
         if 0 < lm < lay and enc_l > 0 and dec_l > 0:
             if "dense_prefix_moe" in prof.layer_families:
                 moe_start = max(s, prof.num_layers - prof.num_moe_layers)
-                enc_moe = min(lm, max(0, (s + enc_l) - moe_start))
+                enc_moe = max(lm - dec_l, min(lm, max(0, (s + enc_l) - moe_start)))
                 dec_moe_layers: Sequence[int] = range(max(s + enc_l, moe_start), e)
             else:
                 enc_moe = max(lm - dec_l, min(enc_l, ceil(lm * enc_l / lay)))
@@ -2698,10 +2698,15 @@ class _ScopeContextBuilder:
         if prof.sparse_attn is not None:
             per_tok = sparse.sparse_kv_ring_bytes_per_tok
         else:
+            # Wide-DCP (`tp_group`) projects `proj_kvh = ceil(num_kv_heads / tp)` heads
+            # per rank before cache writeback, whereas `kv_heads` holds `kvh_local`.
+            kvh_ring = (
+                self.proj_kvh if prof.dcp_span == "tp_group" else self.parts.kvh_local
+            )
             _, ring_kv_b = kv_bytes_per_token(
                 prof,
                 wl,
-                self.proj_kvh,
+                kvh_ring,
                 DTYPE_BYTES[kv_state.kv_dtype],
                 kv_state.token_split_divisor,
             )

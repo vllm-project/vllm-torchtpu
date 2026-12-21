@@ -642,14 +642,22 @@ def _validate_profile_scalars(profile: ModelProfile) -> None:
 def finalize_model_profile(profile: ModelProfile) -> ModelProfile:
     """Return an immutable ModelProfile with derived layer metadata populated."""
     if profile.sparse_attn is not None:
-        profile = replace(
-            profile,
-            index_topk=0,
-            index_head_dim=0,
-            index_n_heads=0,
-            num_indexer_layers=0,
-            kv_compress_factor=1.0,
-        )
+        conflicts = [
+            f"{name}={val!r}"
+            for name, default in (
+                ("index_topk", 0),
+                ("index_head_dim", 0),
+                ("index_n_heads", 0),
+                ("num_indexer_layers", 0),
+                ("kv_compress_factor", 1.0),
+            )
+            if (val := getattr(profile, name)) != default
+        ]
+        if conflicts:
+            _cfg_err(
+                f"Model {profile.name!r} combines sparse_attn with legacy DSA/KV "
+                f"compression fields: {', '.join(conflicts)}"
+            )
     profile = replace(
         profile,
         residual_streams=(
@@ -1509,6 +1517,10 @@ def _parse_hf_csa(
         n_l,
         (idx_dim, cand_src, scan_cap, 1.0),
     )
+    if ratios and any(not o.users for o in idx_owners):
+        _arch_err(
+            "compress_ratios assigns zero active users to index_source_layer_ids owner"
+        )
     win = _ci("sliding_window")
     ring_b = (
         sum(ceil(o.record_tokens) for o in kv_owners if o.record_tokens > 1.0)
