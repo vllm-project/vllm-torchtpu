@@ -227,7 +227,7 @@ def test_decode_opt_loop_rows_bound(monkeypatch):
 FLAT_BASE = _SERVED
 
 
-@pytest.mark.parametrize("flat", ["flat8", "flat4"])
+@pytest.mark.parametrize("flat", ["flat8", "flat4", "flat16"])
 @pytest.mark.parametrize(
     "ctx",
     [
@@ -318,6 +318,8 @@ def test_decode_opt_parse(monkeypatch):
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "flat8+flat4max64")
     o = msa_indexer.decode_opt()
     assert (o.flat, o.flat4_max_rows) == (8, 64)
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "flat16+flatmin512")
+    assert msa_indexer.decode_opt().flat == 16
     for bad in ("tail5", "pages192", "loop0", "loop", "flat6"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):
