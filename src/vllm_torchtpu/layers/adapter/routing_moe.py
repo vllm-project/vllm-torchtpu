@@ -51,6 +51,7 @@ import vllm_torchtpu.envs as envs
 from vllm_torchtpu.additional_config_flags import (
     MOE_REMOTE_SCATTER_KEY,
     additional_config_bool,
+    routing_moe_gmm_vmem_fraction,
 )
 from vllm_torchtpu.distributed.ep_mesh import (
     EP_AXIS_NAME,
@@ -287,9 +288,9 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
     # rank's copy is computed.
     moe_config = layer.moe_config
     use_sp = moe_config.dp_size > 1 or moe_config.is_sequence_parallel
-    remote_scatter = additional_config_bool(
-        get_current_vllm_config_or_none(), MOE_REMOTE_SCATTER_KEY
-    )
+    vllm_config = get_current_vllm_config_or_none()
+    remote_scatter = additional_config_bool(vllm_config, MOE_REMOTE_SCATTER_KEY)
+    vmem_fraction = routing_moe_gmm_vmem_fraction(vllm_config)
     if remote_scatter and not use_sp:
         raise _refusal(
             f"additional_config[{MOE_REMOTE_SCATTER_KEY!r}] needs each device to "
@@ -304,7 +305,6 @@ def prebuild_routing_moe(layer, activation: str) -> Any | None:
         persistent=False,
     )
     order = tuple(order)
-    vmem_fraction = envs.TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION
     logger.info_once(
         "[MoE]: routing_moe over %d devices, %d experts each, %s tokens; %s "
         "scatter; routing_gmm VMEM fraction %s.",

@@ -139,45 +139,50 @@ def test_startup_rejects_routing_moe_with_fused_ep(
 def test_startup_rejects_a_bad_routing_gmm_vmem_fraction(monkeypatch, vllm_config):
     monkeypatch.delenv(REMOVED, raising=False)
     monkeypatch.delenv("TPU_MOE_TOPK_WEIGHTS_FLOAT32", raising=False)
-    monkeypatch.setenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", "1.2")
+    vllm_config.additional_config = {"tpu_routing_moe_gmm_vmem_fraction": 1.2}
 
-    with pytest.raises(ValueError, match="TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION"):
+    with pytest.raises(ValueError, match="tpu_routing_moe_gmm_vmem_fraction"):
         TpuPlatform.check_and_update_config(vllm_config)
 
 
-def test_routing_moe_knobs_reach_ray_workers():
-    """Ray copies only listed names to remote workers, which build the op."""
-    for name in ("TPU_USE_ROUTING_MOE", "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION"):
-        assert name in TpuPlatform.additional_env_vars
-
-
 @pytest.mark.parametrize(
-    "fraction, routing_moe, model_type, warns",
+    "fraction, routing_moe, model_type, warning",
     [
-        (None, "0", "qwen3_5_text", False),
-        ("0.8", "1", "qwen3_5_text", False),
-        ("0.8", "0", "qwen3_5_text", True),
-        ("0.8", "1", "qwen4_exp_text", True),
+        (None, "0", "qwen3_5_text", None),
+        (0.8, "1", "qwen3_5_text", None),
+        (0.8, "0", "qwen3_5_text", "without TPU_USE_ROUTING_MOE=1"),
+        (0.8, "1", "qwen4_exp_text", "Qwen4Exp"),
+        (0.8, "0", "qwen4_exp_text", "Qwen4Exp"),
     ],
-    ids=["unset", "routing_moe", "routing_moe_off", "qwen4_exp"],
+    ids=[
+        "unset",
+        "routing_moe",
+        "routing_moe_off",
+        "qwen4_exp",
+        "qwen4_exp_routing_moe_off",
+    ],
 )
 def test_routing_gmm_vmem_fraction_warns_where_nothing_reads_it(
-    monkeypatch, fraction, routing_moe, model_type, warns
+    monkeypatch, fraction, routing_moe, model_type, warning
 ):
-    """Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan."""
+    """Only TPU_USE_ROUTING_MOE layers read it. Qwen4Exp builds its own plan,
+    so pointing a Qwen4Exp server at TPU_USE_ROUTING_MOE wouldn't help."""
     warn = MagicMock()
     monkeypatch.setattr(tpu_platform.logger, "warning_once", warn)
     monkeypatch.setenv("TPU_USE_ROUTING_MOE", routing_moe)
-    if fraction is None:
-        monkeypatch.delenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", raising=False)
-    else:
-        monkeypatch.setenv("TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION", fraction)
+    additional_config = (
+        {} if fraction is None else {"tpu_routing_moe_gmm_vmem_fraction": fraction}
+    )
     model_config = SimpleNamespace(
         hf_text_config=SimpleNamespace(model_type=model_type)
     )
 
     tpu_platform._validate_routing_moe_gmm_vmem_fraction(
-        SimpleNamespace(model_config=model_config)
+        SimpleNamespace(additional_config=additional_config, model_config=model_config)
     )
 
-    assert warn.called is warns
+    if warning is None:
+        assert not warn.called
+    else:
+        message, *args = warn.call_args.args
+        assert warning in message % tuple(args)

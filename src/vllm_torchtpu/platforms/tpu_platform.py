@@ -823,8 +823,6 @@ class TpuPlatform(Platform):
         "TPU_DP_VOCAB_PARALLEL",
         "MOE_FUSED_EP_ENABLE_W4A8",
         "MOE_FUSED_EP_KERNEL_IMPL",
-        "TPU_USE_ROUTING_MOE",
-        "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION",
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
@@ -2202,28 +2200,27 @@ def _validate_moe_remote_scatter(vllm_config: VllmConfig) -> None:
 
 
 def _validate_routing_moe_gmm_vmem_fraction(vllm_config: VllmConfig) -> None:
-    """Parses TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION, so a bad value fails
-    before the weights load, and warns when nothing will read it.
+    """Rejects a bad `tpu_routing_moe_gmm_vmem_fraction` before the weights
+    load, and warns when nothing will read it.
 
     Only TPU_USE_ROUTING_MOE layers read it; Qwen4Exp builds its own plan.
     """
-    if envs.TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION is None:
+    if additional_config_flags.routing_moe_gmm_vmem_fraction(vllm_config) is None:
         return
-    if not envs.TPU_USE_ROUTING_MOE:
-        logger.warning_once(
-            "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION has no effect without "
-            "TPU_USE_ROUTING_MOE=1."
-        )
-        return
-    if vllm_config.model_config is None:
-        return
-    model_type = vllm_config.model_config.hf_text_config.model_type
+    key = additional_config_flags.ROUTING_MOE_GMM_VMEM_FRACTION_KEY
+    model_config = vllm_config.model_config
+    model_type = (
+        None if model_config is None else model_config.hf_text_config.model_type
+    )
     if model_type in _QWEN4_EXP_TEXT_MODEL_TYPES:
         logger.warning_once(
-            "TPU_ROUTING_MOE_GMM_VMEM_USAGE_FRACTION has no effect on "
-            "model_type=%s: Qwen4Exp's routing MoE layers don't read it.",
+            "%s has no effect on model_type=%s: Qwen4Exp's routing MoE layers "
+            "don't read it.",
+            key,
             model_type,
         )
+    elif not envs.TPU_USE_ROUTING_MOE:
+        logger.warning_once("%s has no effect without TPU_USE_ROUTING_MOE=1.", key)
 
 
 def _validate_attn_batched_rpa(vllm_config: VllmConfig) -> None:
