@@ -60,6 +60,7 @@ from vllm_torchtpu.distributed.ep_mesh import (
     ep_mesh_index,
     ep_rank_order,
     ep_token_replica_groups,
+    mesh_chip_groups,
 )
 from vllm_torchtpu.kernels.fused_moe.v2.host import (
     PACK4,
@@ -314,6 +315,8 @@ def _build_op(
             impl_kw.update(
                 sc_prepush=1, height_rungs_override=2, hbm_staging_min_tokens=0
             )
+        if envs.MOE_FUSED_EP_PUSH_SHARED_CHIP_SPLIT and shared_limit is not None:
+            impl_kw["shared_chip_pairs"] = mesh_chip_groups(mesh)
 
     preprocess_topology = prepare_moe_preprocessing(mesh)
     if envs.MOE_FUSED_EP_V2_DISPATCH_CHUNKS > 1:
