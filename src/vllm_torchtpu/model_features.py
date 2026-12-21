@@ -58,6 +58,16 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # The module whose `fused_conv1d_gdn` the dense and pooled GDN ops run
+    # (`layers/core/gdn_attention.gdn_kernel_wrapper`); the PCP prefills always
+    # run the default. A model directory with its own copy of the kernel names
+    # the copy for the configurations it was validated on (`models/qwen3_5`).
+    # Off by default: a copy is validated only on its own model's
+    # configurations. TODO(mshrihari3): removed once that copy's changes are
+    # folded back into kernels/gdn/v3 and the copy is deleted
+    # (models/qwen3_5/README.md, "GDN kernel copy").
+    gdn_kernel_module: str = "vllm_torchtpu.kernels.gdn.v3.wrapper"
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
