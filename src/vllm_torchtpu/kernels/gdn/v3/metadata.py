@@ -69,7 +69,10 @@ def compute_batched_seq_metadata(
         cfgs=cfg,
         num_tiles=pl.cdiv(end_seq, cfg.tile_size),
         p_id_to_s_idx=all_valid_seqs,
-        p_id_to_r_base=query_start_loc[all_valid_seqs],
+        # query_start_loc[all_valid_seqs] without a gather.
+        p_id_to_r_base=jnp.where(
+            is_valid_seqs, query_start_loc[:-1], query_start_loc[0]
+        ),
         p_id_to_r_size=jnp.where(is_valid_seqs, query_lens, 0),
         p_id_is_first_tile=is_valid_seqs,
         p_id_is_last_tile=is_valid_seqs,
