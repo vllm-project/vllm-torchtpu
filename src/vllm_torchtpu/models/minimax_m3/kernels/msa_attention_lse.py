@@ -4926,6 +4926,7 @@ _LEAN_MIN_TOKENS = 48
 # Paired decode calls of the TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token
 # intervals run sets of this many tiles (`decode_small_sets`).
 DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
+DECODE_SMALL_SETS_LEAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN"
 _SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
@@ -5009,10 +5010,36 @@ def decode_small_sets(num_tokens: int) -> bool:
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
+def decode_small_sets_lean(num_tokens: int) -> bool:
+    """Whether a small-set decode call of `num_tokens` tokens keeps `lean`
+    sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN token intervals, read when
+    the program is traced). Same bits; kernel bench (one DCP rank's call, 4
+    KV heads) against the plain small sets: -1.2 / -2.2 / -2.8 us a call at
+    64 / 96 / 128 tokens, for 13088 final bundles against 12204 at 96
+    (deviceless compile)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN
+    spans = msa_dcp_send_merge._intervals(DECODE_SMALL_SETS_LEAN_ENV, spec)
+    return decode_small_sets(num_tokens) and any(
+        lo <= num_tokens <= hi for lo, hi in spans
+    )
+
+
 def decode_lean(num_tokens: int) -> bool:
     """Whether a paired decode call of `num_tokens` tokens runs `lean` sets
-    and the wide paired widths (`_LEAN_MIN_TOKENS`, `decode_small_sets`)."""
-    return num_tokens >= _LEAN_MIN_TOKENS and not decode_small_sets(num_tokens)
+    (`_LEAN_MIN_TOKENS`, `decode_small_sets`, `decode_small_sets_lean`)."""
+    return num_tokens >= _LEAN_MIN_TOKENS and (
+        not decode_small_sets(num_tokens) or decode_small_sets_lean(num_tokens)
+    )
+
+
+def decode_wide_widths(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens takes the wide
+    paired step widths (`msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE`): lean calls
+    that do not run small sets."""
+    return decode_lean(num_tokens) and not decode_small_sets(num_tokens)
 
 
 def decode_tiles_per_body(num_tokens: int) -> int:

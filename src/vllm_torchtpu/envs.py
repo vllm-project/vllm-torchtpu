@@ -497,6 +497,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL: str = "32-32;64-64;160-160;256-512"
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
     TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -3733,6 +3734,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # bits, about half the kernel's code). "" = off.
     "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose small-set
+    # calls keep lean sets (still 4 tiles and the narrow widths): same bits,
+    # +0.9k bundles of the ~12k, about half the small sets' extra time.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights
