@@ -206,6 +206,7 @@ from vllm_torchtpu.runner import (
     candidate_sampling,
     chunk_processors,
     distributed_sampling,
+    gdn_two_slot,
     greedy_top_tokens,
     mm_encoder_rows,
     prompt_logprobs,
@@ -330,6 +331,10 @@ class ExecuteModelState:
     mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = field(
         default_factory=list
     )
+    # Two-slot GDN checkpoints, per chunk: each request's window position
+    # whose state a mamba block boundary needs, or -1
+    # (`AttentionMetadataBuilderContext.mamba_window_boundary`).
+    mamba_window_boundaries: list[torch.Tensor | None] = field(default_factory=list)
     # logits_list holds the greedy tokens ([rows, 1]), not logits
     # (TPU_GREEDY_TOP_TOKENS).
     top_tokens: bool = False
@@ -1132,9 +1137,17 @@ class TPUModelRunner(GPUModelRunner):
         #     sized for a single state; holding the whole group in one block
         #     instead would scale `block_size` with `num_spec` (Qwen3.5-397B
         #     at TP=1, K=4: 21760 tokens rather than 4352).
+        # With two-slot checkpoints (gdn_two_slot_ckpts) the unified pool keeps
+        # two blocks per request instead, and the read offsets hold read codes
+        # (docs/developers_guide/model_directories.md, "Two-slot GDN checkpoints").
         num_ckpts = 1
+        num_spec = 0
         if self.vllm_config.speculative_config is not None:
-            num_ckpts = self.vllm_config.speculative_config.num_speculative_tokens + 1
+            num_spec = self.vllm_config.speculative_config.num_speculative_tokens
+            num_ckpts = num_spec + 1
+        self._two_slot_ckpts: bool = gdn_two_slot.enabled(self.vllm_config, num_spec)
+        if self._two_slot_ckpts:
+            num_ckpts = 2
         self._mamba_slot_stride: int = num_ckpts
         self._mamba_ckpt_window: int = (
             num_ckpts if unified_kv_layout_enabled(self.vllm_config) else 1
@@ -2523,6 +2536,8 @@ class TPUModelRunner(GPUModelRunner):
         lifetime, so the plan stays empty and the per-step collector is a
         no-op.
         """
+        if self._two_slot_ckpts:
+            gdn_two_slot.check_mamba_specs(kv_cache_config)
         if self.cache_config.mamba_cache_mode != "align":
             self._mamba_copy_plan = []
             self._mamba_state_block_size = None
@@ -2546,6 +2561,8 @@ class TPUModelRunner(GPUModelRunner):
                 manager_page_bytes = group_layer_page_size_bytes(group)
         self._mamba_state_block_size = state_block_size
         self._mamba_copy_plan = plan
+        if self._two_slot_ckpts and plan:
+            gdn_two_slot.check_block_length(self)
         if bm_pool_layout is not None:
             # Merged block-major pool rows correspond 1:1 to manager blocks, so
             # state seed copies index rows directly by manager block ID without
@@ -2679,6 +2696,10 @@ class TPUModelRunner(GPUModelRunner):
         # the request's new state block.
         offset_pairs: list[tuple[int, int]] = []
         spec_dsts: list[int] = []
+        # Two-slot checkpoints: the destinations' read codes, per group (eager)
+        # or as (destination blocks, codes) per buffer set (fused).
+        spec_codes: list[torch.Tensor] = []
+        fused_codes: list[list[torch.Tensor]] = []
         for gid, raws in self._mamba_copy_plan:
             bt = self.input_batch.block_table[gid].get_cpu_tensor()
             row_width = bt.shape[1]
@@ -2724,7 +2745,11 @@ class TPUModelRunner(GPUModelRunner):
             if spec_seed:
                 dsts_g = [d for _, d in pairs]
                 spec_dsts.extend(dsts_g)
-                src_t = self._spec_seed_sources(state_srcs, ckpt_rows, new_owners)
+                src_t, code_t = self._spec_seed_sources(
+                    state_srcs, ckpt_rows, new_owners
+                )
+                if code_t is not None:
+                    spec_codes.append(code_t)
                 dst_t = stage_h2d_upload(self, torch.tensor(dsts_g, dtype=torch.int32))
                 src_t, dst_t = self._expand_pool_split(src_t, dst_t)
                 key = tuple(id(raw) for raw in raws)
@@ -2747,13 +2772,25 @@ class TPUModelRunner(GPUModelRunner):
             entry[2].extend(p[1] for p in pairs)
 
         # Select the sources before `_rollback_offsets_seed` zeroes the
-        # destinations' offsets, as the eager path does above: a destination
-        # block can be another crossing's state block.
+        # destinations' offsets (or their read codes are written), as the eager
+        # path does above: a destination block can be another crossing's state
+        # block.
         for raws, rows in per_raw_spec.values():
-            src_t, dst_t = self._spec_seed_copies(rows, window)
+            src_t, dst_t, *codes = self._spec_seed_copies(rows, window)
             self._pending_mamba_state_copies.append((raws, src_t, dst_t))
+            if codes:
+                fused_codes.append(codes)
 
-        if spec_seed and spec_dsts:
+        if spec_seed and spec_dsts and self._two_slot_ckpts:
+            if fused_seed:
+                assert self.mamba_slot_read_offsets is not None
+                for code_dst, code_t in fused_codes:
+                    gdn_two_slot.write_codes(
+                        self.mamba_slot_read_offsets, code_dst, code_t
+                    )
+            else:
+                gdn_two_slot.seed_codes(self, spec_dsts, spec_codes)
+        elif spec_seed and spec_dsts:
             # The seeded checkpoint is checkpoint 0 of the new group.
             dst_t = stage_h2d_upload(
                 self, torch.tensor(self._pad_to_bucket(spec_dsts), dtype=torch.long)
@@ -2840,19 +2877,26 @@ class TPUModelRunner(GPUModelRunner):
         state_srcs: list[int],
         ckpt_rows: list[list[int]],
         new_owners: list[bool],
-    ) -> torch.Tensor:
-        """Seed source per crossing: the checkpoint being resumed from.
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Seed source per crossing: the checkpoint being resumed from, and
+        under two-slot checkpoints the read code its destination takes (None
+        otherwise: the destination's offset resets to 0).
 
         `mamba_slot_read_offsets` is device-resident and indexed by block
         id, so which of the window's blocks holds the last accepted token's
         state is only known on device — the choice is a gather there rather
-        than a CPU lookup.
+        than a CPU lookup. Under two-slot checkpoints that block is the
+        start block, whose pending tokens the destination inherits.
         """
         offsets = self.mamba_slot_read_offsets
         assert offsets is not None
         state_t = stage_h2d_upload(self, torch.tensor(state_srcs, dtype=torch.long))
         ckpt_t = stage_h2d_upload(self, torch.tensor(ckpt_rows, dtype=torch.int32))
-        off = offsets[state_t].long().clamp_(0, ckpt_t.shape[1] - 1)
+        code = offsets[state_t]
+        if self._two_slot_ckpts:
+            off = gdn_two_slot.start_block(code).long()
+        else:
+            off = code.long().clamp_(0, ckpt_t.shape[1] - 1)
         # PD and prefix-cache restores provide committed state in checkpoint 0.
         # A recycled source block can retain another request's MTP offset.
         # The first-forward reset clears the destination, after this source
@@ -2860,13 +2904,17 @@ class TPUModelRunner(GPUModelRunner):
         # source block (which may be shared). Live requests retain their offset.
         new_owner_t = stage_h2d_upload(self, torch.tensor(new_owners, dtype=torch.bool))
         off = torch.where(new_owner_t, 0, off)
-        return ckpt_t.gather(1, off.unsqueeze(1)).squeeze(1)
+        src = ckpt_t.gather(1, off.unsqueeze(1)).squeeze(1)
+        if not self._two_slot_ckpts:
+            return src, None
+        return src, gdn_two_slot.seeded_codes(code, new_owner_t)
 
     def _spec_seed_copies(
         self, rows: list[list[int]], window: int
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, ...]:
         """Seed-copy (src, dst) for speculative crossings in one upload and one
-        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`)."""
+        program (SharedFeatures.spec_seed_rows_compiled, `spec_seed_rows`); under
+        two-slot checkpoints also each row's destination block and read code."""
         offsets = self.mamba_slot_read_offsets
         assert offsets is not None
         split = self._pool_block_split
@@ -2879,7 +2927,7 @@ class TPUModelRunner(GPUModelRunner):
             if packed.device.type == "tpu"
             else spec_seed_rows.spec_seed_rows_impl
         )
-        return fn(offsets, packed, split, out_len)
+        return fn(offsets, packed, split, out_len, self._two_slot_ckpts)
 
     def _mamba_column_stride(self) -> int:
         """Logical (whole-sequence) tokens per mamba block-table column, the
@@ -4411,6 +4459,7 @@ class TPUModelRunner(GPUModelRunner):
             mamba_state_indices=mamba_state_indices,
             mamba_slot_read_offsets=self.mamba_slot_read_offsets,
             mamba_ckpt_window=self._mamba_ckpt_window,
+            mamba_two_slot_ckpts=self._two_slot_ckpts,
             mamba_request_distribution=mamba_request_distribution,
             mamba_prefill_ckpt_offsets=prefill_ckpt_offsets,
             # Unified pool + spec decode: the mamba group builders append
@@ -5087,6 +5136,7 @@ class TPUModelRunner(GPUModelRunner):
         spec_decode_metadata_list = []
         mamba_state_indices_list: list[list[torch.Tensor] | None] = []
         mamba_boundary_plans: list[spec_boundary_state.SpecBoundaryPlan | None] = []
+        mamba_window_boundaries: list[torch.Tensor | None] = []
         draft_chunks: list[DraftChunkInputs] = []
         prompt_logprobs_chunks: list[
             tuple[prompt_logprobs.PromptLogprobsChunk, torch.Tensor]
@@ -5450,6 +5500,7 @@ class TPUModelRunner(GPUModelRunner):
                     self, scheduler_output, start_index, num_reqs, ctx.seq_lens
                 )
             )
+            mamba_window_boundaries.append(ctx.mamba_window_boundary)
             if is_draft_model:
                 assert isinstance(hidden_states, torch.Tensor)
                 if self.pcp_manager is not None and pcp_draft_layout is None:
@@ -5500,6 +5551,7 @@ class TPUModelRunner(GPUModelRunner):
             draft_chunks=draft_chunks,
             mamba_state_indices_list=mamba_state_indices_list,
             mamba_boundary_plans=mamba_boundary_plans,
+            mamba_window_boundaries=mamba_window_boundaries,
             top_tokens=top_tokens,
             distributed_sampling_modes=distributed_sampling_modes,
             kv_save_nan_check=nan_check,
@@ -5792,6 +5844,8 @@ class TPUModelRunner(GPUModelRunner):
         indices_per_group: list[torch.Tensor] | None,
         next_tokens: torch.Tensor | None,
         num_reqs: int,
+        draft_lengths: torch.Tensor | None = None,
+        window_boundary: torch.Tensor | None = None,
     ) -> torch.Tensor | None:
         """Scatter this chunk's mamba read offsets into the slot-indexed buffer.
 
@@ -5808,8 +5862,23 @@ class TPUModelRunner(GPUModelRunner):
         step's GDN kernel resumes each request from checkpoint `offset` of
         its state block (the checkpoint of its last accepted token). Returns
         the offsets, one per batch position.
+
+        Under two-slot checkpoints the buffer holds read codes instead: verify
+        chunks pass their `draft_lengths` and `window_boundary`
+        (`gdn_two_slot.update_read_codes`), and the method returns None.
         """
         if self.mamba_slot_read_offsets is None or not indices_per_group:
+            return None
+        if self._two_slot_ckpts and next_tokens is not None:
+            assert draft_lengths is not None and window_boundary is not None
+            gdn_two_slot.update_read_codes(
+                self,
+                indices_per_group,
+                next_tokens,
+                num_reqs,
+                draft_lengths,
+                window_boundary,
+            )
             return None
         offsets = torch.zeros(
             indices_per_group[0].shape[0],
@@ -6510,6 +6579,9 @@ class TPUModelRunner(GPUModelRunner):
             state.logits_list
         )
         boundary_plans = state.mamba_boundary_plans or [None] * len(state.logits_list)
+        window_boundaries = state.mamba_window_boundaries or [None] * len(
+            state.logits_list
+        )
         # Per-chunk device rejection outputs, kept for the async-spec
         # producer below.
         next_tokens_per_chunk: list[torch.Tensor] = []
@@ -6569,12 +6641,21 @@ class TPUModelRunner(GPUModelRunner):
                 if len(state.draft_chunks) == len(state.logits_list)
                 else [None] * len(state.logits_list)
             )
-            for logits, num_reqs, md, mamba_indices, boundary_plan, draft_chunk in zip(
+            for (
+                logits,
+                num_reqs,
+                md,
+                mamba_indices,
+                boundary_plan,
+                window_boundary,
+                draft_chunk,
+            ) in zip(
                 state.logits_list,
                 state.num_reqs_list,
                 state.spec_decode_metadata_list,
                 mamba_idx_list,
                 boundary_plans,
+                window_boundaries,
                 draft_chunks,
             ):
                 cur_end_idx = cur_start_idx + num_reqs
@@ -6607,10 +6688,23 @@ class TPUModelRunner(GPUModelRunner):
                     combined_selected_tokens_real_lens.append(num_reqs)
                     next_tokens_per_chunk.append(next_tokens)
                     if owned_offsets is not None:
+                        if self._two_slot_ckpts:
+                            raise RuntimeError(
+                                "A sample_verify_chunk hook returned read offsets "
+                                "under two-slot GDN checkpoints "
+                                "(gdn_two_slot_ckpts), whose kernel reads read "
+                                "codes from that buffer."
+                            )
                         read_offsets = owned_offsets
                     else:
+                        # Two-slot checkpoints derive read codes from the draft
+                        # counts.
                         read_offsets = self._update_mamba_slot_read_offsets(
-                            mamba_indices, next_tokens, num_reqs
+                            mamba_indices,
+                            next_tokens,
+                            num_reqs,
+                            md.draft_lengths if self._two_slot_ckpts else None,
+                            window_boundary,
                         )
                     spec_boundary_state.copy_states(self, boundary_plan, read_offsets)
                     if needs_logprobs:
@@ -7302,6 +7396,8 @@ class TPUModelRunner(GPUModelRunner):
         # Ensure attention custom ops exist before any compile/inference path,
         self._initialize_pallas_kernels()
         self._megakernel = megakernel_adapter.maybe_create(self)
+        if self._two_slot_ckpts:
+            gdn_two_slot.check_megakernel(self._megakernel)
 
         from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe_w4an_mxfp4 import (  # noqa: E501
             VllmCompressedTensorsW4ANMxfp4MoEMethod,
@@ -7853,6 +7949,7 @@ class TPUModelRunner(GPUModelRunner):
                 mamba_state_indices=dummy_mamba_state_indices,
                 mamba_slot_read_offsets=self.mamba_slot_read_offsets,
                 mamba_ckpt_window=self._mamba_ckpt_window,
+                mamba_two_slot_ckpts=self._two_slot_ckpts,
                 mamba_request_distribution=dummy_mamba_request_distribution,
                 mamba_prefill_ckpt_offsets=dummy_prefill_ckpt_offsets,
                 use_pcp_streaming=use_pcp_streaming,
@@ -9776,6 +9873,8 @@ class TPUModelRunner(GPUModelRunner):
                 dst = torch.zeros(n, dtype=torch.long).to(offsets.device)
                 _rollback_offsets_seed_compiled(offsets, dst)
                 _rollback_offsets_migrate_compiled(offsets, src, dst)
+                if self._two_slot_ckpts:
+                    gdn_two_slot.precompile_seed_codes(offsets, dst)
                 n *= 4
             window = self._mamba_ckpt_window
             if (
@@ -9789,7 +9888,12 @@ class TPUModelRunner(GPUModelRunner):
                 while out_len <= spec_limit:
                     shape = spec_seed_rows.packed_shape(out_len, split, window)
                     packed = torch.zeros(shape, dtype=torch.long).to(offsets.device)
-                    _spec_seed_rows_compiled(offsets, packed, split, out_len)
+                    seeded = _spec_seed_rows_compiled(
+                        offsets, packed, split, out_len, self._two_slot_ckpts
+                    )
+                    if self._two_slot_ckpts:
+                        # The destinations' read codes, as the step writes them.
+                        gdn_two_slot.precompile_seed_codes(offsets, seeded[2])
                     out_len *= 4
 
     def _precompile_spec_boundary_copies(self) -> None:

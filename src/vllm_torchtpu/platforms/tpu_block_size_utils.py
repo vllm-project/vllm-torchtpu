@@ -23,8 +23,10 @@ from vllm_torchtpu.gdn_pool_layout import (
     QWEN_GDN_ARCHITECTURES,
     PooledGDNStateLayout,
     derive_pooled_gdn_state_layout,
+    gdn_two_slot_ckpts,
     pooled_gdn_state_dtypes,
     pooled_gdn_state_itemsize,
+    pooled_gdn_two_slot_conv_bytes,
     unified_kv_layout_enabled_for_architecture,
 )
 from vllm_torchtpu.kernels.gdn.head_geometry import derive_gdn_head_geometry
@@ -230,10 +232,13 @@ def _hybrid_mamba_state_layout(
     model_cls = cast("type[_HybridMambaModel]", resolved_cls)
     tp_local_shapes = tuple(model_cls.get_mamba_state_shape_from_config(vllm_config))
     parallel_config = vllm_config.parallel_config
+    conv_dim_axis = -1
     if model_config.architecture in QWEN_GDN_ARCHITECTURES:
         # mamba_utils imports current_platform, which loads this module while
         # selecting TpuPlatform. Defer until platform registration is complete.
         from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+
+        conv_dim_axis = 0 if is_conv_state_dim_first() else -1
 
         # Model-level sizing precedes layer construction. Use the same
         # whole-head TP geometry as the TPU GDN layer, including replicas.
@@ -247,7 +252,7 @@ def _hybrid_mamba_state_layout(
             tp_local_shapes,
             hf_config.linear_key_head_dim,
             hf_config.linear_value_head_dim,
-            conv_dim_axis=0 if is_conv_state_dim_first() else -1,
+            conv_dim_axis=conv_dim_axis,
         )
     pcp_size = parallel_config.prefill_context_parallel_size
     if pcp_size > 1:
@@ -286,7 +291,8 @@ def _hybrid_mamba_state_layout(
     # purpose (the pool rolls back via per-slot checkpoints instead). Keep it:
     # `VllmGatedDeltaNetAttention.get_state_shape()` still declares the widened
     # conv to vLLM, and the padded page has to cover what vLLM accounts for.
-    # Narrowing here means narrowing there in the same change.
+    # Narrowing here means narrowing there in the same change. Two-slot
+    # checkpoints store each verify window's tokens in that room (below).
     dtypes = tuple(model_cls.get_mamba_state_dtype_from_config(vllm_config))
     if len(dtypes) != 2:
         raise ValueError(
@@ -298,6 +304,23 @@ def _hybrid_mamba_state_layout(
     ssm_itemsize = pooled_gdn_state_itemsize(ssm_dtype)
     conv_bytes = math.prod(shapes[0]) * conv_itemsize
     ssm_bytes = math.prod(shapes[1]) * ssm_itemsize
+    speculative_config = vllm_config.speculative_config
+    num_spec = (
+        0 if speculative_config is None else speculative_config.num_speculative_tokens
+    )
+    if model_config.architecture in QWEN_GDN_ARCHITECTURES and gdn_two_slot_ckpts(
+        num_spec
+    ):
+        # The widened conv covers the window's conv inputs but not its b and a
+        # rows; reserve the region two-slot checkpoints fill.
+        conv_bytes = max(
+            conv_bytes,
+            pooled_gdn_two_slot_conv_bytes(
+                kernel_size=model_config.hf_text_config.linear_conv_kernel_dim,
+                conv_dim=shapes[0][conv_dim_axis],
+                num_speculative_tokens=num_spec,
+            ),
+        )
 
     if pcp_size > 1 and model_config.architecture not in QWEN_GDN_ARCHITECTURES:
         # Same item sizes on both sides of the ratio, so the check compares

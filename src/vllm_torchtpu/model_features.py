@@ -80,6 +80,18 @@ class SharedFeatures:
     gdn_kernel_options: tuple = ()
     gdn_pooled_kernel_options: tuple = ()
 
+    # GDN layers and the runner (speculative decoding of at least 2 tokens on
+    # the unified pool): keep two state blocks per request, the verify
+    # window's start state and its last state, instead of one per window
+    # position (docs/developers_guide/model_directories.md, "Two-slot GDN
+    # checkpoints"). Needs a `gdn_kernel_module` that runs them (its
+    # `two_slot_ckpts_fit`).
+    # Off by default: no kernel in kernels/gdn/v3 runs them, and they were
+    # timed only on Qwen3.8-2.4T. TODO(yinlin09): removed once two-slot
+    # checkpoints move into kernels/gdn/v3 and a same-rig decode A/B of
+    # Qwen3.5 with MTP on v7x and v6e shows no step slower with them on.
+    gdn_two_slot_ckpts: bool = False
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]

@@ -3216,9 +3216,10 @@ class TestMambaSlotReadOffsets:
     """Unit tests for the per-slot mamba read-offset scatter used to roll back
     rejected speculative tokens by *selection* (base_slot + offset)."""
 
-    def _make_runner(self, num_blocks=8):
+    def _make_runner(self, num_blocks=8, two_slot_ckpts=False):
         runner = MagicMock(spec=TPUModelRunner)
         runner.mamba_slot_read_offsets = torch.zeros(num_blocks, dtype=torch.int32)
+        runner._two_slot_ckpts = two_slot_ckpts
         runner._update_mamba_slot_read_offsets = (
             TPUModelRunner._update_mamba_slot_read_offsets.__get__(runner)
         )
@@ -3291,6 +3292,88 @@ class TestMambaSlotReadOffsets:
         runner = self._make_runner(num_blocks=8)
         runner._update_mamba_slot_read_offsets([], torch.tensor([[1, 2]]), 1)
         assert int(runner.mamba_slot_read_offsets.sum()) == 0
+
+    def test_two_slot_read_codes(self):
+        """Two-slot codes `start + 2 * pending` after a verify chunk: all
+        drafts accepted -> the other block starts the next window; otherwise
+        the start block does, with accepted + 1 tokens pending; requests
+        without drafts committed to block 0."""
+        runner = self._make_runner(num_blocks=16, two_slot_ckpts=True)
+        group0 = torch.tensor([1, 2, 3, 4, 5, 6, 7, 0], dtype=torch.int32)
+        group1 = group0 + 8 * (group0 > 0)
+        # Previous codes: start block 0, 1, 1 (+2 pending), 0, 0, 0 (+3),
+        # 1 (+1).
+        for group in (group0, group1):
+            for i, code in enumerate((0, 1, 1 + 2 * 2, 0, 0, 2 * 3, 1 + 2 * 1)):
+                runner.mamba_slot_read_offsets[int(group[i])] = code
+        bad = INVALID_TOKEN_ID
+        next_tokens = torch.tensor(
+            [
+                [1, 2, 3, 4],  # 3 drafts, all accepted
+                [1, 2, 3, 4],  # 3 drafts, all accepted, from block 1
+                [1, 2, bad, bad],  # 3 drafts, 1 accepted
+                [1, bad, bad, bad],  # 3 drafts, none accepted
+                [1, 2, bad, bad],  # 1 draft, accepted
+                [1, bad, bad, bad],  # no drafts (one-token window)
+                [1, 2, 3, bad],  # 3 drafts, 2 accepted (only the last rejected)
+                [bad, bad, bad, bad],  # padding
+            ]
+        )
+        drafts = torch.tensor([3, 3, 3, 3, 1, 0, 3, 0])
+        no_boundary = torch.full((8,), -1)
+        runner._update_mamba_slot_read_offsets(
+            [group0, group1], next_tokens, 7, drafts, no_boundary
+        )
+        expected = (1, 0, 1 + 2 * 2, 0 + 2 * 1, 1, 0, 1 + 2 * 3)
+        for group in (group0, group1):
+            got = [int(runner.mamba_slot_read_offsets[int(b)]) for b in group[:7]]
+            assert got == list(expected)
+        assert int(runner.mamba_slot_read_offsets[0]) == 0
+
+    def test_two_slot_chunks_reset_codes_or_need_their_draft_counts(self):
+        """Under two-slot checkpoints a non-verify chunk resets its codes to 0,
+        and a verify chunk without its draft counts is refused rather than
+        writing checkpoint positions the kernel would read as codes."""
+        runner = self._make_runner(num_blocks=8, two_slot_ckpts=True)
+        group = torch.tensor([3, 0], dtype=torch.int32)
+        runner.mamba_slot_read_offsets[3] = 1 + 2 * 2
+        runner._update_mamba_slot_read_offsets([group], None, 1)
+        assert int(runner.mamba_slot_read_offsets[3]) == 0
+        next_tokens = torch.tensor([[1, 2, 3], [INVALID_TOKEN_ID] * 3])
+        with pytest.raises(AssertionError):
+            runner._update_mamba_slot_read_offsets([group], next_tokens, 1)
+
+    def test_two_slot_read_codes_when_the_window_completes_a_block(self):
+        """A window whose last token completes a mamba block wrote its last
+        state to block 0 and its start state to block 1: all drafts accepted
+        -> block 0 starts the next window; otherwise block 1 does, with
+        accepted + 1 tokens pending. A boundary inside the window or a
+        one-token window leaves the rule unchanged."""
+        runner = self._make_runner(num_blocks=16, two_slot_ckpts=True)
+        group0 = torch.tensor([1, 2, 3, 4, 5, 6, 7, 0], dtype=torch.int32)
+        for i, code in enumerate((0, 1, 2 * 2, 1, 0, 0, 1 + 2 * 3)):
+            runner.mamba_slot_read_offsets[int(group0[i])] = code
+        bad = INVALID_TOKEN_ID
+        next_tokens = torch.tensor(
+            [
+                [1, 2, 3, 4],  # all accepted, start was block 0
+                [1, 2, 3, 4],  # all accepted, start was block 1
+                [1, 2, bad, bad],  # 1 accepted
+                [1, bad, bad, bad],  # none accepted
+                [1, 2, 3, 4],  # all accepted, boundary at position 1
+                [1, 2, 3, 4],  # all accepted, boundary at position 2
+                [1, bad, bad, bad],  # one-token window completing a block
+                [bad, bad, bad, bad],  # padding
+            ]
+        )
+        drafts = torch.tensor([3, 3, 3, 3, 3, 3, 0, 0])
+        boundary = torch.tensor([3, 3, 3, 3, 1, 2, 0, -1])
+        runner._update_mamba_slot_read_offsets(
+            [group0], next_tokens, 7, drafts, boundary
+        )
+        expected = (0, 0, 1 + 2 * 2, 1 + 2 * 1, 1, 1, 0)
+        got = [int(runner.mamba_slot_read_offsets[int(b)]) for b in group0[:7]]
+        assert got == list(expected)
 
 
 class TestReadOffsetsClearedOnReallocation:
@@ -3431,6 +3514,7 @@ class TestUnifiedReadOffsetMigration:
         runner.cache_config = MagicMock()
         runner.cache_config.block_size = block_size
         runner._mamba_ckpt_window = ckpt_window
+        runner._two_slot_ckpts = False
         runner._bucket_len = TPUModelRunner._bucket_len
         runner._pad_to_bucket = TPUModelRunner._pad_to_bucket
         for name in (
@@ -3777,6 +3861,7 @@ def _dummy_run_stand_in(monkeypatch, forward_model):
         _has_mamba_state=False,
         mamba_slot_read_offsets=None,
         _mamba_ckpt_window=1,
+        _two_slot_ckpts=False,
         _prefill_ckpt_units=None,
         _unified_kv_layout=False,
         empty_slot_mappings={},

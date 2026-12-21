@@ -94,6 +94,7 @@ def test_pool_initialize_builds_mamba_plan_from_materialized_layers(monkeypatch,
         cache_config=NS(mamba_cache_mode=mode),
         enforce_eager=True,
         _pool_block_split=1,
+        _two_slot_ckpts=False,
         may_reinitialize_input_batch=lambda *args: None,
         _precompile_mamba_state_seed_copies=lambda: None,
     )
