@@ -139,3 +139,19 @@ def test_completed_stages_are_drained_in_record_order(events):
         [],
         [("0", "main_forward", 0.001), ("0", "sample", 0.002)],
     )
+
+
+def test_disabled_timing_records_nothing(events):
+    enabled = False
+    timing = stage_timing.RunnerStageTiming(0, enabled=lambda: enabled)
+    with timing.stage("main_forward"), timing.host_stage("output_assembly"):
+        pass
+    events.assert_not_called()
+    assert timing.take_samples() == ([], [])
+    # The predicate is read per stage, so a sink that appears later is served.
+    enabled = True
+    with timing.host_stage("output_assembly"):
+        pass
+    assert [sample[:2] for sample in timing.take_samples()[0]] == [
+        ("0", "output_assembly")
+    ]
