@@ -36,7 +36,6 @@ from vllm_torchtpu.block_major_pool import unified_block_major_enabled
 from vllm_torchtpu.gdn_pool_layout import unified_kv_layout_enabled_for_architecture
 from vllm_torchtpu.layers.adapter.quantization.configs import should_quantize_on_load
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.utils import dp_engines_in_lockstep
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -294,15 +293,6 @@ def _verify_mtp_runtime(
             "Qwen4Exp MTP on TPU loads the draft with the target's "
             f"quantization ({model_config.quantization!r}), got "
             f"{draft_config.quantization!r} for the draft."
-        )
-    if dp_engines_in_lockstep(parallel_config):
-        # Idle ranks replay the draft step, and that replay does not feed
-        # the draft the residual streams it takes (see mtp.py). Unlocking
-        # lockstep also requires wider dummy draft tensors (hc_count * H) and
-        # MixtureOfExperts mixin support on Qwen4ExpMTP.
-        raise NotImplementedError(
-            "Qwen4Exp MTP on TPU does not support data-parallel engines "
-            "coupled by expert parallelism yet."
         )
     if parallel_config.enable_hc_sp and parallel_config.tensor_parallel_size > 1:
         # Target aux hidden_states are sequence-sharded across TP ranks before

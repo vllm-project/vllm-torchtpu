@@ -452,11 +452,12 @@ def test_config_accepts_the_mtp_head_of_a_streamed_checkpoint() -> None:
         ),
         ({}, {"draft_quantization": "fp8"}, {}, "quantization"),
         ({}, {"index_share": True}, {}, "index_share_for_mtp_iteration"),
+        # Rejected with every data-parallel Qwen4Exp config, MTP or not.
         (
             {},
             {},
             {"data_parallel_size": 2, "enable_expert_parallel": True},
-            "expert parallelism",
+            "data parallelism",
         ),
         (
             {},
@@ -1847,8 +1848,15 @@ def test_target_returns_its_streams_as_the_aux_state_only_under_mtp() -> None:
     torch.testing.assert_close(remixed, mixed, rtol=1e-5, atol=1e-5)
 
 
+@pytest.mark.parametrize(
+    ("dtype", "tolerance"),
+    # In bfloat16 the fusion's fp32 add is a real upcast and downcast, and the
+    # reference below rounds every step to bfloat16.
+    [(torch.float32, 1e-5), (torch.bfloat16, 3e-2)],
+    ids=["float32", "bfloat16"],
+)
 @pytest.mark.usefixtures("fake_mtp_sublayers")
-def test_mtp_draft_matches_reference_math() -> None:
+def test_mtp_draft_matches_reference_math(dtype: torch.dtype, tolerance: float) -> None:
     torch.manual_seed(0)
     # ple_layer_ids names the target's first layer. The draft's one layer has
     # index 0 too, and must stay a QSA layer without PLE.
@@ -1861,10 +1869,11 @@ def test_mtp_draft_matches_reference_math() -> None:
     with torch.no_grad():
         head.fc_embedding.weight.normal_(0.0, 0.1)
         head.fc_hidden.weight.normal_(0.0, 0.1)
+    draft.to(dtype)
     layer = head.layers[0]
     input_ids = torch.tensor([1, 5, 7])
     positions = torch.arange(input_ids.numel())
-    target_streams = torch.randn(input_ids.numel(), HC * HIDDEN)
+    target_streams = torch.randn(input_ids.numel(), HC * HIDDEN).to(dtype)
 
     metadata = SimpleNamespace(
         query_start_loc=torch.tensor([0, 2, 2], dtype=torch.int32)
@@ -1908,8 +1917,9 @@ def test_mtp_draft_matches_reference_math() -> None:
             hyper = _ref_combine(hc, hyper, normed, torch.tanh(block.proj(block_input)))
         expected_mixed, _ = _ref_mix(head.hyper_connection_mixer, hyper)
 
-    torch.testing.assert_close(streams, hyper, rtol=1e-5, atol=1e-5)
-    torch.testing.assert_close(mixed, expected_mixed, rtol=1e-5, atol=1e-5)
+    assert mixed.dtype == streams.dtype == dtype
+    torch.testing.assert_close(streams, hyper, rtol=tolerance, atol=tolerance)
+    torch.testing.assert_close(mixed, expected_mixed, rtol=tolerance, atol=tolerance)
     for actual, expected in zip(from_embeddings, (mixed, streams), strict=True):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert layer.self_attn.calls[0]["positions"] is positions

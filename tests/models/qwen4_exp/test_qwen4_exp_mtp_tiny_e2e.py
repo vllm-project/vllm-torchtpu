@@ -23,19 +23,17 @@ import contextlib
 import json
 import os
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, Protocol, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 import torch
 import torch.nn.functional as F
 from safetensors.torch import load_file, save_file
 from tests.models.qwen4_exp.test_qwen4_exp_tiny_e2e import (
-    LM_HEAD_SCALE,
     PROMPT_LENGTHS,
-    _tiny_config,
+    _build_tiny_target,
 )
 from tests.tpu_release import wait_for_tpu_release
-from transformers import Qwen4ExpForCausalLM
 from vllm import LLM, SamplingParams
 from vllm.distributed import cleanup_dist_env_and_memory
 from vllm.inputs import TokensPrompt
@@ -59,18 +57,8 @@ LOGPROB_ATOL = 1e-3
 
 def _make_checkpoint(path: Path) -> None:
     """Saves the tiny target of test_qwen4_exp_tiny_e2e.py with an MTP head."""
-    # Seed only the CPU generator: torch.manual_seed would also claim the TPU.
-    torch.default_generator.manual_seed(0)
-    config = _tiny_config()
-    model = Qwen4ExpForCausalLM(config).eval()
-    generator = torch.Generator().manual_seed(1)
-    with torch.no_grad():
-        for param in model.parameters():
-            param.add_(torch.randn(param.shape, generator=generator) * 0.02)
-        permutation = torch.randperm(config.vocab_size, generator=generator)
-        model.lm_head.weight.copy_(
-            LM_HEAD_SCALE * model.model.embed_tokens.weight[permutation]
-        )
+    model, permutation, generator = _build_tiny_target()
+    config = model.config
     model.to(torch.bfloat16)
     model.save_pretrained(path, safe_serialization=True)
 
@@ -137,21 +125,8 @@ def _accepted_per_position(llm: LLM) -> list[int]:
     return [int(sum(column)) for column in zip(*rows, strict=True)]
 
 
-class _FusedLoopDrafter(Protocol):
-    _mtp_fused_loop: object | None
-    _mtp_fused_loop_warm: bool
-
-
-class _FusedLoopWorker(Protocol):
-    model_runner: _FusedLoopModelRunner
-
-
-class _FusedLoopModelRunner(Protocol):
-    drafter: _FusedLoopDrafter
-
-
 def _fused_loop_state(worker: object) -> tuple[bool, bool]:
-    drafter = cast("_FusedLoopWorker", worker).model_runner.drafter
+    drafter = cast("Any", worker).model_runner.drafter
     return drafter._mtp_fused_loop is not None, bool(drafter._mtp_fused_loop_warm)
 
 

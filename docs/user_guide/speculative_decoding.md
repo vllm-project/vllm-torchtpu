@@ -51,7 +51,7 @@ For `Qwen4Exp` (`Qwen/Qwen3.8-Flash-Next-FP8`), MTP is opt-in with these current
 
 - Adding the MTP QSA attention caches triggers vLLM's hybrid KV group-size padding at `K=3`, reducing usable KV cache capacity by ~35% compared to `K=0` until cost-based hybrid KV grouping lands.
 - Multi-request QSA verify selects blocks per token and scales roughly linearly with `1 + K` at long context until grouped QSA verify lands.
-- Only single-layer `Qwen4ExpMTP` heads from the target checkpoint are admitted; `Qwen4-MoE` drafts, `--enable-hc-sp` at `TP > 1`, EP-DP lockstep, KV transfer, and mismatched draft TP or quantization are rejected at startup.
+- Only single-layer `Qwen4ExpMTP` heads from the target checkpoint are admitted; `Qwen4-MoE` drafts, `--enable-hc-sp` at `TP > 1`, data parallelism, KV transfer, and mismatched draft TP or quantization are rejected at startup.
 
 ---
 
