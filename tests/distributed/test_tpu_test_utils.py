@@ -120,3 +120,209 @@ def test_isolated_test_worker_flushes_dynamo_and_gc_before_return(monkeypatch, f
             gc.enable()
     status, _ = results.get_nowait()
     assert status == ("ERROR" if fail else "OK")
+
+
+def _wait_pid_gone(pid: int, timeout: float = 5.0) -> bool:
+    import time
+
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        stat = tpu_test_utils._proc_stat(pid)
+        if stat is None or stat[0] == "Z":
+            return True
+        time.sleep(0.02)
+    return False
+
+
+def test_reap_worker_session_exited_process_returns_log(monkeypatch, tmp_path):
+    """An already-exited bootstrapper still waits for TPU release and returns logs."""
+    import subprocess
+
+    waits = []
+    monkeypatch.setattr(
+        "tests.tpu_release.wait_for_tpu_release", lambda: waits.append("waited")
+    )
+    log_path = tmp_path / "workers.log"
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, "-c", "print('done')"],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        proc.wait(timeout=10)
+
+    output = tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
+
+    assert waits == ["waited"]
+    assert "done" in output
+
+
+def test_reap_worker_session_waits_for_group_after_bootstrap_exits(
+    monkeypatch, tmp_path
+):
+    """When the bootstrapper exits immediately on SIGTERM, wait for its group
+    (torchrun) to stop its separate-session worker before wait_for_tpu_release."""
+    import subprocess
+    import textwrap
+    import time
+
+    marker = tmp_path / "clean_stop.txt"
+    ready = tmp_path / "ready.txt"
+    worker_pid_file = tmp_path / "worker.pid"
+    log_path = tmp_path / "workers.log"
+
+    # Bootstrapper has no SIGTERM handler (exits immediately on SIGTERM). Its
+    # child (same process group, like torchrun) catches SIGTERM, takes 0.3s to
+    # stop a separate-session worker, writes the marker, and exits cleanly.
+    launcher_script = tmp_path / "launcher.py"
+    launcher_script.write_text(
+        textwrap.dedent(
+            f"""
+            import os, signal, subprocess, sys, time
+            from pathlib import Path
+
+            worker = subprocess.Popen(
+                [sys.executable, "-c", "import time; time.sleep(60)"],
+                start_new_session=True,
+            )
+            Path({str(worker_pid_file)!r}).write_text(str(worker.pid))
+
+            def handle_term(_sig, _frame):
+                time.sleep(0.3)
+                worker.terminate()
+                worker.wait(timeout=5)
+                print("launcher clean teardown", flush=True)
+                Path({str(marker)!r}).write_text("clean")
+                sys.exit(0)
+
+            signal.signal(signal.SIGTERM, handle_term)
+            Path({str(ready)!r}).write_text("ready")
+            while True:
+                time.sleep(0.1)
+            """
+        ),
+        encoding="utf-8",
+    )
+    bootstrap_script = tmp_path / "bootstrap.py"
+    bootstrap_script.write_text(
+        textwrap.dedent(
+            f"""
+            import subprocess, sys
+            sys.exit(subprocess.call([sys.executable, {str(launcher_script)!r}]))
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    marker_at_release = []
+
+    def fake_wait_for_tpu_release():
+        marker_at_release.append(marker.exists())
+
+    monkeypatch.setattr(
+        "tests.tpu_release.wait_for_tpu_release", fake_wait_for_tpu_release
+    )
+
+    with log_path.open("w", encoding="utf-8") as log:
+        proc = subprocess.Popen(
+            [sys.executable, str(bootstrap_script)],
+            stdout=log,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+        deadline = time.monotonic() + 10
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        worker_pid = int(worker_pid_file.read_text().strip())
+
+        output = tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
+
+    assert marker_at_release == [True]
+    assert "launcher clean teardown" in output
+    assert _wait_pid_gone(worker_pid)
+
+
+def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
+    monkeypatch, tmp_path
+):
+    """On a TPU release timeout, SIGKILL recorded separate-session workers and
+    include holder PIDs, exit code, and log tail in the error."""
+    import subprocess
+    import textwrap
+    import time
+
+    ready = tmp_path / "ready.txt"
+    worker_pid_file = tmp_path / "worker.pid"
+    log_path = tmp_path / "workers.log"
+
+    # Separate-session worker ignores SIGTERM so only direct SIGKILL stops it.
+    worker_script = tmp_path / "worker.py"
+    worker_script.write_text(
+        textwrap.dedent(
+            f"""
+            import signal, time
+            from pathlib import Path
+            signal.signal(signal.SIGTERM, signal.SIG_IGN)
+            Path({str(ready)!r}).write_text("ready")
+            while True:
+                time.sleep(0.1)
+            """
+        ),
+        encoding="utf-8",
+    )
+    bootstrap_script = tmp_path / "bootstrap.py"
+    bootstrap_script.write_text(
+        textwrap.dedent(
+            f"""
+            import subprocess, sys, time
+            from pathlib import Path
+
+            worker = subprocess.Popen(
+                [sys.executable, {str(worker_script)!r}],
+                start_new_session=True,
+            )
+            Path({str(worker_pid_file)!r}).write_text(str(worker.pid))
+            print("worker last line", flush=True)
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    def fail_release():
+        raise RuntimeError("TPU still held by PIDs 99999")
+
+    monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", fail_release)
+
+    worker_pid: int | None = None
+    try:
+        with log_path.open("w", encoding="utf-8") as log:
+            proc = subprocess.Popen(
+                [sys.executable, str(bootstrap_script)],
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            deadline = time.monotonic() + 10
+            while not ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert ready.exists()
+            worker_pid = int(worker_pid_file.read_text().strip())
+
+            with pytest.raises(RuntimeError) as exc_info:
+                tpu_test_utils.reap_worker_session(proc, log_path, grace=0.5)
+
+        msg = str(exc_info.value)
+        assert "TPU still held by PIDs 99999" in msg
+        assert "bootstrap exit code" in msg
+        assert "worker last line" in msg
+        assert _wait_pid_gone(worker_pid)
+    finally:
+        if worker_pid is not None:
+            import contextlib
+            import signal
+
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(worker_pid, signal.SIGKILL)

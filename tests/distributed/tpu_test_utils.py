@@ -212,6 +212,98 @@ def launch_torchrun_workers(
     return subprocess.CompletedProcess(process.args, process.returncode, output, "")
 
 
+def _proc_stat(pid: int) -> tuple[str, int, str] | None:
+    """Returns `(state, pgrp, starttime)` from `/proc/<pid>/stat`, or None."""
+    from pathlib import Path
+
+    try:
+        raw = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    # Field 2 (comm) is wrapped in parentheses and may contain spaces or ')'.
+    _, sep, rest = raw.rpartition(")")
+    if not sep:
+        return None
+    fields = rest.split()
+    if len(fields) <= 19:
+        return None
+    try:
+        return fields[0], int(fields[2]), fields[19]
+    except ValueError:
+        return None
+
+
+def _descendant_processes(root_pid: int) -> dict[int, str]:
+    """Maps every descendant PID of `root_pid` to its `/proc/<pid>/stat` starttime."""
+    from collections import deque
+    from pathlib import Path
+
+    descendants: dict[int, str] = {}
+    queue: deque[int] = deque([root_pid])
+    seen: set[int] = {root_pid}
+    while queue:
+        pid = queue.popleft()
+        task_dir = Path(f"/proc/{pid}/task")
+        try:
+            child_files = list(task_dir.glob("*/children"))
+        except OSError:
+            continue
+        for child_file in child_files:
+            try:
+                text = child_file.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            for token in text.split():
+                try:
+                    child_pid = int(token)
+                except ValueError:
+                    continue
+                if child_pid in seen:
+                    continue
+                seen.add(child_pid)
+                stat = _proc_stat(child_pid)
+                if stat is not None:
+                    descendants[child_pid] = stat[2]
+                    queue.append(child_pid)
+    return descendants
+
+
+def _process_group_alive(pgid: int) -> bool:
+    """Whether any non-zombie process still belongs to process group `pgid`."""
+    import os
+    from pathlib import Path
+
+    try:
+        os.killpg(pgid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    proc_root = Path("/proc")
+    if not proc_root.is_dir():
+        return True
+    for entry in proc_root.iterdir():
+        if not entry.name.isdigit():
+            continue
+        stat = _proc_stat(int(entry.name))
+        if stat is not None and stat[1] == pgid and stat[0] != "Z":
+            return True
+    return False
+
+
+def _kill_recorded_processes(recorded: dict[int, str]) -> None:
+    """SIGKILLs any recorded PID that still has the same `/proc` start time."""
+    import contextlib
+    import os
+    import signal
+
+    for pid, start_ticks in recorded.items():
+        stat = _proc_stat(pid)
+        if stat is not None and stat[2] == start_ticks:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> str:
     """Stops the session `process` leads, waits until no process holds a TPU
     chip and returns the workers' log. Raises if the chips stay held."""
@@ -219,28 +311,40 @@ def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> st
     import os
     import signal
     import subprocess
+    import time
     from pathlib import Path
 
     from tests.tpu_release import wait_for_tpu_release
 
-    # torchrun starts each worker in its own session, so only torchrun can stop
-    # them: SIGTERM its group, wait for the chips, then SIGKILL what is left.
+    # Record descendants before SIGTERM: torchrun starts each worker in its own
+    # session, so only torchrun stops them cleanly, and a timeout must SIGKILL
+    # surviving workers directly so the next test gets the chips back.
+    recorded = _descendant_processes(process.pid)
     with contextlib.suppress(ProcessLookupError, PermissionError):
         os.killpg(process.pid, signal.SIGTERM)
+    deadline = time.monotonic() + grace
+    # `process` is often a thin bootstrapper with no SIGTERM handler that exits
+    # immediately; reap it first, then wait for the whole group (including
+    # torchrun) to finish stopping its workers up to `grace`.
     with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=grace)
-    log_text = Path(log_path).read_text(errors="replace")
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+    while time.monotonic() < deadline and _process_group_alive(process.pid):
+        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
     try:
         wait_for_tpu_release()
     except RuntimeError as exc:
+        log_text = Path(log_path).read_text(errors="replace")
+        exit_code = process.poll()
         raise RuntimeError(
-            f"{exc}; workers exit code {process.poll()}, log tail:\n{log_text[-4000:]}"
+            f"{exc}; bootstrap exit code {exit_code}, log tail:\n{log_text[-4000:]}"
         ) from exc
     finally:
+        recorded.update(_descendant_processes(process.pid))
         with contextlib.suppress(ProcessLookupError, PermissionError):
             os.killpg(process.pid, signal.SIGKILL)
+        _kill_recorded_processes(recorded)
         process.wait()
-    return log_text
+    return Path(log_path).read_text(errors="replace")
 
 
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
