@@ -270,3 +270,68 @@ def test_worker_parks_registers_and_arms_finished():
     assert worker._stage3_registered_sends["r1"].finish_pending is False
     assert math.isfinite(worker._stage3_registered_sends["r1"].expiration_time)
     assert worker._stage3_registered_sends["r2"].finish_pending is True
+
+
+def test_worker_back_to_back_park_and_empty_drain():
+    worker = _worker(park=True)
+    calls: list[tuple] = []
+    events: list[_FakeEvent] = []
+    sync, _ = _record_calls(worker, calls)
+
+    class _TrackedEvent(_FakeEvent):
+        def __init__(self, idx: int):
+            super().__init__()
+            self._idx = idx
+
+        def synchronize(self) -> None:
+            calls.append(("sync_event", self._idx))
+            super().synchronize()
+
+    def _make_event() -> _FakeEvent:
+        ev = _TrackedEvent(len(events) + 1)
+        events.append(ev)
+        calls.append(("event", len(events)))
+        return ev
+
+    with (
+        sync,
+        patch.object(tpu_connector, "record_fence_event", side_effect=_make_event),
+    ):
+        worker.process_send_load(
+            TPUConnectorMetadata(
+                reqs_to_send={"r1": _send_meta(201)},
+                reqs_to_release={"rel1": 1},
+            )
+        )
+        assert len(events) == 1
+        assert events[0].synchronized == 0
+        worker.get_finished(finished_req_ids={"r1"})
+
+        # Back-to-back finish-time send: drains step 1 (syncing event 1 first),
+        # arms r1, and parks step 2 behind event 2.
+        worker.process_send_load(
+            TPUConnectorMetadata(
+                reqs_to_send={"r2": _send_meta(202)},
+                reqs_to_release={"rel2": 2},
+            )
+        )
+        assert len(events) == 2
+        assert events[0].synchronized == 1
+        assert events[1].synchronized == 0
+        assert worker._stage3_parked_sends is not None
+        assert worker._stage3_registered_sends["r1"].finish_pending is False
+        assert "r2" not in worker._stage3_registered_sends
+
+        # Empty metadata step (no-forward) drains step 2 and clears the park.
+        worker.process_send_load(TPUConnectorMetadata())
+
+    assert worker._stage3_parked_sends is None
+    assert events[1].synchronized == 1
+    assert "r2" in worker._stage3_registered_sends
+    assert [c for c in calls if c[0] in ("sync_event", "register")] == [
+        ("sync_event", 1),
+        ("register", ["r1"], ["rel1"]),
+        ("sync_event", 2),
+        ("register", ["r2"], ["rel2"]),
+        ("register", [], []),
+    ]
