@@ -44,7 +44,8 @@ issued right after the next one, so the connector sees it through its
 in-flight load path; other finishes run at once. An engine core that is not
 eligible (not a KV consumer, among others) logs why and runs unchanged.
 ``admit_one`` mirrors the vLLM source pinned in ``_FINGERPRINTS``; with any
-other vLLM, or vLLM's C spin loop on, the flag logs why and does nothing.
+other vLLM, or vLLM's C spin loop on, the flag logs an error saying why and
+does nothing; engaging logs "ADMIT_OFF engaged" once per engine core.
 Port of the same mechanism for vLLM 0.34 (vllm-torchtpu PR 4850) to the
 pinned vLLM, with data-parallel engines admitted in steady state.
 """
@@ -77,11 +78,15 @@ _WAIT_START = "_tpu_admit_off_wait_start_ns"
 _MAIN = threading.main_thread()
 
 # sha1[:16] of the dedented sources of the vLLM 0.31.1rc0 Scheduler methods whose
-# behavior admit_one and the abort hold mirror.
-_FINGERPRINTS = {
-    "Scheduler.schedule": "3755b51789663323",
-    "Scheduler._get_local_prefix_cache_hit": "e8b009d6b1163b34",
-    "Scheduler.finish_requests": "bf10870dd66bba4d",
+# behavior admit_one and the abort hold mirror, as released and, for schedule(),
+# also with the replay-rounding test asking the connector first
+# (``_connector_skips_prefix_replay``, a start-up patch some P/D deployments
+# apply). The two differ only where ``prefix_replay_tokens`` > 0, which
+# ``engage_reason`` refuses.
+_FINGERPRINTS: dict[str, tuple[str, ...]] = {
+    "Scheduler.schedule": ("3755b51789663323", "292cdde48d6a5ea5"),
+    "Scheduler._get_local_prefix_cache_hit": ("e8b009d6b1163b34",),
+    "Scheduler.finish_requests": ("bf10870dd66bba4d",),
 }
 
 # Request ids admitted in a wait since the last schedule() began.
@@ -132,7 +137,7 @@ def source_fingerprints() -> dict[str, str]:
 
 def mismatched_fingerprints() -> list[str]:
     got = source_fingerprints()
-    return sorted(k for k, v in _FINGERPRINTS.items() if got.get(k) != v)
+    return sorted(k for k, v in _FINGERPRINTS.items() if got.get(k) not in v)
 
 
 def starts_remote_load(request: Any) -> bool:
@@ -446,7 +451,9 @@ def attach(engine: Any) -> None:
     if why is not None:
         # A deployment may export the flag to every engine; only decode
         # (KV consumer) engines take it.
-        logger.warning("VLLM_TPU_ADMIT_OFF not engaged on this engine core: %s", why)
+        # Loud: a run that sets the flag would otherwise measure nothing.
+        log = logger.warning if why == "not a KV consumer" else logger.error
+        log("VLLM_TPU_ADMIT_OFF=%d NOT ENGAGED on this engine core: %s", limit(), why)
         return
     _state["limit"] = limit()
     _state["engine"] = engine
@@ -471,15 +478,15 @@ def install() -> None:
         return
     if getattr(shm_broadcast, "SPINLOOP_EXT_ENABLED", False):
         # The C spin loop never calls SpinCondition.wait while it spins.
-        logger.warning(
-            "VLLM_TPU_ADMIT_OFF not engaged: VLLM_USE_SPINLOOP_EXT is on; "
+        logger.error(
+            "VLLM_TPU_ADMIT_OFF NOT ENGAGED: VLLM_USE_SPINLOOP_EXT is on; "
             "admissions run in schedule() as before"
         )
         return
     mismatched = mismatched_fingerprints()
     if mismatched:
-        logger.warning(
-            "VLLM_TPU_ADMIT_OFF not engaged: it mirrors vLLM 0.31.1rc0's "
+        logger.error(
+            "VLLM_TPU_ADMIT_OFF NOT ENGAGED: it mirrors vLLM 0.31.1rc0's "
             "Scheduler and this vLLM differs in %s; admissions run in schedule() "
             "as before",
             ", ".join(mismatched),
