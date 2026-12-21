@@ -1570,6 +1570,39 @@ def _patch_vllm_block_pool_lifo_free() -> None:
     logger.info("Applied LIFO free-block patch (pre-vllm#48017 order) to BlockPool")
 
 
+def _patch_vllm_free_skips_null_blocks() -> None:
+    """Free a request's blocks without walking its null placeholders.
+
+    A sliding-window group keeps one entry per block of the request's whole
+    context and replaces each block that leaves the window with the pool's
+    null block. At a 131k-token context a group of 64-token blocks holds
+    ~2,050 entries of which a few are real, and `free` hands every entry to
+    `BlockPool.free_blocks`, whose per-block loop does nothing for a
+    placeholder but lower the null block's reference count. DeepSeek-V4.1 has
+    six such groups: ~12k placeholders per finished request, walked on the
+    engine loop between a step's output and the next step.
+
+    This frees the real blocks in the same (reverse) order and lowers the null
+    block's count by the number of placeholders at once, so the pool ends in
+    the same state.
+    """
+    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+
+    if getattr(SingleTypeKVCacheManager.free, "_tpu_skip_null_free", False):
+        return
+
+    def free(self, request_id: str) -> None:
+        blocks = self.pop_blocks_for_free(request_id)
+        null = self._null_block
+        real = [block for block in blocks if block is not null]
+        null.ref_cnt -= len(blocks) - len(real)
+        self.block_pool.free_blocks(reversed(real))
+
+    free._tpu_skip_null_free = True
+    SingleTypeKVCacheManager.free = free
+    logger.info("Applied TPU patch: free request blocks without null placeholders.")
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
