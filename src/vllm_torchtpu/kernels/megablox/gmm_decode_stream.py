@@ -54,6 +54,7 @@ _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
 _ACT_COLS = 512  # columns per activation / output-merge step
 _COLD_ROWS = 32  # entry rows above which fold compact 3 rolls a bucket (rare at decode)
+_WARM_ROWS = 64  # compact 3 buckets up to this many rows unroll their column loop by 2
 _VMEM_MARGIN = 2 << 20  # Mosaic internal scratch over vmem_bytes()
 
 
@@ -409,14 +410,16 @@ def _stream(
             a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
 
         if level >= 3 and mb > _COLD_ROWS and w_all is None:
-            # A rare bucket: one copy of the column block per half (the
-            # halves read different scale words), each in a loop.
+            # A rare bucket: the column blocks of each half (the halves read
+            # different scale words) in a loop, two a step up to _WARM_ROWS
+            # rows (kernel bench: a 44-row entry +22 us rolled, +12 us so).
             half = n // 2 if packed else n
+            unroll = 2 if mb <= _WARM_ROWS else 1
             for lo in range(0, n, half):
                 def step(c0, lo=lo):
                     col_block(pl.multiple_of(lo + c0, _NCOL), packed and lo > 0)
 
-                _col_steps(half // _NCOL, _NCOL, step, True)
+                _col_steps(half // _NCOL, _NCOL, step, True, unroll)
         else:
             for c0 in range(0, n, _NCOL):
                 col_block(c0, packed and c0 >= n // 2)
@@ -648,9 +651,9 @@ def _stream(
     lax.fori_loop(0, num_win, lambda w, carry: (fold_window(w), carry)[1], 0)
 
 
-def _col_steps(steps: int, cols: int, f, compact: bool) -> None:
+def _col_steps(steps: int, cols: int, f, compact: bool, unroll: int = 1) -> None:
     """f(c0) for c0 = 0, cols, ..., (steps - 1) * cols: straight-line, or with
-    ``compact`` in a loop (one copy of f's code; for once-per-entry or
+    ``compact`` in a loop (``unroll`` copies of f's code; for once-per-entry or
     once-per-call work, where code size costs more than the loop)."""
     if not compact:
         for k in range(steps):
@@ -661,7 +664,7 @@ def _col_steps(steps: int, cols: int, f, compact: bool) -> None:
         f(pl.multiple_of(k * cols, cols))
         return carry
 
-    lax.fori_loop(0, steps, step, 0)
+    lax.fori_loop(0, steps, step, 0, unroll=unroll)
 
 
 def _aligned(x, m):
