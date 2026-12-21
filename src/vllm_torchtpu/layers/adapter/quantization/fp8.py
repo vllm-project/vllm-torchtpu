@@ -2008,7 +2008,9 @@ def resolve_online_fp8(
     method.online_fp8 = True
     method.online_fp8_policy = policy
     w8a16_max_rows = policy.resolve_w8a16_max_rows(prefix, aliases)
-    if w8a16_max_rows is not None:
+    if policy.weight_scheme == "per_block":
+        method.w8a16_max_rows = 0
+    elif w8a16_max_rows is not None:
         method.w8a16_max_rows = w8a16_max_rows
     policy.selected[prefix] = aliases
     return method
