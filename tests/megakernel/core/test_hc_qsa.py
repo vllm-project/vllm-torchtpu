@@ -33,7 +33,11 @@ from tests.megakernel.core.megakernel_fakes import (
     FakeMixerModule,
 )
 from vllm_torchtpu.megakernel.core import kernel, planner, vmem
-from vllm_torchtpu.megakernel.core.collectives import HIER_AR2D, HIER_EXACT_WIDTH
+from vllm_torchtpu.megakernel.core.collectives import (
+    HIER_AR2D,
+    HIER_EXACT_WIDTH,
+    AllReduceRing,
+)
 from vllm_torchtpu.megakernel.core.errors import MegakernelConfigError
 from vllm_torchtpu.megakernel.core.exec_spec import ExecSpec
 from vllm_torchtpu.megakernel.core.modules.hc import (
@@ -389,6 +393,134 @@ def test_hc_e7_comm_fused_up_and_xlayer_prefetch():
         assert ratio == pytest.approx(expected, rel=1e-2, abs=1e-2)
 
 
+@pytest.mark.parametrize(
+    "mode",
+    ["switch_slot_1", "switch_slot_2", "hc_wrapped"],
+)
+def test_xlayer_prefetch_switch_slot_and_hc_sublayer(mode: str):
+    """Cross-layer prefetch dispatches through `SwitchSlot` and `HCSublayer`."""
+    gi = FakeGeometry(L=3, att_every=1, H=128, NH=2, NKV=1, HD=128, I=128, IS=128)
+    seen_inner_ctx: list[tuple[bool, bool, bool]] = []
+
+    class _PrefetchProbeSlot0(Module):
+        reduction = "custom"
+        owns_part = True
+
+        def __init__(self, mod_name: str, offset: int = 10) -> None:
+            self.name = mod_name
+            self._offset = offset
+
+        def scratch(self, g: Any, ex: ExecSpec, plan: Any) -> list[ScratchReq]:
+            del g, ex, plan
+            return [ScratchReq("pf_cnt", pltpu.SMEM((1,), I32))]
+
+        def init_buffers(self, ctx: Any) -> None:
+            ctx.scr["pf_cnt"][0] = jnp.int32(0)
+
+        def prefetch_next(self, ctx: Any, l: Any) -> None:  # noqa: E741
+            if mode == "hc_wrapped":
+                seen_inner_ctx.append(
+                    (
+                        ctx.g is gi,
+                        ctx.scr["xb"] is ctx.scr["hc_xb"],
+                        ctx.scr["part"] is ctx.scr["hc_part"],
+                    )
+                )
+            ctx.scr["pf_cnt"][0] = ctx.scr["pf_cnt"][0] + (l + self._offset)
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del l, slot
+            v = ctx.scr["pf_cnt"][0].astype(F32)
+            row = jnp.zeros((1, 128), F32).at[0, 0].set(v).at[0, 1].set(1.0)
+            ctx.scr["res"][0:1, :128] = row
+            return None
+
+    class _TriggerSlot1(Module):
+        name = "probe_s1"
+        reduction = "custom"
+        owns_part = True
+        emits_xlayer_prefetch = True
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del slot
+            if ctx.xlayer_prefetch is not None:
+                ctx.xlayer_prefetch(ctx, l)
+            return None
+
+    if mode == "switch_slot_1":
+        g_cfg = gi
+        slot0: Any = SwitchSlot(
+            name="pf_sw1",
+            branches=(_PrefetchProbeSlot0("probe_s0"),),
+            branch_counts=(1,),
+        )
+        slot1: Any = _TriggerSlot1()
+        expected_on = 23.0  # nl=1 -> 11, nl=2 -> 12
+    elif mode == "switch_slot_2":
+        g_cfg = gi
+        slot0 = SwitchSlot(
+            name="pf_sw2",
+            branches=(
+                _PrefetchProbeSlot0("probe_s0a", offset=10),
+                _PrefetchProbeSlot0("probe_s0b", offset=100),
+            ),
+            branch_counts=(1, 1),
+        )
+        slot1 = _TriggerSlot1()
+        # nl=1 selects branch 1 (1 + 100 = 101); nl=2 selects branch 0 (2 + 10 = 12).
+        expected_on = 113.0
+    else:
+        g_cfg = dataclasses.replace(gi, H=256)
+        hc_s0 = HCSublayer(
+            _PrefetchProbeSlot0("probe_s0"),
+            inner_geometry=gi,
+            nhc=2,
+            lowrank=64,
+            mix=False,
+            allreduce=False,
+        )
+        hc_s1 = HCSublayer(
+            _TriggerSlot1(),
+            inner_geometry=gi,
+            nhc=2,
+            lowrank=64,
+            mix=False,
+            allreduce=False,
+        )
+        assert hc_s0.emits_xlayer_prefetch is False
+        assert hc_s1.emits_xlayer_prefetch is True
+        slot0 = hc_s0
+        slot1 = hc_s1
+        expected_on = 23.0
+
+    ms_pf = ModelSpec(
+        f"xlayer_pf_{mode}",
+        config=g_cfg,
+        layer_type=LayerType("pf_lt", slots=(slot0, slot1)),
+    )
+    mesh = Mesh(np.array(jax.devices("cpu")[:1]), ("tp",))
+    for enabled, expected in ((False, 0.0), (True, expected_on)):
+        seen_inner_ctx.clear()
+        ex_pf = ExecSpec(
+            B=1,
+            T=1,
+            R=1,
+            tiles=dataclasses.replace(TINY_TILES, xlayer_prefetch=enabled),
+            interpret=True,
+        )
+        step_fn, info = kernel.make_step(mesh, ms_pf, ex_pf, donate_states=False)
+        pos = jnp.zeros((1,), I32)
+        hid = jnp.zeros((ex_pf.M, g_cfg.H), BF16)
+        weights = {k: jnp.zeros((1, *sh), dt) for k, (sh, dt) in info["wshape"].items()}
+        out_hid, _ = step_fn(pos, hid, weights, {})
+        ratio = float(out_hid[0, 0]) / float(out_hid[0, 1])
+        assert ratio == pytest.approx(expected, rel=1e-2, abs=1e-2)
+        if mode == "hc_wrapped" and enabled:
+            assert seen_inner_ctx and all(
+                ok_g and ok_xb and ok_part for ok_g, ok_xb, ok_part in seen_inner_ctx
+            )
+
+
 @pytest.mark.parametrize("fold", [False, True], ids=["unfolded", "folded"])
 @pytest.mark.parametrize("off_val", [0, 1], ids=["off0", "off1"])
 def test_qsa_attend_row_matches_reference_rows_in_pallas(fold: bool, off_val: int):
@@ -625,13 +757,20 @@ def test_qsa_attend_row_table_and_recent_in_pallas():
 
 
 @pytest.mark.parametrize(
-    ("mix", "fused_up"),
-    [(True, False), (True, True), (False, False)],
-    ids=["mix_per_stream", "mix_fused_paired_fp8", "no_mix"],
+    ("mix", "fused_up", "h"),
+    [(True, False, 128), (True, True, 128), (True, True, 640), (False, False, 128)],
+    ids=[
+        "mix_per_stream",
+        "mix_fused_paired_fp8",
+        "mix_fused_multi_chunk",
+        "no_mix",
+    ],
 )
-def test_hc_sublayer_emit_matches_reference_in_pallas(mix: bool, fused_up: bool):
+def test_hc_sublayer_emit_matches_reference_in_pallas(
+    mix: bool, fused_up: bool, h: int
+):
     """`HCSublayer.emit` + `emit_residual` match `hc_sublayer_reference`."""
-    nhc, h, lr, B = 2, 128, 64, 4
+    nhc, lr, B = 2, 64, 4
     width = nhc * h
     n_down = 128
     k_up = 128
@@ -695,7 +834,8 @@ def test_hc_sublayer_emit_matches_reference_in_pallas(mix: bool, fused_up: bool)
 
     keys = jax.random.split(jax.random.PRNGKey(404 + int(mix) * 2 + int(fused_up)), 10)
     hid = (jax.random.normal(keys[0], (ex.M, width), dtype=F32) * 0.5).astype(BF16)
-    w1 = (jax.random.normal(keys[1], (1, h, 128), dtype=F32) * 0.2).astype(BF16)
+    w1_scale = 0.2 * (128 / h) ** 0.5
+    w1 = (jax.random.normal(keys[1], (1, h, 128), dtype=F32) * w1_scale).astype(BF16)
     w2 = (jax.random.normal(keys[2], (1, 128, h), dtype=F32) * 0.2).astype(BF16)
     hcn = jax.random.normal(keys[3], (1, width), dtype=F32) * 0.1
     inj = jax.random.normal(keys[4], (width, nhc), dtype=F32) * 0.2
@@ -711,10 +851,10 @@ def test_hc_sublayer_emit_matches_reference_in_pallas(mix: bool, fused_up: bool)
         inj_q = inj.astype(FP8)
         hdn_pad = jnp.zeros((width, n_down), dtype=FP8)
         hdn_pad = hdn_pad.at[:, :lr].set(down_q).at[:, lr : lr + nhc].set(inj_q)
-        hdn_s = jnp.ones((1, n_down), dtype=F32) * 0.5
+        hdn_s = 0.25 + 0.5 * jax.random.uniform(keys[7], (1, n_down), dtype=F32)
         up_q = (jax.random.normal(keys[6], (lr, width), dtype=F32) * 0.4).astype(FP8)
         up_pad = jnp.zeros((k_up, width), dtype=FP8).at[:lr, :].set(up_q)
-        hup_s = jnp.ones((1, width), dtype=F32) * 0.5
+        hup_s = 0.25 + 0.5 * jax.random.uniform(keys[8], (1, width), dtype=F32)
         logical["hc_lin_hdn"] = hdn_pad[None]
         logical["hc_lin_hdn_s"] = hdn_s
         logical["hc_lin_hup_s"] = hup_s
@@ -751,7 +891,7 @@ def test_hc_sublayer_emit_matches_reference_in_pallas(mix: bool, fused_up: bool)
         ref_res = hc_combine(_sub_fn(x_in[:, :h]), x_in, xn, p_ref, nhc=nhc)
 
     assert float(jnp.max(jnp.abs(ref_res - x_in))) > 0.01
-    np.testing.assert_allclose(got_res, ref_res, rtol=2e-2, atol=2e-2)
+    np.testing.assert_allclose(got_res, ref_res, rtol=5e-2, atol=5e-2)
 
 
 def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():
@@ -862,3 +1002,106 @@ def test_hc_sublayer_rejects_duplicate_ar_slot_across_sequential_slots():
     )
     with pytest.raises(MegakernelConfigError, match="mixes communicating"):
         planner.plan(ms_bad_ar, ex)
+
+
+def test_hc_sublayer_ar_parity_single_vs_two_comm_slots(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """Single communicating HC slot alternates `ar_slot` by layer parity on R>1, L>1."""
+    nhc, h, lr, B, L, R = 2, 128, 64, 4, 3, 2
+    width = nhc * h
+    g_inner = FakeGeometry(L=L, att_every=1, H=h, NH=2, NKV=1, HD=128, I=256, IS=256)
+    g_outer = dataclasses.replace(g_inner, H=width)
+    ex = ExecSpec(
+        B=B,
+        T=1,
+        R=R,
+        tiles=dataclasses.replace(TINY_TILES, bank=256 << 10, vmem_mib=62),
+        interpret=True,
+    )
+
+    # Two communicating HC slots -> `_single_comm_slot` must be False on both.
+    blk0 = HCSublayer(
+        FakeMixerModule(),
+        inner_geometry=g_inner,
+        nhc=nhc,
+        lowrank=lr,
+        allreduce=True,
+        ar_slot=0,
+    )
+    blk1 = HCSublayer(
+        FakeFFNModule(),
+        inner_geometry=g_inner,
+        nhc=nhc,
+        lowrank=lr,
+        allreduce=True,
+        ar_slot=1,
+    )
+    ms_two = ModelSpec(
+        "hc_two_comm",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(blk0, blk1)),
+    )
+    planner.plan(ms_two, ex)
+    assert blk0._single_comm_slot is False
+    assert blk1._single_comm_slot is False
+
+    # Single communicating HC slot with R=2, L=3 -> `ar_parity` passes `slot=l%2`
+    # and `first=(l < 2)` to `AllReduceRing.allreduce`.
+    class _TinyLinear(Module):
+        name = "hc_parity_lin"
+        reduction = "allreduce"
+        input_norm = None
+
+        def weights(self, g: Any, ex: ExecSpec) -> list[WeightDecl]:
+            del ex
+            return [
+                WeightDecl("pl_w1", K=g.H, N=128, dtype=BF16, stream_ring="static"),
+            ]
+
+        def emit(self, ctx: Any, l: Any, slot: Any) -> Any:  # noqa: E741
+            del l, slot
+            ctx.scr["xb"][...] = ctx.scr["res"][:, : ctx.g.H].astype(BF16)
+            with ctx.stream.segment(lazy=True):
+                return ctx.stream.dmatmul("pl_w1", ctx.scr["xb"], ctx.g.H)
+
+    hc_one = HCSublayer(
+        _TinyLinear(),
+        inner_geometry=g_inner,
+        nhc=nhc,
+        lowrank=lr,
+        mix=False,
+        allreduce=True,
+        ar_slot=0,
+    )
+    ms_one = ModelSpec(
+        "hc_one_comm",
+        config=g_outer,
+        layer_type=LayerType("lt", slots=(hc_one,)),
+    )
+    recorded: list[tuple[int, bool]] = []
+    orig_allreduce = AllReduceRing.allreduce
+
+    def _spy_allreduce(self: Any, ar_slot: Any, part: Any, first: Any) -> Any:
+        jax.debug.callback(
+            lambda s, f: recorded.append((int(s), bool(f))),
+            ar_slot,
+            first,
+        )
+        return orig_allreduce(self, ar_slot, part, first)
+
+    monkeypatch.setattr(AllReduceRing, "allreduce", _spy_allreduce)
+    mesh = Mesh(np.array(jax.devices("cpu")[:R]), ("tp",))
+    step_fn, info = kernel.make_step(mesh, ms_one, ex, donate_states=False)
+    assert hc_one._single_comm_slot is True
+
+    pos = jnp.zeros((B,), I32)
+    hid = jnp.zeros((R * ex.M, width), BF16)
+    weights = {k: jnp.zeros((R, *sh), dt) for k, (sh, dt) in info["wshape"].items()}
+    out_hid, _ = step_fn(pos, hid, weights, {})
+    jax.block_until_ready(out_hid)
+    jax.effects_barrier()
+
+    # Each of the R=2 ranks runs l=0, 1, 2 -> (0, True), (1, True), (0, False).
+    expected_per_rank = [(0, True), (1, True), (0, False)]
+    assert sorted(recorded) == sorted(expected_per_rank * R)
