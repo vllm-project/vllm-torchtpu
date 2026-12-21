@@ -138,7 +138,9 @@ arms only with TP attention (DP 1).
   NaN logits (a padded row) routes nowhere. The adapter uses it for layers
   that route with a plain softmax and the rowmax top-k (Qwen3.5).
 - **Weight ring.** Each active expert's `w1/w2` slices stream from HBM through
-  a ring of VMEM slots. Ring depth is between 3 and 6, picked by VMEM size. The
+  a ring of VMEM slots. Ring depth is one slot for the expert being finished
+  plus the fewest that keep 9 MiB of weights in flight, between 3 and 6 and
+  capped by half of VMEM (4 slots for 3 MiB experts). The
   ring is primed while the shared expert computes. Expert `j+1`'s first matmul
   is issued during expert `j`'s elementwise chain, so the MXU stays busy while
   the VPU quantizes.
