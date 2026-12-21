@@ -576,7 +576,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             gating, slot_ids = _slot_routing(routed, router_logits, ids)
         return residual, fused_moe_ep.fused_moe_ep_sp(
-            self._sp_ep_op, routed, x, gating, slot_ids
+            self._sp_ep_op, routed, q8, row_scale, gating, slot_ids
         )
 
     def output_col_blocks(self, num_tokens: int, hidden: int) -> int:

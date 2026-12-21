@@ -1077,6 +1077,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     # experts_start are unread here.
     def moe(
         x: jax.Array,
+        x_scale: jax.Array,
         gating: jax.Array,
         slot_ids: jax.Array,
         is_padding: jax.Array,
@@ -1121,6 +1122,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             fp4_colscale=True,
             packed_scales=packed,
             sharded_plan=sharded_plan,
+            x_scale=x_scale,
         )
 
     key = (
@@ -1138,12 +1140,16 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             f"{FUSED_MOE_EP_OP_NAME}_sp_{len(_SP_OPS)}",
             moe,
             mesh=mesh,
-            input_partition_specs=(spec, spec, spec, whole, whole)
+            input_partition_specs=(spec, spec, spec, spec, whole, whole)
             + (spec,) * 4
             + (whole, spec),
             output_partition_specs=spec,
         )
-        op.register_fake(lambda x, *_args, **_kwargs: torch.empty_like(x))
+        op.register_fake(
+            lambda x, *_args, **_kwargs: torch.empty(
+                x.shape, dtype=torch.bfloat16, device=x.device
+            )
+        )
         _SP_OPS[key] = op
     logger.info_once(
         "Fused EP SP MoE armed | hidden=%d slots=%d topk=%d rhs_qb=%d act=%s "
@@ -1188,11 +1194,13 @@ def fused_moe_ep_sp(
     op,
     layer,
     rows: torch.Tensor,
+    row_scale: torch.Tensor,
     gating: torch.Tensor,
     slot_ids: torch.Tensor,
 ) -> torch.Tensor:
-    """`prebuild_fused_moe_ep_sp`'s op on this rank's own rows [T, H]: the
-    routed sum for those rows. ``gating`` [T, slots] f32 holds each slot's
+    """`prebuild_fused_moe_ep_sp`'s op on this rank's own e4m3 rows [T, H]
+    and their f32 scales [T, 1], which the kernel sends as they are: the
+    routed sum for those rows, bf16. ``gating`` [T, slots] f32 holds each slot's
     router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
     picked slots; the weights are the renormalized, scaled sigmoid scores at
     the picks, and padded rows route nowhere."""
@@ -1220,6 +1228,7 @@ def fused_moe_ep_sp(
         start = torch.zeros((), dtype=torch.int32, device=device)
     return op(
         rows,
+        row_scale,
         gating,
         slot_ids,
         is_padding,

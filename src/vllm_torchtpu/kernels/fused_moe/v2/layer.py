@@ -295,6 +295,7 @@ def fused_ep_moe_v2(
     height_rungs=None,
     commit_slab=False,
     packed_scales=False,
+    x_scale=None,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -366,6 +367,11 @@ def fused_ep_moe_v2(
     packed_scales (with fp4_colscale) takes the four-bit block scales as the
     grouped matmul stores them, bf16-pair words [experts, blocks, 1,
     N / 2] int32 (`megablox.scale_pairs`), widened inside the kernel.
+    x_scale [tokens, 1] f32 (stage "fused", no token replicas, a format that
+    quantizes its activations) says x already holds the rows quantized to
+    the format's activation type with these per-row scales (x ~= x * scale
+    dequantized): they go on the wire as they are, not dequantized and
+    quantized again. The output is then bf16.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -498,6 +504,20 @@ def fused_ep_moe_v2(
     has_w2_bias = w2_bias is not None
     has_score_bias = score_bias is not None
     has_hash_ids = hash_topk_ids is not None
+    has_x_scale = x_scale is not None
+    if has_x_scale and (
+        stage != "fused"
+        or len(token_layout.groups[0]) > 1
+        or not form.quantized_activations
+        or x.dtype != form.act_dtype
+        or x_scale.shape != (x.shape[0], 1)
+    ):
+        raise ValueError(
+            "x_scale takes stage 'fused' rows already in the format's "
+            f"activation type {jnp.dtype(form.act_dtype).name} with [tokens, 1] "
+            f"scales and no token replicas; got {jnp.dtype(x.dtype).name} rows, "
+            f"scales {tuple(x_scale.shape)}, stage {stage!r}"
+        )
     if scoring_fn not in SCORING_FNS:
         raise ValueError(f"scoring_fn must be one of {SCORING_FNS}; got {scoring_fn!r}")
     if has_score_bias and score_bias.shape != (e_total,):
@@ -539,7 +559,8 @@ def fused_ep_moe_v2(
     wire_width = _exchange_layout(t_wire, topk, e_total, form.quantized_activations)[-1]
 
     def unpack_operands(scales_gating_biases):
-        """(w1 scale, w2 scale, gate, hash ids, score bias, bias iterator)."""
+        """(w1 scale, w2 scale, gate, hash ids, score bias, row scale, bias
+        iterator)."""
         # The scales come before the gating logits and the biases after
         # them, which is the operand order the scaled formats have always
         # had: a format that supplies no scales drops them out of the middle
@@ -550,14 +571,19 @@ def fused_ep_moe_v2(
         gate_l = next(operands)
         hash_l = next(operands) if has_hash_ids else None
         score_bias_l = next(operands) if has_score_bias else None
-        return w1s_l, w2s_l, gate_l, hash_l, score_bias_l, operands
+        x_scale_l = next(operands) if has_x_scale else None
+        return w1s_l, w2s_l, gate_l, hash_l, score_bias_l, x_scale_l, operands
 
-    def quantize_local(x_l, rank_l, gate_l, hash_l):
-        """Split this shard's rows out of a replica group and quantize them.
+    def quantize_local(x_l, rank_l, gate_l, hash_l, x_scale_l=None):
+        """Split this shard's rows out of a replica group and quantize them
+        (rows that come quantized, with ``x_scale_l``, are taken as they are).
 
         Returns the split gate and hash ids, the wire rows [t_local, lane
         blocks, 128] and their row scale (None where unquantized).
         """
+        if x_scale_l is not None:
+            q_l = x_l.reshape(t_local, hidden // HIDDEN_LANE_BLOCK, HIDDEN_LANE_BLOCK)
+            return gate_l, hash_l, q_l, x_scale_l.astype(jnp.float32)
         # This shard's index arrives as data, not from `lax.axis_index`: that
         # lowers to `partition-id`, which the SPMD partitioner rejects when
         # torch_tpu recompiles this module through its jax.export bridge.
@@ -835,10 +861,12 @@ def fused_ep_moe_v2(
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """One shard's half of the layer: route, dispatch, kernel, combine."""
-        w1s_l, w2s_l, gate_l, hash_l, score_bias_l, bias_it = unpack_operands(
-            scales_gating_biases
+        w1s_l, w2s_l, gate_l, hash_l, score_bias_l, x_scale_l, bias_it = (
+            unpack_operands(scales_gating_biases)
         )
-        gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
+        gate_l, hash_l, q_l, row_scale_l = quantize_local(
+            x_l, rank_l, gate_l, hash_l, x_scale_l
+        )
         q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
         topk_weights, packed, local_blocks, block_hist, _ = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l
@@ -858,13 +886,15 @@ def fused_ep_moe_v2(
             w1s_l,
             w2s_l,
             bias_it,
-            x_l.dtype,
+            jnp.bfloat16 if has_x_scale else x_l.dtype,
         )
 
     def route_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
         """stage="route": the wire rows, router weights and payload."""
         del w1_l, w2_l
-        _, _, gate_l, hash_l, score_bias_l, _ = unpack_operands(scales_gating_biases)
+        _, _, gate_l, hash_l, score_bias_l, _, _ = unpack_operands(
+            scales_gating_biases
+        )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
         topk_weights, packed, *_ = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l
@@ -878,7 +908,7 @@ def fused_ep_moe_v2(
     def compute_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases_routed):
         """stage="compute": the layer from route's outputs, rows gathered."""
         *scales_gating_biases, q_g, topk_weights, packed = scales_gating_biases_routed
-        w1s_l, w2s_l, _, _, _, bias_it = unpack_operands(scales_gating_biases)
+        w1s_l, w2s_l, _, _, _, _, bias_it = unpack_operands(scales_gating_biases)
         # Every block of q_g carries route's padding rows; drop them so token
         # t sits at row t of the mesh-order layout the kernel indexes.
         q_g = q_g.reshape(ep, t_wire, *q_g.shape[1:])[:, :t_local].reshape(
@@ -929,10 +959,11 @@ def fused_ep_moe_v2(
     # silently bias the wrong ones.
     score_bias_args = (score_bias,) if has_score_bias else ()
     hash_args = (hash_topk_ids,) if has_hash_ids else ()
+    x_scale_args = (x_scale,) if has_x_scale else ()
     in_specs = (
         (P(ax),) * (5 + len(scale_args) + len(hash_args))
         + (P(),) * len(score_bias_args)
-        + (P(ax),) * len(bias_args)
+        + (P(ax),) * (len(x_scale_args) + len(bias_args))
     )
     args = (
         (x, rank, w1, w2)
@@ -940,6 +971,7 @@ def fused_ep_moe_v2(
         + (gating,)
         + hash_args
         + score_bias_args
+        + x_scale_args
         + bias_args
     )
     if routed is not None:
@@ -984,6 +1016,7 @@ def fused_ep_moe_v2(
         height_rungs,
         bool(commit_slab),
         bool(packed_scales),
+        has_x_scale,
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),
