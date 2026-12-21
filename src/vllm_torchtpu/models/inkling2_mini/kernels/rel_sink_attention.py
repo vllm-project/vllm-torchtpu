@@ -109,8 +109,9 @@ _DECODE_VMEM_MARGIN = 8 << 20
 # Decodes' group writes in flight (write_decode): a slot is reused that many
 # decodes later.
 _WRITE_SLOTS = 16
-# Pages a write_pages pass stages and writes in wide buckets (one elsewhere).
-_WRITE_PAGES = 8
+# Tokens a write_pages pass stages and writes in wide buckets, in whole pages
+# (one page elsewhere).
+_WRITE_TOKENS = 1024
 # Requests the prologue handles per loop trip, so their scalar chains overlap.
 _PROLOGUE_UNROLL = 4
 # Counter slots in SMEM: work-list lengths, the input / KV-consumed / output
@@ -451,7 +452,7 @@ def _kernel(
     acc_ref,  # [Hkv, rows_max, D] f32
     lists_ref,  # SMEM [3, n]: decode requests; prefill (request, q block)
     prefills_ref,  # SMEM [max_num_seqs]: prefill requests
-    writes_ref,  # SMEM [max_num_seqs]: requests write_pages writes
+    writes_ref,  # SMEM [max_num_seqs + 1]: requests write_pages writes
     counters_ref,  # SMEM [_KV_ROWS + kv_slots + 4]
     kv_sems,  # DMA [kv_slots]
     dec_sems,  # DMA [decode_sets * decode_group_big]
@@ -2366,7 +2367,9 @@ def rel_sink_paged_attention(
         kv_rows=kv_rows,
         kv_packing=kv_packing,
         page_stride=view.shape[0] // num_pages,
-        write_pages=_WRITE_PAGES if num_tokens >= _WIDE_TOKENS else 1,
+        write_pages=max(1, _WRITE_TOKENS // page_size)
+        if num_tokens >= _WIDE_TOKENS
+        else 1,
         window=sliding_window,
         block_q=block_q,
         block_kv_prefill=block_kv_prefill,
@@ -2424,7 +2427,8 @@ def rel_sink_paged_attention(
             pltpu.VMEM((num_kv_heads, rows_max, head_dim), f32),
             pltpu.SMEM((3, cdiv(num_tokens, block_q) + max_num_seqs), jnp.int32),
             pltpu.SMEM((max_num_seqs + 1,), jnp.int32),
-            pltpu.SMEM((max_num_seqs,), jnp.int32),
+            # The prologue's unrolled trips store one past the requests.
+            pltpu.SMEM((max_num_seqs + 1,), jnp.int32),
             pltpu.SMEM((_KV_ROWS + kv_slots + 4,), jnp.int32),
             pltpu.SemaphoreType.DMA((kv_slots,)),
             pltpu.SemaphoreType.DMA((dec_slots,)),
