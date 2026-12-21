@@ -26,6 +26,7 @@ import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
 from tokamax._src.ops.experimental.routing_moe.layer.plan import RoutingMoEPlan
 from torch import nn
@@ -36,6 +37,7 @@ from vllm.model_executor.layers.fused_moe.router.zero_expert_router import (
 from vllm.model_executor.layers.quantization.fp8 import Fp8MoEMethod
 from vllm.model_executor.models.qwen3_next import Qwen3NextSparseMoeBlock
 
+from vllm_torchtpu import tpu_info
 from vllm_torchtpu.models.qwen4_exp.adapter import moe as moe_adapter
 from vllm_torchtpu.models.qwen4_exp.distributed.mesh import build_mesh
 from vllm_torchtpu.models.qwen4_exp.layers import moe as moe_layer
@@ -882,8 +884,9 @@ def test_build_moe_tpu_matches_reference(mode: str) -> None:
     torch.testing.assert_close(actual, expected, rtol=rtol, atol=atol)
 
 
-# Two EP ranks, each a torchrun worker on one device of the multichip pod.
-_EP_WORLD_SIZE = 2
+# Global sizes of the EP check; every world size divides both.
+_EP_NUM_TOKENS = 32
+_EP_NUM_EXPERTS = 8
 # With torchrun_worker_env_in_child's 100 s, under the multichip lane's pytest
 # --timeout=600.
 _EP_LAUNCH_TIMEOUT_SECONDS = 480
@@ -899,6 +902,17 @@ _EP_SP_CASES: tuple[tuple[str, int, int | None, float, float, float], ...] = (
 )
 
 
+def _ep_world_size() -> int:
+    """EP ranks, each a torchrun worker on one device of the multichip pod.
+
+    Two, except on v6e, which has no two-chip topology: there, the eight of
+    the lane's other torchrun tests. The test and its workers both call this.
+    """
+    if tpu_info.get_chip_version() is pltpu.ChipVersion.TPU_V6E:
+        return 8
+    return 2
+
+
 def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     """One EP rank of `build_moe` with sequence parallelism on the real mesh.
 
@@ -907,10 +921,11 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
     float32 reference rows of its tokens, for both BF16 and FP8 (hidden=512)
     under the default plan and remote scatter.
     """
-    num_tokens, intermediate = 32, 256
-    num_experts, topk = 8, 2
-    local_tokens = num_tokens // _EP_WORLD_SIZE
-    local_experts = num_experts // _EP_WORLD_SIZE
+    num_tokens, intermediate = _EP_NUM_TOKENS, 256
+    num_experts, topk = _EP_NUM_EXPERTS, 2
+    world_size = _ep_world_size()
+    local_tokens = num_tokens // world_size
+    local_experts = num_experts // world_size
     tokens = slice(rank * local_tokens, (rank + 1) * local_tokens)
     experts = slice(rank * local_experts, (rank + 1) * local_experts)
     device = torch.device("tpu")
@@ -976,12 +991,13 @@ def _ep_sp_moe_check(rank: int) -> dict[str, dict[str, object]]:
 # initializes the TPU after a two-rank job can stall for minutes (#4405).
 @pytest.mark.multichip
 @pytest.mark.spawns_tpu_workers
-def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
-    """EP=2 with sequence parallelism matches the reference on two real ranks.
+def test_build_moe_ep_sp_matches_reference_across_ranks(tmp_path: Path) -> None:
+    """EP with sequence parallelism matches the reference on real ranks.
 
-    Covers BF16 and FP8 (hidden=512, quantized remote scatter) under both the
-    default plan and `remote_scatter=True`, whose output rows reach their
-    token's rank by remote scatter instead of a reduce-scatter.
+    Two ranks, or eight on v6e (`_ep_world_size`). Covers BF16 and FP8
+    (hidden=512, quantized remote scatter) under both the default plan and
+    `remote_scatter=True`, whose output rows reach their token's rank by
+    remote scatter instead of a reduce-scatter.
     """
     # Imported here like the other torchrun tests: the worker script adds the
     # repo root to sys.path first.
@@ -991,23 +1007,28 @@ def test_build_moe_ep_sp_matches_reference_on_two_ranks(tmp_path: Path) -> None:
         torchrun_worker_env_in_child,
     )
 
+    world_size = _ep_world_size()
     result_dir = tmp_path / "ep_sp_moe"
     result_dir.mkdir()
     completed = launch_torchrun_workers(
         Path(__file__).resolve(),
         result_dir,
-        world_size=_EP_WORLD_SIZE,
-        # In a child: the lane's other tests launch eight ranks.
-        env=torchrun_worker_env_in_child(_EP_WORLD_SIZE, tmp_path),
+        world_size=world_size,
+        # In a child: the lane's other tests launch eight ranks, which two
+        # ranks must not share a topology with.
+        env=torchrun_worker_env_in_child(world_size, tmp_path),
         cwd=_REPO_ROOT,
         timeout=_EP_LAUNCH_TIMEOUT_SECONDS,
     )
     expected_cases = {
-        f"{mode},remote_scatter={remote_scatter}": ([16, hidden], max_rel_l2)
+        f"{mode},remote_scatter={remote_scatter}": (
+            [_EP_NUM_TOKENS // world_size, hidden],
+            max_rel_l2,
+        )
         for mode, hidden, _, _, _, max_rel_l2 in _EP_SP_CASES
         for remote_scatter in (False, True)
     }
-    for result in read_worker_results(result_dir, _EP_WORLD_SIZE, completed):
+    for result in read_worker_results(result_dir, world_size, completed):
         assert set(result["check"]) == set(expected_cases), result
         for plan, case in result["check"].items():
             expected_shape, max_rel_l2 = expected_cases[plan]
