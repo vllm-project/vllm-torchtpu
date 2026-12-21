@@ -861,6 +861,8 @@ class TpuPlatform(Platform):
         # Every EP rank must hold the same placement: a rank that served
         # without it would route to experts its peers no longer hold.
         "TPU_EXPERT_PLACEMENT",
+        # Every rank must select experts the same way.
+        "TPU_MOE_ROUTER_SOFTMAX_TOPK",
         # Every TP rank must take the same verify path: the candidate program
         # exchanges on a mesh of the group.
         "TPU_CANDIDATE_SAMPLING",
