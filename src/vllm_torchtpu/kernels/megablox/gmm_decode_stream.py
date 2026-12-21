@@ -546,8 +546,7 @@ def _stream(
             return
 
         def staged(stage):
-            for cp in _fold_stage_copies(fold, stage, xsem.at[0]):
-                cp.start()
+            _fold_stage_copy(fold, stage, xsem.at[0]).start()
             start_ring(num_chunks, lead)
             prologue(stage)
 
@@ -556,7 +555,7 @@ def _stream(
             acc_ref = acc
             loop()
 
-        stage = pltpu.VMEM(_fold_stage_shape(fold, mcap, k1), x_ref.dtype)
+        stage = pltpu.VMEM(fold.hid_hbm.shape, fold.hid_hbm.dtype)
         pl.run_scoped(staged, stage)
         pl.run_scoped(scoped_loop, pltpu.VMEM((2, mcap, n), jnp.float32))
 
@@ -836,74 +835,50 @@ def _fold_stages_all(num_tokens: int, mcap: int, k1: int, n: int) -> bool:
     (_fold_gather_staged): for more than two MCAP-token blocks, the blocked
     gather's serial copies, one-hot passes and merges outlast the first
     weight chunks' DMA; the [T, K1] bf16 stage fits in the accumulators'
-    [2, MCAP, N] f32 (shared through run_scoped) while T <= 4 MCAP."""
+    [2, MCAP, N] f32 VMEM (shared through run_scoped) while T <= 4 MCAP."""
     return 2 * mcap < num_tokens <= 4 * mcap and k1 == n
 
 
-def _fold_stage_shape(fold: _Fold, mcap: int, k1: int) -> tuple[int, int, int]:
-    """[blocks, 2 MCAP, K1]: token t at [t // (2 MCAP), t % (2 MCAP)]."""
-    return (pl.cdiv(fold.ost_ref.shape[1], 2 * mcap), 2 * mcap, k1)
-
-
-def _fold_stage_copies(fold: _Fold, stage, sem):
-    """Every hidden row into ``stage``, one copy per stage block."""
-    num_tokens = fold.ost_ref.shape[1]
-    rows = stage.shape[1]
-    return [
-        pltpu.make_async_copy(
-            fold.hid_hbm.at[pl.ds(j * rows, min(rows, num_tokens - j * rows))],
-            stage.at[j, pl.ds(0, min(rows, num_tokens - j * rows))],
-            sem,
-        )
-        for j in range(stage.shape[0])
-    ]
+def _fold_stage_copy(fold: _Fold, stage, sem):
+    """Every hidden row into ``stage`` ([T, K1])."""
+    return pltpu.make_async_copy(fold.hid_hbm, stage, sem)
 
 
 def _fold_gather_staged(fold: _Fold, stage, sem, chunk: int, w_lo=0) -> None:
     """_fold_gather with every hidden row already in flight into ``stage``
-    (_fold_stage_copies): one one-hot pass per routed-row block over all
-    tokens, its stage blocks' products summed. Each routed row is still its
-    one exact product plus exact zeros."""
+    (_fold_stage_copy): one one-hot pass over all T tokens per routed-row
+    block. Each routed row is still its one exact product plus exact zeros."""
     buf = fold.buf_ref
     topk = fold.rev_ref.shape[0]
-    num_tokens = fold.ost_ref.shape[1]
-    nblk, rows, _ = stage.shape
-    sizes = [min(rows, num_tokens - j * rows) for j in range(nblk)]
+    num_tokens = stage.shape[0]
     valid = _fold_valid(fold, w_lo)
-    for cp in _fold_stage_copies(fold, stage, sem):
-        cp.wait()
-    for j, size in enumerate(sizes):
+    _fold_stage_copy(fold, stage, sem).wait()
 
-        def clean(r, carry, j=j):
-            r0 = pl.multiple_of(r * _SUB, _SUB)
-            v = stage[j, pl.ds(r0, _SUB), :]
-            # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
-            stage[j, pl.ds(r0, _SUB), :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
-            return carry
+    def clean(r, carry):
+        r0 = pl.multiple_of(r * _SUB, _SUB)
+        v = stage[pl.ds(r0, _SUB), :]
+        # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
+        stage[pl.ds(r0, _SUB), :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
+        return carry
 
-        lax.fori_loop(0, size // _SUB, clean, 0)
+    lax.fori_loop(0, num_tokens // _SUB, clean, 0)
+    rev = fold.rev_ref[:, 0:num_tokens]
 
     def block(b, carry):
         s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
-        onehots = []
-        for j, size in enumerate(sizes):
-            rev = fold.rev_ref[:, j * rows : j * rows + size]
-            slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, size), 0) + (
-                s0 + w_lo
-            )
-            onehot = jnp.zeros((_SLOT_BLOCK, size), jnp.float32)
-            for k in range(topk):
-                onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
-            onehots.append(onehot.astype(stage.dtype))
+        slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + (
+            s0 + w_lo
+        )
+        onehot = jnp.zeros((_SLOT_BLOCK, num_tokens), jnp.float32)
+        for k in range(topk):
+            onehot += (rev[k : k + 1, :] == slots_).astype(jnp.float32)
+        onehot = onehot.astype(stage.dtype)
         for i in range(buf.shape[0]):
-            g = None
-            for j, size in enumerate(sizes):
-                part = jnp.dot(
-                    onehots[j],
-                    stage[j, 0:size, i * chunk : (i + 1) * chunk],
-                    preferred_element_type=jnp.float32,
-                )
-                g = part if g is None else g + part
+            g = jnp.dot(
+                onehot,
+                stage[:, i * chunk : (i + 1) * chunk],
+                preferred_element_type=jnp.float32,
+            )
             buf[i, pl.ds(s0, _SLOT_BLOCK), :] = g.astype(buf.dtype)
         return carry
 
