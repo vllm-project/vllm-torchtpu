@@ -309,38 +309,52 @@ def _onehot_inputs(tokens, rng, alpha=0.3):
     return ids, weights, hidden
 
 
-def _onehot_routing(ids, weights, hidden, group, valid=None):
+def _onehot_routing(
+    ids, weights, hidden, group, valid=None, ring=(GROUPS, PER_GROUP, REPLICAS)
+):
+    groups, per_group, replicas = ring
     fn = jax.jit(
         lambda i, w, x, start, v: ring_replica_onehot_routing(
             i,
             w,
             x,
             start,
-            num_groups=GROUPS,
-            experts_per_group=PER_GROUP,
-            replicas=REPLICAS,
+            num_groups=groups,
+            experts_per_group=per_group,
+            replicas=replicas,
             valid_tokens=v,
             interpret=True,
         )
     )
     v = None if valid is None else jnp.array([valid], jnp.int32)
     out = fn(
-        jnp.asarray(ids, jnp.int32), weights, hidden, jnp.int32(group * PER_GROUP), v
+        jnp.asarray(ids, jnp.int32), weights, hidden, jnp.int32(group * per_group), v
     )
     return [np.asarray(x) for x in out]
 
 
-def _onehot_reference(ids, weights, hidden, group, row_order=1, valid=None):
+def _onehot_reference(
+    ids,
+    weights,
+    hidden,
+    group,
+    row_order=1,
+    valid=None,
+    ring=(GROUPS, PER_GROUP, REPLICAS),
+):
     """The kernel's outputs from the reference placement in NumPy: routes
     sorted stably by local expert, other groups' routes last. ``row_order=-1``
     takes an expert's rows backwards (a wrong sort). Tokens from ``valid`` on
     are padding: placed from the valid tokens' routes alone, run nowhere."""
+    groups, per_group, replicas = ring
     tokens, topk = ids.shape
     valid = tokens if valid is None else valid
     local = np.full((tokens, topk), -1)
     if valid:
-        local[:valid] = _reference(ids[:valid], group * PER_GROUP)
-    experts = PER_GROUP + REPLICAS
+        local[:valid] = _reference(
+            ids[:valid], group * per_group, groups, per_group, replicas
+        )
+    experts = per_group + replicas
     key = np.where(local >= 0, local, experts)
     flat = (np.arange(tokens)[::row_order, None] * topk + np.arange(topk)).ravel()
     order = np.lexsort((flat, key.ravel()))
@@ -366,6 +380,27 @@ def _assert_onehot_matches(got, want):
     )
     np.testing.assert_array_equal(combine.astype(np.float32), want[2])
     np.testing.assert_array_equal(computed != 0, want[3])
+
+
+@pytest.mark.parametrize("ring", [(2, 192, 24), (4, 96, 32)])
+@pytest.mark.parametrize("tokens, valid", [(16, 8), (32, 25), (32, None)])
+def test_onehot_routing_matches_the_reference_at_other_rings(ring, tokens, valid):
+    groups, per_group, _ = ring
+    rng = np.random.default_rng(tokens + groups)
+    probs = rng.dirichlet(np.full(groups * per_group, 0.3))
+    ids = np.stack(
+        [
+            rng.choice(groups * per_group, TOPK, replace=False, p=probs)
+            for _ in range(tokens)
+        ]
+    )
+    weights = jnp.asarray(rng.random(ids.shape), jnp.bfloat16)
+    hidden = jnp.asarray(rng.normal(size=(tokens, HIDDEN)), jnp.bfloat16)
+    for g in range(groups):
+        _assert_onehot_matches(
+            _onehot_routing(ids, weights, hidden, g, valid, ring),
+            _onehot_reference(ids, weights, hidden, g, valid=valid, ring=ring),
+        )
 
 
 @pytest.mark.parametrize("tokens", [1, 8, 16, 32, 63])

@@ -454,6 +454,15 @@ def _rows_reduce(x: jax.Array, op) -> jax.Array:
     return jnp.tile(tile, (x.shape[0] // 8, 1))
 
 
+def _scan(xs: list[jax.Array], op) -> list[jax.Array]:
+    """Inclusive prefix ``op`` of ``xs``, in log-depth steps."""
+    shift = 1
+    while shift < len(xs):
+        xs = xs[:shift] + [op(a, b) for a, b in zip(xs, xs[shift:])]
+        shift *= 2
+    return xs
+
+
 def _rows_exclusive_cumsum(x: jax.Array) -> jax.Array:
     """The sum of the rows above each row of ``x`` (a multiple of 8 rows)."""
     row = lax.broadcasted_iota(jnp.int32, (8, x.shape[1]), 0)
@@ -554,6 +563,39 @@ def _onehot_routing_kernel(
         padding = iota(ids.shape, 1) >= valid_ref[:, :rows]
         home = jnp.where(padding, _round_up(groups, 8), home)
 
+    # A stable counting sort of this rank's routes, in flat (token, k) order,
+    # by local expert: route (t, k) goes to its expert's base plus that
+    # expert's routes of the tokens before t (a token routes to a local expert
+    # at most once). Its sums over tokens need no placement: a rank's local
+    # experts are fixed (its group's experts, then the previous group's
+    # replicated ones) and the placement moves whole experts, so they are
+    # taken over the routes to each local expert wherever they run, while the
+    # placement is searched. Local experts on sublanes, tokens on lanes; the
+    # sums (the tokens before, and all: the last lanes) on the MXU (0/1
+    # terms, exact).
+    group = group_ref[0]
+    previous = jnp.where(group == 0, groups - 1, group - 1)
+    static_local = jnp.where(
+        home == group,
+        offset,
+        jnp.where(
+            (home == previous) & (offset >= first_replica),
+            offset + replicas,
+            -1,
+        ),
+    )
+    lp = _round_up(local_experts, 8)
+    expert = iota((lp, rows), 0)
+    lanes = _round_up(rows, 128)
+    token, column = iota((rows, lanes), 0), iota((rows, lanes), 1)
+    prefix = dot(
+        functools.reduce(
+            jnp.add,
+            [(static_local[k : k + 1] == expert).astype(i32) for k in range(topk)],
+        ).astype(bf16),
+        jnp.concatenate([token < column, token >= 0], axis=1).astype(bf16),
+    ).astype(i32)
+
     # Each expert's routes as [group, offset], one matmul per top-k slot of
     # 0/1 group and offset indicators (exact).
     gp, pp = _round_up(groups, 8), _round_up(per_group, 128)
@@ -573,22 +615,31 @@ def _onehot_routing_kernel(
     touched = counts > 0
     work = counts + jnp.where(touched, rows_per_expert_load, 0)
     movable = jnp.where(replica_lane, work, 0)
-    # Each group's load and movable work on every lane, and each replicated
-    # expert's movable work before it, in one matmul of the work's exact bf16
-    # parts (routes below 1024 in 5-bit halves, and the touched flags).
-    parts = jnp.concatenate([counts & 31, counts >> 5, touched.astype(i32)], axis=0)
+    # Each replicated expert's movable work before it, and each group's load
+    # and movable work on every lane, in one matmul of the work's exact bf16
+    # parts (routes below 1024 in 5-bit halves, and the touched flags), the
+    # replicated lanes' parts as more rows: one set of MXU weights (a third
+    # 128-column block waited for its weights in the compiled schedule).
+    parts = [counts & 31, counts >> 5, touched.astype(i32)]
+    parts += [jnp.where(replica_lane, p, 0) for p in parts]
     src, dst = iota((pp, pp), 0), iota((pp, pp), 1)
     src_replica = (src >= first_replica) & (src < per_group)
     dst_replica = (dst >= first_replica) & (dst < per_group)
-    sums = jnp.concatenate(
-        [src_replica & dst_replica & (src < dst), src < per_group, src_replica], axis=1
+    sums = dot(
+        jnp.concatenate(parts, axis=0).astype(bf16),
+        jnp.concatenate(
+            [src_replica & dst_replica & (src < dst), src < per_group], axis=1
+        ).astype(bf16),
     )
-    sums = dot(parts.astype(bf16), sums.astype(bf16))
-    sums = sums[:gp] + 32 * sums[gp : 2 * gp] + rows_per_expert_load * sums[2 * gp :]
-    sums = sums.astype(i32)
-    passed = sums[:, :pp]
-    load = sums[:, pp : pp + _LEVELS]
-    group_movable = sums[:, 2 * pp : 2 * pp + _LEVELS]
+
+    def parts_sum(x):
+        return (
+            x[:gp] + 32 * x[gp : 2 * gp] + rows_per_expert_load * x[2 * gp : 3 * gp]
+        ).astype(i32)
+
+    passed = parts_sum(sums[:, :pp])
+    load = parts_sum(sums[:, pp : pp + _LEVELS])
+    group_movable = parts_sum(sums[3 * gp :, pp : pp + _LEVELS])
 
     # `_level_flow` with the groups on sublanes and the levels on lanes. A
     # group's flow only falls as the level rises, so the lowest feasible
@@ -599,10 +650,17 @@ def _onehot_routing_kernel(
     level_lane = iota((gp, _LEVELS), 1)
     step_up = lax.shift_right_logical((busiest - mean) * level_lane, _LEVEL_BITS)
     levels = jnp.where(level_lane == _LEVELS - 1, busiest, mean + step_up)
-    flows = [jnp.zeros_like(levels)] * groups
-    for step in range(2 * groups):
-        g = step % groups
-        flows[g] = jnp.maximum(0, row(load, g) + flows[g - 1] - levels)
+    # The two rounds of flow_g = max(0, excess_g + flow_{g-1}) from zero
+    # flows, in closed form: after s steps the flow is the running sum of the
+    # excesses less its lowest prefix (zero included). Integer, so exact.
+    running = _scan([row(load, g) - levels for g in range(groups)], jnp.add)
+    lowest = _scan(running, jnp.minimum)
+    total = running[-1]
+    lowest_round = jnp.minimum(0, lowest[-1])
+    flows = [
+        total + r - jnp.minimum(lowest_round, total + low)
+        for r, low in zip(running, lowest)
+    ]
     feasible = functools.reduce(
         jnp.logical_and,
         [f <= row(group_movable, g) * groups for g, f in enumerate(flows)],
@@ -625,30 +683,24 @@ def _onehot_routing_kernel(
     )
     placed = jnp.where(is_moved, jnp.where(home == groups - 1, 0, home + 1), home)
     local = jnp.where(is_moved, per_group + replica, offset)
-    local = jnp.where(placed == group_ref[0], local, -1)
+    local = jnp.where(placed == group, local, -1)
 
-    # A stable counting sort of the routes, in flat (token, k) order, by local
-    # expert: route (t, k) goes to its expert's base plus that expert's routes
-    # of the tokens before t (a token routes to a local expert at most once).
-    # Local experts on sublanes, tokens on lanes; the sums over tokens on the
-    # MXU (0/1 terms, exact).
-    lp = _round_up(local_experts, 8)
-    expert = iota((lp, rows), 0)
-    routed = functools.reduce(
-        jnp.add, [(local[k : k + 1] == expert).astype(i32) for k in range(topk)]
-    ).astype(bf16)
-    lanes = _round_up(rows, 128)
-    token, column = iota((rows, lanes), 0), iota((rows, lanes), 1)
-    prefix = dot(
-        routed, jnp.concatenate([token < column, token >= 0], axis=1).astype(bf16)
-    ).astype(i32)
-    sizes = prefix[:, lanes:]
+    # The local experts this rank runs: its group's experts not moved on, and
+    # the previous group's moved ones; the bases from their routes.
+    local_expert = iota((lp, lanes), 0)
+    moves_row = iota((gp, lanes), 0)
+    group_moves = jnp.broadcast_to(moves, (gp, lanes))
+    own_moves = jnp.sum(
+        jnp.where(moves_row == group, group_moves, 0), axis=0, keepdims=True
+    )
+    taken = jnp.sum(
+        jnp.where(moves_row == previous, group_moves, 0), axis=0, keepdims=True
+    )
+    own = local_expert < per_group
+    kept = (local_expert < first_replica) | (local_expert - first_replica >= own_moves)
+    runs = (own & kept) | (~own & (local_expert - per_group < taken))
+    sizes = jnp.where(runs, prefix[:, lanes:], 0)
     start = _rows_exclusive_cumsum(sizes)[:, :rows] + prefix[:, :rows]
-    sizes_vmem[...] = dot_nt(jnp.ones((8, rows), bf16), routed)[
-        :1, :local_experts
-    ].astype(i32)
-    sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
-    sizes_copy.start()
     slot = iota((topk, rows), 0)
     position = jnp.full((topk, rows), routes, i32)
     for k in range(topk):
@@ -695,6 +747,16 @@ def _onehot_routing_kernel(
             copies[i].start()
             combine_ref[:, first : first + size] = combine.T.astype(combine_ref.dtype)
 
+    # The group sizes on lanes, off the chain to the blocks: computed and
+    # copied while the last blocks' copies run.
+    routed = functools.reduce(
+        jnp.add, [(local[k : k + 1] == expert).astype(i32) for k in range(topk)]
+    ).astype(bf16)
+    sizes_vmem[...] = dot_nt(jnp.ones((8, rows), bf16), routed)[
+        :1, :local_experts
+    ].astype(i32)
+    sizes_copy = pltpu.make_async_copy(sizes_vmem, sizes_ref, sems.at[0])
+    sizes_copy.start()
     sizes_copy.wait()
     # The blocks whose slot no later block waited for.
     for i, first in enumerate(firsts):
