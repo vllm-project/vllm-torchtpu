@@ -191,6 +191,23 @@ def test_pairs_take_a_step_that_selects_nothing(prefill_config):
     np.testing.assert_array_equal(lse, -np.inf)
 
 
+def test_pairs_local_pages_only(prefill_config):
+    """Tokens that select only their own page: no full blocks, every block
+    in the local (masked) turns' steps."""
+    x = _inputs(1, 300, seed=7)
+    sel = np.asarray(x["sel"]).copy()
+    sel[:, :, 1:] = -1
+    x["sel"] = jnp.asarray(sel)
+    prefill_config.setenv("TPU_MINIMAX_M3_MSA_PREFILL_PAIRS", "1")
+    jax.clear_caches()
+    out, lse = _attend(x)
+    ref_out, ref_lse = _reference(x)
+    seen = np.isfinite(ref_lse)
+    np.testing.assert_array_equal(np.isfinite(lse), seen)
+    np.testing.assert_allclose(lse[seen], ref_lse[seen], atol=2e-3)
+    np.testing.assert_allclose(out, ref_out, atol=1e-2 * np.abs(ref_out).max())
+
+
 @pytest.mark.parametrize("threshold", ["1", "1000"])
 def test_head_parallel_pairs_or_tiles(prefill_config, threshold):
     """The head-parallel calls' dispatch: page-major past the threshold, the
