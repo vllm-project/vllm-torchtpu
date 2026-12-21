@@ -30,7 +30,8 @@ rate, host memory) to `$OUT/verdict`.
 `pd_score.py <P OUT>...` turns phase 1a into tokens per dollar the way InferenceX counts them:
 the client's input and output tokens of successful requests over the window, divided by every
 chip, with prefill bought in whole v7x-8 hosts and decode from the v7x-16 step sweep below. It
-also prints the prefill rate per chip that would tie B300 at each decode point.
+also prints the prefill rate per chip that would tie the target, InferenceX's GB300 NVL72
+Dynamo vLLM disaggregated curve (12-21; the tables below were scored against B300), at each decode point.
 
 | Run (12-16/17, 900 s at 800 users) | successful req/s | mean prompt | P prompt tok/s per chip | p | M tok/$ at x 150 (B300 1,134) | at x 210 (B300 881) | old formula at x 150 |
 |---|---|---|---|---|---|---|---|

@@ -14,7 +14,7 @@ x = 1000 * AL / (c * S) and R_D = ranks * n * f / (OSL / AL * S).
 Each row takes R = min(R_D, k * R_P) with k whole P hosts, credits every request
 its measured mean prompt plus the target output length, and keeps the k with the
 best tokens per dollar. It also prints the prefill rate per P chip that would
-tie B300 at that row's x, under the same accounting.
+tie the target at that row's x, under the same accounting.
 
 The old formula (426.6 * R / (8 + R * p / 2)) credits 143.4K tokens per request
 whatever the measured window held, and buys prefill in fractional chips; it is
@@ -28,13 +28,14 @@ import pathlib
 
 USD_PER_CHIP_HOUR = 1.21
 P_CHIPS_PER_HOST = 4  # one v7x-8 job: 4 chips, 8 ranks
-# InferenceX AgentX B300 disaggregated (12-05): (x = 1000 / p90 TPOT, M tok/$).
-B300 = ((94.8, 1462), (131.4, 1210), (197.2, 941), (249.4, 691), (330.0, 249))
+# Target: InferenceX AgentX GB300 NVL72 Dynamo vLLM disaggregated (rows 448284, 448279,
+# 448283; 2026-11-20): (x = 1000 / p90 TPOT, M tok/$ at $2.31 per GPU-hour).
+TARGET = ((141.8, 1817), (196.9, 1653), (336.7, 810))
 
 
-def b300_at(x: float) -> float:
-    """B300's curve at x, linear between its points (nan outside them)."""
-    for (x0, y0), (x1, y1) in zip(B300, B300[1:]):
+def target_at(x: float) -> float:
+    """The target curve at x, linear between its points (nan outside them)."""
+    for (x0, y0), (x1, y1) in zip(TARGET, TARGET[1:]):
         if x0 <= x <= x1:
             return y0 + (y1 - y0) * (x - x0) / (x1 - x0)
     return math.nan
@@ -58,14 +59,14 @@ def main() -> None:
     ap.add_argument("--al", type=float, default=3.51, help="InferenceX golden acceptance length")
     ap.add_argument("--c", type=float, default=1.08, help="p90 TPOT x AL / median step")
     ap.add_argument("--fill", type=float, default=0.8, help="decode slot fill (assumed)")
-    ap.add_argument("--osl", type=float, default=1024, help="output tokens per request (B300 c2048)")
+    ap.add_argument("--osl", type=float, default=1024, help="output tokens per request (InferenceX AgentX)")
     args = ap.parse_args()
     ranks = 2 * args.d_chips
     steps = [tuple(map(float, s.split(":"))) for s in args.d_steps.split(",")]
     usd = USD_PER_CHIP_HOUR / 3600
 
     print("run\tok_req\terr_pct\tR_P/host\tISL_mean\tP_in_tok/s/chip\tp_succ\t"
-          "n\tx\tR_D\tk_P\tchips\tM_tok/$\told_M_tok/$\tB300\tratio\tP_tok/s/chip_to_tie")
+          "n\tx\tR_D\tk_P\tchips\tM_tok/$\told_M_tok/$\tGB300\tratio\tP_tok/s/chip_to_tie")
     for label, run in prefill_runs(args.runs):
         ok = run["request_count"]["avg"]
         err = run.get("error_request_count", {}).get("avg", 0.0)
@@ -84,8 +85,8 @@ def main() -> None:
                 for k in range(1, math.ceil(r_d / r_p) + 1))
             y, k = best
             old = 426.6 * r_d / (args.d_chips + r_d * p_succ / 2)
-            tie = b300_at(x)
-            # Decode-bound with k hosts ties when its tokens per chip reach B300's;
+            tie = target_at(x)
+            # Decode-bound with k hosts ties when its tokens per chip reach the target's;
             # the most hosts that still allows it sets the least prefill rate per chip.
             d_tok = r_d * tokens
             k_max = math.floor(d_tok / (tie * 1e6 * usd) / P_CHIPS_PER_HOST
