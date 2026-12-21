@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     TPU_DEEPSEEK_V41_PALLAS_LOGITS: bool = True
     TPU_DEEPSEEK_V41_BLOCKED_ROPE_GATHER: bool = True
     TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS: bool = True
+    TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION: bool = False
     TPU_DEEPSEEK_V41_CSA2_DEEP_GATHER: bool = True
     TPU_K3_SP_PREFILL: bool = False
     TPU_INCREMENTAL_BLOCK_TABLE_UPLOAD: bool = True
@@ -725,6 +726,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # [256, 64, 512] result. Same values (bit-exact).
     "TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS": env_bool(
         "TPU_DEEPSEEK_V41_QB_ROPE_EXACT_ROWS", default=True
+    ),
+    # Index layers release their selection to the KV gather only once Q-B
+    # exists, so Q-B runs during the SparseCore top-k wait instead of beside
+    # the gather (an ordering edge, bit-exact). For decode servers; a P/D
+    # prefill server leaves it off.
+    "TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION": env_bool(
+        "TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION"
     ),
     # CSA2 SparseCore word/scale gather: three staging slots in flight and
     # DMA-zeroed invalid rows instead of two slots cleared by vector stores

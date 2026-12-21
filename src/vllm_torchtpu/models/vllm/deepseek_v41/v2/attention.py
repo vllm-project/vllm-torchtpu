@@ -633,6 +633,9 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             and get_tensor_model_parallel_world_size() == 1
             and self.n_local_heads == 64
         )
+        # A static switch, not a branch on the step's token count, which is a
+        # SymInt under the dynamic-token compile.
+        self._qb_before_selection = envs.TPU_DEEPSEEK_V41_QB_BEFORE_SELECTION
         self.swa_cache_layer._tpu_swa_words = self._csa2
         if self.compress_ratio:
             logger.info_once(
@@ -1614,9 +1617,10 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             )
             q = None
             gathers = self.compress_ratio and self.indexer is not None
-            if not (self._csa2 and tiled and gathers):
+            if self._qb_before_selection or not (self._csa2 and tiled and gathers):
                 # A layer that gathers KV runs the projection in the gather's
-                # wait (csa2_adapter.attention).
+                # wait (csa2_adapter.attention), unless Q-B runs before the
+                # selection (the selection's top-k wait, below).
                 q = preprocess_ops.qb_rope()(*q_projection)
                 q_projection = None
         else:
@@ -1724,6 +1728,11 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
                             swa_valid,
                             query_start_loc=keys_meta.query_start_loc,
                         )
+                        if self._fused_preprocess and self._qb_before_selection:
+                            # Q-B then runs while the TensorCore waits for the
+                            # SparseCore selection, not beside the KV gather
+                            # the selection feeds, which slows its weight stream.
+                            selected = preprocess_ops.after()(selected, q)
                     if stage_cache is None or not tiled:
                         # Keep the persistent buffer's physical shape across compile
                         # buckets when not sharing stage-scoped main_records directly.
@@ -2115,6 +2124,7 @@ class DeepseekV41Attention(NativeCacheView, upstream.DeepseekV4Attention):
             preprocess_ops.qa_rope(True, eps)
             preprocess_ops.qa_rope(False, eps)  # DSpark context KV
             preprocess_ops.qb_rope()
+            preprocess_ops.after()
             if self.compressor is not None:
                 ratio = self.compress_ratio
                 if ratio == 2:
