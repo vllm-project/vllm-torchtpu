@@ -13,6 +13,8 @@
 # limitations under the License.
 """CPU tests for actual BF16 loading and TPU online FP8 dispatch."""
 
+import json
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -28,6 +30,7 @@ from vllm.model_executor.model_loader.utils import process_weights_after_loading
 from vllm.model_executor.models.utils import WeightsMapper
 
 from vllm_torchtpu.layers.adapter.linear_common import KEEP_VLLM_LAYOUT_ATTR
+from vllm_torchtpu.layers.adapter.quantization import online_fp8
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8Config
 from vllm_torchtpu.layers.adapter.quantization.nvfp4 import VllmNvfp4Config
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
@@ -170,6 +173,64 @@ def test_per_block_accepts_zero_w8a16_max_rows():
         }
     )
     assert policy is not None and policy.w8a16_max_rows == 0
+
+
+@pytest.mark.parametrize("overrides", [{}, {"proj": 0}])
+def test_per_block_normalizes_w8a16_max_rows_to_zero(monkeypatch, overrides):
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "256")
+    config = make_config(
+        weight_scheme="per_block",
+        weight_block_size=[128, 128],
+        **({"w8a16_max_rows_overrides": overrides} if overrides else {}),
+    )
+    layer = ReplicatedLinear(
+        128,
+        128,
+        bias=False,
+        params_dtype=torch.bfloat16,
+        quant_config=config,
+        prefix="proj",
+        disable_tp=True,
+    )
+    assert layer.quant_method.w8a16_max_rows == 0
+    layer.weight.data.fill_(1)
+    layer.quant_method.process_weights_after_loading(layer)
+    model = torch.nn.Module()
+    model.add_module("proj", layer)
+
+    records: list[str] = []
+
+    class _Capture(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            records.append(record.getMessage())
+
+    handler = _Capture(logging.INFO)
+    audit_logger = logging.getLogger(online_fp8.logger.name)
+    old_level = audit_logger.level
+    old_disable = logging.root.manager.disable
+    audit_logger.addHandler(handler)
+    audit_logger.setLevel(logging.INFO)
+    logging.disable(logging.NOTSET)
+    try:
+        validate_online_fp8(model, config)
+    finally:
+        audit_logger.removeHandler(handler)
+        audit_logger.setLevel(old_level)
+        logging.disable(old_disable)
+
+    prefix = "TPU online FP8: "
+    payloads = [
+        json.loads(msg[len(prefix) :]) for msg in records if msg.startswith(prefix)
+    ]
+    assert len(payloads) == 1
+    assert payloads[0]["module"] == "proj"
+    assert payloads[0]["w8a16_max_rows"] == 0
+
+    layer.quant_method.w8a16_max_rows = 256
+    with pytest.raises(ValueError, match="Invalid online FP8 w8a16_max_rows"):
+        validate_online_fp8(model, config)
+
+    assert linear(make_config()).quant_method.w8a16_max_rows == 256
 
 
 def test_w8a16_max_rows_policy_and_per_target_overrides(monkeypatch):

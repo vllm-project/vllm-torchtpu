@@ -311,6 +311,8 @@ def validate_online_fp8(
         ):
             raise ValueError(f"Invalid online FP8 runtime format for {prefix}")
         expected_w8a16 = policy.resolve_w8a16_max_rows(prefix, aliases)
+        if policy.weight_scheme == "per_block":
+            expected_w8a16 = 0
         actual_w8a16 = method.w8a16_max_rows
         if expected_w8a16 is not None and actual_w8a16 != expected_w8a16:
             raise ValueError(
