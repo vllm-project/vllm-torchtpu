@@ -1486,6 +1486,11 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             if linear_config is not None
             else envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
         )
+        self.quant_kernel_max_rows = (
+            linear_config.quant_kernel_max_rows
+            if linear_config is not None
+            else envs.TPU_FP8_QUANT_KERNEL_MAX_ROWS
+        )
 
         if quant_config.is_checkpoint_fp8_serialized:
             self._linear_quant_config = _get_linear_quant_config(self.linear_config)
@@ -1788,6 +1793,7 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 weight,
                 layer.weight_scale,
                 w8a16_max_rows=self.w8a16_max_rows,
+                quant_kernel_max_rows=self.quant_kernel_max_rows,
             )
         if bias is not None:
             out = out + bias

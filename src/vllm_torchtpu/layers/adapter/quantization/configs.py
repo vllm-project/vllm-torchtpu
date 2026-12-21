@@ -101,6 +101,7 @@ class VllmQuantLinearConfig:
         self.requant_block_size = envs.REQUANTIZE_BLOCK_SIZE
         self.requant_weight_dtype = envs.REQUANTIZE_WEIGHT_DTYPE
         self.w8a16_max_rows = envs.TPU_FP8_LINEAR_W8A16_MAX_ROWS
+        self.quant_kernel_max_rows = envs.TPU_FP8_QUANT_KERNEL_MAX_ROWS
 
         # TODO: Implement proper sharding configuration for TPU
         # This should determine weight/bias sharding based on layer type

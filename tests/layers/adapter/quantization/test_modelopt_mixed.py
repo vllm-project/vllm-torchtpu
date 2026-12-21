@@ -148,12 +148,13 @@ def _per_expert_layers(
     }
 
 
-def _cpu_quantized_matmul(x, w, scale, w8a16_max_rows=0):
+def _cpu_quantized_matmul(x, w, scale, w8a16_max_rows=0, quant_kernel_max_rows=0):
     result = linear_common._quantized_matmul_jax(
         jnp.asarray(x.float().numpy(), dtype=jnp.bfloat16),
         jnp.asarray(w.float().numpy(), dtype=jnp.float8_e4m3fn),
         jnp.asarray(scale.float().numpy()),
         w8a16_max_rows=w8a16_max_rows,
+        quant_kernel_max_rows=quant_kernel_max_rows,
     )
     return torch.from_numpy(np.asarray(result.astype(jnp.float32)).copy()).to(x.dtype)
 

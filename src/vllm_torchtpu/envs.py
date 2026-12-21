@@ -54,6 +54,7 @@ if TYPE_CHECKING:
     REQUANTIZE_BLOCK_SIZE: int | None = None
     REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     TPU_FP8_LINEAR_W8A16_MAX_ROWS: int = 0
+    TPU_FP8_QUANT_KERNEL_MAX_ROWS: int = 0
     MOE_REQUANTIZE_WEIGHT_DTYPE: str = "float8_e4m3fn"
     MOE_REQUANTIZE_BLOCK_SIZE: int | None = None
     TPU_MOE_REQUANT_CHUNK_BYTES: int = 1 << 30
@@ -630,6 +631,14 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # 0 (default) keeps W8A8 everywhere.
     "TPU_FP8_LINEAR_W8A16_MAX_ROWS": env_nonnegative_int(
         "TPU_FP8_LINEAR_W8A16_MAX_ROWS", 0
+    ),
+    # Opt-in. FP8 dense-linear steps of at most this many padded rows quantize
+    # their activations per row in one VMEM-resident Pallas call
+    # (kernels/quantized_matmul/row_quant.py) instead of XLA's abs-max,
+    # scale and quantize fusions. Same rows and scales as the XLA path.
+    # Per-channel path with FP8 weights; 0 (default) keeps the XLA path.
+    "TPU_FP8_QUANT_KERNEL_MAX_ROWS": env_nonnegative_int(
+        "TPU_FP8_QUANT_KERNEL_MAX_ROWS", 0
     ),
     # Specify dtype for quantized MoE weights
     "MOE_REQUANTIZE_WEIGHT_DTYPE": lambda: os.getenv(
