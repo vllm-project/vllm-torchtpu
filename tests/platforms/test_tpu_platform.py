@@ -1088,6 +1088,11 @@ class TestTpuPlatform:
             "_tpu_kv_connectors_registered",
             tpu_platform._tpu_kv_connectors_registered,
         )
+        monkeypatch.setattr(
+            tpu_platform,
+            "_registered_extra_tpu_kv_connectors",
+            set(tpu_platform._registered_extra_tpu_kv_connectors),
+        )
         custom_name = "TestRegisteredModelConnector"
         connector_names.register_supported_tpu_kv_connector(
             custom_name,
@@ -2291,6 +2296,12 @@ def test_register_tpu_kv_connectors_registers_extra_specs_idempotently(monkeypat
     monkeypatch.setattr(
         KVConnectorFactory, "_registry", dict(KVConnectorFactory._registry)
     )
+    monkeypatch.setattr(tpu_platform, "_tpu_kv_connectors_registered", False)
+    monkeypatch.setattr(
+        tpu_platform,
+        "_registered_extra_tpu_kv_connectors",
+        set(tpu_platform._registered_extra_tpu_kv_connectors),
+    )
     # Built-in connectors first, so this also exercises late registration.
     _register_tpu_kv_connectors()
 
@@ -2314,6 +2325,22 @@ def test_register_tpu_kv_connectors_registers_extra_specs_idempotently(monkeypat
     assert KVConnectorFactory.get_connector_class_by_name(
         late_name
     ) is KVConnectorFactory.get_connector_class_by_name("TPURaidenConnector")
+
+    # An extra spec whose name is already in KVConnectorFactory._registry from
+    # outside _register_tpu_kv_connectors must raise instead of silently dropping.
+    collision_name = "_TestUpstreamCollisionConnector"
+    KVConnectorFactory.register_connector(
+        collision_name,
+        "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+        "TPURaidenConnector",
+    )
+    connector_names.register_supported_tpu_kv_connector(
+        collision_name,
+        module_path="vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+        class_name="TPUMultiConnector",
+    )
+    with pytest.raises(ValueError, match="already registered"):
+        _register_tpu_kv_connectors()
 
 
 def _device_left_unset():
@@ -3408,12 +3435,29 @@ def test_register_supported_tpu_kv_connector(monkeypatch):
         module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
         class_name="TPURaidenConnector",
     )
+    connector_names.register_supported_tpu_kv_connector(
+        spec_name,
+        module_path="vllm_torchtpu.distributed.kv_transfer.tpu_connector",
+        class_name="TPURaidenConnector",
+    )
     assert spec_name in connector_names.extra_supported_tpu_kv_connectors()
     assert connector_names.extra_tpu_kv_connector_specs()[spec_name] == (
         "vllm_torchtpu.distributed.kv_transfer.tpu_connector",
         "TPURaidenConnector",
     )
 
+    with pytest.raises(ValueError, match="already registered with spec"):
+        connector_names.register_supported_tpu_kv_connector(
+            spec_name,
+            module_path="vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector",
+            class_name="TPUMultiConnector",
+        )
+    with pytest.raises(ValueError, match="built-in TPU KV connector"):
+        connector_names.register_supported_tpu_kv_connector(
+            "TPUConnector",
+            module_path="some.module",
+            class_name="SomeClass",
+        )
     with pytest.raises(ValueError, match="module_path and class_name"):
         connector_names.register_supported_tpu_kv_connector(
             "BadConnectorOnlyModule", module_path="some.module"

@@ -43,6 +43,7 @@ from vllm_torchtpu import (
 from vllm_torchtpu.compilation import compile_options
 from vllm_torchtpu.core.eagle_block_drop import apply_eagle_block_drop_override
 from vllm_torchtpu.distributed.kv_transfer.connector_names import (
+    BUILTIN_SUPPORTED_TPU_KV_CONNECTORS,
     RAIDEN_PD_CONNECTOR_NAMES,
     extra_supported_tpu_kv_connectors,
     extra_tpu_kv_connector_specs,
@@ -344,6 +345,7 @@ def _validate_tpu_runner_features(vllm_config: VllmConfig) -> None:
 
 
 _tpu_kv_connectors_registered = False
+_registered_extra_tpu_kv_connectors: set[str] = set()
 _tpu_weight_transfer_engines_registered = False
 
 
@@ -789,8 +791,9 @@ def _register_tpu_kv_connectors() -> None:
                 KVConnectorFactory.register_connector(name, module_path, name)
 
     for name, (module_path, class_name) in extra_tpu_kv_connector_specs().items():
-        if name not in KVConnectorFactory._registry:
+        if name not in _registered_extra_tpu_kv_connectors:
             KVConnectorFactory.register_connector(name, module_path, class_name)
+            _registered_extra_tpu_kv_connectors.add(name)
 
 
 def _register_tpu_weight_transfer_engines() -> None:
@@ -1785,15 +1788,9 @@ class TpuPlatform(Platform):
 
         kv_transfer_config = vllm_config.kv_transfer_config
         if kv_transfer_config is not None:
-            _TPU_SUPPORTED_KV_CONNECTORS = {
-                "DecodeBenchConnector",
-                "TPUConnector",
-                "TPURaidenConnector",
-                "TPUMultiConnector",
-                "TPURaidenOffloadingConnector",
-            }
             supported_kv_connectors = (
-                _TPU_SUPPORTED_KV_CONNECTORS | extra_supported_tpu_kv_connectors()
+                BUILTIN_SUPPORTED_TPU_KV_CONNECTORS
+                | extra_supported_tpu_kv_connectors()
             )
             assert kv_transfer_config.kv_connector in supported_kv_connectors, (
                 f"TPU only supports the following KV connectors: "
