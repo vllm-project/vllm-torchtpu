@@ -287,6 +287,7 @@ def fused_ep_moe_v2(
     fp4_colscale=False,
     height_rungs=None,
     commit_slab=False,
+    packed_scales=False,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -355,6 +356,9 @@ def fused_ep_moe_v2(
     with one scale per column before its matmul (`kernel.expert_ffn_colscale`).
     height_rungs and commit_slab are the kernel builder's (tile-height rung
     count; ship through the HBM slab rather than from the staging buffer).
+    packed_scales (with fp4_colscale) takes the four-bit block scales as the
+    grouped matmul stores them, bf16-pair words [experts, blocks, 1,
+    N / 2] int32 (`megablox.scale_pairs`), widened inside the kernel.
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -404,7 +408,20 @@ def fused_ep_moe_v2(
     # instead stand between the parameter and the kernel call on every call,
     # and it is a layout change rather than free. A table carrying a
     # loader's singleton axes is refused rather than reshaped.
-    if form.has_scales:
+    if packed_scales:
+        if not fp4_colscale:
+            raise ValueError("packed_scales needs fp4_colscale")
+        for name, s, n in (
+            ("w1_scale", w1_scale, 2 * inter),
+            ("w2_scale", w2_scale, hidden),
+        ):
+            want = (e_total, s.shape[1], 1, n // 2)
+            if s.dtype != jnp.int32 or s.ndim != 4 or tuple(s.shape) != want:
+                raise ValueError(
+                    f"packed {name} {s.dtype}{tuple(s.shape)} is not the "
+                    f"bf16-pair form int32{want}"
+                )
+    elif form.has_scales:
         ndim = 3 if form.scale_layout == "per_contraction_block" else 2
         for name, s, n in (
             ("w1_scale", w1_scale, 2 * inter),
@@ -508,6 +525,7 @@ def fused_ep_moe_v2(
         fp4_colscale=bool(fp4_colscale),
         height_rungs=height_rungs,
         commit_slab=bool(commit_slab),
+        packed_scales=bool(packed_scales),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)
@@ -968,6 +986,7 @@ def fused_ep_moe_v2(
         bool(fp4_colscale),
         height_rungs,
         bool(commit_slab),
+        bool(packed_scales),
     )
     body, out_specs = {
         "fused": (local_fn, P(ax)),

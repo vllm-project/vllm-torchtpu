@@ -378,6 +378,19 @@ def _f32_block_scale(scale):
     return scale.reshape(scale.shape[0], scale.shape[1], scale.shape[-1])
 
 
+def _sp_block_scales(w1_scale, w2_scale):
+    """(w1 scale, w2 scale, packed) for the SP op: bf16 pairs (`scale_pairs`,
+    MOE_REQUANTIZE_SCALE_DTYPE=bfloat16) as installed, which the kernel
+    widens a chunk at a time (`packed_scales`), else f32 tables as
+    `_f32_block_scale`. Widening the pairs here would write an f32 copy of
+    every slot's tables on each call."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    if scale_pairs.is_packed(w1_scale) and scale_pairs.is_packed(w2_scale):
+        return w1_scale, w2_scale, True
+    return _f32_block_scale(w1_scale), _f32_block_scale(w2_scale), False
+
+
 class _SortedGatherOp:
     """The fused layer as route, a torch all-gather, compute.
 
@@ -1007,10 +1020,10 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
     (`fused_moe_ep_sp`). The op runs on the Pallas TP all-reduce's
     rank-ordered mesh with its rank tensor, takes the layer's weights and
     block scales as installed for the grouped-matmul path (bf16-pair scales
-    widened inside, `_f32_block_scale`), redundant slots included, ships the
-    results back on a bf16 wire and requantizes each weight chunk to e4m3 per
-    column (`fused_ep_moe_v2`'s ``fp4_colscale``), as the grouped matmul's
-    fp8 x fp8 prefill path does.
+    as they are, widened in the kernel, `_sp_block_scales`), redundant slots
+    included, ships the results back on a bf16 wire and requantizes each
+    weight chunk to e4m3 per column (`fused_ep_moe_v2`'s ``fp4_colscale``),
+    as the grouped matmul's fp8 x fp8 prefill path does.
     """
     from vllm.distributed import get_tp_group
 
@@ -1082,12 +1095,13 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             out_specs=spec,
             check_vma=False,
         )(gating, is_padding, rank)
+        w1_scale, w2_scale, packed = _sp_block_scales(w1_scale, w2_scale)
         return fused_ep_moe_v2(
             x,
             w1,
             w2,
-            _f32_block_scale(w1_scale),
-            _f32_block_scale(w2_scale),
+            w1_scale,
+            w2_scale,
             gating,
             topk=topk,
             renormalize=renormalize,
@@ -1104,6 +1118,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             routed_scaling_factor=routed_scale,
             wire_dtype=jnp.bfloat16,
             fp4_colscale=True,
+            packed_scales=packed,
         )
 
     key = (topk, renormalize, activation, rhs_qb, scoring_fn, routed_scale)

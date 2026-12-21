@@ -19,7 +19,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.fused_moe.v2 import host, kernel
-from vllm_torchtpu.kernels.megablox import gmm_v2
+from vllm_torchtpu.kernels.megablox import gmm_v2, scale_pairs
 
 
 def test_wire_override_is_bf16_only():
@@ -92,3 +92,57 @@ def test_explicit_height_rungs():
     assert kernel.tile_height_rungs(256, 33280, 18, 8, rungs=1) == (256,)
     # Above the one-tile bound the ladder stays a single height.
     assert kernel.tile_height_rungs(128, 33152, 18, 8, rungs=2) == (128,)
+
+
+def test_packed_scale_cols_read_as_their_f32_scales():
+    # The SP op's packed_scales: bf16-pair words widened a chunk at a time
+    # give the requantization the f32 tables' exact bits.
+    qb, n_blocks, n = 128, 4, 1024
+    rng = np.random.default_rng(7)
+    w = jnp.asarray(rng.uniform(-6, 6, (n_blocks * qb, n)), jnp.float32).astype(
+        host.FP4
+    )
+    scales = jnp.asarray(rng.uniform(0.002, 0.006, (n_blocks, n)), jnp.bfloat16)
+    scales = scales.astype(jnp.float32)
+    words = scale_pairs.pack(scales[:, None, :])[:, 0, :]
+    packed = kernel.PackedScaleCols(words)
+    assert packed.shape == (n_blocks, n)
+
+    def rhs_block(b, s, e):
+        return w[b * qb : (b + 1) * qb, s:e].astype(jnp.bfloat16)
+
+    for n_start in range(0, n, 256):
+        want = kernel.requant_colscale_chunk(
+            rhs_block, scales, n_blocks, n_start, n_start + 256
+        )
+        got = kernel.requant_colscale_chunk(
+            rhs_block, packed, n_blocks, n_start, n_start + 256
+        )
+        for g, x in zip(got, want):
+            np.testing.assert_array_equal(
+                np.asarray(g.astype(jnp.float32)), np.asarray(x.astype(jnp.float32))
+            )
+    # Words read from the wrong half are caught.
+    swapped = kernel.PackedScaleCols(jnp.roll(words, 1, axis=1))
+    _, col = kernel.requant_colscale_chunk(rhs_block, swapped, n_blocks, 0, 256)
+    _, want_col = kernel.requant_colscale_chunk(rhs_block, scales, n_blocks, 0, 256)
+    assert not np.array_equal(np.asarray(col), np.asarray(want_col))
+    with pytest.raises(ValueError):
+        packed[:, 384:640]
+
+
+def test_packed_scale_buffers():
+    kw = dict(weight_format=host.WeightFormat.FP4, rhs_qb=128, wire_dtype=jnp.bfloat16)
+    plain = {
+        n: (s, d)
+        for n, s, d in host.vmem_scratch_arrays(20, 256, 6144, 3072, nbuf=1, **kw)
+    }
+    packed = {
+        n: (s, d)
+        for n, s, d in host.vmem_scratch_arrays(
+            20, 256, 6144, 3072, nbuf=1, packed_scales=True, **kw
+        )
+    }
+    assert plain["w1s_vm"] == ((1, 48, 6144), jnp.float32)
+    assert packed["w1s_vm"] == ((1, 48, 3072), jnp.int32)
+    assert packed["w2s_vm"] == ((1, 24, 3072), jnp.int32)

@@ -1375,6 +1375,7 @@ def vmem_scratch_arrays(
     has_w1_bias=False,
     has_w2_bias=False,
     wire_dtype=None,
+    packed_scales=False,
 ):
     """The kernel's VMEM scratch buffers, as (name, shape, dtype).
 
@@ -1402,14 +1403,16 @@ def vmem_scratch_arrays(
     # A scale table rides the weight slots, not the expert list: it is read
     # only alongside the slab it scales, so it is staged with that slab and
     # is nbuf deep.
+    pair, scale_dtype = (2, jnp.int32) if packed_scales else (1, jnp.float32)
     if weight_format == WeightFormat.FP4:
         # Four-bit weights stream as PACKED u32 words ([K/8, N]), so the
         # transfer moves half the bytes an eight-bit slab would.
         weights = [
             ("w1_vm", (nbuf, hidden // PACK4, 2 * inter), jnp.uint32),
             ("w2_vm", (nbuf, inter // PACK4, hidden), jnp.uint32),
-            ("w1s_vm", (nbuf, hidden // rhs_qb, 2 * inter), jnp.float32),
-            ("w2s_vm", (nbuf, inter // rhs_qb, hidden), jnp.float32),
+            # bf16-pair words of half the columns with packed_scales.
+            ("w1s_vm", (nbuf, hidden // rhs_qb, 2 * inter // pair), scale_dtype),
+            ("w2s_vm", (nbuf, inter // rhs_qb, hidden // pair), scale_dtype),
         ]
     else:
         weights = [
@@ -1552,6 +1555,7 @@ def vmem_estimate_bytes(
     has_w2_bias=False,
     info=None,
     wire_dtype=None,
+    packed_scales=False,
 ):
     """VMEM one built kernel occupies, from the arrays it declares.
 
@@ -1578,6 +1582,7 @@ def vmem_estimate_bytes(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
+        packed_scales=packed_scales,
     )
     arrays += vmem_tile_body_arrays(
         capacity,
@@ -1623,6 +1628,7 @@ def fit_weight_slots(
     info=None,
     limit=None,
     wire_dtype=None,
+    packed_scales=False,
 ):
     """The deepest prefetch schedule this shape's VMEM leaves room for.
 
@@ -1666,6 +1672,7 @@ def fit_weight_slots(
                 has_w2_bias=has_w2_bias,
                 info=info,
                 wire_dtype=wire_dtype,
+                packed_scales=packed_scales,
             ),
             limit,
         )

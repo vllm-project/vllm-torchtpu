@@ -44,6 +44,7 @@ from vllm_torchtpu.kernels.fused_moe.v2.host import (
 
 # The clamped GPT-OSS activation is the grouped-matmul kernel's own tested
 # implementation, called here rather than copied.
+from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import silu_and_mul_with_clamp, swigluoai
 from vllm_torchtpu.logger import init_logger
 
@@ -424,6 +425,29 @@ def requant_colscale_chunk(rhs_block, scales, n_blocks, n_start, n_end):
     return w8, col_scale
 
 
+class PackedScaleCols:
+    """A [blocks, N / 2] int32 ref of bf16-pair scale words (`scale_pairs`:
+    column c < N / 2 is the low half of word c, column c >= N / 2 the high
+    half of word c - N / 2) read as the [blocks, N] f32 scales it holds, a
+    column range at a time; a range never spans both halves."""
+
+    def __init__(self, words):
+        self.words = words
+        self.shape = (words.shape[0], 2 * words.shape[-1])
+
+    def __getitem__(self, idx):
+        rows, cols = idx
+        half = self.words.shape[-1]
+        start, stop = cols.start, cols.stop
+        if stop <= half:
+            return scale_pairs.unpack_half(self.words[rows, start:stop], False)
+        if start < half:
+            raise ValueError(f"columns [{start}, {stop}) span both scale halves")
+        return scale_pairs.unpack_half(
+            self.words[rows, start - half : stop - half], True
+        )
+
+
 def expert_ffn_colscale(
     act_q,
     act_scale,
@@ -439,8 +463,8 @@ def expert_ffn_colscale(
     e4m3 per column (`requant_colscale_chunk`): one MXU contraction per
     chunk, the block scales folded into the weight instead of applied to
     every block's partial product. w1s_ref [nb1, 2 * inter] and w2s_ref
-    [nb2, hidden] are scale refs, read a chunk at a time; w1_block and
-    w2_block widen to bf16."""
+    [nb2, hidden] are scale refs (or `PackedScaleCols` of them), read a
+    chunk at a time; w1_block and w2_block widen to bf16."""
     n_blocks1, n_blocks2 = w1s_ref.shape[0], w2s_ref.shape[0]
     inter = w1s_ref.shape[-1] // 2
     hidden = w2s_ref.shape[-1]
@@ -605,6 +629,7 @@ def _build_fused_ep_moe_kernel(
     fp4_colscale=False,
     height_rungs=None,
     commit_slab=False,
+    packed_scales=False,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -612,7 +637,11 @@ def _build_fused_ep_moe_kernel(
     `expert_ffn_colscale` rather than `expert_ffn_blockscale`.
     ``height_rungs``: the tile-height rung count (`tile_height_rungs`; None:
     the default). ``commit_slab``: ship every tile through the HBM
-    contribution slab even where the build would push from `out_vm`."""
+    contribution slab even where the build would push from `out_vm`.
+    ``packed_scales`` (with ``fp4_colscale``): the block scales come as the
+    grouped matmul's bf16-pair words [E, blocks, 1, N / 2] int32
+    (`scale_pairs`), staged as they are and widened a chunk at a time where
+    they are read, so no f32 copy of the tables is made per call."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -626,6 +655,8 @@ def _build_fused_ep_moe_kernel(
     rhs_packed4 = weight_format == host.WeightFormat.FP4
     if fp4_colscale and not rhs_packed4:
         raise ValueError(f"fp4_colscale takes four-bit weights, not {weight_format!r}")
+    if packed_scales and not fp4_colscale:
+        raise ValueError("packed_scales needs fp4_colscale")
     # The weight prefetch distance and the slot count it needs are chosen
     # below, once the shapes they are sized against have been checked: they
     # are a property of THIS build and not of the process, so everything
@@ -723,6 +754,7 @@ def _build_fused_ep_moe_kernel(
         has_w1_bias=has_w1_bias,
         has_w2_bias=has_w2_bias,
         wire_dtype=wire_dtype,
+        packed_scales=packed_scales,
     )
     prefetch_distance = slots.distance
     nbuf = slots.nbuf
@@ -996,11 +1028,13 @@ def _build_fused_ep_moe_kernel(
 
         def w1s_copy(expert, slot):
             assert w1s_hbm is not None
-            return _slot_copy(w1s_hbm.at[expert], w1s_vm, w1s_sems, slot)
+            src = w1s_hbm.at[expert, :, 0] if packed_scales else w1s_hbm.at[expert]
+            return _slot_copy(src, w1s_vm, w1s_sems, slot)
 
         def w2s_copy(expert, slot):
             assert w2s_hbm is not None
-            return _slot_copy(w2s_hbm.at[expert], w2s_vm, w2s_sems, slot)
+            src = w2s_hbm.at[expert, :, 0] if packed_scales else w2s_hbm.at[expert]
+            return _slot_copy(src, w2s_vm, w2s_sems, slot)
 
         def weight_starts(expert, slot):
             """Start every buffer slot `slot` holds for `expert`.
@@ -1669,13 +1703,17 @@ def _build_fused_ep_moe_kernel(
                             widen_to=jnp.bfloat16 if fp4_colscale else FP8,
                         )
                         if fp4_colscale:
+                            w1s_slot, w2s_slot = w1s_vm.at[slot], w2s_vm.at[slot]
+                            if packed_scales:  # [nb, N / 2] int32 pairs
+                                w1s_slot = PackedScaleCols(w1s_slot)
+                                w2s_slot = PackedScaleCols(w2s_slot)
                             acc2, mid_scale = expert_ffn_colscale(
                                 act_rows,
                                 act_scales,
                                 w1_block,
                                 w2_block,
-                                w1s_vm.at[slot],  # [nb1, 2*inter] f32
-                                w2s_vm.at[slot],  # [nb2, hidden] f32
+                                w1s_slot,  # [nb1, 2*inter] f32
+                                w2s_slot,  # [nb2, hidden] f32
                                 act_fn=act_fn,
                                 w1b=w1b_row,
                             )
@@ -2012,6 +2050,7 @@ def _build_fused_ep_moe_kernel(
                 wire_dtype=wire_dtype,
                 has_w1_bias=has_w1_bias,
                 has_w2_bias=has_w2_bias,
+                packed_scales=packed_scales,
             )
         ]
         + [
@@ -2118,6 +2157,7 @@ def _build_fused_ep_moe_kernel(
             f"{bias_tag}"
             f"{'_bf16wire' if bf16_wire else ''}"
             f"{'_colscale' if fp4_colscale else ''}"
+            f"{'_pairs' if packed_scales else ''}"
             f"{'_slab' if commit_slab else ''}"
             f"{f'_r{rung_count}' if rung_count else ''}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
@@ -2206,9 +2246,12 @@ def _build_fused_ep_moe_kernel(
             if has_act_scale
             else ()
         )
-        scale_args = (
-            (w1s.astype(jnp.float32), w2s.astype(jnp.float32)) if has_scales else ()
-        )
+        if not has_scales:
+            scale_args = ()
+        elif packed_scales:  # bf16-pair words, widened where they are read
+            scale_args = (w1s, w2s)
+        else:
+            scale_args = (w1s.astype(jnp.float32), w2s.astype(jnp.float32))
         biases = tuple(b.astype(jnp.float32) for b in (w1b, w2b) if b is not None)
         call = make_call(recv_rows)
         res = call(
