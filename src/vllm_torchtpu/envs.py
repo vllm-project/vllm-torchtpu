@@ -1350,11 +1350,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # loop): the draft layer's HC mix weights (attention and MoE) and the draft's final
     # HC mixer stream as FP8 E4M3 with per-output-column scales, as VLLM_TPU_MK_HC_FP8
     # does for the target layers. Draft tokens only (acceptance), never the output.
-    "VLLM_TPU_MK_DRAFT_HC_FP8": (
-        lambda: env_bool("VLLM_TPU_MK_DRAFT_HC_FP8")()
-        if os.getenv("VLLM_TPU_MK_DRAFT_HC_FP8") is not None
-        else int(os.getenv("VLLM_TPU_QSA_MAIN_KV_DCP", "1") or 1) >= 2
-    ),
+    "VLLM_TPU_MK_DRAFT_HC_FP8": env_bool("VLLM_TPU_MK_DRAFT_HC_FP8"),
     # Megakernel failures (setup, self-check, a failed call, MTP tail / MK draft setup)
     # raise by default; =1 restores the old stock fallback (draft kernels detached).
     "VLLM_TPU_MK_ALLOW_FALLBACK": env_bool("VLLM_TPU_MK_ALLOW_FALLBACK"),

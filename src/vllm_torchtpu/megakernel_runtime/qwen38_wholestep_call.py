@@ -185,7 +185,7 @@ def main_call_options(B: int | None = None) -> dict:
 
 
 # Under main-KV DCP-2, 4-rank union_split=4 cuts sparse main KV HBM reads in half
-# and pays off strongly at B >= 32 (b64: -321.5 us, b32: -172.5 us in exp-3lyenhrfpt),
+# and pays off strongly at B >= 32 (b64: -321.5 us, b32: -172.5 us),
 # whereas at B <= 16 the 3-peer ICI exchange and sync jitter outweigh the smaller KV
 # savings (b16: +18.7 us, b8: +23.1 us / aa=3.00%).
 UNION_SPLIT_DCP_MIN_ROWS = 32

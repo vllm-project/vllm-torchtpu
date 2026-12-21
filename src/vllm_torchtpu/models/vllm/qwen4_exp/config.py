@@ -383,7 +383,6 @@ class TPUQwen4ExpConfig(VerifyAndUpdateConfig):
             for _knob in (
                 "QWEN4_EXP_PREFILL_SP_PAD_HC",
                 "VLLM_TPU_QWEN4_EXP_SP_EMBED_RS",
-                "VLLM_TPU_MK_DRAFT_HC_FP8",
                 "FUSED_MOE_DECODE_ADAPTIVE_ABOVE_CAP",
             ):
                 os.environ.setdefault(_knob, "1")
