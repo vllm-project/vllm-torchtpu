@@ -48,7 +48,7 @@ def _routing(tokens, kind, rng, LOCAL):
     return ids
 
 
-def _case(tokens, kind, seed=0, poison=None, local=16):
+def _case(tokens, kind, seed=0, poison=None, local=16, **kwargs):
     LOCAL = local
     rng = np.random.default_rng(seed)
     ids = _routing(tokens, kind, rng, LOCAL)
@@ -76,6 +76,7 @@ def _case(tokens, kind, seed=0, poison=None, local=16):
         jnp.asarray(group_sizes),
         topk=TOPK,
         interpret=True,
+        **kwargs,
     )
     return np.asarray(out.astype(jnp.float32), np.float64), ref
 
@@ -99,6 +100,28 @@ def test_many_experts(tokens, kind):
     assert out.shape == ref.shape
     assert np.isfinite(out).all()
     # One bf16 rounding of an f32 sum of exact products.
+    np.testing.assert_allclose(out, ref, rtol=2**-7, atol=1e-6 * np.abs(ref).max())
+
+
+@pytest.mark.parametrize("kind", ["uniform", "all_local"])
+@pytest.mark.parametrize(
+    "chunk_tiles, contract_tiles",
+    [
+        (16, ()),  # every block spans chunks, each contracted whole
+        (48, (8, 16, 24, 32)),  # one-chunk blocks at a smaller size, or whole
+        (64, ()),  # one-chunk blocks with no smaller size: contracted whole
+    ],
+)
+def test_chunking_matches_reference(kind, chunk_tiles, contract_tiles):
+    # A uniform 256-token block copies ~31 tiles, an all-local one ~130.
+    out, ref = _case(
+        512,
+        kind,
+        seed=2,
+        chunk_tiles=chunk_tiles,
+        contract_tiles=contract_tiles,
+    )
+    assert np.isfinite(out).all()
     np.testing.assert_allclose(out, ref, rtol=2**-7, atol=1e-6 * np.abs(ref).max())
 
 

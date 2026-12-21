@@ -19,7 +19,9 @@ block of tokens needs are, for each expert, one contiguous range. Widened to
 whole 16-row tiles, a block's ranges are a list of tiles; the kernel copies
 them into VMEM in chunks (the next chunk's copies overlapping this one's
 matmul; most blocks fit one chunk) and weights and sums each chunk into the
-block's tokens with one one-hot matmul.
+block's tokens with one one-hot matmul, which keeps the partial sum in the
+MXU. The one-hot is built [rows, tokens] from the block's routes laid out
+[topk, tokens], each route's buffer row and weight a sublane broadcast.
 """
 
 import functools
@@ -36,10 +38,17 @@ from vllm_torchtpu.kernels.sparse_core.support import get_sparse_core_info
 _ALIGN = 16
 _BLOCK_TOKENS = 256
 # Tiles per chunk, the copies in flight: most blocks take one chunk.
-_CHUNK_TILES = 96
-# A chunk's matmul contracts its copied tiles rounded up to this many.
-_STEP_TILES = 32
+_CHUNK_TILES = 64
+# A block of one chunk contracts the smallest of these tile counts that holds
+# its copies, else the whole chunk. Each size is a copy of the matmul's code,
+# so the ladder stays short; it spans the ~20-60 tiles a 256-token block copies
+# at 72 local experts and top-8.
+_CONTRACT_TILES = (32, 40, 48, 56)
 _VMEM_FRACTION = 0.75
+# The widest rows the 96-tile version's VMEM model admitted (top-8, 64 MiB),
+# for every top-k and chip: wider rows now fit VMEM but are unmeasured with
+# this kernel, so they keep the gather-reduce on purpose.
+_MAX_HIDDEN = 5504
 # The tile table sits in SMEM, one int32 per tile of every block.
 _MAX_TILES = 16384
 
@@ -53,10 +62,9 @@ def _vmem_bytes(hidden: int, topk: int, chunk_tiles: int = _CHUNK_TILES) -> int:
     rows = 2 * chunk_tiles * _ALIGN * hidden * 2  # double-buffered chunk
     acc = _BLOCK_TOKENS * hidden * 4
     out = 2 * _BLOCK_TOKENS * hidden * 2
-    meta = 2 * 2 * _BLOCK_TOKENS * 128 * 4
-    routes = 2 * topk * _BLOCK_TOKENS * 128 * 4  # broadcast rows and weights
+    routes = 2 * 2 * topk * _BLOCK_TOKENS * 4  # double-buffered rows, weights
     sel = chunk_tiles * _ALIGN * _BLOCK_TOKENS * (4 + 2)
-    return rows + acc + out + meta + routes + sel
+    return rows + acc + out + routes + sel
 
 
 def can_use_range_onehot_unpermute(
@@ -66,6 +74,8 @@ def can_use_range_onehot_unpermute(
     rows, hidden = route_output.shape
     num_experts = group_sizes.shape[0]
     if route_output.dtype != jnp.bfloat16 or hidden % 128 or rows % _ALIGN:
+        return False
+    if hidden > _MAX_HIDDEN:
         return False
     # The one-hot matmul carries the weights in the rows' dtype: f32 weights
     # (tpu_moe_topk_weights_float32) keep the f32 gather-reduce.
@@ -117,11 +127,10 @@ def _kernel(
     sems,
     slot_ref,
     acc,
-    qb_ref,
-    wb_ref,
     *,
     max_tiles: int,
     chunk_tiles: int,
+    contract_tiles: tuple[int, ...],
 ):
     b = pl.program_id(0)
     num_blocks = pl.num_programs(0)
@@ -165,28 +174,29 @@ def _kernel(
         slot_ref[0] = 0
         issue(0, 0, 0)
 
-    # Each route's buffer row and weight, broadcast over a lane tile once per
-    # block: per chunk, a lane broadcast of them would be the serial path.
+    # The block's routes with its tokens on lanes ([topk, tokens]): the
+    # one-hot is built as [rows, tokens], each route's buffer row and weight
+    # a sublane broadcast.
     q = q_ref[...]
     w = w_ref[...].astype(jnp.float32)
-    topk = q.shape[1]
-    for k in range(topk):
-        qb_ref[k] = jnp.broadcast_to(q[:, k : k + 1], (_BLOCK_TOKENS, 128))
-        wb_ref[k] = jnp.broadcast_to(w[:, k : k + 1], (_BLOCK_TOKENS, 128))
-    lanes = lax.broadcasted_iota(jnp.int32, (_BLOCK_TOKENS, 128), 1)
+    topk = q.shape[0]
     num_chunks = chunks(b)
 
     def combine(rows, start):
         """The block's tokens' weighted sum of ``rows`` (buffer rows from ``start``)."""
-        tiles = []
-        for g in range(rows.shape[0] // 128):
-            here = lanes + (start + g * 128)
-            sel = jnp.zeros((_BLOCK_TOKENS, 128), jnp.float32)
-            for k in range(topk):
-                sel = jnp.where(here == qb_ref[k], wb_ref[k], sel)
-            tiles.append(sel.astype(rows.dtype))
-        sel = jnp.concatenate(tiles, axis=1)
-        return jnp.dot(sel, rows, preferred_element_type=jnp.float32)
+        here = lax.broadcasted_iota(jnp.int32, (rows.shape[0], _BLOCK_TOKENS), 0)
+        here = here + start
+        sel = jnp.zeros((rows.shape[0], _BLOCK_TOKENS), jnp.float32)
+        for k in range(topk):
+            sel = jnp.where(here == q[k : k + 1, :], w[k : k + 1, :], sel)
+        return lax.dot_general(
+            sel.astype(rows.dtype),
+            rows,
+            (((0,), (0,)), ((), ())),
+            preferred_element_type=jnp.float32,
+        )
+
+    sizes = sorted(t for t in contract_tiles if t < chunk_tiles)
 
     def chunk(j, carry):
         slot = slot_ref[0]
@@ -201,28 +211,39 @@ def _kernel(
             issue(b + 1, 0, 1 - slot)
 
         wait(b, j, slot)
-        # One matmul over the chunk's copied tiles, rounded up to a whole
-        # step: the MXU sums the rows itself, and only a block of several
-        # chunks keeps a partial sum in VMEM.
-        steps = jnp.maximum(pl.cdiv(copies(b, j), _STEP_TILES), 1)
-        for n in range(1, chunk_tiles // _STEP_TILES + 1):
+        # One matmul per chunk: the MXU sums the rows itself, and only a block
+        # of several chunks keeps a partial sum in VMEM. A block of one chunk
+        # contracts its copied tiles rounded up to the next contraction size;
+        # every chunk of a longer block contracts the whole chunk (its stale
+        # rows meet zero weights), which keeps the code of the smaller sizes
+        # to the single-chunk store.
+        have = copies(b, j)
+        single = (j == 0) & last
+        for smaller, size in zip([-1] + sizes[:-1], sizes):
 
-            @pl.when(steps == n)
-            def _(n=n):
-                rows = _zero_non_finite(buf[slot, : n * _STEP_TILES * _ALIGN])
-                part = combine(rows, j * chunk_tiles * _ALIGN)
+            @pl.when(single & (have > smaller) & (have <= size))
+            def _(size=size):
+                rows = _zero_non_finite(buf[slot, : size * _ALIGN])
+                o_ref[...] = combine(rows, 0).astype(o_ref.dtype)
 
-                @pl.when((j == 0) & last)
-                def _():
-                    o_ref[...] = part.astype(o_ref.dtype)
+        whole = jnp.logical_not(single) | (have > (sizes[-1] if sizes else -1))
 
-                @pl.when((j == 0) & jnp.logical_not(last))
-                def _():
-                    acc[...] = part
+        @pl.when(whole)
+        def _():
+            rows = _zero_non_finite(buf[slot])
+            part = combine(rows, j * chunk_tiles * _ALIGN)
 
-                @pl.when(j > 0)
-                def _():
-                    acc[...] += part
+            @pl.when(single)
+            def _():
+                o_ref[...] = part.astype(o_ref.dtype)
+
+            @pl.when((j == 0) & jnp.logical_not(last))
+            def _():
+                acc[...] = part
+
+            @pl.when(j > 0)
+            def _():
+                acc[...] += part
 
         slot_ref[0] = 1 - slot
         return carry
@@ -234,7 +255,9 @@ def _kernel(
         o_ref[...] = acc[...].astype(o_ref.dtype)
 
 
-@functools.partial(jax.jit, static_argnames=("topk", "chunk_tiles", "interpret"))
+@functools.partial(
+    jax.jit, static_argnames=("topk", "chunk_tiles", "contract_tiles", "interpret")
+)
 def range_onehot_unpermute(
     route_output: jax.Array,
     argsort_revert_indices: jax.Array,
@@ -244,6 +267,7 @@ def range_onehot_unpermute(
     *,
     topk: int,
     chunk_tiles: int = _CHUNK_TILES,
+    contract_tiles: tuple[int, ...] = _CONTRACT_TILES,
     interpret: bool = False,
 ) -> jax.Array:
     """``out[t] = sum_k valid[t, k] * weights[t, k] * route_output[revert[t, k]]``.
@@ -258,10 +282,6 @@ def range_onehot_unpermute(
     blocks = pl.cdiv(tokens, _BLOCK_TOKENS)
     pad = blocks * _BLOCK_TOKENS - tokens
     max_tiles = _max_block_tiles(topk, num_experts)
-    if chunk_tiles % _STEP_TILES:
-        raise ValueError(
-            f"chunk_tiles={chunk_tiles} is not a multiple of {_STEP_TILES}"
-        )
 
     revert = argsort_revert_indices.reshape(tokens, topk)
     valid = valid_mask.reshape(tokens, topk)
@@ -303,13 +323,18 @@ def range_onehot_unpermute(
 
     vmem_limit = _vmem_bytes(hidden, topk, chunk_tiles) + 8 * 1024 * 1024
     out = pl.pallas_call(
-        functools.partial(_kernel, max_tiles=max_tiles, chunk_tiles=chunk_tiles),
+        functools.partial(
+            _kernel,
+            max_tiles=max_tiles,
+            chunk_tiles=chunk_tiles,
+            contract_tiles=contract_tiles,
+        ),
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=2,
             grid=(blocks,),
             in_specs=[
-                pl.BlockSpec((_BLOCK_TOKENS, topk), lambda i, *_: (i, 0)),
-                pl.BlockSpec((_BLOCK_TOKENS, topk), lambda i, *_: (i, 0)),
+                pl.BlockSpec((topk, _BLOCK_TOKENS), lambda i, *_: (0, i)),
+                pl.BlockSpec((topk, _BLOCK_TOKENS), lambda i, *_: (0, i)),
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec((_BLOCK_TOKENS, hidden), lambda i, *_: (i, 0)),
@@ -318,8 +343,6 @@ def range_onehot_unpermute(
                 pltpu.SemaphoreType.DMA((2,)),
                 pltpu.SMEM((1,), jnp.int32),
                 pltpu.VMEM((_BLOCK_TOKENS, hidden), jnp.float32),
-                pltpu.VMEM((topk, _BLOCK_TOKENS, 128), jnp.int32),
-                pltpu.VMEM((topk, _BLOCK_TOKENS, 128), jnp.float32),
             ],
         ),
         out_shape=jax.ShapeDtypeStruct(
@@ -332,8 +355,8 @@ def range_onehot_unpermute(
     )(
         tiles.reshape(-1).astype(jnp.int32),
         ntiles,
-        q.astype(jnp.int32),
-        w,
+        q.astype(jnp.int32).T,
+        w.T,
         route_output,
     )
     return out[:tokens]
