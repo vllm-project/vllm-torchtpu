@@ -376,6 +376,11 @@
       "concise_description": "Could not import `l4_agree` from `vllm_torchtpu.runner`"
     },
     {
+      "path": "src/vllm_torchtpu/spec_decode/draft_one.py",
+      "name": "missing-attribute",
+      "concise_description": "No attribute `top_token_ids` in module `vllm_torchtpu.runner.greedy_top_tokens`"
+    },
+    {
       "path": "src/vllm_torchtpu/spec_decode/eagle3.py",
       "name": "missing-attribute",
       "concise_description": "Object of type `TokenPaddingState | _RowSubsetPadding` has no attribute `write_lean`"

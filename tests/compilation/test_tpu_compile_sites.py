@@ -131,6 +131,10 @@ NAMED_EXCEPTIONS = {
         "the submitted async draft seed / seed inputs / int64 index programs, "
         "wrapped by _static_shape_args; tpu_compile is a TPU A/B follow-up"
     ),
+    ("spec_decode/draft_one.py", ""): (
+        "the submitted folded draft seed, wrapped by "
+        "eagle3._static_shape_args; tpu_compile is a TPU A/B follow-up"
+    ),
 }
 
 
