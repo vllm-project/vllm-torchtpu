@@ -1512,6 +1512,54 @@ def _patch_vllm_block_pool_lifo_free() -> None:
     logger.info("Applied LIFO free-block patch (pre-vllm#48017 order) to BlockPool")
 
 
+def _leading_nulls(blocks) -> int:
+    """Length of the null-placeholder run `blocks` starts with.
+
+    A sliding-window group keeps one entry per block of the request's whole
+    context and replaces each block that leaves the window with the pool's
+    null block. A DeepSeek-V4.1 request has six such groups of 64-token
+    blocks: ~65k placeholders at a 690k-token context, a few real blocks each.
+    `list.count` passes a placeholder by identity in ~1 ns, a Python loop needs
+    ~15. Returns 0 when real blocks sit between placeholders.
+    """
+    if not blocks or not blocks[0].is_null:
+        return 0
+    null = blocks[0]
+    nulls = blocks.count(null)
+    return nulls if blocks[:nulls].count(null) == nulls else 0
+
+
+def _patch_vllm_free_skips_null_blocks() -> None:
+    """Free a request's blocks without walking its null placeholders.
+
+    `BlockPool.free_blocks` does nothing for a placeholder but lower the null
+    block's reference count, one entry at a time, on the engine loop between a
+    step's output and the next step. This lowers the count at once and hands
+    over the real blocks in the same order, so the pool ends in the same state.
+    Both ways a request's blocks go back read `pop_blocks_for_free`: `free`, and
+    the deferred free of a request that finishes with a step still in flight.
+    """
+    import functools
+
+    from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
+
+    original = SingleTypeKVCacheManager.pop_blocks_for_free
+    if getattr(original, "_tpu_skip_null_free", False):
+        return
+
+    @functools.wraps(original)
+    def pop_blocks_for_free(self, request_id: str) -> list:
+        blocks = original(self, request_id)
+        null = self._null_block
+        real = [b for b in blocks[_leading_nulls(blocks) :] if b is not null]
+        null.ref_cnt -= len(blocks) - len(real)
+        return real
+
+    pop_blocks_for_free._tpu_skip_null_free = True  # type: ignore[attr-defined]
+    SingleTypeKVCacheManager.pop_blocks_for_free = pop_blocks_for_free
+    logger.info("Applied TPU patch: free request blocks without null placeholders.")
+
+
 def _patch_vllm_same_step_prefix_hits() -> None:
     """Keep prefix-cache hits off blocks the current step has not written.
 
