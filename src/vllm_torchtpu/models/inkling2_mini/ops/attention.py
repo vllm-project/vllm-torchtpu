@@ -53,7 +53,6 @@ import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 from vllm_torchtpu.models.inkling2_mini.kernels import rel_sink_attention
 from vllm_torchtpu.models.inkling2_mini.ops.ragged import (
@@ -152,8 +151,9 @@ def rel_sink_paged_attention(
       q: ``[T, Hq, D]``; k, v: ``[T, Hkv, D]``, in the cache dtype or, for a
         float8_e4m3fn cache, the compute dtype they are cast from.
       rel_states: ``[T, Hq, R]``; rel_proj: ``[R, E]``; sink: ``[T, Hq]``.
-      kv_cache: ``[pages, page_size, 2 * Hkv / packing, packing, D_pad]``, K and
-        V of head ``h`` interleaved at rows ``2h, 2h + 1`` (``merge_kv``).
+      kv_cache: ``[pages, page_size, rows, packing, D]`` (the attention
+        backend's page shape) holding its tokens as
+        ``rel_sink_attention.cache_view`` lays them out.
       block_tables: flat ``[max_num_seqs * pages_per_seq]``.
       seq_lens: ``[max_num_seqs]`` lengths including this step's tokens.
       query_start_loc: ``[max_num_seqs + 1]``.
@@ -163,7 +163,9 @@ def rel_sink_paged_attention(
     """
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
-    num_pages, page_size = kv_cache.shape[:2]
+    num_pages, page_size, _, packing, _ = kv_cache.shape
+    view = rel_sink_attention.cache_view(kv_cache, num_kv_heads)
+    stride = view.shape[0] // num_pages
     max_num_seqs = seq_lens.shape[0]
     pages_per_seq = block_tables.shape[0] // max_num_seqs
     rel_extent = rel_proj.shape[1]
@@ -200,9 +202,24 @@ def rel_sink_paged_attention(
         page_of(sequence_ids, positions // page_size),
         num_pages,
     )
-    kv_cache = kv_cache.at[write_page, positions % page_size].set(
-        merge_kv(k, v), mode="drop"
+    row = positions % page_size
+    view = view.at[write_page * stride, row // packing, :, row % packing].set(
+        jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim),
+        mode="drop",
     )
+    # As the kernel writes whole groups: a request's last group holds zeros
+    # past its tokens.
+    last = token + 1 == qsl[sequence_ids + 1]
+    for j in range(1, packing):
+        tail = row + j
+        view = view.at[
+            jnp.where(
+                last & (row % packing + j < packing), write_page * stride, view.shape[0]
+            ),
+            tail // packing,
+            :,
+            tail % packing,
+        ].set(0, mode="drop")
 
     # Every segment holds at least one token.
     chunk = segment_chunk_tokens(num_tokens, max_num_seqs)
@@ -219,10 +236,10 @@ def rel_sink_paged_attention(
 
     def gather_kv(logical_pages: jax.Array) -> tuple[jax.Array, jax.Array]:
         """K, V ``[S, P * page_size, Hkv, D]`` of logical pages ``[S, P]``."""
-        kv = kv_cache[page_of(seq[:, None], logical_pages)]
-        kv = kv.reshape(num_segments, -1, kv.shape[-3] * kv.shape[-2], kv.shape[-1])
-        kv = kv[:, :, : 2 * num_kv_heads, :head_dim]
-        kv = kv.reshape(*kv.shape[:2], num_kv_heads, 2, head_dim)
+        kv = view[page_of(seq[:, None], logical_pages) * stride]
+        kv = jnp.swapaxes(kv, -3, -2).reshape(
+            num_segments, -1, num_kv_heads, 2, head_dim
+        )
         kv = kv.astype(compute_dtype)
         return kv[..., 0, :], kv[..., 1, :]
 
@@ -334,7 +351,7 @@ def rel_sink_paged_attention(
     flat = out.reshape(num_segments * chunk, num_q_heads, head_dim)
     picked = flat[token_segment * chunk + token - seg_start[token_segment]]
     out = jnp.where((token < total_tokens)[:, None, None], picked, 0)
-    return out.astype(q.dtype), kv_cache
+    return out.astype(q.dtype), view.reshape(kv_cache.shape)
 
 
 def inkling2_attention(

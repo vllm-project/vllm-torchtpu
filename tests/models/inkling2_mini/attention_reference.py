@@ -20,10 +20,14 @@ from __future__ import annotations
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.kernels.ragged_paged_attention.v3.kernel import merge_kv
 from vllm_torchtpu.layers.core.mamba_utils import (
     clip_query_start_loc,
     token_sequence_ids,
+)
+from vllm_torchtpu.models.inkling2_mini.kernels.rel_sink_attention import (
+    cache_tokens,
+    cache_view,
+    view_of_tokens,
 )
 
 
@@ -46,7 +50,10 @@ def segment_loop_attention(
     """Same contract as ``ops.attention.rel_sink_paged_attention``."""
     num_tokens, num_q_heads, head_dim = q.shape
     num_kv_heads = k.shape[1]
-    num_pages, page_size = kv_cache.shape[:2]
+    num_pages, page_size, _, packing, _ = kv_cache.shape
+    # By token: [pages, page_size, 2 * Hkv, D], head h's K and V at 2h, 2h + 1.
+    tokens = cache_tokens(cache_view(kv_cache, num_kv_heads))
+    stride = tokens.shape[0] // num_pages
     max_num_seqs = seq_lens.shape[0]
     pages_per_seq = block_tables.shape[0] // max_num_seqs
     rel_extent = rel_proj.shape[1]
@@ -66,9 +73,22 @@ def segment_loop_attention(
     write_page = jnp.where(
         token < total_tokens, page_of(sequence_ids, positions // page_size), num_pages
     )
-    kv_cache = kv_cache.at[write_page, positions % page_size].set(
-        merge_kv(k, v), mode="drop"
+    tokens = tokens.at[write_page * stride, positions % page_size].set(
+        jnp.stack([k, v], axis=2).reshape(num_tokens, 2 * num_kv_heads, head_dim),
+        mode="drop",
     )
+    # A request's last group holds zeros past its tokens.
+    last = token + 1 == qsl[sequence_ids + 1]
+    for j in range(1, packing):
+        tail = positions % page_size + j
+        tokens = tokens.at[
+            jnp.where(
+                last & (positions % packing + j < packing),
+                write_page * stride,
+                num_pages * stride,
+            ),
+            tail,
+        ].set(0, mode="drop")
 
     chunk = max(1, min(128, num_tokens // max_num_seqs))
     num_segments = -(-num_tokens // chunk) + max_num_seqs
@@ -104,10 +124,7 @@ def segment_loop_attention(
         else:
             first_page = jnp.maximum(q_pos[0] - sliding_window + 1, 0) // page_size
         pages = page_of(seq, first_page + jnp.arange(window_pages, dtype=jnp.int32))
-        kv = kv_cache[pages].reshape(num_keys, -1, kv_cache.shape[-1])
-        kv = kv[:, : 2 * num_kv_heads, :head_dim].reshape(
-            num_keys, num_kv_heads, 2, head_dim
-        )
+        kv = tokens[pages * stride].reshape(num_keys, num_kv_heads, 2, head_dim)
         dist = q_pos[:, None] - (first_page * page_size + jnp.arange(num_keys))
         allowed = live[:, None] & (dist >= 0)
         if sliding_window is not None:
@@ -147,4 +164,4 @@ def segment_loop_attention(
     out = jax.lax.fori_loop(
         0, seg_count, body, jnp.zeros((num_tokens, num_q_heads, head_dim), q.dtype)
     )
-    return out, kv_cache
+    return out, view_of_tokens(tokens, packing).reshape(kv_cache.shape)

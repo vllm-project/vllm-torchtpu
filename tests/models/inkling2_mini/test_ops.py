@@ -112,23 +112,32 @@ def _run_attention(
     cache = _bf16(rng, (num_pages, bs, rows // packing, packing, _HEAD_DIM)).astype(
         case.kv_dtype
     )
+    # The cache by token, [pages * stride, page_size, 2 * kv_heads, head_dim]:
+    # head h's K and V at rows 2h, 2h + 1 (the kernel's cache_view).
+    tokens = np.array(
+        rel_sink_attention.cache_tokens(rel_sink_attention.cache_view(cache, kv_heads))
+    )
+    stride = tokens.shape[0] // num_pages
     owned = rng.permutation(np.arange(1, num_pages))
     tables = np.zeros((case.max_num_seqs, pages_per_seq), np.int32)
     used = 0
-    if case.unwritten is not None:
-        cache = np.array(cache)
     for i, (req, n) in enumerate(zip(case.reqs, pages_needed, strict=True)):
         tables[i, :n] = owned[used : used + n]
         used += n
         if case.unwritten is not None:
-            cache[tables[i, n - 1], req.context - (n - 1) * bs :] = case.unwritten
+            tokens[tables[i, n - 1] * stride, req.context - (n - 1) * bs :] = (
+                case.unwritten
+            )
         if case.window is not None:
             # vLLM's sliding-window manager frees pages left of the window.
             first_live = max(req.context - case.window + 1, 0) // bs
             tables[i, :first_live] = 0
     if case.unwritten is not None:
-        cache[0] = cache[owned[used:]] = case.unwritten
-        cache = jnp.asarray(cache)
+        tokens[0] = case.unwritten
+        tokens[owned[used:] * stride] = case.unwritten
+    cache = jnp.asarray(
+        rel_sink_attention.view_of_tokens(jnp.asarray(tokens), packing)
+    ).reshape(cache.shape)
     qsl, seq_lens, dist = _metadata(case.reqs, case.max_num_seqs)
 
     t = case.num_tokens
@@ -151,25 +160,26 @@ def _run_attention(
         jnp.asarray(dist),
     )  # fmt: skip
 
-    cache_np = np.asarray(cache).copy()
+    expected = tokens.copy()
     for i, req in enumerate(case.reqs):
         tok = slice(qsl[i], qsl[i + 1])
         positions = np.arange(req.context, req.seq_len)
-        pages = tables[i, positions // bs]
-        flat = cache_np[pages, positions % bs].reshape(req.query, -1, _HEAD_DIM)
-        flat[:, 0 : 2 * kv_heads : 2] = np.asarray(k[tok].astype(case.kv_dtype))
-        flat[:, 1 : 2 * kv_heads : 2] = np.asarray(v[tok].astype(case.kv_dtype))
-        flat[:, 2 * kv_heads :] = 0  # merge_kv zero-pads the packed rows
-        cache_np[pages, positions % bs] = flat.reshape(req.query, *cache_np.shape[2:])
+        pages = tables[i, positions // bs] * stride
+        kv = jnp.stack([k[tok], v[tok]], axis=2).astype(case.kv_dtype)
+        expected[pages, positions % bs] = np.asarray(kv).reshape(
+            req.query, -1, _HEAD_DIM
+        )
+        # The request's last group holds zeros past its tokens.
+        tail = np.arange(req.seq_len, -(-req.seq_len // packing) * packing)
+        tail = tail[tail // bs == (req.seq_len - 1) // bs]
+        expected[tables[i, tail // bs] * stride, tail % bs] = 0
         # Keys of every position, read from the expected cache.
         all_pos = np.arange(req.seq_len)
-        kv = cache_np[tables[i, all_pos // bs], all_pos % bs].reshape(
-            req.seq_len, -1, _HEAD_DIM
-        )
-        expected = reference.attention(
+        kv = expected[tables[i, all_pos // bs] * stride, all_pos % bs]
+        expected_out = reference.attention(
             _f64(q[tok]),
-            np.asarray(kv[:, 0 : 2 * kv_heads : 2], np.float64),
-            np.asarray(kv[:, 1 : 2 * kv_heads : 2], np.float64),
+            np.asarray(kv[:, 0::2], np.float64),
+            np.asarray(kv[:, 1::2], np.float64),
             _f64(rel_states[tok]),
             _f64(rel_proj),
             _f64(sink[tok]),
@@ -177,11 +187,13 @@ def _run_attention(
             scale=scale,
             window=case.window,
         )
-        np.testing.assert_allclose(_f64(out[tok]), expected, **_ATTN_TOL)
+        np.testing.assert_allclose(_f64(out[tok]), expected_out, **_ATTN_TOL)
     total = qsl[-1]
     assert not np.any(_f64(out[total:])), "padded tokens must return zeros"
+    expected = rel_sink_attention.view_of_tokens(jnp.asarray(expected), packing)
     np.testing.assert_array_equal(
-        np.asarray(new_cache).view(np.uint8), cache_np.view(np.uint8)
+        np.asarray(new_cache).view(np.uint8),
+        np.asarray(expected).reshape(cache.shape).view(np.uint8),
     )
 
 
