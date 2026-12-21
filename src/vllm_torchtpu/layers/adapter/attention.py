@@ -1696,7 +1696,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     )
                 self.dcp_world_size = int(dcp_group.world_size)
                 self.dcp_rank = int(dcp_group.rank_in_group)
-                k_scale_tensor = getattr(layer, "_k_scale", None)
+                k_scale_tensor: Any = getattr(layer, "_k_scale", None)
                 rank_device = (
                     k_scale_tensor.device
                     if isinstance(k_scale_tensor, torch.Tensor)
