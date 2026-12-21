@@ -115,9 +115,29 @@ def supported(rows: int, k: int, n: int, blocks: int, quantize: bool = False) ->
     )
 
 
+def _select(values: tuple[int, ...], i):
+    """``values[i]`` for a static tuple and a scalar index: a select chain
+    (no table operand to copy into SMEM)."""
+    if isinstance(i, int):
+        return jnp.int32(values[i])
+    v = jnp.int32(values[-1])
+    for x in range(len(values) - 2, -1, -1):
+        v = jnp.where(i == x, jnp.int32(values[x]), v)
+    return v
+
+
+def _lookup(table: tuple[tuple[int, ...], ...], row, i):
+    """``table[row][i]`` (`_order_table`) as code; one select chain over ``i``
+    when every rank has the same order."""
+    if len(set(table)) == 1:
+        return _select(table[0], i)
+    v = _select(table[-1], i)
+    for r in range(len(table) - 2, -1, -1):
+        v = jnp.where(row == r, _select(table[r], i), v)
+    return v
+
+
 def _kernel(
-    order_ref,
-    send_ref,
     rank_ref,
     *refs,
     axis,
@@ -125,13 +145,16 @@ def _kernel(
     quantize,
     exchange_scales,
     lookup,
+    order,
+    send_order,
 ):
     """Grid (block step j, column tile c). Step j multiplies slot ``order[j]``
     of ``recv`` (the rows source ``(rank + slot) % E`` sent; slot 0 is this
     rank's own block) by weight block ``order[j]`` (the replicated weight's
     block of that source), once the block is shifted onto the rows' largest
-    scale. The sends go out in ``send`` order, ``window`` in flight. Both
-    orders are this rank's rows of the ``[E, E]`` tables (flattened).
+    scale. The sends go out in ``send_order``, ``window`` in flight. Both
+    orders are this rank's rows of the static ``[E][E]`` tables, compiled in
+    (`_lookup`; the send order into ``send_tab`` at the first step).
 
     ``quantize``: ``q_ref`` holds bf16 rows and ``qs_ref`` their scales
     (lane-dense ``[E, R]``); before step 0 the E - 1 blocks to send are
@@ -148,6 +171,7 @@ def _kernel(
     scratch first."""
     scale_sems = ()
     refs = list(refs)
+    send_tab = refs.pop()
     t_ref = refs.pop(2) if lookup else None
     qs_lookup = refs.pop() if lookup else None
     if quantize and exchange_scales:
@@ -168,11 +192,11 @@ def _kernel(
     tn = w_ref.shape[2]
     tm = _row_tile(rows)
     me = rank_ref[0]
-    slot = order_ref[me * blocks + j]
+    slot = _lookup(order, me, j)
 
     def send(i):
         # Rank me - s receives this rank's i-th sent block in its slot s.
-        s = send_ref[me * blocks + i]
+        s = send_tab[i]
         dst = (me + blocks - s) % blocks
         return pltpu.make_async_remote_copy(
             qbuf.at[s - 1] if quantize else q_ref.at[dst],
@@ -229,7 +253,7 @@ def _kernel(
 
         def chunk(n):
             p, part = n // per, n % per
-            s = send_ref[me * blocks + (p + 1) % blocks]
+            s = send_tab[(p + 1) % blocks]
             src = (me + blocks - s) % blocks
             return s, src, pl.multiple_of(part * ch, ch)
 
@@ -305,6 +329,9 @@ def _kernel(
 
     @pl.when((j == 0) & (c == 0))
     def _():
+        # This rank's send order, read by every send from here on.
+        for i in range(blocks):
+            send_tab[i] = _select(tuple(row[i] for row in send_order), me)
         if lookup:
             for lane in range(0, rows, 128):
                 lanes = pl.ds(lane, 128)
@@ -486,7 +513,7 @@ def exchange_o_proj(
     # sent in the same order.
     assert window == blocks - 1 or send_order == order, (window, send_order)
     tn = _TN
-    lane_dense = pl.BlockSpec((blocks, rows), lambda j, c, o, so, rk: (0, 0))
+    lane_dense = pl.BlockSpec((blocks, rows), lambda j, c, rk: (0, 0))
     in_specs = [pl.BlockSpec(memory_space=pl.ANY)]
     operands = [q]
     if quantize:
@@ -495,14 +522,14 @@ def exchange_o_proj(
     if lookup:
         table_shape = sp_quant_rows.SCALE_TABLE_SHAPE
         assert scale_table.shape == table_shape and rows % 128 == 0, rows
-        in_specs.append(pl.BlockSpec(table_shape, lambda j, c, o, so, rk: (0, 0)))
+        in_specs.append(pl.BlockSpec(table_shape, lambda j, c, rk: (0, 0)))
         operands.append(scale_table)
     if not exchange_scales:
         in_specs.append(lane_dense)
         operands.append(r.reshape(blocks, rows))
     in_specs += [
-        pl.BlockSpec((1, k, tn), lambda j, c, o, so, rk: (o[rk[0] * blocks + j], 0, c)),
-        pl.BlockSpec((1, tn), lambda j, c, o, so, rk: (0, c)),
+        pl.BlockSpec((1, k, tn), lambda j, c, rk: (_lookup(order, rk[0], j), 0, c)),
+        pl.BlockSpec((1, tn), lambda j, c, rk: (0, c)),
     ]
     operands += [w, s.astype(jnp.float32).reshape(1, n)]
     scratch = [
@@ -527,13 +554,14 @@ def exchange_o_proj(
         ]
     if lookup:
         scratch.append(pltpu.VMEM((blocks, rows), jnp.float32))
+    scratch.append(pltpu.SMEM((blocks,), jnp.int32))  # this rank's send order
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3,
+        num_scalar_prefetch=1,
         grid=(blocks, n // tn),
         in_specs=in_specs,
         # Written at the last step only: the block index stays put until then.
         out_specs=pl.BlockSpec(
-            (rows, tn), lambda j, c, o, so, rk: (0, jnp.where(j == blocks - 1, c, 0))
+            (rows, tn), lambda j, c, rk: (0, jnp.where(j == blocks - 1, c, 0))
         ),
         scratch_shapes=scratch,
     )
@@ -545,6 +573,8 @@ def exchange_o_proj(
             quantize=quantize,
             exchange_scales=exchange_scales,
             lookup=lookup,
+            order=order,
+            send_order=send_order,
         ),
         grid_spec=grid_spec,
         out_shape=jax.ShapeDtypeStruct((rows, n), jnp.bfloat16),
@@ -552,12 +582,15 @@ def exchange_o_proj(
             dimension_semantics=("arbitrary", "arbitrary"),
             collective_id=_COLLECTIVE_ID,
             vmem_limit_bytes=vmem_limit_bytes(rows, k, n, blocks, quantize),
+            # Every DMA is waited before the kernel ends and every slot, rank
+            # and row offset comes from the validated order tables or rank
+            # arithmetic: no Mosaic bounds or exit-semaphore checks.
+            disable_bounds_checks=True,
+            disable_semaphore_checks=True,
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
         name="minimax_m3_sp_o_exchange",
     )(
-        jnp.asarray(order, jnp.int32).reshape(-1),
-        jnp.asarray(send_order, jnp.int32).reshape(-1),
         jnp.reshape(rank, (1,)).astype(jnp.int32),
         *operands,
     )
