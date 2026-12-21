@@ -543,17 +543,17 @@ def test_pallas_combine_kernel_isolates_nan_arrivals_on_unrouted_padded_tokens(
         pos[active:] = sentinel_ranks
         mirror_pos[active:] = sentinel_ranks
         topk_weights[active:] = 0.0
-        row_routes = jnp.asarray([[True]] * active + [[False]] * padded)
 
-        combined = layer._combine_arrivals(
-            arrivals,
-            arrival_scales,
-            jnp.asarray(pos),
-            jnp.asarray(mirror_pos),
-            jnp.asarray(topk_weights),
-            jnp.bfloat16,
+        out = np.asarray(
+            layer._combine_arrivals(
+                arrivals,
+                arrival_scales,
+                jnp.asarray(pos),
+                jnp.asarray(mirror_pos),
+                jnp.asarray(topk_weights),
+                jnp.bfloat16,
+            )
         )
-        out = np.asarray(jnp.where(row_routes, combined, jnp.zeros_like(combined)))
 
     assert np.isfinite(out).all()
     np.testing.assert_allclose(out[:active].astype(np.float32), 1.0)

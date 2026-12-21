@@ -118,7 +118,10 @@ def _combine_arrivals(
 
     Both paths fold the arrival row's scale and the router weight into one
     coefficient over K * t_local values, so each of the K * t_local * hidden
-    elements is multiplied once rather than twice.
+    elements is multiplied once rather than twice. A slot with a zero router
+    weight (a row that routed nowhere: its weights are zeroed) gets a zero
+    coefficient and adds zero, not zero times the arrival row and mirror
+    lane it reads, which nobody wrote.
     """
     t_local, topk = pos.shape
     recv_rows, lane_blocks, lanes = arrivals.shape
@@ -135,6 +138,9 @@ def _combine_arrivals(
         shift = pow2_shift(tile_m, "the mirror's lane count")
         scl = jnp.minimum(mirror_pos, mirror_sublanes * tile_m - 1)
         coef = coef * arrival_scales[jnp.right_shift(scl, shift), scl & (tile_m - 1)]
+        # A routeless slot's mirror lane was never written either: keep its
+        # coefficient the zero its weight is, not zero times that lane.
+        coef = jnp.where(topk_weights != 0, coef, 0.0)
     if combine_step_tokens(t_local):
         combine = build_combine_kernel(
             t_local=t_local,
@@ -153,7 +159,8 @@ def _combine_arrivals(
             rows_fp8, (k * t_local, 0, 0), ((k + 1) * t_local, lane_blocks, lanes)
         )
         slot_coef = lax.slice(coef_k, (k * t_local,), ((k + 1) * t_local,))
-        terms.append(slot_rows.astype(jnp.float32) * slot_coef[:, None, None])
+        c = slot_coef[:, None, None]
+        terms.append(jnp.where(c != 0, slot_rows.astype(jnp.float32) * c, 0.0))
     return cast(jax.Array, sum(terms)).astype(out_dtype).reshape(t_local, hidden)
 
 
@@ -660,7 +667,6 @@ def fused_ep_moe_v2(
         local_blocks,
         block_hist,
         topk_weights,
-        row_routes,
         rank_l,
         w1_l,
         w2_l,
@@ -821,12 +827,10 @@ def fused_ep_moe_v2(
                 (t_local, topk),
             )
         )
+        # A row that routed nowhere combines to zero (`_combine_arrivals`).
         combined = _combine_arrivals(
             arrivals, arrival_scales, pos, mirror_pos, topk_weights, out_dtype
         )
-        # A row that routed nowhere read arrival rows nobody wrote; its weight is
-        # zero, but zero times an unwritten NaN is not.
-        combined = jnp.where(row_routes, combined, jnp.zeros_like(combined))
         return token_layout.restore(combined, ax)
 
     def local_fn(x_l, rank_l, w1_l, w2_l, *scales_gating_biases):
@@ -836,7 +840,7 @@ def fused_ep_moe_v2(
         )
         gate_l, hash_l, q_l, row_scale_l = quantize_local(x_l, rank_l, gate_l, hash_l)
         q_g = lax.all_gather(q_l, ax, axis=0, tiled=True)
-        topk_weights, packed, local_blocks, block_hist, row_routes = select_local(
+        topk_weights, packed, local_blocks, block_hist, _ = select_local(
             gate_l, hash_l, score_bias_l, row_scale_l
         )
         exchange = lax.all_gather(packed, ax, axis=0, tiled=True).reshape(
@@ -848,7 +852,6 @@ def fused_ep_moe_v2(
             local_blocks,
             block_hist,
             topk_weights,
-            row_routes,
             rank_l,
             w1_l,
             w2_l,
@@ -890,18 +893,12 @@ def fused_ep_moe_v2(
             t_local * topk // block, block
         )
         block_hist = pair_block_hist(local_blocks, e_total)
-        # select_local sends every pair of a row that routes nowhere to
-        # e_total, so the payload carries row_routes without another operand.
-        row_routes = jnp.any(
-            local_blocks.reshape(t_local, topk) != e_total, axis=-1, keepdims=True
-        )
         return compute_local(
             q_g,
             exchange,
             local_blocks,
             block_hist,
             topk_weights,
-            row_routes,
             rank_l,
             w1_l,
             w2_l,

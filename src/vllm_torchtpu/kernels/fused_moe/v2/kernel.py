@@ -2379,7 +2379,8 @@ def combine_step_tokens(t_local):
 
 
 def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out_dtype):
-    """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]].
+    """out[i] = sum_k coef[i, k] * arrivals[pos[i * topk + k]], over the slots
+    whose coef is nonzero (a slot that routed nowhere reads an unwritten row).
 
     `pos` is a scalar-prefetch table of arrival rows, already clamped into the
     buffer; `coef` is the arrival row's scale folded with the router weight and
@@ -2419,9 +2420,13 @@ def _build_combine_kernel(*, t_local, topk, hidden, lane_blocks, wire_dtype, out
             """One token's weighted sum, in the arrival rows' own layout."""
             acc = None
             for k in range(topk):
-                term = (
-                    rows_vm[parity, k * tb + i].astype(jnp.float32)
-                    * coef_sm[(base + i) * topk + k]
+                coef = coef_sm[(base + i) * topk + k]
+                # A zero coefficient is a slot that routed nowhere, whose
+                # arrival row nobody wrote: zero it rather than multiply.
+                term = jnp.where(
+                    coef != 0,
+                    rows_vm[parity, k * tb + i].astype(jnp.float32) * coef,
+                    0.0,
                 )
                 acc = term if acc is None else acc + term
             tile_vm[i] = cast(jax.Array, acc).astype(out_dtype)
