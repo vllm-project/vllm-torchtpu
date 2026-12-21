@@ -41,7 +41,7 @@ from .fp8.tuned import PACKED_FP8_MQA_CONFIG
 from .publication import BLOCK_RADIX_BUCKETS, Radix
 
 # Limit the shared live score buffer to 512 MiB (128M FP32 elements).
-_FUSED_SCORE_ELEMENTS = 1 << 27
+FUSED_SCORE_ELEMENTS = 1 << 27
 # Cap wrapped rings at 8 SparseCore waves so TC stays ahead of SC within the
 # 512 MiB transient HBM budget.
 _MAX_RING_WAVES = 8
@@ -190,9 +190,9 @@ def _ring_geometry(
 ) -> tuple[int, int, bool]:
     """Return ``(stride, ring_rows, use_ring_wrap)`` bounded by 512 MiB."""
     stride = sc_num_cores * sc_num_subcores
-    if tokens * capacity <= _FUSED_SCORE_ELEMENTS:
+    if tokens * capacity <= FUSED_SCORE_ELEMENTS:
         return stride, tokens, False
-    max_rows = (_FUSED_SCORE_ELEMENTS // capacity) // stride * stride
+    max_rows = (FUSED_SCORE_ELEMENTS // capacity) // stride * stride
     if max_rows < 2 * stride:
         return 0, 0, False
     return stride, min(max_rows, _MAX_RING_WAVES * stride), True
@@ -292,6 +292,11 @@ def is_supported(
         )
         is not None
     )
+
+
+def can_skip_short_rows(topk: int, maxima_block: int, publish: int) -> bool:
+    """Return True when short rows (length <= topk) fit within published blocks."""
+    return not publish or pl.cdiv(topk, maxima_block) <= publish
 
 
 # ---------------------------------------------------------------------------
@@ -1173,22 +1178,34 @@ class _ScKernel:
             self.send_ack(_i32(_ACK_DONE_SENTINEL), ack_in, wait=True)
 
 
-def _build_sc_kernel(p: _Plan, rows: int, k: int, publish: int, skip_short: bool):
+def _sc_scratch_layout(
+    p: _Plan, k: int, publish: int
+) -> tuple[bool, int, int, int, int, int, int]:
+    """Return ``(cache, s_words, cap, fslots, fchunk, awords, total_words)``."""
     lanes, align, sp = p.sc_lanes, p.info.num_lanes, p.sp
     fold, fine = p.sel_block // p.max_block, sp.fblk != p.sel_block
-    skip = skip_short and (not publish or pl.cdiv(k, sp.fblk) <= publish)
     cache = fine or (p.given and fold == 1 and not publish)
     mchunk = _chunk_size(sp.bw)
     staged = fold * mchunk if fold > 1 else lanes
     s_words = sp.buffers * p.capacity if sp.resident else staged
     avail = p.sc_vmem_bytes // 4 - sp.fixed_words - align * lanes
-    units = min(p.capacity // align, avail // (align + align // p.max_block))
+    units = max(0, min(p.capacity // align, avail // (align + align // p.max_block)))
     cap = units * align if cache else 0
     fslots = _align(cap // p.max_block, align)
     awords = max(sp.bw + s_words + sp.fetched_words, cap + fslots) if cache else 0
     if fine and cap + fslots >= sp.bw + 2 * staged + sp.fetched_words:
         s_words = 2 * staged
     fchunk = max(align, min(staged, mchunk * (s_words // (2 * mchunk))))
+    dyn_words = awords if cache else (s_words + sp.bw + sp.fetched_words)
+    # fixed_words covers sc_bufs (including k and align) plus the wrap ack word.
+    total_words = sp.fixed_words + dyn_words
+    return cache, s_words, cap, fslots, fchunk, awords, total_words
+
+
+def _build_sc_kernel(p: _Plan, rows: int, k: int, publish: int, skip_short: bool):
+    align, sp = p.info.num_lanes, p.sp
+    skip = skip_short and can_skip_short_rows(k, sp.fblk, publish)
+    cache, s_words, cap, fslots, fchunk, awords, _ = _sc_scratch_layout(p, k, publish)
 
     lens = (BLOCK_RADIX_BUCKETS, sp.saved_hist_words, sp.blocks, sp.keys_words)
     sc_bufs = (*map(_v, (*lens, k, sp.limit_words, align)),)
@@ -1271,7 +1288,7 @@ def fused_score_and_block_topk(
         )
 
     lanes, cap, wrap = p.info.num_lanes, p.capacity, p.wrap
-    eff_skip = skip_short_rows and (not publish or pl.cdiv(topk, p.sp.fblk) <= publish)
+    eff_skip = skip_short_rows and can_skip_short_rows(topk, p.sp.fblk, publish)
     row_shift = 4 if max(b.shape[0] for b in banks) <= 1 << 27 else 2
     table, valid_pages = common._dense_page_table(
         page_table, layout, banks[0].shape[0], cap, p.key_tile, lanes, row_shift

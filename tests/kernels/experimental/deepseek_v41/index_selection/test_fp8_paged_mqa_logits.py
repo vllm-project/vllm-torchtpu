@@ -30,7 +30,6 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import 
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
     PAGE_ROWS,
     PackedFP8Layout,
-    quantize_index_rows,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.tuned import (
     indexer_query_rows,
@@ -39,28 +38,10 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.selection i
     even_untiled_rows,
 )
 
+from .fp8_test_utils import pack_fp8_keys as _pack
+
 _detect_resident = dense_logits_v2._detect_resident
 fp8_paged_mqa_logits = dense_logits_v2.fp8_paged_mqa_logits
-
-
-def _pack(keys, layout):
-    """Feature-major pages: field f of record r at row-word f * page_size + r."""
-    values, scales, _ = quantize_index_rows(keys)
-    bits = np.asarray(jax.lax.bitcast_convert_type(values, jnp.uint8))
-    bits = bits.astype(np.uint32).reshape(-1, 32, 4)
-    words = bits[..., 0] | bits[..., 1] << 8 | bits[..., 2] << 16 | bits[..., 3] << 24
-    fields = np.concatenate(
-        (words.view(np.int32), np.asarray(scales).view(np.int32)[:, None]), axis=1
-    )
-    size, records = layout.page_size, np.arange(len(keys))
-    words_at = (records // size * layout.page_stride * 128)[:, None]
-    words_at = (
-        words_at + np.arange(PAGE_ROWS)[None, :] * size + (records % size)[:, None]
-    )
-    pool = np.zeros(layout.pages * layout.page_stride * 128, np.int32)
-    pool[words_at] = fields
-    dequantized = values.astype(jnp.float32) * scales[:, None]
-    return pool.reshape(-1, 128), dequantized
 
 
 def _require_tpu_v7():
@@ -332,8 +313,16 @@ def test_visible_only_matches_plain_scores(weight_sign, page_size, max_model_len
 
     plain = np.asarray(run(visible_only=False))
     trimmed = np.asarray(run(visible_only=True))
-    for row, length in enumerate(lengths):
-        np.testing.assert_array_equal(trimmed[row, :length], plain[row, :length])
+    starts = np.concatenate(([0], np.cumsum(counts)))
+    position = np.arange(max_model_len)
+    for req in range(len(counts)):
+        pages = table[req][position // page_size]
+        for row in range(int(starts[req]), int(starts[req + 1])):
+            length = int(lengths[row])
+            visible = (position < length) & (pages >= 0)
+            assert not np.isnan(plain[row, visible]).any()
+            np.testing.assert_array_equal(np.isneginf(plain[row]), ~visible)
+            np.testing.assert_array_equal(trimmed[row, :length], plain[row, :length])
 
 
 def _assert_scores_match_reference(

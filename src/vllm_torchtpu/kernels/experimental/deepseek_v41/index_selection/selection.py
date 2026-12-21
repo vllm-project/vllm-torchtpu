@@ -39,7 +39,7 @@ from .pipeline import pipeline_score_topk
 _BLOCK_TOPK_BLOCK = 8
 
 # Limit the live score buffer to 512 MiB (128M FP32 elements).
-_INDEX_UNTILED_SCORE_ELEMENTS = fused_score_topk._FUSED_SCORE_ELEMENTS
+_INDEX_UNTILED_SCORE_ELEMENTS = fused_score_topk.FUSED_SCORE_ELEMENTS
 
 # Minimum token bucket size for emitting a short-context entry branch in
 # select_topk_indices. Keeps decode buckets (e.g. 96/192/288) free of
@@ -172,8 +172,8 @@ def select_topk_indices(
             query_tile,
             layout,
         ):
-            fused_skip_short = (
-                not publish or (topk + maxima_block - 1) // maxima_block <= publish
+            fused_skip_short = fused_score_topk.can_skip_short_rows(
+                topk, maxima_block, publish
             )
             selected = fused_score_topk.fused_score_and_block_topk(
                 q,

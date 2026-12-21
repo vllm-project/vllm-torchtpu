@@ -162,7 +162,8 @@ def test_select_topk_tiles(monkeypatch, case):
 
 
 @pytest.mark.parametrize(
-    "mode", ["fused_skip_short", "fused_finalize", "streaming_blocks"]
+    "mode",
+    ["fused_no_blocks", "fused_skip_short", "fused_finalize", "streaming_blocks"],
 )
 def test_select_topk_blocks_publishing(monkeypatch, mode):
     info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
@@ -291,7 +292,9 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
     requests = (jnp.arange(tokens) >= split).astype(jnp.int32).at[-1].set(-1)
     lengths = np.arange(tokens, dtype=np.int32) + 10
     rows = jnp.arange(tokens)
-    if mode == "streaming_blocks":
+    if mode == "fused_no_blocks":
+        blocks = None
+    elif mode == "streaming_blocks":
         blocks = selection.TileBlocks(count=2, block_size=2, publish=stub_publish)
     elif mode == "fused_skip_short":
         blocks = selection.TileBlocks(
@@ -308,7 +311,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
             publish=lambda *a, **kw: pytest.fail("fused path publishes directly"),
         )
     # Pass raw width=200 (not 128-aligned) to verify is_supported sees capacity=256.
-    token_ids, published = selection.select_topk_indices(
+    result = selection.select_topk_indices(
         jnp.broadcast_to(rows[:, None, None], (tokens, 32, 128)),
         (),
         jnp.array([[2, 0, 1], [3, 1, 0]], jnp.int32),
@@ -324,6 +327,11 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         from_scores=lambda *a, **kw: pytest.fail("should use stream_select"),
         blocks=blocks,
     )
+    if blocks is None:
+        assert isinstance(result, jax.Array)
+        token_ids, published = result, None
+    else:
+        token_ids, published = result
 
     assert supported_widths == [(256, 4)]
     expected_lengths = lengths.copy()
@@ -361,7 +369,7 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
         np.testing.assert_array_equal(call["offsets"], [0, 6, 12])
         assert call["topk"] == 4
         assert call["width"] == 200
-        assert call["maxima_block"] == 2
+        assert call["query_size"] == 6
         expected_tokens = np.column_stack(
             (
                 np.arange(tokens),
@@ -371,13 +379,20 @@ def test_select_topk_blocks_publishing(monkeypatch, mode):
             )
         )
         np.testing.assert_array_equal(token_ids, expected_tokens)
-        if mode == "fused_skip_short":
+        if mode == "fused_no_blocks":
+            assert call["maxima_block"] == 8
+            assert call["publish"] == 0
+            assert call["skip_short_rows"] is True
+            assert published is None
+        elif mode == "fused_skip_short":
+            assert call["maxima_block"] == 2
             assert call["publish"] == 2
             assert call["skip_short_rows"] is True
             # When skip_short_rows is True, select_topk_indices returns the
             # fused output directly without running finalize().
             np.testing.assert_array_equal(published, expected_tokens[:, :2] + 500)
         else:
+            assert call["maxima_block"] == 2
             assert call["publish"] == 1
             assert call["skip_short_rows"] is False
             expected_pub = expected_tokens[:, :1] + 500

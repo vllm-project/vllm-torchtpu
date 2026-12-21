@@ -29,10 +29,10 @@ from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8 import 
     dense_logits_v2,
 )
 from vllm_torchtpu.kernels.experimental.deepseek_v41.index_selection.fp8.cache import (
-    PAGE_ROWS,
     PackedFP8Layout,
-    quantize_index_rows,
 )
+
+from .fp8_test_utils import pack_fp8_keys
 
 fp8_paged_mqa_logits = dense_logits_v2.fp8_paged_mqa_logits
 
@@ -43,21 +43,7 @@ def _require_tpu_v7():
 
 
 def _pack(keys, layout):
-    values, scales, _ = quantize_index_rows(keys)
-    bits = np.asarray(jax.lax.bitcast_convert_type(values, jnp.uint8))
-    bits = bits.astype(np.uint32).reshape(-1, 32, 4)
-    words = bits[..., 0] | bits[..., 1] << 8 | bits[..., 2] << 16 | bits[..., 3] << 24
-    fields = np.concatenate(
-        (words.view(np.int32), np.asarray(scales).view(np.int32)[:, None]), axis=1
-    )
-    size = layout.page_size
-    records = np.arange(len(keys))
-    words_at = (records // size * layout.page_stride * 128)[:, None]
-    words_at = words_at + np.arange(PAGE_ROWS)[None, :] * size
-    words_at = words_at + (records % size)[:, None]
-    pool = np.zeros(layout.pages * layout.page_stride * 128, np.int32)
-    pool[words_at] = fields
-    return jnp.asarray(pool.reshape(-1, 128))
+    return jnp.asarray(pack_fp8_keys(keys, layout)[0])
 
 
 def _block_maxima(scores, block):
@@ -114,7 +100,7 @@ def test_default_blocks_reserves_extra_block():
 def test_sc_plan_vmem_budget_matches_allocated_scratch(
     rows, width, k, bsz, mblk, pub_fine, publish, wrap
 ):
-    """_sc_plan accepts at exact VMEM fit and rejects 1 byte below."""
+    """_sc_plan accepts at exact VMEM fit, rejects below, and bounds kernel scratch."""
     base_info = pltpu.get_tpu_info_for_chip(pltpu.ChipVersion.TPU_7X, 1)
     plan = fused_score_topk._sc_plan(
         base_info, rows, width, k, bsz, mblk, pub_fine, publish, wrap
@@ -138,12 +124,45 @@ def test_sc_plan_vmem_budget_matches_allocated_scratch(
         )
         return SimpleNamespace(num_lanes=base_info.num_lanes, sparse_core=sc)
 
+    def make_full_plan(info_obj, sp):
+        sc = info_obj.sparse_core
+        stride = sc.num_cores * sc.num_subcores
+        return fused_score_topk._Plan(
+            info=info_obj,
+            sc_cores=sc.num_cores,
+            sc_subcores=sc.num_subcores,
+            sc_lanes=sc.num_lanes,
+            sc_vmem_bytes=sc.vmem_capacity_bytes,
+            tile=6,
+            key_tile=min(width, 65536),
+            plan=[],
+            capacity=width,
+            stride=stride,
+            ring_rows=min(rows, 2 * stride) if wrap else rows,
+            wrap=wrap,
+            given=mblk is not None,
+            sel_block=bsz,
+            max_block=mblk or bsz,
+            sp=sp,
+        )
+
+    # Verify the actual scratch layout allocated by _build_sc_kernel fits VMEM.
+    _, _, _, _, _, _, full_words = fused_score_topk._sc_scratch_layout(
+        make_full_plan(base_info, plan), k, publish
+    )
+    assert 4 * full_words <= base_info.sparse_core.vmem_capacity_bytes
+
+    tight_info = make_info(min_bytes)
     exact = fused_score_topk._sc_plan(
-        make_info(min_bytes), rows, width, k, bsz, mblk, pub_fine, publish, wrap
+        tight_info, rows, width, k, bsz, mblk, pub_fine, publish, wrap
     )
     assert exact is not None
     assert exact.buffers == 1
     assert exact.resident == plan.resident
+    _, _, _, _, _, _, exact_words = fused_score_topk._sc_scratch_layout(
+        make_full_plan(tight_info, exact), k, publish
+    )
+    assert 4 * exact_words <= min_bytes
 
     too_small = fused_score_topk._sc_plan(
         make_info(min_bytes - 4), rows, width, k, bsz, mblk, pub_fine, publish, wrap
@@ -152,6 +171,12 @@ def test_sc_plan_vmem_budget_matches_allocated_scratch(
     # Negative publish/pub_fine must be rejected even when lane-aligned.
     assert (
         fused_score_topk._sc_plan(base_info, rows, width, k, bsz, mblk, 0, -16, wrap)
+        is None
+    )
+    assert (
+        fused_score_topk._sc_plan(
+            base_info, rows, width, k, bsz, mblk, -16, publish, wrap
+        )
         is None
     )
 
@@ -261,7 +286,14 @@ def test_fused_is_supported_and_input_validation(monkeypatch):
 
 
 def _assert_rows_match_reference(
-    selected, published, ref_scores, lengths, check_rows, topk, publish
+    selected,
+    published,
+    ref_scores,
+    lengths,
+    check_rows,
+    topk,
+    publish,
+    maxima_block: int = 8,
 ):
     for r in check_rows:
         length = int(lengths[r])
@@ -270,7 +302,7 @@ def _assert_rows_match_reference(
             exp_sel[:length] = np.arange(length, dtype=np.int32)
             np.testing.assert_array_equal(selected[r], exp_sel)
             if published is not None:
-                nblk = (length + 7) // 8
+                nblk = (length + maxima_block - 1) // maxima_block
                 exp_pub = np.full(publish, -1, np.int32)
                 exp_pub[:nblk] = np.arange(nblk, dtype=np.int32)
                 np.testing.assert_array_equal(published[r], exp_pub)
@@ -279,32 +311,35 @@ def _assert_rows_match_reference(
                 selected[r], _expected_topk(ref_scores[r, :length], topk)
             )
             if published is not None:
-                nblk = (length + 7) // 8
-                padded_len = nblk * 8
+                nblk = (length + maxima_block - 1) // maxima_block
+                padded_len = nblk * maxima_block
                 row_pad = np.pad(
                     ref_scores[r, :length],
                     (0, padded_len - length),
                     constant_values=-np.inf,
                 )
-                bm = _block_maxima(row_pad[None, :], 8)[0]
+                bm = _block_maxima(row_pad[None, :], maxima_block)[0]
                 bm[-1] = np.inf
                 np.testing.assert_array_equal(published[r], _expected_topk(bm, publish))
 
 
 @pytest.mark.parametrize(
-    "requests,queries,width,topk,publish,num_banks,skip_short",
+    "requests,queries,width,topk,maxima_block,publish,num_banks,skip_short",
     [
-        (16, 6, 16384, 512, 2048, 2, True),
-        (16, 6, 98816, 512, 2048, 1, True),
-        (16, 6, 524288, 512, 2048, 2, True),
-        (24, 6, 1048576, 512, 2048, 1, True),
-        (16, 6, 1048576, 2048, 2048, 1, True),
-        (16, 6, 524288, 512, 0, 1, False),
+        (16, 6, 16384, 512, 8, 2048, 2, True),
+        (16, 6, 98816, 512, 8, 2048, 1, True),
+        (16, 6, 524288, 512, 8, 2048, 2, True),
+        # maxima_block=16 exercises _store_maxima (pltpu.roll + masked store)
+        # and the non-block8 branches of _recompute_maxima_group / _on_mask_tail_group.
+        (16, 6, 524288, 512, 16, 2048, 1, True),
+        (24, 6, 1048576, 512, 8, 2048, 1, True),
+        (16, 6, 1048576, 2048, 8, 2048, 1, True),
+        (16, 6, 524288, 512, 8, 0, 1, False),
     ],
 )
 @pytest.mark.tpu_test
 def test_fused_score_and_block_topk_matches_reference(
-    requests, queries, width, topk, publish, num_banks, skip_short
+    requests, queries, width, topk, maxima_block, publish, num_banks, skip_short
 ):
     """Fused persistent TC+SC matches pure dense_logits_v2 + exact reference top-k."""
     _require_tpu_v7()
@@ -329,12 +364,13 @@ def test_fused_score_and_block_topk_matches_reference(
         jnp.float8_e4m3fn,
     )
     weights = jnp.asarray(rng.uniform(0.01, 0.1, (rows, 32)).astype(np.float32))
-    # Mix short rows (0, 1, topk), medium, and long rows up to full width.
+    # Mix short rows (0, 1, topk), non-block-aligned tail lengths, and long rows.
     lengths = rng.integers(topk + 1, min(width, 131072) + 1, size=(rows,)).astype(
         np.int32
     )
     lengths[:5] = [0, 1, topk - 1, topk, topk + 1]
-    lengths[-1] = min(width, 131072)
+    lengths[queries] = 65541 if width >= 65541 else width - 5
+    lengths[-1] = min(width, 131072) - 5
     offsets = jnp.asarray(np.arange(requests + 1, dtype=np.int32) * queries)
 
     res = fused_score_topk.fused_score_and_block_topk(
@@ -348,7 +384,7 @@ def test_fused_score_and_block_topk_matches_reference(
         topk=topk,
         width=width,
         query_size=queries,
-        maxima_block=8,
+        maxima_block=maxima_block,
         publish=publish,
         skip_short_rows=skip_short,
     )
@@ -373,8 +409,116 @@ def test_fused_score_and_block_topk_matches_reference(
     )
     check_rows = sorted(set([0, 1, 2, 3, 4, queries, queries + 1, rows // 2, rows - 1]))
     _assert_rows_match_reference(
-        selected, published, ref_scores, lengths, check_rows, topk, publish
+        selected,
+        published,
+        ref_scores,
+        lengths,
+        check_rows,
+        topk,
+        publish,
+        maxima_block=maxima_block,
     )
+
+
+@pytest.mark.tpu_test
+def test_fused_folded_1m_select_fine_multi_slice():
+    """1M folded mode with lengths > 524288 exercises select_fine c >= 1 slices."""
+    _require_tpu_v7()
+    rng = np.random.default_rng(71)
+    requests, queries, width, topk, publish = 24, 6, 1048576, 512, 2048
+    rows = requests * queries
+    page_size, bg_pages, hot_pages = 256, 32, 2
+    pool_pages = bg_pages + hot_pages
+    layout = PackedFP8Layout(pool_pages, page_size=page_size)
+    plan = fused_score_topk._selection_and_ring_plan(
+        rows, width, topk, 8, publish, queries, layout
+    )
+    assert plan is not None and plan.sel_block == 16 and plan.sp.bw == 65536
+
+    # Plant higher-magnitude keys in pages 32..33 so both c=0 (<524288) and
+    # c=1 (>=524288) slices contribute winning fine blocks and top-k tokens.
+    bg_keys = rng.normal(scale=0.1, size=(bg_pages * page_size, 128)).astype(np.float32)
+    hot_keys = rng.normal(scale=1.2, size=(hot_pages * page_size, 128)).astype(
+        np.float32
+    )
+    keys = jnp.asarray(np.concatenate((bg_keys, hot_keys), axis=0), jnp.bfloat16)
+    pool = _pack(keys, layout)
+    pages_per_req = width // page_size
+    table = rng.integers(0, bg_pages, size=(requests, pages_per_req), dtype=np.int32)
+    hot_lo = (1200,)
+    hot_hi = (2048, 3500)
+    for req in (0, requests - 1):
+        for idx, p_i in enumerate(hot_lo + hot_hi):
+            table[req, p_i] = bg_pages + (idx % hot_pages)
+    table[0, 2050] = -1
+
+    q = jnp.asarray(
+        rng.normal(scale=0.5, size=(rows, 32, 128)).astype(np.float32),
+        jnp.float8_e4m3fn,
+    )
+    weights = jnp.asarray(rng.uniform(0.05, 0.2, (rows, 32)).astype(np.float32))
+    lengths = rng.integers(topk + 1, 65536, size=(rows,), dtype=np.int32)
+    # Row 0: live=65538 > bw=65536 (partial c=1 slice); Row 1: full 1M (2 slices);
+    # Row 2: exact 1-slice boundary (524288); Row 3: short; Last row: non-8-aligned 1M.
+    lengths[0] = 524297
+    lengths[1] = 1048576
+    lengths[2] = 524288
+    lengths[3] = 512
+    lengths[-1] = 1048573
+    offsets = jnp.asarray(np.arange(requests + 1, dtype=np.int32) * queries)
+
+    sel, pub = map(
+        np.asarray,
+        fused_score_topk.fused_score_and_block_topk(
+            q,
+            (pool,),
+            jnp.asarray(table),
+            weights,
+            jnp.asarray(lengths),
+            offsets,
+            layout=layout,
+            topk=topk,
+            width=width,
+            query_size=queries,
+            maxima_block=8,
+            publish=publish,
+            skip_short_rows=True,
+        ),
+    )
+
+    # Cross-check requests 0 and requests-1 against exact fp8_paged_mqa_logits.
+    sub_reqs = [0, requests - 1]
+    sub_rows = np.concatenate(
+        [np.arange(r * queries, (r + 1) * queries) for r in sub_reqs]
+    )
+    sub_offsets = jnp.asarray(np.arange(len(sub_reqs) + 1, dtype=np.int32) * queries)
+    ref_scores = np.asarray(
+        fp8_paged_mqa_logits(
+            q[sub_rows],
+            pool,
+            weights[sub_rows],
+            jnp.asarray(lengths[sub_rows]),
+            jnp.asarray(table[sub_reqs]),
+            query_start_loc=sub_offsets,
+            max_model_len=width,
+            query_size=queries,
+            cache_layout=layout,
+            visible_only=False,
+        )
+    )
+    _assert_rows_match_reference(
+        sel[sub_rows],
+        pub[sub_rows],
+        ref_scores,
+        lengths[sub_rows],
+        [0, 1, 2, 3, len(sub_rows) - 1],
+        topk,
+        publish,
+    )
+    # Confirm winning fine blocks and tokens span both c=0 (<bw) and c=1 (>=bw).
+    for row in (0, 1, rows - 1):
+        assert (pub[row] < plan.sp.bw).any() and (pub[row] >= plan.sp.bw).any()
+        assert (sel[row] < 524288).any() and (sel[row] >= 524288).any()
 
 
 @pytest.mark.tpu_test
