@@ -523,14 +523,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ):
             # Each rank's own e4m3 rows in, its own rows' output back: the
             # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
-            shard, rows = self._norm_gather(
-                self.post_attention_layernorm,
-                shard,
-                update,
-                True,
-                shard_rows=True,
-            )
-            return ffn.sp_ep(rows.q, rows.scale, shard)
+            shard, q, scale = self._norm_rows(shard, update)
+            return ffn.sp_ep(q, scale, shard)
         if n > 1:
             gather = self._norm_gather_pieces
         elif self.is_moe_layer:
@@ -590,6 +584,27 @@ class MiniMaxM3DecoderLayer(nn.Module):
         with token_padding.padding_of_rows(rows):
             out = ffn(gathered)
         return shard, torch.cat([_reduce_scatter_rows(o) for o in out.chunk(n)])
+
+    def _norm_rows(
+        self, shard: torch.Tensor, update: _Update | None
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, the post-attention norm's e4m3 rows of it and
+        their f32 scales), un-gathered. One fused pass writes all three: no
+        all-gather waits on the rows, so `_norm_gather`'s split rows-first
+        calls buy nothing here."""
+        if isinstance(update, tuple):
+            update = _joined(update)
+        if (
+            update is not None
+            and envs.TPU_MINIMAX_M3_SP_FUSED_NORM
+            and _fits_sp_norm(shard)
+        ):
+            weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
+            return self._add_norm_quant(shard, update, weight)
+        shard, rows = self._norm_gather(
+            self.post_attention_layernorm, shard, update, True, shard_rows=True
+        )
+        return shard, rows.q, rows.scale
 
     def _norm_gather_pieces(
         self,
