@@ -175,6 +175,26 @@ def test_exchange_ahead_gating(monkeypatch):
         H.exchange_ahead(1024, big, 2)
 
 
+def test_exchange_ahead_blocks_several_requests_on_large_steps():
+    import jax.numpy as jnp
+    import numpy as np
+
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_heads as H
+
+    # Pages of 128 tokens, DCP 8: logical blocks of 1024 tokens.
+    seq_lens = jnp.array([20480 + 4096, 10240 + 4096, 0], jnp.int32)
+    cu = jnp.array([0, 4096, 8192, 8192], jnp.int32)
+    both = jnp.array([True, True, False])
+    one = jnp.array([True, False, False])
+
+    def blocks(num_tokens, hp_req):
+        return np.asarray(H._ahead_blocks(seq_lens, cu, 128, 8, 50, num_tokens, hp_req))
+
+    assert blocks(8192, both).tolist() == [10, 5, 0]
+    assert blocks(8192, one).tolist() == [0, 0, 0]  # one request: no ahead
+    assert blocks(2048, one).tolist() == [10, 5, 0]  # small steps keep it
+
+
 def test_sparsecore_exchange_matches_exchange_with_scales():
     out = subprocess.run(
         [sys.executable, "-c", _RUN], capture_output=True, text=True, timeout=5400

@@ -1242,8 +1242,10 @@ def exchange_ahead(num_tokens: int, cache_bytes: int, replicas: int) -> int:
     SparseCore exchange with a page list on an asynchronous step (see
     `_head_parallel_attend`). The bound is exclusive: a bucket's trace
     covers the token counts from its size up to the next bucket's, and an
-    inclusive bound at a bucket size would pin its symbolic size. Runs
-    under Dynamo (no logging here: the op's builder logs the setting)."""
+    inclusive bound at a bucket size would pin its symbolic size. Steps of
+    `_AHEAD_SEVERAL_FROM_TOKENS` rows or more with one head-parallel request
+    get empty ahead lists (`_ahead_blocks`). Runs under Dynamo (no logging
+    here: the op's builder logs the setting)."""
     from vllm_torchtpu import envs
 
     pct = int(envs.TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD or 0)
@@ -1265,12 +1267,25 @@ def exchange_ahead(num_tokens: int, cache_bytes: int, replicas: int) -> int:
     return pct
 
 
-def _ahead_blocks(seq_lens, cu_q_lens, block_size, dcp, pct):
+# Steps of at least this many rows exchange ahead only when they hold two or
+# more requests: one request's exchange hides under its own indexer there,
+# while several requests' pages add up and the indexer's work follows the
+# rows (5-layer twin, 8192 tokens: one request at 74k +0.3% with the
+# exchange ahead, four requests at 131k-47k -5%).
+_AHEAD_SEVERAL_FROM_TOKENS = 4096
+
+
+def _ahead_blocks(seq_lens, cu_q_lens, block_size, dcp, pct, num_tokens, hp_req):
     """Each request's first logical blocks exchanged ahead: `pct` % of the
-    blocks it had cached in full before this step's chunk."""
+    blocks it had cached in full before this step's chunk (none on a step of
+    `_AHEAD_SEVERAL_FROM_TOKENS` rows or more with one head-parallel request,
+    ``hp_req``)."""
     q_lens = cu_q_lens[1:] - cu_q_lens[:-1]
     cached = (seq_lens - q_lens) // (block_size * dcp)
-    return cached * pct // 100
+    ahead = cached * pct // 100
+    if num_tokens < _AHEAD_SEVERAL_FROM_TOKENS:
+        return ahead
+    return jnp.where(jnp.sum(hp_req) > 1, ahead, 0)
 
 
 def exchange_head_pages_start(
@@ -2726,7 +2741,9 @@ def _head_parallel_attend(
             )
         elif cached is not None:
             pct, buffers = cached
-            cached_blocks = _ahead_blocks(seq_lens, cu, block_size, dcp, pct)
+            cached_blocks = _ahead_blocks(
+                seq_lens, cu, block_size, dcp, pct, num_tokens, hp_req
+            )
             pages = round_pages(plan, cached=(cached_blocks, False))
             table_kw = dict(sparse=True, into=buffers)
         else:
@@ -2764,7 +2781,9 @@ def _head_parallel_attend(
             # above, under the indexer and the attention below.
             pct, next_kv, next_scales = ahead
             next_pages, next_row0 = msa_fp4.split_scales(next_scales)
-            cached_blocks = _ahead_blocks(seq_lens, cu, block_size, dcp, pct)
+            cached_blocks = _ahead_blocks(
+                seq_lens, cu, block_size, dcp, pct, num_tokens, hp_req
+            )
             if group is None:
                 raise ValueError("pages exchanged ahead need the layer's group id")
             ahead_group = _AHEAD_GROUP_BASE + group

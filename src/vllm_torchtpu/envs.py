@@ -3585,9 +3585,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # caches, under its own indexer and attention; the next layer exchanges
     # the rest of its round after its KV write, as before. Same bytes in the
     # same slots. Needs every call page-major (MSA_PREFILL_PAIRS in (0, 1)):
-    # the exchange runs under that kernel. Where the exchange stops being
-    # exposed (~0.2 ms/step at 4096 tokens, served xprof) is why the default
-    # bound is 4096.
+    # the exchange runs under that kernel. A bound above 4096 also takes
+    # larger steps, those of several requests only (one request's exchange
+    # hides under its own indexer there; `msa_dcp_heads._ahead_blocks`).
+    # Where the exchange stops being exposed (~0.2 ms/step at 4096 tokens,
+    # served xprof) is why the default bound is 4096.
     # 0 (default) = unchanged program.
     "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD": env_nonnegative_int(
         "TPU_MINIMAX_M3_HP_EXCHANGE_AHEAD", 0
