@@ -402,6 +402,15 @@ _FOLD_SLOTS = 32
 _FOLD_VREGS = _FOLD_SLOTS * msa_select.DEFAULT_BLOCK_ROWS // (8 * 128)
 _NO_COLUMN = 2**30
 
+# `_candidates_kernel_dense`'s unmasked column-group pairs per loop step (the
+# unrolled steps first, the rest in smaller ones). A step's merge networks
+# leave the lists in other registers than it took them from, and the
+# moves back at the loop's end fill VALU slots of a VALU-bound body (48 of
+# 131 bundles' slots at one pair per step): 8-TC anvil, served shapes,
+# picks alone at 1 / 2 / 4 pairs per step: P6 22.05 / 21.13 / 20.83 us,
+# P7 37.59 / 35.56 / 34.79 us (+0.25K / +0.72K bundles).
+_CLEAR_PAIRS_UNROLL = (4, 2, 1)
+
 # Row blocks of a multiple of this many rows (a vreg's lanes) pick
 # transposed (`_candidates_kernel_t`, `_merge_kernel_t`); smaller decode
 # blocks would fill few lanes of each vreg.
@@ -681,9 +690,18 @@ def _candidates_kernel_dense(
     def clear_pair(j, lists):
         return group(2 * j + 1, group(2 * j, lists, False), False)
 
+    def clear_pairs_from(start, count, unroll, lists):
+        # Pairs ``start + unroll * j + k`` for j < count, k < unroll.
+        def body(j, lists):
+            for k in range(unroll):
+                lists = clear_pair(start + unroll * j + k, lists)
+            return lists
+
+        return jax.lax.fori_loop(0, count, body, lists)
+
     num_groups = widths_ref[num_blocks + i] // sub
     # The leading pairs of column groups that every row sees, none of them
-    # forced, insert unmasked, two groups per loop step.
+    # forced, insert unmasked, `_CLEAR_PAIRS_UNROLL` pairs per loop step.
     clear_pairs = jnp.minimum(widths_ref[2 * num_blocks + i], num_groups // 2)
     if key_bits:
         no_key = candidate_keys(
@@ -695,7 +713,11 @@ def _candidates_kernel_dense(
             (jnp.full((sub, lanes), _NEG_INF, jnp.float32),) * topk,
             (jnp.full((sub, lanes), -1, jnp.int32),) * topk,
         )
-    lists = jax.lax.fori_loop(0, clear_pairs, clear_pair, empty)
+    lists, done = empty, 0
+    for unroll in _CLEAR_PAIRS_UNROLL:
+        count = (clear_pairs - done) // unroll
+        lists = clear_pairs_from(done, count, unroll, lists)
+        done = done + unroll * count
     lists = jax.lax.fori_loop(2 * clear_pairs, num_groups, group, lists)
     if keys_out:
         keys = jnp.stack(lists).reshape(topk, rows)
