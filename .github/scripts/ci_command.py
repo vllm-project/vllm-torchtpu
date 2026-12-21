@@ -695,9 +695,7 @@ def handle_pr_dequeued(
         text = f"✅ **Merge Queue:** Merged{suffix}.\n\n{MQ_STATUS_MARKER}"
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
     if norm_reason in _MQ_QUIET_REASONS:
-        text = (
-            f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
-        )
+        text = f"⏹️ **Merge Queue:** Removed from the merge queue.\n\n{MQ_STATUS_MARKER}"
         return _upsert_mq_status_comment(repo, pr_number, text, gh_token, create=False)
 
     reason_text = _MQ_REASON_LABELS.get(norm_reason, "removed from the merge queue")
@@ -720,9 +718,7 @@ def handle_pr_dequeued(
     _upsert_mq_status_comment(repo, pr_number, status_body, gh_token, create=False)
 
     mention = (
-        f"@{author}, "
-        if author and not is_bot and not author.endswith("[bot]")
-        else ""
+        f"@{author}, " if author and not is_bot and not author.endswith("[bot]") else ""
     )
     if norm_reason == "MERGE_CONFLICT":
         next_step = (

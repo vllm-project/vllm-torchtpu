@@ -998,8 +998,7 @@ class TestCiCommand(unittest.TestCase):
                     "name": "v7x Unit Tests [General] <!-- inject -->",
                     "state": "failed",
                     "web_url": (
-                        "https://buildkite.com/vllm/vllm-torchtpu-ci/"
-                        "builds/17089#job-1"
+                        "https://buildkite.com/vllm/vllm-torchtpu-ci/builds/17089#job-1"
                     ),
                 },
                 {
