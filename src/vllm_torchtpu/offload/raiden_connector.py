@@ -2100,6 +2100,11 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
         if hbm_slot_dir is not None:
             result_meta.draft_hbm_slot_updates = hbm_slot_dir.take_slot_updates()
 
+    def _draft_swa_effective_tokens(self, request: Request) -> int:
+        if self._draft_prefix_guard is not None:
+            return self._draft_prefix_guard.effective_request_tokens(request)
+        return int(request.num_tokens)
+
     def _lookup(
         self, req_status, max_num_new_tokens: int | None = None
     ) -> int | None:
@@ -2114,7 +2119,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             local_chunks : local_chunks + host_chunks
         ]
         safe_host_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
-            prompt_tokens=req_status.req.num_tokens,
+            prompt_tokens=self._draft_swa_effective_tokens(req_status.req),
             local_chunks=local_chunks,
             candidate_host_chunks=host_chunks,
             keys=keys,
@@ -2135,7 +2140,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             ):
                 from vllm_torchtpu.offload.draft_swa import draft_swa_first_block
 
-                eff_tokens = guard._effective_request_tokens(request)
+                eff_tokens = guard.effective_request_tokens(request)
                 first_swa = draft_swa_first_block(
                     max(1, eff_tokens),
                     guard.sliding_window,
@@ -2178,7 +2183,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
             load_id=job_id,
             keys=src_spec.keys,
             device_block_ids=dst_spec.block_ids.tolist(),
-            prompt_tokens=request.num_tokens,
+            prompt_tokens=self._draft_swa_effective_tokens(request),
             local_chunks=local_chunks,
         )
         if prepared is None:
@@ -2568,7 +2573,7 @@ class TPURaidenOffloadingScheduler(OffloadingConnectorScheduler):
                 is_remote = [False] * num_chunks
             if self._draft_sidecar_dir is not None and num_chunks > 0:
                 num_chunks = self._draft_sidecar_dir.cap_host_hit_chunks(
-                    prompt_tokens=request.num_tokens,
+                    prompt_tokens=self._draft_swa_effective_tokens(request),
                     local_chunks=start_chunk,
                     candidate_host_chunks=num_chunks,
                     keys=keys[:num_chunks],

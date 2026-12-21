@@ -585,7 +585,7 @@ class _PrefixAwareMixin(_PrefixAwareBase):
                 if group_blocks:
                     local = guard.safe_local_prefix_tokens(
                         group_blocks,
-                        num_tokens=guard._effective_request_tokens(request),
+                        num_tokens=guard.effective_request_tokens(request),
                         matched_tokens=local,
                         count_stats=False,
                     )

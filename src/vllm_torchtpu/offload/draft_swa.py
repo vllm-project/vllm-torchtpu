@@ -961,6 +961,7 @@ class DraftSwaPrefixGuard:
         sliding_window: int,
         logical_block_tokens: int,
         hbm_slot_dir: DraftHbmSlotDirectory | None = None,
+        is_stage3_producer: bool = False,
     ) -> None:
         if sliding_window <= 0 or logical_block_tokens <= 0:
             raise ValueError(
@@ -970,6 +971,7 @@ class DraftSwaPrefixGuard:
         self.sliding_window = int(sliding_window)
         self.logical_block_tokens = int(logical_block_tokens)
         self.hbm_slot_dir: DraftHbmSlotDirectory | None = hbm_slot_dir
+        self.is_stage3_producer: bool = bool(is_stage3_producer)
         self.missing_block_ids: set[int] = set()
         # Physical block IDs that lacked draft KV prior to being freshly
         # reallocated in the current scheduler step; retained until
@@ -995,14 +997,39 @@ class DraftSwaPrefixGuard:
             if bid != 0:
                 self.missing_block_ids.add(bid)
 
-    @staticmethod
-    def _effective_request_tokens(request: Any) -> int:
+    def effective_request_tokens(self, request: Any) -> int:
+        """Lower-bound sequence length governing which logical blocks need
+        live draft KV across prefill, offload sidecar, and Stage-3 handoff.
+
+        A Stage-3 producer transfers ``prompt_tokens - 1`` tokens unless
+        ``_p_side_truncated`` already shortened the prompt. When
+        ``prompt_tokens - (sliding_window - 1)`` lands on a logical block
+        boundary (e.g. ``94207`` with ``sw=4096, B=1024``), ``first_swa(N-1)``
+        is one block earlier than ``first_swa(N)``; using ``prompt_tokens - 1``
+        keeps prefix truncation, HBM slot pinning, sidecar restoration, and
+        Stage-3 packing aligned to the same window boundary.
+        """
         num_tokens = int(request.num_tokens)
-        params = request.kv_transfer_params
+        params = (
+            request.__dict__.get("kv_transfer_params")
+            if isinstance(request, SimpleNamespace)
+            else request.kv_transfer_params
+        )
         if isinstance(params, Mapping):
             transfer_tokens = params.get("num_tokens")
             if isinstance(transfer_tokens, int) and transfer_tokens > 0:
                 num_tokens = min(num_tokens, transfer_tokens)
+        if self.is_stage3_producer and not (
+            isinstance(params, Mapping) and bool(params.get("_p_side_truncated"))
+        ):
+            raw_prompt = (
+                request.__dict__.get("num_prompt_tokens", num_tokens)
+                if isinstance(request, SimpleNamespace)
+                else request.num_prompt_tokens
+            )
+            prompt_tokens = int(raw_prompt)
+            if prompt_tokens > 1:
+                num_tokens = min(num_tokens, prompt_tokens - 1)
         return num_tokens
 
     def safe_local_prefix_tokens(
@@ -1062,6 +1089,7 @@ def attach_draft_swa_prefix_guard(
     sliding_window: int,
     logical_block_tokens: int,
     hbm_slot_capacity: int | None = None,
+    is_stage3_producer: bool = False,
 ) -> DraftSwaPrefixGuard:
     """Attach (or reuse) a ``DraftSwaPrefixGuard`` on a ``KVCacheManager``."""
     resolved_hbm_slots = (
@@ -1083,6 +1111,8 @@ def attach_draft_swa_prefix_guard(
         existing.sliding_window = max(existing.sliding_window, int(sliding_window))
         if existing.hbm_slot_dir is not None:
             existing.hbm_slot_dir.sliding_window = existing.sliding_window
+        if is_stage3_producer:
+            existing.is_stage3_producer = True
         return existing
 
     hbm_slot_dir = (
@@ -1098,6 +1128,7 @@ def attach_draft_swa_prefix_guard(
         sliding_window=sliding_window,
         logical_block_tokens=logical_block_tokens,
         hbm_slot_dir=hbm_slot_dir,
+        is_stage3_producer=is_stage3_producer,
     )
 
     orig_get_computed = kv_cache_manager.get_computed_blocks
@@ -1114,7 +1145,7 @@ def attach_draft_swa_prefix_guard(
             else orig_get_computed(request, max_cache_hit_length)
         )
         if num_local > 0 and guard.has_potential_missing() and blocks.blocks:
-            req_tokens = guard._effective_request_tokens(request)
+            req_tokens = guard.effective_request_tokens(request)
             safe_tokens = guard.safe_local_prefix_tokens(
                 blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
             )
@@ -1138,7 +1169,7 @@ def attach_draft_swa_prefix_guard(
             else orig_get_for_conn(request, max_cache_hit_length)
         )
         if num_local > 0 and guard.has_potential_missing() and blocks.blocks:
-            req_tokens = guard._effective_request_tokens(request)
+            req_tokens = guard.effective_request_tokens(request)
             safe_tokens = guard.safe_local_prefix_tokens(
                 blocks.blocks[0], num_tokens=req_tokens, matched_tokens=num_local
             )
@@ -1160,7 +1191,7 @@ def attach_draft_swa_prefix_guard(
         num_external_computed_tokens: int,
         prev_count: int,
     ) -> int:
-        eff_tokens = guard._effective_request_tokens(request)
+        eff_tokens = guard.effective_request_tokens(request)
         if num_external_computed_tokens > 0 and num_new_tokens == 0:
             return draft_swa_first_block(
                 max(1, eff_tokens), guard.sliding_window, guard.logical_block_tokens
@@ -1180,9 +1211,12 @@ def attach_draft_swa_prefix_guard(
         ):
             # Active decode step: keep one extra block pinned across optimistic
             # async spec-decode rollback so the drafter's live SWA boundary is
-            # never evicted while the step is in flight.
+            # never evicted while the step is in flight, without clamping long
+            # decode outputs back to the prompt-time Stage-3 transfer length.
             spec_slack = max(int(num_new_tokens), 16)
-            anchor_tokens = max(1, min(eff_tokens, prev_computed - spec_slack))
+            anchor_tokens = max(
+                1, min(int(request.num_tokens), prev_computed - spec_slack)
+            )
         else:
             # Prompt prefill or preempt-resume recompute: align identically
             # with safe_local_prefix_tokens's first_swa(eff_tokens).
@@ -1262,7 +1296,7 @@ def attach_draft_swa_prefix_guard(
                 else:
                     needed_slots += 1
             if is_async_load:
-                eff_tokens = guard._effective_request_tokens(request)
+                eff_tokens = guard.effective_request_tokens(request)
                 max_tail = draft_swa_max_tail_blocks(
                     guard.sliding_window, logical_b
                 )

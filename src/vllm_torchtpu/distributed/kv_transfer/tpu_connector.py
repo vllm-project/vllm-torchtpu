@@ -1830,6 +1830,7 @@ class TPURaidenConnectorScheduler(TPUConnectorScheduler):
             kv_cache_manager,
             sliding_window=self._stage3_draft_sliding_window,
             logical_block_tokens=logical_block_tokens,
+            is_stage3_producer=self.is_producer,
         )
 
     def _stage3_truncates_prompt(self) -> bool:

@@ -1401,3 +1401,121 @@ def test_packed_staging_translation_error_returns_rows_and_mixed_layers_fail_clo
         TPUModelRunner.build_attention_metadata_for_layers(
             runner, {"draft_0", "target_0"}, num_reqs_padded=2
         )
+
+
+def test_stage3_producer_prompt_minus_one_boundary_and_decode_sliding_window():
+    """Reproduces the exact prompt_tokens % 1024 == 1023 Stage-3 boundary
+    (e.g. prompt=94207 -> SendMeta num_tokens=94206, first_swa(94207)=88 vs
+    first_swa(94206)=87) across prefix lookup, chunked alloc, sidecar cap, and
+    Stage-3 pack, plus Decode pin-window sliding across long outputs."""
+    from vllm_torchtpu.offload.draft_swa import (
+        DraftSwaSidecarDirectory,
+        draft_swa_live_block_slice,
+    )
+
+    kv = _FakeKVCacheManager(num_blocks=200)
+    # Offload attaches first (non-producer), then Stage-3 producer OR-merges flag.
+    guard = attach_draft_swa_prefix_guard(
+        kv, sliding_window=4096, logical_block_tokens=1024, hbm_slot_capacity=64
+    )
+    assert guard.is_stage3_producer is False
+    guard2 = attach_draft_swa_prefix_guard(
+        kv,
+        sliding_window=4096,
+        logical_block_tokens=1024,
+        hbm_slot_capacity=64,
+        is_stage3_producer=True,
+    )
+    assert guard2 is guard and guard.is_stage3_producer is True
+    hbm_dir = guard.hbm_slot_dir
+    assert hbm_dir is not None
+
+    # 1) Fresh chunked prefill on prompt=94207 (92 blocks: 0..91).
+    req = _make_req("p-94207", num_prompt_tokens=94207)
+    assert guard.effective_request_tokens(req) == 94206
+    for chunk_start in range(0, 94207, 8192):
+        step_tok = min(8192, 94207 - chunk_start)
+        req.num_computed_tokens = chunk_start
+        res = kv.allocate_slots(req, num_new_tokens=step_tok)
+        assert res is not None
+    blocks = [b.block_id for b in kv.get_blocks("p-94207").blocks[0]]
+    assert len(blocks) == 92
+    # Stage-3 sends num_tokens = 94206 -> first_swa = 87, blocks[87..91].
+    first_swa, num_pages = draft_swa_live_block_slice(94206, 4096, 1024)
+    assert (first_swa, num_pages) == (87, 92)
+    for bid in blocks[first_swa:num_pages]:
+        assert hbm_dir.get_slot(bid) > 0
+        assert hbm_dir.is_pinned(bid)
+    # Blocks strictly before 87 stay slotless.
+    assert hbm_dir.get_slot(blocks[86]) == 0
+
+    # 2) _p_side_truncated=True must NOT subtract 1 a second time.
+    req_trunc = _make_req(
+        "p-trunc",
+        num_prompt_tokens=94207,
+        kv_transfer_params={"_p_side_truncated": True},
+    )
+    assert guard.effective_request_tokens(req_trunc) == 94207
+
+    # 3) Local HBM prefix hit up to block 88 where block 87 lacks a draft slot
+    # must truncate before block 87 on a Stage-3 producer.
+    kv.free(req)
+    hbm_dir.release_blocks([blocks[87]])
+    assert hbm_dir.get_slot(blocks[87]) == 0
+    safe = guard.safe_local_prefix_tokens(
+        blocks,
+        num_tokens=guard.effective_request_tokens(req),
+        matched_tokens=88 * 1024,
+    )
+    assert safe == 87 * 1024
+
+    # 4) Offload sidecar cap with effective_request_tokens on prompt=94207
+    # checks chunk 87 (does not treat chunk 87 as target-only).
+    sidecar = DraftSwaSidecarDirectory(
+        capacity=16, sliding_window=4096, logical_block_tokens=1024
+    )
+    fake_keys = [f"k-{i}" for i in range(88)]
+    # Missing key for chunk 87 in sidecar must cap host hit at 87 chunks, not 88.
+    capped = sidecar.cap_host_hit_chunks(
+        prompt_tokens=guard.effective_request_tokens(req),
+        local_chunks=0,
+        candidate_host_chunks=88,
+        keys=fake_keys,
+    )
+    assert capped == 87
+
+    # 5) Decode consumer active-decode sliding window must advance past stale
+    # kv_transfer_params["num_tokens"] as output grows across multiple blocks.
+    kv_d = _FakeKVCacheManager(num_blocks=64)
+    guard_d = attach_draft_swa_prefix_guard(
+        kv_d,
+        sliding_window=4096,
+        logical_block_tokens=1024,
+        hbm_slot_capacity=32,
+        is_stage3_producer=False,
+    )
+    hbm_d = guard_d.hbm_slot_dir
+    assert hbm_d is not None
+    d_req = _make_req(
+        "d-long",
+        num_prompt_tokens=8192,
+        num_tokens=8192,
+        kv_transfer_params={"num_tokens": 8191},
+    )
+    # Stage-3 async load for 8191 tokens (first_swa=4 -> pins blocks 4..7).
+    assert kv_d.allocate_slots(
+        d_req, num_new_tokens=0, num_external_computed_tokens=8191
+    ) is not None
+    d_blocks_init = [b.block_id for b in kv_d.get_blocks("d-long").blocks[0]]
+    assert hbm_d.is_pinned(d_blocks_init[4])
+    # First decode step (computed=8191 < prompt=8192): stays anchored to 8191.
+    d_req.num_computed_tokens = 8191
+    assert kv_d.allocate_slots(d_req, num_new_tokens=1) is not None
+    assert hbm_d.is_pinned(d_blocks_init[4])
+    # Advance decode well past prompt + 2 blocks (+2048 tokens) -> block 4 must unpin.
+    d_req.num_computed_tokens = 10400
+    d_req.num_tokens = 10408
+    assert kv_d.allocate_slots(d_req, num_new_tokens=8) is not None
+    assert not hbm_d.is_pinned(d_blocks_init[4])
+    assert not hbm_d.is_pinned(d_blocks_init[5])
+    assert hbm_d.is_pinned(kv_d.get_blocks("d-long").blocks[0][6].block_id)
