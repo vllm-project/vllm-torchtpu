@@ -31,6 +31,7 @@ the limit they ask for.
 
 import dataclasses
 import os
+import re
 from typing import Any
 
 import jax
@@ -41,12 +42,17 @@ from vllm_torchtpu.logger import init_logger
 logger = init_logger(__name__)
 
 _MIB = 1 << 20
+
+
+def _env_list(name: str, default: str = "") -> list[str]:
+    # ";" also separates: a server env list (NAME=VALUE,NAME=VALUE) splits on ",".
+    return [v for v in re.split(r"[,;]", os.environ.get(name, default)) if v]
+
+
 _CANDIDATES = tuple(
-    int(v) * _MIB
-    for v in os.environ.get("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52").split(",")
-    if v
+    int(v) * _MIB for v in _env_list("TPU_TIGHT_VMEM_CANDIDATES_MIB", "32,40,48,52")
 )
-_SKIP = frozenset(v for v in os.environ.get("TPU_TIGHT_VMEM_SKIP", "").split(",") if v)
+_SKIP = frozenset(_env_list("TPU_TIGHT_VMEM_SKIP"))
 _picked: dict[Any, int] = {}
 
 
