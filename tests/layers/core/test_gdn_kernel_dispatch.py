@@ -22,6 +22,8 @@ is tested in tests/models/qwen3_5/test_qwen3_5_shared_features.py."""
 
 import ast
 import inspect
+import sys
+import types
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
@@ -67,6 +69,49 @@ def test_the_named_module_runs(kernel_module, expected):
     assert gdn_attention.gdn_kernel_wrapper(kernel_module) is expected
 
 
+# A wrapper module whose kernel takes options of its own (`kernel_options`).
+_OPTIONS_MODULE = "_gdn_kernel_dispatch_options_wrapper"
+
+
+@pytest.fixture
+def options_module(monkeypatch):
+    module = types.ModuleType(_OPTIONS_MODULE)
+    module.calls = []
+    module.spy = _Spy()
+
+    def kernel_options(vllm_config, *, pooled, num_spec_tokens):
+        module.calls.append((vllm_config, pooled, num_spec_tokens))
+        return {"b_option": pooled, "a_option": num_spec_tokens > 0}
+
+    module.kernel_options = kernel_options
+    module.fused_conv1d_gdn = module.spy
+    monkeypatch.setitem(sys.modules, _OPTIONS_MODULE, module)
+    return module
+
+
+@pytest.mark.parametrize(
+    "kernel_module",
+    [None, SHARED, GDN_KERNEL_COPY],
+    ids=["none", "shared", "qwen3_5-copy"],
+)
+def test_kernels_without_options_take_none(kernel_module):
+    """kernels/gdn/v3 and the Qwen3.5 copy define no `kernel_options`, so
+    their ops pass no keyword arguments beyond the shared ones."""
+    options = gdn_attention.gdn_kernel_options(
+        kernel_module, object(), pooled=True, num_spec_tokens=3
+    )
+    assert options == ()
+
+
+def test_a_modules_options_are_asked_once_and_sorted(options_module):
+    config = object()
+    options = gdn_attention.gdn_kernel_options(
+        _OPTIONS_MODULE, config, pooled=True, num_spec_tokens=3
+    )
+    assert options == (("a_option", True), ("b_option", True))
+    assert options_module.calls == [(config, True, 3)]
+
+
 # The PCP prefill keeps the shared kernel whatever the feature says: none of the
 # Qwen3.5-397B serving configurations the copy was validated with ran prefill
 # context parallelism.
@@ -110,14 +155,34 @@ def test_the_pooled_pcp_prefill_runs_the_shared_kernel():
     assert names.isdisjoint({"model_features", "gdn_kernel_wrapper"})
 
 
+# The keyword arguments every caller passes to fused_conv1d_gdn; any other one
+# came from `kernel_options`.
+_SHARED_KEYWORDS = {
+    "conv_bias",
+    "n_kq",
+    "d_k",
+    "kernel_size",
+    "num_spec_tokens",
+    "read_offsets",
+    "ckpt_indices",
+    "prefill_ckpt_offsets",
+    "prefill_ckpt_indices",
+    "recurrent_dtype",
+    "conv_dtype",
+}
+
+
 class _Spy:
-    """Stands in for one module's fused_conv1d_gdn and records its calls."""
+    """Stands in for one module's fused_conv1d_gdn and records its calls and
+    the keyword arguments beyond the shared ones (`options`)."""
 
     def __init__(self):
         self.calls = 0
+        self.options = {}
 
     def __call__(self, qkv, b, a, states, *args, n_v, d_v, **kwargs):
         self.calls += 1
+        self.options = {k: v for k, v in kwargs.items() if k not in _SHARED_KEYWORDS}
         return states, jnp.zeros((qkv.shape[0], n_v * d_v), qkv.dtype)
 
 
@@ -143,7 +208,7 @@ def _operands():
     )
 
 
-def _run_pooled_local(kernel_module):
+def _run_pooled_local(kernel_module, **kwargs):
     o = _operands()
     pool = jnp.zeros((4, 16, 2, 128), jnp.float32)
     return gdn_attention.run_jax_gdn_attention_pooled_local(
@@ -166,10 +231,11 @@ def _run_pooled_local(kernel_module):
         kernel_size=KERNEL_SIZE,
         pool_block_tokens=16,
         kernel_module=kernel_module,
+        **kwargs,
     )
 
 
-def _run_dense(kernel_module):
+def _run_dense(kernel_module, **kwargs):
     o = _operands()
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     return gdn_attention.run_jax_gdn_attention(
@@ -193,10 +259,11 @@ def _run_dense(kernel_module):
         kernel_size=KERNEL_SIZE,
         mesh=mesh,
         kernel_module=kernel_module,
+        **kwargs,
     )
 
 
-def _run_pooled_sharded(kernel_module):
+def _run_pooled_sharded(kernel_module, **kwargs):
     o = _operands()
     mesh = Mesh(np.asarray(jax.devices()[:1]), ("model",))
     return gdn_attention.run_jax_gdn_attention_pooled(
@@ -220,10 +287,11 @@ def _run_pooled_sharded(kernel_module):
         pool_block_tokens=16,
         mesh=mesh,
         kernel_module=kernel_module,
+        **kwargs,
     )
 
 
-def _run_dense_core_tpu(kernel_module):
+def _run_dense_core_tpu(kernel_module, **kwargs):
     """The function the GDN layer's dense op wraps (`_build_gdn_op`), which
     must hand its kernel module on to `run_jax_gdn_attention`."""
     o = _operands()
@@ -249,11 +317,12 @@ def _run_dense_core_tpu(kernel_module):
         d_v=D_V,
         kernel_size=KERNEL_SIZE,
         kernel_module=kernel_module,
+        **kwargs,
     )
     return new_conv_state, out
 
 
-def _run_pooled_core_tpu(kernel_module):
+def _run_pooled_core_tpu(kernel_module, **kwargs):
     """The function the GDN layer's pooled op calls (`_build_pooled_gdn_op`),
     which must hand its kernel module on to `run_jax_gdn_attention_pooled`."""
     o = _operands()
@@ -280,6 +349,7 @@ def _run_pooled_core_tpu(kernel_module):
         pool_block_tokens=16,
         recurrent_state_dtype=jnp.dtype(jnp.float32),
         kernel_module=kernel_module,
+        **kwargs,
     )
 
 
@@ -303,6 +373,27 @@ def test_each_call_path_runs_the_named_kernel(spies, run, kernel_module, expect_
     _, out = run(kernel_module)
     assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
     assert (spies.copy.calls, spies.main.calls) == ((1, 0) if expect_copy else (0, 1))
+    assert spies.main.options == {}
+    assert spies.copy.options == {}
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        _run_pooled_local,
+        _run_dense,
+        _run_pooled_sharded,
+        _run_dense_core_tpu,
+        _run_pooled_core_tpu,
+    ],
+    ids=lambda f: f.__name__,
+)
+def test_each_call_path_hands_the_kernel_its_options(options_module, run):
+    options = (("a_option", True), ("b_option", False))
+    _, out = run(_OPTIONS_MODULE, kernel_options=options)
+    assert np.asarray(out).shape == (NUM_TOKENS, N_V * D_V)
+    assert options_module.spy.calls == 1
+    assert options_module.spy.options == dict(options)
 
 
 def _attn():
@@ -372,3 +463,6 @@ def test_the_layer_hands_the_process_kernel_module_to_both_ops(monkeypatch, copy
     ]
     assert dense_fn.keywords["kernel_module"] == expected
     assert core.call_args.kwargs["kernel_module"] == expected
+    # Neither kernel takes options of its own.
+    assert dense_fn.keywords["kernel_options"] == ()
+    assert core.call_args.kwargs["kernel_options"] == ()
