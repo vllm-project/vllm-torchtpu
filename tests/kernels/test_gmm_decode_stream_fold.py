@@ -464,11 +464,27 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
         (96, 0.9, 3, 384, 2, ""),  # the largest small-m bucket (112 rows)
     ],
 )
-@pytest.mark.parametrize("packed", [False, True])
-def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap, packed):
+def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap):
     """Compact levels 1 to 3 roll cold loops only (activation, write-back,
     combine, gather, mask; level 3 every step of the buckets above 32 rows):
-    the same bits as level 0, with f32 or bf16-pair scales."""
+    the same bits as level 0."""
+    _compact_same_bits(num_tokens, share, slots, rcap, hot, overlap, packed=False)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,share,slots,rcap,hot",
+    [
+        (128, 0.6, 3, 512, 1),  # small-m buckets above 32 rows
+        (256, 0.15, 3, 512, 2),  # bf16 128-row tiles
+    ],
+)
+def test_fold_compact_bitwise_scale_pairs(num_tokens, share, slots, rcap, hot):
+    """As test_fold_compact_bitwise with bf16-pair scales: level 3's rolled
+    column loops read each scale half's words."""
+    _compact_same_bits(num_tokens, share, slots, rcap, hot, "", packed=True)
+
+
+def _compact_same_bits(num_tokens, share, slots, rcap, hot, overlap, packed):
     wts = _weights()
     if packed:
         w1, w2, s1, s2 = wts

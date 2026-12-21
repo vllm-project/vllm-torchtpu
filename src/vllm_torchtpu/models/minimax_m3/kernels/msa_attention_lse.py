@@ -4997,7 +4997,8 @@ def decode_small_sets(num_tokens: int) -> bool:
     """Whether a paired decode call of `num_tokens` tokens runs the 32-token
     call's code (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token intervals, read
     when the program is traced): `_SMALL_SET_TILES`-tile sets, no `lean`
-    sets and the narrow paired widths (`msa_dcp.DECODE_PAIR_STEP_WIDTHS`).
+    sets (unless `decode_small_sets_lean`) and the narrow paired widths
+    (`msa_dcp.DECODE_PAIR_STEP_WIDTHS`).
     The outputs are the same bits; the kernel is about half the code (12191
     final bundles at 48 tokens against 25568, 12118 at 64 against 25516,
     deviceless compile), small enough to sit inside one top-level overlay of
@@ -5022,9 +5023,15 @@ def decode_small_sets_lean(num_tokens: int) -> bool:
 
     spec = envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN
     spans = msa_dcp_send_merge._intervals(DECODE_SMALL_SETS_LEAN_ENV, spec)
-    return decode_small_sets(num_tokens) and any(
+    hit = decode_small_sets(num_tokens) and any(
         lo <= num_tokens <= hi for lo, hi in spans
     )
+    if hit:
+        _proof(
+            DECODE_SMALL_SETS_LEAN_ENV,
+            f"MSA decode small sets keep lean sets at {num_tokens} tokens",
+        )
+    return hit
 
 
 def decode_lean(num_tokens: int) -> bool:

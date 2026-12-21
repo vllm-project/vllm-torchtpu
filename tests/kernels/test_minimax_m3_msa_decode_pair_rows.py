@@ -460,7 +460,9 @@ def test_small_sets_same_bits(served, reqs, lean):
 
     def run(small, widths):
         served.setenv(msa_attention_lse.DECODE_SMALL_SETS_ENV, small)
-        served.setenv(msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, small if lean else "")
+        served.setenv(
+            msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, small if lean else ""
+        )
         served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
         jax.clear_caches()
         q, kv, sel, local, limit, table, sc = args

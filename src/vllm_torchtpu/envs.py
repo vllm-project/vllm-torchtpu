@@ -3730,8 +3730,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     ),
     # MiniMax M3 MSA decode attention: paired calls whose token count falls in
     # one of these `<lo>-<hi>` intervals (`,` or `;`) run the 32-token call's
-    # code: 4-tile sets, no lean sets, the narrow paired step widths (same
-    # bits, about half the kernel's code). "" = off.
+    # code: 4-tile sets, no lean sets (unless
+    # TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN), the narrow paired step widths
+    # (same bits, about half the kernel's code). "" = off.
     "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS": env_str(
         "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS", ""
     ),

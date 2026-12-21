@@ -377,19 +377,20 @@ def _stream(
         w_all = w_slot[...] if w_load == "full" else None
 
         def scales(c0, blocks, high):
-            """f32 scales of the chunk's quant blocks `blocks`, columns c0 to c0+255."""
+            """f32 scales of the chunk's quant blocks `blocks`, columns c0 to
+            c0+255 (c0 counted within its half when packed and `high`)."""
             if not packed:
                 return s_slot[blocks, pl.ds(c0, _NCOL)]
-            words = s_slot[blocks, pl.ds(c0 - n // 2 if high else c0, _NCOL)]
-            return scale_pairs.unpack_half(words, high)
+            return scale_pairs.unpack_half(s_slot[blocks, pl.ds(c0, _NCOL)], high)
 
         def col_block(c0, high):
+            s0 = c0 - n // 2 if high else c0  # c0 within its scale half
             acc = a_ref[ai, 0:mb, pl.ds(c0, _NCOL)]
             if bf16:
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
                 # in bf16, one matmul over the slice (f32 sums per slice).
                 w = w_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
-                sc = scales(c0, slice(None), high).astype(x.dtype)
+                sc = scales(s0, slice(None), high).astype(x.dtype)
                 w = (w.reshape(kbc, qb, _NCOL) * sc[:, None, :]).reshape(chunk, _NCOL)
                 acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
             else:
@@ -404,7 +405,7 @@ def _stream(
                         preferred_element_type=jnp.float32,
                     )
                     # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * scales(c0, slice(kb, kb + 1), high)
+                    acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
             a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
 
         if level >= 3 and mb > _COLD_ROWS and w_all is None:
@@ -412,10 +413,10 @@ def _stream(
             # halves read different scale words), each in a loop.
             half = n // 2 if packed else n
             for lo in range(0, n, half):
-                _col_steps(
-                    half // _NCOL, _NCOL,
-                    lambda c0, lo=lo: col_block(lo + c0, packed and lo > 0), True,
-                )
+                def step(c0, lo=lo):
+                    col_block(pl.multiple_of(lo + c0, _NCOL), packed and lo > 0)
+
+                _col_steps(half // _NCOL, _NCOL, step, True)
         else:
             for c0 in range(0, n, _NCOL):
                 col_block(c0, packed and c0 >= n // 2)
