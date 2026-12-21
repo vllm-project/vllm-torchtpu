@@ -5378,6 +5378,7 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         device=real_device("cpu"),
         vllm_config=SimpleNamespace(device_config=None, quant_config=None),
         model_config=SimpleNamespace(quantization=None, seed=42, architecture=None),
+        parallel_config=SimpleNamespace(data_parallel_index=0),
         kv_cache_manager=SimpleNamespace(),
         is_pooling_model=False,
         _sampling_generator=None,
@@ -5391,6 +5392,91 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     assert isinstance(runner._sampling_generator, torch.Generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
+
+
+def _sampling_generator_runner(
+    *,
+    seed: int | None,
+    data_parallel_index: int,
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        device=torch.device("cpu"),
+        model_config=SimpleNamespace(seed=seed),
+        parallel_config=SimpleNamespace(data_parallel_index=data_parallel_index),
+        _sampling_generator=None,
+    )
+
+
+def _upstream_dp_seed(
+    monkeypatch: pytest.MonkeyPatch,
+    seed: int,
+    data_parallel_index: int,
+) -> int:
+    """Capture the seed upstream vLLM's set_random_seed derives without
+    mutating process-global RNG state."""
+    from vllm.platforms import current_platform
+    from vllm.utils import torch_utils as vllm_torch_utils
+
+    captured_seeds: list[int] = []
+    with monkeypatch.context() as patch_ctx:
+        patch_ctx.setattr(vllm_torch_utils.random, "seed", lambda _val: None)
+        patch_ctx.setattr(vllm_torch_utils.np.random, "seed", lambda _val: None)
+        patch_ctx.setattr(
+            vllm_torch_utils.torch,
+            "manual_seed",
+            lambda val: captured_seeds.append(int(val)),
+        )
+        patch_ctx.setattr(current_platform, "manual_seed_all", lambda _val: None)
+        vllm_torch_utils.set_random_seed(seed, data_parallel_index)
+    assert len(captured_seeds) == 1
+    return captured_seeds[0]
+
+
+@pytest.mark.parametrize("base_seed", [None, 0, 42, 2**32 - 1])
+def test_sampling_generator_seed_varies_across_data_parallel_indices(
+    monkeypatch: pytest.MonkeyPatch,
+    base_seed: int | None,
+):
+    """Distinct DP ranks mix data_parallel_index into the sampling seed
+    matching upstream set_random_seed so DP engines do not draw identical noise."""
+    normalized_seed = int(base_seed or 0)
+    dp_indices = (0, 1, 2, 3)
+    seeds: list[int] = []
+    draws: list[torch.Tensor] = []
+
+    for data_parallel_index in dp_indices:
+        expected_seed = _upstream_dp_seed(
+            monkeypatch, normalized_seed, data_parallel_index
+        )
+        runner = _sampling_generator_runner(
+            seed=base_seed,
+            data_parallel_index=data_parallel_index,
+        )
+        generator = TPUModelRunner._get_sampling_generator(runner)
+        assert generator.initial_seed() == expected_seed
+        seeds.append(generator.initial_seed())
+        draws.append(torch.rand((8,), generator=generator))
+
+    assert len(set(seeds)) == len(dp_indices)
+    for first_idx in range(len(draws)):
+        for second_idx in range(first_idx + 1, len(draws)):
+            assert not torch.equal(draws[first_idx], draws[second_idx])
+
+
+def test_sampling_generator_seed_matches_across_tp_ranks_in_same_dp_rank():
+    """TP ranks within the same DP rank share data_parallel_index and stay in
+    lockstep on the same sampling stream."""
+    tp_rank_zero = _sampling_generator_runner(seed=42, data_parallel_index=2)
+    tp_rank_one = _sampling_generator_runner(seed=42, data_parallel_index=2)
+
+    gen_zero = TPUModelRunner._get_sampling_generator(tp_rank_zero)
+    gen_one = TPUModelRunner._get_sampling_generator(tp_rank_one)
+
+    assert gen_zero.initial_seed() == gen_one.initial_seed()
+    assert torch.equal(
+        torch.rand((8,), generator=gen_zero),
+        torch.rand((8,), generator=gen_one),
+    )
 
 
 def test_truncate_rope_caches_suppresses_warning_when_in_graph_enabled(
