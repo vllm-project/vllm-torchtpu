@@ -17,8 +17,8 @@ them, with the decode rows merged in (`msa_dcp_heads.merge_decode_rows_landed`),
 gives the bits of the head-major relayout + unrotation + decode-row merge, in
 one round and in two (the rounds' branch relays the landed outputs out and
 back), with the decode rows the step's first rows or scattered; also with the
-unrotation (and the rows' amax) at the end of both branches of the rounds'
-cond (`_head_parallel_attend`'s `epilogue`)."""
+unrotation (and the rows' amax) ahead of the rounds' cond and at the end of
+its further-rounds branch (`_head_parallel_attend`'s `epilogue`)."""
 
 import os
 import subprocess

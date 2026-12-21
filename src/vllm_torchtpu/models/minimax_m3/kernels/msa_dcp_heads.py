@@ -2374,11 +2374,13 @@ def _head_parallel_attend(
     is.
 
     `epilogue` (``(applies, fn)``, with `landed`): where ``applies(out)``
-    holds for the landed outputs, both branches of the further rounds' cond
-    end in ``fn(out, x)`` (``x`` `between`'s result, or None), and its
-    result is returned in place of the outputs: XLA moves a 16 MiB cond
-    result that stays in VMEM out to HBM and back before its consumer,
-    while the cond's operand is read where the all-to-all wrote it.
+    holds for the landed outputs, ``fn(out, x)`` (``x`` `between`'s result,
+    or None) is returned in place of the outputs: on the first round's
+    outputs ahead of the further rounds' cond, which passes it through, and
+    on its own outputs in the further rounds' branch. The landed outputs
+    are never a cond result: XLA moves a 16 MiB cond result that stays in
+    VMEM out to HBM and back before its consumer, while the cond's operand
+    is read where the all-to-all wrote it.
 
     `ahead` (``(pct, kv_cache, scale_cache)``, the next layer's caches, on
     a SparseCore exchange with a page list): the first round's exchange of
@@ -2598,11 +2600,16 @@ def _head_parallel_attend(
             return first, acc
 
         if finish is not None:
+            # The epilogue's kernel runs ahead of the cond, so its program
+            # overlays load under the call before it (the row split's
+            # all-to-all), not when it starts inside a branch: 1.8 us a layer
+            # at every bucket, XProf with the overlay waits shown.
+            done = finish(acc)
             return jax.lax.cond(
                 first < max_num_seqs,
-                lambda s: finish(more_rounds(s)[1]),
-                lambda s: finish(s[1]),
-                (first, acc),
+                lambda s: finish(more_rounds(s[:2])[1]),
+                lambda s: s[2],
+                (first, acc, done),
             )
         _, acc = jax.lax.cond(
             first < max_num_seqs, more_rounds, lambda s: s, (first, acc)
@@ -3117,11 +3124,11 @@ def _attend_and_merge(
     landed = msa_fp4.k29_glue("unrot2d")
 
     def epilogue(dcp_out=None):
-        # The unrotation kernel at the end of the further rounds' cond, with
-        # the decode rows head-major (the decode attention's output layout:
-        # token-major rows cost a relayout copy of them every step). The
-        # merge's counts are computed outside the cond, so they need not wait
-        # for the all-to-all.
+        # The unrotation kernel ahead of the further rounds' cond (and at the
+        # end of its rounds' branch), with the decode rows head-major (the
+        # decode attention's output layout: token-major rows cost a relayout
+        # copy of them every step). The merge's counts are computed outside
+        # the cond, so they need not wait for the all-to-all.
         counts = msa_fp4.decode_merge_counts(cu_d[-1], src_row)
 
         def unrotate(out, x):
