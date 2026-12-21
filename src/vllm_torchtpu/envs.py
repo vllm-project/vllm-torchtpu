@@ -396,6 +396,7 @@ if TYPE_CHECKING:
     TPU_RAIDEN_STAGED_RESCUE_SPLIT: bool = False
     TPU_RAIDEN_STAGING_DMA: bool = False
     TPU_RAIDEN_STAGING_WIDE_PAGE_DMA: bool = False
+    TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA: bool = False
     TPU_RAIDEN_STAGE3_WIRE_DMA: bool = False
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
     VLLM_TORCHTPU_IPC_KEY: str = ""
@@ -1120,9 +1121,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # rank, with no all-reduce (layers/adapter/replicated_embedding.py): costs
     # vocab x hidden x 2 bytes of HBM a rank. Default off: the KV budget of a
     # server sized by --kv-cache-memory-bytes has to leave that HBM free.
-    "TPU_VOCAB_EMBED_REPLICATED": env_bool(
-        "TPU_VOCAB_EMBED_REPLICATED", default=False
-    ),
+    "TPU_VOCAB_EMBED_REPLICATED": env_bool("TPU_VOCAB_EMBED_REPLICATED", default=False),
     # Sharded DCP draft attention kernel options (`cp_draft_attention.
     # attend_pages`), "+"-separated, bit-identical outputs; "" = today's
     # kernel. "pagemask": key positions built per page, the values of the
@@ -1963,9 +1962,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_MOE_ROUTE_TRACE_EVERY model-runner steps. Adds an index_copy per MoE
     # layer to the graph, so it is compile-hashed here. 0 = off.
     "TPU_MOE_ROUTE_TRACE": env_nonnegative_int("TPU_MOE_ROUTE_TRACE", 0),
-    "TPU_MOE_ROUTE_TRACE_EVERY": env_nonnegative_int(
-        "TPU_MOE_ROUTE_TRACE_EVERY", 8192
-    ),
+    "TPU_MOE_ROUTE_TRACE_EVERY": env_nonnegative_int("TPU_MOE_ROUTE_TRACE_EVERY", 8192),
     # Trace only forward steps of at least this many (bucket) tokens, e.g.
     # prefill chunks, and log them one line per layer with dense counts and
     # the step's padded-row count. 0 = every step, one line per step.
@@ -2603,9 +2600,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SAMPLER_TOP_P_KERNEL: padding request rows (top_p PAD_TOP_P = 2.0,
     # set only for padding) skip the kernel's per-row work; their tokens
     # are never read. Real rows unchanged bit for bit.
-    "TPU_SAMPLER_TOP_P_SKIP_PAD": env_bool(
-        "TPU_SAMPLER_TOP_P_SKIP_PAD", default=False
-    ),
+    "TPU_SAMPLER_TOP_P_SKIP_PAD": env_bool("TPU_SAMPLER_TOP_P_SKIP_PAD", default=False),
     # Every sampler uniform from a device counter, in-graph: one int32 stream
     # key per (draw, row) hashed with the vocab id (the top-p kernel makes
     # its own, no [rows, vocab] draw in HBM). Replaces the eager torch.rand
@@ -2633,15 +2628,11 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
     # relayout. Same steps; the per-row sums run in another order.
-    "TPU_SAMPLER_SHARD_LAYOUT": env_bool(
-        "TPU_SAMPLER_SHARD_LAYOUT", default=False
-    ),
+    "TPU_SAMPLER_SHARD_LAYOUT": env_bool("TPU_SAMPLER_SHARD_LAYOUT", default=False),
     # DSpark/DFlash decode: build the draft inputs (anchor, positions,
     # seq_lens) inside the draft program instead of a program of their own,
     # replacing it (same executables per draft bucket). Same drafts.
-    "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool(
-        "TPU_DSPARK_DRAFT_GLUE_FOLD", default=False
-    ),
+    "TPU_DSPARK_DRAFT_GLUE_FOLD": env_bool("TPU_DSPARK_DRAFT_GLUE_FOLD", default=False),
     # Merge the DCP indexer candidates with an all-to-all over the token axis
     # instead of an all-gather over the candidate axis. Same result.
     "TPU_DCP_INDEXER_A2A_MERGE": env_bool("TPU_DCP_INDEXER_A2A_MERGE", default=False),
@@ -2984,9 +2975,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # prefix hits cover all of its blocks (the conversation's next turn now
     # holds the chain), not on any prefix hit. A subagent hitting a parent's
     # shared prefix no longer drops the parent's chain. Scheduler-side.
-    "TPU_RAIDEN_WB_DROP_COVERED": env_bool(
-        "TPU_RAIDEN_WB_DROP_COVERED", default=False
-    ),
+    "TPU_RAIDEN_WB_DROP_COVERED": env_bool("TPU_RAIDEN_WB_DROP_COVERED", default=False),
     # Per-block write-back exclusive host tier override (default off).
     #   "victim": skip window/ahead pre-stores; late-store all fresh HBM evictions
     #     (including unlisted async-load destinations). Works on any Raiden wheel.
@@ -3046,12 +3035,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": env_bool(
         "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA", default=False
     ),
+    # Staged offload & packed Stage-3 (`raiden_staging` with DMA enabled):
+    # emit each leftover narrow page (e.g. MiniMax M3's 5th draft page) as
+    # `512 // width` contiguous strips instead of one-unit rows, cutting
+    # 500 -> 248 DMAs per block with zero extra row units. Changes DMA row
+    # byte order, so the offload namespace and Stage-3 layout fingerprint
+    # are salted; producer and consumer must match.
+    "TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA": env_bool(
+        "TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA", default=False
+    ),
     # Packed Stage-3 P->D staging rows (`tpu_connector`): pack/unpack using the
     # DMA row layout with wide pages instead of XLA gather/scatter. Must match
     # on both producer and consumer (enforced by layout fingerprint).
-    "TPU_RAIDEN_STAGE3_WIRE_DMA": env_bool(
-        "TPU_RAIDEN_STAGE3_WIRE_DMA", default=False
-    ),
+    "TPU_RAIDEN_STAGE3_WIRE_DMA": env_bool("TPU_RAIDEN_STAGE3_WIRE_DMA", default=False),
     # Scheduler: keep the trailing prefix-cache block that EAGLE/MTP normally
     # drops (controls vLLM's disable_eagle_block_drop). Host-only.
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
@@ -4061,9 +4057,7 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # thread before every prefill chunk, with the device idle. Exact (same
     # token values). Only prompts with at least
     # TPU_COMPACT_NEW_REQ_TOKENS_MIN tokens are converted.
-    "TPU_COMPACT_NEW_REQ_TOKENS": env_bool(
-        "TPU_COMPACT_NEW_REQ_TOKENS", default=False
-    ),
+    "TPU_COMPACT_NEW_REQ_TOKENS": env_bool("TPU_COMPACT_NEW_REQ_TOKENS", default=False),
     "TPU_COMPACT_NEW_REQ_TOKENS_MIN": env_nonnegative_int(
         "TPU_COMPACT_NEW_REQ_TOKENS_MIN", 4096
     ),

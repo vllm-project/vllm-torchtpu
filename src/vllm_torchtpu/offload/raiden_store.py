@@ -3067,6 +3067,8 @@ def derive_offload_namespace(
             material_fields += ("tpu-raiden-offload-ns6-staged-dma",)
             if envs.TPU_RAIDEN_STAGING_WIDE_PAGE_DMA:
                 material_fields += ("tpu-raiden-offload-ns6-wide-dma",)
+            if envs.TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA:
+                material_fields += ("tpu-raiden-offload-ns6-contig-leftover-dma",)
     material = repr(material_fields)
     return hashlib.sha256(material.encode()).digest()[:16]
 

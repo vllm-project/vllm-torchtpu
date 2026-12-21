@@ -103,11 +103,16 @@ def plan_dma_copies(
     num_blocks: int,
     row_bytes: int,
     wide: bool = False,
+    contiguous_leftover: bool = False,
 ) -> tuple[DmaCopy, ...] | None:
     """Places every array's page in a row: full-lane pages first, then the
     narrower pages (half-lane: two to a region, quarter-lane: four to a
-    region; same view, height and width), then the leftovers of each width
-    (fewer than a full region) as one-unit rows, 512 // width to a unit."""
+    region; same view, height and width), then the leftovers of each width.
+    When `contiguous_leftover` is True, each leftover page with at least
+    `512 // width` units is sliced into `512 // width` contiguous strips
+    instead of one-unit rows (cutting 256 DMAs -> 4 for a leftover draft
+    page without increasing row units); any remainder rows fall back to
+    one-unit rows."""
     forms = [dma_page_form(g, num_blocks, wide) for g in pools]
     if any(f is None for f in forms):
         return None
@@ -119,18 +124,11 @@ def plan_dma_copies(
         view, units, width = form
         if width >= DMA_LANES:
             for src_lane in range(0, width, DMA_LANES):
-                copies.append(
-                    DmaCopy(i, view, 0, units, unit, 0, DMA_LANES, src_lane)
-                )
+                copies.append(DmaCopy(i, view, 0, units, unit, 0, DMA_LANES, src_lane))
                 unit += units
         else:
             parts.setdefault((view, units, width), []).append(i)
     chunks: dict[int, list[tuple[int, str, int]]] = {}
-    for (view, units, width), members in parts.items():
-        per = DMA_LANES // width
-        for i in members[len(members) - len(members) % per :]:
-            for r in range(units):
-                chunks.setdefault(width, []).append((i, view, r))
     for (view, units, width), members in parts.items():
         per = DMA_LANES // width
         full = len(members) - len(members) % per
@@ -138,6 +136,18 @@ def plan_dma_copies(
             for lane, i in enumerate(members[g : g + per]):
                 copies.append(DmaCopy(i, view, 0, units, unit, lane * width, width))
             unit += units
+        for i in members[full:]:
+            start_row = 0
+            if contiguous_leftover and units >= per:
+                strip = units // per
+                for lane in range(per):
+                    copies.append(
+                        DmaCopy(i, view, lane * strip, strip, unit, lane * width, width)
+                    )
+                unit += strip
+                start_row = strip * per
+            for r in range(start_row, units):
+                chunks.setdefault(width, []).append((i, view, r))
     for width, items in chunks.items():
         per = DMA_LANES // width
         for g in range(0, len(items), per):
@@ -204,7 +214,7 @@ def make_dma_programs(
     units = layout.row_bytes // DMA_UNIT_BYTES
 
     def body(pack: bool):
-        def kernel(blocks_ref, rows_ref, *refs):
+        def kernel(blocks_ref, rows_ref, num_valid_ref, *refs):
             if pack:
                 pools, staging = refs[:num_pools], refs[num_pools + 1]
             else:
@@ -212,6 +222,7 @@ def make_dma_programs(
             image, sem_a, sem_b = refs[-3], refs[-2], refs[-1]
             i = pl.program_id(0)
             n = pl.num_programs(0)
+            m = jnp.minimum(jnp.maximum(num_valid_ref[0], jnp.int32(0)), jnp.int32(n))
 
             def pages(j):
                 slot = j % 2
@@ -231,35 +242,37 @@ def make_dma_programs(
             first = pages if pack else (lambda j: [whole(j)])
             second = (lambda j: [whole(j)]) if pack else pages
 
-            @pl.when(i >= 2)
-            def _():
-                for c in second(i - 2):
-                    c.wait()
+            @pl.when(i < m)
+            def _active():
+                @pl.when(i >= 2)
+                def _():
+                    for c in second(i - 2):
+                        c.wait()
 
-            for c in first(i):
-                c.start()
-
-            @pl.when(i >= 1)
-            def _():
-                for c in first(i - 1):
-                    c.wait()
-                for c in second(i - 1):
-                    c.start()
-
-            @pl.when(i == n - 1)
-            def _():
                 for c in first(i):
-                    c.wait()
-                for c in second(i):
                     c.start()
 
                 @pl.when(i >= 1)
                 def _():
-                    for c in second(i - 1):
+                    for c in first(i - 1):
                         c.wait()
+                    for c in second(i - 1):
+                        c.start()
 
-                for c in second(i):
-                    c.wait()
+                @pl.when(i == m - 1)
+                def _():
+                    for c in first(i):
+                        c.wait()
+                    for c in second(i):
+                        c.start()
+
+                    @pl.when(i >= 1)
+                    def _():
+                        for c in second(i - 1):
+                            c.wait()
+
+                    for c in second(i):
+                        c.wait()
 
         return kernel
 
@@ -274,40 +287,50 @@ def make_dma_programs(
         pltpu.SemaphoreType.DMA((2,)),
     ]
 
-    def pack(staging, pools, blocks, rows):
+    def pack(staging, pools, blocks, rows, num_valid=None):
         n = blocks.shape[0]
+        valid = (
+            jnp.array([n], dtype=jnp.int32)
+            if num_valid is None
+            else jnp.asarray(num_valid, dtype=jnp.int32).reshape((1,))
+        )
         return pl.pallas_call(
             body(True),
             out_shape=jax.ShapeDtypeStruct(staging.shape, staging.dtype),
             grid_spec=pltpu.PrefetchScalarGridSpec(
-                num_scalar_prefetch=2,
+                num_scalar_prefetch=3,
                 grid=(n,),
                 in_specs=[any_spec] * (num_pools + 1),
                 out_specs=any_spec,
                 scratch_shapes=scratch,
             ),
-            input_output_aliases={2 + num_pools: 0},
+            input_output_aliases={3 + num_pools: 0},
             compiler_params=params,
             interpret=interpret,
-        )(blocks, rows, *pools, staging)
+        )(blocks, rows, valid, *pools, staging)
 
-    def unpack(pools, staging, rows, blocks):
+    def unpack(pools, staging, rows, blocks, num_valid=None):
         n = rows.shape[0]
+        valid = (
+            jnp.array([n], dtype=jnp.int32)
+            if num_valid is None
+            else jnp.asarray(num_valid, dtype=jnp.int32).reshape((1,))
+        )
         return list(
             pl.pallas_call(
                 body(False),
                 out_shape=[jax.ShapeDtypeStruct(p.shape, p.dtype) for p in pools],
                 grid_spec=pltpu.PrefetchScalarGridSpec(
-                    num_scalar_prefetch=2,
+                    num_scalar_prefetch=3,
                     grid=(n,),
                     in_specs=[any_spec] * (num_pools + 1),
                     out_specs=[any_spec] * num_pools,
                     scratch_shapes=scratch,
                 ),
-                input_output_aliases={3 + k: k for k in range(num_pools)},
+                input_output_aliases={4 + k: k for k in range(num_pools)},
                 compiler_params=params,
                 interpret=interpret,
-            )(blocks, rows, staging, *pools)
+            )(blocks, rows, valid, staging, *pools)
         )
 
     return pack, unpack

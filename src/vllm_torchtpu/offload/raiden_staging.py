@@ -44,6 +44,7 @@ from __future__ import annotations
 import collections
 import functools
 import hashlib
+import inspect
 import math
 import time
 from collections import Counter, deque
@@ -54,14 +55,18 @@ from typing import TYPE_CHECKING, Any
 import jax
 
 from vllm_torchtpu.kernels.staging_dma import (
-    DMA_HALF as _DMA_HALF,
     DMA_LANES as _DMA_LANES,
-    DMA_QUARTER as _DMA_QUARTER,
+)
+from vllm_torchtpu.kernels.staging_dma import (
     DMA_UNIT_BYTES as _DMA_UNIT_BYTES,
+)
+from vllm_torchtpu.kernels.staging_dma import (
     DmaCopy,
-    dma_page_form as _dma_page_form,
     make_dma_programs,
     plan_dma_copies,
+)
+from vllm_torchtpu.kernels.staging_dma import (
+    dma_page_form as _dma_page_form,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -452,6 +457,10 @@ class StagingLayout:
     # (`TPU_RAIDEN_STAGING_WIDE_PAGE_DMA`). Off: such a page has no DMA form
     # and the layout falls back to XLA.
     wide_pages: bool = False
+    # With `dma`: slice each leftover narrow page into `512 // width`
+    # contiguous strips instead of one-unit rows
+    # (`TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA`).
+    contiguous_leftover: bool = False
 
     def __post_init__(self) -> None:
         if self.rows <= 0:
@@ -499,6 +508,8 @@ class StagingLayout:
             fields += ("dma",)
             if self.wide_pages:
                 fields += ("wide",)
+            if self.contiguous_leftover:
+                fields += ("contig_leftover",)
         material = repr(fields)
         return hashlib.sha256(material.encode()).hexdigest()[:12]
 
@@ -508,7 +519,11 @@ class StagingLayout:
         (`plan_dma_copies`); None when some array has no placement or the
         placed pages overflow the row."""
         return plan_dma_copies(
-            self.pools, self.num_blocks, self.row_bytes, wide=self.wide_pages
+            self.pools,
+            self.num_blocks,
+            self.row_bytes,
+            wide=self.wide_pages,
+            contiguous_leftover=self.contiguous_leftover,
         )
 
 
@@ -625,11 +640,14 @@ def layout_from_tensors(
     rows: int,
     dma: bool | None = None,
     wide: bool | None = None,
+    contiguous_leftover: bool | None = None,
 ) -> StagingLayout:
     """The staging layout of `pools`; `dma` (default TPU_RAIDEN_STAGING_DMA)
     falls back to the XLA layout when the arrays have no DMA placement.
     `wide` (default TPU_RAIDEN_STAGING_WIDE_PAGE_DMA) lets 1-byte pages
-    wider than 512 lanes take the DMA path."""
+    wider than 512 lanes take the DMA path. `contiguous_leftover` (default
+    TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA) emits leftover narrow pages
+    as contiguous lane strips."""
     geoms = tuple(
         PoolGeometry(
             shape=tuple(int(d) for d in pool.shape),
@@ -646,15 +664,25 @@ def layout_from_tensors(
         from vllm_torchtpu import envs
 
         wide = envs.TPU_RAIDEN_STAGING_WIDE_PAGE_DMA
+    if contiguous_leftover is None:
+        from vllm_torchtpu import envs
+
+        contiguous_leftover = envs.TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA
     kinds = _geometry_kinds(geoms, num_blocks, wide)
     if not dma:
         logger.info(
             "Raiden staging path: XLA (TPU_RAIDEN_STAGING_DMA off); %d KV arrays: %s",
-            len(geoms), kinds,
+            len(geoms),
+            kinds,
         )
     else:
         layout = StagingLayout(
-            num_blocks=num_blocks, rows=rows, pools=geoms, dma=True, wide_pages=wide
+            num_blocks=num_blocks,
+            rows=rows,
+            pools=geoms,
+            dma=True,
+            wide_pages=wide,
+            contiguous_leftover=contiguous_leftover,
         )
         plan = layout.dma_plan
         if plan is not None:
@@ -662,20 +690,31 @@ def layout_from_tensors(
             logger.info(
                 "Raiden staging path: DMA (TPU_RAIDEN_STAGING_DMA=1), %d page DMAs "
                 "per block, %d of %d row units; %d KV arrays: %s",
-                len(plan), units, layout.row_bytes // _DMA_UNIT_BYTES, len(geoms), kinds,
+                len(plan),
+                units,
+                layout.row_bytes // _DMA_UNIT_BYTES,
+                len(geoms),
+                kinds,
             )
             return layout
         bad = sorted(
-            {k for k in _geometry_kind_list(geoms, num_blocks, wide) if "no DMA form" in k}
+            {
+                k
+                for k in _geometry_kind_list(geoms, num_blocks, wide)
+                if "no DMA form" in k
+            }
         )
         reason = (
-            f"no DMA form for {bad}" if bad
+            f"no DMA form for {bad}"
+            if bad
             else f"pages overflow the {layout.row_bytes}-byte row"
         )
         logger.warning(
             "Raiden staging path: XLA FALLBACK although TPU_RAIDEN_STAGING_DMA=1 "
             "(%s); %d KV arrays: %s",
-            reason, len(geoms), kinds,
+            reason,
+            len(geoms),
+            kinds,
         )
     return StagingLayout(num_blocks=num_blocks, rows=rows, pools=geoms)
 
@@ -688,9 +727,50 @@ def _device_programs(layout: StagingLayout):
 
     if layout.dma:
         pack_fn, unpack_fn = make_dma_programs(layout)
-    else:
-        pack_fn = make_pack_fn(layout)
-        unpack_fn = make_unpack_fn(layout)
+        tag = layout.signature()
+
+        def _pack_dma(
+            staging: jax.Array,
+            pools: list[jax.Array],
+            blocks: jax.Array,
+            rows: jax.Array,
+            num_valid: jax.Array,
+        ) -> tuple[jax.Array, jax.Array]:
+            return pack_fn(staging, pools, blocks, rows, num_valid), rows[0]
+
+        def _unpack_dma(
+            pools: list[jax.Array],
+            staging: jax.Array,
+            rows: jax.Array,
+            blocks: jax.Array,
+            num_valid: jax.Array,
+        ) -> tuple[list[jax.Array], jax.Array]:
+            return unpack_fn(pools, staging, rows, blocks, num_valid), blocks[0]
+
+        pack_op = pallas.jax_op(
+            f"pallas::raiden_staging_pack_{tag}", _pack_dma, donate_argnums=(0,)
+        )
+        unpack_op = pallas.jax_op(
+            f"pallas::raiden_staging_unpack_{tag}", _unpack_dma, donate_argnums=(0,)
+        )
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def run_pack_dma(staging, pools, blocks, rows, num_valid):
+            new_staging, marker = pack_op(staging, pools, blocks, rows, num_valid)
+            staging.copy_(new_staging)
+            return marker
+
+        @torch.compile(backend="tpu", fullgraph=True, dynamic=False)
+        def run_unpack_dma(pools, staging, rows, blocks, num_valid):
+            new_pools, marker = unpack_op(pools, staging, rows, blocks, num_valid)
+            for pool, new_pool in zip(pools, new_pools):
+                pool.copy_(new_pool)
+            return marker
+
+        return run_pack_dma, run_unpack_dma
+
+    pack_fn = make_pack_fn(layout)
+    unpack_fn = make_unpack_fn(layout)
     tag = layout.signature()
 
     def _pack(
@@ -747,12 +827,20 @@ class StagingBuffer:
         dma: bool | None = None,
         tensor: torch.Tensor | None = None,
         wide: bool | None = None,
+        contiguous_leftover: bool | None = None,
     ):
         import torch
 
         # `dma`: None follows TPU_RAIDEN_STAGING_DMA, `wide`: None follows
         # TPU_RAIDEN_STAGING_WIDE_PAGE_DMA (`layout_from_tensors`).
-        self.layout = layout_from_tensors(pools, num_blocks, rows, dma=dma, wide=wide)
+        self.layout = layout_from_tensors(
+            pools,
+            num_blocks,
+            rows,
+            dma=dma,
+            wide=wide,
+            contiguous_leftover=contiguous_leftover,
+        )
         self.max_chunk_pairs = max_staging_chunk_pairs(self.layout.row_bytes)
         self.pools = list(pools)
         self.device = device
@@ -798,19 +886,28 @@ class StagingBuffer:
         import torch
 
         run_pack, _ = self._programs(self.layout)
+        pass_valid = len(inspect.signature(run_pack).parameters) >= 5
         chunk = self.max_chunk_pairs
         with torch.no_grad():
             for start in range(0, len(blocks), chunk):
-                blocks_p, rows_p = pad_pairs(
-                    blocks[start : start + chunk],
-                    rows[start : start + chunk],
-                )
-                run_pack(
-                    self.tensor,
-                    self.pools,
-                    self._indices(blocks_p),
-                    self._indices(rows_p),
-                )
+                chunk_blocks = blocks[start : start + chunk]
+                chunk_rows = rows[start : start + chunk]
+                blocks_p, rows_p = pad_pairs(chunk_blocks, chunk_rows)
+                if pass_valid:
+                    run_pack(
+                        self.tensor,
+                        self.pools,
+                        self._indices(blocks_p),
+                        self._indices(rows_p),
+                        self._indices([len(chunk_blocks)]),
+                    )
+                else:
+                    run_pack(
+                        self.tensor,
+                        self.pools,
+                        self._indices(blocks_p),
+                        self._indices(rows_p),
+                    )
 
     def unpack(self, rows: Sequence[int], blocks: Sequence[int]) -> None:
         """Every page of block `blocks[i]` <- staging row `rows[i]`."""
@@ -824,18 +921,35 @@ class StagingBuffer:
             raise ValueError("an unpack writes each block once")
         chunk = self.max_chunk_pairs
         for start in range(0, len(rows), chunk):
-            self._run_unpack(
-                *pad_pairs(rows[start : start + chunk], blocks[start : start + chunk])
-            )
+            chunk_rows = rows[start : start + chunk]
+            chunk_blocks = blocks[start : start + chunk]
+            rows_p, blocks_p = pad_pairs(chunk_rows, chunk_blocks)
+            self._run_unpack(rows_p, blocks_p, num_valid=len(chunk_rows))
 
-    def _run_unpack(self, rows: list[int], blocks: list[int]) -> None:
+    def _run_unpack(
+        self, rows: list[int], blocks: list[int], *, num_valid: int | None = None
+    ) -> None:
         import torch
 
         _, run_unpack = self._programs(self.layout)
+        pass_valid = len(inspect.signature(run_unpack).parameters) >= 5
         with torch.no_grad():
-            run_unpack(
-                self.pools, self.tensor, self._indices(rows), self._indices(blocks)
-            )
+            if pass_valid:
+                valid = len(rows) if num_valid is None else num_valid
+                run_unpack(
+                    self.pools,
+                    self.tensor,
+                    self._indices(rows),
+                    self._indices(blocks),
+                    self._indices([valid]),
+                )
+            else:
+                run_unpack(
+                    self.pools,
+                    self.tensor,
+                    self._indices(rows),
+                    self._indices(blocks),
+                )
 
     def precompile(self, *, max_pairs: int | None = None) -> None:
         """Compiles every bucket while the caches are quiescent.
@@ -853,7 +967,7 @@ class StagingBuffer:
             k = min(n, cap)
             self.pack([0] * k, list(range(k)))
             rows, blocks = pad_pairs(list(range(k)), [0] * k)
-            self._run_unpack(rows, blocks)
+            self._run_unpack(rows, blocks, num_valid=k)
 
 
 # -- scheduler side: rows, parts, acks -----------------------------------------
@@ -1530,9 +1644,7 @@ class StagedTransferScheduler:
                     remote_slices=part.remote_slices,
                 )
             else:
-                self._manager.submit_load_job(
-                    part.part_id, part.keys, rows, job.req_id
-                )
+                self._manager.submit_load_job(part.part_id, part.keys, rows, job.req_id)
         return False
 
     def _on_part_finished(self, finished: Any, out: StagedStepOutput) -> None:
@@ -1576,9 +1688,7 @@ class StagedTransferScheduler:
             job.outstanding.discard(part_id)
             del self._parts[part_id]
             if part.remote_slices is not None:
-                self._manager.abandon_load(
-                    part.keys, remote_slices=part.remote_slices
-                )
+                self._manager.abandon_load(part.keys, remote_slices=part.remote_slices)
             else:
                 self._manager.abandon_load(part.keys)
 

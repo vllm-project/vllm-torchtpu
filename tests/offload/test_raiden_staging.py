@@ -299,7 +299,11 @@ class TestStagingKernelsTrace(unittest.TestCase):
         # Wide 1024-lane 1-byte page requires wide_pages=True for DMA form.
         self.assertIsNone(
             rs.StagingLayout(
-                num_blocks=NUM_BLOCKS, rows=8, pools=pool_geoms, dma=True, wide_pages=False
+                num_blocks=NUM_BLOCKS,
+                rows=8,
+                pools=pool_geoms,
+                dma=True,
+                wide_pages=False,
             ).dma_plan
         )
         layout = rs.StagingLayout(
@@ -413,10 +417,247 @@ class TestStagingKernelsTrace(unittest.TestCase):
             ns_dma = derive_offload_namespace(**base_kw)
         with patch.dict(
             os.environ,
-            {"TPU_RAIDEN_STAGING_DMA": "1", "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "1"},
+            {
+                "TPU_RAIDEN_STAGING_DMA": "1",
+                "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "1",
+                "TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA": "0",
+            },
         ):
             ns_wide = derive_offload_namespace(**base_kw)
-        self.assertEqual(len({ns_xla, ns_dma, ns_wide}), 3)
+        with patch.dict(
+            os.environ,
+            {
+                "TPU_RAIDEN_STAGING_DMA": "1",
+                "TPU_RAIDEN_STAGING_WIDE_PAGE_DMA": "1",
+                "TPU_RAIDEN_STAGING_CONTIGUOUS_LEFTOVER_DMA": "1",
+            },
+        ):
+            ns_contig = derive_offload_namespace(**base_kw)
+        self.assertEqual(len({ns_xla, ns_dma, ns_wide, ns_contig}), 4)
+
+    def test_dma_num_valid_skips_padded_entries_and_roundtrips(self):
+        """Passing num_valid < bucket copies only [0, num_valid) and leaves
+        padded tail destination rows and blocks untouched."""
+        nb = 10
+        geoms = [
+            ((nb, 4, 4, 512), jnp.uint8),
+            ((nb, 5, 4, 128), jnp.uint8),
+            ((nb, 4, 128), jnp.float32),
+        ]
+        pool_geoms = tuple(
+            rs.PoolGeometry(
+                shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
+            )
+            for s, d in geoms
+        )
+        layout = rs.StagingLayout(
+            num_blocks=nb,
+            rows=10,
+            pools=pool_geoms,
+            dma=True,
+            wide_pages=True,
+            contiguous_leftover=True,
+        )
+        rng = np.random.default_rng(7)
+        src_pools = []
+        for s, d in geoms:
+            if jnp.dtype(d).itemsize == 4:
+                raw = rng.integers(0, 2**32, size=s, dtype=np.uint32).view(np.float32)
+                src_pools.append(jnp.asarray(raw))
+            else:
+                src_pools.append(
+                    jnp.asarray(rng.integers(0, 256, size=s, dtype=np.uint8))
+                )
+
+        pack_fn, unpack_fn = rs.make_dma_programs(layout, interpret=True)
+        pad_block, pad_row = 9, 9
+        for n_valid in (0, 1, 2, 3, 5, 8):
+            real_blocks = list(range(n_valid))
+            real_rows = list(range(n_valid))
+            blocks = jnp.asarray(
+                real_blocks + [pad_block] * (8 - n_valid), dtype=jnp.int32
+            )
+            rows = jnp.asarray(real_rows + [pad_row] * (8 - n_valid), dtype=jnp.int32)
+            valid = jnp.asarray([n_valid], dtype=jnp.int32)
+
+            init_staging = jnp.zeros(layout.staging_shape, jnp.int8)
+            init_staging = init_staging.at[pad_row].set(jnp.int8(0x5A))
+            staging = pack_fn(init_staging, src_pools, blocks, rows, valid)
+            if n_valid < 8:
+                # Padded tail slot must not touch pad_row.
+                self.assertTrue(
+                    np.all(np.asarray(staging[pad_row]) == np.int8(0x5A)),
+                    f"pack touched padded row for n_valid={n_valid}",
+                )
+
+            dst_pools = []
+            for p in src_pools:
+                z = jnp.zeros_like(p)
+                sentinel = (
+                    jnp.float32(3.25) if p.dtype == jnp.float32 else jnp.uint8(0xA5)
+                )
+                dst_pools.append(z.at[pad_block].set(sentinel))
+            out = unpack_fn(dst_pools, staging, rows, blocks, valid)
+            for k, (src, dst) in enumerate(zip(src_pools, out)):
+                sb = np.asarray(jax.lax.bitcast_convert_type(src, jnp.uint8))
+                db = np.asarray(jax.lax.bitcast_convert_type(dst, jnp.uint8))
+                for b in real_blocks:
+                    self.assertTrue(
+                        np.array_equal(db[b], sb[b]),
+                        f"n_valid={n_valid} pool={k} block={b}",
+                    )
+                if n_valid < 8:
+                    want_pad = np.asarray(
+                        jax.lax.bitcast_convert_type(dst_pools[k][pad_block], jnp.uint8)
+                    )
+                    self.assertTrue(
+                        np.array_equal(db[pad_block], want_pad),
+                        f"unpack touched padded block for n_valid={n_valid} pool={k}",
+                    )
+
+    def test_contiguous_leftover_dma_minimax_plan_and_roundtrip(self):
+        """Contiguous leftover DMAs cut MiniMax M3's plan from 500 -> 248 DMAs
+        with identical row units and bit-exact pack/unpack round-trip."""
+        mm3_pools = (
+            tuple(rs.PoolGeometry((16, 16, 4, 1024), "uint8", 1) for _ in range(60))
+            + tuple(rs.PoolGeometry((16, 17, 4, 128), "uint8", 1) for _ in range(60))
+            + tuple(rs.PoolGeometry((16, 8, 128), "float32", 4) for _ in range(60))
+            + tuple(
+                rs.PoolGeometry((16, 128, 2, 4, 128), "float8_e4m3fn", 1)
+                for _ in range(5)
+            )
+        )
+        legacy = rs.StagingLayout(
+            num_blocks=16,
+            rows=8,
+            pools=mm3_pools,
+            dma=True,
+            wide_pages=True,
+            contiguous_leftover=False,
+        )
+        contig = rs.StagingLayout(
+            num_blocks=16,
+            rows=8,
+            pools=mm3_pools,
+            dma=True,
+            wide_pages=True,
+            contiguous_leftover=True,
+        )
+        self.assertIsNotNone(legacy.dma_plan)
+        self.assertIsNotNone(contig.dma_plan)
+        assert legacy.dma_plan is not None and contig.dma_plan is not None
+        self.assertEqual(len(legacy.dma_plan), 500)
+        self.assertEqual(len(contig.dma_plan), 248)
+        legacy_units = max(c.unit + c.units for c in legacy.dma_plan)
+        contig_units = max(c.unit + c.units for c in contig.dma_plan)
+        self.assertEqual(legacy_units, 2615)
+        self.assertEqual(contig_units, 2615)
+        self.assertNotEqual(legacy.signature(), contig.signature())
+
+        # Bit-exact interpret-mode round-trip covering divisible (16),
+        # non-divisible (7), half-width (6), and f32 (8) leftovers.
+        nb = 4
+        geoms = [
+            ((nb, 4, 4, 1024), jnp.uint8),
+            ((nb, 8, 2, 4, 128), jnp.float8_e4m3fn),
+            ((nb, 8, 2, 4, 128), jnp.float8_e4m3fn),
+            ((nb, 8, 2, 4, 128), jnp.float8_e4m3fn),
+            ((nb, 8, 2, 4, 128), jnp.float8_e4m3fn),
+            ((nb, 8, 2, 4, 128), jnp.float8_e4m3fn),
+            ((nb, 7, 4, 128), jnp.uint8),
+            ((nb, 6, 4, 256), jnp.int8),
+            ((nb, 8, 128), jnp.float32),
+        ]
+        pool_geoms = tuple(
+            rs.PoolGeometry(
+                shape=s, dtype=jnp.dtype(d).name, itemsize=jnp.dtype(d).itemsize
+            )
+            for s, d in geoms
+        )
+        l_off = rs.StagingLayout(
+            num_blocks=nb,
+            rows=4,
+            pools=pool_geoms,
+            dma=True,
+            wide_pages=True,
+            contiguous_leftover=False,
+        )
+        l_on = rs.StagingLayout(
+            num_blocks=nb,
+            rows=4,
+            pools=pool_geoms,
+            dma=True,
+            wide_pages=True,
+            contiguous_leftover=True,
+        )
+        assert l_off.dma_plan is not None and l_on.dma_plan is not None
+        self.assertLess(len(l_on.dma_plan), len(l_off.dma_plan))
+        self.assertLessEqual(
+            max(c.unit + c.units for c in l_on.dma_plan),
+            max(c.unit + c.units for c in l_off.dma_plan),
+        )
+        rng = np.random.default_rng(11)
+        pools = []
+        for s, d in geoms:
+            if jnp.dtype(d).itemsize == 4:
+                raw = rng.integers(0, 2**32, size=s, dtype=np.uint32).view(np.float32)
+                pools.append(jnp.asarray(raw))
+            else:
+                arr = jnp.asarray(rng.integers(0, 256, size=s, dtype=np.uint8))
+                pools.append(
+                    jax.lax.bitcast_convert_type(arr, d) if d != jnp.uint8 else arr
+                )
+        pack_fn, unpack_fn = rs.make_dma_programs(l_on, interpret=True)
+        blocks = jnp.asarray([3, 1, 0, 0, 0, 0, 0, 0], jnp.int32)
+        rows = jnp.asarray([2, 0, 1, 1, 1, 1, 1, 1], jnp.int32)
+        valid = jnp.asarray([3], jnp.int32)
+        staging = pack_fn(
+            jnp.zeros(l_on.staging_shape, jnp.int8), pools, blocks, rows, valid
+        )
+        out = unpack_fn(
+            [jnp.zeros_like(p) for p in pools], staging, rows, blocks, valid
+        )
+        for k, (src, dst) in enumerate(zip(pools, out)):
+            sb = np.asarray(jax.lax.bitcast_convert_type(src, jnp.uint8))
+            db = np.asarray(jax.lax.bitcast_convert_type(dst, jnp.uint8))
+            for b in range(nb):
+                want = sb[b] if b in (3, 1, 0) else np.zeros_like(sb[b])
+                self.assertTrue(np.array_equal(db[b], want), f"pool={k} block={b}")
+
+    def test_staging_buffer_passes_num_valid_to_five_arg_programs(self):
+        """StagingBuffer passes the exact unpadded pair count to 5-arg DMA
+        programs across pack, unpack, and precompile."""
+        seen_pack: list[tuple[int, int]] = []
+        seen_unpack: list[tuple[int, int]] = []
+
+        def spy_five_arg(_layout):
+            def run_pack(staging, pools, blocks, rows, num_valid):
+                seen_pack.append((int(blocks.shape[0]), int(num_valid.item())))
+
+            def run_unpack(pools, staging, rows, blocks, num_valid):
+                seen_unpack.append((int(rows.shape[0]), int(num_valid.item())))
+
+            return run_pack, run_unpack
+
+        pool = torch.zeros((16, 4, 4, 512), dtype=torch.uint8)
+        buf = rs.StagingBuffer(
+            [pool],
+            num_blocks=16,
+            rows=16,
+            device=torch.device("cpu"),
+            programs=spy_five_arg,
+            dma=True,
+            wide=True,
+        )
+        buf.pack([1, 2, 3], [0, 1, 2])
+        buf.unpack([0, 1, 2, 3, 4, 5, 6, 7, 8], [0, 1, 2, 3, 4, 5, 6, 7, 8])
+        self.assertEqual(seen_pack, [(8, 3)])
+        self.assertEqual(seen_unpack, [(32, 9)])
+        seen_pack.clear()
+        seen_unpack.clear()
+        buf.precompile(max_pairs=16)
+        self.assertEqual(seen_pack, [(8, 8), (32, 16)])
+        self.assertEqual(seen_unpack, [(8, 8), (32, 16)])
 
 
 class TestStagingHelpers(unittest.TestCase):
