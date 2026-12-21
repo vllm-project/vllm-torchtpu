@@ -508,14 +508,16 @@ class _PacedStore:
 
 @dataclass
 class _QueuedLoad:
-    """The not yet launched part of an admitted local load. `run_starts[i]`:
-    pair i begins a new copy (not consecutive with pair i-1 on both host and
-    device, `_run_starts`); empty when the copy bound is off."""
+    """The not yet launched part of an admitted load (local and/or remote).
+    `run_starts[i]`: local pair i begins a new copy (not consecutive with pair
+    i-1 on both host and device, `_run_starts`); empty when the copy bound is
+    off."""
 
     admission: Admission
     hashes: list[bytes]
     device_ids: list[int]
     run_starts: list[bool] = field(default_factory=list)
+    remote_batches: deque[_ReadBatch] = field(default_factory=deque)
 
 
 def _run_starts(device_ids: list[int], host_ids: list[int]) -> list[bool]:
@@ -1772,7 +1774,9 @@ class RaidenOffloadingManager(OffloadingManager):
             self._store.release(held[::-1])
             if self._key_refreshed is not None:
                 now = time.monotonic()
-                for key in list(keys)[: len(held) // max(self._device_block_size_factor, 1)]:
+                for key in list(keys)[
+                    : len(held) // max(self._device_block_size_factor, 1)
+                ]:
                     self._key_refreshed[key] = now
         stats = self._stats
         if stats is not None:
@@ -1930,9 +1934,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 if event == "stored" and stored_at is not None:
                     stored_at[key] = now
 
-    def explain_missing(
-        self, key: OffloadKey
-    ) -> tuple[str, float, float, float]:
+    def explain_missing(self, key: OffloadKey) -> tuple[str, float, float, float]:
         """(last event, seconds since it, seconds since the last refresh,
         seconds since the last successful store), each -1 when unknown, for a
         key a host lookup did not find; "never" for a key no store offered."""
@@ -2435,8 +2437,10 @@ class RaidenOffloadingManager(OffloadingManager):
             local_hashes, dst_device_ids_for_local, local_host_ids = _dma_order(
                 local_hashes, dst_device_ids_for_local, local_host_ids
             )
-        if not remote_batches and self._max_inflight_loads > 0:
-            # Local only: paced (`_launch_queued_loads`).
+        if self._max_inflight_loads > 0:
+            # Local, remote, and mixed loads share the host->HBM transfer path
+            # (`_launch_queued_loads`), so all of them are paced against
+            # `_max_inflight_loads`.
             admission = Admission(
                 job_id=job_id,
                 op=AdmissionOp.LOAD,
@@ -2445,19 +2449,22 @@ class RaidenOffloadingManager(OffloadingManager):
                 pending=set(sub_hashes),
                 req_id=req_id,
                 dst_device_block_ids=list(device_block_ids),
+                remote_sub_hashes=set(remote_hashes),
             )
             self._admissions[job_id] = admission
             for sub_hash in sub_hashes:
                 self._hash_to_admission[sub_hash] = admission
             run_starts: list[bool] = []
-            if self._max_inflight_load_runs > 0:
-                self._load_stats.add_submitted(
-                    dst_device_ids_for_local, local_host_ids
-                )
+            if local_hashes and self._max_inflight_load_runs > 0:
+                self._load_stats.add_submitted(dst_device_ids_for_local, local_host_ids)
                 run_starts = _run_starts(dst_device_ids_for_local, local_host_ids)
             self._queued_loads.append(
                 _QueuedLoad(
-                    admission, local_hashes, dst_device_ids_for_local, run_starts
+                    admission,
+                    local_hashes,
+                    dst_device_ids_for_local,
+                    run_starts,
+                    deque(remote_batches),
                 )
             )
             self._launch_queued_loads()
@@ -2751,9 +2758,16 @@ class RaidenOffloadingManager(OffloadingManager):
                 continue
             self._finalize(admission)
 
+    @staticmethod
+    def _queued_remaining_hashes(item: _QueuedLoad) -> list[bytes]:
+        remaining = [h for batch in item.remote_batches for h in batch.hashes]
+        remaining.extend(item.hashes)
+        return remaining
+
     def _launch_queued_loads(self) -> None:
-        """Launch queued local loads while fewer than `_max_inflight_loads`
-        sub-blocks are in flight, splitting a load at the bound.
+        """Launch queued local and remote loads while fewer than
+        `_max_inflight_loads` sub-blocks are in flight, splitting a load at
+        the bound.
 
         A host->HBM copy shares the device's host-transfer path with the
         step's own input uploads, which wait behind everything issued before
@@ -2768,6 +2782,39 @@ class RaidenOffloadingManager(OffloadingManager):
                 self._load_stats.capped += runs_bound
                 break
             head = self._queued_loads[0]
+            if head.remote_batches:
+                batch = head.remote_batches[0]
+                take = min(room, len(batch.hashes))
+                r_hashes = batch.hashes[:take]
+                r_slices = batch.slices[:take]
+                r_dev_ids = batch.device_ids[:take]
+                batch.hashes = batch.hashes[take:]
+                batch.slices = batch.slices[take:]
+                batch.device_ids = batch.device_ids[take:]
+                if not batch.hashes:
+                    head.remote_batches.popleft()
+                if not head.remote_batches and not head.hashes:
+                    self._queued_loads.popleft()
+                if self._store.read_remote(r_hashes, r_slices, r_dev_ids):
+                    self._inflight_loads.update(r_hashes)
+                    self._l3_count("read_remote_calls", 1)
+                    self._l3_count("read_remote_sub", len(r_hashes))
+                    continue
+                self._l3_count("read_remote_launch_failed", 1)
+                unlaunched = r_hashes + self._queued_remaining_hashes(head)
+                logger.error(
+                    "TPURaidenOffloadingConnector: load job %d: read_remote() "
+                    "launch failed for %d sub-blocks",
+                    head.admission.job_id,
+                    len(unlaunched),
+                )
+                if self._queued_loads and self._queued_loads[0] is head:
+                    self._queued_loads.popleft()
+                self._fail_unlaunched_load(head.admission, unlaunched)
+                continue
+            if not head.hashes:
+                self._queued_loads.popleft()
+                continue
             take = min(room, len(head.hashes))
             starts: list[bool] = []
             if runs_bound and head.run_starts:
@@ -2784,7 +2831,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 head.run_starts = head.run_starts[take:]
             hashes, device_ids = head.hashes[:take], head.device_ids[:take]
             head.hashes, head.device_ids = head.hashes[take:], head.device_ids[take:]
-            if not head.hashes:
+            if not head.hashes and not head.remote_batches:
                 self._queued_loads.popleft()
             if self._store.load(hashes, device_ids):
                 self._inflight_loads.update(hashes)
@@ -2794,14 +2841,14 @@ class RaidenOffloadingManager(OffloadingManager):
                     )
                     self._load_stats.add(len(hashes), sum(starts))
                 continue
-            unlaunched = hashes + head.hashes
+            unlaunched = hashes + self._queued_remaining_hashes(head)
             logger.error(
                 "TPURaidenOffloadingConnector: load job %d: load() launch failed "
                 "for %d sub-blocks",
                 head.admission.job_id,
                 len(unlaunched),
             )
-            if head.hashes:
+            if self._queued_loads and self._queued_loads[0] is head:
                 self._queued_loads.popleft()
             self._fail_unlaunched_load(head.admission, unlaunched)
         if runs_bound:
@@ -2819,7 +2866,9 @@ class RaidenOffloadingManager(OffloadingManager):
         destination blocks are being reclaimed."""
         for item in [q for q in self._queued_loads if q.admission.job_id in job_ids]:
             self._queued_loads.remove(item)
-            self._fail_unlaunched_load(item.admission, item.hashes)
+            self._fail_unlaunched_load(
+                item.admission, self._queued_remaining_hashes(item)
+            )
 
     def _maybe_retry_save(self, admission: Admission) -> bool:
         """Re-issue the failed subset of a store job's save, at most
@@ -4062,9 +4111,7 @@ class TPURaidenStoreOffloadingSpec(OffloadingSpec):
 
         # cpu_bytes_to_use: bytes, or "auto" (sized from the host memory
         # left after warm-up, in get_manager; see host_pool_size).
-        self.pool_size_config = host_pool_size.parse_pool_size_config(
-            self.extra_config
-        )
+        self.pool_size_config = host_pool_size.parse_pool_size_config(self.extra_config)
 
         (kernel_block_size, per_block_shape, kv_dtype, device_block_size) = (
             resolve_kernel_geometry(vllm_config, kv_cache_config)

@@ -1245,3 +1245,164 @@ def test_multi_connector_start_load_kv_syncs_urgent_packs_before_sibling_rdma():
     multi._connectors = [_FakeSibling(has_loads=False), _FakeOffload(urgent=True)]
     multi.start_load_kv(object())
     assert events == ["offload_start", "sibling_start"]
+
+
+def test_multi_connector_skips_urgent_pack_sync_for_packed_stage3_and_non_hbm_loads():
+    """Packed Stage-3 loads write into staging rows and unpack on the TPU
+    stream after offload urgent packs, so TPUMultiConnector skips the host
+    sync_urgent_packs stall; direct-to-HBM loads still sync."""
+    from vllm.distributed.kv_transfer.kv_connector.v1.offloading_connector import (
+        OffloadingConnector,
+    )
+
+    from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
+        LoadMeta,
+        TPUConnectorMetadata,
+    )
+    from vllm_torchtpu.distributed.kv_transfer.tpu_connector import (
+        TPUConnector,
+        TPURaidenConnectorWorker,
+        _Stage3LoadMeta,
+    )
+    from vllm_torchtpu.distributed.kv_transfer.tpu_multi_connector import (
+        TPUMultiConnector,
+    )
+    from vllm_torchtpu.offload.raiden_connector import (
+        RaidenOffloadingConnectorMetadata,
+    )
+
+    events: list[str] = []
+
+    class _FakeOffload(OffloadingConnector):
+        def __init__(self):
+            self._connector_metadata = RaidenOffloadingConnectorMetadata(
+                load_jobs={},
+                store_jobs={},
+                staging_urgent_packs={1: ([5], [0])},
+            )
+
+        def start_load_kv(self, forward_context, **kwargs) -> None:
+            events.append("offload_start")
+
+        def has_urgent_packs(self) -> bool:
+            return True
+
+        def sync_urgent_packs(self) -> None:
+            events.append("offload_sync_urgent")
+
+    def _make_sibling(
+        *,
+        is_producer: bool = False,
+        stage3_enabled: bool = True,
+        packed: bool = True,
+        reqs_to_load: dict | None = None,
+    ) -> TPUConnector:
+        worker = TPURaidenConnectorWorker.__new__(TPURaidenConnectorWorker)
+        worker.is_producer = is_producer
+        worker._stage3_packed = object() if packed else None
+        worker._raiden_stage3_enabled = lambda: stage3_enabled  # type: ignore[method-assign]
+        worker.process_send_load = (  # type: ignore[method-assign]
+            lambda *_a, **_kw: events.append("sibling_start")
+        )
+        conn = TPUConnector.__new__(TPUConnector)
+        conn.connector_worker = worker
+        conn._connector_metadata = TPUConnectorMetadata(reqs_to_load=reqs_to_load or {})
+        return conn
+
+    s3_load = _Stage3LoadMeta(
+        uuid=1,
+        source_req_id="src1",
+        local_block_ids=[10, 11],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+    )
+    s3_release = _Stage3LoadMeta(
+        uuid=2,
+        source_req_id="src2",
+        local_block_ids=[],
+        num_tokens=2048,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+        release_only=True,
+    )
+    s3_fail = _Stage3LoadMeta(
+        uuid=3,
+        source_req_id="src3",
+        local_block_ids=[12],
+        num_tokens=1024,
+        src_controller_address="127.0.0.1:9000",
+        src_job_name="p",
+        src_engine_id="e",
+        src_data_replica_idx=0,
+        src_parallelism=1,
+        fail_only=True,
+    )
+    legacy_release = LoadMeta(
+        uuid=4,
+        local_block_ids=None,
+        remote_block_ids=None,
+        remote_host="127.0.0.1",
+        remote_port=9000,
+    )
+    legacy_direct = LoadMeta(
+        uuid=5,
+        local_block_ids=[13],
+        remote_block_ids=[1],
+        remote_host="127.0.0.1",
+        remote_port=9000,
+    )
+
+    multi = TPUMultiConnector.__new__(TPUMultiConnector)
+
+    # 1. Packed Stage-3 consumer load -> NO host sync_urgent_packs stall.
+    events.clear()
+    sib_packed = _make_sibling(packed=True, reqs_to_load={"r1": s3_load})
+    assert sib_packed.has_direct_hbm_loads() is False
+    multi._connectors = [_FakeOffload(), sib_packed]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "sibling_start"]
+
+    # 2. Direct-to-HBM Stage-3 consumer load (packed=False) -> MUST sync.
+    events.clear()
+    sib_direct_s3 = _make_sibling(packed=False, reqs_to_load={"r1": s3_load})
+    assert sib_direct_s3.has_direct_hbm_loads() is True
+    multi._connectors = [_FakeOffload(), sib_direct_s3]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]
+
+    # 3. Direct Stage-3 with only release_only / fail_only -> NO sync.
+    events.clear()
+    sib_non_write = _make_sibling(
+        packed=False, reqs_to_load={"r2": s3_release, "r3": s3_fail}
+    )
+    assert sib_non_write.has_direct_hbm_loads() is False
+    multi._connectors = [_FakeOffload(), sib_non_write]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "sibling_start"]
+
+    # 4. Producer leg -> NO sync even if reqs_to_load were populated.
+    sib_prod = _make_sibling(
+        is_producer=True, packed=False, reqs_to_load={"r1": s3_load}
+    )
+    assert sib_prod.has_direct_hbm_loads() is False
+
+    # 5. Legacy Raiden empty release vs direct HBM read.
+    sib_leg_rel = _make_sibling(
+        stage3_enabled=False, packed=False, reqs_to_load={"r4": legacy_release}
+    )
+    assert sib_leg_rel.has_direct_hbm_loads() is False
+    sib_leg_dir = _make_sibling(
+        stage3_enabled=False, packed=False, reqs_to_load={"r5": legacy_direct}
+    )
+    assert sib_leg_dir.has_direct_hbm_loads() is True
+    events.clear()
+    multi._connectors = [_FakeOffload(), sib_leg_dir]
+    multi.start_load_kv(object())
+    assert events == ["offload_start", "offload_sync_urgent", "sibling_start"]

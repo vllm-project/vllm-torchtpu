@@ -694,7 +694,7 @@ def test_remote_poll_draining_local_paced_loads_releases_inflight_slots(monkeypa
         num_blocks=64,
         global_registry_address="10.0.0.1:28500",
         store_server_ip="10.0.0.1",
-        max_inflight_load_sub_blocks=2,
+        max_inflight_load_sub_blocks=3,
         max_inflight_load_runs=1,
     )
     k_rem = _key(1)
@@ -704,8 +704,9 @@ def test_remote_poll_draining_local_paced_loads_releases_inflight_slots(monkeypa
     for k in (k_loc1, k_loc2, k_loc3, k_loc4):
         seed_host_entries(store, k, 1)
 
-    # Launch a remote read and two local paced loads (cap=2 sub-blocks, 1 run).
-    # Job 1 fills both inflight slots; job 2 stays queued until job 1 clears.
+    # Launch a remote read and two local paced loads (cap=3 sub-blocks, 1 run).
+    # Job 10 (1 remote) + Job 11 (2 local) fill all 3 inflight slots; Job 12
+    # stays queued until they clear.
     assert mgr.lookup(k_rem, _ctx("R_rem")) == LookupResult.HIT
     spec_rem = mgr.prepare_load([k_rem], _ctx("R_rem"))
     mgr.submit_load_job(10, [k_rem], [1], "R_rem", remote_slices=spec_rem.remote_slices)
@@ -729,7 +730,7 @@ def test_remote_poll_draining_local_paced_loads_releases_inflight_slots(monkeypa
     h_loc2 = sub_hashes(k_loc2, 1)[0]
     h_loc3 = sub_hashes(k_loc3, 1)[0]
     h_loc4 = sub_hashes(k_loc4, 1)[0]
-    assert mgr._inflight_loads == {h_loc1, h_loc2}
+    assert mgr._inflight_loads == {h_rem, h_loc1, h_loc2}
     assert len(mgr._inflight_run_starts) == 1
     assert len(mgr._queued_loads) == 1
 
@@ -1115,3 +1116,183 @@ def test_asymmetric_e3_peer_eviction_during_read_remote_marks_unloadable_for_rec
         LookupResult.HIT,
         LookupResult.MISS,
     ]
+
+
+def test_mixed_and_remote_loads_obey_max_inflight_load_budget(monkeypatch):
+    """Mixed (remote + local) loads must be paced by _max_inflight_loads so
+    neither read_remote nor local load bursts bypass the H2D budget."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=2,
+    )
+    rem_keys = [_key(1), _key(2), _key(3)]
+    loc_keys = [_key(4), _key(5), _key(6)]
+    for k in rem_keys:
+        seed_global_entries(store, k, 1)
+    # Put all 3 remote keys on one Decode peer so the single peer batch splits
+    # across the cap=2 pacing boundary.
+    h_rem = [sub_hashes(k, 1)[0] for k in rem_keys]
+    h_loc = [sub_hashes(k, 1)[0] for k in loc_keys]
+    shared_peer = store.global_entries[h_rem[0]].raiden_id
+    for h in h_rem[1:]:
+        store.global_entries[h].raiden_id = shared_peer
+    for k in loc_keys:
+        seed_host_entries(store, k, 1)
+
+    req = _ctx("R_mix")
+    mgr.on_new_request(req)
+    all_keys = rem_keys + loc_keys
+    for k in all_keys:
+        assert mgr.lookup(k, req) == LookupResult.HIT
+    spec = mgr.prepare_load(all_keys, req)
+    mgr.submit_load_job(
+        42,
+        all_keys,
+        [10, 11, 12, 13, 14, 15],
+        "R_mix",
+        host_block_ids=spec.host_block_ids,
+        remote_slices=spec.remote_slices,
+    )
+
+    # Wave 1: only 2 remote sub-blocks launch (cap=2); local has not launched.
+    assert mgr._inflight_loads == {h_rem[0], h_rem[1]}
+    assert len(store.calls_named("read_remote")) == 1
+    assert store.calls_named("read_remote")[0].args[0] == [h_rem[0], h_rem[1]]
+    assert store.calls_named("load") == []
+    assert len(mgr._queued_loads) == 1
+
+    # Complete Wave 1 -> Wave 2 launches remaining 1 remote + 1 local (total 2).
+    store.complete_remote_read([h_rem[0], h_rem[1]])
+    assert mgr.poll_finished_jobs() == []
+    assert mgr._inflight_loads == {h_rem[2], h_loc[0]}
+    assert len(store.calls_named("read_remote")) == 2
+    assert store.calls_named("read_remote")[1].args[0] == [h_rem[2]]
+    assert len(store.calls_named("load")) == 1
+    assert store.calls_named("load")[0].args[0] == [h_loc[0]]
+    assert len(mgr._inflight_loads) <= 2
+
+    # Complete Wave 2 -> Wave 3 launches final 2 local sub-blocks.
+    store.complete_remote_read([h_rem[2]])
+    store.complete_load([h_loc[0]])
+    assert mgr.poll_finished_jobs() == []
+    assert mgr._inflight_loads == {h_loc[1], h_loc[2]}
+    assert not mgr._queued_loads
+    assert len(store.calls_named("load")) == 2
+    assert store.calls_named("load")[1].args[0] == [h_loc[1], h_loc[2]]
+
+    # Complete Wave 3 -> job finishes cleanly, 0 leaked pins or inflight slots.
+    store.complete_load([h_loc[1], h_loc[2]])
+    finished = mgr.poll_finished_jobs()
+    assert [(j.job_id, j.success) for j in finished] == [(42, True)]
+    assert not mgr._inflight_loads
+    assert store.pinned_hashes() == {}
+
+
+def test_paced_mixed_load_partial_launch_failure_releases_local_pins(monkeypatch):
+    """If a subsequent paced read_remote chunk fails to launch, unlaunched
+    remote AND local sub-blocks fail cleanly, the admission waits for already
+    in-flight chunks, and finalizer releases all unspent local pins once."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=1,
+    )
+    k_r0, k_r1 = _key(10), _key(11)
+    k_l0, k_l1 = _key(12), _key(13)
+    seed_global_entries(store, k_r0, 1)
+    seed_global_entries(store, k_r1, 1)
+    seed_host_entries(store, k_l0, 1)
+    seed_host_entries(store, k_l1, 1)
+
+    req = _ctx("R_fail")
+    mgr.on_new_request(req)
+    keys = [k_r0, k_r1, k_l0, k_l1]
+    for k in keys:
+        assert mgr.lookup(k, req) == LookupResult.HIT
+    spec = mgr.prepare_load(keys, req)
+    mgr.submit_load_job(
+        77,
+        keys,
+        [1, 2, 3, 4],
+        "R_fail",
+        host_block_ids=spec.host_block_ids,
+        remote_slices=spec.remote_slices,
+    )
+    h_r0 = sub_hashes(k_r0, 1)[0]
+    assert mgr._inflight_loads == {h_r0}
+
+    # Second read_remote launch fails when slot opens.
+    orig_read_remote = store.read_remote
+    calls = 0
+
+    def flaky_read_remote(hashes, slices, device_ids):
+        nonlocal calls
+        calls += 1
+        return False if calls == 1 else orig_read_remote(hashes, slices, device_ids)
+
+    store.read_remote = flaky_read_remote
+    store._remote_done.append(h_r0)
+    finished = mgr.poll_finished_jobs()
+    assert [(j.job_id, j.success) for j in finished] == [(77, False)]
+    assert not mgr._queued_loads
+    assert not mgr._inflight_loads
+    # Local pins for unlaunched k_l0 and k_l1 were released, remote hashes not.
+    assert store.pinned_hashes() == {}
+    # Failed k_r1 and subsequent keys are marked unloadable for R_fail.
+    assert mgr.lookup(k_r0, req) == LookupResult.HIT
+    assert mgr.lookup(k_r1, req) == LookupResult.MISS
+    assert mgr.lookup(k_l0, req) == LookupResult.MISS
+
+
+def test_drain_cancels_queued_mixed_load_remote_and_local(monkeypatch):
+    """drain_jobs cancels both queued remote and queued local sub-blocks of a
+    paced mixed load and releases local pins cleanly when the live piece lands."""
+    monkeypatch.setenv("PYTHONHASHSEED", "0")
+    store = FakeKVCacheStore()
+    mgr = make_manager(
+        store,
+        device_block_size_factor=1,
+        num_blocks=64,
+        global_registry_address="10.0.0.1:28500",
+        store_server_ip="10.0.0.1",
+        max_inflight_load_sub_blocks=1,
+    )
+    k_r0, k_r1, k_l0 = _key(20), _key(21), _key(22)
+    seed_global_entries(store, k_r0, 1)
+    seed_global_entries(store, k_r1, 1)
+    seed_host_entries(store, k_l0, 1)
+
+    req = _ctx("R_drain")
+    mgr.on_new_request(req)
+    for k in (k_r0, k_r1, k_l0):
+        assert mgr.lookup(k, req) == LookupResult.HIT
+    spec = mgr.prepare_load([k_r0, k_r1, k_l0], req)
+    mgr.submit_load_job(
+        88,
+        [k_r0, k_r1, k_l0],
+        [5, 6, 7],
+        "R_drain",
+        host_block_ids=spec.host_block_ids,
+        remote_slices=spec.remote_slices,
+    )
+    h_r0 = sub_hashes(k_r0, 1)[0]
+    assert mgr._inflight_loads == {h_r0}
+    assert len(mgr._queued_loads) == 1
+
+    store._remote_done.append(h_r0)
+    drained = mgr.drain_jobs({88})
+    assert [(j.job_id, j.success) for j in drained] == [(88, False)]
+    assert not mgr._queued_loads
+    assert not mgr._inflight_loads
+    assert store.pinned_hashes() == {}

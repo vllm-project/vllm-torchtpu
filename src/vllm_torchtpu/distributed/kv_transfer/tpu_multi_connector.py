@@ -404,8 +404,12 @@ class TPUMultiConnector(MultiConnector):
         ]
         for c in offload_children:
             c.start_load_kv(forward_context, **kwargs)
+        from vllm_torchtpu.distributed.kv_transfer.tpu_connector import TPUConnector
+
         has_sibling_direct_loads = any(
-            isinstance(c._connector_metadata, TPUConnectorMetadata)
+            c.has_direct_hbm_loads()
+            if isinstance(c, TPUConnector)
+            else isinstance(c._connector_metadata, TPUConnectorMetadata)
             and bool(c._connector_metadata.reqs_to_load)
             for c in other_children
         )

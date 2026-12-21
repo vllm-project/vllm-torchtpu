@@ -1237,6 +1237,30 @@ class TPUConnector(KVConnectorBase_V1, SupportsHMA):
         if isinstance(worker, TPURaidenConnectorWorker):
             worker.overlap_stage3_load_drain(finished_req_ids)
 
+    def has_direct_hbm_loads(self) -> bool:
+        """Whether this step submits out-of-band transfers directly into KV HBM blocks.
+
+        Packed Stage-3 loads land in the dedicated staging buffer and unpack
+        into KV HBM on the TPU stream (already ordered after offload urgent
+        packs), and producer / release-only / fail-only steps write no HBM
+        blocks at all.
+        """
+        meta = self._connector_metadata
+        if not isinstance(meta, TPUConnectorMetadata) or not meta.reqs_to_load:
+            return False
+        worker = self.connector_worker
+        if isinstance(worker, TPURaidenConnectorWorker):
+            if worker.is_producer:
+                return False
+            if worker._raiden_stage3_enabled() and worker._stage3_packed is not None:
+                return False
+        return any(
+            not req_meta.fail_only
+            and not (isinstance(req_meta, _Stage3LoadMeta) and req_meta.release_only)
+            and req_meta.local_block_ids is not None
+            for req_meta in meta.reqs_to_load.values()
+        )
+
     def get_transfer_results(
         self, finished_req_ids: set[str]
     ) -> KVConnectorTransferResults:
