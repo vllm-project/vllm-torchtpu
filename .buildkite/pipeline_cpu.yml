@@ -64,7 +64,7 @@ steps:
         # not know the marker filter, so a shard can get only TPU-marked files
         # and collect nothing; exit 5 (no tests collected) is tolerated per
         # shard, as in the TPU steps.
-        parallelism: 3
+        parallelism: 8
         commands:
           - .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
         plugins:

@@ -41,7 +41,7 @@ jobs:
         (github.event.action == 'auto_merge_disabled' ||
          (!github.event.pull_request.draft &&
           github.event.pull_request.user.type != 'Bot'))))
-    runs-on: ubuntu-slim
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
         with:
