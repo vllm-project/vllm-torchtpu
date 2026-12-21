@@ -288,6 +288,19 @@ def test_decode_opt_flat4_max_rows(monkeypatch):
     assert _run(monkeypatch, below, args, lower=True) == flat8
 
 
+def test_decode_opt_flat16_min_rows(monkeypatch):
+    # Classes of at least flat16min<N> query rows walk 16 chunks per step
+    # under flat8: the flat16 program; smaller classes keep flat8's.
+    args, _ = _case(7, CTX, 6, 512)
+    rows = int(args[0].shape[0])
+    flat16 = _run(monkeypatch, f"{FLAT_BASE},flat16", args, lower=True)
+    flat8 = _run(monkeypatch, f"{FLAT_BASE},flat8", args, lower=True)
+    spec = f"{FLAT_BASE},flat8,flat16min{rows}"
+    assert _run(monkeypatch, spec, args, lower=True) == flat16
+    above = f"{FLAT_BASE},flat8,flat16min{rows + 1}"
+    assert _run(monkeypatch, above, args, lower=True) == flat8
+
+
 def test_decode_opt_pages_keep_score_width(monkeypatch):
     # 471-page rows: no 256-page grid, the default groups stay.
     args, _ = _case(3, CTX, 6, 471)
@@ -320,6 +333,9 @@ def test_decode_opt_parse(monkeypatch):
     assert (o.flat, o.flat4_max_rows) == (8, 64)
     monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "flat16+flatmin512")
     assert msa_indexer.decode_opt().flat == 16
+    monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", "flat8+flat16min512")
+    o = msa_indexer.decode_opt()
+    assert (o.flat, o.flat16_min_rows) == (8, 512)
     for bad in ("tail5", "pages192", "loop0", "loop", "flat6"):
         monkeypatch.setenv("TPU_MINIMAX_M3_INDEXER_DECODE_OPT", bad)
         with pytest.raises(ValueError):

@@ -351,6 +351,9 @@ class DecodeOpt(NamedTuple):
     # Classes of at most this many query rows walk 4 chunks per grid step
     # instead of `flat` (0: off).
     flat4_max_rows: int = 0
+    # Classes of at least this many query rows walk 16 chunks per grid step
+    # instead of `flat` (0: off).
+    flat16_min_rows: int = 0
 
 
 _DECODE_OPT_LOGGED = False
@@ -505,6 +508,8 @@ def decode_opt() -> DecodeOpt:
             opt = opt._replace(flat_min_rows=int(item[7:]))
         elif item.startswith("flat4max") and item[8:].isdigit():
             opt = opt._replace(flat4_max_rows=int(item[8:]))
+        elif item.startswith("flat16min") and item[9:].isdigit():
+            opt = opt._replace(flat16_min_rows=int(item[9:]))
         elif item.startswith("pages") and item[5:] in ("128", "256", "512"):
             opt = opt._replace(pages=int(item[5:]))
         elif item in ("tm", "tm8"):
@@ -523,7 +528,8 @@ def decode_opt() -> DecodeOpt:
             "TPU_MINIMAX_M3_INDEXER_DECODE_OPT=%s on: MSA indexer decode tiles run "
             "issue=%s slots=%d quad=%s noclamp=%s full=%s tail=%d counts=%s tm=%d "
             "defer=%s lanes=%s ds=%s spread=%s pages=%d even=%s oneclass=%s vout=%s "
-            "half=%s loop_rows=%d iloop=%s flat=%d flatmin=%d flat4max=%d.",
+            "half=%s loop_rows=%d iloop=%s flat=%d flatmin=%d flat4max=%d "
+            "flat16min=%d.",
             spec,
             opt.issue,
             opt.slots,
@@ -547,6 +553,7 @@ def decode_opt() -> DecodeOpt:
             opt.flat,
             opt.flat_min_rows,
             opt.flat4_max_rows,
+            opt.flat16_min_rows,
         )
     return opt
 
@@ -2666,6 +2673,8 @@ def _class_scores(
         ):
             # Every decode tile's pages as one chunk stream (`_kernel_v3_flat`).
             flat_chunks = 4 if num_tokens <= dopt.flat4_max_rows else dopt.flat
+            if 0 < dopt.flat16_min_rows <= num_tokens:
+                flat_chunks = 16
             step_pages = flat_chunks * _FLAT_CHUNK
             num_chunks = jnp.sum(
                 jnp.where(in_use, -(-jnp.maximum(tile_pages, 1) // _FLAT_CHUNK), 0)
