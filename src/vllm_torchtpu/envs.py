@@ -198,6 +198,7 @@ if TYPE_CHECKING:
     TPU_USE_RAIDEN_CONNECTOR: bool = False
     TPU_RAIDEN_TRANSFER_NUM_SLOTS: int = 0
     TPU_RAIDEN_POOL_STAGING_LEASES: int = 8
+    TPU_RAIDEN_DSV4_POOL_STAGING_LEASES: int = 0
     TPU_RAIDEN_INLINE_LOAD: bool = False
     TPU_RAIDEN_DSV41_SLAB_POOLS: bool = False
     TPU_RAIDEN_DSV41_SLAB_CHUNK_BYTES: int = 0
@@ -1441,6 +1442,15 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # Concurrent pool-reshard transfers to provision bounded host staging for.
     "TPU_RAIDEN_POOL_STAGING_LEASES": env_nonnegative_int(
         "TPU_RAIDEN_POOL_STAGING_LEASES", 8
+    ),
+    # DeepSeek-V4.1 Stage-3: the same bounded host staging for the DSv4 pool
+    # admission, in place of a host mirror of each rank's whole device KV
+    # pool. Each lease holds one max-model-length request's pages and is taken
+    # per transfer, so N bounds a rank's concurrent pulls; size it above the
+    # pulls one rank has in flight. 0 (the default) keeps the full mirror.
+    # Separate from TPU_RAIDEN_POOL_STAGING_LEASES only so DSv4 opts in.
+    "TPU_RAIDEN_DSV4_POOL_STAGING_LEASES": env_nonnegative_int(
+        "TPU_RAIDEN_DSV4_POOL_STAGING_LEASES", 0
     ),
     # Load remote KV before the first forward, not in a no-forward step.
     "TPU_RAIDEN_INLINE_LOAD": env_bool("TPU_RAIDEN_INLINE_LOAD", default=False),

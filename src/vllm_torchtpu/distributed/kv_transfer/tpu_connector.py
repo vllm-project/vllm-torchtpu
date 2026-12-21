@@ -408,6 +408,50 @@ def _stage3_dsv4_chunk_groups(
     }
 
 
+def _stage3_dsv4_staging_blocks_per_pool(
+    pools: Sequence[Any], kv_cache_groups: Sequence[Any], max_model_len: int
+) -> list[int]:
+    """Bounded host staging hints for a DSv4 manifest, one per pool in order.
+
+    Raiden leases one staging page per distinct device block id a transfer
+    touches on a storage. DSv4's cache groups overlay one block-outer buffer
+    and take their block ids from one shared BlockPool, so the groups paging
+    a storage touch disjoint ids, and a storage's hint is the sum over those
+    groups of the most pages one request moves in each: a ring-buffer state
+    group its one block, a sliding-window group the pages its window spans
+    (`_stage3_trim_window_pages`), a paged group every page of a
+    max-model-length request plus one spare. A storage holding a pool of a
+    group outside the transfer plan reports 0, which keeps it on the full
+    host mirror.
+    """
+    from vllm_torchtpu.distributed.kv_transfer.raiden.tags import split_layer_tag
+
+    pages_by_group: dict[int, int] = {}
+    for group in _stage3_transfer_groups(kv_cache_groups, multi_group=True):
+        if group.slot:
+            pages = 1
+        elif group.window_tokens:
+            pages = -(-int(group.window_tokens) // group.page_tokens) + 1
+        else:
+            pages = -(-int(max_model_len) // group.page_tokens) + 1
+        pages_by_group[group.cache_group_index] = pages
+    groups_by_storage: dict[int, set[int | None]] = {}
+    for pool in pools:
+        base, _ = split_layer_tag(str(pool.tag))
+        suffix = base.rsplit(".g", 1)[1] if ".g" in base else ""
+        group = int(suffix) if suffix.isdigit() else None
+        groups_by_storage.setdefault(int(pool.storage_index), set()).add(group)
+    hint_by_storage = {
+        storage: (
+            sum(pages_by_group[group] for group in groups)
+            if all(group in pages_by_group for group in groups)
+            else 0
+        )
+        for storage, groups in groups_by_storage.items()
+    }
+    return [hint_by_storage[int(pool.storage_index)] for pool in pools]
+
+
 @dataclass(frozen=True)
 class _Stage3Dsv4Pool:
     """One tag in the DSv4 transfer plan, and the geometry to move it."""
@@ -3452,7 +3496,20 @@ class TPURaidenConnectorWorker:
 
         storages = list(manifest.storages)
         engine = self._construct_raiden_transfer_engine(storages, num_slots=1)
-        summary = dict(engine.register_pools(manifest.pool_dicts()))
+        leases = int(tpu_envs.TPU_RAIDEN_DSV4_POOL_STAGING_LEASES)
+        summary = self._register_raiden_pools(
+            engine,
+            manifest,
+            kv_cache_groups,
+            leases=leases,
+            hints=_stage3_dsv4_staging_blocks_per_pool(
+                manifest.pools,
+                kv_cache_groups,
+                self.vllm_config.model_config.max_model_len,
+            )
+            if leases
+            else None,
+        )
 
         registration = self._register_raiden_stage3_work_unit(
             engine=engine,
@@ -7289,10 +7346,17 @@ class TPURaidenConnectorWorker:
         return hints
 
     def _register_raiden_pools(
-        self, engine: Any, manifest: Any, kv_cache_groups: Any
+        self,
+        engine: Any,
+        manifest: Any,
+        kv_cache_groups: Any,
+        *,
+        leases: int | None = None,
+        hints: list[int] | None = None,
     ) -> dict:
         """Registers the manifest's pools, with bounded host staging when the
-        installed tpu_sync supports it (TPU_RAIDEN_POOL_STAGING_LEASES > 0).
+        installed tpu_sync supports it (TPU_RAIDEN_POOL_STAGING_LEASES > 0,
+        or the caller's `leases` with its per-pool `hints`).
 
         The full host shadow of the device KV pool does not fit libtpu's
         premapped (pinned) pool once the pool is auto-sized, which silently
@@ -7300,10 +7364,12 @@ class TPURaidenConnectorWorker:
         staging leases N transfers' worth of pages instead.
         """
         pool_dicts = manifest.pool_dicts()
-        leases = int(dist_utils.get_raiden_pool_staging_leases())
+        if leases is None:
+            leases = int(dist_utils.get_raiden_pool_staging_leases())
         summary: dict
         if leases > 0:
-            hints = self._raiden_staging_blocks_per_pool(manifest, kv_cache_groups)
+            if hints is None:
+                hints = self._raiden_staging_blocks_per_pool(manifest, kv_cache_groups)
             try:
                 summary = dict(
                     engine.register_pools(
