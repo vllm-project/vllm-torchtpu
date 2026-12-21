@@ -418,6 +418,70 @@ def aliasing_clone(monkeypatch):
 
 
 @pytest.fixture
+def h2d_copies(monkeypatch):
+    """Returns a function that records host-to-device copies.
+
+    After `copies = h2d_copies("pkg/module.py")`, and for the rest of the
+    test, `copies.staged` collects each upload that a source file whose path
+    ends with that suffix makes through `stage_h2d_upload`, which keeps the
+    host tensor alive until the copy completes. Of the copies that file makes
+    itself, `copies.non_blocking` collects each `Tensor.to(<device>)` of a CPU
+    tensor with `non_blocking=True`, and `copies.blocking` each one without it
+    and each `torch.tensor(..., device=...)`; a `stage_h2d_upload` copy without
+    `non_blocking=True` goes to `copies.blocking` as well. On torch_tpu 0.2.1
+    and 0.3.0 a blocking copy waits for every program already queued on the
+    device.
+    """
+    real_to = torch.Tensor.to
+    real_tensor = torch.tensor
+    staging = "vllm_torchtpu/layers/core/attention_metadata.py"
+
+    def is_device(target):
+        return isinstance(target, torch.device) or (
+            isinstance(target, str) and target != "cpu"
+        )
+
+    def record(path):
+        copies = SimpleNamespace(blocking=[], non_blocking=[], staged=[])
+
+        def to(self, *args, **kwargs):
+            if not torch.compiler.is_compiling() and (
+                self.device.type == "cpu"
+                and is_device(kwargs.get("device", args[0] if args else None))
+            ):
+                caller = sys._getframe(1).f_code
+                if caller.co_name == "stage_h2d_upload" and caller.co_filename.endswith(
+                    staging
+                ):
+                    if sys._getframe(2).f_code.co_filename.endswith(path):
+                        if kwargs.get("non_blocking", False):
+                            copies.staged.append(tuple(self.shape))
+                        else:
+                            copies.blocking.append(("staged", tuple(self.shape)))
+                elif caller.co_filename.endswith(path):
+                    if kwargs.get("non_blocking", False):
+                        copies.non_blocking.append(("to", tuple(self.shape)))
+                    else:
+                        copies.blocking.append(("to", tuple(self.shape)))
+            return real_to(self, *args, **kwargs)
+
+        def tensor(*args, **kwargs):
+            if (
+                not torch.compiler.is_compiling()
+                and is_device(kwargs.get("device"))
+                and sys._getframe(1).f_code.co_filename.endswith(path)
+            ):
+                copies.blocking.append(("tensor", kwargs["device"]))
+            return real_tensor(*args, **kwargs)
+
+        monkeypatch.setattr(torch.Tensor, "to", to)
+        monkeypatch.setattr(torch, "tensor", tensor)
+        return copies
+
+    return record
+
+
+@pytest.fixture
 def device(request):
     """Get the device to run tests on (CPU or TPU).
 

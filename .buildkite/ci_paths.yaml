@@ -17,7 +17,9 @@
 # .buildkite/scripts/select_pr_tests.py maps every file a change touches to
 # the steps below it needs, and takes the union over the files. A file no
 # rule matches needs every step, so anything unlisted runs the full build.
-# Steps not listed under `selectable_steps` always run. Docs files
+# Steps not listed under `selectable_steps` run on every build, except the
+# experimental model-folder (PR) steps, which bootstrap.py leaves out when a
+# change touches no experimental model-folder code. Docs files
 # (select_pr_tests.DOCS_RE, the same pattern bootstrap.py's docs-only check
 # uses) need no TPU step either. .buildkite/README.md describes the selector,
 # this file and the CI_DIFF_AWARE_MODE variable that picks the mode.
@@ -46,9 +48,11 @@ selectable_steps:
     - integration_qwen35_gpc_correctness
 
 # Files no selectable PR TPU step reads, so they need none of those steps; the
-# steps that always run (the CPU checks, and non-selectable steps such as the
-# wheel smoke test, which runs .buildkite/release/smoke_test_wheels.sh) still
-# cover them. An entry ending in `/` matches everything under it.
+# steps that always run still cover them. For .buildkite/release/ those are the
+# CPU unit tests (tests/scripts/) and the wheel lane's build and check steps.
+# The wheel smoke test (release/smoke_test_wheels.sh) is not one of them:
+# runs_wheel_smoke_test in bootstrap.py says which builds run it. An entry
+# ending in `/` matches everything under it.
 cpu_only:
   - mkdocs.yml
   - .github/
@@ -58,6 +62,9 @@ cpu_only:
   - .buildkite/pipeline_nightly_image.yml
   # Read only by the CPU typecheck step.
   - .pyrefly-baseline-full.json
+  # The diff-aware recorder: run.sh sources it only when CI_DIFF_AWARE_RECORD
+  # is 1, which no PR step sets.
+  - .buildkite/scripts/diff_aware/
 
 # Integration scripts run by exactly these steps, including through another
 # listed script (the 2tp2dp script execs the p4d2 one) or a JobSet manifest

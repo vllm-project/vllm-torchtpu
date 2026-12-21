@@ -26,8 +26,9 @@ if TYPE_CHECKING:
 # dense per-channel or per-tensor FP8 Gemma 4). Off by default.
 DENSE_SEQUENCE_PARALLEL_KEY = "tpu_dense_sequence_parallel"
 
-# Opt-in remote token-owner scatter in tokamax routing MoE
-# (`TPU_USE_ROUTING_MOE=1` with per-device tokens). Off by default.
+# Opt-in remote token-owner scatter in tokamax routing MoE: Qwen4Exp (pure EP
+# with --enable-hc-sp) and `TPU_USE_ROUTING_MOE=1` with per-device tokens. Off
+# by default.
 # TODO: Which choice is faster depends on the TPU generation. Once each
 # generation has numbers, pick the default per generation and keep this key as
 # an override.
@@ -35,6 +36,13 @@ MOE_REMOTE_SCATTER_KEY = "tpu_moe_remote_scatter"
 
 # Opt-in tokamax Batched RPA for dense Qwen4Exp attention layers. Off by default.
 ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
+
+# PrefixAwareScheduler also counts the prompt tokens an `ExternalPrefixProbe`
+# KV connector (host offload) could load as warm. Off by default because host
+# tokens still need new HBM blocks at admission; it becomes the default (and
+# this key goes away) once an on/off A/B at high KV usage on a host-offload
+# config shows a p90 E2EL and TPS gain. See docs/reference/env_vars.md.
+PAW_CONNECTOR_WARMTH_KEY = "paw_connector_warmth"
 
 # Defer KV connector cache registration (register_kv_caches,
 # set_host_xfer_buffer_ops, register_runner) until after capture_model() and
@@ -44,6 +52,11 @@ ATTN_BATCHED_RPA_KEY = "tpu_attn_batched_rpa"
 # VLLM_ELASTIC_EP_SCALE_UP_LAUNCH forces eager registration. Host-side startup
 # sequencing only, so listed in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
+
+# Opt-in startup log line with the engine's parallel configuration. Off by
+# default. It changes no compiled graph, so it is listed in
+# HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
 
 def additional_config_bool(

@@ -575,7 +575,10 @@ def _patch_vllm_compile_all_ranges() -> None:
             return
 
         from vllm_torchtpu.compilation.tpu_compiler import wait_for_peer_artifact
-        from vllm_torchtpu.runner.utils import peer_replay_scheduler
+        from vllm_torchtpu.runner.utils import (
+            get_peer_replay_run_id,
+            peer_replay_scheduler,
+        )
 
         scheduler = peer_replay_scheduler(pairs[0][0].vllm_config if pairs else None)
         if scheduler == "claims":
@@ -629,7 +632,8 @@ def _patch_vllm_compile_all_ranges() -> None:
 
         for backend, range_entry in mine:
             compile_entry(backend, range_entry)
-        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S):
+        run_id = get_peer_replay_run_id(pairs[0][0].vllm_config if pairs else None)
+        with wait_for_peer_artifact(envs.TPU_PRECOMPILE_PEER_WAIT_S, run_id=run_id):
             for _, _, backend, range_entry in sorted(others, key=lambda o: o[:2]):
                 compile_entry(backend, range_entry)
 
@@ -837,6 +841,9 @@ def _run_engine_core_with_tpu_patches(*args, **kwargs):
 
     from vllm.v1.engine.core import EngineCoreProc
 
+    from vllm_torchtpu.distributed.tpu_multiport_dp import engine_core_kwargs
+
+    kwargs = engine_core_kwargs(kwargs)
     original_run = EngineCoreProc._tpu_original_run_engine_core
     return original_run(*args, **kwargs)
 
@@ -1635,7 +1642,9 @@ def _patch_vllm_merge_multimodal_embeddings() -> None:
 
     import vllm.model_executor.models.utils as vllm_utils
 
-    from vllm_torchtpu.models.vllm.multimodal_utils import merge_multimodal_embeddings
+    from vllm_torchtpu.layers.adapter.multimodal_utils import (
+        merge_multimodal_embeddings,
+    )
 
     if not getattr(vllm_utils, "_tpu_static_merge_mm_patch", False):
         orig_merge = vllm_utils._merge_multimodal_embeddings

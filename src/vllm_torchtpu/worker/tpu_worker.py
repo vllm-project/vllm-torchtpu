@@ -773,8 +773,9 @@ class TPUWorker(WorkerBase):
         # Some KV connectors allocate HBM AFTER profile_run completes — e.g.,
         # an offload spec with a host<->device transfer staging buffer, or a
         # P/D disagg connector with NCCL receive buffers. An adapter swap
-        # holds HBM only while it runs, and the buffered pipeline hand-off and
-        # the megakernel allocate their buffers after profile_run too. vLLM's
+        # holds HBM only while it runs, and the buffered pipeline hand-off,
+        # the megakernel, DFlash2 draft-step transients and encoder outputs
+        # held as row handles allocate HBM after profile_run too. vLLM's
         # normal accounting misses those bytes, so subtract them from the
         # KV-cache budget.
         reserves = self.model_runner.post_profile_hbm_reserves()
@@ -802,6 +803,9 @@ class TPUWorker(WorkerBase):
         pp_handoff_hbm_reserve_gb = round(reserves.pp_handoff / utils.GBYTES, 2)
         routed_experts_hbm_reserve_gb = round(reserves.routed_experts / utils.GBYTES, 2)
         megakernel_hbm_reserve_gb = round(reserves.megakernel / utils.GBYTES, 2)
+        draft_step_hbm_reserve_gb = round(reserves.draft_step / utils.GBYTES, 2)
+        draft_probs_hbm_reserve_gb = round(reserves.draft_probs / utils.GBYTES, 2)
+        encoder_rows_hbm_reserve_gb = round(reserves.encoder_rows / utils.GBYTES, 2)
         total_hbm_avail_gb = round(available / utils.GBYTES, 2)
         logger.info(
             "Memory statistics | "
@@ -813,6 +817,9 @@ class TPUWorker(WorkerBase):
             "pp_handoff_hbm_reserve_gb=%rGiB | "
             "routed_experts_hbm_reserve_gb=%rGiB | "
             "megakernel_hbm_reserve_gb=%rGiB | "
+            "draft_step_hbm_reserve_gb=%rGiB | "
+            "draft_probs_hbm_reserve_gb=%rGiB | "
+            "encoder_rows_hbm_reserve_gb=%rGiB | "
             "total_hbm_avail_gb=%rGiB | "
             "profile_run=%s",
             total_hbm_limit_gb,
@@ -823,6 +830,9 @@ class TPUWorker(WorkerBase):
             pp_handoff_hbm_reserve_gb,
             routed_experts_hbm_reserve_gb,
             megakernel_hbm_reserve_gb,
+            draft_step_hbm_reserve_gb,
+            draft_probs_hbm_reserve_gb,
+            encoder_rows_hbm_reserve_gb,
             total_hbm_avail_gb,
             "skipped" if profile_skipped else "ran",
         )
@@ -841,13 +851,28 @@ class TPUWorker(WorkerBase):
                 )
             if reserves.megakernel > 0:
                 fix += ", or turning the megakernel off"
+            if reserves.draft_step > 0:
+                fix += ", or lowering num_speculative_tokens or --max-num-seqs"
+            if reserves.draft_probs > 0:
+                fix += (
+                    ', or drafting greedily (draft_sample_method="greedy" in '
+                    "--speculative-config), or lowering --max-num-seqs"
+                )
+            if reserves.encoder_rows > 0:
+                fix += (
+                    ", or lowering --max-num-batched-tokens (the encoder "
+                    "cache size), or turning cudagraph_mm_encoder off"
+                )
             raise ValueError(
                 f"{total_hbm_used_gb=}GiB plus the HBM reserved after the "
                 f"memory profile ({kv_connector_hbm_reserve_gb=}GiB, "
                 f"{lora_slot_write_hbm_gb=}GiB, "
                 f"{pp_handoff_hbm_reserve_gb=}GiB, "
                 f"{routed_experts_hbm_reserve_gb=}GiB, "
-                f"{megakernel_hbm_reserve_gb=}GiB) exceeds "
+                f"{megakernel_hbm_reserve_gb=}GiB, "
+                f"{draft_step_hbm_reserve_gb=}GiB, "
+                f"{draft_probs_hbm_reserve_gb=}GiB, "
+                f"{encoder_rows_hbm_reserve_gb=}GiB) exceeds "
                 f"{total_hbm_limit_cap_gb=}GiB by "
                 f"{-total_hbm_avail_gb}GiB. Please consider {fix}."
             )
@@ -1343,6 +1368,22 @@ class TPUWorker(WorkerBase):
     def get_weight_transfer_checksums(self) -> dict[str, float | int]:
         """Return post-H2D verification checksums from the transfer engine."""
         return self._require_weight_transfer_engine().last_checksums
+
+    def get_weight_mesh_shapes(self) -> dict[str, list[int]]:
+        """Return {parameter_name: mesh_shape} for all bindable weights.
+
+        Read-only: reads layouts from the weight manifest without binding
+        Raiden, so the orchestrator can align trainer sharding before Round 0.
+        """
+        from vllm_torchtpu.weight_sync.raiden_worker_sync import weight_mesh_shapes
+
+        return weight_mesh_shapes(
+            self.get_model(),
+            coords=_resolve_sharding_coords(self),
+            parallel_config=self.vllm_config.parallel_config,
+            model_config=self.vllm_config.model_config,
+            vllm_config=self.vllm_config,
+        )
 
     def get_kv_connector_handshake_metadata(self) -> dict | None:
         if not has_kv_transfer_group():
