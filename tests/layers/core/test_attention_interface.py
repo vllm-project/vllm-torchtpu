@@ -543,13 +543,18 @@ def _call_sparse_mla(dcp: bool, ql_nope, q_pe, **kwargs):
         # concat path (`prepare_q_inputs` pads heads) instead of raising in
         # `static_validate_inputs`.
         (True, 1, False),
+        # Unset: split wherever the shapes allow it, concat silently otherwise.
+        (None, 2, True),
+        (None, 1, False),
     ],
 )
-def test_split_q_plumbing(dcp: bool, split_q: bool, num_heads: int, expect_split: bool):
+def test_split_q_plumbing(
+    dcp: bool, split_q: bool | None, num_heads: int, expect_split: bool
+):
     """Both sparse MLA entry points pass `q_pe` separately when
-    `TPU_MLA_SPARSE_SPLIT_Q` is on and heads are packed (DCP also exporting a
-    lane-dense lse), and otherwise concat `[ql_nope, q_pe]`, warning once when
-    the flag asked for a split the shapes cannot take."""
+    `TPU_MLA_SPARSE_SPLIT_Q` is on or unset and heads are packed (DCP also
+    exporting a lane-dense lse), and otherwise concat `[ql_nope, q_pe]`,
+    warning once when the flag asked for a split the shapes cannot take."""
     tokens = 4
     ql_nope = jnp.ones((tokens, num_heads, LKV_DIM), jnp.bfloat16)
     q_pe = jnp.ones((tokens, num_heads, ROPE_DIM), jnp.bfloat16)

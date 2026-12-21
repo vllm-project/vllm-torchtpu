@@ -95,10 +95,13 @@ def sparse_mla_chunk_kwargs() -> dict[str, int]:
 
 def _resolve_sparse_mla_split_q(ql_nope: jax.Array, q_pe: jax.Array) -> bool:
     """Whether to pass `q_pe` separately to `sparse_ragged_paged_attention`."""
-    if not envs.TPU_MLA_SPARSE_SPLIT_Q:
+    setting = envs.TPU_MLA_SPARSE_SPLIT_Q
+    if setting is False:
         return False
     if sparse_mla_kernel.supports_split_q(ql_nope, q_pe):
         return True
+    if setting is None:
+        return False
     logger.warning_once(
         "TPU_MLA_SPARSE_SPLIT_Q=1 requires 128-aligned q_nope dim and packed "
         "per-device query heads, got ql_nope (heads, dim)=%s/%s and q_pe "
@@ -1086,12 +1089,12 @@ def sparse_mla_attention(
         - The sparse attention output (`[num_tokens, num_heads, lkv_dim]`).
 
     Contract notes:
-      * By default (`TPU_MLA_SPARSE_SPLIT_Q=0`), the kernel takes a single
-        concatenated `q` of shape (T, N, nope+rope) in token-major order;
-        when `TPU_MLA_SPARSE_SPLIT_Q=1`, `ql_nope` and `q_pe` are passed
-        separately if `supports_split_q(ql_nope, q_pe)` holds (packed
-        per-device heads and `lkv_dim % 128 == 0`), and otherwise fall back
-        to the concatenated path with a `warning_once`. (Note: layers routed
+      * Unless `TPU_MLA_SPARSE_SPLIT_Q=0`, `ql_nope` and `q_pe` are passed
+        separately when `supports_split_q(ql_nope, q_pe)` holds (packed
+        per-device heads and `lkv_dim % 128 == 0`); otherwise the kernel
+        takes a single concatenated `q` of shape (T, N, nope+rope) in
+        token-major order, with a `warning_once` when
+        `TPU_MLA_SPARSE_SPLIT_Q=1` asked for the split. (Note: layers routed
         through `mla_dispatch.attention_from_parts` under `allow_masked_dense`
         do not call this wrapper and still concatenate `[ql_nope, q_pe]`.)
       * `q` must be bf16 (pre-quantization): the kernel dequantizes the
