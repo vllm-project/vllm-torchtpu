@@ -13,7 +13,9 @@
 # limitations under the License.
 """Tests for skipping dead VMEM init and schedule flush on empty batched RPA steps."""
 
+import dataclasses
 import functools
+import re
 from unittest import mock
 
 import jax
@@ -221,6 +223,39 @@ def test_trimmed_schedule_lowers_for_tpu7x():
             .lower(lowering_platforms=("tpu",))
         )
     assert "rpa_metadata_schedule" in lowered.as_text()
+
+
+def test_schedule_array_outputs_are_typed_hbm():
+    """Every schedule array output carries the HBM color (0); `actual_steps`
+    (the last output) is left to XLA, so it can stay scalar-readable."""
+    inputs = _make_dummy_inputs()
+    device = jax.sharding.AbstractDevice(
+        device_kind="TPU7x", num_cores=1, platform="tpu"
+    )
+    mesh = jax.sharding.AbstractMesh((), (), abstract_device=device)
+    with jax.sharding.use_abstract_mesh(mesh):
+        text = (
+            jax.jit(wrapper.ragged_paged_attention)
+            .trace(*inputs)
+            .lower(lowering_platforms=("tpu",))
+            .as_text()
+        )
+    num_arrays = sum(
+        f.name not in ("actual_steps", "cfgs")
+        for f in dataclasses.fields(schedule.RpaSchedule)
+    )
+    calls = [
+        line.replace("\\22", '"')
+        for line in text.splitlines()
+        if "tpu_custom_call" in line and "rpa_metadata_schedule" in line
+    ]
+    assert calls
+    for call in calls:
+        out_colors = call.split('"output_memory_space_colors"')[1].split(
+            '"input_memory_space_colors"'
+        )[0]
+        colors = re.findall(r'\{"color":(\d+),"shape_index":\[(\d+)\]\}', out_colors)
+        assert colors == [("0", str(i)) for i in range(num_arrays)]
 
 
 @pytest.mark.tpu_test
