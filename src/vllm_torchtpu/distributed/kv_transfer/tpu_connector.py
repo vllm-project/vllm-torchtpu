@@ -70,6 +70,10 @@ if TYPE_CHECKING:
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu import rope_in_graph_flag
+from vllm_torchtpu.additional_config_flags import (
+    STAGE3_PARK_SEND_REGISTRATION_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.core.kv_cache_compat import (
     KVCacheGroupEntry,
     get_mamba_num_speculative_blocks,
@@ -78,6 +82,7 @@ from vllm_torchtpu.core.kv_cache_compat import (
     group_leaf_entries,
     is_mamba_entry,
 )
+from vllm_torchtpu.distributed.kv_transfer import stage3_send_park
 from vllm_torchtpu.distributed.kv_transfer.connector_metadata import (
     LoadMeta,
     ReqId,
@@ -105,7 +110,7 @@ from vllm_torchtpu.kernels.gdn.head_geometry import (
 )
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-from vllm_torchtpu.utils import synchronize_tensors
+from vllm_torchtpu.utils import record_fence_event, synchronize_tensors
 
 logger = init_logger(__name__)
 
@@ -554,6 +559,27 @@ def _engine_is_pipeline(vllm_config: VllmConfig) -> bool:
     """A pipeline-parallel engine: each stage transfers its own layers, so
     the transfer ranks are the pipeline stages (or their PCP ranks)."""
     return _pipeline_parallel_size(vllm_config) > 1
+
+
+def _stage3_send_park_enabled(vllm_config: VllmConfig, is_producer: bool) -> bool:
+    """Whether a producer parks Stage-3 send registration behind an event."""
+    if not is_producer or not additional_config_bool(
+        vllm_config, STAGE3_PARK_SEND_REGISTRATION_KEY
+    ):
+        return False
+    if not _engine_is_pipeline(vllm_config):
+        logger.warning(
+            "Ignoring additional_config[%r]: not a pipeline producer",
+            STAGE3_PARK_SEND_REGISTRATION_KEY,
+        )
+        return False
+    if vllm_config.speculative_config is None:
+        logger.warning(
+            "Ignoring additional_config[%r]: requires speculative decoding",
+            STAGE3_PARK_SEND_REGISTRATION_KEY,
+        )
+        return False
+    return True
 
 
 def _pipeline_stage_pcp_size(vllm_config: VllmConfig) -> int:
@@ -2177,6 +2203,10 @@ class TPURaidenConnectorWorker:
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
+        self._stage3_send_park_enabled = _stage3_send_park_enabled(
+            vllm_config, self.is_producer
+        )
+        self._stage3_parked_sends: stage3_send_park.ParkedSends | None = None
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -3445,6 +3475,9 @@ class TPURaidenConnectorWorker:
     ) -> None:
         engine = self._ensure_raiden_transfer_engine()
         if self.is_producer:
+            if self._stage3_send_park_enabled:
+                self._process_send_load_parked(metadata)
+                return
             if self.vllm_config.speculative_config is not None and any(
                 req_meta.registered_ahead is not True
                 for req_meta in metadata.reqs_to_send.values()
@@ -3460,14 +3493,7 @@ class TPURaidenConnectorWorker:
                 # of that step under the sampled-token copy (sample_tokens),
                 # which the consumer's pull is gated on.
                 synchronize_tensors(self._flattened_kv_cache_tensors(), wait=True)
-            if _use_raiden_dsv4_admission():
-                self._register_stage3_request_blocks_dsv4(metadata)
-            elif _use_raiden_glm_admission() or _uses_tp_stage3_source(
-                self.vllm_config
-            ):
-                self._register_stage3_request_row_spans(metadata)
-            else:
-                self._register_stage3_request_blocks(metadata)
+            self._register_stage3_producer_sends(metadata)
             return
 
         # Inline mode waits for the loads below, so the coordination RPCs
@@ -3484,6 +3510,52 @@ class TPURaidenConnectorWorker:
             self._wait_for_recving(submitted_loads)
             if not report_completion:
                 self._suppress_done_recving.update(submitted_loads)
+
+    def _register_stage3_producer_sends(self, metadata: TPUConnectorMetadata) -> None:
+        if _use_raiden_dsv4_admission():
+            self._register_stage3_request_blocks_dsv4(metadata)
+        elif _use_raiden_glm_admission() or _uses_tp_stage3_source(self.vllm_config):
+            self._register_stage3_request_row_spans(metadata)
+        else:
+            self._register_stage3_request_blocks(metadata)
+
+    def _process_send_load_parked(self, metadata: TPUConnectorMetadata) -> None:
+        """Producer send path with event-gated parked registration."""
+        # process_send_load registers the previous parked step before parking
+        # another, so at most one step is parked.
+        parked = self._stage3_parked_sends
+        if parked is not None:
+            parked.register(
+                self._register_stage3_producer_sends, self._stage3_arm_send_finish
+            )
+            self._stage3_parked_sends = None
+        if self.vllm_config.speculative_config is not None and any(
+            not req_meta.registered_ahead for req_meta in metadata.reqs_to_send.values()
+        ):
+            # Enqueue the blocking path's materialization set without waiting;
+            # the event behind it covers every write enqueued so far.
+            synchronize_tensors(self._flattened_kv_cache_tensors(), wait=False)
+            self._stage3_parked_sends = stage3_send_park.ParkedSends(
+                TPUConnectorMetadata(
+                    reqs_to_send=dict(metadata.reqs_to_send),
+                    reqs_to_release=dict(metadata.reqs_to_release),
+                ),
+                record_fence_event(),
+            )
+            return
+        self._register_stage3_producer_sends(metadata)
+
+    def _stage3_arm_send_finish(self, req_id: str, now: float | None = None) -> None:
+        """Start the TTL and status probe of a send registered before its
+        scheduler finish."""
+        registration = self._stage3_registered_sends.get(req_id)
+        if registration is not None and registration.finish_pending:
+            self._stage3_registered_sends[req_id] = dataclasses.replace(
+                registration,
+                finish_pending=False,
+                expiration_time=(time.time() if now is None else now)
+                + float(dist_utils.get_p2p_wait_pull_timeout()),
+            )
 
     def _require_stage3_controller(self) -> tuple[Any, str]:
         facade = self._raiden_controller_facade
@@ -5937,14 +6009,11 @@ class TPURaidenConnectorWorker:
             # probe.
             now = time.time()
             for req_id in finished_req_ids or ():
-                registration = self._stage3_registered_sends.get(req_id)
-                if registration is not None and registration.finish_pending:
-                    self._stage3_registered_sends[req_id] = dataclasses.replace(
-                        registration,
-                        finish_pending=False,
-                        expiration_time=now
-                        + float(dist_utils.get_p2p_wait_pull_timeout()),
-                    )
+                self._stage3_arm_send_finish(req_id, now)
+            parked = self._stage3_parked_sends
+            if parked is not None and finished_req_ids:
+                # Applied right after the parked registration runs.
+                parked.note_finished(finished_req_ids)
         self._poll_finished(engine)
         done_sending = self._done_sending
         if self.is_producer:
