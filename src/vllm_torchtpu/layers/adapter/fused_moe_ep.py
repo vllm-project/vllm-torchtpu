@@ -1177,11 +1177,12 @@ def fused_moe_ep_sp(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """`prebuild_fused_moe_ep_sp`'s op on this rank's own rows [T, H]: the
     routed sum for those rows, and the shared expert's down projection
-    ``shared_act @ shared_down_w.to(bf16)`` in bf16 ([T, I] bf16 rows, [I, H]
-    e4m3 weight), which the kernel runs while it waits out its last pushes. ``gating`` [T, slots] f32 holds each slot's
-    router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
-    picked slots; the weights are the renormalized, scaled sigmoid scores at
-    the picks, and padded rows route nowhere."""
+    ``shared_act @ shared_down_w.to(bf16)`` in bf16 ([T, I] bf16 rows,
+    [I, H] e4m3 weight), which the kernel runs while it waits out its last
+    pushes. ``gating`` [T, slots] f32 holds each slot's router logit (-inf
+    where nothing routes) and ``slot_ids`` [T, topk] the picked slots; the
+    weights are the renormalized, scaled sigmoid scores at the picks, and
+    padded rows route nowhere."""
     from vllm.distributed import get_tp_group
 
     from vllm_torchtpu.distributed import pallas_all_reduce

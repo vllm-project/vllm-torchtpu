@@ -454,11 +454,17 @@ def fused_ep_moe_v2(
         row_alignment=U32_SUBLANE_TILE,
     )
     t_local = token_layout.local_rows
-    if shared_down is not None and (stage != "fused" or len(token_layout.groups[0]) > 1):
-        raise ValueError(
-            "shared_down runs on each shard's own rows: the fused stage with "
-            "no token replica groups only"
-        )
+    if shared_down is not None:
+        if stage != "fused" or len(token_layout.groups[0]) > 1:
+            raise ValueError(
+                "shared_down runs on each shard's own rows: the fused stage "
+                "with no token replica groups only"
+            )
+        if jnp.dtype(shared_down[1].dtype) != jnp.dtype(jnp.float8_e4m3fn):
+            raise ValueError(
+                "shared_down's weight lands in an e4m3 view of the weight slot; "
+                f"got {jnp.dtype(shared_down[1].dtype).name}"
+            )
     # route pads its outputs to these rows, which the torch op's fake can size
     # without a guard on the token count; compute drops the padding again.
     t_wire = replica_wire_rows(T // ep, len(token_layout.groups[0]), U32_SUBLANE_TILE)
@@ -994,7 +1000,7 @@ def fused_ep_moe_v2(
         bool(fp4_colscale),
         height_rungs,
         bool(commit_slab),
-        shared_down is not None,
+        None if shared_down is None else int(shared_down[0].shape[1]),
     )
     body, out_specs = {
         "fused": (local_fn, (P(ax), P(ax)) if shared_down is not None else P(ax)),

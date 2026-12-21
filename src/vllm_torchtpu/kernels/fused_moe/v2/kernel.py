@@ -861,10 +861,15 @@ def _build_fused_ep_moe_kernel(
                 f"the shared down weight [{shared_inter}, {hidden}] does not fit "
                 f"the gate/up slot's e4m3 view [{hidden // PACK4 * 4}, {2 * inter}]"
             )
-        if shared_rows % host.SHARED_DOWN_ROWS:
+        # The largest power-of-two row block up to SHARED_DOWN_ROWS that
+        # tiles the rows; bf16 rows tile to 16 sublanes.
+        shared_block = host.SHARED_DOWN_ROWS
+        while shared_rows % shared_block and shared_block > 16:
+            shared_block //= 2
+        if shared_rows % shared_block:
             raise ValueError(
                 f"shared_down rows {shared_rows} are not a whole number of "
-                f"{host.SHARED_DOWN_ROWS}-row blocks"
+                "16-row bf16 tiles"
             )
     # An unquantized wire's scale mirror only carries ones (wire_row_and_scale),
     # so such a build moves no mirror and its combine applies no row scale.
@@ -1130,7 +1135,7 @@ def _build_fused_ep_moe_kernel(
             accumulated in f32 and rounded once to bf16, as the XLA matmul of
             bf16 rows and the bf16-cast weight does."""
             assert shared_act_vm is not None and shared_out_vm is not None
-            rows_blk, inter_sh = host.SHARED_DOWN_ROWS, shared_down[1]
+            rows_blk, inter_sh = shared_block, shared_down[1]
 
             # With no expert visited the slot was never retired.
             @pl.when(n_visit == 0)
@@ -1142,18 +1147,21 @@ def _build_fused_ep_moe_kernel(
 
             def block(b, carry):
                 part = pl.ds(pl.multiple_of(b * rows_blk, rows_blk), rows_blk)
-                pltpu.sync_copy(shared_act_hbm.at[part], shared_act_vm)
-                act = shared_act_vm[...]
+                block_vm = pl.ds(0, rows_blk)
+                pltpu.sync_copy(shared_act_hbm.at[part], shared_act_vm.at[block_vm])
+                act = shared_act_vm[block_vm]
                 for n0 in range(0, hidden, FP4_OUTPUT_CHUNK):
                     w = weight[pl.ds(0, inter_sh), pl.ds(n0, FP4_OUTPUT_CHUNK)]
                     acc = lax.dot_general(
-                        act, w.astype(jnp.bfloat16), DN,
+                        act,
+                        w.astype(jnp.bfloat16),
+                        DN,
                         preferred_element_type=jnp.float32,
                     )
-                    shared_out_vm[:, pl.ds(n0, FP4_OUTPUT_CHUNK)] = acc.astype(
+                    shared_out_vm[block_vm, pl.ds(n0, FP4_OUTPUT_CHUNK)] = acc.astype(
                         jnp.bfloat16
                     )
-                pltpu.sync_copy(shared_out_vm, shared_out_hbm.at[part])
+                pltpu.sync_copy(shared_out_vm.at[block_vm], shared_out_hbm.at[part])
                 return carry
 
             lax.fori_loop(0, shared_down[0] // rows_blk, block, 0)
