@@ -168,6 +168,7 @@ def test_reap_worker_session_waits_for_group_after_bootstrap_exits(
     import time
 
     marker = tmp_path / "clean_stop.txt"
+    worker_ready = tmp_path / "worker_ready.txt"
     ready = tmp_path / "ready.txt"
     worker_pid_file = tmp_path / "worker.pid"
     log_path = tmp_path / "workers.log"
@@ -175,17 +176,34 @@ def test_reap_worker_session_waits_for_group_after_bootstrap_exits(
     # Bootstrapper has no SIGTERM handler (exits immediately on SIGTERM). Its
     # child (same process group, like torchrun) catches SIGTERM, takes 0.3s to
     # stop a separate-session worker, writes the marker, and exits cleanly.
+    worker_script = tmp_path / "worker.py"
+    worker_script.write_text(
+        textwrap.dedent(
+            f"""
+            import time
+            from pathlib import Path
+            Path({str(worker_ready)!r}).write_text("ready")
+            time.sleep(60)
+            """
+        ),
+        encoding="utf-8",
+    )
     launcher_script = tmp_path / "launcher.py"
     launcher_script.write_text(
         textwrap.dedent(
             f"""
-            import os, signal, subprocess, sys, time
+            import signal, subprocess, sys, time
             from pathlib import Path
 
             worker = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)"],
+                [sys.executable, {str(worker_script)!r}],
                 start_new_session=True,
             )
+            worker_ready = Path({str(worker_ready)!r})
+            deadline = time.monotonic() + 10
+            while not worker_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert worker_ready.exists()
             Path({str(worker_pid_file)!r}).write_text(str(worker.pid))
 
             def handle_term(_sig, _frame):
@@ -253,6 +271,7 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
     import textwrap
     import time
 
+    worker_ready = tmp_path / "worker_ready.txt"
     ready = tmp_path / "ready.txt"
     worker_pid_file = tmp_path / "worker.pid"
     log_path = tmp_path / "workers.log"
@@ -265,7 +284,7 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
             import signal, time
             from pathlib import Path
             signal.signal(signal.SIGTERM, signal.SIG_IGN)
-            Path({str(ready)!r}).write_text("ready")
+            Path({str(worker_ready)!r}).write_text("ready")
             while True:
                 time.sleep(0.1)
             """
@@ -283,8 +302,14 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
                 [sys.executable, {str(worker_script)!r}],
                 start_new_session=True,
             )
+            worker_ready = Path({str(worker_ready)!r})
+            deadline = time.monotonic() + 10
+            while not worker_ready.exists() and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert worker_ready.exists()
             Path({str(worker_pid_file)!r}).write_text(str(worker.pid))
             print("worker last line", flush=True)
+            Path({str(ready)!r}).write_text("ready")
             time.sleep(60)
             """
         ),
