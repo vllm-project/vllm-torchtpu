@@ -135,6 +135,15 @@ NAMED_EXCEPTIONS = {
         "the submitted folded draft seed, wrapped by "
         "eagle3._static_shape_args; tpu_compile is a TPU A/B follow-up"
     ),
+    ("runner/adapt_carry.py", "_compiled"): (
+        "the L6 adapt-carry programs, compiled once per kind on first use "
+        "(submitted image); moving them to tpu_compile changes their dispatch "
+        "on the served path and is on the TPU A/B list"
+    ),
+    ("runner/decode_carry.py", "_carry_compiled"): (
+        "the L6 decode-carry program (submitted image); tpu_compile is a TPU "
+        "A/B follow-up"
+    ),
 }
 
 
