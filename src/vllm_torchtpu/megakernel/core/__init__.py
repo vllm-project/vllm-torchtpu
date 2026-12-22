@@ -43,6 +43,8 @@ if TYPE_CHECKING:  # eager imports for type checkers and IDEs
         validate,
         weights,
     )
+    from .cache_common import should_fuse_pool_io
+    from .cache_flat import make_flat_pooled_step
     from .collectives import AllReduceRing
     from .dma import (
         TwoRing,
@@ -312,6 +314,8 @@ _LAZY: dict[str, str] = {
     "fold": ".kernel",
     "make_step": ".kernel",
     "unfold": ".kernel",
+    "make_flat_pooled_step": ".cache_flat",
+    "should_fuse_pool_io": ".cache_common",
 }
 
 __all__ = [
@@ -410,6 +414,7 @@ __all__ = [
     "kv_to_raw_page",
     "list_models",
     "list_profiles",
+    "make_flat_pooled_step",
     "make_pool_backend",
     "make_step",
     "model_def",
@@ -435,6 +440,7 @@ __all__ = [
     "register_profile",
     "round_up",
     "schedule",
+    "should_fuse_pool_io",
     "spec",
     "ssm_to_raw_pages",
     "stream",
