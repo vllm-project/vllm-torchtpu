@@ -42,6 +42,7 @@ even at decode. The 35B proxy predicts the opposite (TPOT +3.9%), which is the
 usual story for anything that scales with hidden size.
 """
 
+import math
 from typing import Any
 
 import jax
@@ -1151,7 +1152,9 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         )
         op.register_fake(
             lambda x, *_args, **_kwargs: torch.empty(
-                (x.shape[0], x[0].numel()), dtype=torch.bfloat16, device=x.device
+                (x.shape[0], math.prod(x.shape[1:])),
+                dtype=torch.bfloat16,
+                device=x.device,
             )
         )
         _SP_OPS[key] = op

@@ -168,9 +168,11 @@ def _scores_at(scores, idx):
     """``jnp.take_along_axis(scores, idx, axis=-1)`` as a masked row sum on
     the TensorCore: one term per pick is the score, the rest are exact zeros,
     so each value is the gather's (a negative index wraps, one out of range
-    reads NaN). XLA offloads the gather to the SparseCore, whose queue then
-    holds it in front of the rows all-gather, so the all-gather could not be
-    issued before the routing that feeds the gather."""
+    reads NaN) as long as no score is -0.0, which the scoring functions
+    (softmax, sigmoid, sqrtsoftplus) never give. XLA offloads that gather
+    to the SparseCore, whose queue then holds it in front of the rows
+    all-gather, so the all-gather could not be issued before the routing
+    that feeds the gather."""
     n = scores.shape[-1]
     idx = jnp.where(idx < 0, idx + n, idx)
     hit = idx[:, :, None] == jnp.arange(n, dtype=idx.dtype)
