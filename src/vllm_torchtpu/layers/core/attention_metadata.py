@@ -451,7 +451,7 @@ class _StagedWalk:
     # Leading rows of each group's region copied from the block tables; the
     # rest of `packed` is zeros.
     num_rows: int
-    mamba_rows: bytes
+    mamba_rows: tuple[tuple[int, ...], ...]
     prefill_ckpt_offsets: torch.Tensor | None
     staged_block_tables: dict[int, torch.Tensor]
     staged_mamba_products: (
@@ -463,22 +463,26 @@ def _mamba_rows(
     ctx: AttentionMetadataBuilderContext,
     num_reqs_padded: int,
     mamba_geom: list[tuple[int, int, int, int | None]],
-) -> bytes | None:
+) -> tuple[tuple[int, ...], ...] | None:
     """The block-table column each row's mamba state and checkpoints are read
     from (-1 for an empty row), per mamba group: with the staged tables, all
     `_staged_walk_products` reads. None when the host cannot know them."""
     if not mamba_geom:
-        return b""
+        return ()
     if ctx.seq_lens_cpu is None:
         return None
-    seq_lens = ctx.seq_lens_cpu[:num_reqs_padded].numpy().astype(np.int64)
-    block_sizes = np.array([[bs] for _, _, bs, _ in mamba_geom], dtype=np.int64)
-    last_cols = np.array([[t - 1] for _, t, _, _ in mamba_geom], dtype=np.int64)
-    cols = (seq_lens - 1) // block_sizes
-    np.maximum(cols, 0, out=cols)
-    np.minimum(cols, last_cols, out=cols)
-    cols[:, seq_lens <= 0] = -1
-    return cols.tobytes()
+    # Plain ints: a handful of rows and groups, where numpy's per-call cost
+    # dominates. Groups of the same geometry share one row.
+    seq_lens = ctx.seq_lens_cpu.numpy()[:num_reqs_padded].tolist()
+    by_geom: dict[tuple[int, int], tuple[int, ...]] = {}
+    rows = []
+    for _, t, bs, _ in mamba_geom:
+        cols = by_geom.get((t, bs))
+        if cols is None:
+            cols = tuple(-1 if s <= 0 else min((s - 1) // bs, t - 1) for s in seq_lens)
+            by_geom[(t, bs)] = cols
+        rows.append(cols)
+    return tuple(rows)
 
 
 def _reusable_walk(
@@ -488,7 +492,7 @@ def _reusable_walk(
     tables: list[tuple[Any, int]],
     num_reqs_padded: int,
     num_rows: int,
-    mamba_rows: bytes | None,
+    mamba_rows: tuple[tuple[int, ...], ...] | None,
 ) -> _StagedWalk | None:
     """The walk `key` staged last, when it read exactly what this one would:
     the same block-table rows (the first `num_rows` of each `(block table,
@@ -526,7 +530,7 @@ def _remember_walk(
     key: tuple,
     flat: torch.Tensor,
     num_rows: int,
-    mamba_rows: bytes | None,
+    mamba_rows: tuple[tuple[int, ...], ...] | None,
 ) -> None:
     if ctx.position_ids_override is not None or mamba_rows is None:
         return
