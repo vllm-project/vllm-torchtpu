@@ -15,12 +15,17 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Protocol, cast
 
 from vllm.forward_context import get_forward_context, is_forward_context_available
 
 if TYPE_CHECKING:
     import torch
+
+# Suffix of the forward-context ``attn_metadata`` key under which a producer
+# publishes a QSA layer's compact caches; see ``qsa_compact_cache_key``.
+_QSA_COMPACT_CACHE_SUFFIX = ".qsa_compact_cache"
 
 
 class StepAttnMetadata(Protocol):
@@ -30,6 +35,56 @@ class StepAttnMetadata(Protocol):
     seq_lens: torch.Tensor
     block_tables: torch.Tensor
     request_distribution: torch.Tensor
+
+
+@dataclass(frozen=True)
+class QsaCompactCache:
+    """One QSA layer's compact indexer caches for one step.
+
+    Published by whatever allocates them (the model runner side) under
+    ``qsa_compact_cache_key(prefix)`` in the forward context's
+    ``attn_metadata`` dict; Qwen4Exp only reads it. Without an entry the layer
+    keeps the plain-XLA QSA path.
+
+    Attributes:
+        index_pool: bfloat16 ``[num_index_pages, blocks_per_page // 2, 2,
+            index_head_dim]`` compressed indexer keys, updated in place.
+        raw_ring: bfloat16 ``[num_ring_slots, ring_size, index_head_dim]``
+            recent raw indexer keys, updated in place. ``ring_size`` must be a
+            multiple of ``compress_ratio`` that covers the open block plus the
+            speculative tokens of a step.
+        raw_ring_indices: int ``[max_num_seqs]`` ring slot of each request
+            row, stable for the request's lifetime.
+        index_block_tables: Optional int index page tables. ``None`` reuses
+            the main attention block tables, which requires one index page
+            per main page.
+        prefill_group_size: Optional static per-step override of the layer's
+            tokamax ``prefill_group_size`` (>= 1), e.g. 1 on decode-only steps
+            and a larger group on prefill or verify steps. ``None`` keeps the
+            layer default.
+    """
+
+    index_pool: torch.Tensor
+    raw_ring: torch.Tensor
+    raw_ring_indices: torch.Tensor
+    index_block_tables: torch.Tensor | None = None
+    prefill_group_size: int | None = None
+
+
+def qsa_compact_cache_key(prefix: str) -> str:
+    """``attn_metadata`` key of the compact caches of QSA layer ``prefix``."""
+    return prefix + _QSA_COMPACT_CACHE_SUFFIX
+
+
+def read_qsa_compact_cache(prefix: str) -> QsaCompactCache | None:
+    """Returns the compact caches published for ``prefix`` this step, if any."""
+    if not is_forward_context_available():
+        return None
+    attn_metadata = get_forward_context().attn_metadata
+    if not isinstance(attn_metadata, dict):
+        return None
+    entry = cast("dict[str, object]", attn_metadata).get(qsa_compact_cache_key(prefix))
+    return entry if isinstance(entry, QsaCompactCache) else None
 
 
 def read_num_valid_tokens(layer_name: str) -> torch.Tensor | None:
