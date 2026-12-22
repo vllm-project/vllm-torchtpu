@@ -7813,6 +7813,12 @@ class TPUModelRunner(GPUModelRunner):
                 envs.TPU_LM_HEAD_TARGET_FP8,
             )
 
+        # After the drafter (shares the head) and the e4m3 heads (replace it).
+        if envs.TPU_LM_HEAD_STREAM and self._pp_is_last:
+            from vllm_torchtpu.layers.adapter import lm_head_stream
+
+            lm_head_stream.arm(self.model)
+
         # After the drafter, so its MTP layer is armed too.
         if envs.FUSED_MOE_DECODE_KERNEL:
             from vllm_torchtpu.layers.adapter.fused_moe_decode import arm_runner_models
