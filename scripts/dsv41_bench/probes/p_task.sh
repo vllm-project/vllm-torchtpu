@@ -98,8 +98,8 @@ if [[ $PHASES == serve ]]; then  # a peer P host: serves until the driving P wri
   exit 1
 fi
 : "${D_ADDR_GLOB:?}"
-for g in ${P_PEER_GLOBS:-}; do  # peers start with this P: <= 20 min more
-  for _ in $(seq 120); do
+for g in ${P_PEER_GLOBS:-}; do  # a new or reclaimed peer can take as long as D: <= 120 min
+  for _ in $(seq 720); do
     addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
   done
   [[ -n $addr ]] || { log "no peer P at $g"; exit 5; }
