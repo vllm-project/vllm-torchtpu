@@ -64,6 +64,8 @@ if TYPE_CHECKING:
     from vllm.v1.core.kv_cache_manager import KVCacheBlocks
     from vllm.v1.request import Request
 
+    from vllm_torchtpu.distributed.kv_transfer.raiden_trace import HandoffTrace
+
 import vllm_torchtpu.distributed.utils as dist_utils
 from vllm_torchtpu import envs as tpu_envs
 from vllm_torchtpu import rope_in_graph_flag
@@ -962,6 +964,9 @@ class TPURaidenConnectorScheduler:
         # Populated by update_state_after_alloc() on D.
         self.reqs_to_load: dict[ReqId, LoadMeta] = {}
 
+        self._trace_admissions: dict[str, int] | None = (
+            {} if vllm_config.observability_config.otlp_traces_endpoint else None
+        )
         self._send_completion_enabled = send_completion_enabled(vllm_config)
         self._stage3_prefix_aware_load_enabled = (
             not self.is_producer and _prefix_aware_load_enabled()
@@ -1098,6 +1103,8 @@ class TPURaidenConnectorScheduler:
         if reason is not None:
             self._reject_kv_transfer_params(request, params, reason)
             return False
+        if self._trace_admissions is not None:
+            self._trace_admissions[request.request_id] = time.time_ns()
         params[_KV_PARAMS_ADMITTED] = True
         return True
 
@@ -1246,6 +1253,16 @@ class TPURaidenConnectorScheduler:
         if params.get("_remote_kv_processed"):
             return
         self._update_stage3_state_after_alloc(request, blocks, num_external_tokens)
+        if self._trace_admissions is not None:
+            from vllm.tracing import extract_trace_headers
+
+            admitted_ns = self._trace_admissions.pop(request.request_id, None)
+            meta = self.reqs_to_load.get(request.request_id)
+            if meta is not None and not meta.release_only:
+                meta.admitted_ns = admitted_ns
+                meta.trace_headers = dict(
+                    extract_trace_headers(request.trace_headers or {})
+                )
 
     def _update_stage3_state_after_alloc(
         self,
@@ -1639,6 +1656,8 @@ class TPURaidenConnectorScheduler:
         group_block_ids: list[list[int]] | None,
     ) -> tuple[bool, dict[str, Any] | None]:
         if not self.is_producer:
+            if self._trace_admissions is not None:
+                self._trace_admissions.pop(request.request_id, None)
             params = request.kv_transfer_params
             if isinstance(params, dict) and params.get(_KV_PARAMS_ADMITTED):
                 source_req_id = params["req_id"]
@@ -2053,6 +2072,15 @@ class TPURaidenConnectorWorker:
         self._stage3_terminal_cleanup: dict[str, bool] = {}
         self._stage3_reported_sends: set[str] = set()
         self._stage3_submitted_loads: dict[str, int] = {}
+        self._stage3_handoffs: dict[str, HandoffTrace] = {}
+        if not self.is_producer and (
+            endpoint := vllm_config.observability_config.otlp_traces_endpoint
+        ):
+            from vllm_torchtpu.distributed.kv_transfer.raiden_trace import (
+                ensure_worker_tracer,
+            )
+
+            ensure_worker_tracer(endpoint, self.tp_rank)
         self._stage3_submitted_load_tokens: dict[str, int] = {}
         self._stage3_submitted_load_metas: dict[str, LoadMeta] = {}
         self._stage3_load_start_times: dict[str, float] = {}
@@ -4215,6 +4243,8 @@ class TPURaidenConnectorWorker:
         self._failed_recving.add(req_id)
         self._failed_block_ids.update(block_ids)
         self._stage3_terminal_loads.add(req_id)
+        if handoff := self._stage3_handoffs.pop(req_id, None):
+            handoff.finish("load_failed")
 
     def _stage3_fa_token_bytes(self, page_tokens: int) -> int:
         """Bytes per token of the admitted FA pools, measured from the
@@ -4602,7 +4632,9 @@ class TPURaidenConnectorWorker:
         return results
 
     @staticmethod
-    def _start_stage3_transfer_with_d5_retry(facade: Any, **kwargs: Any) -> bool:
+    def _start_stage3_transfer_with_d5_retry(
+        facade: Any, handoff: "HandoffTrace | None" = None, **kwargs: Any
+    ) -> bool:
         """Bridges the one-step P scheduler-to-worker registration window.
 
         vLLM returns producer transfer parameters from update_from_output(),
@@ -4620,6 +4652,8 @@ class TPURaidenConnectorWorker:
         while True:
             attempts += 1
             try:
+                if handoff is not None:
+                    return handoff.submit(facade.start_transfer, kwargs)
                 return facade.start_transfer(**kwargs)
             except RuntimeError as exc:
                 if (
@@ -4780,6 +4814,23 @@ class TPURaidenConnectorWorker:
                 elif req_meta.report_completion:
                     self._done_recving.add(destination_req_id)
                 continue
+            if (
+                req_meta.admitted_ns is not None
+                and destination_req_id not in self._stage3_submitted_loads
+                and destination_req_id not in self._stage3_terminal_loads
+            ):
+                from vllm_torchtpu.distributed.kv_transfer.raiden_trace import (
+                    HandoffTrace,
+                )
+
+                self._stage3_handoffs[destination_req_id] = HandoffTrace(
+                    req_meta.admitted_ns,
+                    req_meta.trace_headers,
+                    destination_req_id,
+                    req_meta.source_req_id,
+                    req_meta.uuid,
+                    self.tp_rank,
+                )
             if req_meta.fail_only:
                 # Every rank records the failure (the scheduler aggregates
                 # one receive terminal per rank); one rank releases.
@@ -5287,11 +5338,14 @@ class TPURaidenConnectorWorker:
                 attempted_at=attempted_at,
             )
         error: BaseException | None = None
+        handoff = self._stage3_handoffs.get(task.pending.destination_req_id)
         try:
             if task.retry_inline:
                 accepted = self._start_stage3_transfer_with_d5_retry(
-                    task.facade, **task.call_kwargs
+                    task.facade, handoff, **task.call_kwargs
                 )
+            elif handoff is not None:
+                accepted = handoff.submit(task.facade.start_transfer, task.call_kwargs)
             else:
                 # Deferred mode: one attempt. A missing registration is
                 # handed back as an outcome and the request is re-attempted
@@ -5659,6 +5713,7 @@ class TPURaidenConnectorWorker:
             controller_contacted = True
             accepted = self._start_stage3_transfer_with_d5_retry(
                 source_facade,
+                self._stage3_handoffs.get(destination_req_id),
                 src_units=src_units,
                 dst_units=dst_units,
                 # D5 is keyed by the producer's internal request ID. The
@@ -5853,6 +5908,11 @@ class TPURaidenConnectorWorker:
             self._stage3_record_producer_send_terminals(done_sending, failed_recving)
             failed_recving = []
         else:
+            observed_ns = (
+                time.time_ns()
+                if self._stage3_handoffs and (done_recving or failed_recving)
+                else None
+            )
             # Stage-3 success requires both halves: the synchronous facade RPC
             # has observed the controller's RaidenFuture, and the local manager
             # has observed byte completion. Ignore stale/unrelated manager
@@ -5876,6 +5936,15 @@ class TPURaidenConnectorWorker:
                 if (destination_req_id := self._stage3_destination_request_id(req_id))
                 is not None
             ]
+            if observed_ns is not None:
+                for ids, failed in ((done_recving, False), (failed_recving, True)):
+                    for req_id in ids:
+                        if handoff := self._stage3_handoffs.get(req_id):
+                            handoff.span.add_event(
+                                "raiden.stage3.receive",
+                                {"failed": failed},
+                                timestamp=observed_ns,
+                            )
             unmapped_terminal_ids = (
                 set(native_done_recving) | set(native_failed_recving)
             ) - self._stage3_destination_req_ids.keys()
@@ -5930,6 +5999,17 @@ class TPURaidenConnectorWorker:
                 failed_recving = list(set(failed_recving) | expired_uncertain)
                 for req_id in expired_uncertain:
                     self._stage3_pending_controller_failures.pop(req_id, None)
+            if self._stage3_handoffs:
+                for req_id in failed_recving:
+                    if handoff := self._stage3_handoffs.pop(req_id, None):
+                        handoff.finish(
+                            "controller_timeout"
+                            if req_id in expired_uncertain
+                            else "receive_failed"
+                        )
+                for req_id in done_recving:
+                    if handoff := self._stage3_handoffs.pop(req_id, None):
+                        handoff.finish("received")
             self._stage3_terminal_loads.update(done_recving)
             self._stage3_terminal_loads.update(failed_recving)
         if self.is_producer:
