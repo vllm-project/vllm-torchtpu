@@ -758,15 +758,25 @@ def _stub_graph(order, metas=None):
 STORED_ORDER = ["hidden_states", "gate_weight", "dp_metadata"]
 
 
-def test_handover_reorders_a_permuted_input_list():
+_ARG_FOR = {"hidden_states": "hidden", "gate_weight": "gate", "dp_metadata": "meta"}
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        ["hidden_states", "dp_metadata", "gate_weight"],  # a swap
+        # A 3-cycle. A swap is its own inverse, so only this order fails if
+        # the permutation is built in the wrong direction.
+        ["gate_weight", "dp_metadata", "hidden_states"],
+    ],
+)
+def test_handover_reorders_a_permuted_input_list(order):
     session = shape_variants.BucketExecutables()
     received = []
     session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: received.append(a))
 
-    runnable = session.get(
-        "dir", "key", _stub_graph(["hidden_states", "dp_metadata", "gate_weight"])
-    )
-    runnable("hidden", "meta", "gate")  # this trace's order
+    runnable = session.get("dir", "key", _stub_graph(order))
+    runnable(*(_ARG_FOR[name] for name in order))  # this trace's order
     assert received == [("hidden", "gate", "meta")]  # the executable's order
 
 
@@ -816,8 +826,19 @@ def test_handover_of_renamed_inputs_refuses_a_positional_mismatch():
     session.put("dir", "key", _stub_graph(STORED_ORDER), lambda *a: a)
     with pytest.raises(
         shape_variants.ShapeSpecializationError, match="TPU_KERNEL_ITER_MODE"
-    ):
+    ) as excinfo:
         session.get("dir", "key", _stub_graph(list(renamed), renamed))
+    # The same dtypes and shapes in another order: the message names the
+    # renamed placeholders instead of reporting nothing on either side.
+    assert (
+        "(3 inputs vs 3. Only in the earlier trace: "
+        "1x ('dp_metadata', ('torch.int32', (3,))), "
+        "1x ('gate_weight', ('torch.bfloat16', (8, 2))), "
+        "1x ('hidden_states', ('torch.bfloat16', (4, 8))). Only in this one: "
+        "1x ('gate', ('torch.bfloat16', (8, 2))), "
+        "1x ('hidden', ('torch.bfloat16', (4, 8))), "
+        "1x ('meta', ('torch.int32', (3,))))"
+    ) in str(excinfo.value)
 
 
 def test_handover_refuses_an_input_whose_shape_changed():
@@ -828,18 +849,26 @@ def test_handover_refuses_an_input_whose_shape_changed():
         "gate_weight": torch.empty(HIDDEN, 4, dtype=torch.bfloat16),  # wider
         "dp_metadata": torch.empty(3, dtype=torch.int32),
     }
-    with pytest.raises(shape_variants.ShapeSpecializationError, match="gate_weight"):
+    with pytest.raises(shape_variants.ShapeSpecializationError) as excinfo:
         session.get(
             "dir",
             "key",
             _stub_graph(["hidden_states", "dp_metadata", "gate_weight"], changed),
         )
+    assert (
+        "(3 inputs vs 3. "
+        "Only in the earlier trace: 1x ('gate_weight', ('torch.bfloat16', (8, 2))). "
+        "Only in this one: 1x ('gate_weight', ('torch.bfloat16', (8, 4))))"
+    ) in str(excinfo.value)
 
 
 @pytest.mark.parametrize(
     "order",
     [
-        ["hidden_states", "router_bias", "dp_metadata"],  # a different input
+        # A different input. The names differ, so the inputs are matched by
+        # position, and router_bias is refused only because its shape differs
+        # from gate_weight's. A renamed input of the same shape is handed over.
+        ["hidden_states", "router_bias", "dp_metadata"],
         ["hidden_states", "gate_weight"],  # a missing input
     ],
 )
@@ -865,11 +894,14 @@ def test_signature_delta_names_only_the_inputs_that_differ():
 
     delta = shape_variants._signature_delta(stored, current)
 
-    assert "1306 inputs vs 1247" in delta
-    assert "60x ('torch.int32', ())" in delta
-    assert "1x ('torch.bool', (256,))" in delta
-    assert "1x ('torch.int32', (8,))" in delta
-    assert "torch.bfloat16" not in delta  # the 1245 both traces take
+    # The 1245 bfloat16 inputs both traces take are left out. Each side lists
+    # what the other trace lacks, most frequent first, then by text.
+    assert delta == (
+        "1306 inputs vs 1247. "
+        "Only in the earlier trace: 60x ('torch.int32', ()), "
+        "1x ('torch.bool', (256,)). "
+        "Only in this one: 1x ('torch.int32', (1, 1)), 1x ('torch.int32', (8,))"
+    )
 
 
 def test_signature_delta_ignores_order():

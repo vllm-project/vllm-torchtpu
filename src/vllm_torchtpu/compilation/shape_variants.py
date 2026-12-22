@@ -290,7 +290,10 @@ class BucketExecutables:
             signature = _signature(graph)
             if signature == stored_signature:
                 return runnable
-            raise _handover_error(key, _signature_delta(stored_signature, signature))
+            # The delta is taken over (name, dtype/shape) pairs. Over the
+            # anonymous signature it would report nothing on either side when
+            # renamed inputs are only out of order.
+            raise _handover_error(key, _signature_delta(stored, current))
         perm = _input_permutation(stored, current)
         if perm is None:
             raise _handover_error(key, _signature_delta(stored, current))
