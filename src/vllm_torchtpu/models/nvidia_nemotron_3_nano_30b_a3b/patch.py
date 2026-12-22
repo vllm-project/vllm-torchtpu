@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Install NemotronH's non-gated MoE path (`adapter/moe.py`) for its architecture."""
+"""Install NemotronH's non-gated MoE path (`adapter/moe.py`) and its RPA decode
+block sizes (`adapter/attention.py`) for its architecture."""
 
 from typing import TYPE_CHECKING
 
@@ -26,7 +27,10 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     if model_config is None or model_config.architecture not in ARCHITECTURES:
         return False
 
-    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import moe
+    from vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.adapter import (
+        attention,
+        moe,
+    )
 
     # Every consumer runs at layer construction or later, after model_load
     # (FusedMoEConfig, process_weights_after_loading, the MoE kernel trace).
@@ -34,4 +38,6 @@ def maybe_patch_nemotron_h(model_config: "ModelConfig | None" = None) -> bool | 
     moe.patch_unquantized_non_gated_w13()
     moe.patch_gmm_combine_width()
     moe.patch_ragged_gather_reduce_v2()
+    # Read when the attention layers' RPA v3 kernel is traced.
+    attention.patch_rpa_decode_block_sizes()
     return None

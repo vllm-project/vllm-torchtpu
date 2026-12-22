@@ -19,7 +19,8 @@ See README.md for what is supported and how to serve it.
 _MODEL = (
     "vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.model:NemotronHForCausalLM"
 )
-# The non-gated MoE patch, declared here so the directory owns its registration.
+# The model's patches (non-gated MoE, RPA decode block), declared here so the
+# directory owns its registration.
 _PATCH_TARGET = (
     "vllm_torchtpu.models.nvidia_nemotron_3_nano_30b_a3b.patch:maybe_patch_nemotron_h"
 )

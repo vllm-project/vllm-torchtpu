@@ -66,6 +66,7 @@ def test_register_adds_the_patch_once(monkeypatch):
 def test_patch_installs_only_for_nemotron_h(monkeypatch):
     from vllm.model_executor.layers.fused_moe.config import FusedMoEConfig
 
+    from vllm_torchtpu.kernels.ragged_paged_attention.v3 import kernel as rpa
     from vllm_torchtpu.layers.adapter.quantization.unquantized import (
         VllmUnquantizedFusedMoEMethod as Method,
     )
@@ -84,6 +85,8 @@ def test_patch_installs_only_for_nemotron_h(monkeypatch):
     monkeypatch.setattr(fused_moe_gmm, "gmm_wrapper", gmm_wrapper)
     shared_v2 = fused_moe_gmm.ragged_gather_reduce_v2
     monkeypatch.setattr(fused_moe_gmm, "ragged_gather_reduce", shared_v2)
+    block_sizes = rpa.get_default_block_sizes
+    monkeypatch.setattr(rpa, "get_default_block_sizes", block_sizes)
     post_init = FusedMoEConfig.__post_init__
 
     other = SimpleNamespace(architecture="Qwen3MoeForCausalLM")
@@ -93,6 +96,7 @@ def test_patch_installs_only_for_nemotron_h(monkeypatch):
     assert Method.process_weights_after_loading is pwal
     assert fused_moe_gmm.gmm_wrapper is gmm_wrapper
     assert fused_moe_gmm.ragged_gather_reduce is shared_v2
+    assert rpa.get_default_block_sizes is block_sizes
 
     nemotron = SimpleNamespace(architecture="NemotronHForCausalLM")
     assert patch.maybe_patch_nemotron_h(nemotron) is None
@@ -100,17 +104,20 @@ def test_patch_installs_only_for_nemotron_h(monkeypatch):
         FusedMoEConfig.__post_init__,
         Method.process_weights_after_loading,
         fused_moe_gmm.gmm_wrapper,
+        rpa.get_default_block_sizes,
     )
     assert patch.maybe_patch_nemotron_h(nemotron) is None
     assert FusedMoEConfig.__post_init__ is not post_init
     assert Method.process_weights_after_loading.__wrapped__ is pwal
     assert fused_moe_gmm.gmm_wrapper.__wrapped__ is gmm_wrapper
     assert fused_moe_gmm.ragged_gather_reduce is rgr_v2.ragged_gather_reduce_v2
+    assert rpa.get_default_block_sizes.__wrapped__ is block_sizes
     # A second call installs nothing more.
     assert patched == (
         FusedMoEConfig.__post_init__,
         Method.process_weights_after_loading,
         fused_moe_gmm.gmm_wrapper,
+        rpa.get_default_block_sizes,
     )
 
 
