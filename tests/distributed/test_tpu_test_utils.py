@@ -378,12 +378,9 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
                 real_kill(worker_pid, signal.SIGKILL)
 
 
-@pytest.mark.parametrize("reaped", ["before_entry", "during_release_wait"])
-def test_reap_worker_session_leaves_reused_pid_tree_alone(
-    monkeypatch, tmp_path, reaped
-):
-    """Once `process` is reaped the OS may give its PID to an unrelated
-    process, whose descendants must not be recorded or signalled."""
+def test_reap_worker_session_leaves_reused_pid_alone(monkeypatch, tmp_path):
+    """Once the caller reaps `process`, the OS may give its PID to an unrelated
+    session leader, which must not be signalled, nor its group or descendants."""
     import contextlib
     import signal
     import subprocess
@@ -412,9 +409,11 @@ def test_reap_worker_session_leaves_reused_pid_tree_alone(
         ),
         encoding="utf-8",
     )
-    # Stays in pytest's process group, so `killpg(decoy.pid)` finds no group
-    # and only the descendant walk could reach the decoy's child.
-    decoy = subprocess.Popen([sys.executable, str(decoy_script)])
+    # A session leader like `process`, so `killpg(decoy.pid)` would reach it;
+    # its child has a session of its own, which only the descendant walk finds.
+    decoy = subprocess.Popen(
+        [sys.executable, str(decoy_script)], start_new_session=True
+    )
     decoy_child_pid: int | None = None
     try:
         deadline = time.monotonic() + 10
@@ -423,37 +422,52 @@ def test_reap_worker_session_leaves_reused_pid_tree_alone(
         decoy_child_pid = int(child_pid_file.read_text())
         child_start = tpu_test_utils._proc_stat(decoy_child_pid)[2]
 
-        if reaped == "before_entry":
-            proc = subprocess.Popen(
-                [sys.executable, "-c", "pass"], start_new_session=True
-            )
-            proc.wait(timeout=10)
-            # The OS gave the reaped PID to the decoy.
-            proc.pid = decoy.pid
-
-            def release():
-                pass
-
-        else:
-            proc = subprocess.Popen(
-                [sys.executable, "-c", "import time; time.sleep(60)"],
-                start_new_session=True,
-            )
-
-            def release():
-                assert proc.returncode is not None
-                proc.pid = decoy.pid
-
-        monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", release)
+        proc = subprocess.Popen([sys.executable, "-c", "pass"], start_new_session=True)
+        proc.wait(timeout=10)
+        # The OS gave the reaped PID to the decoy.
+        proc.pid = decoy.pid
+        monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", lambda: None)
 
         tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
 
+        # A signal is delivered asynchronously, so give it time to land.
+        with pytest.raises(subprocess.TimeoutExpired):
+            decoy.wait(timeout=1)
         stat = tpu_test_utils._proc_stat(decoy_child_pid)
         assert stat is not None and stat[0] != "Z" and stat[2] == child_start, stat
-        assert decoy.poll() is None
     finally:
         if decoy_child_pid is not None:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(decoy_child_pid, signal.SIGKILL)
         decoy.kill()
         decoy.wait()
+
+
+def test_reap_worker_session_holds_the_pid_until_the_group_kill(monkeypatch, tmp_path):
+    """`process` stays unreaped through the TPU release wait, so its PID, which
+    is also the group's PGID, cannot be reused before the final group SIGKILL."""
+    import subprocess
+
+    log_path = tmp_path / "workers.log"
+    log_path.write_text("", encoding="utf-8")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(60)"],
+        start_new_session=True,
+    )
+    states = []
+
+    def release():
+        stat = tpu_test_utils._proc_stat(proc.pid)
+        states.append((proc.returncode, stat and stat[0]))
+
+    monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", release)
+    try:
+        tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            proc.wait()
+
+    # SIGTERM stopped it; it was still an unreaped zombie during the wait.
+    assert states == [(None, "Z")]
+    assert proc.returncode == -15

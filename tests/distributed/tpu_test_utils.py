@@ -333,7 +333,6 @@ def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> st
     import contextlib
     import os
     import signal
-    import subprocess
     import time
     from pathlib import Path
 
@@ -341,37 +340,44 @@ def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> st
 
     # Record descendants before SIGTERM: torchrun starts each worker in its own
     # session, so only torchrun stops them cleanly, and a timeout must SIGKILL
-    # surviving workers directly so the next test gets the chips back. Once
-    # `process` is reaped its PID may name an unrelated process, so only an
-    # unreaped `process` has its tree walked.
-    recorded = _descendant_processes(process.pid) if process.returncode is None else {}
-    with contextlib.suppress(ProcessLookupError, PermissionError):
-        os.killpg(process.pid, signal.SIGTERM)
-    deadline = time.monotonic() + grace
-    # `process` is often a thin bootstrapper with no SIGTERM handler that exits
-    # immediately; reap it first, then wait for the whole group (including
-    # torchrun) to finish stopping its workers up to `grace`.
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        process.wait(timeout=max(0.0, deadline - time.monotonic()))
-    while time.monotonic() < deadline and _process_group_alive(process.pid):
-        time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    # surviving workers directly so the next test gets the chips back.
+    #
+    # `process.pid` is also the group's PGID. Until `process` is reaped, its PID
+    # (at worst a zombie's) cannot be reused, so `process` is reaped only after
+    # the final group SIGKILL. If the caller already reaped it, the PID may name
+    # an unrelated process or group, so nothing is sent to that PID or its group.
+    owns_pid = process.returncode is None
+    recorded = _descendant_processes(process.pid) if owns_pid else {}
+    if owns_pid:
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGTERM)
+        # `process` is often a thin bootstrapper with no SIGTERM handler that
+        # exits immediately; wait for the whole group (including torchrun) to
+        # finish stopping its workers, up to `grace`. The zombie bootstrapper
+        # does not count as alive.
+        deadline = time.monotonic() + grace
+        while time.monotonic() < deadline and _process_group_alive(process.pid):
+            time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
+    release_error: RuntimeError | None = None
     try:
         wait_for_tpu_release()
     except RuntimeError as exc:
-        log_text = Path(log_path).read_text(errors="replace")
-        exit_code = process.poll()
-        raise RuntimeError(
-            f"{exc}; bootstrap exit code {exit_code}, log tail:\n{log_text[-4000:]}"
-        ) from exc
+        release_error = exc
     finally:
-        if process.returncode is None:
+        if owns_pid:
             recorded.update(_descendant_processes(process.pid))
-        with contextlib.suppress(ProcessLookupError, PermissionError):
-            os.killpg(process.pid, signal.SIGKILL)
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                os.killpg(process.pid, signal.SIGKILL)
         killed = _kill_recorded_processes(recorded)
         process.wait()
         _wait_killed_processes_exit(killed, _SIGKILL_EXIT_TIMEOUT_S)
-    return Path(log_path).read_text(errors="replace")
+    log_text = Path(log_path).read_text(errors="replace")
+    if release_error is not None:
+        raise RuntimeError(
+            f"{release_error}; bootstrap exit code {process.returncode}, "
+            f"log tail:\n{log_text[-4000:]}"
+        ) from release_error
+    return log_text
 
 
 def read_worker_results(result_dir: Any, world_size: int, completed: Any) -> list:
