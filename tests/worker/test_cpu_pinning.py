@@ -220,6 +220,30 @@ def test_apply_skips_when_the_node_cpus_cannot_be_read(monkeypatch, capture_pin_
     assert any("cannot read node 0 CPUs" in r.getMessage() for r in capture_pin_logs)
 
 
+def test_pin_this_thread_pins_only_the_calling_thread(monkeypatch):
+    _pin_on_node0(monkeypatch, allowed={2, 3, 12})
+    calls: list[tuple[int, set[int]]] = []
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: calls.append((tid, set(cpus))),
+    )
+    cpu_pinning.pin_this_thread(rank=5, local_rank=3)
+    # pid 0 is the calling thread; still within the allowed set.
+    assert calls == [(0, {2, 3})]
+
+
+def test_pin_this_thread_skips_without_a_chip(monkeypatch, capture_pin_logs):
+    monkeypatch.setattr(cpu_pinning, "my_chip_devices", lambda: [])
+    monkeypatch.setattr(
+        cpu_pinning.os,
+        "sched_setaffinity",
+        lambda tid, cpus: pytest.fail("pinned without a chip"),
+    )
+    cpu_pinning.pin_this_thread(rank=0, local_rank=0)
+    assert any("CPU pin skipped" in r.getMessage() for r in capture_pin_logs)
+
+
 @pytest.mark.parametrize(
     "mine",
     [

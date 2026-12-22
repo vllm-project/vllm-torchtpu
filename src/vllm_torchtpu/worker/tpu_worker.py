@@ -180,6 +180,17 @@ def _drop_traced_module_refs() -> None:
     logger.info("Dropped %d traced-module references from compiled forwards.", dropped)
 
 
+def _pins_cpus(vllm_config: VllmConfig, stage: str) -> bool:
+    """Whether this worker pins its threads (`cpu_pinning`) at `stage`."""
+    if not cpu_pinning.enabled(vllm_config):
+        return False
+    if vllm_config.parallel_config.numa_bind:
+        # The user bound the worker with --numa-bind; keep that.
+        logger.info("CPU pin skipped (%s): --numa-bind is set", stage)
+        return False
+    return True
+
+
 class TPUWorker(WorkerBase):
     # Runner class to build in init_device(); Omni workers override it with a
     # runner that adds the stage-specific hooks.
@@ -957,6 +968,9 @@ class TPUWorker(WorkerBase):
     def load_model(self, *, load_dummy_weights: bool = False) -> None:
         from vllm_torchtpu import patch_registry
 
+        if _pins_cpus(self.vllm_config, "model load"):
+            cpu_pinning.pin_this_thread(self.rank, self.local_rank)
+
         patch_registry.apply(
             "model_load",
             model_config=self.model_config,
@@ -991,12 +1005,8 @@ class TPUWorker(WorkerBase):
         freeze_gc_heap()
         maybe_attach_gc_debug_callback()
         _release_free_host_heap()
-        if cpu_pinning.enabled(self.vllm_config):
-            if self.parallel_config.numa_bind:
-                # The user bound the worker with --numa-bind; keep that.
-                logger.info("CPU pin skipped: --numa-bind is set")
-            else:
-                cpu_pinning.apply(self.rank, self.local_rank)
+        if _pins_cpus(self.vllm_config, "after warmup"):
+            cpu_pinning.apply(self.rank, self.local_rank)
         return CompilationTimes(language_model=compilation_time, encoder=0.0)
 
     def reload_kernels(self, modules: list[str] | None = None) -> dict:

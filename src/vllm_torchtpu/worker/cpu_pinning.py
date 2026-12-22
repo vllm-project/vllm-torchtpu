@@ -25,20 +25,26 @@ A/Bs on the other served models show no regression.
 
 A tpu7x 2x2x1 host has two NUMA nodes; two chips (four TensorCore PCI
 functions) hang off each. Without pinning, the kernel runs a worker's host
-threads anywhere, so a worker can drive its chip from the far socket. After
-warmup, each thread of the worker is limited to the CPUs of its chip's node
-that the thread may already use (`os.sched_getaffinity` of that thread), so
-a `taskset`/`numactl` or cgroup CPU set chosen by the user, or a narrower
-mask that a library gave one of its threads, is never widened.
+threads anywhere, so a worker can drive its chip from the far socket, and
+the heap its serving loop reads can sit on the far node too. Before the
+model loads, the loading thread is limited to its chip's node, so what it
+allocates from then on is placed there; threads it starts afterwards
+inherit that mask (weight loading and warmup then run on that node's
+CPUs). After warmup, each thread of the worker is limited to
+the CPUs of its chip's node that the thread may already use
+(`os.sched_getaffinity` of that thread), so a `taskset`/`numactl` or cgroup
+CPU set chosen by the user, or a narrower mask that a library gave one of
+its threads, is never widened.
 
 The chip's node comes from the worker's open /dev/vfio/<group> file, so the
 binding follows whatever device libtpu opened.
 
 Why not upstream's ``--numa-bind``: it binds the worker subprocess to a node
 (CPUs and memory) when the process starts, before libtpu has opened the chip,
-and for the whole lifetime, including warmup. Pinning here runs after warmup,
-so the warmup's many parallel compiles keep every CPU of the host, and it
-leaves memory placement alone. When ``--numa-bind`` is set, the worker skips
+and for the whole lifetime, including warmup. Here the threads that exist
+when the model starts loading (libtpu's, among them) keep every CPU of the
+host until warmup ends, and memory follows the first touch rather than a
+strict binding. When ``--numa-bind`` is set, the worker skips
 this pinning so the two never fight; setting the key to false also turns it
 off.
 """
@@ -138,7 +144,8 @@ def pin_all_threads(cpus: set[int]) -> int:
     return pinned
 
 
-# `--additional-config` key: pin each worker near its chip after warmup.
+# `--additional-config` key: pin each worker near its chip (its loading thread
+# at model load, every thread after warmup).
 # Pinning does not change any compiled graph, so the key is left out of the
 # compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`).
 KEY = "tpu_cpu_pinning"
@@ -153,8 +160,9 @@ def enabled(vllm_config: "VllmConfig") -> bool:
     return value
 
 
-def apply(rank: int, local_rank: int) -> None:
-    """Pin this worker's threads to its chip's node; warns and skips when it cannot."""
+def _chip_node_cpus(rank: int, stage: str) -> tuple[int, set[int]] | None:
+    """(node, CPUs of the allowed set on it) of this worker's chip; warns and
+    returns None when it cannot tell."""
     mine = my_chip_devices()
     nodes = {node for node, _ in mine}
     if not mine:
@@ -167,17 +175,25 @@ def apply(rank: int, local_rank: int) -> None:
         reason = None
     if reason is not None:
         logger.warning(
-            "CPU pin skipped: rank %d: %s (chip devices %s)", rank, reason, mine
+            "CPU pin skipped (%s): rank %d: %s (chip devices %s)",
+            stage,
+            rank,
+            reason,
+            mine,
         )
-        return
+        return None
     node = nodes.pop()
     try:
         on_node = node_cpus(node)
     except (OSError, ValueError) as err:
         logger.warning(
-            "CPU pin skipped: rank %d: cannot read node %d CPUs: %s", rank, node, err
+            "CPU pin skipped (%s): rank %d: cannot read node %d CPUs: %s",
+            stage,
+            rank,
+            node,
+            err,
         )
-        return
+        return None
     # Never widen the CPU set the process was started with (taskset, numactl,
     # a cgroup cpuset): pin only within it. pin_all_threads also keeps each
     # thread within its own mask.
@@ -185,12 +201,49 @@ def apply(rank: int, local_rank: int) -> None:
     cpus = on_node & allowed
     if not cpus:
         logger.warning(
-            "CPU pin skipped: rank %d: node %d CPUs are outside the allowed set %s",
+            "CPU pin skipped (%s): rank %d: node %d CPUs are outside the "
+            "allowed set %s",
+            stage,
             rank,
             node,
             sorted(allowed),
         )
+        return None
+    return node, cpus
+
+
+def pin_this_thread(rank: int, local_rank: int) -> None:
+    """Pin the calling thread to its chip's node before the model loads.
+
+    The objects the serving loop reads are then allocated on that node. The
+    threads this one starts afterwards (weight-loading pools, lazily created
+    torch pools, compile pools started during warmup) inherit the one-node
+    mask, which can lengthen loading and warmup on a host with no CPU quota.
+    `apply` pins every thread after warmup."""
+    found = _chip_node_cpus(rank, "model load")
+    if found is None:
         return
+    node, cpus = found
+    try:
+        # pid 0: the calling thread only.
+        os.sched_setaffinity(0, cpus)
+    except OSError as err:
+        logger.warning("CPU pin skipped (model load): rank %d: %s", rank, err)
+        return
+    logger.info(
+        "CPU pin (loading thread): rank %d local_rank %d node %d",
+        rank,
+        local_rank,
+        node,
+    )
+
+
+def apply(rank: int, local_rank: int) -> None:
+    """Pin this worker's threads to its chip's node; warns and skips when it cannot."""
+    found = _chip_node_cpus(rank, "after warmup")
+    if found is None:
+        return
+    node, cpus = found
     n = pin_all_threads(cpus)
     logger.info(
         "CPU pin: rank %d local_rank %d node %d cpus %s (%d threads)",
