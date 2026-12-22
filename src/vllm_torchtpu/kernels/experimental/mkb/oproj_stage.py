@@ -144,10 +144,11 @@ def oproj_split(x, w, w_scale, s_table=None, *, scale=None, ntile=1):
     return _combine(y, s, x.shape[0]).astype(BF16) * w_scale.astype(BF16)
 
 
-def oproj_split_cols(x, w_ref, ws_ref, s_table, o_ref, *, scale=None, chunks=1):
+def oproj_split_cols(x, w_ref, ws_ref, s_table, o_ref, *, scale=None, chunks=1, on_chunk=None):
     """`oproj_split` of x [T, K] into o_ref [T, N] with the dot over `chunks` column chunks of the VMEM weight
     ref in a loop: the row scales and split terms once, then each chunk's dot (the same K contraction per output
-    column as `ntile`, so the same bits) and epilogue. The code holds one chunk's dot instead of all N columns."""
+    column as `ntile`, so the same bits) and epilogue. The code holds one chunk's dot instead of all N columns.
+    `on_chunk(cols)` runs after each chunk's columns `cols` (a pl.ds) are stored, e.g. to start their copy out."""
     terms, s = _split_terms(x, s_table, scale or "table")
     n = w_ref.shape[1]
     assert n % (128 * chunks) == 0, (n, chunks)
@@ -157,6 +158,8 @@ def oproj_split_cols(x, w_ref, ws_ref, s_table, o_ref, *, scale=None, chunks=1):
         cols = pl.ds(pl.multiple_of(j * cw, cw), cw)
         y = jnp.dot(terms, w_ref[:, cols], preferred_element_type=F32)
         o_ref[:, cols] = _combine(y, s, x.shape[0]).astype(BF16) * ws_ref[:, cols].astype(BF16)
+        if on_chunk is not None:
+            on_chunk(cols)
         return carry
     lax.fori_loop(0, chunks, chunk, 0)
 

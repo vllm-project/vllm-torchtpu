@@ -416,23 +416,30 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
                 c.start()
         for c in pf:
             c.wait()
+        cps = []
         if in_kernel:
+            def copy_out(cols):  # each o_proj column chunk goes out under the next chunk's dot
+                return pltpu.make_async_copy(xa_v.at[:, cols], xa_out.at[:, cols], osem.at[0])
+
             oproj_stage.oproj_split_cols(attn_v[...], ow_v, os_v, tab_v[...], xa_v, scale=oscale,
-                                         chunks=OPROJ_CHUNKS)
+                                         chunks=OPROJ_CHUNKS,
+                                         on_chunk=None if tail is not None else lambda c: copy_out(c).start())
             if tail is not None:  # 14. the tail stage (EP MoE block) writes its own outputs
                 sc.enter("mk_s14_tail")
                 tail.run(xa_v, tail_in, tail_out, tail_scr, tail_st, spare=ow_v)  # o_w buffer: dead now
                 sc.close()
                 return
-            outs = [(xa_v, xa_out)]
+            cw = g.h // OPROJ_CHUNKS
+            cps = [copy_out(pl.ds(j * cw, cw)) for j in range(OPROJ_CHUNKS)]  # waits only (osem.at[0])
+            outs = []
         else:  # the o_proj runs after the call (served "widen"): the data output is the attention output
             outs = [(attn_v, xa_out)]
-        outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
         sc.enter("mk_s15_out")
-        cps = [pltpu.make_async_copy(src, dst, osem.at[i]) for i, (src, dst) in enumerate(outs)]
-        for c in cps:
+        outs += list(zip((qrows_v, a2a_out, attn_v), dbg_out))
+        started = [pltpu.make_async_copy(src, dst, osem.at[i + 1]) for i, (src, dst) in enumerate(outs)]
+        for c in started:
             c.start()
-        for c in cps:
+        for c in cps + started:
             c.wait()
         sc.close()
 
@@ -456,7 +463,7 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         pltpu.SemaphoreType.DMA((3,)),
         *gpart.scratch, *apart.scratch,
         pltpu.SemaphoreType.REGULAR((3,)),                 # barrier rounds: gather, all-to-all, fused
-        pltpu.SemaphoreType.DMA((1 + (len(DEBUG_OUTPUTS) if debug else 0),)),
+        pltpu.SemaphoreType.DMA((2 + (len(DEBUG_OUTPUTS) if debug else 0),)),
     ]
     scratch = staged_scratch + persist + list(fused_bufs) + t_scr + late_scratch
     persist_bytes = _bytes(staged) + _bytes(persist) + _bytes(t_scr) + _bytes(fused_bufs)

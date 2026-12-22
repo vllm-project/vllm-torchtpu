@@ -2548,8 +2548,10 @@ def c32_layer_core(c: C32Cfg, tail_fn=None):
         plan = jax.tree_util.tree_unflatten(tree, vals + [small_ok])
         cos_sin = cut(p["cos_sin"], cs_real)
         o_w = per["o_w"]
+        # The o_proj weight is in VMEM before the call (XLA prefetches it), so its copy into the layer's buffer is a
+        # 6 MiB vector copy run by the core where it starts: at entry it runs under the entry barrier round.
         geom = c32_layer.C32Geom(t=t, h=int(o_w.shape[1]), nq_heads=c.hq, d=c.d, rotary=int(cos_sin.shape[1]),
-                                 nq=int(qkv.shape[1]), eps=c.eps, n=c.n, dcp=c.dcp, topk=c.topk)
+                                 nq=int(qkv.shape[1]), eps=c.eps, n=c.n, dcp=c.dcp, topk=c.topk, oproj_at="entry")
         # this rank (= lane * dcp + dcp rank on the rank-ordered mesh) from the step plan, not lax.axis_index:
         # a partition-id outside the kernels does not partition in the served GSPMD graph (XLA "partitionId
         # instruction is not supported for SPMD partitioning", c32 arms at the first MKB bucket)
