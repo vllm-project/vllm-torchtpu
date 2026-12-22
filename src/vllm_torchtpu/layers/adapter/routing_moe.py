@@ -68,16 +68,22 @@ import jax.numpy as jnp
 import torch
 from jax import lax
 from jax.sharding import PartitionSpec
+from tokamax._src.ops.experimental.routing_moe.collective import (
+    packed_gather as tk_packed_gather,
+)
+from tokamax._src.ops.experimental.routing_moe.combine import kernel as tk_combine
 from tokamax._src.ops.experimental.routing_moe.common import arg as tk_arg
 from tokamax._src.ops.experimental.routing_moe.common import (
     extended_tpu_info as tk_tpu_info,
 )
 from tokamax._src.ops.experimental.routing_moe.common import spec as tk_spec
+from tokamax._src.ops.experimental.routing_moe.gmm import kernel as tk_gmm
 from tokamax._src.ops.experimental.routing_moe.gmm import plan as tk_gmm_plan
 from tokamax._src.ops.experimental.routing_moe.layer import config as tk_config
 from tokamax._src.ops.experimental.routing_moe.layer import modular as tk_modular
 from tokamax._src.ops.experimental.routing_moe.layer import plan as tk_plan
 from tokamax._src.ops.experimental.routing_moe.layer import spec as tk_moe_spec
+from tokamax._src.ops.experimental.routing_moe.pack import kernel as tk_pack
 from torch.tpu import pallas
 from vllm.config import get_current_vllm_config_or_none
 
@@ -325,6 +331,118 @@ def _replicated_routing_moe_staged(
     )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
 
 
+# Mirrors tk_modular.routing_moe (tokamax 0.0.19.dev20261210) for sharded
+# tokens with remote scatter, but for the expert group sizes: each rank counts
+# its own picks and the counts travel with the picks' all-gather, where
+# tokamax one-hot sums every rank's picks on every rank (at a 2048-token step
+# with 2 slices, 40960 picks over 1024 groups: 21.9 us per layer on one
+# TensorCore against 2.0 us for this).
+def _sp_routing_moe(
+    x,
+    topk_weights,
+    topk_ids,
+    w1,
+    w2,
+    w1_scale,
+    w2_scale,
+    ep_shard_idx,
+    *,
+    mesh,
+    spec,
+    plan,
+):
+    """tk_modular.routing_moe for tokens sharded over the EP mesh with
+    remote scatter: each rank returns its own tokens' rows."""
+    moe_spec = tk_moe_spec.RoutingMoESpec.create(
+        x=tk_spec.ActivationSpec(
+            row_size=x.shape[0], col_size=x.shape[1], dtype=x.dtype, quant=None
+        ),
+        topk=topk_ids.shape[1],
+        w1=tk_arg.SingleWeightWrapper.create(
+            w1, w1_scale, None, fused_gate_up=True
+        ).spec,
+        w2=tk_arg.SingleWeightWrapper.create(w2, w2_scale, None).spec,
+        activation=spec.activation,
+        mesh=mesh,
+        ep_axis=spec.ep_axis,
+        tp_axis=spec.tp_axis,
+        use_sp=True,
+        reduce_output=spec.reduce_output,
+    )
+    cfg = tk_config.RoutingMoEConfig(
+        spec=moe_spec,
+        plan=tk_plan.ResolvedMoEPlan.create(
+            plan,
+            spec=moe_spec,
+            tpu_info=tk_tpu_info.get_extended_tpu_info(mesh=mesh),
+        ),
+    )
+    if cfg.output_collective != tk_config.OutputCollective.NONE:
+        raise ValueError(f"unexpected output collective {cfg.output_collective}")
+
+    def local(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx):
+        num_experts, group_offset, topk_ids, topk_weights = tk_modular._prepare_inputs(
+            topk_ids,
+            topk_weights,
+            ep_shard_idx,
+            local_num_experts=w1.shape[0],
+            cfg=cfg,
+        )
+        x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
+        # This rank's picks per expert (the skip id counts nowhere), laid out
+        # as columns beside its picks so that one gather carries both.
+        rows, topk = topk_ids.shape
+        width = -(-num_experts // rows)
+        counts = jax.nn.one_hot(topk_ids.reshape(-1), num_experts, dtype=jnp.int32)
+        counts = jnp.pad(counts.sum(axis=0), (0, rows * width - num_experts))
+        x_compact, (gathered,) = tk_packed_gather.all_gather_data(
+            x_compact,
+            (jnp.concatenate([topk_ids, counts.reshape(rows, width)], axis=1),),
+            axis_name=cfg.spec.reduction_axis,
+        )
+        topk_ids = gathered[:, :topk]
+        group_sizes = (
+            gathered[:, topk:].reshape(-1, rows * width)[:, :num_experts].sum(axis=0)
+        )
+        flat = topk_ids.reshape(-1)
+        row_group, order = lax.sort_key_val(
+            flat, jnp.arange(flat.size, dtype=jnp.int32), is_stable=True
+        )
+        rows_out = tk_gmm.routing_gmm(
+            x=x_compact,
+            w=tk_arg.SingleWeightWrapper.create(w1, w1_scale, None, fused_gate_up=True),
+            w2=tk_arg.SingleWeightWrapper.create(w2, w2_scale, None),
+            group_sizes=group_sizes,
+            gather=tk_arg.RoutingWrapper.create(order // topk),
+            scatter=tk_arg.RoutingWrapper.create(order, remote_axis=cfg.spec.ep_axis),
+            fuse_act=cfg.spec.activation,
+            out_format=cfg.gmm_out_format,
+            group_offset=group_offset,
+            row_group=row_group,
+            custom_plan=cfg.plan.gmm_plan,
+        )
+        return tk_combine.output_reduce_unpack(
+            rows_out, topk_weights, plan=cfg.plan.combine_plan
+        )
+
+    return jax.shard_map(
+        local,
+        mesh=mesh,
+        in_specs=(
+            moe_spec.act_pspec,
+            moe_spec.act_pspec,
+            moe_spec.act_pspec,
+            moe_spec.w1_pspec,
+            moe_spec.w2_pspec,
+            moe_spec.w1_scale_pspec,
+            moe_spec.w2_scale_pspec,
+            moe_spec.ep_shard_idx_pspec,
+        ),
+        out_specs=moe_spec.out_pspec,
+        check_vma=False,
+    )(x, topk_weights, topk_ids, w1, w2, w1_scale, w2_scale, ep_shard_idx)
+
+
 def _route_in_op(
     router_logits: jax.Array, padding: jax.Array, router
 ) -> tuple[jax.Array, jax.Array]:
@@ -453,6 +571,20 @@ def _moe_fn(
                 spec=spec,
                 plan=moe_plan,
                 gather_layout=staged_layout,
+            )
+        if remote_scatter and spec.use_sp:
+            return _sp_routing_moe(
+                x,
+                topk_weights,
+                topk_ids,
+                w1,
+                w2,
+                w1_scale,
+                w2_scale,
+                ep_shard_idx,
+                mesh=mesh,
+                spec=spec,
+                plan=moe_plan,
             )
         return tk_modular.routing_moe(
             x,
