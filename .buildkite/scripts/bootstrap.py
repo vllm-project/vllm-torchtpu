@@ -1525,6 +1525,8 @@ def upload_with_priority(
         else:
             _add_fail_fast(pipeline.get("steps") or [])
 
+    # Best-effort, like fail_fast above: if --dry-run failed to parse, the file
+    # still goes up rather than failing the build.
     if not upload_test_results:
         if pipeline is None:
             print(
@@ -1533,7 +1535,12 @@ def upload_with_priority(
                 file=sys.stderr,
             )
         else:
-            _disable_test_engine_uploads(pipeline.get("steps") or [])
+            disabled = _disable_test_engine_uploads(pipeline.get("steps") or [])
+            if disabled:
+                print(
+                    f"Disabled Test Engine result uploads on {disabled} step(s) "
+                    f"of {upload}"
+                )
 
     # A pull-request build's TPU steps go in its author's concurrency group. If
     # that fails the file goes up uncapped rather than failing the build.
@@ -1629,9 +1636,7 @@ def upload_stages(
     heavy_perf = _env_or(child_env, "HEAVY_PERF", "1" if nightly else "0") == "1"
     # run_bootstrap passes its Test Engine upload allowlist decision in the
     # step env; default to disabled (fail closed) for hand-run uploaders.
-    upload_test_results = (
-        _env_or(child_env, TEST_ENGINE_UPLOAD_RESULTS_ENV, "0") == "1"
-    )
+    upload_test_results = _env_or(child_env, TEST_ENGINE_UPLOAD_RESULTS_ENV, "0") == "1"
     concurrency_group = child_env.get("PR_TPU_CONCURRENCY_GROUP") or None
     # The build's extras as run_bootstrap resolved them, passed on to a later
     # stage's uploader in its step env below. Checked again here, before

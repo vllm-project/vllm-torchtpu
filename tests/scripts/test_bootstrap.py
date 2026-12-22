@@ -4809,7 +4809,7 @@ class TestBootstrapUnits(unittest.TestCase):
         )
 
         def tests_plugin_configs(
-            rec: _Recorder, lane_prefix: str
+            rec: _RunRecorder, lane_prefix: str
         ) -> list[dict[str, Any]]:
             configs: list[dict[str, Any]] = []
             for tag, rendered, _ in rec.uploads:
@@ -4821,11 +4821,12 @@ class TestBootstrapUnits(unittest.TestCase):
                         if not isinstance(plugin, dict):
                             continue
                         for pname, cfg in plugin.items():
-                            if (
-                                pname.partition("#")[0]
-                                in (bp._TESTS_PLUGIN_SOURCE, "tests")
-                                and isinstance(cfg, dict)
-                            ):
+                            # --dry-run JSON uses the full source; fast-path raw YAML
+                            # keeps the shorthand "tests" name.
+                            if pname.partition("#")[0] in (
+                                bp._TESTS_PLUGIN_SOURCE,
+                                "tests",
+                            ) and isinstance(cfg, dict):
                                 configs.append(cfg)
             return configs
 
@@ -4881,8 +4882,34 @@ class TestBootstrapUnits(unittest.TestCase):
         ]
         self.assertTrue(stage_uploaders)
         uploader_step = stage_uploaders[0]["steps"][1]
-        self.assertEqual(
-            uploader_step["env"][bp.TEST_ENGINE_UPLOAD_RESULTS_ENV], "0"
+        self.assertEqual(uploader_step["env"][bp.TEST_ENGINE_UPLOAD_RESULTS_ENV], "0")
+
+        # Stage 1 (TPU tests lane) inherits CI_TEST_ENGINE_UPLOAD_RESULTS=0 and
+        # also gets upload-results: False on every tests plugin step.
+        pr_stage1 = self._run_next_stage(rec_pr)
+        pr_tpu_cfgs = tests_plugin_configs(pr_stage1, "tests")
+        self.assertTrue(pr_tpu_cfgs)
+        self.assertTrue(all(cfg.get("upload-results") is False for cfg in pr_tpu_cfgs))
+
+        # Direct hand-run upload_stages without CI_TEST_ENGINE_UPLOAD_RESULTS
+        # fails closed (upload-results: False).
+        hand_rec = _RunRecorder(bp)
+        with (
+            mock.patch.object(bp, "_agent", side_effect=hand_rec.agent),
+            mock.patch.object(
+                bp, "upload_with_priority", side_effect=hand_rec.upload_with_priority
+            ),
+            contextlib.redirect_stdout(hand_rec.stdout_buf),
+            contextlib.redirect_stderr(hand_rec.stderr_buf),
+        ):
+            self.assertEqual(
+                bp.upload_stages((("cpu",),), {}, repo_root=_REPO_ROOT),
+                0,
+            )
+        hand_cpu_cfgs = tests_plugin_configs(hand_rec, "cpu")
+        self.assertTrue(hand_cpu_cfgs)
+        self.assertTrue(
+            all(cfg.get("upload-results") is False for cfg in hand_cpu_cfgs)
         )
 
         # End-to-end: allowlisted main, merge queue, and functional builds leave
