@@ -14,11 +14,14 @@
 """Pallas `lse_rescale_head_major` and `lse_rescale_quantize` vs the XLA
 expressions they replace."""
 
+from types import SimpleNamespace
+
 import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
 
+from vllm_torchtpu.kernels import lse_rescale as lse_rescale_mod
 from vllm_torchtpu.kernels.lse_rescale import (
     lse_rescale_head_major,
     lse_rescale_quantize,
@@ -92,10 +95,6 @@ def test_quantized_matches_reference(tokens, heads, dim):
 
 
 def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
-    from types import SimpleNamespace
-
-    from vllm_torchtpu.kernels import lse_rescale as mod
-
     seen: list[tuple[int, int]] = []
 
     def fake_pallas_call(_fn, *, grid, in_specs, out_specs, out_shape, compiler_params):
@@ -103,27 +102,30 @@ def test_lse_rescale_quantize_bounds_vmem_limit(monkeypatch):
         seen.append((in_specs[0].block_shape[0], compiler_params.vmem_limit_bytes))
         return lambda *_a: (None, None)
 
-    monkeypatch.setattr(mod.pl, "pallas_call", fake_pallas_call)
+    monkeypatch.setattr(lse_rescale_mod.pl, "pallas_call", fake_pallas_call)
     output = jnp.zeros((64, 512, 256), dtype=jnp.bfloat16)
     lse = jnp.zeros((512, 64), dtype=jnp.float32)
 
     # 64 MiB chip keeps block=128; 16 MiB chip shrinks block so VMEM fits.
+    row_bytes = 64 * 256 * (2 + 1)
+    overhead = 4 << 20
     for vmem_mib, want_block in ((64, 128), (16, 32)):
         seen.clear()
         vmem_bytes = vmem_mib << 20
         monkeypatch.setattr(
-            mod.pltpu,
+            lse_rescale_mod.pltpu,
             "get_tpu_info",
             lambda v=vmem_bytes: SimpleNamespace(vmem_capacity_bytes=v),
         )
         lse_rescale_quantize(output, lse, lse, 0, "float8_e4m3fn")
         block, limit = seen[-1]
         assert block == want_block
+        assert limit == min(4 * want_block * row_bytes + overhead, vmem_bytes * 3 // 4)
         assert limit <= vmem_bytes * 3 // 4
 
     # Even block=8 exceeds a tiny VMEM cap -> ValueError.
     monkeypatch.setattr(
-        mod.pltpu,
+        lse_rescale_mod.pltpu,
         "get_tpu_info",
         lambda: SimpleNamespace(vmem_capacity_bytes=6 << 20),
     )

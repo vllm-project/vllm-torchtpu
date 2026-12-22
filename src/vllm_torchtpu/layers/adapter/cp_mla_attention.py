@@ -121,6 +121,7 @@ def merge_lse_partials_scatter_heads(
     is_backbone: bool = True,
     spans_pcp: bool = False,
     wire_dtype: torch.dtype | None = None,
+    use_head_major_rescale: bool = False,
 ) -> torch.Tensor:
     """Combine this rank's partial attention output with its peers'.
 
@@ -155,6 +156,8 @@ def merge_lse_partials_scatter_heads(
       spans_pcp: DCP spans TP x PCP (the PCP manager): scatter heads over
         TP and sum the partials over PCP.
       wire_dtype: dtype a projected partial crosses the wire in when narrowed.
+      use_head_major_rescale: opt in to the TPU Pallas head-major rescale
+        kernel inside `cp_lse_ag_out_rs`.
 
     Returns:
       `[num_tokens, tp_local_num_heads, kv_lora_rank]` (or `v_head_dim` when
@@ -185,7 +188,13 @@ def merge_lse_partials_scatter_heads(
 
     rs_dtype = (wire_dtype or output.dtype) if narrow else None
     if not spans_pcp:
-        return cp_lse_ag_out_rs(output, lse, group, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(
+            output,
+            lse,
+            group,
+            rs_dtype=rs_dtype,
+            use_head_major_rescale=use_head_major_rescale,
+        )
 
     # dcp = pcp x tp
     weighted, _ = weight_by_lse(output, lse, group)

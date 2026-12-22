@@ -18,6 +18,7 @@ kernel builder and collectives are replaced so both adapter entry points and
 the registry can be checked together, including reuse across layers/layouts.
 """
 
+import logging
 from types import SimpleNamespace
 
 import pytest
@@ -28,16 +29,23 @@ from vllm.config import (
     get_current_vllm_config,
     set_current_vllm_config,
 )
+from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.models import qwen3_next
 from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 
+from vllm_torchtpu import envs
+from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_scale
 from vllm_torchtpu.kernels.experimental.batched_rpa.configs import (
     AttentionScope,
     KVLayout,
 )
 from vllm_torchtpu.layers.adapter import attention, cp_attention
+from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
+from vllm_torchtpu.models.vllm import qwen3_next_patch
 from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
     set_vllm_model_wrapper_context,
 )
+from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
 
 @pytest.fixture
@@ -339,8 +347,6 @@ def test_cp_lse_ag_out_scale_and_forward_with_dcp_parity(
 
 
 def test_cp_lse_ag_out_scale_bf16_return_lse_and_world_size_one():
-    from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_scale
-
     tokens, heads, dim = 4, 8, 16
     rng = torch.Generator().manual_seed(123)
     out0 = torch.randn(tokens, heads, dim, generator=rng, dtype=torch.bfloat16)
@@ -391,10 +397,6 @@ def test_cp_lse_ag_out_scale_bf16_return_lse_and_world_size_one():
 
 @pytest.mark.parametrize("use_fp8", [False, True])
 def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
-    from vllm.model_executor.layers.quantization.fp8 import Fp8Config
-
-    from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
-
     class _Fp8Cfg(Fp8Config):
         def get_quant_method(self, layer, prefix):
             return VllmFp8LinearMethodTPU(self, prefix=prefix)
@@ -491,12 +493,19 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
         group_xs.append((p0.float() + p1.float()).to(dtype))
         rank_xs.extend([p0, p1])
 
-    total = sum(
+    partials = [
         layers[r].quant_method.apply(layers[r], rank_xs[r], None)
         for r in range(tp_size)
-    )
+    ]
+    seen_ar: list[torch.Tensor] = []
+
+    def fake_all_reduce(x: torch.Tensor) -> torch.Tensor:
+        seen_ar.append(x)
+        torch.testing.assert_close(x, partials[0])
+        return sum(partials[1:], x)
+
     monkeypatch.setattr(
-        cp_attention, "tensor_model_parallel_all_reduce", lambda _x: total
+        cp_attention, "tensor_model_parallel_all_reduce", fake_all_reduce
     )
     ref = (
         sum(
@@ -506,18 +515,12 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
         + b_full
     )
     out_0, bias_0 = layers[0].forward(rank_xs[0])
+    assert len(seen_ar) == 1
     assert bias_0 is None
     torch.testing.assert_close(out_0, ref, atol=5e-2, rtol=5e-2)
 
 
 def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
-    import logging
-
-    from vllm.model_executor.models import qwen3_next
-
-    from vllm_torchtpu import envs
-    from vllm_torchtpu.models.vllm import qwen3_next_patch
-
     caplog.set_level(logging.WARNING)
 
     def mk_cfg(dcp, pcp):
@@ -649,9 +652,6 @@ def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
 def test_dcp_duplicate_o_proj_guards_and_empty_cache(
     monkeypatch, cpu_vllm_config_context
 ):
-    from vllm_torchtpu import envs
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
     assert "TPU_DCP_DUPLICATE_O_PROJ" in TpuPlatform.additional_env_vars
     monkeypatch.delenv("TPU_DCP_DUPLICATE_O_PROJ", raising=False)
     assert envs.environment_variables["TPU_DCP_DUPLICATE_O_PROJ"]() is False

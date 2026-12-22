@@ -1245,7 +1245,14 @@ class VllmTPUMLAAttention(MLAAttention):
                 "TPU_DCP_DUPLICATE_O_PROJ on MLA requires an FP8 o_proj "
                 "from an FP8 checkpoint; keeping the reduce-scatter."
             )
-        if envs.TPU_DCP_DUPLICATE_O_PROJ:
+        parallel_config = getattr(
+            get_current_vllm_config_or_none(), "parallel_config", None
+        )
+        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+        pcp_active = (isinstance(pcp_size, int) and pcp_size > 1) or bool(
+            getattr(getattr(self, "impl", None), "pcp_kv_gather", False)
+        )
+        if envs.TPU_DCP_DUPLICATE_O_PROJ and not pcp_active:
             self.W_UV_dcp_qrep = fresh_buffer(
                 dcp_group.all_gather(self.W_UV.contiguous(), dim=0)
             )
@@ -1277,15 +1284,11 @@ class VllmTPUMLAAttention(MLAAttention):
                 )
             # Upstream would gather W_UK_T across DCP too; _gather_dcp_qrep_weights
             # does it once, on device.
-            has_qrep_attr = hasattr(self, "dcp_q_replicate")
-            dcp_q_replicate = getattr(self, "dcp_q_replicate", False)
-            if dcp_q_replicate:
-                self.dcp_q_replicate = False
+            dcp_q_replicate, self.dcp_q_replicate = self.dcp_q_replicate, False
             try:
                 super().process_weights_after_loading()
             finally:
-                if has_qrep_attr:
-                    self.dcp_q_replicate = dcp_q_replicate
+                self.dcp_q_replicate = dcp_q_replicate
                 if flipped:
                     assert kv_b_weight is not None
                     self.kv_b_proj.weight = kv_b_weight
@@ -1492,7 +1495,13 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
         if envs.TPU_DCP_DUPLICATE_O_PROJ and self.mla_attn.dcp_q_replicate:
+            parallel_config = getattr(
+                get_current_vllm_config_or_none(), "parallel_config", None
+            )
+            pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
             skip_reasons = []
+            if isinstance(pcp_size, int) and pcp_size > 1:
+                skip_reasons.append("prefill_context_parallel_size > 1")
             if self.g_proj is not None:
                 skip_reasons.append("g_proj is set")
             if self.gate_is_fused:

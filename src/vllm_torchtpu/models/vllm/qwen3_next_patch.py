@@ -136,7 +136,7 @@ def patched_attention_forward(self, positions, hidden_states):
         return UPSTREAM_ATTENTION_FORWARD(self, positions, hidden_states)
     qkv, _ = self.qkv_proj(hidden_states)
     q, k, v, gate = self._project_qkv_gate(qkv, positions)
-    dcp_size = int(getattr(self.o_proj, "group_size", 1))
+    dcp_size = int(self.o_proj.group_size)
     output_shape = torch.Size((k.shape[0], self.num_heads * dcp_size * self.head_dim))
     attn_output = self.attn(q, k, v, output_shape=output_shape)
     if gate is not None:
