@@ -14,7 +14,9 @@
 
 import functools
 import re
+from collections.abc import Callable
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock, call, patch
 
 import jax.numpy as jnp
@@ -1650,6 +1652,7 @@ def _spec_attn():
 @pytest.fixture
 def ckpt_env(monkeypatch):
     monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
+    monkeypatch.delenv("TPU_USE_TOKAMAX_GDN", raising=False)
     return monkeypatch
 
 
@@ -1675,6 +1678,7 @@ def test_spec_declares_one_prefill_checkpoint_block_in_align_mode(ckpt_env, pcp_
         ({}, {"mamba_cache_mode": "all"}),
         ({}, {"dcp_size": 2}),
         ({"TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL": "0"}, {}),
+        ({"TPU_USE_TOKAMAX_GDN": "1"}, {}),
         ({}, {"architecture": "LlamaForCausalLM"}),
         # A hash block finer than the 3072-token logical Mamba block.
         ({}, {"prefix_match_unit": 1024}),
@@ -2161,3 +2165,113 @@ def test_extract_mamba_step_metadata_contracts(
     slots_fc, _, dist_fc, _ = mamba_op_utils.extract_mamba_step_metadata("layers.0")
     assert torch.equal(slots_fc, torch.tensor([7, 4], dtype=torch.int32))
     assert torch.equal(dist_fc, dist_t)
+
+
+@pytest.mark.parametrize("block_major", [False, True])
+def test_tokamax_gdn_flag_separates_pooled_op_cache_and_threads_flag(
+    monkeypatch, cpu_vllm_config_context, block_major
+):
+    """Toggling TPU_USE_TOKAMAX_GDN builds a distinct pooled op and forwards
+    use_tokamax through gdn_attention_pooled_core_tpu."""
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    captured_ops: list[tuple[str, Callable[..., Any]]] = []
+
+    def fake_jax_op(name, wrapped_fn, **_kwargs):
+        captured_ops.append((name, wrapped_fn))
+        return MagicMock()
+
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=_mesh(), vllm_config=_vllm_config(block_size=256)
+        ),
+        patch.object(gdn_attention_op.pallas, "jax_op", side_effect=fake_jax_op),
+        patch.object(
+            gdn_attention_op,
+            "run_jax_gdn_attention_pooled",
+            side_effect=lambda *args, **_kw: (args[3], MagicMock()),
+        ) as mock_run_pooled,
+    ):
+        for val in ("0", "1"):
+            monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", val)
+            attn._build_pooled_gdn_op(block_major=block_major)
+
+        suffix = "_bm" if block_major else ""
+        assert len(captured_ops) == 2
+        assert re.fullmatch(
+            rf"pallas::gdn_attention_pooled{suffix}_\d+", captured_ops[0][0]
+        )
+        assert re.fullmatch(
+            rf"pallas::gdn_attention_pooled_tokamax{suffix}_\d+", captured_ops[1][0]
+        )
+
+        pool = np.zeros((2, 3, 4), dtype=np.float32)
+        op_args: list[Any] = [MagicMock()] * 12
+        op_args[3] = pool
+        for (name, fn), want in zip(captured_ops, (False, True)):
+            new_pool, _ = fn(*op_args)
+            assert mock_run_pooled.call_args.kwargs["use_tokamax"] is want, name
+            assert new_pool.shape == pool.shape
+
+
+def test_tokamax_gdn_flag_threads_into_split_and_pcp_ops(monkeypatch):
+    """_build_gdn_op tags op names and forwards use_tokamax=True through the
+    real split and separate-cache PCP core wrappers."""
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    pcp_mesh = SimpleNamespace(shape={"pcp": 8, "tp": 1})
+
+    def passthrough(*args, **_kw):
+        return (args[3], args[4]), MagicMock()
+
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=_mesh(), vllm_config=_vllm_config(pcp_size=8)
+        ),
+        patch.object(gdn_attention_op.pallas, "jax_op") as mock_jax_op,
+        patch.object(gdn_attention_op, "get_pcp_world_size", return_value=8),
+        patch.object(gdn_attention_op, "get_or_create_pcp_mesh", return_value=pcp_mesh),
+        patch.object(
+            gdn_attention_op, "run_jax_gdn_attention", side_effect=passthrough
+        ) as mock_run_split,
+        patch.object(
+            gdn_attention_op,
+            "run_jax_gdn_attention_pcp_tp_prefill",
+            side_effect=passthrough,
+        ) as mock_run_pcp,
+    ):
+        attn._build_gdn_op(pcp_streaming=False)
+        attn._build_gdn_op(pcp_streaming=True)
+
+        regular_call, pcp_call = mock_jax_op.call_args_list
+        assert regular_call.args[0].startswith("pallas::gdn_attention_tokamax_")
+        assert pcp_call.args[0].startswith("pallas::gdn_attention_pcp_tokamax_")
+
+        op_args: list[Any] = [MagicMock()] * 13
+        op_args[3] = np.zeros((2, attn.conv_kernel_size - 1, 8), dtype=np.float32)
+        regular_call.args[1](*op_args)
+        pcp_call.args[1](*op_args)
+        assert mock_run_split.call_args.kwargs["use_tokamax"] is True
+        assert mock_run_pcp.call_args.kwargs["use_tokamax"] is True
+
+
+def test_tokamax_gdn_pooled_pcp_op_fails_loud_on_invocation(
+    monkeypatch, cpu_vllm_config_context
+):
+    """Under TPU_USE_TOKAMAX_GDN=1, _build_pooled_pcp_gdn_op returns a raising
+    stub before looking up the PCP mesh or registering a pallas.jax_op."""
+    attn = _qwen35_397b_gdn_attn("language_model.model.layers.0.linear_attn")
+    monkeypatch.setenv("TPU_USE_TOKAMAX_GDN", "1")
+
+    with (
+        set_vllm_model_wrapper_context(
+            mesh=_mesh(), vllm_config=_vllm_config(pcp_size=8)
+        ),
+        patch.object(gdn_attention_op.pallas, "jax_op") as mock_jax_op,
+        patch.object(gdn_attention_op, "get_or_create_pcp_mesh") as mock_pcp_mesh,
+    ):
+        pooled_pcp_impl = attn._build_pooled_pcp_gdn_op()
+
+    mock_jax_op.assert_not_called()
+    mock_pcp_mesh.assert_not_called()
+    with pytest.raises(NotImplementedError, match="TPU_USE_TOKAMAX_GDN=1"):
+        pooled_pcp_impl(*([MagicMock()] * 14))

@@ -129,6 +129,7 @@ def gdn_attention_core_tpu(
     d_v: int,
     kernel_size: int,
     num_spec_tokens: int = 0,
+    use_tokamax: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     # Speculative decoding: vLLM's MambaSpec widens the conv state by
     # `num_spec` columns per slot. The extra columns are unused on TPU
@@ -164,6 +165,7 @@ def gdn_attention_core_tpu(
         kernel_size=kernel_size,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        use_tokamax=use_tokamax,
     )
     if state_len > kernel_size - 1:
         # Write the kernel result into the first kernel_size - 1 columns of the
@@ -204,6 +206,7 @@ def gdn_attention_pooled_core_tpu(
     pool_block_tokens: int,
     recurrent_state_dtype: jnp.dtype,
     num_spec_tokens: int = 0,
+    use_tokamax: bool = False,
 ) -> tuple[jax.Array, jax.Array]:
     return run_jax_gdn_attention_pooled(
         mixed_qkv,
@@ -231,6 +234,7 @@ def gdn_attention_pooled_core_tpu(
         recurrent_state_dtype=recurrent_state_dtype,
         mesh=mesh,
         num_spec_tokens=num_spec_tokens,
+        use_tokamax=use_tokamax,
     )
 
 
@@ -257,6 +261,7 @@ def gdn_attention_core_tpu_pcp_prefill(
     kernel_size: int,
     pcp_size: int,
     interleave_size: int,
+    use_tokamax: bool = False,
 ) -> tuple[jax.Array, jax.Array, jax.Array]:
     state_len = conv_state.shape[1]
     if state_len > kernel_size - 1:
@@ -287,6 +292,7 @@ def gdn_attention_core_tpu_pcp_prefill(
             pcp_size=pcp_size,
             interleave_size=interleave_size,
             mesh=mesh,
+            use_tokamax=use_tokamax,
         )
     )
     if state_len > kernel_size - 1:
@@ -577,6 +583,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # prefill-only path admitted at the platform boundary; its widened
         # conv-state tail is preserved by gdn_attention_core_tpu_pcp_prefill.
         num_spec_tokens = self.num_spec
+        use_tokamax = envs.TPU_USE_TOKAMAX_GDN
+        backend_tag = "_tokamax" if use_tokamax else ""
 
         def _fake_gdn(mixed_qkv, _b, _a, conv_state, recurrent_state, *args, **kwargs):
             num_tokens = mixed_qkv.size(0)
@@ -610,7 +618,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                     f"{pcp_mesh.shape[_GDN_TP_AXIS_NAME]}."
                 )
             derive_gdn_head_geometry(local_num_kq_heads, local_num_v_heads, pcp_size)
-            op_name = f"pallas::gdn_attention_pcp_{self.prefix.replace('.', '_')}"
+            layer_key = self.prefix.replace(".", "_")
+            op_name = f"pallas::gdn_attention_pcp{backend_tag}_{layer_key}"
             wrapped_fn = functools.partial(
                 gdn_attention_core_tpu_pcp_prefill,
                 mesh=pcp_mesh,
@@ -621,6 +630,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 kernel_size=self.conv_kernel_size,
                 pcp_size=pcp_size,
                 interleave_size=interleave_size,
+                use_tokamax=use_tokamax,
             )
             input_partition_specs = (
                 PartitionSpec(_GDN_PCP_AXIS_NAME, _GDN_TP_AXIS_NAME),  # mixed_qkv
@@ -659,7 +669,9 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 output_partition_specs=output_partition_specs,
             )
         else:
-            op_name = f"pallas::gdn_attention_{self.prefix.replace('.', '_')}"
+            op_name = (
+                f"pallas::gdn_attention{backend_tag}_{self.prefix.replace('.', '_')}"
+            )
             wrapped_fn = functools.partial(
                 gdn_attention_core_tpu,
                 mesh=vllm_context.mesh,
@@ -669,6 +681,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 d_v=self.head_v_dim,
                 kernel_size=self.conv_kernel_size,
                 num_spec_tokens=num_spec_tokens,
+                use_tokamax=use_tokamax,
             )
             gdn_jax_op = pallas.jax_op(op_name, wrapped_fn, donate_argnums=(3, 4))
 
@@ -732,6 +745,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # the request's state block; rejected drafts are rolled back by
         # checkpoint selection (see TPUModelRunner.mamba_slot_read_offsets).
         num_spec_tokens = self.num_spec
+        use_tokamax = envs.TPU_USE_TOKAMAX_GDN
 
         # Written out rather than functools.partial so pool_block_tokens is
         # read per call instead of at build time; pallas.jax_op requires a
@@ -790,6 +804,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 pool_block_tokens=vllm_config.cache_config.block_size,
                 recurrent_state_dtype=recurrent_state_dtype,
                 num_spec_tokens=num_spec_tokens,
+                use_tokamax=use_tokamax,
             )
             if not block_major:
                 return result
@@ -801,8 +816,13 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         # adapters, so it is the only donated input. In-place donation
         # aliases its program-level output to the input buffer so the
         # ~pool-sized update is not double-counted at compile.
+        op_prefix = "gdn_attention_pooled"
+        if use_tokamax:
+            op_prefix = f"{op_prefix}_tokamax"
+        if block_major:
+            op_prefix = f"{op_prefix}_bm"
         return get_shared_mamba_jax_op(
-            "gdn_attention_pooled_bm" if block_major else "gdn_attention_pooled",
+            op_prefix,
             (
                 id(mesh),
                 id(vllm_config),
@@ -813,6 +833,7 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 kernel_size,
                 recurrent_state_dtype,
                 num_spec_tokens,
+                use_tokamax,
             ),
             wrapped_fn,
             (local_num_v_heads, d_v),
@@ -820,6 +841,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         )
 
     def _build_pooled_pcp_gdn_op(self, *, block_major: bool = False):
+        if envs.TPU_USE_TOKAMAX_GDN:
+            # TODO: Wire pooled PCP prefill once tokamax exposes a pooled PCP
+            # GDN kernel or vllm-torchtpu routes pooled PCP through
+            # fused_conv1d_gdn.
+            def _unsupported_pooled_pcp_gdn(
+                *_args: Any, **_kwargs: Any
+            ) -> tuple[torch.Tensor, torch.Tensor]:
+                raise NotImplementedError(
+                    "TPU_USE_TOKAMAX_GDN=1 does not support pooled PCP fused "
+                    "QKVZ projection. Set TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0 "
+                    "or unset TPU_USE_TOKAMAX_GDN."
+                )
+
+            return _unsupported_pooled_pcp_gdn
+
         vllm_context = get_vllm_model_wrapper_context()
         local_num_v_heads = self.num_v_heads // self.tp_size
         local_num_kq_heads = self.tp_head_geometry.local_num_kq_heads

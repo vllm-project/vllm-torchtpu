@@ -17,12 +17,19 @@ Bridge the torch gdn_attention_core op for gated deltanet attention TPU impl
 """
 
 import functools
+from typing import cast
 
 import jax
 import jax.numpy as jnp
 from jax.experimental.layout import Layout, with_layout_constraint
 from jax.experimental.pallas import tpu as pltpu
 from jax.sharding import PartitionSpec as P
+
+# TODO: Switch to tokamax's public torch_tpu op once it accepts a unified KV
+# block pool (`states` as one array) and `ckpt_indices`.
+from tokamax._src.ops.causal_conv1d_gated_delta_rule import (
+    wrapper as tokamax_gdn_wrapper,
+)
 from vllm import envs
 
 from vllm_torchtpu.kernels.experimental.gdn_pcp_fused import (
@@ -36,6 +43,110 @@ from vllm_torchtpu.kernels.gdn.v3 import wrapper as gdn_v3_wrapper
 from vllm_torchtpu.utils import get_mesh_shape_product
 
 _GDN_TP_AXIS_NAME = "tp"
+
+
+def _fused_conv1d_gdn[StateT: (jnp.ndarray, tuple[jnp.ndarray, jnp.ndarray])](
+    qkv: jnp.ndarray,
+    b: jnp.ndarray,
+    a: jnp.ndarray,
+    states: StateT,
+    conv_weight: jnp.ndarray,
+    conv_bias: jnp.ndarray | None,
+    a_log: jnp.ndarray,
+    dt_bias: jnp.ndarray,
+    query_start_loc: jnp.ndarray,
+    state_indices: jnp.ndarray,
+    distribution: jnp.ndarray,
+    seq_lens: jnp.ndarray,
+    read_offsets: jnp.ndarray | None = None,
+    ckpt_indices: jnp.ndarray | None = None,
+    prefill_ckpt_offsets: jnp.ndarray | None = None,
+    prefill_ckpt_indices: jnp.ndarray | None = None,
+    *,
+    n_kq: int,
+    n_v: int,
+    d_k: int,
+    d_v: int,
+    kernel_size: int,
+    recurrent_dtype: jnp.dtype | None = None,
+    conv_dtype: jnp.dtype | None = None,
+    num_spec_tokens: int = 0,
+    use_tokamax: bool = False,
+) -> tuple[StateT, jnp.ndarray]:
+    """Dispatch fused Conv1D + GDN to the local v3 kernel or tokamax.
+
+    Passes optional operands by keyword so tokamax's extra
+    `read_state_indices` parameter cannot shift `read_offsets` or
+    `ckpt_indices`.
+    """
+    if not use_tokamax:
+        return cast(
+            tuple[StateT, jnp.ndarray],
+            gdn_v3_wrapper.fused_conv1d_gdn(
+                qkv,
+                b,
+                a,
+                states,
+                conv_weight,
+                conv_bias,
+                a_log,
+                dt_bias,
+                query_start_loc,
+                state_indices,
+                distribution,
+                seq_lens,
+                read_offsets=read_offsets,
+                ckpt_indices=ckpt_indices,
+                prefill_ckpt_offsets=prefill_ckpt_offsets,
+                prefill_ckpt_indices=prefill_ckpt_indices,
+                n_kq=n_kq,
+                n_v=n_v,
+                d_k=d_k,
+                d_v=d_v,
+                kernel_size=kernel_size,
+                recurrent_dtype=recurrent_dtype,
+                conv_dtype=conv_dtype,
+                num_spec_tokens=num_spec_tokens,
+            ),
+        )
+
+    if prefill_ckpt_offsets is not None or prefill_ckpt_indices is not None:
+        # TODO: Thread prefill checkpoint operands once tokamax's
+        # fused_conv1d_gdn supports internal prefill checkpoints.
+        raise NotImplementedError(
+            "TPU_USE_TOKAMAX_GDN=1 does not support internal prefill "
+            "checkpoints (prefill_ckpt_offsets / prefill_ckpt_indices). "
+            "Unset TPU_GDN_PREFILL_CHECKPOINT (or set it to 0), or unset "
+            "TPU_USE_TOKAMAX_GDN."
+        )
+
+    return cast(
+        tuple[StateT, jnp.ndarray],
+        tokamax_gdn_wrapper.fused_conv1d_gdn(
+            qkv,
+            b,
+            a,
+            states,
+            conv_weight,
+            conv_bias,
+            a_log,
+            dt_bias,
+            query_start_loc,
+            state_indices,
+            distribution,
+            seq_lens,
+            read_offsets=read_offsets,
+            ckpt_indices=ckpt_indices,
+            n_kq=n_kq,
+            n_v=n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            recurrent_dtype=recurrent_dtype,
+            conv_dtype=conv_dtype,
+            num_spec_tokens=num_spec_tokens,
+        ),
+    )
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -73,6 +184,7 @@ def run_jax_gdn_attention(
     kernel_size: int,
     mesh: jax.sharding.Mesh,
     num_spec_tokens: int = 0,
+    use_tokamax: bool = False,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """Runs the Jax GDN attention mechanism.
 
@@ -147,13 +259,14 @@ def run_jax_gdn_attention(
     tp_size = get_mesh_shape_product(mesh, "model")
 
     p_run_jax_gdn_attention_local = functools.partial(
-        gdn_v3_wrapper.fused_conv1d_gdn,
+        _fused_conv1d_gdn,
         n_kq=n_kq // tp_size,
         n_v=n_v // tp_size,
         d_k=d_k,
         d_v=d_v,
         kernel_size=kernel_size,
         num_spec_tokens=num_spec_tokens,
+        use_tokamax=use_tokamax,
     )
 
     mapped_fn = jax.shard_map(
@@ -550,6 +663,8 @@ def run_jax_gdn_attention_pcp_tp_prefill(
     pcp_size: int,
     interleave_size: int,
     mesh: jax.sharding.Mesh,
+    *,
+    use_tokamax: bool = False,
 ) -> tuple[tuple[jnp.ndarray, jnp.ndarray], jnp.ndarray]:
     """GDN PCP prefill using an op-local PCP mesh.
 
@@ -717,26 +832,25 @@ def run_jax_gdn_attention_pcp_tp_prefill(
                 f"got {recurrent_state_.shape[1]}."
             )
 
-        (new_conv_shard, new_rec_shard), seq_output_shard = (
-            gdn_v3_wrapper.fused_conv1d_gdn(
-                qkv_shard,
-                b_shard,
-                a_shard,
-                (conv_state_, recurrent_state_),
-                weight_shard,
-                bias_shard,
-                A_shard,
-                dt_shard,
-                query_start_loc_,
-                state_indices_,
-                distribution_,
-                seq_lens_,
-                n_kq=local_n_kq,
-                n_v=local_n_v,
-                d_k=d_k,
-                d_v=d_v,
-                kernel_size=kernel_size,
-            )
+        (new_conv_shard, new_rec_shard), seq_output_shard = _fused_conv1d_gdn(
+            qkv_shard,
+            b_shard,
+            a_shard,
+            (conv_state_, recurrent_state_),
+            weight_shard,
+            bias_shard,
+            A_shard,
+            dt_shard,
+            query_start_loc_,
+            state_indices_,
+            distribution_,
+            seq_lens_,
+            n_kq=local_n_kq,
+            n_v=local_n_v,
+            d_k=d_k,
+            d_v=d_v,
+            kernel_size=kernel_size,
+            use_tokamax=use_tokamax,
         )
 
         seq_output_shard = seq_output_shard.reshape(
@@ -848,6 +962,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_block_tokens: int,
     recurrent_state_dtype: jax.typing.DTypeLike = jnp.float32,
     num_spec_tokens: int = 0,
+    use_tokamax: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -861,7 +976,7 @@ def run_jax_gdn_attention_pooled_local(
     pool_shape = recurrent_state.shape
     pool = _as_logical_block_pool(recurrent_state, pool_block_tokens)
 
-    pool, output = gdn_v3_wrapper.fused_conv1d_gdn(
+    pool, output = _fused_conv1d_gdn(
         mixed_qkv,
         b,
         a,
@@ -874,8 +989,10 @@ def run_jax_gdn_attention_pooled_local(
         state_indices,
         distribution,
         seq_lens,
-        read_offsets,
-        ckpt_indices,
+        read_offsets=read_offsets,
+        ckpt_indices=ckpt_indices,
+        prefill_ckpt_offsets=prefill_ckpt_offsets,
+        prefill_ckpt_indices=prefill_ckpt_indices,
         n_kq=n_kq,
         n_v=n_v,
         d_k=d_k,
@@ -884,8 +1001,7 @@ def run_jax_gdn_attention_pooled_local(
         recurrent_dtype=jnp.dtype(recurrent_state_dtype),
         conv_dtype=jnp.dtype(jnp.float32),
         num_spec_tokens=num_spec_tokens,
-        prefill_ckpt_offsets=prefill_ckpt_offsets,
-        prefill_ckpt_indices=prefill_ckpt_indices,
+        use_tokamax=use_tokamax,
     )
     return pool.reshape(pool_shape), output
 
@@ -917,6 +1033,7 @@ def run_jax_gdn_attention_pooled(
     num_spec_tokens: int = 0,
     prefill_ckpt_offsets: jnp.ndarray | None = None,
     prefill_ckpt_indices: jnp.ndarray | None = None,
+    use_tokamax: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """Runs GDN attention over the unified block pool, sharded on the mesh.
 
@@ -1026,6 +1143,7 @@ def run_jax_gdn_attention_pooled(
         pool_block_tokens=pool_block_tokens,
         num_spec_tokens=num_spec_tokens,
         recurrent_state_dtype=recurrent_state_dtype,
+        use_tokamax=use_tokamax,
     )
     mapped_fn = jax.shard_map(
         p_run_jax_gdn_attention_pooled_local,
