@@ -147,8 +147,11 @@ def _run_rank(rank, world, ranks_per_host, root, init, fail_size, queue):
         path = os.path.join(cache_dir, key)
         with open(path + ".fp", "w") as f:
             f.write("fp")
-        with open(path, "wb") as f:
+        # Write-then-rename, as TpuCompilerAdaptor._save_handle does, so a
+        # peer polling for the file never reads it half written.
+        with open(path + ".tmp", "wb") as f:
             f.write(got[size])
+        os.replace(path + ".tmp", path)
 
     error = None
     try:

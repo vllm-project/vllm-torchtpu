@@ -271,9 +271,9 @@ class _Exchange(threading.Thread):
             meta[:] = torch.tensor(
                 [_OK if data is not None else _MISSING, len(header), _size(data)]
             )
-        start = time.monotonic()
         dist.broadcast(meta, src=b.src, group=self.group)
         status, header_len, data_len = (int(x) for x in meta)
+        start = time.monotonic()
         if b.src == self.rank:
             buf = np.frombuffer(header, dtype=np.uint8).copy()
             if data is not None:
