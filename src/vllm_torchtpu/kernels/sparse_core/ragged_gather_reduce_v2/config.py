@@ -27,6 +27,18 @@ def _align_to(a, b):
     return pl.cdiv(a, b) * b
 
 
+class WordCost:
+    """Relative SparseCore cost of an output word row, for splitting them evenly.
+
+    A valid source row is gathered, reduced and written; an empty word row only
+    gets a zero copy. Measured on tpu7x at hidden 6144: ~0.62 us per row and
+    ~0.15 us per empty word row on one subcore.
+    """
+
+    ROW: int = 4
+    EMPTY: int = 1
+
+
 class _CostModelConstants:
     # Limit on the number of outer loop pipeline iterations. Too many iterations
     # cause high cumulative pipeline overhead (e.g., from frequent pipeline
@@ -92,14 +104,9 @@ class Config:
         return self.reduce_group_size << self.row_shift
 
     @property
-    def out_words_per_partition(self) -> int:
-        """Rows of the output's 32-bit view per row partition."""
-        return self.row_partition_size // self.out_word_group_size
-
-    @property
-    def empty_words_stride(self) -> int:
-        """Per-partition length of the empty-word list: whole vectors."""
-        return _align_to(self.out_words_per_partition, self.sc_info.num_lanes)
+    def num_words(self) -> int:
+        """Rows of the output's 32-bit view."""
+        return self.padded_input_size // self.out_word_group_size
 
     @property
     def in_dtype_bytes(self) -> int:
@@ -126,13 +133,66 @@ class Config:
         return self.padded_input_size // self.num_row_partitions
 
     @property
+    def row_partition_capacity(self) -> int:
+        """Most valid rows one row partition can be given.
+
+        Partitions split the output word rows into runs of near-equal cost
+        (``WordCost``), so a partition's rows exceed the even share by at most
+        the empty word rows' share of the cost and one word row's rows.
+        """
+        empty_share = pl.cdiv(
+            self.row_partition_size * WordCost.EMPTY,
+            self.out_word_group_size * WordCost.ROW,
+        )
+        return self.row_partition_size + empty_share + self.out_word_group_size
+
+    @property
     def row_partition_size_padded(self) -> int:
         # Pad each partition to a whole number of windows (fixed per-window DMA size).
-        return _align_to(self.row_partition_size, self.window_size)
+        return _align_to(self.row_partition_capacity, self.window_size)
+
+    @property
+    def row_list_region_size(self) -> int:
+        """Per-subcore HBM region holding its partition's compacted valid rows.
+
+        Room for the rows, the zero padding the compaction writes after them, and
+        the next-window read past the last window.
+        """
+        return self.row_partition_size_padded + 2 * self.window_size
+
+    @property
+    def compact_in_chunk(self) -> int:
+        """Source rows (or word rows) the compaction stages per DMA."""
+        # Slices of the tiled VMEM staging must be whole lane tiles.
+        num_lanes = self.tpu_info.num_lanes
+        half_window = self.window_size // 2 // num_lanes * num_lanes
+        return max(num_lanes, min(self.col_chunk_size, half_window))
+
+    @property
+    def compact_out_chunk(self) -> int:
+        """Compacted rows written to the HBM row list per DMA.
+
+        The compaction stages them in the window scratch, which holds one
+        staged chunk's worth more and a vector of slack.
+        """
+        num_lanes = self.tpu_info.num_lanes
+        out_chunk = (
+            (self.window_size - self.compact_in_chunk - self.sc_info.num_lanes)
+            // num_lanes
+            * num_lanes
+        )
+        assert out_chunk >= num_lanes, f"{self.window_size=} too small"
+        return out_chunk
+
+    @property
+    def index_padding(self) -> int:
+        """Entries past the index arrays' ends that the compaction's last staged
+        chunk may read."""
+        return self.compact_in_chunk + self.sc_info.num_lanes
 
     @property
     def max_blocks_per_partition(self) -> int:
-        return pl.cdiv(self.row_partition_size, self.row_chunk_size)
+        return pl.cdiv(self.row_partition_capacity, self.row_chunk_size)
 
     @property
     def max_window(self) -> int:
@@ -148,8 +208,8 @@ class Config:
         # Input-size-independent resident scratch (32-bit words): the two
         # reduction carries and the zero row (3*col_size; the pair carry is a
         # single vector on a float32 output, an overestimate there), the out_vmem and
-        # column gather double-buffers (4*lanes*col_chunk), the num_rows,
-        # next-window-first-row and empty-word vectors (3*lanes), and 6 row
+        # column gather double-buffers (4*lanes*col_chunk), the partition-run
+        # (2*lanes), next-window-first-row and empty-word vectors (4*lanes), and 6 row
         # index/dma buffers + the row gather pipeline double-buffers (10*row_chunk).
         fixed = (
             3 * self.col_size
@@ -158,7 +218,12 @@ class Config:
             + 10 * self.row_chunk_size
         )
         window = (int(words_per_subcore * 0.9) - fixed) // self.row_chunk_size
-        return max(1, min(window, max(1, self.max_blocks_per_partition)))
+        # The row compaction stages a DMA chunk and a flush chunk in the window
+        # (compact_in_chunk, compact_out_chunk): at least a lane tile of each.
+        min_window = pl.cdiv(
+            2 * self.tpu_info.num_lanes + num_simd_lanes, self.row_chunk_size
+        )
+        return max(min_window, min(window, self.max_blocks_per_partition))
 
     @property
     def window_size(self) -> int:

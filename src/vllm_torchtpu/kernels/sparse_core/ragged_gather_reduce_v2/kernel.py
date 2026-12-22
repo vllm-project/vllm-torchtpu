@@ -23,19 +23,28 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import config, me
 
 
 def call_kernel_pipeline(
+    core_id: jax.Array,
     row_partition_id: jax.Array,
     refs: memory_ref.KernelRefs,
     col_start: jax.Array,
     cfg: config.Config,
 ):
-    num_rows_per_row_partition = refs.scratch.num_rows_per_row_partition_vmem[...]
-    num_rows_current_row_partition = jnp.array(0, jnp.int32)
-    for i in range(cfg.num_row_partitions):
-        num_rows_current_row_partition = jnp.where(
-            row_partition_id == i,
-            num_rows_per_row_partition[i],
-            num_rows_current_row_partition,
-        )
+    num_simd_lanes = cfg.sc_info.num_lanes
+    first_word = _select_partition(
+        refs.scratch.partitions_vmem[pl.ds(0, num_simd_lanes)], row_partition_id, cfg
+    )
+    end_word = _select_partition(
+        refs.scratch.partitions_vmem[pl.ds(num_simd_lanes, num_simd_lanes)],
+        row_partition_id,
+        cfg,
+    )
+    # Kept in SMEM for _window_kernel rather than carried as a live scalar.
+    refs.scratch.out_copy_state_smem[2] = core_id * cfg.row_list_region_size
+
+    num_empty = _start_zeroing_empty_words(first_word, end_word, refs, col_start, cfg)
+    num_rows_current_row_partition = _compact_rows(first_word, end_word, refs, cfg)
+    # In SMEM until the end rather than a scalar live through the row pipeline.
+    refs.scratch.compaction_smem[0] = num_empty
     num_row_blocks = pl.cdiv(num_rows_current_row_partition, cfg.row_chunk_size)
 
     # Sentinel for the cross-block reduction carry (no previous group). The carry
@@ -43,8 +52,6 @@ def call_kernel_pipeline(
     refs.scratch.prev_dst_row_smem[0] = -1
     refs.scratch.out_copy_state_smem[0] = 0
     refs.scratch.out_copy_state_smem[1] = 0
-
-    num_empty = _start_zeroing_empty_words(row_partition_id, refs, col_start, cfg)
 
     # The resident sort scratch holds one window of row blocks, so the row blocks
     # are run one window at a time. The window count is a runtime value (it follows
@@ -54,7 +61,6 @@ def call_kernel_pipeline(
         functools.partial(
             _window_kernel,
             refs=refs,
-            row_partition_id=row_partition_id,
             num_row_blocks=num_row_blocks,
             num_rows_current_row_partition=num_rows_current_row_partition,
             col_start=col_start,
@@ -65,7 +71,7 @@ def call_kernel_pipeline(
     _wait_output_copies(refs, cfg)
     out_32b = refs.data.out.bitcast(jnp.uint32)
 
-    @pl.loop(0, num_empty)
+    @pl.loop(0, refs.scratch.compaction_smem[0])
     def _(i):
         pltpu.make_async_copy(
             refs.scratch.zero_row_vmem,
@@ -74,8 +80,174 @@ def call_kernel_pipeline(
         ).wait()
 
 
+def _select_partition(
+    values: jax.Array, row_partition_id: jax.Array, cfg: config.Config
+) -> jax.Array:
+    """This row partition's lane of a per-partition vector."""
+    value = jnp.array(0, jnp.int32)
+    for i in range(cfg.num_row_partitions):
+        value = jnp.where(row_partition_id == i, values[i], value)
+    return value
+
+
+def _scan_chunks(
+    src_hbm: jax.Ref,
+    start: jax.Array,
+    end: jax.Array,
+    refs: memory_ref.KernelRefs,
+    cfg: config.Config,
+    body,
+    carry: jax.Array,
+    *,
+    independent: bool,
+) -> jax.Array:
+    """Runs ``body(ids, values, carry) -> carry`` over ``src_hbm[start:end]``.
+
+    The entries are staged a chunk at a time (in the output staging, idle
+    until the row pipeline runs) from a vector-aligned start, and handed over
+    one vector at a time with their indices; entries outside [start, end) come
+    with index -1. The carry is kept in SMEM between chunks. ``independent``
+    bodies only touch memory through the carry and may overlap.
+    """
+    num_simd_lanes = cfg.sc_info.num_lanes
+    chunk = cfg.compact_in_chunk
+    staging = refs.scratch.out_vmem.bitcast(jnp.int32).at[0, 0, pl.ds(0, chunk)]
+    base = start - start % num_simd_lanes
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (num_simd_lanes,), 0)
+    state = refs.scratch.compaction_smem
+    state[0] = carry
+
+    @pl.loop(0, pl.cdiv(jnp.maximum(end - base, 0), chunk))
+    def _(k):
+        chunk_start = base + k * chunk
+        dma = pltpu.make_async_copy(
+            src_hbm.at[pl.ds(chunk_start, chunk)], staging, refs.scratch.sem.at[0]
+        )
+        dma.start()
+        dma.wait()
+
+        def vector_body(v, carry):
+            ids = chunk_start + v * num_simd_lanes + lanes
+            ids = jnp.where((ids >= start) & (ids < end), ids, -1)
+            return body(ids, staging[pl.ds(v * num_simd_lanes, num_simd_lanes)], carry)
+
+        if independent:
+            state[0] = plsc.parallel_loop(0, chunk // num_simd_lanes, carry=state[0])(
+                vector_body
+            )
+        else:
+            state[0] = jax.lax.fori_loop(
+                0, chunk // num_simd_lanes, vector_body, state[0]
+            )
+
+    return state[0]
+
+
+def _compact_rows(
+    first_word: jax.Array,
+    end_word: jax.Array,
+    refs: memory_ref.KernelRefs,
+    cfg: config.Config,
+) -> jax.Array:
+    """Writes the partition's valid rows, in order, to this subcore's row list.
+
+    They are compacted into the window scratch and flushed to HBM a chunk at a
+    time. Copies of a valid row follow them: the row pipeline gathers whole
+    blocks, and an invalid row's index is -1. Returns how many there are.
+    """
+    num_simd_lanes = cfg.sc_info.num_lanes
+    out_chunk = cfg.compact_out_chunk
+    stage = refs.scratch.sorted_by_validity_vmem
+    region = refs.scratch.out_copy_state_smem[2]
+    # [1]: rows staged, [2]: rows written, [3]: a valid row (the padding).
+    state = refs.scratch.compaction_smem
+    # A round's valid rows fit the staging behind a full chunk.
+    words_per_round = max(1, cfg.compact_in_chunk // cfg.out_word_group_size)
+
+    def pad_stage(start_vector):
+        padding = jnp.broadcast_to(state[3], (num_simd_lanes,))
+
+        @pl.loop(start_vector, cfg.window_size // num_simd_lanes)
+        def _(v):
+            stage[pl.ds(v * num_simd_lanes, num_simd_lanes)] = padding
+
+    def flush(written):
+        dma = pltpu.make_async_copy(
+            stage.at[pl.ds(0, out_chunk)],
+            refs.data.row_list.at[pl.ds(region + written, out_chunk)],
+            refs.scratch.sem.at[0],
+        )
+        dma.start()
+        dma.wait()
+
+    def compact(ids, values, num_staged):
+        valid = (ids >= 0) & (values >= 0)
+        plsc.store_compressed(
+            stage.at[pl.ds(num_staged, num_simd_lanes)], ids, mask=valid
+        )
+        return num_staged + plsc.all_reduce_population_count(valid)[0]
+
+    state[1] = 0
+    state[2] = 0
+    state[3] = 0
+    pad_stage(0)
+
+    @pl.loop(0, pl.cdiv(end_word - first_word, words_per_round))
+    def _(k):
+        round_first = first_word + k * words_per_round
+        round_end = jnp.minimum(round_first + words_per_round, end_word)
+        state[1] = _scan_chunks(
+            refs.index.indices,
+            round_first * cfg.out_word_group_size,
+            round_end * cfg.out_word_group_size,
+            refs,
+            cfg,
+            compact,
+            state[1],
+            independent=True,
+        )
+
+        @pl.when(state[1] > 0)
+        def _():
+            state[3] = stage[pl.ds(0, num_simd_lanes)][0]
+
+        # A full chunk goes to HBM; the rows staged past it move to the front.
+        @pl.when(state[1] >= out_chunk)
+        def _():
+            flush(state[2])
+            left = state[1] - out_chunk
+
+            @pl.loop(0, pl.cdiv(left, num_simd_lanes))
+            def _(v):
+                stage[pl.ds(v * num_simd_lanes, num_simd_lanes)] = stage[
+                    pl.ds(out_chunk + v * num_simd_lanes, num_simd_lanes)
+                ]
+
+            pad_stage(pl.cdiv(left, num_simd_lanes))
+            state[1] = left
+            state[2] = state[2] + out_chunk
+
+    # The last rows, then padding until a row block and a vector past them.
+    num_rows = state[2] + state[1]
+    pad_stage(pl.cdiv(state[1], num_simd_lanes))
+    padding = jnp.broadcast_to(state[3], (num_simd_lanes,))
+    lanes = jax.lax.broadcasted_iota(jnp.int32, (num_simd_lanes,), 0)
+    tail = pl.ds(state[1] // num_simd_lanes * num_simd_lanes, num_simd_lanes)
+    stage[tail] = jnp.where(lanes < state[1] % num_simd_lanes, stage[tail], padding)
+    flush(state[2])
+    pad_stage(0)
+    pad_until = num_rows + cfg.row_chunk_size + num_simd_lanes
+
+    @pl.loop(1, pl.cdiv(pad_until - state[2], out_chunk))
+    def _(i):
+        flush(state[2] + i * out_chunk)
+
+    return num_rows
+
+
 def _start_zeroing_empty_words(
-    row_partition_id: jax.Array,
+    first_word: jax.Array,
+    end_word: jax.Array,
     refs: memory_ref.KernelRefs,
     col_start: jax.Array,
     cfg: config.Config,
@@ -92,35 +264,13 @@ def _start_zeroing_empty_words(
     def _(c):
         refs.scratch.zero_row_vmem[pl.ds(c, num_simd_lanes)] = zero
 
-    recv_sem = refs.scratch.sem.at[0]
-    counts_dma = pltpu.make_async_copy(
-        refs.index.num_empty_words_per_row_partition,
-        refs.scratch.empty_words_vmem,
-        recv_sem,
-    )
-    counts_dma.start()
-    counts_dma.wait()
-    counts = refs.scratch.empty_words_vmem[...]
-    num_empty = jnp.array(0, jnp.int32)
-    for i in range(cfg.num_row_partitions):
-        num_empty = jnp.where(row_partition_id == i, counts[i], num_empty)
-
     out_32b = refs.data.out.bitcast(jnp.uint32)
 
-    @pl.loop(0, pl.cdiv(num_empty, num_simd_lanes))
-    def _(b):
-        start = row_partition_id * cfg.empty_words_stride + b * num_simd_lanes
-        idx_dma = pltpu.make_async_copy(
-            refs.index.empty_words.at[pl.ds(start, num_simd_lanes)],
-            refs.scratch.empty_words_vmem,
-            recv_sem,
-        )
-        idx_dma.start()
-        idx_dma.wait()
-        words = refs.scratch.empty_words_vmem[...]
+    def zero_empty(ids, words, num_started):
+        words = jnp.where(ids >= 0, words, -1)
         for i in range(num_simd_lanes):
 
-            @pl.when(b * num_simd_lanes + i < num_empty)
+            @pl.when(words[i] >= 0)
             def _(i=i):
                 pltpu.make_async_copy(
                     refs.scratch.zero_row_vmem,
@@ -128,7 +278,18 @@ def _start_zeroing_empty_words(
                     refs.scratch.sem.at[2],
                 ).start()
 
-    return num_empty
+        return num_started + plsc.all_reduce_population_count(words >= 0)[0]
+
+    return _scan_chunks(
+        refs.index.empty_words,
+        first_word,
+        end_word,
+        refs,
+        cfg,
+        zero_empty,
+        jnp.int32(0),
+        independent=False,
+    )
 
 
 def _wait_output_copies(refs: memory_ref.KernelRefs, cfg: config.Config):
@@ -150,7 +311,6 @@ def _window_kernel(
     window_id: jax.Array,
     *,
     refs: memory_ref.KernelRefs,
-    row_partition_id: jax.Array,
     num_row_blocks: jax.Array,
     num_rows_current_row_partition: jax.Array,
     col_start: jax.Array,
@@ -158,12 +318,11 @@ def _window_kernel(
 ):
     """Stages one window of the sort permutation, then runs its row blocks."""
     num_simd_lanes = cfg.sc_info.num_lanes
-    sorted_by_validity = refs.index.sorted_by_validity
+    sorted_by_validity = refs.data.row_list
     recv_sem = refs.scratch.sem.at[0]
     window_words = cfg.window_size
-    window_start = (
-        row_partition_id * cfg.row_partition_size_padded + window_id * window_words
-    )
+    region = refs.scratch.out_copy_state_smem[2]
+    window_start = region + window_id * window_words
     window_block_base = window_id * cfg.max_window
 
     # Streaming one window at a time bounds the resident scratch (it no longer
@@ -180,7 +339,7 @@ def _window_kernel(
     # Prefetch the next window's first source row so the last block of this window
     # can detect a group continuing across the window boundary. Clamped, so the
     # last window fetches a harmless past-the-end row instead.
-    last_start = sorted_by_validity.shape[0] - num_simd_lanes
+    last_start = region + cfg.row_list_region_size - num_simd_lanes
     next_window_start = jnp.minimum(window_start + window_words, last_start)
     next_window_rows = sorted_by_validity.at[pl.ds(next_window_start, num_simd_lanes)]
     next_window_dma = pltpu.make_async_copy(

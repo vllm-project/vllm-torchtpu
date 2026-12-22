@@ -45,72 +45,60 @@ def _preprocess_scalar_data(
     valid_rows_mask: jax.Array,
     cfg: config.Config,
 ) -> memory_ref.IndexRef:
-    """Sorts valid source rows to the front of each row partition.
+    """Splits the output word rows into one run per row partition.
+
+    The kernel's time is its most loaded partition's, so the runs have
+    near-equal SparseCore cost (``config.WordCost``: valid rows to reduce,
+    empty word rows to zero) instead of equal lengths, whose cost follows the
+    routing. Each partition compacts its run's valid rows itself.
 
     Args:
       indices: Indices for gather.
-      valid_rows_mask: Mask indicating valid rows.
+      valid_rows_mask: Mask indicating valid rows, padded to the partitions.
       cfg: Ragged gather reduce config.
 
     Returns:
-      The kernel's index refs, among them
-      sorted_by_validity: original row index of each slot after the stable
-        sort, flattened across partitions and padded to ``row_chunk_size``;
-      num_src_rows_per_row_partition: valid row count per partition, padded to
-        ``num_simd_lanes`` so the kernel can load it as a single vector;
-      empty_words / num_empty_words_per_row_partition: the output word rows
-        (see ``Config.out_word_group_size``) no valid row reduces into.
+      The kernel's index refs: the runs' word-row bounds, the gather indices
+      with invalid rows marked -1, and the empty word rows' indices (others -1).
     """
     num_simd_lanes = cfg.sc_info.num_lanes
-    valid_rows_mask_2d = valid_rows_mask.reshape(cfg.num_row_partitions, -1)
+    num_parts = cfg.num_row_partitions
 
-    # Stable sort of a boolean key is a stable partition: valid rows keep their
-    # relative order and move ahead of the invalid ones.
-    sorted_by_validity = jnp.argsort(
-        ~valid_rows_mask_2d, descending=False, stable=True, axis=-1
-    )
-    sorted_by_validity += (
-        jnp.arange(cfg.num_row_partitions)[:, None] * cfg.row_partition_size
-    )
-
-    padding = cfg.row_partition_size_padded - cfg.row_partition_size
-    sorted_by_validity = jnp.pad(sorted_by_validity, ((0, 0), (0, padding)))
-    sorted_by_validity = sorted_by_validity.reshape(-1)
-
-    num_src_rows_per_row_partition = jnp.pad(
-        jnp.sum(valid_rows_mask_2d, axis=-1).astype(jnp.int32),
-        (0, max(0, num_simd_lanes - cfg.num_row_partitions)),
-    )
-    # Rows of the output's 32-bit view that no valid row reduces into get no
-    # scatter; the kernel zeroes them. Per partition: compacted to the front and
-    # padded by repeating the partition's last one.
-    word_has_rows = jnp.any(
-        valid_rows_mask.reshape(cfg.num_row_partitions, -1, cfg.out_word_group_size),
+    word_rows = jnp.sum(
+        valid_rows_mask.reshape(cfg.num_words, cfg.out_word_group_size),
         axis=-1,
+        dtype=jnp.int32,
     )
-    empty_order = jnp.argsort(word_has_rows, stable=True, axis=-1)
-    num_empty = jnp.sum(~word_has_rows, axis=-1).astype(jnp.int32)
-    last_empty = jnp.take_along_axis(
-        empty_order, jnp.maximum(num_empty - 1, 0)[:, None], axis=-1
+    word_cost = jnp.where(
+        word_rows > 0, word_rows * config.WordCost.ROW, config.WordCost.EMPTY
     )
-    empty_order = jnp.pad(
-        empty_order, ((0, 0), (0, cfg.empty_words_stride - empty_order.shape[1]))
+    cost_through = jnp.cumsum(word_cost)
+    targets = (
+        jnp.arange(1, num_parts, dtype=jnp.int32) * cost_through[-1]
+    ) // num_parts
+    # A run ends after the word rows whose cost so far is within its target.
+    run_ends = jnp.sum(cost_through[None, :] <= targets[:, None], axis=-1)
+    pad = (0, num_simd_lanes - num_parts)
+    word_partitions = jnp.concatenate(
+        [
+            jnp.pad(jnp.concatenate([jnp.zeros((1,), jnp.int32), run_ends]), pad),
+            jnp.pad(jnp.concatenate([run_ends, jnp.full((1,), cfg.num_words)]), pad),
+        ]
+    ).astype(jnp.int32)
+
+    indices = jnp.pad(
+        indices.astype(jnp.int32),
+        (0, cfg.padded_input_size - indices.size),
     )
-    position = jnp.arange(cfg.empty_words_stride)[None, :]
-    empty_words = jnp.where(position < num_empty[:, None], empty_order, last_empty)
-    empty_words += (
-        jnp.arange(cfg.num_row_partitions)[:, None] * cfg.out_words_per_partition
+    masked_indices = jnp.where(valid_rows_mask, indices, -1)
+    empty_words = jnp.where(
+        word_rows == 0, jnp.arange(cfg.num_words, dtype=jnp.int32), -1
     )
-    scalar = memory_ref.IndexRef(
-        indices=indices,
-        sorted_by_validity=sorted_by_validity.astype(jnp.int32),
-        num_src_rows_per_row_partition=num_src_rows_per_row_partition,
-        num_empty_words_per_row_partition=jnp.pad(
-            num_empty, (0, max(0, num_simd_lanes - cfg.num_row_partitions))
-        ),
-        empty_words=empty_words.reshape(-1).astype(jnp.int32),
+    return memory_ref.IndexRef(
+        word_partitions=word_partitions,
+        indices=jnp.pad(masked_indices, (0, cfg.index_padding), constant_values=-1),
+        empty_words=jnp.pad(empty_words, (0, cfg.index_padding), constant_values=-1),
     )
-    return scalar
 
 
 def main_kernel(
@@ -118,6 +106,7 @@ def main_kernel(
     in_hbm_ref: jax.Ref,
     topk_weights_hbm_ref: jax.Ref,
     out_hbm_ref: jax.Ref,
+    row_list_hbm_ref: jax.Ref,
     scratch_ref: memory_ref.ScratchRef,
     *,
     cfg: config.Config,
@@ -134,21 +123,21 @@ def main_kernel(
         in_hbm_ref=in_hbm_ref,
         topk_weights_hbm_ref=topk_weights_hbm_ref,
         out_hbm_ref=out_hbm_ref,
+        row_list_hbm_ref=row_list_hbm_ref,
         scratch_ref=scratch_ref,
     )
 
-    # Step 2: Stage this partition's row count (the sort permutation is streamed
-    # one window at a time in call_kernel_pipeline, bounding the resident scratch).
-    recv_sem = refs.scratch.sem.at[0]
-    num_rows_dma = pltpu.make_async_copy(
-        refs.index.num_src_rows_per_row_partition,
-        refs.scratch.num_rows_per_row_partition_vmem,
-        recv_sem,
+    # Step 2: Stage the row partitions' word-row runs.
+    partitions_dma = pltpu.make_async_copy(
+        refs.index.word_partitions,
+        refs.scratch.partitions_vmem,
+        refs.scratch.sem.at[0],
     )
-    num_rows_dma.start()
-    num_rows_dma.wait()
+    partitions_dma.start()
+    partitions_dma.wait()
 
     kernel.call_kernel_pipeline(
+        core_id=core_id,
         row_partition_id=row_partition_id,
         refs=refs,
         col_start=col_start,
@@ -194,7 +183,7 @@ def ragged_gather_reduce_v2(
             x, indices, topk_weights, valid_rows_mask, reduce_group_size
         )
 
-    # Step 3: Pre-process inputs (weights, padding, sort by validity).
+    # Step 3: Pre-process inputs (weights, padding, row partitions).
     # Simplify topk gather by using fp32 and ensure data is always word aligned.
     topk_weights_f32 = topk_weights.astype(jnp.float32)
 
@@ -216,11 +205,16 @@ def ragged_gather_reduce_v2(
         subcore_axis_name=cfg.subcore_axis_name,
     )
 
-    out = core_map_helper.kernel(
+    out, _ = core_map_helper.kernel(
         functools.partial(main_kernel, cfg=cfg),
-        out_type=jax.ShapeDtypeStruct(
-            (cfg.padded_input_size // reduce_group_size, cfg.aligned_hidden_size),
-            x.dtype,
+        out_type=(
+            jax.ShapeDtypeStruct(
+                (cfg.padded_input_size // reduce_group_size, cfg.aligned_hidden_size),
+                x.dtype,
+            ),
+            jax.ShapeDtypeStruct(
+                (cfg.num_tot_cores * cfg.row_list_region_size,), jnp.int32
+            ),
         ),
         compiler_params=pltpu.CompilerParams(
             use_tc_tiling_on_sc=True,

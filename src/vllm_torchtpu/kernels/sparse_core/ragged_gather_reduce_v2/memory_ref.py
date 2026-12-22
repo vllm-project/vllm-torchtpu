@@ -24,10 +24,12 @@ from vllm_torchtpu.kernels.sparse_core.ragged_gather_reduce_v2 import config
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class IndexRef:
-    num_src_rows_per_row_partition: Any
+    # Per row partition, [first | end] output word row of its run, each half
+    # padded to the SIMD lanes (one vector load each).
+    word_partitions: Any
+    # Gather indices, -1 for invalid rows.
     indices: Any
-    sorted_by_validity: Any
-    num_empty_words_per_row_partition: Any
+    # Per output word row, its index if no valid row reduces into it, else -1.
     empty_words: Any
 
 
@@ -37,17 +39,21 @@ class DataRef:
     source: Any
     topk_weights: Any
     out: Any
+    # Per subcore, its partition's valid rows in order (a kernel output used as
+    # HBM scratch; see Config.row_list_region_size).
+    row_list: Any
 
 
 @jax.tree_util.register_dataclass
 @dataclasses.dataclass(frozen=True)
 class ScratchRef:
-    num_rows_per_row_partition_vmem: Any
+    partitions_vmem: Any
     next_window_first_row_vmem: Any
     prev_iter_last_row_vmem: Any
     prev_iter_held_vmem: Any
     prev_dst_row_smem: Any
     out_copy_state_smem: Any
+    compaction_smem: Any
     sorted_by_validity_vmem: Any
     src_indices_vmem: Any
     dst_indices_vmem: Any
@@ -57,7 +63,6 @@ class ScratchRef:
     prev_dst_val_vmem: Any
     out_vmem: Any
     zero_row_vmem: Any
-    empty_words_vmem: Any
     sem: Any
 
     @classmethod
@@ -65,7 +70,7 @@ class ScratchRef:
         num_simd_lanes = cfg.sc_info.num_lanes
         indices_vmem = pltpu.VMEM((cfg.row_chunk_size,), jnp.int32)
         return cls(
-            num_rows_per_row_partition_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
+            partitions_vmem=pltpu.VMEM((2 * num_simd_lanes,), jnp.int32),
             next_window_first_row_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
             prev_iter_last_row_vmem=pltpu.VMEM(
                 (cfg.col_size // cfg.col_chunk_size, cfg.col_chunk_size),
@@ -80,8 +85,11 @@ class ScratchRef:
             ),
             prev_dst_row_smem=pltpu.SMEM((1,), jnp.int32),
             # [0]: output staging slot of the next column step; [1]: output
-            # copies of the previous step still in flight.
-            out_copy_state_smem=pltpu.SMEM((2,), jnp.int32),
+            # copies of the previous step still in flight; [2]: where this
+            # subcore's region of the row list starts.
+            out_copy_state_smem=pltpu.SMEM((3,), jnp.int32),
+            # Carries of the row compaction (kernel._compact_rows).
+            compaction_smem=pltpu.SMEM((4,), jnp.int32),
             sorted_by_validity_vmem=pltpu.VMEM((cfg.window_size,), jnp.int32),
             src_indices_vmem=indices_vmem,
             dst_indices_vmem=indices_vmem,
@@ -91,7 +99,6 @@ class ScratchRef:
             tw_f32_vmem=pltpu.VMEM((cfg.row_chunk_size,), jnp.float32),
             out_vmem=pltpu.VMEM((2, num_simd_lanes, cfg.col_chunk_size), jnp.uint32),
             zero_row_vmem=pltpu.VMEM((cfg.col_size,), jnp.uint32),
-            empty_words_vmem=pltpu.VMEM((num_simd_lanes,), jnp.int32),
             sem=pltpu.SemaphoreType.DMA((3,)),
         )
 
@@ -110,6 +117,7 @@ class KernelRefs:
         in_hbm_ref: Any,
         topk_weights_hbm_ref: Any,
         out_hbm_ref: Any,
+        row_list_hbm_ref: Any,
         scratch_ref: ScratchRef,
     ) -> "KernelRefs":
         return cls(
@@ -118,6 +126,7 @@ class KernelRefs:
                 source=in_hbm_ref,
                 topk_weights=topk_weights_hbm_ref,
                 out=out_hbm_ref,
+                row_list=row_list_hbm_ref,
             ),
             scratch=scratch_ref,
         )
