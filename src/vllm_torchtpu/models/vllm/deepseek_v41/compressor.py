@@ -170,7 +170,7 @@ class DeepseekCompressor(compressor_upstream.DeepseekCompressor):
         ):
             # Match upstream DeepseekV4CompressorKVScoreLinear: accumulate in
             # FP32 for CompressorStateCache without upcasting BF16 weights on
-            # every step (XLA fuses `.T` into dot_general).
+            # every step.
             return torch.mm(hidden_states, weight.T, out_dtype=torch.float32)
         # PyTorch CPU has no aten::mm.dtype kernel (also handles mixed-dtype calls).
         return torch.mm(hidden_states.float(), weight.float().T)

@@ -245,8 +245,8 @@ def replay_starts(
     # CED decoder start: max of (prompt length minus SWA window) and above.
     decoder_starts = _context_starts("deepseek_v41_replay_starts", num_seqs, device)
     if ced_decoder:
-        # Decoder SWA (e.g., L20..L39): DeepSeek-V4.1 model forward (#3918) sets
-        # both keys with `decoder_starts` >= `window_starts` from CED tail
+        # Decoder SWA (e.g., L20..L39): DeepSeek-V4.1 model forward sets both
+        # keys with `decoder_starts` >= `window_starts` from CED tail
         # narrowing; `torch.maximum` enforces the stricter bound if both exist.
         if window_starts is not None and decoder_starts is not None:
             return torch.maximum(window_starts, decoder_starts)
