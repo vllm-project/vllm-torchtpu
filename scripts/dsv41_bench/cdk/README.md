@@ -18,6 +18,8 @@ K_P=3 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=512 SYS_SLOTS=32 bash scripts/dsv41
 ```
 
 The first P host runs the proxy over every P host's ranks and the client; the others only serve.
+`CLIENT_POD=1` gives the proxy and client a host of their own (at 1,024 users they need ~75 GiB,
+which a P pod at its 900 GiB limit does not have); its chips are not scored.
 `CLUSTER=cloud-tpu-shared-capacity-cdk` holds both v7x-8 and v7x-16 slices in one cluster.
 
 ## CDK recipes

@@ -13,11 +13,14 @@
 #   AGENTX_SECONDS  measured window                                   3600
 #   P_USERS         AgentX users on the one P host (see p_task.sh)    800
 #   K_P             P hosts; the first drives (proxy, client)         1
+#   CLIENT_POD      1: the proxy and client get a host of their own   0
+#                   (no P there; not scored), so they never squeeze P
 #   D_TOPO          ep8: D on a v7x-8; dp16: D on a v7x-16 (the       ep8
 #                   RECIPE-dp16 workbench, d16.env)
 #   PHASES          p_task.sh phases; SYS_USERS, SYS_SLOTS set its    smoke 1a
 #                   system phase 2, scored on all P and D chips
-#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving P)    ""
+#   P_JOB, D_JOB    reuse ready workbenches (P_JOB: the driving host) ""
+#   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
 set -euo pipefail
@@ -62,15 +65,16 @@ submit() {  # submit <inbox> <task> <command>: the pod runs <command> in this HE
 created=()
 [[ -n ${P_JOB:-} ]] || { P_JOB=$(create "$RECIPE"); created+=("$P_JOB"); }
 [[ -n ${D_JOB:-} ]] || { D_JOB=$(create "$D_RECIPE"); created+=("$D_JOB"); }
-peers=()
-for _ in $(seq 2 "$K_P"); do j=$(create "$RECIPE"); peers+=("$j"); created+=("$j"); done
-[[ -n $P_JOB && -n $D_JOB && ${#peers[@]} == $(( K_P - 1 )) ]] || { log "job create failed"; exit 1; }
+CLIENT_POD=${CLIENT_POD:-0}; n_peers=$(( K_P - 1 + CLIENT_POD ))
+read -ra peers <<< "${PEER_JOBS:-}"
+while (( ${#peers[@]} < n_peers )); do j=$(create "$RECIPE"); [[ -n $j ]] || break; peers+=("$j"); created+=("$j"); done
+[[ -n $P_JOB && -n $D_JOB && ${#peers[@]} == "$n_peers" ]] || { log "job create failed"; exit 1; }
 log "HEAD $head, P $P_JOB ${peers[*]}, D $D_JOB ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
 outbox() { echo "gs://cloud-devkit/jobs/$1/outputs/**/outbox/$2"; }  # outbox <job> <task>
 done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
-for j in "$P_JOB" "$D_JOB"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
+for j in "$P_JOB" "$D_JOB" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
 d_cmd="P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
 peer_globs=
@@ -80,7 +84,7 @@ for i in "${!peers[@]}"; do
 done
 PP=$(ready "$P_JOB")
 submit "$PP/inbox" "$name-p" "AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
-SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
+P_SERVE=$(( 1 - CLIENT_POD )) SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$(outbox "$D_JOB" "$name-d")/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
 for _ in $(seq 1440); do  # <= 4 h

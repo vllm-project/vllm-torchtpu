@@ -3,7 +3,8 @@
 #   D_ADDR_GLOB=<gs glob of D's pd/d_addr> bash scripts/dsv41_bench/probes/p_task.sh
 # A k-host P layout runs this on every P host: k - 1 with PHASES=serve P_DONE_GLOB=<the driving
 # P's done> publish p_addr and serve; the driving one gets P_PEER_GLOBS (their p_addr globs), and
-# its proxy routes over all k hosts' ranks.
+# its proxy routes over all k hosts' ranks. P_SERVE=0 makes the driving host a client host
+# only (proxy and client, no P): every P host is then a peer.
 # PHASES (default "smoke 1a 1b 2"), gated as plan_agentx_pd.md v5.1 probe BC:
 #   smoke  DP16 receiver: pd_logprob_check at 3K/20K through D ranks 0 and last (<= 10 min)
 #   1a     P saturated: AgentX P_USERS users (default 800) for AGENTX_SECONDS (default 3600), D output
@@ -82,19 +83,21 @@ start_p() {  # start_p <host tier bytes per engine>
   SERVER=$!
   health 8100 45
 }
-if ! start_p "$HOST_TIER_BYTES"; then
-  log "P failed at the full host tier; retrying at the fallback"
-  stop "$SERVER"; free_tpu
-  start_p "$HOST_TIER_FALLBACK_BYTES" || { log "P failed to start"; exit 4; }
+P_HOSTS=
+if [[ ${P_SERVE:-1} == 1 ]]; then
+  if ! start_p "$HOST_TIER_BYTES"; then
+    log "P failed at the full host tier; retrying at the fallback"
+    stop "$SERVER"; free_tpu
+    start_p "$HOST_TIER_FALLBACK_BYTES" || { log "P failed to start"; exit 4; }
+  fi
+  put p_ready "$(date -u +%FT%TZ)"; log "P ready"; P_HOSTS=$POD_IP
 fi
-put p_ready "$(date -u +%FT%TZ)"; log "P ready"
 if [[ $PHASES == serve ]]; then  # a peer P host: serves until the driving P writes done
   put p_addr "$POD_IP"
   for _ in $(seq 1440); do gcloud storage ls "${P_DONE_GLOB:?}" > /dev/null 2>&1 && exit 0; sleep 10; done
   exit 1
 fi
 : "${D_ADDR_GLOB:?}"
-P_HOSTS=$POD_IP
 for g in ${P_PEER_GLOBS:-}; do  # peers start with this P: <= 20 min more
   for _ in $(seq 120); do
     addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
@@ -102,6 +105,7 @@ for g in ${P_PEER_GLOBS:-}; do  # peers start with this P: <= 20 min more
   [[ -n $addr ]] || { log "no peer P at $g"; exit 5; }
   P_HOSTS+=" $(gcloud storage cat "$addr")"
 done
+P_HOSTS=${P_HOSTS# }; P1=${P_HOSTS%% *}  # the first P host's /metrics feeds the reports
 log "P hosts: $P_HOSTS"
 
 for _ in $(seq 720); do  # D starts in ~35 min (cold compile: ~50), twice if reclaimed once
@@ -128,8 +132,8 @@ proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <sal
   log "proxy for $1 did not start"; exit 5
 }
 agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
-  DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL=http://127.0.0.1:8100 \
-    AGENTX_RPC_URL=http://127.0.0.1:8100 AGENTX_TRACE_AT=${TRACE_AT:-} \
+  DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL="http://$P1:8100" \
+    AGENTX_RPC_URL="http://$P1:8100" AGENTX_TRACE_AT=${TRACE_AT:-} \
     DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS="${SYS_CHIPS:-12}" \
     AGENTX_OUT="$OUT/$1" \
     bash "$B/agentx/agentx_sweep.sh" > "$OUT/$1.log" 2>&1
