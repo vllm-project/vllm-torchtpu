@@ -1468,6 +1468,10 @@ class RaidenWeightTransferEngine(
         self._weight_update_active = False
         self._h2d_completed_in_session = False
 
+    def check_bound_ptrs_unchanged(self) -> None:
+        """Verify that the model still references the bound transfer buffers."""
+        self._require_sync("check_bound_ptrs_unchanged").check_bound_ptrs_unchanged()
+
     def metadata_dict(self) -> dict[str, Any]:
         return self._require_sync("get_weight_transfer_metadata").metadata_dict()
 
