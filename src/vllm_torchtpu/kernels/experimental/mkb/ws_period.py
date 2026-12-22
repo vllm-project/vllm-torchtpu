@@ -201,11 +201,13 @@ def ws_period_call(plan, meta, qkv0, res0, cos_sin, qk_tab, kv, idx, sc, o_w, o_
         fps[r0] = msa_dcp_fused.fused_attend_and_merge(
             plan.fsp[0], jnp.zeros((hl, t, d), BF16), kv1, jnp.zeros((lanes, t, 2 * topk), F32), sl, bt, cu,
             msa_fp4.with_row0(sc1, r0), plan.hadamard, axis=axis, dcp=g.dcp, sm_scale=d ** -0.5, topk=topk,
-            interpret=interpret, parts=True)
+            interpret=interpret, parts=True, lean_select=True)
     fp0 = fps[P.rows0[0]]
+    # The c32 split layer's candidates body (sentinel picks; the scores read in place from VMEM on whole blocks).
     cp = msa_dcp.decode_candidates_parts(nrows, plan.width, block_size=page, topk=topk, init_blocks=0,
                                          local_blocks=1, dcp=g.dcp * lanes,
-                                         depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS)
+                                         depth=c32_layer.envs.TPU_MINIMAX_M3_DCP_CANDIDATES_SLOTS,
+                                         sentinel=True, scores_in_vmem=nrows % msa_dcp._SLOT_ROWS == 0)
     idx_scratch, idx_scr_bytes = indexer_loop.scratch_shapes(
         idx1.shape, idx1.dtype, plan.itable.shape, plan.itable.dtype, block_q=plan.block_q,
         pages_per_step=plan.pages_per_step, slots=plan.slots)
