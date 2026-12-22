@@ -6954,6 +6954,10 @@ class TPUModelRunner(GPUModelRunner):
             self.device,
         )
         topk_candidates = self._sampler_topk_candidates(0, num_reqs, None)
+        apply_topk_topp = self._sampler_applies_topk_topp()
+        apply_top_k = self._sampler_applies_top_k()
+        # The fused warm-up compiles `_real_verify_variants` only.
+        self._note_real_verify_variant(topk_candidates, apply_topk_topp, apply_top_k)
         counter = self._get_synthetic_rng_counter()
         # TPU_SPEC_FUSED_POST_SPLIT_HEAD: today's split path in the
         # program (none on other steps: the arguments keep their defaults).
@@ -6999,8 +7003,8 @@ class TPUModelRunner(GPUModelRunner):
                 k,
                 self.rejection_sampler.synthetic_mode,
                 topk_candidates,
-                self._sampler_applies_topk_topp(),
-                self._sampler_applies_top_k(),
+                apply_topk_topp,
+                apply_top_k,
                 block_size,
                 padded_len,
                 drafter.mask_token_id,
@@ -10053,7 +10057,7 @@ class TPUModelRunner(GPUModelRunner):
 
     def _precompile_fused_post_backbone(self) -> None:
         """`_fused_post_backbone` (TPU_SPEC_FUSED_POST_BACKBONE) at every key
-        of `_fused_post_warm_keys`, in each keyed-sampler variant and for
+        of `_fused_post_warm_keys`, in each `_real_verify_variants` and for
         the max- and most-model-len block-table geometries, on the dummies
         of the programs it replaces (whose warm-ups stay, for the steps that
         keep today's path). Records the verify logits' dtype, which arms the
@@ -10102,9 +10106,8 @@ class TPUModelRunner(GPUModelRunner):
             geometries.append(
                 (False, self.num_reqs_most_model_len, self.num_blocks_per_most_len_req)
             )
-        variants = [(0, True, True), (0, False, True), (0, True, False)]
-        if blocks := self._topk_candidate_blocks():
-            variants.append((blocks, True, True))
+        # The program's verify is the keyed full-row verify.
+        variants = self._real_verify_variants()
         keys = self._fused_post_warm_keys()
         logger.info(
             "TPU_SPEC_FUSED_POST_BACKBONE=1: warming the fused post-backbone "

@@ -486,6 +486,96 @@ def test_flag_on_without_prerequisites_warns_and_builds_nothing(monkeypatch):
     assert not r._fused_post_backbone.called
 
 
+def _warmup_runner(captured):
+    """A runner whose `_precompile_fused_post_backbone` runs on CPU over one
+    warm key and records each `_fused_post_backbone` call's arguments."""
+    r = MagicMock()
+    d = object.__new__(_Drafter)
+    d.draft_model = SimpleNamespace(model=SimpleNamespace(layers=[0, 1]))
+    d.speculative_config = SimpleNamespace(num_speculative_tokens=K)
+    d.mask_token_id = 1
+    d._dp_lockstep_sharded = lambda: False
+    d._draft_step_body = lambda: None
+    d.calls = []
+    kv_md = SimpleNamespace(input_positions=torch.zeros(TOKENS, dtype=torch.int32))
+    d._dummy_kv_update_inputs = lambda *a: (
+        [torch.zeros(TOKENS, 6) for _ in range(2)],
+        kv_md,
+    )
+    d.dummy_fold_inputs = lambda *a: (
+        None,
+        None,
+        torch.zeros(RP, dtype=torch.int32),
+        None,
+        torch.zeros(RP, dtype=torch.int32),
+        {},
+    )
+    r.drafter = d
+    r._mtp_prefill_only = False
+    r.scheduler_config = SimpleNamespace(async_scheduling=True)
+    r._is_async_drafter = True
+    r.speculative_config = SimpleNamespace(num_speculative_tokens=K)
+    r.device = torch.device("cpu")
+    r._hidden_states_dtype = torch.float32
+    r.model_config.get_hidden_size.return_value = HIDDEN
+    r.model_config.get_diff_sampling_param.return_value = {"top_p": 0.95}
+    r.vocab_size = VOCAB
+    r.num_tokens_paddings = [TOKENS]
+    r.num_reqs_paddings = [RP]
+    r.compute_selected_logits.return_value = torch.zeros(1, dtype=torch.float32)
+    r.num_reqs_max_model_len = RP
+    r.max_num_blocks_per_req = 4
+    r.most_model_len = None
+    r.max_num_reqs = MAX_NUM_REQS
+    r._fused_post_warm_keys.return_value = [(TOKENS, TOKENS, RP, 16)]
+    r._fused_post_split_rows.return_value = False
+    r._fused_post_warm_aux = lambda aux: aux
+    r._spec_glue_rejected_len.return_value = REJECTED_LEN
+    r._topk_candidate_blocks.return_value = 0
+    r._precompile_timed.return_value = contextlib.nullcontext()
+    r._fused_post_backbone = lambda *a: captured.append(a) or ()
+    for name in (
+        "_fused_post_warm_verify_args",
+        "_real_verify_variants",
+        "_warm_sampler_variant_names",
+    ):
+        setattr(r, name, getattr(TPUModelRunner, name).__get__(r))
+    r._warm_sampler_variant_names_cache = None
+    return r
+
+
+ALL_VARIANTS = [(0, True, True), (0, False, True), (0, True, False)]
+
+
+@pytest.mark.parametrize(
+    "follow, want", [("1", [(0, True, False)]), ("0", ALL_VARIANTS)]
+)
+def test_warmup_passes_each_tensor_once_in_the_configured_variants(env, follow, want):
+    """The fused warm-up compiles the sampler variants the full-row verify
+    warms (`_real_verify_variants`: with
+    TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS, the default params' one under
+    TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS=auto) and passes no tensor as two
+    arguments (a served step passes none twice:
+    `test_fused_launch_passes_no_tensor_twice`)."""
+    env.setenv("TPU_SPEC_PRECOMPILE_SAMPLER_VARIANTS", "auto")
+    env.setenv("TPU_SPEC_PRECOMPILE_REAL_VERIFY_VARIANTS", follow)
+    captured = []
+    r = _warmup_runner(captured)
+    with patch.object(T, "synchronize_tensors"):
+        TPUModelRunner._precompile_fused_post_backbone(r)
+    assert [a[19:22] for a in captured] == want
+    for args in captured:
+        flat = [a for a in args if isinstance(a, torch.Tensor)]
+        flat += [t for a in args if isinstance(a, list) for t in a]
+        assert len({id(t) for t in flat}) == len(flat)
+    # Fault control: the old warm-up's call shape is caught by the same count.
+    idx = captured[0][1]
+    old = list(captured[0])
+    old[3] = old[4] = old[7] = idx
+    flat = [a for a in old if isinstance(a, torch.Tensor)]
+    assert len({id(t) for t in flat}) < len(flat)
+
+
 # --- (2) eligibility truth table ----------------------------------------------
 
 
@@ -1034,6 +1124,16 @@ def test_fused_launch_passes_no_tensor_twice(env):
     md_ids = set(_tensor_ids(state.draft_chunks[0].attn_metadata, []))
     assert id(ctx.query_start_loc) in md_ids and id(ctx.seq_lens) in md_ids
     assert id(ctx.request_distribution) in md_ids
+
+
+def test_fused_launch_notes_its_sampler_variant(env):
+    """`_fused_post_launch` records the step's sampler variant, which logs a
+    variant the fused warm-up did not compile (`_real_verify_variants`)."""
+    r = _runner([])
+    noted = []
+    r._note_real_verify_variant = lambda *a: noted.append(a)
+    args = _launch_args(r, _state(r, fused=True))
+    assert noted == [(0, True, False)] and tuple(args[19:22]) == noted[0]
 
 
 def _warm_style(md_tuple):
