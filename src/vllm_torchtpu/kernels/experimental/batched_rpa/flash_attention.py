@@ -83,6 +83,14 @@ def flash_attention_qk_softmax(
     if k_scale is not None:
         qk *= k_scale
 
+    # Masks without a query dimension ([KV, 1, S]: the key-position-only
+    # CACHE_ONLY masks) select on the f32 scores in the same pass as the
+    # scaling, before the convert. Without a soft cap only: it must see the
+    # unmasked scores.
+    key_only_mask = cfgs.model.soft_cap is None and custom_mask[0].shape[-2] == 1
+    if key_only_mask:
+        qk = jnp.where(jnp.stack(custom_mask, axis=0), qk, cfgs.model.mask_value)
+
     # We convert to the output dtype after scaling, because especially for very
     # low precision, we want to have 32-bit scale factors and do scaling in fp32.
     qk = qk.astype(cfgs.serve.dtype_out)
@@ -90,11 +98,12 @@ def flash_attention_qk_softmax(
     if cfgs.model.soft_cap is not None:
         qk = cfgs.model.soft_cap * jnp.tanh(qk / cfgs.model.soft_cap)
 
-    qk_masked = []
-    for b_idx in range(cfgs.block.batch_size):
-        mask_b = custom_mask[b_idx]
-        qk_masked.append(jnp.where(mask_b, qk[b_idx], cfgs.model.mask_value))
-    qk = jnp.stack(qk_masked, axis=0)
+    if not key_only_mask:
+        qk_masked = []
+        for b_idx in range(cfgs.block.batch_size):
+            mask_b = custom_mask[b_idx]
+            qk_masked.append(jnp.where(mask_b, qk[b_idx], cfgs.model.mask_value))
+        qk = jnp.stack(qk_masked, axis=0)
 
     m_curr = jnp.max(qk, axis=-1, keepdims=True)
 
