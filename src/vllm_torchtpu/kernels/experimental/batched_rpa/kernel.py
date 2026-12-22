@@ -33,6 +33,24 @@ from vllm_torchtpu.kernels.experimental.batched_rpa import (
 )
 
 
+def _load_kv_head_u32(
+    kv_in_vref: jax.Ref, b_idx: int, head: int, cfgs: configs.RpaConfigs
+) -> jax.Array:
+    """One K or V head of a SEQ_ALONG_LANE window as uint32
+    [aligned_kv_head_dim // packing_kv, lanes], tokens along the lanes."""
+    pack_dim = cfgs.aligned_kv_head_dim // cfgs.serve.packing_kv
+    if cfgs.kv_page_run > 1:
+        pages = []
+        for page in range(cfgs.bkv_p):
+            page_ref = kv_in_vref.at[b_idx, page, head].bitcast(jnp.uint32)
+            page_ref = page_ref.reshape(-1, cfgs.serve.page_size)
+            pages.append(utils.strided_load(page_ref, 0, pack_dim, 1))
+        return jnp.concatenate(pages, axis=1)
+    head_ref = kv_in_vref.at[b_idx, head].bitcast(jnp.uint32)
+    head_ref = head_ref.reshape(-1, cfgs.kv_vmem_lanes)
+    return utils.strided_load(head_ref, 0, pack_dim, 1)
+
+
 def strided_load_bkv(
     kv_in_vref: jax.Ref,
     b_idx: int,
@@ -585,16 +603,9 @@ def rpa_body(
             ks = []
             vs = []
             for kv_head in range(cfgs.model.num_kv_heads):
-                k_slice = kv_in_vref.at[b_idx, kv_head * 2].bitcast(jnp.uint32)
-                v_slice = kv_in_vref.at[b_idx, kv_head * 2 + 1].bitcast(jnp.uint32)
-
-                target_shape = (-1, cfgs.kv_vmem_lanes)
-                k_head_ref = k_slice.reshape(target_shape)
-                v_head_ref = v_slice.reshape(target_shape)
-
                 # Load as uint32 to avoid dtype conversion during strided load
-                k_head_u32 = utils.strided_load(k_head_ref, 0, pack_dim, 1)
-                v_head_u32 = utils.strided_load(v_head_ref, 0, pack_dim, 1)
+                k_head_u32 = _load_kv_head_u32(kv_in_vref, b_idx, kv_head * 2, cfgs)
+                v_head_u32 = _load_kv_head_u32(kv_in_vref, b_idx, kv_head * 2 + 1, cfgs)
                 if valid is not None:
                     # HND packs channels of one token together. Mask the words
                     # before unpacking, including any co-located V scale channels.

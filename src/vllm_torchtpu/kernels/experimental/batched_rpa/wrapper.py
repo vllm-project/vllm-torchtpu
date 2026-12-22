@@ -560,6 +560,7 @@ def calculate_block_sizes(
         "attention_scope",
         "return_lse",
         "mask_invalid_v",
+        "kv_page_run",
         "return_raw_output",
         "init_lse",
     ),
@@ -605,6 +606,7 @@ def ragged_paged_attention(
     attention_scope: configs.AttentionScope = configs.AttentionScope.FULL,
     return_lse: bool = False,
     mask_invalid_v: bool | None = None,
+    kv_page_run: int = 1,
     prepared_inputs: tuple[jax.Array, jax.Array] | None = None,
     return_raw_output: bool = False,
     init_lse: bool = True,
@@ -672,6 +674,10 @@ def ragged_paged_attention(
             matmul so NaNs in unused VMEM or shared new-KV pages cannot propagate via
             0.0 * NaN. Defaults to None (True for SEQ_ALONG_LANE, False for
             HEAD_ALONG_SUBLANE).
+        kv_page_run: A promise about page_indices: each sequence's row is runs
+            of this many consecutive page ids, starting at entries that are
+            multiples of it. A CP CACHE_ONLY decode then fetches each run with
+            one DMA; a broken promise reads wrong pages. Defaults to 1.
         prepared_inputs: (q_hbm, new_kv_hbm), exactly as prepare_inputs returns
             them for the same arguments. If set, queries/keys/values are used
             only for their shapes and dtypes, and dynamic_k_scale /
@@ -782,6 +788,7 @@ def ragged_paged_attention(
         return_lse=return_lse,
         skip_kv_update=skip_kv_update,
         mask_invalid_v=mask_invalid_v,
+        kv_page_run=kv_page_run,
     )
 
     if prepared_inputs is None:

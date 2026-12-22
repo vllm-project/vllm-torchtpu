@@ -178,9 +178,19 @@ class KVBufferedRefSeqAlongLane(_BypassRef):
         vmem_dst_lane = cast(jax.Ref, self.window_ref.at[slot])
         num_lanes = pltpu.get_tpu_info().num_lanes
         for b in range(self.cfgs.batch_size):
-            for i in range(self.cfgs.bkv_p_cache):
+            for i in range(self.cfgs.kv_cache_dmas):
                 hbm_p_idx, dst_off, sz = schedule_ref.get_dma_kv_cache(block_idx, b, i)
                 sz = jnp.where(is_no_op, 0, sz)
+                if self.cfgs.kv_page_run > 1:
+                    # A run of whole pages into the page-major window
+                    # (batch_size, bkv_p, num_kv_heads * 2, ..., page_size).
+                    log2 = self.cfgs.serve.page_size_log2
+                    pltpu.make_async_copy(
+                        kv_cache_hbm.at[pl.ds(hbm_p_idx, sz >> log2)],
+                        vmem_dst_lane.at[b, pl.ds(dst_off >> log2, sz >> log2)],
+                        sem,
+                    ).start()
+                    continue
                 dst_off = pl.multiple_of(dst_off, num_lanes)
                 sz = pl.multiple_of(sz, num_lanes)
                 # kv_cache_hbm: (num_pages, num_kv_heads * 2, kv_head_dim // packing,

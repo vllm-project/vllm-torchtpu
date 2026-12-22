@@ -181,6 +181,10 @@ class ServingConfigs:
     return_lse: bool = False
     skip_kv_update: bool = False
     mask_invalid_v: bool | None = None
+    # Each sequence's page table is runs of this many consecutive page ids,
+    # starting at multiples of it (e.g. one manager block split into kernel
+    # pages). 1 promises nothing; see RpaConfigs.kv_page_run for its use.
+    kv_page_run: int = 1
 
     def __post_init__(self):
         if self.mask_invalid_v is None:
@@ -289,10 +293,10 @@ class RpaConfigs:
         # Per step per batch item:
         # s_idx, q_idx, k_idx, is_last_k, do_writeback: 5 * 4 = 20
         # dma_q: 2 * 4 = 8
-        # dma_kv_cache: bkv_p_cache * 3 * 4 = 12 * bkv_p_cache
+        # dma_kv_cache: kv_cache_dmas * 3 * 4 = 12 * kv_cache_dmas
         # dma_kv_new: bkv_p_new * self.dma_kv_new_size * 4
         bytes_per_step = (
-            28 + 12 * self.bkv_p_cache + 4 * self.dma_kv_new_size * self.bkv_p_new
+            28 + 12 * self.kv_cache_dmas + 4 * self.dma_kv_new_size * self.bkv_p_new
         )
         bytes_per_step *= self.block.batch_size
         # Add 20 bytes for the 5 total_wait fields (total_wait_kv_in,
@@ -360,6 +364,28 @@ class RpaConfigs:
         if self.mode == RpaCase.PREFILL:
             return 0
         return self.bkv_p
+
+    @property
+    def kv_page_run(self) -> int:
+        """Pages one cache DMA may move: serve.kv_page_run for a CP CACHE_ONLY
+        decode over SEQ_ALONG_LANE (its KV window is then page-major), else 1."""
+        if (
+            self.mode == RpaCase.DECODE
+            and self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+            and self.serve.attention_scope == AttentionScope.CACHE_ONLY
+            and self.serve.cp_group_size is not None
+        ):
+            return self.serve.kv_page_run
+        return 1
+
+    @property
+    def kv_cache_dmas(self) -> int:
+        """Cache DMAs per batch lane and step: one per run of kv_page_run
+        pages a window meets. Windows start at multiples of bkv_p, so a
+        window's offset into its first run is a multiple of g = gcd(bkv_p,
+        run), at most run - g."""
+        run, pages = self.kv_page_run, self.bkv_p_cache
+        return (run - math.gcd(pages, run) + pages - 1) // run + 1
 
     @property
     def bkv_p_new(self) -> int:
@@ -509,6 +535,17 @@ class RpaConfigs:
 
     @property
     def kv_vmem_shape(self):
+        if self.kv_page_run > 1:
+            # Page-major, so a run of pages is one DMA from the page pool. Its
+            # steps stitch no new tokens, so no lanes pad the window.
+            return (
+                self.block.batch_size,
+                self.bkv_p,
+                self.model.num_kv_heads * 2,
+                self.aligned_kv_head_dim // self.serve.packing_kv,
+                self.serve.packing_kv,
+                self.serve.page_size,
+            )
         if self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE:
             return (
                 self.block.batch_size,
@@ -712,6 +749,23 @@ class RpaConfigs:
                 raise NotImplementedError(
                     "Non-causal attention only supports AttentionScope.FULL."
                 )
+
+        if self.serve.kv_page_run < 1:
+            raise ValueError(
+                f"Expected kv_page_run >= 1, got {self.serve.kv_page_run}."
+            )
+        if self.serve.kv_page_run > 1 and not (
+            self.serve.kv_layout == KVLayout.SEQ_ALONG_LANE
+            and self.serve.attention_scope == AttentionScope.CACHE_ONLY
+            and self.serve.cp_group_size is not None
+            and self.serve.mask_invalid_v
+        ):
+            # Run DMAs fetch whole pages, so the masks must select out the
+            # tokens past the cache end.
+            raise NotImplementedError(
+                "kv_page_run > 1 needs a Context Parallel CACHE_ONLY call over"
+                " SEQ_ALONG_LANE with mask_invalid_v."
+            )
 
         # The schedule maps KV block k_idx to tokens starting at k_idx * bkv_sz
         # and to pages starting at k_idx * bkv_p, which only agree when bkv_sz

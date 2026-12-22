@@ -344,3 +344,90 @@ def test_only_cache_only_scope_skips_new_kv(scope):
     )
     assert unmasked.stitches_new_kv
     assert unmasked.zeroes_kv_window
+
+
+def _dcp_cache_cfgs(mode=configs.RpaCase.DECODE, bkv_sz=3072, **serve_kw):
+    serve_cfg = configs.ServingConfigs(
+        num_seqs=16,
+        page_size=128,
+        total_q_tokens=128,
+        num_page_indices=16 * 256,
+        dtype_q=jnp.bfloat16,
+        dtype_kv=jnp.float8_e4m3fn,
+        dtype_out=jnp.bfloat16,
+        kv_layout=configs.KVLayout.SEQ_ALONG_LANE,
+        decode_query_size=4,
+        cp_group_size=8,
+        attention_scope=configs.AttentionScope.CACHE_ONLY,
+        **serve_kw,
+    )
+    return configs.RpaConfigs(
+        block=configs.BlockSizes(bq_sz=4, bq_c_sz=4, bkv_sz=bkv_sz, batch_size=8),
+        model=configs.ModelConfigs(
+            num_q_heads=16, num_kv_heads=1, head_dim=256, mask_value=-1e9
+        ),
+        serve=serve_cfg,
+        mode=mode,
+        vmem_limit_bytes=64 * 1024 * 1024,
+    )
+
+
+@pytest.mark.parametrize(
+    "bkv_sz,run,dmas", [(3072, 1, 24), (3072, 5, 6), (2560, 5, 4), (3200, 5, 5)]
+)
+def test_kv_page_run_dmas_and_window(bkv_sz, run, dmas):
+    """A CP CACHE_ONLY decode fetches one DMA per run of pages its 24-page
+    window meets (a window starting mid-run meets one more), into a page-major
+    window; runs of 1 keep today's per-page DMAs and lane-major window."""
+    with patch(
+        "jax.experimental.pallas.tpu.get_tpu_info",
+        return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+    ):
+        cfgs = _dcp_cache_cfgs(bkv_sz=bkv_sz, kv_page_run=run)
+        assert cfgs.kv_page_run == run
+        assert cfgs.kv_cache_dmas == dmas
+        if run == 1:
+            assert cfgs.kv_vmem_shape == (8, 2, 64, 4, bkv_sz + 256)
+        else:
+            assert cfgs.kv_vmem_shape == (8, bkv_sz // 128, 2, 64, 4, 128)
+        # MIXED keeps per-page DMAs whatever the table promises.
+        mixed = dataclasses.replace(cfgs, mode=configs.RpaCase.MIXED)
+        assert mixed.kv_page_run == 1
+        assert mixed.kv_cache_dmas == mixed.bkv_p_cache
+
+
+@pytest.mark.parametrize(
+    "serve_kw",
+    [
+        {"attention_scope": configs.AttentionScope.NEW_TOKENS_ONLY},
+        {"mask_invalid_v": False},
+        {"kv_layout": configs.KVLayout.HEAD_ALONG_SUBLANE, "page_size": 128},
+    ],
+)
+def test_kv_page_run_refused_outside_cp_cache_only_lane_layout(serve_kw):
+    """Runs fetch whole pages, so only a masked CP CACHE_ONLY SEQ_ALONG_LANE
+    call takes them."""
+    cfgs = _dcp_cache_cfgs(kv_page_run=5)
+    cfgs = dataclasses.replace(cfgs, serve=dataclasses.replace(cfgs.serve, **serve_kw))
+    with (
+        patch(
+            "jax.experimental.pallas.tpu.get_tpu_info",
+            return_value=_create_mock_tpu_info(7, chip_version="v7x"),
+        ),
+        pytest.raises(NotImplementedError, match="kv_page_run > 1"),
+    ):
+        kv_cache_page = (
+            (2, 64, 4, 128)
+            if cfgs.serve.kv_layout == configs.KVLayout.SEQ_ALONG_LANE
+            else (128, 1, 4, 256)
+        )
+        cfgs.validate_inputs(
+            jnp.zeros((128, 16, 256), jnp.bfloat16),
+            jnp.zeros((128, 1, 256), jnp.float8_e4m3fn),
+            jnp.zeros((128, 1, 256), jnp.float8_e4m3fn),
+            jnp.zeros((64, *kv_cache_page), jnp.float8_e4m3fn),
+            jnp.zeros((16,), jnp.int32),
+            jnp.zeros((16 * 256,), jnp.int32),
+            jnp.zeros((17,), jnp.int32),
+            jnp.zeros((3,), jnp.int32),
+        )

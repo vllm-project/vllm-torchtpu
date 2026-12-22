@@ -208,7 +208,7 @@ class RpaSchedule:
     is_last_k: SmemWrapper  # [steps, batch]
     do_writeback: SmemWrapper  # [steps, batch]
     dma_q: SmemWrapper  # [steps, batch, 2]
-    dma_kv_cache: SmemWrapper  # [steps, batch, bkv_p_cache, 3]
+    dma_kv_cache: SmemWrapper  # [steps, batch, kv_cache_dmas, 3]
     dma_kv_new: SmemArrayOfStructs  # [steps, batch, bkv_p_new]
     total_wait_kv_in: SmemWrapper  # [steps]
     total_wait_kv_out: SmemWrapper  # [steps]
@@ -244,7 +244,7 @@ class RpaSchedule:
                 (effective_max_steps, cfgs.batch_size, 2)
             ),
             dma_kv_cache=SmemWrapper.create_shape_dtype(
-                (effective_max_steps, cfgs.batch_size, cfgs.bkv_p_cache, 3)
+                (effective_max_steps, cfgs.batch_size, cfgs.kv_cache_dmas, 3)
             ),
             dma_kv_new=SmemArrayOfStructs.create_shape_dtype(
                 (
@@ -331,7 +331,7 @@ def _mask_out_steps(
     schedule_smem.dma_q[step, b_idx, 0] = 0
     schedule_smem.dma_q[step, b_idx, 1] = 0
 
-    for i in range(schedule_smem.cfgs.bkv_p_cache):
+    for i in range(schedule_smem.cfgs.kv_cache_dmas):
         schedule_smem.dma_kv_cache[step, b_idx, i, 0] = 0
         schedule_smem.dma_kv_cache[step, b_idx, i, 1] = 0
         schedule_smem.dma_kv_cache[step, b_idx, i, 2] = 0
@@ -419,7 +419,7 @@ def _compute_waits(
         # KV IN
         kv_in_tokens = 0
         for b in range(cfgs.batch_size):
-            for i in range(cfgs.bkv_p_cache):
+            for i in range(cfgs.kv_cache_dmas):
                 _, _, sz = schedule.get_dma_kv_cache(step, b, i)
                 kv_in_tokens += sz
             for i in range(cfgs.bkv_p_new):
