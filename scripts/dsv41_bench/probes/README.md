@@ -13,9 +13,9 @@ harness's 10% failed-request limit.
 
 ## Baseline (12-21)
 
-bc-p38a, this tree's recipe unchanged, 3600 s at 800 users: 18.98 successful requests per second,
-hit 93.36%, p 0.422, errors 0.06%; `pd_score.py` gives 1,118 M tok/$ at x 150 (0.62x GB300) and
-932 at x 200 (0.57x). Everything that sets a run is pinned:
+bc-t360a, this tree's recipe (360 GiB host cache), 3600 s at 800 users: 23.88 successful requests
+per second, hit 95.80%, p 0.335, errors 0.06%; `pd_score.py` gives 1,317 M tok/$ at x 150 (0.73x
+GB300) and 1,096 at x 200 (0.67x). With 300 GiB (bc-p38a, same hours): 18.98, 93.36%, 1,118. Everything that sets a run is pinned:
 
 | Input | Pinned as |
 |---|---|
