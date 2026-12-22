@@ -25,6 +25,10 @@ from vllm_torchtpu.kernels.ssd_scan import (
     mamba2_decode_fits_vmem,
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
+    ragged_ssd_fits_vmem,
+    ragged_ssd_pallas,
+    ragged_ssd_supported,
+    ragged_ssd_vmem_bytes,
 )
 from vllm_torchtpu.layers.core import causal_conv1d
 from vllm_torchtpu.models.mamba.ops.mamba_utils import (
@@ -72,6 +76,30 @@ def _use_decode_kernel(
             conv_state.shape,
             recurrent_state.shape,
         ),
+        pltpu.get_tpu_info().vmem_capacity_bytes,
+    )
+
+
+def _use_ragged_ssd(
+    *,
+    num_heads: int,
+    head_dim: int,
+    n_groups: int,
+    d_state: int,
+    chunk_size: int,
+    dtype: jax.typing.DTypeLike,
+    state_dtype: jax.typing.DTypeLike,
+    interpret: bool,
+) -> bool:
+    """Whether the prefill scan runs ``ragged_ssd_pallas`` (static shapes)."""
+    if not ragged_ssd_supported(
+        num_heads, head_dim, n_groups, d_state, chunk_size, dtype, state_dtype
+    ):
+        return False
+    if interpret:  # CPU tests: no TPU VMEM to fit
+        return True
+    return ragged_ssd_fits_vmem(
+        ragged_ssd_vmem_bytes(num_heads, head_dim, n_groups, d_state, chunk_size),
         pltpu.get_tpu_info().vmem_capacity_bytes,
     )
 
@@ -131,7 +159,7 @@ def run_jax_mamba_mixer_local(
         num_slots=num_slots,
     )
 
-    def _conv_and_split() -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    def _conv() -> tuple[jax.Array, jax.Array]:
         out_conv, new_conv_state = causal_conv1d.ragged_causal_conv1d(
             hidden_states_B_C,
             conv_state,
@@ -144,7 +172,9 @@ def run_jax_mamba_mixer_local(
             activation="silu" if has_silu_activation else None,
             kernel_size=kernel_size,
         )
+        return new_conv_state, out_conv
 
+    def _split(out_conv: jax.Array) -> tuple[jax.Array, jax.Array, jax.Array]:
         local_groups_ssm = n_groups * d_state
         X_raw, B_raw, C_raw = jnp.split(
             out_conv,
@@ -155,7 +185,7 @@ def run_jax_mamba_mixer_local(
         X = X_raw.reshape(num_tokens, num_heads, head_dim)
         B_grouped = B_raw.reshape(num_tokens, n_groups, d_state)
         C_grouped = C_raw.reshape(num_tokens, n_groups, d_state)
-        return new_conv_state, X, B_grouped, C_grouped
+        return X, B_grouped, C_grouped
 
     dt = jax.nn.softplus(dt_raw.astype(jnp.float32) + j_dt_bias.astype(jnp.float32))
     decay = dt * j_A.astype(jnp.float32)
@@ -167,9 +197,8 @@ def run_jax_mamba_mixer_local(
     compact_valid_slot = meta.compact_valid & meta.valid_state_slot[compact_ids]
     compact_need_init = compact_valid_slot & meta.has_initial_state[compact_ids]
 
-    def _decode_ssm(
-        X: jax.Array, B_grouped: jax.Array, C_grouped: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
+    def _decode_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
+        X, B_grouped, C_grouped = _split(out_conv)
         if num_tokens == 0:
             return (
                 jnp.zeros((k_cap, num_heads, head_dim, d_state), dtype=jnp.float32),
@@ -226,9 +255,29 @@ def run_jax_mamba_mixer_local(
         )
         return new_h, y_final
 
-    def _prefill_ssm(
-        X: jax.Array, B_grouped: jax.Array, C_grouped: jax.Array
-    ) -> tuple[jax.Array, jax.Array]:
+    def _ragged_prefill_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
+        y_final, final_states = ragged_ssd_pallas(
+            out_conv,
+            dt,
+            j_A,
+            j_D,
+            recurrent_state,
+            meta.effective_query_start_loc,
+            meta.num_valid_seqs,
+            meta.safe_state_indices,
+            meta.valid_state_slot & meta.has_initial_state,
+            n_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            num_out_states=k_cap,
+            chunk_size=chunk_size,
+            interpret=interpret,
+        )
+        return final_states, y_final.astype(j_projected_states.dtype)
+
+    def _chunked_prefill_ssm(out_conv: jax.Array) -> tuple[jax.Array, jax.Array]:
+        X, B_grouped, C_grouped = _split(out_conv)
         X_dt = (X.astype(jnp.float32) * dt[..., None]).astype(X.dtype)
         (
             X_c,
@@ -287,9 +336,24 @@ def run_jax_mamba_mixer_local(
         ).astype(j_projected_states.dtype)
         return new_recurrent_states, y_final
 
+    _prefill_ssm = (
+        _ragged_prefill_ssm
+        if _use_ragged_ssd(
+            num_heads=num_heads,
+            head_dim=head_dim,
+            n_groups=n_groups,
+            d_state=d_state,
+            chunk_size=chunk_size,
+            dtype=j_projected_states.dtype,
+            state_dtype=recurrent_state.dtype,
+            interpret=interpret,
+        )
+        else _chunked_prefill_ssm
+    )
+
     def _xla_step(ssm_fn) -> tuple[jax.Array, jax.Array, jax.Array]:
-        new_conv_state, X, B_grouped, C_grouped = _conv_and_split()
-        new_states_compact, Y_final = ssm_fn(X, B_grouped, C_grouped)
+        new_conv_state, out_conv = _conv()
+        new_states_compact, Y_final = ssm_fn(out_conv)
         updated_recurrent_state = scatter_mamba_states(
             recurrent_state,
             compact_slots,

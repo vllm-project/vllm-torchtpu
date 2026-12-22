@@ -18,6 +18,12 @@ from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
     mamba2_decode_step,
     mamba2_decode_vmem_bytes,
 )
+from vllm_torchtpu.kernels.ssd_scan.ssd_ragged import (
+    ragged_ssd_fits_vmem,
+    ragged_ssd_pallas,
+    ragged_ssd_supported,
+    ragged_ssd_vmem_bytes,
+)
 from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
     chunk_recurrence_pallas,
     chunk_scan_pallas,
@@ -31,4 +37,8 @@ __all__ = [
     "mamba2_decode_fits_vmem",
     "mamba2_decode_step",
     "mamba2_decode_vmem_bytes",
+    "ragged_ssd_fits_vmem",
+    "ragged_ssd_pallas",
+    "ragged_ssd_supported",
+    "ragged_ssd_vmem_bytes",
 ]
