@@ -759,6 +759,17 @@ def _attention_kernel(
         """
         nope_ref = bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx]
         bands = sparsecore_nope_bands(nope_ref) if sparsecore_layout else None
+        if bands is not None and capped_windows is None:
+            # Park the bands in the raw rows' slot (only the capped fix-up
+            # re-reads those) so P.V and the transposes load them from VMEM
+            # instead of the register allocator spilling them.
+            rows = bkv_sz // len(bands)
+            for j, band in enumerate(bands):
+                nope_ref[pl.ds(j * rows, rows), :] = pltpu.bitcast(band, jnp.uint32)
+            bands = [
+                pltpu.bitcast(nope_ref[pl.ds(j * rows, rows), :], jnp.uint8)
+                for j in range(len(bands))
+            ]
         bkv = unpack_bkv(
             nope_ref,
             bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
