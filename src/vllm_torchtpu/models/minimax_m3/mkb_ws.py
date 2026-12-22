@@ -197,9 +197,9 @@ def envs_kv_stack() -> bool:
 
 
 def _ar_forms() -> dict:
-    """Kernel A AR form per WS bucket: MKB_WS_AR="32:hier_full,64:rh_i8q1@2,96:rh_bf16@2" (default: the c32 served
-    forms, c32b_mb.ka_form's table; 80 takes 64's form, the per-op path's i8q1 RH all-reduce at these rows)."""
-    spec = os.environ.get("MKB_WS_AR", "32:hier_full,48:hier_full,64:rh_i8q1@2,80:rh_i8q1@2,96:rh_bf16@2")
+    """Kernel A AR form per WS bucket: MKB_WS_AR="32:hier_full,64:rh_i8q1@2,96:rh_bf16@2". Default: hier full at
+    32 / 48, then the RH i8q1 all-reduce the per-op path runs at these rows (RH bf16: T80 / T96 4-8% slower)."""
+    spec = os.environ.get("MKB_WS_AR", "32:hier_full,48:hier_full,64:rh_i8q1@2,80:rh_i8q1@2,96:rh_i8q1@2")
     # ";" separates too: EXTRA_SERVER_ENV is comma-joined, so a served arm writes "32:hier_full;96:hier_full"
     return {int(a): b for a, b in (kv.split(":", 1) for kv in spec.replace(";", ",").split(",") if kv)}
 

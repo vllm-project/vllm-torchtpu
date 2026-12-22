@@ -1239,7 +1239,8 @@ def fused_attend_and_merge(
     tiles' bodies together).
 
     `lean_select`: `_body`'s (the same values by shorter dependent chains;
-    the c32 split layer's, kernels/experimental/mkb/c32_layer.py).
+    the c32 split layer's and the whole-step program's,
+    kernels/experimental/mkb/c32_layer.py and ws_period.py).
 
     `layer` (`kernels.stacked`): `kv_cache` is an ``[L, ...]`` stack read
     at row `layer` in place, and `scale_cache` (or its `SharedScales` view,

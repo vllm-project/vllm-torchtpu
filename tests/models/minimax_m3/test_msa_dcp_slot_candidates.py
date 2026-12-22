@@ -189,6 +189,17 @@ def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks, 
     decode_candidates_packed, bit for bit (c32 split: vrank = lane * 2 + dcp rank, vdcp = 8), with the blocks
     unrolled in pairs or in a loop (loop_blocks), the served or the sentinel picks, the scores in HBM or VMEM
     (scores_vmem)."""
+    _check_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks, sentinel, scores_vmem, scores_vmem)
+
+
+@pytest.mark.parametrize("num_rows", [192, 320])
+def test_candidates_parts_vmem_scores_partial_blocks(num_rows):
+    """ws_period at T48 / T80: sentinel picks on VMEM scores with a partial last block, so the chunks are copied
+    (scores_in_vmem off) from VMEM."""
+    _check_parts_in_parent(num_rows, 384, 3, 8, False, True, False, True)
+
+
+def _check_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks, sentinel, scores_vmem, vmem_operand):
     from vllm_torchtpu.kernels.experimental.mkb import stage
 
     scores, pos = _inputs(num_rows, num_cols, dcp=dcp, seed=num_rows + rank)
@@ -206,7 +217,7 @@ def test_candidates_parts_in_parent(num_rows, num_cols, rank, dcp, loop_blocks, 
     got = pl.pallas_call(
         parent,
         in_specs=[pl.BlockSpec(memory_space=pltpu.SMEM), pl.BlockSpec(memory_space=pltpu.VMEM),
-                  pl.BlockSpec(memory_space=pltpu.VMEM if scores_vmem else pl.ANY)],
+                  pl.BlockSpec(memory_space=pltpu.VMEM if vmem_operand else pl.ANY)],
         out_specs=pl.BlockSpec(memory_space=pl.ANY),
         out_shape=jax.ShapeDtypeStruct((num_rows, 2 * TOPK), jnp.float32),
         interpret=True,
