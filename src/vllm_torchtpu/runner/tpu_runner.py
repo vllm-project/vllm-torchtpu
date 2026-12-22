@@ -4937,18 +4937,21 @@ class TPUModelRunner(GPUModelRunner):
 
         # NOTE: setup current batch's metadata for kv connector.
         # Verified with TPURaidenConnector, TPUConnector, OffloadingConnector
-        with set_forward_context(None, self.vllm_config):
-            # Raiden overlap: block the worker main thread on the KV load only
-            # in inline mode. In the default async mode the load (network pull
-            # + DMA H2D into the cache) runs entirely on the Raiden C++
-            # threads while this step's forward computes; the request stays in
-            # WAITING_FOR_REMOTE_KVS until every rank reports done_recving.
-            raiden_inline = dist_utils.get_raiden_inline_load()
-            self.maybe_setup_kv_connector(
-                scheduler_output,
-                wait_for_completion=raiden_inline,
-                report_completion=not raiden_inline,
-            )
+        # Without a connector there is nothing to set up: skip the context.
+        if has_kv_transfer_group():
+            with set_forward_context(None, self.vllm_config):
+                # Raiden overlap: block the worker main thread on the KV load
+                # only in inline mode. In the default async mode the load
+                # (network pull + DMA H2D into the cache) runs entirely on the
+                # Raiden C++ threads while this step's forward computes; the
+                # request stays in WAITING_FOR_REMOTE_KVS until every rank
+                # reports done_recving.
+                raiden_inline = dist_utils.get_raiden_inline_load()
+                self.maybe_setup_kv_connector(
+                    scheduler_output,
+                    wait_for_completion=raiden_inline,
+                    report_completion=not raiden_inline,
+                )
 
         nan_check = (
             begin_kv_save_nan_check(get_kv_transfer_group())
