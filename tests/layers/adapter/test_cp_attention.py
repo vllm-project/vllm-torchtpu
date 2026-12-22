@@ -321,18 +321,21 @@ def test_dcp_forward_identical_fx_fingerprint_across_ranks(
     )
 
     for rank in (0, 1, 5, 7):
+        layer = _fake_layer()
         group = SimpleNamespace(
             world_size=dcp_size,
             rank_in_group=rank,
             all_gather=lambda t, dim: torch.cat([t] * dcp_size, dim=dim),
-            reduce_scatter=lambda t, dim, r=rank: (t * dcp_size).chunk(dcp_size, dim)[
-                r
-            ],
+            reduce_scatter=lambda t, dim, lyr=layer: (
+                (t * dcp_size)
+                .reshape(t.shape[0], dcp_size, local_heads, t.shape[2])
+                .index_select(1, lyr.dcp_rank_tensor)
+                .squeeze(1)
+            ),
         )
         monkeypatch.setattr(attention, "_get_dcp_group", lambda g=group: g)
         monkeypatch.setattr(cp_attention, "get_dcp_group", lambda g=group: g)
 
-        layer = _fake_layer()
         impl = _impl(head_size=16)
         cfg = SimpleNamespace(
             model_config=None,
