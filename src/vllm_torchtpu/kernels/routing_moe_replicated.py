@@ -575,6 +575,17 @@ def _output_reduce_kernel(
     out_ref[...] = out[:num_tokens].astype(out_ref.dtype)
 
 
+def _output_reduce_vmem_bytes(cfg) -> int:
+    """VMEM bytes of `_output_reduce_kernel`'s scratch (`_output_reduce_operands`)."""
+    batch, spec = cfg.plan.tokens_per_batch, cfg.spec
+    rows = batch * spec.topk * spec.chunks * cfg.in_packing * cfg.lanes
+    acc = batch * cfg.stride * cfg.acc_packing * cfg.lanes
+    return (
+        rows * jnp.dtype(spec.in_dtype).itemsize
+        + acc * jnp.dtype(cfg.plan.acc_dtype).itemsize
+    )
+
+
 def _output_reduce_operands(records: jax.Array, rows: jax.Array, cfg):
     """`_output_reduce_kernel`'s operands, their specs and its scratch."""
     num_tokens, batch = cfg.spec.num_tokens, cfg.plan.tokens_per_batch
@@ -644,6 +655,8 @@ def _output_reduce_all_gather(
         row,
         qs,
         scratch_shapes=scratch,
+        # The output reduction's own setting (`_output_reduce`); it covers
+        # the gather's stages too, whose blocks the layout table bounds.
         disable_bounds_checks=True,
         name=f"routing_moe_output_reduce_all_gather-r_{shape[0]}-h_{shape[1]}",
     )
@@ -737,12 +750,19 @@ def _replicated_moe_local(
     reduce_cfg = _output_reduce_config(
         rows, tokens_per_rank, topk * split, cfg.plan.combine_plan
     )
-    if gather_layout is not None:
+    shape = (tokens_per_rank, x.shape[1])
+    if gather_layout is not None and staged_tp32.all_gather_fits(
+        shape, x.dtype, gather_layout[1], _output_reduce_vmem_bytes(reduce_cfg)
+    ):
         table, qs = gather_layout
         row = jnp.asarray(table)[ep_shard_idx[0]]
         out = _output_reduce_all_gather(records, rows.data, reduce_cfg, row, qs)
         return out.reshape(-1, out.shape[2])
     out = _output_reduce(records, rows.data, reduce_cfg)
+    if gather_layout is not None:
+        table, qs = gather_layout
+        row = jnp.asarray(table)[ep_shard_idx[0]]
+        return staged_tp32.all_gather(out, row, qs).reshape(-1, out.shape[1])
     return jax.lax.all_gather(
         out,
         axis_name=cfg.spec.reduction_axis,

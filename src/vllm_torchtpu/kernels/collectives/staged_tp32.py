@@ -271,12 +271,15 @@ def _padded_block_bytes(shape: Sequence[int], dtype) -> int:
     return rows * lanes * itemsize
 
 
-def all_gather_fits(shape: Sequence[int], dtype, qs: Sequence[int]) -> bool:
+def all_gather_fits(
+    shape: Sequence[int], dtype, qs: Sequence[int], extra_bytes: int = 0
+) -> bool:
     """Whether `all_gather` of a block of `shape` fits its VMEM limit: the
     block, the gathered output and, when q order is not mesh order, the
-    staging copy all live in VMEM."""
+    staging copy all live in VMEM, beside `extra_bytes` of a
+    `produce_and_all_gather` producer's VMEM scratch."""
     copies = 1 + NUM_DEVICES * (1 if tuple(qs) == tuple(range(NUM_DEVICES)) else 2)
-    need = copies * _padded_block_bytes(shape, dtype)
+    need = copies * _padded_block_bytes(shape, dtype) + extra_bytes
     return need <= _VMEM_LIMIT_BYTES - _VMEM_SLACK_BYTES
 
 
@@ -334,7 +337,8 @@ def produce_and_all_gather(
     `block_shape` block of `dtype` into the [r, h] ref `block`, from the
     operands (laid out by `in_specs`) and `scratch_shapes`, while the entry
     barrier's signals are in flight. Saves the producer's own launch and its
-    output's round trip. The block must pass `all_gather_fits`."""
+    output's round trip. The block, with the VMEM bytes of
+    `scratch_shapes` as `extra_bytes`, must pass `all_gather_fits`."""
     perm = None if tuple(qs) == tuple(range(NUM_DEVICES)) else tuple(int(q) for q in qs)
     block_shape = tuple(block_shape)
     if block_shape[1] % (lanes * 128):
