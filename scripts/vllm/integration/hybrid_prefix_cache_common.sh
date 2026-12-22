@@ -13,8 +13,10 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
-# Shared steps of the hybrid prefix-cache correctness scripts. Sourced; the
-# caller sets FAIL_PREFIX, BASE, LOG_DIR, SERVER_LOG and SERVED_MODEL_NAME.
+# Steps of a hybrid-model prefix-cache correctness script (server boot,
+# cleanup, block-size check, warm-up, stages), used by
+# run_olmo35_apc_correctness.sh. Sourced; the caller sets FAIL_PREFIX, BASE,
+# LOG_DIR, SERVER_LOG and SERVED_MODEL_NAME.
 
 fail() {
   echo "${FAIL_PREFIX}: $*"
