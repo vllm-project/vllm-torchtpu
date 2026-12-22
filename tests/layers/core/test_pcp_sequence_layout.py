@@ -700,6 +700,7 @@ def test_pcp_sequence_layout_planner_returns_partial_plan(monkeypatch):
     assert plan.local_index_for_request_major_token(0) is None
     assert plan.local_index_for_request_major_token(16) == 0
     assert plan.local_index_for_request_major_token(24) == 8
+    assert plan.local_indices_for_request_major_tokens(14, 18) == [None, None, 0, 1]
     expected_packed_to_request = np.full(512, -1, dtype=np.int64)
     expected_packed_to_request[:16] = np.arange(16)
     expected_packed_to_request[256:265] = np.arange(16, 25)

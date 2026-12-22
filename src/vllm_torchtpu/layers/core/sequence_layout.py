@@ -81,10 +81,21 @@ class SequenceLayoutPlan:
         Returns None when the logical token belongs to a different local slice.
         """
         request_major_index = int(request_major_index)
-        packed_index = request_major_index
+        return self.local_indices_for_request_major_tokens(
+            request_major_index, request_major_index + 1
+        )[0]
+
+    def local_indices_for_request_major_tokens(
+        self, start: int, stop: int
+    ) -> list[int | None]:
+        """`local_index_for_request_major_token` of each index in
+        ``range(start, stop)``, with the slice checks done once."""
+        if start == stop:
+            return []
+        packed_indices: range | list[int] = range(start, stop)
         token_index_remap = self._request_major_to_packed_token_indices
         if token_index_remap is not None:
-            packed_index = int(token_index_remap[request_major_index])
+            packed_indices = [int(token_index_remap[i]) for i in packed_indices]
 
         if self.token_slice.step not in (None, 1):
             raise RuntimeError(
@@ -98,9 +109,12 @@ class SequenceLayoutPlan:
             )
         local_start = int(self.token_slice.start or 0)
         local_end = int(self.token_slice.stop)
-        if not local_start <= packed_index < local_end:
-            return None
-        return packed_index - local_start
+        return [
+            packed_index - local_start
+            if local_start <= packed_index < local_end
+            else None
+            for packed_index in packed_indices
+        ]
 
     def localize_token_tensor_and_gather_indices(
         self,

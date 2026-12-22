@@ -2442,16 +2442,17 @@ class TPUModelRunner(GPUModelRunner):
             # `[position*stride .. +n_sched-1]`. Non-spec (stride 1, n_sched 1)
             # reduces to the original single-slot mapping.
             src_start = self._pre_async_results.req_id_to_index_copy[req_id] * stride
-            for j in range(n_sched):
-                request_major_index = acc_cur_len - n_sched + j
-                if layout_plan is None:
-                    cur_input_index = request_major_index
-                else:
-                    cur_input_index = layout_plan.local_index_for_request_major_token(
-                        request_major_index
-                    )
-                    if cur_input_index is None:
-                        continue
+            request_major_indices = range(acc_cur_len - n_sched, acc_cur_len)
+            cur_input_indices = (
+                request_major_indices
+                if layout_plan is None
+                else layout_plan.local_indices_for_request_major_tokens(
+                    request_major_indices.start, request_major_indices.stop
+                )
+            )
+            for j, cur_input_index in enumerate(cur_input_indices):
+                if cur_input_index is None:
+                    continue
                 token_in_tpu_cur_input_indices_list.append(cur_input_index)
                 token_in_tpu_pre_next_tokens_indices_list.append(src_start + j)
 
