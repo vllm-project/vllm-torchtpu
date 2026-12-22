@@ -8381,7 +8381,15 @@ class TestStage3DmaDrainSafety:
         worker2._stage3_receive_waits["dst-settled"] = _Stage3ReceiveWait(
             0.0, uncertain=True
         )
-        assert worker2.get_finished() == (set(), {"dst-settled"})
+        with patch(f"{_MOD}.logger.error") as err_log:
+            assert worker2.get_finished() == (set(), {"dst-settled"})
+        messages = [call.args[0] % call.args[1:] for call in err_log.call_args_list]
+        assert any(
+            "Stage-3 receiver native transfer failed "
+            "req_id=src-settled destination_req_id=dst-settled uuid=603" in msg
+            for msg in messages
+        )
+        assert not any("Stage-3 consumer load timed out" in msg for msg in messages)
         assert engine2.cancel_calls == [603]
         assert worker2.get_block_ids_with_load_errors() == {7}
 

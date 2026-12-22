@@ -6160,6 +6160,7 @@ class TPURaidenConnectorWorker:
                 and req_id not in self._stage3_inflight_submits
                 and req_id not in self._stage3_terminal_loads
             }
+            timeout_logged: set[str] = set()
             for req_id in expired:
                 if not self._stage3_receive_waits[req_id].uncertain:
                     logger.error(
@@ -6172,6 +6173,7 @@ class TPURaidenConnectorWorker:
                         self.tp_rank,
                         dist_utils.get_p2p_wait_pull_timeout(),
                     )
+                    timeout_logged.add(req_id)
                 if self._cancel_or_drain_stage3_load(engine, req_id):
                     failed_recving.append(req_id)
             aborted_active = [
@@ -6311,7 +6313,7 @@ class TPURaidenConnectorWorker:
                             ),
                         )
             for req_id in failed_recving:
-                if req_id in expired:
+                if req_id in timeout_logged:
                     continue
                 source_req_id = self._stage3_source_request_id(req_id)
                 logger.error(
