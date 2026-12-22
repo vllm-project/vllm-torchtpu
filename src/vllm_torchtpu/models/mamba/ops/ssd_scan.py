@@ -16,10 +16,10 @@
 
 Adapted from the four-step chunked Selective State Space Dual (SSD) formulation
 in ``state-spaces/mamba`` (``mamba_ssm.modules.ssd_minimal.ssd_minimal_discrete``,
-Apache-2.0) and Mamba-3 SSD-3. Dispatches Steps 2 and 4 to the Pallas TPU
-kernels in ``vllm_torchtpu.kernels.ssd_scan`` (``chunk_state_pallas`` and
-``chunk_scan_pallas``) while running intra-chunk segment sums, ``einsum``, and
-the inter-chunk ``jax.lax.scan`` recurrence in native JAX.
+Apache-2.0) and Mamba-3 SSD-3. Dispatches Steps 2, 3 and 4 to the Pallas
+TPU kernels in ``vllm_torchtpu.kernels.ssd_scan`` (``chunk_state_pallas``,
+``chunk_recurrence_pallas`` and ``chunk_scan_pallas``) while running
+intra-chunk segment sums and ``einsum`` in native JAX.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ import jax
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.ssd_scan import (
+    chunk_recurrence_pallas,
     chunk_scan_pallas,
     chunk_state_pallas,
 )
@@ -99,9 +100,10 @@ def ssd_minimal_discrete_hybrid(
     """Hybrid JAX/Pallas Selective State Space (SSD) scan for Mamba-2 and Mamba-3.
 
     Implements the discrete SSD scan using Pallas TPU kernels
-    (``chunk_state_pallas`` and ``chunk_scan_pallas``) for intra-chunk state
-    generation and state-to-output conversion, and native JAX for cumulative
-    sums and ``float32`` sequential inter-chunk recurrence.
+    (``chunk_state_pallas``, ``chunk_recurrence_pallas`` and
+    ``chunk_scan_pallas``) for intra-chunk state generation, the ``float32``
+    sequential inter-chunk recurrence and state-to-output conversion, and
+    native JAX for cumulative sums.
 
     Caller invariants for ragged/padded batches:
       - Sub-chunk tail padding: Padded tail positions in a sequence's final
@@ -277,43 +279,16 @@ def ssd_minimal_discrete_hybrid(
     decay_states = jnp.exp(A_cumsum[..., -1:] - A_cumsum)[:, :, None, :]
     states_c = chunk_state_pallas(B_c, decay_states, X_c, interpret=interpret)
 
-    # 3. Inter-chunk recurrence in float32, resetting carry at `reset_mask` starts.
+    # 3. Inter-chunk recurrence in float32 (Pallas), resetting the carry at
+    # `reset_mask` starts.
     decay_chunk = jnp.exp(A_cumsum[..., -1])
-    init_carry = jnp.zeros((n_heads, d_head, d_state), dtype=jnp.float32)
-
-    if initial_states is None:
-
-        def scan_body_zero_init(carry, args):
-            states_c_c, decay_chunk_c, reset_c = args
-            incoming_state = jnp.where(reset_c, jnp.zeros_like(carry), carry)
-            decay_exp = decay_chunk_c[:, None, None]
-            next_state = incoming_state * decay_exp + states_c_c
-            return next_state, (incoming_state, next_state)
-
-        _, (states_incoming, states_outgoing) = jax.lax.scan(
-            scan_body_zero_init,
-            init_carry,
-            (states_c, decay_chunk, reset_mask),
-        )
-    else:
-        initial_states_f32 = initial_states.astype(jnp.float32)
-        num_init_seqs = initial_states_f32.shape[0]
-
-        def scan_body_with_init(carry_and_seq, args):
-            carry, seq_idx = carry_and_seq
-            states_c_c, decay_chunk_c, reset_c = args
-            safe_seq_idx = jnp.minimum(seq_idx, num_init_seqs - 1)
-            incoming_state = jnp.where(reset_c, initial_states_f32[safe_seq_idx], carry)
-            next_seq_idx = jnp.where(reset_c, seq_idx + jnp.int32(1), seq_idx)
-            decay_exp = decay_chunk_c[:, None, None]
-            next_state = incoming_state * decay_exp + states_c_c
-            return (next_state, next_seq_idx), (incoming_state, next_state)
-
-        _, (states_incoming, states_outgoing) = jax.lax.scan(
-            scan_body_with_init,
-            (init_carry, jnp.int32(0)),
-            (states_c, decay_chunk, reset_mask),
-        )
+    states_incoming, states_outgoing = chunk_recurrence_pallas(
+        states_c,
+        decay_chunk,
+        reset_mask,
+        initial_states,
+        interpret=interpret,
+    )
 
     # 4. State to output conversion (Pallas). Keep Y_off in float32 until it is
     # summed with Y_diag so opposite-sign terms do not suffer pre-cancellation

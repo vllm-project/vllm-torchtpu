@@ -19,11 +19,13 @@ from vllm_torchtpu.kernels.ssd_scan.mamba2_decode import (
     mamba2_decode_vmem_bytes,
 )
 from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
+    chunk_recurrence_pallas,
     chunk_scan_pallas,
     chunk_state_pallas,
 )
 
 __all__ = [
+    "chunk_recurrence_pallas",
     "chunk_scan_pallas",
     "chunk_state_pallas",
     "mamba2_decode_fits_vmem",

@@ -22,6 +22,7 @@ import pytest
 from jax import export
 
 from vllm_torchtpu.kernels.ssd_scan import (
+    chunk_recurrence_pallas,
     chunk_scan_pallas,
     chunk_state_pallas,
 )
@@ -300,6 +301,140 @@ def test_ssd_scan_vmem_derived_head_block_and_mosaic_lowering() -> None:
         )
         assert "ssd_chunk_state_pallas" in exported_27b_state.mlir_module()
         assert "ssd_chunk_scan_pallas" in exported_27b_scan.mlir_module()
+
+
+def _make_recurrence_inputs(
+    n_chunks: int,
+    n_heads: int,
+    d_head: int,
+    d_state: int,
+    num_seqs: int,
+    *,
+    seed: int = 0,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    rng = np.random.default_rng(seed)
+    states = jnp.asarray(
+        rng.standard_normal((n_chunks, n_heads, d_head, d_state)), jnp.float32
+    )
+    decay_chunk = jnp.asarray(
+        np.exp(-rng.uniform(0.0, 4.0, (n_chunks, n_heads))), jnp.float32
+    )
+    reset = np.zeros((n_chunks,), dtype=bool)
+    reset[0] = True
+    reset[rng.choice(np.arange(1, n_chunks), size=num_seqs - 1, replace=False)] = True
+    initial_states = jnp.asarray(
+        rng.standard_normal((num_seqs, n_heads, d_head, d_state)), jnp.float32
+    )
+    return states, decay_chunk, jnp.asarray(reset), initial_states
+
+
+def _chunk_recurrence_scan_reference(
+    states: jax.Array,
+    decay_chunk: jax.Array,
+    reset_mask: jax.Array,
+    initial_states: jax.Array | None,
+) -> tuple[jax.Array, jax.Array]:
+    """The float32 inter-chunk recurrence as a `jax.lax.scan`."""
+    carry0 = jnp.zeros(states.shape[1:], jnp.float32)
+    num_seqs = 1 if initial_states is None else initial_states.shape[0]
+
+    def body(carry_and_seq, args):
+        carry, seq_idx = carry_and_seq
+        state_c, decay_c, reset_c = args
+        init = (
+            jnp.zeros_like(carry)
+            if initial_states is None
+            else initial_states[jnp.minimum(seq_idx, num_seqs - 1)]
+        )
+        incoming = jnp.where(reset_c, init, carry)
+        outgoing = incoming * decay_c[:, None, None] + state_c
+        return (outgoing, seq_idx + reset_c.astype(jnp.int32)), (incoming, outgoing)
+
+    _, (incoming, outgoing) = jax.lax.scan(
+        body, (carry0, jnp.int32(0)), (states, decay_chunk, reset_mask)
+    )
+    return incoming, outgoing
+
+
+def test_chunk_recurrence_validate_input_shapes() -> None:
+    states, decay_chunk, reset, init = _make_recurrence_inputs(4, 2, 8, 128, 2)
+    with pytest.raises(ValueError, match="positive 4D states"):
+        chunk_recurrence_pallas(states[0], decay_chunk, reset, interpret=True)
+    with pytest.raises(ValueError, match="decay_chunk shape"):
+        chunk_recurrence_pallas(states, decay_chunk[:, :1], reset, interpret=True)
+    with pytest.raises(ValueError, match="reset_mask shape"):
+        chunk_recurrence_pallas(states, decay_chunk, reset[:2], interpret=True)
+    with pytest.raises(ValueError, match="initial_states shape"):
+        chunk_recurrence_pallas(states, decay_chunk, reset, init[:, :1], interpret=True)
+
+
+@pytest.mark.parametrize("with_init", [True, False])
+@pytest.mark.parametrize(
+    ("n_chunks", "n_heads", "d_head", "d_state", "num_seqs"),
+    [
+        (12, 4, 16, 128, 3),
+        (9, 80, 64, 128, 4),  # several head blocks
+        (6, 2, 8, 128, 6),  # every chunk starts a sequence
+    ],
+)
+def test_chunk_recurrence_matches_scan_interpret(
+    with_init: bool,
+    n_chunks: int,
+    n_heads: int,
+    d_head: int,
+    d_state: int,
+    num_seqs: int,
+) -> None:
+    states, decay_chunk, reset, init = _make_recurrence_inputs(
+        n_chunks, n_heads, d_head, d_state, num_seqs
+    )
+    init = init if with_init else None
+    got_in, got_out = chunk_recurrence_pallas(
+        states, decay_chunk, reset, init, interpret=True
+    )
+    want_in, want_out = _chunk_recurrence_scan_reference(
+        states, decay_chunk, reset, init
+    )
+    np.testing.assert_array_equal(np.asarray(got_in), np.asarray(want_in))
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(want_out))
+
+
+def test_chunk_recurrence_clamps_extra_resets_to_last_initial_state() -> None:
+    states, decay_chunk, reset, init = _make_recurrence_inputs(8, 2, 8, 128, 4)
+    got_in, got_out = chunk_recurrence_pallas(
+        states, decay_chunk, reset, init[:2], interpret=True
+    )
+    want_in, want_out = _chunk_recurrence_scan_reference(
+        states, decay_chunk, reset, init[:2]
+    )
+    np.testing.assert_array_equal(np.asarray(got_in), np.asarray(want_in))
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(want_out))
+
+
+def test_chunk_recurrence_mosaic_lowering() -> None:
+    jitted = jax.jit(chunk_recurrence_pallas)
+    for n_chunks, n_heads, num_seqs in ((159, 8, 32), (2, 80, 1)):
+        state = jax.ShapeDtypeStruct((n_chunks, n_heads, 64, 128), jnp.float32)
+        exported = export.export(jitted, platforms=("tpu",))(
+            state,
+            jax.ShapeDtypeStruct((n_chunks, n_heads), jnp.float32),
+            jax.ShapeDtypeStruct((n_chunks,), jnp.bool_),
+            jax.ShapeDtypeStruct((num_seqs, n_heads, 64, 128), jnp.float32),
+        )
+        assert "ssd_chunk_recurrence_pallas" in exported.mlir_module()
+
+
+@pytest.mark.tpu_test
+@pytest.mark.parametrize("with_init", [True, False])
+def test_chunk_recurrence_matches_scan_tpu(with_init: bool) -> None:
+    states, decay_chunk, reset, init = _make_recurrence_inputs(159, 8, 64, 128, 17)
+    init = init if with_init else None
+    got_in, got_out = jax.jit(chunk_recurrence_pallas)(states, decay_chunk, reset, init)
+    want_in, want_out = jax.jit(_chunk_recurrence_scan_reference)(
+        states, decay_chunk, reset, init
+    )
+    np.testing.assert_array_equal(np.asarray(got_in), np.asarray(want_in))
+    np.testing.assert_array_equal(np.asarray(got_out), np.asarray(want_out))
 
 
 @pytest.mark.tpu_test
