@@ -18,7 +18,7 @@ from __future__ import annotations
 import contextlib
 import time
 from collections import deque
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 
 from torch_tpu._internal.stream.streams import TpuEvent
@@ -32,27 +32,46 @@ class _PendingTiming:
     end_recorded: bool = False
 
 
+_NO_TIMING = contextlib.nullcontext()
+
+
 class RunnerStageTiming:
-    """Record and drain stages on the runner thread without device waits."""
+    """Record and drain stages on the runner thread without device waits.
+
+    Stages are no-ops while ``has_sink()`` is false.
+    """
 
     MAX_IN_FLIGHT_DEVICE_TIMINGS = 1024
 
-    def __init__(self, rank: int):
+    def __init__(self, rank: int, has_sink: Callable[[], bool] = lambda: True):
         self._rank = str(rank)
+        # Without a sink the samples are dropped, so a stage records nothing:
+        # each TpuEvent record costs host time on every decode step.
+        self._has_sink = has_sink
         self._cpu_samples: list[tuple[str, str, float]] = []
         # Includes active stages; saturation keeps CPU samples only.
         self._pending: deque[_PendingTiming] = deque()
 
+    def host_stage(self, stage: str) -> contextlib.AbstractContextManager[None]:
+        if not self._has_sink():
+            return _NO_TIMING
+        return self._host_stage(stage)
+
+    def stage(self, stage: str) -> contextlib.AbstractContextManager[None]:
+        if not self._has_sink():
+            return _NO_TIMING
+        return self._device_stage(stage)
+
     @contextlib.contextmanager
-    def host_stage(self, stage: str) -> Iterator[None]:
+    def _host_stage(self, stage: str) -> Iterator[None]:
         cpu_start = time.perf_counter()
         yield
         self._cpu_samples.append((self._rank, stage, time.perf_counter() - cpu_start))
 
     @contextlib.contextmanager
-    def stage(self, stage: str) -> Iterator[None]:
+    def _device_stage(self, stage: str) -> Iterator[None]:
         if len(self._pending) >= self.MAX_IN_FLIGHT_DEVICE_TIMINGS:
-            with self.host_stage(stage):
+            with self._host_stage(stage):
                 yield
             return
 

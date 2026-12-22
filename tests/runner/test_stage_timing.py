@@ -139,3 +139,17 @@ def test_completed_stages_are_drained_in_record_order(events):
         [],
         [("0", "main_forward", 0.001), ("0", "sample", 0.002)],
     )
+
+
+def test_no_sink_records_no_events(events):
+    sink = [False]
+    timing = stage_timing.RunnerStageTiming(0, has_sink=lambda: sink[0])
+    with timing.stage("main_forward"), timing.host_stage("output_assembly"):
+        pass
+    events.assert_not_called()
+    assert timing.take_samples() == ([], [])
+    # A sink attached later (a KV connector built after the runner) is honoured.
+    sink[0] = True
+    with timing.stage("sample"):
+        pass
+    assert events.call_count == 2
