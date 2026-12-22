@@ -900,7 +900,9 @@ def rpa_kernel(
         kv_cache_hbm: [num_pages, page_size, cdiv(num_kv_heads * 2, kv_packing),
             kv_packing, head_dim]. Stores existing kv cache data where k & vs are
             concatenated along num kv heads dim.
-        lse_hbm: pre-allocated buffer for LSE output. None when return_lse=False.
+        lse_hbm: pre-allocated buffer for LSE output, or a jax.ShapeDtypeStruct
+            for a fresh output whose rows this call does not reach stay
+            unwritten. None when return_lse=False.
         cfgs: Configuration of the kernel.
 
     Returns:
@@ -910,6 +912,7 @@ def rpa_kernel(
         lse_out: [max_num_tokens, num_q_heads] LSE values, or None.
     """
     return_lse = cfgs.serve.return_lse
+    fresh_lse = isinstance(lse_hbm, jax.ShapeDtypeStruct)
 
     def ragged_paged_attention_pipeline(
         # Scalar prefetch.
@@ -929,8 +932,9 @@ def rpa_kernel(
         o_lse_hbm_ref: jax.Ref | None = None,
     ):
         del o_kv_cache_hbm_ref
-        if o_lse_hbm_ref is not None:
-            del o_lse_hbm_ref
+        # An aliased LSE buffer is written through its input ref.
+        if lse_hbm_ref is None:
+            lse_hbm_ref = o_lse_hbm_ref
 
         q_alloc, kv_cache_alloc, o_alloc, lse_alloc = create_allocs(
             kv_cache_hbm_ref, q_hbm_ref, lse_hbm_ref, cfgs
@@ -1112,7 +1116,7 @@ def rpa_kernel(
         num_active_scalers + schedule_leaves: 0,
         num_active_scalers + schedule_leaves + 2: 1,
     }
-    if return_lse:
+    if return_lse and not fresh_lse:
         input_output_aliases[num_active_scalers + schedule_leaves + 3] = (
             2  # lse_hbm -> out[2]
         )
@@ -1127,7 +1131,9 @@ def rpa_kernel(
                 pl.BlockSpec(memory_space=pltpu.HBM),  # q_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # new_kv_hbm_ref
                 pl.BlockSpec(memory_space=pltpu.HBM),  # kv_cache_hbm_ref
-                pl.BlockSpec(memory_space=pltpu.HBM) if return_lse else None,
+                pl.BlockSpec(memory_space=pltpu.HBM)
+                if return_lse and not fresh_lse
+                else None,
             ],
             out_specs=[
                 pl.BlockSpec(memory_space=pltpu.HBM),  # aliased_o_hbm_ref
@@ -1154,5 +1160,5 @@ def rpa_kernel(
         q_hbm,
         new_kv_hbm,
         kv_cache_hbm,
-        lse_hbm if return_lse else None,
+        lse_hbm if return_lse and not fresh_lse else None,
     )

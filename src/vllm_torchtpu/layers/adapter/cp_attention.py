@@ -153,6 +153,8 @@ def _pallas_rpa_kernel_dcp(
         decode_query_size=decode_query_size,
         return_lse=True,
         kv_layout=kv_layout,
+        # The metadata rule for unreached LSE rows assumes no window.
+        init_lse=sliding_window is not None,
     )
     return new_kv_cache, output, lse
 
