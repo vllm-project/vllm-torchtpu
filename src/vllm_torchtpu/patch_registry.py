@@ -81,6 +81,13 @@ PATCHES = (
         "patch_torchtpu_skip_unread_aot_autograd_save",
         _ACTIVE,
     ),
+    # tpu_compile.direct_split_call: torch_tpu's split executables call a
+    # single partition's runner directly.
+    Patch(
+        "vllm_torchtpu.compilation.direct_split_call:install_if_enabled",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     Patch("vllm_torchtpu:_patch_vllm_aot_compile_cache_key", _ACTIVE),
     Patch("vllm_torchtpu:_patch_vllm_compile_all_ranges", _ACTIVE),
     # After compile_all_ranges: wraps the compile_all_ranges it installs under
