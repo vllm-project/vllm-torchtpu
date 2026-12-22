@@ -1424,16 +1424,19 @@ class TestTpuCompilerCache:
             tmp_path, monkeypatch
         )
         result = {}
+        # Pre-trace on the main thread: torch.fx.symbolic_trace is not thread-safe.
+        graph_a = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
+        graph_b = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
 
         def waiter():
             with wait_for_peer_artifact(30.0):
-                result["fn"], _ = compile(b)
+                result["fn"], _ = compile(b, graph_b)
 
         thread = threading.Thread(target=waiter)
         thread.start()
         thread.join(0.2)
         assert thread.is_alive()
-        compile(a)
+        compile(a, graph_a)
         thread.join(30.0)
 
         assert not thread.is_alive()
