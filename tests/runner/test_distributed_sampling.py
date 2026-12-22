@@ -36,7 +36,7 @@ from vllm_torchtpu.layers.adapter.sample import (
     distributed_sampling as distributed_sampling_ops,
 )
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import apply_top_k_top_p
-from vllm_torchtpu.runner import distributed_sampling, tpu_runner
+from vllm_torchtpu.runner import distributed_sampling, tpu_runner, trace_replay
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.runner.tpu_runner_async_output import AsyncTPUCopyState
 from vllm_torchtpu.runner.utils import VOCAB_PARALLEL_SAMPLING_KEY
@@ -864,6 +864,28 @@ def test_runner_distributed_sampling_step_gating():
     assert not runner._distributed_sampling_step_eligible()
     runner._thinking_budget = None
 
+    # A traced request gates it off while in input_batch, not while preempted.
+    replay = trace_replay.TraceReplayTracker(
+        max_num_reqs=4, device=torch.device("cpu"), upload=lambda _key, host: host
+    )
+    runner._trace_replay = replay
+
+    def new_req(req_id):
+        params = SimpleNamespace(trace_decode_token_ids=[7])
+        return SimpleNamespace(req_id=req_id, sampling_params=params)
+
+    replay.update_states(
+        SimpleNamespace(
+            scheduled_new_reqs=[new_req("preempted_req")], finished_req_ids=set()
+        )
+    )
+    assert runner._distributed_sampling_step_eligible()
+    replay.update_states(
+        SimpleNamespace(scheduled_new_reqs=[new_req("r0")], finished_req_ids=set())
+    )
+    assert not runner._distributed_sampling_step_eligible()
+    runner._trace_replay = None
+
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: True)
     assert not runner._distributed_sampling_step_eligible()
     runner._repetition_penalty = SimpleNamespace(active=lambda _ib: False)
@@ -887,6 +909,9 @@ def test_runner_sample_distributed_routes_mode_and_preserves_fp32_temperature(mo
     runner._distributed_sampling_owner = owner
     runner.input_batch = ib
     runner.vocab_size = 512
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
 
     seen: dict[Mode, tuple[torch.Tensor, tuple[int, ...]]] = {}
 
@@ -986,6 +1011,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         _pp_handoff=None,
         _dp_step_other_decode=False,
         _thinking_budget=None,
+        _trace_replay=None,
         _routed_experts=None,
         _pp_is_first=True,
         _pp_is_last=True,
@@ -1085,6 +1111,7 @@ def test_runner_execute_model_and_sample_tokens_with_distributed_owner(
         "_finalize_hidden_states",
         "_maybe_select_logits_hidden_states",
         "_sample_plain_chunk",
+        "_plain_chunk_processors",
         "maybe_wait_for_kv_save",
         "get_finished_kv_transfers",
         "_build_kv_connector_output",

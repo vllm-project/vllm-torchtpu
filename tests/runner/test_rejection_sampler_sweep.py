@@ -30,6 +30,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 )
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
+from vllm_torchtpu.spec_decode.dspark import DSparkProposer
 
 FLAG = "TPU_PARALLEL_PRECOMPILE"
 K = 3
@@ -38,13 +39,17 @@ K = 3
 class _Sampler:
     """Records the (num_tokens, num_reqs) of each warmup call, read off the
     tensors the sweep built for it, and the (topk_candidates,
-    apply_topk_topp) and `recover_u` size of each non-greedy one."""
+    apply_topk_topp) of each non-greedy one, with the shape and dtype of
+    its draft_probs (None without) and the size of its `recover_u`."""
 
     synthetic_mode = False
 
     def __init__(self):
         self.calls: list[tuple[int, int]] = []
         self.variants: list[tuple[int, bool]] = []
+        self.draft_probs: list[
+            tuple[int, tuple[tuple[int, ...], torch.dtype] | None]
+        ] = []
         self.recover_u_bytes: list[int] = []
 
     def __call__(self, *, draft_token_ids, num_draft_tokens, **kwargs):
@@ -53,9 +58,38 @@ class _Sampler:
             self.variants.append(
                 (kwargs.get("topk_candidates", 0), kwargs.get("apply_topk_topp", True))
             )
+            q = kwargs.get("draft_probs")
+            self.draft_probs.append(
+                (
+                    draft_token_ids.shape[0],
+                    None if q is None else (tuple(q.shape), q.dtype),
+                )
+            )
             u = kwargs["recover_u"]
             self.recover_u_bytes.append(u.numel() * u.element_size())
         return draft_token_ids
+
+
+def _drafter(probabilistic: bool | None, vocab_size: int = 4):
+    """No drafter (None), or a DSpark drafter that drafts greedily or samples
+    its drafts; only a sampling one's verify also takes q (draft_probs)."""
+    if probabilistic is None:
+        return None
+    drafter = object.__new__(DSparkProposer)
+    drafter.probabilistic = probabilistic
+    # Stands in for the q gather the warmup compiles, and records each
+    # verify length it is warmed at.
+    warmed = []
+
+    def warmup_draft_probs(segment_ids, group_indices):
+        n = segment_ids.shape[0]
+        assert group_indices.shape == (n,)
+        warmed.append(n)
+        return torch.zeros((n, vocab_size), dtype=torch.float32)
+
+    drafter.warmup_draft_probs = warmup_draft_probs
+    drafter.warmed_q_lengths = warmed
+    return drafter
 
 
 def _logits(dummy_logits, bonus_logits_indices, target_logits_indices):
@@ -76,9 +110,11 @@ def _runner():
         spec_bonus_and_target_logits=_logits,
         spec_gather_bonus_and_target_logits=_logits,
         _precompile_timed=lambda name: contextlib.nullcontext(),
-        # The greedy top-token verify and top-k candidate warmups are off.
+        # The greedy top-token verify and top-k candidate warmups are off,
+        # and the drafter is greedy (no draft-probs variants).
         _greedy_head_owner=None,
         _topk_candidate_blocks=lambda: 0,
+        drafter=None,
         _pp_is_last=True,
         _mtp_prefill_only=False,
     )
@@ -144,19 +180,40 @@ def test_flag_starts_each_local_rank_at_its_share_of_the_sweep(monkeypatch, rank
     assert _sweep(monkeypatch, "1", rank=rank) == PAIRS[start:] + PAIRS[:start]
 
 
+@pytest.mark.parametrize(
+    "probabilistic", [None, False, True], ids=["no_drafter", "greedy", "sampled"]
+)
 @pytest.mark.parametrize("blocks", [0, 2])
-def test_non_greedy_warmups_are_the_random_sampler_variants(monkeypatch, blocks):
+def test_non_greedy_warmups_are_the_random_sampler_variants(
+    monkeypatch, blocks, probabilistic
+):
     """Each shape warms the non-greedy verify path once per
     random_sampler_variants entry, the list _precompile_sample_from_logits
-    warms too, so a new variant reaches both precompiles."""
+    warms too, so a new variant reaches both precompiles. A probabilistic
+    drafter warms each variant again with a [num_tokens, vocab] float32 q,
+    the q gather_draft_probs returns; a greedy one does not."""
     monkeypatch.setattr(tpu_runner, "synchronize_tensors", lambda out: None)
     monkeypatch.delenv(FLAG, raising=False)
     runner, _ = _runner()
     runner._topk_candidate_blocks = lambda: blocks
+    runner.drafter = _drafter(probabilistic)
     TPUModelRunner._precompile_rejection_sampler(runner)  # type: ignore[arg-type]
-    assert runner.rejection_sampler.variants == (
-        random_sampler_variants(blocks) * len(PAIRS)
-    )
+    variants = random_sampler_variants(blocks)
+    passes = 2 if probabilistic else 1
+    assert runner.rejection_sampler.variants == variants * passes * len(PAIRS)
+    expected_q = [
+        (n, ((n, runner.vocab_size), torch.float32) if q_pass else None)
+        for n, _ in PAIRS
+        for q_pass in range(passes)
+        for _ in variants
+    ]
+    assert runner.rejection_sampler.draft_probs == expected_q
+    # Only a probabilistic drafter's q gather is warmed, once per verify
+    # length.
+    if runner.drafter is not None:
+        assert runner.drafter.warmed_q_lengths == (
+            list(dict.fromkeys(n for n, _ in PAIRS)) if probabilistic else []
+        )
 
 
 @pytest.mark.parametrize(
@@ -321,15 +378,20 @@ def _no_collectives(*args, **kwargs):
     raise AssertionError("eager collective in the rejection-sampler sweep")
 
 
+@pytest.mark.parametrize("probabilistic", [None, True])
 @pytest.mark.parametrize("optional_paths", [False, True])
 @pytest.mark.parametrize("synthetic", [False, True])
-def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_paths):
+def test_rotated_sweep_holds_no_collective(
+    monkeypatch, synthetic, optional_paths, probabilistic
+):
     """Rotation lets ranks reach each shape at different times, so a collective
     anywhere in the sweep would deadlock them. Run the real sweep on CPU, with
     the real rejection sampler and verify preludes recorded as they compile,
     and with torch.distributed's collectives raising if called eagerly.
     optional_paths also warms the greedy top-token verify and the top-k
-    candidate sampling path."""
+    candidate sampling path. A probabilistic drafter also warms the random
+    path with q; its q gather is a CPU stub here, so the sweep covers the
+    sampler's graph with q but not the gather's own graph."""
     graphs: list[torch.fx.GraphModule] = []
     sampler_graphs: dict[str, list[torch.fx.GraphModule]] = {}
     for name in (
@@ -360,6 +422,8 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         if synthetic
         else None
     )
+    # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
+    vocab_size = 2 * CANDIDATE_BLOCK if optional_paths else 16
     runner = SimpleNamespace(
         _is_async_drafter=True,
         speculative_config=SimpleNamespace(num_speculative_tokens=K),
@@ -367,9 +431,9 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         num_tokens_paddings=[8, 16],
         num_reqs_paddings=[2, 4],
         max_num_reqs=4,
-        # The top-k candidate path needs whole CANDIDATE_BLOCKs of vocab.
-        vocab_size=2 * CANDIDATE_BLOCK if optional_paths else 16,
+        vocab_size=vocab_size,
         _greedy_head_owner=object() if optional_paths else None,
+        drafter=_drafter(probabilistic, vocab_size),
         _hidden_states_dtype=torch.float32,
         device="cpu",
         _precompile_timed=lambda name: contextlib.nullcontext(),
@@ -423,11 +487,14 @@ def test_rotated_sweep_holds_no_collective(monkeypatch, synthetic, optional_path
         torch._dynamo.reset()
 
     # Each shape compiles the random path with and without top-k/top-p, plus
-    # the top-k candidate variant when that path is on.
+    # the top-k candidate variant when that path is on; each again with q
+    # under a probabilistic drafter.
     shapes = len(sampler_graphs["_greedy_rejection_sample_with_segment"])
     assert shapes > 0
-    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == shapes * (
-        3 if optional_paths else 2
+    variants = 3 if optional_paths else 2
+    passes = 2 if probabilistic else 1
+    assert len(sampler_graphs["_random_rejection_sample_with_segment"]) == (
+        shapes * variants * passes
     )
     # The optional paths ran only when enabled.
     assert bool(token_graphs) == optional_paths
