@@ -62,10 +62,13 @@ SCORES_SCOPED = os.environ.get("MKB_WS_SCORES_SCOPED", "1") == "1"
 SHARE_XA = os.environ.get("MKB_WS_SHARE_XA", "1") == "1"
 VMEM_CAP = int(float(os.environ.get("MKB_WS_VMEM_CAP_MIB", "63.9")) * (1 << 20))
 # MKB_WS_STREAM_MAX_BUCKET: the EP tail's routed stream's largest entry bucket (0: from T, i.e. T + 15 rounded to 16).
-# Each bucket is its own compiled matmul body in every layer copy of the period; at T64 the default 80-row bucket
-# took the program past what stays resident, and its routed stage then waited on instruction overlay loads every
-# layer. A group past the cap is split into more entries (same values; its expert streamed once per entry).
-STREAM_MAX_BUCKET = int(os.environ.get("MKB_WS_STREAM_MAX_BUCKET", "64")) or None
+# Each bucket is its own compiled matmul body in every layer copy of the period; at T64 an 80- or 64-row bucket takes
+# the program past what stays resident, and its routed stage then waits on instruction overlay loads every layer
+# (deviceless AOT of the T64 program: 226k bundles with a 64-row cap, 204k with 32). The cap applies to every WS
+# bucket (T32: 16/32 instead of 16/32/48; T48, T64, T96: 16/32 instead of 16/32/64). A group past the cap is split into
+# more entries (same values; its expert streamed once per entry); the T64 step of the served c32 route trace
+# (tools/c32_served_routing.json) hits 73+ distinct experts in every layer (~3 rows each), so a split is rare.
+STREAM_MAX_BUCKET = int(os.environ.get("MKB_WS_STREAM_MAX_BUCKET", "32")) or None
 
 
 def ka_remote_scratch(parts):

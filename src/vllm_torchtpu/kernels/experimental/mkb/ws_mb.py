@@ -35,9 +35,9 @@ ALIAS = os.environ.get("WS_ALIAS", "0") == "1"
 HOOK = None  # D2-MK: callable(k, o) -> ws_period.WsHook | None (set by the bench driver)
 FIRST = int(os.environ.get("WS_FIRST", "4"))
 AR = os.environ.get("WS_AR", "form")
-# EP stream weight slots per T (a DMA pipeline depth: same bits). One program holds the attention persist + the Kernel A
-# scope: T64 with the served 3 is 5.4 MiB over VMEM (AOT 12-15); WS_SLOTS="64:3" overrides.
-SLOTS = {}  # 3 everywhere: T96 fits with qkvn_late + borrow + scoped scores + shared xa + bf16 gate (AOT 12-16)
+# EP stream weight slots per T (a DMA pipeline depth: same bits), as served (mkb_ws.EP_SLOTS): 4 at T48 / T64, 3
+# elsewhere; WS_SLOTS="64:3" overrides.
+SLOTS = {48: 4, 64: 4}
 SLOTS.update({int(a): int(b) for a, b in (kv.split(":") for kv in os.environ.get("WS_SLOTS", "").split(",") if kv)})
 
 # per-layer operand families (name prefix -> stacked name)
