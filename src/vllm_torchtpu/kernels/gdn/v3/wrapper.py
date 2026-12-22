@@ -381,10 +381,8 @@ def fused_conv1d_gdn(
     Args:
         qkv: Mixed query, key, value input tensor of shape [batch_size, dim_size],
             where `dim_size = n_kq * d_k * 2 + n_v * d_v`.
-        b: b tensor (for beta) of shape [batch_size, n_v], or already
-            zero-padded to a lane multiple of n_v.
-        a: a tensor (for g) of shape [batch_size, n_v], or already
-            zero-padded to a lane multiple of n_v.
+        b: b tensor (for beta) of shape [batch_size, n_v].
+        a: a tensor (for g) of shape [batch_size, n_v].
         conv_state: Convolution state cache tensor of shape [num_seqs + 1,
             kernel_size - 1, dim_size] containing the last (kernel_size - 1) tokens
             from the last sequence invocation. The first slot is a null block used for
@@ -657,14 +655,11 @@ def fused_conv1d_gdn(
             decode_tile_size = 1
 
     batch_padding_size = padded_batch_size - batch_size
+    num_v_padding_size = aligned_num_v_heads - n_v
     # KDA's gate carries d_k channels per value head, so it pads out to a
     # lane multiple of n_v * d_k rather than of n_v.
     gate_dim = n_v * d_k if is_kda else n_v
-    aligned_gate_dim = pl.cdiv(gate_dim, num_lanes) * num_lanes
-    assert b.shape[-1] in (n_v, aligned_num_v_heads), b.shape
-    assert a.shape[-1] in (gate_dim, aligned_gate_dim), a.shape
-    num_v_padding_size = aligned_num_v_heads - b.shape[-1]
-    gate_padding_size = aligned_gate_dim - a.shape[-1]
+    gate_padding_size = (pl.cdiv(gate_dim, num_lanes) * num_lanes) - gate_dim
     qkv = jnp.pad(qkv, ((0, batch_padding_size), (0, 0)))
     b = jnp.pad(b, ((0, batch_padding_size), (0, num_v_padding_size)))
     a = jnp.pad(a, ((0, batch_padding_size), (0, gate_padding_size)))

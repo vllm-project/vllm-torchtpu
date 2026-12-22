@@ -51,7 +51,8 @@ def _operands(seed=0):
     )
 
 
-def _run(monkeypatch, core, **extra):
+def _stub_kernel_entry(monkeypatch, core):
+    """Replace the pooled kernel entry; returns what it was called with."""
     seen = {}
 
     def fake_local(*args, **kwargs):
@@ -59,6 +60,11 @@ def _run(monkeypatch, core, **extra):
         return args[3], core
 
     monkeypatch.setattr(gdn_attention, "run_jax_gdn_attention_pooled_local", fake_local)
+    return seen
+
+
+def _run(monkeypatch, core, **extra):
+    seen = _stub_kernel_entry(monkeypatch, core)
     ops = _operands()
     _, out = gdn_attention.run_jax_gdn_block_pooled(
         **ops,
@@ -127,6 +133,8 @@ def test_block_splits_the_projection_and_norms_the_kernel_output(monkeypatch):
         norm_before_gate=True,
         activation="silu",
     )
+    # Bit equality with torch_tpu's lowering is checked on TPU; XLA:CPU and
+    # torch CPU round the transcendental ops differently.
     np.testing.assert_allclose(
         np.asarray(out, np.float32),
         ref.float().reshape(T, N_V * D).numpy(),
