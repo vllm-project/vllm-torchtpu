@@ -25,6 +25,7 @@ verify head's row-block all-to-all fused in (`verify_rows_all_to_all`)."""
 import dataclasses
 import faulthandler
 import math
+from typing import Any
 
 import jax
 import numpy as np
@@ -90,7 +91,7 @@ def _make_a2a_op(mesh):
 class _AllToAll:
     """The fused LM head + all-to-all op over the Pallas all-reduce's mesh."""
 
-    op: object
+    op: Any
     rank: torch.Tensor  # this rank's mesh index (= its TP rank), int32 [1, 1]
     n: int
 
@@ -222,6 +223,9 @@ def _a2a_selftest(model, head, tp, device) -> bool:
             x = both[rows:]
             got = verify_rows_all_to_all(head, x)
             if got is None:  # this row count keeps the unfused path
+                continue
+            if not head.quant_method.streams(2 * rows, both, head.weight):
+                # The reference call would take XLA's matmul: other bits.
                 continue
             shard = model.compute_logits_shard(both)[rows:]
             ref = funcol.all_to_all_single(

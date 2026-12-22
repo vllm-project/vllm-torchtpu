@@ -49,6 +49,7 @@ def _reference(x, w):
         (14, 6 * 512),  # more chunks than the ring, no tail
         (63, 9 * 512 + 128),
         (96, 2 * 512 + 16),  # fewer full chunks than the ring, a tail
+        (4, 3 * 512 + 8),  # a tail shorter than one bf16 sublane tile
     ],
 )
 def test_logits_match_reference(rows, vocab):

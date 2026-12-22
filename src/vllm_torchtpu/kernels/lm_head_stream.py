@@ -53,7 +53,7 @@ def _tail(vocab: int) -> int:
 
 def vmem_bytes(rows: int, hidden: int, vocab: int) -> int:
     """VMEM a call's buffers take (also the all-to-all form's)."""
-    tail = max(_tail(vocab), 16)
+    tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
     return (
         rows * hidden * 2  # activation rows (bf16)
         + (SLOTS * CHUNK_ROWS + tail) * hidden * 2  # weight ring + tail chunk
@@ -127,7 +127,7 @@ def _stream(x_ref, w_hbm, buf, tbuf, sem, tsem, vocab, emit):
 
 
 def _scratch(rows, hidden, vocab, dtype, stage_shape):
-    tail = max(_tail(vocab), 16)
+    tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
     return [
         pltpu.VMEM((SLOTS, CHUNK_ROWS, hidden), dtype),
         pltpu.VMEM((tail, hidden), dtype),
