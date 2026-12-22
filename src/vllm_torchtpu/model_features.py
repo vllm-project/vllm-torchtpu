@@ -58,6 +58,13 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # Worker: envs.enable_envs_cache() last in warmup. Off by default: a later
+    # os.environ change is no longer seen; no per-field A/B yet. Graph-neutral:
+    # runs after warmup and keeps the values reads already return.
+    # TODO(DRZDONG): default if the per-field A/B (pending) shows a step-time gain,
+    # else delete the field.
+    envs_freeze: bool = dataclasses.field(default=False, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
