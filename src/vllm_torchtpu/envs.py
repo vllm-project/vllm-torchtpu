@@ -158,6 +158,8 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_COST_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS: int = 0
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
+    TPU_XLA_DEDUP_MIN_BUNDLES: str = ""
+    TPU_XLA_BUCKET_OPTIONS: str = ""
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
     TPU_MOE_TC_COMBINE: bool = False
@@ -1601,6 +1603,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PAIR_REDUCE_SCATTER_WIRE": env_with_choices(
         "TPU_TP_PAIR_REDUCE_SCATTER_WIRE", "bf16", ["bf16", "int8"]
     ),
+    # Per token bucket, the size in bundles below which XLA inlines an HLO
+    # that appears more than once instead of calling one shared copy
+    # (xla_tpu_deduplicated_hlo_min_bundle_count): `LO-HI:N` entries joined by
+    # `;` (`S:N` for one bucket), applied to the programs compiled for those
+    # buckets (compilation/tpu_compiler.py). Code placement only; same bits.
+    # Unset, or a bucket no entry names: the compiler's default.
+    "TPU_XLA_DEDUP_MIN_BUNDLES": env_str("TPU_XLA_DEDUP_MIN_BUNDLES", ""),
+    # Per token bucket, more XLA options for the programs compiled for those
+    # buckets (compilation/tpu_compiler.py): `LO-HI:name=value+name=value`
+    # entries joined by `;` (`S:...` for one bucket), e.g.
+    # `48-64:xla_tpu_prefer_conditional_same_overlay=true`. For code-placement
+    # options, which differ in what pays per bucket; nothing stops an option
+    # that changes numerics, so check any other option's bits. Unset: none.
+    "TPU_XLA_BUCKET_OPTIONS": env_str("TPU_XLA_BUCKET_OPTIONS", ""),
     # Pallas TP all-reduce on the activation's own [rows, hidden] layout when
     # rows is a multiple of this value (0, default: off). Off, the kernel runs
     # on a [16, w] view, and the relayout into the view (and back) is a copy
