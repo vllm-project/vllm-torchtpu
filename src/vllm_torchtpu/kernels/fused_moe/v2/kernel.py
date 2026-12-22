@@ -1002,12 +1002,11 @@ def _build_fused_ep_moe_kernel(
             # Scale-mirror DMAs need their own sems: waits are per-buffer.
             send_scl_sems, recv_scl_sem = (next(it) for _ in range(2))
             commit_sems = commit_scl_sems = None
-            mehop_sem = mehop_scl_sem = None
+            mehop_scl_sem = None
         else:
             commit_sems, send_sem, recv_sem = (next(it) for _ in range(3))
             (commit_scl_sems, send_scl_sem, recv_scl_sem) = (next(it) for _ in range(3))
             # Never cp_sem: its start+wait users must not consume these.
-            mehop_sem = next(it)
             mehop_scl_sem = next(it)
 
         me = rank_sm[0, 0]
@@ -1391,6 +1390,10 @@ def _build_fused_ep_moe_kernel(
                     slab_base + gather_payload_rows, jnp.int32(1) - wslot
                 )
 
+        def tiles_of(e):
+            """How many tile_m-row tiles expert e's slab rows take."""
+            return -(-expert_rows_sm[e] // tile_m)
+
         def expert_tiles(e, visit_i, carry):
             """One expert step: a fori_loop over its [tile_m, H] tiles."""
             # carry = (tile_count, <per-parity outstanding counts>, wslot):
@@ -1436,7 +1439,7 @@ def _build_fused_ep_moe_kernel(
 
             rows = expert_rows_sm[e]
             slab_base = expert_base_sm[e]
-            n_tiles = -(-rows // tile_m)
+            n_tiles = tiles_of(e)
             wslot = carry[-1]
             # Index windows alternate slots across the WHOLE visit list, so
             # the slot after this expert's last group is the one its
@@ -1465,22 +1468,33 @@ def _build_fused_ep_moe_kernel(
                     # contributes zero bytes either way.
                     lo = jnp.minimum(lo, hi)
                     src_block = lo - tile_block_base
-                    dst_block = contrib_off_sm[e, d] + (lo - run_start)
-
-                    @pl.when(overlap > 0)
-                    def _(
-                        src_block=src_block,
-                        dst_block=dst_block,
-                        overlap=overlap,
-                        parity=parity,
+                    # This shard's own run needs no slab: it is committed
+                    # straight to its arrival rows, which a copy from the
+                    # slab would otherwise move a second time.
+                    is_me = jnp.int32(d) == me
+                    dst_block = jnp.where(
+                        is_me, push_dst_sm[e, d], contrib_off_sm[e, d]
+                    ) + (lo - run_start)
+                    for dst_hbm, here in (
+                        (contrib_hbm, jnp.logical_not(is_me)),
+                        (recv_hbm, is_me),
                     ):
-                        pltpu.make_async_copy(
-                            out_vm.at[
-                                parity, pl.ds(src_block * ROWBLK, overlap * ROWBLK)
-                            ],
-                            contrib_hbm.at[pl.ds(dst_block * ROWBLK, overlap * ROWBLK)],
-                            commit_sems.at[parity],
-                        ).start()
+
+                        @pl.when(_and_nonempty(here, overlap))
+                        def _(
+                            src_block=src_block,
+                            dst_block=dst_block,
+                            overlap=overlap,
+                            parity=parity,
+                            dst_hbm=dst_hbm,
+                        ):
+                            pltpu.make_async_copy(
+                                out_vm.at[
+                                    parity, pl.ds(src_block * ROWBLK, overlap * ROWBLK)
+                                ],
+                                dst_hbm.at[pl.ds(dst_block * ROWBLK, overlap * ROWBLK)],
+                                commit_sems.at[parity],
+                            ).start()
 
                 # The tile's scales are one sublane wherever its rows
                 # went, so they commit once, outside the per-dest loop.
@@ -1951,15 +1965,14 @@ def _build_fused_ep_moe_kernel(
                     ).start()
 
         def push_expert(e, lo):
-            """Push expert e's remote rows from slab block `lo` on and hop its
-            own-dest region."""
-            # Remote pushes go per (expert, dest) at true length; run starts
-            # stay aligned, so recv positions are unchanged.
+            """Push expert e's remote rows from slab block `lo` on, and its
+            scale mirror."""
+            # A run may go out in per-tile pieces (`tile_body`), each clipped
+            # to the run's true length and landing at its own offset in the
+            # run's arrival rows, so recv positions are unchanged.
             push_rows(e, lo)
             for d in range(ep):
                 region_blocks = commit_len_sm[e, d]
-                src_block = contrib_off_sm[e, d]
-                dst_block = push_dst_sm[e, d]
                 is_me = jnp.int32(d) == me
 
                 # Scale mirror: the source tiles this run's rows fall in,
@@ -1978,17 +1991,13 @@ def _build_fused_ep_moe_kernel(
                             device_id_type=pl.DeviceIdType.MESH,
                         ).start()
 
+                # The own-destination rows were committed straight to their
+                # arrival rows (`commit_tile`); only the scale mirror hops.
                 # Safe to defer: recv is read only after the drain.
-                @pl.when(_and_nonempty(is_me, region_blocks))
-                def _():
-                    pltpu.make_async_copy(
-                        contrib_hbm.at[
-                            pl.ds(src_block * ROWBLK, region_blocks * ROWBLK)
-                        ],
-                        recv_hbm.at[pl.ds(dst_block * ROWBLK, region_blocks * ROWBLK)],
-                        mehop_sem,
-                    ).start()
-                    if moves_mirror:
+                if moves_mirror:
+
+                    @pl.when(_and_nonempty(is_me, region_blocks))
+                    def _():
                         src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
                         pltpu.make_async_copy(
                             cscl_hbm.at[pl.ds(src_sub, n_sub)],
@@ -2006,8 +2015,7 @@ def _build_fused_ep_moe_kernel(
             carry = drain_commits(carry)
             # The tile loop shipped every tile but the last two as the tile
             # two later found it in the slab (`tile_body`).
-            n_tiles = -(-expert_rows_sm[e] // tile_m)
-            push_expert(e, jnp.maximum(n_tiles - 2, 0) * tile_blocks)
+            push_expert(e, jnp.maximum(tiles_of(e) - 2, 0) * tile_blocks)
             return carry
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))
@@ -2034,12 +2042,8 @@ def _build_fused_ep_moe_kernel(
             if moves_mirror:
                 _rows_wait(send_scl_sem, cscl_hbm, count(host.COUNT_SEND_MIRROR))
                 _rows_wait(recv_scl_sem, rscl_hbm, count(host.COUNT_RECV_MIRROR))
-            # Deferred own-destination drain: the total sums my own-dest
-            # region lengths, and a skipped pair owes exactly zero rows.
-            self_blocks = commit_len_sm[0, me]
-            for g in range(1, g_local):
-                self_blocks = self_blocks + commit_len_sm[g, me]
-            _rows_wait(mehop_sem, recv_hbm, self_blocks * ROWBLK)
+            # The own-destination rows rode the commit sems (`commit_tile`);
+            # only the mirror's hop is still owed.
             if moves_mirror:
                 _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
@@ -2112,7 +2116,6 @@ def _build_fused_ep_moe_kernel(
                 pltpu.SemaphoreType.DMA((OUT_PARITIES,)),  # commit_scl_sems
                 pltpu.SemaphoreType.DMA,  # send_scl_sem
                 pltpu.SemaphoreType.DMA,  # recv_scl_sem
-                pltpu.SemaphoreType.DMA,  # mehop_sem
                 pltpu.SemaphoreType.DMA,  # mehop_scl_sem
             ]
         )

@@ -1139,7 +1139,8 @@ def shard_transport_tables_in_blocks(routing, me, *, e_total, ep):
     recv_base = routing.recv_base  # [d, s, g]
 
     not_me = jnp.arange(ep) != me
-    # contrib includes the own-dest region, which hops to recvbuf later.
+    # contrib spans the own-dest region too; a slab build commits those rows
+    # straight to recvbuf and leaves it unwritten.
     out_total = my_region_rows.sum(axis=0)  # [d] incl. me
     contrib_base = jnp.cumsum(out_total) - out_total  # [d]
     grp_off = jnp.cumsum(my_region_rows, axis=0) - my_region_rows  # [g, d]
