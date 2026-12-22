@@ -72,6 +72,7 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
     resolve_activation_name,
+    unpack_packed_fp4_kmajor_torch,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
@@ -364,6 +365,7 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         return fused_moe_gmm(**kwargs)
 
 
+_ALL_EXPERTS = slice(None)
 REQUANTIZED_BLOCK_SIZE = (
     int(envs.MOE_REQUANTIZE_BLOCK_SIZE) if envs.MOE_REQUANTIZE_BLOCK_SIZE else 512
 )
@@ -386,21 +388,13 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
 
     def _prebuild_w4a8(
         self,
-        layer: RoutedExperts,
+        layer: "TpuRoutedExperts",
         activation: str,
         w13_weight_padded: torch.Tensor,
         w2_weight_padded: torch.Tensor,
         orig_intermediate_size: int,
     ) -> Any | None:
-        """Admit the fused EP layout before the weights are quantized to it.
-
-        Runs on the padded but still-dequantized tensors: the requantized
-        layout is a function of their shapes and the block size, so admission
-        needs nothing lossy to have happened yet, and the meta tensors below
-        describe exactly what `_requantize_native_fp4` goes on to produce.
-        Shapes are read off those tensors rather than recomputed so the two
-        cannot drift apart. Returns the op, or None to leave this layer on GMM.
-        """
+        """Admit the full EP shard using the first chunk's padded dimensions."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_fused_moe_ep
 
         if not (
@@ -421,7 +415,8 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 block,
             )
             return None
-        experts, hidden, w13_channels = w13_weight_padded.shape
+        experts = layer.w13_weight.shape[0]
+        _, hidden, w13_channels = w13_weight_padded.shape
         inter = w2_weight_padded.shape[1]
         # Torch stores two FP4 values per element of a `float4_e2m1fn_x2`
         # tensor, so every shape here has its LAST axis halved against the
@@ -488,6 +483,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
     def _dequantize_and_pad(
         self,
         layer: "TpuRoutedExperts",
+        experts: slice = _ALL_EXPERTS,
     ) -> tuple[
         torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int
     ]:
@@ -504,18 +500,13 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         else:
             work_device = torch.device("cpu")
             dequantize = dequantize_mxfp4_packed
-        w1_scale = layer.w13_weight_scale.data.to(work_device)[
-            :, : self.intermediate_size, :
-        ]
-        w3_scale = layer.w13_weight_scale.data.to(work_device)[
-            :, self.intermediate_size :, :
-        ]
-        w2_scale = layer.w2_weight_scale.data.to(work_device)
+        w13_scale = layer.w13_weight_scale.data[experts].to(work_device)
+        w1_scale = w13_scale[:, : self.intermediate_size, :]
+        w3_scale = w13_scale[:, self.intermediate_size :, :]
+        w2_scale = layer.w2_weight_scale.data[experts].to(work_device)
 
-        # w13 packs w1|w3 as contiguous halves along dim 1, matching how the
-        # scales are sliced above.
-        w13_packed = layer.w13_weight.data.to(work_device)
-        w2_packed = layer.w2_weight.data.to(work_device)
+        w13_packed = layer.w13_weight.data[experts].to(work_device)
+        w2_packed = layer.w2_weight.data[experts].to(work_device)
         w1_packed = w13_packed[:, : self.intermediate_size, :]
         w3_packed = w13_packed[:, self.intermediate_size :, :]
 
@@ -524,8 +515,12 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         w2_dequant = dequantize(w2_packed, w2_scale, axis=2, out_dtype=torch.bfloat16)
         _w13_bias = getattr(layer, "w13_bias", None)
         _w2_bias = getattr(layer, "w2_bias", None)
-        w13_bias = _w13_bias.data.to(work_device) if _w13_bias is not None else None
-        w2_bias = _w2_bias.data.to(work_device) if _w2_bias is not None else None
+        w13_bias = (
+            _w13_bias.data[experts].to(work_device) if _w13_bias is not None else None
+        )
+        w2_bias = (
+            _w2_bias.data[experts].to(work_device) if _w2_bias is not None else None
+        )
 
         w13_weight = (
             torch.cat([w1_dequant, w3_dequant], dim=1).transpose(1, 2).contiguous()
@@ -539,22 +534,20 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         intermediate_padded = -(-orig_intermediate_size // 128) * 128
         hidden_padded = -(-orig_hidden_size // w13_block_size) * w13_block_size
 
-        w1_weight = w13_weight[:, :, :orig_intermediate_size]
-        w3_weight = w13_weight[:, :, orig_intermediate_size:]
         pad_intermediate = intermediate_padded - orig_intermediate_size
         pad_hidden = hidden_padded - orig_hidden_size
-        pad_spec_w13 = (0, pad_intermediate, 0, pad_hidden)
-
-        w13_weight_padded = torch.cat(
-            [
-                torch.nn.functional.pad(w1_weight, pad_spec_w13),
-                torch.nn.functional.pad(w3_weight, pad_spec_w13),
-            ],
-            dim=2,
-        )
-        w2_weight_padded = torch.nn.functional.pad(
-            w2_weight, (0, pad_hidden, 0, pad_intermediate)
-        )
+        if pad_intermediate or pad_hidden:
+            pad_spec_w13 = (0, pad_intermediate, 0, pad_hidden)
+            w13_weight = torch.cat(
+                [
+                    torch.nn.functional.pad(half, pad_spec_w13)
+                    for half in w13_weight.chunk(2, dim=2)
+                ],
+                dim=2,
+            )
+            w2_weight = torch.nn.functional.pad(
+                w2_weight, (0, pad_hidden, 0, pad_intermediate)
+            )
 
         w13_bias_padded = w2_bias_padded = None
         if w13_bias is not None:
@@ -575,8 +568,8 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             ).unsqueeze(1)
 
         return (
-            w13_weight_padded,
-            w2_weight_padded,
+            w13_weight,
+            w2_weight,
             w13_bias_padded,
             w2_bias_padded,
             orig_intermediate_size,
@@ -613,6 +606,50 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             w2_weight_scale,
         )
 
+    def _prepare_weights(self, layer: "TpuRoutedExperts", activation: str):
+        """Requantize one expert slice at a time and join only packed weights."""
+        device = layer.w13_weight.device
+        num_experts, channels, packed_hidden = layer.w13_weight.shape
+        # Size the chunk by the larger projection (two FP4 values per byte).
+        per_expert = channels * packed_hidden * 2 * torch.float32.itemsize
+        per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
+        if not envs.VLLM_TPU_MXFP4_DEVICE_DEQUANT:
+            per_chunk = num_experts
+        chunked = per_chunk < num_experts
+        op = None
+        chunks, biases13, biases2 = [], [], []
+        for start in range(0, num_experts, per_chunk):
+            w13, w2, b13, b2, inter = self._dequantize_and_pad(
+                layer, slice(start, start + per_chunk)
+            )
+            if start == 0:
+                op = self._prebuild_w4a8(layer, activation, w13, w2, inter)
+            # TorchTPU cannot concatenate native FP4 tensors.
+            weights = self._requantize_native_fp4(
+                w13, w2, inter, device, pack=chunked or op is None
+            )
+            if not chunked:
+                return weights, b13, b2, op
+            del w13, w2
+            if device.type == "tpu":
+                # Deferred execution could otherwise keep every chunk live.
+                synchronize_tensors(weights)
+            chunks.append(weights)
+            if b13 is not None:
+                biases13.append(b13)
+            if b2 is not None:
+                biases2.append(b2)
+
+        w13, w2, s13, s2 = (
+            torch.cat(parts, dim=0) for parts in zip(*chunks, strict=True)
+        )
+        if op is not None:
+            w13 = unpack_packed_fp4_kmajor_torch(w13)
+            w2 = unpack_packed_fp4_kmajor_torch(w2)
+        b13 = torch.cat(biases13, dim=0) if biases13 else None
+        b2 = torch.cat(biases2, dim=0) if biases2 else None
+        return (w13, w2, s13, s2), b13, b2, op
+
     def _release_source_weights(self, layer: RoutedExperts):
         del layer.w13_weight, layer.w2_weight
         del layer.w13_weight_scale, layer.w2_weight_scale
@@ -636,34 +673,16 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         )
 
         (
-            w13_weight_padded,
-            w2_weight_padded,
+            (
+                w13_weight_processed,
+                w2_weight_processed,
+                w13_weight_scale,
+                w2_weight_scale,
+            ),
             w13_bias_padded,
             w2_bias_padded,
-            orig_intermediate,
-        ) = self._dequantize_and_pad(layer)
-        # Decided before the quantization, not after: the two paths differ
-        # only in whether the fp4 pairs cross the bridge packed, and that is
-        # an argument to the quantizer.
-        op = self._prebuild_w4a8(
-            layer,
-            activation_str,
-            w13_weight_padded,
-            w2_weight_padded,
-            orig_intermediate,
-        )
-        (
-            w13_weight_processed,
-            w2_weight_processed,
-            w13_weight_scale,
-            w2_weight_scale,
-        ) = self._requantize_native_fp4(
-            w13_weight_padded,
-            w2_weight_padded,
-            orig_intermediate,
-            device,
-            pack=op is None,
-        )
+            op,
+        ) = self._prepare_weights(layer, activation_str)
         self._release_source_weights(layer)
 
         layer.w13_weight = torch.nn.Parameter(w13_weight_processed, requires_grad=False)
@@ -687,10 +706,13 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             to_sync.append(layer.w2_bias)
         synchronize_tensors(to_sync)
 
-        logger.info(
-            "DeepSeek-V4 MXFP4 weights processed and stored as native FP4 "
-            "for GMM kernel."
-        )
+        if device.type == "tpu":
+            logger.info(
+                "DeepSeek-V4 MXFP4 weights processed: %d local experts, "
+                "peak allocated HBM so far: %.2f GiB",
+                layer.w13_weight.shape[0],
+                torch.accelerator.max_memory_allocated(device) / 2**30,
+            )
         if layer.moe_config.moe_parallel_config.use_ep:
             moe_routing.validate_linear_ep_placement(layer)
         moe_routing.register_experts_start_buffer(layer, device=device)
