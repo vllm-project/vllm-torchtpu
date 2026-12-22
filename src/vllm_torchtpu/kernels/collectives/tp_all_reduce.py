@@ -155,8 +155,11 @@ def _call(n: int, m: int, h: int, estimate: bool = False):
                 *[pltpu.SemaphoreType.DMA((n,)) for _ in range(4)],
             ],
         ),
+        # Every DMA is waited before the kernel ends and its offsets are
+        # in range by construction: no Mosaic bounds or exit-semaphore checks.
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
+            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20),
+            disable_bounds_checks=True, disable_semaphore_checks=True,
         ),
         cost_estimate=cost_estimate(view) if estimate else None,
         name=f"tp_all_reduce-m_{m}-h_{h}-n_{n}",

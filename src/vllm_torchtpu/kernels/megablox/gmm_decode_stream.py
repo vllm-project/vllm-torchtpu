@@ -45,6 +45,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.kernels.megablox import gmm_v2 as _gmm
 from vllm_torchtpu.kernels.megablox import scale_pairs
@@ -53,6 +54,8 @@ _QB = 128  # quant block rows (NVFP4 requantized to block 128)
 _NCOL = 256  # output columns per matmul (MXU width)
 _SUB = 16  # bf16 sublane tiling of lhs / out rows
 _ACT_COLS = 512  # columns per activation / output-merge step
+_COLD_ROWS = 32  # entry rows above which fold compact 3 rolls a bucket (rare at decode)
+_WARM_ROWS = 64  # compact 3 buckets up to this many rows unroll their column loop by 2
 _VMEM_MARGIN = 2 << 20  # Mosaic internal scratch over vmem_bytes()
 
 
@@ -137,7 +140,7 @@ def eligible(
     return None
 
 
-def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
+def _kernel(*refs, rcap: int = 0, overlap: str = "", compact: int = 0, **kw):
     """Plain: lhs rows in, routed out rows out. With rcap > 0 (fold): hidden
     states in, combined token rows out (see gmm_decode_stream_fold)."""
     if not rcap:
@@ -150,7 +153,8 @@ def _kernel(*refs, rcap: int = 0, overlap: str = "", **kw):
         gs_ref, go_ref, None, w1_hbm, s1_hbm, w2_hbm, s2_hbm, out_hbm, x_ref,
         a_ref, None, None, w_ref, s_ref, ent_ref, cnt_ref, wsem, xsem, osem,
         fold=_Fold(
-            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap
+            vc_ref, hid_hbm, rev_ref, wt_ref, buf_ref, comb_ref, ost_ref, rcap, overlap,
+            compact,
         ),
         **kw,
     )
@@ -167,6 +171,12 @@ class _Fold(NamedTuple):
     rcap: int
     # "+"-joined items of TPU_MOE_DECODE_STREAM_FOLD_OVERLAP (see _fold_prep)
     overlap: str = ""
+    # Cold loops rolled (_col_steps): 0 none; 1 the per-entry activation and
+    # write-back, the combine matrix, combine k-slices and gather blocks; 2 also
+    # the mask zeroing, sanitize and every combine column block; 3 level 2's
+    # once-per-call loops, and every step (matmul columns too) of the buckets
+    # above _COLD_ROWS rows only (the smaller buckets' steps straight-line)
+    compact: int = 0
 
 
 def _stream(
@@ -214,6 +224,11 @@ def _stream(
     kbc = chunk // qb
     act_cols = math.gcd(chunk, _ACT_COLS)
     h_slot = 2 if fold is None else 0
+    level = 0 if fold is None else fold.compact
+
+    def rolled(mb) -> bool:
+        """Whether bucket mb runs its per-entry steps as loops."""
+        return level in (1, 2) or (level >= 3 and mb > _COLD_ROWS)
 
     # Entries in row order: each hit group split as gmm_v2's fill_metadata
     # splits it into tiles of at most mcap rows from the slab start. With
@@ -363,21 +378,21 @@ def _stream(
         s_slot = s_ref.at[slot]
         w_all = w_slot[...] if w_load == "full" else None
 
-        def scales(c0, blocks):
-            """f32 scales of the chunk's quant blocks `blocks`, columns c0 to c0+255."""
+        def scales(c0, blocks, high):
+            """f32 scales of the chunk's quant blocks `blocks`, columns c0 to
+            c0+255 (c0 counted within its half when packed and `high`)."""
             if not packed:
                 return s_slot[blocks, pl.ds(c0, _NCOL)]
-            high = c0 >= n // 2
-            words = s_slot[blocks, pl.ds(c0 - n // 2 if high else c0, _NCOL)]
-            return scale_pairs.unpack_half(words, high)
+            return scale_pairs.unpack_half(s_slot[blocks, pl.ds(c0, _NCOL)], high)
 
-        for c0 in range(0, n, _NCOL):
-            acc = a_ref[ai, 0:mb, c0 : c0 + _NCOL]
+        def col_block(c0, high):
+            s0 = c0 - n // 2 if high else c0  # c0 within its scale half
+            acc = a_ref[ai, 0:mb, pl.ds(c0, _NCOL)]
             if bf16:
                 # gmm_v2's dequantize-before-matmul: bf16(w) * bf16(scale)
                 # in bf16, one matmul over the slice (f32 sums per slice).
                 w = w_slot[:, pl.ds(c0, _NCOL)].astype(x.dtype)
-                sc = scales(c0, slice(None)).astype(x.dtype)
+                sc = scales(s0, slice(None), high).astype(x.dtype)
                 w = (w.reshape(kbc, qb, _NCOL) * sc[:, None, :]).reshape(chunk, _NCOL)
                 acc = acc + jnp.matmul(x, w, preferred_element_type=jnp.float32)
             else:
@@ -392,19 +407,37 @@ def _stream(
                         preferred_element_type=jnp.float32,
                     )
                     # [1, 256] row, broadcast over the rows (same products).
-                    acc = acc + blk * scales(c0, slice(kb, kb + 1))
-            a_ref[ai, 0:mb, c0 : c0 + _NCOL] = acc
+                    acc = acc + blk * scales(s0, slice(kb, kb + 1), high)
+            a_ref[ai, 0:mb, pl.ds(c0, _NCOL)] = acc
+
+        if level >= 3 and mb > _COLD_ROWS and w_all is None:
+            # A rare bucket: the column blocks of each half (the halves read
+            # different scale words) in a loop, two a step up to _WARM_ROWS
+            # rows (kernel bench: a 44-row entry +22 us rolled, +12 us so).
+            half = n // 2 if packed else n
+            unroll = 2 if mb <= _WARM_ROWS else 1
+            for lo in range(0, n, half):
+                def step(c0, lo=lo):
+                    col_block(pl.multiple_of(lo + c0, _NCOL), packed and lo > 0)
+
+                _col_steps(half // _NCOL, _NCOL, step, True, unroll)
+        else:
+            for c0 in range(0, n, _NCOL):
+                col_block(c0, packed and c0 >= n // 2)
 
         @pl.when(c == c1 - 1)
         def _():
             # h = act(gate, up), rounded to the lhs dtype (gmm_v2's h).
-            for c0 in range(0, f, act_cols):
-                gate = a_ref[0, 0:mb, c0 : c0 + act_cols]
-                up = a_ref[0, 0:mb, f + c0 : f + c0 + act_cols]
-                lo = c0 % chunk
-                x_ref[h_slot, c0 // chunk, 0:mb, lo : lo + act_cols] = (
+            def act(c0):
+                gate = a_ref[0, 0:mb, pl.ds(c0, act_cols)]
+                up = a_ref[0, 0:mb, pl.ds(f + c0, act_cols)]
+                xi = c0 // chunk
+                lo = _aligned(c0 - xi * chunk, act_cols)
+                x_ref[h_slot, xi, 0:mb, pl.ds(lo, act_cols)] = (
                     _gmm.gate_up_act(gate, up, fuse_act).astype(x_ref.dtype)
                 )
+
+            _col_steps(f // act_cols, act_cols, act, rolled(mb))
 
         @pl.when(c == ce - 1 if fold is not None else False)
         def _():
@@ -413,15 +446,19 @@ def _stream(
             span = win if shifted else mb
             i = lax.broadcasted_iota(jnp.int32, (span, act_cols), 0)
             mine = jnp.logical_and(i >= off, i < off + rows)
-            for c0 in range(0, n, act_cols):
-                xi, lo = divmod(c0, chunk)
+
+            def put(c0):
+                xi = c0 // chunk
+                lo = _aligned(c0 - xi * chunk, act_cols)
                 idx = (xi, pl.ds(a, span), pl.ds(lo, act_cols))
-                y = a_ref[1, 0:mb, c0 : c0 + act_cols]
+                y = a_ref[1, 0:mb, pl.ds(c0, act_cols)]
                 if shifted:
                     y = jnp.concatenate([y, jnp.zeros((_SUB, act_cols), y.dtype)])
                     y = pltpu.roll(y, off, 0)
                 y = y.astype(fold.buf_ref.dtype)
                 fold.buf_ref[idx] = jnp.where(mine, y, fold.buf_ref[idx])
+
+            _col_steps(n // act_cols, act_cols, put, rolled(mb))
 
         @pl.when(c == ce - 1 if fold is None else False)
         def _():
@@ -615,6 +652,27 @@ def _stream(
     lax.fori_loop(0, num_win, lambda w, carry: (fold_window(w), carry)[1], 0)
 
 
+def _col_steps(steps: int, cols: int, f, compact: bool, unroll: int = 1) -> None:
+    """f(c0) for c0 = 0, cols, ..., (steps - 1) * cols: straight-line, or with
+    ``compact`` in a loop (``unroll`` copies of f's code; for once-per-entry or
+    once-per-call work, where code size costs more than the loop)."""
+    if not compact:
+        for k in range(steps):
+            f(k * cols)
+        return
+
+    def step(k, carry):
+        f(pl.multiple_of(k * cols, cols))
+        return carry
+
+    lax.fori_loop(0, steps, step, 0, unroll=unroll)
+
+
+def _aligned(x, m):
+    """x, known to be a multiple of m (a Python int stays static)."""
+    return x if isinstance(x, int) else pl.multiple_of(x, m)
+
+
 def _when(cond, f) -> None:
     """f() under cond, a Python bool (decided at trace time) or a traced one."""
     if isinstance(cond, bool):
@@ -663,7 +721,8 @@ def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
     routed rows w_lo + [0, cap); its rows past T stay zero (their rev entries
     are -1)."""
     topk, num_tokens = fold.rev_ref.shape
-    for s0 in range(0, cap, _SLOT_BLOCK):
+
+    def block(s0):
         slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, num_tokens), 0) + (
             s0 + w_lo
         )
@@ -674,7 +733,9 @@ def _fold_comb_build(fold: _Fold, cap: int, w_lo=0) -> None:
                 fold.wt_ref[k : k + 1, :].astype(jnp.float32),
                 0.0,
             )
-        fold.comb_ref[:, s0 : s0 + _SLOT_BLOCK] = comb_t.T.astype(fold.comb_ref.dtype)
+        fold.comb_ref[:, pl.ds(s0, _SLOT_BLOCK)] = comb_t.T.astype(fold.comb_ref.dtype)
+
+    _col_steps(cap // _SLOT_BLOCK, _SLOT_BLOCK, block, fold.compact >= 1)
 
 
 def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
@@ -699,13 +760,15 @@ def _fold_prep(fold: _Fold, gathered: bool, w_lo=0) -> None:
             lo = pl.cdiv(valid, _SLOT_BLOCK) * _SLOT_BLOCK
         else:
             lo = jnp.int32(0)
-        for s0 in range(0, fold.rcap, _SLOT_BLOCK):
 
+        def zero(s0):
             @pl.when(jnp.logical_and(s0 >= lo, s0 < cap))
             def _():
-                buf[:, s0 : s0 + _SLOT_BLOCK, :] = jnp.zeros(
+                buf[:, pl.ds(s0, _SLOT_BLOCK), :] = jnp.zeros(
                     (buf.shape[0], _SLOT_BLOCK, buf.shape[2]), buf.dtype
                 )
+
+        _col_steps(fold.rcap // _SLOT_BLOCK, _SLOT_BLOCK, zero, fold.compact >= 2)
 
 
 def _fold_gather(
@@ -723,15 +786,15 @@ def _fold_gather(
     num_tokens = fold.ost_ref.shape[1]
     c1, mcap, _ = stage.shape
     valid = _fold_valid(fold, w_lo)
-    for t0 in range(0, num_tokens, mcap):
-        tb_rows = min(mcap, num_tokens - t0)
+
+    def token_block(t0, tb_rows, first: bool):
         copies = _fold_hidden_copies(fold, stage, sem, chunk, t0, tb_rows)
 
-        def start(copies=copies):
+        def start():
             for cp in copies:
                 cp.start()
 
-        if t0:
+        if not first:
             start()
         else:
             _when(
@@ -741,13 +804,16 @@ def _fold_gather(
             )
         for cp in copies:
             cp.wait()
-        for i in range(c1):
+
+        def sanitize(i):
             # 0 * NaN == NaN would reach every row; x * 0 is 0 for finite x.
             v = stage[i, 0:tb_rows, :]
             stage[i, 0:tb_rows, :] = jnp.where(v * 0 == 0, v, jnp.zeros_like(v))
-        rev = fold.rev_ref[:, t0 : t0 + tb_rows]
 
-        def block(b, carry, t0=t0, rev=rev, tb_rows=tb_rows):
+        _col_steps(c1, 1, sanitize, fold.compact >= 2)
+        rev = fold.rev_ref[:, pl.ds(t0, tb_rows)]
+
+        def block(b, carry):
             s0 = pl.multiple_of(b * _SLOT_BLOCK, _SLOT_BLOCK)
             slots_ = lax.broadcasted_iota(jnp.int32, (_SLOT_BLOCK, tb_rows), 0) + (
                 s0 + w_lo
@@ -763,10 +829,25 @@ def _fold_gather(
                     onehot, stage[i, 0:tb_rows, :], preferred_element_type=jnp.float32
                 )
                 g = g.astype(buf.dtype)
-                buf[idx] = g if t0 == 0 else jnp.where(hit, g, buf[idx])
+                buf[idx] = g if first else jnp.where(hit, g, buf[idx])
             return carry
 
         lax.fori_loop(0, pl.cdiv(valid, _SLOT_BLOCK), block, 0)
+
+    num_blocks = pl.cdiv(num_tokens, mcap)
+    rolled = num_blocks > 2 and num_tokens % mcap == 0 and mcap % 128 == 0
+    if fold.compact >= 1 and rolled:
+        # Every block after the first in a loop: one copy of its code.
+        token_block(0, mcap, True)
+
+        def later(j, carry):
+            token_block(pl.multiple_of(j * mcap, mcap), mcap, False)
+            return carry
+
+        lax.fori_loop(1, num_blocks, later, 0)
+        return
+    for t0 in range(0, num_tokens, mcap):
+        token_block(t0, min(mcap, num_tokens - t0), t0 == 0)
 
 
 def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> None:
@@ -789,7 +870,7 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
         if in_place:
             return pltpu.make_async_copy(
                 buf.at[ci, pl.ds(0, num_tokens)],
-                out_hbm.at[:, pl.ds(ci * chunk, chunk)],
+                out_hbm.at[:, pl.ds(_aligned(ci * chunk, chunk), chunk)],
                 osem.at[0],
             )
         return pltpu.make_async_copy(
@@ -802,7 +883,7 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
         row = lax.broadcasted_iota(jnp.int32, (cap, cols), 0)
 
         def block(xi, lo):
-            rows = buf[xi, 0:cap, lo : lo + cols]
+            rows = buf[xi, 0:cap, pl.ds(lo, cols)]
             if "mask" not in fold.overlap:
                 # Rows past the valid prefix were never written.
                 rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
@@ -810,11 +891,26 @@ def _fold_combine(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo=0) -> 
                 comb[0:num_tokens, :cap], rows, preferred_element_type=jnp.float32
             ).astype(buf.dtype)
 
-        if in_place:
+        if in_place and fold.compact >= 2:
+            def col_block(c0):
+                xi = c0 // chunk
+                lo = pl.multiple_of(c0 - xi * chunk, cols)
+                buf[xi, 0:num_tokens, pl.ds(lo, cols)] = block(xi, lo)
+                # A k-slice leaves once its last column block is in place.
+                pl.when(lo == chunk - cols)(lambda: out_copy(xi).start())
+
+            _col_steps(buf.shape[0] * chunk // cols, cols, col_block, True)
             for xi in range(buf.shape[0]):
+                out_copy(xi).wait()
+            return
+        if in_place:
+            def k_slice(c0):
+                xi = c0 // chunk
                 for lo in range(0, chunk, cols):
-                    buf[xi, 0:num_tokens, lo : lo + cols] = block(xi, lo)
+                    buf[xi, 0:num_tokens, pl.ds(lo, cols)] = block(xi, lo)
                 out_copy(xi).start()
+
+            _col_steps(buf.shape[0], chunk, k_slice, fold.compact >= 1)
             for xi in range(buf.shape[0]):
                 out_copy(xi).wait()
             return
@@ -846,20 +942,32 @@ def _fold_combine_add(fold: _Fold, out_hbm, osem, chunk: int, cols: int, w_lo) -
         _fold_comb_build(fold, rcap, w_lo)
     row = lax.broadcasted_iota(jnp.int32, (rcap, cols), 0)
 
+    def col_block(xi, lo):
+        col = pl.multiple_of(xi * chunk + lo, cols)
+        blk = out_hbm.at[:, pl.ds(col, cols)]
+        prev = pltpu.make_async_copy(blk, ost.at[0], osem.at[0])
+        prev.start()
+        rows = buf[xi, 0:rcap, pl.ds(lo, cols)]
+        rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
+        y = jnp.dot(comb[0:num_tokens, :], rows, preferred_element_type=jnp.float32)
+        prev.wait()
+        ost[0] = (y + ost[0].astype(jnp.float32)).astype(ost.dtype)
+        done = pltpu.make_async_copy(ost.at[0], blk, osem.at[0])
+        done.start()
+        done.wait()
+
+    if fold.compact >= 2:
+        def step(k, carry):
+            xi = k // (chunk // cols)
+            col_block(xi, pl.multiple_of(k * cols - xi * chunk, cols))
+            return carry
+
+        lax.fori_loop(0, buf.shape[0] * chunk // cols, step, 0)
+        return
+
     def k_slice(xi, carry):
         for lo in range(0, chunk, cols):
-            col = pl.multiple_of(xi * chunk + lo, cols)
-            blk = out_hbm.at[:, pl.ds(col, cols)]
-            prev = pltpu.make_async_copy(blk, ost.at[0], osem.at[0])
-            prev.start()
-            rows = buf[xi, 0:rcap, lo : lo + cols]
-            rows = jnp.where(row < valid, rows, jnp.zeros_like(rows))
-            y = jnp.dot(comb[0:num_tokens, :], rows, preferred_element_type=jnp.float32)
-            prev.wait()
-            ost[0] = (y + ost[0].astype(jnp.float32)).astype(ost.dtype)
-            done = pltpu.make_async_copy(ost.at[0], blk, osem.at[0])
-            done.start()
-            done.wait()
+            col_block(xi, lo)
         return carry
 
     lax.fori_loop(0, buf.shape[0], k_slice, 0)
@@ -1043,6 +1151,7 @@ def gmm_decode_stream_fold(
     interpret: bool = False,
     w_load: str = "tile",
     overlap: str = "",
+    compact: int = 0,
 ) -> jax.Array:
     """bounded_onehot_combine(gmm_decode_stream_mlp(bounded_onehot_permute(
     hidden)), weights) as one kernel, for any valid_count.
@@ -1101,6 +1210,7 @@ def gmm_decode_stream_fold(
         _kernel,
         rcap=rcap,
         overlap=overlap,
+        compact=compact,
         num_groups=g,
         chunk=chunk_rows,
         slots=slots,
@@ -1153,12 +1263,13 @@ def gmm_decode_stream_fold(
         ),
         name=f"gmm_decode_stream_fold-g_{g}-t_{num_tokens}-k_{k1}-f_{f}"
         f"-c_{chunk_rows}x{slots}-r_{rcap}-b_{'_'.join(map(str, buckets))}"
-        f"{'-o_' + overlap.replace('+', '_') if overlap else ''}",
-        cost_estimate=pl.CostEstimate(
+        f"{'-o_' + overlap.replace('+', '_') if overlap else ''}"
+        f"{f'-compact{compact}' if compact else ''}",
+        cost_estimate=cost_hint.estimate("fold", num_tokens, pl.CostEstimate(
             flops=2 * size_m * (k1 * n + f * n),
             bytes_accessed=w_bytes + num_tokens * (k1 + n) * 2,
             transcendentals=0,
-        ),
+        )),
     )(
         group_sizes,
         group_offset,

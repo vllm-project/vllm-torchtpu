@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import functools
+import re
 from typing import NamedTuple
 
 import jax
@@ -2056,7 +2057,7 @@ def _route_plan_fold_moe(
         hidden_states, revert_t, weights, valid_count, w1, w2, group_sizes,
         w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
         fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
-        overlap=_fold_overlap(num_tokens),
+        overlap=_fold_overlap(num_tokens), compact=_fold_compact(num_tokens),
     )
 
 
@@ -2175,10 +2176,10 @@ def _stream_fold_plan(
         _fold_logged.add((num_tokens, rcap))
         logger.info(
             "TPU_MOE_DECODE_STREAM_FOLD_COMBINE=%s on: T=%d routed rows %d, "
-            "rows in VMEM %d (%s), stream %d:%d, overlap %r",
+            "rows in VMEM %d (%s), stream %d:%d, overlap %r, compact %d",
             envs.TPU_MOE_DECODE_STREAM_FOLD_COMBINE, num_tokens, rows, rcap,
             "all" if rcap >= rows else "more in further windows", chunk, slots,
-            _fold_overlap(num_tokens),
+            _fold_overlap(num_tokens), _fold_compact(num_tokens),
         )
     return chunk, slots, rcap
 
@@ -2200,6 +2201,28 @@ def _fold_overlap(num_tokens: int) -> str:
     return "+".join(items)
 
 
+def _fold_compact(num_tokens: int) -> int:
+    """gmm_decode_stream_fold's compact level for this bucket from
+    TPU_MOE_DECODE_STREAM_FOLD_COMPACT: ``<lo>-<hi>[:<level>]`` entries (level 1,
+    2 or 3, default 2) separated by ``;`` or ``,``; 0 outside them."""
+    raw = (envs.TPU_MOE_DECODE_STREAM_FOLD_COMPACT or "").strip()
+    spans = []
+    for span in filter(None, (x.strip() for x in raw.replace(",", ";").split(";"))):
+        m = re.fullmatch(r"(\d+)\s*-\s*(\d+)(?:\s*:\s*([123]))?", span)
+        if m is None or int(m.group(1)) > int(m.group(2)):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: "
+                "want <lo>-<hi>[:<level 1|2|3>][;...], lo <= hi"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2))
+        if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in spans):
+            raise ValueError(
+                f"TPU_MOE_DECODE_STREAM_FOLD_COMPACT={raw!r}: {span!r} overlaps"
+            )
+        spans.append((lo, hi, int(m.group(3) or 2)))
+    return next((lvl for lo, hi, lvl in spans if lo <= num_tokens <= hi), 0)
+
+
 def _stream_fold_moe(
     fold, hidden_states, w1, w1_scale, w2, w2_scale, group_sizes,
     argsort_revert_indices, topk_weights_flat, valid_mask_flat, valid_count, *,
@@ -2219,7 +2242,7 @@ def _stream_fold_moe(
         hidden_states, argsort_revert_indices, weights, valid_count,
         w1, w2, group_sizes, w1_scale, w2_scale, jnp.array([0], dtype=jnp.int32),
         fuse_act=activation, chunk_rows=chunk, slots=slots, rcap=rcap,
-        overlap=_fold_overlap(num_tokens),
+        overlap=_fold_overlap(num_tokens), compact=_fold_compact(num_tokens),
     )
 
 

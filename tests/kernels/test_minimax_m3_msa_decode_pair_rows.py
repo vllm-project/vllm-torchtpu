@@ -360,11 +360,11 @@ def test_pair_tail_unsorted_same_bits(served):
 
 def test_decode_heads_per_step_policy():
     """Heads of up to 4 tiles keep one KV head a grid step; of 5-8 the most
-    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the fewest
+    heads whose tiles fit `DECODE_TILES_PER_STEP`; larger heads the most
     whose tiles fill whole sets."""
     hps = msa_attention_lse.decode_heads_per_step
     assert [hps(t, 4) for t in (2, 4, 6, 8, 12, 16, 20, 24, 28, 32, 36, 64)] == [
-        1, 1, 4, 4, 2, 1, 2, 1, 2, 1, 1, 1
+        1, 1, 4, 4, 4, 4, 2, 2, 2, 2, 1, 1
     ]
     assert hps(6, 2) == 2
 
@@ -391,11 +391,11 @@ def _run_one_call(served, args, reqs, rows, ids, **patch):
 
 
 @pytest.mark.parametrize("ids", [False, True])
-@pytest.mark.parametrize("reqs", [6, 8, 12])
+@pytest.mark.parametrize("reqs", [6, 8, 12, 16])
 def test_heads_per_step_same_bits(served, reqs, ids):
-    """Paired one-call calls whose KV head's tiles leave a set short take
-    several heads' tiles a grid step (`decode_heads_per_step`; 4 KV heads at
-    16 / 32 / 48 / 96 tokens): the bits of one head a step, with the table
+    """Paired one-call calls take several KV heads' tiles a grid step
+    (`decode_heads_per_step`; 4 KV heads at 48 / 64 / 96 / 128 tokens, q
+    copied by the call at 128): the bits of one head a step, with the table
     rows streamed or the pages from the work list."""
     rows = 512
     args = _inputs(np.random.default_rng(reqs * 13 + ids), 4, 16, reqs, rows, 10)
@@ -409,7 +409,7 @@ def test_heads_per_step_same_bits(served, reqs, ids):
     served.setattr(msa_attention_lse, "_attention_call", spy)
     policy = msa_attention_lse.decode_heads_per_step
     ref = _run_one_call(
-        served, args, reqs, rows, ids, decode_heads_per_step=lambda t, h: 1
+        served, args, reqs, rows, ids, decode_heads_per_step=lambda t, h, body: 1
     )
     got = _run_one_call(served, args, reqs, rows, ids, decode_heads_per_step=policy)
     assert steps == [reqs, reqs * policy(reqs, 4)]
@@ -433,6 +433,98 @@ def test_heads_per_step_needs_sorted_work_list(served):
     ref = _run(args, 16, served, "")
     got = _run_one_call(served, args, 6, 512, False)
     assert steps[-1] == 6, steps
+    _same(ref, got)
+
+
+@pytest.mark.parametrize("lean", [False, True])
+@pytest.mark.parametrize("reqs", [6, 8, 12, 16])
+def test_small_sets_same_bits(served, reqs, lean):
+    """TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: paired one-call calls of 48 / 64 /
+    96 / 128 tokens run 4-tile sets without lean sets on the narrow widths (2
+    KV heads a grid step at 48; at 128 the whole table and several-set heads),
+    or with lean sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN): the bits of
+    the default 8-tile lean call on the wide widths."""
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp
+
+    rows = 512
+    tokens = reqs * 8
+    args = _inputs(np.random.default_rng(reqs * 19), 4, 16, reqs, rows, 12)
+    sets = []
+    orig = msa_attention_lse._attention_call
+
+    def spy(*a, **k):
+        sets.append(k.get("pair"))
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_attention_call", spy)
+
+    def run(small, widths):
+        served.setenv(msa_attention_lse.DECODE_SMALL_SETS_ENV, small)
+        served.setenv(
+            msa_attention_lse.DECODE_SMALL_SETS_LEAN_ENV, small if lean else ""
+        )
+        served.setenv(msa_attention_lse.DECODE_OPT_ENV, "pair+rows")
+        jax.clear_caches()
+        q, kv, sel, local, limit, table, sc = args
+        return msa_attention_lse.msa_sparse_attention_lse_heads(
+            q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8,
+            scale_cache=sc, interpret=True, head_major=True, pages_per_step=16,
+            step_widths=widths, token_base=jnp.asarray(
+                (np.arange(tokens) // 8) * rows, jnp.int32
+            ), row_words=rows,
+        )  # fmt: skip
+
+    ref = run("", msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE)
+    assert msa_attention_lse.decode_small_sets(tokens) is False
+    got = run(f"{tokens}-{tokens}", msa_dcp.DECODE_PAIR_STEP_WIDTHS)
+    assert msa_attention_lse.decode_small_sets(tokens)
+    assert msa_attention_lse.decode_lean(tokens) is lean
+    assert not msa_attention_lse.decode_wide_widths(tokens)
+    assert sets == [8, 4], sets
+    _same(ref, got)
+
+
+def test_work_list_in_call_intervals(monkeypatch):
+    """TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL names the token counts whose
+    calls build their work list in the call."""
+    env = msa_attention_lse.WORK_LIST_IN_CALL_ENV
+    monkeypatch.setenv(env, "16-32;64-64;256-512")
+    in_call = msa_attention_lse.decode_work_list_in_call
+    got = [in_call(t) for t in (16, 32, 48, 64, 96, 512)]
+    assert got == [True, True, False, True, False, True]
+    monkeypatch.setenv(env, "")
+    assert not msa_attention_lse.decode_work_list_in_call(16)
+    for bad in ("64-32", "16-32;x"):
+        monkeypatch.setenv(env, bad)
+        with pytest.raises(ValueError):
+            msa_attention_lse.decode_work_list_in_call(16)
+
+
+@pytest.mark.parametrize(
+    "reqs,wide", [(2, ()), (6, ()), (8, (0, 5)), (16, ()), (18, (3,)), (24, ())]
+)
+def test_work_list_in_call_same_bits(served, reqs, wide):
+    """Paired one-call calls whose work list carries the pages build it in
+    the attention call (`_DECODE_WORK_LIST_IN_CALL`), not in a kernel of its
+    own: the same bits (16 .. 192 tokens, q copied by the call from 128, tiles
+    of two groups, steps of several KV heads and of one)."""
+    rows = 512
+    rng = np.random.default_rng(reqs * 7 + len(wide))
+    args = _inputs(rng, 4, 16, reqs, rows, 6, wide)
+    kernels = []
+    orig = msa_attention_lse._packed_work_kernel
+
+    def spy(*a, **k):
+        kernels.append(k.get("table_rows") is not None)
+        return orig(*a, **k)
+
+    served.setattr(msa_attention_lse, "_packed_work_kernel", spy)
+    served.setenv(msa_attention_lse.WORK_LIST_IN_CALL_ENV, "1-512")
+    ref = _run_one_call(served, args, reqs, rows, True, _DECODE_WORK_LIST_IN_CALL=False)
+    assert kernels == [True], kernels
+    kernels.clear()
+    got = _run_one_call(served, args, reqs, rows, True, _DECODE_WORK_LIST_IN_CALL=True)
+    assert kernels == [], "the call builds its work list itself"
     _same(ref, got)
 
 

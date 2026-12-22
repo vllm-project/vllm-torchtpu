@@ -81,6 +81,16 @@ def test_layout_table(order, balanced):
             assert dx == (d.core_on_chip == 0)
 
 
+@pytest.mark.parametrize("order", ORDERS)
+def test_code_table_is_the_table(order):
+    """The kernel's compiled-in table reads every entry of `layout_table`."""
+    tab = rh.layout_table(_devices(order))
+    code = rh._CodeTable(tuple(int(v) for v in tab.ravel()))
+    for row in range(tab.shape[0]):
+        for i in range(N):
+            assert int(code[row, jnp.int32(i)]) == tab[row, i]
+
+
 @pytest.fixture
 def interpret(monkeypatch):
     if len(jax.devices()) < N:
@@ -111,11 +121,13 @@ def _ranks():
     return np.arange(N, dtype=np.int32).reshape(N, 1)
 
 
-def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None):
+def _run_rh(parts, order, mode, nparts=1, balanced=True, q_group_min_rows=None,
+            xchg=False):
     tab = rh.layout_table(_devices(order), balanced)
     rows = parts.shape[1]
     f = _shard(lambda x, r: rh.all_reduce(x, r, tab, mode, nparts,
-                                          q_group_min_rows=q_group_min_rows), 2)
+                                          q_group_min_rows=q_group_min_rows,
+                                          xchg=xchg), 2)
     out = f(jnp.asarray(parts.reshape(N * rows, -1), jnp.bfloat16), _ranks())
     return np.asarray(out.astype(jnp.float32)).reshape(N, rows, -1)
 
@@ -173,17 +185,18 @@ def test_flat_kernel_exact_at_large_rows(interpret, rows, direct_rows):
         np.testing.assert_array_equal(got[i], want)
 
 
+@pytest.mark.parametrize("xchg", (False, True))
 @pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(8, 1), (16, 2), (24, 3)])
-def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts):
+def test_rh_integer_sums_are_exact(interpret, mode, order, rows, nparts, xchg):
     """Every chunk part lands in its place on every core."""
     hidden = 3072
     d = np.arange(N)[:, None, None]
     r = np.arange(rows)[None, :, None]
     c = np.arange(hidden)[None, None, :] // 128
     parts = (((d + 1) * 3 + r * 5 + c * 7) % 11 - 5).astype(np.float32)
-    out = _run_rh(parts, order, mode, nparts)
+    out = _run_rh(parts, order, mode, nparts, xchg=xchg)
     for i in range(N):
         np.testing.assert_array_equal(out[i], parts.sum(0))
 
@@ -212,12 +225,14 @@ def _tree_ref(parts, order, mode, balanced=True):
     return out
 
 
+@pytest.mark.parametrize("xchg", (False, True))
 @pytest.mark.parametrize("mode", ("f32", "bf16"))
 @pytest.mark.parametrize("order", ORDERS)
 @pytest.mark.parametrize("rows,nparts", [(32, 1), (96, 2)])
-def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts):
+def test_rh_bits_follow_the_tree(interpret, mode, order, rows, nparts, xchg):
+    """xchg: the third-level exchange sums the same pairs, the same bits."""
     parts = _random_parts(rows, H, seed=rows + 3)
-    got = _run_rh(parts, order, mode, nparts)
+    got = _run_rh(parts, order, mode, nparts, xchg=xchg)
     want = _tree_ref(parts, order, mode)
     for i in range(N):
         np.testing.assert_array_equal(got[i], want)
@@ -744,7 +759,7 @@ def test_size_routing(monkeypatch, rows, max_bytes, rh_min, want):
     monkeypatch.setattr(par.hier_ar, "all_reduce",
                         lambda x, r, t, d=0, m="ag": calls.append("hier") or x)
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
@@ -784,7 +799,7 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
     par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
     calls = []
     monkeypatch.setattr(par.rh_ar, "all_reduce",
-                        lambda x, r, t, m="f32", p=1, e=False, g=None:
+                        lambda x, r, t, m="f32", p=1, e=False, g=None, xc=False:
                         calls.append("rh") or x)
     monkeypatch.setattr(par.qar, "all_reduce_v2", lambda x, r, t: calls.append("qar") or x)
     monkeypatch.setattr(par.lax, "psum", lambda x, a: calls.append("psum") or x)
@@ -794,6 +809,28 @@ def test_rh_max_rows_routing(monkeypatch, rows, mode, rh_max, want):
                      rh_max_rows=rh_max)
     body(np.zeros((rows, H), np.float32), None)
     assert calls == [want]
+
+
+def test_rh_transport(monkeypatch):
+    par = pytest.importorskip("vllm_torchtpu.distributed.pallas_all_reduce")
+    monkeypatch.delenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", raising=False)
+    assert par.rh_transport(64, H, 2) == (False, 2)
+    assert par.rh_transport(96, H, 2) == (True, 3)
+    assert par.rh_transport(192, H, 2) == (True, 3)
+    assert par.rh_transport(208, H, 2) == (True, 3)
+    assert par.rh_transport(224, H, 2) == (True, 2)
+    assert par.rh_transport(512, H, 2) == (True, 2)
+    assert par.rh_transport(128, 4096, 2) == (False, 2)  # no plan for that size
+    plan = "64-128:xchg:1, 160-160:rh:3"
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", plan)
+    assert par.rh_transport(64, H, 2) == (True, 1)
+    assert par.rh_transport(160, H, 2) == (False, 3)
+    assert par.rh_transport(192, H, 2) == (False, 2)
+    monkeypatch.setenv("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", "none")
+    assert par.rh_transport(128, H, 2) == (False, 2)
+    for bad in ("64:xchg:2", "64-32:xchg:2", "64-64:i8:2", "64-64:xchg:0"):
+        with pytest.raises(ValueError):
+            par.parse_rh_plan(bad)
 
 
 def test_rh_extended_vmem_fallback():

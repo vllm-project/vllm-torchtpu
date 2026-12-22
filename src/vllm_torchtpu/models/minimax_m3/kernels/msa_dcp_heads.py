@@ -45,6 +45,7 @@ from jax.experimental import pallas as pl
 from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
     msa,
@@ -54,6 +55,7 @@ from vllm_torchtpu.models.minimax_m3.kernels import (
     msa_dcp_fused4,
     msa_dcp_gather,
     msa_dcp_merge_rh,
+    msa_dcp_send_merge,
     msa_exchange_sc,
     msa_fp4,
     msa_prefill_pairs,
@@ -627,13 +629,37 @@ def _dcp_attend(
         scale_cache=scale_cache,
         interpret=interpret,
     )
+    num_kv_heads = candidates.shape[1] // (2 * topk)
+    send = (
+        not fold
+        and not merge_a2a
+        and scale_cache is not None
+        and msa_dcp_send_merge.applies(
+            q_all.shape[0], q_all.shape[1], num_kv_heads, q_all.shape[2], dcp
+        )
+    )
+    pairs = (
+        send
+        and msa_dcp_send_merge.pairs_apply(q_all.shape[0])
+        and msa_dcp_send_merge.pairs_ok(rh_table)
+    )
+    if send:
+        attend["dcp_send"] = (
+            msa_dcp_send_merge.spec(
+                axis, dcp, pairs,
+                tight_vmem=msa_dcp_send_merge.tight_vmem_applies(q_all.shape[0]),
+            ),
+            msa_dcp_send_merge.head_order(
+                rank, rh_table, q_all.shape[1], num_kv_heads, dcp
+            ),
+        )
     if cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
     ):
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
-        out, lse = msa_dcp.msa_attend_selected_dcp(
+        out, lse, *sent = msa_dcp.msa_attend_selected_dcp(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
     else:
@@ -643,8 +669,13 @@ def _dcp_attend(
             )
         else:
             cand_all = jax.lax.all_gather(candidates, axis, axis=0)
-        out, lse = msa_dcp.msa_attend_dcp(
+        out, lse, *sent = msa_dcp.msa_attend_dcp(
             q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
+        )
+    if send:
+        return msa_dcp_send_merge.finish(
+            out, lse, *sent, rank, num_kv_heads=num_kv_heads, pairs=pairs,
+            interpret=interpret,
         )
     return merge_partials(
         out,
@@ -693,7 +724,8 @@ def cand_exchange_applies(
 
 @functools.cache
 def _exchange_merge_call(
-    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool
+    dcp: int, width: int, lanes: int, topk: int, axis: str, interpret: bool,
+    num_tokens: int = 0,
 ):
     """One call of `exchange_selection`'s collectives and merge: ``words
     [dcp, width, lanes]`` int32 (block ``d`` for rank ``d``) ->
@@ -772,6 +804,7 @@ def _exchange_merge_call(
             collective_id=msa_dcp_gather.COLLECTIVE_ID, disable_semaphore_checks=True
         ),
         interpret=pltpu.InterpretParams() if interpret else False,
+        cost_estimate=cost_hint.estimate("exchange", num_tokens),
         name="minimax_m3_msa_dcp_exchange_selection",
     )
 
@@ -814,7 +847,9 @@ def exchange_selection(
     # Tokens on whole lane tiles; the padded lanes merge to picks sliced off.
     lanes = -(-part // 128) * 128
     send = jnp.pad(send, ((0, 0), (0, 0), (0, lanes - send.shape[-1])))
-    call = _exchange_merge_call(dcp, send.shape[1], lanes, topk, axis, interpret)
+    call = _exchange_merge_call(
+        dcp, send.shape[1], lanes, topk, axis, interpret, num_tokens
+    )
     rank = jnp.asarray(rank, jnp.int32).reshape(1)
     picks = call(rank, send)[0][:, :, :part]  # rank h * replicas + j: head h, share j
     return (

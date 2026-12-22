@@ -131,7 +131,8 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
           rh_min_rows: int = 0, rh_mode: str = "f32", rh_parts: int = 2,
           rh_max_rows: int = 0, estimate: bool = False):
     """``estimate``: the flat and RH kernel calls state their duration to XLA
-    (`kernel.cost_estimate`; the two-level kernel always does)."""
+    (`kernel.cost_estimate`; the two-level kernel always does). The RH
+    kernel's transport and parts per bucket: `rh_transport`."""
 
     def body(x, rank):
         rows, hidden = x.shape
@@ -162,8 +163,9 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
                                rh_mode, rows, hidden)
             # Its own range (up to the kernel's VMEM cap), independent of the
             # flat kernel's byte cap.
-            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, rh_parts, estimate,
-                                   RH_Q_GROUP_MIN_ROWS)
+            xchg, parts = rh_transport(rows, hidden, rh_parts, rh_mode)
+            out = rh_ar.all_reduce(x, rank, rh_tab, rh_mode, parts, estimate,
+                                   RH_Q_GROUP_MIN_ROWS, xchg)
         elif 0 < kernel.view_bytes(rows, hidden, n) <= max_bytes:
             if hier:
                 out = hier_ar.all_reduce(x, rank, hier_tab, direct_rows, hier_mode)
@@ -174,6 +176,46 @@ def _body(n: int, max_bytes: int, axis: str, direct_rows: int = 0,
         return _qdq(out) if qdq else out
 
     return body
+
+
+def parse_rh_plan(spec: str) -> tuple[tuple[int, int, bool, int], ...]:
+    """TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN: comma-separated LO-HI:TRANSPORT:PARTS
+    entries, TRANSPORT rh or xchg (e.g. "96-192:xchg:3,224-512:xchg:2"), in
+    `tp_all_reduce_rh.PLANS`' form; "none" is the empty plan."""
+    plan = []
+    for entry in filter(None, (e.strip() for e in spec.split(","))):
+        if entry == "none":
+            continue
+        try:
+            span, transport, parts = entry.split(":")
+            lo, hi = (int(v) for v in span.split("-"))
+            parts = int(parts)
+        except ValueError as e:
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN entry {entry!r}: "
+                             "want LO-HI:TRANSPORT:PARTS") from e
+        if transport not in ("rh", "xchg") or not 0 < lo <= hi or parts < 1:
+            raise ValueError(f"TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN entry {entry!r}: "
+                             "TRANSPORT rh or xchg, 0 < LO <= HI, PARTS >= 1")
+        plan.append((lo, hi, transport == "xchg", parts))
+    return tuple(plan)
+
+
+def rh_plan(hidden: int) -> tuple[tuple[int, int, bool, int], ...]:
+    """The RH kernel's bf16 / f32 plan for this hidden size:
+    TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN when set, else `tp_all_reduce_rh.PLANS`."""
+    spec = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN
+    return parse_rh_plan(spec) if spec else rh_ar.PLANS.get(hidden, ())
+
+
+def rh_transport(rows: int, hidden: int, parts: int,
+                 mode: str = "bf16") -> tuple[bool, int]:
+    """(xchg, parts) of the RH kernel's call of [rows, hidden] in ``mode``: the
+    plan's (`rh_plan`) for a bf16 / f32 call; rows outside it, and the int8
+    modes, run the default transport with ``parts``
+    (TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS)."""
+    if mode in rh_ar.Q_MODES:
+        return False, parts
+    return rh_ar.planned(rows, rh_plan(hidden)) or (False, parts)
 
 
 def rh_applies(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: int = 0,
@@ -214,7 +256,8 @@ def rh_extended(rows: int, hidden: int, n: int, rh_min_rows: int, rh_max_rows: i
     elif rh_mode == "bf16":
         rh_max_rows = min(rh_max_rows, RH_EXT_BF16_MAX_ROWS)
         ok = True
-        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False)
+        xchg, _ = rh_transport(rows, hidden, 1)
+        vmem = rh_ar.vmem_bytes(rows, hidden, rh_mode, False, xchg)
     else:
         return False
     return (ok and 0 < rh_min_rows <= rows <= rh_max_rows and n == 8
@@ -815,13 +858,16 @@ def arm(hidden: int, device: torch.device) -> bool:
     hier_tab = _hier_table(mesh, n, hidden)
     rh_tab = _rh_table(mesh, n)
     op_args = (mesh, max_bytes, direct_rows, 0, 0, hier_tab, rh_tab)
-    op = _make_op(*op_args)
+    op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
     rank = torch.tensor([[mesh_index]], dtype=torch.int32, device=device)
     failures = _gather(_selftest(op, rank, mesh_index, n, hidden, device))
     if any(failures):
         raise RuntimeError(
             f"tp_all_reduce: self-test failed (rows per rank): {failures}"
         )
+    if envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE:
+        logger.info("tp_all_reduce: flat / RH calls state their duration"
+                    " (TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)")
     if hier_tab is not None:
         hier_test_rows = max(min(32, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_ROWS) // 8 * 8, 8,
                              -(-envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS // 8) * 8)
@@ -852,13 +898,23 @@ def arm(hidden: int, device: torch.device) -> bool:
         else:
             # The int8 modes are not exact on integers (qar's 0.03 bound).
             quantized = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE in rh_ar.Q_MODES
-            if not quantized:
-                ints = _selftest_inputs(n, rh_rows, hidden)
-                got = op(torch.from_numpy(ints[mesh_index]).to(torch.bfloat16).to(device), rank)
-                seen = _gather(dict(rank=mesh_index, exact=bool(np.array_equal(
-                    got.to(torch.float32).cpu().numpy(), ints.sum(0)))))
+            # A malformed TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN raises here.
+            plan = rh_plan(hidden)
+            # The first planned bucket too: the plan's transport and parts.
+            exact_rows = [rh_rows] + [
+                lo for lo, *_ in plan[:1] if lo != rh_rows
+                and rh_applies(lo, hidden, n, rh_min)
+                and not hier_takes(lo, hidden, n, max_bytes, direct_rows, hier_tab,
+                                   hier_rows, envs.TPU_TP_PALLAS_ALL_REDUCE_HIER_MIN_ROWS)]
+            for rows in exact_rows if not quantized else ():
+                ints = _selftest_inputs(n, rows, hidden)
+                mine = torch.from_numpy(ints[mesh_index]).to(torch.bfloat16)
+                got = op(mine.to(device), rank).to(torch.float32).cpu().numpy()
+                seen = _gather(dict(rank=mesh_index, rows=rows,
+                                    exact=bool(np.array_equal(got, ints.sum(0)))))
                 if not all(r["exact"] for r in seen):
-                    raise RuntimeError(f"tp_all_reduce_rh: self-test failed (exact): {seen}")
+                    raise RuntimeError(
+                        f"tp_all_reduce_rh: self-test failed (exact): {seen}")
             if quantized:  # a row count the int8 path takes
                 rh_rows = -(-rh_rows // (8 * rh_ar.QSCALE_ROWS)) * 8 * rh_ar.QSCALE_ROWS
             seen = _gather(_qar_selftest(op, rank, n, hidden, device, rh_rows))
@@ -875,12 +931,14 @@ def arm(hidden: int, device: torch.device) -> bool:
                     raise RuntimeError(
                         f"tp_all_reduce_rh: 32-row-group self-test failed: {seen}")
             logger.info(
-                "tp_all_reduce: recursive-halving kernel (mode %s, %d parts) on Pallas"
-                " all-reduces of >= %d rows (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to"
-                " %d B); self-test at %d rows passed: rel %s",
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE, envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS,
-                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES, rh_rows,
-                [round(r["rel"], 5) for r in seen],
+                "tp_all_reduce: recursive-halving kernel (mode %s, %d parts, plan %s)"
+                " on Pallas all-reduces of >= %d rows"
+                " (TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, up to %d B); self-test at %d"
+                " rows passed: rel %s",
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE,
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS, plan,
+                envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MIN_ROWS, kernel.MAX_VIEW_BYTES,
+                rh_rows, [round(r["rel"], 5) for r in seen],
             )
             ext = envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS
             if envs.TPU_TP_PALLAS_ALL_REDUCE_RH_MODE == "bf16":
@@ -921,7 +979,7 @@ def arm(hidden: int, device: torch.device) -> bool:
     if qar_min_rows > 0:
         op_args = (mesh, max_bytes, direct_rows, _qdq_min_rows(), qar_min_rows,
                    hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
         seen = _gather(_qar_selftest(op, rank, n, hidden, device, qar_min_rows))
         if len({r["digest"] for r in seen}) != 1 or max(r["rel"] for r in seen) >= 0.03:
             raise RuntimeError(f"qar_all_reduce: self-test failed: {seen}")
@@ -935,7 +993,7 @@ def arm(hidden: int, device: torch.device) -> bool:
         # The self-test checks exact sums; the emulation rounds, so it runs on
         # the plain op above and serving gets the rounding one.
         op_args = (mesh, max_bytes, direct_rows, qdq_min_rows, 0, hier_tab, rh_tab)
-        op = _make_op(*op_args)
+        op = _make_op(*op_args, estimate=envs.TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE)
         logger.info(
             "tp_all_reduce: int8 payload emulation ON (TPU_TP_AR_QDQ_ROWS=%d) on"
             " all-reduces of >= %d rows",

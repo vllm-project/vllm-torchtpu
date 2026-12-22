@@ -72,6 +72,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.kernels.collectives import tp_all_reduce as flat
 from vllm_torchtpu.kernels.collectives import tp_all_reduce_hier as hier
 
@@ -132,6 +133,23 @@ def layout_table(devices, balanced: bool = True) -> np.ndarray:
     return tab
 
 
+class _CodeTable:
+    """`layout_table` as code: ``[row, i]`` for a static row and a traced mesh
+    index i is a select chain over the 8 columns, so a kernel reads it with no
+    table operand (no copy of it before the call, no SMEM load at entry)."""
+
+    def __init__(self, flat: tuple[int, ...]):
+        self._tab = np.asarray(flat, np.int32).reshape(_TAB_ROWS, _N)
+
+    def __getitem__(self, idx):
+        row, i = idx
+        col = self._tab[row]
+        v = jnp.int32(col[_N - 1])
+        for c in range(_N - 2, -1, -1):
+            v = jnp.where(i == c, jnp.int32(col[c]), v)
+        return v
+
+
 def supported(rows: int, hidden: int) -> bool:
     """Whether bf16 [rows, hidden] splits in 8 lane-aligned column chunks of
     whole bf16 row tiles (the kernel runs on x's own layout)."""
@@ -143,12 +161,13 @@ def parts_for(w: int, parts: int) -> int:
     return next(p for p in range(max(parts, 1), 0, -1) if w % (p * _LANES) == 0)
 
 
-def vmem_bytes(m: int, h: int, mode: str, fused: bool) -> int:
+def vmem_bytes(m: int, h: int, mode: str, fused: bool, xchg: bool = False) -> int:
     w = h // _N
     a = 4 if mode == "f32" else 2
     total = 2 * m * h * 2  # x, y
     total += 4 * m * w * 2  # stage-1 receive slots
-    total += 6 * m * w * a + 3 * m * w * a  # stage 2 (src, keep, in) and 3
+    total += 6 * m * w * a  # stage 2 (src, keep, in)
+    total += (4 if xchg else 3) * m * w * a  # stage 3 (src, keep, in, in2)
     total += m * w * 2  # red
     if fused:
         total += 3 * m * h * 2 + h * 4  # res, normed, r, w
@@ -181,11 +200,15 @@ def _add_norm(res_ref, y_ref, w_ref, r_out, n_out, *, m: int, rb: int, eps: floa
 
 def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
                s3_src, s3_keep, s3_in, red, sems, *, w: int, parts: int, acc_t,
-               after_sends=None):
+               after_sends=None, xchg=None):
     """Stages 1-6 of the all-reduce of x_ref into y_ref (both [m, 8 w]), inside a
     kernel; returns the started sends, which the kernel waits on before it ends.
     ``after_sends(i)``, when given, runs after the sends of each of its
-    RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow."""
+    RH_SEND_POINTS send points (i = 0, 1, ...), before the waits that follow.
+    ``xchg`` = (s3_in2 [m, w], send sems, recv sems): the third level exchanges
+    both kept partials with p3, so each core sums both chunks (the same f32 adds,
+    commuted) and the all-gather no longer sends to p3; same bytes per link,
+    one dependent hop fewer."""
     hooked = []
 
     def sent(i):
@@ -268,7 +291,33 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
                                     s3_recv.at[p], p3))
             else:
                 part(s3_keep, p)[...] = v
+                if xchg is not None:
+                    s3_in2, x_send, x_recv = xchg
+                    sends.append(remote(part(s3_keep, p), part(s3_in2, p), x_send.at[p],
+                                        x_recv.at[p], p3))
     sent(2)
+    if xchg is not None:
+        # 3. Both chunks' totals; the all-gather goes to p2 and the sibling.
+        for p in range(parts):
+            wait(part(s3_in, p), s3_recv.at[p])
+            v = (s3_keep[:, pl.ds(p * wp, wp)].astype(F32)
+                 + s3_in[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
+            part(red, p)[...] = v
+            col(y_ref, own, p)[...] = v
+            for a, dev in ((1, p2), (2, sib)):
+                sends.append(remote(part(red, p), col(y_ref, own, p), ag_send.at[a, p],
+                                    ag_recv.at[own, p], dev))
+        sent(3)
+        for p in range(parts):
+            wait(part(s3_in2, p), x_recv.at[p])
+            got = col(y_ref, p3own, p)
+            got[...] = (s3_src[:, pl.ds(p * wp, wp)].astype(F32)
+                        + s3_in2[:, pl.ds(p * wp, wp)].astype(F32)).astype(BF16)
+            sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
+            sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
+        sent(4)
+        return _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib,
+                        col, wait, remote, parts)
     # 3. Third level: the owned chunk's total, rounded once; the
     # all-gather starts per part.
     for p in range(parts):
@@ -289,6 +338,14 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
         sends.append(remote(got, got, ag_send.at[3, p], ag_recv.at[p3own, p], p2))
         sends.append(remote(got, got, ag_send.at[4, p], ag_recv.at[p3own, p], sib))
     sent(4)
+    return _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib, col,
+                    wait, remote, parts)
+
+
+def _rh_tail(sends, sent, hooked, tab_ref, me, y_ref, ag_send, ag_recv, sib, col, wait,
+             remote, parts):
+    """`_rh_stages`' last all-gather steps: p2's two chunks on to the sibling,
+    then the sibling's half."""
     for i in range(2):  # p2's half-mates: its owned chunk and its p3's
         k = tab_ref[ORDER + i, me]
         for p in range(parts):
@@ -307,22 +364,37 @@ def _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep, s2_in,
 
 @functools.cache
 def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
-          estimate: bool = False):
+          estimate: bool = False, xchg: bool = False,
+          table: tuple[int, ...] | None = None):
+    """``xchg``: the third level exchanges both partials (`_rh_stages`).
+    ``table``: the flattened `layout_table`, compiled into the kernel
+    (`_CodeTable`), which then takes (rank, x) and runs without Mosaic's
+    bounds and exit-semaphore checks (every DMA offset comes from the
+    validated table, and every DMA is waited before the kernel ends); None:
+    the table is an operand (rank, tab, x, ...)."""
     w = h // _N
     parts = parts_for(w, parts)
     acc_t = F32 if mode == "f32" else BF16
     rb = 16 if m % 16 == 0 else 8  # epilogue row block
 
-    def kernel(rank_ref, tab_ref, x_ref, *refs):
+    def kernel(rank_ref, *refs):
+        if table is None:
+            tab_ref, x_ref, *refs = refs
+        else:
+            tab_ref, (x_ref, *refs) = _CodeTable(table), refs
         if fused:
             (res_ref, w_ref, n_out, r_out, y_ref, s1_in, s2_src, s2_keep, s2_in,
              s3_src, s3_keep, s3_in, red, *sems) = refs
         else:
             (y_ref, s1_in, s2_src, s2_keep, s2_in, s3_src, s3_keep, s3_in, red,
              *sems) = refs
+        x3 = None
+        if xchg:
+            *sems, s3_in2, x_send, x_recv = sems
+            x3 = (s3_in2, x_send, x_recv)
         sends = _rh_stages(rank_ref, tab_ref, x_ref, y_ref, s1_in, s2_src, s2_keep,
                            s2_in, s3_src, s3_keep, s3_in, red, sems, w=w, parts=parts,
-                           acc_t=acc_t)
+                           acc_t=acc_t, xchg=x3)
         if fused:
             _add_norm(res_ref, y_ref, w_ref, r_out, n_out, m=m, rb=rb, eps=eps)
         for c in sends:
@@ -348,6 +420,12 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         pltpu.SemaphoreType.DMA((7, parts)),
         pltpu.SemaphoreType.DMA((_N, parts)),
     ]
+    if xchg:
+        scratch += [
+            pltpu.VMEM((m, w), acc_t),  # s3_in2
+            pltpu.SemaphoreType.DMA((parts,)),
+            pltpu.SemaphoreType.DMA((parts,)),
+        ]
     if fused:
         in_specs = [vmem, vmem, vmem]
         out_specs = (vmem, vmem)
@@ -357,23 +435,25 @@ def _call(m: int, h: int, mode: str, parts: int, fused: bool, eps: float,
         in_specs = [vmem]
         out_specs = vmem
         out_shapes = out_shape
+    est = flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize)
     return pl.pallas_call(
         kernel,
         out_shape=out_shapes,
         grid_spec=pltpu.PrefetchScalarGridSpec(
-            num_scalar_prefetch=2,
+            num_scalar_prefetch=2 if table is None else 1,
             in_specs=in_specs,
             out_specs=out_specs,
             scratch_shapes=scratch,
         ),
         compiler_params=pltpu.CompilerParams(
             collective_id=COLLECTIVE_ID,
-            vmem_limit_bytes=vmem_bytes(m, h, mode, fused) + (4 << 20),
+            vmem_limit_bytes=vmem_bytes(m, h, mode, fused, xchg) + (4 << 20),
+            disable_bounds_checks=table is not None,
+            disable_semaphore_checks=table is not None,
         ),
-        cost_estimate=(
-            flat.cost_estimate(m * h * jnp.dtype(BF16).itemsize) if estimate else None
-        ),
-        name=f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}-m_{m}-h_{h}-p_{parts}",
+        cost_estimate=cost_hint.estimate("rh_ar", m, est) if estimate else None,
+        name=(f"tp_all_reduce_rh_{mode}{'_norm' if fused else ''}{'_x' if xchg else ''}"
+              f"-m_{m}-h_{h}-p_{parts}"),
     )
 
 
@@ -1220,25 +1300,48 @@ def _call_q(m: int, h: int, parts: int, q_ag: bool, epi: str | None = None,
     )
 
 
+# The fastest transport and column parts of the bf16 / f32 all-reduce by
+# hidden size and row range: (lo, hi, xchg, parts). Measured standalone on the
+# 8 cores of a tpu7x 2x2x1 with the served LIBTPU flags, bf16[rows, 6144], us
+# per call (default transport, 2 parts -> this plan): 96 rows 19.4-20.2 ->
+# 18.2-19.0, 128 23.5-23.9 -> 21.2-21.6, 160 26.8-27.1 -> 23.1, 192 29.0-30.2
+# -> 25.8-26.9, 224 32.6-33.5 -> 29.8-30.3, 256 35.6-36.6 -> 32.5-33.0,
+# 512 61.7-62.3 -> 59.8-60.3. Rows outside every range keep the default
+# transport and the caller's parts; every transport gives the same bits.
+# Tuned on that slice and flag set, in mode bf16 (mode f32 inherits it
+# unmeasured).
+PLANS: dict[int, tuple[tuple[int, int, bool, int], ...]] = {
+    6144: ((96, 223, True, 3), (224, 512, True, 2)),
+}
+
+
+def planned(rows: int, plan) -> tuple[bool, int] | None:
+    """(xchg, parts) of the first plan entry whose row range holds rows."""
+    return next(((x, p) for lo, hi, x, p in plan if lo <= rows <= hi), None)
+
+
 def all_reduce(x: jax.Array, rank: jax.Array, tab: np.ndarray, mode: str = "f32",
                parts: int = 1, estimate: bool = False,
-               q_group_min_rows: int | None = None) -> jax.Array:
+               q_group_min_rows: int | None = None, xchg: bool = False) -> jax.Array:
     """Sum of bf16 x [rows, hidden] over the 8 cores; call under shard_map
     over the 1-D mesh whose order `tab` (layout_table) describes. rank (int32,
     one element) is this device's mesh index. Needs supported(rows, hidden).
     Modes i8 / i8rs need q_supported(rows, q_group_min_rows) too; other rows
-    run mode bf16. estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`."""
+    run mode bf16. estimate: give the bf16 / f32 call `tp_all_reduce.cost_estimate`.
+    xchg: the bf16 / f32 call exchanges both partials at the third level
+    (`_rh_stages`); the int8 modes' call ignores it."""
     if mode not in MODES:
         raise ValueError(f"tp_all_reduce_rh mode {mode!r} not in {MODES}")
     rows, hidden = x.shape
     if not supported(rows, hidden):
         raise ValueError(f"tp_all_reduce_rh: unsupported shape {x.shape}")
-    args = (rank.reshape(1).astype(jnp.int32), jnp.asarray(tab), x)
+    r = rank.reshape(1).astype(jnp.int32)
     if mode in Q_MODES:
         if q_supported(rows, q_group_min_rows):
-            return _call_q(rows, hidden, parts, mode == "i8")(*args)
+            return _call_q(rows, hidden, parts, mode == "i8")(r, jnp.asarray(tab), x)
         mode = "bf16"
-    return _call(rows, hidden, mode, parts, False, 0.0, estimate)(*args)
+    table = tuple(int(v) for v in np.asarray(tab).ravel())
+    return _call(rows, hidden, mode, parts, False, 0.0, estimate, xchg, table)(r, x)
 
 
 def all_reduce_add_norm(x: jax.Array, res: jax.Array, w: jax.Array, rank: jax.Array,

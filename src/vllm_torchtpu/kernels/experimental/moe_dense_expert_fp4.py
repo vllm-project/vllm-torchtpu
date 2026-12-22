@@ -42,6 +42,7 @@ from jax import lax
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.kernels.megablox import scale_pairs
 from vllm_torchtpu.kernels.megablox.gmm_v2 import apply_act_fn, interleave_lane
 
@@ -729,6 +730,7 @@ def _dense_expert_moe_fp4_rows(
             ],
         ),
         compiler_params=pltpu.CompilerParams(vmem_limit_bytes=info.vmem_capacity_bytes),
+        cost_estimate=cost_hint.estimate("dense_moe", m),
         name=f"dense_expert_moe_fp4-e_{experts}-m_{mp}-h_{h}-i_{i}-c_{chunk}-sparse",
     )(
         prefetch,
@@ -834,6 +836,7 @@ def dense_expert_moe_fp4(
                 vmem_capacity, _vmem_bytes(m, h, chunk, buffers) + 2 * _VMEM_HEADROOM
             )
         ),
+        cost_estimate=cost_hint.estimate("dense_moe", m),
         name=f"dense_expert_moe_fp4-e_{experts}-m_{mp}-h_{h}-i_{i}-c_{chunk}",
     )(
         active,

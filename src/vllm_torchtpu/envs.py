@@ -165,6 +165,11 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_MAX_BYTES: int = 0
     TPU_TP_PALLAS_SMALL_ALL_GATHER: bool = False
     TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE: bool = False
+    TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE: bool = False
+    TPU_PALLAS_COST_HINT: str = ""
+    TPU_PALLAS_COST_HINT_ROWS: str = ""
+    TPU_XLA_DEDUP_MIN_BUNDLES: str = ""
+    TPU_XLA_BUCKET_OPTIONS: str = ""
     TPU_TP_PAIR_REDUCE_SCATTER_MIN_BYTES: int = 0
     TPU_TP_PAIR_REDUCE_SCATTER_WIRE: str = "bf16"
     TPU_MINIMAX_M3_MOE_RS_PAIR_BLOCKS: int = 0
@@ -181,6 +186,7 @@ if TYPE_CHECKING:
     TPU_TP_PALLAS_ALL_REDUCE_RH_MODE: str = "f32"
     TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS: int = 2
     TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS: int = 0
+    TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN: str = ""
     TPU_MOE_TC_COMBINE: bool = False
     TPU_MOE_PAIR_COMBINE: bool = False
     TPU_MOE_DUAL_LAYOUT_MAX_TOKENS: int = 0
@@ -297,6 +303,7 @@ if TYPE_CHECKING:
     TPU_SAMPLER_TOP_P_SKIP_PAD: bool = False
     TPU_SAMPLER_KEYED_RNG: bool = False
     TPU_SAMPLER_KEYED_ROW_SPLIT: bool = False
+    TPU_SPEC_VERIFY_GLUE_TRIM: bool = False
     TPU_SAMPLER_SHARD_LAYOUT: bool = False
     TPU_DSPARK_DRAFT_GLUE_FOLD: bool = False
     TPU_DCP_INDEXER_A2A_MERGE: bool = False
@@ -400,6 +407,8 @@ if TYPE_CHECKING:
     VLLM_TPU_FUSED_DRAFT_LOOP: bool = False
     TPU_SAMPLER_TOPK_CANDIDATES: int = 0
     TPU_SAMPLER_TOPP_CANDIDATES: str = ""
+    TPU_SAMPLER_TOPP_SEARCH_PROBES: int = 0
+    TPU_SAMPLER_TOPP_ROW_CHUNK: int = 0
     TPU_LM_HEAD_E4M3: bool = False
     TPU_LM_HEAD_E4M3_SPLIT_MAX_ROWS: int = 0
     TPU_LM_HEAD_E4M3_DUMP: int = 0
@@ -464,6 +473,9 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_Q_GATHER_FP8: str = "1-48,128-512"
     TPU_MINIMAX_M3_DCP_GATHER_PARTNERS_MIN_BYTES: int = 524288
     TPU_MINIMAX_M3_DCP_CAND_EXCHANGE: str = "128-512"
+    TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -489,7 +501,10 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_MSA_PAGE_CACHE_WIDTHS: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_PRECISION: str = ""
     TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS: bool = True
+    TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL: str = "32-32;64-64;160-160;256-512"
     TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS: int = 0
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS: str = ""
+    TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN: str = ""
     TPU_MINIMAX_M3_MSA_INDEX_REUSE_DECODE: str = ""
     TPU_MINIMAX_M3_MSA_PREFILL_FP8_OPT: str = ""
     TPU_MINIMAX_M3_MSA_MAX_FREE: bool = False
@@ -1655,6 +1670,33 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE": env_bool(
         "TPU_TP_PALLAS_ALL_REDUCE_DRAFT_COST_ESTIMATE", default=False
     ),
+    # The same for the target op's own flat and RH all-reduce calls (the
+    # two-level kernel always states it; kernels that fold the reduction in
+    # keep their own knobs): XLA schedules weight prefetches and other async
+    # copies around them instead of treating them as free. Same bits; a
+    # scheduling hint only.
+    "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE": env_bool(
+        "TPU_TP_PALLAS_ALL_REDUCE_COST_ESTIMATE", default=False
+    ),
+    # Measured cost estimates for the MiniMax-M3.1 decode Pallas calls: sites
+    # joined by + (or all), and the row range LO-HI they apply to
+    # (compilation/cost_hint.py). Scheduling hints only. Unset: off.
+    "TPU_PALLAS_COST_HINT": env_str("TPU_PALLAS_COST_HINT", ""),
+    "TPU_PALLAS_COST_HINT_ROWS": env_str("TPU_PALLAS_COST_HINT_ROWS", ""),
+    # Per token bucket, the size in bundles below which XLA inlines an HLO
+    # that appears more than once instead of calling one shared copy
+    # (xla_tpu_deduplicated_hlo_min_bundle_count): `LO-HI:N` entries joined by
+    # `;` (`S:N` for one bucket), applied to the programs compiled for those
+    # buckets (compilation/tpu_compiler.py). Code placement only; same bits.
+    # Unset, or a bucket no entry names: the compiler's default.
+    "TPU_XLA_DEDUP_MIN_BUNDLES": env_str("TPU_XLA_DEDUP_MIN_BUNDLES", ""),
+    # Per token bucket, more XLA options for the programs compiled for those
+    # buckets (compilation/tpu_compiler.py): `LO-HI:name=value+name=value`
+    # entries joined by `;` (`S:...` for one bucket), e.g.
+    # `48-64:xla_tpu_prefer_conditional_same_overlay=true`. For code-placement
+    # options, which differ in what pays per bucket; nothing stops an option
+    # that changes numerics, so check any other option's bits. Unset: none.
+    "TPU_XLA_BUCKET_OPTIONS": env_str("TPU_XLA_BUCKET_OPTIONS", ""),
     # With the Pallas all-reduce armed: TP reduce-scatters (dim 0) of bf16
     # [rows, hidden] tensors of at least this many bytes per rank take the
     # chip-pairs-first reduce-scatter (kernels/collectives/
@@ -1764,7 +1806,9 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE": env_with_choices(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MODE", "f32", ["f32", "bf16", "i8", "i8rs"]
     ),
-    # Column parts per chunk that kernel pipelines (same bits for any value).
+    # Column parts per chunk that kernel pipelines (same bits for any value);
+    # bf16 / f32 rows in its plan (TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN) use the
+    # plan's parts.
     "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS", 2
     ),
@@ -1777,6 +1821,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS": env_int(
         "TPU_TP_PALLAS_ALL_REDUCE_RH_MAX_ROWS", 0
     ),
+    # Overrides the recursive-halving kernel's per-bucket transport and column
+    # parts (kernels/collectives/tp_all_reduce_rh.py `PLANS`, by hidden size):
+    # "LO-HI:TRANSPORT:PARTS,...", TRANSPORT rh or xchg (the third level
+    # exchanges both kept partials: one dependent hop fewer, the same bytes
+    # and bits); "none" runs every bucket in the default transport with
+    # TPU_TP_PALLAS_ALL_REDUCE_RH_PARTS. "" (default) = `PLANS`.
+    "TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN": env_str("TPU_TP_PALLAS_ALL_REDUCE_RH_PLAN", ""),
     # Expert-parallel MoE combine of large batches on the TensorCore
     # (kernels/megablox/tc_combine.py) instead of the SparseCore
     # gather-reduce, where its shape admits it.
@@ -1911,6 +1962,19 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # (384 by default: it gains at T=384/512 and nothing at T=256).
     "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS": env_int(
         "TPU_MOE_DECODE_STREAM_FOLD_OVERLAP_MIN_TOKENS", 384
+    ),
+    # gmm_decode_stream_fold: decode buckets ("<lo>-<hi>[:<level>]" entries
+    # separated by ";" or ",") whose kernel runs its once-per-entry and
+    # once-per-call work as loops instead of straight-line code: a smaller
+    # kernel, so less code to load into instruction memory per call. Level 1:
+    # activation, output rows, combine matrix and k-slices, gather blocks;
+    # level 2 (default): also mask zeroing, hidden-state sanitize and every
+    # combine column block; level 3: level 2's once-per-call loops, and every
+    # step of the row buckets above 32 rows (matmul columns included; rare at
+    # decode), the smaller buckets' per-entry steps straight-line. Same values.
+    # Empty = off.
+    "TPU_MOE_DECODE_STREAM_FOLD_COMPACT": env_str(
+        "TPU_MOE_DECODE_STREAM_FOLD_COMPACT", ""
     ),
     # MSA indexer decode (transposed block_q class, folded 4-bit pages)
     # options, comma-separated: "issue" = a full page group starts its page
@@ -2491,6 +2555,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_SAMPLER_KEYED_ROW_SPLIT": env_bool(
         "TPU_SAMPLER_KEYED_ROW_SPLIT", default=False
     ),
+    # The non-greedy verify program's per-request -> per-row expansions (the
+    # keyed program's temperature / top-k / top-p, and the first rejected
+    # slot per request) as one compare-select-sum on the bits over [rows,
+    # requests] (`rejection_sampler.small_take`) instead of a gather, which
+    # XLA lowers to a select chain over scalar operands (~5 / 10 / 20 us each
+    # at 64 / 128 / 256 verify rows). Every read value is the gathered one
+    # (indices clamped as the TPU gather clamps): same tokens. Default off.
+    "TPU_SPEC_VERIFY_GLUE_TRIM": env_bool(
+        "TPU_SPEC_VERIFY_GLUE_TRIM", default=False
+    ),
     # TPU_SAMPLER_TOP_P_KERNEL reads the gathered vocab shards as they arrive
     # ([tp, rows, padded shard], rows on sublanes) instead of a [rows, vocab]
     # relayout. Same steps; the per-row sums run in another order.
@@ -2960,6 +3034,24 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # finally the full-vocabulary bisection. Same threshold up to the float32
     # summation order. Empty (default): the full bisection only.
     "TPU_SAMPLER_TOPP_CANDIDATES": env_str("TPU_SAMPLER_TOPP_CANDIDATES", ""),
+    # Top-p's threshold search on probabilities
+    # (`top_k_top_p._probability_threshold`): 1 skips the bisection steps
+    # whose answer is known (thresholds outside [0, 2), and on bfloat16
+    # probabilities the 16 low bits in one step), 3 also decides two bits per
+    # pass from three thresholds. Same threshold bit for bit. 0 (default):
+    # the 32-step float32 bisection.
+    "TPU_SAMPLER_TOPP_SEARCH_PROBES": lambda: int(
+        env_with_choices("TPU_SAMPLER_TOPP_SEARCH_PROBES", "0", ["0", "1", "3"])()
+    ),
+    # Top-p's threshold search on blocks of this many rows, one block after
+    # another, each from its own softmax (`top_k_top_p._topp_threshold`), in
+    # every f32 top-p call whose row count is above it and divisible by it
+    # (others search all rows at once): a block's probabilities stay in VMEM
+    # through the search, where at 64 verify rows the f32 probabilities spill
+    # to HBM and every pass re-reads them. Same thresholds while the per-row
+    # reductions keep their order at the block's row count (checked on TPU
+    # for 32-row blocks of 64 rows). 0 (default): all rows at once.
+    "TPU_SAMPLER_TOPP_ROW_CHUNK": env_nonnegative_int("TPU_SAMPLER_TOPP_ROW_CHUNK", 0),
     # Store the LM head (shared with the draft) as e4m3 with a per-row scale,
     # halving the bytes every logits call reads (`layers.adapter.lm_head_e4m3`).
     # Not exact: logits carry the e4m3 rounding of the weight.
@@ -3443,6 +3535,34 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE": env_str(
         "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE", "128-512"
     ),
+    # MiniMax M3 DCP-attention decode steps (4-bit caches, 8 ranks of 2 head
+    # blocks a KV head) whose token count falls in one of these `<lo>-<hi>`
+    # intervals (separated by `,` or `;`) send each finished KV head's head
+    # blocks of the partial to their owners from inside the attention call,
+    # under the attention of the next KV heads (each rank attends its own KV
+    # head last), and merge the received partials in a short call after it
+    # (`msa_dcp_send_merge`), instead of a merge call that starts its
+    # transfers after the attention. The attention call then states the
+    # merge's duration (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE).
+    # "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE": env_str("TPU_MINIMAX_M3_DCP_SEND_MERGE", ""),
+    # Of those steps, the ones whose token count falls in one of these
+    # `<lo>-<hi>` intervals (`,` or `;`) first merge the two cores' partials
+    # of a head block bound for another chip on the chip, and send one merged
+    # block a core: the recursive-halving merge's chip-to-chip bytes instead of twice
+    # as many raw blocks, for steps whose transfers outgrow the attention
+    # left to run. "" = none.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", ""
+    ),
+    # Of those steps, the ones whose token count falls in one of these
+    # `<lo>-<hi>` intervals (`,` or `;`) let TPU_TIGHT_VMEM pick the sending
+    # attention call's VMEM limit (32 MiB on the decode leg; the probe runs
+    # inside a shard_map); the others keep the 48 MiB the call asks for, for
+    # buckets whose compiled step is faster with it. "" = none.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "1-512"
+    ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count
     # falls in one of these comma-separated `<lo>-<hi>` intervals send each
@@ -3648,6 +3768,13 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS": env_bool(
         "TPU_MINIMAX_M3_MSA_DECODE_PACKED_IDS", default=True
     ),
+    # MiniMax M3 MSA decode steps whose token count falls in one of these
+    # `<lo>-<hi>` intervals (`,` or `;`) build their packed-ids work list
+    # inside the attention call instead of in a kernel of its own; "" = none.
+    # 256-512 also covers the unmeasured 288-480 buckets (same bits either way).
+    "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL", "32-32;64-64;160-160;256-512"
+    ),
     # MiniMax M3 MSA decode attention on 4-bit caches: calls of at least this
     # many tokens run the QK dot on fp8 queries x fp8 keys (the "qk8" lever of
     # TPU_MINIMAX_M3_MSA_PREFILL_PRECISION; not bit-identical). 0 (default) =
@@ -3657,6 +3784,20 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # turns max-free off.
     "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS": env_nonnegative_int(
         "TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS", 0
+    ),
+    # MiniMax M3 MSA decode attention: paired calls whose token count falls in
+    # one of these `<lo>-<hi>` intervals (`,` or `;`) run the 32-token call's
+    # code: 4-tile sets, no lean sets (unless
+    # TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN), the narrow paired step widths
+    # (same bits, about half the kernel's code). "" = off.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS", ""
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS) whose small-set
+    # calls keep lean sets (still 4 tiles and the narrow widths): same bits,
+    # +0.9k bundles of the ~12k, about half the small sets' extra time.
+    "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN": env_str(
+        "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN", ""
     ),
     # MiniMax M3 MSA sparse attention softmax with no running max: at load the
     # model bounds |q . k| * head_dim**-0.5 from its q / k RMS-norm weights

@@ -75,3 +75,69 @@ def test_env_lists_split_on_comma_or_semicolon(monkeypatch):
         "32",
         "40",
     ]
+
+
+def test_merged_skip_variant_and_probe_mesh(monkeypatch):
+    """Merged Prefill R11 (_SKIP, _variant) + Decode R8 (probe_mesh, _compile)."""
+    monkeypatch.setenv("TPU_TIGHT_VMEM", "1")
+    monkeypatch.setattr(tight_vmem, "_CANDIDATES", (32 << 20, 40 << 20))
+    monkeypatch.setattr(tight_vmem, "_SKIP", frozenset({"skip_me"}))
+    monkeypatch.setattr(tight_vmem, "_picked", {})
+
+    # _SKIP bypasses _pick even when probe_mesh is supplied.
+    captured_calls = []
+
+    def fake_pallas_call(kernel, *, compiler_params=None, **kw):
+        captured_calls.append((compiler_params.vmem_limit_bytes, kw.get("name")))
+        return lambda *a: a
+
+    monkeypatch.setattr(tight_vmem.pl, "pallas_call", fake_pallas_call)
+    cp = pltpu.CompilerParams(vmem_limit_bytes=48 << 20)
+    tight_vmem.pallas_call(
+        _kernel,
+        compiler_params=cp,
+        probe_mesh=("tp", 2),
+        name="skip_me",
+        **_kw(),
+    )
+    assert captured_calls == [(48 << 20, "skip_me")]
+
+    # _pick routes through _probe/_compile and distinguishes both _variant and
+    # probe_mesh in _picked.
+    compile_calls = []
+
+    def fake_mesh(kw, pm):
+        return None if pm is None else f"mesh:{pm[0]}:{pm[1]}"
+
+    def fake_probe(kernel, kw, cparams, mesh):
+        return (cparams.vmem_limit_bytes, mesh)
+
+    def fake_compile(fn, avals, own_thread):
+        vmem, mesh = fn
+        compile_calls.append((vmem, mesh, own_thread))
+        if mesh is not None and vmem == (32 << 20):
+            raise RuntimeError("oom at 32 MiB")
+
+    monkeypatch.setattr(tight_vmem, "_mesh", fake_mesh)
+    monkeypatch.setattr(tight_vmem, "_probe", fake_probe)
+    monkeypatch.setattr(tight_vmem, "_compile", fake_compile)
+
+    x = jax.ShapeDtypeStruct((16, 128), jnp.float32)
+    lim_local = tight_vmem._pick(_kernel, _kw(scratch_rows=8), cp, (x,), None)
+    lim_mesh = tight_vmem._pick(_kernel, _kw(scratch_rows=8), cp, (x,), ("tp", 2))
+    lim_variant = tight_vmem._pick(_kernel, _kw(scratch_rows=16), cp, (x,), None)
+    # Cached hit does not re-probe.
+    lim_mesh_cached = tight_vmem._pick(
+        _kernel, _kw(scratch_rows=8), cp, (x,), ("tp", 2)
+    )
+
+    assert lim_local == 32 << 20
+    assert lim_mesh == 40 << 20
+    assert lim_mesh_cached == 40 << 20
+    assert lim_variant == 32 << 20
+    assert compile_calls == [
+        (32 << 20, None, False),
+        (32 << 20, "mesh:tp:2", True),
+        (40 << 20, "mesh:tp:2", True),
+        (32 << 20, None, False),
+    ]

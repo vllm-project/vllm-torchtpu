@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels.megablox import gmm_decode_stream as S
+from vllm_torchtpu.kernels.megablox import scale_pairs
 
 K, F, G, CHUNK = 1024, 512, 6, 256
 
@@ -448,3 +449,79 @@ def test_fold_overlap_keeps_placeholders(monkeypatch):
         num_tokens=(384, 512),
         values=("", "1"),
     )
+
+
+@pytest.mark.parametrize(
+    "num_tokens,share,slots,rcap,hot,overlap",
+    [
+        (128, 0.2, 3, 512, None, ""),  # small-m buckets
+        (256, 0.15, 3, 512, 2, "comb+hid+mask"),  # bf16 128-row tiles, 2 token blocks
+        (384, 0.12, 3, 256, None, ""),  # 3 token blocks (the gather loop), cap < rows
+        (512, 0.06, 2, 512, None, "comb+hid+mask"),  # 4 token blocks
+        (192, 0.9, 2, 256, None, ""),  # windows past rcap (combine_add)
+        (384, 0.5, 3, 256, 1, "comb+hid+mask"),  # windows, 3 token blocks, masked
+        (128, 0.6, 3, 512, 1, ""),  # small-m buckets above 32 rows (level 3 rolls them)
+        (96, 0.9, 3, 384, 2, ""),  # the largest small-m bucket (112 rows)
+    ],
+)
+def test_fold_compact_bitwise(num_tokens, share, slots, rcap, hot, overlap):
+    """Compact levels 1 to 3 roll cold loops only (activation, write-back,
+    combine, gather, mask; level 3 every step of the buckets above 32 rows):
+    the same bits as level 0."""
+    _compact_same_bits(num_tokens, share, slots, rcap, hot, overlap, packed=False)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,share,slots,rcap,hot",
+    [
+        (128, 0.6, 3, 512, 1),  # small-m buckets above 32 rows
+        (256, 0.15, 3, 512, 2),  # bf16 128-row tiles
+    ],
+)
+def test_fold_compact_bitwise_scale_pairs(num_tokens, share, slots, rcap, hot):
+    """As test_fold_compact_bitwise with bf16-pair scales: level 3's rolled
+    column loops read each scale half's words."""
+    _compact_same_bits(num_tokens, share, slots, rcap, hot, "", packed=True)
+
+
+def _compact_same_bits(num_tokens, share, slots, rcap, hot, overlap, packed):
+    wts = _weights()
+    if packed:
+        w1, w2, s1, s2 = wts
+        wts = w1, w2, scale_pairs.pack(s1), scale_pairs.pack(s2)
+    revert, gs, valid, w, _ = _routing(num_tokens, 4, 13, share, hot)
+    hidden = jax.random.uniform(
+        jax.random.key(7), (num_tokens, K), jnp.float32, -1, 1
+    ).astype(jnp.bfloat16)
+    w1, w2, s1, s2 = wts
+    outs = [
+        np.asarray(S.gmm_decode_stream_fold(
+            hidden, jnp.asarray(revert), jnp.asarray(w),
+            jnp.asarray([valid], jnp.int32), w1, w2, jnp.asarray(gs), s1, s2,
+            jnp.zeros((1,), jnp.int32), fuse_act="swigluoai", chunk_rows=CHUNK,
+            slots=slots, rcap=rcap, interpret=True, overlap=overlap, compact=compact,
+        ).astype(jnp.float32))
+        for compact in (0, 1, 2, 3)
+    ]
+    assert np.abs(outs[0]).max() > 0
+    for out in outs[1:]:
+        np.testing.assert_array_equal(out, outs[0])
+
+
+def test_fold_compact_env(monkeypatch):
+    from vllm_torchtpu.layers.core import fused_moe_gmm as M
+
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "")
+    assert M._fold_compact(128) == 0
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96;192-224:1;512-512")
+    assert [M._fold_compact(t) for t in (16, 32, 96, 128, 192, 512)] == [
+        0, 2, 2, 0, 1, 2
+    ]
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "32-96:1,192-512")
+    assert M._fold_compact(64) == 1 and M._fold_compact(128) == 0
+    monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", "64-160:3;192-192:1")
+    assert [M._fold_compact(t) for t in (48, 64, 160, 192)] == [0, 3, 3, 1]
+    for bad in ("32", "96-32", "a-b", "32-96:4", "32-512;192-224:1"):
+        monkeypatch.setenv("TPU_MOE_DECODE_STREAM_FOLD_COMPACT", bad)
+        with pytest.raises(ValueError):
+            M._fold_compact(32)

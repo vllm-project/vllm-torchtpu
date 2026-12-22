@@ -1,0 +1,264 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""TPU_MINIMAX_M3_DCP_SEND_MERGE: the decode attention sends each KV head's
+head blocks to their owners from inside the call (in a per-rank rotated KV
+head order) and `msa_dcp_send_merge.finish` merges them: the bits of the
+attention without sends followed by the one-hop merge
+(`msa_dcp_merge_rh._call_direct`), on the 8 TensorCores of a tpu7x 2x2x1 (the
+CPU interpreter does not run the attention kernel's bitcasts)."""
+
+import numpy as np
+import pytest
+
+jax = pytest.importorskip("jax")
+
+import jax.numpy as jnp  # noqa: E402
+from jax.sharding import Mesh  # noqa: E402
+from jax.sharding import PartitionSpec as P  # noqa: E402
+
+from vllm_torchtpu.models.minimax_m3.kernels import (  # noqa: E402
+    msa_attention_lse,
+    msa_dcp,
+    msa_dcp_merge_rh,
+    msa_dcp_send_merge,
+    msa_fp4,
+)
+
+N, G, HG, D, TOPK, PAGE = 8, 4, 16, 128, 16, 128
+TPU = jax.devices()[0].platform == "tpu"
+needs_8_tpu = pytest.mark.skipif(
+    not TPU or len(jax.devices()) < N, reason="needs the 8 TensorCores of a tpu7x 2x2x1"
+)
+ROWS = 512  # page keys a request row
+
+
+def _rank_inputs(rng, reqs, pool):
+    """One rank's decode inputs: 8-row requests whose rows pick up to TOPK of
+    `pool` of the request's keys (its pages on this rank)."""
+    tokens = reqs * 8
+    pages = reqs * pool + 8
+    table = np.zeros(reqs * ROWS, np.int32)
+    seq = np.arange(tokens) // 8
+    sel = np.full((tokens, G, TOPK), -1, np.int32)
+    perm = rng.permutation(pages)
+    pools = []
+    for r in range(reqs):
+        p = np.sort(rng.choice(ROWS, pool, replace=False))
+        table[r * ROWS + p] = perm[r * pool : (r + 1) * pool]
+        pools.append(r * ROWS + p)
+    for t in range(tokens):
+        for h in range(G):
+            # A rank holds none of some rows' blocks: -inf LSE, zero partial.
+            n = rng.integers(0, min(pool, TOPK) + 1)
+            sel[t, h, :n] = rng.choice(pools[seq[t]], n, replace=False)
+    local = np.array([pools[s][-1] for s in seq], np.int32)
+    limit = rng.integers(1, PAGE + 1, tokens).astype(np.int32)
+    nib = rng.integers(0, 16, (pages, PAGE, G * 2 * D), dtype=np.uint8)
+    kv = np.asarray(
+        msa_fp4.pack_rows(jnp.asarray(np.where(nib == 8, 0, nib).astype(np.uint8)))
+    )
+    sc = rng.uniform(0.01, 0.05, (pages, msa_fp4.scale_rows(G), PAGE)).astype(
+        np.float32
+    )
+    return sel, local, limit, table, kv, sc
+
+
+def _inputs(reqs, pool=10, seed=0):
+    rng = np.random.default_rng(seed)
+    tokens = reqs * 8
+    ranks = [_rank_inputs(rng, reqs, pool) for _ in range(N)]
+    q = rng.standard_normal((tokens, G * HG, D)).astype(np.float32)
+    stacked = [np.stack(x) for x in zip(*ranks)]
+    return [jnp.asarray(q, jnp.bfloat16)] + [jnp.asarray(x) for x in stacked]
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The served c48 / c64 4-bit decode levers (paired one-call calls)."""
+    monkeypatch.setattr(msa_attention_lse, "MAX_FREE", True)
+    monkeypatch.setattr(msa_attention_lse, "MXU_MASK", True)
+    for k, v in (
+        (msa_attention_lse.K1_ENV, "split16+w56"),
+        (msa_attention_lse.K16_ENV, "1"),
+        (msa_attention_lse.ONE_CALL_ENV, "1"),
+        (msa_attention_lse.WORK_LIST_KERNEL_ENV, "1"),
+        (msa_attention_lse.DECODE_OPT_ENV, "pair+rows"),
+    ):
+        monkeypatch.setenv(k, v)
+    return monkeypatch
+
+
+def _attend(q, sel, local, limit, table, kv, sc, **kw):
+    return msa_attention_lse.msa_sparse_attention_lse_heads(
+        q, kv, sel, local, limit, table, sm_scale=D**-0.5, block_q=8, scale_cache=sc,
+        interpret=not TPU, head_major=True, pages_per_step=16,
+        step_widths=msa_dcp.DECODE_PAIR_STEP_WIDTHS, **kw,
+    )  # fmt: skip
+
+
+def _table():
+    return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
+
+
+def _run(args, send):
+    """``send``: None (attention, then the one-hop merge), "raw" or "pairs"."""
+    mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
+    rh_table = _table()
+    # The served configuration: pairs only where the table pairs a chip's cores.
+    assert send != "pairs" or msa_dcp_send_merge.pairs_ok(rh_table)
+    hadamard = jnp.asarray(msa_fp4.hadamard(D).T, jnp.bfloat16)
+    tokens = args[0].shape[0]
+
+    def body(q, sel, local, limit, table, kv, sc, rank):
+        ins = (sel[0], local[0], limit[0], table[0], kv[0], sc[0])
+        if not send:
+            out, lse = _attend(q, *ins)
+            y = msa_dcp_merge_rh._call_direct(G * HG, tokens, D, "x", not TPU)(
+                rank, out, lse[:, :tokens], hadamard
+            )
+            return y[None]
+        order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
+        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs")
+        sel_rot = jnp.take(ins[0], order, axis=1)
+        out, lse, *sent = _attend(
+            q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
+        )
+        y = msa_dcp_send_merge.finish(
+            out,
+            lse,
+            *sent,
+            rank[0],
+            num_kv_heads=G,
+            pairs=send == "pairs",
+            interpret=not TPU,
+        )
+        return y.reshape(tokens, -1)[None]
+
+    f = jax.jit(
+        jax.shard_map(
+            body,
+            mesh=mesh,
+            in_specs=(P(),) + (P("x"),) * 7,
+            out_specs=P("x"),
+            check_vma=False,
+        )
+    )
+    return np.asarray(f(*args, jnp.arange(N, dtype=jnp.int32)).astype(jnp.float32))
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [2, 4, 6, 16, 64])
+def test_send_merge_same_bits(served, reqs):
+    """16 / 32 / 48 / 128 / 512 tokens, one KV head a grid step (sends under
+    the next steps): the bits of the attention and the one-hop merge."""
+    args = _inputs(reqs, seed=reqs)
+    jax.clear_caches()
+    ref = _run(args, send=None)
+    got = _run(args, send="raw")
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(ref, got)
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [2, 16, 64])
+def test_send_merge_pairs_close(served, reqs):
+    """Pairs merge on chip first (a bf16 wire partial, as the recursive-
+    halving merge): within two bf16 roundings of the one-hop merge, every
+    token, and zero where no rank attended."""
+    args = _inputs(reqs, seed=reqs + 1)
+    jax.clear_caches()
+    ref = _run(args, send=None)
+    got = _run(args, send="pairs")
+    assert np.isfinite(got).all()
+    assert ((ref == 0) == (got == 0)).mean() > 0.999
+    err = np.abs(got - ref) / np.maximum(np.abs(ref).max(axis=-1, keepdims=True), 1e-30)
+    assert err.max() < 2 * 2.0**-8, err.max()
+
+
+def test_order_ends_with_own_head():
+    table = msa_dcp_merge_rh.layout_table(
+        [
+            type("D", (), dict(coords=((i // 2) % 2, i // 4, 0), core_on_chip=i % 2))
+            for i in range(N)
+        ]
+    )
+    assert msa_dcp_send_merge.pairs_ok(table)
+    for t in (table, None):
+        order = msa_dcp_send_merge.order_table(t, G * HG, G, N)
+        for rank in range(N):
+            assert sorted(order[rank]) == list(range(G))
+            assert order[rank][-1] == rank // 2
+            # Both cores of a chip attend the heads in step (pairs merge them).
+            assert (order[rank] == order[rank ^ 1]).all()
+    # On the 2x2x1 the first head is the diagonal chip's.
+    order = msa_dcp_send_merge.order_table(table, G * HG, G, N)
+    assert order[0][0] == 3 and order[2][0] == 2
+
+
+def test_applies(served):
+    from vllm_torchtpu import envs
+
+    monkeypatch = served
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE", "16-32,128-512", raising=False
+    )
+    assert msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
+    assert not msa_dcp_send_merge.applies(64, 64, 4, 128, 8)
+    assert msa_dcp_send_merge.applies(512, 64, 4, 128, 8)
+    assert not msa_dcp_send_merge.applies(128, 64, 4, 128, 4)
+    assert not msa_dcp_send_merge.applies(1024, 64, 4, 128, 8)  # past one decode call
+    assert not msa_dcp_send_merge.applies(20, 64, 4, 128, 8)  # not whole 8-row tiles
+    monkeypatch.delenv(msa_attention_lse.ONE_CALL_ENV)
+    assert not msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
+    monkeypatch.setenv(msa_attention_lse.ONE_CALL_ENV, "1")
+    monkeypatch.setattr(envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE", "", raising=False)
+    assert not msa_dcp_send_merge.applies(16, 64, 4, 128, 8)
+
+
+def test_pairs_apply(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", "16-16;192-512", raising=False
+    )
+    assert msa_dcp_send_merge.pairs_apply(16) and msa_dcp_send_merge.pairs_apply(256)
+    assert not msa_dcp_send_merge.pairs_apply(128)
+
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS", "64-512", raising=False
+    )
+    assert msa_dcp_send_merge.pairs_apply(128) and not msa_dcp_send_merge.pairs_apply(
+        32
+    )
+
+
+def test_tight_vmem_applies(monkeypatch):
+    from vllm_torchtpu import envs
+
+    monkeypatch.setattr(
+        envs,
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM",
+        "16-16;192-192;256-512",
+        raising=False,
+    )
+    assert msa_dcp_send_merge.tight_vmem_applies(16)
+    assert msa_dcp_send_merge.tight_vmem_applies(512)
+    assert not msa_dcp_send_merge.tight_vmem_applies(224)
+    monkeypatch.setattr(
+        envs, "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "", raising=False
+    )
+    assert not msa_dcp_send_merge.tight_vmem_applies(16)
+    assert msa_dcp_send_merge.spec("x", N, pairs=True).tight_vmem
+    assert not msa_dcp_send_merge.spec("x", N, tight_vmem=False).tight_vmem

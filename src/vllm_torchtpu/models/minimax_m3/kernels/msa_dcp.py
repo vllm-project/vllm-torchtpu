@@ -54,6 +54,7 @@ from jax.experimental import xla_metadata
 from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu import envs
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import (
@@ -1178,6 +1179,7 @@ def local_candidates(
             **x_params,
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_tokens),
         name="minimax_m3_msa_dcp_candidates",
     )(*operands)
     sent = () if not with_exchange else (picked[1] if exchange is not None else None,)
@@ -1966,6 +1968,7 @@ def decode_candidates_packed(
             vmem_limit_bytes=msa_select._VMEM_LIMIT_BYTES
         ),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("cands", num_rows),
         name="minimax_m3_msa_dcp_candidates",
     )(rank_array(rank), live_blocks, p, scores.reshape(num_rows, num_cols))
 
@@ -2931,6 +2934,7 @@ def send_candidate_words(
             out_shape=jax.ShapeDtypeStruct((num_heads, split, width, part), jnp.int32),
             compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
             interpret=interpret,
+            cost_estimate=cost_hint.estimate("send_words", num_tokens),
             name="minimax_m3_msa_dcp_send_words",
         )(candidates.reshape(num_tokens // (split * run), split, run, lanes))
         return out.reshape(num_heads * split, width, part)
@@ -2952,6 +2956,7 @@ def send_candidate_words(
         out_shape=jax.ShapeDtypeStruct((num_heads, split, width, out_part), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("send_words", num_tokens),
         name="minimax_m3_msa_dcp_send_words",
     )(candidates)
     return out.reshape(num_heads * split, width, out_part)
@@ -4344,6 +4349,7 @@ def msa_attend_dcp(
     q_head_major: bool = False,
     interpret: bool = False,
     return_selected: bool = False,
+    dcp_send=None,
 ) -> tuple[jax.Array, ...]:
     """Second half of the DCP forward: attend over the selected blocks this
     rank holds.
@@ -4363,7 +4369,7 @@ def msa_attend_dcp(
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
     sends each rank its block (`attend_and_merge`). With `return_selected`
     the merged selection ``[T, G, topk]`` int32 follows (MSA index reuse,
-    `index_reuse`).
+    `index_reuse`). `dcp_send` as `_attend_selected`'s.
     """
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
@@ -4389,6 +4395,7 @@ def msa_attend_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        dcp_send=dcp_send,
     )
     if return_selected:
         return (*out, selected)
@@ -4409,7 +4416,8 @@ def msa_attend_selected_dcp(
     scale_cache: jax.Array | None = None,
     q_head_major: bool = False,
     interpret: bool = False,
-) -> tuple[jax.Array, jax.Array]:
+    dcp_send=None,
+) -> tuple[jax.Array, ...]:
     """`msa_attend_dcp` after the candidate merge: attend over the merged
     ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
     index reuse hands a Full layer's to the Shared layers after it)."""
@@ -4435,6 +4443,7 @@ def msa_attend_selected_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        dcp_send=dcp_send,
     )
 
 
@@ -4454,10 +4463,23 @@ def _attend_selected(
     scale_cache: jax.Array | None,
     q_head_major: bool,
     interpret: bool,
-) -> tuple[jax.Array, jax.Array]:
-    """The attention of `msa_attend_dcp` over a merged selection."""
+    dcp_send=None,
+) -> tuple[jax.Array, ...]:
+    """The attention of `msa_attend_dcp` over a merged selection.
+
+    `dcp_send` ``(DcpSend, order)`` (decode steps of 4-bit caches): the
+    call's KV head ``h`` is the group's head ``order[h]`` (the kernel reads
+    its query heads; the selections are ordered here), and it
+    sends each head block of the partial to its owner rank
+    (`msa_attention_lse._attention_call` `dcp_send`); the partial comes back
+    in that head order, the received buffers after it."""
     seq_id, pos, valid = tokens
     num_heads = selected.shape[1]
+    send = None
+    if dcp_send is not None:
+        spec, order = dcp_send
+        send = (spec, order, rank)
+        selected = jnp.take(selected, order, axis=1)
     own_block = pos // block_size
     local_key = jnp.where(
         valid & (own_block % dcp == rank),
@@ -4504,7 +4526,7 @@ def _attend_selected(
     if small:
         pair_widths = (
             DECODE_PAIR_STEP_WIDTHS_LARGE
-            if num_tokens >= msa_attention_lse._LEAN_MIN_TOKENS
+            if msa_attention_lse.decode_wide_widths(num_tokens)
             else DECODE_PAIR_STEP_WIDTHS
         )
         common["step_widths"] = decode_opt.get(
@@ -4536,7 +4558,12 @@ def _attend_selected(
             if small and msa_attention_lse.decode_packed_ids()
             else None
         ),
+        dcp_send=send,
     )
+    if send is not None:
+        if scale_cache is None or not small:
+            raise ValueError("dcp_send: decode steps of a 4-bit cache")
+        return tiles(q, kv_cache, keys, scale_cache, args)
     threshold = msa_prefill_pairs.threshold()
     if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
         return tiles(q, kv_cache, keys, scale_cache, args)
@@ -4609,7 +4636,7 @@ def _attend_pairs(
 
 def _attend_tiles(
     q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill,
-    token_rows=None,
+    token_rows=None, dcp_send=None,
 ):
     """`_attend_selected` by query tiles over their pages' unions
     (`msa_attention_lse`); `token_rows` as
@@ -4711,7 +4738,14 @@ def _attend_tiles(
         return msa_attention_lse.msa_sparse_attention_lse_heads(
             q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache,
             **rows,
+            **(
+                {}
+                if dcp_send is None
+                else dict(dcp_send=dcp_send[0], send_ids=dcp_send[1:])
+            ),
         )
+    if dcp_send is not None:
+        raise ValueError("dcp_send: a 4-bit cache of several KV heads")
     if num_heads == 1:
         return msa_attention_lse.msa_sparse_attention_lse(
             q, kv_cache, keys[:, 0], *args, head=0, head_major=True, **common

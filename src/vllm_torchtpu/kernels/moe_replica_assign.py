@@ -640,10 +640,14 @@ def cost_walk(load, weight, moves_ehp, num_moves):
             at = state[i]
             src = jnp.where(at, r, h)
             dst = jnp.where(at, h, r)
-            mv = jnp.logical_and(w > 0, load[src] - load[dst] >= w)
+            # Both loads read once: re-reading load[dst] after the store to
+            # load[src] (which may alias it) puts a second SMEM round trip on
+            # the walk's serial chain. A move needs src != dst (w > 0).
+            ls, ld = load[src], load[dst]
+            mv = jnp.logical_and(w > 0, ls - ld >= w)
             d = jnp.where(mv, w, 0)
-            load[src] = load[src] - d
-            load[dst] = load[dst] + d
+            load[src] = ls - d
+            load[dst] = ld + d
             state[i] = jnp.logical_xor(at, mv)
     return state
 

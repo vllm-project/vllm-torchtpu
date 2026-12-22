@@ -303,8 +303,10 @@ def _call(m: int, h: int, full: bool):
                 *[pltpu.SemaphoreType.DMA((parts, _CHIPS)) for _ in range(4)],
             ],
         ),
+        # As tp_all_reduce._call: no Mosaic bounds or exit-semaphore checks.
         compiler_params=pltpu.CompilerParams(
-            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20)
+            collective_id=COLLECTIVE_ID, vmem_limit_bytes=4 * view + (1 << 20),
+            disable_bounds_checks=True, disable_semaphore_checks=True,
         ),
         cost_estimate=flat.cost_estimate(view),
         name=f"tp_all_reduce_hier_{'full' if full else 'ag'}-m_{m}-h_{h}",

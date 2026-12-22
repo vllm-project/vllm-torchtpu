@@ -25,12 +25,14 @@ import math
 import os
 import re
 import types
+from typing import NamedTuple
 
 import jax
 import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
@@ -733,6 +735,7 @@ def _kernel(
     q_ready=None,
     lse_heads: bool = False,
     heads_per_step: int = 1,
+    head_order: bool = False,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -784,7 +787,9 @@ def _kernel(
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
     `tiles_per_head`, not `head_ref[0]`; with `heads_per_step` > 1 a grid
-    step's blocks hold that many heads' rows (`_attention_call`).
+    step's blocks hold that many heads' rows (`_attention_call`). With
+    `head_order`, the call's KV head ``h`` is cache-row head ``head_ref[2 +
+    h]``: the caller's heads come in that order.
 
     With `table_rows` ``(rows_ref, sems, window_ref)`` (streamed pages),
     `page_table_ref` is the table outside SMEM (a whole table in SMEM costs
@@ -949,11 +954,15 @@ def _kernel(
         )
         return page_table_lib.from_word(page_table_ref, key, table_rows[0][at])
 
+    def cache_head(h):
+        """The cache-row KV head of the call's KV head `h`."""
+        return head_ref[2 + h] if head_order else h
+
     def group_head(w):
         if not tiles_per_head:
             return head_ref[0]
         tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
-        return tile // tiles_per_head
+        return cache_head(tile // tiles_per_head)
 
     def group(
         w,
@@ -2080,6 +2089,7 @@ def _kernel(
         work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
         scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
         group_head, o_ref, n_par=2 if pair is True else int(pair),
+        cache_head=cache_head,
         sorted_sets=sorted_sets,
         packed_ids=packed_ids,
         steps_per_head=tiles_per_head // tiles_per_step if tiles_per_head else 0,
@@ -2098,7 +2108,7 @@ def _pair_loop(
     work_meta_ref, work_count_ref, page_table_ref, kv_hbm_ref, buf_ref, sem_ref,
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
-    steps_per_head=0, lean=False, q_ready=None,
+    steps_per_head=0, lean=False, q_ready=None, cache_head=lambda h: h,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2240,7 +2250,7 @@ def _pair_loop(
         if not steps_per_head:
             return None
         step = b if group_id is None else b + (group_id >= hi).astype(jnp.int32)
-        return step // steps_per_head
+        return cache_head(step // steps_per_head)
 
     def wait(group_id, most=pages_per_step):
         """Waits for the group's page copies; `most` bounds its page count."""
@@ -2486,6 +2496,33 @@ def _store_unaligned_rows(o_ref, start, rows, packed, out):
     )
 
 
+class DcpSend(NamedTuple):
+    """A one-call decode call that also sends each finished head block of
+    its partial (and LSE) to the block's owner in a DCP group of `dcp` ranks
+    on mesh axis `axis` (`_attention_call` `dcp_send`). With `pairs`, ranks
+    ``2c, 2c + 1`` (the two cores of a chip) first merge their partials of a
+    head block bound for another chip (an exchange between the two), and
+    each sends one merged block: the recursive-halving merge's chip-to-chip
+    bytes instead of the raw blocks' twice as many."""
+
+    dcp: int
+    axis: str
+    pairs: bool = False
+    # TPU_TIGHT_VMEM picks the call's limit (`msa_dcp_send_merge.tight_vmem_applies`).
+    tight_vmem: bool = True
+
+
+# The barrier semaphore of `dcp_send` calls (the DCP merges' and the TP
+# all-reduces' too: every use waits only for copies its peers start after
+# their own barrier).
+DCP_SEND_COLLECTIVE_ID = 0
+# The DMA queue of `dcp_send`'s head-block copies.
+DCP_SEND_PRIORITY = 0
+# Head chunks of a `DcpSend.pairs` step's exchange with the sibling core: a
+# chunk is merged (and leaves for its owner) while the next ones land.
+DCP_PAIR_CHUNKS = 4
+
+
 def _attention_call(
     q,
     kv_cache,
@@ -2517,6 +2554,8 @@ def _attention_call(
     q_in_hbm=False,
     pair_sorted=False,
     pair_ids=False,
+    dcp_send=None,
+    work_in_call=None,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2542,7 +2581,27 @@ def _attention_call(
     `scale_rows` (`_kernel`'s `fp4_rows`).
 
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
-    (`_packed_work_kernel` `table_rows`); the table is not read."""
+    (`_packed_work_kernel` `table_rows`); the table is not read.
+
+    `work_in_call` ``(token_base, rows, table, length, sort_steps)``
+    (`pair_ids` calls; ``work = (None, tiles, tiles_per_step, offsets)``):
+    the call builds its `_packed_work_ids` work list of ``length`` words
+    itself, at its first grid step, from the tiles' keys ``rows [tiles, Bq *
+    K]``, the table ``[rows, row_words]`` and each token's first key
+    ``token_base`` (scalar-prefetched in the work list's place), into VMEM
+    and then SMEM, where the grid steps read it.
+
+    `dcp_send` (`DcpSend`; one-call paired decode calls of one KV head a
+    grid step; ``head = (0, rank, order[0], .., order[G - 1])``): the call's
+    KV head ``h`` is cache-row head ``order[h]``, whose query heads it reads
+    (the caller ordered the selections to match), and at the end of each
+    grid step its query heads' head blocks of ``num_q_heads / dcp`` heads go
+    to their owners (rank ``r`` owns query heads ``[r, r + 1) * num_q_heads /
+    dcp``; with `DcpSend.pairs` merged on chip first) by remote DMA, which
+    run under the next steps. Two more outputs take the peers' blocks,
+    ``recv [dcp, Hl, T, D]`` and ``recv_lse [dcp, Hl, lse_cols]`` (slot = the
+    sender; its own slot unwritten), complete when the call returns (its last
+    step waits for them): `msa_dcp_send_merge.finish` merges them."""
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -2550,6 +2609,18 @@ def _attention_call(
     row_width = 2 * head_dim
     topk = selected.shape[2]
     packed, tiles, tiles_per_step = work[:3]
+    wl_inputs, wl_scratch = (), []
+    if work_in_call is not None:
+        packed, wl_rows, wl_table, wl_length, wl_sort = work_in_call
+        assert pair_ids and len(work) > 3 and out is None, "work_in_call: pair_ids"
+        wl_inputs = (wl_rows, wl_table)
+        # The work list's VMEM (the table, ~256 KiB served, and a window row
+        # a tile) is held for the whole call, beside its page ring.
+        wl_scratch = _work_ids_scratch(*wl_rows.shape, wl_table.shape) + [
+            pltpu.VMEM((1, wl_length), jnp.int32),
+            pltpu.SMEM((1, wl_length), jnp.int32),
+            pltpu.SemaphoreType.DMA((1,)),
+        ]
     groups_per_tile = msa_attention._groups_per_tile(block_q, topk, pages_per_step)
     num_steps = tiles // tiles_per_step
     max_groups = tiles * groups_per_tile
@@ -2565,6 +2636,25 @@ def _attention_call(
     )
 
     def kernel(packed_ref, *refs, **kwargs):
+        if work_in_call is not None:  # `_work_ids_scratch` + VMEM / SMEM lists, sem
+            refs, wl_scratch_refs, wl_vmem, wl_smem, wl_sem = (
+                refs[:-8], refs[-8:-3], *refs[-3:]
+            )
+            at = num_inputs - 1  # the call's own operands end here
+            wl_rows_ref, wl_table_hbm = refs[at], refs[at + 1]
+            refs = (*refs[:at], *refs[at + 2:])
+        send = None
+        if dcp_send is not None:
+            pair = None
+            if dcp_send.pairs:  # `_dcp_pair_scratch`'s 7 buffers
+                refs, pair = refs[:-7], refs[-7:]
+            *refs, recv_sem, recv_lse_sem, send_sem = refs
+            at = num_inputs - 1  # the outputs, after every operand but `packed`
+            head_ref = refs[0 if table_any else 1]
+            send = (head_ref, refs[at], refs[at + 1], *refs[at + 2 : at + 4],
+                    recv_sem, recv_lse_sem)
+            refs = (*refs[:at + 2], *refs[at + 4:])
+            _dcp_send_begin(*send, dcp_send, interpret, send_sem, pair=pair, **send_kw)
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2582,7 +2672,10 @@ def _attention_call(
                     heads = pl.ds(step * step_heads, step_heads)
                 else:
                     first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
-                    heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                    head = step // steps_per_head
+                    if dcp_send is not None:
+                        head = refs[1][2 + head]
+                    heads = pl.ds(head * num_heads, num_heads)
                 src = q_hbm.at[heads, pl.ds(first, q_rows)]
                 slot = step % 2
                 return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
@@ -2591,7 +2684,22 @@ def _attention_call(
             pl.when(b + 1 < pl.num_programs(0))(lambda: q_copy(b + 1).start())
             refs = (*refs[:3], q_buf.at[b % 2], *refs[4:])
             kwargs["q_ready"] = lambda: q_copy(b).wait()
-        return _kernel(
+        if work_in_call is not None:
+            # After the first query block's copy starts: it lands under this.
+            @pl.when(pl.program_id(0) == 0)
+            def _work_list():
+                _work_ids_body(
+                    packed_ref, wl_rows_ref, wl_table_hbm, wl_vmem, *wl_scratch_refs,
+                    block_q=block_q, pages_per_step=pages_per_step,
+                    tiles_per_step=tiles_per_step, offsets=offsets,
+                    sort_steps=wl_sort, tokens=packed_ref.shape[0],
+                )  # fmt: skip
+                copy = pltpu.make_async_copy(wl_vmem, wl_smem, wl_sem.at[0])
+                copy.start()
+                copy.wait()
+
+            packed_ref = wl_smem.at[0]
+        _kernel(
             packed_ref.at[pl.ds(offsets[0], union_len)],
             packed_ref.at[pl.ds(offsets[1], max_groups)],
             packed_ref.at[pl.ds(offsets[2], max_groups)],
@@ -2603,6 +2711,11 @@ def _attention_call(
             pages_per_step=pages_per_step,
             **kwargs,
         )
+        if send is not None:
+            _dcp_send_blocks(
+                *send, send_sem, dcp_send, interpret, num_steps=num_steps, pair=pair,
+                **send_kw,
+            )
 
     steps_per_head = tiles_per_head // tiles_per_step if tiles_per_head else 0
     # One-call calls whose grid step takes several KV heads' tiles
@@ -2616,6 +2729,10 @@ def _attention_call(
     assert heads_per_step == 1 or tiles_per_step % tiles_per_head == 0
     step_heads = num_heads * heads_per_step
     step_rows = tiles_per_step // heads_per_step * block_q
+    send_kw = dict(
+        heads_per_step=heads_per_step, q_per_head=num_heads,
+        num_kv_heads=num_q_heads // num_heads,
+    )
 
     def tile_block(b, *prefetch):  # (packed, [table], heads, offset)
         if heads_per_step > 1:
@@ -2630,6 +2747,13 @@ def _attention_call(
         if steps_per_head:
             return (w // steps_per_head, *tile_block(w, *prefetch))
         return (prefetch[-2][1], *tile_block(w, *prefetch))
+
+    def q_block(w, *prefetch):
+        """`dcp_send`: the call's KV head ``w`` reads the query heads of its
+        cache-row head (`head_order`)."""
+        if dcp_send is None:
+            return head_major_block(w, *prefetch)
+        return (prefetch[-2][2 + w], *tile_block(w, *prefetch))
 
     def lse_block(w, *prefetch):  # `lse_unit` / `lse_heads` are set with `pair` below
         if lse_heads:
@@ -2726,6 +2850,16 @@ def _attention_call(
         num_tokens if num_tokens <= _LANES else pl.cdiv(num_tokens, _LANES) * _LANES
     )
     assert heads_per_step == 1 or lse_heads, "several heads a step: lse_heads"
+    if dcp_send is not None:
+        local = num_q_heads // dcp_send.dcp
+        assert tiles_per_head and lse_heads and not aliased, "dcp_send: one-call decode"
+        assert steps_per_head == 1 and heads_per_step == 1, "dcp_send: a KV head a step"
+        assert num_q_heads % dcp_send.dcp == 0 and num_heads % local == 0, (
+            num_q_heads, num_heads, dcp_send)
+        assert not dcp_send.pairs or (
+            num_heads == 2 * local and num_q_heads // num_heads * 2 == dcp_send.dcp
+            and local % DCP_PAIR_CHUNKS == 0
+        ), "dcp_send pairs: two head blocks a KV head, a KV head a chip, whole chunks"
     q_manual = bool(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (steps_per_head or heads_per_step > 1)
@@ -2737,7 +2871,7 @@ def _attention_call(
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY)
             if q_manual
-            else pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+            else pl.BlockSpec((step_heads, step_rows, head_dim), q_block),
             pl.BlockSpec(
                 (None if heads_per_step == 1 else heads_per_step, step_rows, topk),
                 head_major_block,
@@ -2747,6 +2881,12 @@ def _attention_call(
             *((pl.BlockSpec(memory_space=pl.ANY),) if table_any else ()),
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
+            *(
+                (pl.BlockSpec(wl_rows.shape, lambda *_: (0, 0)),
+                 pl.BlockSpec(memory_space=pl.ANY))
+                if wl_inputs
+                else ()
+            ),
             *in_place,
         ],
         out_specs=[
@@ -2756,6 +2896,13 @@ def _attention_call(
                 if lse_heads
                 else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
                 lse_block,
+            ),
+            # `dcp_send`: the received blocks stay in HBM until the merge
+            # reads them (memory-space assignment must not move them).
+            *(
+                (pl.BlockSpec(memory_space=pltpu.HBM),) * 2
+                if dcp_send is not None
+                else ()
             ),
         ],
         scratch_shapes=[
@@ -2798,10 +2945,32 @@ def _attention_call(
                 if q_manual
                 else ()
             ),
+            # `dcp_send`: the peers' o / lse arrivals; the sends of a grid
+            # step (by its parity), o / lse.
+            *(
+                (pltpu.SemaphoreType.DMA(()),) * 2 + (pltpu.SemaphoreType.DMA((2, 2)),)
+                if dcp_send is not None
+                else ()
+            ),
+            *(
+                _dcp_pair_scratch(dcp_send, num_q_heads, num_tokens, head_dim, lse_cols,
+                                  heads_per_step)
+                if dcp_send is not None and dcp_send.pairs
+                else ()
+            ),
+            *wl_scratch,
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
-    return tight_vmem.pallas_call(
+    tight = dcp_send is None or dcp_send.tight_vmem
+    # `dcp_send`'s remote copies lower only inside a shard_map: without a
+    # probe mesh, TPU_TIGHT_VMEM's probes all fail and the call keeps 48 MiB.
+    probe = (
+        {"probe_mesh": (dcp_send.axis, dcp_send.dcp)}
+        if dcp_send is not None and tight
+        else {}
+    )
+    return (tight_vmem.pallas_call if tight else pl.pallas_call)(
         functools.partial(
             kernel,
             sm_scale=sm_scale,
@@ -2820,9 +2989,10 @@ def _attention_call(
             carry_full_width=carry_full_width,
             sorted_sets=bool(pair) and pair_sorted,
             packed_ids=pair_ids,
-            lean=bool(pair) and num_tokens >= _LEAN_MIN_TOKENS,
+            lean=bool(pair) and decode_lean(num_tokens),
             lse_heads=lse_heads,
             heads_per_step=heads_per_step,
+            head_order=dcp_send is not None,
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
@@ -2838,10 +3008,17 @@ def _attention_call(
                 + (num_heads * block_q,),
                 jnp.float32,
             ),
+            *(_dcp_send_shapes(dcp_send, num_q_heads, num_tokens, head_dim, lse_cols)
+              if dcp_send is not None else ()),
         ],
         input_output_aliases=({num_inputs: 0, num_inputs + 1: 1} if aliased else {}),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
+            **(
+                {"collective_id": DCP_SEND_COLLECTIVE_ID}
+                if dcp_send is not None
+                else {}
+            ),
             # The bf16 page cache (64 KB a slot) sits beside the 4-bit one.
             vmem_limit_bytes=(
                 min(
@@ -2866,7 +3043,21 @@ def _attention_call(
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
         ),
-        interpret=interpret,
+        # Remote copies take the multi-device interpreter.
+        interpret=(
+            (pltpu.InterpretParams() if interpret else False)
+            if dcp_send is not None
+            else interpret
+        ),
+        # `dcp_send`: the call now carries the merge's transfers; it states the
+        # merge's duration (`msa_dcp_merge_rh.cost_estimate`) so XLA schedules
+        # weight prefetches (the o_proj weight) under it, as under the merge.
+        cost_estimate=(
+            _dcp_send_cost(num_q_heads, num_tokens, head_dim)
+            if dcp_send is not None
+            else cost_hint.estimate("attend", num_tokens)
+        ),
+        **probe,
         name="minimax_m3_msa_sparse_attention_lse",
     )(
         packed,
@@ -2882,8 +3073,278 @@ def _attention_call(
         *((page_table,) if table_any else ()),
         kv_cache,
         *scale_inputs,
+        *wl_inputs,
         *(out if aliased else ()),
     )
+
+
+def _dcp_send_cost(num_q_heads, num_tokens, head_dim):
+    """The merge's stated duration, as the merge states it
+    (TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_merge_rh
+
+    if not envs.TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_COST_ESTIMATE:
+        return None
+    return msa_dcp_merge_rh.cost_estimate(num_q_heads, num_tokens, head_dim)
+
+
+def _dcp_send_shapes(spec, num_q_heads, num_tokens, head_dim, lse_cols):
+    """`_attention_call` `dcp_send`'s extra outputs."""
+    local = num_q_heads // spec.dcp
+    return (
+        jax.ShapeDtypeStruct((spec.dcp, local, num_tokens, head_dim), jnp.bfloat16),
+        jax.ShapeDtypeStruct((spec.dcp, local, lse_cols), jnp.float32),
+    )
+
+
+def _dcp_send_each(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
+                   recv_lse_sem, send_sem, spec, interpret, *, heads_per_step,
+                   q_per_head, num_kv_heads):
+    """``op(copy)`` on each of grid step `step`'s head-block sends to a peer,
+    the o and the lse copy of each block (`_attention_call` `dcp_send`)."""
+    me = head_ref[1]
+    local = recv.shape[1]
+    blocks = q_per_head // local
+    parity = jax.lax.rem(step, 2)
+    for i in range(heads_per_step):
+        head = head_ref[2 + step * heads_per_step + i]
+        for j in range(blocks):
+            owner = head * blocks + j
+            rows = pl.ds(i * q_per_head + j * local, local)
+
+            @pl.when(owner != me)
+            def _send(owner=owner, rows=rows):
+                device = owner if interpret else {spec.axis: owner}
+                pairs = ((o_ref, recv, recv_sem), (lse_ref, recv_lse, recv_lse_sem))
+                for k, (src, dst, sem) in enumerate(pairs):
+                    op(pltpu.make_async_remote_copy(
+                        src.at[rows], dst.at[me], send_sem.at[parity, k], sem,
+                        device_id=device, device_id_type=pl.DeviceIdType.MESH,
+                    ))
+
+
+def _dcp_pair_scratch(
+    spec, num_q_heads, num_tokens, head_dim, lse_cols, heads_per_step
+):
+    """`DcpSend.pairs` scratch: the sibling's raw blocks, the merged blocks
+    to send (by step parity, head of the step), the merge's weight rows and
+    the copies' semaphores."""
+    local = num_q_heads // spec.dcp
+    block = (2, heads_per_step, local)
+    return (
+        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # sibling's block
+        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+        pltpu.VMEM(block + (num_tokens, head_dim), jnp.bfloat16),  # merged, to send
+        pltpu.VMEM(block + (lse_cols,), jnp.float32),
+        pltpu.VMEM((2 * local, pl.cdiv(num_tokens, _LANES) * _LANES), jnp.float32),
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 2)),  # sibling copy sent
+        # Sibling copy received: its lse, then each head chunk of its o.
+        pltpu.SemaphoreType.DMA((2, heads_per_step, 1 + DCP_PAIR_CHUNKS)),
+    )
+
+
+def _dcp_pair_weights(la, lb, out_lse, fac_ref, num_tokens):
+    """The weights of the LSE merge of two partials of a head block
+    (`msa_dcp_merge_rh`'s pairwise merge) from their LSE rows ``[Hl, >= T]``
+    f32: writes the merged LSE rows and returns ``[T padded, 2 Hl]``, a weight
+    column per (partial, head) (`_dcp_pair_heads`)."""
+    local = out_lse.shape[0]
+    t = num_tokens
+    la, lb = la[...], lb[...]
+    m = jnp.maximum(la, lb)
+    m = jnp.where(m == -jnp.inf, 0.0, m)
+    wa, wb = jnp.exp(la - m), jnp.exp(lb - m)
+    total = wa + wb
+    inv = jnp.where(total > 0, 1.0 / jnp.where(total > 0, total, 1.0), 0.0)
+    fac_ref[:local, :t] = (wa * inv)[:, :t]
+    fac_ref[local:, :t] = (wb * inv)[:, :t]
+    out_lse[...] = m + jnp.log(total)
+    return fac_ref[...].T
+
+
+def _dcp_pair_heads(va, vb, out, fac, heads, num_tokens):
+    """The pairwise merge of heads `heads` of two partials ``[Hl, T, D]``
+    bf16 into ``out`` (normalized, bf16) with `_dcp_pair_weights`' columns
+    `fac`."""
+    local, t = out.shape[0], num_tokens
+    for h in heads:
+        # A zero weight meets a zero partial (a rank that attended nothing for
+        # a token writes zeros), never NaN.
+        o = (va[h].astype(jnp.float32) * fac[:t, h:h + 1]
+             + vb[h].astype(jnp.float32) * fac[:t, local + h:local + h + 1])
+        out[h] = o.astype(out.dtype)
+
+
+def _dcp_pair_step(step, op, head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem,
+                   recv_lse_sem, send_sem, spec, interpret, pair, *, heads_per_step,
+                   q_per_head, num_kv_heads, mode):
+    """`DcpSend.pairs`: grid step `step`'s copies. ``mode="send"``: per head
+    of the step, the own chip's head sends the sibling its raw block; another
+    chip's head sends the sibling its raw block bound for the sibling's
+    same-index owner, waits for the sibling's, merges the pair and sends the
+    merged block to this rank's same-index owner on that chip.
+    ``mode="retire"``: ``op`` on the step's sends to peers (to wait)."""
+    sib_o, sib_l, mrg_o, mrg_l, fac_ref, sib_send, sib_recv = pair
+    me = head_ref[1]
+    local = recv.shape[1]
+    n_chunk = local // DCP_PAIR_CHUNKS
+    chunks = [pl.ds(c * n_chunk, n_chunk) for c in range(DCP_PAIR_CHUNKS)]
+    chip, core = jax.lax.div(me, 2), jax.lax.rem(me, 2)
+    sib = me + 1 - 2 * core
+    parity = jax.lax.rem(step, 2)
+
+    def device(d):
+        return d if interpret else {spec.axis: d}
+
+    def remote(src, dst, ssem, rsem, d):
+        return pltpu.make_async_remote_copy(
+            src, dst, ssem, rsem, device_id=device(d),
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
+    for i in range(heads_per_step):
+        head = head_ref[2 + step * heads_per_step + i]
+        mine = pl.ds(pl.multiple_of(i * q_per_head + core * local, local), local)
+        theirs = pl.ds(
+            pl.multiple_of(i * q_per_head + (1 - core) * local, local), local
+        )
+        own = head == chip
+
+        def raw_to_sib(dst, dst_l, ssem, rsem, theirs=theirs):
+            return [remote(o_ref.at[theirs], dst, ssem.at[0], rsem[0], sib),
+                    remote(lse_ref.at[theirs], dst_l, ssem.at[1], rsem[1], sib)]
+
+        def chunks_to_sib(i=i, theirs=theirs):
+            """The raw block bound for the sibling's same-index owner: its
+            lse, then its o by head chunk, each landing on its own
+            semaphore."""
+            ssem, rsem = sib_send.at[parity, i], sib_recv.at[parity, i]
+            out = [remote(lse_ref.at[theirs], sib_l.at[parity, i], ssem.at[1],
+                          rsem.at[0], sib)]
+            for c, heads in enumerate(chunks):
+                at = pl.multiple_of(theirs.start + heads.start, n_chunk)
+                out.append(remote(o_ref.at[pl.ds(at, n_chunk)],
+                                  sib_o.at[parity, i, heads], ssem.at[0],
+                                  rsem.at[1 + c], sib))
+            return out
+
+        def to_owner(i=i, head=head):
+            """The merged block to this rank's same-index owner on the head's
+            chip: its lse, then its o by head chunk."""
+            owner = head * 2 + core
+            return [remote(mrg_l.at[parity, i], recv_lse.at[me], send_sem.at[parity, 1],
+                           recv_lse_sem, owner)] + [
+                remote(mrg_o.at[parity, i, heads], recv.at[me, heads],
+                       send_sem.at[parity, 0], recv_sem, owner)
+                for heads in chunks
+            ]
+
+        if mode == "retire":
+
+            @pl.when(own)
+            def _own_sent(raw_to_sib=raw_to_sib):
+                for c in raw_to_sib(recv.at[me], recv_lse.at[me], send_sem.at[parity],
+                                    (recv_sem, recv_lse_sem)):
+                    op(c)
+
+            @pl.when(jnp.logical_not(own))
+            def _merged_sent(to_owner=to_owner, chunks_to_sib=chunks_to_sib):
+                for c in to_owner() + chunks_to_sib():
+                    op(c)
+
+            continue
+
+        @pl.when(own)
+        def _own(raw_to_sib=raw_to_sib):
+            for c in raw_to_sib(recv.at[me], recv_lse.at[me], send_sem.at[parity],
+                                (recv_sem, recv_lse_sem)):
+                c.start()
+
+        @pl.when(jnp.logical_not(own))
+        def _pair(i=i, mine=mine, chunks_to_sib=chunks_to_sib, to_owner=to_owner):
+            raws = chunks_to_sib()
+            for c in raws:
+                c.start()
+            # The sibling's block for my owner, merged a head chunk at a time
+            # as its chunks land; each merged chunk leaves at once.
+            rsem = sib_recv.at[parity, i]
+            sib_lse, sib_out = sib_l.at[parity, i], sib_o.at[parity, i]
+            pltpu.make_async_copy(sib_lse, sib_lse, rsem.at[0]).wait()
+            fac = _dcp_pair_weights(lse_ref.at[mine], sib_lse, mrg_l.at[parity, i],
+                                    fac_ref, o_ref.shape[1])
+            sends = to_owner()
+            sends[0].start()
+            for c, heads in enumerate(chunks):
+                part = sib_out.at[heads]
+                pltpu.make_async_copy(part, part, rsem.at[1 + c]).wait()
+                _dcp_pair_heads(o_ref.at[mine], sib_out, mrg_o.at[parity, i], fac,
+                                range(heads.start, heads.start + n_chunk),
+                                o_ref.shape[1])
+                sends[1 + c].start()
+            # The raw copies (their source is this step's output block) are
+            # waited with the merged ones, before that block is written again.
+
+
+def _dcp_send_begin(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
+                    spec, interpret, send_sem, pair=None, **kw):
+    """Before a `dcp_send` grid step's body: the call's barrier signals
+    (step 0), and the wait for the sends of two steps back, whose source
+    buffer this step writes."""
+    b = pl.program_id(0)
+    refs = (head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
+            send_sem, spec, interpret)
+
+    @pl.when(b == 0)
+    def _signal():
+        me = head_ref[1]
+        barrier = pltpu.get_barrier_semaphore()
+        for k in range(1, spec.dcp):
+            peer = jax.lax.rem(me + k, spec.dcp)
+            pl.semaphore_signal(
+                barrier, inc=1, device_id=peer if interpret else {spec.axis: peer},
+                device_id_type=pl.DeviceIdType.MESH,
+            )
+
+    @pl.when(b >= 2)
+    def _retire():
+        _dcp_sends(b - 2, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+
+
+def _dcp_sends(step, op, refs, pair, kw, mode):
+    if pair is None:
+        _dcp_send_each(step, op, *refs, **kw)
+    else:
+        _dcp_pair_step(step, op, *refs, pair, **kw, mode=mode)
+
+
+def _dcp_send_blocks(head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
+                     send_sem, spec, interpret, *, num_steps, pair=None, **kw):
+    """After a `dcp_send` grid step's body: its head blocks to their owners
+    (once every peer has entered the call: their receive buffers are live);
+    the last step waits for every send still running (its source buffers end
+    with the call) and for the peers' blocks of this rank's heads."""
+    b = pl.program_id(0)
+    refs = (head_ref, o_ref, lse_ref, recv, recv_lse, recv_sem, recv_lse_sem,
+            send_sem, spec, interpret)
+
+    @pl.when(b == 0)
+    def _barrier():
+        pl.semaphore_wait(pltpu.get_barrier_semaphore(), spec.dcp - 1)
+
+    _dcp_sends(b, lambda c: c.start(priority=DCP_SEND_PRIORITY), refs, pair, kw,
+               mode="send")
+
+    @pl.when(b == num_steps - 1)
+    def _drain():
+        for step in ([b - 1] if num_steps > 1 else []) + [b]:
+            _dcp_sends(step, lambda c: c.wait_send(), refs, pair, kw, mode="retire")
+        # One block of each peer, or (pairs) of the sibling and of each other
+        # chip's same-index core.
+        arrivals = spec.dcp - 1 if pair is None else kw["num_kv_heads"]
+        for _ in range(arrivals):
+            pltpu.make_async_copy(recv.at[0], recv.at[0], recv_sem).wait()
+            pltpu.make_async_copy(recv_lse.at[0], recv_lse.at[0], recv_lse_sem).wait()
 
 
 def _tiles_per_step(
@@ -3595,6 +4056,157 @@ def _packed_work_kernel(
     return packed.reshape(num_calls, length), tiles_per_step, offsets
 
 
+def _work_ids_operands(page_table, token_base, row_words):
+    """`_packed_work_ids`' operands from a call's `table_rows`: the first key
+    of each token's request row clipped into the table, and the table as
+    one request row a table row."""
+    # Any key of a row of `page_table` (padding tokens point at the last row).
+    token_base = jnp.clip(
+        token_base.astype(jnp.int32), 0, page_table.shape[0] - row_words
+    )
+    # One request's row per table row (a function of the step's block table:
+    # XLA computes it once per step for every layer).
+    return token_base, page_table.reshape(-1, row_words)
+
+
+def _work_ids_scratch(num_tiles, n, table_shape):
+    """`_work_ids_body`'s scratch: the table, the tiles' windows, their first
+    keys and their `_pack_id` words in VMEM, and a DMA semaphore."""
+    tiles_p = _round_up(num_tiles, 8)
+    return [
+        pltpu.VMEM(table_shape, jnp.int32),
+        pltpu.VMEM((tiles_p, table_shape[1]), jnp.int32),
+        pltpu.VMEM((tiles_p, 128), jnp.int32),
+        pltpu.VMEM((tiles_p, n), jnp.int32),
+        pltpu.SemaphoreType.DMA((1,)),
+    ]
+
+
+def _work_ids_body(
+    base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
+    sem, *, block_q, pages_per_step, tiles_per_step, offsets, sort_steps, tokens,
+):  # fmt: skip
+    """`_packed_work_ids`' kernel: the work list of the tiles' keys
+    ``rows_ref [tiles, Bq * K]`` into ``o_ref [1, L]``, its union slots the
+    `_pack_id` words of their keys and pages, looked up in the table
+    ``table_hbm [rows, row_words]`` (copied into `table_ref`) at each token's
+    first key ``base_s [tokens]`` (SMEM) with `_work_ids_scratch`."""
+    num_tiles, n = rows_ref.shape
+    row_words = table_hbm.shape[1]
+    tiles_per_head = tokens // block_q
+    topk = n // block_q
+    tiles_p = _round_up(num_tiles, 8)
+    i32 = jnp.int32
+    # Whole sublane tiles a head: every head's tiles read head 0's windows.
+    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
+    # The whole table in one copy (one descriptor; ~0.3 us at 256 KiB),
+    # under the scalar loop below; rows then move within VMEM.
+    table_copy = pltpu.make_async_copy(table_hbm, table_ref, sem.at[0])
+    table_copy.start()
+
+    def fill(k):
+        """Token k's row of every tile into `windows_ref`, its first key
+        into `base_ref`: tile ``h * tiles_per_head + j`` is head ``h``'s
+        tile of tokens ``j * Bq ..``, so the first head's rows are copied
+        for the others."""
+
+        def one(j, carry):
+            b = base_s[j * block_q + k]
+            windows_ref[pl.ds(j, 1), :] = table_ref[pl.ds(b // row_words, 1), :]
+            base_ref[pl.ds(j, 1), :] = jnp.full((1, 128), b, i32)
+            return carry
+
+        jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
+        if shared:
+            return
+        first = pl.ds(0, tiles_per_head)
+        for h in range(1, num_tiles // tiles_per_head):
+            rows = pl.ds(h * tiles_per_head, tiles_per_head)
+            windows_ref[rows, :] = windows_ref[first, :]
+            base_ref[rows, :] = base_ref[first, :]
+
+    def lookup_rows(x, rows, lanes):
+        at = x - base_ref[rows, :]
+        hit = (x >= 0) & (at >= 0) & (at < row_words)
+        if lanes is not None:
+            hit = hit & lanes
+        at = jnp.where(hit, at, 0)
+        lane, chunk = at & 127, at >> 7
+        pages = []
+        for r in range(0, x.shape[0], 8):
+            page = jnp.zeros_like(x[r : r + 8])
+            for c in range(row_words // 128):
+                found = jnp.take_along_axis(
+                    windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
+                    lane[r : r + 8], axis=1, mode="promise_in_bounds",
+                )
+                page = jnp.where(chunk[r : r + 8] == c, found, page)
+            pages.append(page)
+        page = jnp.concatenate(pages, 0)
+        return jnp.where(hit, _pack_id(x, page), -1)
+
+    def lookup(x, lanes=None):
+        """`_pack_id` words of the keys of x in their tile's window (and
+        `lanes`), else -1."""
+        if not shared:
+            return lookup_rows(x, pl.ds(0, tiles_p), lanes)
+
+        def head(a, h):
+            return a[h * tiles_per_head : (h + 1) * tiles_per_head]
+
+        return jnp.concatenate(
+            [
+                lookup_rows(
+                    head(x, h), pl.ds(0, tiles_per_head),
+                    None if lanes is None else head(lanes, h),
+                )
+                for h in range(num_tiles // tiles_per_head)
+            ],
+            axis=0,
+        )
+
+    base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
+
+    def spans(j, need):
+        # Tokens are in request order: a tile whose first and last
+        # tokens share a row holds one request.
+        return need | (base_s[j * block_q] != base_s[(j + 1) * block_q - 1])
+
+    need = jax.lax.fori_loop(
+        0, tiles_per_head, spans, jnp.bool_(False), unroll=min(tiles_per_head, 8)
+    )
+    table_copy.wait()
+
+    def pack(x):
+        fill(0)
+        words_ref[...] = lookup(x)
+        lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
+
+        @pl.when(need)
+        def _tokens():
+            def token_k(k, carry):
+                fill(k)
+                mine = (lane >= k * topk) & (lane < (k + 1) * topk)
+                words = lookup(x, mine)
+                words_ref[...] = jnp.where(words >= 0, words, words_ref[...])
+                return carry
+
+            jax.lax.fori_loop(1, block_q, token_k, 0)
+
+        return words_ref[...]
+
+    _work_list_kernel(
+        rows_ref,
+        o_ref,
+        block_q=block_q,
+        pages_per_step=pages_per_step,
+        tiles_per_step=tiles_per_step,
+        offsets=offsets,
+        sort_steps=sort_steps,
+        packed_ids=pack,
+    )
+
+
 def _packed_work_ids(
     rows, table_rows, *, block_q, pages_per_step, tiles_per_step, offsets, length,
     sort_steps, interpret,
@@ -3609,132 +4221,14 @@ def _packed_work_ids(
     page_table, token_base, row_words = table_rows
     num_calls, num_tiles, n = rows.shape
     assert num_calls == 1 and n == 128, rows.shape
-    tokens = token_base.shape[0]
-    tiles_per_head = tokens // block_q
-    topk = n // block_q
-    tiles_p = _round_up(num_tiles, 8)
-    # Any key of a row of `page_table` (padding tokens point at the last row).
-    token_base = jnp.clip(token_base.astype(jnp.int32), 0, page_table.shape[0] - row_words)
-    # One request's row per table row (a function of the step's block table:
-    # XLA computes it once per step for every layer).
-    table = page_table.reshape(-1, row_words)
-    i32 = jnp.int32
-    # Whole sublane tiles a head: every head's tiles read head 0's windows.
-    shared = _WORK_LIST_V2 and tiles_per_head % 8 == 0
-
-    def kernel(
-        base_s, rows_ref, table_hbm, o_ref, table_ref, windows_ref, base_ref, words_ref,
-        sem,
-    ):
-        # The whole table in one copy (one descriptor; ~0.3 us at 256 KiB),
-        # under the scalar loop below; rows then move within VMEM.
-        table_copy = pltpu.make_async_copy(table_hbm, table_ref, sem.at[0])
-        table_copy.start()
-
-        def fill(k):
-            """Token k's row of every tile into `windows_ref`, its first key
-            into `base_ref`: tile ``h * tiles_per_head + j`` is head ``h``'s
-            tile of tokens ``j * Bq ..``, so the first head's rows are copied
-            for the others."""
-
-            def one(j, carry):
-                b = base_s[j * block_q + k]
-                windows_ref[pl.ds(j, 1), :] = table_ref[pl.ds(b // row_words, 1), :]
-                base_ref[pl.ds(j, 1), :] = jnp.full((1, 128), b, i32)
-                return carry
-
-            jax.lax.fori_loop(0, tiles_per_head, one, 0, unroll=min(tiles_per_head, 8))
-            if shared:
-                return
-            first = pl.ds(0, tiles_per_head)
-            for h in range(1, num_tiles // tiles_per_head):
-                rows = pl.ds(h * tiles_per_head, tiles_per_head)
-                windows_ref[rows, :] = windows_ref[first, :]
-                base_ref[rows, :] = base_ref[first, :]
-
-        def lookup_rows(x, rows, lanes):
-            at = x - base_ref[rows, :]
-            hit = (x >= 0) & (at >= 0) & (at < row_words)
-            if lanes is not None:
-                hit = hit & lanes
-            at = jnp.where(hit, at, 0)
-            lane, chunk = at & 127, at >> 7
-            pages = []
-            for r in range(0, x.shape[0], 8):
-                page = jnp.zeros_like(x[r : r + 8])
-                for c in range(row_words // 128):
-                    found = jnp.take_along_axis(
-                        windows_ref[pl.ds(rows.start + r, 8), c * 128 : (c + 1) * 128],
-                        lane[r : r + 8], axis=1, mode="promise_in_bounds",
-                    )
-                    page = jnp.where(chunk[r : r + 8] == c, found, page)
-                pages.append(page)
-            page = jnp.concatenate(pages, 0)
-            return jnp.where(hit, _pack_id(x, page), -1)
-
-        def lookup(x, lanes=None):
-            """`_pack_id` words of the keys of x in their tile's window (and
-            `lanes`), else -1."""
-            if not shared:
-                return lookup_rows(x, pl.ds(0, tiles_p), lanes)
-
-            def head(a, h):
-                return a[h * tiles_per_head : (h + 1) * tiles_per_head]
-
-            return jnp.concatenate(
-                [
-                    lookup_rows(
-                        head(x, h), pl.ds(0, tiles_per_head),
-                        None if lanes is None else head(lanes, h),
-                    )
-                    for h in range(num_tiles // tiles_per_head)
-                ],
-                axis=0,
-            )
-
-        base_ref[...] = jnp.zeros(base_ref.shape, i32)  # padding tiles' rows
-
-        def spans(j, need):
-            # Tokens are in request order: a tile whose first and last
-            # tokens share a row holds one request.
-            return need | (base_s[j * block_q] != base_s[(j + 1) * block_q - 1])
-
-        need = jax.lax.fori_loop(
-            0, tiles_per_head, spans, jnp.bool_(False), unroll=min(tiles_per_head, 8)
-        )
-        table_copy.wait()
-
-        def pack(x):
-            fill(0)
-            words_ref[...] = lookup(x)
-            lane = jax.lax.broadcasted_iota(i32, x.shape, 1)
-
-            @pl.when(need)
-            def _tokens():
-                def token_k(k, carry):
-                    fill(k)
-                    mine = (lane >= k * topk) & (lane < (k + 1) * topk)
-                    words = lookup(x, mine)
-                    words_ref[...] = jnp.where(words >= 0, words, words_ref[...])
-                    return carry
-
-                jax.lax.fori_loop(1, block_q, token_k, 0)
-
-            return words_ref[...]
-
-        _work_list_kernel(
-            rows_ref,
-            o_ref,
-            block_q=block_q,
-            pages_per_step=pages_per_step,
-            tiles_per_step=tiles_per_step,
-            offsets=offsets,
-            sort_steps=sort_steps,
-            packed_ids=pack,
-        )
-
+    token_base, table = _work_ids_operands(page_table, token_base, row_words)
+    body = functools.partial(
+        _work_ids_body, block_q=block_q, pages_per_step=pages_per_step,
+        tiles_per_step=tiles_per_step, offsets=offsets, sort_steps=sort_steps,
+        tokens=token_base.shape[0],
+    )  # fmt: skip
     packed = pl.pallas_call(
-        kernel,
+        body,
         grid_spec=pltpu.PrefetchScalarGridSpec(
             num_scalar_prefetch=1,
             grid=(1,),
@@ -3743,13 +4237,7 @@ def _packed_work_ids(
                 pl.BlockSpec(memory_space=pl.ANY),
             ],
             out_specs=pl.BlockSpec((None, 1, length), lambda c, *_: (0, 0, 0)),
-            scratch_shapes=[
-                pltpu.VMEM(table.shape, jnp.int32),
-                pltpu.VMEM((tiles_p, row_words), jnp.int32),
-                pltpu.VMEM((tiles_p, 128), jnp.int32),
-                pltpu.VMEM((tiles_p, n), jnp.int32),
-                pltpu.SemaphoreType.DMA((1,)),
-            ],
+            scratch_shapes=_work_ids_scratch(num_tiles, n, table.shape),
         ),
         out_shape=jax.ShapeDtypeStruct((1, 1, length), jnp.int32),
         compiler_params=pltpu.CompilerParams(dimension_semantics=("arbitrary",)),
@@ -4476,6 +4964,11 @@ _PAIR_TABLE_MIN_TOKENS = 128
 # (4 KV heads, attention op). 32-token calls keep 4-tile sets, where the
 # extra code was slower in the full-model microbenchmark.
 _LEAN_MIN_TOKENS = 48
+# Paired decode calls of the TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token
+# intervals run sets of this many tiles (`decode_small_sets`).
+DECODE_SMALL_SETS_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS"
+DECODE_SMALL_SETS_LEAN_ENV = "TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN"
+_SMALL_SET_TILES = 4
 # `pair` decode calls whose work list comes from `_packed_work_kernel` order
 # each grid step's one-group tiles by page count (`_sorted_step_groups`), so a
 # set of tiles runs at the width of similar tiles.
@@ -4486,6 +4979,33 @@ _DECODE_Q_MANUAL = True
 # Paired one-call decode calls write their lse head-major (`_attention_call`
 # `lse_heads`).
 _DECODE_LSE_HEADS = True
+# Paired one-call decode calls whose work list carries its pages
+# (`_one_call_heads` `table_rows`) build it inside the attention call, at
+# its first grid step, into SMEM (`_attention_call` `work_in_call`), instead
+# of in a kernel of its own whose output the call scalar-prefetches, at the
+# token counts `decode_work_list_in_call` names.
+_DECODE_WORK_LIST_IN_CALL = True
+WORK_LIST_IN_CALL_ENV = "TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL"
+
+
+def decode_work_list_in_call(num_tokens: int) -> bool:
+    """Whether a decode call of `num_tokens` tokens builds its work list in
+    the attention call (TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL token
+    intervals, read when traced). The call grows by the work list's code,
+    which moves the decode program's instruction overlay loads: in the leg
+    microbenchmark (two runs against three bases) -1.9 / -0.5 / -0.8 / -0.6 /
+    -1.4% a step at 32 / 64 / 160 / 256 / 512 tokens, +1.6 / +2.6 / +1.1 /
+    +2.5% at 96 / 128 / 192 / 224, none at 16."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spans = msa_dcp_send_merge._intervals(
+        WORK_LIST_IN_CALL_ENV, envs.TPU_MINIMAX_M3_MSA_DECODE_WORK_LIST_IN_CALL
+    )
+    hit = any(lo <= num_tokens <= hi for lo, hi in spans)
+    return hit and _DECODE_WORK_LIST_IN_CALL
+
+
 # `pair` + `pair_ids` calls' `start_set` (`lean`) reads every union word of a
 # set's width unpredicated and slices each group's KV head rows once, so a
 # page slot's copies pay ~12 scalar ops, not ~16 (2 scalar slots a bundle;
@@ -4512,6 +5032,75 @@ def decode_qk8_min_tokens() -> int:
     from vllm_torchtpu import envs
 
     return envs.TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS
+
+
+def decode_small_sets(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens runs the 32-token
+    call's code (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS token intervals, read
+    when the program is traced): `_SMALL_SET_TILES`-tile sets, no `lean`
+    sets (unless `decode_small_sets_lean`) and the narrow paired widths
+    (`msa_dcp.DECODE_PAIR_STEP_WIDTHS`).
+    The outputs are the same bits; the kernel is about half the code (12191
+    final bundles at 48 tokens against 25568, 12118 at 64 against 25516,
+    deviceless compile), small enough to sit inside one top-level overlay of
+    a program without out-of-line HLO calls (TPU_XLA_DEDUP_MIN_BUNDLES)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS
+    spans = msa_dcp_send_merge._intervals(DECODE_SMALL_SETS_ENV, spec)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def decode_small_sets_lean(num_tokens: int) -> bool:
+    """Whether a small-set decode call of `num_tokens` tokens keeps `lean`
+    sets (TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN token intervals, read when
+    the program is traced). Same bits; kernel bench (one DCP rank's call, 4
+    KV heads) against the plain small sets: -1.2 / -2.2 / -2.8 us a call at
+    64 / 96 / 128 tokens, for 13088 final bundles against 12204 at 96
+    (deviceless compile)."""
+    from vllm_torchtpu import envs
+    from vllm_torchtpu.models.minimax_m3.kernels import msa_dcp_send_merge
+
+    spec = envs.TPU_MINIMAX_M3_MSA_DECODE_SMALL_SETS_LEAN
+    spans = msa_dcp_send_merge._intervals(DECODE_SMALL_SETS_LEAN_ENV, spec)
+    hit = decode_small_sets(num_tokens) and any(
+        lo <= num_tokens <= hi for lo, hi in spans
+    )
+    if hit:
+        _proof(
+            DECODE_SMALL_SETS_LEAN_ENV,
+            f"MSA decode small sets keep lean sets at {num_tokens} tokens",
+        )
+    return hit
+
+
+def decode_lean(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens runs `lean` sets
+    (`_LEAN_MIN_TOKENS`, `decode_small_sets`, `decode_small_sets_lean`)."""
+    return num_tokens >= _LEAN_MIN_TOKENS and (
+        not decode_small_sets(num_tokens) or decode_small_sets_lean(num_tokens)
+    )
+
+
+def decode_wide_widths(num_tokens: int) -> bool:
+    """Whether a paired decode call of `num_tokens` tokens takes the wide
+    paired step widths (`msa_dcp.DECODE_PAIR_STEP_WIDTHS_LARGE`): lean calls
+    that do not run small sets."""
+    return decode_lean(num_tokens) and not decode_small_sets(num_tokens)
+
+
+def decode_tiles_per_body(num_tokens: int) -> int:
+    """Tiles a set of a paired decode call of `num_tokens` tokens runs at most
+    (`_pair_loop`)."""
+    if decode_small_sets(num_tokens):
+        _proof(
+            DECODE_SMALL_SETS_ENV,
+            f"MSA decode tiles run up to {_SMALL_SET_TILES} at a time at "
+            f"{num_tokens} tokens",
+        )
+        return _SMALL_SET_TILES
+    return _DECODE_TILES_PER_BODY
 
 
 def decode_fp8_queries() -> bool:
@@ -4559,6 +5148,7 @@ def _chunked_call(
     prefill_precision=None,
     token_rows=None,
     _no_k27=False,
+    dcp_send=None,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -4580,7 +5170,13 @@ def _chunked_call(
     `token_rows` ``(token_base [T], row_words)``: each token's first key of its
     request's `row_words`-key row of `page_table`; one-call `pair` decode calls
     whose table `packed_ids_fit` then take their pages from the work list
-    (`_one_call_heads` `table_rows`)."""
+    (`_one_call_heads` `table_rows`).
+
+    `dcp_send` ``(DcpSend, order, rank)``: the one-call decode call sends
+    its head blocks to their owners (`_attention_call` `dcp_send`); the
+    received buffers and their semaphores follow ``(out, lse)``."""
+    if dcp_send is not None:
+        _no_k27 = True
     if not _no_k27:
         routed = _k27_route(
             q, kv_cache, selected, local_page, local_limit, page_table, first_head,
@@ -4679,7 +5275,8 @@ def _chunked_call(
             f"MSA decode tiles run up to {_DECODE_TILES_PER_BODY} at a time"
             + (", table rows streamed" if rows else ""),
         )
-        call = functools.partial(call, pair=_DECODE_TILES_PER_BODY, pair_rows=rows)
+        body = decode_tiles_per_body(num_tokens)
+        call = functools.partial(call, pair=body, pair_rows=rows)
     if decode and num_heads > 1 and _env_flag(ONE_CALL_ENV):
         _proof(ONE_CALL_ENV, f"{num_heads} KV heads in one MSA decode call")
         table_rows = None
@@ -4700,7 +5297,10 @@ def _chunked_call(
             interpret=interpret, align=align, most=most,
             sort_steps=decode_pair() and _DECODE_SORT_SETS,
             table_rows=table_rows,
+            dcp_send=dcp_send,
         )
+    if dcp_send is not None:
+        raise ValueError("dcp_send needs a one-call paired decode call")
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
     use_plan = (
@@ -4929,30 +5529,35 @@ def _sorted_heads_steps(call, q_per_head: int, block_q: int) -> bool:
     )
 
 
-def decode_heads_per_step(tiles: int, num_heads: int) -> int:
+def decode_heads_per_step(
+    tiles: int, num_heads: int, body: int = _DECODE_TILES_PER_BODY
+) -> int:
     """KV heads per grid step of a sorted one-call decode call of `tiles`
     tiles a head (`_one_call_heads`), within `DECODE_TILES_PER_STEP` tiles. A
-    step's tiles run in `_DECODE_TILES_PER_BODY`-tile sets in page-count
+    step's tiles run in `body`-tile sets in page-count
     order; a step with a tile of two groups runs that tile's groups (and the
     one-group tiles left over from whole sets) one by one (`_pair_loop`).
 
-    Heads of 5-8 tiles (one set or less) take the most heads: their sets
-    get tiles of closer page counts (decode microbenchmark, 4 KV heads:
-    -1.8% a step at 48 tokens, -2.5% at 64). Larger heads take the fewest
-    whose tiles fill whole sets (a short set's body costs about a full one:
-    its dependency chains no longer interleave); all four heads a step cost
-    +1.3% at 128 tokens (one step in six ran one by one). Heads of up to 4
-    tiles keep one head a step: two or four cost +3.7% / +2.3% at 32."""
-    if tiles <= _DECODE_TILES_PER_BODY // 2:
+    Heads of up to 4 tiles keep one head a step: two or four cost +3.7% /
+    +2.3% at 32 tokens in the decode microbenchmark (four: +0.39% on this
+    kernel, 4 runs a side, though the kernel alone ran 12% faster). Heads of
+    5-8 tiles (one set or less) take the most heads: their sets get tiles of
+    closer page counts (decode microbenchmark, 4 KV heads: -1.8% a step at
+    48 tokens, -2.5% at 64). Larger heads take the most heads that fit whose
+    tiles fill whole sets (a short set's body costs about a full one: its
+    dependency chains no longer interleave), as a grid step costs ~0.4-0.75
+    us of its own: four heads a step at 96 / 128 tokens, -0.74% / -0.41% a
+    step in the decode microbenchmark (6 runs against 5)."""
+    if tiles <= body // 2:
         return 1
     fits = [
         n
         for n in range(1, num_heads + 1)
         if num_heads % n == 0 and n * tiles <= DECODE_TILES_PER_STEP
     ]
-    if tiles <= _DECODE_TILES_PER_BODY:
+    if tiles <= body:
         return max(fits, default=1)
-    return next((n for n in fits if n * tiles % _DECODE_TILES_PER_BODY == 0), 1)
+    return max((n for n in fits if n * tiles % body == 0), default=1)
 
 
 def _one_call_heads(
@@ -4974,6 +5579,7 @@ def _one_call_heads(
     most=TILES_PER_STEP,
     sort_steps=False,
     table_rows=None,
+    dcp_send=None,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -4995,20 +5601,34 @@ def _one_call_heads(
     if num_heads * tiles <= _WORK_KERNEL_MAX_TILES and _env_flag(WORK_LIST_KERNEL_ENV):
         if (
             sort_steps
+            and dcp_send is None  # sends a KV head's blocks at its step's end
             and tiles_per_step == tiles
             and _sorted_heads_steps(call, q.shape[0] // num_heads, block_q)
         ):
-            tiles_per_step *= decode_heads_per_step(tiles, num_heads)
+            tiles_per_step *= decode_heads_per_step(
+                tiles, num_heads, body=call.keywords["pair"]
+            )
         _proof(WORK_LIST_KERNEL_ENV, "MSA decode work list by one Pallas kernel")
         ids = None
         if table_rows is not None:
             token_base, row_words = table_rows
             ids = (page_table, token_base, row_words)
-        packed, tps, offsets = _packed_work_kernel(
-            keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
-            interpret=interpret, sort_steps=sort_steps, table_rows=ids,
-        )
-        assert tps == tiles_per_step
+        if ids is not None and decode_work_list_in_call(num_tokens):
+            offsets, length = _work_offsets(
+                num_heads * tiles, block_q, topk, pages_per_step, tiles_per_step
+            )
+            base, table = _work_ids_operands(page_table, token_base, row_words)
+            rows = keys.reshape(num_heads * tiles, block_q * topk)
+            call = functools.partial(
+                call, work_in_call=(base, rows, table, length, sort_steps)
+            )
+            packed = (None,)
+        else:
+            packed, tps, offsets = _packed_work_kernel(
+                keys, block_q, pages_per_step, tiles_per_step=tiles_per_step,
+                interpret=interpret, sort_steps=sort_steps, table_rows=ids,
+            )
+            assert tps == tiles_per_step
         if sort_steps:
             call = functools.partial(call, pair_sorted=True)
         if ids is not None:
@@ -5020,6 +5640,13 @@ def _one_call_heads(
     heads = jnp.stack([jnp.asarray(first_head), jnp.asarray(0)]).astype(jnp.int32)
     if not isinstance(first_head, int) or first_head:
         raise NotImplementedError("one call serves cache-row KV heads 0..G-1")
+    if dcp_send is not None:
+        spec, order, rank = dcp_send
+        call = functools.partial(call, dcp_send=spec)
+        heads = jnp.concatenate(
+            [jnp.zeros((1,), jnp.int32), jnp.asarray(rank, jnp.int32).reshape(1),
+             jnp.asarray(order, jnp.int32).reshape(num_heads)]
+        )
     out = call(
         q,
         kv_cache,
@@ -5034,7 +5661,7 @@ def _one_call_heads(
         + ((offsets,) if offsets is not None else ()),
         tiles_per_head=tiles,
     )
-    return _finish(out, num_tokens, block_q, head_major)
+    return _finish(out[:2], num_tokens, block_q, head_major) + tuple(out[2:])
 
 
 def _pad_tokens(q, selected, local_page, local_limit, block_q, q_head_major=False):
@@ -5171,6 +5798,7 @@ def msa_sparse_attention_lse(
         "q_head_major",
         "prefill_precision",
         "row_words",
+        "dcp_send",
     ),
 )
 def msa_sparse_attention_lse_heads(
@@ -5196,7 +5824,9 @@ def msa_sparse_attention_lse_heads(
     prefill_precision: str | None = None,
     token_base: jax.Array | None = None,
     row_words: int = 0,
-) -> tuple[jax.Array, jax.Array]:
+    dcp_send: DcpSend | None = None,
+    send_ids: tuple[jax.Array, jax.Array] | None = None,
+) -> tuple[jax.Array, ...]:
     """`msa_sparse_attention_lse` for every KV head of the cache rows at once.
 
     ``q [T, G * Hg, D]`` (KV head ``h`` owns query heads ``[h * Hg,
@@ -5208,7 +5838,9 @@ def msa_sparse_attention_lse_heads(
     With a 4-bit cache, `scale_cache` ``[pages, R, S]`` holds head ``h``'s K / V
     scales in rows ``2h`` / ``2h + 1``. `head_major` and `q_head_major` as
     `msa_sparse_attention_lse`; `token_base` and `row_words` as
-    `_chunked_call`'s `token_rows`.
+    `_chunked_call`'s `token_rows`; `dcp_send` with ``send_ids = (order,
+    rank)`` as `_chunked_call`'s `dcp_send` (its outputs follow ``(out,
+    lse)``).
     """
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
@@ -5229,7 +5861,7 @@ def msa_sparse_attention_lse_heads(
     token_rows = None
     if token_base is not None:
         token_rows = (jnp.pad(token_base, (0, selected.shape[0] - num_tokens)), row_words)
-    out, lse = _chunked_call(
+    out, lse, *sent = _chunked_call(
         q,
         kv_cache,
         selected,
@@ -5254,7 +5886,8 @@ def msa_sparse_attention_lse_heads(
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
         token_rows=token_rows,
+        dcp_send=None if dcp_send is None else (dcp_send, *send_ids),
     )
     if head_major:
-        return out[:, :num_tokens], lse[:, :num_tokens]
-    return out[:num_tokens], lse[:num_tokens]
+        return out[:, :num_tokens], lse[:, :num_tokens], *sent
+    return out[:num_tokens], lse[:num_tokens], *sent

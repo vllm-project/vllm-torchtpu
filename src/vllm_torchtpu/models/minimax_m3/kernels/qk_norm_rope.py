@@ -42,6 +42,7 @@ import numpy as np
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
 from vllm_torchtpu.models.minimax_m3.kernels import msa_fp4
 
 DEFAULT_BLOCK_TOKENS = 256
@@ -211,6 +212,7 @@ def _norm_rope_call(
         out_shape=out_shape,
         compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
         interpret=interpret,
+        cost_estimate=cost_hint.estimate("qk_rope", num_tokens),
         name="minimax_m3_qk_norm_rope",
     )(
         qkv,

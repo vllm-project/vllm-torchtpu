@@ -28,15 +28,24 @@ so the kernel body, tiling and results are unchanged.
 TPU_TIGHT_VMEM_CANDIDATES_MIB lists the candidate limits in increasing order
 (the first that compiles is kept); TPU_TIGHT_VMEM_SKIP names pallas_calls that
 keep the limit they ask for. Both split on ',' or ';'.
+
+A kernel that communicates (remote DMA, a barrier) does not lower outside a
+shard_map, so every candidate's probe fails and the call keeps its asked
+limit; such a call passes `probe_mesh` ``(axis name, size)`` and its probes
+compile inside a shard_map over that many devices (in a thread of their own:
+the caller may be tracing inside its own shard_map).
 """
 
+import concurrent.futures
 import dataclasses
 import os
 import re
 from typing import Any
 
 import jax
+import numpy as np
 from jax.experimental import pallas as pl
+from jax.sharding import PartitionSpec as P
 
 from vllm_torchtpu.logger import init_logger
 
@@ -92,7 +101,47 @@ def _variant(kernel, kw) -> str:
     )
 
 
-def _pick(kernel, kw, compiler_params, args) -> int:
+def _mesh(kw, probe_mesh):
+    """`probe_mesh` ``(axis name, size)`` over the first ``size`` devices."""
+    if probe_mesh is None:
+        return None
+    axis, size = probe_mesh
+    devices = jax.devices()
+    if len(devices) < size:
+        raise ValueError(
+            f"TPU_TIGHT_VMEM: {kw.get('name')} probes over {size} devices on "
+            f"axis {axis!r}; this process has {len(devices)}"
+        )
+    return jax.sharding.Mesh(np.array(devices[:size]), (axis,))
+
+
+def _probe(kernel, kw, compiler_params, mesh):
+    """The pallas_call a candidate limit compiles: inside a shard_map over
+    `mesh` for a kernel that communicates."""
+    call = pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
+    if mesh is None:
+        return call
+    return lambda *a: jax.shard_map(
+        call,
+        mesh=mesh,
+        in_specs=tuple(P() for _ in a),
+        out_specs=P(),
+        check_vma=False,
+    )(*a)
+
+
+def _compile(fn, avals, own_thread: bool) -> None:
+    """Compiles ``fn`` at ``avals``; `own_thread`: in a thread of its own,
+    whose trace state is fresh, for a probe over its own mesh called while the
+    caller traces inside a shard_map."""
+    if not own_thread:
+        jax.jit(fn).lower(*avals).compile()
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(lambda: jax.jit(fn).lower(*avals).compile()).result()
+
+
+def _pick(kernel, kw, compiler_params, args, probe_mesh=None) -> int:
     limit = compiler_params.vmem_limit_bytes
     avals = jax.tree.map(_aval, args)
     key = (
@@ -105,19 +154,26 @@ def _pick(kernel, kw, compiler_params, args) -> int:
             for a in jax.tree.leaves(avals)
         ),
         limit,
+        probe_mesh,
     )
     if key in _picked:
         return _picked[key]
     chosen = limit
+    mesh = _mesh(kw, probe_mesh)
     for cand in _CANDIDATES:
         if cand >= limit:
             break
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=cand)
         try:
-            jax.jit(
-                lambda *a, cp=cp: pl.pallas_call(kernel, compiler_params=cp, **kw)(*a)
-            ).lower(*avals).compile()
-        except Exception:  # noqa: BLE001 - VMEM OOM at this limit: try the next one
+            _compile(_probe(kernel, kw, cp, mesh), avals, mesh is not None)
+        except Exception as e:  # noqa: BLE001 - VMEM OOM at this limit: try the next one
+            if mesh is not None:
+                logger.info(
+                    "TPU_TIGHT_VMEM=1: %s does not compile at %d MiB: %s",
+                    kw.get("name"),
+                    cand // _MIB,
+                    str(e).splitlines()[0][:300],
+                )
             continue
         chosen = cand
         break
@@ -131,7 +187,7 @@ def _pick(kernel, kw, compiler_params, args) -> int:
     return chosen
 
 
-def pallas_call(kernel, *, compiler_params=None, **kw):
+def pallas_call(kernel, *, compiler_params=None, probe_mesh=None, **kw):
     limit = getattr(compiler_params, "vmem_limit_bytes", None)
     if (
         not _enabled()
@@ -142,7 +198,7 @@ def pallas_call(kernel, *, compiler_params=None, **kw):
         return pl.pallas_call(kernel, compiler_params=compiler_params, **kw)
 
     def run(*args):
-        lim = _pick(kernel, kw, compiler_params, args)
+        lim = _pick(kernel, kw, compiler_params, args, probe_mesh)
         cp = dataclasses.replace(compiler_params, vmem_limit_bytes=lim)
         return pl.pallas_call(kernel, compiler_params=cp, **kw)(*args)
 

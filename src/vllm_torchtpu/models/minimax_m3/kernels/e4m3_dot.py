@@ -29,6 +29,8 @@ import jax.numpy as jnp
 from jax.experimental import pallas as pl
 from jax.experimental.pallas import tpu as pltpu
 
+from vllm_torchtpu.compilation import cost_hint
+
 # Head room over the operands for Mosaic's internal scratch.
 _VMEM_MARGIN = 8 << 20
 # Largest VMEM footprint the kernels take on: above 32 MiB a pallas_call's
@@ -143,6 +145,7 @@ def split_dot_streamed(x: jax.Array, s: jax.Array, w: jax.Array) -> jax.Array:
             dimension_semantics=("arbitrary",),
             vmem_limit_bytes=_stream_scoped_bytes(rows, k, cols, 2 * 4),
         ),
+        cost_estimate=cost_hint.estimate("split_dot", rows),
         name="minimax_m3_split_e4m3_dot_streamed",
     )(x, s.reshape(rows), w)
 

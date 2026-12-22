@@ -17,6 +17,7 @@ Includes fast algorithms for top-k masking and top-p masking on probability
 distributions.
 """
 
+import math
 from collections.abc import Callable, Sequence
 
 import torch
@@ -162,6 +163,90 @@ def _float32_bsearch(
     return _monotonic_int32_to_float32(result)
 
 
+# Three probes per pass cost about one while the rows fit one 8-sublane
+# tile; with more rows the pass is VALU-bound and three probes cost more
+# than the passes they save (f32, 12-28 rows, served v7x image).
+_THREE_PROBE_MAX_ROWS = 8
+_FLOAT32_MAX_BITS = 0x7F7FFFFF
+_NEG_INF_BITS = -0x800000  # 0xFF800000
+
+
+def _probability_threshold(
+    probs: torch.Tensor,
+    mass_below_p: Callable[[torch.Tensor], torch.Tensor],
+    p: torch.Tensor,
+    probes: int,
+) -> torch.Tensor:
+    """`_float32_bsearch(probs.shape[:-1], mass_below_p)` bit for bit, with
+    fewer reductions over the vocabulary (TPU_SAMPLER_TOPP_SEARCH_PROBES).
+
+    ``mass_below_p(t)`` is `topp_mask`'s predicate: the mass of ``probs``
+    at or above ``t`` (float32 ``[rows]``) is below ``p``. Every call is that
+    predicate, the same reduction of the same values; the search skips calls
+    whose answer is known:
+
+    - ``probs`` are softmax outputs, in ``[0, 2)``: at any ``t >= 2`` the
+      mass is 0 (the predicate is ``0 < p``), and any ``t < 0`` selects what
+      ``t = 0`` selects (the predicate is the first call's). So the search
+      runs over ``[0, 2)``, 30 bits, after the call at ``t = 0``.
+    - On bfloat16 ``probs`` the predicate changes only at bfloat16 values,
+      whose float32 patterns end in 16 zero bits: the largest ``x`` with
+      those bits clear and the predicate False is followed by the next
+      bfloat16 value, where it is True, and every key between selects what
+      that value selects. So the 16 low bits stay clear (14 calls, not 30).
+    - ``probes=3`` decides two bits per step from three calls that depend
+      only on the bits above them (one pass over the vocabulary for XLA to
+      fuse, instead of two dependent passes), on at most
+      `_THREE_PROBE_MAX_ROWS` rows; the count of False answers is the two
+      bits. The bisection evaluates two of the three thresholds, the
+      third (``cur | lo`` or ``cur | hi | lo``, whichever it skips) only has
+      to agree with them by monotonicity: each mass is the previous one with
+      some terms zeroed, which holds as long as the three reductions keep one
+      summation order (rounded addition of non-negative terms is monotone).
+    """
+    if probes not in (1, 3):
+        raise ValueError(f"probes must be 1 or 3, got {probes}")
+    rows = probs.shape[:-1]
+    device = probs.device
+    three = probes == 3 and math.prod(rows) <= _THREE_PROBE_MAX_ROWS
+
+    def pred(bits: torch.Tensor) -> torch.Tensor:
+        return mass_below_p(bits.view(torch.float32))
+
+    zero = torch.zeros(rows, dtype=torch.int32, device=device)
+    below_at_zero = pred(zero)
+    low_bits = 16 if probs.dtype == torch.bfloat16 else 0
+    # Rows below p at 0 end at -inf whatever the search finds, so starting
+    # them elsewhere changes no result; it makes every later call depend on
+    # this one. Otherwise XLA defers this reduction into the last pass, and
+    # a fused pass of four reductions sums in another order (f32, 32 rows:
+    # the last two bits differed at exact-boundary p).
+    cur = torch.where(below_at_zero, torch.full_like(zero, 1 << 29), zero)
+    bit = 29
+    while bit >= low_bits:
+        if three and bit > low_bits:
+            hi = torch.full_like(cur, 1 << bit)
+            lo = torch.full_like(cur, 1 << (bit - 1))
+            false_count = (
+                (~pred(cur | lo)).to(torch.int32)
+                + (~pred(cur | hi)).to(torch.int32)
+                + (~pred(cur | hi | lo)).to(torch.int32)
+            )
+            cur = cur | (false_count << (bit - 1))
+            bit -= 2
+        else:
+            step = torch.full_like(cur, 1 << bit)
+            cur = cur | torch.where(pred(cur | step), zero, step)
+            bit -= 1
+    # The full search: below p already at t = 0 means below p at every
+    # finite t, and it ends at -inf; never below p under 2.0 (p <= 0 or NaN)
+    # means never below p at any finite t, and it ends at float32 max.
+    neg_inf = torch.full_like(cur, _NEG_INF_BITS)
+    f32_max = torch.full_like(cur, _FLOAT32_MAX_BITS)
+    cur = torch.where(below_at_zero, neg_inf, torch.where(p > 0, cur, f32_max))
+    return cur.view(torch.float32)
+
+
 def topk_mask(
     logits: torch.Tensor, k: torch.Tensor, replace_val: float = MASKED_LOGIT_VALUE
 ) -> torch.Tensor:
@@ -229,8 +314,74 @@ def topp_mask(
     """
     p = p.squeeze(-1)
     probs = torch.softmax(logits, dim=-1)
-    zero_val = torch.zeros_like(probs)
     replace_tensor = torch.full_like(logits, replace_val)
+    threshold = _topp_threshold(logits, probs, p).unsqueeze(-1)
+    return torch.where(probs >= threshold, logits, replace_tensor)
+
+
+def _topp_threshold(
+    logits: torch.Tensor, probs: torch.Tensor, p: torch.Tensor
+) -> torch.Tensor:
+    """`topp_mask`'s threshold per row of ``probs = softmax(logits)``.
+
+    TPU_SAMPLER_TOPP_ROW_CHUNK: over blocks of that many rows when it
+    divides the row count, each from its own softmax (the docstring's
+    microbatching), so a block's probabilities stay in fast memory through
+    the search; at 64 verify rows the f32 probabilities (51 MB) spill to HBM
+    and every search pass re-reads them.
+    A row's softmax and masses are the same reductions at either row count
+    while XLA keeps their per-row order (checked on TPU at 32 vs 64 rows).
+    """
+    from vllm_torchtpu import envs
+
+    chunk = envs.TPU_SAMPLER_TOPP_ROW_CHUNK
+    rows = probs.shape[0]
+    # Equal blocks only: a shorter last block would search at another row
+    # count, which XLA may reduce in another order. f32 only: 64 rows of bf16
+    # probabilities stay in VMEM, and blocks just add a softmax (289 -> 322 us).
+    if (
+        chunk
+        and probs.dim() == 2
+        and probs.dtype == torch.float32
+        and rows > chunk
+        and rows % chunk == 0
+    ):
+        if probs.device.type == "tpu" and _row_chunk_fence is None:
+            raise RuntimeError("TPU_SAMPLER_TOPP_ROW_CHUNK needs arm_topp_row_chunks()")
+        thresholds: list[torch.Tensor] = []
+        for lo in range(0, rows, chunk):
+            src = logits
+            if thresholds and _row_chunk_fence is not None:
+                # One block at a time: XLA would otherwise interleave the
+                # blocks' searches and keep every block's probabilities live.
+                # The fenced threshold replaces the original so the barrier
+                # stays in the graph (torch.cat consumes it).
+                thresholds[-1], src = _row_chunk_fence(thresholds[-1], logits)
+            block = torch.softmax(src[lo : lo + chunk], dim=-1)
+            thresholds.append(_rows_threshold(block, p[lo : lo + chunk]))
+        return torch.cat(thresholds)
+    return _rows_threshold(probs, p)
+
+
+_row_chunk_fence = None
+
+
+def arm_topp_row_chunks() -> None:
+    """Build TPU_SAMPLER_TOPP_ROW_CHUNK's fence op eagerly, before any
+    sampler graph traces (Dynamo cannot build a jax_op inside a trace)."""
+    global _row_chunk_fence
+    if _row_chunk_fence is None:
+        from vllm_torchtpu.layers.adapter.custom_ops.optimization_barrier_op import (
+            optimization_barrier_pair_op,
+        )
+
+        _row_chunk_fence = optimization_barrier_pair_op()
+
+
+def _rows_threshold(probs: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+    from vllm_torchtpu import envs
+
+    zero_val = torch.zeros_like(probs)
 
     def predicate(threshold: torch.Tensor) -> torch.Tensor:
         threshold = threshold.unsqueeze(-1)
@@ -240,12 +391,12 @@ def topp_mask(
         )
         return probability_mass < p
 
+    probes = envs.TPU_SAMPLER_TOPP_SEARCH_PROBES
     if _topp_kernel_applies(probs):
-        threshold = _topp_kernel_threshold(probs, p)
-    else:
-        threshold = _float32_bsearch(logits.shape[:-1], predicate, logits.device)
-    threshold = threshold.unsqueeze(-1)
-    return torch.where(probs >= threshold, logits, replace_tensor)
+        return _topp_kernel_threshold(probs, p)
+    if probes:
+        return _probability_threshold(probs, predicate, p, probes)
+    return _float32_bsearch(probs.shape[:-1], predicate, probs.device)
 
 
 _topp_threshold_op = None

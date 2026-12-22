@@ -21,6 +21,7 @@ pipeline. Each shape bucket gets its own compiled executable.
 import contextlib
 import copy
 import dataclasses
+import functools
 import gc
 import glob
 import hashlib
@@ -42,6 +43,7 @@ import torch._guards
 import torch.fx as fx
 from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch_tpu._internal.compile._backend import TpuBackend
+from torch_tpu._internal.compiler_options import custom_compiler_options
 from vllm.compilation.compiler_interface import CompilerInterface
 from vllm.config import VllmConfig
 from vllm.config.utils import Range
@@ -352,6 +354,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     # Pallas implementations execute behind torch custom-op boundaries, so
     # Dynamo's traced-file validation cannot see their source changes.
     "vllm_torchtpu/kernels",
+    "vllm_torchtpu/compilation/cost_hint.py",
     "vllm_torchtpu/layers/core",
     "vllm_torchtpu/layers/adapter/attention.py",
     "vllm_torchtpu/layers/adapter/cp_attention.py",
@@ -638,6 +641,81 @@ def _single_size(compile_range: Range) -> int | None:
     return compile_range.start if compile_range.is_single_size() else None
 
 
+@functools.cache
+def _bucket_table(
+    env_name: str, spec: str, value_re: str
+) -> tuple[tuple[int, int, str], ...]:
+    """(lo, hi, value) entries of a per-bucket spec: `LO-HI:VALUE` or
+    `S:VALUE` entries joined by ';', each VALUE matching `value_re`."""
+    table = []
+    for entry in spec.split(";"):
+        m = re.fullmatch(rf"\s*(\d+)(?:-(\d+))?:({value_re})\s*", entry)
+        if m is None:
+            raise ValueError(
+                f"{env_name}: want LO-HI:VALUE or S:VALUE entries joined"
+                f" by ';', got {entry!r} in {spec!r}"
+            )
+        lo, hi = int(m.group(1)), int(m.group(2) or m.group(1))
+        if lo > hi:
+            raise ValueError(f"{env_name}: LO > HI in {entry!r}")
+        if any(lo <= t_hi and t_lo <= hi for t_lo, t_hi, _ in table):
+            raise ValueError(f"{env_name}: {entry!r} overlaps")
+        table.append((lo, hi, m.group(3)))
+    return tuple(table)
+
+
+def _bucket_value(env_name: str, spec: str, value_re: str, size: int) -> str | None:
+    """The value a per-bucket spec gives bucket `size`; None for an unset
+    spec or a bucket no entry names."""
+    if not spec.strip():
+        return None
+    for lo, hi, value in _bucket_table(env_name, spec.strip(), value_re):
+        if lo <= size <= hi:
+            return value
+    return None
+
+
+# One XLA option `name=value`; options joined by '+' (',' separates the
+# entries of the recipes' *_EXTRA_SERVER_ENV lists).
+_XLA_OPTION_RE = r"[a-z][a-z0-9_]*=[^;+=\s]+"
+
+
+def xla_compile_options(size: int | None) -> dict[str, str]:
+    """XLA compiler options for the program of token bucket `size`
+    (TPU_XLA_DEDUP_MIN_BUNDLES, TPU_XLA_BUCKET_OPTIONS); {} keeps the
+    compiler's defaults.
+
+    An HLO that appears more than once becomes one shared copy whose code
+    each call loads on entry. In decode profiles that load is exposed when
+    the call before it is short (the epilogue fusion ahead of each
+    all-reduce); inlining small HLOs removes those calls at the price of more
+    inline code, and the threshold that pays differs per bucket. Each bucket
+    is its own program, so the other code-placement options are per bucket
+    too."""
+    if size is None:
+        return {}
+    options = {}
+    bundles = _bucket_value(
+        "TPU_XLA_DEDUP_MIN_BUNDLES", envs.TPU_XLA_DEDUP_MIN_BUNDLES, r"\d+", size
+    )
+    if bundles is not None:
+        options["xla_tpu_deduplicated_hlo_min_bundle_count"] = str(int(bundles))
+    extra = _bucket_value(
+        "TPU_XLA_BUCKET_OPTIONS",
+        envs.TPU_XLA_BUCKET_OPTIONS,
+        rf"{_XLA_OPTION_RE}(?:\+{_XLA_OPTION_RE})*",
+        size,
+    )
+    for option in extra.split("+") if extra is not None else ():
+        name, value = option.split("=")
+        if name in options:
+            raise ValueError(
+                f"TPU_XLA_BUCKET_OPTIONS: {name} for bucket {size} is set twice"
+            )
+        options[name] = value
+    return options
+
+
 class TpuCompilerAdaptor(CompilerInterface):
     """CompilerInterface implementation for TPU.
 
@@ -678,6 +756,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         self,
         graph: fx.GraphModule,
         example_inputs: list[Any],
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], Any | None]:
         """Compile `graph` with TpuBackend, and grab its serializable entry.
 
@@ -716,7 +795,14 @@ class TpuCompilerAdaptor(CompilerInterface):
         from vllm_torchtpu.kernels.deepseek_v4.streamindex_topk import config
 
         config.reset_scheduling_group_ids()
-        with torch._guards.tracing(tracing_ctx):
+        options = xla_compile_options(size)
+        options_ctx = contextlib.nullcontext()
+        if options:
+            logger.info(
+                "[TpuCompilerAdaptor] XLA options for bucket %d: %s", size, options
+            )
+            options_ctx = custom_compiler_options(options)
+        with torch._guards.tracing(tracing_ctx), options_ctx:
             compiled_fn = _tpu_backend(graph, example_inputs)
 
         # Read `serialize` off the object TpuBackend returned, before any
@@ -967,6 +1053,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         was_wrapped: bool,
         fingerprint: str | None,
         reload_after_save: bool = True,
+        size: int | None = None,
     ) -> tuple[Callable[..., Any], bool, bool]:
         """Compile `graph`, persist its bundled entry, and optionally replay.
 
@@ -974,7 +1061,7 @@ class TpuCompilerAdaptor(CompilerInterface):
         in-process CompileAndLoad result alive when `reload_after_save` replays
         the saved artifact from disk. Returns `(compiled_fn, saved, had_entry)`.
         """
-        compiled_fn, entry = self._run_backend(graph, example_inputs)
+        compiled_fn, entry = self._run_backend(graph, example_inputs, size)
         had_entry = entry is not None
         saved = False
         if save_path is not None and entry is not None:
@@ -1127,6 +1214,7 @@ class TpuCompilerAdaptor(CompilerInterface):
             example_inputs=example_inputs,
             was_wrapped=was_wrapped,
             fingerprint=fingerprint,
+            size=size,
         )
         if was_wrapped:
             # Undo _ensure_tuple_output on the result side, so callers see the
@@ -1228,6 +1316,7 @@ class TpuCompilerAdaptor(CompilerInterface):
                 example_inputs=example_inputs,
                 was_wrapped=was_wrapped,
                 fingerprint=fingerprint,
+                size=size,
             )
 
         if was_wrapped:
