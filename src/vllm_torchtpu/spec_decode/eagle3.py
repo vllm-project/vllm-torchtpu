@@ -1342,6 +1342,16 @@ class Eagle3Proposer:
                         target_hidden_states = self.draft_model.combine_hidden_states(
                             chunk.hidden_states
                         )
+                elif self.speculative_config.method == "mtp" and getattr(
+                    self.draft_model, "uses_target_aux_hidden_states", False
+                ):
+                    if len(chunk.aux_hidden_states) != 1:
+                        raise ValueError(
+                            "MTP draft declaring uses_target_aux_hidden_states "
+                            "expects exactly 1 aux hidden state, got "
+                            f"{len(chunk.aux_hidden_states)}."
+                        )
+                    target_hidden_states = chunk.aux_hidden_states[0]
                 else:
                     # MTP: does not use combine_hidden_states
                     target_hidden_states = chunk.hidden_states

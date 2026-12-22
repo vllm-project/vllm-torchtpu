@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import copy
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -1401,3 +1402,143 @@ def test_vllm_deepseek_v4_scaling_forward_inverse_offsets_and_compile() -> None:
         uut.forward_native, backend="aot_eager", fullgraph=True
     )(positions, q.clone(), None, offsets=offsets, inverse=True)
     assert compiled_k is None and torch.equal(compiled_q, out_q)
+
+
+def test_build_device_vector_f32_eager_vs_compiling() -> None:
+    """Eager builds `inv_freq` in one op; meta and `torch.compile` stack constants."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    values = (1.0, 1.0 / 3.0, 0.1, 0.0625)
+    expected = torch.tensor(list(values), dtype=torch.float32)
+
+    with RecordOps() as eager_rec:
+        eager = rope_in_graph._build_device_vector_f32(values, torch.device("cpu"))
+    assert eager.dtype == torch.float32
+    assert eager.device == torch.device("cpu")
+    assert torch.equal(eager, expected)
+    assert not any(op.startswith(("aten.full", "aten.stack")) for op in eager_rec.ops)
+
+    with RecordOps() as meta_rec:
+        meta_out = rope_in_graph._build_device_vector_f32(values, torch.device("meta"))
+    assert meta_out.shape == (len(values),)
+    assert meta_out.dtype == torch.float32
+    assert meta_out.device.type == "meta"
+    assert any(op.startswith("aten.full") for op in meta_rec.ops)
+
+    with FakeTensorMode():
+        fake_out = rope_in_graph._build_device_vector_f32(values, torch.device("cpu"))
+        assert fake_out.shape == (len(values),)
+        assert fake_out.dtype == torch.float32
+
+    captured_targets: list[str] = []
+
+    def _capture_backend(gm: torch.fx.GraphModule, _inputs: Any) -> Any:
+        captured_targets.extend(
+            str(n.target) for n in gm.graph.nodes if n.op == "call_function"
+        )
+        return gm.forward
+
+    torch._dynamo.reset()
+    compiled = torch.compile(
+        lambda: rope_in_graph._build_device_vector_f32(values, torch.device("cpu")),
+        backend=_capture_backend,
+        fullgraph=True,
+    )()
+    assert torch.equal(compiled, expected)
+    assert any("full" in t for t in captured_targets)
+    assert any("stack" in t for t in captured_targets)
+
+
+def test_in_graph_spec_get_cos_sin_device_routing_and_compile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Eager `get_cos_sin` routes accelerators via CPU; cpu/meta/compile stay direct."""
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from vllm.config import set_current_vllm_config
+    from vllm.model_executor.layers.rotary_embedding import RotaryEmbedding
+
+    kwargs: dict[str, Any] = {
+        "head_size": _HEAD_SIZE,
+        "rotary_dim": 36,
+        "max_position_embeddings": 128,
+        "base": 10000.0,
+        "is_neox_style": True,
+        "dtype": torch.bfloat16,
+    }
+    cfg = _vllm_config(128, in_graph=False)
+    with set_current_vllm_config(cfg):
+        ref = RotaryEmbedding(**kwargs)
+        cfg.additional_config[rope_in_graph_flag.KEY] = True
+        uut = RotaryEmbedding(**kwargs)
+
+    assert isinstance(uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    ref_cos, ref_sin = ref.get_cos_sin(16)
+
+    # Eager on CPU: evaluates directly on CPU without extra contiguous/copy ops.
+    eval_devices: list[torch.device] = []
+    orig_eval = rope_in_graph.eval_spec_cos_sin
+
+    def _spy_eval(
+        spec: rope_in_graph.RopeInGraphSpec,
+        pos: torch.Tensor,
+        dtype: torch.dtype,
+        **kw: Any,
+    ) -> torch.Tensor:
+        eval_devices.append(pos.device)
+        return orig_eval(spec, pos, dtype, **kw)
+
+    monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", _spy_eval)
+    with RecordOps() as cpu_rec:
+        cpu_cos, cpu_sin = uut.get_cos_sin(16)
+    assert eval_devices == [torch.device("cpu")]
+    assert cpu_cos.device == torch.device("cpu")
+    assert cpu_sin.device == torch.device("cpu")
+    assert torch.equal(cpu_cos, ref_cos)
+    assert torch.equal(cpu_sin, ref_sin)
+    assert not any(op.startswith("aten.clone") for op in cpu_rec.ops)
+
+    # Eager on meta: evaluates directly on meta (never triggers CPU computation).
+    eval_devices.clear()
+    meta_uut = copy.deepcopy(uut).to("meta")
+    assert isinstance(meta_uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+    assert meta_uut.cos_sin_cache.device.type == "meta"
+    meta_cos, meta_sin = meta_uut.get_cos_sin(16)
+    assert eval_devices == [torch.device("meta")]
+    assert meta_cos.device.type == "meta"
+    assert meta_sin.device.type == "meta"
+    assert meta_cos.shape == (16, 18) and meta_sin.shape == (16, 18)
+
+    # Eager on a non-CPU accelerator (real Tier-1 InGraphCosSinCache via .to):
+    # evaluates on CPU and transfers contiguous halves to target device/dtype.
+    accel_dev = torch.device("cuda:0")
+    with FakeTensorMode():
+        accel_uut = copy.deepcopy(uut).to(device=accel_dev, dtype=torch.float32)
+        assert isinstance(accel_uut.cos_sin_cache, rope_in_graph.InGraphCosSinCache)
+        assert accel_uut.cos_sin_cache.device == accel_dev
+        assert accel_uut.cos_sin_cache.dtype == torch.float32
+        for seqlen in (0, 16):
+            eval_devices.clear()
+            a_cos, a_sin = accel_uut.get_cos_sin(seqlen)
+            assert eval_devices == [torch.device("cpu")]
+            assert a_cos.device == accel_dev and a_sin.device == accel_dev
+            assert a_cos.dtype == torch.float32 and a_sin.dtype == torch.float32
+            assert a_cos.is_contiguous() and a_sin.is_contiguous()
+            assert a_cos.shape == (seqlen, 18) and a_sin.shape == (seqlen, 18)
+
+        # While compiling, an accelerator evaluates directly on its device.
+        with monkeypatch.context() as m:
+            m.setattr(torch.compiler, "is_compiling", lambda: True)
+            eval_devices.clear()
+            c_cos, c_sin = accel_uut.get_cos_sin(16)
+            assert eval_devices == [accel_dev]
+            assert c_cos.device == accel_dev and c_sin.device == accel_dev
+
+    # Real torch.compile(fullgraph=True): traces cleanly without graph breaks
+    # and matches the independent upstream reference.
+    monkeypatch.setattr(rope_in_graph, "eval_spec_cos_sin", orig_eval)
+    torch._dynamo.reset()
+    c_cos, c_sin = torch.compile(
+        lambda: uut.get_cos_sin(16), backend="aot_eager", fullgraph=True
+    )()
+    assert torch.equal(c_cos, ref_cos)
+    assert torch.equal(c_sin, ref_sin)

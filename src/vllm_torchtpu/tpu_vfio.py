@@ -20,7 +20,7 @@ same hardware detection without claiming a TPU device.
 
 import os
 import stat
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from enum import StrEnum
 
 from vllm_torchtpu import envs
@@ -56,7 +56,6 @@ TPU_VFIO_MAX_APP_VFS_PER_PF: dict[str, int] = {
 
 
 class _VfioGroupKind(StrEnum):
-    NOT_ACCESSIBLE = "not_accessible"
     SYSFS_UNREADABLE = "sysfs_unreadable"
     TPU_COMPUTE = "tpu_compute"
     TPU_COMPUTE_UNVERIFIED_VF = "tpu_compute_unverified_vf"
@@ -100,11 +99,20 @@ def _classify_tpu_pci_function(
 
 def _classify_sysfs_iommu_group(group: int) -> tuple[_VfioGroupKind, str | None]:
     """Inspect ``/sys/kernel/iommu_groups/<group>/devices`` without opening VFIO."""
+    kind, device_id, _ = _classify_sysfs_iommu_group_function(group)
+    return kind, device_id
+
+
+def _classify_sysfs_iommu_group_function(
+    group: int,
+) -> tuple[_VfioGroupKind, str | None, str | None]:
+    """``_classify_sysfs_iommu_group`` plus the PCI address of the function that
+    makes the group a TPU compute one (None for every other kind)."""
     sysfs_root = f"/sys/kernel/iommu_groups/{group}/devices"
     try:
         devices = os.listdir(sysfs_root)
     except OSError:
-        return _VfioGroupKind.SYSFS_UNREADABLE, None
+        return _VfioGroupKind.SYSFS_UNREADABLE, None, None
 
     saw_readable = False
     saw_excluded_tpu = False
@@ -125,18 +133,18 @@ def _classify_sysfs_iommu_group(group: int) -> tuple[_VfioGroupKind, str | None]
         if device_id in TPU_PCI_DEVICE_ID_TO_TYPE:
             function_kind = _classify_tpu_pci_function(dev_dir, bdf, device_id)
             if function_kind is not _VfioGroupKind.TPU_EXCLUDED:
-                return function_kind, device_id
+                return function_kind, device_id, bdf
             saw_excluded_tpu = True
         elif unknown_google_id is None:
             unknown_google_id = device_id
 
     if saw_excluded_tpu:
-        return _VfioGroupKind.TPU_EXCLUDED, None
+        return _VfioGroupKind.TPU_EXCLUDED, None, None
     if unknown_google_id is not None:
-        return _VfioGroupKind.UNKNOWN_GOOGLE, unknown_google_id
+        return _VfioGroupKind.UNKNOWN_GOOGLE, unknown_google_id, None
     if saw_readable:
-        return _VfioGroupKind.NON_GOOGLE, None
-    return _VfioGroupKind.SYSFS_UNREADABLE, None
+        return _VfioGroupKind.NON_GOOGLE, None, None
+    return _VfioGroupKind.SYSFS_UNREADABLE, None, None
 
 
 def _is_accessible_vfio_char_device(group: int) -> bool:
@@ -149,10 +157,20 @@ def _is_accessible_vfio_char_device(group: int) -> bool:
     return os.access(vfio_path, os.R_OK | os.W_OK)
 
 
-def _classify_vfio_group(group: int) -> tuple[_VfioGroupKind, str | None]:
-    if not _is_accessible_vfio_char_device(group):
-        return _VfioGroupKind.NOT_ACCESSIBLE, None
-    return _classify_sysfs_iommu_group(group)
+def _iter_accessible_vfio_groups() -> Iterator[
+    tuple[int, _VfioGroupKind, str | None, str | None]
+]:
+    """Yield (group, kind, device ID, PCI address) for each accessible VFIO group.
+
+    The groups are the numeric ``/dev/vfio/<group>`` char devices the current
+    process can read and write, in group number order. The device ID and the
+    PCI address are as ``_classify_sysfs_iommu_group_function`` returns them.
+    Raises ``OSError`` when ``/dev/vfio`` cannot be listed.
+    """
+    vfio_entries = os.listdir("/dev/vfio")
+    for group in sorted(int(entry) for entry in vfio_entries if entry.isdigit()):
+        if _is_accessible_vfio_char_device(group):
+            yield (group, *_classify_sysfs_iommu_group_function(group))
 
 
 def detect_vfio_tpu_type() -> str | None:
@@ -195,6 +213,33 @@ def resolve_tpu_type(
     return (fetch_metadata() or "").strip() or None
 
 
+def list_vfio_tpu_compute_functions() -> tuple[list[tuple[int, str]], list[int]]:
+    """The accessible TPU compute VFIO groups, and the unreadable ones.
+
+    The first list is the (VFIO group, PCI address) of each group
+    ``count_vfio_tpu_chips`` counts as a TPU compute device, from the same walk
+    (``_iter_accessible_vfio_groups``), in group number order. It is empty when
+    there is none, including the hosts where that count falls back to the
+    number of accessible VFIO groups.
+
+    The second list is the accessible groups whose sysfs entry cannot be read.
+    Any of them may be a TPU compute group, so the first list is known to be
+    complete only when the second is empty.
+    """
+    try:
+        groups = list(_iter_accessible_vfio_groups())
+    except OSError:
+        return [], []
+    functions: list[tuple[int, str]] = []
+    unreadable: list[int] = []
+    for group, kind, _, bdf in groups:
+        if kind is _VfioGroupKind.SYSFS_UNREADABLE:
+            unreadable.append(group)
+        elif kind in _TPU_COMPUTE_KINDS and bdf is not None:
+            functions.append((group, bdf))
+    return functions, unreadable
+
+
 def count_vfio_tpu_chips() -> int:
     """Count accessible local TPU compute VFIO groups.
 
@@ -205,27 +250,19 @@ def count_vfio_tpu_chips() -> int:
     has no verified application VF count.
     """
     try:
-        vfio_entries = os.listdir("/dev/vfio")
+        groups = list(_iter_accessible_vfio_groups())
     except FileNotFoundError as e:
         logger.warning("Failed to detect number of TPUs: %s", e)
         return 0
 
-    numeric_entries = [int(entry) for entry in vfio_entries if entry.isdigit()]
-    if not numeric_entries:
-        return 0
-
-    accessible_count = 0
+    accessible_count = len(groups)
     sysfs_readable_count = 0
     tpu_compute_count = 0
     tpu_excluded_count = 0
     unknown_google_ids: set[str] = set()
     unverified_vf_ids: set[str] = set()
 
-    for group in numeric_entries:
-        kind, device_id = _classify_vfio_group(group)
-        if kind is _VfioGroupKind.NOT_ACCESSIBLE:
-            continue
-        accessible_count += 1
+    for _, kind, device_id, _ in groups:
         if kind is _VfioGroupKind.SYSFS_UNREADABLE:
             continue
         sysfs_readable_count += 1

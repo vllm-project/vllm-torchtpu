@@ -29,7 +29,10 @@ from typing import Any
 
 import torch
 
-from vllm_torchtpu.weight_sync.weight_conversion import validate_manifest
+from vllm_torchtpu.weight_sync.weight_conversion import (
+    TMP_KEY_PREFIX,
+    validate_manifest,
+)
 
 __all__ = [
     "ShardingCoords",
@@ -115,6 +118,8 @@ def extract_sharding_map(
     for rule in manifest["rules"]:
         rule_sharding = rule.get("sharding")
         for target_key in rule["target_keys"]:
+            if target_key.startswith(TMP_KEY_PREFIX):
+                continue
             sharding_by_key[target_key] = rule_sharding
 
     for pair in manifest.get("tied_keys") or []:
