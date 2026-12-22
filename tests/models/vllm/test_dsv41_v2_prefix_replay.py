@@ -274,6 +274,14 @@ def test_record_replay_starts_is_off_without_a_replay_group():
     assert runner._replay_starts == {}
 
 
+def test_prefix_replay_tokens_follow_the_kv_cache_config():
+    runner = _runner()
+    assert runner._prefix_replay_tokens() == WINDOW
+    assert runner._prefix_replay_tokens() == WINDOW
+    runner.kv_cache_config = _runner(replay_tokens=0).kv_cache_config
+    assert runner._prefix_replay_tokens() == 0
+
+
 class _Buffer:
     def __init__(self, rows, depth):
         self.np = np.zeros((rows, depth), dtype=np.int64)

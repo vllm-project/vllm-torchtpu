@@ -2740,13 +2740,19 @@ class TPUModelRunner(GPUModelRunner):
         config = self.kv_cache_config
         if config is None:
             return 0
-        return max(
-            (
-                group.kv_cache_spec.prefix_replay_tokens
-                for group in config.kv_cache_groups
-            ),
-            default=0,
-        )
+        # Read every step; the max walks every layer's spec of every group, so
+        # it is taken once per KV cache config.
+        cached = self.__dict__.get("_prefix_replay_tokens_of")
+        if cached is None or cached[0] is not config:
+            tokens = max(
+                (
+                    group.kv_cache_spec.prefix_replay_tokens
+                    for group in config.kv_cache_groups
+                ),
+                default=0,
+            )
+            cached = self._prefix_replay_tokens_of = (config, tokens)
+        return cached[1]
 
     def _record_replay_starts(self, scheduler_output: "SchedulerOutput") -> None:
         """Keep each admitted request's SWA bounded replay start.
