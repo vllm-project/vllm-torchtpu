@@ -78,7 +78,6 @@ def patched_attention_init(self, *args, **kwargs):
                 f"(got {self.num_kv_heads}); unset TPU_DCP_DUPLICATE_O_PROJ or "
                 "increase tensor_parallel_size."
             )
-        self.attn.dcp_duplicate_o_proj = True
         impl = getattr(self.attn, "impl", None)
         if impl is not None:
             impl.dcp_duplicate_o_proj = True
@@ -90,23 +89,49 @@ def patched_project_qkv_gate(self, qkv, positions):
     if getattr(self, "dcp_duplicate_o_proj", False):
         dcp_group = get_dcp_group()
         dcp_size = 1 if dcp_group is None else int(dcp_group.world_size)
-        if dcp_size > 1 and q.shape[-1] == self.num_heads * self.head_dim:
+        is_2d_local = q.ndim == 2 and q.shape[-1] == self.num_heads * self.head_dim
+        is_3d_local = q.ndim == 3 and q.shape[-2:] == (self.num_heads, self.head_dim)
+        if dcp_size > 1 and (is_2d_local or is_3d_local):
             assert dcp_group is not None
             q_3d = q.view(-1, self.num_heads, self.head_dim)
-            out_dim = self.num_heads * dcp_size * self.head_dim
+            out_heads = self.num_heads * dcp_size
+            out_dim = out_heads * self.head_dim
             if gate is not None:
                 qg = torch.cat(
                     [q_3d, gate.view(-1, self.num_heads, self.head_dim)], dim=0
                 )
                 q_ag, gate_ag = dcp_group.all_gather(qg, dim=1).chunk(2, dim=0)
-                q = q_ag.reshape(-1, out_dim)
-                gate = gate_ag.reshape(*gate.shape[:-1], out_dim)
+                q = (
+                    q_ag.reshape(-1, out_dim)
+                    if is_2d_local
+                    else q_ag.reshape(-1, out_heads, self.head_dim)
+                )
+                gate = (
+                    gate_ag.reshape(*gate.shape[:-1], out_dim)
+                    if gate.ndim == 2
+                    else gate_ag.reshape(-1, out_heads, self.head_dim)
+                )
             else:
-                q = dcp_group.all_gather(q_3d.contiguous(), dim=1).reshape(-1, out_dim)
+                q_ag = dcp_group.all_gather(q_3d.contiguous(), dim=1)
+                q = (
+                    q_ag.reshape(-1, out_dim)
+                    if is_2d_local
+                    else q_ag.reshape(-1, out_heads, self.head_dim)
+                )
     return q, k, v, gate
 
 
 def patched_attention_forward(self, positions, hidden_states):
+    """Copy of `vllm/model_executor/models/qwen3_next.py:Qwen3NextAttention.forward`
+    (vLLM v0.34.0) for `TPU_DCP_DUPLICATE_O_PROJ=1`.
+
+    Cannot wrap upstream's forward because upstream calls `self.attn(q, k, v)`
+    without `output_shape`, which allocates `[T, num_heads * head_dim]` before
+    the gate multiply and `o_proj`. Differences from upstream:
+    - Passes `output_shape=(T, num_heads * dcp_size * head_dim)` to `self.attn`.
+    - Drops the CUDA/Triton `use_fused_output_gate` branch (always False on TPU;
+      `patched_attention_init` also sets `use_fused_qk_norm_rope_gate = False`).
+    """
     if not getattr(self, "dcp_duplicate_o_proj", False):
         return UPSTREAM_ATTENTION_FORWARD(self, positions, hidden_states)
     qkv, _ = self.qkv_proj(hidden_states)

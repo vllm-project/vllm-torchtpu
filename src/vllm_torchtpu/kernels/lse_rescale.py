@@ -93,12 +93,24 @@ def lse_rescale_quantize(
     """Rescale head-major `[H, T, D]` slice `[start:start+R]` and quantize."""
     heads, _, dim = output.shape
     rows = lse.shape[0]
-    block = 128
+    dtype = jnp.dtype(out_dtype)
+    info = pltpu.get_tpu_info()
+    vmem_limit = info.vmem_capacity_bytes * 3 // 4
+    row_bytes = heads * dim * (output.dtype.itemsize + dtype.itemsize)
+    overhead = 4 << 20
+    block = next(
+        (b for b in (128, 64, 32, 16, 8) if 4 * b * row_bytes + overhead <= vmem_limit),
+        None,
+    )
+    if block is None:
+        raise ValueError(
+            f"lse_rescale_quantize shape ({heads=}, {dim=}, {out_dtype=}) "
+            f"exceeds TPU VMEM budget ({vmem_limit} bytes)"
+        )
     if start % block:
         raise ValueError(f"{start=} is not a multiple of {block}")
     offset = start // block
-    dtype = jnp.dtype(out_dtype)
-    block_bytes = block * heads * dim * (output.dtype.itemsize + dtype.itemsize)
+    block_bytes = block * row_bytes
     return pl.pallas_call(
         _quantize_kernel,
         grid=(pl.cdiv(rows, block),),
@@ -117,6 +129,6 @@ def lse_rescale_quantize(
         ],
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("parallel",),
-            vmem_limit_bytes=4 * block_bytes + (4 << 20),
+            vmem_limit_bytes=min(4 * block_bytes + overhead, vmem_limit),
         ),
     )(lse, merged_lse, output)

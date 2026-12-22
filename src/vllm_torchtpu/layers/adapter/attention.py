@@ -177,8 +177,9 @@ def _oproj_all_reduce_applies(num_tokens: int, is_backbone: bool) -> bool:
         and num_tokens <= envs.TPU_DCP_LSE_MERGE_A2A_MAX_TOKENS
     ):
         return False
-    min_tokens = _MLA_DUPLICATE_O_PROJ_MIN_TOKENS
-    return min_tokens <= 0 or num_tokens > _bucket_gate_edge(min_tokens)
+    # Power-of-2 buckets jump from 128 to 256; gating on > 128 admits 256+
+    # without pinning a `>= 256` guard in ShapeEnv.
+    return num_tokens > _bucket_gate_edge(_MLA_DUPLICATE_O_PROJ_MIN_TOKENS)
 
 
 _SPARSE_MLA_DCP_INPUT_PARTITION_SPECS = (
@@ -1117,6 +1118,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # when decode_context_parallel_size > 1.
         self.dcp_world_size = 1
         self.dcp_rank = 0
+        self.dcp_duplicate_o_proj = False
         # Set before initialize_kernel() to keep this layer's KV whole on every
         # DCP rank (see `kv_cache_manager.dcp_replicated_page_tokens`): it then
         # attends like a non-DCP layer, over pages of block_size * dcp tokens
@@ -1748,11 +1750,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "DCP with HND requires the CUSTOM attention backend "
                     "and head_size != 64."
                 )
-            layer_dup_o_proj = bool(
-                getattr(layer, "dcp_duplicate_o_proj", False)
-                or getattr(self, "dcp_duplicate_o_proj", False)
-            )
-            if layer_dup_o_proj:
+            if self.dcp_duplicate_o_proj:
                 if self.num_kv_heads != 1:
                     raise NotImplementedError(
                         "TPU_DCP_DUPLICATE_O_PROJ requires num_kv_heads == 1 per rank "
@@ -1878,7 +1876,9 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 `kv_update_only`); the returned output is unspecified. Needs
                 `has_kv_update_only_kernel`.
         Returns:
-            shape = [num_tokens, num_heads, head_size]
+            shape = [num_tokens, num_heads, head_size], or
+            [num_tokens, num_heads * dcp_world_size, head_size] when
+            `dcp_duplicate_o_proj` is enabled.
         """
         if output_scale is not None or output_block_scale is not None:
             raise NotImplementedError(
@@ -1898,10 +1898,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
         # For determine_available_memory case.
         if kv_cache.numel() == 0:
             if output is None:
-                use_dup = self.dcp_world_size > 1 and (
-                    bool(getattr(layer, "dcp_duplicate_o_proj", False))
-                    or bool(getattr(self, "dcp_duplicate_o_proj", False))
-                )
+                use_dup = self.dcp_world_size > 1 and self.dcp_duplicate_o_proj
                 num_tokens = key.shape[0] if use_dup else query.shape[0]
                 out_heads = (
                     self.num_heads * self.dcp_world_size if use_dup else self.num_heads
@@ -2025,15 +2022,6 @@ class PallasAttentionBackendImpl(AttentionImpl):
                     "DCP attention does not support attention sinks or "
                     "the bundled KV cache path."
                 )
-            dcp_duplicate_o_proj = bool(
-                getattr(layer, "dcp_duplicate_o_proj", False)
-                or getattr(self, "dcp_duplicate_o_proj", False)
-                or (
-                    output is not None
-                    and output.numel()
-                    == k_len * self.num_heads * self.dcp_world_size * self.head_size
-                )
-            )
             outputs = self._run_dcp_forward(
                 layer,
                 query,
@@ -2041,7 +2029,7 @@ class PallasAttentionBackendImpl(AttentionImpl):
                 value,
                 kv_cache,
                 attn_metadata,
-                dcp_duplicate_o_proj=dcp_duplicate_o_proj,
+                dcp_duplicate_o_proj=self.dcp_duplicate_o_proj,
             )
             if outputs.shape[-1] > self.head_size:
                 outputs = outputs[..., : self.head_size]
@@ -3340,7 +3328,7 @@ class PallasMLAttentionBackendImpl(MLAAttentionImpl):
                         partial,
                         lse,
                         w_o_qrep.dtype,
-                        _MLA_DUPLICATE_O_PROJ_CHUNK_TOKENS or partial.shape[0],
+                        _MLA_DUPLICATE_O_PROJ_CHUNK_TOKENS,
                     )
                 outputs = merge_lse_partials_scatter_heads(
                     partial,

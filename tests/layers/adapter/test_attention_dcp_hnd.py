@@ -359,7 +359,6 @@ def test_dcp_fp8_duplicate_o_proj_adapter_forward(
             torch.from_numpy(new_cases[r][1]),
             torch.from_numpy(new_cases[r][2]),
             r,
-            dcp_size,
         )
         for r in range(dcp_size)
     ]
@@ -403,9 +402,8 @@ def test_dcp_fp8_duplicate_o_proj_adapter_forward(
             sliding_window=None,
             kv_cache_dtype="fp8",
         )
-        layer = SimpleNamespace(
-            _k_scale_float=_K_SCALE, _v_scale_float=_V_SCALE, dcp_duplicate_o_proj=True
-        )
+        impl.dcp_duplicate_o_proj = True
+        layer = SimpleNamespace(_k_scale_float=_K_SCALE, _v_scale_float=_V_SCALE)
         with set_vllm_model_wrapper_context(mesh=None, vllm_config=cfg):
             impl.initialize_kernel(layer)
             cache, q_full, k, v, sl, bt, qsl, rd = cache_cases[r][0]

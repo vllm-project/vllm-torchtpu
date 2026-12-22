@@ -1754,10 +1754,6 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         # after quantization so the requantizer still sees the contracting dim
         # last (axis=-1). The reallocation below materializes the view.
         ckpt_n_out, ckpt_n_in = weight.shape
-        # Layers whose weight is read raw by code expecting vLLM's
-        # [n_out, n_in] keep that layout; `apply` below contracts accordingly.
-        if getattr(layer.weight, WEIGHT_FLIPPED_ATTR, False):
-            return  # already flipped; reload paths re-enter this hook
         # Prevent transposing for embedding lookup, keep [vocab_size, hidden_size].
         is_embedding = isinstance(layer, VocabParallelEmbedding) and not isinstance(
             layer, ParallelLMHead

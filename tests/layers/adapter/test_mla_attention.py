@@ -1307,7 +1307,11 @@ def test_mla_uv_and_oproj_gates_preserve_bucket_graph_signature(monkeypatch):
     impl = attention_adapter.PallasMLAttentionBackendImpl.__new__(
         attention_adapter.PallasMLAttentionBackendImpl
     )
-    impl.dcp_size, impl._get_kv_scales = dcp_size, lambda _layer: (None, None, None)
+    impl.dcp_size, impl.pcp_kv_gather, impl._get_kv_scales = (
+        dcp_size,
+        False,
+        lambda _layer: (None, None, None),
+    )
 
     mla_attn = torch.nn.Module()
     (
@@ -1430,11 +1434,12 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
     assert tpu_compiler._tpu_compile_env_factors()["TPU_DCP_DUPLICATE_O_PROJ"] is True
     monkeypatch.setattr(envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
 
-    for with_bias in (False, True):
+    for with_bias, reduce_results in ((False, True), (True, True), (False, False)):
         modules = _gate_modules("none", 2)
         modules.is_sparse = True
         modules.q_b_proj.qrep_active, modules.q_b_proj.group_size = True, 2
         modules.o_proj.bias = torch.nn.Parameter(torch.ones(2)) if with_bias else None
+        modules.o_proj.reduce_results = reduce_results
         fake_attn = torch.nn.Module()
         fake_attn.dcp_q_replicate = True
         with patch(
@@ -1452,10 +1457,9 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
                 kv_lora_rank=2,
                 mla_modules=modules,
             )
-        assert getattr(modules.o_proj, DCP_ROWS_ATTR, False) is (not with_bias)
-        assert (getattr(w.mla_attn, "o_proj", None) is modules.o_proj) is (
-            not with_bias
-        )
+        expect_enabled = (not with_bias) and reduce_results
+        assert getattr(modules.o_proj, DCP_ROWS_ATTR, False) is expect_enabled
+        assert (getattr(w.mla_attn, "o_proj", None) is modules.o_proj) is expect_enabled
 
     fake_group = SimpleNamespace(
         world_size=2, all_gather=lambda t, dim=0: torch.cat([t, t * 2.0], dim=dim)
@@ -1495,7 +1499,9 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
     )
     torch.nn.Module.__init__(mla)
     mla.prefix = mla.layer_name = "model.layers.0.self_attn.attn"
+    mla.act_dtype = torch.bfloat16
     mla.dcp_q_replicate = True
+    mla.dcp_manager = None
     mla.is_amx_bmm_enabled = mla.is_aiter_triton_fp4_bmm_enabled = (
         mla.is_aiter_triton_fp8_bmm_enabled
     ) = False
@@ -1552,14 +1558,14 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         patch.object(torch.Tensor, "to", cpu_to),
     ):
         method.process_weights_after_loading(o_proj)
-        mla.process_weights_after_loading(torch.bfloat16)
+        mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep.shape == (k_local * 2, n_out)
         w_ptr, s_ptr = mla.W_O_dcp_qrep.data_ptr(), mla.W_O_dcp_qrep_scale.data_ptr()
         first_deq = mla.W_O_dcp_qrep.float() * mla.W_O_dcp_qrep_scale
 
         caplog.clear()
         method.process_weights_after_loading(o_proj)
-        mla.process_weights_after_loading(torch.bfloat16)
+        mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep.data_ptr() == w_ptr
         assert not [r for r in caplog.records if "FP8 o_proj" in r.message]
 
@@ -1574,7 +1580,7 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
             "weight", torch.nn.Parameter(torch.ones((16, 8)) * 2.0, requires_grad=False)
         )
         method.process_weights_after_loading(o_proj)
-        mla.process_weights_after_loading(torch.bfloat16)
+        mla.process_weights_after_loading()
         assert (mla.W_O_dcp_qrep.data_ptr(), mla.W_O_dcp_qrep_scale.data_ptr()) == (
             w_ptr,
             s_ptr,
@@ -1590,9 +1596,71 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
 
         caplog.clear()
         mla.W_O_dcp_qrep = mla.W_O_dcp_qrep_scale = None
-        mla.process_weights_after_loading(torch.bfloat16)
+        mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep is None
         assert len([r for r in caplog.records if "FP8 o_proj" in r.message]) == 1
+
+
+def test_prequantized_matmul_jax_and_fake():
+    import jax.numpy as jnp
+    import numpy as np
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    from vllm_torchtpu.layers.adapter import linear_common
+
+    rng = np.random.default_rng(20261222)
+    m, k, n = 16, 32, 24
+    x_q_np = rng.standard_normal((m, k)).astype(np.float32)
+    x_s_np = (rng.random((m, 1)) + 0.25).astype(np.float32)
+    w_q_np = rng.standard_normal((k, n)).astype(np.float32)
+    w_s_np = (rng.random((n,)) + 0.25).astype(np.float32)
+
+    x_q_j = jnp.asarray(x_q_np, dtype=jnp.float8_e4m3fn)
+    x_s_j = jnp.asarray(x_s_np, dtype=jnp.float32)
+    w_q_j = jnp.asarray(w_q_np, dtype=jnp.float8_e4m3fn)
+    w_s_j = jnp.asarray(w_s_np, dtype=jnp.float32)
+
+    got = linear_common._prequantized_matmul_jax(x_q_j, x_s_j, w_q_j, w_s_j)
+    assert got.shape == (m, n) and got.dtype == jnp.bfloat16
+    ref = (np.asarray(x_q_j, np.float32) * x_s_np) @ (
+        np.asarray(w_q_j, np.float32) * w_s_np
+    )
+    np.testing.assert_allclose(np.asarray(got, np.float32), ref, rtol=2e-2, atol=2e-2)
+
+    op = linear_common.get_prequantized_matmul_op()
+    assert op is linear_common.get_prequantized_matmul_op()
+    with FakeTensorMode():
+        out = linear_common.prequantized_matmul(
+            torch.empty((m, k), dtype=torch.float8_e4m3fn),
+            torch.empty((m, 1), dtype=torch.float32),
+            torch.empty((k, n), dtype=torch.float8_e4m3fn),
+            torch.empty((n,), dtype=torch.float32),
+        )
+    assert out.shape == (m, n) and out.dtype == torch.bfloat16
+
+
+@pytest.mark.tpu_test
+def test_prequantized_matmul_op_on_tpu():
+    import jax
+
+    from vllm_torchtpu.layers.adapter import linear_common
+
+    if jax.default_backend() != "tpu":
+        pytest.skip("pallas::prequantized_matmul execution requires a TPU")
+    torch.manual_seed(20261222)
+    m, k, n = 16, 128, 64
+    x_q = torch.randn((m, k)).to(torch.float8_e4m3fn)
+    x_scale = torch.rand((m, 1), dtype=torch.float32) + 0.25
+    w_q = torch.randn((k, n)).to(torch.float8_e4m3fn)
+    w_s = torch.rand((n,), dtype=torch.float32) + 0.25
+
+    linear_common.get_prequantized_matmul_op()
+    got = linear_common.prequantized_matmul(
+        x_q.to("tpu"), x_scale.to("tpu"), w_q.to("tpu"), w_s.to("tpu")
+    ).cpu()
+    assert got.shape == (m, n) and got.dtype == torch.bfloat16
+    ref = (x_q.float() * x_scale) @ (w_q.float() * w_s)
+    torch.testing.assert_close(got.float(), ref, rtol=2e-2, atol=2e-2)
 
 
 def test_mla_forward_without_qrep_still_gathers(monkeypatch):

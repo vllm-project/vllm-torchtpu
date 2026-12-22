@@ -70,16 +70,16 @@ def is_dcp_duplicate_o_proj_enabled(vllm_config: VllmConfig | None = None) -> bo
         return False
     cfg = vllm_config or get_current_vllm_config_or_none()
     parallel = None if cfg is None else cfg.parallel_config
-    if parallel is not None and parallel.prefill_context_parallel_size > 1:
-        logger.warning_once(
-            "TPU_DCP_DUPLICATE_O_PROJ is ignored when "
-            "prefill_context_parallel_size > 1."
-        )
-        return False
-    dcp_size = 1 if parallel is None else parallel.decode_context_parallel_size
-    if dcp_size <= 1 and (dcp_group := get_dcp_group()) is not None:
-        dcp_size = int(dcp_group.world_size)
-    return dcp_size > 1
+    if parallel is not None:
+        if parallel.prefill_context_parallel_size > 1:
+            logger.warning_once(
+                "TPU_DCP_DUPLICATE_O_PROJ is ignored when "
+                "prefill_context_parallel_size > 1."
+            )
+            return False
+        return parallel.decode_context_parallel_size > 1
+    dcp_group = get_dcp_group()
+    return dcp_group is not None and int(dcp_group.world_size) > 1
 
 
 class DCPGroupRowParallelLinear(TpuRowParallelLinear):
@@ -100,9 +100,20 @@ class DCPGroupRowParallelLinear(TpuRowParallelLinear):
         return_bias: bool = True,
         disable_tp: bool = False,
     ):
+        # Derived from vllm/model_executor/layers/linear.py:
+        # RowParallelLinear.__init__ (vLLM v0.34.0). Cannot wrap super().__init__
+        # because upstream computes tp_rank/tp_size from the full TP group before
+        # create_weights() and accepts no regrouped tp_rank/tp_size overrides.
+        # Differences: regroups tp_rank/tp_size by dcp_size, requires
+        # input_is_parallel=True, and reduces over tp_world_size in forward().
         if not input_is_parallel:
             raise ValueError(
                 "DCPGroupRowParallelLinear requires input_is_parallel=True."
+            )
+        if not reduce_results and (bias and not skip_bias_add):
+            raise ValueError(
+                "When not reducing results, adding bias to the "
+                "results can lead to incorrect results."
             )
         cfg = get_current_vllm_config_or_none()
         parallel = None if cfg is None else cfg.parallel_config
@@ -140,11 +151,19 @@ class DCPGroupRowParallelLinear(TpuRowParallelLinear):
             tp_size=self.tp_size,
         )
 
+        from vllm.model_executor.layers.quantization.online.fp8 import OnlineLinearBase
+
+        quant_method = self.quant_method
+        if (
+            isinstance(quant_method, OnlineLinearBase)
+            and quant_method.requantization_source is not None
+        ):
+            quant_method = quant_method.requantization_source
         loader = (
             self.weight_loader_v2
             if any(
                 cls.__name__ in WEIGHT_LOADER_V2_SUPPORTED
-                for cls in self.quant_method.__class__.__mro__
+                for cls in quant_method.__class__.__mro__
             )
             else self.weight_loader
         )
@@ -158,7 +177,10 @@ class DCPGroupRowParallelLinear(TpuRowParallelLinear):
             weight_loader=loader,
         )
         if bias:
-            self.bias = Parameter(torch.empty(self.output_size, dtype=params_dtype))
+            self.bias = Parameter(
+                torch.empty(self.output_size, dtype=params_dtype),
+                requires_grad=False,
+            )
             set_weight_attrs(
                 self.bias, {"output_dim": 0, "weight_loader": self.weight_loader}
             )
@@ -420,10 +442,8 @@ def merge_dcp_new_into_ctx(
     new_output: torch.Tensor,
     new_lse: torch.Tensor,
     dcp_rank: int,
-    dcp_world_size: int = 1,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Merge new-token attention into this DCP rank's slice of context attention."""
-    del dcp_world_size
     heads_local = new_output.shape[1]
     start, end = dcp_rank * heads_local, (dcp_rank + 1) * heads_local
     merged_out, merged_lse = merge_attn_results(
@@ -514,7 +534,7 @@ def forward_with_dcp(
 
     if dcp_duplicate_o_proj:
         merged_ctx_out, merged_ctx_lse = merge_dcp_new_into_ctx(
-            ctx_output, ctx_lse, new_output, new_lse, dcp_rank, dcp_world_size
+            ctx_output, ctx_lse, new_output, new_lse, dcp_rank
         )
         output = cp_lse_ag_out_scale(merged_ctx_out, merged_ctx_lse, dcp_group).to(
             new_output.dtype

@@ -292,7 +292,7 @@ def test_cp_lse_ag_out_scale_and_forward_with_dcp_parity(
     merged_lses = torch.stack(
         [
             cp_attention.merge_dcp_new_into_ctx(
-                ctx_outs[r], ctx_lses[r], new_outs[r], new_lses[r], r, dcp_size
+                ctx_outs[r], ctx_lses[r], new_outs[r], new_lses[r], r
             )[1]
             for r in range(dcp_size)
         ],
@@ -302,12 +302,21 @@ def test_cp_lse_ag_out_scale_and_forward_with_dcp_parity(
     fn = torch.compile(cp_attention.forward_with_dcp, backend="eager", fullgraph=True)
     for r in range(dcp_size):
         q_calls = []
+
+        def fake_all_gather(t, dim=0, *, rank=r, q_c=q_calls):
+            if dim == 1:
+                q_c.append(1)
+                return full_q
+            assert dim == 0
+            assert t.ndim == 3 and t.shape == (1, tokens, group_heads)
+            assert t.dtype == torch.float32
+            slices = [t[0] if i == rank else merged_lses[i] for i in range(dcp_size)]
+            return torch.stack(slices, dim=0)
+
         grp = SimpleNamespace(
             rank_in_group=r,
             world_size=dcp_size,
-            all_gather=lambda t, dim=0, q_c=q_calls: (q_c.append(1) or full_q)
-            if dim == 1
-            else merged_lses,
+            all_gather=fake_all_gather,
             reduce_scatter=lambda *_a, **_k: (_ for _ in ()).throw(
                 AssertionError("reduce_scatter called")
             ),
@@ -326,6 +335,57 @@ def test_cp_lse_ag_out_scale_and_forward_with_dcp_parity(
 
     torch.testing.assert_close(
         sum(dup_outs), torch.cat(base_outs, dim=1), atol=1e-5, rtol=1e-5
+    )
+
+
+def test_cp_lse_ag_out_scale_bf16_return_lse_and_world_size_one():
+    from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_scale
+
+    tokens, heads, dim = 4, 8, 16
+    rng = torch.Generator().manual_seed(123)
+    out0 = torch.randn(tokens, heads, dim, generator=rng, dtype=torch.bfloat16)
+    out1 = torch.randn(tokens, heads, dim, generator=rng, dtype=torch.bfloat16)
+    lse0 = torch.randn(tokens, heads, generator=rng, dtype=torch.bfloat16)
+    lse1 = torch.randn(tokens, heads, generator=rng, dtype=torch.bfloat16)
+
+    # group=None and world_size=1 return inputs unchanged.
+    for grp in (None, SimpleNamespace(world_size=1)):
+        assert cp_lse_ag_out_scale(out0, lse0, grp) is out0
+        got_out, got_lse = cp_lse_ag_out_scale(out0, lse0, grp, return_lse=True)
+        assert got_out is out0 and got_lse is lse0
+
+    seen_t: list[torch.Tensor] = []
+
+    def gather_for(other_lse):
+        def _ag(t, dim=0):
+            assert dim == 0 and t.ndim == 3 and t.shape[0] == 1
+            assert t.dtype == torch.float32
+            seen_t.append(t)
+            return torch.cat([t, other_lse.to(torch.float32).unsqueeze(0)], dim=0)
+
+        return _ag
+
+    grp0 = SimpleNamespace(world_size=2, all_gather=gather_for(lse1))
+    grp1 = SimpleNamespace(world_size=2, all_gather=gather_for(lse0))
+    scaled0, merged_lse0 = cp_lse_ag_out_scale(out0, lse0, grp0, return_lse=True)
+    scaled1 = cp_lse_ag_out_scale(out1, lse1, grp1, return_lse=False)
+    assert len(seen_t) == 2
+    assert scaled0.dtype == torch.bfloat16 and scaled1.dtype == torch.bfloat16
+    assert merged_lse0.dtype == torch.float32
+
+    expected_lse = torch.logsumexp(
+        torch.stack([lse0.float(), lse1.float()], dim=0), dim=0
+    )
+    torch.testing.assert_close(merged_lse0, expected_lse)
+    ref = (
+        out0.float() * torch.exp(lse0.float() - expected_lse).unsqueeze(-1)
+        + out1.float() * torch.exp(lse1.float() - expected_lse).unsqueeze(-1)
+    ).to(torch.bfloat16)
+    torch.testing.assert_close(
+        (scaled0.float() + scaled1.float()).to(torch.bfloat16),
+        ref,
+        atol=2e-2,
+        rtol=2e-2,
     )
 
 
@@ -385,6 +445,15 @@ def test_dcp_group_row_parallel_linear_bf16_and_fp8(monkeypatch, use_fp8):
             with pytest.raises(ValueError, match="requires input_is_parallel=True"):
                 cp_attention.DCPGroupRowParallelLinear(
                     in_size, hidden, input_is_parallel=False, params_dtype=dtype
+                )
+            with pytest.raises(ValueError, match="When not reducing results"):
+                cp_attention.DCPGroupRowParallelLinear(
+                    in_size,
+                    hidden,
+                    bias=True,
+                    reduce_results=False,
+                    skip_bias_add=False,
+                    params_dtype=dtype,
                 )
         layer = cp_attention.DCPGroupRowParallelLinear(
             in_size, hidden, bias=True, params_dtype=dtype, quant_config=q_cfg
@@ -462,6 +531,11 @@ def test_qwen3_next_dcp_duplicate_o_proj_end_to_end(monkeypatch, caplog):
     assert not cp_attention.is_dcp_duplicate_o_proj_enabled(mk_cfg(2, 1))
     monkeypatch.setattr(envs, "TPU_DCP_DUPLICATE_O_PROJ", True)
     assert cp_attention.is_dcp_duplicate_o_proj_enabled(mk_cfg(2, 1))
+    # Explicit config DCP=1 must not fall back to get_dcp_group().
+    monkeypatch.setattr(
+        cp_attention, "get_dcp_group", lambda: SimpleNamespace(world_size=2)
+    )
+    assert not cp_attention.is_dcp_duplicate_o_proj_enabled(mk_cfg(1, 1))
     assert not cp_attention.is_dcp_duplicate_o_proj_enabled(mk_cfg(2, 2))
     assert any("prefill_context_parallel_size > 1" in r.message for r in caplog.records)
 
@@ -602,9 +676,8 @@ def test_dcp_duplicate_o_proj_guards_and_empty_cache(
         impl.initialize_kernel(SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25))
     assert len(warned) == 1 and "TPU_DCP_DUPLICATE_O_PROJ" in warned[0]
 
-    patched = SimpleNamespace(
-        _k_scale_float=0.5, _v_scale_float=0.25, dcp_duplicate_o_proj=True
-    )
+    patched = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    impl.dcp_duplicate_o_proj = True
     empty_out = impl.forward(
         patched,
         torch.zeros(6, 8, 256),
@@ -625,6 +698,7 @@ def test_dcp_duplicate_o_proj_guards_and_empty_cache(
         sliding_window=None,
         kv_cache_dtype="fp8",
     )
+    bad_impl.dcp_duplicate_o_proj = True
     with (
         set_vllm_model_wrapper_context(mesh=None, vllm_config=_config()),
         pytest.raises(NotImplementedError, match="num_kv_heads == 1"),

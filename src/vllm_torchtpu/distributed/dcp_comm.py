@@ -170,11 +170,6 @@ def cp_lse_ag_out_scale(
     if group is None or int(group.world_size) == 1:
         return (output, lse) if return_lse else output
 
-    lse_f32 = lse.to(torch.float32)
-    lses = group.all_gather(lse_f32.unsqueeze(0).contiguous(), dim=0)
-    merged_lse = torch.logsumexp(lses, dim=0)
-    weight = torch.exp(lse_f32 - merged_lse).unsqueeze(-1)
-    scaled = torch.where(weight > 0, output.to(torch.float32) * weight, 0.0).to(
-        output.dtype
-    )
+    weighted, merged_lse = weight_by_lse(output, lse, group)
+    scaled = weighted.to(output.dtype)
     return (scaled, merged_lse) if return_lse else scaled
