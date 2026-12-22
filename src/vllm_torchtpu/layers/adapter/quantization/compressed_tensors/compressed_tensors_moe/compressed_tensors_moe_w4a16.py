@@ -457,6 +457,10 @@ class VllmCompressedTensorsW4A16MoEMethod(
             return
 
         if envs.TPU_USE_ROUTING_MOE:
+            if fp4 := fp4_moe_requant.resolve_fp4_dtype(
+                envs.MOE_REQUANTIZE_WEIGHT_DTYPE
+            ):
+                fp4_moe_requant.refuse_routing_moe(fp4[0])
             check_routing_moe_supported(layer)
             moe_routing.validate_linear_ep_placement(layer)
             if envs.MOE_REQUANTIZE_BLOCK_SIZE is not None:
