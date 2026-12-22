@@ -2666,3 +2666,94 @@ def _run_spawn_probes():
 
 if __name__ == "__main__":
     _run_spawn_probes()
+
+
+@pytest.mark.parametrize(
+    "mode",
+    ["external_launcher_dp", "external_launcher_single_dp", "ep_dp"],
+)
+def test_init_device_external_launcher_and_dp_clear_devices_per_host(monkeypatch, mode):
+    """Verify external_launcher init_device branch and TORCH_TPU_DEVICES_PER_HOST
+    cleanup in both external_launcher and multi-DP paths."""
+    _unset_init_device_env(monkeypatch)
+    monkeypatch.setenv("TORCH_TPU_DEVICES_PER_HOST", "8")
+
+    worker = TPUWorker.__new__(TPUWorker)
+    worker.vllm_config = MagicMock()
+    worker.devices = [torch.device("cpu")]
+    worker.is_driver_worker = True
+    worker.model_runner_cls = MagicMock()
+
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
+    if mode == "external_launcher_dp":
+        monkeypatch.setenv("RANK", "4")
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            enable_expert_parallel=True,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        pc.data_parallel_index = 1
+        worker.rank = 4
+        worker.local_rank = 4
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "4", "8"
+        expected_init_rank, expected_init_world = 4, 8
+        expected_init_method = "env://"
+    elif mode == "external_launcher_single_dp":
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=1,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        worker.rank = 2
+        worker.local_rank = 2
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "2", "4"
+        expected_init_rank, expected_init_world = 2, 4
+        expected_init_method = "env://"
+    else:
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=2,
+            data_parallel_size_local=2,
+            enable_expert_parallel=True,
+            numa_bind=False,
+        )
+        pc.data_parallel_index = 1
+        monkeypatch.setenv("TORCH_TPU_DP_MASTER_PORT", "29600")
+        worker.rank = 0
+        worker.local_rank = 0
+        worker.distributed_init_method = "tcp://127.0.0.1:29500"
+        expected_env_rank, expected_env_world = "4", "8"
+        expected_init_rank, expected_init_world = 0, 4
+        expected_init_method = "tcp://127.0.0.1:29500"
+
+    worker.parallel_config = pc
+
+    with _init_device_patches() as init_dist:
+        worker.init_device()
+
+    assert "TORCH_TPU_DEVICES_PER_HOST" not in os.environ
+    assert os.environ["RANK"] == expected_env_rank
+    assert os.environ["WORLD_SIZE"] == expected_env_world
+    init_dist.assert_called_once()
+    call_kwargs = init_dist.call_args.kwargs
+    call_args = init_dist.call_args.args
+    actual_world = call_kwargs.get(
+        "world_size", call_args[0] if len(call_args) > 0 else None
+    )
+    actual_rank = call_kwargs.get("rank", call_args[1] if len(call_args) > 1 else None)
+    actual_method = call_kwargs.get(
+        "distributed_init_method", call_args[2] if len(call_args) > 2 else None
+    )
+    assert actual_world == expected_init_world
+    assert actual_rank == expected_init_rank
+    assert actual_method == expected_init_method

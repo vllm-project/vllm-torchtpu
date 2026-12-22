@@ -233,15 +233,18 @@ def _slice_binding_from_env(
     slice_world = int(env[SLICE_WORLD_SIZE_ENV])
     slice_local_world = int(env[SLICE_LOCAL_WORLD_SIZE_ENV])
 
-    expected_world = (
-        world_size
-        if parallel_config.distributed_executor_backend == "external_launcher"
-        else world_size * dp_size
-    )
+    is_external = parallel_config.distributed_executor_backend == "external_launcher"
+    expected_world = world_size if is_external else world_size * dp_size
     if slice_world != expected_world:
+        if is_external:
+            raise ValueError(
+                f"{SLICE_WORLD_SIZE_ENV}={slice_world} does not match "
+                f"external_launcher world_size ({expected_world})."
+            )
         raise ValueError(
             f"{SLICE_WORLD_SIZE_ENV}={slice_world} does not match "
-            f"executor world size {expected_world}."
+            f"world_size ({world_size}) x data_parallel_size ({dp_size}) "
+            f"= {expected_world}."
         )
     if not 0 <= slice_rank < slice_world:
         raise ValueError(
@@ -296,6 +299,11 @@ def get_tpu_worker_binding(
     rank = int(rank)
     local_rank = int(local_rank)
     if parallel_config.distributed_executor_backend == "external_launcher":
+        if layout is not None:
+            raise ValueError(
+                "external_launcher does not support multi-slice pipeline "
+                "layouts (pp_slices)."
+            )
         # ExternalLauncher already supplies a DP-global rank and world.
         dp_size = parallel_config.data_parallel_size
         dp_rank = parallel_config.data_parallel_index or 0
@@ -311,7 +319,8 @@ def get_tpu_worker_binding(
         if executor_binding is not None:
             if executor_binding.rank != rank:
                 raise ValueError(
-                    "External launcher slice rank differs from worker rank"
+                    f"External launcher slice rank ({executor_binding.rank}) "
+                    f"differs from worker rank ({rank})."
                 )
             return executor_binding
         local_world = int(
@@ -322,7 +331,11 @@ def get_tpu_worker_binding(
             or not 0 < local_world <= world_size
             or not 0 <= local_rank < local_world
         ):
-            raise ValueError("External launcher rank is outside its worker world")
+            raise ValueError(
+                "External launcher rank is outside its worker world "
+                f"(rank={rank}, local_rank={local_rank}, "
+                f"world_size={world_size}, local_world={local_world})."
+            )
         return TpuWorkerBinding(
             rank=rank,
             local_rank=local_rank_offset + local_rank,

@@ -31,7 +31,7 @@ from vllm.config import (
 def test_actual_config_keeps_external_cohort(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int
 ) -> None:
-    """Reproduce config setup overwriting an externally prepared 32-rank cohort."""
+    """Verify external_launcher keeps its external bootstrap and executor backend."""
     from vllm_torchtpu.distributed import tpu_mp_multihost
     from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 
@@ -107,6 +107,7 @@ def test_actual_config_keeps_external_cohort(
         ),
     )
     assert config.parallel_config.distributed_executor_backend == "external_launcher"
+    assert config.parallel_config.world_size == 32
     assert config.parallel_config.data_parallel_rank == rank // 8
     assert (
         config.parallel_config.worker_cls == "vllm_torchtpu.worker.tpu_worker.TPUWorker"
