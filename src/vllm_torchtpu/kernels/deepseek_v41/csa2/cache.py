@@ -296,7 +296,10 @@ def _gather_sc_banked_rows(words, scales, records, starts):
     count = records.size
     # A stream's group is `stride` groups after the previous stream's.
     stride = cores // streams
-    zero_rows = 2 * cores * streams * lanes
+    # Zero rows for the invalid ids of live rows (a short context's tail),
+    # read-only and shared by the subcores: one per lane of a step, for two
+    # steps, so consecutive gathers in flight read different rows.
+    zero_rows = 2 * streams * lanes
     zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
     zero_scales = jnp.zeros((zero_rows,), jnp.float32)
     mesh = plsc.VectorSubcoreMesh(
@@ -372,7 +375,7 @@ def _gather_sc_banked_rows(words, scales, records, starts):
                     targets.append(
                         (word_refs[bank], scale_refs[bank], jnp.where(own, local, -1))
                     )
-                first_zero = ((step % 2 * cores + core) * streams + stream) * lanes
+                first_zero = (step % 2 * streams + stream) * lanes
                 # A padding row's ids are all invalid: it reads nothing.
                 zero = (selected < 0) & (row < live)
                 targets.append(
