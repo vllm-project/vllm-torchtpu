@@ -220,10 +220,11 @@ steps:
           # The DSv4 DSpark tests compile DeepSeek-V4 on eight ranks, and the
           # saved artifacts reach ~70 GB within minutes. On the pod's ephemeral
           # storage that gets the pod evicted, and the Job reruns the whole file
-          # until the launcher's deadline. The caches go to the compilation
-          # bucket, as in the DSv4 manifests, and the inductor scratch to shm.
-          VLLM_CACHE_ROOT: "/cache/jax/vllm"
-          VLLM_XLA_CACHE_PATH: "/cache/jax/xla"
+          # until the launcher's deadline. The inductor scratch goes to shm, and
+          # commands below point VLLM_CACHE_ROOT and VLLM_XLA_CACHE_PATH at a
+          # per-generation, per-shard subtree of the shared /cache/jax bucket so
+          # concurrent shards do not race on the same cache keys (ESTALE / .fp
+          # temp file collisions).
           TMPDIR: "/dev/shm"
           RAY_TMPDIR: "/tmp"
         plugins:
@@ -234,6 +235,11 @@ steps:
               split-by-example: true
               test-file-pattern: "tests/entrypoints/llm/test_speculative_decoding.py"
               test-cmd: "pytest -sv --timeout=3600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"
+        commands:
+          - >-
+            VLLM_CACHE_ROOT="/cache/jax/vllm/${TPU_GENERATION:-v7x}-spec-decode-multichip-shard-$${BUILDKITE_PARALLEL_JOB:-0}"
+            VLLM_XLA_CACHE_PATH="/cache/jax/xla/${TPU_GENERATION:-v7x}-spec-decode-multichip-shard-$${BUILDKITE_PARALLEL_JOB:-0}"
+            .buildkite/kubernetes/run.sh bash -c 'bktec run || [ $$? -eq 5 ]'
 
       - label: "Unit Tests - General (Nightly)"
         key: "unit_tests_general_nightly"
@@ -257,12 +263,16 @@ steps:
         parallelism: 6
         env:
           SHAPE: *shape_multi
+          # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
+          # ensures only multichip examples are planned across shards.
           PYTEST_ADDOPTS: "-m 'multichip'"
         plugins:
           - *kube_plugin
           - tests#v1.0.0:
               <<: *tests_plugin_defaults
               location-prefix: "${TPU_GENERATION:-v7x}/multichip-nightly/"
+              # Split slow multichip kernel files across shards by example so
+              # one file does not pin the whole step (as in Multichip (PR)).
               split-by-example: true
               test-file-exclude-pattern: "{tests/entrypoints/llm/test_speculative_decoding.py,tests/models/*/experimental/**}"
               test-cmd: "pytest -sv --timeout=600 -m 'multichip' --junit-xml={{resultPath}} {{testExamples}}"

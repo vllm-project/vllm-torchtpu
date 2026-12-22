@@ -151,11 +151,13 @@ def _install_upload_stubs(bin_dir: pathlib.Path) -> None:
 
 def _expand_env(text: str, env: Mapping[str, str]) -> str:
     def _sub(match: re.Match[str]) -> str:
+        if match.group(0) == "$$":
+            return "$"
         key, default = match.group(1), match.group(2)
         val = env.get(key, "")
         return val if val else (default or "")
 
-    return re.sub(r"\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", _sub, text)
+    return re.sub(r"\$\$|\$\{([A-Za-z0-9_]+)(?::-([^}]*))?\}", _sub, text)
 
 
 # The uploads of each lane in TPU_GENERATION_FILES, as _RunRecorder tags them:
@@ -4458,11 +4460,23 @@ class TestBootstrapUnits(unittest.TestCase):
                 ),
                 6,
             )
-            self.assertEqual(
-                by_key[f"{gen.key_prefix}unit_tests_spec_decode_multichip_nightly"].get(
-                    "parallelism"
-                ),
-                3,
+            spec_mc_nightly = by_key[
+                f"{gen.key_prefix}unit_tests_spec_decode_multichip_nightly"
+            ]
+            self.assertEqual(spec_mc_nightly.get("parallelism"), 3)
+            # Parallel shards must scope compilation-bucket caches per
+            # generation and shard instead of sharing one static path in env.
+            spec_env = spec_mc_nightly.get("env") or {}
+            self.assertNotIn("VLLM_CACHE_ROOT", spec_env)
+            self.assertNotIn("VLLM_XLA_CACHE_PATH", spec_env)
+            spec_cmd = " ".join(spec_mc_nightly.get("commands") or [])
+            self.assertIn(
+                f'VLLM_CACHE_ROOT="/cache/jax/vllm/{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"',
+                spec_cmd,
+            )
+            self.assertIn(
+                f'VLLM_XLA_CACHE_PATH="/cache/jax/xla/{gen.name}-spec-decode-multichip-shard-${{BUILDKITE_PARALLEL_JOB:-0}}"',
+                spec_cmd,
             )
 
     def test_resolve_image_marker_prefix_and_metadata(self) -> None:
