@@ -737,8 +737,13 @@ def test_precompile_backbone_trace_first_env_guards(
             assert compiled_batches == []
 
 
-def _stub_graph(order, metas=None):
-    """A GraphModule whose placeholders carry the given names and metas."""
+def _stub_graph(order, metas=None, graph_inputs=True):
+    """A GraphModule whose placeholders carry the given names and metas.
+
+    With ``graph_inputs``, each placeholder is marked the way Dynamo marks a
+    tensor graph input. Otherwise each one stands for an intermediate value
+    that ``split_module`` passes between subgraphs.
+    """
     if metas is None:
         metas = {
             "hidden_states": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
@@ -750,6 +755,8 @@ def _stub_graph(order, metas=None):
     for name in order:
         node = graph.placeholder(name)
         node.meta["val"] = metas[name]
+        if graph_inputs:
+            node.meta["tensor_dict"] = {}
         nodes.append(node)
     graph.output(tuple(nodes))
     return fx.GraphModule(nn.Module(), graph)
@@ -802,6 +809,132 @@ def test_handover_reorders_equal_type_inputs_by_name():
     )
     runnable("metadata", "weight")
     assert received == [("weight", "metadata")]
+
+
+def test_handover_keeps_intermediate_inputs_in_position():
+    # Two subgraph inputs that carry intermediate values. Their names come from
+    # a counter, so the same name can be a different value in each trace, and
+    # these inputs are matched by position, as on main.
+    metas = {
+        "matmul": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+        "matmul_1": torch.empty(4, HIDDEN, dtype=torch.bfloat16),
+    }
+    session = shape_variants.BucketExecutables()
+    compiled = lambda *args: args  # noqa: E731
+    session.put(
+        "dir", "key", _stub_graph(["matmul", "matmul_1"], metas, False), compiled
+    )
+    current = _stub_graph(["matmul_1", "matmul"], metas, graph_inputs=False)
+    assert session.get("dir", "key", current) is compiled
+
+
+class _OrderedMatmuls(nn.Module):
+    """Computes x @ w1 and x @ w2 in an order that depends on the token count.
+
+    The subgraph after the sigmoid takes both products. With ``named``, the
+    products are Python variables, and Dynamo names their nodes ``a`` and
+    ``b``. Otherwise Dynamo names them ``matmul`` and ``matmul_1`` in the order
+    it computes them, so one name is a different product in each trace.
+    """
+
+    def __init__(self, named):
+        super().__init__()
+        self.named = named
+        self.w1 = nn.Parameter(torch.randn(HIDDEN, HIDDEN))
+        self.w2 = nn.Parameter(torch.randn(HIDDEN, HIDDEN))
+
+    def forward(self, x):
+        small = x.shape[0] <= 8
+        if self.named:
+            if small:
+                a = x @ self.w1
+                b = x @ self.w2
+            else:
+                b = x @ self.w2
+                a = x @ self.w1
+            return torch.sigmoid(x) * a + b
+        if small:
+            t = (x @ self.w1, x @ self.w2)
+        else:
+            u = (x @ self.w2, x @ self.w1)
+            t = (u[1], u[0])
+        return torch.sigmoid(x) * t[0] + t[1]
+
+
+@pytest.mark.parametrize("named", [True, False])
+def test_handover_between_dynamo_traces_computes_the_same_result(named):
+    """Each subgraph handed from one real Dynamo trace to the other is correct.
+
+    The two traces lift w1 and w2 in a different order. The graph is split at
+    the sigmoid with ``split_module(keep_original_order=True)``, as vLLM splits
+    at its splitting ops.
+    """
+    from torch.fx.passes.split_module import split_module
+
+    torch.manual_seed(0)
+    model = _OrderedMatmuls(named)
+    graphs = []
+
+    def capture(gm, example_inputs):
+        graphs.append(gm)
+        return gm
+
+    torch._dynamo.reset()
+    compiled = torch.compile(model, backend=capture, dynamic=True)
+    x = torch.randn(16, HIDDEN)
+    compiled(torch.randn(4, HIDDEN))
+    compiled(x)
+    assert len(graphs) == 2
+
+    def split(gm):
+        part, parts = 0, {}
+        for node in gm.graph.nodes:
+            if node.target is torch.sigmoid:
+                parts[node] = part + 1
+                part += 2
+            elif node.op not in ("placeholder", "output"):
+                parts[node] = part
+        return split_module(gm, None, parts.__getitem__, keep_original_order=True)
+
+    def inputs(gm):
+        values = []
+        for node in gm.graph.nodes:
+            if node.op != "placeholder":
+                continue
+            if isinstance(node.meta["example_value"], torch.SymInt):
+                values.append(x.shape[0])
+            else:
+                values.append({"w1": model.w1, "w2": model.w2}.get(node.name[-3:-1], x))
+        return values
+
+    def first(result):
+        return result[0] if isinstance(result, tuple) else result
+
+    expected = model(x)
+    stored, current = split(graphs[0]), split(graphs[1])
+    handovers = [(None, graphs[0], graphs[1])] + [
+        (name, getattr(stored, name), sub) for name, sub in current.named_children()
+    ]
+    for name, stored_sub, current_sub in handovers:
+        session = shape_variants.BucketExecutables()
+        session.put("dir", "key", stored_sub, stored_sub)
+        runnable = session.get("dir", "key", current_sub)
+        if name is None:  # the unsplit graph
+            result = runnable(*inputs(current_sub))
+        else:
+            target = split(graphs[1])
+            setattr(target, name, _Callable(runnable))
+            result = target(*inputs(target))
+        assert torch.allclose(first(result), expected), name
+
+
+class _Callable(nn.Module):
+    def __init__(self, fn):
+        super().__init__()
+        self.fn = fn
+
+    def forward(self, *args):
+        return self.fn(*args)
 
 
 def test_handover_of_renamed_inputs_matches_by_position():

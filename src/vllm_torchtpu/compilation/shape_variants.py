@@ -187,16 +187,46 @@ def _signature(graph: fx.GraphModule) -> tuple:
     return tuple(_meta_entry(value) for value in _placeholder_values(graph))
 
 
+def _input_key(node: fx.Node, position: int) -> str:
+    """The key that identifies a placeholder across two traces of one model.
+
+    Dynamo derives the name of a tensor graph input from its source, for
+    example ``l_self_parameters_w1_`` for ``self.w1``, so the same name means
+    the same tensor in both traces, and such an input is matched by name.
+    Dynamo marks these placeholders with ``meta["tensor_dict"]``.
+
+    Every other placeholder is matched by position, because its name does not
+    identify its value. ``split_module`` names a subgraph input that carries an
+    intermediate value after the node that produced it, and Dynamo numbers
+    unnamed results with a counter. For example, if trace A computes
+    ``x @ w1`` and then ``x @ w2``, and trace B computes them in the other
+    order, then ``matmul`` is ``x @ w1`` in trace A and ``x @ w2`` in trace B.
+
+    Args:
+        node: A placeholder of the submodule.
+        position: The index of the placeholder in the argument list.
+
+    Returns:
+        The placeholder name for a Dynamo tensor graph input. Otherwise the
+        name followed by its position, for example ``"matmul (input 2)"``.
+    """
+    if "tensor_dict" in node.meta:
+        return node.name
+    return f"{node.name} (input {position})"
+
+
 def _handover_inputs(graph: fx.GraphModule) -> tuple[tuple[str, Any], ...]:
-    """The submodule's arguments in call order, by name, dtype and shape.
+    """The submodule's arguments in call order, by key, dtype and shape.
 
     A handed-over runnable takes its arguments positionally, and two traces of
-    one model may lift the same buffers in a different order, so inputs with
-    the same names are matched by name rather than position.
+    one model may lift the same graph inputs in a different order. Inputs are
+    therefore matched by the keys that :func:`_input_key` returns. A graph
+    input may move to another position, and every other input has to stay
+    where it is.
     """
     return tuple(
-        (node.name, _meta_entry(_placeholder_value(node)))
-        for node in _placeholder_nodes(graph)
+        (_input_key(node, i), _meta_entry(_placeholder_value(node)))
+        for i, node in enumerate(_placeholder_nodes(graph))
     )
 
 
@@ -286,7 +316,10 @@ class BucketExecutables:
         if stored == current:
             return runnable
         if sorted(name for name, _ in stored) != sorted(name for name, _ in current):
-            # Renamed placeholders: match by position, dtype and shape.
+            # The keys differ: a graph input was renamed, or an input that is
+            # not a graph input was renamed or moved. Match every input by
+            # position, dtype and shape, which is the rule for all inputs on
+            # main.
             signature = _signature(graph)
             if signature == stored_signature:
                 return runnable
