@@ -16,8 +16,9 @@
 Extends vLLM's ``--enable-ep-weight-filter`` to stream only local-expert byte
 ranges in ``RunaiModelStreamerLoader``, skip per-expert weight scales and
 ``.input_global_scale`` listed in ``_EXPERT_WEIGHT_SUFFIXES``, and drop tensors
-marked unused by ``model.is_unused_checkpoint_weight``. Global activation scales
-(``.input_scale``) remain unfiltered. See ``docs/user_guide/multihost.md``.
+marked unused by ``model.is_unused_checkpoint_weight``. Per-expert activation
+scales needed globally (``.input_scale``) remain unfiltered. See
+``docs/user_guide/multihost.md``.
 """
 
 import functools
@@ -129,7 +130,8 @@ def apply_default_runai_streamer_memory_limit(vllm_config: "VllmConfig") -> None
 
 
 # Per-expert suffixes safe to skip for non-local experts. Dense/shared tensors
-# and global activation scales (``.input_scale``) remain unfiltered.
+# and per-expert activation scales needed globally (``.input_scale``) remain
+# unfiltered.
 _EXPERT_WEIGHT_SUFFIXES = (
     ".weight",
     ".weight_packed",
