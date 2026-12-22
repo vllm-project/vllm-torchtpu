@@ -30,6 +30,7 @@ from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
 from vllm_torchtpu.runner import tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.dspark import DSparkProposer
+from vllm_torchtpu.structured_decoding import gaad
 
 FLAG = "TPU_PARALLEL_PRECOMPILE"
 K = 3
@@ -483,6 +484,7 @@ def test_gaad_warmup_passes_int32_draft_flags_to_every_verify_path(
             assert flags is not None
             assert flags.dtype == torch.int32
             assert flags.shape == (num_tokens,)
+            assert torch.equal(flags, torch.full_like(flags, gaad.DRAFT_FLAG_MODEL))
 
 
 def test_check_flags_a_traced_collective(tmp_path):

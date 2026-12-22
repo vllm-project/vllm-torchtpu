@@ -685,6 +685,7 @@ def _sv_md(padded_num_reqs=2):
         ),
         segment_ids=torch.tensor([0, 0, 0, 1], dtype=torch.int64),
         group_indices=torch.tensor([0, 1, 2, 0], dtype=torch.int32),
+        draft_flags=None,
     )
 
 
