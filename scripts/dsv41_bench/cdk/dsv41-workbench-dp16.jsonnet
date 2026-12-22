@@ -54,7 +54,10 @@ local script = (importstr 'compile_cache.sh') + |||
     port=$((18000 + $(printf %s "$name" | cksum | cut -d" " -f1) % 2000))
     mkdir -p "$out"
     rm -rf "/work/$name" && mkdir -p "/work/$name" && tar -xf "$task" -C "/work/$name"
-    rm -rf /workspace/vllm-torchtpu && ln -s "/work/$name/tree" /workspace/vllm-torchtpu
+    # Copy into the image's tree: /workspace itself is not writable in every image (a removed
+    # tree could not be replaced by a link there, and the task ran in an empty directory).
+    rm -rf /workspace/vllm-torchtpu/src /workspace/vllm-torchtpu/scripts /workspace/vllm-torchtpu/tests
+    cp -a "/work/$name/tree/." /workspace/vllm-torchtpu/
     cc_prune >> "$CDK_OUTPUT_DIR/tasks.log" 2>&1
     echo "$(date -u +%FT%TZ) start $name port=$port" | tee -a "$CDK_OUTPUT_DIR/tasks.log"
     (
