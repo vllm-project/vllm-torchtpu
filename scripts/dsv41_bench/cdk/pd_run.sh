@@ -68,6 +68,9 @@ for _ in $(seq 2 "$K_P"); do j=$(create "$RECIPE"); peers+=("$j"); created+=("$j
 log "HEAD $head, P $P_JOB ${peers[*]}, D $D_JOB ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
 outbox() { echo "gs://cloud-devkit/jobs/$1/outputs/**/outbox/$2"; }  # outbox <job> <task>
 done_glob=$(outbox "$P_JOB" "$name-p")/done
+# A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
+# d_addr would end this run before it starts.
+for j in "$P_JOB" "$D_JOB"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
 d_cmd="P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
 peer_globs=
