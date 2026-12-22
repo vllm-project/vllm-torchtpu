@@ -405,6 +405,54 @@ def test_overflowing_sequence_does_not_overwrite_conv_state() -> None:
     np.testing.assert_array_equal(np.asarray(new_state[3]), np.asarray(conv_state[3]))
 
 
+@pytest.mark.parametrize("seed", range(4))
+def test_mixed_decode_and_chunk_batch_matches_reference(seed: int) -> None:
+    """Decode rows, continuing and fresh chunks, and short prefills side by side.
+
+    Every sequence start sits right after another sequence's tokens, so a head
+    row that took a neighbour's input instead of its carried window would show.
+    """
+    rng = np.random.default_rng(seed)
+    dim, kernel_size, num_slots, num_tokens = 16, 4, 12, 48
+    query_lens = [1, 1, 1, 2, 9, 1, 3, 17, 5]
+    has_init = rng.random(len(query_lens)) < 0.6
+    qsl = np.concatenate([[0], np.cumsum(query_lens)]).astype(np.int32)
+    slots = rng.permutation(num_slots)[: len(query_lens)].astype(np.int32)
+
+    x = jnp.asarray(rng.standard_normal((num_tokens, dim)), dtype=jnp.bfloat16)
+    conv_state = jnp.asarray(
+        rng.standard_normal((num_slots, kernel_size - 1, dim)) * 3.0,
+        dtype=jnp.float32,
+    )
+    conv_weight = jnp.asarray(
+        rng.standard_normal((dim, 1, kernel_size)), dtype=jnp.bfloat16
+    )
+    conv_bias = jnp.asarray(rng.standard_normal(dim), dtype=jnp.bfloat16)
+    args = (
+        x,
+        conv_state,
+        conv_weight,
+        conv_bias,
+        jnp.asarray(qsl),
+        jnp.asarray(slots),
+    )
+
+    out, new_state = ragged_causal_conv1d(
+        *args,
+        has_initial_state=jnp.asarray(has_init),
+        activation="silu",
+        kernel_size=kernel_size,
+    )
+    out_ref, state_ref = _causal_conv1d_numpy_reference(
+        *args, has_initial_state=jnp.asarray(has_init), activation="silu"
+    )
+
+    np.testing.assert_allclose(
+        np.asarray(out.astype(jnp.float32)), out_ref, rtol=2e-2, atol=2e-2
+    )
+    np.testing.assert_allclose(np.asarray(new_state), state_ref, rtol=1e-6, atol=1e-6)
+
+
 def test_zero_active_tokens_returns_zeros_and_preserves_state() -> None:
     x = jnp.ones((4, 8), dtype=jnp.float32)
     conv_state = jnp.full((3, 3, 8), 9.0, dtype=jnp.float32)

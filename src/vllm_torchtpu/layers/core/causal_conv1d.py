@@ -16,8 +16,9 @@
 Because ``kernel_size`` is static, the entire convolution reduces to
 ``kernel_size`` shifted multiply-accumulates over the token axis with no token
 loop. Only taps reaching back past a sequence's first token read from that
-sequence's carried history window; selecting per tap between ``x`` and a gather
-from the window table avoids special-casing the first tokens of a sequence.
+sequence's carried history window, so every row is computed from shifted copies
+of ``x`` and the first ``kernel_size - 1`` rows of each sequence are recomputed
+from the window and written over them.
 
 A per-token dynamic-slice / dynamic-update-slice loop over a megabyte-wide
 state pool costs ~13.3 us/token (27 ms for 2,048 tokens) vs. 0.36 ms in this
@@ -31,10 +32,7 @@ import math
 import jax
 import jax.numpy as jnp
 
-from vllm_torchtpu.layers.core.mamba_utils import (
-    clip_query_start_loc,
-    token_sequence_ids,
-)
+from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 
 
 def _short_conv_tokens(
@@ -58,7 +56,6 @@ def _short_conv_tokens(
     kernel_size = w_kd.shape[0]
     history = kernel_size - 1
 
-    sequence_ids = token_sequence_ids(qsl, num_tokens, num_seqs)
     sequence_all = jnp.arange(num_seqs, dtype=jnp.int32)
     valid_slot = (state_indices >= 0) & (state_indices < num_slots)
     use_init = has_init & valid_slot & (sequence_all < num_valid_seqs)
@@ -69,40 +66,48 @@ def _short_conv_tokens(
     state_broadcast = use_init.reshape((num_seqs,) + (1,) * (conv_state.ndim - 1))
     windows = jnp.where(state_broadcast, conv_state[safe_read_slots], 0)
     windows_2d = windows.reshape(num_seqs, history, dim)
-    windows_flat = windows_2d.reshape(num_seqs * history, dim)
 
+    def tap_sum(taps: list[jax.Array]) -> jax.Array:
+        # Accumulated in tap order, as the per-token loop reduced its stacked
+        # window, so the two agree bit for bit.
+        w = w_kd.astype(jnp.float32)
+        acc = taps[0].astype(jnp.float32) * w[0]
+        for j in range(1, kernel_size):
+            acc = acc + taps[j].astype(jnp.float32) * w[j]
+        if conv_bias is not None:
+            acc = acc + conv_bias.astype(jnp.float32)
+        if activation in ("silu", "swish"):
+            acc = jax.nn.silu(acc)
+        return acc.astype(x.dtype)
+
+    # Tap j reads the row `history - j` places behind the current token. Only a
+    # sequence's first `history` rows reach back past its start, so every row is
+    # first computed from shifted copies of `x` alone (one pass over the tokens,
+    # no per-token gather), and those head rows are then recomputed with their
+    # out-of-sequence taps read from the carried window.
     token_ids = jnp.arange(num_tokens, dtype=jnp.int32)
-    position = token_ids - qsl[sequence_ids]
-
-    # Tap j reads the row `history - j` places behind the current token. That row
-    # lies inside the sequence once the position is far enough in, and is window
-    # row `position + j` otherwise -- which is in range exactly when it is
-    # needed, since the fallback only applies while position < history - j. The
-    # clip keeps the masked-away lanes in bounds; padded token rows can compute a
-    # negative position and are dropped by `walked` below.
-    taps = []
-    for j in range(kernel_size):
-        shift = history - j
-        from_x = jnp.pad(x, ((shift, 0), (0, 0)))[:num_tokens]
-        flat = sequence_ids * history + position + j
-        from_window = windows_flat[jnp.clip(flat, 0, num_seqs * history - 1)]
-        taps.append(jnp.where((position >= shift)[:, None], from_x, from_window))
-
-    # Reduced over the tap axis the way the per-token loop reduced over its
-    # stacked window, so the two agree bit for bit.
-    acc = jnp.sum(
-        jnp.stack(taps, axis=0).astype(jnp.float32)
-        * w_kd[:, None, :].astype(jnp.float32),
-        axis=0,
-    )
-    if conv_bias is not None:
-        acc = acc + conv_bias.astype(jnp.float32)[None, :]
-    if activation in ("silu", "swish"):
-        acc = jax.nn.silu(acc)
-
-    output = acc.astype(x.dtype)
     walked = token_ids < total_tokens
+    output = tap_sum(
+        [
+            jnp.pad(x, ((history - j, 0), (0, 0)))[:num_tokens]
+            for j in range(kernel_size)
+        ]
+    )
     output = jnp.where(walked[:, None], output, 0)
+
+    # Head row p of a sequence reads tap j from row `p + j` of its carried
+    # window followed by its first `history` inputs.
+    head = jnp.arange(history, dtype=jnp.int32)
+    head_tokens = qsl[:-1][:, None] + head[None, :]
+    head_window = jnp.concatenate(
+        [windows_2d, x[jnp.minimum(head_tokens, num_tokens - 1)]], axis=1
+    )
+    head_taps = [head_window[:, j : j + history] for j in range(kernel_size)]
+    head_kept = (head[None, :] < query_lens[:, None]) & (head_tokens < total_tokens)
+    head_rows = jnp.where(head_kept, head_tokens, num_tokens).reshape(-1)
+    output = output.at[head_rows].set(
+        tap_sum(head_taps).reshape(num_seqs * history, dim), mode="drop"
+    )
 
     # Update outgoing history windows from the last `history` inputs of each
     # sequence, preserving older incoming state rows when query_len < history.
