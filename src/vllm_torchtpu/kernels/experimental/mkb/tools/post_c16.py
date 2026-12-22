@@ -12,8 +12,8 @@ code (torch_tpu programs cannot run inside a JAX program; same ops, shapes and d
                        (runner.compute_verify_logits_split, T >= 16: TPU_SPEC_VERIFY_ROW_SPLIT_HEAD/_BONUS)
   pallas (row gather)  served body: spec_row_gather_in_bounds `logits[idx]` (T8; the split head has no gather)
   L589b (keyed verify) copy: sample_bonus (temperature, softmax, top-p mask, keyed gumbel, argmax) with the served
-                       top-p threshold kernel topp_vmem.vmem_threshold (rows 8/16/32) or its XLA search
-                       topp_vmem.served_threshold (1-row split bonus); served: top_p_sample.top_p_rows(full=True)
+                       top-p threshold kernel topp_vmem.vmem_threshold (topp_vmem.SERVE_ROWS) or its XLA search
+                       topp_vmem.served_threshold (other row counts); served: top_p_sample.top_p_rows(full=True)
                        (FVK) per 8 rows; copy: keyed streams, synthetic accept + assemble; served:
                        tp_all_reduce.all_gather_small for the split blocks
   pallas (ctx-KV)      copy: aux concat, column-parallel fc, Gemma hidden_norm, K/V matmul, k_norm, partial NeoX

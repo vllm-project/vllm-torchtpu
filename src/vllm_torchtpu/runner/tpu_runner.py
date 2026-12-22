@@ -10033,7 +10033,12 @@ class TPUModelRunner(GPUModelRunner):
             if (
                 envs.TPU_SAMPLER_KEYED_ROW_SPLIT
                 and self._verify_rows_split(rows)
-                and not self._fused_post_split_rows(rows)
+                and not (
+                    # Flag first: the warm-key tests' stand-in runners bind
+                    # `_fused_post_split_rows` only with the flag on.
+                    envs.TPU_SPEC_FUSED_POST_SPLIT_HEAD
+                    and self._fused_post_split_rows(rows)
+                )
             ):
                 continue
             key = (
