@@ -1185,13 +1185,15 @@ def _mask_padded_rows(gating, is_padding, rank):
 
 # The SP op's tile: an SP step's ~4096 routed rows per rank over 16 experts
 # fill 256-row tiles, which halve the per-row weight requantization of 128-row
-# ones; two height rungs keep a short tail tile at 128 rows. Its tiles ship
+# ones. One tile height: a second (a 128-row tail) is a second copy of the FFN
+# body, and the larger program costs every call more than the short tails save
+# (13-17 us per call on served MiniMax-M3.1 routing). Its tiles ship
 # through the HBM slab (`commit_slab`): there the wire is the longer of compute
 # and transport, and shipping from the staging buffer stalls the tile loop on
 # it. Measured on MiniMax-M3.1 prefill shapes (1024 rows/rank, ep 8, top-4):
 # kernel 783 -> 686 us, same output bits.
 _SP_TILE_M = 256
-_SP_HEIGHT_RUNGS = 2
+_SP_HEIGHT_RUNGS = 1
 
 # `prebuild_fused_moe_ep_sp`'s ops, keyed by what they close over.
 _SP_OPS: dict[tuple, Any] = {}
