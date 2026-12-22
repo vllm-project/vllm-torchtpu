@@ -199,6 +199,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED` | `False` | With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed from and passed with a newer checkpoint of its own is skipped by the victim host tier when HBM evicts it (marked at request free in core/mamba_checkpoint_retention.py; peeked in async victim top-up and consumed in offload/victim.py select_victims as victim_superseded). A checkpoint published by a request strictly below its own newest (a shared-prefix junction) is never marked, and a resumed checkpoint not passed by a newer one is unmarked. Default off. Host-only. |
 | `VLLM_TPU_OFFLOAD_TIER_SLRU_PROBATION_FRAC` | `0.25` | Fraction of each SLRU-managed host-tier class reserved for probation (strictly in (0, 1); default 0.25 -> 25% probation, 75% protected). Only read when VLLM_TPU_OFFLOAD_TIER_EVICT_POLICY enables SLRU. Host-only. |
 | `VLLM_TPU_OFFLOAD_VICTIM_ASYNC` | `0` | With VLLM_TPU_OFFLOAD_TIER_POLICY=victim: N > 0 evicts ahead up to N blocks per pool from the head of the free queue, stores them without waiting, and holds them out of the free queue and prefix cache until each store job is terminal, so allocations take clean blocks instead of evicting and draining a store in the schedule pass. An allocation the free queue cannot hold drains the parked jobs first (synchronous fallback). 0 (default) off. Scheduler-only; device programs unchanged. |
+| `VLLM_TPU_PIN_WAITING_PREFIX` | `False` | Scheduler: pin the cached prefix of waiting requests at the start of Scheduler.schedule() up to VLLM_TPU_PIN_WAITING_MAX_FRAC of the pool while keeping VLLM_TPU_PIN_WAITING_RESERVE_FRAC free (core/pin_waiting_prefix.py). Default off. Host-only. |
 
 ---
 
@@ -265,3 +266,15 @@ Enable the Raiden backend via `weight_transfer_config=WeightTransferConfig(backe
 | `tpu_raiden_rl_parallelism` | `int >= 1` (`4`) | Default parallel stream count per `RaidenWorkerSync` when `init_info` omits `parallelism`. |
 | `tpu_raiden_rl_bind_ip` | `str` (`""`) | Explicit bind/advertise IP override when `init_info` omits `bind_ip` (falls back to `get_ip()`). |
 | `tpu_raiden_rl_verify_weights` | `bool` (`False`) | Logs bound variable layouts on `init_weight_transfer_engine` and computes per-worker L1 checksums on `update_weights`. |
+
+---
+
+## 9. Prefill/Decode Serving Options (Qwen3.8 configuration)
+
+Host or kernel options of the prefill/decode configuration validated for Qwen3.8. Each defaults to unset or off, which keeps the stock behaviour; a key that changes a compiled program is keyed into the compile cache only when set.
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `VLLM_TPU_ARRIVAL_TOUCH` | `False` | Scheduler: on request arrival (Scheduler.add_request), rotate any already-cached unreferenced HBM prefix blocks and resident host-tier offload blocks to the MRU end without modifying ref counts or holding pins (core/arrival_touch.py). Default off. Host-only. |
+| `VLLM_TPU_PIN_WAITING_MAX_FRAC` | `0.35` | Max fraction of the KV block pool that waiting-prefix pins may hold; must be in [0, 1]. Default 0.35. |
+| `VLLM_TPU_PIN_WAITING_RESERVE_FRAC` | `0.25` | Minimum fraction of the KV block pool kept free for active scheduling (pins are released latest-queued first to maintain it); must be in [0, 1]. Default 0.25. |

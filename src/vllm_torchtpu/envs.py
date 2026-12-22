@@ -203,6 +203,10 @@ if TYPE_CHECKING:
     VLLM_TPU_OFFLOAD_TIER_POLICY: str = "write_through"
     VLLM_TPU_OFFLOAD_VICTIM_ASYNC: int = 0
     VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP: bool = False
+    VLLM_TPU_ARRIVAL_TOUCH: bool = False
+    VLLM_TPU_PIN_WAITING_PREFIX: bool = False
+    VLLM_TPU_PIN_WAITING_MAX_FRAC: float = 0.35
+    VLLM_TPU_PIN_WAITING_RESERVE_FRAC: float = 0.25
     TPU_SHARDED_LOAD_SYNC_EVERY: int = 512
     VLLM_TPU_MXFP4_DEVICE_DEQUANT: bool = True
     VLLM_TPU_DEBUG_PCP_LAYOUT: bool = False
@@ -388,6 +392,21 @@ def env_nonnegative_float(env_name: str, default: float) -> Callable[[], float]:
         return value
 
     return _get_nonnegative_float_env
+
+
+def env_unit_float(env_name: str, default: float) -> Callable[[], float]:
+    """Fraction knob in ``[0, 1]``."""
+    parse = env_nonnegative_float(env_name, default)
+
+    def _get_unit_float_env() -> float:
+        value = parse()
+        if value > 1.0:
+            raise ValueError(
+                f"Invalid value '{value}' for {env_name}: must be in [0, 1]."
+            )
+        return value
+
+    return _get_unit_float_env
 
 
 def env_str(env_name: str, default: str) -> Callable[[], str]:
@@ -1364,6 +1383,29 @@ environment_variables: dict[str, Callable[[], Any]] = {
     "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP": env_bool(
         "VLLM_TPU_DISABLE_EAGLE_BLOCK_DROP", default=False
     ),
+    # Scheduler: on request arrival (Scheduler.add_request), rotate any
+    # already-cached unreferenced HBM prefix blocks and resident host-tier
+    # offload blocks to the MRU end without modifying ref counts or holding
+    # pins (core/arrival_touch.py). Default off. Host-only.
+    "VLLM_TPU_ARRIVAL_TOUCH": env_bool("VLLM_TPU_ARRIVAL_TOUCH", default=False),
+    # Scheduler: pin the cached prefix of waiting requests at the start of
+    # Scheduler.schedule() up to VLLM_TPU_PIN_WAITING_MAX_FRAC of the pool
+    # while keeping VLLM_TPU_PIN_WAITING_RESERVE_FRAC free
+    # (core/pin_waiting_prefix.py). Default off. Host-only.
+    "VLLM_TPU_PIN_WAITING_PREFIX": env_bool(
+        "VLLM_TPU_PIN_WAITING_PREFIX", default=False
+    ),
+    # Max fraction of the KV block pool that waiting-prefix pins may hold;
+    # must be in [0, 1]. Default 0.35.
+    "VLLM_TPU_PIN_WAITING_MAX_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_MAX_FRAC", 0.35
+    ),
+    # Minimum fraction of the KV block pool kept free for active scheduling
+    # (pins are released latest-queued first to maintain it); must be in [0, 1].
+    # Default 0.25.
+    "VLLM_TPU_PIN_WAITING_RESERVE_FRAC": env_unit_float(
+        "VLLM_TPU_PIN_WAITING_RESERVE_FRAC", 0.25
+    ),
     # Sync the device every N tensors during sharded EP weight loading so
     # queued host copies are released; 0 disables the periodic sync.
     "TPU_SHARDED_LOAD_SYNC_EVERY": env_int("TPU_SHARDED_LOAD_SYNC_EVERY", 512),
@@ -1498,6 +1540,43 @@ def enable_envs_cache() -> None:
     # Cache all environment variables
     for key in environment_variables:
         __getattr__(key)
+
+
+_freeze_hooks: list[Callable[[], None]] = []
+
+
+def register_freeze_hook(hook: Callable[[], None]) -> None:
+    """Run `hook` from freeze_reads (e.g. a model directory's own env module)."""
+    if hook not in _freeze_hooks:
+        _freeze_hooks.append(hook)
+
+
+def freeze_reads() -> None:
+    """VLLM_TPU_ENVS_FREEZE: from now on, the first read of a variable stores
+    its value as a module attribute, so later reads never reach __getattr__.
+
+    Values are computed lazily, on the same read that computed them before:
+    a variable that is never read is never parsed, and a malformed value
+    raises where it raised before. Call it once the process has finished
+    setting its environment (a worker after warmup). Registered freeze hooks
+    run too.
+    """
+    global __getattr__
+    for hook in _freeze_hooks:
+        hook()
+    if getattr(__getattr__, "_tpu_frozen", False):
+        return
+    module = sys.modules[__name__]
+
+    def _getattr_and_keep(name: str) -> Any:
+        if name in environment_variables:
+            value = environment_variables[name]()
+            setattr(module, name, value)
+            return value
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+    _getattr_and_keep._tpu_frozen = True  # type: ignore[attr-defined]
+    __getattr__ = _getattr_and_keep
 
 
 def __dir__() -> list[str]:
