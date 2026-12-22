@@ -201,12 +201,21 @@ def test_hook_keeps_given_compile_sizes(tmp_path):
 def test_hook_samples_from_the_vocab_shards_unless_told_otherwise(tmp_path):
     vllm_config = _hook_config(tmp_path)
     TPUInkling2Config.verify_and_update_config(vllm_config)
-    assert vllm_config.additional_config == {"tpu_vocab_parallel_sampling": "all"}
+    assert vllm_config.additional_config["tpu_vocab_parallel_sampling"] == "all"
     vllm_config = _hook_config(
         tmp_path, additional_config={"tpu_vocab_parallel_sampling": "off"}
     )
     TPUInkling2Config.verify_and_update_config(vllm_config)
-    assert vllm_config.additional_config == {"tpu_vocab_parallel_sampling": "off"}
+    assert vllm_config.additional_config["tpu_vocab_parallel_sampling"] == "off"
+
+
+def test_hook_dispatches_compiled_helpers_directly_unless_told_otherwise(tmp_path):
+    vllm_config = _hook_config(tmp_path)
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    assert vllm_config.additional_config["tpu_compile"] == {"fast_compiled_call": True}
+    vllm_config = _hook_config(tmp_path, additional_config={"tpu_compile": {}})
+    TPUInkling2Config.verify_and_update_config(vllm_config)
+    assert vllm_config.additional_config["tpu_compile"] == {}
 
 
 @pytest.mark.parametrize(

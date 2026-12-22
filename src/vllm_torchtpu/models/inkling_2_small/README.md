@@ -45,6 +45,15 @@ distribution but draws other noise than the full-logits sampler, so it picks
 other tokens for the same seed. `--additional-config
 '{"tpu_vocab_parallel_sampling": "off"}'` restores the full-logits sampler.
 
+Unless `--additional-config` gives a `tpu_compile` section, `TPUInkling2Config`
+also turns on `tpu_compile.fast_compiled_call`
+(`../../compilation/fast_dispatch.py`): the runner's compiled helpers
+(attention metadata, token substitution, sampling) are called through their
+guard check instead of Dynamo's frame evaluation on every decode step. The
+same compiled programs run, so outputs do not change.
+`--additional-config '{"tpu_compile": {}}'` turns it off. The section is part
+of the compile-cache key, so the first boot with it compiles cold.
+
 The TP all-reduces of decode-sized activations (up to 32 rows: the
 embedding, attention-output and MoE-output all-reduces of a decode step) run a
 Pallas all-reduce (`../inkling2_mini/kernels/direct_all_reduce.py`, installed

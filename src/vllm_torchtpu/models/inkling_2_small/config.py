@@ -47,6 +47,7 @@ class TPUInkling2Config(TPUInkling2LoopConfig):
         super().verify_and_update_config(vllm_config)
         _use_linear_token_buckets(vllm_config)
         _use_vocab_parallel_sampling(vllm_config)
+        _use_fast_compiled_call(vllm_config)
 
 
 def _use_linear_token_buckets(vllm_config: VllmConfig) -> None:
@@ -86,3 +87,19 @@ def _use_vocab_parallel_sampling(vllm_config: VllmConfig) -> None:
     assert isinstance(additional_config, dict), type(additional_config)
     # runner.distributed_sampling.VocabParallelSamplingConfig.ALL
     additional_config.setdefault(VOCAB_PARALLEL_SAMPLING_KEY, "all")
+
+
+def _use_fast_compiled_call(vllm_config: VllmConfig) -> None:
+    """Dispatches the runner's compiled helpers (attention metadata, token
+    substitution, sampling) straight to their guarded code
+    (``tpu_compile.fast_compiled_call``) unless the section is given.
+
+    They run on every decode step, each through Dynamo's frame evaluation
+    otherwise, on the host chain that feeds the decode step.
+    """
+    # Imports no torch.
+    from vllm_torchtpu.compilation import compile_options
+
+    additional_config = vllm_config.additional_config
+    assert isinstance(additional_config, dict), type(additional_config)
+    additional_config.setdefault(compile_options.SECTION, {"fast_compiled_call": True})
