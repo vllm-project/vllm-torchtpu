@@ -1,0 +1,165 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://vllm-project.github.io/vllm-torchtpu/schemas/load.schema.json",
+  "title": "Evaluation Load Specification",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "id", "kind", "runner", "suite", "params"],
+  "properties": {
+    "schema_version": {
+      "const": 1
+    },
+    "id": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$",
+      "maxLength": 128
+    },
+    "kind": {
+      "type": "string",
+      "enum": ["accuracy", "perf"]
+    },
+    "runner": {
+      "type": "string",
+      "enum": ["lm_eval", "evalscope", "json_schema", "bench_serve", "agentx"]
+    },
+    "suite": {
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$",
+      "maxLength": 128
+    },
+    "description": {
+      "type": "string",
+      "maxLength": 512
+    },
+    "params": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "task": {
+          "type": "string",
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "limit": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "num_concurrent": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "seed": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "task_config": {
+          "type": "string",
+          "maxLength": 256
+        },
+        "isl_osl": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9]+:[0-9]+$"
+          },
+          "minItems": 1
+        },
+        "concurrency": {
+          "type": "array",
+          "items": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "minItems": 1
+        },
+        "num_prompts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "random_range_ratio": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0
+        },
+        "temperature": {
+          "type": "number",
+          "minimum": 0.0
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "runner": { "const": "lm_eval" } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "accuracy" },
+          "params": {
+            "propertyNames": {
+              "enum": ["task", "limit", "num_concurrent", "seed"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "runner": { "const": "evalscope" } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "accuracy" },
+          "params": {
+            "propertyNames": {
+              "enum": ["limit", "num_concurrent"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "runner": { "const": "json_schema" } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "accuracy" },
+          "suite": { "const": "json_schema" },
+          "params": {
+            "propertyNames": {
+              "enum": ["task_config", "num_concurrent"]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "runner": { "const": "bench_serve" } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "perf" },
+          "suite": { "const": "bench_serve" },
+          "params": {
+            "propertyNames": {
+              "enum": [
+                "isl_osl",
+                "concurrency",
+                "num_prompts",
+                "random_range_ratio",
+                "temperature"
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "if": { "properties": { "runner": { "const": "agentx" } } },
+      "then": {
+        "properties": {
+          "kind": { "const": "perf" },
+          "params": {
+            "propertyNames": {
+              "enum": ["concurrency", "num_prompts"]
+            }
+          }
+        }
+      }
+    }
+  ]
+}

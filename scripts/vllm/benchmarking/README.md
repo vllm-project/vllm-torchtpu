@@ -613,7 +613,10 @@ storage rather than posting them back to GitHub.
 ### External runner contract for `run_eval_flow.sh`
 
 External evaluation runners such as uBench invoke `run_eval_flow.sh` against a
-managed vLLM server using this narrow interface:
+managed vLLM server using either the legacy `--config` interface or the unified
+`--eval` manifest interface declared in `.eval-contract.yaml`.
+
+In legacy `--config` mode:
 
 - Inputs: `--config <config_name>`, `--base-url <server_url>` (plus optional
   `--baseline-config <name>` and `--served-model-name <name>`),
@@ -624,4 +627,26 @@ managed vLLM server using this narrow interface:
 - Outputs under `--results-dir`: per-cell serving benchmark files
   (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`), and
   regression check reports (`eval_check_<task>.md`, `regression_check.md`, and
+  `roofline_check.md`).
+
+In manifest `--eval` mode:
+
+- Inputs: `--eval <eval_id_or_path>` (cannot be combined with `--config`,
+  `--skip-perf-check`, `--eval-suites`, `--perf-suites`, `--run-*-eval`,
+  `--skip-benchmark`, or `--baseline-config`), `--base-url <server_url>` (or
+  local server boot), `--results-dir <dir>`, `--skip-db-upload`,
+  `TPU_ACCELERATOR_TYPE` (required when the manifest has an active perf check
+  and local TPU metadata is unavailable), and optional `EVAL_SOFT_FAIL=1`
+  (softens exit code `1` only when at least one required accuracy check fails
+  with status `FAIL` and no perf check, missing result, missing golden, or
+  hardware/configuration error occurred).
+- Outputs under `--results-dir`: per-cell serving benchmark files
+  (`isl<N>_osl<N>_c<N>.json`), accuracy result files (`results_*.json`),
+  `config.json`, `gate_check.md`, and the schema-validated `gate_result.json`
+  (`PASS`, `FAIL`, `NEUTRAL`, or `ERROR` on unexpected exit, hardware mismatch,
+  unreadable chip, or load parameter mismatch). If the manifest itself cannot
+  be parsed, any stale `gate_result.json` is removed, the script exits
+  non-zero without writing a file, and external runners must treat a missing
+  `gate_result.json` as `ERROR`. Manifest mode skips writing legacy per-check
+  Markdown files (`eval_check_<task>.md`, `regression_check.md`, and
   `roofline_check.md`).
