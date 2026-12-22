@@ -13,8 +13,25 @@
 # limitations under the License.
 """Structured decoding subsystem for vLLM on Torch TPU."""
 
-from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
-    StructuredDecodingManager,
-)
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
+        StructuredDecodingManager,
+    )
 
 __all__ = ["StructuredDecodingManager"]
+
+
+def __getattr__(name: str) -> Any:
+    # Lazily load StructuredDecodingManager so importing EngineCore-only
+    # submodules (e.g. engine_core_patches) never triggers
+    # vllm_torchtpu.layers / torch_tpu / jax imports.
+    if name == "StructuredDecodingManager":
+        from vllm_torchtpu.structured_decoding.structured_decoding_manager import (
+            StructuredDecodingManager,
+        )
+
+        globals()["StructuredDecodingManager"] = StructuredDecodingManager
+        return StructuredDecodingManager
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

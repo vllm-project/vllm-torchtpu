@@ -41,6 +41,7 @@ import torch.nn.functional as F
 from vllm.distributed import tensor_model_parallel_all_gather
 from vllm.utils.math_utils import cdiv
 
+from vllm_torchtpu.layers.adapter.sample.token_bitmask import unpack_token_bitmask
 from vllm_torchtpu.layers.adapter.sample.top_k_top_p import (
     CANDIDATE_BLOCK,
     MASKED_LOGIT_VALUE,
@@ -179,6 +180,56 @@ def _gather_with_greedy(
     shard_argmax = gathered[:, :, -1]
     greedy = _select_column(shard_argmax, torch.argmax(shard_max, dim=-1, keepdim=True))
     return gathered[:, :, :-2], greedy
+
+
+def masked_greedy_top_tokens(
+    owner: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    require_sd: torch.Tensor,
+    local_bitmask: torch.Tensor,
+    arange: torch.Tensor,
+) -> torch.Tensor:
+    """Vocab-parallel greedy argmax with a TP-sharded grammar bitmask.
+
+    Projects each rank's ``[B, V_shard]`` logits (applying ``soft_cap`` and
+    ``scale`` before ``-inf`` masking), masks shard padding and tokens
+    disallowed by ``local_bitmask`` when ``require_sd`` is True, computes the
+    local ``(max, global_id)``, and all-gathers only ``[B, TP, 2]`` int32
+    pairs across TP. Uses registered shard-bound buffers on ``lm_head`` so all
+    TP ranks trace identical SPMD graphs.
+    """
+    processor = cast("LogitsProcessor", owner.logits_processor)
+    head = cast("VocabParallelEmbedding", owner.lm_head)
+    bias = getattr(head, "bias", None)
+    logits = processor(head, hidden_states, bias, skip_gather=True)
+    assert logits is not None
+    rows, shard_vocab = logits.shape
+    vocab_start = cast(torch.Tensor, head.org_vocab_start_index).to(torch.int32)
+    num_padding = cast(torch.Tensor, head.num_org_vocab_padding).to(torch.int32)
+
+    cols = torch.arange(shard_vocab, dtype=torch.int32, device=logits.device)
+    valid_vocab = (cols.unsqueeze(0) < shard_vocab - num_padding) & (
+        cols.unsqueeze(0) + vocab_start < processor.org_vocab_size
+    )
+    allowed = unpack_token_bitmask(local_bitmask, arange, shard_vocab)
+    keep = valid_vocab & (~require_sd | allowed)
+    masked_logits = torch.where(keep, logits, torch.full_like(logits, float("-inf")))
+
+    shard_max, shard_argmax = torch.max(masked_logits, dim=-1, keepdim=True)
+    global_ids = shard_argmax.to(torch.int32) + vocab_start
+    tp_size = int(head.tp_size)
+    if tp_size == 1:
+        return global_ids.to(torch.int64)
+    greedy_pair = torch.cat(
+        [shard_max.to(torch.float32).view(torch.int32), global_ids], dim=-1
+    )
+    gathered = tensor_model_parallel_all_gather(greedy_pair, dim=-1).reshape(
+        rows, tp_size, 2
+    )
+    all_max = gathered[:, :, 0].view(torch.float32)
+    all_ids = gathered[:, :, 1]
+    winner_rank = torch.argmax(all_max, dim=-1, keepdim=True)
+    return _select_column(all_ids, winner_rank)
 
 
 def _safe_temperatures(temperatures: torch.Tensor) -> torch.Tensor:
