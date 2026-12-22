@@ -1263,14 +1263,14 @@ def _ragged_paged_attention_kernel_loop(
         for i in range(q_lookahead):
 
             @pl.when(start_seq_idx + i < end_seq_idx)
-            def _():
+            def _(*, i=i):
                 start_fetch_bq(start_seq_idx + i, 0, i)
 
         s, b = start_seq_idx, 0
         for i in range(kv_lookahead):
 
             @pl.when(s < end_seq_idx)
-            def _():
+            def _(*, s=s, b=b, i=i):
                 start_fetch_decode_bkv(s, b, i)
 
             s, b = decode_next_block(s, b)
