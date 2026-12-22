@@ -19,11 +19,8 @@
 
 # start_disagg_proxy <prefill_host> <decode_host> <engine_port> <proxy_port> \
 #   [ready_timeout_secs]
-# Starts vllm-router in its prefill/decode mode in the background and waits up
-# to ready_timeout_secs (default 120) for its /health to answer. The router
-# checks both engines when it starts, so call this once they are healthy.
-# Returns 1 if the router exits or does not answer in time; its own output is
-# in the pod log above the error.
+# Call it only once both engines are healthy, because vllm-router stops waiting
+# for them after --worker-startup-timeout-secs.
 start_disagg_proxy() {
   local prefill_host="$1"
   local decode_host="$2"
