@@ -387,13 +387,13 @@ def sp_o_proj(o_proj: nn.Module, attn: torch.Tensor, pieces: int = 1) -> torch.T
     # A replicated weight starts at this rank's block: rotate the heads alike.
     order = _rotate_blocks if _replicated(o_proj, tp) else (lambda x: x)
     if envs.TPU_MINIMAX_M3_SP_A2A_E4M3:
-        q, r = _quantize_op(attn)
         a2a = (
             pallas_all_reduce.rows_all_to_all_op(get_tp_group().ranks)
             if envs.TPU_MINIMAX_M3_SP_A2A_PALLAS and pieces == 1
             else None
         )
         if a2a is not None and (rows // tp) % 128 == 0:
+            q, r = _quantize_op(attn)
             op, rank = a2a
             per = rows // tp
             q, r = op(q.view(tp, per, k), r.view(tp, per // 128, 128), rank)
