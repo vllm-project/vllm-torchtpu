@@ -51,6 +51,10 @@ from jax.experimental.pallas import tpu as pltpu
 from vllm.config import get_current_vllm_config_or_none
 from vllm.model_executor.layers.attention import Attention
 from vllm.model_executor.layers.fused_moe import FusedMoEMethodBase, RoutedExperts
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    as_quantized_activation,
+)
 from vllm.model_executor.layers.linear import (
     LinearBase,
     QKVParallelLinear,
@@ -69,7 +73,10 @@ from vllm.model_executor.layers.quantization.fp8 import (
     Fp8LinearMethod,
     Fp8MoEMethod,
 )
-from vllm.model_executor.layers.quantization.utils.quant_utils import is_layer_skipped
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    is_layer_skipped,
+    kFp8DynamicTokenSym,
+)
 from vllm.model_executor.layers.vocab_parallel_embedding import (
     ParallelLMHead,
     VocabParallelEmbedding,
@@ -1631,6 +1638,35 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
                 params_dtype,
                 **extra_weight_attrs,
             )
+        self._expose_prequantized_input_key(layer, params_dtype)
+
+    def _expose_prequantized_input_key(
+        self, layer: torch.nn.Module, params_dtype: torch.dtype
+    ) -> None:
+        """Advertises pre-quantized per-token FP8 input (vLLM's
+        QuantizedActivation contract) when its norm producer is on
+        (TPU_ADD_RMSNORM_FP8_MAX_ROWS) and `apply` would otherwise quantize
+        bf16 rows per row for the per-channel XLA matmul."""
+        if (
+            not envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS
+            # The pre-quantized matmul returns bf16.
+            or params_dtype != torch.bfloat16
+            or isinstance(layer, VocabParallelEmbedding)
+            or self.online_fp8
+            or self.w8a16_max_rows
+        ):
+            return
+        _, requant_dtype, requant_block_size, blockwise_kernel = (
+            self._linear_quant_config
+        )
+        if (
+            requant_dtype != torch.float8_e4m3fn
+            or requant_block_size is not None
+            or blockwise_kernel
+        ):
+            return
+        fp8_linear_op.register_fp8_linear_ops()
+        layer._input_quant_key = kFp8DynamicTokenSym
 
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
         """Convert dense linear checkpoint weights to runtime FP8."""
@@ -1773,7 +1809,10 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
         )
 
     def apply(
-        self, layer: torch.nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None
+        self,
+        layer: torch.nn.Module,
+        x: torch.Tensor | QuantizedActivation,
+        bias: torch.Tensor | None = None,
     ) -> torch.Tensor:
         layer = cast("TpuLinear", layer)
         weight = layer.weight
@@ -1781,7 +1820,15 @@ class VllmFp8LinearMethodTPU(Fp8LinearMethod):
             # Stored [n_out, n_in] for a raw consumer; `quantized_matmul`
             # takes the canonical (k, n), so flip the view for the contraction.
             weight = weight.transpose(0, 1)
-        if isinstance(layer, VocabParallelEmbedding):
+        qa = as_quantized_activation(x, getattr(layer, "_input_quant_key", None))
+        if qa is not None:
+            # Rows quantized by a fused producer (TpuGemmaRMSNorm.forward_fused)
+            # exactly as `quantized_matmul` would quantize them.
+            out = fp8_linear_op.prequantized_fp8_matmul(
+                qa.data, qa.scale, weight, layer.weight_scale
+            )
+            out = out.reshape(*qa.orig_shape[:-1], out.shape[-1])
+        elif isinstance(layer, VocabParallelEmbedding):
             # Prevent the quantization of activations to FP8 (W8A16).
             out = torch.matmul(x, weight.to(x.dtype)) * layer.weight_scale.to(x.dtype)
         else:

@@ -11,9 +11,11 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Torch op for kernels/fused_add_rmsnorm.py (TPU_FUSED_ADD_RMSNORM_MAX_ROWS).
+"""Torch ops for kernels/fused_add_rmsnorm.py: residual add + RMSNorm
+(TPU_FUSED_ADD_RMSNORM_MAX_ROWS) and its FP8-quantizing form
+(TPU_ADD_RMSNORM_FP8_MAX_ROWS).
 
-The op takes every step; inside it, the jax function picks the Pallas call or
+An op takes every step; inside it, the jax function picks the Pallas call or
 the XLA math from the step's static row count, so the traced torch graph is
 the same for every token bucket.
 """
@@ -21,14 +23,19 @@ the same for every token bucket.
 from typing import Any
 
 import jax
+import jax.numpy as jnp
 import torch
 from torch.tpu import pallas
 
-from vllm_torchtpu.kernels.fused_add_rmsnorm import fused_add_rms_norm
+from vllm_torchtpu.kernels.fused_add_rmsnorm import (
+    fused_add_rms_norm,
+    fused_add_rms_norm_fp8,
+)
 
-# One op per (eps, max_rows), built by `build_fused_add_rmsnorm_op` outside
+# One op per (eps, max_rows), built by the builders below outside
 # torch.compile tracing.
 _ops: dict[tuple[float, int], Any] = {}
+_fp8_ops: dict[tuple[float, int], Any] = {}
 
 
 def build_fused_add_rmsnorm_op(eps: float, max_rows: int) -> Any:
@@ -53,4 +60,41 @@ def build_fused_add_rmsnorm_op(eps: float, max_rows: int) -> Any:
 
     op.register_fake(_fake)
     _ops[key] = op
+    return op
+
+
+def build_fused_add_rmsnorm_fp8_op(eps: float, max_rows: int) -> Any:
+    """Builds (once per key) the op `(x [T, H], residual [T, H], w [H] f32) ->
+    (normed [T, H], new residual [T, H], FP8 bits uint8 [T, H], scales f32
+    [T, 1])`: the rows and scales `fp8_linear_op.prequantized_fp8_matmul`
+    takes. Call at module init."""
+    key = (float(eps), int(max_rows))
+    if key in _fp8_ops:
+        return _fp8_ops[key]
+
+    def _fused_add_rmsnorm_fp8(
+        x: jax.Array, residual: jax.Array, weight: jax.Array
+    ) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+        y, s, q, scale = fused_add_rms_norm_fp8(
+            x, residual, weight, key[0], jnp.float8_e4m3fn, max_rows=key[1]
+        )
+        return y, s, jax.lax.bitcast_convert_type(q, jnp.uint8), scale
+
+    op = pallas.jax_op(
+        f"pallas::fused_add_rmsnorm_fp8_{len(_fp8_ops)}", _fused_add_rmsnorm_fp8
+    )
+
+    def _fake(
+        x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        del residual, weight
+        return (
+            torch.empty_like(x),
+            torch.empty_like(x),
+            x.new_empty(x.shape, dtype=torch.uint8),
+            x.new_empty((x.shape[0], 1), dtype=torch.float32),
+        )
+
+    op.register_fake(_fake)
+    _fp8_ops[key] = op
     return op

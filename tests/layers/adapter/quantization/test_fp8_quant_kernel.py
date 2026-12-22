@@ -11,18 +11,30 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""FP8 dense-linear steps quantizing activations in the Pallas row kernel
-(TPU_FP8_QUANT_KERNEL_MAX_ROWS)."""
+"""FP8 dense-linear activations quantized in a Pallas kernel: per linear
+(TPU_FP8_QUANT_KERNEL_MAX_ROWS) or by the input norm and handed over as a
+QuantizedActivation (TPU_ADD_RMSNORM_FP8_MAX_ROWS)."""
 
 import jax.numpy as jnp
 import numpy as np
 import pytest
 import torch
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.quantization.fp8 import Fp8Config
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 
 from vllm_torchtpu.kernels.quantized_matmul import row_quant
 from vllm_torchtpu.layers.adapter import linear_common
-from vllm_torchtpu.layers.adapter.linear_common import _quantized_matmul_jax
+from vllm_torchtpu.layers.adapter.custom_ops import fp8_linear_op
+from vllm_torchtpu.layers.adapter.linear_common import (
+    KEEP_VLLM_LAYOUT_ATTR,
+    _quantized_matmul_jax,
+)
 from vllm_torchtpu.layers.adapter.quantization import fp8
 from vllm_torchtpu.layers.adapter.quantization.fp8 import VllmFp8LinearMethodTPU
 
@@ -101,3 +113,68 @@ def test_fp8_linear_method_forwards_quant_kernel_max_rows(monkeypatch):
     )
     method.apply(layer, torch.ones((16, _K), dtype=torch.bfloat16))
     assert seen["quant_kernel_max_rows"] == 64
+
+
+def _fp8_layer(n_out_first: bool = False) -> torch.nn.Module:
+    layer = torch.nn.Module()
+    shape = (_N, _K) if n_out_first else (_K, _N)
+    layer.weight = torch.nn.Parameter(
+        torch.zeros(shape, dtype=torch.float8_e4m3fn), requires_grad=False
+    )
+    layer.weight_scale = torch.nn.Parameter(
+        torch.ones((_N,), dtype=torch.float32), requires_grad=False
+    )
+    return layer
+
+
+def _quantized_activation(rows: int) -> QuantizedActivation:
+    return QuantizedActivation(
+        data=torch.zeros((rows, _K), dtype=torch.uint8),
+        scale=torch.ones((rows, 1), dtype=torch.float32),
+        orig_dtype=torch.bfloat16,
+        orig_shape=torch.Size((rows, _K)),
+        quant_key=kFp8DynamicTokenSym,
+    )
+
+
+@pytest.mark.cpu_test
+@pytest.mark.parametrize("keep_vllm_layout", [False, True])
+def test_apply_consumes_a_quantized_activation(monkeypatch, keep_vllm_layout):
+    monkeypatch.setenv("TPU_ADD_RMSNORM_FP8_MAX_ROWS", "64")
+    method = VllmFp8LinearMethodTPU(Fp8Config(is_checkpoint_fp8_serialized=True))
+    layer = _fp8_layer(n_out_first=keep_vllm_layout)
+    if keep_vllm_layout:
+        setattr(layer, KEEP_VLLM_LAYOUT_ATTR, True)
+    monkeypatch.setattr(fp8_linear_op, "register_fp8_linear_ops", lambda: None)
+    method._expose_prequantized_input_key(layer, torch.bfloat16)
+    assert get_input_quant_key(layer) == kFp8DynamicTokenSym
+    seen = {}
+
+    def fake_prequantized(x_q, x_scale, weight, weight_scale):
+        seen["weight_shape"] = tuple(weight.shape)
+        return torch.zeros((x_q.shape[0], weight.shape[-1]), dtype=torch.bfloat16)
+
+    monkeypatch.setattr(fp8_linear_op, "prequantized_fp8_matmul", fake_prequantized)
+    out = method.apply(layer, _quantized_activation(16))
+    assert out.shape == (16, _N)
+    assert seen["weight_shape"] == (_K, _N)
+
+
+@pytest.mark.cpu_test
+def test_key_is_hidden_without_the_flag_with_w8a16_or_non_bf16(monkeypatch):
+    monkeypatch.delenv("TPU_ADD_RMSNORM_FP8_MAX_ROWS", raising=False)
+    method = VllmFp8LinearMethodTPU(Fp8Config(is_checkpoint_fp8_serialized=True))
+    layer = _fp8_layer()
+    method._expose_prequantized_input_key(layer, torch.bfloat16)
+    assert get_input_quant_key(layer) is None
+    with pytest.raises(AssertionError):
+        method.apply(layer, _quantized_activation(16))
+    monkeypatch.setenv("TPU_ADD_RMSNORM_FP8_MAX_ROWS", "64")
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "16")
+    method = VllmFp8LinearMethodTPU(Fp8Config(is_checkpoint_fp8_serialized=True))
+    method._expose_prequantized_input_key(layer, torch.bfloat16)
+    assert get_input_quant_key(layer) is None
+    monkeypatch.setenv("TPU_FP8_LINEAR_W8A16_MAX_ROWS", "0")
+    method = VllmFp8LinearMethodTPU(Fp8Config(is_checkpoint_fp8_serialized=True))
+    method._expose_prequantized_input_key(layer, torch.float16)
+    assert get_input_quant_key(layer) is None

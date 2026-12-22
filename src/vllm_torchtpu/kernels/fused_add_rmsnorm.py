@@ -11,7 +11,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Residual add + RMSNorm in one VMEM-resident Pallas pass for decode-sized steps.
+"""Residual add + RMSNorm (and optionally the next linear's dynamic per-row FP8
+quantization) in one VMEM-resident Pallas pass for decode-sized steps.
 
 For ``x``, ``residual`` ``[T, H]`` bf16 and ``weight`` ``[H]`` the float32
 multiplier: ``s = bf16(x + residual)``, ``y = bf16(s * rsqrt(mean(s**2) + eps)
@@ -36,6 +37,7 @@ import jax.experimental.pallas.tpu as pltpu
 import jax.numpy as jnp
 
 from vllm_torchtpu.kernels.quantized_matmul import row_quant
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 
 
 def reference(x, residual, weight, eps):
@@ -52,7 +54,7 @@ def supports(rows: int, hidden: int, max_rows: int) -> bool:
     return rows <= max_rows and row_quant.supports(rows, hidden)
 
 
-def _kernel(x_ref, r_ref, w_ref, y_ref, s_ref, *, eps, block):
+def _kernel(x_ref, r_ref, w_ref, y_ref, s_ref, *quant_refs, eps, block):
     rows, hidden = x_ref.shape
     chunks = row_quant.lane_chunks(hidden, block)
     for r0 in range(0, rows, block):
@@ -69,20 +71,41 @@ def _kernel(x_ref, r_ref, w_ref, y_ref, s_ref, *, eps, block):
         for cs in chunks:
             y = s_ref[rs, cs].astype(jnp.float32) * inv * w_ref[:, cs]
             y_ref[rs, cs] = y.astype(y_ref.dtype)
+        if quant_refs:
+            # Quantizes the bf16 normed rows, as the unfused FP8 linear does.
+            row_quant.quantize_rows_in_kernel(y_ref, rs, chunks, *quant_refs)
 
 
-def _pallas_add_rms_norm(x, residual, weight, eps, interpret):
+def _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret):
     rows, hidden = x.shape
     vmem = pl.BlockSpec(memory_space=pltpu.VMEM)
-    y, s = pl.pallas_call(
+    out_shape = [jax.ShapeDtypeStruct((rows, hidden), x.dtype)] * 2
+    if quant_dtype is not None:
+        out_shape += [
+            jax.ShapeDtypeStruct((rows, hidden), quant_dtype),
+            jax.ShapeDtypeStruct((rows, row_quant.SCALE_LANES), jnp.float32),
+        ]
+    outs = pl.pallas_call(
         functools.partial(_kernel, eps=float(eps), block=row_quant.row_block(rows)),
-        out_shape=[jax.ShapeDtypeStruct((rows, hidden), x.dtype)] * 2,
+        out_shape=out_shape,
         in_specs=[vmem] * 3,
-        out_specs=[vmem] * 2,
-        name="fused_add_rmsnorm",
+        out_specs=[vmem] * len(out_shape),
+        name="fused_add_rmsnorm" if quant_dtype is None else "fused_add_rmsnorm_fp8",
         interpret=interpret,
     )(x, residual, weight.reshape(1, hidden).astype(jnp.float32))
-    return y, s
+    if quant_dtype is None:
+        return tuple(outs)
+    y, s, q, scale = outs
+    return y, s, q, scale[:, :1]
+
+
+def _check_operands(x, residual, weight):
+    if residual.shape != x.shape or weight.shape != (x.shape[1],):
+        raise ValueError(
+            f"fused_add_rms_norm expects residual {x.shape} and weight "
+            f"({x.shape[1]},), got {residual.shape} and {weight.shape}"
+        )
+    return x.dtype == residual.dtype == jnp.bfloat16
 
 
 def fused_add_rms_norm(
@@ -98,12 +121,28 @@ def fused_add_rms_norm(
     `supports` admits run the Pallas call, others the same math in XLA.
     ``interpret`` runs the Pallas call in interpret mode (CPU tests)."""
     rows, hidden = x.shape
-    if residual.shape != x.shape or weight.shape != (hidden,):
-        raise ValueError(
-            f"fused_add_rms_norm expects residual {x.shape} and weight ({hidden},), "
-            f"got {residual.shape} and {weight.shape}"
-        )
-    bf16 = x.dtype == residual.dtype == jnp.bfloat16
+    bf16 = _check_operands(x, residual, weight)
     if not (bf16 and supports(rows, hidden, max_rows)):
         return reference(x, residual, weight, eps)
-    return _pallas_add_rms_norm(x, residual, weight, eps, interpret)
+    return _pallas_add_rms_norm(x, residual, weight, eps, None, interpret)
+
+
+def fused_add_rms_norm_fp8(
+    x: jax.Array,
+    residual: jax.Array,
+    weight: jax.Array,
+    eps: float,
+    quant_dtype: jnp.dtype,
+    *,
+    max_rows: int,
+    interpret: bool = False,
+) -> tuple[jax.Array, jax.Array, jax.Array, jax.Array]:
+    """`fused_add_rms_norm` plus the normed rows quantized per row with
+    `quantize_tensor`: ``(normed, new_residual, q [T, H], scale [T, 1] f32)``.
+    Other steps run `reference` and `quantize_tensor` in XLA."""
+    rows, hidden = x.shape
+    bf16 = _check_operands(x, residual, weight)
+    if not (bf16 and supports(rows, hidden, max_rows)):
+        y, s = reference(x, residual, weight, eps)
+        return y, s, *quantize_tensor(y, quant_dtype)
+    return _pallas_add_rms_norm(x, residual, weight, eps, quant_dtype, interpret)

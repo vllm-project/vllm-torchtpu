@@ -32,7 +32,14 @@ forward computes it, so the values are bit-identical.
 import torch
 from vllm import ir
 from vllm.model_executor.custom_op import CustomOp
+from vllm.model_executor.layers.fusion.quant_activation import (
+    QuantizedActivation,
+    get_input_quant_key,
+)
 from vllm.model_executor.layers.layernorm import GemmaRMSNorm, RMSNormGated
+from vllm.model_executor.layers.quantization.utils.quant_utils import (
+    kFp8DynamicTokenSym,
+)
 
 from vllm_torchtpu import envs
 from vllm_torchtpu.logger import init_logger
@@ -90,15 +97,22 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self.fused_add_op = None
-        if envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS:
+        self.fused_add_fp8_op = None
+        if envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS or envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS:
             # Deferred: the custom_ops package imports this module.
-            from vllm_torchtpu.layers.adapter.custom_ops.fused_add_rmsnorm_op import (  # noqa: E501
-                build_fused_add_rmsnorm_op,
-            )
+            from vllm_torchtpu.layers.adapter.custom_ops import fused_add_rmsnorm_op
 
-            self.fused_add_op = build_fused_add_rmsnorm_op(
-                self.variance_epsilon, envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS
-            )
+            eps = self.variance_epsilon
+            if envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS:
+                self.fused_add_op = fused_add_rmsnorm_op.build_fused_add_rmsnorm_op(
+                    eps, envs.TPU_FUSED_ADD_RMSNORM_MAX_ROWS
+                )
+            if envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS:
+                self.fused_add_fp8_op = (
+                    fused_add_rmsnorm_op.build_fused_add_rmsnorm_fp8_op(
+                        eps, envs.TPU_ADD_RMSNORM_FP8_MAX_ROWS
+                    )
+                )
 
     def forward_native(
         self,
@@ -118,6 +132,49 @@ class TpuGemmaRMSNorm(_PreparedF32Weight, GemmaRMSNorm):
 
     forward_oot = forward_native
     forward_tpu = forward_native
+
+    def forward_fused(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor | None,
+        linear: torch.nn.Module | None,
+        *,
+        write_y: bool = False,
+    ) -> tuple[QuantizedActivation | None, torch.Tensor | None, torch.Tensor]:
+        """`forward` with the consumer `linear`'s per-row FP8 input
+        quantization fused in (TPU_ADD_RMSNORM_FP8_MAX_ROWS), when `linear`
+        takes pre-quantized per-token FP8 and there is a residual.
+
+        Returns the quantized normed activation (or None), the normed
+        activation (when the quantized one is None, or when ``write_y``; else
+        None) and the residual (``x`` when ``residual`` is None), the
+        contract of vLLM's fused-norm producers.
+        """
+        key = None if linear is None else get_input_quant_key(linear)
+        if (
+            self.fused_add_fp8_op is None
+            or residual is None
+            or key != kFp8DynamicTokenSym
+        ):
+            if residual is None:
+                return None, self(x), x
+            return None, *self(x, residual)
+        shape = x.shape
+        y, residual, q, scale = self.fused_add_fp8_op(
+            x.reshape(-1, shape[-1]),
+            residual.reshape(-1, shape[-1]),
+            self._get_f32_weight(),
+        )
+        qa = QuantizedActivation(
+            # FP8 bits as uint8, the form the TPU FP8 linear's
+            # pre-quantized matmul takes.
+            data=q,
+            scale=scale,
+            orig_dtype=x.dtype,
+            orig_shape=shape,
+            quant_key=key,
+        )
+        return qa, y.view(shape) if write_y else None, residual.view(shape)
 
 
 @CustomOp.register_oot(name="RMSNormGated")
