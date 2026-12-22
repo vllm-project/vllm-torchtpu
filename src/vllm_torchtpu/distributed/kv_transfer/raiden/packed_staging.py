@@ -387,6 +387,10 @@ class PackedStage3StagingController:
         # native terminal: req_id -> (dst_rows, reclaim_at_unix_s).
         self.quarantined: dict[str, tuple[list[int], float]] = {}
         self.draft_quarantined: dict[str, tuple[list[int], float]] = {}
+        # Rank-0 owned backoff and deadline tracking for unarmed packed loads
+        # re-queued after a pre-arm "Missing producer block registration" reply.
+        self._retry_not_before: dict[str, float] = {}
+        self._retry_deadlines: dict[str, float] = {}
 
     @property
     def has_draft_swa(self) -> bool:
@@ -832,6 +836,55 @@ class PackedStage3StagingController:
         if req_id in self.recv_rows:
             self.local_retired.setdefault(req_id, True)
 
+    def clear_retry_tracking(self, req_id: str) -> None:
+        """Drop rank-0 retry backoff/deadline bookkeeping for ``req_id``."""
+        self._retry_not_before.pop(req_id, None)
+        self._retry_deadlines.pop(req_id, None)
+
+    def requeue_unarmed_load(
+        self,
+        *,
+        req_id: str,
+        req_meta: Any,
+        synchronous: bool,
+        release_rows: bool,
+        not_before: float = 0.0,
+        deadline: float | None = None,
+    ) -> None:
+        """Release staging rows for an unarmed consumer load and re-queue it
+        at the tail of ``pending_loads``.
+
+        Must run in TP lockstep only after confirming no receiver RDMA was
+        armed (e.g. a pre-arm ``Missing producer block registration`` reply),
+        preventing unregistered loads from holding consumer staging rows while
+        waiting for the producer to drain its own packed staging buffer.
+        """
+        if req_id not in self.recv_rows:
+            raise RuntimeError(
+                "Cannot requeue Stage-3 load without active staging rows "
+                f"req_id={req_id}"
+            )
+        if req_id in self.unpacked_reqs:
+            raise RuntimeError(
+                f"Cannot requeue already-unpacked Stage-3 load req_id={req_id}"
+            )
+        dst_rows = self.recv_rows.pop(req_id)
+        draft_dst_rows = self.draft_recv_rows.pop(req_id, None)
+        self.draft_local_offsets.pop(req_id, None)
+        self.local_retired.pop(req_id, None)
+        self.rank_retirements.pop(req_id, None)
+        if release_rows:
+            self.rows.give(dst_rows)
+            if draft_dst_rows is not None and self.draft_rows is not None:
+                self.draft_rows.give(draft_dst_rows)
+        self.pending_loads.append((req_id, req_meta, synchronous))
+        if not_before > 0.0:
+            self._retry_not_before[req_id] = not_before
+        else:
+            self._retry_not_before.pop(req_id, None)
+        if deadline is not None:
+            self._retry_deadlines[req_id] = deadline
+
     def pending_local_active_loads(self, tp_rank: int) -> set[str]:
         return {
             req_id
@@ -1078,6 +1131,7 @@ class PackedStage3StagingController:
         on_drop: Callable[[str, Any, bool, bool], None],
         on_dispatch: Callable[[str, Any, list[int], bool], None],
         logical_block_tokens: int = 0,
+        on_expired: Callable[[str, Any, bool], None] | None = None,
     ) -> set[str]:
         """Allocate TP-synchronized staging rows for queued consumer loads and
         dispatch them. Must be called at a TP-wide step boundary."""
@@ -1093,18 +1147,25 @@ class PackedStage3StagingController:
             tuple[
                 list[str],
                 list[str],
+                list[str],
                 list[tuple[str, list[int], list[int] | None, int]],
             ]
             | None
         ) = None
         if tp_group is None or tp_rank == 0:
+            now = time.time()
             aborted_list: list[str] = []
+            expired_list: list[str] = []
             unschedulable_list: list[str] = []
             allocated_list: list[tuple[str, list[int], list[int] | None, int]] = []
             for req_id, _, _ in self.pending_loads:
                 if req_id in aborted_req_ids:
                     aborted_list.append(req_id)
-            aborted_set = set(aborted_list)
+                elif (
+                    deadline := self._retry_deadlines.get(req_id)
+                ) is not None and now >= deadline:
+                    expired_list.append(req_id)
+            skip_set = set(aborted_list) | set(expired_list)
             quarantined_rows = sum(len(rows) for rows, _ in self.quarantined.values())
             usable_capacity = self.num_rows - quarantined_rows
             usable_draft_capacity = 0
@@ -1114,7 +1175,9 @@ class PackedStage3StagingController:
                 )
                 usable_draft_capacity = self.draft_num_rows - draft_quarantined_rows
             for req_id, req_meta, _ in self.pending_loads:
-                if req_id in aborted_set:
+                if req_id in skip_set:
+                    continue
+                if self._retry_not_before.get(req_id, 0.0) > now:
                     continue
                 need = len(load_block_ids[req_id])
                 draft_need = 0
@@ -1157,33 +1220,50 @@ class PackedStage3StagingController:
                         self.rows.give(dst_rows)
                         break
                 allocated_list.append((req_id, dst_rows, draft_dst_rows, draft_offset))
-            decisions = (aborted_list, unschedulable_list, allocated_list)
+            decisions = (aborted_list, unschedulable_list, expired_list, allocated_list)
         if tp_group is not None:
             decisions = tp_group.broadcast_object(decisions, src=0)
         assert decisions is not None
-        aborted_list, unschedulable_list, allocated_list = decisions
+        aborted_list, unschedulable_list, expired_list, allocated_list = decisions
 
-        drop_set = set(aborted_list) | set(unschedulable_list)
+        drop_set = set(aborted_list) | set(unschedulable_list) | set(expired_list)
         if drop_set:
             aborted_set = set(aborted_list)
+            expired_set = set(expired_list)
             kept: deque[tuple[str, Any, bool]] = deque()
             for entry in self.pending_loads:
                 req_id, req_meta, synchronous = entry
                 if req_id not in drop_set:
                     kept.append(entry)
                     continue
-                on_drop(req_id, req_meta, synchronous, req_id in aborted_set)
+                self.clear_retry_tracking(req_id)
+                if req_id in expired_set and on_expired is not None:
+                    on_expired(req_id, req_meta, synchronous)
+                else:
+                    on_drop(req_id, req_meta, synchronous, req_id in aborted_set)
             self.pending_loads = kept
+
+        matched_entries: dict[str, tuple[Any, bool]] = {}
+        if allocated_list:
+            allocated_ids = {req_id for req_id, _, _, _ in allocated_list}
+            kept_after_alloc: deque[tuple[str, Any, bool]] = deque()
+            for entry in self.pending_loads:
+                entry_id, req_meta, synchronous = entry
+                if entry_id in allocated_ids and entry_id not in matched_entries:
+                    matched_entries[entry_id] = (req_meta, synchronous)
+                else:
+                    kept_after_alloc.append(entry)
+            self.pending_loads = kept_after_alloc
 
         dispatched: set[str] = set()
         for req_id, dst_rows, draft_dst_rows, draft_offset in allocated_list:
-            entry_id, req_meta, synchronous = self.pending_loads.popleft()
-            assert entry_id == req_id, (
-                f"TP packed-load queue diverged: expected {req_id}, got {entry_id}"
-            )
+            if req_id not in matched_entries:
+                raise AssertionError(f"TP packed-load queue diverged: missing {req_id}")
+            req_meta, synchronous = matched_entries[req_id]
             assert req_id not in self.recv_rows, (
                 f"Duplicate active packed staging allocation for req_id={req_id}"
             )
+            self.clear_retry_tracking(req_id)
             self.recv_rows[req_id] = list(dst_rows)
             if draft_dst_rows is not None:
                 self.draft_recv_rows[req_id] = list(draft_dst_rows)

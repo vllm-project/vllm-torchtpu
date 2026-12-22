@@ -1934,3 +1934,376 @@ class TestStage3SlicedConsumerLifecycle:
         assert not worker._stage3_recv_slices
         assert not worker._stage3_recv_slice_to_base
         assert packed is not None and packed.rows.num_free == 4
+
+    def test_missing_registration_releases_rows_and_breaks_abba_deadlock(
+        self, monkeypatch
+    ):
+        """Unregistered loads must release target+draft rows and re-queue so a
+        registered load queued behind them can drain without AB-BA deadlock."""
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            _submitted_kwargs,
+            _ut,
+            _ud,
+            _ret,
+        ) = self._make_consumer(
+            monkeypatch, packed_rows=4, slice_pages=2, with_draft=True
+        )
+        assert packed is not None and packed.draft_rows is not None
+        # Restore real async submission path (instead of _inline_dispatch stub).
+        monkeypatch.setattr(
+            worker,
+            "_dispatch_stage3_load_submit",
+            TPURaidenConnectorWorker._dispatch_stage3_load_submit.__get__(
+                worker, TPURaidenConnectorWorker
+            ),
+        )
+        monkeypatch.setattr(tc, "_STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.05)
+
+        fake_clock = {"t": 1000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+
+        registered_sources: set[str] = {"srcReg", "srcReg#s1"}
+        attempts: list[str] = []
+
+        def _start_transfer(**kwargs):
+            req_id = kwargs["req_id"]
+            attempts.append(req_id)
+            if req_id not in registered_sources:
+                raise RuntimeError(
+                    f"Missing producer block registration for req_id={req_id}"
+                )
+            return True
+
+        source_facade.start_transfer.side_effect = _start_transfer
+
+        # dstUnreg arrives BEFORE dstReg; dstUnreg fills all 4 rows (2+2).
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstUnreg"] = self._load_meta(
+            "srcUnreg", 1001, [10, 11, 12, 13], slice_pages=2
+        )
+        meta.reqs_to_load["dstReg"] = self._load_meta(
+            "srcReg", 2001, [20, 21, 22, 23], slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        worker._stage3_submit_queue.join()
+        assert set(packed.recv_rows) == {"dstUnreg#s0", "dstUnreg#s1"}
+        assert packed.rows.num_free == 0
+        # Only tail slice #s0 carries draft SWA KV (1 block for window=512).
+        assert packed.draft_rows.num_free == 3
+
+        # Drain outcomes: dstUnreg slices get Missing -> release ALL 4 target +
+        # 2 draft rows and re-queue behind dstReg; dstReg immediately dispatches!
+        _, done_recv = worker.get_finished()
+        worker._stage3_submit_queue.join()
+        assert done_recv == set()
+        assert not worker._stage3_pending_submits
+        assert set(packed.recv_rows) == {"dstReg#s0", "dstReg#s1"}
+        assert packed.rows.num_free == 0
+        assert {r for r, _, _ in packed.pending_loads} == {
+            "dstUnreg#s0",
+            "dstUnreg#s1",
+        }
+        # Drain dstReg acceptance, then complete dstReg natively.
+        worker.get_finished()
+        assert {"dstReg#s0", "dstReg#s1"} <= worker._stage3_controller_accepted
+        engine.poll_stats.return_value = ([], ["srcReg", "srcReg#s1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == {"dstReg"}
+        # Next poll retires dstReg's rows; dstUnreg is still within 50ms backoff.
+        engine.poll_stats.return_value = ([], [], [])
+        worker.get_finished(finished_req_ids={"dstReg"})
+        assert packed.rows.num_free == 4
+        assert packed.draft_rows.num_free == 4
+        assert not packed.recv_rows
+
+        # Producer now registers srcUnreg (freed by dstReg completing!).
+        registered_sources.update({"srcUnreg", "srcUnreg#s1"})
+        fake_clock["t"] += 0.06
+        worker.get_finished()
+        worker._stage3_submit_queue.join()
+        assert set(packed.recv_rows) == {"dstUnreg#s0", "dstUnreg#s1"}
+        worker.get_finished()
+        assert {"dstUnreg#s0", "dstUnreg#s1"} <= worker._stage3_controller_accepted
+        engine.poll_stats.return_value = ([], ["srcUnreg", "srcUnreg#s1"], [])
+        _, done_recv = worker.get_finished()
+        assert done_recv == {"dstUnreg"}
+        engine.poll_stats.return_value = ([], [], [])
+        worker.get_finished(finished_req_ids={"dstUnreg"})
+        assert packed.rows.num_free == 4
+        assert packed.draft_rows.num_free == 4
+        assert not worker._stage3_packed_retry_state
+        assert not worker._stage3_packed_deferred_requeue
+        assert not packed._retry_not_before
+        assert not packed._retry_deadlines
+        assert attempts.count("srcUnreg") == 2
+        assert attempts.count("srcReg") == 1
+
+    def test_tp_multi_rank_deferred_requeue_lockstep_and_backoff_skip(
+        self, monkeypatch
+    ):
+        """TP rank 0 and rank 1 must release unarmed rows and re-queue in
+        lockstep on deferred_requeue, then skip sleeping retries on rank 0."""
+        monkeypatch.setattr(tc, "_STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S", 0.05)
+        fake_clock = {"t": 2000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+
+        captured: dict[str, Any] = {}
+
+        def _make_tp_group(rank: int):
+            def _bcast(obj, src=0):
+                assert src == 0
+                if rank == 0:
+                    captured["payload"] = obj
+                    return obj
+                return captured["payload"]
+
+            return SimpleNamespace(
+                world_size=2, cpu_group="cpu", broadcast_object=_bcast
+            )
+
+        tp_grp0 = _make_tp_group(0)
+        tp_grp1 = _make_tp_group(1)
+        worker0, *_ = self._make_consumer(
+            monkeypatch,
+            packed_rows=2,
+            slice_pages=0,
+            with_draft=False,
+            tp_rank=0,
+            tp_size=2,
+            tp_group=tp_grp0,
+        )
+        worker1, *_ = self._make_consumer(
+            monkeypatch,
+            packed_rows=2,
+            slice_pages=0,
+            with_draft=False,
+            tp_rank=1,
+            tp_size=2,
+            tp_group=tp_grp1,
+        )
+        forbidden_rows = MagicMock()
+        forbidden_rows.take.side_effect = AssertionError("rank 1 called take()")
+        forbidden_rows.give.side_effect = AssertionError("rank 1 called give()")
+        assert worker0._stage3_packed is not None and worker1._stage3_packed is not None
+        worker1._stage3_packed.rows = forbidden_rows
+
+        meta_unreg = self._load_meta("srcU", 301, [1, 2], slice_pages=0)
+        meta_ready = self._load_meta("srcR", 302, [3, 4], slice_pages=0)
+        for w in (worker0, worker1):
+            w._load_block_ids["dstU"] = [1, 2]
+            w._load_block_ids["dstR"] = [3, 4]
+            w._stage3_submitted_loads["dstU"] = 301
+            w._stage3_submitted_loads["dstR"] = 302
+            w._stage3_submitted_load_metas["dstU"] = meta_unreg
+            w._stage3_submitted_load_metas["dstR"] = meta_ready
+            w._stage3_tp_submits.add("dstU")
+            w._stage3_inflight_submits.add("dstU")
+            assert w._stage3_packed is not None
+            w._stage3_packed.recv_rows["dstU"] = (
+                worker0._stage3_packed.rows.take(2) if w is worker0 else [0, 1]
+            )
+            w._stage3_packed.pending_loads.append(("dstR", meta_ready, False))
+        assert worker0._stage3_packed.rows.num_free == 0
+
+        # Simulate rank 0 receiving Missing producer block registration.
+        pending_u = _Stage3PendingSubmit(
+            req_meta=meta_unreg,
+            source_req_id="srcU",
+            destination_req_id="dstU",
+            uuid=301,
+            num_tokens=1024,
+            local_blocks=[1, 2],
+            dst_controller_address="10.0.0.2:47700",
+            dst_units=["dst-unit-0", "dst-unit-1"],
+            defer_deadline=fake_clock["t"] + 30.0,
+            first_attempt_s=fake_clock["t"],
+        )
+        task_u = tc._Stage3SubmitTask(
+            pending=pending_u,
+            skip_tokens=0,
+            fa_skip_bytes=0,
+            source_units=1,
+            facade=MagicMock(),
+            call_kwargs={},
+            retry_inline=False,
+        )
+        worker0._stage3_submit_outcomes.append(
+            tc._Stage3SubmitOutcome(
+                task=task_u,
+                error=RuntimeError("Missing producer block registration for srcU"),
+                submit_ms=0.5,
+                attempted_at=fake_clock["t"],
+            )
+        )
+        monkeypatch.setattr(tc, "get_tp_group", lambda: tp_grp0)
+        worker0._drain_stage3_submit_outcomes()
+        monkeypatch.setattr(tc, "get_tp_group", lambda: tp_grp1)
+        worker1._drain_stage3_submit_outcomes()
+
+        assert worker0._stage3_packed.rows.num_free == 2
+        for w in (worker0, worker1):
+            assert w._stage3_packed is not None
+            assert "dstU" not in w._stage3_packed.recv_rows
+            assert "dstU" not in w._stage3_tp_submits
+            assert "dstU" not in w._stage3_inflight_submits
+            assert [r for r, _, _ in w._stage3_packed.pending_loads] == [
+                "dstR",
+                "dstU",
+            ]
+
+        # Now place dstU BEFORE dstR to verify sleeping dstU does not block dstR.
+        for w in (worker0, worker1):
+            assert w._stage3_packed is not None
+            w._stage3_packed.pending_loads.rotate(1)
+            assert [r for r, _, _ in w._stage3_packed.pending_loads] == [
+                "dstU",
+                "dstR",
+            ]
+        dispatched_r0: list[str] = []
+        dispatched_r1: list[str] = []
+        monkeypatch.setattr(
+            worker0,
+            "_dispatch_one_stage3_load",
+            lambda **kw: dispatched_r0.append(kw["destination_req_id"]),
+        )
+        monkeypatch.setattr(
+            worker1,
+            "_dispatch_one_stage3_load",
+            lambda **kw: dispatched_r1.append(kw["destination_req_id"]),
+        )
+        worker0._drain_stage3_packed_pending_loads()
+        worker1._drain_stage3_packed_pending_loads()
+        assert dispatched_r0 == ["dstR"]
+        assert dispatched_r1 == ["dstR"]
+        assert [r for r, _, _ in worker0._stage3_packed.pending_loads] == ["dstU"]
+        assert [r for r, _, _ in worker1._stage3_packed.pending_loads] == ["dstU"]
+
+    def test_requeued_load_deadline_expiration_fails_and_cleans_up(self, monkeypatch):
+        """A re-queued packed load whose defer_deadline elapses while waiting in
+        pending_loads must fail cleanly, cancel producer reg, and leak 0 rows."""
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            _submitted_kwargs,
+            _ut,
+            _ud,
+            _ret,
+        ) = self._make_consumer(monkeypatch, packed_rows=2, slice_pages=0)
+        assert packed is not None
+        monkeypatch.setattr(
+            worker,
+            "_dispatch_stage3_load_submit",
+            TPURaidenConnectorWorker._dispatch_stage3_load_submit.__get__(
+                worker, TPURaidenConnectorWorker
+            ),
+        )
+        fake_clock = {"t": 3000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        monkeypatch.setattr(
+            tc.dist_utils, "get_stage3_registration_wait_s", lambda: 1.0
+        )
+        source_facade.start_transfer.side_effect = RuntimeError(
+            "Missing producer block registration for srcExp"
+        )
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstExp"] = self._load_meta(
+            "srcExp", 401, [1, 2], slice_pages=0
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        worker._stage3_submit_queue.join()
+        # First poll re-queues dstExp with deadline = 3001.0.
+        _, done_recv = worker.get_finished()
+        assert done_recv == set()
+        assert packed.rows.num_free == 2
+        assert [r for r, _, _ in packed.pending_loads] == ["dstExp"]
+
+        # Re-dispatch after backoff: original deadline 3001.0 must carry over
+        # rather than resetting to now + wait_s (3001.5).
+        fake_clock["t"] = 3000.5
+        worker.get_finished()
+        worker._stage3_submit_queue.join()
+        worker.get_finished()
+        assert source_facade.start_transfer.call_count == 2
+        assert packed._retry_deadlines["dstExp"] == 3001.0
+
+        # Advance past deadline: next drain expires dstExp directly from pending_loads.
+        fake_clock["t"] = 3002.0
+        _, done_recv = worker.get_finished()
+        worker._stage3_submit_queue.join()
+        assert done_recv == {"dstExp"}
+        assert "dstExp" in worker._failed_recving
+        assert worker.get_block_ids_with_load_errors() == {1, 2}
+        assert ("srcExp", 401) in cancelled
+        assert packed.rows.num_free == 2
+        assert not packed.pending_loads
+        assert not packed._retry_deadlines
+        assert not worker._stage3_packed_retry_state
+
+    def test_requeued_sliced_child_aborted_while_waiting_in_pending_loads(
+        self, monkeypatch
+    ):
+        """Aborting a sliced base request while a child slice sits in
+        pending_loads after Missing-requeue must drop the child with 0 leaks."""
+        (
+            worker,
+            engine,
+            source_facade,
+            packed,
+            _submitted_kwargs,
+            _ut,
+            _ud,
+            _ret,
+        ) = self._make_consumer(monkeypatch, packed_rows=4, slice_pages=2)
+        assert packed is not None
+        monkeypatch.setattr(
+            worker,
+            "_dispatch_stage3_load_submit",
+            TPURaidenConnectorWorker._dispatch_stage3_load_submit.__get__(
+                worker, TPURaidenConnectorWorker
+            ),
+        )
+        fake_clock = {"t": 4000.0}
+        monkeypatch.setattr(tc.time, "time", lambda: fake_clock["t"])
+        cancelled: list[tuple[str, int]] = []
+        source_facade.cancel_request_blocks_if_unclaimed.side_effect = (
+            lambda req_id, uuid: cancelled.append((req_id, uuid)) or True
+        )
+
+        def _start_transfer(**kwargs):
+            if kwargs["req_id"] == "srcAbt#s1":
+                raise RuntimeError("Missing producer block registration for srcAbt#s1")
+            return True
+
+        source_facade.start_transfer.side_effect = _start_transfer
+        meta: Any = TPUConnectorMetadata()
+        meta.reqs_to_load["dstAbt"] = self._load_meta(
+            "srcAbt", 501, [10, 11, 12, 13], slice_pages=2
+        )
+        worker._submit_stage3_loads(meta, engine, synchronous=False)
+        worker._stage3_submit_queue.join()
+        worker.get_finished()
+        assert "dstAbt#s0" in worker._stage3_controller_accepted
+        assert [r for r, _, _ in packed.pending_loads] == ["dstAbt#s1"]
+        assert packed.rows.num_free == 2
+
+        # Complete #s0 natively while scheduler aborts base dstAbt.
+        engine.poll_stats.return_value = ([], ["srcAbt"], [])
+        _, done_recv = worker.get_finished(finished_req_ids={"dstAbt"})
+        worker._stage3_submit_queue.join()
+        assert done_recv == {"dstAbt"}
+        assert ("srcAbt#s1", 502) in cancelled
+        assert not packed.pending_loads
+        assert packed.rows.num_free == 4
+        assert not worker._stage3_recv_slices
+        assert not worker._stage3_packed_retry_state

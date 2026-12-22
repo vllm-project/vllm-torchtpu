@@ -3037,6 +3037,13 @@ class TPURaidenConnectorWorker:
         # Loads parked for per-step re-attempt while their producer
         # request-block registrations are in flight (_Stage3PendingSubmit).
         self._stage3_pending_submits: dict[str, _Stage3PendingSubmit] = {}
+        # Packed-mode deferred retry metadata preserved across row release and
+        # re-dispatch: req_id -> (defer_deadline, first_attempt_s, wait_logged).
+        self._stage3_packed_retry_state: dict[str, tuple[float, float, bool]] = {}
+        # Leader-staged packed loads to release and re-queue in lockstep on the
+        # next _sync_stage3_tp_submit_states broadcast:
+        # req_id -> (not_before_unix_s, defer_deadline_unix_s).
+        self._stage3_packed_deferred_requeue: dict[str, tuple[float, float]] = {}
         # Collective membership stays identical on every TP rank, including
         # while the leader is between registration retries. Only the leader
         # owns submit tasks, retry clocks and controller RPC deadlines.
@@ -5841,6 +5848,7 @@ class TPURaidenConnectorWorker:
             req_id: str, req_meta: _Stage3LoadMeta, synchronous: bool, is_aborted: bool
         ) -> None:
             self._stage3_submitted_load_metas.pop(req_id, None)
+            self._stage3_packed_retry_state.pop(req_id, None)
             if tp_group is None or self.tp_rank == 0:
                 self._stage3_release_producer_registration(
                     req_id, req_meta, synchronous=synchronous
@@ -5864,6 +5872,25 @@ class TPURaidenConnectorWorker:
                     req_id,
                     int(req_meta.uuid),
                 )
+
+        def _on_expired(
+            req_id: str, req_meta: _Stage3LoadMeta, synchronous: bool
+        ) -> None:
+            self._stage3_submitted_load_metas.pop(req_id, None)
+            self._stage3_packed_retry_state.pop(req_id, None)
+            if tp_group is None or self.tp_rank == 0:
+                self._stage3_release_producer_registration(
+                    req_id, req_meta, synchronous=synchronous
+                )
+            self._record_stage3_load_failure(req_id, self._load_block_ids[req_id])
+            logger.error(
+                "Stage-3 controller transfer failed before receiver arming "
+                "req_id=%s destination_req_id=%s uuid=%d: "
+                "Missing producer block registration (deferred retry deadline expired)",
+                req_meta.source_req_id,
+                req_id,
+                int(req_meta.uuid),
+            )
 
         def _on_dispatch(
             req_id: str,
@@ -5895,6 +5922,7 @@ class TPURaidenConnectorWorker:
             on_drop=_on_drop,
             on_dispatch=_on_dispatch,
             logical_block_tokens=page_tokens * dcp_size,
+            on_expired=_on_expired,
         )
 
     def has_direct_hbm_loads(self, metadata: TPUConnectorMetadata) -> bool:
@@ -6255,7 +6283,10 @@ class TPURaidenConnectorWorker:
     def _record_stage3_load_failure(self, req_id: str, block_ids: list[int]) -> None:
         self._load_block_ids.setdefault(req_id, list(block_ids))
         self._stage3_terminal_loads.add(req_id)
+        self._stage3_packed_retry_state.pop(req_id, None)
+        self._stage3_packed_deferred_requeue.pop(req_id, None)
         if self._stage3_packed is not None:
+            self._stage3_packed.clear_retry_tracking(req_id)
             self._stage3_packed.mark_local_retired(req_id)
         if req_id in self._stage3_recv_slice_to_base:
             self._apply_stage3_recv_slice_outcome(req_id, failed=True)
@@ -7483,11 +7514,18 @@ class TPURaidenConnectorWorker:
             )
             return
         now = time.time()
-        defer_wait_s = (
-            dist_utils.get_stage3_registration_wait_s()
-            if not synchronous and dist_utils.get_stage3_deferred_submit_enabled()
-            else None
-        )
+        retry_state = self._stage3_packed_retry_state.get(destination_req_id)
+        if retry_state is not None:
+            defer_deadline, first_attempt_s, wait_logged = retry_state
+        else:
+            defer_wait_s = (
+                dist_utils.get_stage3_registration_wait_s()
+                if not synchronous and dist_utils.get_stage3_deferred_submit_enabled()
+                else None
+            )
+            defer_deadline = None if defer_wait_s is None else now + defer_wait_s
+            first_attempt_s = now
+            wait_logged = False
         pending = _Stage3PendingSubmit(
             req_meta=req_meta,
             source_req_id=source_req_id,
@@ -7501,8 +7539,9 @@ class TPURaidenConnectorWorker:
                 if tp_group is not None
                 else [self._raiden_work_unit]
             ),
-            defer_deadline=(None if defer_wait_s is None else now + defer_wait_s),
-            first_attempt_s=now,
+            defer_deadline=defer_deadline,
+            first_attempt_s=first_attempt_s,
+            wait_logged=wait_logged,
             transfer_blocks=list(dst_transfer_blocks),
         )
         if tp_group is not None:
@@ -7877,8 +7916,10 @@ class TPURaidenConnectorWorker:
             ):
                 # The precise pre-arm missing-registration result is
                 # side-effect free (registrations ride a later producer
-                # scheduler step): park for a per-step re-attempt until the
-                # deadline.
+                # scheduler step): in packed mode release staging rows and
+                # re-queue at the tail of pending_loads so unregistered loads
+                # cannot deadlock against registered loads holding producer
+                # staging rows; otherwise park for a per-step re-attempt.
                 pending.last_attempt_s = outcome.attempted_at
                 if not pending.wait_logged:
                     pending.wait_logged = True
@@ -7891,6 +7932,31 @@ class TPURaidenConnectorWorker:
                         uuid,
                         dist_utils.get_stage3_registration_wait_s(),
                     )
+                if self._stage3_packed is not None:
+                    self._stage3_packed_retry_state[destination_req_id] = (
+                        pending.defer_deadline,
+                        pending.first_attempt_s,
+                        pending.wait_logged,
+                    )
+                    not_before = (
+                        outcome.attempted_at
+                        + _STAGE3_REGISTRATION_REATTEMPT_MIN_INTERVAL_S
+                    )
+                    if self._stage3_sharded_consumer():
+                        self._stage3_packed_deferred_requeue[destination_req_id] = (
+                            not_before,
+                            pending.defer_deadline,
+                        )
+                    else:
+                        self._stage3_packed.requeue_unarmed_load(
+                            req_id=destination_req_id,
+                            req_meta=pending.req_meta,
+                            synchronous=False,
+                            release_rows=True,
+                            not_before=not_before,
+                            deadline=pending.defer_deadline,
+                        )
+                    return
                 self._stage3_pending_submits[destination_req_id] = pending
                 return
             cancelled_registration = (
@@ -7942,6 +8008,7 @@ class TPURaidenConnectorWorker:
             # Keep the request blocked and accept native terminal
             # records; only surface recompute after manager failure or
             # a full post-RPC manager timeout.
+            self._stage3_packed_retry_state.pop(destination_req_id, None)
             self._stage3_controller_accepted.add(destination_req_id)
             deadline = time.time() + float(dist_utils.get_p2p_wait_pull_timeout())
             self._stage3_pending_controller_failures[destination_req_id] = deadline
@@ -7963,6 +8030,7 @@ class TPURaidenConnectorWorker:
                 exc,
             )
             return
+        self._stage3_packed_retry_state.pop(destination_req_id, None)
         self._stage3_controller_accepted.add(destination_req_id)
         logger.info(
             "%s",
@@ -8032,6 +8100,8 @@ class TPURaidenConnectorWorker:
             for req_id in self._stage3_tp_submits:
                 if req_id in self._stage3_terminal_loads:
                     states[req_id] = "failed"
+                elif req_id in self._stage3_packed_deferred_requeue:
+                    states[req_id] = "deferred_requeue"
                 elif req_id in self._stage3_pending_controller_failures:
                     states[req_id] = "uncertain"
                 elif req_id in self._stage3_controller_accepted:
@@ -8039,6 +8109,24 @@ class TPURaidenConnectorWorker:
         states = cast(dict[str, str], get_tp_group().broadcast_object(states, src=0))
         for req_id, state in states.items():
             self._stage3_tp_submits.remove(req_id)
+            if state == "deferred_requeue":
+                if self.tp_rank != 0:
+                    self._stage3_inflight_submits.remove(req_id)
+                not_before, deadline = self._stage3_packed_deferred_requeue.pop(
+                    req_id, (0.0, None)
+                )
+                req_meta = self._stage3_submitted_load_metas.get(req_id)
+                assert self._stage3_packed is not None and req_meta is not None
+                self._stage3_packed.requeue_unarmed_load(
+                    req_id=req_id,
+                    req_meta=req_meta,
+                    synchronous=False,
+                    release_rows=(self.tp_rank == 0),
+                    not_before=not_before,
+                    deadline=deadline,
+                )
+                continue
+            self._stage3_packed_deferred_requeue.pop(req_id, None)
             if self.tp_rank == 0:
                 continue
             self._stage3_inflight_submits.remove(req_id)
@@ -8394,6 +8482,10 @@ class TPURaidenConnectorWorker:
             self._stage3_controller_accepted.discard(req_id)
             self._stage3_pending_controller_failures.pop(req_id, None)
             self._stage3_pending_submits.pop(req_id, None)
+            self._stage3_packed_retry_state.pop(req_id, None)
+            self._stage3_packed_deferred_requeue.pop(req_id, None)
+            if self._stage3_packed is not None:
+                self._stage3_packed.clear_retry_tracking(req_id)
             self._stage3_tp_submits.discard(req_id)
             self._stage3_deferred_native_failures.pop(req_id, None)
             self._stage3_terminal_loads.discard(req_id)
