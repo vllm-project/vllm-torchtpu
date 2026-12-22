@@ -838,6 +838,9 @@ class TpuPlatform(Platform):
         "TPU_PCP_KV_WORKSPACE_TOKENS",
         "TPU_PCP_KV_CHUNK_TOKENS",
         "TPU_RAIDEN_DATA_NICS",
+        # Every rank's manifest and Raiden binding must agree on direct FP4
+        # binding vs uint8 staging (and the staging HBM it reserves).
+        "TPU_RAIDEN_STAGE_FP4",
     ]
 
     @classmethod

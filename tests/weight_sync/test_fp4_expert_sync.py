@@ -711,3 +711,11 @@ def test_fp4_experts_bind_and_install_on_tpu(device) -> None:
         assert math.isclose(sums[w13], want, rel_tol=1e-5)
     finally:
         sync.shutdown()
+
+
+def test_stage_fp4_setting_reaches_ray_workers():
+    """The manifest and every rank's Raiden binding read TPU_RAIDEN_STAGE_FP4,
+    so the driver's choice is forwarded to Ray workers."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert "TPU_RAIDEN_STAGE_FP4" in TpuPlatform.additional_env_vars
