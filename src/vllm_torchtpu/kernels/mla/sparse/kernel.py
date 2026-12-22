@@ -530,6 +530,7 @@ def _attention_kernel(
         q,  # [num_q_heads, head_dim]
         kv,  # [bkv_sz, head_dim] <- Correspond to data from bkv_*_x2_ref
         kv_len,  # i32[] number of valid (non "-1") top-k rows in kv
+        nope_t=None,  # [nope_dim, bkv_sz] kv's NOPE columns, transposed
     ):
         assert len(q.shape) == 2
         assert len(kv.shape) == 2
@@ -541,7 +542,18 @@ def _attention_kernel(
         # block, so no FlashAttention running-max/rescale state (GLM-5.2 DSA
         # has no SWA or sinks). The step1/step2 split only interleaves VPU
         # and MXU work across batch entries.
-        s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
+        if nope_t is None:
+            s = jnp.einsum("nd,md->nm", q, kv, preferred_element_type=jnp.float32)
+        else:
+            # Against kv, Mosaic transposes kv inside the MXU weight push;
+            # the NOPE part arrives pre-transposed and takes a plain push.
+            s = jnp.dot(q[:, :nope_dim], nope_t, preferred_element_type=jnp.float32)
+            s += jnp.einsum(
+                "nd,md->nm",
+                q[:, nope_dim:],
+                kv[:, nope_dim:],
+                preferred_element_type=jnp.float32,
+            )
         s *= sm_scale
         if k_scale != 1.0:
             s *= k_scale
@@ -740,12 +752,26 @@ def _attention_kernel(
     tails_zeroed_in_vmem = sparsecore_layout and capped_windows is None
 
     def load_bkv(bkv_sem_idx, batch_idx):
-        return unpack_bkv(
-            bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx],
+        """`(kv, nope_t)`: nope_t is None outside the SparseCore layout.
+
+        nope_t is built from the unmasked rows: the score mask replaces
+        whatever a tail row scores, so only kv (read by P.V) is masked.
+        """
+        nope_ref = bkv_nope_x2_ref.at[bkv_sem_idx, batch_idx]
+        bands = sparsecore_nope_bands(nope_ref) if sparsecore_layout else None
+        bkv = unpack_bkv(
+            nope_ref,
             bkv_rope_x2_ref.at[bkv_sem_idx, batch_idx],
             lambda: kv_lens_ref[batch_start_seq_idx + batch_idx],
             mask_tail=not tails_zeroed_in_vmem,
+            nope_bands=bands,
         )
+        if bands is None:
+            return bkv, None
+        nope_t = jnp.concatenate(
+            [pltpu.bitcast(band.T, jnp.float8_e4m3fn) for band in bands], axis=0
+        )
+        return bkv, nope_t
 
     def zero_kv_tails(bkv_sem_idx):
         """Zeroes the SparseCore-layout rows past each token's live count.
@@ -795,9 +821,13 @@ def _attention_kernel(
             for band in native_sc_gather.transpose_quad(quad)
         ]
 
-    def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len, mask_tail=True):
+    def unpack_bkv(
+        bkv_nope_ref, bkv_rope_ref, get_kv_len, mask_tail=True, nope_bands=None
+    ):
         if sparsecore_layout:
-            bkv_nope = jnp.concatenate(sparsecore_nope_bands(bkv_nope_ref), axis=-1)
+            if nope_bands is None:
+                nope_bands = sparsecore_nope_bands(bkv_nope_ref)
+            bkv_nope = jnp.concatenate(nope_bands, axis=-1)
         else:
             bkv_nope = bkv_nope_ref[...].reshape(bkv_sz, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
@@ -990,9 +1020,9 @@ def _attention_kernel(
 
         for batch_idx in range(batch_size):
             kv_len = kv_lens_ref[batch_start_seq_idx + batch_idx]
-            bkv = load_bkv(bi_sem_idx, batch_idx)
+            bkv, nope_t = load_bkv(bi_sem_idx, batch_idx)
             bq = load_bq(bi_sem_idx, batch_idx)
-            p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len)
+            p, l_sum, m = attention_step1_qk_softmax(bq, bkv, kv_len, nope_t)
 
             if prev_p is not None:
                 assert prev_bkv is not None
