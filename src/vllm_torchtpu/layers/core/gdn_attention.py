@@ -38,6 +38,11 @@ from vllm_torchtpu.utils import get_mesh_shape_product
 _GDN_TP_AXIS_NAME = "tp"
 # TPU vector lanes; the fused projection's width is padded to a multiple.
 _LANE_TILE = 128
+# Widest q/k/v the block op hands the GDN kernel raw: each tile then stages
+# its row block as compact float32 rows of that width in VMEM, which the
+# kernel's tile budgets do not count (a 64-row PER_SEQ tile at 2048 columns
+# stages ~9 MiB; the 2.4T TP32 rank has 768).
+_RAW_MAX_QKV = 2048
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -1139,6 +1144,7 @@ def run_jax_gdn_block_pooled_local(
     # projection output when its rows and columns fall on HBM tiles.
     raw = (
         num_tokens % (8 * (4 // mixed_qkvzba.dtype.itemsize)) == 0
+        and qkv_size <= _RAW_MAX_QKV
         and qkv_size % _LANE_TILE == 0
         and z_end % _LANE_TILE == 0
         and mixed_qkvzba.shape[1] >= z_end + _LANE_TILE

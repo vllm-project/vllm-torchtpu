@@ -231,6 +231,8 @@ class GDNConfig:
             suffix += "_bounded"
         if self.is_kda and self.beta_scale != 1.0:
             suffix += "_beta_scaled"
+        if self.raw:
+            suffix += "_raw"
         return (
             f"fused_conv1d_{self.attention_mode.value}_{self.mode.value}"
             f"_b{self.seq_tile_size}_c{self.chunk_size}{suffix}"
