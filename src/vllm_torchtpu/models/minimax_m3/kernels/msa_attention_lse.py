@@ -4393,6 +4393,12 @@ FUSED_MERGE_ENV = "TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE"
 # VMEM limit of a fused call (`_attention_call` `fused`): 512 rows need 24.95
 # MB of scoped VMEM (deviceless compile, served flags).
 _FUSED_VMEM_LIMIT_BYTES = 32 * 1024 * 1024
+# Decode steps whose KV heads would run two a grid step (`_DECODE_HEAD_PAIRS`)
+# fuse the merge only from this many rows: fused vs attention + merge_rh, us a
+# call, 41.3 vs 41.2 at 160 rows and 51.8 vs 52.1 at 224 (c64 twin
+# j-ade3bd6b vs j-855b5ddc), 60.4 vs 62.7 at 288 and 83.5 vs 95.4 at 480
+# (c384 twin j-3e89d73b vs j-b190248c).
+_FUSED_HEAD_PAIR_MIN_TOKENS = 288
 
 
 def fused_merge_min_tokens() -> int:
@@ -4407,7 +4413,8 @@ def fused_merge_applies(num_tokens: int, num_kv_heads: int, q_per_head: int, blo
     one-call path with one KV head a grid step and head-major lse rows, the
     call `_attention_call` `fused` needs, and its rows are in the
     TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE range. Fused calls run one KV
-    head a grid step also where `_DECODE_HEAD_PAIRS` would run two."""
+    head a grid step also where `_DECODE_HEAD_PAIRS` would run two, from
+    `_FUSED_HEAD_PAIR_MIN_TOKENS` rows."""
     least = fused_merge_min_tokens()
     if not (0 < least <= num_tokens <= _DECODE_MAX_TOKENS) or num_tokens % block_q:
         return False
@@ -4418,6 +4425,13 @@ def fused_merge_applies(num_tokens: int, num_kv_heads: int, q_per_head: int, blo
     tiles = num_tokens // block_q
     align = _merged_store_rows(block_q, q_per_head, jnp.bfloat16)
     if _tiles_per_step(tiles, block_q, align, DECODE_TILES_PER_STEP) != tiles:
+        return False
+    if (
+        _DECODE_HEAD_PAIRS
+        and num_tokens < _FUSED_HEAD_PAIR_MIN_TOKENS
+        and num_tokens >= _LEAN_MIN_TOKENS
+        and tiles % _DECODE_TILES_PER_BODY == _DECODE_TILES_PER_BODY // 2
+    ):
         return False
     return _lse_heads_fit(q_per_head, block_q)
 

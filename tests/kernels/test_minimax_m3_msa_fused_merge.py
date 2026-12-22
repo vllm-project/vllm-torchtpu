@@ -64,6 +64,7 @@ def served(monkeypatch):
     """The served 4-bit DCP decode levers (base-c384 plan)."""
     monkeypatch.setattr(msa_attention_lse, "MAX_FREE", True)
     monkeypatch.setattr(msa_attention_lse, "MXU_MASK", True)
+    monkeypatch.setattr(msa_attention_lse, "_FUSED_HEAD_PAIR_MIN_TOKENS", 0)
     for k, v in (
         (msa_attention_lse.K1_ENV, "split16+w56"),
         (msa_attention_lse.K16_ENV, "1"),
