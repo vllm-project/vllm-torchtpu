@@ -26,15 +26,25 @@ from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
     chunk_scan_pallas,
     chunk_state_pallas,
 )
+from vllm_torchtpu.kernels.ssd_scan.tuned_params import (
+    TunableParams,
+    TuningKey,
+    get_tuned_params,
+    tuned_params_mapping,
+)
 
 __all__ = [
     "PackedSSD3Prefill",
     "TPU_SSD3_BLOCK_LEN",
+    "TunableParams",
+    "TuningKey",
     "chunk_scan_pallas",
     "chunk_state_pallas",
+    "get_tuned_params",
     "is_supported_by_ssd3_decode_pallas",
     "is_supported_by_ssd3_fused_pallas",
     "is_supported_by_ssd3_prefill_pallas",
     "ssd3_decode_inplace_pallas",
     "ssd3_fused_ragged_prefill_pallas",
+    "tuned_params_mapping",
 ]

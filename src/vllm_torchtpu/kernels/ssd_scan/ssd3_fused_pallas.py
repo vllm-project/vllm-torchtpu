@@ -53,6 +53,11 @@ from vllm_torchtpu.kernels.ssd_scan.ssd_scan import (
     _SCOPED_VMEM_FRACTION,
     _aligned_vmem_tile_bytes,
 )
+from vllm_torchtpu.kernels.ssd_scan.tuned_params import (
+    get_tuned_params,
+    make_decode_tuning_key,
+    make_prefill_tuning_key,
+)
 from vllm_torchtpu.math_utils import largest_divisor
 
 # 128-lane TPU VREG tile block length for fused SSD-3 prefill
@@ -692,6 +697,21 @@ def _validate_decode_inputs(
     return k_cap, num_heads, mimo_rank, head_dim, d_state
 
 
+def _validate_tuning_overrides(
+    num_heads: int,
+    head_block: int | None,
+    vmem_limit_bytes: int | None,
+) -> None:
+    """Validate optional explicit ``head_block`` and ``vmem_limit_bytes`` overrides."""
+    if head_block is not None and (head_block <= 0 or num_heads % head_block != 0):
+        raise ValueError(
+            f"Expected positive head_block dividing num_heads={num_heads}, "
+            f"got {head_block}."
+        )
+    if vmem_limit_bytes is not None and vmem_limit_bytes <= 0:
+        raise ValueError(f"Expected positive vmem_limit_bytes, got {vmem_limit_bytes}.")
+
+
 def ssd3_decode_inplace_pallas(
     recurrent_state: jax.Array,
     X_0: jax.Array,
@@ -708,6 +728,8 @@ def ssd3_decode_inplace_pallas(
     compact_is_decode: jax.Array,
     num_active: jax.Array,
     *,
+    head_block: int | None = None,
+    vmem_limit_bytes: int | None = None,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Fused in-place double-buffered TPU Pallas kernel for 1-token Mamba-3 decode.
@@ -745,6 +767,11 @@ def ssd3_decode_inplace_pallas(
       valid_init_compact: ``(k_cap,)`` boolean mask for slots carrying prior state.
       compact_is_decode: ``(k_cap,)`` boolean mask for 1-token decode rows.
       num_active: scalar ``int32`` count of non-empty sequences in compact order.
+      head_block: optional explicit head tile size dividing ``H``. When omitted
+        along with ``vmem_limit_bytes``, consults ``tuned_params_mapping`` and
+        falls back to the VMEM-aware heuristic.
+      vmem_limit_bytes: optional explicit scoped VMEM budget in bytes for
+        ``pltpu.CompilerParams``.
       interpret: Run Pallas in host interpret mode (``True`` enables race
         detection via ``pltpu.InterpretParams(detect_races=True)``).
 
@@ -767,6 +794,7 @@ def ssd3_decode_inplace_pallas(
         valid_init_compact,
         compact_is_decode,
     )
+    _validate_tuning_overrides(H, head_block, vmem_limit_bytes)
     is_interpret = bool(interpret)
     interpret_param = _resolve_interpret_param(interpret)
     rec_dtype = recurrent_state.dtype
@@ -798,19 +826,51 @@ def ssd3_decode_inplace_pallas(
 
     geom = _get_tpu_vmem_geometry(interpret=is_interpret)
     assert geom is not None
-    vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit_bytes = geom
-    hg = _select_decode_head_block(
-        H,
-        P,
-        N,
-        R,
-        input_dtype=vmem_in_dtype,
-        rec_dtype=rec_dtype,
-        vmem_capacity_bytes=vmem_capacity_bytes,
-        num_sublanes=num_sublanes,
-        num_lanes=num_lanes,
+    vmem_capacity_bytes, num_sublanes, num_lanes, default_vmem_limit_bytes = geom
+    tuned = (
+        get_tuned_params(
+            make_decode_tuning_key(
+                num_heads=H,
+                head_dim=P,
+                d_state=N,
+                mimo_rank=R,
+                input_dtype=vmem_in_dtype,
+                rec_dtype=rec_dtype,
+                batch_size=k_cap,
+            )
+        )
+        if head_block is None and vmem_limit_bytes is None
+        else None
     )
+    resolved_vmem_limit = (
+        vmem_limit_bytes
+        if vmem_limit_bytes is not None
+        else (
+            tuned.vmem_limit_bytes
+            if tuned is not None
+            and tuned.vmem_limit_bytes is not None
+            and 0 < tuned.vmem_limit_bytes <= vmem_capacity_bytes
+            else default_vmem_limit_bytes
+        )
+    )
+    if head_block is not None:
+        hg: int | None = head_block
+    elif tuned is not None and tuned.head_block > 0 and H % tuned.head_block == 0:
+        hg = tuned.head_block
+    else:
+        hg = _select_decode_head_block(
+            H,
+            P,
+            N,
+            R,
+            input_dtype=vmem_in_dtype,
+            rec_dtype=rec_dtype,
+            vmem_capacity_bytes=vmem_capacity_bytes,
+            num_sublanes=num_sublanes,
+            num_lanes=num_lanes,
+        )
     assert hg is not None
+    vmem_limit_bytes = resolved_vmem_limit
     num_hg = H // hg
     use_mxu = R > 1
     r_pad = _round_up(R, num_sublanes) if use_mxu else R
@@ -1323,6 +1383,9 @@ def ssd3_fused_ragged_prefill_pallas(
     chunk_size: int,
     mimo_rank: int,
     is_mimo: bool | None = None,
+    head_block: int | None = None,
+    vmem_limit_bytes: int | None = None,
+    num_tokens_bucket: int | None = None,
     interpret: bool | pltpu.InterpretParams = False,
 ) -> tuple[jax.Array, jax.Array]:
     """Single-kernel fused trapezoidal SSD-3 prefill kernel over active chunks.
@@ -1370,6 +1433,7 @@ def ssd3_fused_ragged_prefill_pallas(
         mimo_rank=mimo_rank,
         is_mimo=is_mimo,
     )
+    _validate_tuning_overrides(H, head_block, vmem_limit_bytes)
     is_interpret = bool(interpret)
     interpret_param = _resolve_interpret_param(interpret)
     R = mimo_rank
@@ -1415,21 +1479,58 @@ def ssd3_fused_ragged_prefill_pallas(
 
     geom = _get_tpu_vmem_geometry(interpret=is_interpret)
     assert geom is not None
-    vmem_capacity_bytes, num_sublanes, num_lanes, vmem_limit_bytes = geom
-    hg = _select_prefill_head_block(
-        H,
-        P,
-        N,
-        chunk_size,
-        R,
-        is_mimo=resolved_is_mimo,
-        input_dtype=vmem_in_dtype,
-        rec_dtype=rec_dtype,
-        vmem_capacity_bytes=vmem_capacity_bytes,
-        num_sublanes=num_sublanes,
-        num_lanes=num_lanes,
+    vmem_capacity_bytes, num_sublanes, num_lanes, default_vmem_limit_bytes = geom
+    resolved_tokens_bucket = (
+        num_tokens_bucket if num_tokens_bucket is not None else max_chunks * chunk_size
     )
+    tuned = (
+        get_tuned_params(
+            make_prefill_tuning_key(
+                num_heads=H,
+                head_dim=P,
+                d_state=N,
+                chunk_size=chunk_size,
+                mimo_rank=R,
+                is_mimo=resolved_is_mimo,
+                input_dtype=vmem_in_dtype,
+                rec_dtype=rec_dtype,
+                batch_size=resolved_tokens_bucket,
+            )
+        )
+        if head_block is None and vmem_limit_bytes is None
+        else None
+    )
+    resolved_vmem_limit = (
+        vmem_limit_bytes
+        if vmem_limit_bytes is not None
+        else (
+            tuned.vmem_limit_bytes
+            if tuned is not None
+            and tuned.vmem_limit_bytes is not None
+            and 0 < tuned.vmem_limit_bytes <= vmem_capacity_bytes
+            else default_vmem_limit_bytes
+        )
+    )
+    if head_block is not None:
+        hg: int | None = head_block
+    elif tuned is not None and tuned.head_block > 0 and H % tuned.head_block == 0:
+        hg = tuned.head_block
+    else:
+        hg = _select_prefill_head_block(
+            H,
+            P,
+            N,
+            chunk_size,
+            R,
+            is_mimo=resolved_is_mimo,
+            input_dtype=vmem_in_dtype,
+            rec_dtype=rec_dtype,
+            vmem_capacity_bytes=vmem_capacity_bytes,
+            num_sublanes=num_sublanes,
+            num_lanes=num_lanes,
+        )
     assert hg is not None
+    vmem_limit_bytes = resolved_vmem_limit
     num_hg = H // hg
 
     adt_t = packed.adt_c.astype(jnp.float32).reshape(max_chunks, num_hg, hg, block_len)

@@ -1138,6 +1138,7 @@ def _run_fused_ssd3_mixer3(
             chunk_size=chunk_size,
             mimo_rank=r,
             is_mimo=is_mimo,
+            num_tokens_bucket=num_tokens,
             interpret=interpret,
         )
 
