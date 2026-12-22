@@ -44,7 +44,7 @@ from vllm_torchtpu.layers.adapter.custom_ops.deepseek_v41.mhc_op import (
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
 from vllm_torchtpu.utils import (
-    RpaSmemPageTableModel,
+    HostScheduleModel,
     TokenLookbackModel,
     synchronize_tensors,
 )
@@ -816,7 +816,7 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
     ) -> _DecoderReplayInputs:
         device = positions.device
         num_tokens = positions.shape[0]
-        dec_starts = plan.replay_starts if plan is not None else None
+        dec_starts = plan.ced_replay_starts if plan is not None else None
         dec_ctx = _ctx_with_replay(
             forward_ctx, enc_starts, dec_starts, num_reqs, device
         )
@@ -938,7 +938,10 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
             if first_meta is not None
             else 1
         )
-        enc_starts = None if first_meta is None else first_meta.replay_starts_cpu
+        # The runner builds host_schedule only for HostScheduleModel subclasses on
+        # ALL-layout steps; it stays None otherwise (window starts default to 0).
+        host_schedule = None if first_meta is None else first_meta.host_schedule
+        enc_starts = None if host_schedule is None else host_schedule.replay_starts
 
         if not self._ced_enabled:
             engram_hashes, engram_mask = self._prepare_engram(
@@ -1007,9 +1010,6 @@ class DeepseekV41Model(upstream.DeepseekV4Model):
                 first_meta,
                 num_tokens,
                 get_dp_group().cpu_group,
-                window=self._ced_window,
-                prefix_replay=self._ced_prefix_replay,
-                compile_sizes=self._ced_compile_sizes,
             )
         if plan is not None and plan.padded_num_tokens == 0:
             zero_hidden = hidden.new_zeros((num_tokens, self.config.hidden_size))
@@ -1276,12 +1276,15 @@ def _validate_causal_lm_config(vllm_config: VllmConfig) -> None:
 
 
 class DeepseekV41ForCausalLM(
-    upstream.DeepseekV41LLMForCausalLM, TokenLookbackModel, RpaSmemPageTableModel
+    upstream.DeepseekV41LLMForCausalLM, HostScheduleModel, TokenLookbackModel
 ):
-    """DeepSeek-V4.1 causal LM on TPU implementing ``TokenLookbackModel``."""
+    """DeepSeek-V4.1 causal LM on TPU reading host schedule and token lookback."""
 
+    # HostScheduleModel makes the runner build AttentionMetadata.host_schedule,
+    # which CED replay planning reads. Upstream's token_lookback_depth property
+    # precedes TokenLookbackModel's default of 0 in the MRO. The RPA SMEM page
+    # table opt-out lives on the attention backend (metadata.AttentionBackend).
     model_cls = DeepseekV41Model
-    uses_rpa_smem_page_table = False
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         _validate_causal_lm_config(vllm_config)

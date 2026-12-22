@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import os
 import subprocess
 import sys
@@ -56,7 +57,10 @@ from vllm.v1.kv_cache_interface import KVCacheConfig
 
 from vllm_torchtpu.layers.adapter import token_padding
 from vllm_torchtpu.layers.adapter.custom_ops import deepseek_v41 as dsv41_ops
-from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+from vllm_torchtpu.layers.core.attention_metadata import (
+    AttentionMetadata,
+    HostScheduleSnapshot,
+)
 from vllm_torchtpu.models.vllm.deepseek_v41 import (
     ROPE_WORDS,
     ROW_WORDS,
@@ -88,6 +92,29 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 from vllm_torchtpu.runner.kv_cache_manager import KVCacheManager
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
 from vllm_torchtpu.spec_decode.utils import normalize_draft_config
+
+
+def _host_meta(
+    *,
+    host_query_start_loc: tuple[int, ...],
+    host_seq_lens: tuple[int, ...],
+    host_prompt_lens: tuple[int, ...],
+    host_replay_starts: tuple[int, ...] | None = None,
+    **meta_kwargs: Any,
+) -> AttentionMetadata:
+    """Build ``AttentionMetadata`` with the runner's ``host_schedule`` snapshot."""
+    meta = AttentionMetadata(**meta_kwargs)
+    meta.host_schedule = HostScheduleSnapshot(
+        query_start_loc=tuple(host_query_start_loc),
+        seq_lens=tuple(host_seq_lens),
+        prompt_lens=tuple(host_prompt_lens),
+        replay_starts=(
+            (0,) * len(host_seq_lens)
+            if host_replay_starts is None
+            else tuple(host_replay_starts)
+        ),
+    )
+    return meta
 
 
 class _StubCache(DsV41CacheMixin):
@@ -918,16 +945,16 @@ def test_full_vs_ced_replay_parity_aux_shift_and_garbage_prefix_isolation(
             attn.swa_cache_layer.kv_cache.zero_()
             attn.swa_cache_layer.kv_cache[3].fill_(float("nan"))
             rs = decoder_replay_starts if layer_idx >= 2 else None
-            meta_map[attn.swa_cache_layer.prefix] = AttentionMetadata(
+            meta_map[attn.swa_cache_layer.prefix] = _host_meta(
                 input_positions=pos.clone(),
                 block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
                 seq_lens=torch.tensor([8], dtype=torch.int32),
                 query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
                 request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-                query_start_loc_cpu=(0, 8),
-                seq_lens_cpu=(8,),
-                prompt_lens_cpu=(8,),
-                replay_starts_cpu=rs,
+                host_query_start_loc=(0, 8),
+                host_seq_lens=(8,),
+                host_prompt_lens=(8,),
+                host_replay_starts=rs,
             )
         return meta_map
 
@@ -951,7 +978,11 @@ def test_full_vs_ced_replay_parity_aux_shift_and_garbage_prefix_isolation(
         # bound on decoder layers L2..L3 to verify bit-exact narrowed parity.
         meta_bounded = _build_meta_map(lm_full, decoder_replay_starts=(4,))
         first_key = next(iter(meta_bounded))
-        meta_bounded[first_key].replay_starts_cpu = None
+        first_meta = meta_bounded[first_key]
+        assert first_meta.host_schedule is not None
+        first_meta.host_schedule = dataclasses.replace(
+            first_meta.host_schedule, replay_starts=(0,)
+        )
         orig_ctx_helper = model_mod._ctx_with_replay
         monkeypatch.setattr(
             model_mod,
@@ -1043,16 +1074,16 @@ def test_ced_zero_token_fast_exit_dp_sync_and_engram_staging(
     # yielding padded_num_tokens == 0 and skipping decoder_stage completely.
     ids = torch.tensor([1, 31, 3, 4], dtype=torch.int32)
     pos = torch.arange(4, dtype=torch.int32)
-    meta = AttentionMetadata(
+    meta = _host_meta(
         input_positions=pos,
         block_tables=torch.tensor([[1, 2, 3]], dtype=torch.int32),
         seq_lens=torch.tensor([4], dtype=torch.int32),
         query_start_loc=torch.tensor([0, 4], dtype=torch.int32),
         request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-        query_start_loc_cpu=(0, 4),
-        seq_lens_cpu=(4,),
-        prompt_lens_cpu=(12,),
-        replay_starts_cpu=None,
+        host_query_start_loc=(0, 4),
+        host_seq_lens=(4,),
+        host_prompt_lens=(12,),
+        host_replay_starts=None,
     )
     meta_map = {
         cast(
@@ -1080,7 +1111,7 @@ def test_ced_zero_token_fast_exit_dp_sync_and_engram_staging(
         lambda plan, *_a, **_kw: model_mod.ced_mod.DecoderReplayPlan(
             indices=(),
             query_start_loc=(0, 0),
-            replay_starts=(8,),
+            ced_replay_starts=(8,),
             padded_num_tokens=6,
             is_identity=False,
         ),
@@ -1459,16 +1490,16 @@ def test_inputs_embeds_and_tpu_dp_eager_embedding_materialization(
     meta_map = {
         cast(
             _StubAttention, cast(DeepseekV41DecoderLayer, lyr).attn
-        ).swa_cache_layer.prefix: AttentionMetadata(
+        ).swa_cache_layer.prefix: _host_meta(
             input_positions=pos.clone(),
             block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
             seq_lens=torch.tensor([8], dtype=torch.int32),
             query_start_loc=torch.tensor([0, 8], dtype=torch.int32),
             request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-            query_start_loc_cpu=(0, 8),
-            seq_lens_cpu=(8,),
-            prompt_lens_cpu=(8,),
-            replay_starts_cpu=None,
+            host_query_start_loc=(0, 8),
+            host_seq_lens=(8,),
+            host_prompt_lens=(8,),
+            host_replay_starts=None,
         )
         for lyr in lm_ced.model.layers
     }
@@ -1747,15 +1778,15 @@ def test_prepare_engram_explicit_lookback_dp_gather_and_tpu_staging(
     def _meta_for(
         model_obj: DeepseekV41ForCausalLM, positions_t: torch.Tensor, seq_len: int
     ) -> dict[str, AttentionMetadata]:
-        meta = AttentionMetadata(
+        meta = _host_meta(
             input_positions=positions_t,
             block_tables=torch.tensor([[1, 2]], dtype=torch.int32),
             seq_lens=torch.tensor([seq_len], dtype=torch.int32),
             query_start_loc=torch.tensor([0, positions_t.numel()], dtype=torch.int32),
             request_distribution=torch.tensor([0, 0, 1], dtype=torch.int32),
-            query_start_loc_cpu=(0, int(positions_t.numel())),
-            seq_lens_cpu=(seq_len,),
-            prompt_lens_cpu=(seq_len,),
+            host_query_start_loc=(0, int(positions_t.numel())),
+            host_seq_lens=(seq_len,),
+            host_prompt_lens=(seq_len,),
         )
         return {
             cast(
@@ -2371,16 +2402,16 @@ def test_composed_real_sublayers_4l_ced_forward_with_engram(
     for group in kv_cfg.kv_cache_groups:
         g_bt = torch.tensor([[next_bid, next_bid + 1]], dtype=torch.int32)
         next_bid += 2
-        g_meta = AttentionMetadata(
+        g_meta = _host_meta(
             input_positions=pos,
             block_tables=g_bt,
             seq_lens=torch.tensor([20], dtype=torch.int32),
             query_start_loc=torch.tensor([0, 20], dtype=torch.int32),
             request_distribution=torch.zeros(3, dtype=torch.int32),
-            query_start_loc_cpu=(0, 20),
-            seq_lens_cpu=(20,),
-            prompt_lens_cpu=(20,),
-            replay_starts_cpu=None,
+            host_query_start_loc=(0, 20),
+            host_seq_lens=(20,),
+            host_prompt_lens=(20,),
+            host_replay_starts=None,
         )
         for layer_name in group.layer_names:
             meta_dict[layer_name] = g_meta
