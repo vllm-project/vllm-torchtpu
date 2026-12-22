@@ -58,6 +58,14 @@ DEFER_KV_CONNECTOR_INIT_KEY = "tpu_defer_kv_connector_init"
 # HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
 EMIT_PLACEMENT_KEY = "tpu_emit_placement"
 
+# Opt-in on-device derivation of the SequenceLayoutKind.ALL MoE padding mask
+# from attn_metadata.query_start_loc[-1], eliminating the per-step host-to-device
+# copy from TokenPaddingState.update(). Off by default. Changes the compiled
+# graph, so NOT in HASH_IGNORED_ADDITIONAL_CONFIG_KEYS.
+# Removal condition: once validated across MoE topologies, promote to the
+# default for SequenceLayoutKind.ALL and remove this key.
+MOE_DEVICE_PADDING_MASK_KEY = "tpu_moe_device_padding_mask"
+
 
 def additional_config_bool(
     vllm_config: "VllmConfig | None",

@@ -89,6 +89,10 @@ from vllm.v1.outputs import (
 )
 
 from vllm_torchtpu import envs, model_features, rope_in_graph_flag, rope_patch, utils
+from vllm_torchtpu.additional_config_flags import (
+    MOE_DEVICE_PADDING_MASK_KEY,
+    additional_config_bool,
+)
 from vllm_torchtpu.block_major_pool import BlockMajorPoolLayout
 from vllm_torchtpu.compilation import shape_variants
 from vllm_torchtpu.compilation.decorators import tpu_compile
@@ -7278,7 +7282,28 @@ class TPUModelRunner(GPUModelRunner):
             )
             for module in self.model.modules()
         )
+        device_qsl_mask = additional_config_bool(
+            self.vllm_config, MOE_DEVICE_PADDING_MASK_KEY
+        )
         if envs.TPU_MOE_SKIP_PADDED_TOKENS or uses_mxfp4_moe:
+            if device_qsl_mask:
+                # TODO: extend device QSL padding mask to non-ALL layouts,
+                # MXFP4 MoE, and DFlashProposer (block-sized draft steps).
+                if self._pcp_enabled or self.pcp_manager is not None:
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask is only supported with "
+                        "SequenceLayoutKind.ALL (not prefill context "
+                        "parallelism)."
+                    )
+                if uses_mxfp4_moe:
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask does not support MXFP4 MoE layers."
+                    )
+                if isinstance(self.drafter, DFlashProposer):
+                    raise NotImplementedError(
+                        "tpu_moe_device_padding_mask does not support DFlash "
+                        "speculative decoding."
+                    )
             max_padded_tokens = self.max_num_tokens
             if isinstance(self.drafter, DFlashProposer):
                 # A DFlash draft forward can outgrow the largest target
@@ -7300,9 +7325,16 @@ class TPUModelRunner(GPUModelRunner):
                 max_padded_tokens,
                 self.device,
                 retain_host=lambda host: retain_h2d_source(self, host),
+                use_device_qsl_mask=device_qsl_mask,
                 **sequence_parallel,
             )
             token_padding.set_padding_state(self._token_padding_state)
+        elif device_qsl_mask:
+            logger.warning_once(
+                "additional_config[%r]=True has no effect without "
+                "TPU_MOE_SKIP_PADDED_TOKENS=1 or MXFP4 MoE.",
+                MOE_DEVICE_PADDING_MASK_KEY,
+            )
 
         # Last: arming needs the drafter's MTP layer and the padding mask.
         if envs.USE_MOE_TP_DECODE_KERNEL:

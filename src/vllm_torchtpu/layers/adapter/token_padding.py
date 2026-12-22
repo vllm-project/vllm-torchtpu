@@ -37,6 +37,9 @@ class TokenPaddingState:
     sequence_parallel_rank: torch.Tensor | None = None
     sequence_parallel_size: int = 1
     retain_host: Callable[[torch.Tensor], None] | None = None
+    # Derive padding mask in-graph from attn_metadata.query_start_loc[-1] for
+    # SequenceLayoutKind.ALL instead of uploading local_padding_mask each step.
+    use_device_qsl_mask: bool = False
 
     @classmethod
     def create(
@@ -47,6 +50,7 @@ class TokenPaddingState:
         sequence_parallel_rank: int | None = None,
         sequence_parallel_size: int = 1,
         retain_host: Callable[[torch.Tensor], None] | None = None,
+        use_device_qsl_mask: bool = False,
     ) -> "TokenPaddingState":
         local_padding_mask = torch.zeros(
             max_local_tokens, dtype=torch.bool, device=device
@@ -63,10 +67,13 @@ class TokenPaddingState:
             sequence_parallel_rank=rank,
             sequence_parallel_size=sequence_parallel_size,
             retain_host=retain_host,
+            use_device_qsl_mask=use_device_qsl_mask,
         )
 
     def update(self, local_valid_tokens: int, local_padded_tokens: int) -> None:
         """Write this rank's token padding mask without blocking the stream."""
+        if self.use_device_qsl_mask:
+            return
         host = torch.zeros(self.local_padding_mask.shape[0], dtype=torch.bool)
         host[local_valid_tokens:local_padded_tokens] = True
         if self.retain_host is not None:
@@ -74,6 +81,17 @@ class TokenPaddingState:
         self.local_padding_mask.copy_(host, non_blocking=True)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
+        if self.use_device_qsl_mask:
+            mask = _device_qsl_padding_mask(
+                self, num_tokens, is_sequence_parallel=False
+            )
+            if mask is None:
+                raise RuntimeError(
+                    "TokenPaddingState.get_local_padding_mask cannot derive a "
+                    "device mask without an active SequenceLayoutKind.ALL "
+                    "AttentionMetadata in ForwardContext."
+                )
+            return mask
         return self.local_padding_mask[:num_tokens]
 
 
@@ -96,7 +114,33 @@ class _RowSubsetPadding:
         self._base, self._select = base, select
 
     @property
+    def use_device_qsl_mask(self) -> bool:
+        return self._base.use_device_qsl_mask
+
+    def _resolve_device_qsl_mask(self) -> torch.Tensor | None:
+        if isinstance(self._base, _RowSubsetPadding):
+            base_mask = self._base._resolve_device_qsl_mask()
+        else:
+            base_mask = _device_qsl_padding_mask(
+                self._base,
+                self._base.local_padding_mask.shape[0],
+                is_sequence_parallel=False,
+            )
+        if base_mask is None:
+            return None
+        return self._select(base_mask)
+
+    @property
     def local_padding_mask(self) -> torch.Tensor:
+        if self.use_device_qsl_mask:
+            mask = self._resolve_device_qsl_mask()
+            if mask is None:
+                raise RuntimeError(
+                    "_RowSubsetPadding.local_padding_mask cannot derive a "
+                    "device mask without an active SequenceLayoutKind.ALL "
+                    "AttentionMetadata in ForwardContext."
+                )
+            return mask
         return self._select(self._base.local_padding_mask)
 
     def get_local_padding_mask(self, num_tokens: int) -> torch.Tensor:
@@ -144,25 +188,87 @@ def mark_padding(num_valid_tokens: int, num_padded_tokens: int) -> None:
         _padding_state.update(num_valid_tokens, num_padded_tokens)
 
 
+def _device_qsl_padding_mask(
+    state: TokenPaddingState, num_tokens: int, is_sequence_parallel: bool
+) -> torch.Tensor | None:
+    """Build bool padding mask [num_tokens] in-graph from query_start_loc[-1]."""
+    from vllm.forward_context import (
+        get_forward_context,
+        is_forward_context_available,
+    )
+
+    from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
+    from vllm_torchtpu.layers.core.sequence_layout import SequenceLayoutKind
+
+    if not is_forward_context_available():
+        return None
+    attn_metadata = get_forward_context().attn_metadata
+    if attn_metadata is None:
+        return None
+    meta: AttentionMetadata | None = None
+    if isinstance(attn_metadata, AttentionMetadata):
+        meta = attn_metadata
+    elif isinstance(attn_metadata, dict):
+        for candidate in attn_metadata.values():
+            if (
+                isinstance(candidate, AttentionMetadata)
+                and candidate.query_start_loc is not None
+            ):
+                meta = candidate
+                break
+    if meta is None:
+        return None
+    qsl = meta.query_start_loc
+    if not isinstance(qsl, torch.Tensor) or qsl.numel() == 0:
+        return None
+    if meta.sequence_layout_kind != SequenceLayoutKind.ALL.value:
+        # Padding-mask support is limited to SequenceLayoutKind.ALL.
+        return None
+    num_valid = qsl[-1]
+    row_idx = torch.arange(num_tokens, device=qsl.device, dtype=qsl.dtype)
+    if is_sequence_parallel:
+        if state.sequence_parallel_rank is None:
+            raise ValueError(
+                "Sequence-parallel MoE needs a TokenPaddingState created with "
+                "sequence_parallel_rank."
+            )
+        mask_len = state.local_padding_mask.shape[0]
+        if mask_len < state.sequence_parallel_size * num_tokens:
+            raise ValueError(
+                f"Sequence-parallel MoE padding mask length ({mask_len}) cannot "
+                f"cover tp_size ({state.sequence_parallel_size}) * "
+                f"num_tokens ({num_tokens})."
+            )
+        row_idx = row_idx + state.sequence_parallel_rank.to(qsl.dtype)[0] * num_tokens
+    return row_idx >= num_valid
+
+
 def _local_padding_mask(
     state: "TokenPaddingState | _RowSubsetPadding",
     num_tokens: int,
     is_sequence_parallel: bool,
-) -> torch.Tensor:
+) -> torch.Tensor | None:
     """The padding mask of this rank's `num_tokens` local rows.
 
     Under sequence-parallel MoE the rows are this TP rank's shard of the step.
     The shard is selected with the rank as a device tensor, not a Python int,
     so every TP rank traces the same graph.
     """
+    if isinstance(state, _RowSubsetPadding):
+        if is_sequence_parallel:
+            # This rank's shard is a slice of the step's rows in step order; a
+            # selection has no such shard.
+            raise NotImplementedError(
+                "Sequence-parallel MoE inside padding_of_rows is not supported."
+            )
+        if state.use_device_qsl_mask:
+            mask = state._resolve_device_qsl_mask()
+            return None if mask is None else mask[:num_tokens]
+        return state.get_local_padding_mask(num_tokens)
+    if state.use_device_qsl_mask:
+        return _device_qsl_padding_mask(state, num_tokens, is_sequence_parallel)
     if not is_sequence_parallel:
         return state.get_local_padding_mask(num_tokens)
-    if isinstance(state, _RowSubsetPadding):
-        # This rank's shard is a slice of the step's rows in step order; a
-        # selection has no such shard.
-        raise NotImplementedError(
-            "Sequence-parallel MoE inside padding_of_rows is not supported."
-        )
     if state.sequence_parallel_rank is None:
         raise ValueError(
             "Sequence-parallel MoE needs a TokenPaddingState created with "
@@ -212,16 +318,19 @@ def get_padding_mask_for_tokens(
     dp_size = int(dp_group.world_size) if dp_group is not None else 1
     pcp_size = int(pcp_group.world_size) if pcp_group is not None else 1
     if dp_size > 1 or pcp_size > 1:
-        local_padding = _padding_state.get_local_padding_mask(
-            num_tokens // (dp_size * pcp_size)
-        ).to(torch.int8)
+        local_mask = _local_padding_mask(
+            _padding_state, num_tokens // (dp_size * pcp_size), False
+        )
+        if local_mask is None:
+            return None
+        local_padding = local_mask.to(torch.int8)
         # TPU collectives may not support bool, so encode the mask as int8.
         if dp_group is not None and dp_size > 1:
             local_padding = dp_group.all_gather(local_padding, dim=0)
         if pcp_group is not None and pcp_size > 1:
             local_padding = pcp_group.all_gather(local_padding, dim=0)
         return local_padding.ne(0)
-    return _padding_state.get_local_padding_mask(num_tokens)
+    return _local_padding_mask(_padding_state, num_tokens, False)
 
 
 def zero_routing_weights_for_padding(
@@ -283,4 +392,6 @@ def mask_router_logits_for_padding(
     is_padding = _local_padding_mask(
         _padding_state, router_logits.shape[0], is_sequence_parallel
     )
+    if is_padding is None:
+        return router_logits
     return torch.where(is_padding[:, None], float("nan"), router_logits)

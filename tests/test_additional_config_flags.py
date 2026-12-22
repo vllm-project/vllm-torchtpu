@@ -24,6 +24,7 @@ from vllm_torchtpu.additional_config_flags import (
     ATTN_BATCHED_RPA_KEY,
     DENSE_SEQUENCE_PARALLEL_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_DEVICE_PADDING_MASK_KEY,
     MOE_REMOTE_SCATTER_KEY,
     additional_config_bool,
 )
@@ -36,6 +37,7 @@ BOOL_KEYS = [
     MOE_REMOTE_SCATTER_KEY,
     ATTN_BATCHED_RPA_KEY,
     EMIT_PLACEMENT_KEY,
+    MOE_DEVICE_PADDING_MASK_KEY,
 ]
 
 

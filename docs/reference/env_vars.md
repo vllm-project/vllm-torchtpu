@@ -153,6 +153,10 @@ RL and distillation workloads that compare TPU rollouts with an unfused `bfloat1
 
 Both are off by default; set both (`--additional-config '{"tpu_moe_topk_weights_float32": true, "tpu_moe_silu_bf16": true}'`) to reproduce the unfused `bfloat16` MoE's rounding.
 
+### On-device MoE padding mask
+
+`--additional-config '{"tpu_moe_device_padding_mask": true}'` (default `false`) derives the `SequenceLayoutKind.ALL` MoE padding mask on-device from `attn_metadata.query_start_loc[-1]` (with the `sequence_parallel_rank` offset when `TPU_MOE_SEQUENCE_PARALLEL=1`), skipping the per-step host-to-device copy in `TokenPaddingState.update()` even when the active token count varies per step. A non-bool value fails at startup, and it is included in the compile cache key because it changes the compiled graph. Prefill context parallelism (non-`ALL` layouts), MXFP4 MoE layers, and `DFlashProposer` speculative decoding raise `NotImplementedError`. Once validated across MoE topologies, this behavior becomes the default for `SequenceLayoutKind.ALL` and this key is removed.
+
 ---
 
 ## 4. Attention & KV Cache Layouts
