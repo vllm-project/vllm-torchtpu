@@ -22,6 +22,8 @@ from typing import Any
 
 import pytest
 
+from tests.tpu_release import tpu_device_owners, wait_for_tpu_release
+
 
 def _isolated_test_worker(target: Callable[[], None], result_queue: Any) -> None:
     try:
@@ -154,8 +156,6 @@ IN_CHECK_MARKER = "rank_{}.in_check"
 # Per-attempt limit for every rank to bring up its TPU. A healthy group takes
 # well under a minute; a rank stuck in START_SESSION gives up after ~8 min.
 INIT_TIMEOUT_SECONDS = 120
-RETRY_WAIT_SECONDS = 30
-_TPU_DEVICE_PREFIXES = ("/dev/vfio/", "/dev/accel")
 
 
 @dataclass(frozen=True)
@@ -165,6 +165,18 @@ class RankRecord:
     rank: int
     tpu_ready: bool
     reached_check: bool
+    # The rank wrote a result with an error (it was not just torn down).
+    failed: bool = False
+
+
+def _rank_failed(result_dir: Any, rank: int) -> bool:
+    import json
+
+    path = result_dir / f"rank_{rank}.json"
+    try:
+        return "error" in json.loads(path.read_text())
+    except (OSError, ValueError):
+        return False  # No result, or one cut off when the rank was killed.
 
 
 def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
@@ -173,6 +185,7 @@ def read_rank_records(result_dir: Any, world_size: int) -> list[RankRecord]:
             rank=rank,
             tpu_ready=(result_dir / TPU_READY_MARKER.format(rank)).exists(),
             reached_check=(result_dir / IN_CHECK_MARKER.format(rank)).exists(),
+            failed=_rank_failed(result_dir, rank),
         )
         for rank in range(world_size)
     ]
@@ -182,8 +195,15 @@ def init_failed_ranks(records: list[RankRecord]) -> list[int]:
     """Ranks that never brought up their TPU, if the attempt failed during
     TPU bring-up; empty when a rank reached `check`, whose failures are the
     test's own result. That includes a rank still stuck in bring-up while
-    another rank is in `check`: the group did come up, so it is not retried."""
+    another rank is in `check`: the group did come up, so it is not retried.
+    Also empty when a rank failed after bringing up its TPU and no rank
+    failed during bring-up: the ranks without a TPU were only torn down
+    with the group, and relaunching would repeat the same failure."""
     if any(r.reached_check for r in records):
+        return []
+    failed_after_bring_up = any(r.tpu_ready and r.failed for r in records)
+    failed_in_bring_up = any(not r.tpu_ready and r.failed for r in records)
+    if failed_after_bring_up and not failed_in_bring_up:
         return []
     return [r.rank for r in records if not r.tpu_ready]
 
@@ -205,23 +225,14 @@ def tpu_device_holders() -> list[str]:
     from pathlib import Path
 
     holders = []
-    for proc in Path("/proc").glob("[0-9]*"):
+    for pid in sorted(set(tpu_device_owners(include_self=True).values())):
         try:
-            fd_paths = list((proc / "fd").iterdir())
-            cmdline = (proc / "cmdline").read_bytes()
+            cmdline = Path(f"/proc/{pid}/cmdline").read_bytes()
         except OSError:
-            continue
-        fds = []
-        for fd in fd_paths:
-            # An fd can close while the scan runs; skip only that fd.
-            try:
-                fds.append(os.readlink(fd))
-            except OSError:
-                continue
-        if any(fd.startswith(_TPU_DEVICE_PREFIXES) for fd in fds):
-            cmd = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
-            own = " (this process)" if int(proc.name) == os.getpid() else ""
-            holders.append(f"{proc.name}{own} {cmd[:120]}")
+            continue  # The process exited after the scan found it.
+        cmd = cmdline.replace(b"\0", b" ").decode(errors="replace").strip()
+        own = " (this process)" if pid == os.getpid() else ""
+        holders.append(f"{pid}{own} {cmd[:120]}")
     return holders
 
 
@@ -280,13 +291,12 @@ def _run_torchrun_once(
             # workers run in their own session and would keep holding the chips.
             if process.poll() is None:
                 os.killpg(process.pid, signal.SIGTERM)
-                with contextlib.suppress(subprocess.TimeoutExpired):
+                try:
                     process.wait(timeout=60)
-                # torchrun can exit before a worker that ignores SIGTERM: kill
-                # what is left of the group, if anything.
-                with contextlib.suppress(ProcessLookupError):
-                    os.killpg(process.pid, signal.SIGKILL)
-                process.wait()
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(ProcessLookupError):
+                        os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
     return process.returncode, init_timed_out
 
 
@@ -300,7 +310,6 @@ def launch_torchrun_workers(
     timeout: float,
     init_timeout: float = INIT_TIMEOUT_SECONDS,
     max_attempts: int = 2,
-    retry_wait: float = RETRY_WAIT_SECONDS,
 ) -> Any:
     """Runs `script --worker` on `world_size` ranks; returns the completed
     process. Keep `timeout` under pytest's, so that this, not pytest, ends a
@@ -308,7 +317,10 @@ def launch_torchrun_workers(
 
     If some rank never brings up its TPU (an error, or no TPU within
     `init_timeout`) and no rank reached `check`, the group is relaunched
-    once. A failure inside `check` is not retried."""
+    once. `script --worker` must call `run_torchrun_worker`, which writes the
+    markers this reads: a group in which some rank has not written its
+    `tpu_ready` marker after `init_timeout` is stopped as a failed TPU
+    bring-up and started again."""
     import subprocess
     import sys
     import time
@@ -328,6 +340,9 @@ def launch_torchrun_workers(
     deadline = time.monotonic() + timeout
     outputs: list[str] = []
     returncode: int | None = None
+    # TODO(https://github.com/vllm-project/vllm-torchtpu/issues/4270): remove
+    # the relaunch once the cause of the failed TPU bring-up is found and
+    # fixed, and multichip launches no longer print "relaunching".
     for attempt in range(1, max_attempts + 1):
         _clear_attempt_files(result_dir, world_size)
         remaining = deadline - time.monotonic()
@@ -346,7 +361,7 @@ def launch_torchrun_workers(
         records = read_rank_records(result_dir, world_size)
         if not should_retry_launch(records, attempt=attempt, max_attempts=max_attempts):
             break
-        if deadline - time.monotonic() - retry_wait < init_timeout:
+        if deadline - time.monotonic() < init_timeout:
             outputs.append(
                 f"torchrun attempt {attempt} failed TPU bring-up; "
                 "no time left to relaunch"
@@ -357,11 +372,16 @@ def launch_torchrun_workers(
         line = (
             f"torchrun attempt {attempt}/{max_attempts}: TPU bring-up {how} on "
             f"ranks {init_failed_ranks(records)}; processes holding TPU devices: "
-            f"{holders or 'none'}; relaunching in {retry_wait:.0f}s"
+            f"{holders or 'none'}; relaunching once they are released"
         )
         print(line, flush=True)
         outputs.append(line)
-        time.sleep(retry_wait)
+        try:
+            # Leave the relaunch its bring-up time.
+            wait_for_tpu_release(deadline - time.monotonic() - init_timeout)
+        except RuntimeError as exc:
+            outputs.append(f"not relaunching: {exc}")
+            break
     return subprocess.CompletedProcess(command, returncode, "\n".join(outputs), "")
 
 

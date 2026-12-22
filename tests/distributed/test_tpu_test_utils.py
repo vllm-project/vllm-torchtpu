@@ -61,9 +61,14 @@ def test_torchrun_worker_env_skips_without_torch_tpu(monkeypatch):
 
 def _records(*stages: str) -> list[RankRecord]:
     """One record per rank: "none" (never brought up its TPU), "ready" or
-    "check"."""
+    "check", with "!" if the rank wrote a result with an error."""
     return [
-        RankRecord(rank, tpu_ready=stage != "none", reached_check=stage == "check")
+        RankRecord(
+            rank,
+            tpu_ready=stage.rstrip("!") != "none",
+            reached_check=stage.rstrip("!") == "check",
+            failed=stage.endswith("!"),
+        )
         for rank, stage in enumerate(stages)
     ]
 
@@ -82,6 +87,11 @@ def _records(*stages: str) -> list[RankRecord]:
         (("ready", "none", "ready", "ready"), 2, False, [1]),
         # All ranks up but none reached check (vLLM init failed): not retried.
         (("ready",) * 4, 1, False, []),
+        # A rank failed in bring-up; the others failed with it: relaunch.
+        (("ready!", "none!", "ready!", "ready"), 1, True, [1]),
+        # A rank failed after bring-up and the group was torn down before the
+        # slower ranks brought up their TPU: not retried.
+        (("ready!", "ready", "none", "none"), 1, False, []),
     ],
 )
 def test_should_retry_launch(stages, attempt, retry, failed):
@@ -94,9 +104,11 @@ def test_read_rank_records_from_markers(tmp_path):
     (tmp_path / TPU_READY_MARKER.format(0)).touch()
     (tmp_path / IN_CHECK_MARKER.format(0)).touch()
     (tmp_path / TPU_READY_MARKER.format(1)).touch()
+    (tmp_path / "rank_1.json").write_text(json.dumps({"rank": 1, "error": "x"}))
+    (tmp_path / "rank_2.json").write_text('{"rank": 2, "err')  # cut off
     assert read_rank_records(tmp_path, 3) == [
         RankRecord(0, tpu_ready=True, reached_check=True),
-        RankRecord(1, tpu_ready=True, reached_check=False),
+        RankRecord(1, tpu_ready=True, reached_check=False, failed=True),
         RankRecord(2, tpu_ready=False, reached_check=False),
     ]
 
@@ -122,10 +134,11 @@ def _fake_attempts(monkeypatch, tmp_path, outcomes):
 
     monkeypatch.setattr(tpu_test_utils, "_run_torchrun_once", run_once)
     monkeypatch.setattr(tpu_test_utils, "tpu_device_holders", lambda: [])
+    monkeypatch.setattr(tpu_test_utils, "wait_for_tpu_release", lambda _timeout: None)
     return calls, timeouts
 
 
-def _launch(tmp_path, timeout=600, retry_wait=0):
+def _launch(tmp_path, timeout=600):
     return tpu_test_utils.launch_torchrun_workers(
         "script.py",
         tmp_path,
@@ -134,7 +147,6 @@ def _launch(tmp_path, timeout=600, retry_wait=0):
         cwd=tmp_path,
         timeout=timeout,
         init_timeout=60,
-        retry_wait=retry_wait,
     )
 
 
@@ -169,10 +181,52 @@ def test_launch_does_not_relaunch_past_the_timeout(monkeypatch, tmp_path):
     """Both attempts share the caller's timeout: with too little of it left
     for another bring-up, the launcher does not relaunch."""
     calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
-    completed = _launch(tmp_path, timeout=100, retry_wait=50)
+    completed = _launch(tmp_path, timeout=50)
     assert len(calls) == 1
     assert "no time left to relaunch" in completed.stdout
     assert completed.returncode == 1
+
+
+def test_launch_waits_for_the_chips_before_relaunching(monkeypatch, tmp_path):
+    """The relaunch waits until no other process holds a chip, for at most
+    what the deadline leaves after the relaunch's own bring-up time."""
+    now = [0.0]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
+    waits = []
+    monkeypatch.setattr(tpu_test_utils, "wait_for_tpu_release", waits.append)
+    completed = _launch(tmp_path, timeout=600)
+    assert completed.returncode == 0
+    assert len(calls) == 2
+    assert waits == [600 - 60]
+
+
+def test_launch_does_not_relaunch_while_a_chip_stays_held(monkeypatch, tmp_path):
+    """A chip still held when the wait runs out means the relaunch would fail
+    the same way: the launcher stops and says why."""
+    calls, _ = _fake_attempts(monkeypatch, tmp_path, [([0], False), ([0, 1], True)])
+
+    def still_held(_timeout):
+        raise RuntimeError("TPU still held after 540s by {'/dev/vfio/0': 123}")
+
+    monkeypatch.setattr(tpu_test_utils, "wait_for_tpu_release", still_held)
+    completed = _launch(tmp_path)
+    assert len(calls) == 1
+    assert "not relaunching: TPU still held" in completed.stdout
+    assert completed.returncode == 1
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc"), reason="needs /proc")
+def test_tpu_device_holders_names_each_holder_once(monkeypatch):
+    """One line per holding process, pytest itself marked as such."""
+    me = os.getpid()
+    monkeypatch.setattr(
+        tpu_test_utils,
+        "tpu_device_owners",
+        lambda *, include_self: {"/dev/vfio/0": me, "/dev/vfio/1": me},
+    )
+    (holder,) = tpu_test_utils.tpu_device_holders()
+    assert holder.startswith(f"{me} (this process) ")
 
 
 def test_launch_gives_the_relaunch_only_the_time_left(monkeypatch, tmp_path):
