@@ -757,9 +757,19 @@ def fused_ep_moe_v2(
         # trade measures +2.80% at 2048 local tokens and negative at every
         # smaller shape, so it is taken only where the routing plan in front
         # of the collective is longer than the scatters behind it. Same bits
-        # either way; only the queue moves.
+        # either way; only the queue moves. The row scales the scale slab
+        # scatters are repeated per pick before the fence: they need only the
+        # payload, and built behind it their relayout (~6.5 us at 8192
+        # tokens) would wait for the rows to land.
+        scale_bits = (
+            jnp.repeat(cast(jax.Array, scale_bits_g), topk)
+            if form.quantized_activations
+            else None
+        )
         if t_local >= AGQ_MIN_LOCAL_TOKENS:
-            slab_row, q_g = lax.optimization_barrier((slab_row, q_g))
+            slab_row, scale_bits, q_g = lax.optimization_barrier(
+                (slab_row, scale_bits, q_g)
+            )
         token_gather = shard_token_gather(
             routing, me, shard_stride=ragged_stride, rows=slab_row
         )
@@ -794,7 +804,6 @@ def fused_ep_moe_v2(
         # dropped; nothing reads them, and the slab's own rows are the same
         # either way.
         if form.quantized_activations:
-            scale_bits = jnp.repeat(cast(jax.Array, scale_bits_g), topk)
             scale_rows = act_scale_slab_rows(ragged_stride)
             scale_slab = lax.bitcast_convert_type(
                 jnp.zeros((scale_rows * HIDDEN_LANE_BLOCK,), jnp.int32)
