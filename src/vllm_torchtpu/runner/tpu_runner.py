@@ -516,9 +516,15 @@ class _PredictedPositions:
     def matches(
         self, host_positions: torch.Tensor, host_seq_lens: torch.Tensor
     ) -> bool:
-        return np.array_equal(
-            self.host_positions, host_positions.numpy()
-        ) and np.array_equal(self.host_seq_lens, host_seq_lens.numpy())
+        return _same_array(self.host_positions, host_positions.numpy()) and (
+            _same_array(self.host_seq_lens, host_seq_lens.numpy())
+        )
+
+
+def _same_array(a: np.ndarray, b: np.ndarray) -> bool:
+    """np.array_equal for arrays of one dtype (another dtype: False), at a
+    fraction of its cost on the few-element arrays of a decode step."""
+    return a.shape == b.shape and a.dtype == b.dtype and a.tobytes() == b.tobytes()
 
 
 logger = init_logger(__name__)
@@ -3959,7 +3965,7 @@ class TPUModelRunner(GPUModelRunner):
             )
         if zero_pad_tail:
             # Zero out to avoid spurious values from prev iteration.
-            self.input_ids_cpu[
+            self.input_ids_cpu.numpy()[
                 total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
         cur_input_indices, pre_next_tokens_indices = (
@@ -3983,7 +3989,7 @@ class TPUModelRunner(GPUModelRunner):
             extra_key=cur_input_indices.tobytes() + pre_next_tokens_indices.tobytes(),
         )
         if self.uses_mrope and zero_pad_tail:
-            self.mrope_positions.cpu[
+            self.mrope_positions.np[
                 :, total_num_scheduled_tokens:padded_total_num_scheduled_tokens
             ] = 0
         if use_max_model_len:
@@ -4165,9 +4171,11 @@ class TPUModelRunner(GPUModelRunner):
             decode_only_buckets.is_decode_only(local_padded_total_num_scheduled_tokens)
         ), "a decode-only token bucket was scheduled a multi-token request"
         if self.mamba_slot_read_offsets is None:
-            self._request_distribution_cpu[0] = chunk_num_decode
-            self._request_distribution_cpu[1] = chunk_static_verify_end
-            self._request_distribution_cpu[2] = rd_num_reqs
+            self._request_distribution_cpu.numpy()[:] = (
+                chunk_num_decode,
+                chunk_static_verify_end,
+                rd_num_reqs,
+            )
 
         if (
             can_cache_decode_metadata
