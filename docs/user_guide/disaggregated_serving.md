@@ -60,6 +60,13 @@ default to `0`). A zero block size disables alignment. Set the boolean
 `destination_drop_eagle_block` (default `false`) to the decoder's EAGLE block
 drop setting, not merely whether speculative decoding is enabled.
 
+Also set `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` on the **decoder**. Because aligned
+handoffs produce the same prefix for repeated prompts or follow-ups in the same
+block, a decode-local prefix cache hit can cover the full handoff and pull
+nothing; without `TPU_RAIDEN_PREFIX_AWARE_LOAD=1` (off by default), the
+consumer does not release the producer's registration and the producer holds
+those blocks until `TPU_P2P_WAIT_PULL_TIMEOUT`.
+
 The producer stops where it publishes the recurrent state so the decoder
 can reuse that checkpoint on a later turn. Sliding-window page reclamation
 and transfer also use the same prefix. The decoder recomputes the suffix:

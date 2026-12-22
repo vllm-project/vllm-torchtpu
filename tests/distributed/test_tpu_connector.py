@@ -9569,7 +9569,7 @@ class TestStage3HandoffAlign:
 
         monkeypatch.setattr(kv_cache_utils, "NONE_HASH", None, raising=False)
         kv_cache_utils.init_none_hash(sha256)
-        cfg = _make_vllm_config(is_producer=True)
+        cfg = _make_vllm_config(is_producer=True, block_size=8)
         cfg.num_hash_lookahead_tokens = 1 if unit == 32 else 0
         cfg.kv_transfer_config.kv_connector_extra_config = {
             "destination_hash_block_size": unit,
