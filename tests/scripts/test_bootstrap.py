@@ -4422,6 +4422,38 @@ class TestBootstrapUnits(unittest.TestCase):
                                 (tag, step.get("key")),
                             )
                             checked_split_steps.add(step["key"])
+        cpu_prefixes = [
+            config.get("location-prefix")
+            for step in uploaded["cpu"]
+            for plugin in step.get("plugins", [])
+            if isinstance(plugin, dict)
+            for name, config in plugin.items()
+            if name.partition("#")[0] in tests_plugin_names
+        ]
+        self.assertTrue(cpu_prefixes)
+        for prefix in cpu_prefixes:
+            self.assertIsInstance(prefix, str)
+            self.assertTrue(prefix.endswith("/"), prefix)
+        self.assertEqual(len(cpu_prefixes), len(set(cpu_prefixes)), cpu_prefixes)
+        cpu_by_key = {s["key"]: s for s in uploaded["cpu"] if "key" in s}
+        self.assertEqual(cpu_by_key["unit_tests_cpu_pr"].get("parallelism"), 12)
+        # PR and nightly CPU steps must collect the exact same file set so an
+        # edit to one pattern cannot silently drop tests from PR builds.
+        cpu_patterns: dict[str, tuple[str | None, str | None]] = {}
+        for key in ("unit_tests_cpu_pr", "unit_tests_cpu_nightly"):
+            for plugin in cpu_by_key[key].get("plugins", []):
+                if not isinstance(plugin, dict):
+                    continue
+                for name, config in plugin.items():
+                    if name.partition("#")[0] in tests_plugin_names:
+                        cpu_patterns[key] = (
+                            config.get("test-file-pattern"),
+                            config.get("test-file-exclude-pattern"),
+                        )
+        self.assertEqual(
+            cpu_patterns["unit_tests_cpu_pr"],
+            cpu_patterns["unit_tests_cpu_nightly"],
+        )
         self.assertTrue(
             {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
                 checked_split_steps
