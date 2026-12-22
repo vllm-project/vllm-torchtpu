@@ -19,6 +19,8 @@ local image = cdk.var('IMAGE', 'us-central1-docker.pkg.dev/cloud-ullm-inference-
 local idle = cdk.var('IDLE_MIN', '40');
 local taskTimeout = cdk.var('TASK_TIMEOUT_S', '3600');
 local ccCap = cdk.var('CC_CAP_GB', '32');
+// Pod memory (limit = request): 900Gi fits every v7x node; shared-capacity nodes allow ~935Gi.
+local mem = cdk.var('MEM', '900Gi');
 local ccPrefix = 'gs://cloud-devkit/compile-cache/v2/users/%s/%s' % [cdk.user, cdk.recipeName];
 
 local script = (importstr 'compile_cache.sh') + |||
@@ -67,8 +69,8 @@ local script = (importstr 'compile_cache.sh') + |||
 local server = cdk.container('server', image, script,
   env={ IDLE_MIN: idle, TASK_TIMEOUT_S: taskTimeout, IMAGE: image, CC_CAP_GB: ccCap, CC_PREFIX: ccPrefix },
   resources={
-    limits: { 'google.com/tpu': 4, memory: '900Gi', cpu: '200' },
-    requests: { 'google.com/tpu': 4, memory: '900Gi', cpu: '32' },
+    limits: { 'google.com/tpu': 4, memory: mem, cpu: '200' },
+    requests: { 'google.com/tpu': 4, memory: mem, cpu: '32' },
   },
   volumeMounts=[{ name: 'dshm', mountPath: '/dev/shm' }],
   pullPolicy='IfNotPresent');

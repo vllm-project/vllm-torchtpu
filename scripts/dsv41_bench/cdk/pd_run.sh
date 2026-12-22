@@ -9,6 +9,7 @@
 #   RECIPE          workbench recipe as registered (README.md here)  shyhuang-dsv41-workbench
 #   IMAGE           image, pinned by digest                           the baseline digest below
 #   CLUSTER         cdk cluster; empty = cdk's default                ""
+#   MEM             pod memory; empty = the recipe's 900Gi            ""
 #   AGENTX_SECONDS  measured window                                   3600
 #   P_USERS         AgentX users on the one P host (see p_task.sh)    800
 #   P_JOB, D_JOB    reuse ready workbenches instead of creating two   ""
@@ -18,7 +19,7 @@ set -euo pipefail
 name=${1:?usage: pd_run.sh <name>}
 RECIPE=${RECIPE:-shyhuang-dsv41-workbench}
 IMAGE=${IMAGE:-us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0}
-CLUSTER=${CLUSTER:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
+CLUSTER=${CLUSTER:-} MEM=${MEM:-} AGENTX_SECONDS=${AGENTX_SECONDS:-3600} P_USERS=${P_USERS:-800} CDK=${CDK:-cdk} TAGS=${TAGS:-workbench}
 repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel); head=$(git -C "$repo" rev-parse --short=10 HEAD)
 work=$(mktemp -d); trap 'rm -rf "$work"' EXIT
 git -C "$repo" archive HEAD | { mkdir -p "$work/tree"; tar -x -C "$work/tree"; }
@@ -26,7 +27,7 @@ log() { echo "$(date -u +%FT%TZ) [pd_run $name] $*"; }
 
 create() {  # create <role>: a workbench job mapping this HEAD; prints its id
   $CDK job create "$RECIPE" -t "$TAGS" ${CLUSTER:+--cluster "$CLUSTER"} \
-    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=10800 2>&1 \
+    --map-dir "$work/tree:slice:/workspace/vllm-torchtpu" IMAGE="$IMAGE" TASK_TIMEOUT_S=10800 ${MEM:+MEM="$MEM"} 2>&1 \
     | awk '/successfully created/{print $2}'
 }
 prefix() {  # prefix <job>: output prefix of its newest ready pod (a reclaimed pod restarts under a new one)

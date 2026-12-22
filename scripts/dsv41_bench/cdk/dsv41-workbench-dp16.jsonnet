@@ -23,6 +23,8 @@ local idle = cdk.var('IDLE_MIN', '30');
 local taskTimeout = cdk.var('TASK_TIMEOUT_S', '2700');
 local weights = cdk.var('WEIGHTS_URI', 'gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash');
 local ccCap = cdk.var('CC_CAP_GB', '32');
+// Pod memory (limit = request): 900Gi fits every v7x node; shared-capacity nodes allow ~935Gi.
+local mem = cdk.var('MEM', '900Gi');
 local ccPrefix = 'gs://cloud-devkit/compile-cache/v2/users/%s/%s' % [cdk.user, cdk.recipeName];
 
 local fieldEnv(path) = { valueFrom: { fieldRef: { fieldPath: path } } };
@@ -130,8 +132,8 @@ local server = cdk.container('server', image, script,
     PYTHONUNBUFFERED: '1',
   },
   resources={
-    limits: { 'google.com/tpu': 4, memory: '900Gi', cpu: '200' },
-    requests: { 'google.com/tpu': 4, memory: '900Gi', cpu: '32' },
+    limits: { 'google.com/tpu': 4, memory: mem, cpu: '200' },
+    requests: { 'google.com/tpu': 4, memory: mem, cpu: '32' },
   },
   volumeMounts=[{ name: 'dshm', mountPath: '/dev/shm' }],
   pullPolicy='IfNotPresent') + {
