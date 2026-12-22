@@ -242,8 +242,9 @@ def test_single_host_replicas_match_original_layer(
     _assert_outputs_match(actual, reference, rows, groups)
 
 
-# This test runs per PR, unlike the rest of this file. Without it, no per-PR
-# test reads a group's expert ids from the routing exchange.
+# The expert-id tests in this file run per PR, and the rest run nightly.
+# Without them, no per-PR test reads a group's expert ids from the routing
+# exchange.
 @pytest.mark.parametrize("routing_exchange", ROUTING_EXCHANGES)
 @pytest.mark.parametrize(
     "groups,rows",
@@ -461,31 +462,19 @@ def test_fp4_replicas_match_original_layer(case, rows):
         )
 
 
-@pytest.mark.nightly
-@pytest.mark.parametrize(
-    "groups,rows",
-    [
-        pytest.param(((0, 1), (2, 3), (4, 5), (6, 7)), 256, id="tp2-whole-blocks"),
-        pytest.param(_TP4_PERMUTED, 7, id="tp4-wire-padding"),
-        pytest.param(_TP4_PERMUTED, 1, id="tp4-empty-members"),
-    ],
-)
-def test_split_stages_with_replicas_are_bit_exact(single_host_mesh, groups, rows):
-    """route, a reordered gather, compute == fused, with route's padding live.
-
-    Below one block of rows per member, route returns more rows than the
-    layer computes (replica_wire_rows); compute must drop exactly those.
-    """
-    mesh = single_host_mesh
+def _run_split_stages(mesh, rank, inputs, groups, **kwargs):
+    """Returns the fused layer's result, then the result of route, a
+    reordered gather of q, and compute."""
     ep = mesh.shape[AXIS]
-    rank, inputs = _make_inputs(mesh, groups, rows, WeightFormat.FP8)
+    rows = inputs[0].shape[0] // ep
     common = dict(
-        topk=4,
+        topk=_TOPK,
         renormalize=True,
         mesh=mesh,
         capacity=128,
         weight_format=WeightFormat.FP8,
         token_replica_groups=groups,
+        **kwargs,
     )
     fused = jax.jit(lambda r, *a: fused_ep_moe_v2(*a, rank=r, **common))(rank, *inputs)
     q, weights, payload = jax.jit(
@@ -508,4 +497,56 @@ def test_split_stages_with_replicas_are_bit_exact(single_host_mesh, groups, rows
             **common,
         )
     )(rank, (q_g, weights, payload), *inputs)
+    return fused, split
+
+
+@pytest.mark.nightly
+@pytest.mark.parametrize(
+    "groups,rows",
+    [
+        pytest.param(((0, 1), (2, 3), (4, 5), (6, 7)), 256, id="tp2-whole-blocks"),
+        pytest.param(_TP4_PERMUTED, 7, id="tp4-wire-padding"),
+        pytest.param(_TP4_PERMUTED, 1, id="tp4-empty-members"),
+    ],
+)
+def test_split_stages_with_replicas_are_bit_exact(single_host_mesh, groups, rows):
+    """route, a reordered gather, compute == fused, with route's padding live.
+
+    Below one block of rows per member, route returns more rows than the
+    layer computes (replica_wire_rows); compute must drop exactly those.
+    """
+    mesh = single_host_mesh
+    rank, inputs = _make_inputs(mesh, groups, rows, WeightFormat.FP8)
+    fused, split = _run_split_stages(mesh, rank, inputs, groups)
+    np.testing.assert_array_equal(np.asarray(split), np.asarray(fused))
+
+
+@pytest.mark.parametrize(
+    "groups,rows",
+    [
+        pytest.param(_TP2_PERMUTED, 24, id="tp2-permuted-padding"),
+        pytest.param(_TP4_PERMUTED, 7, id="tp4-wire-padding"),
+    ],
+)
+def test_split_stages_with_replicas_return_every_rows_expert_ids(
+    single_host_mesh, groups, rows
+):
+    """The compute stage reads the other members' expert ids from the route
+    stage's padded payloads and returns the same ids as the fused stage."""
+    mesh = single_host_mesh
+    rank, inputs = _make_inputs(mesh, groups, rows, WeightFormat.FP8)
+    (fused, fused_ids), (split, split_ids) = _run_split_stages(
+        mesh,
+        rank,
+        inputs,
+        groups,
+        # The EP ranks are not in mesh order, so the test fails if the
+        # returned ids are in mesh order.
+        mesh_ep_ranks=REORDERED_MESH,
+        return_expert_ids=True,
+    )
+    scores = layer._apply_scoring_fn(inputs[-1], "softmax")
+    want = np.asarray(jax.lax.top_k(scores, _TOPK)[1])
+    np.testing.assert_array_equal(np.asarray(fused_ids), want)
+    np.testing.assert_array_equal(np.asarray(split_ids), want)
     np.testing.assert_array_equal(np.asarray(split), np.asarray(fused))
