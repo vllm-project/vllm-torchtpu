@@ -169,7 +169,9 @@ for phase in $PHASES; do
       (( PIPESTATUS[0] == 2 )) && { log "STOP at 1b: phase 2 skipped"; exit 0; } ;;
     2)
       proxy_up 2 "${SYS_SLOTS:-11}" 0 0
+      curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_start.prom"
       agentx 2 "${SYS_USERS:-570}"
+      curl -sf --max-time 30 "$D_IP:$D_PORT/metrics" > "$OUT/d_end.prom"
       python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c${SYS_USERS:-570}" --proxy-log "$OUT/proxy_2.log" \
         | tee -a "$OUT/verdict" ;;
     *) log "unknown phase $phase"; exit 2 ;;

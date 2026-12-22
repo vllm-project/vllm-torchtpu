@@ -1462,6 +1462,7 @@ async def _handle_completions(api: str, request: Request):
                 flush=True,
             )
             first = True
+            t_chunks = []  # D chunk arrival times: early-vs-late decode pace per request
             d_forwarded, d_rank = forwarded, None
             _d_client = decode_client_info
             if d_hashes is None and not client_rank and _DECODE_DP != _SESSION_AFFINITY_DP:
@@ -1502,8 +1503,16 @@ async def _handle_completions(api: str, request: Request):
                           flush=True,
                       )
                       first = False
+                  t_chunks.append(time.perf_counter())
                   yield chunk
             finally:
+                if len(t_chunks) > 41:
+                    print(
+                        f"PERF PROXY stream_end req_id={request_id} chunks={len(t_chunks)} "
+                        f"early_gap_ms={(t_chunks[41] - t_chunks[1]) * 25.0:.1f} "
+                        f"mean_gap_ms={(t_chunks[-1] - t_chunks[1]) * 1000.0 / (len(t_chunks) - 2):.1f}",
+                        flush=True,
+                    )
                 if d_rank is not None:
                     _DECODE_ROUTER.release(d_rank)
                 if reserved is not None:
