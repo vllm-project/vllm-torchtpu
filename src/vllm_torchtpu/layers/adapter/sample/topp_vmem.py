@@ -169,7 +169,8 @@ def _lane_reduce(acc):
     return c
 
 
-def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=False):
+def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=False,
+            packed=False):
     """bf16-rounded masses (f32, lane-replicated ``[rb, 128]``) of the rows'
     values ``>= thr`` for each ``thr`` in ``thrs``, in XLA's order. One pass
     over the tiles: the windows' (and thresholds') independent accumulation
@@ -178,18 +179,37 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=Fals
     ``cmax`` (SMEM, optional): per chunk of ``chunk`` tiles (same offset in
     every window) the max over the chunk's values. A chunk whose max is below
     every threshold adds only +0.0 to each accumulator, so it is skipped:
-    the sums are unchanged bit for bit."""
+    the sums are unchanged bit for bit.
+
+    ``packed``: ``x_ref`` uint32 [rb, vocab], each word one bf16 value in
+    both halves, and two thresholds per bf16 vreg (`_pack_thresholds`): bf16
+    compares against the thresholds' bf16 ceilings and bf16 adds, as in
+    `_masses_1row_packed`."""
+    if packed != (x_ref.dtype == jnp.uint32):
+        raise ValueError(f"packed={packed} takes {'uint32' if packed else 'bf16'} rows")
     rb = x_ref.shape[0]
     starts = list(range(0, ntiles, win))
     lens = [min(win, ntiles - st) for st in starts]
-    nt = len(thrs)
     nw = len(starts)
+    ops = _pack_thresholds(thrs) if packed else thrs
+    nt = len(ops)
 
-    def load(c):
-        start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
-        return x_ref[:, pl.ds(start, VOCAB_TILE)].astype(jnp.float32)
+    if packed:
+        def load(c):
+            start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
+            return pltpu.bitcast(x_ref[:, pl.ds(start, VOCAB_TILE)], jnp.bfloat16)
+    else:
+        def load(c):
+            start = pl.multiple_of(c * VOCAB_TILE, VOCAB_TILE)
+            return x_ref[:, pl.ds(start, VOCAB_TILE)].astype(jnp.float32)
 
-    if native:  # bf16 accumulators, native bf16 adds
+    if packed:
+        def sel(x, t):
+            return jnp.where(x >= t, x, jnp.zeros_like(x))
+
+        def add(a, b):
+            return a + b
+    elif native:  # bf16 accumulators, native bf16 adds
         def sel(x, t):
             return jnp.where(x >= t, x, 0.0).astype(jnp.bfloat16)
 
@@ -207,7 +227,7 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=Fals
         for w in ws:
             x = load(starts[w] + i)
             for t in range(nt):
-                accs[w * nt + t] = add(accs[w * nt + t], sel(x, thrs[t]))
+                accs[w * nt + t] = add(accs[w * nt + t], sel(x, ops[t]))
         return tuple(accs)
 
     def step(ws):
@@ -216,7 +236,7 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=Fals
     accs = []
     for w in range(nw):
         x = load(starts[w])
-        accs += [sel(x, t) for t in thrs]
+        accs += [sel(x, t) for t in ops]
     accs = tuple(accs)
     short = min(lens)
     first = 1
@@ -242,11 +262,20 @@ def _masses(x_ref, thrs, *, ntiles, win, unroll, cmax=None, chunk=8, native=Fals
     longer = [w for w in range(nw) if lens[w] > short]
     if longer:
         accs = lax.fori_loop(short, max(lens), step(longer), accs, unroll=unroll)
-    out = []
+    totals = []
     for t in range(nt):
+        if packed:
+            total = accs[t]
+            for w in range(1, nw):
+                total = total + accs[w * nt + t]
+            totals += _unpack_halves(total)
+            continue
         total = accs[t].astype(jnp.float32)
         for w in range(1, nw):
             total = _rb(total + accs[w * nt + t].astype(jnp.float32))
+        totals.append(total)
+    out = []
+    for total in totals[: len(thrs)]:
         m = _lane_reduce(total)[:, :1]
         out.append(jnp.broadcast_to(m, (rb, VOCAB_TILE)))
     return out
@@ -296,33 +325,105 @@ def _masses_1row(x_ref, thrs, *, ntiles, unroll, native=False):
     return out
 
 
-def _kernel_1row(p_ref, x_ref, o_ref, *, depth, ntiles, unroll, native):
+def _bf16_ceil_bits(t):
+    """High 16 bits of the smallest bf16 >= finite f32 ``t`` (for bf16 ``x``,
+    ``f32(x) >= t`` iff ``x >= that bf16``), in the high half of a uint32."""
+    bits = lax.bitcast_convert_type(t, jnp.uint32)
+    up = ((bits & jnp.uint32(0xFFFF)) != 0) & ((bits >> 31) == 0)
+    step = jnp.where(up, jnp.uint32(0x10000), jnp.uint32(0))
+    return (bits & jnp.uint32(0xFFFF0000)) + step
+
+
+def _pack_thresholds(thrs):
+    """Thresholds (f32 [r, 128]) two per bf16 [2r, 128] vreg: the first's
+    bf16 ceiling in the high halves of the words, the second's in the low
+    halves (an odd count repeats the last)."""
+    out = []
+    for i in range(0, len(thrs), 2):
+        a, b = thrs[i], thrs[min(i + 1, len(thrs) - 1)]
+        w = _bf16_ceil_bits(a) | (_bf16_ceil_bits(b) >> 16)
+        out.append(pltpu.bitcast(w, jnp.bfloat16))
+    return out
+
+
+def _unpack_halves(acc):
+    """A packed bf16 accumulator's two chains as f32: high halves, low halves."""
+    u = pltpu.bitcast(acc, jnp.uint32)
+    halves = (u & jnp.uint32(0xFFFF0000), u << 16)
+    return [lax.bitcast_convert_type(h, jnp.float32) for h in halves]
+
+
+def _masses_1row_packed(x_ref, thrs, *, ntiles, unroll):
+    """`_masses_1row` (bf16 adds) with two thresholds per bf16 vreg:
+    ``x_ref`` uint32 [8 * ntiles, 128], each word one bf16 value in both
+    halves (`_one_row_call`), so a tile is one [16, 128] bf16 vreg whose two
+    halves run two thresholds' chains. Compares are bf16 against each
+    threshold's bf16 ceiling; every add is the same bf16 add."""
+
+    def load(k):
+        start = pl.multiple_of(k * 8, 8)
+        return pltpu.bitcast(x_ref[pl.ds(start, 8), :], jnp.bfloat16)
+
+    ts = _pack_thresholds([jnp.broadcast_to(t, (8, VOCAB_TILE)) for t in thrs])
+
+    def sel(x, t):
+        return jnp.where(x >= t, x, jnp.zeros_like(x))
+
+    x0, x1 = load(0), load(1)
+    accs = tuple(sel(x0, t) + sel(x1, t) for t in ts)
+
+    def body(k, accs):
+        x = load(k)
+        return tuple(a + sel(x, t) for a, t in zip(accs, ts))
+
+    accs = lax.fori_loop(2, ntiles, body, accs, unroll=unroll)
+    out = []
+    for a in accs:
+        for v in _unpack_halves(a):
+            v = _rb(v + 0.0)
+            for s in (4, 2, 1):
+                v = _rb(v + pltpu.roll(v, s, 0))
+            out.append(_rb(jnp.sum(v, axis=1, keepdims=True))[:1])
+    return out[: len(thrs)]
+
+
+def _masses_1row_any(x_ref, thrs, *, packed, native, **kw):
+    if packed:
+        return _masses_1row_packed(x_ref, thrs, **kw)
+    return _masses_1row(x_ref, thrs, native=native, **kw)
+
+
+def _kernel_1row(p_ref, x_ref, o_ref, *, depth, ntiles, unroll, native, packed):
     """The 17-step search for one row: p_ref / o_ref f32 [1, 128] (top_p and
     the threshold, lane-replicated), x_ref as in `_masses_1row`."""
     p = p_ref[...]
-    kw = dict(ntiles=ntiles, unroll=unroll, native=native)
+    kw = dict(ntiles=ntiles, unroll=unroll, native=native, packed=packed)
     o_ref[...] = spec_search(
         (1, VOCAB_TILE),
-        lambda thrs: [m < p for m in _masses_1row(x_ref, thrs, **kw)],
+        lambda thrs: [m < p for m in _masses_1row_any(x_ref, thrs, **kw)],
         depth,
     )
 
 
-def _mass_kernel_1row(t_ref, x_ref, o_ref, *, ntiles, unroll, native):
-    kw = dict(ntiles=ntiles, unroll=unroll, native=native)
-    mass = _masses_1row(x_ref, [t_ref[...]], **kw)[0]
+def _mass_kernel_1row(t_ref, x_ref, o_ref, *, ntiles, unroll, native, packed):
+    kw = dict(ntiles=ntiles, unroll=unroll, native=native, packed=packed)
+    mass = _masses_1row_any(x_ref, [t_ref[...]], **kw)[0]
     o_ref[...] = jnp.broadcast_to(mass, (1, VOCAB_TILE))
 
 
-def _one_row_call(kernel, vec, probs, interpret, **kw):
+def _one_row_call(kernel, vec, probs, interpret, packed, **kw):
     """``kernel`` on the bf16 [1, vocab] row laid out as `_masses_1row`
-    takes it, with ``vec`` (f32 [1]) lane-replicated; f32 [1]."""
+    (``packed``: `_masses_1row_packed`) takes it, with ``vec`` (f32 [1])
+    lane-replicated; f32 [1]."""
     vocab = probs.shape[1]
     ntiles = one_row_tiles(vocab)
     if ntiles is None or probs.dtype != jnp.bfloat16:
         raise ValueError(f"no XLA order for bf16 {probs.shape}")
     rows128 = vocab // VOCAB_TILE
     x = jnp.pad(probs.reshape(rows128, VOCAB_TILE), ((0, ntiles * 8 - rows128), (0, 0)))
+    if packed:
+        x = pack_rows(x)
+    kw["packed"] = packed
     v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (1, VOCAB_TILE))
     return pl.pallas_call(
         functools.partial(kernel, ntiles=ntiles, **kw),
@@ -412,7 +513,11 @@ def spec_search(rows_shape, masses_lt_p, depth: int):
     return lax.bitcast_convert_type(_key_to_bits(cur), jnp.float32)
 
 
-def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, **kw):
+def _kernel(
+    p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, packed=False, **kw
+):
+    if packed and (f32 or skip):
+        raise ValueError("packed thresholds take no f32 copy and no chunk skipping")
     rb = x_ref.shape[0]
     src = x_ref
     scratch = list(scratch)
@@ -435,14 +540,26 @@ def _kernel(p_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, **kw
     o_ref[...] = spec_search(
         (rb, VOCAB_TILE),
         lambda thrs: [
-            m < p for m in _masses(src, thrs, cmax=cmax, chunk=chunk, native=native, **kw)
+            m < p
+            for m in _masses(
+                src, thrs, cmax=cmax, chunk=chunk, native=native, packed=packed, **kw
+            )
         ],
         depth,
     )
 
 
-def _mass_kernel(t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, **kw):
-    o_ref[...] = _masses(x_ref, [t_ref[...]], native=native, **kw)[0]
+def _mass_kernel(
+    t_ref, x_ref, o_ref, *scratch, depth, f32, skip, chunk, native, packed=False, **kw
+):
+    o_ref[...] = _masses(x_ref, [t_ref[...]], native=native, packed=packed, **kw)[0]
+
+
+def pack_rows(probs):
+    """bf16 [rows, n] -> uint32 [rows, n], each word the value in both halves:
+    the probabilities' layout for a ``packed`` configuration."""
+    u = lax.bitcast_convert_type(probs, jnp.uint16).astype(jnp.uint32)
+    return u * jnp.uint32(0x10001)
 
 
 def _scratch(block_rows, vocab, f32, skip, chunk):
@@ -453,12 +570,15 @@ def _scratch(block_rows, vocab, f32, skip, chunk):
 
 
 def _call(kernel, vec, probs, block_rows, interpret, f32=False, skip=False, chunk=8,
-          native=False, **kw):
+          native=False, packed=False, **kw):
     rows, vocab = probs.shape
     scratch = _scratch(block_rows, vocab, f32, skip, chunk)
     v2 = jnp.broadcast_to(vec.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
+    if packed:
+        probs = pack_rows(probs)
     return pl.pallas_call(
-        functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, native=native, **kw),
+        functools.partial(kernel, f32=f32, skip=skip, chunk=chunk, native=native,
+                          packed=packed, **kw),
         grid=(rows // block_rows,),
         in_specs=[
             pl.BlockSpec((block_rows, VOCAB_TILE), lambda i: (i, 0)),
@@ -482,31 +602,41 @@ def _params(probs, block_rows, win):
     return dict(ntiles=vocab // VOCAB_TILE, win=win)
 
 
-# Served defaults per row count (exos timing, vmemk/NOTES.md; 2 rows: v7x,
-# depth 2 with bf16 adds 34.4 us vs XLA's 17 calls 54.7 us).
+# Served defaults per row count. v7x, with the probs' materialization, vs
+# XLA's 17 calls: packed, depth 3: 2 rows 24.1 vs 54.8 us, 8: 26.8 vs 55.2,
+# 16: 45.9 vs 57.7, 32: 80.0 vs 110.6 (the earlier unpacked depth-2
+# defaults: 34.4, 37.2, 50.1, 90.9). 24 rows keep the exos-timed defaults.
 _DEFAULTS = {
-    2: dict(block_rows=2, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
-    8: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
-    16: dict(block_rows=16, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
-    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
-    32: dict(block_rows=16, depth=2, unroll=8, f32=False, skip=False, chunk=8, native=True),
+    2: dict(block_rows=2, depth=3, unroll=16, f32=False, skip=False, chunk=8,
+            native=True, packed=True),
+    8: dict(block_rows=8, depth=3, unroll=16, f32=False, skip=False, chunk=8,
+            native=True, packed=True),
+    16: dict(block_rows=16, depth=3, unroll=16, f32=False, skip=False, chunk=8,
+             native=True, packed=True),
+    24: dict(block_rows=8, depth=2, unroll=8, f32=False, skip=False, chunk=8,
+             native=True, packed=False),
+    32: dict(block_rows=16, depth=3, unroll=16, f32=False, skip=False, chunk=8,
+             native=True, packed=True),
 }
 # Row counts the served op takes (faster than XLA's 17 calls on exos; 24
 # rows is slower and is not a request bucket).
 SERVE_ROWS = (1, 2, 8, 16, 32)
-# One row (`_kernel_1row`): search depth, loop unroll, bf16 adds (v7x: 7.5 us
-# with the probs' materialization vs XLA's 17 calls 31.9 us; depth 3: 8.1).
-ONE_ROW_DEFAULTS = dict(depth=2, unroll=8, native=True)
+# One row (`_kernel_1row`): v7x 6.0 us with the probs' materialization vs
+# XLA's 17 calls 32.0 us (unpacked bf16 adds, depth 2: 7.5).
+ONE_ROW_DEFAULTS = dict(depth=3, unroll=16, native=True, packed=True)
 
 
-def vmem_mass(probs, thr, *, block_rows=8, unroll=8, win=None, native=False, interpret=False):
+def vmem_mass(
+    probs, thr, *, block_rows=8, unroll=8, win=None, native=False, packed=False,
+    interpret=False,
+):
     """One mass per row (f32 holding the bf16 value): the probe/test hook."""
     if probs.shape[0] == 1:
-        return _one_row_call(_mass_kernel_1row, thr, probs, interpret, unroll=unroll,
-                             native=native)
+        return _one_row_call(_mass_kernel_1row, thr, probs, interpret, packed,
+                             unroll=unroll, native=native)
     kw = _params(probs, block_rows, win)
     return _call(_mass_kernel, thr, probs, block_rows, interpret, unroll=unroll, depth=1,
-                 native=native, **kw)
+                 native=native, packed=packed, **kw)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -524,24 +654,26 @@ class ThresholdConfig:
     native: bool
     ntiles: int
     win: int
+    packed: bool = False
 
     def body_kw(self) -> dict:
         return dict(depth=self.depth, f32=self.f32, skip=self.skip, chunk=self.chunk,
-                    native=self.native, unroll=self.unroll, ntiles=self.ntiles, win=self.win)
+                    native=self.native, unroll=self.unroll, ntiles=self.ntiles,
+                    win=self.win, packed=self.packed)
 
 
 def threshold_config(
     rows: int, vocab: int = 200064, *, block_rows: int | None = None,
     unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
     skip: bool | None = None, chunk: int | None = None, native: bool | None = None,
-    win: int | None = None,
+    win: int | None = None, packed: bool | None = None,
 ) -> ThresholdConfig:
     """The served per-row-count defaults (`_DEFAULTS`) with any override, and
     XLA's window for ``rows`` (the whole call's row count, not the block's).
     Raises ValueError where no XLA order is known."""
     d = dict(_DEFAULTS.get(rows, _DEFAULTS[8]))
     for k, v in dict(block_rows=block_rows, unroll=unroll, depth=depth, f32=f32,
-                     skip=skip, chunk=chunk, native=native).items():
+                     skip=skip, chunk=chunk, native=native, packed=packed).items():
         if v is not None:
             d[k] = v
     win = win or window_tiles(rows, vocab)
@@ -561,7 +693,8 @@ def threshold_body(cfg: ThresholdConfig, p_ref, x_ref, o_ref, *scratch):
     """`vmem_threshold`'s kernel on one block of ``cfg.block_rows`` rows inside
     a parent kernel (same ops, same bits): p_ref f32 [block_rows, 128] (each
     row's top_p broadcast over the lanes), x_ref bf16 [block_rows, vocab]
-    probabilities, o_ref f32 [block_rows, 128] (the row's threshold in every
+    probabilities (``cfg.packed``: their `pack_rows`, uint32), o_ref f32
+    [block_rows, 128] (the row's threshold in every
     lane), all VMEM; ``scratch`` the refs of `threshold_scratch(cfg)` (fully
     rewritten before use, so shareable across blocks and calls)."""
     _kernel(p_ref, x_ref, o_ref, *scratch, **cfg.body_kw())
@@ -569,7 +702,8 @@ def threshold_body(cfg: ThresholdConfig, p_ref, x_ref, o_ref, *scratch):
 
 def threshold_in_parent(cfg: ThresholdConfig, p_ref, x_ref, o_ref, scratch=None):
     """`vmem_threshold` over all ``cfg.rows`` rows (the served grid's blocks
-    in order): p_ref / o_ref f32 [rows, 128], x_ref bf16 [rows, vocab].
+    in order): p_ref / o_ref f32 [rows, 128], x_ref bf16 [rows, vocab]
+    (``cfg.packed``: uint32, `pack_rows`).
     ``scratch``: the refs of `threshold_scratch(cfg)`, or None to allocate
     them with pl.run_scoped (nothing to allocate at the served defaults)."""
     b = cfg.block_rows
@@ -590,7 +724,7 @@ def vmem_threshold(
     probs: jax.Array, p: jax.Array, *, block_rows: int | None = None,
     unroll: int | None = None, depth: int | None = None, f32: bool | None = None,
     skip: bool | None = None, chunk: int | None = None, native: bool | None = None,
-    win: int | None = None, interpret: bool = False,
+    win: int | None = None, packed: bool | None = None, interpret: bool = False,
 ) -> jax.Array:
     """`served_threshold` in one Pallas call: f32 ``[rows]``. The kernel is
     `threshold_body` per block of the grid."""
@@ -598,13 +732,14 @@ def vmem_threshold(
     if probs.dtype != jnp.bfloat16:
         raise ValueError(f"no XLA order for bf16 {probs.shape}")
     if rows == 1:
-        kw = dict(depth=depth, unroll=unroll, native=native)
-        kw = {k: v for k, v in kw.items() if v is not None}
-        kw = {**ONE_ROW_DEFAULTS, **kw}
+        kw = dict(depth=depth, unroll=unroll, native=native, packed=packed)
+        kw = {**ONE_ROW_DEFAULTS, **{k: v for k, v in kw.items() if v is not None}}
         return _one_row_call(_kernel_1row, p, probs, interpret, **kw)
     cfg = threshold_config(rows, vocab, block_rows=block_rows, unroll=unroll, depth=depth,
-                           f32=f32, skip=skip, chunk=chunk, native=native, win=win)
+                           f32=f32, skip=skip, chunk=chunk, native=native, win=win,
+                           packed=packed)
     v2 = jnp.broadcast_to(p.astype(jnp.float32)[:, None], (rows, VOCAB_TILE))
+    x = pack_rows(probs) if cfg.packed else probs
     b = cfg.block_rows
     return pl.pallas_call(
         # `threshold_body`'s `_kernel` itself (served Mosaic module name kept).
@@ -621,7 +756,7 @@ def vmem_threshold(
             dimension_semantics=("arbitrary",), vmem_limit_bytes=56 << 20
         ),
         interpret=interpret,
-    )(v2, probs)[:, 0]
+    )(v2, x)[:, 0]
 
 
 def _rb_np(x):

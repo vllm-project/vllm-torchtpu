@@ -120,10 +120,12 @@ def test_kernel_matches_model_search(rows, seed):
     for probs in _cases(rng, rows):
         p = _ps(rng, probs)
         want = _model_threshold(probs, p, win)
-        for depth, f32, skip in ((1, False, False), (2, True, True), (3, False, True)):
+        variants = ((1, False, False, False), (2, True, True, False),
+                    (3, False, True, False), (3, False, False, True))
+        for depth, f32, skip, packed in variants:
             got = tv.vmem_threshold(
                 jnp.asarray(probs), jnp.asarray(p), depth=depth, f32=f32, skip=skip,
-                interpret=True,
+                packed=packed, interpret=True,
             )
             np.testing.assert_array_equal(
                 np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
@@ -217,8 +219,8 @@ def test_xla_order_known():
     assert set(tv.SERVE_ROWS) >= {1, 2}
 
 
-@pytest.mark.parametrize("native", [False, True])
-def test_one_row_mass_kernel_matches_model(native):
+@pytest.mark.parametrize("native,packed", [(False, False), (True, False), (True, True)])
+def test_one_row_mass_kernel_matches_model(native, packed):
     rng = np.random.default_rng(5)
     rows = list(_cancel_rows(rng, 2)) + [c[0] for c in _cases(rng, 1)]
     for x in rows:
@@ -226,7 +228,8 @@ def test_one_row_mass_kernel_matches_model(native):
         for t in (np.float32(-3e38), np.float32(4.0), np.float32(1.0 / V)):
             want = tv.model_mass_1row_np(np.where(x32 >= t, x32, 0), _cpu_lane_sum)
             got = tv.vmem_mass(
-                jnp.asarray(x)[None], jnp.asarray([t]), native=native, interpret=True
+                jnp.asarray(x)[None], jnp.asarray([t]), native=native, packed=packed,
+                interpret=True,
             )
             np.testing.assert_array_equal(
                 np.asarray(got).view(np.int32), np.asarray([want]).view(np.int32)
@@ -254,9 +257,10 @@ def test_one_row_kernel_matches_model_search(seed):
     for probs in _cases(rng, 1):
         p = _ps(rng, probs)
         want = _model_threshold_1row(probs, p)
-        for depth, native in ((1, False), (2, True), (3, True)):
+        variants = ((1, False, False), (2, True, False), (3, True, True))
+        for depth, native, packed in variants:
             got = tv.vmem_threshold(jnp.asarray(probs), jnp.asarray(p), depth=depth,
-                                    native=native, interpret=True)
+                                    native=native, packed=packed, interpret=True)
             np.testing.assert_array_equal(
                 np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
             )
@@ -273,3 +277,31 @@ def test_two_row_kernel_matches_model_search(seed):
         np.testing.assert_array_equal(
             np.asarray(got).view(np.int32), np.asarray(want).view(np.int32)
         )
+
+
+@pytest.mark.parametrize("rows", [2, 8])
+def test_packed_mass_kernel_matches_model(rows):
+    rng = np.random.default_rng(rows + 40)
+    x = _cancel_rows(rng, rows)
+    win = tv.window_tiles(rows, V)
+    x32 = x.astype(np.float32)
+    for thr in (np.full(rows, -3e38, np.float32), np.full(rows, 4.0, np.float32)):
+        w = np.where(x32 >= thr[:, None], x32, 0)
+        want = tv._rb_np(tv.model_mass_np(w, win))
+        x_, thr_ = jnp.asarray(x), jnp.asarray(thr)
+        got = tv.vmem_mass(x_, thr_, block_rows=rows, packed=True, interpret=True)
+        np.testing.assert_array_equal(
+            np.asarray(got).view(np.int32), want.view(np.int32)
+        )
+
+
+def test_bf16_ceil_bits():
+    """The smallest bf16 >= t: ``f32(x) >= t`` iff ``x >= ceil`` for every bf16
+    x, on bf16-exact, between-bf16, negative, zero and edge thresholds."""
+    t = [0.0, -0.0, 1.0, 1.0 + 2.0**-20, -(1.0 + 2.0**-20), 3.4e38, 1e-40, -1e-40]
+    t = np.array(t + [2.0**-127, 0.95, -3e38], np.float32)
+    c = np.asarray(tv._bf16_ceil_bits(jnp.asarray(t))).view(np.float32)
+    xs = np.unique((np.arange(1 << 16, dtype=np.uint32) << 16).view(np.float32))
+    xs = xs[np.isfinite(xs) | np.isinf(xs)]
+    for ti, ci in zip(t, c):
+        np.testing.assert_array_equal(xs >= ti, xs >= ci)
