@@ -218,8 +218,9 @@ def _bf16_ulps(a, b):
 @pytest.mark.parametrize("case", ["normal", "ties", "peaked", "negative", "padded"])
 @pytest.mark.parametrize("split", [1, 2])
 def test_routed_matches_select_experts_then_dispatch(tokens, case, split):
-    """Routing in the kernel picks the experts select_experts picks (so the
-    sizes and row maps are equal) and weights them within a bf16 ulp."""
+    """Routing in the kernel picks the experts select_experts picks on these
+    logits (none tie in f32 probability only), so the sizes and row maps are
+    equal, and weights them within a bf16 ulp."""
     rng = np.random.default_rng(tokens + split)
     logits, padding = _router_logits(tokens, case, rng)
     ids, weights = _select_experts(logits, padding)

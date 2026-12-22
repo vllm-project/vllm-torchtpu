@@ -285,9 +285,11 @@ def _route(logits, padding, topk: int, weights_dtype):
     [T, topk], weights descending.
 
     The picks are those of softmax in float32, `router_topk.select`, then
-    renormalization (moe_routing.select_experts): exp is monotonic, and two
-    distinct bf16 logits stay distinct as f32 probabilities, so the logits
-    have the probabilities' order and ties. Each pass reduces one f32 key per
+    renormalization (moe_routing.select_experts), since exp is monotonic,
+    except among experts whose f32 probabilities tie while their logits do
+    not (logits closer than an f32 ulp of their distance to the row's max):
+    there the larger logit wins here and the lower id there, at equal
+    probability and weight. Each pass reduces one f32 key per
     expert: the logit with its low 16 mantissa bits, which are zero in a bf16
     value, set to an expert rank that orders ties by id, so that one max
     yields the value and the lowest tied id at once. The weights are
