@@ -27,14 +27,7 @@ from vllm.config import (
 )
 
 
-@pytest.mark.parametrize("rank", [0, 8, 16, 24])
-def test_actual_config_keeps_external_cohort(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int
-) -> None:
-    """Verify external_launcher keeps its external bootstrap and executor backend."""
-    from vllm_torchtpu.distributed import tpu_mp_multihost
-    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
-
+def _write_tiny_model(tmp_path: Path) -> Path:
     (tmp_path / "config.json").write_text(
         json.dumps(
             {
@@ -51,6 +44,52 @@ def test_actual_config_keeps_external_cohort(
             }
         )
     )
+    return tmp_path
+
+
+def _make_vllm_config(
+    model_dir: Path,
+    *,
+    tensor_parallel_size: int = 8,
+    data_parallel_size: int = 4,
+    pipeline_parallel_size: int = 1,
+    nnodes: int = 1,
+) -> VllmConfig:
+    return VllmConfig(
+        model_config=ModelConfig(
+            model=str(model_dir),
+            skip_tokenizer_init=True,
+            dtype="bfloat16",
+            max_model_len=128,
+        ),
+        device_config=DeviceConfig(device="cpu"),
+        parallel_config=ParallelConfig(
+            tensor_parallel_size=tensor_parallel_size,
+            data_parallel_size=data_parallel_size,
+            pipeline_parallel_size=pipeline_parallel_size,
+            nnodes=nnodes,
+            distributed_executor_backend="external_launcher",
+        ),
+        scheduler_config=SchedulerConfig(
+            max_model_len=128,
+            max_num_batched_tokens=128,
+            max_num_seqs=1,
+            is_encoder_decoder=False,
+            enable_chunked_prefill=False,
+            async_scheduling=False,
+        ),
+    )
+
+
+@pytest.mark.parametrize("rank", [0, 8, 16, 24])
+def test_actual_config_keeps_external_cohort(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rank: int
+) -> None:
+    """Verify external_launcher keeps its external bootstrap and executor backend."""
+    from vllm_torchtpu.distributed import tpu_mp_multihost
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    model_dir = _write_tiny_model(tmp_path)
     bootstrap = {
         "RANK": str(rank),
         "LOCAL_RANK": "0",
@@ -85,27 +124,7 @@ def test_actual_config_keeps_external_cohort(
         tpu_mp_multihost, "prepare_mp_multihost_dp_env", reject_preparation
     )
     monkeypatch.setattr(TpuPlatform, "_prepare_singlehost_tpu_env", reject_preparation)
-    config = VllmConfig(
-        model_config=ModelConfig(
-            model=str(tmp_path),
-            skip_tokenizer_init=True,
-            dtype="bfloat16",
-            max_model_len=128,
-        ),
-        device_config=DeviceConfig(device="cpu"),
-        parallel_config=ParallelConfig(
-            tensor_parallel_size=8,
-            data_parallel_size=4,
-            distributed_executor_backend="external_launcher",
-        ),
-        scheduler_config=SchedulerConfig(
-            max_model_len=128,
-            max_num_batched_tokens=128,
-            max_num_seqs=1,
-            is_encoder_decoder=False,
-            enable_chunked_prefill=False,
-        ),
-    )
+    config = _make_vllm_config(model_dir)
     assert config.parallel_config.distributed_executor_backend == "external_launcher"
     assert config.parallel_config.world_size == 32
     assert config.parallel_config.data_parallel_rank == rank // 8
@@ -113,3 +132,45 @@ def test_actual_config_keeps_external_cohort(
         config.parallel_config.worker_cls == "vllm_torchtpu.worker.tpu_worker.TPUWorker"
     )
     assert {name: os.environ[name] for name in bootstrap} == bootstrap
+
+
+def test_external_launcher_rejects_ray_multihost_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """external_launcher fails fast when combined with TPU_MULTIHOST_BACKEND=ray."""
+    model_dir = _write_tiny_model(tmp_path)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.setenv("TPU_MULTIHOST_BACKEND", "ray")
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
+    with pytest.raises(NotImplementedError, match="TPU_MULTIHOST_BACKEND=ray"):
+        _make_vllm_config(model_dir, tensor_parallel_size=1, data_parallel_size=1)
+
+
+def test_external_launcher_rejects_pp_slices(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """external_launcher fails fast when combined with pp_slices."""
+    from vllm_torchtpu.distributed.pp_slices import PipelineSlices
+
+    model_dir = _write_tiny_model(tmp_path)
+    monkeypatch.setenv("RANK", "0")
+    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+    monkeypatch.setenv(
+        "VLLM_ENABLE_V1_MULTIPROCESSING",
+        os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING", "1"),
+    )
+    monkeypatch.setattr(
+        "vllm_torchtpu.distributed.pp_slices.pipeline_slices",
+        lambda _cfg: PipelineSlices(ranks=(2, 2), stages=4, nnodes=2),
+    )
+    with pytest.raises(NotImplementedError, match="pp_slices"):
+        _make_vllm_config(
+            model_dir,
+            tensor_parallel_size=1,
+            data_parallel_size=1,
+            pipeline_parallel_size=4,
+            nnodes=2,
+        )

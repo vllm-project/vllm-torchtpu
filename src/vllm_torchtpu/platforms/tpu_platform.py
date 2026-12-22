@@ -1571,6 +1571,18 @@ class TpuPlatform(Platform):
 
         multihost_backend = envs.TPU_MULTIHOST_BACKEND
         if parallel_config.distributed_executor_backend == "external_launcher":
+            if multihost_backend == "ray":
+                raise NotImplementedError(
+                    "distributed_executor_backend='external_launcher' does not "
+                    "support TPU_MULTIHOST_BACKEND=ray."
+                )
+            from vllm_torchtpu.distributed.pp_slices import pipeline_slices
+
+            if pipeline_slices(vllm_config) is not None:
+                raise NotImplementedError(
+                    "distributed_executor_backend='external_launcher' does not "
+                    "support multi-slice pipeline layouts (pp_slices)."
+                )
             # The launcher owns the cohort; mp/ray preparation can overwrite
             # its bootstrap or wait for peers using a different rendezvous.
             logger.info("Using the externally launched TPU worker cohort.")

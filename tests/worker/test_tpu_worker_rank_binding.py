@@ -1010,7 +1010,7 @@ def test_external_launcher_preserves_dp_global_rank_and_world():
 
     # Multi-slice pp_slices layout is rejected under external_launcher.
     layout = PipelineSlices(ranks=(4, 4), stages=8, nnodes=2)
-    with pytest.raises(ValueError, match="pp_slices"):
+    with pytest.raises(NotImplementedError, match="pp_slices"):
         binding.get_tpu_worker_binding(
             pc,
             rank=4,

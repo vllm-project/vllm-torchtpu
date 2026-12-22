@@ -161,6 +161,17 @@ def test_check_accepts_forked_or_in_process_engines(registered, monkeypatch, env
     ab.check_attention_backend_config(_vllm_config(registered))
 
 
+def test_check_accepts_external_launcher_in_process(registered, monkeypatch):
+    monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.delenv("TPU_MULTIHOST_BACKEND", raising=False)
+    monkeypatch.setattr(ab, "is_in_ray_actor", lambda: False)
+
+    ab.check_attention_backend_config(
+        _vllm_config(registered, executor="external_launcher")
+    )
+
+
 def test_check_ignores_the_default_backend(monkeypatch):
     monkeypatch.setenv("VLLM_WORKER_MULTIPROC_METHOD", "spawn")
 

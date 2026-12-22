@@ -300,7 +300,7 @@ def get_tpu_worker_binding(
     local_rank = int(local_rank)
     if parallel_config.distributed_executor_backend == "external_launcher":
         if layout is not None:
-            raise ValueError(
+            raise NotImplementedError(
                 "external_launcher does not support multi-slice pipeline "
                 "layouts (pp_slices)."
             )
