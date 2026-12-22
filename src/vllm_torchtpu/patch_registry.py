@@ -207,6 +207,12 @@ PATCHES = (
         _ACTIVE,
         vllm_config=True,
     ),
+    # API servers: DP load balancing on an in-flight count they share.
+    Patch(
+        "vllm_torchtpu.distributed.dp_shared_inflight:_patch_vllm_dp_shared_inflight",
+        _ACTIVE,
+        vllm_config=True,
+    ),
     # Model-specific patches.
     # Append patches for new models here with
     # stages=("platform_activation", "model_load") and model_config=True.
