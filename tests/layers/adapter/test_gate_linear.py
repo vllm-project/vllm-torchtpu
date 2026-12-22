@@ -207,7 +207,8 @@ def test_bf16_gate_stores_its_weight_k_major():
     logits, _ = gate(x)
     want = torch.nn.functional.linear(x, weight.to(BF16))
     # The host matmul may accumulate in another order; on TPU the logits are
-    # upstream's exactly (test_other_gates_match_stock_on_tpu, bf16-weight).
+    # upstream's exactly at 256 rows (test_other_gates_match_stock_on_tpu,
+    # bf16-weight), not at every row count.
     torch.testing.assert_close(logits, want, rtol=1e-2, atol=1e-2)
 
 
