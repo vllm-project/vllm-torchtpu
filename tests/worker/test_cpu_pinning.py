@@ -257,10 +257,44 @@ def _thread_masks() -> dict[int, set[int]]:
 
 
 @pytest.mark.tpu_test
+@pytest.mark.multichip
+@pytest.mark.spawns_tpu_workers
 def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
-    """On a chip: the open vfio group gives one TPU node, and `apply` limits
-    every thread to that node's CPUs within the allowed set, with the per-rank
-    `CPU pin:` line."""
+    """On a multi-NUMA 4-chip host: a single-chip worker's open vfio group
+    gives one TPU node, and `apply` limits every thread to that node's CPUs
+    within the allowed set, with the per-rank `CPU pin:` line."""
+    if not os.environ.get("_CPU_PINNING_CHILD"):
+        env = os.environ.copy()
+        for key in (
+            "PYTEST_ADDOPTS",
+            "TORCH_TPU_SLICEBUILDER_ADDRESSES",
+            "TORCH_TPU_TOPOLOGY",
+            "TORCH_TPU_XPROF_SESSION_ID",
+            "TPU_CHIPS_PER_HOST_BOUNDS",
+            "TPU_HOST_BOUNDS",
+            "TPU_TOPOLOGY",
+            "TPU_VISIBLE_DEVICE_PATHS",
+        ):
+            env.pop(key, None)
+        env["TPU_VISIBLE_CHIPS"] = "0"
+        env["TPU_VISIBLE_DEVICES"] = "0"
+        env["_CPU_PINNING_CHILD"] = "1"
+        res = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-sv",
+                f"{__file__}::test_apply_pins_to_the_chip_node_on_tpu",
+            ],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=180,
+        )
+        assert res.returncode == 0, f"{res.stdout[-3000:]}\n{res.stderr[-3000:]}"
+        return
+
     import torch
 
     torch.ones(8).to("tpu").cpu()  # opens the chip
