@@ -190,6 +190,7 @@ The in-graph `cos`/`sin` are not bit-identical to the table, and K is rotated be
 | `TPU_KV_RESHARD_TRANSPORT` | `"raiden"` | **Deprecated** (new deployments do not need to set it). Transport selector for KV cache resharding, kept only for external launch-config compatibility; defaults to and accepts only `"raiden"` (case-insensitive). Only `TPURaidenConnector` (and its `TPUConnector` alias) reads and validates it, rejecting any other value (for example the removed `"zmq"`) at startup; engines without that connector ignore it. |
 | `TPU_KV_TRANSFER_PORT` | `"9100"` | Base port for the Raiden connector KV transfer control endpoints. |
 | `VLLM_TPU_OFFLOAD_TIER_SKIP_SUPERSEDED` | `False` | With VLLM_TPU_MAMBA_PIN_HIT_CHECKPOINT=1 and VLLM_TPU_OFFLOAD_TIER_POLICY=victim: a state checkpoint a request resumed from and passed with a newer checkpoint of its own is skipped by the victim host tier when HBM evicts it (marked at request free in core/mamba_checkpoint_retention.py; peeked in async victim top-up and consumed in offload/victim.py select_victims as victim_superseded). A checkpoint published by a request strictly below its own newest (a shared-prefix junction) is never marked, and a resumed checkpoint not passed by a newer one is unmarked. Default off. Host-only. |
+| `VLLM_TPU_KV_DECODE_FAST_PATH` | `False` | Scheduler: a steady decode step skips the per-group KV cache bookkeeping when no group's state can change; the same blocks are allocated, cached and freed (core/kv_decode_fast_path.py). Host-only. |
 
 ---
 

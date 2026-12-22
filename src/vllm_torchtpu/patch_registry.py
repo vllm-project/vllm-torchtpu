@@ -101,7 +101,7 @@ PATCHES = (
     # KV cache, scheduling, and offloading.
     Patch("vllm_torchtpu:_patch_vllm_compact_mamba_streaming_input", _ACTIVE),
     Patch(
-        "vllm_torchtpu.distributed.kv_transfer.connector_names:_register_tpu_kv_connectors",
+        "vllm_torchtpu.platforms.tpu_platform:_register_tpu_kv_connectors",
         _ENGINE,
     ),
     Patch(
@@ -135,6 +135,9 @@ PATCHES = (
         "vllm_torchtpu.core.divergent_hybrid_hits:patch_divergent_hybrid_hits",
         _ENGINE,
     ),
+    # After every patch of the KV cache manager, its groups and the block
+    # pool: it checks the functions it encodes as they are installed.
+    Patch("vllm_torchtpu.core.kv_decode_fast_path:patch_kv_decode_fast_path", _ENGINE),
     Patch("vllm_torchtpu:_patch_vllm_kimi_kda_layer_counts", _ACTIVE),
     # Process setup and runner validation.
     Patch("vllm_torchtpu:_patch_multiproc_worker_global_rank_env", _ACTIVE),
