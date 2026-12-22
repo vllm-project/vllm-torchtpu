@@ -19,6 +19,7 @@ Contract, compile cache key and graph-neutral fields: "Shared features" in
 
 import dataclasses
 import importlib
+import sys
 import types
 from collections.abc import Mapping
 from typing import Any
@@ -58,6 +59,12 @@ class SharedFeatures:
     # decode step time with the field on no higher than with it off.
     spec_seed_rows_compiled: bool = False
 
+    # sys.setswitchinterval in microseconds in every process; 0 leaves it unchanged.
+    # Graph-neutral: host thread scheduling only. Off by default: at 32 clients,
+    # 200 us left p90 E2EL within run-to-run spread of the default (+0.3% TPS).
+    # TODO(DRZDONG): delete it unless a same-rig A/B at 1-16 clients shows a gain.
+    gil_switch_interval_us: int = dataclasses.field(default=0, metadata=GRAPH_NEUTRAL)
+
     def __post_init__(self) -> None:
         for field in dataclasses.fields(self):
             value = self.__dict__[field.name]
@@ -73,21 +80,26 @@ class SharedFeatures:
                     f"shared feature {field.name!r} must be {expected.__name__}, "
                     f"got {value!r}"
                 )
+        if self.gil_switch_interval_us < 0:
+            raise ValueError("shared feature 'gil_switch_interval_us' must be >= 0")
 
 
 _current = SharedFeatures()
 _configured = False
+# The process's switch interval before `configure` changed it; `reset` restores it.
+_saved_switch_interval: float | None = None
 
 
 def configure(vllm_config: Any) -> None:
     """Collect the model directories' features for `vllm_config` (first call
-    with a model in a process wins; later calls are no-ops).
+    with a model in a process wins; later calls are no-ops) and apply the
+    process-wide ones.
 
     A config without a model (``None``, or a bare ``VllmConfig()``) does not
     count: no directory can answer for it, and a later call with the real
     config must still configure the process.
     """
-    global _configured, _current
+    global _configured, _current, _saved_switch_interval
     if _configured or vllm_config is None or vllm_config.model_config is None:
         return
     from vllm_torchtpu.models import MODEL_DIRECTORIES
@@ -121,6 +133,10 @@ def configure(vllm_config: Any) -> None:
         values.update(asked)
     _current = SharedFeatures(**values)
     _configured = True
+    if _current.gil_switch_interval_us:
+        if _saved_switch_interval is None:
+            _saved_switch_interval = sys.getswitchinterval()
+        sys.setswitchinterval(_current.gil_switch_interval_us / 1e6)
     if values:
         logger.info("Model shared features: %s", values)
 
@@ -164,7 +180,10 @@ def compile_key_features() -> dict[str, Any]:
 
 
 def reset() -> None:
-    """Forget the collected features (tests)."""
-    global _configured, _current
+    """Forget the collected features and restore the switch interval (tests)."""
+    global _configured, _current, _saved_switch_interval
     _current = SharedFeatures()
     _configured = False
+    if _saved_switch_interval is not None:
+        sys.setswitchinterval(_saved_switch_interval)
+        _saved_switch_interval = None
