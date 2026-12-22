@@ -53,6 +53,9 @@ from vllm_torchtpu.distributed.kv_transfer.raiden.telemetry_utils import (
     METRIC_TYPE_HISTOGRAM,
     RaidenDynamicPromMetrics,
 )
+from vllm_torchtpu.distributed.kv_transfer.raiden_pd_validation import (
+    validate_raiden_pd_config,
+)
 from vllm_torchtpu.distributed.kv_transfer.tpu_connector_stats import (
     TpuKVConnectorPromMetrics,
     TpuKVConnectorStats,
@@ -237,6 +240,7 @@ def _make_vllm_config(
     pcp_size: int = 1,
     interleave_size: int = 1,
     pp_size: int = 1,
+    dcp_size: int = 1,
 ):
     cfg = MagicMock()
     cfg.speculative_config = None
@@ -263,7 +267,7 @@ def _make_vllm_config(
     cfg.parallel_config.data_parallel_size = dp_size
     cfg.parallel_config.tensor_parallel_size = tp_size
     cfg.parallel_config.prefill_context_parallel_size = pcp_size
-    cfg.parallel_config.decode_context_parallel_size = 1
+    cfg.parallel_config.decode_context_parallel_size = dcp_size
     cfg.parallel_config.cp_kv_cache_interleave_size = interleave_size
     cfg.parallel_config.pipeline_parallel_size = pp_size
     return cfg
@@ -881,6 +885,73 @@ class TestTPUConnector:
 
         assert mock_worker_cls.return_value.named_kv_caches is named
         mock_sched_cls.assert_not_called()
+
+    @pytest.mark.parametrize("is_producer", [True, False], ids=["producer", "consumer"])
+    @pytest.mark.parametrize(
+        "admission",
+        [
+            "TPU_RAIDEN_QWEN35_ADMISSION",
+            "TPU_RAIDEN_GLM_ADMISSION",
+            "TPU_RAIDEN_DSV4_ADMISSION",
+        ],
+    )
+    def test_raiden_refuses_attention_dp_with_dcp(
+        self, raiden_pd_env, admission, is_producer
+    ):
+        """Raiden's P/D check, which the platform and the connector run at
+        engine start, refuses DCP with attention-DP whatever the role and the
+        admission: the connector worker names that layout dp{N}[tp{T}]_decode
+        without the DCP axis, so the peers would disagree on page ownership."""
+        raiden_pd_env(**{admission: "1"})
+        cfg = _make_vllm_config(
+            is_producer=is_producer, dp_size=2, tp_size=4, dcp_size=2
+        )
+        role = "kv_producer" if is_producer else "kv_consumer"
+        with pytest.raises(
+            ValueError, match=f"on a KV {role}: TPURaidenConnector runs the Raiden"
+        ):
+            validate_raiden_pd_config(cfg)
+
+    @pytest.mark.parametrize(
+        ("dp_size", "pcp_size", "dcp_size"),
+        [(1, 1, 2), (2, 1, 1), (2, 2, 2)],
+        ids=["dcp_without_dp", "dp_without_dcp", "pcp_engine"],
+    )
+    def test_raiden_admits_dcp_without_attention_dp_and_leaves_pcp_to_its_checks(
+        self, raiden_pd_env, dp_size, pcp_size, dcp_size
+    ):
+        """DCP alone is named tp{T}dcp{D}_decode and DP alone dp{N}[tp{T}]_decode.
+        With PCP > 1, pcp_validation refuses DCP on the default PCP path, and
+        every Raiden admission topology refuses PCP > 1 under DP > 1, so this
+        rule does not. raiden_pd_env's GLM admission checks no topology here."""
+        cfg = _make_vllm_config(
+            is_producer=False,
+            dp_size=dp_size,
+            tp_size=4,
+            pcp_size=pcp_size,
+            dcp_size=dcp_size,
+        )
+        assert validate_raiden_pd_config(cfg) == "TPU_RAIDEN_GLM_ADMISSION"
+
+    @pytest.mark.parametrize(
+        "role", [KVConnectorRole.SCHEDULER, KVConnectorRole.WORKER]
+    )
+    @patch(f"{_MOD}.TPURaidenConnectorWorker")
+    @patch(f"{_MOD}.TPURaidenConnectorScheduler")
+    def test_raiden_connector_refuses_attention_dp_with_dcp_when_built(
+        self, mock_sched_cls, mock_worker_cls, raiden_pd_env, role
+    ):
+        """TPURaidenConnector runs the same check on the config it is built
+        with. Without it, the Qwen3.5 admission would name this consumer
+        dp2tp4_decode and both sides would start."""
+        raiden_pd_env(TPU_RAIDEN_QWEN35_ADMISSION="1")
+        cfg = _make_vllm_config(is_producer=False, dp_size=2, tp_size=4, dcp_size=2)
+
+        with pytest.raises(ValueError, match="TPURaidenConnector runs the Raiden"):
+            TPURaidenConnector(cfg, role, _make_test_kv_cache_config())
+
+        mock_sched_cls.assert_not_called()
+        mock_worker_cls.assert_not_called()
 
     @pytest.mark.parametrize("connector_cls", [TPUConnector, TPURaidenConnector])
     @patch(f"{_MOD}.TPURaidenConnectorWorker")
