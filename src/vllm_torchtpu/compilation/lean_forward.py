@@ -23,13 +23,21 @@ input, ten thousand per step for an 882-input graph.
 That code is straight-line. :func:`lean_function` reads it symbolically and
 writes it again as Python with the module tree resolved once: an input
 ``self._modules['layers']._modules['0']._parameters['weight']`` becomes a
-lookup of ``'weight'`` in that module's ``_parameters`` dict, so every value
-is still read when the function runs, as in the original. The calls, stores
-and the return keep their order, and a value is read before any call or
-store the original read it before. A module tree that changes after the
-function is built is not seen; vLLM builds the model before it compiles it
-and does not swap modules afterwards. Code with an instruction outside the
-set Dynamo emits for such a function is refused (:class:`Unsupported`).
+lookup of ``'weight'`` in that module's ``_parameters`` dict. The calls,
+stores and the return keep their order, and a value is read before any call
+or store the original read it before, with one exception: the graph call,
+which takes every parameter and buffer, gets them from a list read from
+those dicts at its first call and again only after a module registers a
+parameter or buffer (``register_parameter``, ``register_buffer``, or
+assigning one as an attribute, which calls them). Replacing a value in a
+module's ``_parameters`` or ``_buffers`` dict directly is not seen (as
+``Module._apply`` does for buffers, behind ``model.to()`` or ``.half()``,
+and ``delattr``), and
+neither is a module tree that changes after the function is built; vLLM
+builds the model before it compiles it and does not swap modules or
+parameters afterwards (a weight update copies into the parameters or sets
+their ``.data``, which keeps the objects). Code with an instruction outside
+the set Dynamo emits for such a function is refused (:class:`Unsupported`).
 """
 
 from __future__ import annotations
@@ -406,6 +414,65 @@ class _Writer:
         raise Unsupported(f"expression {type(e).__name__}")
 
 
+# A call reads its parameters and buffers from a kept list when it takes at
+# least this many of them (the graph call of a forward).
+_MIN_HELD_ARGS = 16
+# Bumped whenever any module registers a parameter or buffer (also by
+# assigning one), which can replace an object a kept list holds.
+_REGISTRATIONS = [0]
+_HOOKS: list[Any] = []
+
+
+def _registered(module: Any, name: str, value: Any) -> None:
+    del module, name, value
+    _REGISTRATIONS[0] += 1
+
+
+def _watch_registrations() -> None:
+    if _HOOKS:
+        return
+    from torch.nn.modules import module as module_mod
+
+    _HOOKS.append(module_mod.register_module_parameter_registration_hook(_registered))
+    _HOOKS.append(module_mod.register_module_buffer_registration_hook(_registered))
+
+
+def _fixed_dict_ids(root: Any) -> set[int]:
+    """ids of the ``_FIXED_DICTS`` of every module in ``root``'s tree."""
+    ids: set[int] = set()
+    stack = [root]
+    while stack:
+        module = stack.pop()
+        for name in _FIXED_DICTS:
+            ids.add(id(getattr(module, name)))
+        stack.extend(m for m in module._modules.values() if m is not None)
+    return ids
+
+
+class _HeldArgs:
+    """A call's argument list with its parameters and buffers filled in:
+    read from their modules' dicts again only after a parameter or buffer
+    registration anywhere. Each call gets its own copy, so the caller fills
+    the other arguments in place."""
+
+    __slots__ = ("_size", "_slots", "_values", "_seen")
+
+    def __init__(self, size: int, slots: list[tuple[int, dict, str]]) -> None:
+        self._size = size
+        self._slots = slots
+        self._values: list[Any] = []
+        self._seen = -1
+
+    def __call__(self) -> list[Any]:
+        if self._seen != _REGISTRATIONS[0]:
+            values: list[Any] = [None] * self._size
+            for i, d, key in self._slots:
+                values[i] = d[key]
+            self._values = values
+            self._seen = _REGISTRATIONS[0]
+        return self._values.copy()
+
+
 def write(program: Program, self_obj: Any, glob_names: set[str]) -> tuple[str, dict]:
     """Python source of ``program`` with ``self_obj``'s module tree resolved,
     and the objects its source names."""
@@ -414,6 +481,20 @@ def write(program: Program, self_obj: Any, glob_names: set[str]) -> tuple[str, d
 
     def sub(e: Any) -> Any:
         return _unwrap(_resolve(e, self_obj, memo))
+
+    fixed_dicts = _fixed_dict_ids(self_obj)
+
+    def held(arg: Any) -> tuple[dict, str] | None:
+        """(dict, key) when `arg` reads a parameter or buffer by its name."""
+        if (
+            isinstance(arg, Item)
+            and isinstance(arg.base, Const)
+            and id(arg.base.value) in fixed_dicts
+            and isinstance(arg.key, Const)
+            and type(arg.key.value) is str
+        ):
+            return arg.base.value, arg.key.value
+        return None
 
     lines = [f"def __lean_forward({', '.join(program.arg_names)}):"]
     lines.append(f"    if self is not {writer.const(self_obj)}:")
@@ -429,7 +510,24 @@ def write(program: Program, self_obj: Any, glob_names: set[str]) -> tuple[str, d
                 # A load of the module tree, read once here.
                 memo[id(var)] = resolved
                 continue
-            lines.append(f"    {writer.expr(var)} = {writer.expr(_unwrap(resolved))}")
+            call = _unwrap(resolved)
+            if isinstance(call, Call):
+                args = [_unwrap(_resolve(a, self_obj, memo)) for a in call.args]
+                slots = [(i, h) for i, h in enumerate(map(held, args)) if h]
+                if len(slots) >= _MIN_HELD_ARGS:
+                    # The graph call: its parameters and buffers come from a
+                    # list kept while none is registered anew (_HeldArgs).
+                    held_args = _HeldArgs(len(args), [(i, d, k) for i, (d, k) in slots])
+                    lst = f"{writer.expr(var)}_args"
+                    lines.append(f"    {lst} = {writer.const(held_args)}()")
+                    held_at = {i for i, _ in slots}
+                    for i, arg in enumerate(args):
+                        if i not in held_at:
+                            lines.append(f"    {lst}[{i}] = {writer.expr(arg)}")
+                    func = writer.expr(_unwrap(_resolve(call.func, self_obj, memo)))
+                    lines.append(f"    {writer.expr(var)} = {func}(*{lst})")
+                    continue
+            lines.append(f"    {writer.expr(var)} = {writer.expr(call)}")
         elif kind == "expr":
             lines.append(f"    {writer.expr(sub(stmt[1]))}")
         elif kind == "setitem":
@@ -446,6 +544,7 @@ def lean_function(fn: types.FunctionType, self_obj: Any) -> Callable[..., Any]:
     with ``self_obj``'s module tree resolved. Same signature and defaults."""
     if fn.__closure__:
         raise Unsupported("closure")
+    _watch_registrations()
     program = read(fn.__code__)
     if not program.arg_names or program.arg_names[0] != "self":
         raise Unsupported("first argument is not self")
