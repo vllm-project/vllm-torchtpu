@@ -949,6 +949,15 @@ class TPUModelRunner(GPUModelRunner):
         if not self._is_async_drafter:
             return False
         transfer_config = self.vllm_config.kv_transfer_config
+        if (
+            envs.TPU_SPEC_KV_FENCE_SKIP_OFFLOAD
+            and transfer_config is not None
+            and getattr(transfer_config, "kv_connector", None)
+            == "TPURaidenOffloadingConnector"
+        ):
+            # Offloading only (kv_both): no consumer pulls on the first
+            # token, and the connector's save fence follows the drafter.
+            return False
         return (
             transfer_config is not None
             and bool(transfer_config.is_kv_producer)
