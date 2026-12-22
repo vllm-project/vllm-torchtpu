@@ -2055,6 +2055,16 @@ def _get_msa_dcp_fp4_op(
                 mine = pallas_all_reduce.tp_group_exchange(
                     by_lane, stride, gather=False
                 )
+            elif kv_heads > 1:
+                # Several index heads per lane (DCP 4 over TP 8: two lanes of
+                # two heads): the index queries took the TP all-gather, but
+                # the parts only need this DCP rank's member in each lane,
+                # each sent the lists of its lane's heads (the heads are
+                # lane-major), by the group exchange over stride dcp.
+                by_lane = parts.reshape(tp_size // dcp, -1, *parts.shape[1:])
+                mine = pallas_all_reduce.tp_group_exchange(
+                    by_lane, dcp, gather=False
+                )
             # A Full layer's fused attention call merges the lanes' lists itself
             # (`msa_dcp_fused`: in the call, ahead of its barrier).
             # fused_opt "ip": a non-reuse step bound for the fused call does
