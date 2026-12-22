@@ -183,6 +183,34 @@ class SlruTracker:
         self._trim_overflow()
         return False
 
+    def promote_if_present(self, key: Any) -> bool:
+        """Promote a still-tracked key into ``protected`` without moving ``_lru``.
+
+        Used when an asynchronous store completes without a physical C++ MRU
+        refresh: leaving ``self._lru`` untouched keeps shadow LRU positions
+        aligned with C++ ``KVCacheStore``, and skipping keys absent from
+        ``self._lru`` avoids resurrecting entries evicted before completion.
+        Returns True if ``key`` transitioned from probation into protected.
+        """
+        if self.capacity == 0 or key not in self._lru:
+            return False
+        if key in self._protected:
+            self._protected.move_to_end(key)
+            return False
+        if self.protected_cap <= 0:
+            return False
+        self._probation.pop(key, None)
+        self._protected[key] = None
+        self._protected.move_to_end(key)
+        self.promotes += 1
+        while len(self._protected) > self.protected_cap:
+            demoted, _ = self._protected.popitem(last=False)
+            # Keep demoted entry in place inside self._lru so its physical
+            # position continues drifting toward the eviction tail.
+            self._probation[demoted] = None
+            self.demotes += 1
+        return True
+
     def record_lru_refresh(self, key: Any) -> None:
         """Mirror a C++ ``release()`` that moved an entry to MRU without a real hit."""
         if key in self._lru:

@@ -484,6 +484,10 @@ class Admission:
     # pre-existing HOST entries were pinned, not re-saved) and the remaining
     # retry budget for the failed subset.
     saved_sub_hashes: list[bytes] = field(default_factory=list)
+    # Stores only: caller's logical (prefix) key order before device_block_id
+    # sorting for DMA coalescing, so SLRU promotion on completion keeps prefix
+    # heads newest in `protected`.
+    logical_keys: list[OffloadKey] = field(default_factory=list)
     # Sub-hashes that failed: the polls append transfer failures (stores
     # retry exactly this subset), and launch failures pre-fill the batch.
     failed_sub_hashes: list[bytes] = field(default_factory=list)
@@ -504,6 +508,8 @@ class _PacedStore:
     """A store job split into pieces of whole keys."""
 
     queued: deque[tuple[list[OffloadKey], list[int]]]
+    logical_keys: list[OffloadKey] = field(default_factory=list)
+    erased_saved: set[OffloadKey] = field(default_factory=set)
     live: set[int] = field(default_factory=set)
     failed: bool = False
 
@@ -2259,15 +2265,18 @@ class RaidenOffloadingManager(OffloadingManager):
         keys_per_piece = max(
             self._max_inflight_stores // self._device_block_size_factor, 1
         )
-        # Device-block order, so each piece keeps runs of consecutive blocks.
+        # Device-block order, so each piece keeps runs of consecutive blocks,
+        # while retaining the full job's caller prefix order for SLRU promotion.
+        logical_keys = list(keys)
         device_block_ids, keys = map(
             list, zip(*sorted(zip(device_block_ids, keys), key=lambda p: p[0]))
         )
         self._store_jobs[job_id] = _PacedStore(
-            deque(
+            queued=deque(
                 (keys[i : i + keys_per_piece], device_block_ids[i : i + keys_per_piece])
                 for i in range(0, len(keys), keys_per_piece)
-            )
+            ),
+            logical_keys=logical_keys,
         )
         self._launch_queued_stores()
 
@@ -2299,6 +2308,15 @@ class RaidenOffloadingManager(OffloadingManager):
                 # nothing new to save): give its room back at once.
                 self._fold_store_pieces()
 
+    def _promote_paced_erased(self, job: _PacedStore) -> None:
+        slru = self._slru
+        if slru is None or not job.erased_saved:
+            return
+        with self._eviction_lock:
+            for key in reversed(job.logical_keys):
+                if key in job.erased_saved:
+                    slru.promote_if_present(key)
+
     def _fold_store_pieces(self) -> None:
         """Replace finished pieces by their job's finish, once its last piece
         is done."""
@@ -2314,6 +2332,7 @@ class RaidenOffloadingManager(OffloadingManager):
             job.failed |= not finished.success
             if not job.live and not job.queued:
                 del self._store_jobs[job_id]
+                self._promote_paced_erased(job)
                 kept.append(
                     FinishedJob(
                         job_id=job_id, op=AdmissionOp.STORE, success=not job.failed
@@ -2334,6 +2353,7 @@ class RaidenOffloadingManager(OffloadingManager):
                 job.queued.clear()
             if not job.live:
                 del self._store_jobs[job_id]
+                self._promote_paced_erased(job)
                 self._finished.append(
                     FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=False)
                 )
@@ -2354,6 +2374,7 @@ class RaidenOffloadingManager(OffloadingManager):
         account for fails the job closed (rollback + recompute).
         """
         assert len(keys) == len(device_block_ids), (len(keys), len(device_block_ids))
+        orig_logical = list(keys)
         # Device-block order: the store hands out host blocks in insert order,
         # so a run of consecutive device blocks lands on consecutive host
         # blocks and moves as one copy (see `_dma_order`).
@@ -2381,6 +2402,7 @@ class RaidenOffloadingManager(OffloadingManager):
             ]
             keys = [key for key, _ in kept]
             device_block_ids = [block_id for _, block_id in kept]
+            orig_logical = [key for key in orig_logical if key not in held_keys]
             if not keys:
                 self._finished.append(
                     FinishedJob(job_id=job_id, op=AdmissionOp.STORE, success=True)
@@ -2462,6 +2484,7 @@ class RaidenOffloadingManager(OffloadingManager):
             sub_hashes=sub_hashes,
             pending=set(to_save),
             saved_sub_hashes=to_save,
+            logical_keys=orig_logical,
             retries_left=_SAVE_RETRIES,
         )
         self._admissions[job_id] = admission
@@ -2734,6 +2757,42 @@ class RaidenOffloadingManager(OffloadingManager):
         if admission.op == AdmissionOp.STORE:
             self._inflight_store_keys.difference_update(admission.keys)
             if success and self._erased_keys:
+                slru = self._slru
+                if (
+                    slru is not None
+                    and self._exclusive_mode == "evict"
+                    and admission.saved_sub_hashes
+                ):
+                    # Under exclusive evict, a loaded key is removed from host
+                    # DRAM (recorded in `_erased_keys`) so SLRU never promotes
+                    # it on load. Once HBM spills that proven reused key back to
+                    # DRAM and the store completes, promote it in place in
+                    # reverse logical prefix order so prefix head #0 stays
+                    # newest in `protected` without disturbing physical LRU.
+                    # Paced stores defer promotion until all pieces fold so
+                    # multi-piece jobs keep global prefix order across pieces.
+                    saved_set = set(admission.saved_sub_hashes)
+                    erased_keys = self._erased_keys
+                    parent_id = self._piece_parent.get(admission.job_id)
+                    parent_job = (
+                        self._store_jobs.get(parent_id)
+                        if parent_id is not None
+                        else None
+                    )
+                    if parent_job is not None:
+                        for key in admission.keys:
+                            if key in erased_keys and any(
+                                h in saved_set for h in self._sub_hashes(key)
+                            ):
+                                parent_job.erased_saved.add(key)
+                    else:
+                        promo_keys = admission.logical_keys or admission.keys
+                        with self._eviction_lock:
+                            for key in reversed(promo_keys):
+                                if key in erased_keys and any(
+                                    h in saved_set for h in self._sub_hashes(key)
+                                ):
+                                    slru.promote_if_present(key)
                 for key in admission.keys:
                     self._erased_keys.pop(key, None)
             self._trace(admission.keys, "stored" if success else "store_failed")
