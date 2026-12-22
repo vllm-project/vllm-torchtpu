@@ -5398,11 +5398,15 @@ def _sampling_generator_runner(
     *,
     seed: int | None,
     data_parallel_index: int,
+    rank: int = 0,
 ) -> SimpleNamespace:
     return SimpleNamespace(
         device=torch.device("cpu"),
         model_config=SimpleNamespace(seed=seed),
-        parallel_config=SimpleNamespace(data_parallel_index=data_parallel_index),
+        parallel_config=SimpleNamespace(
+            data_parallel_index=data_parallel_index,
+            rank=rank,
+        ),
         _sampling_generator=None,
     )
 
@@ -5466,8 +5470,8 @@ def test_sampling_generator_seed_varies_across_data_parallel_indices(
 def test_sampling_generator_seed_matches_across_tp_ranks_in_same_dp_rank():
     """TP ranks within the same DP rank share data_parallel_index and stay in
     lockstep on the same sampling stream."""
-    tp_rank_zero = _sampling_generator_runner(seed=42, data_parallel_index=2)
-    tp_rank_one = _sampling_generator_runner(seed=42, data_parallel_index=2)
+    tp_rank_zero = _sampling_generator_runner(seed=42, data_parallel_index=2, rank=0)
+    tp_rank_one = _sampling_generator_runner(seed=42, data_parallel_index=2, rank=1)
 
     gen_zero = TPUModelRunner._get_sampling_generator(tp_rank_zero)
     gen_one = TPUModelRunner._get_sampling_generator(tp_rank_one)
