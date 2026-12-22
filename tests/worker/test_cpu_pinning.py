@@ -18,9 +18,11 @@ import os
 import subprocess
 import sys
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 
+from tests.distributed.tpu_test_utils import run_in_isolated_process
 from vllm_torchtpu.worker import cpu_pinning
 
 
@@ -278,8 +280,6 @@ def _apply_pins_to_the_chip_node_on_tpu() -> None:
         def warning(self, msg: str, *args: object) -> None:
             raise AssertionError(msg % args)
 
-    from unittest import mock
-
     with mock.patch.object(cpu_pinning, "logger", _RecordingLogger()):
         before = _thread_masks()
         cpu_pinning.apply(rank=0, local_rank=0)
@@ -300,8 +300,6 @@ def test_apply_pins_to_the_chip_node_on_tpu(monkeypatch):
     """On a multi-NUMA 4-chip host: a single-chip worker's open vfio group
     gives one TPU node, and `apply` limits every thread to that node's CPUs
     within the allowed set, with the per-rank `CPU pin:` line."""
-    from tests.distributed.tpu_test_utils import run_in_isolated_process
-
     for key in (
         "TORCH_TPU_SLICEBUILDER_ADDRESSES",
         "TORCH_TPU_TOPOLOGY",
