@@ -101,11 +101,9 @@ def test_fused_equals_head_then_all_to_all(interpret, rows, vocab):
 @pytest.mark.parametrize("rows,vocab", [(16, 3 * 512 + 432), (3, 512)])
 def test_fused_gather_equals_head_then_all_gather(interpret, rows, vocab):
     x, w = _inputs(rows, vocab)
-    lanes = -(-vocab // 128) * 128
-    got = _fused(x, w, gather=True, out_cols=lanes)
-    want = _unfused(x, w, gather=True)
-    assert got.shape == (N * N, rows, lanes) and want.shape == (N * N, rows, vocab)
-    assert np.array_equal(got[..., :vocab].view(np.int16), want.view(np.int16))
+    got, want = _fused(x, w, gather=True), _unfused(x, w, gather=True)
+    assert got.shape == want.shape == (N * N, rows, vocab)
+    assert np.array_equal(got.view(np.int16), want.view(np.int16))
 
 
 def test_rows_must_split(interpret):

@@ -3081,13 +3081,16 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # over the vocab shard (`layers.adapter.lm_head_stream`): logits rounded
     # once from an f32 sum instead of XLA's matmul. 0 = the XLA matmul.
     "TPU_LM_HEAD_STREAM": env_bool("TPU_LM_HEAD_STREAM", default=False),
-    # With TPU_LM_HEAD_STREAM and the Pallas TP all-reduce armed: the split
-    # verify head (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD with its bonus rows split,
-    # TPU_SPEC_VERIFY_ROW_SPLIT_BONUS) sends each weight chunk's row blocks to
-    # their ranks while the next chunks stream in
-    # (`kernels.lm_head_stream.lm_head_logits_all_to_all`), instead of an XLA
-    # all-to-all of the whole output after the head. Same logits; self-tested
-    # bitwise at arm time, and a failed self-test stops the server.
+    # With TPU_LM_HEAD_STREAM and the Pallas TP all-reduce armed: the LM
+    # head's collective runs inside the streamed head
+    # (`kernels.lm_head_stream.lm_head_logits_all_to_all`), each weight
+    # chunk's output sent while the next chunks stream, instead of an XLA
+    # collective of the whole output after the head: the split verify head's
+    # all-to-all (TPU_SPEC_VERIFY_ROW_SPLIT_HEAD with
+    # TPU_SPEC_VERIFY_ROW_SPLIT_BONUS), and the all-gather of every
+    # `compute_selected_logits` call the head streams (decode verify below the
+    # row split, prefill sampling rows, plain decode). Same logits;
+    # self-tested bitwise at arm time, and a failed self-test stops the server.
     "TPU_LM_HEAD_STREAM_A2A": env_bool("TPU_LM_HEAD_STREAM_A2A", default=False),
     # Chunk the vision encoder over video frames to bound peak VMEM: encode at
     # most this many patches (t*h*w) per vision forward, then concatenate the

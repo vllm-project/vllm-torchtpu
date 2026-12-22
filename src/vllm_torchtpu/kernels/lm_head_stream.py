@@ -204,7 +204,6 @@ def lm_head_logits_all_to_all(
     rank: jax.Array,
     n: int,
     gather: bool = False,
-    out_cols: int | None = None,
     interpret=False,
 ) -> jax.Array:
     """`lm_head_logits` of ``x [n * rpr, hidden]`` on this rank's vocab shard
@@ -214,21 +213,17 @@ def lm_head_logits_all_to_all(
     ``shard_map`` over a 1-D mesh of ``n`` ranks; ``rank`` (int32 ``[1]``) is
     this device's mesh index.
 
-    Returns ``[n, rpr, out_cols]``: ``[s, :, :vocab]`` is rank ``s``'s logits
-    of this rank's row block, what `lm_head_logits` on every rank then an
-    all-to-all of its ``[n, rpr, vocab]`` output deliver (the same per-row
-    dot, moved). ``gather``: every rank receives all of ``x``'s rows instead
-    (an all-gather, ``rpr`` = rows). ``out_cols`` (>= vocab, default vocab)
-    pads the columns; the pad columns are not written."""
+    Returns ``[n, rpr, vocab]``: ``[s]`` is rank ``s``'s logits of this
+    rank's row block, what `lm_head_logits` on every rank then an all-to-all
+    of its ``[n, rpr, vocab]`` output deliver (the same per-row dot, moved).
+    ``gather``: every rank receives all of ``x``'s rows instead (an
+    all-gather, ``rpr`` = rows)."""
     rows, hidden = x.shape
     vocab = w.shape[0]
     blocks = 1 if gather else n
     rpr = rows // blocks
     if rpr * blocks != rows:
         raise ValueError(f"{rows} rows do not split over {n} ranks")
-    out_cols = out_cols or vocab
-    if out_cols < vocab:
-        raise ValueError(f"{out_cols} output columns for a {vocab}-row shard")
     ch = CHUNK_ROWS
     full, tail = vocab // ch, _tail(vocab)
     mesh = pl.DeviceIdType.MESH
@@ -342,7 +337,7 @@ def lm_head_logits_all_to_all(
         ],
         # In HBM: peers write its column slices, the tail's not 128-aligned.
         out_specs=pl.BlockSpec(memory_space=pltpu.HBM),
-        out_shape=jax.ShapeDtypeStruct((n, rpr, out_cols), x.dtype),
+        out_shape=jax.ShapeDtypeStruct((n, rpr, vocab), x.dtype),
         scratch_shapes=[
             *_scratch(rows, hidden, vocab, w.dtype, (blocks, rpr)),
             pltpu.SemaphoreType.DMA((OUT_SLOTS + 1,)),

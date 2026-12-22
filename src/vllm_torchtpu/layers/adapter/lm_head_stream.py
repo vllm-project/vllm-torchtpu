@@ -97,7 +97,7 @@ def _make_a2a_op(mesh, gather: bool):
 @dataclasses.dataclass(frozen=True)
 class _AllToAll:
     """The fused LM head + all-to-all and + all-gather ops over the Pallas
-    all-reduce's mesh."""
+    all-reduce's mesh (None: that form is not armed)."""
 
     op: Any
     gather_op: Any
@@ -115,7 +115,11 @@ def selected_logits_all_gather(
     (a static shape test: the caller keeps the unfused head and gather)."""
     method = getattr(head, "quant_method", None)
     a2a = getattr(method, "a2a", None)
-    if a2a is None or not method.streams(x.shape[0], x, head.weight):
+    if (
+        a2a is None
+        or a2a.gather_op is None
+        or not method.streams(x.shape[0], x, head.weight)
+    ):
         return None
     return a2a.gather_op(x.contiguous(), head.weight, a2a.rank)
 
@@ -191,7 +195,12 @@ def verify_rows_all_to_all(
     method = getattr(head, "quant_method", None)
     a2a = getattr(method, "a2a", None)
     rows = x.shape[0]
-    if a2a is None or rows % a2a.n or not method.streams(rows, x, head.weight):
+    if (
+        a2a is None
+        or a2a.op is None
+        or rows % a2a.n
+        or not method.streams(rows, x, head.weight)
+    ):
         return None
     return a2a.op(x.contiguous(), head.weight, a2a.rank)
 
@@ -239,20 +248,21 @@ def _bitwise_equal(a: torch.Tensor, b: torch.Tensor) -> bool:
     )
 
 
-def _a2a_selftest(model, head, tp, device) -> tuple[bool, int]:
+def _a2a_selftest(model, head, tp, device) -> tuple[bool, dict[bool, int]]:
     """Both fused ops against `compute_logits_shard` of the same rows inside
     a larger call (so a row's logits must not depend on the call's other
     rows, as the unfused head computes every row at once) and an all-to-all
     of the row blocks or an all-gather, bit for bit, on random rows and the
-    real weight. Returns (all equal, cases compared): a case whose reference
-    call would not stream (XLA's matmul, other bits) is not compared."""
+    real weight. Returns (all equal, cases compared per form, keyed by
+    ``gather``): a case whose reference call would not stream (XLA's matmul,
+    other bits) is not compared."""
     from torch.distributed import _functional_collectives as funcol
 
     n, (vocab, hidden) = tp.world_size, head.weight.shape
     rng = np.random.default_rng(1234 + tp.rank_in_group)
     cases = [(n * rpr, rpr, False) for rpr in _A2A_SELFTEST_BLOCKS]
     cases += [(rows, rows, True) for rows in _AG_SELFTEST_ROWS]
-    ok, checked = True, 0
+    ok, checked = True, {False: 0, True: 0}
     faulthandler.dump_traceback_later(_A2A_SELFTEST_TIMEOUT_S, exit=True)
     try:
         for rows, rpr, gather in cases:
@@ -275,7 +285,7 @@ def _a2a_selftest(model, head, tp, device) -> tuple[bool, int]:
             if isinstance(ref, funcol.AsyncCollectiveTensor):
                 ref = funcol.wait_tensor(ref)
             ok = ok and _bitwise_equal(got, ref.view(n, rpr, vocab))
-            checked += 1
+            checked[gather] += 1
     finally:
         faulthandler.cancel_dump_traceback_later()
     return ok, checked
@@ -316,7 +326,10 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
     )
     if not all(ok for ok, _ in results):
         raise RuntimeError(f"TPU_LM_HEAD_STREAM_A2A: self-test failed: {results}")
-    if not all(checked for _, checked in results):
+    # A form no case checked on some rank stays unarmed (its calls keep the
+    # unfused path).
+    tested = {g: all(checked[g] for _, checked in results) for g in (False, True)}
+    if not any(tested.values()):
         method.a2a = None
         logger.info(
             "TPU_LM_HEAD_STREAM_A2A: not armed: no self-test case streams at "
@@ -324,10 +337,17 @@ def arm_all_to_all(model: torch.nn.Module, device: torch.device) -> bool:
             results,
         )
         return False
+    method.a2a = dataclasses.replace(
+        method.a2a,
+        op=method.a2a.op if tested[False] else None,
+        gather_op=method.a2a.gather_op if tested[True] else None,
+    )
     logger.info(
-        "TPU_LM_HEAD_STREAM_A2A=1: the verify heads' all-to-all and the "
-        "selected logits' all-gather run inside the streamed LM head over %d "
-        "ranks",
+        "TPU_LM_HEAD_STREAM_A2A=1: inside the streamed LM head over %d ranks: "
+        "the split verify head's all-to-all %s, the selected logits' "
+        "all-gather %s",
         int(armed.mesh.size),
+        "armed" if tested[False] else "not armed (untested)",
+        "armed" if tested[True] else "not armed (untested)",
     )
     return True
