@@ -494,8 +494,10 @@ def test_a_router_that_exits_mid_sweep_stops_it_at_the_next_cell(
 def test_a_router_that_never_answers_health_times_out(tmp_path):
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    # Up, but never listening.
-    write_stub(bin_dir, "vllm-router", "import time\ntime.sleep(30)\n")
+    # Up, but never listening. It outlives the run's timeout, so if
+    # start_disagg_proxy left it running it would hold the pipes open and time
+    # the run out.
+    write_stub(bin_dir, "vllm-router", "import time\ntime.sleep(60)\n")
     # A no-op sleep, so the wait ends on its SECONDS deadline.
     write_stub(bin_dir, "sleep", "")
     proxy_port = _free_port()
@@ -512,7 +514,7 @@ def test_a_router_that_never_answers_health_times_out(tmp_path):
         },
         capture_output=True,
         text=True,
-        timeout=30,
+        timeout=15,
     )
 
     assert proc.returncode == 1, proc.stdout + proc.stderr
