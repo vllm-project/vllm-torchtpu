@@ -54,9 +54,12 @@ def _tail(vocab: int) -> int:
 def vmem_bytes(rows: int, hidden: int, vocab: int) -> int:
     """VMEM a call's buffers take (also the all-to-all form's)."""
     tail = _tail(vocab) or 16  # unused (16 rows) when there is no tail
+    # The tail buffer: a whole zero-padded chunk when the tail is whole bf16
+    # sublane tiles (`lm_head_logits`, `lm_head_logits_all_to_all`).
+    tail_rows = CHUNK_ROWS if _tail(vocab) % 16 == 0 and _tail(vocab) else tail
     return (
         rows * hidden * 2  # activation rows (bf16)
-        + (SLOTS + 1) * CHUNK_ROWS * hidden * 2  # weight ring + tail chunk
+        + (SLOTS * CHUNK_ROWS + tail_rows) * hidden * 2  # weight ring + tail chunk
         + (OUT_SLOTS * CHUNK_ROWS + tail) * rows * 2  # output staging
         + rows * CHUNK_ROWS * 4  # f32 product
     )
@@ -157,7 +160,7 @@ def lm_head_logits(x: jax.Array, w: jax.Array, interpret=False) -> jax.Array:
     full, tail = vocab // CHUNK_ROWS, _tail(vocab)
     # The tail as a zero-padded whole chunk (the fused all-to-all's form, so
     # both give a row the same dot) when it is whole bf16 sublane tiles.
-    pad = tail % 16 == 0
+    pad = bool(tail) and tail % 16 == 0
 
     def kernel(x_ref, w_hbm, o_hbm, buf, tbuf, stage, tstage, sem, tsem, osem):
         def out_copy(c, s, cols):
@@ -378,7 +381,7 @@ def lm_head_logits_all_to_all(
         out_shape=jax.ShapeDtypeStruct((n, rpr, vp), x.dtype),
         scratch_shapes=[
             pltpu.VMEM((SLOTS, ch, hidden), w.dtype),
-            pltpu.VMEM((ch, hidden), w.dtype),
+            pltpu.VMEM((ch if _tail(vocab) else 16, hidden), w.dtype),
             pltpu.VMEM((OUT_SLOTS, blocks, rpr, ch), x.dtype),
             pltpu.VMEM((n, rpr, vp), x.dtype),
             pltpu.SemaphoreType.DMA((SLOTS,)),
