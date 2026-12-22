@@ -114,6 +114,7 @@ def default_pool(monkeypatch):
     """Leaves the unified-pool choice to the architecture."""
     monkeypatch.delenv("TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL", raising=False)
     monkeypatch.delenv("TPU_GDN_PREFILL_CHECKPOINT", raising=False)
+    monkeypatch.delenv("TPU_USE_TOKAMAX_GDN", raising=False)
     return monkeypatch
 
 
@@ -167,6 +168,26 @@ def test_checkpoints_follow_the_env_switch(default_pool):
     assert not prefill_checkpoint_enabled(_vllm_config())
     default_pool.setenv("TPU_GDN_PREFILL_CHECKPOINT", "1")
     assert prefill_checkpoint_enabled(_vllm_config())
+
+
+def test_checkpoints_are_disabled_when_tokamax_gdn_is_enabled(default_pool):
+    default_pool.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    assert not prefill_checkpoint_enabled(_vllm_config())
+
+
+@pytest.mark.parametrize(
+    "architecture",
+    [
+        "BailingMoeV3ForCausalLM",
+        "KimiLinearForCausalLM",
+        "KimiK3ForConditionalGeneration",
+    ],
+)
+def test_checkpoints_stay_enabled_for_kda_when_tokamax_gdn_is_enabled(
+    default_pool, architecture
+):
+    default_pool.setenv("TPU_USE_TOKAMAX_GDN", "1")
+    assert prefill_checkpoint_enabled(_vllm_config(architecture=architecture))
 
 
 # Lockstep tests: the patched scheduler split selects each chunk, KVCacheManager
