@@ -72,13 +72,13 @@ from vllm_torchtpu.layers.adapter.fused_moe import (
     prebuild_fused_moe_kernel,
     quantize_native_fp4_kmajor,
     resolve_activation_name,
-    unpack_packed_fp4_kmajor_torch,
 )
 from vllm_torchtpu.layers.adapter.pipelined_fused_moe import (
     enable_pipelined_collective_and_compute,
     pipelined_fused_moe_gmm,
 )
 from vllm_torchtpu.layers.adapter.quantization.configs import VllmQuantConfig
+from vllm_torchtpu.layers.adapter.quantization.fp8 import _requantize_expert_chunks
 from vllm_torchtpu.layers.core.quant_methods import MXFP4, get_tpu_quant_method
 from vllm_torchtpu.layers.core.quantization import (
     dequantize_mxfp4_packed,
@@ -365,7 +365,6 @@ class VllmMxfp4MoEMethod(TpuMoEActivationMixin, Mxfp4MoEMethod):
         return fused_moe_gmm(**kwargs)
 
 
-_ALL_EXPERTS = slice(None)
 REQUANTIZED_BLOCK_SIZE = (
     int(envs.MOE_REQUANTIZE_BLOCK_SIZE) if envs.MOE_REQUANTIZE_BLOCK_SIZE else 512
 )
@@ -390,11 +389,11 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         self,
         layer: "TpuRoutedExperts",
         activation: str,
-        w13_weight_padded: torch.Tensor,
-        w2_weight_padded: torch.Tensor,
+        hidden: int,
+        inter: int,
         orig_intermediate_size: int,
     ) -> Any | None:
-        """Admit the full EP shard using the first chunk's padded dimensions."""
+        """Admit the full EP shard using the padded projection dimensions."""
         from vllm_torchtpu.layers.adapter.fused_moe_ep import prebuild_fused_moe_ep
 
         if not (
@@ -416,8 +415,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             )
             return None
         experts = layer.w13_weight.shape[0]
-        _, hidden, w13_channels = w13_weight_padded.shape
-        inter = w2_weight_padded.shape[1]
+        w13_channels = 2 * inter
         # Torch stores two FP4 values per element of a `float4_e2m1fn_x2`
         # tensor, so every shape here has its LAST axis halved against the
         # logical one; the scales are unpacked f32 and keep theirs.
@@ -480,16 +478,7 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
             **extra_weight_attrs,
         )
 
-    def _dequantize_and_pad(
-        self,
-        layer: "TpuRoutedExperts",
-        experts: slice = _ALL_EXPERTS,
-    ) -> tuple[
-        torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int
-    ]:
-        """Dequantize staged shards, concatenate w13, and pad to strided block
-        boundaries: on the device the shards sit on when
-        VLLM_TPU_MXFP4_DEVICE_DEQUANT is set, else on CPU."""
+    def _dequantize_helpers(self, layer: "TpuRoutedExperts"):
         assert isinstance(layer.w13_weight, torch.Tensor)
         assert isinstance(layer.w13_weight_scale, torch.Tensor)
         assert isinstance(layer.w2_weight, torch.Tensor)
@@ -500,80 +489,109 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         else:
             work_device = torch.device("cpu")
             dequantize = dequantize_mxfp4_packed
-        w13_scale = layer.w13_weight_scale.data[experts].to(work_device)
-        w1_scale = w13_scale[:, : self.intermediate_size, :]
-        w3_scale = w13_scale[:, self.intermediate_size :, :]
-        w2_scale = layer.w2_weight_scale.data[experts].to(work_device)
 
-        w13_packed = layer.w13_weight.data[experts].to(work_device)
-        w2_packed = layer.w2_weight.data[experts].to(work_device)
-        w1_packed = w13_packed[:, : self.intermediate_size, :]
-        w3_packed = w13_packed[:, self.intermediate_size :, :]
-
-        w1_dequant = dequantize(w1_packed, w1_scale, axis=2, out_dtype=torch.bfloat16)
-        w3_dequant = dequantize(w3_packed, w3_scale, axis=2, out_dtype=torch.bfloat16)
-        w2_dequant = dequantize(w2_packed, w2_scale, axis=2, out_dtype=torch.bfloat16)
-        _w13_bias = getattr(layer, "w13_bias", None)
-        _w2_bias = getattr(layer, "w2_bias", None)
-        w13_bias = (
-            _w13_bias.data[experts].to(work_device) if _w13_bias is not None else None
+        orig_hidden = layer.w2_weight.shape[1]
+        orig_inter = layer.w2_weight.shape[2] * 2
+        inter_padded = -(-orig_inter // 128) * 128
+        hidden_padded = (
+            -(-orig_hidden // REQUANTIZED_BLOCK_SIZE) * REQUANTIZED_BLOCK_SIZE
         )
-        w2_bias = (
-            _w2_bias.data[experts].to(work_device) if _w2_bias is not None else None
-        )
+        pad_inter = inter_padded - orig_inter
+        pad_hidden = hidden_padded - orig_hidden
 
-        w13_weight = (
-            torch.cat([w1_dequant, w3_dequant], dim=1).transpose(1, 2).contiguous()
-        )
-        w2_weight = w2_dequant.transpose(1, 2).contiguous()
-
-        orig_hidden_size = w2_weight.shape[2]
-        orig_intermediate_size = w2_weight.shape[1]
-        w13_block_size = REQUANTIZED_BLOCK_SIZE
-
-        intermediate_padded = -(-orig_intermediate_size // 128) * 128
-        hidden_padded = -(-orig_hidden_size // w13_block_size) * w13_block_size
-
-        pad_intermediate = intermediate_padded - orig_intermediate_size
-        pad_hidden = hidden_padded - orig_hidden_size
-        if pad_intermediate or pad_hidden:
-            pad_spec_w13 = (0, pad_intermediate, 0, pad_hidden)
-            w13_weight = torch.cat(
-                [
-                    torch.nn.functional.pad(half, pad_spec_w13)
-                    for half in w13_weight.chunk(2, dim=2)
-                ],
-                dim=2,
+        def decode_w13(
+            w_packed: torch.Tensor, w_scale: torch.Tensor | None
+        ) -> torch.Tensor:
+            assert w_scale is not None
+            packed = w_packed.to(work_device)
+            scale = w_scale.to(work_device)
+            w1 = dequantize(
+                packed[:, : self.intermediate_size, :],
+                scale[:, : self.intermediate_size, :],
+                axis=2,
+                out_dtype=torch.bfloat16,
             )
-            w2_weight = torch.nn.functional.pad(
-                w2_weight, (0, pad_hidden, 0, pad_intermediate)
+            w3 = dequantize(
+                packed[:, self.intermediate_size :, :],
+                scale[:, self.intermediate_size :, :],
+                axis=2,
+                out_dtype=torch.bfloat16,
             )
+            w13 = torch.cat([w1, w3], dim=1).transpose(1, 2).contiguous()
+            if pad_inter or pad_hidden:
+                spec = (0, pad_inter, 0, pad_hidden)
+                w13 = torch.cat(
+                    [
+                        torch.nn.functional.pad(half, spec)
+                        for half in w13.chunk(2, dim=2)
+                    ],
+                    dim=2,
+                )
+            return w13
 
-        w13_bias_padded = w2_bias_padded = None
-        if w13_bias is not None:
-            b1, b3 = (
-                w13_bias[:, :orig_intermediate_size],
-                w13_bias[:, orig_intermediate_size:],
+        def decode_w2(
+            w_packed: torch.Tensor, w_scale: torch.Tensor | None
+        ) -> torch.Tensor:
+            assert w_scale is not None
+            w2 = (
+                dequantize(
+                    w_packed.to(work_device),
+                    w_scale.to(work_device),
+                    axis=2,
+                    out_dtype=torch.bfloat16,
+                )
+                .transpose(1, 2)
+                .contiguous()
             )
-            w13_bias_padded = torch.cat(
-                [
-                    torch.nn.functional.pad(b1, (0, pad_intermediate)),
-                    torch.nn.functional.pad(b3, (0, pad_intermediate)),
-                ],
-                dim=1,
-            ).unsqueeze(1)
-        if w2_bias is not None:
-            w2_bias_padded = torch.nn.functional.pad(
-                w2_bias, (0, pad_hidden)
-            ).unsqueeze(1)
+            if pad_inter or pad_hidden:
+                w2 = torch.nn.functional.pad(w2, (0, pad_hidden, 0, pad_inter))
+            return w2
+
+        def pad_biases() -> tuple[torch.Tensor | None, torch.Tensor | None]:
+            raw_w13_bias = getattr(layer, "w13_bias", None)
+            raw_w2_bias = getattr(layer, "w2_bias", None)
+            w13_bias = w2_bias = None
+            if raw_w13_bias is not None:
+                bias = raw_w13_bias.data.to(work_device)
+                b1, b3 = bias[:, :orig_inter], bias[:, orig_inter:]
+                w13_bias = torch.cat(
+                    [
+                        torch.nn.functional.pad(b1, (0, pad_inter)),
+                        torch.nn.functional.pad(b3, (0, pad_inter)),
+                    ],
+                    dim=1,
+                ).unsqueeze(1)
+            if raw_w2_bias is not None:
+                w2_bias = torch.nn.functional.pad(
+                    raw_w2_bias.data.to(work_device), (0, pad_hidden)
+                ).unsqueeze(1)
+            return w13_bias, w2_bias
 
         return (
-            w13_weight,
-            w2_weight,
-            w13_bias_padded,
-            w2_bias_padded,
-            orig_intermediate_size,
+            decode_w13,
+            decode_w2,
+            pad_biases,
+            orig_inter,
+            hidden_padded,
+            inter_padded,
         )
+
+    def _dequantize_and_pad(
+        self,
+        layer: "TpuRoutedExperts",
+    ) -> tuple[
+        torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, int
+    ]:
+        """Dequantize staged shards, concatenate w13, and pad to strided block
+        boundaries: on the device the shards sit on when
+        VLLM_TPU_MXFP4_DEVICE_DEQUANT is set, else on CPU."""
+        decode_w13, decode_w2, pad_biases, orig_inter, _, _ = self._dequantize_helpers(
+            layer
+        )
+        w13 = decode_w13(layer.w13_weight.data, layer.w13_weight_scale.data)
+        w2 = decode_w2(layer.w2_weight.data, layer.w2_weight_scale.data)
+        b13, b2 = pad_biases()
+        return w13, w2, b13, b2, orig_inter
 
     def _requantize_native_fp4(
         self,
@@ -607,47 +625,51 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
         )
 
     def _prepare_weights(self, layer: "TpuRoutedExperts", activation: str):
-        """Requantize one expert slice at a time and join only packed weights."""
+        """Requantize each projection in expert chunks and join packed weights."""
         device = layer.w13_weight.device
-        num_experts, channels, packed_hidden = layer.w13_weight.shape
-        # Size the chunk by the larger projection (two FP4 values per byte).
-        per_expert = channels * packed_hidden * 2 * torch.float32.itemsize
-        per_chunk = max(1, envs.TPU_MOE_REQUANT_CHUNK_BYTES // per_expert)
-        if not envs.VLLM_TPU_MXFP4_DEVICE_DEQUANT:
-            per_chunk = num_experts
-        chunked = per_chunk < num_experts
-        op = None
-        chunks, biases13, biases2 = [], [], []
-        for start in range(0, num_experts, per_chunk):
-            w13, w2, b13, b2, inter = self._dequantize_and_pad(
-                layer, slice(start, start + per_chunk)
-            )
-            if start == 0:
-                op = self._prebuild_w4a8(layer, activation, w13, w2, inter)
-            # TorchTPU cannot concatenate native FP4 tensors.
-            weights = self._requantize_native_fp4(
-                w13, w2, inter, device, pack=chunked or op is None
-            )
-            if not chunked:
-                return weights, b13, b2, op
-            del w13, w2
-            if device.type == "tpu":
-                # Deferred execution could otherwise keep every chunk live.
-                synchronize_tensors(weights)
-            chunks.append(weights)
-            if b13 is not None:
-                biases13.append(b13)
-            if b2 is not None:
-                biases2.append(b2)
-
-        w13, w2, s13, s2 = (
-            torch.cat(parts, dim=0) for parts in zip(*chunks, strict=True)
+        (
+            decode_w13,
+            decode_w2,
+            pad_biases,
+            orig_inter,
+            hidden_padded,
+            inter_padded,
+        ) = self._dequantize_helpers(layer)
+        op = self._prebuild_w4a8(
+            layer, activation, hidden_padded, inter_padded, orig_inter
         )
-        if op is not None:
-            w13 = unpack_packed_fp4_kmajor_torch(w13)
-            w2 = unpack_packed_fp4_kmajor_torch(w2)
-        b13 = torch.cat(biases13, dim=0) if biases13 else None
-        b2 = torch.cat(biases2, dim=0) if biases2 else None
+        unpack_fp4 = op is not None
+        w13_block = REQUANTIZED_BLOCK_SIZE
+        w2_block = min(REQUANTIZED_BLOCK_SIZE, orig_inter)
+
+        w13, s13 = _requantize_expert_chunks(
+            layer.w13_weight.data,
+            layer.w13_weight_scale.data,
+            decode_w13,
+            None,
+            values_per_element=2,
+            quantize=lambda w: quantize_native_fp4_kmajor(
+                w.to(device), block=w13_block, pack=True
+            ),
+            unpack_fp4=unpack_fp4,
+        )
+        assert s13 is not None
+        if device.type == "tpu":
+            # Free w13 chunk buffers before expanding w2.
+            synchronize_tensors([w13, s13])
+        w2, s2 = _requantize_expert_chunks(
+            layer.w2_weight.data,
+            layer.w2_weight_scale.data,
+            decode_w2,
+            None,
+            values_per_element=2,
+            quantize=lambda w: quantize_native_fp4_kmajor(
+                w.to(device), block=w2_block, pack=True
+            ),
+            unpack_fp4=unpack_fp4,
+        )
+        assert s2 is not None
+        b13, b2 = pad_biases()
         return (w13, w2, s13, s2), b13, b2, op
 
     def _release_source_weights(self, layer: RoutedExperts):
@@ -699,7 +721,12 @@ class VllmDeepseekV4Mxfp4MoEMethod(VllmMxfp4MoEMethod):
                 w2_bias_padded.to(device), requires_grad=False
             )
 
-        to_sync = [layer.w13_weight, layer.w2_weight]
+        to_sync = [
+            layer.w13_weight,
+            layer.w2_weight,
+            layer.w13_weight_scale,
+            layer.w2_weight_scale,
+        ]
         if hasattr(layer, "w13_bias") and layer.w13_bias is not None:
             to_sync.append(layer.w13_bias)
         if hasattr(layer, "w2_bias") and layer.w2_bias is not None:
