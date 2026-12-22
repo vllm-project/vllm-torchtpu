@@ -66,6 +66,18 @@ x-shape-multi: &shape_multi "${KUBE_SHAPE_MULTI:-tpu7x-standard-4t/2x2x1}"
 # variable. .buildkite/README.md ("Lanes, labels, and scheduling") has the rules.
 x-pr-experimental-models: &pr_experimental_models 'build.env("NIGHTLY") != "1" && "${CI_EXPERIMENTAL_MODEL_TESTS:-1}" == "1"'
 
+# Persistent compilation caches on the fleet's /cache/jax gcsfuse mount,
+# isolated per TPU generation so v6e and v7x never mix artifacts. Only
+# immutable content-addressed caches go here (JAX/Pallas HLO + IR, torch_tpu
+# Tier-3 PJRT HLO, XLA): /cache/jax mounts with metadata-cache:ttl-secs:-1, so
+# VLLM_CACHE_ROOT's mutable vllm_compile_cache.py index stays local per pod.
+x-tpu-compile-cache-env: &tpu_compile_cache_env
+  VLLM_XLA_CACHE_PATH: "/cache/jax/ci-unit-tests/${TPU_GENERATION:-v7x}/xla"
+  TORCH_TPU_TIER3_COMPILATION_CACHE_ROOT: "/cache/jax/ci-unit-tests/${TPU_GENERATION:-v7x}/tier3"
+  JAX_COMPILATION_CACHE_DIR: "/cache/jax/ci-unit-tests/${TPU_GENERATION:-v7x}/jax"
+  JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS: "1"
+  JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES: "0"
+
 steps:
   - group: "Unit Tests on TPU"
     steps:
@@ -83,6 +95,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 8
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -98,6 +111,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 6
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
           # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
           # ensures only PR multichip examples are planned across shards.
@@ -123,6 +137,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 4
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
           # bktec splits over a plain `pytest --collect-only`, which does not
           # see the `-m` filter in test-cmd, so without this the nightly-only
@@ -144,6 +159,7 @@ steps:
         if: 'build.env("NIGHTLY") != "1"'
         parallelism: 2
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
           PYTEST_ADDOPTS: "-m 'not nightly and multichip'"
         plugins:
@@ -165,6 +181,7 @@ steps:
         if: *pr_experimental_models
         soft_fail: true
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -180,6 +197,7 @@ steps:
         if: *pr_experimental_models
         soft_fail: true
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
@@ -195,6 +213,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 3
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
           PYTEST_ADDOPTS: "-m 'not multichip'"
         plugins:
@@ -215,16 +234,16 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 3
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
           PYTEST_ADDOPTS: "-m 'multichip'"
           # The DSv4 DSpark tests compile DeepSeek-V4 on eight ranks, and the
           # saved artifacts reach ~70 GB within minutes. On the pod's ephemeral
           # storage that gets the pod evicted, and the Job reruns the whole file
-          # until the launcher's deadline. Keep the shared /cache/jax paths (not
-          # per-shard) so dynamically allocated bktec shards reuse warm caches
-          # across runs, and put inductor scratch in shm.
+          # until the launcher's deadline. Keep the shared /cache/jax path for
+          # VLLM_CACHE_ROOT (not per-shard) so dynamically allocated bktec shards
+          # reuse warm caches across runs, and put inductor scratch in shm.
           VLLM_CACHE_ROOT: "/cache/jax/vllm"
-          VLLM_XLA_CACHE_PATH: "/cache/jax/xla"
           TMPDIR: "/dev/shm"
           RAY_TMPDIR: "/tmp"
         plugins:
@@ -242,6 +261,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 8
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -257,6 +277,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         parallelism: 6
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
           # bktec splits over a plain `pytest --collect-only`; PYTEST_ADDOPTS
           # ensures only multichip examples are planned across shards.
@@ -281,6 +302,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         soft_fail: true
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_single
         plugins:
           - *kube_plugin
@@ -296,6 +318,7 @@ steps:
         if: 'build.env("NIGHTLY") == "1"'
         soft_fail: true
         env:
+          <<: *tpu_compile_cache_env
           SHAPE: *shape_multi
         plugins:
           - *kube_plugin
