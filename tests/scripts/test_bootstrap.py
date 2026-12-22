@@ -3945,9 +3945,7 @@ class TestBootstrapUnits(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-        scanned_keys = set(scanned.stdout.split())
-        self.assertEqual(scanned_keys, report_deps)
-        self.assertNotIn("unit_tests_cpu_megakernel_roofline_pr", scanned_keys)
+        self.assertEqual(set(scanned.stdout.split()), report_deps)
 
     def test_tpu_generation_extras(self) -> None:
         bp = self.bp
@@ -4437,12 +4435,29 @@ class TestBootstrapUnits(unittest.TestCase):
             self.assertIsInstance(prefix, str)
             self.assertTrue(prefix.endswith("/"), prefix)
         self.assertEqual(len(cpu_prefixes), len(set(cpu_prefixes)), cpu_prefixes)
+        cpu_by_key = {s["key"]: s for s in uploaded["cpu"] if "key" in s}
+        self.assertEqual(cpu_by_key["unit_tests_cpu_pr"].get("parallelism"), 12)
+        # PR and nightly CPU steps must collect the exact same file set so an
+        # edit to one pattern cannot silently drop tests from PR builds.
+        cpu_patterns: dict[str, tuple[str | None, str | None]] = {}
+        for key in ("unit_tests_cpu_pr", "unit_tests_cpu_nightly"):
+            for plugin in cpu_by_key[key].get("plugins", []):
+                if not isinstance(plugin, dict):
+                    continue
+                for name, config in plugin.items():
+                    if name.partition("#")[0] in tests_plugin_names:
+                        cpu_patterns[key] = (
+                            config.get("test-file-pattern"),
+                            config.get("test-file-exclude-pattern"),
+                        )
+        self.assertEqual(
+            cpu_patterns["unit_tests_cpu_pr"],
+            cpu_patterns["unit_tests_cpu_nightly"],
+        )
         self.assertTrue(
-            {
-                "unit_tests_cpu_pr",
-                "unit_tests_cpu_megakernel_roofline_pr",
-                "unit_tests_cpu_nightly",
-            }.issubset(checked_split_steps),
+            {"unit_tests_cpu_pr", "unit_tests_cpu_nightly"}.issubset(
+                checked_split_steps
+            ),
             checked_split_steps,
         )
         for gen in gens.TPU_GENERATION_FILES[".buildkite/pipeline_tests.yml"]:

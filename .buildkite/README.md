@@ -82,13 +82,6 @@ slices (1x1x1 and 2x2x1). PR steps exclude `nightly` tests; nightly steps
 include them. The CPU and TPU unit-test steps use the CI image built by
 `pipeline_build.yml`.
 
-On PR builds, "Unit Tests - CPU (PR)" also leaves out `tests/megakernel/**` and
-`tests/roofline/**` (nearly half of PR CPU pytest time), which run in parallel
-in the blocking "Unit Tests - Megakernel & Roofline - CPU (PR)" step
-(`unit_tests_cpu_megakernel_roofline_pr`, four shards; its `_pr` suffix leaves
-it out of `nightly_report.sh`). "Unit Tests - CPU (Nightly)" still runs all
-non-experimental CPU tests together.
-
 The tests under `tests/models/<model>/experimental/` (the Experimental tier,
 owned by its model-folder owners) are left out of the "Unit Tests - CPU",
 "Unit Tests - General" and "Unit Tests - Multichip" steps, PR and nightly
@@ -244,8 +237,7 @@ file's v7x-only `if` (`*v7x_only` or `*nightly_v7x_only` in
 
 The sharded steps of `pipeline_cpu.yml` and `pipeline_tests.yml` report to one
 Test Engine suite, `tpu-ci`. Each step sets a distinct `location-prefix`
-(`cpu-pr/`, `cpu-megakernel-roofline-pr/`, `cpu-nightly/`, and
-`${TPU_GENERATION}/<lane>/` such as
+(`cpu-pr/`, `cpu-nightly/`, and `${TPU_GENERATION}/<lane>/` such as
 `v7x/general-pr/` and `v7x/multichip-pr/`), so the suite records each lane's
 and generation's test durations under its own paths (`v7x/general-pr/tests/...`,
 `cpu-pr/tests/...`) and bktec balances every step's shards on its own
