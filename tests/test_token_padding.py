@@ -599,7 +599,9 @@ def test_suspend_padding_mask_clears_and_restores_state(monkeypatch):
     weights = torch.full((4, 2), 0.5)
     logits = torch.ones((4, 3))
     try:
+        assert not token_padding.is_padding_mask_suspended()
         with token_padding.suspend_padding_mask():
+            assert token_padding.is_padding_mask_suspended()
             assert token_padding._padding_state is None
             assert (
                 token_padding.get_padding_mask_for_tokens(4, is_local_tensor=True)
@@ -616,6 +618,7 @@ def test_suspend_padding_mask_clears_and_restores_state(monkeypatch):
             assert token_padding.mask_router_logits_for_padding(logits) is logits
             token_padding.mark_padding(0, 4)
 
+        assert not token_padding.is_padding_mask_suspended()
         assert token_padding._padding_state is state
         assert state.get_local_padding_mask(4).tolist() == [False, False, True, True]
         _, w_target = token_padding.zero_routing_weights_for_padding(ids, weights)
@@ -637,8 +640,10 @@ def test_suspend_padding_mask_restores_nested_and_on_exception():
                 pytest.raises(RuntimeError, match="boom"),
                 token_padding.suspend_padding_mask(),
             ):
+                assert token_padding.is_padding_mask_suspended()
                 assert token_padding._padding_state is None
                 raise RuntimeError("boom")
+            assert not token_padding.is_padding_mask_suspended()
             assert token_padding._padding_state is nested
         assert token_padding._padding_state is state
     finally:

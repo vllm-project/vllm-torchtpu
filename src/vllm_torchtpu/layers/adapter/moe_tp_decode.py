@@ -607,7 +607,11 @@ def moe_tp_decode_forward(
     already all-reduced over the TP group."""
     padding = token_padding._padding_state
     if padding is None:
-        # Suspended padding state (e.g. Eagle3/MTP drafts): keep every row valid.
+        assert token_padding.is_padding_mask_suspended(), (
+            "moe_tp_decode needs the token-padding mask"
+        )
+        # Padding is suspended (e.g. Eagle3/MTP drafts): treat every row of
+        # this forward as valid instead of reading the target mask.
         pad_mask = torch.zeros(x.shape[0], dtype=torch.bool, device=x.device)
     elif isinstance(padding, token_padding.TokenPaddingState):
         pad_mask = padding.local_padding_mask
