@@ -21,7 +21,7 @@ GB300) and 1,096 at x 200 (0.67x). With 300 GiB (bc-p38a, same hours): 18.98, 93
 |---|---|
 | Code | this branch at a commit; the workbench runs `git archive HEAD`, never a working tree |
 | Image | `us-central1-docker.pkg.dev/cloud-tpu-inference-test/vllm-tpu-rdna/vllm-torchtpu-dsv41-int@sha256:75b1fa611ea23893ac52124d897152ca9bb523cd2e3772b6ad70b396104d26f0` (tag `tt020-ts011-dev`) |
-| Pod | CDK recipe `shyhuang-dsv41-workbench` (one v7x-8 each for P and D) |
+| Pod | CDK recipe `shyhuang-dsv41-workbench` (one v7x-8 each for P and D); copy in `../cdk/` |
 | Server settings | `p.env` (P) and `d_ep8.sh` (D); a variant overrides one line, nothing else |
 | Client | `../agentx/client-lock.txt`, synced into the client venv on every run |
 | Trace set | `semianalysis_cc_traces_weka_062126` (a dated snapshot) |
