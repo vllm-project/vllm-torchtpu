@@ -41,7 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Mapping
 
     from transformers.configuration_utils import SubConfigSpec
-    from vllm.config import ModelConfig, ParallelConfig, VllmConfig
+    from vllm.config import ModelConfig, ParallelConfig, SpeculativeConfig, VllmConfig
 
 
 def _verify_with_parallel_config(
@@ -246,6 +246,114 @@ def default_qsa_online_fp8(vllm_config: VllmConfig) -> None:
     )
 
 
+def _verify_mtp_runtime(
+    vllm_config: VllmConfig, spec_config: SpeculativeConfig
+) -> None:
+    """Admits the speculative runtime settings that Qwen4ExpMTP supports."""
+    model_config = vllm_config.model_config
+    parallel_config = vllm_config.parallel_config
+    if spec_config.method != "mtp":
+        raise NotImplementedError(
+            "Qwen4Exp on TPU supports speculative decoding only with "
+            f"method='mtp', got {spec_config.method!r}."
+        )
+    # Qwen4ExpMTP loads only the checkpoint's mtp.* tensors and takes its
+    # embeddings and LM head from the target. Eagle3Proposer loads such a
+    # draft only at the target's tensor parallel size. vLLM has resolved an
+    # unset draft TP to the target's by now.
+    draft_tp = spec_config.draft_tensor_parallel_size
+    if draft_tp not in (None, parallel_config.tensor_parallel_size):
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU needs draft_tensor_parallel_size == "
+            f"tensor_parallel_size ({parallel_config.tensor_parallel_size}), "
+            f"got {draft_tp}."
+        )
+    draft_config = spec_config.draft_model_config
+    if draft_config.architecture != "Qwen4ExpMTP":
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU requires draft architecture 'Qwen4ExpMTP', "
+            f"got {draft_config.architecture!r}."
+        )
+    # mtp.py builds the head from the target's model config, so its weights
+    # must come from the target's checkpoint. model_weights names that
+    # checkpoint when vLLM streams it and keeps a local copy of the config
+    # in model. The check is by location and does not compare revisions.
+    draft_checkpoint = draft_config.model_weights or draft_config.model
+    target_checkpoint = model_config.model_weights or model_config.model
+    if draft_checkpoint != target_checkpoint:
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU takes the MTP head from the target's "
+            f"checkpoint ({target_checkpoint!r}), got {draft_checkpoint!r}; "
+            "leave 'model' out of the speculative config."
+        )
+    # Eagle3Proposer builds the draft from a copy of the target's VllmConfig,
+    # so the draft gets the target's quantization config.
+    if draft_config.quantization != model_config.quantization:
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU loads the draft with the target's "
+            f"quantization ({model_config.quantization!r}), got "
+            f"{draft_config.quantization!r} for the draft."
+        )
+    if parallel_config.enable_hc_sp and parallel_config.tensor_parallel_size > 1:
+        # Target aux hidden_states are sequence-sharded across TP ranks before
+        # sp_all_gather; Qwen4ExpMTP expects unsharded [num_tokens, hc_count*H].
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU does not support --enable-hc-sp yet."
+        )
+    if vllm_config.kv_transfer_config is not None:
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU does not support KV transfer yet."
+        )
+    if draft_config.hf_config.to_dict().get("index_share_for_mtp_iteration", False):
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU does not support index_share_for_mtp_iteration yet."
+        )
+
+
+def _verify_mtp_head_shape(text_config: Qwen4ExpTextConfig) -> None:
+    """Admits the single-layer QSA MTP head shape built by mtp.py."""
+    # The fields below are extras of the released config.json, so a checkpoint
+    # may omit them, apart from the layer count.
+    text_dict = text_config.to_dict()
+    num_layers = text_dict.get("mtp_num_hidden_layers")
+    if num_layers is None:
+        num_layers = text_dict.get("num_nextn_predict_layers")
+    if num_layers != 1:
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU needs a checkpoint with one MTP layer, got "
+            f"mtp_num_hidden_layers={num_layers!r}."
+        )
+    if text_dict.get("mtp_use_dedicated_embeddings", False):
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU does not support mtp_use_dedicated_embeddings."
+        )
+    head = text_dict.get("mtp") or {}
+    layer_types = head.get("layer_types")
+    # full_attention is the checkpoint's name for a QSA layer, and
+    # indexed_attention the one transformers gives it.
+    if layer_types is not None and tuple(layer_types) not in (
+        ("full_attention",),
+        ("indexed_attention",),
+    ):
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU supports one QSA MTP layer, got "
+            f"mtp.layer_types={list(layer_types)}."
+        )
+    source_layer = head.get("mtp_use_hidden_state_from_layer")
+    if source_layer is not None:
+        raise NotImplementedError(
+            "Qwen4Exp MTP on TPU feeds the draft the last layer's state, got "
+            f"mtp.mtp_use_hidden_state_from_layer={source_layer!r}."
+        )
+    rope_theta = head.get("rope_theta")
+    target_rope_theta = (text_config.rope_parameters or {}).get("rope_theta")
+    if rope_theta is not None and rope_theta != target_rope_theta:
+        raise NotImplementedError(
+            f"Qwen4Exp MTP on TPU uses the target's rope_theta "
+            f"({target_rope_theta}), got mtp.rope_theta={rope_theta}."
+        )
+
+
 class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
     """Upstream Qwen4Exp checks, plus the features the TPU model lacks yet."""
 
@@ -253,7 +361,7 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
     def verify_and_update_config(vllm_config: VllmConfig) -> None:
         Qwen4ExpForCausalLMConfig.verify_and_update_config(vllm_config)
         model_config = vllm_config.model_config
-        text_config = model_config.hf_text_config
+        text_config = cast("Qwen4ExpTextConfig", model_config.hf_text_config)
         parallel_config = vllm_config.parallel_config
         # vLLM admits --enable-hc-sp only on CUDA and ROCm. Therefore, we
         # create a hook that ensures enable_hc_sp is correctly respected.
@@ -262,18 +370,26 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
         )
         # Each PLE layer keeps its state in a unified-pool block of its GDN
         # layer's spec (see Qwen4ExpPLELayer; transformers admits PLE only on
-        # linear_attention layers).
+        # linear_attention layers). Hybrid KV grouping also assumes the unified
+        # pool, since the per-layer path sizes blocks with vLLM's 1.5x rule.
         has_ple = bool(text_config.ple_layer_ids)
+        spec_config = vllm_config.speculative_config
+        layer_types = text_config.layer_types or ()
+        is_mtp = spec_config is not None and spec_config.method == "mtp"
+        has_hybrid_kv = "linear_attention" in layer_types and (
+            "indexed_attention" in layer_types or is_mtp
+        )
+        # The MTP head is one more QSA layer (see _verify_mtp_head_shape).
         has_sparse_qsa = (
             text_config.indexer_budget is not None
             and model_config.max_model_len > text_config.indexer_budget
-            and "indexed_attention" in (text_config.layer_types or ())
+            and ("indexed_attention" in layer_types or is_mtp)
         )
-        if has_ple and not unified_kv_layout_enabled_for_architecture(
-            model_config.architecture
-        ):
+        if (
+            has_ple or has_hybrid_kv
+        ) and not unified_kv_layout_enabled_for_architecture(model_config.architecture):
             raise NotImplementedError(
-                "Qwen4Exp n-gram PLE keeps its state in the unified KV pool; "
+                "Qwen4Exp hybrid/PLE KV cache requires the unified KV pool; "
                 "unset TPU_VLLM_ENABLE_UNIFIED_BLOCK_POOL=0."
             )
         if (has_ple or has_sparse_qsa) and unified_block_major_enabled(vllm_config):
@@ -292,10 +408,9 @@ class TPUQwen4ExpConfig(Qwen4ExpForCausalLMConfig):
                 f"Qwen4Exp layer types {unsupported_layer_types} are not "
                 "supported on TPU yet."
             )
-        if vllm_config.speculative_config is not None:
-            raise NotImplementedError(
-                "Qwen4Exp on TPU does not support speculative decoding yet."
-            )
+        if spec_config is not None:
+            _verify_mtp_runtime(vllm_config, spec_config)
+            _verify_mtp_head_shape(text_config)
         # Also checked at TpuPlatform startup; kept for direct model-config callers.
         additional_config_bool(vllm_config, ATTN_BATCHED_RPA_KEY)
         _verify_parallel_config(parallel_config)

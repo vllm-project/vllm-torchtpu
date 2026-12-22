@@ -7,7 +7,7 @@ Speculative decoding accelerates token generation (reducing median TPOT and end-
 | Method | `--speculative-config` `"method"` | Requires Draft Checkpoint? | Best For |
 | :--- | :--- | :--- | :--- |
 | **EAGLE-3** | `"eagle3"` | Yes (`yuhuili/EAGLE3-*`) | High acceptance rates across general chat, coding, and reasoning tasks. |
-| **Multi-Token Prediction (MTP)** | `"mtp"` (or `"qwen3_next_mtp"`) | Built into checkpoint (`Qwen3.5`, `DeepSeek-V3/R1`, `GLM-5`) | Models trained with native MTP heads; zero external draft model management. |
+| **Multi-Token Prediction (MTP)** | `"mtp"` (or `"qwen3_next_mtp"`) | Built into checkpoint (`Qwen3.5`, `Qwen4Exp`, `DeepSeek-V3/R1`, `GLM-5`) | Models trained with native MTP heads; zero external draft model management. |
 | **DFlash** | `"dflash"` | Yes (`z-lab/*-DFlash-*`) | Block-diffusion draft heads proposing up to 16 tokens in a single forward pass (`Qwen3`, `Qwen3.5`). |
 | **DSpark** | `"dspark"` | Yes (`deepseek-ai/dspark_*`, `Inferact/Kimi-K3-DSpark`), or built into the checkpoint (`DeepSeek-V4`) | Semi-autoregressive parallel block drafting (DFlash-style non-causal block forward conditioned on target auxiliary hidden states, followed by a sequential Markov head) (`Qwen3`, `DeepSeek-V4`, `Kimi-K3`); optional adaptive verification. |
 | **N-Gram** | `"ngram"` | No | Prompts with repetitive structure, code edits, citations, or RAG extraction. |
@@ -34,7 +34,7 @@ vllm serve Qwen/Qwen3-32B \
 
 ## 2. Multi-Token Prediction (MTP)
 
-Checkpoints with built-in Multi-Token Prediction heads (such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, and `deepseek-ai/DeepSeek-R1`) require only `"method": "mtp"` and `"num_speculative_tokens"`:
+Checkpoints with built-in Multi-Token Prediction heads (such as `Qwen/Qwen3.5-397B-A17B`, `Qwen/Qwen3.5-35B-A3B-FP8`, `Qwen/Qwen3.8-Flash-Next-FP8` (`Qwen4Exp`), and `deepseek-ai/DeepSeek-R1`) require only `"method": "mtp"` and `"num_speculative_tokens"`:
 
 ```bash
 vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
@@ -46,6 +46,12 @@ vllm serve Qwen/Qwen3.5-35B-A3B-FP8 \
     "num_speculative_tokens": 1
   }'
 ```
+
+For `Qwen4Exp` (`Qwen/Qwen3.8-Flash-Next-FP8`), MTP is opt-in with these current limits:
+
+- Adding the MTP QSA attention caches triggers vLLM's hybrid KV group-size padding at `K=3`, reducing usable KV cache capacity by ~35% compared to `K=0` until cost-based hybrid KV grouping lands.
+- Multi-request QSA verify selects blocks per token and scales roughly linearly with `1 + K` at long context until grouped QSA verify lands.
+- Only single-layer `Qwen4ExpMTP` heads from the target checkpoint are admitted; `Qwen4-MoE` drafts, `--enable-hc-sp` at `TP > 1`, data parallelism, KV transfer, and mismatched draft TP or quantization are rejected at startup.
 
 ---
 

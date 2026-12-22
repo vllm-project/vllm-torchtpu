@@ -20,8 +20,9 @@ from __future__ import annotations
 
 import copy
 import dataclasses
+import functools
 import math
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, cast
 
 import torch
@@ -95,6 +96,7 @@ from vllm_torchtpu.layers.adapter.attention import (
     VllmTPUDeepseekV32IndexerBackend,
     is_seq_along_lane_vllm_layout,
 )
+from vllm_torchtpu.layers.adapter.dsv41_kv_cache import is_cache_for_ds_v41
 from vllm_torchtpu.layers.adapter.owned_kv_cache import TpuOwnedKVCache
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadataBuilder
 from vllm_torchtpu.logger import init_logger
@@ -219,7 +221,8 @@ def _mla_with_full_attention_only(layers: dict[str, AttentionLayerBase]) -> bool
         and bool(attention)
         and all(m.sliding_window is None for m in attention)
         and not any(
-            isinstance(m, MambaBase) or is_cache_for_ds_v4(m) for m in layers.values()
+            isinstance(m, MambaBase) or is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m)
+            for m in layers.values()
         )
     )
 
@@ -240,7 +243,7 @@ def sparse_mla_page_size_bytes(
 
 
 def check_kv_caches_cover_block_ids(
-    kv_caches: dict[str, torch.Tensor],
+    kv_caches: Mapping[str, torch.Tensor | tuple[torch.Tensor, ...]],
     kv_cache_tensors: Iterable[KVCacheTensor],
     num_blocks: int,
     spec_for_layer: Callable[[str], KVCacheSpec],
@@ -256,16 +259,17 @@ def check_kv_caches_cover_block_ids(
             kv_cache = kv_caches.get(layer_name)
             if kv_cache is None:
                 raise ValueError(f"Missing KV cache for attention layer {layer_name}")
-            if kv_cache.shape[0] < num_blocks:
-                raise ValueError(
-                    f"KV cache for {layer_name} holds {kv_cache.shape[0]} "
-                    f"blocks, but the scheduler can issue block IDs through "
-                    f"{num_blocks - 1} ({num_blocks} blocks; "
-                    f"{len(kv_cache_tensor.layers)} layer(s) in this "
-                    f"{kv_cache_tensor.size}-byte backing allocation). "
-                    "TPU kernels do not bounds-check these "
-                    "indices."
-                )
+            for buf in kv_cache if isinstance(kv_cache, tuple) else (kv_cache,):
+                if buf.shape[0] < num_blocks:
+                    raise ValueError(
+                        f"KV cache for {layer_name} holds {buf.shape[0]} "
+                        f"blocks, but the scheduler can issue block IDs through "
+                        f"{num_blocks - 1} ({num_blocks} blocks; "
+                        f"{len(kv_cache_tensor.layers)} layer(s) in this "
+                        f"{kv_cache_tensor.size}-byte backing allocation). "
+                        "TPU kernels do not bounds-check these "
+                        "indices."
+                    )
 
 
 def _warn_if_kv_cache_is_padded(
@@ -376,6 +380,13 @@ class KVCacheManager:
         # with the active connector after compilation and heap release.
         self._pending_kv_caches: dict[str, LayerKVCache] | None = None
 
+    @functools.cached_property
+    def ds_v41(self):
+        # Lazy-import so non-DSv4.1 models do not eagerly load DSv4.1 Pallas kernels.
+        from vllm_torchtpu.runner.kv_cache_dsv41 import DsV41KVCacheAllocator
+
+        return DsV41KVCacheAllocator(self.runner)
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each
@@ -433,7 +444,9 @@ class KVCacheManager:
             if hma_enabled
             and has_attention
             and not has_mamba
-            and not any(is_cache_for_ds_v4(m) for m in layers.values())
+            and not any(
+                is_cache_for_ds_v4(m) or is_cache_for_ds_v41(m) for m in layers.values()
+            )
             and not self.runner._unified_kv_layout
             and backend_cls is not None
             else None
@@ -466,6 +479,7 @@ class KVCacheManager:
         # DSv4 layers whose specs must reach vLLM verbatim; see
         # `is_cache_for_ds_v4`.
         ds_v4_layers: set[str] = set()
+        ds_v41_layers: set[str] = set()
         # Sparse MLA layers sized from their allocated (nope, rope) specs,
         # which the normalizer's dense MLA page formula does not model.
         sparse_mla_layers: set[str] = set()
@@ -486,6 +500,11 @@ class KVCacheManager:
                         self.runner.vllm_config,
                         runner_owns_slots=runner_owns_mamba_slots,
                     )
+            elif is_cache_for_ds_v41(attn_module):
+                ds_v41_layers.add(layer_name)
+                spec = attn_module.get_kv_cache_spec(self.runner.vllm_config)
+                if spec is not None:
+                    kv_cache_spec[layer_name] = spec
             # DSv4's attention, SWA, compressor and indexer caches all build
             # their own specs, as the reference does.
             elif is_cache_for_ds_v4(attn_module):
@@ -798,20 +817,28 @@ class KVCacheManager:
             kv_cache_spec,
             self.runner.kv_cache_dtype,
             enable_unified_kv_layout=self.runner._unified_kv_layout,
-            exempt_layers=ds_v4_layers
-            | sparse_mla_layers
-            | set(owned_block_shapes)
-            | dcp_replicated_layers,
+            exempt_layers=(
+                ds_v4_layers
+                | ds_v41_layers
+                | sparse_mla_layers
+                | set(owned_block_shapes)
+                | dcp_replicated_layers
+            ),
             attention_backend=cast("type[PallasAttentionBackend] | None", backend_cls),
             pin_page_size=not subpage_packing,
         )
         # After normalization: vLLM groups layers by their normalized specs.
         self._check_owned_groups(kv_cache_spec, owned_block_shapes)
+        if ds_v41_layers:
+            kv_cache_spec = self.ds_v41.prepare_kv_cache_specs(
+                kv_cache_spec, block_size
+            )
         if (
             hma_enabled
             and has_attention
             and not has_mamba
             and not ds_v4_layers
+            and not ds_v41_layers
             and not self.runner._unified_kv_layout
             and not subpage_packing
         ):
@@ -1816,7 +1843,9 @@ class KVCacheManager:
             self._check_block_major_pool_supported()
         elif is_dense_bm:
             self._check_dense_block_major_supported(
-                kv_cache_config, is_ds_v4=self._has_ds_v4_cache()
+                kv_cache_config,
+                is_ds_v4=self._has_ds_v4_cache(),
+                is_ds_v41=self._has_ds_v41_cache(),
             )
         with set_current_vllm_config(self.runner.vllm_config):
             materialized = materialize_kv_cache_tensors(
@@ -2100,11 +2129,19 @@ class KVCacheManager:
         )
         return any(is_cache_for_ds_v4(module) for module in forward_context.values())
 
+    def _has_ds_v41_cache(self) -> bool:
+        """Whether any layer in the static forward context holds a DSv4.1 cache."""
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        return any(is_cache_for_ds_v41(module) for module in forward_context.values())
+
     def _check_dense_block_major_supported(
         self,
         kv_cache_config: KVCacheConfig,
         *,
         is_ds_v4: bool = False,
+        is_ds_v41: bool = False,
     ) -> None:
         """Fail closed before HBM allocation on features unsupported by the
         dense block-major KV bundle."""
@@ -2114,6 +2151,8 @@ class KVCacheManager:
             unsupported = "SPMD"
         elif kv_cache_config.has_mamba_layers:
             unsupported = "hybrid attention+mamba models"
+        elif is_ds_v41:
+            unsupported = "the DSv4.1 word-pool KV layout"
         elif is_ds_v4:
             unsupported = "the DSv4 packed KV layout"
         elif runner.parallel_config.prefill_context_parallel_size > 1:
@@ -2327,11 +2366,17 @@ class KVCacheManager:
                 return spec.kv_cache_specs[layer_name]
             return spec
 
+        forward_context = (
+            self.runner.vllm_config.compilation_config.static_forward_context
+        )
+        _is_ds_v41 = self._has_ds_v41_cache()
         # DSv4's packed layout and cache overlays are handled entirely in
         # `_initialize_ds_v4_kv_cache`, so the loop below stays DSv4-free.
         # TODO: replace per-model flags (`_unified_kv_layout`,
         # `_is_ds_v4`) with per-layout allocation dispatch around a shared tail.
-        _is_ds_v4 = self._has_ds_v4_cache()
+        _is_ds_v4 = not _is_ds_v41 and self._has_ds_v4_cache()
+        if hasattr(self.runner, "_kv_block_zeroer"):
+            del self.runner._kv_block_zeroer
 
         # ---- Block-major KV Cache Initialization (VLLM_TPU_BLOCK_MAJOR_KV) ----
         # Bundles all attention layer fragments into a single contiguous array in HBM:
@@ -2345,7 +2390,9 @@ class KVCacheManager:
         bundle_view_by_name: dict[str, torch.Tensor] = {}
         use_block_major = bool(envs.VLLM_TPU_BLOCK_MAJOR_KV)
         if use_block_major:
-            self._check_dense_block_major_supported(kv_cache_config, is_ds_v4=_is_ds_v4)
+            self._check_dense_block_major_supported(
+                kv_cache_config, is_ds_v4=_is_ds_v4, is_ds_v41=_is_ds_v41
+            )
             attn_backend = cast(
                 type[AttentionBackend], backend_cls or PallasAttentionBackend
             )
@@ -2357,7 +2404,9 @@ class KVCacheManager:
                 )
             bundle_view_by_name = dict(dense_bundle.layer_views)
 
-        if _is_ds_v4:
+        if _is_ds_v41:
+            self.ds_v41.initialize_kv_cache(kv_cache_config, _per_layer_spec, kv_caches)
+        elif _is_ds_v4:
             self.ds_v4._initialize_ds_v4_kv_cache(
                 kv_cache_config, _per_layer_spec, kv_caches, kv_cache_config.num_blocks
             )
@@ -2413,7 +2462,12 @@ class KVCacheManager:
             return caches
 
         shared_attention_caches: dict[tuple[int, int], torch.Tensor] = {}
-        if share_attention_regions and not use_block_major and not _is_ds_v4:
+        if (
+            share_attention_regions
+            and not use_block_major
+            and not _is_ds_v4
+            and not _is_ds_v41
+        ):
             region_specs: dict[tuple[int, int], list[tuple[str, KVCacheSpec]]] = {}
             for tensor in kv_cache_config.kv_cache_tensors:
                 for index, name in enumerate(tensor.layers):
@@ -2471,7 +2525,9 @@ class KVCacheManager:
                 )
             device_caches.extend(shared_attention_caches.values())
 
-        for kv_cache_tensor in [] if _is_ds_v4 else kv_cache_config.kv_cache_tensors:
+        for kv_cache_tensor in (
+            [] if (_is_ds_v4 or _is_ds_v41) else kv_cache_config.kv_cache_tensors
+        ):
             # Each descriptor names layers within the whole backing allocation;
             # its size is not a per-layer budget. TPU's separate typed caches
             # use the scheduler's block count and the normalized page geometry.
@@ -2646,9 +2702,11 @@ class KVCacheManager:
         # This is the native vLLM pattern and avoids the 'layer_id' attribute error
         utils.tpu_bind_kv_cache(
             kv_caches,
-            self.runner.vllm_config.compilation_config.static_forward_context,
+            forward_context,
             self.runner.kv_caches,
         )
+        if _is_ds_v41:
+            self.ds_v41.bind_paged_caches(forward_context)
 
         if dense_bundle is not None:
             self._bind_dense_block_major_bundle(dense_bundle)
