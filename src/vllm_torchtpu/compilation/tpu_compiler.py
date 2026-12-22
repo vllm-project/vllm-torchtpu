@@ -1833,11 +1833,8 @@ class TpuCompilerAdaptor(CompilerInterface):
     ) -> Callable[..., Any]:
         """Compile or replay a graph keyed by `key` (without shape_variants).
 
-        Set `replay_after_save=False` when the caller runs after KV cache
-        sizing is finalized so cold compiles keep their in-process runnable
-        instead of replaying the freshly saved artifact. The
-        `VLLM_TPU_RELOAD_COMPILED_EXECUTABLE` reload, which evicts Tier-1,
-        still runs after a fresh `CompileAndLoad`.
+        Set `replay_after_save=False` to keep the in-process runnable on a cold
+        compile instead of replaying the saved artifact from disk.
         """
         cache_key = (self.cache_dir, key)
         cached = _KEYED_RUNNABLES.get(cache_key)

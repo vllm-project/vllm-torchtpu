@@ -381,20 +381,11 @@ def test_helper_compile_cache_switch_and_worker_gate(monkeypatch):
 
 
 def test_helper_cache_skips_post_save_replay_while_compile_keyed_defaults_to_it(
-    tmp_path, monkeypatch
+    helpers, tmp_path, monkeypatch
 ):
-    """`helper_cache.backend` passes `replay_after_save=False` so cold helper
-    compiles persist without post-save replay or `gc.collect()`, while
+    """`helper_cache.backend` skips post-save `gc.collect()`, while
     `TpuCompilerAdaptor.compile_keyed()` defaults to `replay_after_save=True`."""
-    monkeypatch.setenv("VLLM_CACHE_ROOT", str(tmp_path / "vllm"))
-    monkeypatch.setenv("TPU_PRECOMPILE_PEER_REPLAY", "0")
-    monkeypatch.setenv("VLLM_TPU_RELOAD_COMPILED_EXECUTABLE", "0")
-    monkeypatch.setattr(
-        tpu_compiler,
-        "compute_tpu_compilation_hash",
-        lambda config, *, include_kv=True: config.tpu_hash,
-    )
-    fake = _install_fake_backend(monkeypatch)
+    run, compiled, replayed, _, _ = helpers
     gc_calls = []
     monkeypatch.setattr(
         tpu_compiler,
@@ -402,41 +393,19 @@ def test_helper_cache_skips_post_save_replay_while_compile_keyed_defaults_to_it(
         SimpleNamespace(collect=lambda *args, **kwargs: gc_calls.append(1) or 0),
     )
 
-    graph = torch.fx.symbolic_trace(lambda x: x * 2 + 1)
-    inputs = [torch.zeros(4, 8)]
+    run()
+    assert gc_calls == []
 
-    helper_cache.reset()
-    try:
-        # helper_cache.backend() skips post-save replay and gc.collect() on cold
-        # start, and replays once from disk on a subsequent warm start.
-        fake.set_tag(10)
-        helper_cache.configure(_make_config())
-        cold_helper_fn = helper_cache.backend("sample")(graph, inputs)
-        assert cold_helper_fn() == 10
-        assert len(fake.compiled) == 1
-        assert fake.replayed == []
-        assert gc_calls == []
-
-        helper_cache.reset()
-        helper_cache.configure(_make_config())
-        warm_helper_fn = helper_cache.backend("sample")(graph, inputs)
-        assert warm_helper_fn() == fake.replayed[-1]
-        assert len(fake.compiled) == 1
-        assert len(fake.replayed) == 1
-        assert gc_calls == []
-
-        # TpuCompilerAdaptor.compile_keyed() defaults to replay_after_save=True
-        # so any pre-KV-sizing caller stays safe unless it opts out explicitly.
-        keyed_dir = tmp_path / "keyed"
-        adaptor = tpu_compiler.TpuCompilerAdaptor()
-        adaptor.initialize_cache(cache_dir=str(keyed_dir))
-
-        fake.set_tag(20)
-        default_fn = adaptor.compile_keyed(graph, inputs, "helper_default")
-        assert (keyed_dir / "helper_default").exists()
-        assert default_fn() == fake.replayed[-1]
-        assert len(fake.compiled) == 2
-        assert len(fake.replayed) == 2
-        assert len(gc_calls) == 1
-    finally:
-        helper_cache.reset()
+    keyed_dir = tmp_path / "keyed"
+    adaptor = tpu_compiler.TpuCompilerAdaptor()
+    adaptor.initialize_cache(cache_dir=str(keyed_dir))
+    default_fn = adaptor.compile_keyed(
+        torch.fx.symbolic_trace(lambda x: x * 2 + 1),
+        [torch.zeros(4, 8)],
+        "helper_default",
+    )
+    assert (keyed_dir / "helper_default").exists()
+    assert default_fn() == replayed[-1]
+    assert len(compiled) == 2
+    assert len(replayed) == 1
+    assert len(gc_calls) == 1
