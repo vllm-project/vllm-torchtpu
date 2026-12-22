@@ -883,6 +883,11 @@ def dsa_gather_native_sc(
         operands.append(live_vec)
         scratch_types["live_vmem_ref"] = pltpu.VMEM((2 * NUM_LANES,), jnp.int32)
         scratch_types["live_sem_ref"] = pltpu.SemaphoreType.DMA((1,))
+        # Per-owner guard is needed only if a live count can leave a ragged
+        # last round, i.e. unless the caller promises num_live_indices is a
+        # multiple of num_owners * occurrences_per_batch (at topk=2048,
+        # atoms=1: 32 * 64 = 2048 = one token, so decode needs no guard).
+        guard_tail = live_multiple % owner_batch_size != 0
     if stage_layout is not None:
         assert stage is not None
         operands.append(stage_layout.pack(stage[0], stage[1], stage[2]))
@@ -893,11 +898,6 @@ def dsa_gather_native_sc(
         scratch_types["stage_rope"] = pltpu.VMEM_SHARED(
             (stage_tokens, rope_words), jnp.uint32
         )
-        # Per-owner guard is needed only if a live count can leave a ragged
-        # last round, i.e. unless the caller promises num_live_indices is a
-        # multiple of num_owners * occurrences_per_batch (at topk=2048,
-        # atoms=1: 32 * 64 = 2048 = one token, so decode needs no guard).
-        guard_tail = live_multiple % owner_batch_size != 0
     mesh = plsc.VectorSubcoreMesh(
         num_cores=num_cores,
         num_subcores=num_subcores,
