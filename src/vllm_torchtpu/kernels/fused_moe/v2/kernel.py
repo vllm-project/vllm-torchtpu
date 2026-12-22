@@ -1614,6 +1614,14 @@ def _build_fused_ep_moe_kernel(
                     @pl.when(pending > 0)
                     def _():
                         wait_commits(parity, pending)
+                        # What this parity held is tile t - 2 of this
+                        # visit (a visit's end zeroes the counts), now in
+                        # the slab: ship its rows now rather than at the
+                        # visit's end, so a long visit feeds the wire as it
+                        # goes instead of leaving it idle until its last
+                        # tile.
+                        base = (t - 2) * tile_blocks
+                        push_rows(e, base, base + pending)
 
                 # Wait this tile's stream, then issue tile t+1's into the other
                 # slot before compute, so the fetch runs under the MXU window.
@@ -1912,43 +1920,54 @@ def _build_fused_ep_moe_kernel(
         def _():
             prime_expert(visit_sm[0], jnp.int32(0), jnp.int32(0), jnp.bool_(False))
 
-        def push_expert(e):
-            """Push expert e's remote regions and hop its own-dest region."""
+        def push_rows(e, lo, hi=None):
+            """Push the rows of expert e's remote runs that fall in its slab
+            blocks [lo, hi) (hi None: to the slab's end), each run's at most
+            up to its true length."""
+            for d in range(ep):
+                run_start = commit_start_sm[e, d]
+                run_end = run_start + commit_len_sm[e, d]
+                if hi is not None:
+                    run_end = jnp.minimum(run_end, hi)
+                first = jnp.maximum(run_start, lo) - run_start
+                end = jnp.minimum((run_end - run_start) * ROWBLK, true_rows_sm[e, d])
+                row0 = first * ROWBLK
+                rows = end - row0
+
+                # A zero-length REMOTE DMA must never issue.
+                @pl.when(_and_nonempty(jnp.int32(d) != me, rows))
+                def _(d=d, row0=row0, rows=rows):
+                    pltpu.make_async_remote_copy(
+                        src_ref=contrib_hbm.at[
+                            pl.ds(contrib_off_sm[e, d] * ROWBLK + row0, rows)
+                        ],
+                        dst_ref=recv_hbm.at[
+                            pl.ds(push_dst_sm[e, d] * ROWBLK + row0, rows)
+                        ],
+                        send_sem=send_sem,
+                        recv_sem=recv_sem,
+                        device_id=(jnp.int32(d),),
+                        device_id_type=pl.DeviceIdType.MESH,
+                    ).start()
+
+        def push_expert(e, lo):
+            """Push expert e's remote rows from slab block `lo` on and hop its
+            own-dest region."""
             # Remote pushes go per (expert, dest) at true length; run starts
-            # stay aligned, so recv positions are unchanged. Each is predicated
-            # on its own length: a zero-length REMOTE DMA must never issue.
+            # stay aligned, so recv positions are unchanged.
+            push_rows(e, lo)
             for d in range(ep):
                 region_blocks = commit_len_sm[e, d]
                 src_block = contrib_off_sm[e, d]
                 dst_block = push_dst_sm[e, d]
                 is_me = jnp.int32(d) == me
 
-                @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
-                def _():
-                    # One expert per push, so the region IS expert e's run.
-                    true_rows = true_rows_sm[e, d]
+                # Scale mirror: the source tiles this run's rows fall in,
+                # landing at the base the destination's own plan gave the run.
+                if moves_mirror:
 
-                    def push_run():
-                        """The rows themselves, at their true length."""
-                        pltpu.make_async_remote_copy(
-                            src_ref=contrib_hbm.at[
-                                pl.ds(contrib_off_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            dst_ref=recv_hbm.at[
-                                pl.ds(push_dst_sm[e, d] * ROWBLK, true_rows)
-                            ],
-                            send_sem=send_sem,
-                            recv_sem=recv_sem,
-                            device_id=(jnp.int32(d),),
-                            device_id_type=pl.DeviceIdType.MESH,
-                        ).start()
-
-                    # A nonempty region can hold an empty (e, d) run.
-                    pl.when(true_rows > 0)(push_run)
-                    # Scale mirror: the source tiles this run's rows
-                    # fall in, landing at the base the destination's own
-                    # plan gave the run.
-                    if moves_mirror:
+                    @pl.when(_and_nonempty(jnp.logical_not(is_me), region_blocks))
+                    def _():
                         src_sub, dst_sub, n_sub = _run_tiles(e, d, region_blocks)
                         pltpu.make_async_remote_copy(
                             src_ref=cscl_hbm.at[pl.ds(src_sub, n_sub)],
@@ -1985,7 +2004,10 @@ def _build_fused_ep_moe_kernel(
                 # Each tile shipped itself; there is nothing left to flush.
                 return carry
             carry = drain_commits(carry)
-            push_expert(e)
+            # The tile loop shipped every tile but the last two as the tile
+            # two later found it in the slab (`tile_body`).
+            n_tiles = -(-expert_rows_sm[e] // tile_m)
+            push_expert(e, jnp.maximum(n_tiles - 2, 0) * tile_blocks)
             return carry
 
         carry0 = tuple(jnp.int32(0) for _ in range(6 if push_from_vmem else 4))

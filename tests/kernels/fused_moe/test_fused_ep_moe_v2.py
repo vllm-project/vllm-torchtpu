@@ -465,6 +465,62 @@ def test_hash_routing_serves_the_ids_it_was_given():
     assert _relative_l2(selected, want) > ROTATED_CONTROL_FACTOR * error
 
 
+def test_slab_ships_a_long_visit_tile_by_tile():
+    """A slab build ships a visit's tiles as they land in the slab, not at
+    the visit's end: one expert takes every token here (six 128-row tiles on
+    its shard), so most of its rows go out from inside the tile loop and the
+    rest after it. The rows and their arrival positions do not depend on
+    when they ship, so the slab build gives the bits of the build that ships
+    each tile from its staging buffer, and both track the dense reference."""
+    mesh = _mesh()
+    hidden, inter, e_total, topk, tokens = 512, 256, 32, 4, 768
+    # Small enough that the build without commit_slab ships from the staging
+    # buffer (the kernel's push_from_vmem), the path this one is held to.
+    assert host.ragged_stride_bound(tokens, topk, e_total, CAPACITY) <= (
+        e_total * CAPACITY
+    )
+    w1, w2, w1_scale, w2_scale = _make_weights(
+        mesh,
+        50,
+        hidden=hidden,
+        inter=inter,
+        e_total=e_total,
+        weight_format=WeightFormat.FP8,
+    )
+    x, gating = _make_inputs(mesh, 51, tokens=tokens, hidden=hidden, e_total=e_total)
+    rng = np.random.default_rng(52)
+    ids = np.stack(
+        [
+            np.concatenate([[0], 1 + rng.choice(e_total - 1, topk - 1, replace=False)])
+            for _ in range(tokens)
+        ]
+    ).astype(np.int32)
+    hash_ids = jax.device_put(ids, NamedSharding(mesh, P(AXIS)))
+    common = dict(
+        topk=topk,
+        renormalize=True,
+        mesh=mesh,
+        capacity=CAPACITY,
+        weight_format=WeightFormat.FP8,
+        hash_topk_ids=hash_ids,
+    )
+    slab = np.asarray(
+        fused_ep_moe_v2(
+            x, w1, w2, w1_scale, w2_scale, gating, commit_slab=True, **common
+        )
+    )
+    staged = np.asarray(
+        fused_ep_moe_v2(x, w1, w2, w1_scale, w2_scale, gating, **common)
+    )
+    np.testing.assert_array_equal(slab, staged)
+    want = _dense_reference(
+        mesh, x, w1, w2, w1_scale, w2_scale, gating, topk=topk, hash_ids=hash_ids
+    )
+    error = _relative_l2(slab, want)
+    assert error < FP8_RELATIVE_BOUND, f"relative L2 {error:.4f} past the band"
+    assert _worst_token_relative_l2(slab, want) < FP8_TOKEN_BOUND
+
+
 def test_sharded_routing_plan_is_bit_exact_with_the_replicated_plan():
     """Plan decomposition changes only how the kernel operands are built."""
     mesh = _mesh()
