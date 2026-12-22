@@ -11,6 +11,15 @@ copies P's outbox to `./pd-base/`, releases both pods and prints the verdict and
 (M tok/$ against GB300). `../probes/README.md` (Baseline) has the expected numbers.
 `CLUSTER=cloud-tpu-shared-capacity` runs it on that cluster; the script header lists the other knobs.
 
+The submission layout is several P hosts and one v7x-16 D. It is measured directly, on all its chips:
+
+```bash
+K_P=3 D_TOPO=dp16 PHASES='smoke 2' SYS_USERS=512 SYS_SLOTS=32 bash scripts/dsv41_bench/cdk/pd_run.sh x150
+```
+
+The first P host runs the proxy over every P host's ranks and the client; the others only serve.
+`CLUSTER=cloud-tpu-shared-capacity-cdk` holds both v7x-8 and v7x-16 slices in one cluster.
+
 ## CDK recipes
 
 Copies of the Cloud DevKit recipes the probes run in, pinned with the code that runs in them.
@@ -22,7 +31,7 @@ files to `recipes/experimental/<user>/vllm-torchtpu-dsv41-flash/` and register t
   description: "v7x-8 workbench that runs task archives from its output prefix"
   k8s_file: "recipes/experimental/<user>/vllm-torchtpu-dsv41-flash/dsv41-workbench.jsonnet"
 - name: "<user>-dsv41-workbench-dp16"
-  description: "v7x-16 DP16 decode workbench"
+  description: "v7x-16 workbench: DP16 decode bench, or a task's run.sh on both hosts"
   k8s_file: "recipes/experimental/<user>/vllm-torchtpu-dsv41-flash/dsv41-workbench-dp16.jsonnet"
 ```
 

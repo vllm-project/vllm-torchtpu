@@ -1,18 +1,22 @@
 #!/bin/bash
 # Probe BC prefill side and phase driver (README.md), run on the P v7x-8:
 #   D_ADDR_GLOB=<gs glob of D's pd/d_addr> bash scripts/dsv41_bench/probes/p_task.sh
+# A k-host P layout runs this on every P host: k - 1 with PHASES=serve P_DONE_GLOB=<the driving
+# P's done> publish p_addr and serve; the driving one gets P_PEER_GLOBS (their p_addr globs), and
+# its proxy routes over all k hosts' ranks.
 # PHASES (default "smoke 1a 1b 2"), gated as plan_agentx_pd.md v5.1 probe BC:
 #   smoke  DP16 receiver: pd_logprob_check at 3K/20K through D ranks 0 and last (<= 10 min)
 #   1a     P saturated: AgentX P_USERS users (default 800) for AGENTX_SECONDS (default 3600), D output
 #          capped at 64: p, hit, h2d, MemAvailable. One P host of a k-host layout serves D's users / k
 #          (pd_score.py), which sets its cache working set: 171 at x 150, 128 at x 200.
 #   1b     DCN: D prefix cache salted, 147K-token bases + 1K new tokens, concurrency ramp: GB/s
-#   2      x 197 point: AgentX 570 users, n <= 11 per D rank (reported, not gated)
+#   2      system point: AgentX SYS_USERS users (default 570), n <= SYS_SLOTS (default 11) per D
+#          rank, full output; scored on SYS_CHIPS (default 12: one P host, D v7x-16) (not gated)
 # Every exit writes $OUT/done, which ends D's hold (d_ep8.sh). The proxy runs here, next to P.
 set -uo pipefail
 W=/workspace/vllm-torchtpu
 P=$W/scripts/dsv41_pd B=$W/scripts/dsv41_bench H=$W/scripts/dsv41_bench/probes
-: "${D_ADDR_GLOB:?}" "${OUT:?}"
+: "${OUT:?}"
 PHASES=${PHASES:-smoke 1a 1b 2}
 P_USERS=${P_USERS:-800}
 log() { echo "$(date -u +%FT%TZ) [bc] $*" | tee -a "$OUT/verdict"; }
@@ -84,6 +88,21 @@ if ! start_p "$HOST_TIER_BYTES"; then
   start_p "$HOST_TIER_FALLBACK_BYTES" || { log "P failed to start"; exit 4; }
 fi
 put p_ready "$(date -u +%FT%TZ)"; log "P ready"
+if [[ $PHASES == serve ]]; then  # a peer P host: serves until the driving P writes done
+  put p_addr "$POD_IP"
+  for _ in $(seq 1440); do gcloud storage ls "${P_DONE_GLOB:?}" > /dev/null 2>&1 && exit 0; sleep 10; done
+  exit 1
+fi
+: "${D_ADDR_GLOB:?}"
+P_HOSTS=$POD_IP
+for g in ${P_PEER_GLOBS:-}; do  # peers start with this P: <= 20 min more
+  for _ in $(seq 120); do
+    addr="$(gcloud storage ls "$g" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
+  done
+  [[ -n $addr ]] || { log "no peer P at $g"; exit 5; }
+  P_HOSTS+=" $(gcloud storage cat "$addr")"
+done
+log "P hosts: $P_HOSTS"
 
 for _ in $(seq 360); do  # D starts and measures in ~35 min (cold compile: ~50)
   addr="$(gcloud storage ls "$D_ADDR_GLOB" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
@@ -97,7 +116,8 @@ log "D at $D_IP:$D_PORT dp=$D_DP"
 
 proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <salt D cache 0|1>
   stop "$PROXY"
-  PREFILL_HOST=$POD_IP DECODE_HOST=$D_IP DECODE_PORT=$D_PORT PROXY_PYTHON=python3 \
+  PREFILL_HOST=$P_HOSTS PROXY_PREFILL_INSTANCES=$(wc -w <<< "$P_HOSTS") DECODE_HOST=$D_IP DECODE_PORT=$D_PORT \
+    PROXY_PYTHON=python3 \
     TOKENIZERS_PARALLELISM=true PROXY_TOKENIZER="$TOKENIZER_DIR" PROXY_KEEP_ALIVE_S=330 \
     PROXY_SESSION_AFFINITY_DP=8 PROXY_PREFIX_RANK_TOKENS=41400000 \
     PROXY_DECODE_ROUTING="${D_ROUTING:-context}" PROXY_DECODE_DP="$D_DP" PROXY_DECODE_SLOTS="$2" \
@@ -110,7 +130,8 @@ proxy_up() {  # proxy_up <phase> <D slots per rank> <D max tokens, 0 = off> <sal
 agentx() {  # agentx <phase> <users>: InferenceX AgentX replay through the proxy, P's /metrics
   DSV41_SERVER_URL=http://127.0.0.1:8000 AGENTX_METRICS_URL=http://127.0.0.1:8100 \
     AGENTX_RPC_URL=http://127.0.0.1:8100 AGENTX_TRACE_AT=${TRACE_AT:-} \
-    DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS=12 AGENTX_OUT="$OUT/$1" \
+    DSV41_AGENTX_CONC="$2" DSV41_AGENTX_SECONDS="${AGENTX_SECONDS:-3600}" AGENTX_CHIPS="${SYS_CHIPS:-12}" \
+    AGENTX_OUT="$OUT/$1" \
     bash "$B/agentx/agentx_sweep.sh" > "$OUT/$1.log" 2>&1
   log "phase $1 agentx rc=$?"
 }
@@ -143,9 +164,9 @@ for phase in $PHASES; do
         | tee -a "$OUT/verdict"
       (( PIPESTATUS[0] == 2 )) && { log "STOP at 1b: phase 2 skipped"; exit 0; } ;;
     2)
-      proxy_up 2 11 0 0
-      agentx 2 570
-      python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c570" --proxy-log "$OUT/proxy_2.log" \
+      proxy_up 2 "${SYS_SLOTS:-11}" 0 0
+      agentx 2 "${SYS_USERS:-570}"
+      python3 "$H/bc_report.py" 2 --level "$OUT/2/agentx/c${SYS_USERS:-570}" --proxy-log "$OUT/proxy_2.log" \
         | tee -a "$OUT/verdict" ;;
     *) log "unknown phase $phase"; exit 2 ;;
   esac

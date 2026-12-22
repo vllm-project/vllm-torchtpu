@@ -1,0 +1,41 @@
+#!/bin/bash
+# PD decode on one v7x-16: DP16/EP16 over its two hosts with d16.env's decode setup, as the
+# Raiden receiver. Runs on both hosts of the dp16 workbench (DSV41_HEAD_ADDRESS, DSV41_HOST_RANK):
+#   P_DONE_GLOB=<gs glob of the driving P's done> bash scripts/dsv41_bench/probes/d16_task.sh
+# Host 0 publishes d_addr (ip port 16) once D serves; both hosts serve until P writes done.
+set -uo pipefail
+W=/workspace/vllm-torchtpu P=$W/scripts/dsv41_pd H=$W/scripts/dsv41_bench/probes
+: "${P_DONE_GLOB:?}" "${OUT:?}" "${DSV41_HEAD_ADDRESS:?}" "${DSV41_HOST_RANK:?}"
+export MODEL_URI=gs://cloud-devkit/ckpt/hf/deepseek-ai/DeepSeek-V4.1-Flash
+export VENV= TOKENIZER_DIR=/tmp/dsv41-tokenizer POD_IP
+POD_IP="$(hostname -I | awk '{print $1}')"
+uv pip install --system -q orjson==3.13.0
+python3 "$P/apply_venv_patches.py" || exit 3
+mkdir -p "$TOKENIZER_DIR" "$OUT/pd"
+gcloud storage ls "$MODEL_URI/" | grep -Ev '/$|\.(safetensors|bin|pt|pth|gguf|pdf)$' \
+  | gcloud storage cp -q -I "$TOKENIZER_DIR/"
+setsid bash "$H/mem_sample.sh" "$OUT/pd/mem.tsv" < /dev/null > /dev/null 2>&1 &
+set -a; . "$H/d16.env"; set +a
+# decode_dp16's server settings (server_steps/run.py), unchanged.
+export DP_ADDRESS="$DSV41_HEAD_ADDRESS" HOST_INDEX="$DSV41_HOST_RANK" DP_SIZE=16 \
+  TPU_DEEPSEEK_V41_ENGRAM_HBM=first MOE_FUSED_EP_KERNEL_IMPL=push MOE_FUSED_EP_PUSH_SC_PREPUSH=2 \
+  MOE_FUSED_EP_PUSH_TC_EXCHANGE=1 TPU_MOE_EPLB_DYNAMIC="$DSV41_EPLB_DYNAMIC" TPU_MOE_EPLB_MODE=decode_only \
+  TPU_RECLAIM_COMPILE_MEMORY=1 ENGRAM_CONFIG='{"cpu_offload":true,"dp_shared_memory":false}'
+# d16.env's BF16 head (its FP8 LM head needs it); start_1p1d_epic.sh's speculative config is d16.env's.
+# Buckets: 6 rows per request (1 + K5) up to the proxy's 47 per rank; 2048 for D-local prefill.
+VLLM_HTTP_TIMEOUT_KEEP_ALIVE=330 ASYNC_SCHED=1 MAX_NUM_SEQS=48 DECODE_COMPILE_SIZES='[72,96,192,288,2048]' \
+  EXTRA_ARGS='--hf-overrides {"head_dtype":"bfloat16"}' \
+  setsid bash "$P/start_1p1d_epic.sh" decode > "$OUT/d_server.log" 2>&1 &
+SERVER=$!
+trap 'kill -- -$SERVER 2>/dev/null; sleep 20; kill -9 -- -$SERVER 2>/dev/null' EXIT
+if (( DSV41_HOST_RANK == 0 )); then
+  for _ in $(seq 360); do curl -sf localhost:8200/health > /dev/null && break; sleep 10; done
+  curl -sf localhost:8200/health > /dev/null || { echo "D failed to start"; exit 4; }
+  echo "$POD_IP 8200 16" > "$OUT/pd/d_addr"
+fi
+for _ in $(seq 1440); do  # <= 4 h
+  gcloud storage ls "$P_DONE_GLOB" > /dev/null 2>&1 && exit 0
+  kill -0 "$SERVER" 2>/dev/null || { echo "D exited"; exit 4; }
+  sleep 10
+done
+exit 1

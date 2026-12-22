@@ -5,9 +5,10 @@
 //   cdk job create shyhuang-dsv41-workbench-dp16 -t agent-jobs,workbench-dp16
 //
 // A task is <name>.tar in gs://cloud-devkit/jobs/<id>/inbox (seen at /cdk-outputs/inbox):
-// tree/ = a vllm-torchtpu checkout, optional env = K=V lines exported before the run. Both
-// pods take tasks in name order and run the tree's decode_dp16 benchmark as the server-steps
-// recipe does, into $CDK_OUTPUT_DIR/outbox/<name> (rc and log there). torch_tpu's
+// tree/ = a vllm-torchtpu checkout, optional env = K=V lines exported before the run, optional
+// run.sh = the command. Both pods take tasks in name order and run run.sh (with OUT, and
+// DSV41_HEAD_ADDRESS / DSV41_HOST_RANK) or else the tree's decode_dp16 benchmark as the
+// server-steps recipe does, into $CDK_OUTPUT_DIR/outbox/<name> (rc and log there). torch_tpu's
 // executable cache (run.py's DSV41_BENCH_COMPILE_CACHE_DIR, on disk) persists across tasks and
 // pods: compile_cache.sh restores each host's copy from GCS at start and mirrors it back after
 // each task (a failed task still leaves only whole, content-keyed entries). vLLM's dynamo cache stays per launch. Pods exit after IDLE_MIN
@@ -65,6 +66,9 @@ local script = (importstr 'compile_cache.sh') + |||
       pod_setup
       head_ip="$(resolve "$HEAD_HOST" 600)" || exit 1
       export DSV41_HEAD_ADDRESS="$head_ip" DSV41_HOST_RANK="$JOBSET_JOB_INDEX"
+      if [ -f "/work/$name/run.sh" ]; then
+        OUT="$out" exec timeout --kill-after=60 "$TASK_TIMEOUT_S" bash "/work/$name/run.sh"
+      fi
       bench=(bash .buildkite/scripts/run_dsv41_benchmark.sh decode_dp16 "$WEIGHTS_URI" "$out/run")
       coordinator=(python3 scripts/dsv41_bench/server_steps/coordinate_multihost.py)
       if [ "$JOBSET_JOB_INDEX" = 0 ]; then

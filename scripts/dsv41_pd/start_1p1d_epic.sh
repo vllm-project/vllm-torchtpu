@@ -30,19 +30,36 @@ export MODEL_URI="${MODEL_URI:-gs://zzl-bucket/models/DeepSeek-V4.1-Flash}"
 export TOKENIZER_DIR="${TOKENIZER_DIR:-/tmp/dsv41-tokenizer}"
 export POD_IP="${POD_IP:-$(hostname -I | awk '{print $1}')}"
 export VLLM_HOST_IP="${POD_IP}"
-# --- 单机模式：只用本机 4 颗芯片（这台机器是 tpu7x-32 多机 slice 的一个 worker）---
 export TPU_SKIP_MDS_QUERY=1
-export TPU_PROCESS_BOUNDS=1,1,1
-export TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1
-export TPU_VISIBLE_DEVICES=0,1,2,3
-export TPU_WORKER_HOSTNAMES=localhost
-export TPU_WORKER_ID=0
+if [[ -n "${DP_ADDRESS:-}" ]]; then
+  # One engine over the hosts of a slice (DP_ADDRESS = host 0's IP, HOST_INDEX = this host), 8 DP
+  # ranks per host, native MP bootstrap as server_steps/run.py's decode_dp16.
+  source "${CODE_DIR}/.buildkite/kubernetes/multihost_lib.sh"; use_mp_backend
+  export TORCH_TPU_DP_MASTER_ADDR="${DP_ADDRESS}" TORCH_TPU_DP_MASTER_PORT=19700
+  export MASTER_ADDR="${DP_ADDRESS}" MASTER_PORT=19700 TORCH_TPU_BASE_PORT=19000
+  DP_ARGS=(--data-parallel-size "${DP_SIZE:?}" --data-parallel-size-local 8
+           --data-parallel-address "${DP_ADDRESS}" --data-parallel-rpc-port 19500)
+  if (( ${HOST_INDEX:?} > 0 )); then
+    DP_ARGS+=(--headless --data-parallel-start-rank $(( HOST_INDEX * 8 )))
+  else
+    DP_ARGS+=(--api-server-count "${API_SERVERS:-4}")
+  fi
+else
+  # --- 单机模式：只用本机 4 颗芯片（这台机器是 tpu7x-32 多机 slice 的一个 worker）---
+  export TPU_PROCESS_BOUNDS=1,1,1
+  export TPU_CHIPS_PER_PROCESS_BOUNDS=2,2,1
+  export TPU_VISIBLE_DEVICES=0,1,2,3
+  export TPU_WORKER_HOSTNAMES=localhost
+  export TPU_WORKER_ID=0
+  export TPU_ACCELERATOR_TYPE=tpu7x
+  export TPU_TOPOLOGY=2x2x1
+  export TPU_HOST_BOUNDS=1,1,1
+  DP_ARGS=(--data-parallel-size "${DP_SIZE:-8}" --data-parallel-size-local "${DP_SIZE:-8}"
+           --api-server-count "${API_SERVERS:-4}")
+fi
 export JAX_PLATFORMS=tpu,cpu
 export PJRT_DEVICE=TPU
 export TPU_BACKEND_TYPE=jax
-export TPU_ACCELERATOR_TYPE=tpu7x
-export TPU_TOPOLOGY=2x2x1
-export TPU_HOST_BOUNDS=1,1,1
 export XLA_PYTHON_CLIENT_PREALLOCATE=false
 export VLLM_XLA_CHECK_RECOMPILATION=0
 # --- 与 serve_cached_prefill.sh 相同 ---
@@ -124,15 +141,16 @@ else
   raiden="{\"kv_connector\":\"TPURaidenConnector\",\"kv_connector_module_path\":\"vllm_torchtpu.distributed.kv_transfer.tpu_connector\",\"kv_role\":\"${KV_ROLE}\",\"kv_port\":14579}"
   KV_ARGS_PD=(--kv-transfer-config "${KV_TRANSFER_CONFIG:-$raiden}")
 fi
+engram='{"cpu_offload":true}'
 exec vllm serve "${MODEL_URI}" \
   --tokenizer "${TOKENIZER_DIR}" \
   --load-format runai_streamer --served-model-name deepseek-v41 \
-  --host 0.0.0.0 --port "${SERVER_PORT}" --api-server-count "${API_SERVERS:-4}" \
-  --tensor-parallel-size "${TP_SIZE:-1}" --data-parallel-size "${DP_SIZE:-8}" --data-parallel-size-local "${DP_SIZE:-8}" \
+  --host 0.0.0.0 --port "${SERVER_PORT}" \
+  --tensor-parallel-size "${TP_SIZE:-1}" "${DP_ARGS[@]}" \
   --enable-expert-parallel --enable-ep-weight-filter --language-model-only \
   "${ASYNC_FLAG}" --enable-prefix-caching --swa-bounded-replay --kv-cache-dtype fp8 \
   --attention-config '{"indexer_kv_dtype":"fp8"}' \
-  --engram-config '{"cpu_offload":true}' \
+  --engram-config "${ENGRAM_CONFIG:-$engram}" \
   --additional-config '{"deepseek_v41":{"execution":"ced","moe":"fused_ep_w4a8"}}' \
   --block-size "${BLOCK_SIZE:-256}" \
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-2048}" --max-num-seqs "${MAX_NUM_SEQS:-16}" \

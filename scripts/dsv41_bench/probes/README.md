@@ -40,6 +40,9 @@ P_DONE_GLOB='<gs glob of P OUT>/done' bash scripts/dsv41_bench/probes/d_ep8.sh
 PHASES='smoke 1a' D_ADDR_GLOB='<gs glob of D OUT>/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh
 ```
 
+`d16_task.sh` is the D side on a v7x-16 (both hosts, `d16.env`); `p_task.sh` notes how extra P
+hosts join. `../cdk/pd_run.sh` wires either layout on CDK.
+
 `smoke` compares the first token's top-5 logprobs of decode computing a fresh 3K and 20K-token
 text from scratch against decode pulling it from P. `1a` writes its verdict (p, hit, host-to-device
 rate, host memory) to `$OUT/verdict`.
