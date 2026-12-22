@@ -757,3 +757,19 @@ def test_fp4_op_body_matches_gmm_v2(two_devices, monkeypatch, quantize_lhs):
         # to the reference rather than to each other.
         assert rel(got, want) < 2e-2
         assert rel(gmm_out, want) < 8e-2
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "TPU_USE_ROUTING_MOE",
+        "MOE_FP4_QUANTIZE_LHS",
+        "TPU_ROUTING_MOE_X_QUANT_BLOCK_SIZE",
+    ],
+)
+def test_routing_moe_settings_reach_ray_workers(name):
+    """Arming and the FP4 activation numerics are decided on every rank at
+    weight load, so the driver's settings are forwarded to Ray workers."""
+    from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
+
+    assert name in TpuPlatform.additional_env_vars
