@@ -45,6 +45,7 @@ from vllm.transformers_utils.configs.beam import BeamConfig
 from vllm.utils.torch_utils import set_default_torch_dtype
 
 import vllm_torchtpu.models.beam.model as beam_model
+from vllm_torchtpu import rope_in_graph_flag
 from vllm_torchtpu.layers.adapter.quantization.compressed_tensors.compressed_tensors import (  # noqa: E501
     VllmCompressedTensorsConfig,
 )
@@ -499,7 +500,12 @@ def _qk_norm_rope_case(generator, *, cache_dtype=FP32):
     # Random angles rather than a RoPE schedule, so every channel pair differs.
     angle = torch.randn(max_position, HEAD_DIM // 2, generator=generator)
     cache = torch.cat((angle.cos(), angle.sin()), -1).to(cache_dtype)
-    with set_current_vllm_config(VllmConfig(device_config=DeviceConfig("cpu"))):
+    # The table path, so the random cos_sin_cache assigned below is what rotates.
+    table_config = VllmConfig(
+        device_config=DeviceConfig("cpu"),
+        additional_config={rope_in_graph_flag.KEY: False},
+    )
+    with set_current_vllm_config(table_config):
         # Base is unused; cos_sin_cache is replaced below.
         rope = RotaryEmbedding(
             HEAD_DIM,

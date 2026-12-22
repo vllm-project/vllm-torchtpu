@@ -74,6 +74,23 @@ SPEC_DECODE_E2E = "tests/entrypoints/llm/test_speculative_decoding.py"
 SPEC_DECODE_STEPS = frozenset(
     {"unit_tests_spec_decode_pr", "unit_tests_spec_decode_multichip_pr"}
 )
+# They leave the experimental model-folder tests out too (the CPU PR step as
+# well): those run in soft_fail steps of their own, which are not selectable.
+# bootstrap.py uploads those steps for a change to experimental model-folder
+# code (is_experimental_model_file) and no selector skips them, so a changed
+# test file there needs no selectable step.
+EXPERIMENTAL_MODEL_TESTS = "tests/models/*/experimental/**"
+EXPERIMENTAL_MODEL_TEST_FILES = "tests/models/*/experimental/**/{test_*,*_test}.py"
+UNIT_TEST_EXCLUDE = f"{{{SPEC_DECODE_E2E},{EXPERIMENTAL_MODEL_TESTS}}}"
+# Experimental model-folder code, source and tests (conftest and helpers too):
+# src/vllm_torchtpu/models/<model>/experimental/ and
+# tests/models/<model>/experimental/, one segment for <model> as the exclude
+# pattern's `*`. Any other experimental/ directory, such as
+# tests/kernels/experimental/ or tests/experimental/, holds shared code: the
+# unit-test steps collect its tests and a change there selects those steps.
+_EXPERIMENTAL_MODEL_RE = re.compile(
+    r"^(src/vllm_torchtpu|tests)/models/[^/]+/experimental/"
+)
 _TEST_FILE_RE = re.compile(r"^(test_.*|.*_test)\.py$")
 # Where test files live; ImportIndex reads them all for imports of a test module.
 _TEST_DIRS = ("tests",)
@@ -86,6 +103,16 @@ class ConfigError(ValueError):
 def is_docs_file(path: str) -> bool:
     """True if `path` is a docs or other non-code file (DOCS_RE)."""
     return bool(DOCS_RE.search(path))
+
+
+def is_experimental_model_file(path: str) -> bool:
+    """True if `path` is experimental model-folder code or a test of it.
+
+    The one rule for both `classify` and bootstrap.py's
+    `touches_experimental_models`, which uploads the steps that run those
+    tests.
+    """
+    return bool(_EXPERIMENTAL_MODEL_RE.match(path))
 
 
 # ---------------------------------------------------------------------------
@@ -363,6 +390,8 @@ def classify(
             return frozenset(), "unit test file"
         if path == SPEC_DECODE_E2E:
             return SPEC_DECODE_STEPS, "unit test file"
+        if is_experimental_model_file(path):
+            return frozenset(), "experimental model test file"
         return UNIT_TEST_STEPS, "unit test file"
     return None, "full build"
 

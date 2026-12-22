@@ -84,7 +84,10 @@ def _sum(x: jax.Array, axis: int = -1) -> jax.Array:
 
 
 def _int32_bsearch(batch_shape, predicate) -> jax.Array:
-    """``top_k_top_p._int32_bsearch``."""
+    """Bitwise binary search over int32 for the cutoff of ``predicate``.
+
+    ``top_k_top_p.quaternary_search`` finds the same cutoff two bits a round.
+    """
     current = jnp.zeros(batch_shape, jnp.int32)
     zero = jnp.zeros_like(current)
     sign_bit = jnp.full_like(current, -(1 << 31))
@@ -101,7 +104,7 @@ def _monotonic_bits(x: jax.Array) -> jax.Array:
 
 
 def _float32_bsearch(batch_shape, predicate) -> jax.Array:
-    """``top_k_top_p._float32_bsearch``."""
+    """``_int32_bsearch`` over float32 bit patterns taken in float order."""
 
     def int32_predicate(x):
         exponent_bits = jnp.full_like(x, (1 << 31) - (1 << 23))
