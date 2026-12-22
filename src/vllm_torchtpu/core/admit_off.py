@@ -81,8 +81,7 @@ _MAIN = threading.main_thread()
 # behavior admit_one and the abort hold mirror, as released and, for schedule(),
 # also with the replay-rounding test asking the connector first
 # (``_connector_skips_prefix_replay``, a start-up patch some P/D deployments
-# apply). The two differ only where ``prefix_replay_tokens`` > 0, which
-# ``engage_reason`` refuses.
+# apply; admit_one follows whichever the running scheduler has).
 _FINGERPRINTS: dict[str, tuple[str, ...]] = {
     "Scheduler.schedule": ("3755b51789663323", "292cdde48d6a5ea5"),
     "Scheduler._get_local_prefix_cache_hit": ("e8b009d6b1163b34",),
@@ -211,6 +210,13 @@ def _back_out(request: Any, boundary_before: Any, why: str) -> bool:
     return False
 
 
+def _connector_skips_prefix_replay(sched: Any, request: Any) -> bool:
+    """schedule()'s replay-rounding exemption: the patched scheduler's own
+    check where it has one (see ``_FINGERPRINTS``), none on released vLLM."""
+    skips = getattr(sched, "_connector_skips_prefix_replay", None)
+    return bool(skips is not None and skips(request))
+
+
 def admit_one(sched: Any, request: Any) -> bool:
     """Schedule()'s waiting-loop admission of one fresh async remote-KV load.
 
@@ -239,6 +245,12 @@ def admit_one(sched: Any, request: Any) -> bool:
     )
     if ext_tokens is None:
         return _back_out(request, boundary_before, "ext_none")
+    if sched.prefix_replay_tokens and not _connector_skips_prefix_replay(
+        sched, request
+    ):
+        # SWA bounded replay: a hit ends on a block boundary (schedule()).
+        ext_tokens -= ext_tokens % sched.block_size
+        load_kv_async = load_kv_async and ext_tokens > 0
     if partial_tail and ext_tokens > partial_tail:
         new_computed_blocks = kvm.truncate_computed_blocks(
             new_computed_blocks, block_aligned_local
@@ -253,6 +265,9 @@ def admit_one(sched: Any, request: Any) -> bool:
         return _back_out(request, boundary_before, "not_async")
     num_computed_tokens = num_new_local_computed_tokens + num_external_computed_tokens
     assert num_computed_tokens <= request.num_tokens
+    if num_computed_tokens <= sched.prefix_replay_tokens:
+        # schedule() recomputes a hit no longer than the replay window in full.
+        return _back_out(request, boundary_before, "within_replay_window")
 
     reserved_blocks = (
         sched._inflight_prefill_reserved_blocks() + sched._spec_decode_step_blocks()
@@ -434,13 +449,12 @@ def engage_reason(engine: Any) -> str | None:
         return "not a KV consumer"
     if sched.policy != SchedulingPolicy.FCFS:
         return "scheduling policy is not FCFS"
-    if (
-        sched.prefix_replay_tokens
-        or sched.is_encoder_decoder
-        or sched.ec_connector is not None
-        or sched.lora_config is not None
-    ):
-        return "replay window, encoder-decoder, EC connector or LoRA"
+    if sched.is_encoder_decoder:
+        return "encoder-decoder model"
+    if sched.ec_connector is not None:
+        return "EC connector"
+    if sched.lora_config is not None:
+        return "LoRA"
     if not isinstance(getattr(engine, "input_queue", None), queue.Queue):
         return "no input queue"
     return None
