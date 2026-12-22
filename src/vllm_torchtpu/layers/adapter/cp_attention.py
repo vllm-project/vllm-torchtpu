@@ -27,6 +27,7 @@ from typing import Any
 import jax
 import torch
 from torch.tpu import pallas
+from vllm.compilation import backends as vllm_compilation_backends
 
 from vllm_torchtpu.distributed.dcp import get_dcp_group
 from vllm_torchtpu.distributed.dcp_comm import cp_lse_ag_out_rs, cp_lse_packed_a2a
@@ -339,17 +340,7 @@ def forward_with_dcp(
 
     ctx_output, ctx_lse = cache_kernel(kv_cache, query_across_dcp, *shared_args)
 
-    from vllm.compilation import backends as vllm_compilation_backends
-
-    from vllm_torchtpu.compilation import shape_variants
-
-    if (
-        dcp_comm_packed_a2a
-        and dcp_world_size > 1
-        and packed_a2a_op is not None
-        and vllm_compilation_backends.model_tag == "backbone"
-        and shape_variants.can_branch_on_token_count()
-    ):
+    if dcp_comm_packed_a2a and vllm_compilation_backends.model_tag == "backbone":
         ctx_output, ctx_lse = cp_lse_packed_a2a(
             ctx_output, ctx_lse, dcp_group, prebuilt_op=packed_a2a_op
         )

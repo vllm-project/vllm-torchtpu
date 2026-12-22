@@ -132,76 +132,84 @@ def _run_shard_map_parity_suite(lane_size: int, dcp_size: int) -> None:
         )
     )
 
-    h_local, d_dim = 4, 256
-    h_tot = h_local * dcp_size
-    for lse_dtype in (torch.bfloat16, torch.float32):
-        for t_len in (1, 3, 16, 32, 64, 192, 256):
-            gen = torch.Generator().manual_seed(99 + lane_size * 10 + dcp_size + t_len)
-            # Distinct partials per (lane, dcp) rank so cross-lane leakage fails.
-            outs_all = torch.randn(
-                (world, t_len, h_tot, d_dim), generator=gen, dtype=torch.bfloat16
-            )
-            lses_all = torch.randn(
-                (world, t_len, h_tot), generator=gen, dtype=lse_dtype
-            )
-            # Exercise zero-weight NaN partial safety + extreme LSE shift:
-            # - token 0: rank 0 of each lane has -inf LSE and NaN output
-            # - token 1 (when t_len > 1): all ranks have -inf LSE and NaN output
-            for lane in range(lane_size):
-                outs_all[lane * dcp_size, 0] = float("nan")
-                lses_all[lane * dcp_size, 0] = float("-inf")
-                if dcp_size > 1:
-                    lses_all[lane * dcp_size + 1, 0] += 200.0
-                if t_len > 1:
-                    for r in range(dcp_size):
-                        outs_all[lane * dcp_size + r, 1] = float("nan")
-                        lses_all[lane * dcp_size + r, 1] = float("-inf")
-
-            j_outs = jnp.asarray(
-                outs_all.reshape(world * t_len, h_tot, d_dim).float().numpy()
-            ).astype(jnp.bfloat16)
-            j_lses = jnp.asarray(
-                lses_all.reshape(world * t_len, h_tot).float().numpy()
-            ).astype(jnp.bfloat16 if lse_dtype == torch.bfloat16 else jnp.float32)
-
-            # Verify 8-row alignment padding (o_rows and lse_rows multiples of 8)
-            # and absence of flat 1D relayouts in the lowered HLO.
-            rows = h_local * t_len
-            o_rows = (rows + 7) // 8 * 8
-            lse_words = 1 if lse_dtype == torch.bfloat16 else 2
-            lse_rows = ((rows * lse_words + d_dim - 1) // d_dim + 7) // 8 * 8
-            assert o_rows % 8 == 0 and lse_rows % 8 == 0
-            if (lane_size, dcp_size) == (2, 2) and t_len in (1, 3, 64):
-                hlo = fn.lower(j_outs, j_lses).as_text()
-                assert f"tensor<{dcp_size}x{o_rows + lse_rows}x{d_dim}xbf16>" in hlo
-                assert f"x{t_len * h_local * d_dim}xbf16" not in hlo
-
-            got_o, got_l = fn(j_outs, j_lses)
-            got_o = torch.from_numpy(np.asarray(got_o.astype(jnp.float32))).reshape(
-                world, t_len, h_local, d_dim
-            )
-            got_l = torch.from_numpy(np.asarray(got_l)).reshape(world, t_len, h_local)
-
-            for lane in range(lane_size):
-                lane_o = [outs_all[lane * dcp_size + r] for r in range(dcp_size)]
-                lane_l = [lses_all[lane * dcp_size + r] for r in range(dcp_size)]
-                for r in range(dcp_size):
-                    g_ref = _FakeDcpGroup(dcp_size, r, lane_o, lane_l)
-                    out_ref, lse_ref = dcp_comm.cp_lse_ag_out_rs(
-                        lane_o[r], lane_l[r], g_ref, return_lse=True, rs_dtype=None
-                    )
-                    idx = lane * dcp_size + r
-                    mask = torch.ones((t_len,), dtype=torch.bool)
+    h_local = 4
+    for d_dim in (128, 256):
+        h_tot = h_local * dcp_size
+        t_lens = (1, 3, 16, 32, 64, 192, 256, 512) if d_dim == 128 else (1, 64, 256)
+        for lse_dtype in (torch.bfloat16, torch.float32):
+            for t_len in t_lens:
+                gen = torch.Generator().manual_seed(
+                    99 + lane_size * 10 + dcp_size + d_dim + t_len
+                )
+                # Distinct partials per (lane, dcp) rank so cross-lane leakage fails.
+                outs_all = torch.randn(
+                    (world, t_len, h_tot, d_dim), generator=gen, dtype=torch.bfloat16
+                )
+                lses_all = torch.randn(
+                    (world, t_len, h_tot), generator=gen, dtype=lse_dtype
+                )
+                # Exercise zero-weight NaN partial safety + extreme LSE shift:
+                # - token 0: rank 0 of each lane has -inf LSE and NaN output
+                # - token 1 (when t_len > 1): all ranks have -inf LSE and NaN output
+                for lane in range(lane_size):
+                    outs_all[lane * dcp_size, 0] = float("nan")
+                    lses_all[lane * dcp_size, 0] = float("-inf")
+                    if dcp_size > 1:
+                        lses_all[lane * dcp_size + 1, 0] += 200.0
                     if t_len > 1:
-                        assert torch.all(got_o[idx, 1] == 0)
-                        assert torch.all(torch.isneginf(got_l[idx, 1]))
-                        mask[1] = False
-                    torch.testing.assert_close(
-                        got_l[idx, mask], lse_ref[mask], rtol=1e-5, atol=1e-5
-                    )
-                    diff = (got_o[idx, mask] - out_ref[mask].float()).abs()
-                    assert torch.isfinite(got_o[idx, mask]).all()
-                    assert diff.max().item() < 0.03
+                        for r in range(dcp_size):
+                            outs_all[lane * dcp_size + r, 1] = float("nan")
+                            lses_all[lane * dcp_size + r, 1] = float("-inf")
+
+                j_outs = jnp.asarray(
+                    outs_all.reshape(world * t_len, h_tot, d_dim).float().numpy()
+                ).astype(jnp.bfloat16)
+                j_lses = jnp.asarray(
+                    lses_all.reshape(world * t_len, h_tot).float().numpy()
+                ).astype(jnp.bfloat16 if lse_dtype == torch.bfloat16 else jnp.float32)
+
+                # Verify 8-row alignment padding (including lse_rows > 8 at t_len=512,
+                # d_dim=128) and the 3D packed tensor shape in the lowered HLO.
+                rows = h_local * t_len
+                o_rows = (rows + 7) // 8 * 8
+                lse_words = 1 if lse_dtype == torch.bfloat16 else 2
+                lse_rows = ((rows * lse_words + d_dim - 1) // d_dim + 7) // 8 * 8
+                if (lane_size, dcp_size) == (2, 2) and (
+                    (d_dim == 256 and t_len in (1, 64))
+                    or (d_dim == 128 and t_len in (3, 512))
+                ):
+                    hlo = fn.lower(j_outs, j_lses).as_text()
+                    assert f"tensor<{dcp_size}x{o_rows + lse_rows}x{d_dim}xbf16>" in hlo
+                    assert f"x{t_len * h_local * d_dim}xbf16" not in hlo
+
+                got_o, got_l = fn(j_outs, j_lses)
+                got_o = torch.from_numpy(np.asarray(got_o.astype(jnp.float32))).reshape(
+                    world, t_len, h_local, d_dim
+                )
+                got_l = torch.from_numpy(np.asarray(got_l)).reshape(
+                    world, t_len, h_local
+                )
+
+                for lane in range(lane_size):
+                    lane_o = [outs_all[lane * dcp_size + r] for r in range(dcp_size)]
+                    lane_l = [lses_all[lane * dcp_size + r] for r in range(dcp_size)]
+                    for r in range(dcp_size):
+                        g_ref = _FakeDcpGroup(dcp_size, r, lane_o, lane_l)
+                        out_ref, lse_ref = dcp_comm.cp_lse_ag_out_rs(
+                            lane_o[r], lane_l[r], g_ref, return_lse=True, rs_dtype=None
+                        )
+                        idx = lane * dcp_size + r
+                        mask = torch.ones((t_len,), dtype=torch.bool)
+                        if t_len > 1:
+                            assert torch.all(got_o[idx, 1] == 0)
+                            assert torch.all(torch.isneginf(got_l[idx, 1]))
+                            mask[1] = False
+                        torch.testing.assert_close(
+                            got_l[idx, mask], lse_ref[mask], rtol=1e-5, atol=1e-5
+                        )
+                        diff = (got_o[idx, mask] - out_ref[mask].float()).abs()
+                        assert torch.isfinite(got_o[idx, mask]).all()
+                        assert diff.max().item() < 0.03
 
 
 def _run_prebuild_cache_keying_case() -> None:
@@ -248,6 +256,42 @@ def _run_prebuild_cache_keying_case() -> None:
         g_cp4 = _FakeDcpGroup(4, 0, [], [], ranks=(0, 1, 2, 3))
         op_cp4 = dcp_comm.prebuild_packed_a2a_op(g_cp4)
         assert op_cp4 is not None and op_cp4 is not op01
+
+        # Invoke real prebuilt ops under FakeTensorMode with a symbolic token
+        # dimension to exercise registered fake shapes and dtypes.
+        from torch._dynamo.source import LocalSource
+        from torch._subclasses.fake_tensor import FakeTensorMode
+        from torch.fx.experimental.symbolic_shapes import (
+            DimDynamic,
+            ShapeEnv,
+            StatelessSymbolicContext,
+        )
+
+        shape_env = ShapeEnv()
+        mode = FakeTensorMode(shape_env=shape_env)
+        for op, dcp_size, h_tot in ((op01, 2, 8), (op_cp4, 4, 16)):
+            for lse_dtype in (torch.float32, torch.bfloat16):
+                real_out = torch.empty((16, h_tot, 256), dtype=torch.bfloat16)
+                with mode:
+                    out_fake = mode.from_tensor(
+                        real_out,
+                        symbolic_context=StatelessSymbolicContext(
+                            dynamic_sizes=[
+                                DimDynamic.DYNAMIC,
+                                DimDynamic.STATIC,
+                                DimDynamic.STATIC,
+                            ]
+                        ),
+                        source=LocalSource(f"out_cp{dcp_size}_{lse_dtype}"),
+                    )
+                    sym_t = out_fake.shape[0]
+                    assert isinstance(sym_t, torch.SymInt)
+                    lse_fake = torch.empty((sym_t, h_tot), dtype=lse_dtype)
+                    merged_out, merged_lse = op(out_fake, lse_fake)
+                    assert merged_out.shape == (sym_t, h_tot // dcp_size, 256)
+                    assert merged_lse.shape == (sym_t, h_tot // dcp_size)
+                    assert merged_out.dtype == out_fake.dtype
+                    assert merged_lse.dtype == torch.float32
     finally:
         dcp.get_or_create_dcp_mesh = original_get_mesh
 
@@ -503,6 +547,116 @@ def test_non_backbone_model_tag_falls_back_without_token_guards(monkeypatch) -> 
         assert "test_dcp_comm.non_backbone_stub" not in draft_gm.code
         assert shape_variants.unsupported_reason(draft_env, 64) is None
         assert shape_variants.unsupported_reason(draft_env, 8192) is None
+
+
+def test_backbone_model_tag_invokes_packed_a2a_in_forward_with_dcp(
+    monkeypatch,
+) -> None:
+    captured_graphs: list[torch.fx.GraphModule] = []
+    stub_calls: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+
+    def _capture_backend(gm, _example_inputs):
+        captured_graphs.append(gm)
+        return gm
+
+    @torch.library.custom_op("test_dcp_comm::backbone_stub", mutates_args=())
+    def _packed_stub(
+        out: torch.Tensor, lse_t: torch.Tensor
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        stub_calls.append((tuple(out.shape), tuple(lse_t.shape)))
+        # Return value 5.0 with LSE 0.0 so merging with NEW_TOKENS (val 3.0, LSE 0.0)
+        # yields exact (5.0 + 3.0) / 2 = 4.0, distinct from the ag_out_rs result.
+        return torch.full_like(out[:, :4], 5.0), torch.zeros_like(lse_t[:, :4])
+
+    @_packed_stub.register_fake
+    def _(out: torch.Tensor, lse_t: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        return (
+            torch.empty(
+                (out.shape[0], 4, out.shape[2]), dtype=out.dtype, device=out.device
+            ),
+            torch.empty((lse_t.shape[0], 4), dtype=torch.float32, device=lse_t.device),
+        )
+
+    def _build_kernel(_name, fn):
+        scope = fn.keywords["attention_scope"]
+
+        def _kernel(_cache, q, *_args):
+            val = 1.0 if scope == AttentionScope.CACHE_ONLY else 3.0
+            return torch.full_like(q, val), torch.zeros(q.shape[:2])
+
+        return _kernel
+
+    group = SimpleNamespace(
+        world_size=2,
+        rank_in_group=0,
+        ranks=(0, 1),
+        all_gather=lambda tensor, dim: torch.cat([tensor, tensor], dim=dim),
+        reduce_scatter=lambda _tensor, _dim: (_ for _ in ()).throw(
+            AssertionError("backbone small decode should not call reduce_scatter")
+        ),
+    )
+    monkeypatch.setattr(cp_attention, "get_dcp_group", lambda: group)
+    monkeypatch.setattr(cp_attention, "_DCP_KERNEL_REGISTRY", {})
+    monkeypatch.setattr(cp_attention, "_build_dcp_kernel_op", _build_kernel)
+    monkeypatch.setattr(cp_attention, "synchronize_tensors", lambda *a, **k: None)
+
+    layer = SimpleNamespace(_k_scale_float=0.5, _v_scale_float=0.25)
+    metadata = SimpleNamespace(
+        seq_lens=torch.tensor([2, 3, 4], dtype=torch.int32),
+        block_tables=torch.zeros(3, 2, dtype=torch.int32),
+        query_start_loc=torch.arange(4, dtype=torch.int32),
+        request_distribution=torch.tensor([3, 3, 3], dtype=torch.int32),
+    )
+
+    def _run_forward(q: torch.Tensor, k: torch.Tensor) -> torch.Tensor:
+        return cp_attention.forward_with_dcp(
+            layer=layer,
+            query=q,
+            key=k,
+            value=k,
+            kv_cache=torch.empty(1),
+            attn_metadata=metadata,
+            sliding_window=None,
+            sm_scale=0.0625,
+            logits_soft_cap=None,
+            kv_cache_quantized_dtype=None,
+            dcp_world_size=2,
+            dcp_rank=0,
+            dcp_comm_packed_a2a=True,
+            packed_a2a_op=_packed_stub,
+        )
+
+    # 1. Eagerly under default model_tag == "backbone": invokes packed_a2a_op.
+    assert vllm_compilation_backends.model_tag == "backbone"
+    q_small = torch.ones(64, 4, 256, dtype=torch.bfloat16)
+    k_small = torch.ones(64, 1, 256, dtype=torch.bfloat16)
+    stub_calls.clear()
+    out_eager = _run_forward(q_small, k_small)
+    assert stub_calls == [((64, 8, 256), (64, 8))]
+    torch.testing.assert_close(
+        out_eager, torch.full_like(q_small, 4.0), rtol=1e-2, atol=1e-2
+    )
+
+    # 2. Compiled inside warmup() under default model_tag == "backbone":
+    #    selects backbone_stub and splits at 512 tokens.
+    torch._dynamo.mark_dynamic(q_small, 0)
+    torch._dynamo.mark_dynamic(k_small, 0)
+    with shape_variants.warmup():
+        captured_graphs.clear()
+        stub_calls.clear()
+        compiled_backbone = torch.compile(_run_forward, backend=_capture_backend)
+        out_compiled = compiled_backbone(q_small, k_small)
+        assert len(captured_graphs) == 1
+        gm = captured_graphs[0]
+        env = shape_variants.trace_shape_env(gm)
+        assert "test_dcp_comm.backbone_stub" in gm.code
+        assert shape_variants.unsupported_reason(env, 64) is None
+        assert shape_variants.unsupported_reason(env, 512) is None
+        assert shape_variants.unsupported_reason(env, 1024) is not None
+        assert stub_calls == [((64, 8, 256), (64, 8))]
+        torch.testing.assert_close(
+            out_compiled, torch.full_like(q_small, 4.0), rtol=1e-2, atol=1e-2
+        )
 
 
 @pytest.mark.parametrize("enabled", [False, True])

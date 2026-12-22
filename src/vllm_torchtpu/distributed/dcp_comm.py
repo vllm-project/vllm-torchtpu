@@ -19,6 +19,8 @@ from typing import Any, Literal, overload
 
 import torch
 
+from vllm_torchtpu.compilation import shape_variants
+
 
 def weight_by_lse(
     output: torch.Tensor, lse: torch.Tensor, group: Any
@@ -105,6 +107,11 @@ def cp_lse_ag_out_rs(
     return merged, merged_lse[:, start : start + heads]
 
 
+# Token-count cutoff compared against the padded `compile_sizes` bucket
+# (`output.shape[0]`). GQA uses a 512-token cutoff for single-exchange packed
+# jax.lax.all_to_all `pallas.jax_op` over `head_dim`, separate from Sparse
+# MLA's `TPU_DCP_LSE_MERGE_A2A` (64-token two-exchange `all_to_all` over
+# `kv_lora_rank` in `cp_mla_attention.py`).
 _PACKED_A2A_MAX_TOKENS = 512
 _PACKED_A2A_OP_CACHE: dict[tuple[Any, ...], Any] = {}
 
@@ -113,11 +120,10 @@ def _packed_a2a_merge_local(output: Any, lse: Any, *, dcp_axis: str) -> tuple[An
     """Local body inside ``shard_map`` for single-exchange packed DCP merge.
 
     Packs ``output`` and ``lse`` along the 2D row axis in head-major
-    ``(local, T)`` order as ``[world, o_rows + lse_rows, vdim]`` (matching
-    the physical ``{3,1,2,0}`` layout of ``[world, T, local, vdim]``, keeping
-    ``vdim`` intact, and aligning ``o_rows`` and ``lse_rows`` to TPU sublane
-    multiples of 8) so XLA avoids flat 1D ``T * h * D`` relayouts and
-    per-rank squeeze/broadcast fusions during unpack and LSE-weighted merge.
+    ``(local, T)`` order as ``[world, o_rows + lse_rows, vdim]``, keeping
+    ``vdim`` intact and padding ``o_rows`` and ``lse_rows`` to multiples of 8
+    rows, so XLA avoids flat 1D ``T * h * D`` relayouts and per-rank
+    squeeze/broadcast fusions during unpack and LSE-weighted merge.
     """
     import jax
     import jax.numpy as jnp
@@ -298,7 +304,6 @@ def cp_lse_packed_a2a(
     group: Any | None,
     *,
     prebuilt_op: Any | None = None,
-    rs_dtype: torch.dtype | None = None,
     max_tokens: int = _PACKED_A2A_MAX_TOKENS,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-exchange packed all_to_all GQA DCP merge via a prebuilt jax_op.
@@ -319,18 +324,16 @@ def cp_lse_packed_a2a(
         f"and {tuple(lse.shape)}"
     )
     if prebuilt_op is None:
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
-
-    from vllm_torchtpu.compilation import shape_variants
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
 
     if not (
         shape_variants.can_branch_on_token_count() and output.shape[0] <= max_tokens
     ):
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
     if not (
         lse.dtype == output.dtype
         or (lse.dtype == torch.float32 and output.dtype == torch.bfloat16)
     ):
-        return cp_lse_ag_out_rs(output, lse, group, return_lse=True, rs_dtype=rs_dtype)
+        return cp_lse_ag_out_rs(output, lse, group, return_lse=True)
 
     return prebuilt_op(output.contiguous(), lse.contiguous())
