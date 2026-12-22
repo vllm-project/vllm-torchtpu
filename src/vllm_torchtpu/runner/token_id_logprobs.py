@@ -261,6 +261,31 @@ def gather_chunk_logprobs(
     )
 
 
+def chunk_logprobs(
+    runner: Any,
+    source: torch.Tensor | LogprobsTensors | None,
+    sampled_tokens: torch.Tensor,
+    *,
+    cur_start_idx: int,
+    num_reqs: int,
+    plan: StepPlan,
+) -> LogprobsTensors:
+    """A plain chunk's logprobs from what the runner's sampling returned with
+    its tokens: the sampler's own `LogprobsTensors`, or full logits to gather
+    them from."""
+    if isinstance(source, LogprobsTensors):
+        return source
+    assert source is not None
+    return gather_chunk_logprobs(
+        runner,
+        source,
+        sampled_tokens,
+        cur_start_idx=cur_start_idx,
+        num_reqs=num_reqs,
+        plan=plan,
+    )
+
+
 def precompile_for_rows(
     runner: Any,
     dummy_logits: torch.Tensor,

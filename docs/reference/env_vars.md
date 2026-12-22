@@ -243,13 +243,33 @@ vocabulary-parallel LM-head sampling (off by default, `"off"`):
     per shard plus cross-shard logsumexp sampling.
   - Mixed chunks combining `top_k` (`1 <= top_k <= 100`), pure-temperature, and
     greedy rows run both paths and select per row.
+  - Chunks with `top_p` without `top_k` or `top_k > 100` fall back to full
+    logits, as do models with `TP == 1` or expert-parallel data parallelism.
+- `"flash_nucleus"` enables `"greedy"` and, with `TP == 1`, samples other
+  requests with FlashNucleus (`layers/adapter/sample/flash_nucleus.py`). It
+  draws each token from the request's exact `top_k` / `top_p` distribution in
+  one pass over the LM head, without building the `[batch, vocab]` logits. It
+  is opt-in.
+  - With `TP > 1` it behaves like `"all"` and logs one info line at load.
+  - Serves chunks of greedy, `top_k`, and `top_p` requests, also under
+    expert-parallel data parallelism.
+  - Chunks with a pure-temperature request or a `top_k` above 80 fall back to
+    full logits, which is faster for them.
+  - Also serves `logprobs=0`, the logprob and rank of the sampled token alone,
+    in steps where every request is greedy or samples at `temperature = 1`
+    and no chunk falls back to full logits.
+  - Needs an unquantized LM head without bias and a hidden size that is a
+    multiple of 128. Its weights and hidden states are both `bfloat16` or both
+    `float32`, or `head_dtype` is `float32` over `bfloat16` hidden states; the
+    logits then have the precision of the full-logits path.
 
-Chunks with `top_p` without `top_k` or `top_k > 100`, and steps with logprobs,
-structured outputs, `min_tokens`, `repetition_penalty`, or
-`thinking_token_budget` fall back to full logits. Ineligible model/parallelism
-configs (`TP == 1`, speculative decoding, LoRA LM heads,
-`TPU_DP_VOCAB_PARALLEL`, EP lockstep, added vocab, or custom `compute_logits`)
-log one warning at load and fall back to full logits.
+Under `"all"` and `"flash_nucleus"`, steps with other logprobs, structured outputs,
+`min_tokens`, `repetition_penalty`, or `thinking_token_budget` fall back to
+full logits. Models and configs neither can serve (speculative decoding, LoRA
+LM heads, `TPU_DP_VOCAB_PARALLEL`, expert-parallel data parallelism with
+`TP > 1`, added vocab, or custom `compute_logits`) and LM heads
+`"flash_nucleus"` cannot serve log one warning at load and fall back to full
+logits.
 
 ---
 
