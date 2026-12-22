@@ -120,7 +120,7 @@ class TpuGateLinear(GateLinear):
             # A bf16 router runs on TPU's linear method, which stores the
             # weight [H, E] after loading: x @ W.T contracts W's minor dim,
             # which XLA does more slowly than x @ W_t. The logits are the same
-            # bits at decode sizes (64 and 128 rows of Qwen3.8's router); at
+            # bits at 64, 128 and 256 rows (Qwen3.8's router on tpu7x); at
             # 2048 rows XLA sums the products in another order.
             # Imported here: this module loads with the layers package, ahead
             # of the quantization methods.

@@ -206,9 +206,9 @@ def test_bf16_gate_stores_its_weight_k_major():
     assert gate.weight.shape == (ROUTER_HIDDEN, ROUTER_EXPERTS)
     logits, _ = gate(x)
     want = torch.nn.functional.linear(x, weight.to(BF16))
-    # The host matmul may accumulate in another order; on TPU the logits are
-    # upstream's exactly at 256 rows (test_other_gates_match_stock_on_tpu,
-    # bf16-weight), not at every row count.
+    # The host matmul may accumulate in another order. On TPU the logits are
+    # upstream's bits at 64, 128 and 256 rows (256 in
+    # test_other_gates_match_stock_on_tpu, bf16-weight), not at 2048.
     torch.testing.assert_close(logits, want, rtol=1e-2, atol=1e-2)
 
 

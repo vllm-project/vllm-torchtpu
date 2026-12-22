@@ -565,8 +565,9 @@ def test_split_refuses_what_it_cannot_cut(split, inter, want):
 
 
 def test_split_slices_the_weights_and_builds_split_ops():
-    """Both ops (SP and replicated tokens) take the split, and the layer's
-    experts are exchanged once, after its EP index is known."""
+    """Every op (SP tokens, replicated tokens, replicated tokens routed in
+    the op) takes the split, and the layer's experts are exchanged once,
+    after its EP index is known."""
     seen, exchanged = [], []
     layer = _layer(inter=256, moe_config=_moe_config(sequence_parallel=True))
 
