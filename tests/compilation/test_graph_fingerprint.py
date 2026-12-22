@@ -42,7 +42,10 @@ from vllm_torchtpu.compilation.graph_fingerprint import (
     _graph_fingerprint,
     _normalized_module_code,
 )
-from vllm_torchtpu.distributed.utils import _canonicalize_process_group_name
+from vllm_torchtpu.distributed.utils import (
+    _canonicalize_process_group_name,
+    closed_process_group_ranks,
+)
 
 WORLD_SIZE = 8
 SUBGROUP_SIZE = 4
@@ -129,15 +132,26 @@ def install_group_stand_ins(monkeypatch):
     tp_2_groups = [[0, 1], [2, 3], [4, 5], [6, 7]]
     tp_strided_groups = [[0, 4], [1, 5], [2, 6], [3, 7]]
     dp_2_groups = [[0, 2], [1, 3], [4, 6], [5, 7]]
+    dp_4_groups = [[0, 2, 4, 6], [1, 3, 5, 7]]
     ep_8_groups = [[0, 1, 2, 3, 4, 5, 6, 7]]
     tp_wrap_groups = [[0, 1, 6, 7], [4, 5, 2, 3]]
 
     live_groups = [
         _FakeGroup(unique_name="tp:0", ranks=[0, 1], group_ranks=tp_2_groups),
+        _FakeGroup(unique_name="tp:1", ranks=[2, 3], group_ranks=tp_2_groups),
+        _FakeGroup(unique_name="tp:2", ranks=[4, 5], group_ranks=tp_2_groups),
         _FakeGroup(unique_name="tp:3", ranks=[6, 7], group_ranks=tp_2_groups),
         _FakeGroup(unique_name="tp:4", ranks=[0, 4], group_ranks=tp_strided_groups),
         _FakeGroup(unique_name="dp:0", ranks=[0, 2], group_ranks=dp_2_groups),
+        _FakeGroup(unique_name="dp:1", ranks=[1, 3], group_ranks=dp_2_groups),
+        _FakeGroup(unique_name="dp:2", ranks=[4, 6], group_ranks=dp_2_groups),
         _FakeGroup(unique_name="dp:3", ranks=[5, 7], group_ranks=dp_2_groups),
+        _FakeGroup(
+            unique_name="dp_world:0", ranks=[0, 2, 4, 6], group_ranks=dp_4_groups
+        ),
+        _FakeGroup(
+            unique_name="dp_world:1", ranks=[1, 3, 5, 7], group_ranks=dp_4_groups
+        ),
         _FakeGroup(unique_name="pcp:0", ranks=[0, 1], group_ranks=tp_2_groups),
         _FakeGroup(unique_name="pcp:3", ranks=[6, 7], group_ranks=tp_2_groups),
         _FakeGroup(unique_name="dcp:0", ranks=[0, 1], group_ranks=tp_2_groups),
@@ -169,6 +183,12 @@ def install_group_stand_ins(monkeypatch):
             ranks=[0, 4],
             group_ranks=tp_strided_groups,
             device_group_name="pcp_wrap_c10d_0",
+        ),
+        _FakeGroup(unique_name="chain_a:0", ranks=[0, 1], group_ranks=tp_2_groups),
+        _FakeGroup(
+            unique_name="chain_b:0",
+            ranks=[1, 2],
+            group_ranks=[[0], [1, 2], [3, 4], [5], [6, 7]],
         ),
     ]
     monkeypatch.setattr(
@@ -209,16 +229,13 @@ class TestGraphFingerprint:
     def test_fingerprint_canonicalizes_c10d_subgroup_names_and_preserves_graph(
         self, group_stand_ins
     ):
-        """A graph combining collectives of several groups matches across
-        subgroups (TorchTPU runs it on every device, each group's collectives
-        tiled over its layout), a one-group graph only within its subgroup
-        (TorchTPU compiles it for that subgroup's devices), and
-        canonicalization does not mutate the GraphModule's code or node
-        arguments."""
+        """Multi-group graphs share a fingerprint only across ranks in the same
+        closed union of group-layout tiles; raw c10d handles without a layout
+        fall back conservatively to their own ranks; canonicalization does not
+        mutate the GraphModule's code or node arguments."""
         gm_rank0 = _trace_multi_collective_graph(tp_group="1", ep_group="13")
         gm_rank0_alias = _trace_multi_collective_graph(tp_group="17", ep_group="13")
         gm_rank7 = _trace_multi_collective_graph(tp_group="7", ep_group="15")
-        # DP x TP: ranks 0 and 1 share a TP group but not a DP group.
         gm_rank1 = _trace_multi_collective_graph(tp_group="1", ep_group="15")
 
         code_before = gm_rank0.code
@@ -228,12 +245,34 @@ class TestGraphFingerprint:
 
         assert fp_rank0 is not None
         assert fp_rank0 == _graph_fingerprint(gm_rank0_alias)
-        assert fp_rank0 == _graph_fingerprint(gm_rank7)
-        assert fp_rank0 == _graph_fingerprint(gm_rank1)
+        # Raw c10d groups lack `group_ranks`, so distinct rank unions stay apart.
+        fp_rank7 = _graph_fingerprint(gm_rank7)
+        fp_rank1 = _graph_fingerprint(gm_rank1)
+        assert fp_rank7 is not None and fp_rank0 != fp_rank7
+        assert fp_rank1 is not None and fp_rank0 != fp_rank1
         assert gm_rank0.code == code_before
         assert [
             (node.args, dict(node.kwargs)) for node in gm_rank0.graph.nodes
         ] == args_before
+
+        # Full-world vLLM layouts close to all 8 ranks and match across ranks.
+        fp_tp_ep_0 = _graph_fingerprint(
+            _trace_multi_collective_graph(tp_group="tp:0", ep_group="ep:0")
+        )
+        assert fp_tp_ep_0 is not None
+        assert fp_tp_ep_0 == _graph_fingerprint(
+            _trace_multi_collective_graph(tp_group="tp:3", ep_group="ep:3")
+        )
+        fp_tp_dp_0 = _graph_fingerprint(
+            _trace_multi_collective_graph(tp_group="tp:0", ep_group="dp_world:0")
+        )
+        assert fp_tp_dp_0 is not None
+        assert fp_tp_dp_0 == _graph_fingerprint(
+            _trace_multi_collective_graph(tp_group="tp:0", ep_group="dp_world:1")
+        )
+        assert fp_tp_dp_0 == _graph_fingerprint(
+            _trace_multi_collective_graph(tp_group="tp:3", ep_group="dp_world:1")
+        )
 
         for role in ("tp", "dp", "pcp", "dcp"):
             assert _graph_fingerprint(
@@ -243,6 +282,46 @@ class TestGraphFingerprint:
         assert _graph_fingerprint(_trace_all_reduce_graph("ep:0")) == (
             _graph_fingerprint(_trace_all_reduce_graph("ep:3"))
         )
+
+    def test_fingerprint_salts_multi_group_subset_by_closed_replica_ranks(
+        self, group_stand_ins
+    ):
+        """TP + DP2 splits the 8-rank world into two closed 4-rank replicas
+        ({0, 1, 2, 3} and {4, 5, 6, 7}); fingerprints match within each replica
+        and differ between them."""
+        replica0_pairs = [
+            ("tp:0", "dp:0"),
+            ("tp:0", "dp:1"),
+            ("tp:1", "dp:0"),
+            ("tp:1", "dp:1"),
+        ]
+        replica1_pairs = [
+            ("tp:2", "dp:2"),
+            ("tp:2", "dp:3"),
+            ("tp:3", "dp:2"),
+            ("tp:3", "dp:3"),
+        ]
+        replica0_fps = {
+            _graph_fingerprint(_trace_multi_collective_graph(tp, dp))
+            for tp, dp in replica0_pairs
+        }
+        replica1_fps = {
+            _graph_fingerprint(_trace_multi_collective_graph(tp, dp))
+            for tp, dp in replica1_pairs
+        }
+        assert len(replica0_fps) == 1 and None not in replica0_fps
+        assert len(replica1_fps) == 1 and None not in replica1_fps
+        assert replica0_fps != replica1_fps
+
+        # A raw c10d handle paired with a vLLM layout still closes under that layout.
+        assert closed_process_group_ranks(["tp:0", "13"]) == tuple(range(8))
+        assert closed_process_group_ranks(["tp:3", "15"]) == tuple(range(8))
+        assert closed_process_group_ranks([]) == ()
+        with pytest.raises(ValueError, match="unknown_pg"):
+            closed_process_group_ranks(["tp:0", "unknown_pg"])
+
+        # Multi-step transitive closure across interleaved tiles.
+        assert closed_process_group_ranks(["chain_a:0", "chain_b:0"]) == tuple(range(6))
 
     def test_fingerprint_with_vllm_parallel_state_and_c10d_stand_ins(
         self, group_stand_ins
@@ -573,13 +652,47 @@ def _run_worker(result_dir: Path) -> None:
             dist.get_backend(world_group.device_group),
             group_name="tp_fingerprint_test",
         )
+        tp2_group = init_model_parallel_group(
+            [[0, 1], [2, 3], [4, 5], [6, 7]],
+            world_group.local_rank,
+            dist.get_backend(world_group.device_group),
+            group_name="tp2_fingerprint_test",
+        )
+        dcp2_group = init_model_parallel_group(
+            [[0, 2], [1, 3], [4, 6], [5, 7]],
+            world_group.local_rank,
+            dist.get_backend(world_group.device_group),
+            group_name="dcp2_fingerprint_test",
+        )
+        dp2_group = init_model_parallel_group(
+            [[0, 4], [1, 5], [2, 6], [3, 7]],
+            world_group.local_rank,
+            dist.get_backend(world_group.device_group),
+            group_name="dp2_fingerprint_test",
+        )
         assert tp_group.device_group is not None
+        assert tp2_group.device_group is not None
+        assert dcp2_group.device_group is not None
+        assert dp2_group.device_group is not None
         pg_name = tp_group.device_group.group_name
+        tp2_pg_name = tp2_group.device_group.group_name
+        dcp2_pg_name = dcp2_group.device_group.group_name
+        dp2_pg_name = dp2_group.device_group.group_name
         subgroup = rank // SUBGROUP_SIZE
 
         gm_traced = _trace_all_reduce_graph(pg_name)
         traced_fingerprint = _graph_fingerprint(gm_traced)
         assert traced_fingerprint is not None
+        subset_fingerprint = _graph_fingerprint(
+            _trace_multi_collective_graph(tp2_pg_name, dcp2_pg_name)
+        )
+        world_fingerprint = _graph_fingerprint(
+            _trace_multi_collective_graph(
+                pg_name, dp2_pg_name, group_size=SUBGROUP_SIZE
+            )
+        )
+        assert subset_fingerprint is not None
+        assert world_fingerprint is not None
 
         from vllm_torchtpu import envs, patch_registry
         from vllm_torchtpu.compilation import executable_reload
@@ -594,6 +707,8 @@ def _run_worker(result_dir: Path) -> None:
             scale: float = 1.0,
             bias: float = 1.0,
             reload_executable: bool = False,
+            step_groups: tuple[str, ...] = (pg_name,),
+            bucket_key: str = "all_reduce_bucket",
         ) -> tuple[float, Path, bool, str, bool]:
             compiler = TpuCompilerAdaptor()
             compiler.initialize_cache(
@@ -653,7 +768,7 @@ def _run_worker(result_dir: Path) -> None:
                         example_inputs,
                         {},
                         Range(start=ROWS, end=ROWS),
-                        key="all_reduce_bucket",
+                        key=bucket_key,
                     )
                 assert fn is not None and handle is not None
                 saved_handles.append(handle)
@@ -661,9 +776,13 @@ def _run_worker(result_dir: Path) -> None:
 
             @torch.compile(backend=_adaptor_backend, fullgraph=True, dynamic=False)
             def _compiled_step(x: torch.Tensor) -> torch.Tensor:
-                reduced = torch.ops._c10d_functional.all_reduce(x, "sum", pg_name)
-                waited = torch.ops._c10d_functional.wait_tensor(reduced)
-                return waited * scale + bias
+                acc: torch.Tensor | None = None
+                for gname in step_groups:
+                    reduced = torch.ops._c10d_functional.all_reduce(x, "sum", gname)
+                    waited = torch.ops._c10d_functional.wait_tensor(reduced)
+                    acc = waited if acc is None else acc + waited
+                assert acc is not None
+                return acc * scale + bias
 
             vars(envs).pop("VLLM_TPU_RELOAD_COMPILED_EXECUTABLE", None)
             os.environ["VLLM_TPU_RELOAD_COMPILED_EXECUTABLE"] = (
@@ -777,6 +896,46 @@ def _run_worker(result_dir: Path) -> None:
             reload_executable=True,
         )
 
+        # 5. Two-group proper subset (TP2 + DCP2 -> closed replicas [0..3] and
+        # [4..7]): replica 0 compiles on rank 0 and replays on ranks 1..3;
+        # replica 1 skips rank 0's artifact, elects one owner, and replays it.
+        torch._dynamo.reset()
+        subset_root = result_dir / "shared_two_group_subset"
+        subset_key = "two_group_subset_bucket"
+        subset_rank0_path = subset_root / "rank_0_0" / "backbone" / subset_key
+        if subgroup == 1:
+            deadline = time.monotonic() + 120.0
+            while not subset_rank0_path.exists():
+                if time.monotonic() > deadline:
+                    raise TimeoutError("no rank 0 subset artifact in shared cache root")
+                time.sleep(0.05)
+        subset_val, subset_path, subset_compiled, _, _ = _compile_and_run(
+            subset_root,
+            wait_for_leader=(rank != 0),
+            forbid_backend=(subgroup == 0 and rank != 0),
+            scale=1.0,
+            bias=0.0,
+            step_groups=(tp2_pg_name, dcp2_pg_name),
+            bucket_key=subset_key,
+        )
+        subset_stat = os.stat(subset_path)
+
+        # 6. Two-group full world (TP4 + DP2 -> closed set [0..7]): all 8 ranks
+        # share one fingerprint, rank 0 compiles, and ranks 1..7 replay it.
+        torch._dynamo.reset()
+        world_root = result_dir / "shared_two_group_world"
+        world_key = "two_group_world_bucket"
+        world_rank0_path = world_root / "rank_0_0" / "backbone" / world_key
+        world_val, world_path, world_compiled, _, _ = _compile_and_run(
+            world_root,
+            wait_for_leader=(rank != 0),
+            forbid_backend=(rank != 0),
+            scale=1.0,
+            bias=0.0,
+            step_groups=(pg_name, dp2_pg_name),
+            bucket_key=world_key,
+        )
+
         result.update(
             {
                 "subgroup": subgroup,
@@ -805,6 +964,19 @@ def _run_worker(result_dir: Path) -> None:
                 "reload_indep_compiled": reload_indep_compiled,
                 "reload_indep_released": reload_indep_released,
                 "reload_indep_val": reload_indep_val,
+                "subset_fingerprint": subset_fingerprint,
+                "subset_compiled": subset_compiled,
+                "subset_val": subset_val,
+                "subset_samefile_as_rank0": os.path.samefile(
+                    subset_path, subset_rank0_path
+                ),
+                "subset_dev_ino": [subset_stat.st_dev, subset_stat.st_ino],
+                "world_fingerprint": world_fingerprint,
+                "world_compiled": world_compiled,
+                "world_val": world_val,
+                "world_samefile_as_rank0": os.path.samefile(
+                    world_path, world_rank0_path
+                ),
             }
         )
     except Exception:
@@ -870,7 +1042,9 @@ def test_all_reduce_across_tp_subgroups_compiles_matching_artifacts_on_tpu(tmp_p
     on different devices: the ranks of a subgroup share _graph_fingerprint, a
     PJRT executable and one compiled artifact, while the two subgroups differ,
     and subgroup 1 compiles its own artifact instead of replaying subgroup 0's,
-    which TorchTPU compiled for subgroup 0's devices."""
+    which TorchTPU compiled for subgroup 0's devices. Also checks a two-group
+    proper subset (TP2 + DCP2, isolated per 4-rank replica) and a two-group
+    full-world graph (TP4 + DP2, replayed across all 8 ranks)."""
     result_dir = tmp_path / "tp_subgroups"
     result_dir.mkdir()
     completed = _launch(result_dir)
@@ -975,6 +1149,44 @@ def test_all_reduce_across_tp_subgroups_compiles_matching_artifacts_on_tpu(tmp_p
     assert [r["reload_indep_val"] for r in results] == (
         [35.0] * SUBGROUP_SIZE + [83.0] * SUBGROUP_SIZE
     )
+
+    # Phase 5: Two-group proper subset (TP2 + DCP2 -> {0..3} and {4..7}).
+    sub_fp0, sub_fp1 = _per_subgroup("subset_fingerprint")
+    assert len(sub_fp0) == 1 and len(sub_fp1) == 1 and sub_fp0 != sub_fp1
+    subset_compiled = [r["subset_compiled"] for r in results]
+    assert subset_compiled[:SUBGROUP_SIZE] == [True, False, False, False]
+    assert sum(subset_compiled[SUBGROUP_SIZE:]) == 1, subset_compiled
+    sub_ino0 = {tuple(results[r]["subset_dev_ino"]) for r in subgroups[0]}
+    sub_ino1 = {tuple(results[r]["subset_dev_ino"]) for r in subgroups[1]}
+    assert len(sub_ino0) == 1 and len(sub_ino1) == 1 and sub_ino0 != sub_ino1
+    assert [r["subset_samefile_as_rank0"] for r in results] == (
+        [True] * SUBGROUP_SIZE + [False] * SUBGROUP_SIZE
+    )
+    assert [r["subset_val"] for r in results] == [
+        7.0,
+        9.0,
+        11.0,
+        13.0,
+        23.0,
+        25.0,
+        27.0,
+        29.0,
+    ]
+
+    # Phase 6: Two-group full world (TP4 + DP2 -> {0..7}).
+    assert len({r["world_fingerprint"] for r in results}) == 1
+    assert [r["world_compiled"] for r in results] == [True] + [False] * (WORLD_SIZE - 1)
+    assert [r["world_samefile_as_rank0"] for r in results] == [True] * WORLD_SIZE
+    assert [r["world_val"] for r in results] == [
+        16.0,
+        18.0,
+        20.0,
+        22.0,
+        32.0,
+        34.0,
+        36.0,
+        38.0,
+    ]
 
 
 def _main() -> None:

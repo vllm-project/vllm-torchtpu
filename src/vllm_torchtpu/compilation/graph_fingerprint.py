@@ -21,7 +21,7 @@ import torch.fx as fx
 
 from vllm_torchtpu.distributed.utils import (
     _canonicalize_process_group_name,
-    process_group_ranks,
+    closed_process_group_ranks,
 )
 from vllm_torchtpu.logger import init_logger
 
@@ -207,21 +207,11 @@ def graph_is_rank_dependent(graph: fx.GraphModule) -> bool:
 
 
 def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
-    """Hash of the code of `graph` and its submodules and of their constants.
+    """Hash `graph`, its submodules, and small constants, or return `None`.
 
-    Two ranks with the same fingerprint traced the same program, so either can
-    replay the other's artifact. A rank-dependent value baked into the graph,
-    e.g. a Python int from `rank_in_group`, changes the code and so the hash;
-    a call to a rank-dependent op (`_RANK_DEPENDENT_SCHEMAS`, or a prefix passed to
-    `mark_rank_dependent`) salts it with the rank.
-    Rank-local `c10d` `group_name` identifiers on symmetric subgroup collectives
-    are canonicalized via `_normalized_module_code` because, in a multi-group
-    graph, TorchTPU lowers them into global SPMD HLO covering all partitions.
-    A graph whose collectives all run on one device set is compiled for those
-    devices only, so its hash also includes their ranks.
-    None if the graph cannot be hashed (including when a group cannot be
-    resolved or a non-symmetric collective is present); its artifact is then
-    only replayed by the rank that saved it.
+    Salts rank-dependent ops with the rank and collective graphs with
+    `closed_process_group_ranks` so peers share only within the compiled
+    device set; `None` restricts replay to the saving rank.
     """
     try:
         h = hashlib.sha256()
@@ -245,9 +235,8 @@ def _graph_fingerprint(graph: fx.GraphModule) -> str | None:
                 if value.numel() <= _FINGERPRINT_MAX_NUMEL:
                     flat = value.detach().to("cpu").contiguous().reshape(-1)
                     h.update(flat.view(torch.uint8).numpy().tobytes())
-        devices = {process_group_ranks(raw) for raw in canonical_by_raw}
-        if len(devices) == 1:
-            h.update(f"devices={devices.pop()}".encode())
+        if canonical_by_raw:
+            h.update(f"devices={closed_process_group_ranks(canonical_by_raw)}".encode())
         return h.hexdigest()
     except Exception as e:
         logger.warning("[TpuCompilerAdaptor] Could not fingerprint graph: %s", e)
