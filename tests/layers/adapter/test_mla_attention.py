@@ -1535,7 +1535,9 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
     setattr(kv_b_proj, WEIGHT_FLIPPED_ATTR, True)
     mla.kv_b_proj, mla.o_proj = kv_b_proj, o_proj
     mla.impl = MagicMock(
-        _get_kv_scales=MagicMock(return_value=(None, None, None)), dcp_size=1
+        _get_kv_scales=MagicMock(return_value=(None, None, None)),
+        dcp_size=1,
+        pcp_kv_gather=False,
     )
 
     orig_to, orig_dev = torch.Tensor.to, torch.device
@@ -1581,6 +1583,10 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         method.process_weights_after_loading(o_proj)
         mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep.shape == (k_local * 2, n_out)
+        assert mla.W_UV_dcp_qrep is not None
+        torch.testing.assert_close(
+            mla.W_UV_dcp_qrep, fake_group.all_gather(mla.W_UV.contiguous(), dim=0)
+        )
         w_ptr, s_ptr = mla.W_O_dcp_qrep.data_ptr(), mla.W_O_dcp_qrep_scale.data_ptr()
         first_deq = mla.W_O_dcp_qrep.float() * mla.W_O_dcp_qrep_scale
 
@@ -1616,14 +1622,37 @@ def test_mla_oproj_all_reduce_guards_and_weight_reload(monkeypatch, caplog):
         assert not torch.allclose(reloaded, first_deq)
 
         caplog.clear()
+        saved_w_o, saved_w_o_scale = mla.W_O_dcp_qrep, mla.W_O_dcp_qrep_scale
         mla.W_O_dcp_qrep = mla.W_O_dcp_qrep_scale = None
         mla.process_weights_after_loading()
         assert mla.W_O_dcp_qrep is None
+        assert mla.W_UV_dcp_qrep is None
         assert len([r for r in caplog.records if "FP8 o_proj" in r.message]) == 1
 
-        # PCP > 1 skips W_UV_dcp_qrep gathering even with TPU_DCP_DUPLICATE_O_PROJ=1.
-        mla.impl.pcp_kv_gather = True
-        mla._gather_dcp_qrep_weights()
+        # With eligible W_O_dcp_qrep, PCP=1 gathers W_UV_dcp_qrep while PCP > 1
+        # skips W_UV_dcp_qrep even with TPU_DCP_DUPLICATE_O_PROJ=1.
+        mla.W_O_dcp_qrep, mla.W_O_dcp_qrep_scale = saved_w_o, saved_w_o_scale
+        pcp1_cfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=1)
+        )
+        with patch.object(
+            mla_attention_op, "get_current_vllm_config_or_none", return_value=pcp1_cfg
+        ):
+            mla._gather_dcp_qrep_weights()
+        assert mla.W_O_dcp_qrep is not None
+        assert mla.W_UV_dcp_qrep is not None
+        torch.testing.assert_close(
+            mla.W_UV_dcp_qrep, fake_group.all_gather(mla.W_UV.contiguous(), dim=0)
+        )
+
+        pcp2_cfg = SimpleNamespace(
+            parallel_config=SimpleNamespace(prefill_context_parallel_size=2)
+        )
+        with patch.object(
+            mla_attention_op, "get_current_vllm_config_or_none", return_value=pcp2_cfg
+        ):
+            mla._gather_dcp_qrep_weights()
+        assert mla.W_O_dcp_qrep is not None
         assert mla.W_UV_dcp_qrep is None
 
     # Under pcp_kv_gather=True, forward must not apply uv_first to

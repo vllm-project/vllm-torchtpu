@@ -1092,6 +1092,14 @@ class TPUDummyMLAPrefillBackend:
         pass
 
 
+def _is_pcp_enabled() -> bool:
+    parallel_config = getattr(
+        get_current_vllm_config_or_none(), "parallel_config", None
+    )
+    pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
+    return isinstance(pcp_size, int) and pcp_size > 1
+
+
 class VllmTPUMLAAttention(MLAAttention):
     """TPU-optimized out-of-tree wrapper for Multi-Head Latent Attention."""
 
@@ -1245,14 +1253,11 @@ class VllmTPUMLAAttention(MLAAttention):
                 "TPU_DCP_DUPLICATE_O_PROJ on MLA requires an FP8 o_proj "
                 "from an FP8 checkpoint; keeping the reduce-scatter."
             )
-        parallel_config = getattr(
-            get_current_vllm_config_or_none(), "parallel_config", None
-        )
-        pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
-        pcp_active = (isinstance(pcp_size, int) and pcp_size > 1) or bool(
-            getattr(getattr(self, "impl", None), "pcp_kv_gather", False)
-        )
-        if envs.TPU_DCP_DUPLICATE_O_PROJ and not pcp_active:
+        if (
+            envs.TPU_DCP_DUPLICATE_O_PROJ
+            and self.W_O_dcp_qrep is not None
+            and not _is_pcp_enabled()
+        ):
             self.W_UV_dcp_qrep = fresh_buffer(
                 dcp_group.all_gather(self.W_UV.contiguous(), dim=0)
             )
@@ -1495,12 +1500,8 @@ class VllmTPUMultiHeadLatentAttentionWrapper(MultiHeadLatentAttentionWrapper):
             non_causal_multi_token_decode=non_causal_multi_token_decode,
         )
         if envs.TPU_DCP_DUPLICATE_O_PROJ and self.mla_attn.dcp_q_replicate:
-            parallel_config = getattr(
-                get_current_vllm_config_or_none(), "parallel_config", None
-            )
-            pcp_size = getattr(parallel_config, "prefill_context_parallel_size", 1)
             skip_reasons = []
-            if isinstance(pcp_size, int) and pcp_size > 1:
+            if _is_pcp_enabled():
                 skip_reasons.append("prefill_context_parallel_size > 1")
             if self.g_proj is not None:
                 skip_reasons.append("g_proj is set")
