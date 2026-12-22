@@ -96,6 +96,16 @@ def _cases():
             lambda t: [e((t, HIDDEN), dtype=BF16), e((t, HIDDEN), dtype=BF16), e((HIDDEN,), dtype=F32)],
             lambda t: [((t, HIDDEN), BF16), ((t, HIDDEN), E4M3), ((t, 1), F32)],
         ),
+        "add_norm_quant_ep": (
+            get_add_norm_quant_op(EPS, ep_rows=True),
+            lambda t: [e((t, HIDDEN), dtype=BF16), e((t, HIDDEN), dtype=BF16), e((HIDDEN,), dtype=F32)],
+            lambda t: [
+                ((t, HIDDEN), BF16),
+                ((t, HIDDEN), E4M3),
+                ((t, 1), F32),
+                ((t, HIDDEN // 128, 128), E4M3),
+            ],
+        ),
         "add_norm_rows": (
             get_add_norm_quant_op(EPS, res=False),
             lambda t: [e((t, HIDDEN), dtype=BF16), e((t, HIDDEN), dtype=BF16), e((HIDDEN,), dtype=F32)],
@@ -135,6 +145,7 @@ def _outs(out):
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",
         "add_norm_quant",
+        "add_norm_quant_ep",
         "add_norm_rows",
         "add_res",
         "add_norm_quant_fp4",
@@ -165,6 +176,7 @@ def test_fake_symbolic(name):
         "o_proj_e4m3_rotated",
         "e4m3_rows_matmul",
         "add_norm_quant",
+        "add_norm_quant_ep",
         "add_norm_rows",
         "add_res",
         "add_norm_quant_fp4",

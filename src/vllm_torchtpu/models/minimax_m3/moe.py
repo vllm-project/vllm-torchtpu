@@ -548,11 +548,17 @@ class MiniMaxM3MoE(nn.Module):
         )
 
     def sp_ep(
-        self, q8: torch.Tensor, row_scale: torch.Tensor, residual: torch.Tensor
+        self,
+        q8: torch.Tensor,
+        row_scale: torch.Tensor,
+        residual: torch.Tensor,
+        ep_rows: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """(``residual`` plus the shared expert's output, the routed experts'
         sum) for this rank's own rows of an SP step, from its e4m3 rows
-        ``q8`` [T / TP, H] and their f32 scales [T / TP, 1]: the shared
+        ``q8`` [T / TP, H], their f32 scales [T / TP, 1] and the same rows
+        as the fused EP kernel gathers them, ``ep_rows`` [T / TP, H / 128,
+        128] (`sp_norm.ep_rows_shape`): the shared
         expert runs on these rows as `route_before_gather` runs it under
         TPU_MINIMAX_M3_SP_LOCAL_SHARED, and the fused EP kernel computes the
         routed sum where the experts live and returns each row to its owner,
@@ -576,7 +582,7 @@ class MiniMaxM3MoE(nn.Module):
         else:
             gating, slot_ids = _slot_routing(routed, router_logits, ids)
         return residual, fused_moe_ep.fused_moe_ep_sp(
-            self._sp_ep_op, routed, q8, row_scale, gating, slot_ids
+            self._sp_ep_op, routed, ep_rows, row_scale, gating, slot_ids
         )
 
     def output_col_blocks(self, num_tokens: int, hidden: int) -> int:

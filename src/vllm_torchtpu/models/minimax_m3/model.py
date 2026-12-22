@@ -129,6 +129,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
                 )
             if self.is_moe_layer:
                 self._add_norm_quant_words = get_add_norm_quant_op(eps, words=True)
+                if envs.TPU_MINIMAX_M3_SP_EP_MOE:
+                    self._add_norm_quant_ep = get_add_norm_quant_op(eps, ep_rows=True)
                 if envs.TPU_MINIMAX_M3_SP_FP4_GATHER:
                     self._add_norm_fp4 = get_add_norm_quant_op(
                         eps, fp4=True, res=False, rows=False
@@ -523,8 +525,8 @@ class MiniMaxM3DecoderLayer(nn.Module):
         ):
             # Each rank's own e4m3 rows in, its own rows' output back: the
             # fused EP kernel moves the rows (`MiniMaxM3MoE.sp_ep`).
-            shard, q, scale = self._norm_rows(shard, update)
-            return ffn.sp_ep(q, scale, shard)
+            shard, q, scale, ep_rows = self._norm_rows(shard, update)
+            return ffn.sp_ep(q, scale, shard, ep_rows)
         if n > 1:
             gather = self._norm_gather_pieces
         elif self.is_moe_layer:
@@ -587,11 +589,10 @@ class MiniMaxM3DecoderLayer(nn.Module):
 
     def _norm_rows(
         self, shard: torch.Tensor, update: _Update | None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(shard + update, the post-attention norm's e4m3 rows of it and
-        their f32 scales), un-gathered. One fused pass writes all three: no
-        all-gather waits on the rows, so `_norm_gather`'s split rows-first
-        calls buy nothing here."""
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(shard + update, the post-attention norm's e4m3 rows of it, their
+        f32 scales, the rows again in `sp_norm.ep_rows_shape` for the fused
+        EP kernel's all-gather), un-gathered. One fused pass writes all four."""
         if isinstance(update, tuple):
             update = _joined(update)
         if (
@@ -600,11 +601,12 @@ class MiniMaxM3DecoderLayer(nn.Module):
             and _fits_sp_norm(shard)
         ):
             weight = norm_hoist.gemma_weight(self.post_attention_layernorm)
-            return self._add_norm_quant(shard, update, weight)
+            return self._add_norm_quant_ep(shard, update, weight)
         shard, rows = self._norm_gather(
             self.post_attention_layernorm, shard, update, True, shard_rows=True
         )
-        return shard, rows.q, rows.scale
+        n, hidden = rows.q.shape
+        return shard, rows.q, rows.scale, rows.q.view(sp_norm.ep_rows_shape(n, hidden))
 
     def _norm_gather_pieces(
         self,

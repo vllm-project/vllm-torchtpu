@@ -1090,6 +1090,10 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         rank: jax.Array,
     ) -> jax.Array:
         del rx_table, experts_start
+        # Rows may come as [T, H / 128, 128] (`fused_moe_ep_sp`): the kernel's
+        # own view of them, which this reshape and its inverse in the layer
+        # cancel out of.
+        x = x.reshape(x.shape[0], -1)
         gating = jax.shard_map(
             _mask_padded_rows,
             mesh=mesh,
@@ -1147,7 +1151,7 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
         )
         op.register_fake(
             lambda x, *_args, **_kwargs: torch.empty(
-                x.shape, dtype=torch.bfloat16, device=x.device
+                (x.shape[0], x[0].numel()), dtype=torch.bfloat16, device=x.device
             )
         )
         _SP_OPS[key] = op
@@ -1199,7 +1203,9 @@ def fused_moe_ep_sp(
     slot_ids: torch.Tensor,
 ) -> torch.Tensor:
     """`prebuild_fused_moe_ep_sp`'s op on this rank's own e4m3 rows [T, H]
-    and their f32 scales [T, 1], which the kernel sends as they are: the
+    (or [T, H / 128, 128], the view the kernel's all-gather sends, which
+    spares it relaying [T, H] rows out) and their f32 scales [T, 1], which
+    the kernel sends as they are: the
     routed sum for those rows, bf16. ``gating`` [T, slots] f32 holds each slot's
     router logit (-inf where nothing routes) and ``slot_ids`` [T, topk] the
     picked slots; the weights are the renormalized, scaled sigmoid scores at
