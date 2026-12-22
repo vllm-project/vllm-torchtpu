@@ -99,10 +99,11 @@ class _TpuGateLinearMethod(UnquantizedLinearMethod):
 
 @GateLinear.register_oot
 class TpuGateLinear(GateLinear):
-    """``GateLinear`` with a bf16x3 tier for fp32 router weights.
+    """``GateLinear`` with two TPU tiers.
 
-    The weight stays fp32 ``[E, H]``; the split is a non-persistent
-    ``[3, E, H]`` bf16 buffer.
+    A bias-free bf16 router weight is stored ``[H, E]`` after loading (TPU's
+    linear method). An fp32 router weight stays fp32 ``[E, H]`` and gets a
+    bf16x3 tier: the split is a non-persistent ``[3, E, H]`` bf16 buffer.
     """
 
     allow_tpu_bf16x3_router_gemm: bool
@@ -128,9 +129,10 @@ class TpuGateLinear(GateLinear):
             # pyrefly: ignore[bad-assignment]
             self.quant_method = VllmUnquantizedLinearMethod()
             return
-        # Exactly the plain method: a TPU or quantized one may change the
-        # weight's layout or dtype. Unlike upstream's tiers, VLLM_BATCH_INVARIANT
-        # does not turn this one off: it never picks a kernel by token count.
+        # The fp32 split needs exactly the plain method: a TPU or quantized
+        # one may change the weight's layout or dtype. Unlike upstream's
+        # tiers, VLLM_BATCH_INVARIANT does not turn this one off: it never
+        # picks a kernel by token count.
         if self.bias is not None or self.weight.dtype != torch.float32:
             return
         if type(self.quant_method) is UnquantizedLinearMethod:
