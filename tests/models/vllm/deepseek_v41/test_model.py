@@ -353,7 +353,6 @@ class _RealGateLinear(nn.Module):
             torch.empty(output_size, input_size), requires_grad=False
         )
         self.bias = nn.Parameter(torch.empty(output_size)) if bias else None
-        self.e_score_correction_bias: nn.Parameter | None = None
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, None]:
         return F.linear(x.to(self.out_dtype), self.weight.to(self.out_dtype)), None
@@ -1159,7 +1158,6 @@ def test_target_weight_loading_and_vllm_033_mapper(
     monkeypatch.setattr(moe_mod, "GateLinear", _RealGateLinear)
     monkeypatch.setattr(moe_mod, "FusedMoEFactory", _RealSwiGLUExperts)
     monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
         model_mod,
         "VocabParallelEmbedding",
@@ -1283,6 +1281,10 @@ def test_target_weight_loading_and_vllm_033_mapper(
     assert "model.layers.0.attn.fused_wqa_wkv.weight" in loaded
     assert "model.layers.1.attn.compressor.fused_wkv_wgate.weight" in loaded
     assert all("bias_vl" not in name and "mtp." not in name for name in loaded)
+    # vLLM 0.34 finalizes mHC broadcast weights from the model loader's
+    # process_weights_after_loading() call, not inside load_weights().
+    assert first_layer.hc_attn_fn_broadcast is None
+    lm.process_weights_after_loading()
     assert first_layer.hc_attn_fn_broadcast is not None
 
     # Verify TP=2 rank=1 slices layers.0.attn.attn_sink via load_attention_sink.
@@ -1295,7 +1297,6 @@ def test_target_weight_loading_and_vllm_033_mapper(
     )
     monkeypatch.setattr(ps_mod, "_TP", tp2_rank1)
     monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_world_size", lambda: 2)
-    monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_rank", lambda: 1)
     vcfg_tp2 = VllmConfig(
         cache_config=cache_cfg,
         parallel_config=ParallelConfig(tensor_parallel_size=2),
@@ -1637,7 +1638,6 @@ def test_prepare_engram_explicit_lookback_dp_gather_and_tpu_staging(
     cpu_dist_ctx: None, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     del cpu_dist_ctx
-    monkeypatch.setattr(VllmConfig, "use_v2_model_runner", property(lambda _s: False))
     monkeypatch.setattr(
         upstream_engram,
         "build_compressed_token_map",
@@ -1700,7 +1700,7 @@ def test_prepare_engram_explicit_lookback_dp_gather_and_tpu_staging(
             sliding_window=4,
             index_topk=4,
             engram_layer_ids=[1],
-            engram_num_embeddings=[128],
+            engram_num_embeddings=[512],
             engram_head_dim=32,
             engram_compressed_vocab_size=16,
             engram_pad_token_id=0,
@@ -1717,6 +1717,9 @@ def test_prepare_engram_explicit_lookback_dp_gather_and_tpu_staging(
             parallel_config=ParallelConfig(
                 tensor_parallel_size=1,
                 data_parallel_size=dp_size,
+                # All DP ranks on this host: the default local size of 1 means
+                # multi-host DP, whose host rendezvous blocks on a TPU host.
+                data_parallel_size_local=dp_size,
                 enable_expert_parallel=(dp_size > 1),
             ),
             device_config=DeviceConfig(device="cpu"),
@@ -2165,7 +2168,6 @@ def test_composed_real_sublayers_4l_ced_forward_with_engram(
     monkeypatch.setattr(moe_mod, "GateLinear", _RealGateLinear)
     monkeypatch.setattr(moe_mod, "FusedMoEFactory", _RealSwiGLUExperts)
     monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_world_size", lambda: 1)
-    monkeypatch.setattr(moe_mod, "get_tensor_model_parallel_rank", lambda: 0)
     monkeypatch.setattr(
         model_mod,
         "VocabParallelEmbedding",
@@ -2199,8 +2201,15 @@ def test_composed_real_sublayers_4l_ced_forward_with_engram(
         "o_proj_op",
         property(lambda _s: _cpu_inverse_rope_wo_a_real),
     )
+    def _write_sub_in_place(
+        bank: torch.Tensor, updates: torch.Tensor, slots: torch.Tensor, **_kw: Any
+    ) -> None:
+        bank.copy_(_write_sub(bank, updates, slots))
+
     monkeypatch.setattr(
-        dsv41_ops.cache_op, "dsv41_write_sub_rows", torch.compiler.disable(_write_sub)
+        dsv41_ops.cache_op,
+        "dsv41_write_sub_rows_in_place",
+        torch.compiler.disable(_write_sub_in_place),
     )
     monkeypatch.setattr(
         dsv41_ops.cache_op,
@@ -2223,6 +2232,18 @@ def test_composed_real_sublayers_4l_ced_forward_with_engram(
         torch.compiler.disable(
             lambda q, _w, _kp, _bt, _sl, _cq, topk, *_a, **_k: torch.zeros(
                 (q.shape[0], topk), dtype=torch.int32, device=q.device
+            )
+        ),
+    )
+    monkeypatch.setattr(
+        dsv41_ops.indexer_op,
+        "dsv41_paged_indexer_topk_with_candidates",
+        torch.compiler.disable(
+            lambda q, _w, _kp, _bt, _sl, _cq, topk, _cbs, cand_blocks, *_a, **_k: (
+                torch.zeros((q.shape[0], topk), dtype=torch.int32, device=q.device),
+                torch.zeros(
+                    (q.shape[0], cand_blocks), dtype=torch.int32, device=q.device
+                ),
             )
         ),
     )
@@ -2287,7 +2308,7 @@ def test_composed_real_sublayers_4l_ced_forward_with_engram(
         hc_sinkhorn_iters=2,
         num_nextn_predict_layers=0,
         engram_layer_ids=[0],
-        engram_num_embeddings=[128],
+        engram_num_embeddings=[512],
         engram_head_dim=64,
         engram_compressed_vocab_size=16,
         engram_pad_token_id=2,
