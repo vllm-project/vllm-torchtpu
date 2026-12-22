@@ -29,6 +29,7 @@ from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
 from vllm_torchtpu.additional_config_flags import (
     DEFER_KV_CONNECTOR_INIT_KEY,
     EMIT_PLACEMENT_KEY,
+    MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     PAW_CONNECTOR_WARMTH_KEY,
 )
 from vllm_torchtpu.compilation import compile_options
@@ -229,6 +230,7 @@ def test_ignored_keys_match_the_keys_the_runner_reads(patched_compile_factors):
         STORE_KEY,
         DEFER_KV_CONNECTOR_INIT_KEY,
         EMIT_PLACEMENT_KEY,
+        MIN_TOKENS_SHARED_STOP_WHERE_KEY,
         PAW_CONNECTOR_WARMTH_KEY,
         cpu_pinning.KEY,
         RAIDEN_RL_AUTO_H2D_KEY,
@@ -285,3 +287,14 @@ def test_paw_connector_warmth_setting_reuses_compile_cache(patched_compile_facto
 def test_vocab_parallel_sampling_setting_reuses_compile_cache(patched_compile_factors):
     baseline = patched_compile_factors(_StubVllmConfig())
     assert patched_compile_factors(_StubVllmConfig({SAMPLING_KEY: "all"})) == baseline
+
+
+def test_min_tokens_shared_stop_where_reuses_compile_cache(patched_compile_factors):
+    """Standalone @helper_compile subgraph; keeps backbone AOT compile cache."""
+    baseline = patched_compile_factors(_StubVllmConfig())
+    assert (
+        patched_compile_factors(
+            _StubVllmConfig({MIN_TOKENS_SHARED_STOP_WHERE_KEY: True})
+        )
+        == baseline
+    )

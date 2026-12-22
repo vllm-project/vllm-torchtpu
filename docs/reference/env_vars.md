@@ -253,7 +253,7 @@ log one warning at load and fall back to full logits.
 
 ### Min-tokens shared stop-set mask
 
-`--additional-config '{"tpu_min_tokens_shared_stop_where": true}'` (default `false` so workloads without `min_tokens` avoid extra precompile graphs) fuses `min_tokens` stop masking with argmax and 1D row gathers (`spec_bonus_and_target_argmax_masked`) when every masked row in an all-greedy speculative verify chunk shares one width-8 stop-id set with no structured-output restore, grammar output, chunk processors, logprobs, or DP lockstep. Ineligible chunks fall back to `apply_stop_table` scatter masking. A non-bool value fails at startup, and the key stays in the compile cache key because it compiles `spec_bonus_and_target_argmax_masked`.
+`--additional-config '{"tpu_min_tokens_shared_stop_where": true}'` (default `false` so workloads without `min_tokens` avoid extra precompile graphs) fuses `min_tokens` stop masking with argmax and 1D row gathers (`spec_bonus_and_target_argmax_masked`) when every masked row in an all-greedy speculative verify chunk shares one width-8 stop-id set with no structured-output restore, grammar output, chunk processors, logprobs, or DP lockstep. Ineligible chunks fall back to `apply_stop_table` scatter masking. A non-bool value fails at startup. The setting is ignored by the backbone compile cache key (`HASH_IGNORED_ADDITIONAL_CONFIG_KEYS`) because `spec_bonus_and_target_argmax_masked` is an isolated `@helper_compile` subgraph whose helper cache is keyed by helper name and graph fingerprint.
 
 ---
 

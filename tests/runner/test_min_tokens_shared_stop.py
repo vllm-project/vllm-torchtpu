@@ -18,7 +18,6 @@ from __future__ import annotations
 import contextlib
 import functools
 from types import SimpleNamespace
-from typing import TYPE_CHECKING, cast
 from unittest.mock import MagicMock, patch
 
 import numpy as np
@@ -26,7 +25,10 @@ import pytest
 import torch
 from vllm import SamplingParams
 
-from vllm_torchtpu import _patch_vllm_config_hash_ignore_diagnostics
+from tests.runner.runner_output_test_utils import (
+    plain_step_runner,
+    run_sample_tokens,
+)
 from vllm_torchtpu.additional_config_flags import (
     MIN_TOKENS_SHARED_STOP_WHERE_KEY,
     additional_config_bool,
@@ -34,9 +36,6 @@ from vllm_torchtpu.additional_config_flags import (
 from vllm_torchtpu.layers.adapter.sample import rejection_sampler as rs
 from vllm_torchtpu.runner import min_tokens, tpu_runner
 from vllm_torchtpu.runner.tpu_runner import TPUModelRunner
-
-if TYPE_CHECKING:
-    from vllm.config import VllmConfig
 
 
 def _make_runner(
@@ -123,31 +122,9 @@ def _tracker_state(
     return tracker.batch_state(req_to_idx, lambda rid: outputs[rid])
 
 
-class _StubVllmConfig:
-    def __init__(self, additional_config: dict[str, object]) -> None:
-        self.additional_config = additional_config
-
-    def __getattr__(self, name: str):
-        if name.startswith("__") and name.endswith("__"):
-            raise AttributeError(name)
-        return None
-
-
 def test_flag_defaults_off() -> None:
     assert TPUModelRunner._min_tokens_shared_stop_where is False
     assert additional_config_bool(None, MIN_TOKENS_SHARED_STOP_WHERE_KEY) is False
-
-
-def test_flag_included_in_compile_factors() -> None:
-    from vllm.config import VllmConfig
-
-    _patch_vllm_config_hash_ignore_diagnostics()
-    off_cfg = cast("VllmConfig", _StubVllmConfig({}))
-    on_cfg = cast(
-        "VllmConfig",
-        _StubVllmConfig({MIN_TOKENS_SHARED_STOP_WHERE_KEY: True}),
-    )
-    assert VllmConfig.compile_factors(on_cfg) != VllmConfig.compile_factors(off_cfg)
 
 
 def test_extract_shared_stop_set_contracts() -> None:
@@ -207,6 +184,15 @@ def test_extract_shared_stop_set_contracts() -> None:
     assert (
         min_tokens.extract_shared_stop_set(
             all_inactive, np.zeros(2, dtype=np.bool_), vocab_size=8
+        )
+        is None
+    )
+    # empty table rejected
+    assert (
+        min_tokens.extract_shared_stop_set(
+            np.empty((0, 8), dtype=np.int32),
+            np.empty((0,), dtype=np.bool_),
+            vocab_size=8,
         )
         is None
     )
@@ -280,14 +266,20 @@ def test_shared_stop_where_matches_scatter_and_stages_h2d(
 
 
 def test_shared_stop_where_all_neginf_matches_scatter() -> None:
-    logits = torch.full((4, 8), float("-inf"), dtype=torch.float32)
+    # Unmasked argmax is 7 on every row; masking all 8 slots [0..7] shifts the
+    # entire row to -inf so argmax collapses to 0 and all 8 slots are exercised.
+    logits = torch.arange(8, dtype=torch.float32).repeat(4, 1)
     md = _make_md([3], [0, 0, 0])
     min_toks = _tracker_state([("r0", 10, 0, [0, 1, 2, 3, 4, 5, 6, 7], False)])
 
-    def run(enabled: bool) -> torch.Tensor:
+    def run(enabled: bool) -> tuple[torch.Tensor, int]:
         runner = _make_runner(min_tokens_shared_stop_where=enabled)
-        with torch.compiler.set_stance("force_eager"):
-            return runner._sample_spec_verify_chunk(
+        masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
+        with (
+            patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy),
+            torch.compiler.set_stance("force_eager"),
+        ):
+            out = runner._sample_spec_verify_chunk(
                 logits,
                 md,
                 grammar_output=None,
@@ -298,8 +290,15 @@ def test_shared_stop_where_all_neginf_matches_scatter() -> None:
                 sampling_generator=None,
                 min_toks=min_toks,
             )
+        return out, masked_spy.call_count
 
-    assert torch.equal(run(True), run(False))
+    ref_out, ref_count = run(False)
+    opt_out, opt_count = run(True)
+
+    assert ref_count == 0
+    assert opt_count == 1
+    assert opt_out[0].tolist() == [0, 0, 0, 0]
+    assert torch.equal(opt_out, ref_out)
 
 
 @pytest.mark.parametrize(
@@ -309,7 +308,6 @@ def test_shared_stop_where_all_neginf_matches_scatter() -> None:
         "restore",
         "wide",
         "disallowed",
-        "no_active_rows",
         "non_greedy",
         "grammar",
         "processor",
@@ -320,43 +318,64 @@ def test_shared_stop_where_fallbacks(case: str) -> None:
     logits[:, 1] = 5.0
     logits[:, 4] = 2.0
     md = _make_md([3, 1], [4, 4, 4, 4])
-    allow_shared = True
-    all_greedy = True
-    grammar_output = None
-    processors: tuple[object, ...] = ()
-    runner = _make_runner(min_tokens_shared_stop_where=True)
 
-    if case == "heterogeneous":
-        min_toks = _tracker_state(
-            [("r0", 10, 0, [1], False), ("r1", 10, 0, [2], False)]
-        )
-    elif case == "restore":
-        min_toks = _tracker_state([("r0", 10, 0, [1], True), ("r1", 10, 0, [1], True)])
-    elif case == "wide":
-        min_toks = _tracker_state([("r0", 10, 0, list(range(9)), False)])
-    elif case == "disallowed":
-        min_toks = _tracker_state([("r0", 10, 0, [1], False)])
-        allow_shared = False
-    elif case == "non_greedy":
-        min_toks = _tracker_state([("r0", 10, 0, [1], False)])
-        all_greedy = False
-    elif case == "grammar":
-        min_toks = _tracker_state([("r0", 10, 0, [1], False)])
-        grammar_output = object()
-        runner.structured_decoding_manager = SimpleNamespace(
-            mask_spec_logits=lambda t, b, *_args: (t, b)
-        )
-    elif case == "processor":
-        min_toks = _tracker_state([("r0", 10, 0, [1], False)])
-        processors = (
-            SimpleNamespace(
-                prepare_logits=lambda t, b, d, *_args: (t, b, d),
-                finish=lambda _out: None,
-            ),
-        )
-    else:
-        min_toks = _tracker_state([("r0", 5, 5, [1], False)])
+    def build_case(enabled: bool):
+        runner = _make_runner(min_tokens_shared_stop_where=enabled)
+        allow_shared = True
+        all_greedy = True
+        grammar_output = None
+        processors: tuple[object, ...] = ()
+        if case == "heterogeneous":
+            min_toks = _tracker_state(
+                [("r0", 10, 0, [1], False), ("r1", 10, 0, [2], False)]
+            )
+        elif case == "restore":
+            min_toks = _tracker_state(
+                [("r0", 10, 0, [1], True), ("r1", 10, 0, [1], True)]
+            )
+        elif case == "wide":
+            min_toks = _tracker_state([("r0", 10, 0, list(range(9)), False)])
+        elif case == "disallowed":
+            min_toks = _tracker_state([("r0", 10, 0, [1], False)])
+            allow_shared = False
+        elif case == "non_greedy":
+            min_toks = _tracker_state([("r0", 10, 0, [1], False)])
+            all_greedy = False
+        elif case == "grammar":
+            min_toks = _tracker_state([("r0", 10, 0, [1], False)])
+            grammar_output = object()
+            runner.structured_decoding_manager = SimpleNamespace(
+                mask_spec_logits=lambda t, b, *_args: (t, b)
+            )
+        else:
+            min_toks = _tracker_state([("r0", 10, 0, [1], False)])
+            processors = (
+                SimpleNamespace(
+                    prepare_logits=lambda t, b, d, *_args: (t, b, d),
+                    finish=lambda _out: None,
+                ),
+            )
+        return runner, min_toks, allow_shared, all_greedy, grammar_output, processors
 
+    ref_runner, ref_mt, ref_allow, ref_greedy, ref_gram, ref_proc = build_case(False)
+    with torch.compiler.set_stance("force_eager"):
+        ref_out = ref_runner._sample_spec_verify_chunk(
+            logits,
+            md,
+            grammar_output=ref_gram,
+            scheduler_output=SimpleNamespace(scheduled_spec_decode_tokens={}),
+            cur_start_idx=0,
+            cur_end_idx=2,
+            all_greedy=ref_greedy,
+            sampling_generator=torch.Generator().manual_seed(7),
+            min_toks=ref_mt,
+            processors=ref_proc,  # type: ignore[arg-type]
+            allow_shared_stop_mask=ref_allow,
+        )
+
+    runner, min_toks, allow_shared, all_greedy, grammar_output, processors = build_case(
+        True
+    )
     dense_spy = MagicMock(wraps=runner.spec_bonus_and_target_logits)
     gather_spy = MagicMock(wraps=runner.spec_gather_bonus_and_target_logits)
     masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
@@ -387,7 +406,74 @@ def test_shared_stop_where_fallbacks(case: str) -> None:
         assert dense_spy.call_count == 0
     else:
         assert dense_spy.call_count == 1
-    assert out.shape == (2, 4)
+    assert torch.equal(out, ref_out)
+    if case == "wide":
+        # Wide stop set (0..8) masks both token 1 and draft token 4 -> rejects to 9.
+        assert out[0].tolist() == [9, -1, -1, -1]
+    elif case in ("heterogeneous", "restore", "disallowed"):
+        # Row 0 (request r0) is below min_tokens and masks stop token 1 -> picks 4.
+        assert out[0].tolist() == [4, 4, 4, 4]
+
+
+@pytest.mark.parametrize(
+    ("needs_logprobs", "dp_lockstep"),
+    [(False, False), (True, False), (False, True), (True, True)],
+)
+def test_sample_tokens_gates_shared_stop_where_on_logprobs_and_dp_lockstep(
+    needs_logprobs: bool,
+    dp_lockstep: bool,
+) -> None:
+    logits = torch.zeros(4, 16, dtype=torch.float32)
+    logits[:, 3] = 5.0
+    logits[:, 5] = 2.0
+    runner = plain_step_runner(logits)
+    runner._min_tokens_shared_stop_where = True
+    runner._dp_lockstep_enabled = lambda: dp_lockstep
+    runner._min_tokens.add("r0", SamplingParams(min_tokens=6, stop_token_ids=[3]))
+    runner.requests["r0"] = SimpleNamespace(
+        req_id="r0",
+        num_computed_tokens=0,
+        num_tokens=1,
+        output_token_ids=[0],
+        prompt_token_ids=None,
+    )
+    runner.input_batch.req_output_token_ids = [runner.requests["r0"].output_token_ids]
+    md = _make_md([3], [5, 5, 5])
+    md.final_logits_indices = torch.arange(logits.shape[0], dtype=torch.int32)
+    runner.execute_model_state.spec_decode_metadata_list = [md]
+    spec_config = SimpleNamespace(
+        method="ngram",
+        num_speculative_tokens=3,
+        rejection_sample_method="strict",
+        synthetic_acceptance_rates=None,
+    )
+    runner.speculative_config = spec_config
+    runner.rejection_sampler = rs.RejectionSampler(spec_config, torch.device("cpu"))
+    runner.spec_logprob_row_tokens = TPUModelRunner.spec_logprob_row_tokens.__get__(
+        runner
+    )
+    runner.gather_logprobs = TPUModelRunner.gather_logprobs.__get__(runner)
+    runner._sample_spec_verify_chunk = TPUModelRunner._sample_spec_verify_chunk.__get__(
+        runner
+    )
+    runner._gather_spec_draft_probs = lambda *_args: None
+    runner.spec_bonus_and_target_logits = (
+        TPUModelRunner.spec_bonus_and_target_logits.__get__(runner)
+    )
+    runner.spec_gather_bonus_and_target_logits = (
+        TPUModelRunner.spec_gather_bonus_and_target_logits.__get__(runner)
+    )
+    if needs_logprobs:
+        runner.input_batch.max_num_logprobs = 1
+        runner.input_batch.num_logprobs = {"r0": 1}
+
+    masked_spy = MagicMock(wraps=min_tokens.spec_bonus_and_target_argmax_masked)
+    with patch.object(min_tokens, "spec_bonus_and_target_argmax_masked", masked_spy):
+        output = run_sample_tokens(runner)
+
+    expect_shared = (not needs_logprobs) and (not dp_lockstep)
+    assert masked_spy.call_count == (1 if expect_shared else 0)
+    assert output.sampled_token_ids == [[5, 5, 5, 5]]
 
 
 def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
@@ -404,7 +490,7 @@ def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
         return gm
 
     orig = min_tokens.spec_bonus_and_target_argmax_masked.__wrapped__
-    compiled = torch.compile(orig, backend=backend, dynamic=False)
+    compiled = torch.compile(orig, backend=backend, fullgraph=True, dynamic=False)
     torch._dynamo.reset()
     try:
         bonus_out, target_out = compiled(
@@ -414,7 +500,11 @@ def test_masked_helper_fx_graph_has_no_scatter_or_reshape() -> None:
         torch._dynamo.reset()
 
     assert len(captured) == 1
-    ops = [str(n.target) for n in captured[0].graph.nodes if n.op == "call_function"]
+    ops = [
+        str(n.target)
+        for n in captured[0].graph.nodes
+        if n.op in ("call_function", "call_method")
+    ]
     assert not any("scatter" in op or "reshape" in op or "view" in op for op in ops), (
         ops
     )
