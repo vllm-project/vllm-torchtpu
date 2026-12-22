@@ -2184,6 +2184,24 @@ class TestCompactMambaSlotPool:
         assert len(runner._mamba_slot_by_req_id) == 2
         assert runner._free_mamba_slots == []
 
+    def test_unchanged_slots_reuse_the_upload(self):
+        """Steady decode keeps its slots: the device tensor is reused, and any
+        change of slot, order or padded length uploads again."""
+        runner = self._make_runner(max_num_reqs=4, mamba_num_blocks=5)
+        runner._init_mamba_slot_pool(5)
+        self._set_batch(runner, ["a", "b"])
+        first = runner._build_mamba_state_indices(0, 2, 4)
+        assert runner._build_mamba_state_indices(0, 2, 4) is first
+        assert len(runner._unfenced_h2d_sources) == 1
+
+        self._set_batch(runner, ["b", "a"])
+        swapped = runner._build_mamba_state_indices(0, 2, 4)
+        assert swapped is not first
+        assert swapped.tolist() == [first[1].item(), first[0].item(), 0, 0]
+        padded = runner._build_mamba_state_indices(0, 2, 2)
+        assert padded.tolist() == swapped.tolist()[:2]
+        assert len(runner._unfenced_h2d_sources) == 3
+
     def test_chunked_build_allocates_all(self):
         """Two chunks in one step: each chunk allocates its own requests; all
         get distinct slots, uploaded from distinct host buffers."""

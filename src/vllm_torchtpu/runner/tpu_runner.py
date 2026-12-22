@@ -977,6 +977,10 @@ class TPUModelRunner(GPUModelRunner):
         # subclass.
         self._mamba_slot_by_req_id: dict[str, int] = {}
         self._free_mamba_slots: list[int] = []
+        # The last `_build_mamba_state_indices` upload, keyed on its content.
+        self._mamba_state_indices_upload: (
+            tuple[tuple[int, tuple[int, ...]], torch.Tensor] | None
+        ) = None
         # State checkpoints per request under speculative decoding: one per
         # verify window position, so rejected drafts roll back by *selecting*
         # a checkpoint rather than by copying state. 1 without spec decoding.
@@ -2263,6 +2267,7 @@ class TPUModelRunner(GPUModelRunner):
         num_groups = (mamba_num_blocks - 1) // stride
         self._mamba_slot_by_req_id = {}
         self._free_mamba_slots = [1 + g * stride for g in reversed(range(num_groups))]
+        self._mamba_state_indices_upload = None
         self._has_mamba_state = True
 
     def _build_mamba_state_indices(
@@ -2299,11 +2304,9 @@ class TPUModelRunner(GPUModelRunner):
                 self._free_mamba_slots.append(self._mamba_slot_by_req_id.pop(req_id))
                 self._mamba_offset_seeded.discard(req_id)
 
-        # Per-call buffer: draft steps rebuild this between fences, so a
-        # shared scratch could be refilled while an upload is in flight.
-        indices = zeros_h2d_source(self, target_num_reqs)
         req_ids = self.input_batch.req_ids
         num_live = max(0, min(num_reqs, len(req_ids) - start_index))
+        slots: list[int] = []
         for i in range(num_live):
             req_id = req_ids[start_index + i]
             assert req_id is not None
@@ -2313,8 +2316,21 @@ class TPUModelRunner(GPUModelRunner):
                 # preempted owners release their slots in _update_states.
                 slot = self._free_mamba_slots.pop()
                 self._mamba_slot_by_req_id[req_id] = slot
-            indices[i] = slot
-        return stage_h2d_upload(self, indices)
+            slots.append(slot)
+        # Steady decode repeats the same slots step after step: reuse the
+        # device copy instead of another H2D transfer. Nothing writes to it.
+        # One entry, for single-chunk steps; multi-chunk steps upload as before.
+        key = (target_num_reqs, tuple(slots))
+        cached = self._mamba_state_indices_upload
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        # Per-call buffer: draft steps rebuild this between fences, so a
+        # shared scratch could be refilled while an upload is in flight.
+        indices = zeros_h2d_source(self, target_num_reqs)
+        indices.numpy()[:num_live] = slots
+        device_indices = stage_h2d_upload(self, indices)
+        self._mamba_state_indices_upload = (key, device_indices)
+        return device_indices
 
     def _build_mamba_copy_plan(
         self,
