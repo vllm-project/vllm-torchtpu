@@ -73,6 +73,7 @@ DECODE_HOST="${WORKLOAD_NAME}-decode-0-0.${WORKLOAD_NAME}"
 
 # For ix_export_topology; the pod keeps its own log tag.
 # shellcheck source=scripts/vllm/benchmark/inferencex/sweep_lib.sh
+# shellcheck disable=SC1091
 source "$IX_DIR/sweep_lib.sh"
 log() { echo "[k3-agentx-client-pod] $*"; }
 

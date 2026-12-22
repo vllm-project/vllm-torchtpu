@@ -253,9 +253,7 @@ def pd_router():
 @pytest.mark.parametrize(
     ("path", "payload_fields", "expected_chunks"),
     [
-        pytest.param(
-            "/v1/chat/completions", CHAT_FIELDS, DECODE_CHUNKS, id="chat"
-        ),
+        pytest.param("/v1/chat/completions", CHAT_FIELDS, DECODE_CHUNKS, id="chat"),
         pytest.param(
             "/v1/completions",
             COMPLETIONS_FIELDS,
