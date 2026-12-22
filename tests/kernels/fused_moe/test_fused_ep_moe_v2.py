@@ -1061,6 +1061,58 @@ def test_fp4_agrees_across_every_weight_schedule(at_prefetch_depth):
         )
 
 
+def test_sp_build_without_tail_barrier_keeps_bits():
+    """The MiniMax-M3 SP op builds the kernel without its tail all-pairs
+    barrier outside PCP (`fused_moe_ep.prebuild_fused_moe_ep_sp`): calls
+    queued back to back on the device with no host sync between them, a fast
+    shard entering the next call while a slow one finishes, give the
+    barrier build's bits."""
+    from vllm_torchtpu.kernels.megablox import scale_pairs
+
+    hidden, inter, e_total, topk, qb = 1024, 512, 32, 4, 128
+    tokens = EP * kernel.COMBINE_MIN_TOKENS
+    mesh = _mesh()
+    weights, scales, _ = _make_fp4_weights(
+        mesh, 48, hidden=hidden, inter=inter, e_total=e_total, rhs_qb=qb
+    )
+    pairs = [
+        scale_pairs.pack(s.astype(jnp.bfloat16).astype(jnp.float32)[:, :, None, :])
+        for s in scales
+    ]
+    x, gating = _make_inputs(mesh, 49, tokens=tokens, hidden=hidden, e_total=e_total)
+    _, ids = lax.top_k(gating, topk)
+    q, q_scale = kernel.rowquant_fp8(x)
+
+    def call(tail_barrier):
+        return fused_ep_moe_v2(
+            q,
+            *weights,
+            *pairs,
+            gating,
+            topk=topk,
+            renormalize=True,
+            mesh=mesh,
+            capacity=256,
+            height_rungs=1,
+            commit_slab=True,
+            weight_format=WeightFormat.FP4,
+            rhs_qb=qb,
+            hash_topk_ids=ids.astype(jnp.int32),
+            wire_dtype=jnp.bfloat16,
+            fp4_colscale=True,
+            packed_scales=True,
+            x_scale=q_scale,
+            sharded_plan=True,
+            tail_barrier=tail_barrier,
+        )
+
+    ref = np.asarray(call(True))
+    assert np.isfinite(ref.astype(np.float32)).all()
+    queued = [call(False) for _ in range(3)]
+    for out in queued:
+        np.testing.assert_array_equal(np.asarray(out), ref)
+
+
 def test_sp_build_options_match_the_plain_build():
     """The MiniMax-M3 SP op's build (bf16 wire, per-column e4m3 weights,
     256-row slab tiles, caller's picks) with its two input forms: the

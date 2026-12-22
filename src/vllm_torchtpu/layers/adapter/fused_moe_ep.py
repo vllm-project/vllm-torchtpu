@@ -1128,6 +1128,11 @@ def prebuild_fused_moe_ep_sp(layer, activation: str) -> Any | None:
             packed_scales=packed,
             sharded_plan=sharded_plan,
             x_scale=x_scale,
+            # Safe off only while the next remote-DMA kernel opens with a
+            # barrier or sits behind a collective (the builder's
+            # `tail_barrier`); under PCP the attention's streaming kernel can
+            # follow this op with neither.
+            tail_barrier=_pcp_size(layer) > 1,
         )
 
     key = (

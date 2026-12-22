@@ -312,6 +312,7 @@ def fused_ep_moe_v2(
     commit_slab=False,
     packed_scales=False,
     x_scale=None,
+    tail_barrier=True,
 ):
     """Run one MoE layer through the fused expert-parallel kernel.
 
@@ -388,6 +389,8 @@ def fused_ep_moe_v2(
     the format's activation type with these per-row scales (x ~= x * scale
     dequantized): they go on the wire as they are, not dequantized and
     quantized again. The output is then bf16.
+    tail_barrier=False builds the kernel without its all-pairs barrier after
+    the transport drain (kernel.py's builder says when that is safe).
 
     hash_topk_ids [tokens, topk] i32 replaces the router's selection with
     expert ids the caller already chose -- DeepSeek-V4's bottom layers look
@@ -569,6 +572,8 @@ def fused_ep_moe_v2(
         height_rungs=height_rungs,
         commit_slab=bool(commit_slab),
         packed_scales=bool(packed_scales),
+        # Passed only when off, so default builds keep their cache key.
+        **({} if tail_barrier else {"tail_barrier": False}),
     )
 
     layout = _exchange_layout(t_local, topk, e_total, form.quantized_activations)

@@ -550,7 +550,13 @@ def expert_ffn_int8(
 
 
 def _all_pairs_barrier(ep):
-    """Barrier over every shard: transport peers are not only neighbours."""
+    """Barrier over every shard: transport peers are not only neighbours.
+
+    Two phases on purpose: a build without the tail barrier lets a peer that
+    finishes call N early signal the barrier semaphore for call N + 1; the
+    second phase keeps that signal from satisfying a slower shard's
+    first-phase wait of call N.
+    """
     barrier_sem = pltpu.get_barrier_semaphore()
     for i in range(ep):
         pl.semaphore_signal(
@@ -630,6 +636,7 @@ def _build_fused_ep_moe_kernel(
     height_rungs=None,
     commit_slab=False,
     packed_scales=False,
+    tail_barrier=True,
 ):
     """Build the pallas_call and the function that invokes it. ``wire_dtype``:
     `host.weight_form`'s wire override (None: the format's own wire).
@@ -641,7 +648,17 @@ def _build_fused_ep_moe_kernel(
     ``packed_scales`` (with ``fp4_colscale``): the block scales come as the
     grouped matmul's bf16-pair words [E, blocks, 1, N / 2] int32
     (`scale_pairs`), staged as they are and widened a chunk at a time where
-    they are read, so no f32 copy of the tables is made per call."""
+    they are read, so no f32 copy of the tables is made per call.
+
+    ``tail_barrier=False`` drops the all-pairs barrier after the transport
+    drain. Every write a peer makes into this shard during the call is
+    counted by an exact wait in the drain (arrival rows, mirror sublanes,
+    own-destination hops) and this shard's own sends are drained, so the
+    barrier waits for nothing the call still owes. A peer that leaves first
+    writes here again only from the next call, whose entry barrier holds it
+    until this shard has entered that call too, or from a kernel that opens
+    with its own barrier or sits behind an XLA collective; only a caller
+    that knows no barrier-less remote-DMA kernel follows may drop it."""
     if act_fn not in ACT_FNS:
         raise NotImplementedError(
             f"the fused EP MoE kernel fuses {ACT_FNS}; got {act_fn!r}"
@@ -2048,7 +2065,8 @@ def _build_fused_ep_moe_kernel(
                 _rows_wait(mehop_scl_sem, rscl_hbm, count(host.COUNT_SELF_MIRROR))
 
         drain_transport()
-        _all_pairs_barrier(ep)
+        if tail_barrier:
+            _all_pairs_barrier(ep)
 
     hbm = pl.BlockSpec(memory_space=pltpu.MemorySpace.HBM)
     # The VMEM buffers come from the same list the VMEM accounting sums, in
@@ -2185,6 +2203,7 @@ def _build_fused_ep_moe_kernel(
             f"{'_pairs' if packed_scales else ''}"
             f"{'_slab' if commit_slab else ''}"
             f"{f'_r{rung_count}' if rung_count else ''}"
+            f"{'' if tail_barrier else '_notail'}"
             f"_g{g_local}_c{capacity}_nb{nbuf}"
         )
         return pl.pallas_call(
