@@ -121,6 +121,11 @@ _PIPELINE_PROFILES: dict[str, PipelineProfile] = {
 }
 # CI_SUITE values that test the branch as it stands and, on main, run at the
 # nightly class, as their pipelines (above) do.
+# Canary pipelines renamed in the workflow cleanup; a build on an old slug
+# fails, naming the new one, rather than running a plain suite unnoticed.
+_RENAMED_PIPELINES: dict[str, str] = {
+    "vllm-torchtpu-integration": "vllm-torchtpu-canary-vllm",
+}
 _WHOLE_TREE_SUITES = frozenset({"functional", "performance"})
 _PR_NUM_RE = re.compile(r"^[0-9]+$")
 _CANONICAL_CI_PIPELINE_SLUG = "vllm-torchtpu-ci"
@@ -414,8 +419,17 @@ class BuildContext:
                     f"generation, or {tpu_generations.TPU_V6E_EXTRA} to run "
                     "v6e alone"
                 )
+        if suite_override == "integration":
+            raise BootstrapError(
+                "ERROR: CI_SUITE=integration was removed; set CI_SUITE=vllm-canary"
+            )
         ci_extras = _parse_ci_extras(env.get("CI_EXTRAS", ""))
         pipeline_slug = env.get("BUILDKITE_PIPELINE_SLUG", "")
+        if renamed_to := _RENAMED_PIPELINES.get(pipeline_slug):
+            raise BootstrapError(
+                f"ERROR: the {pipeline_slug} pipeline was renamed; run "
+                f"{renamed_to} instead"
+            )
         profile = _PIPELINE_PROFILES.get(pipeline_slug)
         canary_leg = resolve_canary_leg(
             env, profile_leg=profile.canary_leg if profile else None
@@ -630,13 +644,12 @@ _PR_SUITES: dict[str, Suite] = {
 def choose_suite(ctx: BuildContext) -> Suite:
     """Return the `Suite` for `ctx`; `CI_SUITE` takes precedence."""
     if ctx.suite_override:
-        suite_name = ctx.suite_override
-        if suite_name not in SUITES:
+        if ctx.suite_override not in SUITES:
             raise BootstrapError(
                 f"ERROR: unknown CI_SUITE '{ctx.suite_override}'; "
                 f"suites are: {' '.join(SUITES)}"
             )
-        return SUITES[suite_name]
+        return SUITES[ctx.suite_override]
     ctx.check_suite_labels()
     if not ctx.runs_tpu:
         return _PR_SUITES["cpu-only"]
