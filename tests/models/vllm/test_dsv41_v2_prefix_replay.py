@@ -302,6 +302,39 @@ def test_lookback_reads_committed_tokens_on_a_replayed_admission():
     assert ids[2].tolist() == [511, 510]
 
 
+def test_lookback_decode_batch_reuses_the_cleared_table():
+    runner = _runner()
+    runner.device = torch.device("cpu")
+    runner._unfenced_h2d_sources = []
+    runner._registered_h2d_sources = set()
+    runner.lookback_token_ids = _Buffer(rows=3, depth=2)
+    computed = np.array([300, 258, 0])
+    runner.input_batch = SimpleNamespace(
+        req_ids=["a", "b"],
+        num_computed_tokens_cpu=computed,
+        num_prompt_tokens=np.array([256, 256, 0]),
+        num_tokens_no_spec=np.array([301, 259, 0]),
+        token_ids_cpu=np.arange(1000, dtype=np.int64)[None, :].repeat(3, axis=0),
+    )
+    runner._replay_starts = {"a": 0}
+    cleared = runner._prepare_lookback_token_ids(2)
+    assert cleared.tolist() == [[-1, -1]] * 3
+    assert runner._prepare_lookback_token_ids(2) is cleared
+    # One token earlier, "b"'s window reaches the last prompt token.
+    computed[1] = 257
+    assert runner._prepare_lookback_token_ids(2).tolist() == [
+        [-1, -1],
+        [-1, 255],
+        [-1, -1],
+    ]
+    computed[1] = 258
+    again = runner._prepare_lookback_token_ids(2)
+    assert again is not cleared and again.tolist() == [[-1, -1]] * 3
+    # A replayed admission step reads its committed tokens.
+    runner._replay_starts["a"] = 300
+    assert runner._prepare_lookback_token_ids(2)[0].tolist() == [299, 298]
+
+
 def test_replay_plan_tensors_upload_once_per_plan():
     from vllm_torchtpu.models.vllm.deepseek_v41.v2 import model as v2_model
     from vllm_torchtpu.models.vllm.deepseek_v41.v2.ced import DecoderReplayPlan

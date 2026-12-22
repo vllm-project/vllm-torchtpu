@@ -2772,6 +2772,16 @@ class TPUModelRunner(GPUModelRunner):
         """
         buf = self.lookback_token_ids
         assert buf is not None
+        if self._lookback_rows_all_past_prompt(num_reqs, buf.np.shape[1]):
+            # Every row is -1, as on the step that first uploaded this table:
+            # a decode batch skips the gather and the unchanged-upload check.
+            cleared = self.__dict__.get("_cleared_lookback_upload")
+            if cleared is None:
+                buf.np.fill(-1)
+                cleared = _upload_unchanged(self, "lookback_token_ids", buf.np)
+                self._cleared_lookback_upload = cleared
+            return cleared
+        self._cleared_lookback_upload = None
         buf.np.fill(-1)
         if num_reqs > 0:
             depth = buf.np.shape[1]
@@ -2789,6 +2799,24 @@ class TPUModelRunner(GPUModelRunner):
         # the table rarely changes; the upload copies the host buffer, which
         # the next step refills, before it is issued.
         return _upload_unchanged(self, "lookback_token_ids", buf.np)
+
+    def _lookback_rows_all_past_prompt(self, num_reqs: int, depth: int) -> bool:
+        """Whether `_prepare_lookback_token_ids` gathers no token: each of the
+        `num_reqs` requests starts at least `depth` tokens past its prompt and
+        is not on its replayed admission step (no requests: trivially)."""
+        batch = self.input_batch
+        req_ids = batch.req_ids[:num_reqs]
+        if len(req_ids) != num_reqs:
+            return False
+        replay_starts = self._replay_starts
+        return all(
+            start - depth >= limit and replay_starts.get(req_id) != start
+            for start, limit, req_id in zip(
+                batch.num_computed_tokens_cpu[:num_reqs].tolist(),
+                batch.num_prompt_tokens[:num_reqs].tolist(),
+                req_ids,
+            )
+        )
 
     def _update_states(self, scheduler_output: "SchedulerOutput") -> Any:
         invalidated_req_ids = (
