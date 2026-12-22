@@ -956,6 +956,7 @@ def _kernel_v3(
     picks=None,
     tile_pages_at=0,
     split_q=False,
+    loop_prologue=False,
 ):
     """`_kernel_v2` with the pages fetched by a hand-written DMA ring of
     `_RING_SLOTS` groups: one scalar address per page and no copy for pages
@@ -982,6 +983,10 @@ def _kernel_v3(
     `split_q` (PrefillOpt fp8hl, BslOpt super-tiles, folded pages): the query
     rows arrive scaled (`_scaled_rows`) and score as fp8 hi + lo
     (`_chunk_maxima_hl`); the maxima stay in those rows' scale.
+
+    `loop_prologue`: the step-0 block issues the first groups' copies in a
+    loop up to each group's live pages (the same copies on the same queues)
+    instead of `pages_per_step` unrolled predicated ones.
     """
     slots, pages_per_step, rows, head_dim = buf.shape
     ahead = slots - 1
@@ -1116,9 +1121,28 @@ def _kernel_v3(
         k_base, k_live = group(jnp.minimum(k, num_steps - 1))
         return k_base, jnp.where(k < num_steps, k_live, 0)
 
+    def start_looped(base, live, slot, unroll=8):
+        """`start` of all of a group's live pages, `unroll` a loop step (their
+        address chains overlap; alternate pages on each DMA queue, as `start`)."""
+        run = page_table_lib.run_start(block_tables_ref, base) if run_safe else None
+
+        def pages(i, carry):
+            for j in range(unroll):
+                g = unroll * i + j
+                pl.when(g < live)(
+                    functools.partial(copy(base, g, slot, run).start, priority=j % 2)
+                )
+            return carry
+
+        n = jnp.minimum(live, pages_per_step)
+        jax.lax.fori_loop(0, (n + unroll - 1) // unroll, pages, 0)
+
     def first_step():
         for k in range(ahead):
-            start(*ahead_group(k), range(pages_per_step), k)
+            if loop_prologue and not nowait:
+                start_looped(*ahead_group(k), k)
+            else:
+                start(*ahead_group(k), range(pages_per_step), k)
         if defer:
             entry0 = work_ref[0]
             defer_refs[0][...] = jnp.zeros(defer_refs[0].shape, jnp.float32)

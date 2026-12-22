@@ -17,7 +17,7 @@ are the c16 MKB in-kernel forms; see c32_split_layer for what overlaps what):
   5 q rows               per lane slab: rotate_stage.rotate_rows (bf16 rounded), then the served K25 fold as a
                          one-hot matmul by the prologue's fold_src (exact), f32, zero pad rows
   6 indexer              indexer_loop.block_scores_loop_body (served _kernel_v3 per work item), resident scores;
-                         its prologue split around 4 / 5 (table runs before 4, first page groups between 4 and 5)
+                         its prologue split before 4 (table runs, then the first page groups under the gather finish)
   7 row gather           scores[i] = out[col_rows[i]] for the H * T folded rows
   8 candidates           msa_dcp.decode_candidates_parts body (vrank of vdcp 8)
   9 a2a.start            group_parts(all-to-all) start of the [4, T, 32] parts
@@ -196,7 +196,9 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
     # for the whole call instead of a scoped region whose memory an earlier stage's scoped scratch shares.
     entry = bool(envs.TPU_MINIMAX_M3_MK_C32_ENTRY_BARRIER) and not interpret
     fused_bufs = stage.shapes([], [], fp.scratch) if interpret or entry else []
-    v3 = plan.v3_kwargs()
+    # The first page groups' copies (prologue part b) in a loop: unrolled, they were ~1.0k of the call's bundles,
+    # code reloaded at every call, for copies issued under the index q gather's wait (stage 4).
+    v3 = dict(plan.v3_kwargs(), loop_prologue=True)
     oproj_at = g.oproj_at
     assert oproj_at in ("entry", "idx", "late"), oproj_at
     # the served o_proj form of this bucket: in the parent (a split form, its served row scale) or after it
@@ -330,12 +332,12 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
         idx_ops = (work_s, tinfo_s, spages_s, nwork_s, qrows_v, idx_r, itab)
 
         def gather_qrows(idx_bufs):
-            # 4.
+            # 4. the indexer's first page groups (they read the index cache: after the write), issued while the index q
+            # gather is still in flight (in the 60-layer program the gather finish waits ~3 us after the write)
             sc.enter("mk_s04_gather_finish")
+            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
             if "nogather" not in _PROBE:
                 gpart.finish(me_s, gat_v, grecv, gsends)
-            # the indexer's first page groups (they read the index cache: after the write), under the q rows
-            indexer_loop.block_scores_prologue("b", *idx_ops, *idx_bufs, block_q=plan.block_q, **v3)
             # 5. indexer q rows: lane slab a = index head a; rotate (bf16, as msa_fp4.rotate_queries), fold by the
             # served K25 one-hot (one product per row: exact), f32, zero padding rows.
             sc.enter("mk_s05_qrows")
@@ -346,8 +348,8 @@ def c32_split_layer(plan, meta, qkv, cos_sin, qk_tab, kv, idx, sc, o_w, o_s, s_t
             qrows_v[pl.ds(nrows, plan.q_pad), :] = jnp.zeros((plan.q_pad, d), F32)
 
         # 6. + 7. indexer (resident scores, scoped) and the folded rows' score-row gather. Steps 4 and 5 run inside its
-        # scope, between the two halves of its prologue (ws_period's WS_IDX_EARLY): the table-run copies start before
-        # the gather finish, the first page groups after it.
+        # scope, after both halves of its prologue: the table-run copies, then the first page groups, both issued
+        # before the gather finish.
         def idx_region(out_v, *scr):
             sc.enter("mk_s03b_idx_runs")
             indexer_loop.block_scores_prologue("a", *idx_ops, out_v, *scr, block_q=plan.block_q, **v3)
