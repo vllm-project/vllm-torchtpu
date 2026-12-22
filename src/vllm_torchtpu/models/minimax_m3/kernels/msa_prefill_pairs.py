@@ -1001,19 +1001,21 @@ def _kernel(
     # Scalar prefetch
     table_ref,  # page key -> physical page
     meta_ref,  # [N * _META] (`_plan`)
+    # With `send` a third scalar prefetch ref comes first in `refs`: rank_ref
+    # [1], this rank's index on the send axis. Then:
     # In (HBM)
-    q_hbm,  # [H, N * C, D] head-major queries ([N * C, H, D] token-major)
-    tokens_hbm,  # [N * _padded_words] block-major token words (`_plan`)
-    page_keys_hbm,  # [N * (C * K + _COPY_WORDS)]
-    blocks_hbm,  # [N * (C * K + _COPY_WORDS)] block words (`_plan_blocks`)
-    limit_hbm,  # [N * C * H / 8] visible slots of its own page by row (`_limit_rows`)
-    kv_hbm,  # [pages, S / 8, 4, G * 2D] 4-bit cache
-    scale_hbm,  # [pages, R, S] scales
+    # q_hbm [H, N * C, D] head-major queries ([N * C, H, D] token-major)
+    # tokens_hbm [N * _padded_words] block-major token words (`_plan`)
+    # page_keys_hbm [N * (C * K + _COPY_WORDS)]
+    # blocks_hbm [N * (C * K + _COPY_WORDS)] block words (`_plan_blocks`)
+    # limit_hbm [N * C * H / 8] visible slots of its own page by row (`_limit_rows`)
+    # kv_hbm [pages, S / 8, 4, G * 2D] 4-bit cache
+    # scale_hbm [pages, R, S] scales
     # Out
-    out_hbm,  # [H, N * C, D] (HBM)
-    lse_ref,  # [H, C] block
+    # out_hbm [H, N * C, D] (HBM; with `send`, [replicas, H / replicas, N * C, D])
+    # lse_ref [H, C] block
     # Scratch (`msa_sparse_attention_lse_pairs`'s scratch_shapes)
-    *scratch,
+    *refs,
     sm_scale: float,
     head: int,
     k_row: int,
@@ -1024,6 +1026,7 @@ def _kernel(
     num_chunks: int,
     identity_table: bool,
     interpret: bool,
+    send: tuple | None = None,
 ):
     """A pair word (`_plan`) is its token t times the rows a token's queries
     take in q_vmem (f32 bits of q, H / 2 rows), which also address its
@@ -1032,7 +1035,34 @@ def _kernel(
     accumulator keeps heads [0, H / 2) at rows w + [0, H / 2) and the others
     at rows w + (C + 1) * H / 2 + [0, H / 2); else they go through a staging
     copy into f32 rows at w = t * H (half of those rows unused), and the
-    accumulators keep row w + h for head h."""
+    accumulators keep row w + h for head h.
+
+    `send` ``(axis, dcp, replicas)`` (direct, one KV head): the query heads
+    are `replicas` groups of H / replicas, group k owned by replica k of this
+    rank's replica group (ranks ``[me - me % replicas, ...)`` of `axis`); a
+    finished output tile's group k goes to replica k's ``out_hbm[me %
+    replicas]``, by remote DMA for the other replicas: the outputs land as
+    `msa_dcp_heads._attend_row_split`'s all-to-all would land them. Every
+    rank of `axis` must make the call (as every rank joins that
+    all-to-all): its entry barrier counts all of them."""
+    if send is None:
+        rank_ref = None
+    else:
+        rank_ref, *refs = refs
+    (
+        q_hbm,
+        tokens_hbm,
+        page_keys_hbm,
+        blocks_hbm,
+        limit_hbm,
+        kv_hbm,
+        scale_hbm,
+        out_hbm,
+        lse_ref,
+        *scratch,
+    ) = refs
+    if send is not None:
+        *scratch, send_sems, recv_sem = scratch
     if direct:
         # q_vmem [(C + 16) * H / 2, D] f32: token t's queries' bits at rows w
         # + [0, H / 2) (token C: zeros), until `finish` writes the outputs [H,
@@ -1093,8 +1123,53 @@ def _kernel(
     if direct:
         out_tiles = q_vmem.bitcast(q_hbm.dtype).reshape(-1, 128, q_vmem.shape[1])
 
+    if send is not None:
+        send_axis, dcp, replicas = send
+        me = rank_ref[0]
+        mine = me % replicas
+        group_heads = num_heads // replicas
+
+        @pl.when(chunk_id == 0)
+        def _():
+            # Every rank of the axis (the barrier semaphore is shared with the
+            # other exchange kernels of its collective, which signal every
+            # rank); waited before the first remote copy (`finish`).
+            barrier = pltpu.get_barrier_semaphore()
+            for d in range(dcp):
+                pl.semaphore_signal(
+                    barrier,
+                    inc=1,
+                    device_id={send_axis: jnp.int32(d)},
+                    device_id_type=pl.DeviceIdType.MESH,
+                )
+
+    def out_tokens(t0):
+        return pl.ds(token_chunk * chunk + t0, 128)
+
+    def remote_copy(t0, k):
+        """Tokens [t0, t0 + 128)'s outputs of replica (me + k) % replicas's
+        heads, to that replica (`send`)."""
+        tile = t0 // 128
+        peer = (mine + k) % replicas
+        return pltpu.make_async_remote_copy(
+            out_tiles.at[pl.ds(tile * num_heads + peer * group_heads, group_heads)],
+            out_hbm.at[mine, :, out_tokens(t0)],
+            send_sems.at[tile],
+            recv_sem,
+            device_id={send_axis: me - mine + peer},
+            device_id_type=pl.DeviceIdType.MESH,
+        )
+
     def out_copy(t0):
-        """The chunk's output tokens [t0, t0 + 128) (`finish`) to HBM."""
+        """The chunk's output tokens [t0, t0 + 128) (`finish`) to HBM (with
+        `send`, this replica's heads; `remote_copy` the others')."""
+        if send is not None:
+            tile = t0 // 128
+            return pltpu.make_async_copy(
+                out_tiles.at[pl.ds(tile * num_heads + mine * group_heads, group_heads)],
+                out_hbm.at[mine, :, out_tokens(t0)],
+                out_sems.at[tile],
+            )
         if direct:
             tile = t0 // 128
             return pltpu.make_async_copy(
@@ -1571,6 +1646,9 @@ def _kernel(
     def next_piece(i, next_chunk):
         """Wait tile i's output copy; then the next chunk's query piece i."""
         out_copy(pl.multiple_of(i * 128, 128)).wait()
+        if send is not None:
+            for k in range(1, replicas):
+                remote_copy(pl.multiple_of(i * 128, 128), k).wait_send()
         if next_chunk:
             q_piece(chunk_id + 1, i).start()
 
@@ -1621,6 +1699,9 @@ def _kernel(
             )
         lse_ref[:, pl.ds(pl.multiple_of(tile * 128, 128), 128)] = jnp.log(lse)
         out_copy(pl.multiple_of(tile * 128, 128)).start()
+        if send is not None:
+            for k in range(1, replicas):
+                remote_copy(pl.multiple_of(tile * 128, 128), k).start()
         if direct:
             pl.when(tile >= lag)(lambda: next_piece(tile - lag, next_chunk))
         return carry
@@ -1637,8 +1718,23 @@ def _kernel(
             for i in range(max(0, tiles - lag), tiles):
                 next_piece(i, next_chunk)
 
+        if send is not None:
+            # Every rank has entered the call: the replicas' outputs are live.
+            pl.when(chunk_id == 0)(
+                lambda: pl.semaphore_wait(pltpu.get_barrier_semaphore(), dcp)
+            )
         pl.when(has_next)(lambda: finish_all(True))
         pl.when(jnp.logical_not(has_next))(lambda: finish_all(False))
+        if send is not None:
+
+            @pl.when(jnp.logical_not(has_next))
+            def _():
+                def wait(_, carry):  # every tile's copy is the same size
+                    remote_copy(0, 1).wait_recv()
+                    return carry
+
+                incoming = pl.num_programs(0) * tiles * (replicas - 1)
+                jax.lax.fori_loop(0, incoming, wait, 0)
     else:  # the previous chunk's output copies ran under its blocks
         pl.when(chunk_id > 0)(wait_outputs)
         jax.lax.fori_loop(0, chunk // 128, finish, 0)
@@ -1726,6 +1822,7 @@ def plan_pairs(
         "identity_table",
         "interpret",
         "scheduling_group",
+        "send",
     ),
 )
 def msa_sparse_attention_lse_pairs(
@@ -1746,6 +1843,8 @@ def msa_sparse_attention_lse_pairs(
     interpret: bool = False,
     plan: tuple[jax.Array, ...] | None = None,
     scheduling_group: int | None = None,
+    send: tuple[str, int, int, int] | None = None,
+    rank: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attention_lse.msa_sparse_attention_lse` of a 4-bit cache with
     head-major results, page-major: ``q [T, H, D]`` (``[H, T, D]`` with
@@ -1762,7 +1861,14 @@ def msa_sparse_attention_lse_pairs(
     reads the table (another table gives wrong pages). Needs the max-free
     softmax (`msa_attention_lse.MAX_FREE_BF16_QUERIES`). `scheduling_group`:
     an XLA scheduling group id the kernel call joins (this function's own
-    call op is inlined without its metadata)."""
+    call op is inlined without its metadata). `send` ``(axis, dcp, replicas,
+    collective_id)``, inside a ``shard_map`` over `axis` (``rank``: this
+    rank's index on it, ``int32[1]``): the query heads are `replicas` groups,
+    group k owned by replica k of the rank's replica group (consecutive
+    ranks), and ``out [replicas, H / replicas, T, D]`` holds at ``[r]`` replica
+    r's outputs of this rank's heads, each finished tile copied to its owner
+    by the kernel (the all-to-all of `msa_dcp_heads._attend_row_split`; one
+    KV head, token-major queries of a multiple of 16 heads)."""
     if not msa_attention_lse.MAX_FREE_BF16_QUERIES:
         raise ValueError(
             "page-major MSA prefill attention needs the max-free softmax "
@@ -1791,6 +1897,22 @@ def msa_sparse_attention_lse_pairs(
     num_heads, num_tokens, head_dim = (
         q.shape if q_head_major else _head_shape(q.shape, kv_heads)[1::-1] + q.shape[2:]
     )
+    if send is not None and interpret:
+        # The interpreter does not model remote copies of the bitcast output
+        # views the kernel sends from.
+        raise ValueError("outputs sent by remote copy need a TPU (not interpret)")
+    if send is not None and (
+        rank is None
+        or kv_heads > 1
+        or q_head_major
+        or num_heads % 16
+        or num_heads % send[2]
+    ):
+        raise ValueError(
+            f"outputs sent to {send[2]} replicas: want token-major queries of one "
+            f"KV head, a multiple of 16 and {send[2]} heads (not {num_heads}) and "
+            "a rank"
+        )
     if num_heads % _HEAD_ALIGN:  # zero query heads, dropped from the outputs
         extra = -num_heads % _HEAD_ALIGN
         out, lse = msa_sparse_attention_lse_pairs(
@@ -1882,7 +2004,7 @@ def msa_sparse_attention_lse_pairs(
         ]
     any_spec = pl.BlockSpec(memory_space=pl.ANY)
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=2,
+        num_scalar_prefetch=2 if send is None else 3,
         grid=(lists,),
         in_specs=[any_spec] * 7,
         out_specs=[
@@ -1907,7 +2029,13 @@ def msa_sparse_attention_lse_pairs(
             pltpu.SemaphoreType.DMA((4,)),
             pltpu.SemaphoreType.DMA((chunk // 128,)),
             pltpu.SemaphoreType.DMA((_AHEAD + 1,)),
-        ],
+        ]
+        # The outputs' remote copies (`_kernel`'s `send`): sent and received.
+        + (
+            [pltpu.SemaphoreType.DMA((chunk // 128,)), pltpu.SemaphoreType.DMA(())]
+            if send is not None
+            else []
+        ),
     )
     out, lse = pl.pallas_call(
         functools.partial(
@@ -1922,11 +2050,15 @@ def msa_sparse_attention_lse_pairs(
             num_chunks=num_chunks,
             identity_table=identity_table,
             interpret=interpret,
+            send=None if send is None else send[:3],
         ),
         grid_spec=grid_spec,
         out_shape=[
             jax.ShapeDtypeStruct(
-                (kv_heads * num_heads, num_chunks * chunk, head_dim), q.dtype
+                (kv_heads * num_heads, num_chunks * chunk, head_dim)
+                if send is None
+                else (send[2], num_heads // send[2], num_chunks * chunk, head_dim),
+                q.dtype,
             ),
             jax.ShapeDtypeStruct(
                 (kv_heads * num_heads, num_chunks * chunk), jnp.float32
@@ -1939,12 +2071,20 @@ def msa_sparse_attention_lse_pairs(
             # The turn loop is bound by its scalar slots; spreading the critical
             # nodes over the schedule ran the call 0.6-1.4% faster (same outputs).
             flags={"XLA_TPU_EVENLY_DISTRIBUTE_CRITICAL_NODES": True},
+            # Sent outputs: every copy is waited (sends and receives) in the
+            # last grid step.
+            **(
+                {}
+                if send is None
+                else dict(collective_id=send[3], disable_semaphore_checks=True)
+            ),
         ),
         interpret=interpret,
         name="minimax_m3_msa_prefill_pairs",
     )(
         page_table,
         meta,
+        *([] if send is None else [jnp.reshape(rank, (1,)).astype(jnp.int32)]),
         q.reshape(-1, head_dim) if direct else q,
         # Copied a window at a time from where the plan wrote it.
         pltpu.with_memory_space_constraint(tokens, pltpu.HBM)
@@ -1960,4 +2100,4 @@ def msa_sparse_attention_lse_pairs(
         out, lse = xla_metadata.set_xla_metadata(
             (out, lse), _scheduling_group_id=scheduling_group
         )
-    return out[:, :num_tokens], lse[:, :num_tokens]
+    return out[..., :num_tokens, :], lse[:, :num_tokens]

@@ -1950,6 +1950,8 @@ def pairs_or_tiles(
     interpret,
     identity_table=False,
     group=None,
+    send=None,
+    rank=None,
 ):
     """``attend`` (`msa_attention_lse.msa_sparse_attention_lse`, head-major
     results) of token-major ``q``, or the page-major kernel when the
@@ -1957,8 +1959,11 @@ def pairs_or_tiles(
     times the pages their tokens select (as `msa_dcp._attend_selected`).
     ``identity_table``: ``page_table`` maps every key to itself. `group` (an
     XLA scheduling group id, with every call page-major): the page-major
-    kernel joins it."""
+    kernel joins it. `send` / ``rank`` (with every call page-major): the
+    page-major kernel's `msa_sparse_attention_lse_pairs` ``send``."""
     threshold = msa_prefill_pairs.threshold()
+    if send is not None and not msa_prefill_pairs.always(threshold):
+        raise ValueError("sent outputs need every call page-major")
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
         "head-parallel MSA prefill attention page-major in calls whose 16-token "
@@ -1980,6 +1985,8 @@ def pairs_or_tiles(
             interpret=interpret,
             plan=ops[-1],
             scheduling_group=group,
+            send=send,
+            rank=rank,
         )
 
     ops = (q, kv, keys, local, limit, page_table, plan)
@@ -2011,7 +2018,7 @@ def _row_split_run(block_q: int, num_tokens: int, replicas: int) -> int:
 
 def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
                       replicas, block_q, axis, dcp, q_sent=False, keys_split=False,
-                      out_split=False):
+                      out_split=False, out_sent=False):
     """``attend`` (head-major out ``[Hl, T, D]``) with the rows split across
     the ``replicas`` ranks of this rank's KV head instead of the query
     heads: replica ``j`` takes the query tiles ``i`` with ``i % replicas ==
@@ -2037,7 +2044,12 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
 
     `out_split`: return the outputs as their all-to-all lands them,
     ``[replicas, Hl, tiles, block_q, D]`` (`split_head_major` relays them out
-    head-major)."""
+    head-major).
+
+    `out_sent` (``attend`` a `pairs_or_tiles` that is always page-major;
+    TPU_MINIMAX_M3_K29_GLUE "osend"): the kernel copies each finished output
+    tile to its heads' owner itself, under its later tiles and the next
+    chunk's blocks, in place of the all-to-all after it."""
     num_tokens, num_q_heads, head_dim = q.shape
     if msa_fp4.k29_glue("rs8"):
         if _row_split_run(block_q, num_tokens, replicas) != block_q:
@@ -2081,6 +2093,20 @@ def _attend_row_split(attend, q, kv, keys, local, limit, page_table, *, rank,
     # Query heads replica-major: [tiles * block_q, replicas * Hl, D].
     q_rows = recv.reshape(tiles * block_q, replicas * num_q_heads, head_dim)
     keys = keys if keys_split else mine(keys)
+    if out_sent and (replicas * num_q_heads) % 16:
+        msa_fp4.k29_route(
+            "osend", False, q.shape, f"{replicas} x {num_q_heads} heads not 16-aligned"
+        )
+        out_sent = False
+    elif out_sent:
+        msa_fp4.k29_route("osend", True, q.shape)
+    if out_sent:
+        out, _ = attend(
+            q_rows, kv, keys, mine(local), mine(limit), page_table,
+            send=(axis, dcp, replicas, _EXCHANGE_COLLECTIVE_ID), rank=rank,
+        )  # fmt: skip
+        recv = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
+        return recv if out_split else split_head_major(recv)
     out, _ = attend(q_rows, kv, keys, mine(local), mine(limit), page_table)
     # out [replicas * Hl, tiles * block_q, D] -> back to the heads' owners.
     send = out.reshape(replicas, num_q_heads, tiles, block_q, head_dim)
@@ -2530,6 +2556,12 @@ def _head_parallel_attend(
         elif group is not None:
             raise ValueError("a scheduling group needs the page-major kernel")
         split = replicas > 1 and hp_row_split()
+        # Not under interpret: the interpreter cannot model the kernel's sends.
+        out_sent = (
+            msa_fp4.k29_glue("osend")
+            and msa_prefill_pairs.always(msa_prefill_pairs.threshold())
+            and not interpret
+        )
 
         def call(q, keys, local, limit, sent=False):
             if split and q.shape[0] % (replicas * block_q) == 0:
@@ -2549,6 +2581,7 @@ def _head_parallel_attend(
                     q_sent=sent,
                     keys_split=words is not None,
                     out_split=out_split,
+                    out_sent=out_sent,
                 )
             if sent or words is not None:
                 raise ValueError(
