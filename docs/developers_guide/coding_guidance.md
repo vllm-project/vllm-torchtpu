@@ -154,6 +154,21 @@ op = pallas.jax_op("pallas::quantized_matmul_kernel",
   | `layers/adapter/quantization/`, `layers/core/quantization.py` | §2 (Quantization) of [optimization_best_practices.md](optimization_best_practices.md) (numeric verification, memory validation) |
   | `env_override.py`, `__init__.py` startup patches, version pins in `pyproject.toml` | R-2.5, R-2.6 (pins are load-bearing) |
   | `platforms/`, `runner/`, `custom_ops/*_op.py` bridges | R-2.2 (interface files stay thin) |
+  | `megakernel/` and model-specific megakernel code | R-2.8 (fusion and reuse), R-3.2 (model-owned copies) |
+
+- **R-2.8** **Megakernel owns how operations run together, not what they mean.**
+    - Reuse shared math primitives when the fused schedule permits. If fusion
+      requires a different implementation, explain the constraint in the PR and
+      test the result against the same reference as the standalone operation.
+    - Use one source of truth for hardware facts, layout contracts, memory
+      accounting and validation across serving, roofline and the advisor. For
+      example, use `derive_gdn_head_geometry` for GDN head splits. Keep shared
+      helpers within the dependency limits in R-2.1.
+    - Keep fusion-specific DMA scheduling, VMEM allocation and operation ordering
+      in `megakernel/`. Account for fusion-specific costs separately.
+    - For a model-specific copy of shared megakernel code, follow R-3.2 and
+      include a consolidation plan in the PR. Name the owner, the shared target
+      and the condition for removing the copy.
 
 ## 3. Reuse upstream first
 
