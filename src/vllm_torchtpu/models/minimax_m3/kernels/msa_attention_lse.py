@@ -2987,11 +2987,14 @@ def _attention_call(
         )
     )
     if fused is not None:
-        vmem_limit = min(
-            63 * 1024 * 1024,
-            vmem_limit
-            + msa_dcp_merge_rh.fused_vmem_bytes(f_local, num_tokens, head_dim, lse_cols),
-        )
+        # The attention's limit above is a margin (512 rows compile in 12 MiB)
+        # and tight_vmem cannot compile a collective call alone: the fused
+        # call asked 54-59 MiB in the c384 twin (j-3213fa43), which reserves
+        # the VMEM XLA prefetches o_proj's weight into under the call.
+        vmem_limit = _FUSED_VMEM_LIMIT_BYTES
+        assert msa_dcp_merge_rh.fused_vmem_bytes(
+            f_local, num_tokens, head_dim, lse_cols
+        ) <= vmem_limit // 2, num_tokens
     return tight_vmem.pallas_call(
         functools.partial(
             body,
@@ -4387,6 +4390,9 @@ def decode_pair() -> bool:
 
 
 FUSED_MERGE_ENV = "TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE"
+# VMEM limit of a fused call (`_attention_call` `fused`): 512 rows need 24.95
+# MB of scoped VMEM (deviceless compile, served flags).
+_FUSED_VMEM_LIMIT_BYTES = 32 * 1024 * 1024
 
 
 def fused_merge_min_tokens() -> int:
