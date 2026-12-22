@@ -9,7 +9,7 @@
 | Method (`--quantization`) | Weight Dtype | Activation Dtype | Supported Layers | Notes |
 | :--- | :--- | :--- | :--- | :--- |
 | *(auto from checkpoint)* / `fp8` | `float8_e4m3fn` | `float8_e4m3fn` or `bf16` | Linear, Fused MoE, Attention KV | Supports static per-tensor, per-channel, and 2D block-wise FP8 checkpoints (e.g., `Qwen3.5-*-FP8`, `Qwen3-Coder-*-FP8`). |
-| `compressed-tensors` | `fp8` (`W8A8`), `int4` (`W4A8`, `W4A16`), `mxfp4` | `fp8` or `bf16` | Linear, Fused MoE | Automatically selected for Hugging Face checkpoints with `quantization_config.quant_method == "compressed-tensors"`. |
+| `compressed-tensors` | `fp8` (`W8A8`), `int4` (`W4A8`, `W4A16`), `mxfp4` | `fp8` or `bf16` | Linear, Fused MoE, Attention KV | Automatically selected for Hugging Face checkpoints with `quantization_config.quant_method == "compressed-tensors"`. |
 | `mxfp4` | `fp4` (`e2m1`) + `e8m0` block scales (block size 32) | `bf16` / `fp8` | Linear, Fused MoE | Used by `openai/gpt-oss-120b`, `openai/gpt-oss-20b`, and MXFP4 MoE checkpoints. |
 | `nvfp4` | `fp4` (`e2m1`) + `fp8` block scales | `bf16` / `fp8` | Linear, Fused MoE | Supported for NVFP4 checkpoints (e.g., `Qwen3-30B-A3B-NVFP4`, `Qwen3-Coder-480B-A35B-NVFP4`). |
 | `modelopt_mixed` | Per layer: `fp4` (`e2m1`) + `fp8` block scales, `float8_e4m3fn`, or `bf16` | `bf16` / `fp8` | Linear, Fused MoE | Selected automatically for ModelOpt `MIXED_PRECISION` checkpoints such as `nvidia/Qwen3.8-2.4T-A95B-NVFP4`. `Linear` layers support `FP8`, `NVFP4` and `W4A16_NVFP4`, and `Fused MoE` layers support `NVFP4` and `W4A16_NVFP4`. Both NVFP4 formats run as W4A16 by default. With `--enable-expert-parallel`, NVFP4 `Fused MoE` layers can run as W4A8 instead: with `USE_MOE_FUSED_EP_KERNEL=1` and `MOE_FUSED_EP_ENABLE_W4A8=1`, a layer the fused EP kernel cannot serve stays W4A16. `MOE_FUSED_EP_KERNEL_IMPL=adaptive` also requires `--enable-expert-parallel`, and fails at startup on any layer it cannot serve. Those W4A8 settings apply to `Fused MoE` layers only; NVFP4 `Linear` layers stay W4A16 (for standard block sizes such as `group_size=16`), and FP8 `Linear` layers run as W8A8 with dynamic FP8 activations by default (subject to `TPU_FP8_LINEAR_W8A16_MAX_ROWS` and `REQUANTIZE_*` below). A layer that is omitted, marked `"NONE"`, or listed in `exclude_modules` loads unquantized unless it is selected for [load-time FP8](#4-selective-load-time-fp8-quantization); `exclude_modules` takes precedence over `quantized_layers`. All projections of a fused layer (such as `qkv_proj` or `gate_up_proj`) and all weights of an expert group must share one format and group size, with `NVFP4` and `W4A16_NVFP4` counting as one format; otherwise loading fails with a `ValueError`, including when only some of them are quantized. Checkpoints cannot quantize embeddings or `lm_head`. |
@@ -24,7 +24,7 @@
 
 ## 2. FP8 Weight & KV Cache Quantization
 
-Combining FP8 model weights with an FP8 KV cache (`--kv-cache-dtype fp8`) halves both weight and KV cache HBM footprints while doubling MXU matrix throughput on TPU v6e and TPU v7x:
+Combining FP8 model weights with an FP8 KV cache (`--kv-cache-dtype fp8`) halves both weight and KV cache HBM footprints while doubling MXU matrix throughput on TPU v6e and TPU v7x. For `fp8` and `compressed-tensors` checkpoints, `Attention` layers load calibrated `k_scale` / `v_scale` tensors (and legacy single `kv_scale` for `fp8`) when present, defaulting to `1.0` otherwise:
 
 ```bash
 vllm serve Qwen/Qwen3-Coder-30B-A3B-Instruct-FP8 \

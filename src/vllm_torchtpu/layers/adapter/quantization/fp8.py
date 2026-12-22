@@ -66,6 +66,7 @@ from vllm.model_executor.layers.quantization import fp8 as vllm_fp8
 from vllm.model_executor.layers.quantization.base_config import QuantizeMethodBase
 from vllm.model_executor.layers.quantization.fp8 import (
     Fp8Config,
+    Fp8KVCacheMethod,
     Fp8LinearMethod,
     Fp8MoEMethod,
 )
@@ -111,6 +112,7 @@ from vllm_torchtpu.layers.adapter.quantization import fp4_moe_requant
 from vllm_torchtpu.layers.adapter.quantization.configs import (
     VllmQuantConfig,
     VllmQuantLinearConfig,
+    set_kv_cache_dummy_scales,
     should_quantize_on_load,
 )
 from vllm_torchtpu.layers.adapter.quantization.online_fp8 import (
@@ -814,9 +816,19 @@ class VllmFp8Config(Fp8Config, VllmQuantConfig):
             return VllmFp8LinearMethodTPU(self, self.get_linear_config(layer))
 
         if isinstance(layer, Attention):
-            return None
+            return VllmFp8KVCacheMethod(self)
 
         return None
+
+
+class VllmFp8KVCacheMethod(Fp8KVCacheMethod):
+    """FP8 KV-cache method preserving sentinel dummy-load scales on TPU."""
+
+    def create_weights(self, layer: torch.nn.Module) -> None:
+        super().create_weights(layer)
+        # Preserve KVCacheScaleParameter's -1.0 "unloaded" sentinel;
+        # process_weights_after_loading resolves all-negative scales to 1.0.
+        set_kv_cache_dummy_scales(layer, value=-1.0)
 
 
 class VllmFp8MoEMethodTPU(TpuMoEActivationMixin, Fp8MoEMethod):
