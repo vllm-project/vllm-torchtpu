@@ -517,7 +517,9 @@ def _reusable_walk(
             source = block_table_obj.get_cpu_tensor().numpy()
             rows = source[ctx.start_index : ctx.start_index + num_rows, :width]
             staged = cached.packed[offset : offset + num_rows * width]
-            if not np.array_equal(staged, rows.reshape(-1)):
+            # Byte equality of same-dtype arrays in C order is value equality,
+            # at a fraction of np.array_equal's cost on these small rows.
+            if rows.dtype != staged.dtype or rows.tobytes() != staged.tobytes():
                 return None
         offset += num_reqs_padded * width
     runner._staged_walks.move_to_end(key)
