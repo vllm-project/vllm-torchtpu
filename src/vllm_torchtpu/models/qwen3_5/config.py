@@ -36,7 +36,8 @@ if TYPE_CHECKING:
 def apply_defaults(vllm_config: VllmConfig) -> None:
     """Direct dispatch of the runner's compiled helper programs
     (``compile_options.CompileOptions.fast_compiled_call``), the lean model
-    forward (``lean_aot_forward``) and worker CPU pinning (``cpu_pinning``):
+    forward (``lean_aot_forward``), direct calls of single-partition programs
+    (``direct_split_call``) and worker CPU pinning (``cpu_pinning``):
     at 4 concurrent decodes the step's host loop, not the device, sets the
     decode period."""
     additional = cast("dict[str, Any]", vllm_config.additional_config)
@@ -46,6 +47,7 @@ def apply_defaults(vllm_config: VllmConfig) -> None:
     if isinstance(section, dict):
         section.setdefault("fast_compiled_call", True)
         section.setdefault("lean_aot_forward", True)
+        section.setdefault("direct_split_call", True)
 
 
 class TPUQwen3_5MoeForConditionalGenerationConfig(VerifyAndUpdateConfig):

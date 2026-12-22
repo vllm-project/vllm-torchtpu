@@ -69,6 +69,7 @@ def test_hook_runs_upstream_hook_and_turns_on_the_host_options(architecture):
     options = compile_options.get(vllm_config)
     assert options.fast_compiled_call is True
     assert options.lean_aot_forward is True
+    assert options.direct_split_call is True
     assert cpu_pinning.enabled(vllm_config) is True
 
 
@@ -80,6 +81,7 @@ def test_hook_keeps_the_users_values():
             compile_options.SECTION: {
                 "fast_compiled_call": False,
                 "lean_aot_forward": False,
+                "direct_split_call": False,
             },
             cpu_pinning.KEY: False,
         },
@@ -90,6 +92,7 @@ def test_hook_keeps_the_users_values():
     options = compile_options.get(vllm_config)
     assert options.fast_compiled_call is False
     assert options.lean_aot_forward is False
+    assert options.direct_split_call is False
     assert cpu_pinning.enabled(vllm_config) is False
 
 
