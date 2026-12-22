@@ -5000,6 +5000,11 @@ class TestBootstrapUnits(unittest.TestCase):
             "[Docs] Small comment tweak (#101)",
         )
 
+        def suite_note(rec: _RunRecorder) -> str:
+            notes = [n for _, ctx, n in rec.annotations if ctx == "ci-suite"]
+            self.assertEqual(len(notes), 1, rec.annotations)
+            return notes[0]
+
         # PR #101 requested precheck-only behind code PR #100 -> must still run TPU.
         rec_mixed = self._run_bootstrap(
             mq_env,
@@ -5010,7 +5015,7 @@ class TestBootstrapUnits(unittest.TestCase):
             },
         )
         self.assertEqual(rec_mixed.mq_extras_calls, ["100", "101"])
-        self.assertTrue(rec_mixed.annotations[0][2].startswith("CI suite: pr: "))
+        self.assertTrue(suite_note(rec_mixed).startswith("CI suite: pr: "))
 
         # PR #100 requested perf-eval, PR #101 requested none -> batch runs perf-eval.
         rec_perf = self._run_bootstrap(
@@ -5022,9 +5027,7 @@ class TestBootstrapUnits(unittest.TestCase):
             },
         )
         self.assertEqual(rec_perf.mq_extras_calls, ["100", "101"])
-        self.assertTrue(
-            rec_perf.annotations[0][2].startswith("CI suite: pr+perf-eval: ")
-        )
+        self.assertTrue(suite_note(rec_perf).startswith("CI suite: pr+perf-eval: "))
 
         # Both PRs requested precheck-only -> batch stays CPU-only.
         rec_both_pre = self._run_bootstrap(
@@ -5035,17 +5038,70 @@ class TestBootstrapUnits(unittest.TestCase):
                 "101": (("precheck-only",), "alice", None),
             },
         )
+        self.assertEqual(rec_both_pre.mq_extras_calls, ["100", "101"])
+        self.assertTrue(suite_note(rec_both_pre).startswith("CI suite: pr+cpu-only: "))
+
+        # Merge-commit subject ("Merge pull request #N ...") is parsed too.
+        rec_merge_commit = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=(
+                "Merge pull request #100 from alice/feat",
+                "[Docs] Small comment tweak (#101)",
+            ),
+            mq_marker={
+                "100": (("perf-eval",), "bob", None),
+                "101": (("precheck-only",), "alice", None),
+            },
+        )
+        self.assertEqual(rec_merge_commit.mq_extras_calls, ["100", "101"])
         self.assertTrue(
-            rec_both_pre.annotations[0][2].startswith("CI suite: pr+cpu-only: ")
+            suite_note(rec_merge_commit).startswith("CI suite: pr+perf-eval: ")
         )
 
-        # If git log fails, fail closed: ignore precheck-only so TPU is not skipped.
-        rec_fail_closed = self._run_bootstrap(
-            mq_env,
-            mq_marker=(("precheck-only",), "alice", None),
-            fail_git_prefixes=(("log",),),
-        )
-        self.assertTrue(rec_fail_closed.annotations[0][2].startswith("CI suite: pr: "))
+        # Fail closed (annotate ci-merge-extras + BootstrapError) whenever the
+        # merge group cannot be completely enumerated: unparseable subject in a
+        # multi-commit group, git log failure, or failed ancestry verification.
+        for name, kwargs in (
+            (
+                "unparseable_subject",
+                {
+                    "mq_log_subjects": (
+                        "[Core] Real code change (#100)",
+                        "unparseable subject",
+                    ),
+                    "mq_marker": {
+                        "100": (("precheck-only",), "bob", None),
+                        "101": (("precheck-only",), "alice", None),
+                    },
+                },
+            ),
+            (
+                "git_log_failed",
+                {
+                    "mq_marker": (("precheck-only",), "alice", None),
+                    "fail_git_prefixes": (("log",),),
+                },
+            ),
+            (
+                "ancestry_failed",
+                {
+                    "mq_marker": (("perf-eval",), "alice", None),
+                    "fail_git_prefixes": (("merge-base",),),
+                },
+            ),
+        ):
+            with self.subTest(fail_closed=name):
+                rec_err = self._run_bootstrap(
+                    mq_env, raises=bp.BootstrapError, **kwargs
+                )
+                err_notes = [
+                    (style, body)
+                    for style, ctx, body in rec_err.annotations
+                    if ctx == "ci-merge-extras"
+                ]
+                self.assertEqual(len(err_notes), 1, rec_err.annotations)
+                self.assertEqual(err_notes[0][0], "error")
+                self.assertIn("PR #101", err_notes[0][1])
 
 
 if __name__ == "__main__":

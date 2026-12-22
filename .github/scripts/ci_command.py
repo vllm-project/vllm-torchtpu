@@ -62,7 +62,8 @@ HELP_TEXT = (
     "suite on top of latest `main` before merging. Optionally add `perf-eval` "
     "and/or `nightly-suite`, e.g. `/ci merge perf-eval`.\n"
     "- **`/ci merge precheck-only`**: queue for merge with prechecks only "
-    "(no TPU; not allowed on `releases/*`).\n"
+    "(no TPU, unless another PR in its merge group requires TPU; not allowed "
+    "on `releases/*`).\n"
     "- **`/ci cancel`**: stop this PR's running builds, take it out of the "
     "merge queue, and turn off auto-merge.\n"
     "- **`/ci help`**: show this list of commands.\n\n"
@@ -844,8 +845,9 @@ def handle_comment(
         )
         if extras == ["precheck-only"]:
             text = (
-                "Queued for merge with prechecks only (no TPU) once approved and "
-                "green. To leave the queue, click **Disable auto-merge** or "
+                "Queued for merge with prechecks only (no TPU, unless another "
+                "PR in its merge group requires TPU) once approved and green. "
+                "To leave the queue, click **Disable auto-merge** or "
                 "**Remove from queue** on the GitHub PR page.\n\n"
                 f"{marker}"
             )

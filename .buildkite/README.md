@@ -326,10 +326,13 @@ covers the whole build, and a build that stops early (above) still ends at the
 first CPU failure. Only a PR push that runs TPU keeps the CPU gate, since
 pushes are frequent and often broken.
 Merge-queue builds run at `post-merge` priority
-(11, uncapped), read optional `perf-eval`, `nightly-suite`, or `precheck-only`
-extras from the PR's `/ci merge` bot marker bound to the PR head SHA (and
-fail if they can't read it), and always run the `pr+nightly-suite` gate on
-`releases/vX.Y.Z` branches. `/ci precheck` builds (`CI_PRECHECK=1`) and PR
+(11, uncapped), combine optional `perf-eval`, `nightly-suite`, or `precheck-only`
+extras across every PR in the merge group from each PR's `/ci merge` bot marker
+bound to its head SHA (additive extras are unioned across the group,
+`precheck-only` applies only when every PR in the group requested it, and the
+build fails closed if the group's PRs or any marker cannot be read), and always
+run the `pr+nightly-suite` gate on `releases/vX.Y.Z` branches. `/ci precheck`
+builds (`CI_PRECHECK=1`) and PR
 pushes when `CI_PR_PUSH_CPU_ONLY=1` (except PRs targeting `releases/vX.Y.Z`,
 which keep running TPU on push while off the merge queue) select `pr+cpu-only`
 (stage 0 only, no TPU).

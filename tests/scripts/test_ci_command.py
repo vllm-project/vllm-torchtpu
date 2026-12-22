@@ -550,8 +550,9 @@ class TestCiCommand(unittest.TestCase):
         reply, calls = self._run("/ci merge precheck-only", role="maintain")
         self.assertEqual(
             reply,
-            "Queued for merge with prechecks only (no TPU) once approved and "
-            "green. To leave the queue, click **Disable auto-merge** or "
+            "Queued for merge with prechecks only (no TPU, unless another "
+            "PR in its merge group requires TPU) once approved and green. "
+            "To leave the queue, click **Disable auto-merge** or "
             "**Remove from queue** on the GitHub PR page.\n\n"
             "<!-- ci-merge-extras: precheck-only -->\n"
             "<!-- ci-merge-actor: alice -->\n"

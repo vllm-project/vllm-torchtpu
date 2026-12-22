@@ -1069,13 +1069,18 @@ def _pr_changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]
     return [line for line in tree.stdout.splitlines() if line]
 
 
+def _merge_queue_diff_base(ctx: BuildContext) -> str:
+    """Return the git ref representing the base commit of a merge group."""
+    return ctx.merge_queue_base_commit or f"origin/{ctx.merge_queue_base_branch}"
+
+
 def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
     """Return files changed by a PR, merge-queue, or non-scheduled commit build."""
     if ctx.is_ci_command:
         return []
     if ctx.is_merge_queue:
+        diff_base = _merge_queue_diff_base(ctx)
         if ctx.merge_queue_base_commit:
-            diff_base = ctx.merge_queue_base_commit
             fetch_ok = (
                 _git(
                     "fetch", "origin", diff_base, "--depth=20", "--quiet", env=env
@@ -1084,7 +1089,6 @@ def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
             )
         else:
             base = ctx.merge_queue_base_branch
-            diff_base = f"origin/{base}"
             ref = f"+refs/heads/{base}:refs/remotes/origin/{base}"
             fetch_ok = (
                 _git(
@@ -1230,19 +1234,25 @@ def combine_merge_queue_extras(
 
 
 def _merge_queue_group_pr_numbers(
-    ctx: BuildContext, *, env: Mapping[str, str]
-) -> tuple[tuple[str, ...], bool]:
-    """Return `(pr_numbers, complete)` for all PRs in a merge group.
+    ctx: BuildContext, head_pr: str, *, env: Mapping[str, str]
+) -> tuple[tuple[str, ...], str | None]:
+    """Return `(pr_numbers, error)` for all PRs in a merge group.
 
     Uses the commit range `diff_base..ctx.commit` already fetched by
-    `_changed_files`. `complete` is `False` if git log fails or a multi-commit
-    merge group contains a commit whose PR number cannot be parsed (in which
-    case the caller must not honor `precheck-only`).
+    `_changed_files` and verifies `diff_base` is an ancestor of `ctx.commit`
+    so a shallow fetch boundary or missing base cannot silently truncate the
+    group. Returns a non-None `error` if ancestry verification or `git log`
+    fails, or if a multi-commit group contains a commit whose PR number cannot
+    be parsed, so the caller can fail closed rather than drop requested extras.
     """
-    head_pr = ctx.merge_queue_pr_number
-    if not head_pr:
-        return (), False
-    diff_base = ctx.merge_queue_base_commit or f"origin/{ctx.merge_queue_base_branch}"
+    diff_base = _merge_queue_diff_base(ctx)
+    if (
+        _git("merge-base", "--is-ancestor", diff_base, ctx.commit, env=env).returncode
+        != 0
+    ):
+        return (head_pr,), (
+            f"could not verify merge-group ancestry ({diff_base}..{ctx.commit})"
+        )
     res = _git(
         "log",
         "--first-parent",
@@ -1252,19 +1262,20 @@ def _merge_queue_group_pr_numbers(
         env=env,
     )
     if res.returncode != 0:
-        return (head_pr,), False
+        return (head_pr,), f"git log failed for {diff_base}..{ctx.commit}"
 
     subjects = [line.strip() for line in res.stdout.splitlines() if line.strip()]
     if not subjects:
-        return (head_pr,), True
+        return (head_pr,), None
 
     pr_numbers: list[str] = []
-    complete = True
     for subject in subjects:
         match = _MERGED_PR_RE.search(subject) or _MERGE_COMMIT_PR_RE.match(subject)
         if match is None:
             if len(subjects) > 1:
-                complete = False
+                return (head_pr,), (
+                    f"could not parse PR number from merge-group commit {subject!r}"
+                )
             continue
         pr_num = match.group(1)
         if pr_num not in pr_numbers:
@@ -1272,7 +1283,7 @@ def _merge_queue_group_pr_numbers(
 
     if head_pr not in pr_numbers:
         pr_numbers.append(head_pr)
-    return tuple(pr_numbers), complete
+    return tuple(pr_numbers), None
 
 
 def _merge_queue_pr_extras(
@@ -2049,7 +2060,25 @@ def run_bootstrap(
         and not _RELEASE_BRANCH_RE.match(ctx.merge_queue_base_branch)
         and ctx.merge_queue_pr_number
     ):
-        group_prs, group_complete = _merge_queue_group_pr_numbers(ctx, env=child_env)
+        head_pr = ctx.merge_queue_pr_number
+        group_prs, group_err = _merge_queue_group_pr_numbers(
+            ctx, head_pr, env=child_env
+        )
+        if group_err is not None:
+            msg = (
+                f"ERROR: could not enumerate PRs in merge group for PR "
+                f"#{head_pr}: {group_err}. Re-queue PR #{head_pr} to retry."
+            )
+            _agent(
+                "annotate",
+                "--style",
+                "error",
+                "--context",
+                "ci-merge-extras",
+                msg,
+                env=child_env,
+            )
+            raise BootstrapError(msg)
         per_pr_extras: list[tuple[str, ...]] = []
         for pr_num in group_prs:
             pr_extras: tuple[str, ...] = ()
@@ -2068,11 +2097,19 @@ def run_bootstrap(
                 if attempt < _MQ_EXTRAS_ATTEMPTS:
                     time.sleep(_MQ_EXTRAS_RETRY_SECONDS * attempt)
             if mq_err is not None:
-                msg = (
-                    f"ERROR: could not read /ci merge extras for PR "
-                    f"#{pr_num}: {mq_err}. Add the PR to the merge "
-                    "queue again to retry."
-                )
+                if pr_num == head_pr:
+                    msg = (
+                        f"ERROR: could not read /ci merge extras for PR "
+                        f"#{pr_num}: {mq_err}. Add the PR to the merge "
+                        "queue again to retry."
+                    )
+                else:
+                    msg = (
+                        f"ERROR: could not read /ci merge extras for PR "
+                        f"#{pr_num} in the merge group of PR #{head_pr}: "
+                        f"{mq_err}. Add PR #{head_pr} to the merge queue "
+                        "again to retry."
+                    )
                 _agent(
                     "annotate",
                     "--style",
@@ -2091,12 +2128,6 @@ def run_bootstrap(
             per_pr_extras.append(pr_extras)
 
         mq_extras = combine_merge_queue_extras(per_pr_extras)
-        if not group_complete and "precheck-only" in mq_extras:
-            print(
-                "Could not verify all PRs in merge group; "
-                "ignoring precheck-only to keep TPU checks enabled."
-            )
-            mq_extras = tuple(e for e in mq_extras if e != "precheck-only")
         if len(group_prs) > 1:
             joined_prs = ", ".join(f"#{n}" for n in group_prs)
             joined_extras = ", ".join(mq_extras) if mq_extras else "none"
