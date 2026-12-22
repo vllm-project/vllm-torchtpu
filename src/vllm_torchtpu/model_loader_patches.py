@@ -562,7 +562,8 @@ def _resolve_auto_runai_memory_limit(vllm_config: "VllmConfig") -> int | None:
         return int(additional_config[TPU_AUTO_RUNAI_MEMORY_LIMIT_KEY])
 
     parallel_config = vllm_config.parallel_config
-    if not parallel_config.use_ray:
+    is_external = parallel_config.distributed_executor_backend == "external_launcher"
+    if not (parallel_config.use_ray or is_external):
         return None
 
     raw_local_world = os.environ.get("LOCAL_WORLD_SIZE", "")
@@ -570,22 +571,28 @@ def _resolve_auto_runai_memory_limit(vllm_config: "VllmConfig") -> int | None:
         return None
     from vllm_torchtpu import utils
 
-    job_ranks = parallel_config.world_size * utils.get_dp_size(parallel_config)
+    job_ranks = (
+        parallel_config.world_size
+        if is_external
+        else parallel_config.world_size * utils.get_dp_size(parallel_config)
+    )
     local_ranks = min(int(raw_local_world), job_ranks)
     if local_ranks <= 1:
         return None
-    ray_limit = _default_runai_memory_limit(local_ranks)
+    limit = _default_runai_memory_limit(local_ranks)
+    launcher_label = "external_launcher" if is_external else "Ray"
     logger.info_once(
         "Defaulting %s memory_limit to %d bytes (%.2f GiB) per "
-        "rank across %d local Ray TPU ranks (override via "
+        "rank across %d local %s TPU ranks (override via "
         "--model-loader-extra-config '{\"memory_limit\": ...}' or "
         "RUNAI_STREAMER_MEMORY_LIMIT).",
         load_config.load_format,
-        ray_limit,
-        ray_limit / (1 << 30),
+        limit,
+        limit / (1 << 30),
         local_ranks,
+        launcher_label,
     )
-    return ray_limit
+    return limit
 
 
 def patch_runai_file_streamer_memory_limit() -> None:

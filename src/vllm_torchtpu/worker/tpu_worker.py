@@ -100,7 +100,9 @@ def _configure_tpu_process_env(
         os.environ.pop("WORLD_SIZE", None)
 
 
-def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
+def _reconcile_tpu_visible_device_paths(
+    local_world_size: int, *, preserve_single_path: bool = False
+) -> None:
     """Clear an inherited ``TPU_VISIBLE_DEVICE_PATHS`` when per-rank binding applies.
 
     ``libtpu`` prioritizes ``TPU_VISIBLE_DEVICE_PATHS`` over ``TPU_VISIBLE_CHIPS``
@@ -116,7 +118,7 @@ def _reconcile_tpu_visible_device_paths(local_world_size: int) -> None:
         return
     paths = [p.strip() for p in raw_paths.split(",") if p.strip()]
     reasons: list[str] = []
-    if local_world_size > 1:
+    if local_world_size > 1 and not (preserve_single_path and len(paths) == 1):
         reasons.append(f"local_world_size={local_world_size}")
     if len(paths) > 1:
         reasons.append(f"multiple device paths ({len(paths)})")
@@ -412,10 +414,7 @@ class TPUWorker(WorkerBase):
             local_rank_for_init = binding.init_local_rank
             dist_world_size = binding.world_size
             dist_init_method = self.distributed_init_method
-            # Physical chip pinning belongs to the external launcher (chip=None):
-            # keep a single-path TPU_VISIBLE_DEVICE_PATHS while still clearing
-            # pod-wide multi-path lists (len(paths) > 1).
-            tpu_device_local_world = 1
+            tpu_device_local_world = binding.slice_local_world_size
             os.environ.update(binding.as_env())
             # Preserve TorchTPU's ppid-keyed node-local store on full-host
             # external_launcher cohorts (1 node gather instead of per-rank), and
@@ -692,7 +691,12 @@ class TPUWorker(WorkerBase):
                     binding.local_world_size,
                 )
 
-        _reconcile_tpu_visible_device_paths(tpu_device_local_world)
+        _reconcile_tpu_visible_device_paths(
+            tpu_device_local_world,
+            preserve_single_path=(
+                pc.distributed_executor_backend == "external_launcher"
+            ),
+        )
 
         if not self.devices:
             self.devices = [torch.device("tpu")]

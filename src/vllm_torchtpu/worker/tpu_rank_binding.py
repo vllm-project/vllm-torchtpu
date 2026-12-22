@@ -306,7 +306,11 @@ def get_tpu_worker_binding(
             )
         # ExternalLauncher already supplies a DP-global rank and world.
         dp_size = parallel_config.data_parallel_size
-        dp_rank = parallel_config.data_parallel_index or 0
+        dp_rank = (
+            parallel_config.data_parallel_index
+            if parallel_config.data_parallel_index is not None
+            else getattr(parallel_config, "data_parallel_rank", 0)
+        )
         executor_binding = _slice_binding_from_env(
             env,
             parallel_config=parallel_config,
