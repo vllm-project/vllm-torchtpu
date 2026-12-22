@@ -13,14 +13,14 @@
 # limitations under the License.
 
 # Temporary canary configuration for evaluating Mergify Merge Queue on
-# `epic/mergify-canary` ONLY. No rule matches `main`, so `main` stays
+# `mq-canary` ONLY. No rule matches `main`, so `main` stays
 # exclusively on GitHub Merge Queue.
 queue_rules:
   - name: epic-precheck
     batch_size: 3
     batch_max_wait_time: 1 min
     queue_conditions:
-      - base = epic/mergify-canary
+      - base = mq-canary
       - label = mergify-precheck
       - "-label = mergify-queue"
       - "-draft"
@@ -32,7 +32,7 @@ queue_rules:
     batch_size: 3
     batch_max_wait_time: 1 min
     queue_conditions:
-      - base = epic/mergify-canary
+      - base = mq-canary
       - label = mergify-queue
       - "-label = mergify-precheck"
       - "-draft"
@@ -41,9 +41,9 @@ queue_rules:
     merge_method: squash
 
 pull_request_rules:
-  - name: Enqueue canary PRs on epic/mergify-canary
+  - name: Enqueue canary PRs on mq-canary
     conditions:
-      - base = epic/mergify-canary
+      - base = mq-canary
       - or:
           - label = mergify-precheck
           - label = mergify-queue
