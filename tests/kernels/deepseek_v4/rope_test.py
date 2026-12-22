@@ -259,6 +259,9 @@ class RopeQuantTest(parameterized.TestCase):
         cos_sin = jnp.zeros((128, ROTARY_DIM), dtype=jnp.float32)
         with pytest.raises(ValueError, match="quantization requires head_dim == 128"):
             rope_quant(x, cos_sin, quant_dtype=jnp.float8_e4m3fn)
+
+    def test_validation_errors(self):
+        """Invalid token alignments and head_dim arguments raise ValueError."""
         with pytest.raises(ValueError, match="requires num_tokens divisible by 128"):
             rope_quant(
                 jnp.zeros((64, 128), dtype=jnp.bfloat16),
@@ -275,6 +278,20 @@ class RopeQuantTest(parameterized.TestCase):
             rope_quant(
                 jnp.zeros((129, 256), dtype=jnp.bfloat16),
                 jnp.zeros((129, ROTARY_DIM), dtype=jnp.float32),
+                quant_dtype=jnp.float8_e4m3fn,
+                head_dim=128,
+            )
+        with pytest.raises(ValueError, match="does not match 3D"):
+            rope_quant(
+                jnp.zeros((8, 2, 128), dtype=jnp.bfloat16),
+                jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32),
+                quant_dtype=jnp.float8_e4m3fn,
+                head_dim=256,
+            )
+        with pytest.raises(ValueError, match="must be divisible by head_dim"):
+            rope_quant(
+                jnp.zeros((8, 192), dtype=jnp.bfloat16),
+                jnp.zeros((8, ROTARY_DIM), dtype=jnp.float32),
                 quant_dtype=jnp.float8_e4m3fn,
                 head_dim=128,
             )
@@ -329,11 +346,10 @@ class QNormRopeTest(parameterized.TestCase):
         out_3d = qnorm_rope(x_3d, cos_sin, eps=1e-6, inverse=False)
         out_2d = qnorm_rope(x_2d, cos_sin, eps=1e-6, inverse=False, head_dim=head_dim)
         assert out_2d.shape == shape_3d
-        if num_tokens == 120:
-            # On (120, 128, 512), 3D(tile_n=60) and 3D(tile_n=40) are bit-exact,
-            # while 2D(tile_n=40) differs by 1 bf16 ULP at 3 exact midpoint ties
-            # (f32 low16 == 0x8000) on row (103, 91) from Mosaic's 2D in-VMEM
-            # reshape lowering.
+        if (num_tokens, num_heads, head_dim) == (120, 128, 512):
+            # Mosaic's 2D in-VMEM reshape lowering can shift fp32 reduction
+            # rounding by 1 bf16 ULP on exact midpoint ties (3D(60) and 3D(40)
+            # are bit-exact).
             u_3d = np.asarray(out_3d).view(np.uint16).astype(np.int32)
             u_2d = np.asarray(out_2d).view(np.uint16).astype(np.int32)
             assert int(np.max(np.abs(u_2d - u_3d))) <= 1
