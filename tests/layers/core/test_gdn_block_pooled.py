@@ -123,6 +123,7 @@ def test_block_splits_the_projection_and_norms_the_kernel_output(monkeypatch):
     )
     assert seen["kwargs"]["conv_weight_transposed"]
     assert seen["kwargs"]["raw_ba_column"] is None
+    assert not seen["kwargs"]["single_launch"]
     assert out.shape == (T, N_V * D) and out.dtype == jnp.bfloat16
 
     ref = RMSNormGated.forward_static(
@@ -193,3 +194,4 @@ def test_block_hands_a_tile_aligned_projection_output_over_raw(monkeypatch):
     qkv, b, a = seen["args"][:3]
     assert qkv is x and b is x and a is x
     assert seen["kwargs"]["raw_ba_column"] == z_end
+    assert seen["kwargs"]["single_launch"]

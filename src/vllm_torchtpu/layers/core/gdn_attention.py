@@ -43,6 +43,10 @@ _LANE_TILE = 128
 # kernel's tile budgets do not count (a 64-row PER_SEQ tile at 2048 columns
 # stages ~9 MiB; the 2.4T TP32 rank has 768).
 _RAW_MAX_QKV = 2048
+# Token buckets up to which the block op runs the GDN kernel's two segments as
+# one launch: the decode and verify buckets, where PER_SEQ is mostly empty (a
+# short prefill in them runs in the same launch).
+_SINGLE_LAUNCH_MAX_TOKENS = 128
 
 
 def _gdn_tp_axis_name(mesh: jax.sharding.Mesh) -> str | None:
@@ -857,6 +861,7 @@ def run_jax_gdn_attention_pooled_local(
     num_spec_tokens: int = 0,
     conv_weight_transposed: bool = False,
     raw_ba_column: int | None = None,
+    single_launch: bool = False,
 ) -> tuple[jnp.ndarray, jnp.ndarray]:
     """GDN attention over the unified block pool.
 
@@ -897,6 +902,7 @@ def run_jax_gdn_attention_pooled_local(
         prefill_ckpt_indices=prefill_ckpt_indices,
         conv_weight_transposed=conv_weight_transposed,
         raw_ba_column=raw_ba_column,
+        single_launch=single_launch,
     )
     return pool.reshape(pool_shape), output
 
@@ -1183,6 +1189,7 @@ def run_jax_gdn_block_pooled_local(
         num_spec_tokens=num_spec_tokens,
         conv_weight_transposed=True,
         raw_ba_column=z_end if raw else None,
+        single_launch=raw and num_tokens <= _SINGLE_LAUNCH_MAX_TOKENS,
     )
     normed = gated_rms_norm_silu(
         core.reshape(num_tokens, n_v, d_v),

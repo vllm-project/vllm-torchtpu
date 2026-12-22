@@ -360,6 +360,38 @@ def outer_kernel(
     _run()
 
 
+def _both_segments_kernel(
+    metadata_refs: tuple[memory_ref.MetadataRef, memory_ref.MetadataRef],
+    act_refs: tuple[jax.Array, jax.Array, jax.Array],
+    states_ref: jax.Array | tuple[jax.Array, jax.Array],
+    in_act_ref: jax.Array | None,
+    weights_ref: memory_ref.WeightRefs,
+    out_ref: jax.Array,
+    states_out_ref: jax.Array | tuple[jax.Array, jax.Array],
+    *,
+    cfgs: tuple[config.GDNConfig, config.GDNConfig],
+):
+    """outer_kernel of the BATCHED segment, then of the PER_SEQ one, on the
+    same activations, output and states, each with its own config, metadata
+    and scratch."""
+    for metadata_ref, cfg in zip(metadata_refs, cfgs, strict=True):
+
+        def segment(metadata_ref=metadata_ref, cfg=cfg, **scratch_refs):
+            outer_kernel(
+                metadata_ref,
+                *act_refs,
+                states_ref,
+                in_act_ref,
+                weights_ref,
+                out_ref,
+                states_out_ref,
+                **scratch_refs,
+                cfg=cfg,
+            )
+
+        pl.run_scoped(segment, **cfg.get_scratch_shape_dict())
+
+
 FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "n_kq",
     "n_v",
@@ -382,6 +414,7 @@ FUSED_CONV1D_GDN_STATIC_ARGNAMES: tuple[str, ...] = (
     "kernel_conv_weight_dtype",
     "conv_weight_transposed",
     "raw_ba_column",
+    "single_launch",
 )
 
 
@@ -426,6 +459,7 @@ def fused_conv1d_gdn(
     kernel_conv_weight_dtype: jnp.dtype = jnp.float32.dtype,
     conv_weight_transposed: bool = False,
     raw_ba_column: int | None = None,
+    single_launch: bool = False,
     # TODO: Calculate tile size based on input dimensions.
     decode_tile_size: int = 4,
     mixed_tile_size: int = 64,
@@ -514,6 +548,9 @@ def fused_conv1d_gdn(
             kernels DMA row blocks of it and cast in VMEM, so no XLA slice,
             convert or relayout runs. batch_size must be a whole number of
             HBM row tiles.
+        single_launch: Run the BATCHED and PER_SEQ segments in one kernel
+            instead of two, so a decode or verify step launches no empty
+            PER_SEQ kernel and the output needs no hand-over between calls.
         decode_tile_size: Tile size along sequence dimension for decode sequences.
             Ignored when TPU_ENABLE_GDN_DYNAMIC_TILING is set.
         mixed_tile_size: Tile size along token/chunk dimension for prefill/mixed
@@ -772,11 +809,7 @@ def fused_conv1d_gdn(
     hbm_spec = pl.BlockSpec(memory_space=pltpu.HBM)
     weights_spec = jax.tree.map(lambda _: vmem_spec, weights)
 
-    def call_kernel(
-        in_states: jax.Array | tuple[jax.Array, jax.Array],
-        in_act: jax.Array | None,
-        mode: config.GDNMode,
-    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+    def make_cfg(mode: config.GDNMode) -> config.GDNConfig:
         if mode == config.GDNMode.PER_SEQ:
             tile_size = mixed_tile_size
             # Prefill / mixed sequences keep a single state checkpoint.
@@ -795,7 +828,7 @@ def fused_conv1d_gdn(
                 padded_batch_size,
             )
 
-        cfg = config.GDNConfig(
+        return config.GDNConfig(
             mode=mode,
             batch_size=padded_batch_size,
             kernel_size=kernel_size,
@@ -824,10 +857,11 @@ def fused_conv1d_gdn(
             raw_ba_column=raw_ba_column or 0,
         )
 
-        # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
-        # but will be CSEed by compiler.
-        if mode != config.GDNMode.PER_SEQ:
-            metadata_obj = metadata.compute_batched_seq_metadata(
+    # Step 6: Metadata preprocessing. Will be executed multiple times per-layer
+    # but will be CSEed by compiler.
+    def make_metadata(cfg: config.GDNConfig) -> memory_ref.MetadataRef:
+        if cfg.mode != config.GDNMode.PER_SEQ:
+            return metadata.compute_batched_seq_metadata(
                 cfg=cfg,
                 seq_lens=seq_lens,
                 query_start_loc=query_start_loc,
@@ -836,20 +870,67 @@ def fused_conv1d_gdn(
                 end_seq=distribution[0],
                 ckpt_indices=ckpt_indices,
             )
-        else:
-            metadata_obj = metadata.compute_per_seq_metadata(
-                cfg=cfg,
-                seq_lens=seq_lens,
-                query_start_loc=query_start_loc,
-                state_indices=state_indices,
-                read_offsets=read_offsets,
-                start_seq=distribution[0],
-                end_seq=distribution[-1],
-                ckpt_indices=ckpt_indices,
-                prefill_ckpt_offsets=prefill_ckpt_offsets,
-                prefill_ckpt_indices=prefill_ckpt_indices,
-            )
+        return metadata.compute_per_seq_metadata(
+            cfg=cfg,
+            seq_lens=seq_lens,
+            query_start_loc=query_start_loc,
+            state_indices=state_indices,
+            read_offsets=read_offsets,
+            start_seq=distribution[0],
+            end_seq=distribution[-1],
+            ckpt_indices=ckpt_indices,
+            prefill_ckpt_offsets=prefill_ckpt_offsets,
+            prefill_ckpt_indices=prefill_ckpt_indices,
+        )
 
+    def call_both(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        # PER_SEQ writes into the output BATCHED wrote, as its own call does
+        # through the aliased `in_act`.
+        cfgs = (make_cfg(config.GDNMode.BATCHED), make_cfg(config.GDNMode.PER_SEQ))
+        metas = tuple(make_metadata(cfg) for cfg in cfgs)
+        acts = (qkv, b, a)
+        state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
+        state_pos = sum(len(meta) for meta in metas) + len(acts)
+        num_states = len(jax.tree.leaves(in_states))
+        aliases = {state_pos + i: 1 + i for i in range(num_states)}
+        out_shape = cfgs[0].get_out_shape()
+        in_act, in_out_spec = None, None
+        if zero_initialize_out:
+            in_act = out_shape = jnp.zeros_like(out_shape)
+            in_out_spec = hbm_spec
+            aliases[state_pos + num_states] = 0
+        return pl.pallas_call(
+            functools.partial(_both_segments_kernel, cfgs=cfgs),
+            out_shape=(out_shape, in_states),
+            in_specs=(
+                jax.tree.map(lambda _: smem_spec, metas),
+                jax.tree.map(lambda _: hbm_spec, acts),
+                state_spec,
+                in_out_spec,
+                weights_spec,
+            ),
+            out_specs=(hbm_spec, state_spec),
+            input_output_aliases=aliases,
+            compiler_params=pltpu.CompilerParams(
+                disable_bounds_checks=True,
+                vmem_limit_bytes=max(
+                    config.GDNConfig.get_vmem_limit_bytes(cfg.window_size)
+                    for cfg in cfgs
+                ),
+            ),
+            name=f"{cfgs[0].get_kernel_name()}_and_per_seq",
+            metadata=cfgs[0].get_metadata(),
+        )(metas, acts, in_states, in_act, weights)
+
+    def call_kernel(
+        in_states: jax.Array | tuple[jax.Array, jax.Array],
+        in_act: jax.Array | None,
+        mode: config.GDNMode,
+    ) -> tuple[jax.Array, jax.Array | tuple[jax.Array, jax.Array]]:
+        cfg = make_cfg(mode)
+        metadata_obj = make_metadata(cfg)
         metadata_spec = jax.tree.map(lambda _: smem_spec, metadata_obj)
         state_spec = jax.tree.map(lambda _: hbm_spec, in_states)
         scratch_shapes = cfg.get_scratch_shape_dict()
@@ -872,7 +953,7 @@ def fused_conv1d_gdn(
             in_out_spec = hbm_spec
             input_output_aliases[act_pos] = 0
 
-        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(window_size)
+        vmem_limit_bytes = config.GDNConfig.get_vmem_limit_bytes(cfg.window_size)
 
         return pl.pallas_call(
             functools.partial(outer_kernel, cfg=cfg),
@@ -911,10 +992,15 @@ def fused_conv1d_gdn(
         raise ValueError("batched_only and prefill_only are mutually exclusive")
 
     out_act, out_states = None, states
-    if not prefill_only:
-        out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
-    if not batched_only:
-        out_act, out_states = call_kernel(out_states, out_act, config.GDNMode.PER_SEQ)
+    if single_launch and not (prefill_only or batched_only):
+        out_act, out_states = call_both(states)
+    else:
+        if not prefill_only:
+            out_act, out_states = call_kernel(states, None, config.GDNMode.BATCHED)
+        if not batched_only:
+            out_act, out_states = call_kernel(
+                out_states, out_act, config.GDNMode.PER_SEQ
+            )
 
     out_act = out_act.reshape(padded_batch_size, -1)[:batch_size]
     # TODO: Ensure no reshape is needed and convert to assertion.
