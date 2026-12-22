@@ -541,9 +541,9 @@ def merge(out: jax.Array, lse: jax.Array, rank: jax.Array, table: np.ndarray, ax
 _F_SIB, _F_P2, _F_P3 = 0, 1, 2
 _F_HEAD = 3  # 4: the KV head attended at step i (chunk _F_CHUNK[i]'s)
 _F_CHUNK = 7  # 4: ORDER[i]
-_F_SIBCHUNK = 11  # 4: the sibling's chunk of KV head _F_HEAD[i]
-_F_KOFF = 15  # 4: query-head offset (0 / local) of _F_CHUNK[i]'s block in its KV head
-_F_SOFF = 19  # 4: the same of _F_SIBCHUNK[i]'s block
+_F_SIBSLOT = 11  # 4: the sibling's stage-1 slot for this rank's step-i partials
+_F_KOFF = 15  # 4: query-head offset (0 / 1 blocks) of _F_CHUNK[i]'s block in its KV head
+_F_SOFF = 19  # 4: the same of the sibling's block of KV head _F_HEAD[i]
 FUSED_FIELDS = 23
 # Step at which each rank's partner sends what a boundary consumes, as
 # `FusedMerge.boundary` runs it: the sibling's stage-1 partials of ORDER[i]
@@ -552,6 +552,10 @@ FUSED_FIELDS = 23
 # (sent at 1 / 2, consumed at 2 / 3), p3's stage-3 chunk (sent at 2).
 _SIB_SENT = (0, 2, 1, 3)
 _P2_SENT = (1, 2)
+# Stage-1 slot of ORDER[i]'s partials: ORDER[3]'s arrive (sibling step 3,
+# after its step-2 wait for this rank's step-2 partials) once ORDER[0]'s were
+# merged (boundary 1), so they share a slot.
+_S1_SLOT = (0, 1, 2, 0)
 
 
 def fused_table(table: np.ndarray, num_kv_heads: int) -> np.ndarray | None:
@@ -572,40 +576,39 @@ def fused_table(table: np.ndarray, num_kv_heads: int) -> np.ndarray | None:
     out = np.zeros((DCP, FUSED_FIELDS), np.int32)
     for r in range(DCP):
         s, p2, p3 = (int(table[k, r]) for k in (rh.SIB, rh.P2, rh.P3))
-        sib_chunks = list(table[rh.SIBORDER:rh.SIBORDER + 4, r])
-        sib_chunk = [next(k for k in sib_chunks if owner[k] // 2 == g) for g in head[r]]
         if tuple(step[s][int(g)] for g in head[r]) != _SIB_SENT:
             return None
         if tuple(1 + list(order[p2]).index(k) for k in order[r, 2:]) != _P2_SENT:
             return None
         if order[p3, 2] != order[r, 3]:
             return None
-        local = owner % 2  # a block's half of its KV head's query heads
+        # The sibling's chunk of each KV head this rank attends, and its slot.
+        sib_pos = [int(np.flatnonzero(head[s] == g)[0]) for g in head[r]]
         out[r, :3] = (s, p2, p3)
         out[r, _F_HEAD:_F_HEAD + 4] = head[r]
         out[r, _F_CHUNK:_F_CHUNK + 4] = order[r]
-        out[r, _F_SIBCHUNK:_F_SIBCHUNK + 4] = sib_chunk
-        out[r, _F_KOFF:_F_KOFF + 4] = local[order[r]]
-        out[r, _F_SOFF:_F_SOFF + 4] = local[sib_chunk]
+        out[r, _F_SIBSLOT:_F_SIBSLOT + 4] = [_S1_SLOT[j] for j in sib_pos]
+        out[r, _F_KOFF:_F_KOFF + 4] = owner[order[r]] % 2
+        out[r, _F_SOFF:_F_SOFF + 4] = owner[order[s, sib_pos]] % 2
     return out
 
 
 def fused_scratch(local: int, num_tokens: int, head_dim: int, lse_cols: int) -> list:
-    """`FusedMerge`'s scratch (the call's partials ``[4, 2 * local, T, D]``
-    bf16 and their LSEs ``[4, 2 * local, lse_cols]`` f32 are its outputs)."""
+    """`FusedMerge`'s scratch."""
     T, D, tp = num_tokens, head_dim, _padded(num_tokens)
     block = (local, T, D)
     side = (1, 2, local, tp)
     return [
-        pltpu.VMEM((4, *block), BF16), pltpu.VMEM((4, local, lse_cols), F32),  # stage 1 in
-        pltpu.VMEM((2, *block), F32), pltpu.VMEM((2, 1, local, T), F32),  # kept
+        pltpu.VMEM((3, *block), BF16), pltpu.VMEM((3, local, lse_cols), F32),  # stage 1 in
+        pltpu.VMEM((2, *block), BF16), pltpu.VMEM((2, local, lse_cols), F32),  # own, steps 0-1
         pltpu.VMEM((2, *block), BF16), pltpu.VMEM((2, *side), F32),  # s2 out
         pltpu.VMEM((2, *block), BF16), pltpu.VMEM((2, *side), F32),  # s2 in
         pltpu.VMEM((1, *block), BF16), pltpu.VMEM((1, *side), F32),  # s3 out
         pltpu.VMEM((1, *block), BF16), pltpu.VMEM((1, *side), F32),  # s3 in
-        pltpu.VMEM((2 * local, tp), F32),  # merge weight rows
+        pltpu.VMEM((6 * local, tp), F32),  # merge weight rows (up to 3 merges)
         pltpu.SemaphoreType.DMA((4, 2)),  # s1 send (by step)
-        pltpu.SemaphoreType.DMA((4, 2)),  # s1 recv (by chunk % 4)
+        pltpu.SemaphoreType.DMA((3, 2)),  # s1 recv (by slot)
+        pltpu.SemaphoreType.DMA((2, 2)),  # own copies
         pltpu.SemaphoreType.DMA((2, 2)),  # s2 send
         pltpu.SemaphoreType.DMA((2, 2)),  # s2 recv (by chunk % 2)
         pltpu.SemaphoreType.DMA((2,)),  # s3 send
@@ -616,30 +619,55 @@ def fused_scratch(local: int, num_tokens: int, head_dim: int, lse_cols: int) -> 
 def fused_vmem_bytes(local: int, num_tokens: int, head_dim: int, lse_cols: int) -> int:
     """`fused_scratch`'s bytes."""
     T, D, tp = num_tokens, head_dim, _padded(num_tokens)
-    block = local * T * D
+    block = local * T * D * 2
+    rows = local * lse_cols * 4
     side = 2 * local * tp * 4
-    total = 4 * block * 2 + 4 * local * lse_cols * 4  # stage 1 in
-    total += 2 * block * 4 + 2 * local * T * 4  # kept
-    total += 6 * (block * 2 + side)  # wire chunks
-    return total + 2 * local * tp * 4
+    return 5 * (block + rows) + 6 * (block + side) + 6 * local * tp * 4
+
+
+def _lse_chain(fac_ref, partials, hp, num_tokens, emit):
+    """`_lse_merge` of ``partials[0]`` with ``partials[1]``, its result with
+    ``partials[2]``, ...: each merge's arithmetic and order, so the bits of
+    merging them one call at a time (each result kept in f32), with the
+    intermediate values never stored. ``emit(h, o)`` per head."""
+    T = num_tokens
+    n = len(partials) - 1
+    la = partials[0][1]
+    for k in range(n):
+        lb = partials[k + 1][1]
+        m = jnp.maximum(la, lb)
+        m = jnp.where(m == -jnp.inf, 0.0, m)
+        wa, wb = jnp.exp(la - m), jnp.exp(lb - m)
+        s = wa + wb
+        inv = jnp.where(s > 0, 1.0 / jnp.where(s > 0, s, 1.0), 0.0)
+        fac_ref[2 * k * hp:(2 * k + 1) * hp, :T] = wa * inv
+        fac_ref[(2 * k + 1) * hp:(2 * k + 2) * hp, :T] = wb * inv
+        la = m + jnp.log(s)
+    fac = fac_ref[:2 * n * hp].T  # [tp, 2 * n * hp]
+    for h in range(hp):
+        o = partials[0][0](h)
+        for k in range(n):
+            a, b = 2 * k * hp + h, (2 * k + 1) * hp + h
+            o = o * fac[:T, a:a + 1] + partials[k + 1][0](h) * fac[:T, b:b + 1]
+        emit(h, o)
+    return la
 
 
 class FusedMerge:
     """`merge` (wire bf16) run by the attention call that writes the
-    partials: KV head ``_F_HEAD[i]``'s partials of all its query heads are
-    ``parts_ref[i]`` / ``lses_ref[i]`` after grid step i; `boundary(i)` (after
-    step i) runs that boundary's hops, the last writes ``y_ref``. Each block's
-    merges are `merge`'s (own / kept first, received second), so the output
-    has its bits."""
+    partials: after grid step i (KV head ``_F_HEAD[i]``, all its query heads
+    in ``o_ref`` / ``l_ref``, the step's output blocks) `boundary(i)` runs
+    that boundary's hops; the last writes ``y_ref``. Each block is merged as
+    `merge` merges it (own / kept first, received second), so the output has
+    its bits."""
 
-    def __init__(self, mref, parts_ref, lses_ref, had_ref, y_ref, scratch, *,
-                 local: int, num_tokens: int, head_dim: int, axis: str,
-                 interpret: bool):
-        (self.s1_o, self.s1_l, self.keep_o, self.keep_l, self.s2_src, self.s2_side,
+    def __init__(self, mref, had_ref, y_ref, scratch, *, local: int, num_tokens: int,
+                 head_dim: int, axis: str, interpret: bool):
+        (self.s1_o, self.s1_l, self.own_o, self.own_l, self.s2_src, self.s2_side,
          self.s2_in, self.s2_in_side, self.s3_src, self.s3_side, self.s3_in,
-         self.s3_in_side, self.fac_ref, self.s1_send, self.s1_recv, self.s2_send,
-         self.s2_recv, self.s3_send, self.s3_recv) = scratch
-        self.parts, self.lses, self.had, self.y = parts_ref, lses_ref, had_ref, y_ref
+         self.s3_in_side, self.fac_ref, self.s1_send, self.s1_recv, self.own_sem,
+         self.s2_send, self.s2_recv, self.s3_send, self.s3_recv) = scratch
+        self.had, self.y = had_ref, y_ref
         self.local, self.T, self.D = local, num_tokens, head_dim
         self.axis, self.interpret = axis, interpret
         row = 1 + mref[0] * FUSED_FIELDS
@@ -662,14 +690,20 @@ class FusedMerge:
     def _rows(self, f, i):
         return pl.ds(pl.multiple_of(self.field(f, i) * self.local, self.local), self.local)
 
-    def _sib_sends(self, i):
+    def _sib_sends(self, i, o_ref, l_ref):
         """Step i's partials of the sibling's block, raw, into its stage-1 slot."""
-        slot = jax.lax.rem(self.field(_F_SIBCHUNK, i), 4)
+        slot = self.field(_F_SIBSLOT, i)
         rows = self._rows(_F_SOFF, i)
-        return (self._remote(self.parts.at[i, rows], self.s1_o.at[slot], self.s1_send.at[i, 0],
-                             self.s1_recv.at[slot, 0], self.field(_F_SIB)),
-                self._remote(self.lses.at[i, rows], self.s1_l.at[slot], self.s1_send.at[i, 1],
-                             self.s1_recv.at[slot, 1], self.field(_F_SIB)))
+        dev = self.field(_F_SIB)
+        return (self._remote(o_ref.at[rows], self.s1_o.at[slot], self.s1_send.at[i, 0],
+                             self.s1_recv.at[slot, 0], dev),
+                self._remote(l_ref.at[rows], self.s1_l.at[slot], self.s1_send.at[i, 1],
+                             self.s1_recv.at[slot, 1], dev))
+
+    def _own_copies(self, i, o_ref, l_ref):
+        rows = self._rows(_F_KOFF, i)
+        return (pltpu.make_async_copy(o_ref.at[rows], self.own_o.at[i], self.own_sem.at[i, 0]),
+                pltpu.make_async_copy(l_ref.at[rows], self.own_l.at[i], self.own_sem.at[i, 1]))
 
     def _s2_sends(self, i):
         s = jax.lax.rem(self.field(_F_CHUNK, i), 2)
@@ -690,40 +724,28 @@ class FusedMerge:
     def _wait(ref, sem):
         pltpu.make_async_copy(ref, ref, sem).wait()
 
-    def _merge(self, a, b, emit):
-        return _lse_merge(self.fac_ref, a, b, 0, self.local, self.T, emit)
+    def _partial(self, o_ref, l_ref):
+        return (lambda h: o_ref[h].astype(F32), l_ref[:, :self.T], None)
 
-    def _own(self, i):
-        """Step i's partials of this rank's chunk ORDER[i]."""
+    def _own(self, i, o_ref, l_ref):
+        """Step i's partials of this rank's chunk ORDER[i]: the step's output
+        blocks at its own boundary, else the copy taken there (steps 0, 1)."""
+        if o_ref is None:
+            self._wait(self.own_o.at[i], self.own_sem.at[i, 0])
+            self._wait(self.own_l.at[i], self.own_sem.at[i, 1])
+            return self._partial(self.own_o.at[i], self.own_l.at[i])
         rows = self._rows(_F_KOFF, i)
-        o = self.parts.at[i, rows]
-        return (lambda h: o[h].astype(F32), self.lses[i, rows, :self.T], None)
+        return self._partial(o_ref.at[rows], l_ref.at[rows])
 
-    def _stage1(self, i):
-        """Waits for the sibling's partials of chunk ORDER[i]; ``(own, theirs)``."""
-        j = jax.lax.rem(self.field(_F_CHUNK, i), 4)
+    def _theirs(self, i):
+        """Waits for the sibling's partials of chunk ORDER[i]."""
+        j = _S1_SLOT[i]
         self._wait(self.s1_o.at[j], self.s1_recv.at[j, 0])
         self._wait(self.s1_l.at[j], self.s1_recv.at[j, 1])
-        theirs = (lambda h: self.s1_o[j, h].astype(F32), self.s1_l[j, :, :self.T], None)
-        return self._own(i), theirs
+        return self._partial(self.s1_o.at[j], self.s1_l.at[j])
 
     def _wired(self, q_ref, side_ref, s):
         return (lambda h: q_ref[s, h].astype(F32), side_ref[s, 0, _LSE, :, :self.T], None)
-
-    def _kept(self, s):
-        return (lambda h: self.keep_o[s, h], self.keep_l[s, 0], None)
-
-    def _to_wire(self, src, dst, side_dst, s):
-        def emit(h, o):
-            dst[s, h] = o.astype(BF16)
-
-        side_dst[s, 0, _LSE, :, :self.T] = self._merge(*src, emit)
-
-    def _to_keep(self, src, s):
-        def emit(h, o):
-            self.keep_o[s, h] = o
-
-        self.keep_l[s, 0] = self._merge(*src, emit)
 
     def _stage2_in(self, i):
         """Waits for p2's merge of chunk ORDER[i] (i = 2, 3)."""
@@ -732,30 +754,46 @@ class FusedMerge:
         self._wait(self.s2_in_side.at[s], self.s2_recv.at[s, 1])
         return self._wired(self.s2_in, self.s2_in_side, s)
 
-    def boundary(self, i: int):
+    def _to_wire(self, partials, dst, side_dst, s):
+        def emit(h, o):
+            dst[s, h] = o.astype(BF16)
+
+        side_dst[s, 0, _LSE, :, :self.T] = _lse_chain(
+            self.fac_ref, partials, self.local, self.T, emit)
+
+    def boundary(self, i: int, o_ref, l_ref):
         """The hops after grid step i (0..3), in the order that lets every wait
-        meet data already sent: the sibling's partials of step i go first."""
+        meet data already sent: the sibling's partials of step i go first.
+        ``o_ref [2 * local, T, D]`` / ``l_ref [2 * local, lse_cols]``: step i's
+        output blocks, reused by the pipeline two steps later."""
         if i == 0:
             # Every partner has entered the call: its scratch is live until
             # it has received all it waits for.
             pl.semaphore_wait(pltpu.get_barrier_semaphore(), 3)
-        for c in self._sib_sends(i):
+        if i:  # the previous step's blocks are reused by the next step
+            for c in self._sib_sends(i - 1, o_ref, l_ref):
+                c.wait_send()
+        for c in self._sib_sends(i, o_ref, l_ref):
             c.start()
+        if i < 2:
+            for c in self._own_copies(i, o_ref, l_ref):
+                c.start()
         if i == 1:
-            self._to_wire(self._stage1(0), self.s2_src, self.s2_side, 0)
+            self._to_wire((self._own(0, None, None), self._theirs(0)), self.s2_src,
+                          self.s2_side, 0)
             for c in self._s2_sends(0):
                 c.start()
         if i == 2:
-            self._to_keep(self._stage1(2), 0)
-            self._to_wire((self._kept(0), self._stage2_in(2)), self.s3_src, self.s3_side, 0)
+            self._to_wire((self._own(2, o_ref, l_ref), self._theirs(2), self._stage2_in(2)),
+                          self.s3_src, self.s3_side, 0)
             for c in self._s3_sends():
                 c.start()
-            self._to_wire(self._stage1(1), self.s2_src, self.s2_side, 1)
+            self._to_wire((self._own(1, None, None), self._theirs(1)), self.s2_src,
+                          self.s2_side, 1)
             for c in self._s2_sends(1):
                 c.start()
         if i == 3:
-            self._to_keep(self._stage1(3), 1)
-            self._to_keep((self._kept(1), self._stage2_in(3)), 1)
+            mine = (self._own(3, o_ref, l_ref), self._theirs(3), self._stage2_in(3))
             self._wait(self.s3_in.at[0], self.s3_recv.at[0])
             self._wait(self.s3_in_side.at[0], self.s3_recv.at[1])
             hadamard = self.had[...]
@@ -765,10 +803,10 @@ class FusedMerge:
                 o = jnp.dot(o.astype(BF16), hadamard, preferred_element_type=F32)
                 self.y[:, h * D:(h + 1) * D] = (o * (1.0 / D)).astype(BF16)
 
-            self._merge(self._kept(1), self._wired(self.s3_in, self.s3_in_side, 0), emit_out)
-            for j in range(4):
-                for c in self._sib_sends(j):
-                    c.wait_send()
+            _lse_chain(self.fac_ref, (*mine, self._wired(self.s3_in, self.s3_in_side, 0)),
+                       self.local, self.T, emit_out)
+            for c in self._sib_sends(3, o_ref, l_ref):
+                c.wait_send()
             for j in range(2):
                 for c in self._s2_sends(j):
                     c.wait_send()

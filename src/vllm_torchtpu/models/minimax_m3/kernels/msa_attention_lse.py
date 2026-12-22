@@ -2640,10 +2640,10 @@ def _attention_call(
     `fused` ``(mref, axis, hadamard)`` (paired one-call calls of one KV head
     a grid step): the call also runs the DCP head merge
     (`msa_dcp_merge_rh.FusedMerge`; ``mref`` int32 = this rank's index, then
-    `msa_dcp_merge_rh.fused_table`) and returns only this rank's merged,
+    `msa_dcp_merge_rh.fused_table`) and returns first this rank's merged,
     unrotated heads ``[T, Hg / 2 * D]`` bf16. Grid step ``i`` attends KV head
     ``_F_HEAD[i]`` of the rank's fields, with ``selected`` and the work list
-    already in that order; its partials stay in VMEM."""
+    already in that order."""
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -2840,6 +2840,7 @@ def _attention_call(
         f_out = (num_tokens, f_local * head_dim)
 
     def q_block(w, *prefetch):
+        """`head_major_block`; `fused`: the KV head grid step `w` attends."""
         if fused is None:
             return head_major_block(w, *prefetch)
         mref = prefetch[0]
@@ -2847,12 +2848,12 @@ def _attention_call(
         return (mref[row + msa_dcp_merge_rh._F_HEAD + w], 0, 0)
 
     attn_out_specs = [
-        pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+        pl.BlockSpec((step_heads, step_rows, head_dim), q_block),
         pl.BlockSpec(
             (step_heads, lse_cols)
             if lse_heads
             else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
-            lse_block,
+            (lambda w, *p: q_block(w, *p)[:2]) if fused is not None else lse_block,
         ),
     ]
     attn_out_shape = [
@@ -2885,12 +2886,12 @@ def _attention_call(
             *in_place,
             *((pl.BlockSpec(memory_space=pltpu.VMEM),) if fused is not None else ()),
         ],
-        # `fused`: the merged heads, then the partials and their LSEs (VMEM,
-        # read by the merge only): a scratch buffer's 8-row stores at run-time
-        # offsets of a 16-row bf16 tile do not lower (Mosaic E2003), a VMEM
-        # operand's do.
+        # `fused`: the merged heads (VMEM, as `msa_dcp_merge_rh.merge`'s),
+        # then the partials and LSEs, which the merge reads from the step's
+        # output blocks (a scratch buffer's 8-row stores at run-time offsets of
+        # a 16-row bf16 tile do not lower, Mosaic E2003; an output block's do).
         out_specs=(
-            [pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
+            [pl.BlockSpec(memory_space=pltpu.VMEM), *attn_out_specs]
             if fused is not None
             else attn_out_specs
         ),
@@ -2950,23 +2951,22 @@ def _attention_call(
         attn_refs = (2 if table_any else 3) + len(grid_spec.in_specs) - 1
 
         def body(mref, packed_ref, *refs, **kwargs):
-            had_ref, y_ref, parts_ref, lses_ref = refs[attn_refs:attn_refs + 4]
+            had_ref, y_ref, o_ref, l_ref = refs[attn_refs:attn_refs + 4]
             scratch = refs[attn_refs + 4:]
             merge = msa_dcp_merge_rh.FusedMerge(
-                mref, parts_ref, lses_ref, had_ref, y_ref, scratch[attn_scratch:],
-                local=f_local, num_tokens=num_tokens, head_dim=head_dim, axis=f_axis,
+                mref, had_ref, y_ref, scratch[attn_scratch:], local=f_local,
+                num_tokens=num_tokens, head_dim=head_dim, axis=f_axis,
                 interpret=bool(interpret),
             )
             b = pl.program_id(0)
             pl.when(b == 0)(merge.signal)
             kernel(
-                packed_ref, *refs[:attn_refs], parts_ref.at[b], lses_ref.at[b],
-                *scratch[:attn_scratch],
+                packed_ref, *refs[:attn_refs], o_ref, l_ref, *scratch[:attn_scratch],
                 head_map=lambda h: merge.field(msa_dcp_merge_rh._F_HEAD, h),
                 **kwargs,
             )
             for i in range(num_steps):
-                pl.when(b == i)(functools.partial(merge.boundary, i))
+                pl.when(b == i)(functools.partial(merge.boundary, i, o_ref, l_ref))
 
     vmem_limit = (
         min(
@@ -3024,11 +3024,7 @@ def _attention_call(
         ),
         grid_spec=grid_spec,
         out_shape=(
-            [
-                jax.ShapeDtypeStruct(f_out, jnp.bfloat16),
-                jax.ShapeDtypeStruct((num_steps, num_heads, num_tokens, head_dim), jnp.bfloat16),
-                jax.ShapeDtypeStruct((num_steps, num_heads, lse_cols), jnp.float32),
-            ]
+            [jax.ShapeDtypeStruct(f_out, jnp.bfloat16), *attn_out_shape]
             if fused is not None
             else attn_out_shape
         ),
