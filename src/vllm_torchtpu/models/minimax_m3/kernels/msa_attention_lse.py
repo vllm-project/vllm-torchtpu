@@ -33,7 +33,7 @@ from jax.experimental.pallas import tpu as pltpu
 
 from vllm_torchtpu.kernels import tight_vmem
 from vllm_torchtpu.logger import init_logger
-from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_fp4
+from vllm_torchtpu.models.minimax_m3.kernels import msa_attention, msa_dcp_merge_rh, msa_fp4
 from vllm_torchtpu.models.minimax_m3.kernels import page_table as page_table_lib
 
 logger = init_logger(__name__)
@@ -736,6 +736,7 @@ def _kernel(
     starts_in_body: bool = False,
     scale_rows_only: bool = False,
     qk_ahead: bool = False,
+    head_map=None,
 ):
     """`msa_attention._kernel_v2` that also writes ``lse = m + log(l)``
     (``-inf`` for a row that sees no slot; its output is 0). Scores, the
@@ -786,7 +787,7 @@ def _kernel(
 
     With `tiles_per_head`, the call's tiles run over every KV head
     (`_one_call_heads`): a group's cache-row KV head is its tile //
-    `tiles_per_head`, not `head_ref[0]`. With `heads_per_step` (> 1), a grid
+    `tiles_per_head` (through `head_map(h)` when given), not `head_ref[0]`. With `heads_per_step` (> 1), a grid
     step's blocks hold that many KV heads' query heads over every token
     (`_attention_call`).
 
@@ -959,7 +960,8 @@ def _kernel(
         if not tiles_per_head:
             return head_ref[0]
         tile = msa_attention._meta_tile(work_meta_ref[w], groups_per_tile)
-        return tile // tiles_per_head
+        h = tile // tiles_per_head
+        return h if head_map is None else head_map(h)
 
     def group(
         w,
@@ -2103,6 +2105,7 @@ def _kernel(
         starts_in_body=starts_in_body,
         scale_row0=scale_row0,
         qk_ahead=qk_ahead,
+        head_map=head_map,
         rows=(
             None
             if table_rows is None
@@ -2117,7 +2120,7 @@ def _pair_loop(
     scale_hbm_ref, scale_buf_ref, scale_sem_ref, pages_per_step, step_widths,
     group_head, o_ref, n_par=2, rows=None, sorted_sets=False, packed_ids=False,
     steps_per_head=0, lean=False, q_ready=None, starts_in_body=False,
-    scale_row0=None, qk_ahead=False,
+    scale_row0=None, qk_ahead=False, head_map=None,
 ):
     """`_kernel`'s group loop with `pair` (decode, streamed pages): a grid
     step whose tiles hold one group each runs them `n_par` at a time (the
@@ -2265,7 +2268,8 @@ def _pair_loop(
         if not steps_per_head:
             return None
         step = b if group_id is None else b + (group_id >= hi).astype(jnp.int32)
-        return step // steps_per_head
+        h = step // steps_per_head
+        return h if head_map is None else head_map(h)
 
     def wait(group_id, most=pages_per_step):
         """Waits for the group's page copies; `most` bounds its page count."""
@@ -2603,6 +2607,7 @@ def _attention_call(
     q_in_hbm=False,
     pair_sorted=False,
     pair_ids=False,
+    fused=None,
 ):
     """One kernel call over the tiles ``tile_offset + [0, tiles)`` of the
     head-major ``q [G * Hg, T, D]``, ``selected [G, T, K]``, ``local_page``
@@ -2630,7 +2635,15 @@ def _attention_call(
     `scale_rows` (`_kernel`'s `fp4_rows`).
 
     `pair_ids` (`pair` calls): the work list's union slots carry their pages
-    (`_packed_work_kernel` `table_rows`); the table is not read."""
+    (`_packed_work_kernel` `table_rows`); the table is not read.
+
+    `fused` ``(mref, axis, hadamard)`` (paired one-call calls of one KV head
+    a grid step): the call also runs the DCP head merge
+    (`msa_dcp_merge_rh.FusedMerge`; ``mref`` int32 = this rank's index, then
+    `msa_dcp_merge_rh.fused_table`) and returns only this rank's merged,
+    unrotated heads ``[T, Hg / 2 * D]`` bf16. Grid step ``i`` attends KV head
+    ``_F_HEAD[i]`` of the rank's fields, with ``selected`` and the work list
+    already in that order; its partials stay in VMEM."""
     num_q_heads, num_tokens, head_dim = q.shape
     num_heads = q_per_head
     _, rows_per_page, packing, _ = kv_cache.shape
@@ -2652,7 +2665,7 @@ def _attention_call(
         offsets[4] if len(offsets) > 4 else union_len + 2 * max_groups + num_steps + 1
     )
 
-    def kernel(packed_ref, *refs, **kwargs):
+    def kernel(packed_ref, *refs, head_map=None, **kwargs):
         if q_manual:
             *refs, q_buf, q_sem = refs
         if table_rows:
@@ -2669,7 +2682,9 @@ def _attention_call(
                     first, heads = 0, pl.ds(step * step_heads, step_heads)
                 else:
                     first = pl.multiple_of(step % steps_per_head * q_rows, q_rows)
-                    heads = pl.ds(step // steps_per_head * num_heads, num_heads)
+                    kv = step // steps_per_head
+                    kv = kv if head_map is None else head_map(kv)
+                    heads = pl.ds(kv * num_heads, num_heads)
                 src = q_hbm.at[heads, pl.ds(first, q_rows)]
                 slot = step % 2
                 return pltpu.make_async_copy(src, q_buf.at[slot], q_sem.at[slot])
@@ -2688,6 +2703,7 @@ def _attention_call(
                 packed_ref.at[pl.ds(cache_at, cache_size + 2)] if cache_size else None
             ),
             pages_per_step=pages_per_step,
+            head_map=head_map,
             **kwargs,
         )
 
@@ -2814,13 +2830,49 @@ def _attention_call(
         _DECODE_Q_MANUAL and pair and q_in_hbm
         and (whole_heads or (steps_per_head and q_rows % 32 == 0))
     )
+    if fused is not None:
+        assert pair and steps_per_head == 1 and heads_per_step == 1 and lse_heads, (
+            "fused: paired one-call calls of one KV head a step, lse head-major"
+        )
+        assert num_steps == 4 and fp4 and _out_dtype(q.dtype) == jnp.bfloat16, num_steps
+        f_mref, f_axis, f_hadamard = fused
+        f_local = num_heads // 2  # a head block: half a KV head's query heads
+        f_out = (num_tokens, f_local * head_dim)
+
+    def q_block(w, *prefetch):
+        if fused is None:
+            return head_major_block(w, *prefetch)
+        mref = prefetch[0]
+        row = 1 + mref[0] * msa_dcp_merge_rh.FUSED_FIELDS
+        return (mref[row + msa_dcp_merge_rh._F_HEAD + w], 0, 0)
+
+    attn_out_specs = [
+        pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+        pl.BlockSpec(
+            (step_heads, lse_cols)
+            if lse_heads
+            else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
+            lse_block,
+        ),
+    ]
+    attn_out_shape = [
+        jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)),
+        jax.ShapeDtypeStruct(
+            (num_q_heads, lse_cols)
+            if lse_heads
+            else (num_q_heads // num_heads, num_tokens // block_q)
+            + (1,) * lse_unit
+            + (num_heads * block_q,),
+            jnp.float32,
+        ),
+    ]
     grid_spec = pltpu.PrefetchScalarGridSpec(
-        num_scalar_prefetch=3 if table_any else 4,
+        num_scalar_prefetch=(3 if table_any else 4) + (fused is not None),
         grid=(num_steps,),
         in_specs=[
             pl.BlockSpec(memory_space=pl.ANY)
             if q_manual
-            else pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
+            else pl.BlockSpec((step_heads, step_rows, head_dim), q_block),
             pl.BlockSpec(
                 (None if heads_per_step == 1 else heads_per_step, step_rows, topk),
                 head_major_block,
@@ -2831,16 +2883,17 @@ def _attention_call(
             pl.BlockSpec(memory_space=pl.ANY),
             *(pl.BlockSpec(memory_space=pl.ANY) for _ in scale_inputs),
             *in_place,
+            *((pl.BlockSpec(memory_space=pltpu.VMEM),) if fused is not None else ()),
         ],
-        out_specs=[
-            pl.BlockSpec((step_heads, step_rows, head_dim), head_major_block),
-            pl.BlockSpec(
-                (step_heads, lse_cols)
-                if lse_heads
-                else (1, tiles_per_step) + (1,) * lse_unit + (num_heads * block_q,),
-                lse_block,
-            ),
-        ],
+        # `fused`: the merged heads, then the partials and their LSEs (VMEM,
+        # read by the merge only): a scratch buffer's 8-row stores at run-time
+        # offsets of a 16-row bf16 tile do not lower (Mosaic E2003), a VMEM
+        # operand's do.
+        out_specs=(
+            [pl.BlockSpec(memory_space=pltpu.VMEM)] * 3
+            if fused is not None
+            else attn_out_specs
+        ),
         scratch_shapes=[
             # m, l, acc: rows on sublanes for `attend`, lanes for `attend_t`.
             *(
@@ -2881,12 +2934,67 @@ def _attention_call(
                 if q_manual
                 else ()
             ),
+            *(
+                msa_dcp_merge_rh.fused_scratch(f_local, num_tokens, head_dim, lse_cols)
+                if fused is not None
+                else ()
+            ),
         ],
     )
     num_inputs = 4 + 5 + len(scale_inputs)
+    body = kernel
+    if fused is not None:
+        attn_scratch = len(grid_spec.scratch_shapes) - len(
+            msa_dcp_merge_rh.fused_scratch(f_local, num_tokens, head_dim, lse_cols)
+        )
+        attn_refs = (2 if table_any else 3) + len(grid_spec.in_specs) - 1
+
+        def body(mref, packed_ref, *refs, **kwargs):
+            had_ref, y_ref, parts_ref, lses_ref = refs[attn_refs:attn_refs + 4]
+            scratch = refs[attn_refs + 4:]
+            merge = msa_dcp_merge_rh.FusedMerge(
+                mref, parts_ref, lses_ref, had_ref, y_ref, scratch[attn_scratch:],
+                local=f_local, num_tokens=num_tokens, head_dim=head_dim, axis=f_axis,
+                interpret=bool(interpret),
+            )
+            b = pl.program_id(0)
+            pl.when(b == 0)(merge.signal)
+            kernel(
+                packed_ref, *refs[:attn_refs], parts_ref.at[b], lses_ref.at[b],
+                *scratch[:attn_scratch],
+                head_map=lambda h: merge.field(msa_dcp_merge_rh._F_HEAD, h),
+                **kwargs,
+            )
+            for i in range(num_steps):
+                pl.when(b == i)(functools.partial(merge.boundary, i))
+
+    vmem_limit = (
+        min(
+            63 * 1024 * 1024,
+            msa_attention._VMEM_LIMIT_BYTES + cache_size * rows_per_page * 8 * row_width * 2,
+        )
+        if bf16_cache
+        # A page cache past ~1.6K slots (20 KB a 4-bit slot) needs more
+        # than the default limit; smaller ones keep it.
+        else max(
+            msa_attention._VMEM_LIMIT_BYTES,
+            min(
+                63 * 1024 * 1024,
+                buffers[0] * (rows_per_page * packing * row_width + (
+                    scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
+                )) + 16 * 1024 * 1024,
+            ),
+        )
+    )
+    if fused is not None:
+        vmem_limit = min(
+            63 * 1024 * 1024,
+            vmem_limit
+            + msa_dcp_merge_rh.fused_vmem_bytes(f_local, num_tokens, head_dim, lse_cols),
+        )
     return tight_vmem.pallas_call(
         functools.partial(
-            kernel,
+            body,
             sm_scale=sm_scale,
             aliased=aliased,
             tiles_per_step=tiles_per_step,
@@ -2915,49 +3023,44 @@ def _attention_call(
             **({"fp4_rows": scale_rows} if fp4 else {}),
         ),
         grid_spec=grid_spec,
-        out_shape=[
-            jax.ShapeDtypeStruct(
-                (num_q_heads, num_tokens, head_dim), _out_dtype(q.dtype)
-            ),
-            jax.ShapeDtypeStruct(
-                (num_q_heads, lse_cols)
-                if lse_heads
-                else (num_q_heads // num_heads, num_tokens // block_q)
-                + (1,) * lse_unit
-                + (num_heads * block_q,),
-                jnp.float32,
-            ),
-        ],
+        out_shape=(
+            [
+                jax.ShapeDtypeStruct(f_out, jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_steps, num_heads, num_tokens, head_dim), jnp.bfloat16),
+                jax.ShapeDtypeStruct((num_steps, num_heads, lse_cols), jnp.float32),
+            ]
+            if fused is not None
+            else attn_out_shape
+        ),
         input_output_aliases=({num_inputs: 0, num_inputs + 1: 1} if aliased else {}),
         compiler_params=pltpu.CompilerParams(
             dimension_semantics=("arbitrary",),
             # The bf16 page cache (64 KB a slot) sits beside the 4-bit one.
-            vmem_limit_bytes=(
-                min(
-                    63 * 1024 * 1024,
-                    msa_attention._VMEM_LIMIT_BYTES + cache_size * rows_per_page * 8 * row_width * 2,
-                )
-                if bf16_cache
-                # A page cache past ~1.6K slots (20 KB a 4-bit slot) needs more
-                # than the default limit; smaller ones keep it.
-                else max(
-                    msa_attention._VMEM_LIMIT_BYTES,
-                    min(
-                        63 * 1024 * 1024,
-                        buffers[0] * (rows_per_page * packing * row_width + (
-                            scale_cache.shape[1] * scale_cache.shape[2] * 4 if fp4 else 0
-                        )) + 16 * 1024 * 1024,
-                    ),
-                )
-            ),
+            vmem_limit_bytes=vmem_limit,
             # Every copy's page comes from the page table, so the checks only
             # add scalar work to each step (as the ragged paged attention).
             disable_bounds_checks=True,
             disable_semaphore_checks=True,
+            **(
+                {"collective_id": msa_dcp_merge_rh.COLLECTIVE_ID}
+                if fused is not None
+                else {}
+            ),
+        ),
+        # The merge's: the attention call itself carries none.
+        cost_estimate=(
+            msa_dcp_merge_rh.cost_estimate(num_q_heads, num_tokens, head_dim)
+            if fused is not None
+            else None
         ),
         interpret=interpret,
-        name="minimax_m3_msa_sparse_attention_lse",
+        name=(
+            "minimax_m3_msa_sparse_attention_merge"
+            if fused is not None
+            else "minimax_m3_msa_sparse_attention_lse"
+        ),
     )(
+        *((f_mref,) if fused is not None else ()),
         packed,
         *(() if table_any else (page_table,)),
         head,
@@ -2972,6 +3075,7 @@ def _attention_call(
         kv_cache,
         *scale_inputs,
         *(out if aliased else ()),
+        *((f_hadamard,) if fused is not None else ()),
     )
 
 
@@ -4286,6 +4390,42 @@ def decode_pair() -> bool:
     return "pair" in _decode_items()
 
 
+FUSED_MERGE_ENV = "TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE"
+
+
+def fused_merge_min_tokens() -> int:
+    """TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE: decode steps of at least this many
+    rows run the DCP head merge inside the attention call (`_attention_call`
+    `fused`, where `fused_merge_applies`); 0 = off."""
+    return int(os.environ.get(FUSED_MERGE_ENV, "128") or 0)
+
+
+def fused_merge_applies(num_tokens: int, num_kv_heads: int, q_per_head: int, block_q: int) -> bool:
+    """Whether a 4-bit fp8-query decode call of these shapes takes the paired
+    one-call path with one KV head a grid step and head-major lse rows, the
+    call `_attention_call` `fused` needs, and its rows are in the
+    TPU_MINIMAX_M3_MSA_DECODE_FUSED_MERGE range. Steps whose KV heads would
+    run two a grid step (`_DECODE_HEAD_PAIRS`) keep the separate merge."""
+    least = fused_merge_min_tokens()
+    if not (0 < least <= num_tokens <= _DECODE_MAX_TOKENS) or num_tokens % block_q:
+        return False
+    if num_tokens > msa_attention.MAX_TOKENS_PER_CALL or num_kv_heads != 4:
+        return False
+    if not (decode_pair() and _env_flag(ONE_CALL_ENV) and decode_qk8(num_tokens)):
+        return False
+    tiles = num_tokens // block_q
+    align = _merged_store_rows(block_q, q_per_head, jnp.bfloat16)
+    if _tiles_per_step(tiles, block_q, align, DECODE_TILES_PER_STEP) != tiles:
+        return False
+    if (
+        _DECODE_HEAD_PAIRS
+        and num_tokens >= _LEAN_MIN_TOKENS
+        and tiles % _DECODE_TILES_PER_BODY == _DECODE_TILES_PER_BODY // 2
+    ):
+        return False
+    return _lse_heads_fit(q_per_head, block_q)
+
+
 def decode_pair_rows() -> bool:
     """`TPU_MINIMAX_M3_MSA_DECODE_OPT` holds ``pair`` and ``rows``."""
     return {"pair", "rows"} <= _decode_items()
@@ -4661,6 +4801,7 @@ def _chunked_call(
     prefill_precision=None,
     token_rows=None,
     _no_k27=False,
+    fused=None,
 ):
     """`_attention_call` per KV head and chunk of at most
     `MAX_TOKENS_PER_CALL` tokens (the work list lives in SMEM).
@@ -4682,7 +4823,10 @@ def _chunked_call(
     `token_rows` ``(token_base [T], row_words)``: each token's first key of its
     request's `row_words`-key row of `page_table`; one-call `pair` decode calls
     whose table `packed_ids_fit` then take their pages from the work list
-    (`_one_call_heads` `table_rows`)."""
+    (`_one_call_heads` `table_rows`).
+
+    `fused`: `_one_call_heads`' (the call returns the merged heads); the
+    call must take that path (`fused_merge_applies`)."""
     if not _no_k27:
         routed = _k27_route(
             q, kv_cache, selected, local_page, local_limit, page_table, first_head,
@@ -4801,7 +4945,11 @@ def _chunked_call(
             pages_per_step=pages_per_step, head_major=head_major,
             interpret=interpret, align=align, most=most,
             sort_steps=decode_pair() and _DECODE_SORT_SETS,
-            table_rows=table_rows,
+            table_rows=table_rows, fused=fused,
+        )
+    if fused is not None:
+        raise ValueError(
+            f"fused merge: {num_tokens} tokens do not take the one-call decode call"
         )
     keys = selected.reshape(num_heads * num_chunks, step, selected.shape[2])
     offsets = None
@@ -5034,6 +5182,7 @@ def _one_call_heads(
     most=TILES_PER_STEP,
     sort_steps=False,
     table_rows=None,
+    fused=None,
 ):
     """`_chunked_call` of a decode batch (one chunk) as one kernel call over
     every KV head's tiles (head-major ``q [G * Hg, T, D]``, ``selected [G, T,
@@ -5046,10 +5195,20 @@ def _one_call_heads(
     `table_rows` ``(token_base [T], row_words)`` (`pair` calls whose table
     `packed_ids_fit`): the first key of each token's request row; the work
     list then carries the pages (`_packed_work_kernel`) and the call reads
-    no table."""
+    no table.
+
+    `fused` (`_attention_call`'s, with `fused_merge_applies`): the call also
+    merges the DCP group's partials and returns this rank's merged heads;
+    its steps attend the KV heads in the rank's order, so ``selected`` (and
+    the work list) are permuted to it here."""
     num_heads, step, topk = selected.shape
     tiles = step // block_q
     tiles_per_step = _tiles_per_step(tiles, block_q, align, most)
+    if fused is not None:
+        assert tiles_per_step == tiles and num_heads == 4, (tiles_per_step, tiles)
+        mref = fused[0]
+        row = 1 + mref[0] * msa_dcp_merge_rh.FUSED_FIELDS + msa_dcp_merge_rh._F_HEAD
+        selected = jnp.take(selected, jax.lax.dynamic_slice(mref, (row,), (num_heads,)), axis=0)
     keys = selected.reshape(1, num_heads * step, topk)
     offsets = None
     work_kernel = (
@@ -5057,6 +5216,7 @@ def _one_call_heads(
     )
     if (
         _DECODE_HEAD_PAIRS
+        and fused is None
         and work_kernel and sort_steps and table_rows is not None
         and num_tokens >= _LEAN_MIN_TOKENS
         and tiles_per_step == tiles
@@ -5101,7 +5261,10 @@ def _one_call_heads(
         (packed[0], num_heads * tiles, tiles_per_step)
         + ((offsets,) if offsets is not None else ()),
         tiles_per_head=tiles,
+        fused=fused,
     )
+    if fused is not None:
+        return out[0]
     return _finish(out, num_tokens, block_q, head_major)
 
 
@@ -5278,6 +5441,65 @@ def msa_sparse_attention_lse_heads(
     `msa_sparse_attention_lse`; `token_base` and `row_words` as
     `_chunked_call`'s `token_rows`.
     """
+    return _heads_call(
+        q, kv_cache, selected, local_page, local_limit, page_table, sm_scale=sm_scale,
+        block_q=block_q, pages_per_step=pages_per_step, scale_cache=scale_cache,
+        interpret=interpret, head_major=head_major, step_widths=step_widths,
+        page_cache_slots=page_cache_slots, page_cache_bf16=page_cache_bf16,
+        row_split=row_split, page_cache_tile_pages=page_cache_tile_pages,
+        q_head_major=q_head_major, prefill_precision=prefill_precision,
+        token_base=token_base, row_words=row_words,
+    )
+
+
+@functools.partial(
+    jax.jit,
+    static_argnames=(
+        "sm_scale", "block_q", "pages_per_step", "interpret", "step_widths",
+        "q_head_major", "row_words", "axis",
+    ),
+)
+def msa_sparse_attention_merge_heads(
+    q: jax.Array,
+    kv_cache: jax.Array,
+    selected: jax.Array,
+    local_page: jax.Array,
+    local_limit: jax.Array,
+    page_table: jax.Array,
+    mref: jax.Array,
+    hadamard: jax.Array,
+    *,
+    sm_scale: float,
+    block_q: int,
+    pages_per_step: int,
+    scale_cache: jax.Array,
+    axis: str,
+    interpret: bool = False,
+    step_widths: tuple[int, ...] = _STEP_WIDTHS,
+    q_head_major: bool = False,
+    token_base: jax.Array | None = None,
+    row_words: int = 0,
+) -> jax.Array:
+    """`msa_sparse_attention_lse_heads` of a decode step that
+    `fused_merge_applies` to, with the DCP head merge in the same call
+    (`_attention_call` `fused`, ``mref`` its table with this rank first):
+    this rank's merged, unrotated heads ``[T, Hg / 2 * D]`` bf16 (the
+    `msa_dcp_merge_rh.merge` of the partials, same bits)."""
+    return _heads_call(
+        q, kv_cache, selected, local_page, local_limit, page_table, sm_scale=sm_scale,
+        block_q=block_q, pages_per_step=pages_per_step, scale_cache=scale_cache,
+        interpret=interpret, head_major=True, step_widths=step_widths,
+        q_head_major=q_head_major, token_base=token_base, row_words=row_words,
+        fused=(mref, axis, hadamard),
+    )
+
+
+def _heads_call(
+    q, kv_cache, selected, local_page, local_limit, page_table, *, sm_scale, block_q,
+    pages_per_step, scale_cache, interpret, head_major, step_widths, q_head_major,
+    page_cache_slots=0, page_cache_bf16=False, row_split=1, page_cache_tile_pages=0,
+    prefill_precision=None, token_base=None, row_words=0, fused=None,
+):
     num_tokens, num_heads = selected.shape[:2]
     num_q_heads, head_dim = q.shape[0 if q_head_major else 1], q.shape[2]
     scale_cache, row0 = msa_fp4.split_scales(scale_cache)
@@ -5297,7 +5519,7 @@ def msa_sparse_attention_lse_heads(
     token_rows = None
     if token_base is not None:
         token_rows = (jnp.pad(token_base, (0, selected.shape[0] - num_tokens)), row_words)
-    out, lse = _chunked_call(
+    out = _chunked_call(
         q,
         kv_cache,
         selected,
@@ -5322,7 +5544,11 @@ def msa_sparse_attention_lse_heads(
         q_head_major=q_head_major,
         prefill_precision=prefill_precision,
         token_rows=token_rows,
+        fused=fused,
     )
+    if fused is not None:
+        return out[:num_tokens]
+    out, lse = out
     if head_major:
         return out[:, :num_tokens], lse[:, :num_tokens]
     return out[:num_tokens], lse[:num_tokens]

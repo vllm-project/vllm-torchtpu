@@ -625,13 +625,18 @@ def _dcp_attend(
         scale_cache=scale_cache,
         interpret=interpret,
     )
+    fused = None
+    if not (fold or merge_a2a):
+        fused = _fused_merge(q_all, candidates, scale_cache, rank, rh_table, axis, topk)
+    if fused is not None:
+        attend["fused"] = fused
     if cand_exchange and cand_exchange_applies(
         candidates, block_tables, seq_lens, topk=topk, dcp=dcp
     ):
         selected = exchange_selection(
             candidates, rank, axis=axis, dcp=dcp, topk=topk, interpret=interpret
         )
-        out, lse = msa_dcp.msa_attend_selected_dcp(
+        out = msa_dcp.msa_attend_selected_dcp(
             q_all, kv_cache, selected, seq_lens, block_tables, cu, **attend
         )
     else:
@@ -641,9 +646,12 @@ def _dcp_attend(
             )
         else:
             cand_all = jax.lax.all_gather(candidates, axis, axis=0)
-        out, lse = msa_dcp.msa_attend_dcp(
+        out = msa_dcp.msa_attend_dcp(
             q_all, kv_cache, cand_all, seq_lens, block_tables, cu, topk=topk, **attend
         )
+    if fused is not None:  # the attention call merged: this rank's heads
+        return out.reshape(out.shape[0], -1, q_all.shape[-1])
+    out, lse = out
     return merge_partials(
         out,
         lse,
@@ -655,6 +663,32 @@ def _dcp_attend(
         rank=rank,
         rh_table=rh_table,
     )
+
+
+def _fused_merge(q_all, candidates, scale_cache, rank, rh_table, axis, topk):
+    """`msa_dcp._attend_selected`'s `fused` for a DCP-attention step whose
+    merge `merge_partials` would run by `msa_dcp_merge_rh` on the bf16 wire,
+    when the attention call can carry it (`msa_dcp_merge_rh.fused_table`,
+    `msa_attention_lse.fused_merge_applies`), else None."""
+    num_tokens, num_q_heads, head_dim = q_all.shape
+    num_kv_heads = candidates.shape[-1] // (2 * topk)
+    if rh_table is None or scale_cache is None or not num_kv_heads:
+        return None
+    partials = jax.ShapeDtypeStruct((num_q_heads, num_tokens, head_dim), jnp.bfloat16)
+    if merge_rh_wire(partials) != "bf16" or num_tokens <= msa_dcp_merge_rh.DIRECT_MAX_TOKENS:
+        return None
+    if num_tokens > msa_dcp.DCP_SMALL_BATCH_TOKENS or not msa_attention_lse.fused_merge_applies(
+        num_tokens, num_kv_heads, num_q_heads // num_kv_heads, msa_attention.SMALL_BATCH_BLOCK_Q
+    ):
+        return None
+    table = msa_dcp_merge_rh.fused_table(rh_table, num_kv_heads)
+    if table is None:
+        return None
+    mref = jnp.concatenate(
+        [jnp.reshape(rank, (1,)).astype(jnp.int32), jnp.asarray(table.reshape(-1))]
+    )
+    hadamard = jnp.asarray(msa_fp4.hadamard(head_dim).T, jnp.bfloat16)
+    return mref, hadamard, axis
 
 
 CAND_EXCHANGE_ENV = "TPU_MINIMAX_M3_DCP_CAND_EXCHANGE"

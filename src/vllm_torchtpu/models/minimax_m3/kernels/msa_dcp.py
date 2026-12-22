@@ -4245,6 +4245,7 @@ def msa_attend_dcp(
     q_head_major: bool = False,
     interpret: bool = False,
     return_selected: bool = False,
+    fused: tuple | None = None,
 ) -> tuple[jax.Array, ...]:
     """Second half of the DCP forward: attend over the selected blocks this
     rank holds.
@@ -4264,8 +4265,10 @@ def msa_attend_dcp(
     leading axis (`ops.msa.merge_head_partials`), or the merge's all-to-all
     sends each rank its block (`attend_and_merge`). With `return_selected`
     the merged selection ``[T, G, topk]`` int32 follows (MSA index reuse,
-    `index_reuse`).
+    `index_reuse`). `fused` as `_attend_selected`'s (then only the merged
+    heads come back).
     """
+    assert fused is None or not return_selected
     num_tokens = q.shape[1 if q_head_major else 0]
     rank = rank_array(rank)[0]
     block_size = msa.page_size(kv_cache)
@@ -4290,6 +4293,7 @@ def msa_attend_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        fused=fused,
     )
     if return_selected:
         return (*out, selected)
@@ -4310,6 +4314,7 @@ def msa_attend_selected_dcp(
     scale_cache: jax.Array | None = None,
     q_head_major: bool = False,
     interpret: bool = False,
+    fused: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """`msa_attend_dcp` after the candidate merge: attend over the merged
     ``selected [T, G, topk]`` int32 (the same on every rank of the group; MSA
@@ -4336,6 +4341,7 @@ def msa_attend_selected_dcp(
         scale_cache=scale_cache,
         q_head_major=q_head_major,
         interpret=interpret,
+        fused=fused,
     )
 
 
@@ -4355,8 +4361,13 @@ def _attend_selected(
     scale_cache: jax.Array | None,
     q_head_major: bool,
     interpret: bool,
+    fused: tuple | None = None,
 ) -> tuple[jax.Array, jax.Array]:
-    """The attention of `msa_attend_dcp` over a merged selection."""
+    """The attention of `msa_attend_dcp` over a merged selection. `fused`
+    ``(mref, hadamard, axis)``: a decode step that
+    `msa_attention_lse.fused_merge_applies` to also runs the DCP head merge
+    in the attention call and returns this rank's merged heads ``[T, Hl * D]``
+    (`msa_attention_lse.msa_sparse_attention_merge_heads`)."""
     seq_id, pos, valid = tokens
     num_heads = selected.shape[1]
     own_block = pos // block_size
@@ -4437,9 +4448,10 @@ def _attend_selected(
             if small and msa_attention_lse.decode_packed_ids()
             else None
         ),
+        fused=fused,
     )
     threshold = msa_prefill_pairs.threshold()
-    if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold:
+    if scale_cache is None or num_tokens < _MIN_CANDIDATE_TOKENS or not threshold or fused:
         return tiles(q, kv_cache, keys, scale_cache, args)
     msa_attention_lse._proof(
         "TPU_MINIMAX_M3_MSA_PREFILL_PAIRS",
@@ -4510,11 +4522,12 @@ def _attend_pairs(
 
 def _attend_tiles(
     q, kv_cache, keys, scale_cache, args, *, common, num_heads, prefill,
-    token_rows=None,
+    token_rows=None, fused=None,
 ):
     """`_attend_selected` by query tiles over their pages' unions
     (`msa_attention_lse`); `token_rows` as
     `msa_attention_lse.msa_sparse_attention_lse_heads`'."""
+    assert fused is None or (scale_cache is not None and num_heads > 1 and not prefill)
     tiers = (
         msa_attention_lse.adaptive_tiers()
         if scale_cache is not None
@@ -4609,6 +4622,12 @@ def _attend_tiles(
         rows = {}
         if token_rows is not None:
             rows = dict(token_base=token_rows[0], row_words=token_rows[1])
+        if fused is not None:
+            mref, hadamard, axis = fused
+            return msa_attention_lse.msa_sparse_attention_merge_heads(
+                q, kv_cache, keys, *args, mref, hadamard, axis=axis, **common,
+                scale_cache=scale_cache, **rows,
+            )
         return msa_attention_lse.msa_sparse_attention_lse_heads(
             q, kv_cache, keys, *args, head_major=True, **common, scale_cache=scale_cache,
             **rows,
