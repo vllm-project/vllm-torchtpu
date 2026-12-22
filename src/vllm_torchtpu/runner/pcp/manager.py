@@ -22,6 +22,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+import numpy as np
 import torch
 
 from vllm_torchtpu import envs
@@ -37,6 +38,7 @@ from vllm_torchtpu.runner.pcp.interleaved_sharding_plan import (
     InterleavedPcpShardingPlan,
 )
 from vllm_torchtpu.runner.pcp.sharding_plan import (
+    PcpDraftLayout,
     PcpShardingPlan,
     assert_host_token_buffer_capacity,
 )
@@ -90,17 +92,32 @@ class PcpManager:
     def uses_pcp_metadata(self) -> bool:
         return self.sharding_plan.uses_pcp_metadata
 
+    @property
+    def sequence_layout_descriptor(self) -> SequenceLayoutDescriptor:
+        return self.sharding_plan.sequence_layout_descriptor
+
+    @property
+    def local_to_request_major_token_indices(self) -> np.ndarray | None:
+        return self.sharding_plan.local_to_request_major_token_indices
+
     @classmethod
     def from_vllm_config(cls, vllm_config: Any) -> PcpManager:
         plan = validate_pcp_manager_config(vllm_config)
         parallel_config = vllm_config.parallel_config
+        pcp_size = int(parallel_config.prefill_context_parallel_size)
         group = get_pcp_group()
+        if group is not None and int(group.world_size) != pcp_size:
+            raise RuntimeError(
+                "Native PCP group size does not match "
+                "prefill_context_parallel_size: "
+                f"group_world_size={group.world_size} pcp_size={pcp_size}."
+            )
         pcp_rank = 0 if group is None else int(group.rank_in_group)
         _, step_token_budget = effective_step_token_budget(vllm_config.scheduler_config)
         if plan is PcpShardingPlanName.HEADTAIL:
             return cls(
                 HeadTailPcpShardingPlan(
-                    pcp_size=parallel_config.prefill_context_parallel_size,
+                    pcp_size=pcp_size,
                     pcp_rank=pcp_rank,
                     dcp_size=parallel_config.decode_context_parallel_size,
                     page_size=vllm_config.cache_config.block_size,
@@ -111,7 +128,7 @@ class PcpManager:
             )
         return cls(
             InterleavedPcpShardingPlan(
-                pcp_size=parallel_config.prefill_context_parallel_size,
+                pcp_size=pcp_size,
                 pcp_rank=pcp_rank,
                 interleave_size=parallel_config.cp_kv_cache_interleave_size,
                 max_num_batched_tokens=step_token_budget,
@@ -125,10 +142,6 @@ class PcpManager:
     @property
     def max_local_num_tokens(self) -> int:
         return self.sharding_plan.max_local_num_tokens
-
-    @property
-    def sequence_layout_descriptor(self) -> SequenceLayoutDescriptor:
-        return self.sharding_plan.sequence_layout_descriptor
 
     @property
     def requires_backend_preinit(self) -> bool:
@@ -148,23 +161,61 @@ class PcpManager:
     def configure_kv_cache(self, kv_cache_config: Any) -> None:
         self.sharding_plan.configure_kv_cache(kv_cache_config)
 
-    def padded_num_tokens(
-        self,
-        *,
-        runner: Any,
-        scheduler_output: Any,
-    ) -> int:
-        return self.sharding_plan.padded_num_tokens(
-            runner=runner, scheduler_output=scheduler_output
-        )
-
     def reserve_host_token_capacity(
         self, runner: Any, required_num_tokens: int
     ) -> None:
         assert_host_token_buffer_capacity(runner, required_num_tokens)
 
-    def prepare_real(self, **kwargs: Any) -> None:
-        self.sharding_plan.prepare_real(**kwargs)
+    def step_global_padded_num_tokens(
+        self,
+        *,
+        runner: Any,
+        scheduler_output: Any,
+    ) -> int:
+        return self.sharding_plan.step_global_padded_num_tokens(
+            runner=runner, scheduler_output=scheduler_output
+        )
+
+    def chunk_local_padded_num_tokens(
+        self,
+        *,
+        runner: Any,
+        scheduler_output: Any,
+        start_index: int,
+        num_scheduled_tokens_per_req: Any,
+    ) -> int:
+        return self.sharding_plan.chunk_local_padded_num_tokens(
+            runner=runner,
+            scheduler_output=scheduler_output,
+            start_index=start_index,
+            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+        )
+
+    def draft_layout(self) -> PcpDraftLayout | None:
+        return self.sharding_plan.draft_layout()
+
+    def prepare_real(
+        self,
+        *,
+        runner: Any,
+        scheduler_output: Any,
+        start_index: int,
+        num_reqs: int,
+        num_scheduled_tokens_per_req: Any,
+        total_num_scheduled_tokens: int,
+        target_num_reqs: int,
+        padded_num_reqs: int,
+    ) -> None:
+        self.sharding_plan.prepare_real(
+            runner=runner,
+            scheduler_output=scheduler_output,
+            start_index=start_index,
+            num_reqs=num_reqs,
+            num_scheduled_tokens_per_req=num_scheduled_tokens_per_req,
+            total_num_scheduled_tokens=total_num_scheduled_tokens,
+            target_num_reqs=target_num_reqs,
+            padded_num_reqs=padded_num_reqs,
+        )
 
     def prepare_dummy(
         self, *, num_tokens: int, num_reqs: int, max_num_tokens: int
@@ -173,8 +224,22 @@ class PcpManager:
             num_tokens=num_tokens, num_reqs=num_reqs, max_num_tokens=max_num_tokens
         )
 
-    def build_metadata(self, **kwargs: Any) -> PcpMetadata | None:
-        return self.sharding_plan.build_metadata(**kwargs)
+    def build_metadata(
+        self,
+        *,
+        runner: Any,
+        block_table_obj: Any,
+        target_num_reqs: int,
+        target_num_blocks: int,
+        split_block_tables: torch.Tensor | None = None,
+    ) -> PcpMetadata | None:
+        return self.sharding_plan.build_metadata(
+            runner=runner,
+            block_table_obj=block_table_obj,
+            target_num_reqs=target_num_reqs,
+            target_num_blocks=target_num_blocks,
+            split_block_tables=split_block_tables,
+        )
 
     def maybe_select_logits_hidden_states(
         self, hidden_states: torch.Tensor
