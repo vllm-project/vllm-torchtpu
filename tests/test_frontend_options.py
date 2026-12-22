@@ -139,7 +139,17 @@ def test_each_option_installs_only_its_patch(installed, name):
     assert results == {other: None if other == name else False for other in results}
 
 
-def test_failed_install_does_not_stop_startup(monkeypatch, caplog):
+@pytest.fixture
+def vllm_logger_propagates(monkeypatch):
+    # vLLM's logging config sets propagate=False on the vllm logger. Set
+    # before the test runs, so that caplog's handler, attached when the test
+    # starts, gets each record once, through the root logger.
+    monkeypatch.setattr(logging.getLogger("vllm"), "propagate", True)
+
+
+def test_failed_install_does_not_stop_startup(
+    monkeypatch, caplog, vllm_logger_propagates
+):
     def broken():
         raise RuntimeError("vLLM moved")
 
