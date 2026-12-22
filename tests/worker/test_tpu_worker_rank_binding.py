@@ -1008,6 +1008,21 @@ def test_external_launcher_preserves_dp_global_rank_and_world():
             pc, rank=8, local_rank=0, env={"LOCAL_WORLD_SIZE": "8"}
         )
 
+    # Falls back to data_parallel_rank when data_parallel_index is None.
+    pc_no_index = _parallel_config(
+        world_size=8,
+        prefill_context_parallel_size=1,
+        data_parallel_size=2,
+        data_parallel_index=None,
+        data_parallel_rank=1,
+        enable_expert_parallel=True,
+        distributed_executor_backend="external_launcher",
+    )
+    b_fallback = binding.get_tpu_worker_binding(
+        pc_no_index, rank=4, local_rank=4, env={"LOCAL_WORLD_SIZE": "8"}
+    )
+    assert b_fallback.dp_rank == 1
+
     # Multi-slice pp_slices layout is rejected under external_launcher.
     layout = PipelineSlices(ranks=(4, 4), stages=8, nnodes=2)
     with pytest.raises(NotImplementedError, match="pp_slices"):

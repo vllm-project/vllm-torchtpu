@@ -309,7 +309,7 @@ def get_tpu_worker_binding(
         dp_rank = (
             parallel_config.data_parallel_index
             if parallel_config.data_parallel_index is not None
-            else getattr(parallel_config, "data_parallel_rank", 0)
+            else parallel_config.data_parallel_rank
         )
         executor_binding = _slice_binding_from_env(
             env,

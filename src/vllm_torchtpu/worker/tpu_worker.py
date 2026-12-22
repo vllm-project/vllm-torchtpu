@@ -404,8 +404,8 @@ class TPUWorker(WorkerBase):
             self.profile_rank = self.rank
             self.profile_world_size = pc.world_size
         if pc.distributed_executor_backend == "external_launcher":
-            if dp_size > 1 and pc.data_parallel_rank_local is None:
-                per_dp_world = binding.world_size // dp_size
+            if binding.dp_size > 1 and pc.data_parallel_rank_local is None:
+                per_dp_world = binding.world_size // binding.dp_size
                 pc.data_parallel_rank_local = (
                     binding.native_local_rank // per_dp_world if per_dp_world > 0 else 0
                 )

@@ -86,6 +86,22 @@ def test_reconcile_tpu_visible_device_paths_clears_for_multi_rank(
     assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
 
 
+def test_reconcile_tpu_visible_device_paths_clears_single_path_for_multi_rank(
+    monkeypatch,
+):
+    for key in (
+        "VLLM_TPU_DEVICE_ORDER",
+        "TPU_LOCAL_RANK_OFFSET",
+        "DEBUG_TPU_LOCAL_RANK_OFFSET",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", "/dev/vfio/0")
+    with patch.object(tpu_worker.logger, "warning_once") as warn_mock:
+        _reconcile_tpu_visible_device_paths(8, preserve_single_path=False)
+        warn_mock.assert_called_once()
+    assert "TPU_VISIBLE_DEVICE_PATHS" not in os.environ
+
+
 def test_reconcile_tpu_visible_device_paths_keeps_single_rank_single_path(monkeypatch):
     for key in (
         "VLLM_TPU_DEVICE_ORDER",
@@ -2669,6 +2685,7 @@ def _run_spawn_probes():
     [
         "external_launcher_full_host_dp",
         "external_launcher_partial_host",
+        "external_launcher_offset_partial_host",
     ],
 )
 def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
@@ -2709,6 +2726,25 @@ def test_init_device_external_launcher_devices_per_host(monkeypatch, mode):
         expect_paths = "/dev/vfio/4"
         expected_dp_rank_local = 1
     elif mode == "external_launcher_partial_host":
+        monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+        monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
+        pc = ParallelConfig(
+            tensor_parallel_size=4,
+            data_parallel_size=1,
+            distributed_executor_backend="external_launcher",
+            numa_bind=False,
+        )
+        worker.rank = 2
+        worker.local_rank = 2
+        worker.distributed_init_method = "env://"
+        expected_env_rank, expected_env_world = "2", "4"
+        expected_init_rank, expected_init_world = 2, 4
+        expected_init_method = "env://"
+        expect_dph_kept = False
+        expect_paths = None
+        expected_dp_rank_local = None
+    elif mode == "external_launcher_offset_partial_host":
+        monkeypatch.setenv("TPU_LOCAL_RANK_OFFSET", "4")
         monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
         monkeypatch.setenv("TPU_VISIBLE_DEVICE_PATHS", _POD_DEVICE_PATHS)
         pc = ParallelConfig(
