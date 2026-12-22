@@ -977,6 +977,9 @@ class TPUModelRunner(GPUModelRunner):
         # subclass.
         self._mamba_slot_by_req_id: dict[str, int] = {}
         self._free_mamba_slots: list[int] = []
+        # Device tables of null block ids by size, for the block-table rows
+        # of runner-slot Mamba groups (`stage_block_table_uploads`).
+        self._null_block_tables: dict[int, torch.Tensor] = {}
         # The last `_build_padded_sampling_params` host tensors and uploads.
         self._sampling_params_upload: (
             tuple[tuple[torch.Tensor, ...], tuple[torch.Tensor, ...]] | None

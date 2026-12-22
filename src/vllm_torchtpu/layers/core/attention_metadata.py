@@ -33,6 +33,7 @@ from vllm.v1.kv_cache_interface import (
 )
 
 from vllm_torchtpu.compilation.decorators import tpu_compile
+from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 from vllm_torchtpu.layers.core.pcp_metadata import PcpMetadata
 from vllm_torchtpu.layers.core.sequence_layout import (
     DEFAULT_SEQUENCE_LAYOUT_DESCRIPTOR,
@@ -759,6 +760,15 @@ class AttentionMetadataBuilder(BaseAttentionMetadataBuilder):
         return metadata
 
 
+def _null_block_table(runner: Any, numel: int) -> torch.Tensor:
+    """A device table of `numel` null block ids, made once per size."""
+    table = runner._null_block_tables.get(numel)
+    if table is None:
+        table = torch.zeros((numel,), dtype=torch.int32, device=runner.device)
+        runner._null_block_tables[numel] = table
+    return table
+
+
 def stage_block_table_uploads(
     runner: Any,
     ctx: AttentionMetadataBuilderContext,
@@ -782,6 +792,13 @@ def stage_block_table_uploads(
     # Walk in the same order the builds will, deduping shared group ids.
     entries: list[tuple[int, Any, int]] = []
     entry_builders: list[Any] = []
+    # The scheduler gives runner-slot Mamba groups no blocks, so their rows
+    # are all null block ids: they share a cached zero table instead of
+    # riding the transfer (and, with them gone, a lone attention group needs
+    # no split program). Their ops never read it: the spec exists only on the
+    # compact layout, where `ctx.mamba_state_indices` carries their state
+    # slots (`check_runner_slot_groups`).
+    null_tables: dict[int, torch.Tensor] = {}
     seen: set[int] = set()
     for group_list in runner.attn_groups:
         for group in group_list:
@@ -791,9 +808,16 @@ def stage_block_table_uploads(
                 continue
             seen.add(gid)
             block_table_obj, target_num_blocks = builder._block_table_geometry(ctx)
+            if isinstance(builder.kv_cache_spec, RunnerSlotMambaSpec):
+                null_tables[gid] = _null_block_table(
+                    runner, num_reqs_padded * target_num_blocks
+                )
+                continue
             entries.append((gid, block_table_obj, target_num_blocks))
             entry_builders.append(builder)
     if not entries:
+        if null_tables:
+            ctx.staged_block_tables = null_tables
         return
 
     total = sum(num_reqs_padded * tnb for _, _, tnb in entries)
@@ -854,7 +878,7 @@ def stage_block_table_uploads(
         # device clone program.
         gid, _, target_num_blocks = entries[0]
         length = num_reqs_padded * target_num_blocks
-        ctx.staged_block_tables = {gid: staged_dev[:length]}
+        ctx.staged_block_tables = {gid: staged_dev[:length], **null_tables}
         return
 
     walk = (
@@ -874,7 +898,8 @@ def stage_block_table_uploads(
     n_tables = len(entries)
     n_mamba = len(mamba_geom)
     ctx.staged_block_tables = {
-        gid: products[i] for i, (gid, _, _) in enumerate(entries)
+        **{gid: products[i] for i, (gid, _, _) in enumerate(entries)},
+        **null_tables,
     }
     if n_mamba:
         states = products[n_tables : n_tables + n_mamba]

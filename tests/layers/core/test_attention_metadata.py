@@ -14,7 +14,7 @@
 
 import dataclasses
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import jax
 import jax.numpy as jnp
@@ -22,6 +22,7 @@ import pytest
 import torch
 from vllm.v1.kv_cache_interface import FullAttentionSpec, MambaSpec
 
+from vllm_torchtpu.core.runner_slot_mamba import RunnerSlotMambaSpec
 from vllm_torchtpu.layers.core.attention_metadata import (
     AttentionMetadata,
     AttentionMetadataBuilder,
@@ -55,6 +56,7 @@ class TestAttentionMetadataBuilderPlumbing:
         runner._unfenced_h2d_sources = []
         runner._free_h2d_sources = {}
         runner._registered_h2d_sources = set()
+        runner._null_block_tables = {}
         runner.attn_groups = []
         runner._unified_kv_layout = False
         runner.pcp_manager = None
@@ -90,8 +92,8 @@ class TestAttentionMetadataBuilderPlumbing:
             kv_cache_group_id=kv_cache_group_id,
         )
 
-    def _make_mamba_builder(self, runner, kv_cache_group_id=0):
-        spec = MambaSpec(
+    def _make_mamba_builder(self, runner, kv_cache_group_id=0, spec_cls=MambaSpec):
+        spec = spec_cls(
             block_size=16,
             shapes=[(4, 128), (8, 64, 32)],
             dtypes=[torch.bfloat16, torch.float32],
@@ -494,6 +496,68 @@ class TestAttentionMetadataBuilderPlumbing:
             groups.append([group])
         runner.attn_groups = groups
         return groups
+
+    def test_runner_slot_mamba_groups_skip_the_staged_upload(self):
+        """Runner-slot Mamba groups have no scheduler blocks: they get a
+        cached null table equal to the upload they would have made, and the
+        lone attention group's table needs no split program."""
+        num_reqs = 4
+
+        def make(staged):
+            runner = self._make_runner_mock(num_groups=3, max_num_blocks_per_req=6)
+            for gid in (1, 2):
+                runner.input_batch.block_table[
+                    gid
+                ].get_cpu_tensor.return_value = torch.zeros(
+                    (num_reqs, 6), dtype=torch.int32
+                )
+            attn = self._make_builder(runner, kv_cache_group_id=0)
+            mambas = [
+                self._make_mamba_builder(
+                    runner, kv_cache_group_id=gid, spec_cls=RunnerSlotMambaSpec
+                )
+                for gid in (1, 2)
+            ]
+            self._make_attn_groups(runner, [attn] + mambas)
+            ctx = AttentionMetadataBuilderContext(
+                num_reqs=num_reqs,
+                start_index=0,
+                use_max_model_len=True,
+                seq_lens=torch.tensor([0, 17, 33, 33], dtype=torch.int32),
+                query_start_loc=torch.arange(5, dtype=torch.int32),
+                request_distribution=torch.tensor([4, 4, 4], dtype=torch.int32),
+                mamba_state_indices=torch.tensor([0, 1, 2, 3], dtype=torch.int32),
+            )
+            runner._attn_metadata_builder_ctx = ctx
+            if staged:
+                with patch(
+                    "vllm_torchtpu.layers.core.attention_metadata."
+                    "_staged_walk_products",
+                    side_effect=AssertionError("no split program"),
+                ):
+                    stage_block_table_uploads(runner, ctx, num_reqs)
+                assert ctx.staged_block_tables is not None
+                assert set(ctx.staged_block_tables) == {0, 1, 2}
+                # One transfer, the attention rows only.
+                assert len(runner._unfenced_h2d_sources) == 1
+                assert runner._unfenced_h2d_sources[0][0].numel() == num_reqs * 6
+                assert ctx.staged_block_tables[1] is ctx.staged_block_tables[2]
+            return [
+                b.build(
+                    common_prefix_len=0, common_attn_metadata=self._make_cm(num_reqs)
+                )
+                for b in [attn] + mambas
+            ]
+
+        for meta_staged, meta_plain in zip(
+            make(staged=True), make(staged=False), strict=True
+        ):
+            assert meta_staged.block_tables.dtype == meta_plain.block_tables.dtype
+            assert torch.equal(meta_staged.block_tables, meta_plain.block_tables)
+            if meta_plain.mamba_state_indices is not None:
+                assert torch.equal(
+                    meta_staged.mamba_state_indices, meta_plain.mamba_state_indices
+                )
 
     def test_staged_build_matches_unstaged_build(self):
         """One batched upload must hand every group exactly what it would
