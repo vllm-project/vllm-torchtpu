@@ -160,6 +160,7 @@ exec vllm serve "${MODEL_URI}" \
   --additional-config '{"deepseek_v41":{"execution":"ced","moe":"fused_ep_w4a8"}}' \
   --block-size "${BLOCK_SIZE:-256}" \
   --max-num-batched-tokens "${MAX_BATCHED_TOKENS:-2048}" --max-num-seqs "${MAX_NUM_SEQS:-16}" \
+  --stream-interval "${STREAM_INTERVAL:-1}" \
   "${KV_ARGS[@]}" "${MML_ARGS[@]}" \
   --compilation-config "{\"compile_sizes\":${COMPILE_SIZES}}" \
   --speculative-config "${SPECULATIVE_CONFIG}" \
