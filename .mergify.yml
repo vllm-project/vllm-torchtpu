@@ -1,0 +1,25 @@
+# Temporary canary configuration for evaluating Mergify Merge Queue on
+# `epic/mergify-canary` ONLY. No rule matches `main`, so `main` stays
+# exclusively on GitHub Merge Queue.
+queue_rules:
+  - name: epic-precheck
+    batch_size: 3
+    batch_max_wait_time: 1 min
+    queue_conditions:
+      - base = epic/mergify-canary
+      - label = mergify-precheck
+      - "-draft"
+    merge_conditions:
+      - check-success = buildkite/vllm-torchtpu-ci-mq-canary
+    merge_method: squash
+
+  - name: epic-default
+    batch_size: 3
+    batch_max_wait_time: 1 min
+    queue_conditions:
+      - base = epic/mergify-canary
+      - label = mergify-queue
+      - "-draft"
+    merge_conditions:
+      - check-success = buildkite/vllm-torchtpu-ci-mq-canary
+    merge_method: squash
