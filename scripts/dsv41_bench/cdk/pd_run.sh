@@ -23,6 +23,7 @@
 #   PEER_JOBS       reuse ready workbenches as the other P hosts      ""
 #   D_LATE          1: the proxy takes a D slot only once P answered  0
 #   D_AFFINITY      1: the proxy prefers the D rank caching the prefix 0
+#   P_API_SERVERS, D_API_SERVERS  API server processes per P host / on D 4, 4
 #   CDK, TAGS       cdk command and job tags                          cdk, workbench
 # Only committed code runs (git archive HEAD): commit a change before measuring it.
 set -euo pipefail
@@ -82,16 +83,16 @@ done_glob=$(outbox "$P_JOB" "$name-p")/done
 # A reused workbench keeps an earlier run's outbox under the same task names: its rc, done and
 # d_addr would end this run before it starts.
 for j in "$P_JOB" "$D_JOB" "${peers[@]}"; do gcloud storage rm -r -q "$(outbox "$j" "$name-*")" 2>/dev/null || true; done
-d_cmd="P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_cmd="API_SERVERS=${D_API_SERVERS:-4} P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
 d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
 peer_globs= peer_inbox=()
-peer_cmd="PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
+peer_cmd="API_SERVERS=${P_API_SERVERS:-4} PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
 for i in "${!peers[@]}"; do
   peer_inbox[i]=$(inbox "${peers[$i]}"); submit "${peer_inbox[i]}" "$name-p$i" "$peer_cmd"
   peer_globs+="$(outbox "${peers[$i]}" "$name-p$i")/p_addr "
 done
 PP=$(ready "$P_JOB")
-submit "$PP/inbox" "$name-p" "AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
+submit "$PP/inbox" "$name-p" "API_SERVERS=${P_API_SERVERS:-4} AGENTX_SECONDS=$AGENTX_SECONDS P_USERS=$P_USERS PHASES='$PHASES' \
 P_SERVE=$(( 1 - CLIENT_POD )) D_LATE=${D_LATE:-0} D_AFFINITY=${D_AFFINITY:-0} SYS_USERS=$SYS_USERS SYS_SLOTS=$SYS_SLOTS SYS_CHIPS=$(( 4 * K_P + D_CHIPS )) P_PEER_GLOBS='$peer_globs' \
 D_ADDR_GLOB='$(outbox "$D_JOB" "$name-d")/pd/d_addr' bash scripts/dsv41_bench/probes/p_task.sh"
 log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
