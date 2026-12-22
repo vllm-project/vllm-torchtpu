@@ -144,6 +144,10 @@ Removed pipeline variables. Startup with pipeline parallelism fails while any of
 
 Under `TPU_USE_ROUTING_MOE=1`, the routing MoE layers of any model read the setting too, without the warning. There it requires per-device tokens (`TPU_MOE_SEQUENCE_PARALLEL=1` or `DP > 1`); replicated-token layouts fail at model load.
 
+### Routing MoE GMM VMEM fraction
+
+`--additional-config '{"tpu_routing_moe_gmm_vmem_fraction": 0.8}'` sets the fraction of the VMEM limit, in (0, 1], that the routing_gmm tile plan of `TPU_USE_ROUTING_MOE=1` layers may use. Unset keeps tokamax's default (0.9). Lower it (0.8, say) when routing_gmm fails to compile with a VMEM out-of-memory error. A value that isn't a number in (0, 1] fails at startup. Startup warns when the setting has no effect: on Qwen4Exp, whose routing MoE layers build their own plan, or without `TPU_USE_ROUTING_MOE=1`.
+
 ### MoE reference parity
 
 RL and distillation workloads that compare TPU rollouts with an unfused `bfloat16` MoE (the GPU vLLM path: `w13` GEMM -> `bfloat16` -> `SiluAndMul` -> `w2` GEMM -> `bfloat16` -> top-k combine) can turn on two independent `--additional-config` settings, each of which changes one rounding point:
