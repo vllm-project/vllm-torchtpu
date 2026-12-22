@@ -116,7 +116,7 @@ steps:
   # -----------------------------------------------------------------
   # Demo 2: run one specific unit test
   # The fastest way to iterate on a single test instead of waiting for the
-  # full "Unit Tests - General (PR)" job in CI.
+  # full "Unit Tests" jobs in CI.
   # -----------------------------------------------------------------
   - label: "[demo] pytest one file"
     key: demo_pytest

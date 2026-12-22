@@ -24,20 +24,31 @@ JAX_PLATFORMS=cpu pytest tests/ -sv --timeout=600 \
   -m "not tpu_test and not multichip and not nightly"
 ```
 
-### 2. General Single-Host TPU Tests (2-Chip Queue)
+### 2. Single-Host TPU Tests (2-Chip Queue)
 
-On a TPU VM, run the general `tpu_test` suite (excluding `test_speculative_decoding.py`, which runs in its own dedicated CI step, and the experimental model-folder tests, see section 5):
+Single-chip `tpu_test` suites split into three non-experimental steps in CI: General (core tests excluding `tests/kernels/`, `tests/entrypoints/`, and experimental model-folder tests from section 5), Kernels (`tests/kernels/`), and Entrypoints (`tests/entrypoints/` excluding `test_speculative_decoding.py`, see section 4):
 
 ```bash
+# General (models, layers, runner, core)
 pytest tests/ -sv --timeout=600 \
-  --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
+  --ignore=tests/kernels \
+  --ignore=tests/entrypoints \
   --ignore-glob='tests/models/*/experimental' \
+  -m "tpu_test and not nightly and not multichip"
+
+# Kernels
+pytest tests/kernels/ -sv --timeout=600 \
+  -m "tpu_test and not nightly and not multichip"
+
+# Entrypoints (excluding speculative decoding)
+pytest tests/entrypoints/ -sv --timeout=600 \
+  --ignore=tests/entrypoints/llm/test_speculative_decoding.py \
   -m "tpu_test and not nightly and not multichip"
 ```
 
 ### 3. Multi-Chip TPU Tests (8-Chip Queue)
 
-On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed and kernel tests (with the same exclusions as the general suite):
+On an 8-chip (or 8-device TPU v7x) host, run multi-chip distributed, entrypoint, and kernel tests (excluding `test_speculative_decoding.py` and experimental model-folder tests; unlike General, Multichip still includes `tests/kernels/` and `tests/entrypoints/`):
 
 ```bash
 pytest tests/ -sv --timeout=600 \

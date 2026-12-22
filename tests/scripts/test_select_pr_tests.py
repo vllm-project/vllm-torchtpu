@@ -101,6 +101,35 @@ def _tests_plugin(step: dict[str, Any]) -> dict[str, Any]:
     return {}
 
 
+def _expand_braces(pattern: str) -> list[str]:
+    """Expand non-nested `{a,b}` brace groups in a bktec glob pattern."""
+    match = re.search(r"\{([^{}]+)\}", pattern)
+    if not match:
+        return [pattern]
+    prefix, suffix = pattern[: match.start()], pattern[match.end() :]
+    return [
+        expanded
+        for part in match.group(1).split(",")
+        for expanded in _expand_braces(f"{prefix}{part}{suffix}")
+    ]
+
+
+def _matches_bktec_glob(rel: str, pattern: str | None) -> bool:
+    """Match a POSIX repo-relative path against a bktec/doublestar glob."""
+    if not pattern:
+        return False
+    for expanded in _expand_braces(pattern):
+        regex = re.escape(expanded)
+        regex = regex.replace(r"/\*\*/", r"/(?:.*/)?")
+        regex = regex.replace(r"\*\*/", r"(?:.*/)?")
+        regex = regex.replace(r"/\*\*", r"/.*")
+        regex = regex.replace(r"\*", r"[^/]*")
+        regex = regex.replace(r"\?", r"[^/]")
+        if re.fullmatch(regex, rel):
+            return True
+    return False
+
+
 class _TempRepo:
     """A throwaway repo root holding a ci_paths config and some files."""
 
@@ -694,17 +723,13 @@ class SelectPrTestsTest(unittest.TestCase):
             self.assertEqual(steps[key].get("test-file-pattern"), sp.SPEC_DECODE_E2E)
         # Every PR / Nightly pair in pipeline_tests.yml must collect the exact
         # same file patterns so edits cannot silently drop or double-run files.
-        for pr_key in (
-            "unit_tests_general_pr",
-            "unit_tests_kernels_pr",
-            "unit_tests_entrypoints_pr",
-            "unit_tests_multichip_pr",
-            "unit_tests_spec_decode_pr",
-            "unit_tests_spec_decode_multichip_pr",
-            "unit_tests_experimental_models_pr",
-            "unit_tests_experimental_models_multichip_pr",
-        ):
+        pr_keys = sorted(
+            key for key in all_steps if isinstance(key, str) and key.endswith("_pr")
+        )
+        self.assertTrue(pr_keys)
+        for pr_key in pr_keys:
             nightly_key = pr_key.removesuffix("_pr") + "_nightly"
+            self.assertIn(nightly_key, all_steps, pr_key)
             self.assertEqual(
                 (
                     all_steps[pr_key].get("test-file-pattern"),
@@ -722,9 +747,15 @@ class SelectPrTestsTest(unittest.TestCase):
             pattern = steps[key].get("test-file-pattern", "")
             self.assertFalse(pattern.startswith("tests/"), key)
 
-        # Verify on the real tree that single-chip non-experimental buckets
-        # partition every test file under tests/ and that classify() routes
-        # non-imported files in kernels/ and entrypoints/ to their steps.
+        # Match every non-experimental test file on the real tree against the
+        # four single-chip PR steps' actual pipeline globs, and confirm
+        # classify() routes each non-imported file to its owning step.
+        single_chip_keys = (
+            sp.GENERAL_STEP,
+            sp.KERNELS_STEP,
+            sp.ENTRYPOINTS_STEP,
+            "unit_tests_spec_decode_pr",
+        )
         test_imports = sp.ImportIndex(_REPO_ROOT)
         seen_buckets: set[frozenset[str]] = set()
         for file_path in (_REPO_ROOT / "tests").rglob("*.py"):
@@ -734,29 +765,17 @@ class SelectPrTestsTest(unittest.TestCase):
             if sp.is_experimental_model_file(rel):
                 continue
             owners = [
-                name
-                for name, matches in (
-                    (sp.SPEC_DECODE_E2E, rel == sp.SPEC_DECODE_E2E),
-                    (
-                        sp.KERNELS_STEP,
-                        rel.startswith(sp.KERNEL_TEST_PREFIX),
-                    ),
-                    (
-                        sp.ENTRYPOINTS_STEP,
-                        rel.startswith(sp.ENTRYPOINT_TEST_PREFIX)
-                        and rel != sp.SPEC_DECODE_E2E,
-                    ),
-                    (
-                        sp.GENERAL_STEP,
-                        not rel.startswith(sp.KERNEL_TEST_PREFIX)
-                        and not rel.startswith(sp.ENTRYPOINT_TEST_PREFIX),
-                    ),
+                key
+                for key in single_chip_keys
+                if _matches_bktec_glob(rel, steps[key].get("test-file-pattern"))
+                and not _matches_bktec_glob(
+                    rel, steps[key].get("test-file-exclude-pattern")
                 )
-                if matches
             ]
             self.assertEqual(len(owners), 1, (rel, owners))
             classified, _ = sp.classify(rel, config, _REPO_ROOT, test_imports)
             if classified is not None:
+                self.assertIn(owners[0], classified, (rel, owners, classified))
                 seen_buckets.add(classified)
         self.assertLessEqual(
             {
