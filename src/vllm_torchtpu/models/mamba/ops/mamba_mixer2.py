@@ -31,6 +31,7 @@ from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     prepare_mamba_batch_metadata,
     run_replicated_shard_map,
     scatter_mamba_states,
+    unpack_ragged_ssm_chunks,
 )
 from vllm_torchtpu.models.mamba.ops.ssd_scan import ssd_minimal_discrete_hybrid
 
@@ -230,13 +231,9 @@ def run_jax_mamba_mixer_local(
             interpret=interpret,
         )
 
-        valid_c = padded_indices_valid // chunk_size
-        valid_l = padded_indices_valid % chunk_size
-        y_scan_tokens = (
-            Y_c[valid_c, :, valid_l, :]
-            .reshape(num_tokens, num_heads * head_dim)
-            .astype(jnp.float32)
-        )
+        y_scan_tokens = unpack_ragged_ssm_chunks(
+            Y_c, padded_indices_valid, chunk_size
+        ).astype(jnp.float32)
         y_final = (
             y_scan_tokens
             + X.reshape(num_tokens, num_heads * head_dim).astype(jnp.float32)

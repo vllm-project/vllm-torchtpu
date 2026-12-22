@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
@@ -25,6 +26,7 @@ from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     pack_ragged_ssm_chunks,
     run_replicated_shard_map,
     scatter_mamba_states,
+    unpack_ragged_ssm_chunks,
 )
 
 
@@ -186,3 +188,89 @@ def test_state_gather_scatter_pack_match_per_row_reference(
         max_chunk_seqs=max_chunk_seqs,
     )
     np.testing.assert_array_equal(np.asarray(no_init), 0.0)
+
+
+def _pack_reference(lens, num_tokens, num_seqs, num_valid, chunk_size, skip):
+    """Per-token (chunk, position) of every packed token, and each token's row."""
+    starts = np.concatenate([[0], np.cumsum(lens)])[: num_seqs + 1]
+    starts = np.pad(starts, (0, num_seqs + 1 - len(starts)), mode="edge")
+    starts[num_valid + 1 :] = starts[num_valid]
+    rows = np.zeros(num_tokens, np.int64)
+    placed = {}
+    row = 0
+    for s in range(num_seqs):
+        length = int(starts[s + 1] - starts[s])
+        packed_len = 0 if (skip and length <= 1) else length
+        for o in range(packed_len):
+            if starts[s] + o < num_tokens:
+                placed[row + o] = int(starts[s] + o)
+        for t in range(int(starts[s]), min(int(starts[s + 1]), num_tokens)):
+            rows[t] = row + t - starts[s]
+        row += -(-packed_len // chunk_size) * chunk_size
+    tail = np.arange(num_tokens) >= starts[-1]
+    rows[tail] = row + np.arange(num_tokens)[tail] - starts[-1]
+    return starts.astype(np.int32), placed, rows
+
+
+@pytest.mark.parametrize("mimo_rank", [None, 1, 2])
+@pytest.mark.parametrize("skip", [False, True])
+@pytest.mark.parametrize(
+    ("lens", "num_valid"),
+    [
+        ([1, 1, 5, 0, 9, 1], 6),  # decodes, an empty interior sequence
+        ([3, 20], 2),  # a chunk past the token bucket
+        ([7, 1, 1], 2),  # trailing request beyond `distribution[2]`
+        ([], 0),
+    ],
+)
+def test_pack_unpack_ragged_ssm_chunks_match_per_token_reference(
+    lens: list[int], num_valid: int, skip: bool, mimo_rank: int | None
+) -> None:
+    """Every token lands on its padded chunk row (zeros elsewhere) and unpacks back."""
+    num_tokens, num_seqs, chunk_size, heads, groups = 16, 8, 4, 2, 1
+    rng = np.random.default_rng(len(lens))
+    r = () if mimo_rank is None else (mimo_rank,)
+    X = rng.standard_normal((num_tokens, heads, *r, 3)).astype(np.float32)
+    B = rng.standard_normal((num_tokens, groups, *r, 5)).astype(np.float32)
+    C = rng.standard_normal((num_tokens, groups, *r, 5)).astype(np.float32)
+    decay = -rng.random((num_tokens, heads)).astype(np.float32)
+    qsl, placed, rows = _pack_reference(
+        lens, num_tokens, num_seqs, num_valid, chunk_size, skip
+    )
+
+    X_c, B_c, C_c, decay_c, _, _, _, padded = pack_ragged_ssm_chunks(
+        jnp.asarray(X),
+        jnp.asarray(B),
+        jnp.asarray(C),
+        jnp.asarray(decay),
+        jnp.asarray(qsl),
+        jnp.asarray([0, num_valid, num_valid], dtype=jnp.int32),
+        chunk_size,
+        compute_dtype=jnp.float32,
+        skip_single_token_seqs=skip,
+    )
+    num_chunks = X_c.shape[0]
+
+    def token_major(t: jax.Array) -> np.ndarray:  # (chunks, F, cs * R, D) -> rows
+        t = np.asarray(t).reshape(num_chunks, t.shape[1], chunk_size, -1)
+        return t.transpose(0, 2, 1, 3).reshape(num_chunks * chunk_size, -1)
+
+    for got, src in ((X_c, X), (B_c, B), (C_c, C)):
+        want = np.zeros((num_chunks * chunk_size, src[0].size), np.float32)
+        for row, tok in placed.items():
+            want[row] = src[tok].reshape(-1)
+        np.testing.assert_array_equal(token_major(got), want)
+    want_decay = np.zeros((num_chunks * chunk_size, heads), np.float32)
+    for row, tok in placed.items():
+        want_decay[row] = decay[tok]
+    np.testing.assert_array_equal(
+        np.asarray(decay_c).transpose(0, 2, 1).reshape(-1, heads), want_decay
+    )
+
+    np.testing.assert_array_equal(
+        np.asarray(padded), np.clip(rows, 0, num_chunks * chunk_size - 1)
+    )
+    unpacked = unpack_ragged_ssm_chunks(X_c, padded, chunk_size)
+    assert unpacked.shape == (num_tokens, X[0].size)
+    for tok in placed.values():
+        np.testing.assert_array_equal(np.asarray(unpacked[tok]), X[tok].reshape(-1))

@@ -15,6 +15,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable
 from typing import NamedTuple
 
@@ -22,10 +23,7 @@ import jax
 import jax.numpy as jnp
 from jax.sharding import PartitionSpec as P
 
-from vllm_torchtpu.layers.core.mamba_utils import (
-    clip_query_start_loc,
-    token_sequence_ids,
-)
+from vllm_torchtpu.layers.core.mamba_utils import clip_query_start_loc
 
 # Shared TPU Pallas SSD kernel block length (`block_len = chunk_size * mimo_rank`).
 TPU_SSD_BLOCK_LEN = 64
@@ -224,6 +222,23 @@ def scatter_mamba_states(
     )
 
 
+def _sequence_values(starts: jax.Array, values: jax.Array, num_rows: int) -> jax.Array:
+    """``values[s]`` of the sequence ``s`` owning each of ``num_rows`` rows.
+
+    ``starts`` must be non-decreasing (as ``clip_query_start_loc`` returns
+    them). Row ``i`` belongs to the last sequence whose start is ``<= i``, as in
+    ``token_sequence_ids`` (a zero-length sequence ties with its successor and
+    yields to it). Summing the value steps of the starts at or below each row
+    is one compare-and-reduce over ``(num_seqs, num_rows)``; gathering from
+    per-sequence tables with computed sequence ids lowers to slower
+    per-element select chains on TPU.
+    """
+    rows = jnp.arange(num_rows, dtype=jnp.int32)
+    steps = values[1:] - values[:-1]
+    reached = rows[None, :] >= starts[1:, None]
+    return values[0] + jnp.sum(jnp.where(reached, steps[:, None], 0), axis=0)
+
+
 def pack_ragged_ssm_chunks(
     X: jax.Array,
     B: jax.Array,
@@ -249,9 +264,14 @@ def pack_ragged_ssm_chunks(
 
     Supports both SISO (``X``: ``(T, H, P)``, ``B/C``: ``(T, G, N)``) and MIMO
     (``X``: ``(T, H, R, P)``, ``B/C``: ``(T, G, R, N)``, flattening rank ``R``
-    into ``block_len = chunk_size * R``). Scatters tokens directly into the
-    chunk-major ``(num_chunks_total, n_heads/n_groups, ...)`` layout without an
-    intermediate token-major packed buffer or transpose copy.
+    into ``block_len = chunk_size * R``) into the chunk-major
+    ``(num_chunks_total, n_heads/n_groups, block_len, ...)`` layout.
+
+    Each token is scattered as one contiguous row of all its features into a
+    token-major padded buffer, which is then transposed to chunk-major.
+    Scattering straight into the chunk-major layout writes ``P``-wide pieces
+    per token instead, which XLA on TPU lowers to a much slower generic
+    per-token scatter.
     """
     num_tokens = X.shape[0]
     num_seqs = query_start_loc.shape[0] - 1
@@ -272,14 +292,6 @@ def pack_ragged_ssm_chunks(
         jnp.concatenate([jnp.zeros((1,), dtype=jnp.int32), padded_lengths])
     )
 
-    token_indices = jnp.arange(num_tokens, dtype=jnp.int32)
-    seq_id = token_sequence_ids(effective_query_start_loc, num_tokens, num_seqs)
-    valid_token_mask = (token_indices < last_valid_loc) & (
-        effective_seq_lengths[seq_id] > 0
-    )
-    original_start = effective_query_start_loc[seq_id]
-    new_start = new_query_start_loc[seq_id]
-
     # At most `min(num_seqs, num_tokens)` sequences (`num_tokens // 2` when
     # skipping 1-token decodes) can be non-empty, each adding <= chunk_size - 1
     # tail padding tokens: sum ceil(L_i / C) <= floor((T + k * (C - 1)) / C).
@@ -292,78 +304,42 @@ def pack_ragged_ssm_chunks(
     )
     num_chunks_total = max_packed_tokens // chunk_size
 
+    token_indices = jnp.arange(num_tokens, dtype=jnp.int32)
+    seq_starts = effective_query_start_loc[:num_seqs]
+    token_shift = _sequence_values(
+        seq_starts, new_query_start_loc[:num_seqs] - seq_starts, num_tokens
+    )
+    token_seq_len = _sequence_values(seq_starts, effective_seq_lengths, num_tokens)
+    valid_token_mask = (token_indices < last_valid_loc) & (token_seq_len > 0)
     padded_indices_valid = jnp.clip(
-        new_start + (token_indices - original_start), 0, max_packed_tokens - 1
+        token_indices + token_shift, 0, max_packed_tokens - 1
     )
-    chunk_idx = jnp.where(
-        valid_token_mask, padded_indices_valid // chunk_size, num_chunks_total
+    # Valid tokens land on distinct rows; every dropped token gets its own
+    # out-of-bounds row, so the scatters are `unique_indices`.
+    scatter_rows = jnp.where(
+        valid_token_mask, padded_indices_valid, max_packed_tokens + token_indices
     )
-    intra_pos = padded_indices_valid % chunk_size
 
-    n_heads = X.shape[1]
-    n_groups = B.shape[1]
-    is_mimo = X.ndim == 4
-    mimo_rank = X.shape[2] if is_mimo else 1
-    d_head = X.shape[-1]
-    d_state = B.shape[-1]
-    block_len = chunk_size * mimo_rank
+    def to_chunks(x: jax.Array, dtype: jax.typing.DTypeLike) -> jax.Array:
+        rows = (
+            jnp.zeros((max_packed_tokens, math.prod(x.shape[1:])), dtype=dtype)
+            .at[scatter_rows]
+            .set(
+                x.astype(dtype).reshape(num_tokens, -1),
+                mode="drop",
+                unique_indices=True,
+            )
+        )
+        chunks = rows.reshape(num_chunks_total, chunk_size, *x.shape[1:])
+        chunks = jnp.moveaxis(chunks, 1, 2)
+        if x.ndim == 4:  # MIMO: flatten rank R into the chunk position.
+            chunks = chunks.reshape(
+                num_chunks_total, x.shape[1], chunk_size * x.shape[2], x.shape[3]
+            )
+        return chunks
 
-    if is_mimo:
-        X_c = (
-            jnp.zeros(
-                (num_chunks_total, n_heads, chunk_size, mimo_rank, d_head),
-                dtype=compute_dtype,
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(X.astype(compute_dtype), mode="drop")
-            .reshape(num_chunks_total, n_heads, block_len, d_head)
-        )
-        B_c = (
-            jnp.zeros(
-                (num_chunks_total, n_groups, chunk_size, mimo_rank, d_state),
-                dtype=compute_dtype,
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(B.astype(compute_dtype), mode="drop")
-            .reshape(num_chunks_total, n_groups, block_len, d_state)
-        )
-        C_c = (
-            jnp.zeros(
-                (num_chunks_total, n_groups, chunk_size, mimo_rank, d_state),
-                dtype=compute_dtype,
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(C.astype(compute_dtype), mode="drop")
-            .reshape(num_chunks_total, n_groups, block_len, d_state)
-        )
-    else:
-        X_c = (
-            jnp.zeros(
-                (num_chunks_total, n_heads, chunk_size, d_head), dtype=compute_dtype
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(X.astype(compute_dtype), mode="drop")
-        )
-        B_c = (
-            jnp.zeros(
-                (num_chunks_total, n_groups, chunk_size, d_state), dtype=compute_dtype
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(B.astype(compute_dtype), mode="drop")
-        )
-        C_c = (
-            jnp.zeros(
-                (num_chunks_total, n_groups, chunk_size, d_state), dtype=compute_dtype
-            )
-            .at[chunk_idx, :, intra_pos]
-            .set(C.astype(compute_dtype), mode="drop")
-        )
-
-    decay_c = (
-        jnp.zeros((num_chunks_total, n_heads, chunk_size), dtype=jnp.float32)
-        .at[chunk_idx, :, intra_pos]
-        .set(decay.astype(jnp.float32), mode="drop")
-    )
+    X_c, B_c, C_c = (to_chunks(t, compute_dtype) for t in (X, B, C))
+    decay_c = to_chunks(decay, jnp.float32)
 
     active_chunk_seq = (jnp.arange(num_seqs, dtype=jnp.int32) < num_valid_seqs) & (
         effective_seq_lengths > 0
@@ -392,6 +368,31 @@ def pack_ragged_ssm_chunks(
         active_chunk_seq,
         padded_indices_valid,
     )
+
+
+def unpack_ragged_ssm_chunks(
+    Y_c: jax.Array,
+    padded_indices: jax.Array,
+    chunk_size: int,
+) -> jax.Array:
+    """Read token rows back out of a chunk-major scan output.
+
+    Inverse of the ``X`` layout of :func:`pack_ragged_ssm_chunks`: from
+    ``Y_c`` ``(num_chunks, n_heads, chunk_size * R, d_head)`` and
+    ``padded_indices`` (its ``padded_indices_valid``), returns each token's
+    ``n_heads * R * d_head`` features as one ``(T, n_heads * R * d_head)`` row,
+    head-major as in the packed input. The transpose to token-major rows lets
+    the gather read one contiguous row per token.
+    """
+    num_chunks, n_heads, block_len, d_head = Y_c.shape
+    rows = jnp.moveaxis(
+        Y_c.reshape(
+            num_chunks, n_heads, chunk_size, (block_len // chunk_size) * d_head
+        ),
+        1,
+        2,
+    ).reshape(num_chunks * chunk_size, n_heads * block_len // chunk_size * d_head)
+    return rows[padded_indices]
 
 
 def run_replicated_shard_map(

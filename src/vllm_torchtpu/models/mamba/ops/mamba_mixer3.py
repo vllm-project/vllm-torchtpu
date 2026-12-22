@@ -47,6 +47,7 @@ from vllm_torchtpu.models.mamba.ops.mamba_utils import (
     prepare_mamba_batch_metadata,
     run_replicated_shard_map,
     scatter_mamba_states,
+    unpack_ragged_ssm_chunks,
 )
 from vllm_torchtpu.models.mamba.ops.ssd_scan import ssd_minimal_discrete_hybrid
 
@@ -398,11 +399,8 @@ def _run_ragged_ssd3_scan(
     new_rec_1tok: jax.Array,
     decode_tok_indices: jax.Array,
     *,
-    num_heads: int,
-    head_dim: int,
     chunk_size: int,
     r: int,
-    is_mimo: bool,
     compute_dtype: jax.typing.DTypeLike,
     interpret: bool,
 ) -> tuple[jax.Array, jax.Array]:
@@ -429,7 +427,6 @@ def _run_ragged_ssd3_scan(
         compute_dtype=compute_dtype,
         skip_single_token_seqs=True,
     )
-    num_chunks_total = X_c.shape[0]
     active_chunk_compact = compact_valid & active_chunk_seq[compact_ids]
     init_h_per_seq = pack_active_chunk_initial_states(
         init_states_augmented,
@@ -450,16 +447,11 @@ def _run_ragged_ssd3_scan(
         mimo_rank=r,
         interpret=interpret,
     )
-    valid_c = padded_indices_valid // chunk_size
-    valid_l = padded_indices_valid % chunk_size
-    if is_mimo:
-        Y_scan_chunk = (
-            Y_c.reshape(num_chunks_total, num_heads, chunk_size, r, head_dim)[
-                valid_c, :, valid_l
-            ]
-        ).astype(jnp.float32)
-    else:
-        Y_scan_chunk = Y_c[valid_c, :, valid_l, :].astype(jnp.float32)
+    Y_scan_chunk = (
+        unpack_ragged_ssm_chunks(Y_c, padded_indices_valid, chunk_size)
+        .reshape(X_scan.shape)
+        .astype(jnp.float32)
+    )
 
     Y_scan_merged = Y_scan_chunk.at[decode_tok_indices].set(Y_scan_1tok, mode="drop")
     new_rec_merged = jnp.where(
@@ -770,11 +762,8 @@ def run_jax_mamba_mixer3_local(
             Y_scan_1tok,
             new_rec_1tok,
             decode_tok_indices,
-            num_heads=num_heads,
-            head_dim=head_dim,
             chunk_size=chunk_size,
             r=r,
-            is_mimo=is_mimo,
             compute_dtype=v.dtype,
             interpret=interpret,
         )
