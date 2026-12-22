@@ -68,7 +68,8 @@ for _ in $(seq 2 "$K_P"); do j=$(create "$RECIPE"); peers+=("$j"); created+=("$j
 log "HEAD $head, P $P_JOB ${peers[*]}, D $D_JOB ($D_TOPO), image ${IMAGE##*@}, cluster ${CLUSTER:-default}"
 outbox() { echo "gs://cloud-devkit/jobs/$1/outputs/**/outbox/$2"; }  # outbox <job> <task>
 done_glob=$(outbox "$P_JOB" "$name-p")/done
-submit "$(inbox "$D_JOB")" "$name-d" "P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_cmd="P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/$D_TASK"
+d_inbox=$(inbox "$D_JOB"); submit "$d_inbox" "$name-d" "$d_cmd"
 peer_globs=
 for i in "${!peers[@]}"; do
   submit "$(inbox "${peers[$i]}")" "$name-p$i" "PHASES=serve P_DONE_GLOB='$done_glob' bash scripts/dsv41_bench/probes/p_task.sh"
@@ -82,6 +83,12 @@ log "queued; P startup ~6 min, D ~35 min (v7x-16 cold: ~50), then $PHASES"
 for _ in $(seq 1440); do  # <= 4 h
   gcloud storage cat "$PP/outbox/$name-p/rc" > /dev/null 2>&1 && break
   [[ $(prefix "$P_JOB") == "$PP" ]] || { log "P pod restarted (reclaimed); rerun"; exit 1; }
+  # A reclaimed v7x-8 D restarts with an empty inbox (a v7x-16's is the job's): hand it the task
+  # again; P waits for D's address long enough for one restart.
+  if [[ $D_TOPO == ep8 ]]; then
+    i=$(prefix "$D_JOB")/inbox
+    [[ $i != /inbox && $i != "$d_inbox" ]] && { log "D pod restarted; task resubmitted"; d_inbox=$i; submit "$i" "$name-d" "$d_cmd"; }
+  fi
   sleep 10
 done
 out="$PWD/pd-$name"; mkdir -p "$out"

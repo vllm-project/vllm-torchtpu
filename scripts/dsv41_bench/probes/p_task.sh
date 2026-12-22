@@ -104,10 +104,10 @@ for g in ${P_PEER_GLOBS:-}; do  # peers start with this P: <= 20 min more
 done
 log "P hosts: $P_HOSTS"
 
-for _ in $(seq 360); do  # D starts and measures in ~35 min (cold compile: ~50)
+for _ in $(seq 720); do  # D starts in ~35 min (cold compile: ~50), twice if reclaimed once
   addr="$(gcloud storage ls "$D_ADDR_GLOB" 2>/dev/null | tail -1)"; [[ -n $addr ]] && break; sleep 10
 done
-[[ -n $addr ]] || { log "no D address after 60 min"; exit 5; }
+[[ -n $addr ]] || { log "no D address after 120 min"; exit 5; }
 read -r D_IP D_PORT D_DP < <(gcloud storage cat "$addr")
 curl -sf --max-time 10 "$D_IP:$D_PORT/health" > /dev/null || { log "D at $D_IP:$D_PORT not healthy"; exit 5; }
 # The proxy's D budget: slots under the largest compiled bucket, 0.85 x a rank's KV tokens.
