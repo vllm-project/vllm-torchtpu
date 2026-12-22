@@ -389,21 +389,30 @@ def _sp_routing_moe(
             cfg=cfg,
         )
         x_compact = tk_pack.input_pack(x, cfg.gmm_in_format, plan=cfg.plan.pack_plan)
-        # This rank's picks per expert (the skip id counts nowhere), laid out
-        # as columns beside its picks so that one gather carries both.
         rows, topk = topk_ids.shape
-        width = -(-num_experts // rows)
-        counts = jax.nn.one_hot(topk_ids.reshape(-1), num_experts, dtype=jnp.int32)
-        counts = jnp.pad(counts.sum(axis=0), (0, rows * width - num_experts))
-        x_compact, (gathered,) = tk_packed_gather.all_gather_data(
-            x_compact,
-            (jnp.concatenate([topk_ids, counts.reshape(rows, width)], axis=1),),
-            axis_name=cfg.spec.reduction_axis,
-        )
-        topk_ids = gathered[:, :topk]
-        group_sizes = (
-            gathered[:, topk:].reshape(-1, rows * width)[:, :num_experts].sum(axis=0)
-        )
+        if rows * topk >= num_experts:
+            # This rank's picks per expert (the skip id counts nowhere), laid
+            # out as columns beside its picks so that one gather carries both.
+            # Below one pick per expert per rank, the extra columns would
+            # outweigh the one-hot they save.
+            width = -(-num_experts // rows)
+            counts = jax.nn.one_hot(topk_ids.reshape(-1), num_experts, dtype=jnp.int32)
+            counts = jnp.pad(counts.sum(axis=0), (0, rows * width - num_experts))
+            x_compact, (gathered,) = tk_packed_gather.all_gather_data(
+                x_compact,
+                (jnp.concatenate([topk_ids, counts.reshape(rows, width)], axis=1),),
+                axis_name=cfg.spec.reduction_axis,
+            )
+            topk_ids = gathered[:, :topk]
+            counts = gathered[:, topk:].reshape(-1, rows * width)[:, :num_experts]
+            group_sizes = counts.sum(axis=0)
+        else:
+            x_compact, (topk_ids,) = tk_packed_gather.all_gather_data(
+                x_compact, (topk_ids,), axis_name=cfg.spec.reduction_axis
+            )
+            group_sizes = jax.nn.one_hot(
+                topk_ids.reshape(-1), num_experts, dtype=jnp.int32
+            ).sum(axis=0)
         flat = topk_ids.reshape(-1)
         row_group, order = lax.sort_key_val(
             flat, jnp.arange(flat.size, dtype=jnp.int32), is_stable=True

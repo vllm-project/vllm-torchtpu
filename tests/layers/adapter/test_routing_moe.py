@@ -923,15 +923,17 @@ def test_routed_op_matches_the_op_on_the_router_picks(two_devices, padded, split
 @pytest.mark.tpu_test
 @pytest.mark.parametrize("split", [1, 2], ids=["whole", "split2"])
 @pytest.mark.parametrize("padded", [False, True], ids=["no_padding", "padded"])
-def test_sharded_tokens_op_matches_tokamax_bitwise(two_devices, padded, split):
-    """`_moe_fn` for token-sharded remote scatter (`_sp_routing_moe`, its
-    group sizes counted per rank and gathered with the picks) against
-    tokamax's routing_moe on the same picks (the slices' with split > 1),
-    on 2 devices: the same arrays reach the same kernels, so the outputs are
+@pytest.mark.parametrize("rows", [2, 64], ids=["one_hot", "counted"])
+def test_sharded_tokens_op_matches_tokamax_bitwise(two_devices, padded, split, rows):
+    """`_moe_fn` for token-sharded remote scatter (`_sp_routing_moe`: at 64
+    rows per rank its group sizes are counted per rank and gathered with the
+    picks, at 2 rows one-hot summed after the gather) against tokamax's
+    routing_moe on the same picks (the slices' with split > 1), on 2
+    devices: the same arrays reach the same kernels, so the outputs are
     equal bitwise."""
     from tokamax._src.ops.experimental.routing_moe.layer import modular
 
-    ep, local, hidden, inter, topk, rows = 2, 4, 256, 256, 2, 64
+    ep, local, hidden, inter, topk = 2, 4, 256, 256, 2
     rng = np.random.default_rng(3)
     w1, w1_scale = _quantize_fp8(
         rng.standard_normal((ep * local, hidden, 2 * inter)).astype(np.float32) * 0.1
@@ -946,6 +948,8 @@ def test_sharded_tokens_op_matches_tokamax_bitwise(two_devices, padded, split):
         weights[rows // 2 : rows] = 0.0
     table = np.asarray(bridge._slice_table(None, local, ep, split))
     slice_ids = table[ids].reshape(tokens, -1)
+    counted = rows * topk * split >= ep * local * split
+    assert counted == (rows == 64)
     slice_weights = np.repeat(weights, split, axis=1)
 
     mesh = Mesh(np.asarray(two_devices), (bridge.EP_AXIS_NAME,))
