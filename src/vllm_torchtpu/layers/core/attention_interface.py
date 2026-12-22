@@ -50,8 +50,8 @@ from vllm_torchtpu.kernels.mla.kv_cache_utils import (
 )
 from vllm_torchtpu.kernels.mla.v2.tuned_params import (
     TuningKey,
+    get_decode_tuned_params,
     get_tuned_params,
-    live_keyed_decode_params,
 )
 from vllm_torchtpu.layers.core.attention_metadata import AttentionMetadata
 from vllm_torchtpu.logger import init_logger
@@ -893,9 +893,9 @@ def mla_attention(
             pages_per_seq=block_tables.shape[0] // max_num_seqs,
         )
         mixed_tuned = get_tuned_params(mixed_key)
-        decode_tuned = live_keyed_decode_params.get(
-            replace(mixed_key, case="batched_decode")
-        ) or get_tuned_params(decode_key)
+        decode_tuned = get_decode_tuned_params(
+            replace(mixed_key, case="batched_decode"), decode_key
+        )
 
         # Pass explicit block ratio tuples for (decode, prefill, mixed) stages
         num_kv_pages_per_blocks = (
