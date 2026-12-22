@@ -19,11 +19,8 @@
 
 # start_disagg_proxy <prefill_host> <decode_host> <engine_port> <proxy_port> \
 #   [ready_timeout_secs]
-# Starts vllm-router in its prefill/decode mode in the background and waits up
-# to ready_timeout_secs (default 120) for its /health to answer. The router
-# checks both engines when it starts, so call this once they are healthy.
-# Returns 1 if the router exits or does not answer in time; its own output is
-# in the pod log above the error.
+# Call it only once both engines are healthy, because vllm-router stops waiting
+# for them after --worker-startup-timeout-secs.
 start_disagg_proxy() {
   local prefill_host="$1"
   local decode_host="$2"
@@ -32,7 +29,9 @@ start_disagg_proxy() {
   local ready_timeout="${5:-120}"
 
   # The request timeout covers a full decode; retries off so a failed hop
-  # fails the request instead of prefilling it twice.
+  # fails the request instead of prefilling it twice. The backlog is the 1024
+  # tokio's bind gave the router before --listen-backlog (default 128), since
+  # the c256 cells open 256 connections at once.
   vllm-router --host 0.0.0.0 --port "$proxy_port" \
     --vllm-pd-disaggregation \
     --prefill "http://${prefill_host}:${engine_port}" \
@@ -42,6 +41,7 @@ start_disagg_proxy() {
     --worker-startup-timeout-secs 300 \
     --health-check-interval-secs 30 \
     --disable-retries \
+    --listen-backlog 1024 \
     --prometheus-host 0.0.0.0 --prometheus-port "$((proxy_port + 1))" &
   proxy_pid=$!
 
