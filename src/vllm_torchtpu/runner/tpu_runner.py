@@ -8276,12 +8276,12 @@ class TPUModelRunner(GPUModelRunner):
         """HBM for the non-greedy verify's float32 `recover_u` uniforms,
         `[padded_logits_length, vocab_size]` at the longest verify chunk.
 
-        A sampling verify step builds them under every speculative method, and
-        `_precompile_rejection_sampler` builds the same shape for the
-        hidden-state drafters it warms (it returns early for others, such as
-        ngram), but profile_run never verifies; 0 where no step verifies drafts (no
-        speculative decoding, a pipeline stage before the last, or
-        prefill-only MTP).
+        profile_run never verifies drafts, so it does not see them. A sampling
+        verify step builds them under every speculative method, including
+        ngram, which `_precompile_rejection_sampler` does not warm.
+
+        0 where no step verifies drafts: no speculative decoding, a pipeline
+        stage before the last, or prefill-only MTP.
         """
         if (
             self.speculative_config is None
