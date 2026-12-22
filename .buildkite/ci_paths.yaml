@@ -37,6 +37,7 @@ selectable_steps:
     - unit_tests_spec_decode_multichip_pr
   integration:
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
+    - integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness
     - integration_qwen35_apc_correctness
     - integration_qwen35_gpc_global_dram_pool
     - integration_compilation_cache_e2e
@@ -62,18 +63,22 @@ cpu_only:
   # is 1, which no PR step sets.
   - .buildkite/scripts/diff_aware/
 
-# Integration scripts run by exactly these steps, including through another
+# Integration scripts run by exactly these PR steps, including through another
 # listed script (the 2tp2dp script execs the p4d2 one) or a JobSet manifest
-# that run_multihost.sh --manifest submits. The scripts and manifests they
+# that run_multihost.sh --manifest submits. Nightly-only scripts map to `[]` so
+# editing them alone needs no PR TPU step. Helper scripts and manifests they
 # call are not listed, so a change to those runs the full build.
 integration_scripts:
   scripts/vllm/integration/run_qwen35_p4d2_disagg_correctness.sh:
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
   scripts/vllm/integration/run_qwen35_pcp4_2tp2dp_disagg_correctness.sh:
     - integration_qwen35_pcp4_2tp2dp_disagg_correctness
+  scripts/vllm/integration/run_qwen35_pcp_tp_dcp_disagg_correctness.sh:
+    - integration_qwen35_pcp4tp1_tp4dcp2_disagg_correctness
   scripts/vllm/integration/run_qwen35_apc_correctness.sh:
     - integration_qwen35_apc_correctness
   scripts/vllm/integration/run_qwen35_gpc_global_dram_pool.sh:
     - integration_qwen35_gpc_global_dram_pool
   scripts/vllm/integration/run_compilation_cache_e2e.sh:
     - integration_compilation_cache_e2e
+  scripts/vllm/integration/run_k3_pruned75_apc_offload_correctness.sh: []

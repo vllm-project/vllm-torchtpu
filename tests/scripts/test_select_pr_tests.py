@@ -132,6 +132,7 @@ _TEMP_CONFIG = """\
     integration_scripts:
       scripts/vllm/integration/run_a.sh:
         - integration_a
+      scripts/vllm/integration/run_nightly.sh: []
 """
 
 
@@ -255,6 +256,7 @@ class SelectPrTestsTest(unittest.TestCase):
             return sp.classify(path, self.config, self.repo.root)[0]
 
         self.assertEqual(steps("scripts/vllm/integration/run_a.sh"), {"integration_a"})
+        self.assertEqual(steps("scripts/vllm/integration/run_nightly.sh"), frozenset())
         self.assertEqual(steps("mkdocs.yml"), frozenset())
         self.assertEqual(steps(".github/workflows/x.yml"), frozenset())
         # Docs: the same pattern bootstrap's docs-only check uses.
@@ -597,7 +599,7 @@ class SelectPrTestsTest(unittest.TestCase):
                         changed = True
         for script, steps in config.integration_scripts.items():
             self.assertTrue((_REPO_ROOT / script).is_file(), script)
-            self.assertEqual(refs.get(script), set(steps), script)
+            self.assertEqual(refs.get(script, set()), set(steps), script)
 
     def test_cpu_only_paths_are_not_read_by_pr_tpu_steps(self) -> None:
         config = sp.load_config(_REPO_ROOT)
