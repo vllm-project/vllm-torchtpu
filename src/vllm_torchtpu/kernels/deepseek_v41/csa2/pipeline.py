@@ -252,8 +252,9 @@ def csa2_pipeline(
     if records.shape != (q.shape[0], 512) or counts.shape != q.shape[:1]:
         raise ValueError("CSA2 pipeline requires [T,512] records and [T] counts")
     if q.shape[0] <= chunk_size:
+        # Rows from starts[B] are padding that csa2 never attends.
         gathered_words, gathered_scales = gather_csa2_kv_sc(
-            words, scales, records, deep=deep_gather
+            words, scales, records, deep=deep_gather, starts=starts
         )
         output = csa2(
             q,

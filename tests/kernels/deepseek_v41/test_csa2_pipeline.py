@@ -439,3 +439,132 @@ def test_deep_gather_padding_rows_are_zero(sparsecore_device, banked, rows, live
     got = gather_csa2_kv_sc(word_banks, scale_banks, records, deep=True, into=owner)
     for value, expected in zip(got, want, strict=True):
         np.testing.assert_array_equal(value, expected)
+
+
+@pytest.mark.parametrize("banked", [False, True])
+@pytest.mark.parametrize(
+    ("rows", "live"), [(16, 0), (16, 1), (16, 6), (16, 16), (32, 13), (64, 48)]
+)
+def test_decode_gather_writes_live_rows(sparsecore_device, banked, rows, live):
+    # A decode bucket told its live rows spreads them over every subcore and
+    # skips the padding rows after them; live rows match the take, including
+    # their invalid ids and a live row with no valid id, which stay zero.
+    rng = np.random.default_rng(23)
+    words, scales = encode_csa2_kv(
+        jnp.asarray(rng.standard_normal((4096, 512)) * 0.2, jnp.bfloat16)
+    )
+    word_banks = (words[:3072], words[3072:]) if banked else words
+    scale_banks = (scales[:3072], scales[3072:]) if banked else scales
+    shared = np.sort(rng.integers(0, 4096, 512))
+    records = np.where(
+        rng.random((rows, 512)) < 0.9, shared, rng.integers(0, 4096, 512)
+    )
+    records = np.sort(records, axis=1)
+    records[:, 400:] = np.where(rng.random((rows, 112)) < 0.5, -1, records[:, 400:])
+    if live > 1:
+        records[1] = -1
+    records[live:] = -1
+    records = jnp.asarray(records, jnp.int32)
+    safe = jnp.maximum(records, 0)
+    got = gather_csa2_kv_sc(
+        word_banks,
+        scale_banks,
+        records,
+        deep=True,
+        starts=jnp.array([0, live], jnp.int32),
+    )
+    np.testing.assert_array_equal(
+        got[0][:live], jnp.where(records[..., None] >= 0, words[safe], 0)[:live]
+    )
+    np.testing.assert_array_equal(
+        got[1][:live], jnp.where(records >= 0, scales[safe], 0)[:live]
+    )
+
+
+@pytest.mark.parametrize(
+    ("tokens", "starts"),
+    [
+        (16, [0, 6, 6]),
+        (32, [0, 6, 12, 24]),
+        # Shifted last tile: rows 10-15 attended, 14-15 padding.
+        (16, [0, 7, 14]),
+        # One request: fixed tiles cover every row, padding included.
+        (48, [0, 6]),
+    ],
+)
+def test_decode_pipeline_ignores_unwritten_padding_rows(
+    sparsecore_device, tokens, starts
+):
+    # The deep gather leaves a decode bucket's padding rows unwritten; csa2
+    # reads them only into rows it masks out, so attention matches the
+    # gather that zeroes them.
+    heads, page_size = 8, 32
+    rng = np.random.default_rng(29)
+
+    def random(shape):
+        return jnp.asarray(rng.standard_normal(shape) * 0.2, jnp.bfloat16)
+
+    starts = jnp.array(starts, jnp.int32)
+    live = int(starts[-1])
+    q = random((tokens, heads, 512))
+    words, scales = encode_csa2_kv(random((4096, 512)))
+    word_banks, scale_banks = (
+        (words[:3072], words[3072:]),
+        (scales[:3072], scales[3072:]),
+    )
+    positions = jnp.where(
+        jnp.arange(tokens) < live, 2000 + jnp.arange(tokens), 0
+    ).astype(jnp.int32)
+    counts = jnp.where(jnp.arange(tokens) < live, 512, 0).astype(jnp.int32)
+    records = jnp.where(
+        counts[:, None] > 0,
+        jnp.sort(jnp.asarray(rng.integers(0, 4096, (tokens, 512)), jnp.int32), axis=1),
+        -1,
+    )
+    requests = starts.shape[0] - 1
+    table = jnp.arange(1, 1 + requests * 80, dtype=jnp.int32).reshape(requests, 80)
+    metadata, bounds, _ = prepare_swa_metadata(
+        table,
+        starts,
+        positions,
+        jnp.zeros(requests, jnp.int32),
+        page_size=page_size,
+        page_stride=page_size,
+        row_offset=0,
+    )
+    swa = random((1 + requests * 80, page_size, 512)).at[0].set(0)
+    angles = jnp.asarray(rng.standard_normal((tokens, 64)) * 0.1)
+    rope = jnp.stack(
+        (
+            jnp.concatenate((jnp.ones_like(angles), jnp.cos(angles)), axis=1),
+            jnp.concatenate((jnp.zeros_like(angles), jnp.sin(angles)), axis=1),
+        ),
+        axis=1,
+    )
+    sink = jnp.linspace(-1, 1, heads, dtype=jnp.float32)
+
+    def pipeline(deep_gather):
+        return csa2_pipeline(
+            q,
+            word_banks,
+            scale_banks,
+            records,
+            swa,
+            starts,
+            positions,
+            sink,
+            rope,
+            metadata,
+            None,
+            counts,
+            chunk_size=tokens,
+            deep_gather=deep_gather,
+            scale=512**-0.5,
+            compress_ratio=2,
+            bq=6,
+        )
+
+    got, want = pipeline(True), pipeline(False)
+    np.testing.assert_array_equal(got[0], want[0])
+    for value, expected in zip(got[1:], want[1:], strict=True):
+        np.testing.assert_array_equal(value[:live], expected[:live])

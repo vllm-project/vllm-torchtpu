@@ -45,6 +45,7 @@ def gather_csa2_kv_sc(
     deep: bool = False,
     into: tuple[jax.Array, jax.Array] | None = None,
     row: int = 0,
+    starts: jax.Array | None = None,
 ) -> tuple[jax.Array, jax.Array]:
     """SparseCore producer; invalid rows are zeroed once before any reuse.
 
@@ -52,6 +53,9 @@ def gather_csa2_kv_sc(
     a masked DMA instead of clearing every slot with vector stores.
     ``into``: [R,512,128] words and [R,512] scales whose rows from ``row``
     the deep gather writes in place, returning them whole.
+    ``starts``: INT32 [B + 1] request boundaries of the rows; rows from
+    ``starts[B]`` on are output padding that no reader attends, and a deep
+    gather of a decode bucket may leave their words and scales unspecified.
     """
     banks = words if isinstance(words, tuple) else (words,)
     scale_banks = scales if isinstance(scales, tuple) else (scales,)
@@ -83,6 +87,8 @@ def gather_csa2_kv_sc(
             records.shape, jnp.float32
         )
     if deep:
+        if into is None and starts is not None and _rows_gather_fits(records):
+            return _gather_sc_banked_rows(banks, scale_banks, records, starts)
         return _gather_sc_banked_deep(banks, scale_banks, records, into, row)
     return _gather_sc_banked(banks, scale_banks, records)
 
@@ -243,6 +249,213 @@ def _gather_sc_banked(words, scales, records):
     return out[:count].reshape(*records.shape, 128), scale_out[:count].reshape(
         records.shape
     )
+
+
+_ROWS_GATHER_STREAMS = 4
+
+
+def _rows_gather_fits(records: jax.Array) -> bool:
+    """Decode buckets whose rows split into one 16-id group per subcore."""
+    from jax.experimental.pallas import tpu as pltpu
+
+    info = pltpu.get_tpu_info().sparse_core
+    if info is None:
+        return False
+    rows, width = records.shape
+    return (
+        width == info.num_lanes * info.num_cores * info.num_subcores
+        and rows % info.num_lanes == 0
+        and rows % _ROWS_GATHER_STREAMS == 0
+        and rows <= 64
+    )
+
+
+def _gather_sc_banked_rows(words, scales, records, starts):
+    """``_gather_sc_banked_deep`` for a decode bucket's few live rows.
+
+    The deep gather gives each subcore a contiguous run of ids, so the live
+    rows of a decode bucket (6 of 16 for one request) sit on a third of the
+    subcores while the others write the padding rows. Here every subcore
+    takes one 16-id group of every row, four rows (one per stream) a step,
+    and rows from ``starts[B]`` on are never written (their ids, all invalid,
+    read nothing). Within a step the four rows' groups are a quarter of a row
+    apart, so the subcore does not read one record several times at once
+    (neighbouring draft rows select mostly the same records). Invalid ids of
+    live rows are zeroed as in the deep gather.
+    """
+    from jax.experimental import pallas as pl
+    from jax.experimental.pallas import tpu as pltpu
+    from jax.experimental.pallas import tpu_sc as plsc
+
+    info = pltpu.get_tpu_info().sparse_core
+    assert info is not None
+    lanes = info.num_lanes
+    cores = info.num_cores * info.num_subcores
+    streams, slots = _ROWS_GATHER_STREAMS, 3
+    rows, width = records.shape
+    count = records.size
+    # A stream's group is `stride` groups after the previous stream's.
+    stride = cores // streams
+    zero_rows = 2 * cores * streams * lanes
+    zero_words = jnp.zeros((zero_rows, 128), jnp.int32)
+    zero_scales = jnp.zeros((zero_rows,), jnp.float32)
+    mesh = plsc.VectorSubcoreMesh(
+        num_cores=info.num_cores,
+        num_subcores=info.num_subcores,
+        core_axis_name="core",
+        subcore_axis_name="subcore",
+    )
+
+    def kernel(
+        word_refs,
+        scale_refs,
+        zero_word_ref,
+        zero_scale_ref,
+        ids_ref,
+        starts_ref,
+        word_out,
+        scale_out,
+        ids,
+        control,
+        word_buf,
+        scale_buf,
+        control_sem,
+        read_sem,
+        write_sem,
+    ):
+        core = jax.lax.axis_index((mesh.core_axis_name, mesh.subcore_axis_name))
+        split = word_refs[0].shape[0]
+
+        def group(stream):
+            # Row r's group is the same for every row of its stream.
+            return (core + stream * stride) % cores
+
+        # This subcore's group of every row, one indexed copy per lane-wide
+        # run of rows.
+        lane = jax.lax.broadcasted_iota(jnp.int32, (lanes,), 0)
+        copies = []
+        for first_row in range(0, rows, lanes):
+            row_ids = first_row + lane
+            index = row_ids * cores + group(row_ids % streams)
+            copy = pltpu.make_async_copy(
+                ids_ref.at[plsc.Indices(index)],
+                ids.at[pl.ds(first_row, lanes)],
+                control_sem.at[1],
+            )
+            copy.start()
+            copies.append(copy)
+        # starts[B] into lane 0, read here: a scalar from the TensorCore costs
+        # it an op. An indexed copy, as a plain one-word copy at an unaligned
+        # offset is refused.
+        last = jnp.where(lane == 0, starts_ref.shape[0] - 1, -1)
+        pltpu.async_copy(
+            starts_ref.at[plsc.Indices(last, ignored_value=-1)],
+            control,
+            control_sem.at[0],
+        ).wait()
+        for copy in copies:
+            copy.wait()
+        live = jnp.minimum(jnp.maximum(control[...][0], 0), rows)
+        steps = pl.cdiv(live, streams)
+
+        def gather(step, wait=False):
+            slot = step % slots
+            for stream in range(streams):
+                row = step * streams + stream
+                selected = ids[row]
+                targets = []
+                for bank in range(len(words)):
+                    own = (selected >= 0) & (
+                        selected >= split if bank else selected < split
+                    )
+                    local = selected - split if bank else selected
+                    targets.append(
+                        (word_refs[bank], scale_refs[bank], jnp.where(own, local, -1))
+                    )
+                first_zero = ((step % 2 * cores + core) * streams + stream) * lanes
+                # A padding row's ids are all invalid: it reads nothing.
+                zero = (selected < 0) & (row < live)
+                targets.append(
+                    (
+                        zero_word_ref,
+                        zero_scale_ref,
+                        jnp.where(zero, first_zero + lane, -1),
+                    )
+                )
+                for word_src, scale_src, source_rows in targets:
+                    indexed = plsc.Indices(source_rows, ignored_value=-1)
+                    for src, dst in ((word_src, word_buf), (scale_src, scale_buf)):
+                        copy = pltpu.make_async_copy(
+                            src.at[indexed],
+                            dst.at[slot, stream],
+                            read_sem.at[slot, stream],
+                        )
+                        (copy.wait if wait else copy.start)()
+
+        def write(step, wait=False):
+            slot = step % slots
+            for stream in range(streams):
+                row = step * streams + stream
+                offset = row * width + group(stream) * lanes
+                for src, dst in ((word_buf, word_out), (scale_buf, scale_out)):
+                    copy = pltpu.make_async_copy(
+                        src.at[slot, stream],
+                        dst.at[pl.ds(offset, lanes)],
+                        write_sem.at[slot, stream],
+                    )
+                    pl.when(row < live)(copy.wait if wait else copy.start)
+
+        def step(index, _):
+            gather(index, wait=True)
+
+            # Slot (index + 2) % 3 last held step index - 1, whose writes
+            # were waited at the end of that step.
+            @pl.when(index + 2 < steps)
+            def prefetch():
+                gather(index + 2)
+
+            write(index)
+            write(index, wait=True)
+
+        pl.when(steps > 0)(lambda: gather(jnp.int32(0)))
+        pl.when(steps > 1)(lambda: gather(jnp.int32(1)))
+        jax.lax.fori_loop(0, steps, step, None)
+
+    call = pl.kernel(
+        kernel,
+        out_type=(
+            jax.ShapeDtypeStruct((count, 128), jnp.int32),
+            jax.ShapeDtypeStruct((count,), jnp.float32),
+        ),
+        scratch_types=(
+            pltpu.VMEM((rows, lanes), jnp.int32),
+            pltpu.VMEM((lanes,), jnp.int32),
+            pltpu.VMEM((slots, streams, lanes, 128), jnp.int32),
+            pltpu.VMEM((slots, streams, lanes), jnp.float32),
+            pltpu.SemaphoreType.DMA((2,)),
+            pltpu.SemaphoreType.DMA((slots, streams)),
+            pltpu.SemaphoreType.DMA((slots, streams)),
+        ),
+        compiler_params=pltpu.CompilerParams(
+            use_tc_tiling_on_sc=False,
+            needs_layout_passes=False,
+            disable_bounds_checks=True,
+        ),
+        mesh=mesh,
+        name="csa2_banked_word_scale_gather",
+    )
+    out, scale_out = cast(
+        tuple[jax.Array, jax.Array],
+        call(
+            words,
+            scales,
+            zero_words,
+            zero_scales,
+            records.reshape(-1, lanes),
+            starts.astype(jnp.int32),
+        ),
+    )
+    return out.reshape(*records.shape, 128), scale_out.reshape(records.shape)
 
 
 def _gather_sc_banked_deep(words, scales, records, into=None, row=0):
