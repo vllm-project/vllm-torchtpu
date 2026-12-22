@@ -2479,12 +2479,15 @@ class TPUModelRunner(GPUModelRunner):
         padded_token_in_tpu_cur_input_indices = np.concatenate(
             (token_in_tpu_cur_input_indices, missing_values)
         )
-        padded_token_in_tpu_pre_next_tokens_indices = np.pad(
-            token_in_tpu_pre_next_tokens_indices,
-            (0, idx_pad_len),
-            mode="constant",
-            constant_values=-1,
+        # A fill and a slice copy cost a fraction of np.pad's.
+        padded_token_in_tpu_pre_next_tokens_indices = np.full(
+            len(token_in_tpu_pre_next_tokens_indices) + idx_pad_len,
+            -1,
+            dtype=token_in_tpu_pre_next_tokens_indices.dtype,
         )
+        padded_token_in_tpu_pre_next_tokens_indices[
+            : len(token_in_tpu_pre_next_tokens_indices)
+        ] = token_in_tpu_pre_next_tokens_indices
         cur_input_indices = _upload_unchanged(
             self, "substitution_cur", padded_token_in_tpu_cur_input_indices
         )
