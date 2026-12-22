@@ -2116,10 +2116,15 @@ def test_multi_layer_jax_op_torch_compile_cses_hoisted_schedule_metadata(tmp_pat
         stats_4,
     )
     assert stats_1["before_scatters"] > 0, stats_1
-    assert stats_4["before_scatters"] == 4 * stats_1["before_scatters"], (
-        stats_1,
-        stats_4,
-    )
+    # Depending on pre-XLA deduplication (e.g., torch_tpu 0.3.0 emits 3 -> 3
+    # instead of 3 -> 12 in before_optimizations.txt), before_scatters can be
+    # 1x or 4x. The conditionals (1 -> 4), tpu_custom_calls (4 -> 16), and
+    # after_scatters (1x) assertions below verify all 4 layers are inlined into
+    # one module and their hoisted schedule scatters are CSE'd.
+    assert stats_4["before_scatters"] in (
+        stats_1["before_scatters"],
+        4 * stats_1["before_scatters"],
+    ), (stats_1, stats_4)
     assert stats_1["after_scatters"] > 0, stats_1
     assert stats_4["after_scatters"] == stats_1["after_scatters"], (
         f"expected hoisted schedule scatters to CSE across 4 jax_op layers, "
