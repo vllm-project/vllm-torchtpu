@@ -1,0 +1,74 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# vllm-torchtpu-dev: DEV_PIPELINE_FILE=.buildkite/pipeline_dev_mtp.yml
+x-tpu-step: &tpu_step
+  depends_on: build_docker
+  timeout_in_minutes: 1440
+  agents:
+    queue: kube
+  plugins:
+    - kubernetes:
+        podTemplate: tpu-launcher
+
+x-single: &single
+  - |
+    .buildkite/kubernetes/run.sh pytest -sv -ra --timeout=600 -m 'not multichip' \
+      tests/models/qwen4_exp/test_qwen4_exp_tiny_e2e.py \
+      tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py
+
+x-multi: &multi
+  - |
+    .buildkite/kubernetes/run.sh pytest -sv -ra --timeout=600 -m multichip \
+      tests/models/qwen4_exp/test_qwen4_exp_mtp_tiny_e2e.py
+
+steps:
+  - label: ":docker: Build and Push Dev Image"
+    key: build_docker
+    agents:
+      queue: cpu_64_core
+    commands:
+      - bash .buildkite/scripts/setup_docker_env.sh
+    retry:
+      automatic:
+        - exit_status: 1
+          limit: 2
+
+  - label: "v6e Qwen4Exp tiny target + MTP (TP=1)"
+    <<: *tpu_step
+    env:
+      SHAPE: "ct6e-standard-1t/1x1"
+      TPU_ACCELERATOR_TYPE: "v6e"
+    commands: *single
+
+  - label: "v6e Qwen4Exp tiny MTP (TP=8)"
+    <<: *tpu_step
+    env:
+      SHAPE: "ct6e-standard-8t/2x4"
+      TPU_ACCELERATOR_TYPE: "v6e"
+    commands: *multi
+
+  - label: "v7x Qwen4Exp tiny target + MTP (TP=1)"
+    <<: *tpu_step
+    env:
+      SHAPE: "tpu7x-standard-1t/1x1x1"
+      TPU_ACCELERATOR_TYPE: "tpu7x"
+    commands: *single
+
+  - label: "v7x Qwen4Exp tiny MTP (TP=2)"
+    <<: *tpu_step
+    env:
+      SHAPE: "tpu7x-standard-4t/2x2x1"
+      TPU_ACCELERATOR_TYPE: "tpu7x"
+    commands: *multi
