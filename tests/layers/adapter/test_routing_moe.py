@@ -228,66 +228,6 @@ def test_forward_zeroes_padded_rows(skip_padded, sequence_parallel, valid, want)
     assert torch.equal(args[2], ids.int())
 
 
-@pytest.mark.parametrize(
-    ("dp_size", "tp_size", "ep_size"),
-    [
-        (2, 4, 8),  # TP=4, DP=2, EP=8
-        (2, 8, 16),  # TP=8, DP=2, EP=16
-        (4, 4, 16),  # TP=4, DP=4, EP=16
-    ],
-)
-def test_dp_with_sequence_parallel_shards_padding_per_tp_rank(
-    dp_size, tp_size, ep_size
-):
-    """Under DP > 1 with SP=1, routing_moe slices each DP step's padding mask
-    per TP rank rather than reading the unsharded DP step prefix."""
-    layer = _layer(
-        moe_config=_moe_config(dp_size=dp_size, sequence_parallel=True),
-        global_num_experts=4 * ep_size,
-    )
-    mesh = SimpleNamespace(shape={bridge.EP_AXIS_NAME: ep_size})
-    vllm_config = SimpleNamespace(
-        additional_config={bridge.MOE_REMOTE_SCATTER_KEY: True}
-    )
-    with (
-        patch.object(
-            bridge, "get_current_vllm_config_or_none", return_value=vllm_config
-        ),
-        patch.object(bridge, "build_ep_mesh", return_value=mesh),
-        patch.object(bridge, "ep_mesh_index", return_value=0),
-        patch.object(bridge, "ep_rank_order", return_value=tuple(range(ep_size))),
-        patch.object(bridge, "_build_op", return_value=lambda *a: a),
-    ):
-        bridge.prebuild_routing_moe(layer, activation="silu")
-
-    # Each DP rank has 2 * tp_size step tokens (2 per TP rank); only the last
-    # token in the DP step is padded -> only the last TP rank sees a 0 weight.
-    calls = []
-    owner = SimpleNamespace()
-    setattr(owner, bridge.ROUTING_MOE_OP_ATTR, lambda *args: calls.append(args))
-    step_tokens = 2 * tp_size
-    state = token_padding.TokenPaddingState.create(
-        step_tokens,
-        "cpu",
-        sequence_parallel_rank=tp_size - 1,
-        sequence_parallel_size=tp_size,
-    )
-    state.update(step_tokens - 1, step_tokens)
-    token_padding.set_padding_state(state)
-    try:
-        with patch.object(envs, "TPU_MOE_SKIP_PADDED_TOKENS", True):
-            bridge.routing_moe(
-                owner,
-                layer,
-                torch.ones(2, 8),
-                torch.ones(2, 2),
-                torch.zeros(2, 2, dtype=torch.int64),
-            )
-    finally:
-        token_padding.set_padding_state(None)
-    assert calls[0][1].tolist() == [[1.0, 1.0], [0.0, 0.0]]
-
-
 def test_fp8_forward_hands_the_router_output_to_the_op(fp8_moe_runner_kit):
     """apply_monolithic picks the experts with the shared router, input_ids
     included (hash routing here), and hands them to the op."""

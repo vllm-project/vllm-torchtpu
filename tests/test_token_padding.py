@@ -587,11 +587,13 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
     """At DP > 1 with SP=1 and is_local_tensor=False, get_padding_mask_for_tokens
     gathers each DP rank's full step mask across DP, matching DP-major EP gather."""
     # DP=2, TP=2, 2 tokens per TP rank -> 4 tokens per DP step -> 8 gathered rows.
-    # DP0 valid=3 -> [F, F, F, T]; DP1 valid=2 -> [F, F, T, T].
+    # DP0 valid=1 -> [F, T, T, T]; DP1 valid=2 -> [F, F, T, T].
+    # Use sequence_parallel_rank=1 so an un-gathered _local_padding_mask call
+    # returns rank 1's shard ([F, F, F, F]) instead of DP0's step mask.
     dp0_state = token_padding.TokenPaddingState.create(
-        8, "cpu", sequence_parallel_rank=0, sequence_parallel_size=2
+        8, "cpu", sequence_parallel_rank=1, sequence_parallel_size=2
     )
-    dp0_state.update(3, 4)
+    dp0_state.update(1, 4)
     token_padding.set_padding_state(dp0_state)
 
     class _FakeDpGroup:
@@ -617,6 +619,7 @@ def test_get_padding_mask_for_tokens_dp_sp_gathered_matches_dp_major_ep_order(
             8, is_local_tensor=False, is_sequence_parallel=True
         )
         assert mask is not None
-        assert mask.tolist() == [False, False, False, True, False, False, True, True]
+        assert mask.dtype == torch.bool
+        assert mask.tolist() == [False, True, True, True, False, False, True, True]
     finally:
         token_padding.set_padding_state(None)

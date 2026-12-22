@@ -2348,6 +2348,31 @@ def test_qwen35_mtp_dp_correctness_greedy(
     )
 
 
+@pytest.mark.multichip
+@pytest.mark.timeout(3600)
+def test_qwen35_mtp_dp_sequence_parallel_moe_correctness_greedy(
+    monkeypatch: pytest.MonkeyPatch,
+    sampling_config: SamplingParams,
+):
+    """MTP with TPU_MOE_SEQUENCE_PARALLEL=1 at DP=2, TP=4 matches greedy output."""
+    _require_chips_for_dp(2, 4)
+    monkeypatch.setenv("TPU_MOE_SEQUENCE_PARALLEL", "1")
+
+    _test_correctness_helper(
+        monkeypatch,
+        sampling_config,
+        QWEN35_MTP_DP_MODEL,
+        _qwen35_mtp_speculative_config(),
+        async_scheduling=False,
+        extra_kwargs={
+            **QWEN35_KWARGS,
+            "data_parallel_size": 2,
+            "tensor_parallel_size": 4,
+            "enable_expert_parallel": True,
+        },
+    )
+
+
 @pytest.mark.nightly
 @pytest.mark.multichip
 @pytest.mark.timeout(2400)
