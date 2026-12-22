@@ -471,6 +471,7 @@ if TYPE_CHECKING:
     TPU_MINIMAX_M3_DCP_SEND_MERGE: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS: str = ""
     TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM: str = "1-512"
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER: str = ""
     TPU_MINIMAX_M3_DCP_KV_OWNER_WRITE: str = "64-512"
     TPU_MINIMAX_M3_DCP_Q_AFTER_KV: bool = True
     TPU_MINIMAX_M3_DCP_HEADS_MERGE_RH_MAX_TOKENS: int = 512
@@ -3524,6 +3525,12 @@ environment_variables: dict[str, Callable[[], Any]] = {
     # buckets whose compiled step is faster with it. "" = none.
     "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM": env_str(
         "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM", "1-512"
+    ),
+    # Token intervals (as TPU_MINIMAX_M3_DCP_SEND_MERGE) whose pairs sends
+    # merge a step's blocks at the next step's end when that step is also
+    # another chip's (same bits). "" = off.
+    "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER": env_str(
+        "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER", ""
     ),
     # MiniMax M3 DCP over several KV heads: decode steps (4-bit caches, fp8
     # decode QK, TPU_MINIMAX_M3_MSA_DECODE_QK8_MIN_TOKENS) whose token count

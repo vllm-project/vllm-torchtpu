@@ -55,6 +55,7 @@ BF16, F32 = jnp.bfloat16, jnp.float32
 ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE"
 PAIRS_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS"
 TIGHT_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_TIGHT_VMEM"
+DEFER_ENV = "TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER"
 DCP = 8
 _LANES = 128
 
@@ -105,6 +106,17 @@ def pairs_apply(num_tokens: int) -> bool:
     from vllm_torchtpu import envs
 
     spans = _intervals(PAIRS_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIRS)
+    return any(lo <= num_tokens <= hi for lo, hi in spans)
+
+
+def pair_defer_applies(num_tokens: int) -> bool:
+    """Whether a pairs step merges a non-own step's blocks at the next
+    step's end (`msa_attention_lse.DcpSend.defer`;
+    TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER token intervals, read at trace
+    time)."""
+    from vllm_torchtpu import envs
+
+    spans = _intervals(DEFER_ENV, envs.TPU_MINIMAX_M3_DCP_SEND_MERGE_PAIR_DEFER)
     return any(lo <= num_tokens <= hi for lo, hi in spans)
 
 
@@ -170,10 +182,12 @@ def tight_vmem_applies(num_tokens: int) -> bool:
 
 
 def spec(
-    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True
+    axis: str, dcp: int, pairs: bool = False, tight_vmem: bool = True,
+    defer: bool = False,
 ) -> msa_attention_lse.DcpSend:
     return msa_attention_lse.DcpSend(
-        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem
+        dcp=dcp, axis=axis, pairs=pairs, tight_vmem=tight_vmem,
+        defer=pairs and defer,
     )
 
 

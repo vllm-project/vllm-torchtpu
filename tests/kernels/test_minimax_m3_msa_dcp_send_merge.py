@@ -111,8 +111,9 @@ def _table():
     return msa_dcp_merge_rh.layout_table(jax.devices()[:N])
 
 
-def _run(args, send):
-    """``send``: None (attention, then the one-hop merge), "raw" or "pairs"."""
+def _run(args, send, defer=False):
+    """``send``: None (attention, then the one-hop merge), "raw" or "pairs"
+    (`defer`: `DcpSend.defer`)."""
     mesh = Mesh(np.array(jax.devices()[:N]), ("x",))
     rh_table = _table()
     # The served configuration: pairs only where the table pairs a chip's cores.
@@ -129,7 +130,7 @@ def _run(args, send):
             )
             return y[None]
         order = msa_dcp_send_merge.head_order(rank[0], rh_table, G * HG, G, N)
-        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs")
+        spec = msa_dcp_send_merge.spec("x", N, pairs=send == "pairs", defer=defer)
         sel_rot = jnp.take(ins[0], order, axis=1)
         out, lse, *sent = _attend(
             q, sel_rot, *ins[1:], dcp_send=spec, send_ids=(order, rank[0])
@@ -184,6 +185,19 @@ def test_send_merge_pairs_close(served, reqs):
     assert ((ref == 0) == (got == 0)).mean() > 0.999
     err = np.abs(got - ref) / np.maximum(np.abs(ref).max(axis=-1, keepdims=True), 1e-30)
     assert err.max() < 2 * 2.0**-8, err.max()
+
+
+@needs_8_tpu
+@pytest.mark.parametrize("reqs", [4, 24, 64])
+def test_send_merge_pairs_defer_same_bits(served, reqs):
+    """Pairs whose non-own steps merge at the next step's end (`DcpSend.defer`):
+    the bits of the pairs merged at each step's end."""
+    args = _inputs(reqs, seed=reqs + 2)
+    jax.clear_caches()
+    ref = _run(args, send="pairs")
+    got = _run(args, send="pairs", defer=True)
+    assert np.isfinite(got).all()
+    np.testing.assert_array_equal(ref, got)
 
 
 def test_order_ends_with_own_head():
