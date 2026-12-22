@@ -70,11 +70,12 @@ copy_pool_blocks = copy_mamba_state_blocks
 
 
 def _copy_step_budget_bytes() -> int:
-    """Returns the per-step VMEM byte budget for `copy_blocks`.
+    """Returns the largest block, in bytes, the row copy hands `copy_blocks`.
 
-    Half of the core's VMEM is left to the compiler and the rest is divided
-    across four block buffers (double-buffered input and output). Evaluated at
-    trace time: `get_tpu_info()` initializes the PJRT runtime.
+    An eighth of the core's VMEM: `copy_blocks` stages at least two blocks
+    (two slot buffers), so a block this size keeps the staging within a
+    quarter of VMEM. Evaluated at trace time: `get_tpu_info()` initializes
+    the PJRT runtime.
     """
     return pltpu.get_tpu_info().vmem_capacity_bytes // 2 // 4
 
