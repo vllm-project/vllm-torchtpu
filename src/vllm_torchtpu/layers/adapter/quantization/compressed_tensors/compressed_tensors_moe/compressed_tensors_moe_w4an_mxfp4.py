@@ -122,6 +122,7 @@ class VllmCompressedTensorsW4ANMxfp4MoEMethod(
         params_dtype: torch.dtype,
         **extra_weight_attrs,
     ):
+        self._reject_non_gated_moe()
         orig_loader = extra_weight_attrs.get("weight_loader")
 
         # Inject our optimized TPU CPU weight loader hook
