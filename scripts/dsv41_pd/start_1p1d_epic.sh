@@ -25,6 +25,12 @@ if [[ -f /etc/redhat-release && -d /zzlfs/temu/overlay-el9/tpu_sync ]]; then
   export PYTHONPATH="${PYTHONPATH}:/zzlfs/temu/overlay-el9"
 fi
 ulimit -c 0
+# API_TIMING=1: every API server logs each request's receive, body, response start and end (api_timing.py).
+TIMING_ARGS=()
+if [[ "${API_TIMING:-0}" == "1" ]]; then
+  export PYTHONPATH="${PYTHONPATH}:${CODE_DIR}/scripts/dsv41_pd"
+  TIMING_ARGS=(--middleware api_timing.ApiTiming)
+fi
 
 export MODEL_URI="${MODEL_URI:-gs://zzl-bucket/models/DeepSeek-V4.1-Flash}"
 export TOKENIZER_DIR="${TOKENIZER_DIR:-/tmp/dsv41-tokenizer}"
@@ -157,5 +163,5 @@ exec vllm serve "${MODEL_URI}" \
   "${KV_ARGS[@]}" "${MML_ARGS[@]}" \
   --compilation-config "{\"compile_sizes\":${COMPILE_SIZES}}" \
   --speculative-config "${SPECULATIVE_CONFIG}" \
-  "${KV_ARGS_PD[@]}" \
+  "${KV_ARGS_PD[@]}" "${TIMING_ARGS[@]}" \
   ${EXTRA_ARGS:-}
