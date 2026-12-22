@@ -4246,15 +4246,15 @@ def test_sampler_precompile_draws_noise_as_serving_does(
     def recording(draw):
         def recorded(*args, **kwargs):
             u = draw(*args, **kwargs)
-            draws.append((u.shape, u.dtype, kwargs))
+            draws.append((draw.__name__, u.shape, u.dtype, kwargs))
             return u
 
         return recorded
 
     def without_generator(draws):
         return [
-            (shape, dtype, {k: v for k, v in kwargs.items() if k != "generator"})
-            for shape, dtype, kwargs in draws
+            (name, shape, dtype, {k: v for k, v in kwargs.items() if k != "generator"})
+            for name, shape, dtype, kwargs in draws
         ]
 
     monkeypatch.setattr(torch, "rand", recording(torch.rand))
@@ -4275,12 +4275,12 @@ def test_sampler_precompile_draws_noise_as_serving_does(
     precompile(runner)
     warm_draws = list(draws)
     assert warm_draws
-    assert all(kwargs.get("generator") is warmup for _, _, kwargs in warm_draws)
+    assert all(kwargs.get("generator") is warmup for _, _, _, kwargs in warm_draws)
     assert torch.equal(serving.get_state(), serving_state)
 
     draws.clear()
     serve(runner, serving)
-    assert all(kwargs.get("generator") is serving for _, _, kwargs in draws)
+    assert all(kwargs.get("generator") is serving for _, _, _, kwargs in draws)
     assert without_generator(draws) == without_generator(warm_draws)
 
 
@@ -4661,6 +4661,22 @@ def test_precompile_substitute_placeholder_token_matches_2d_sampled_tokens(monke
     assert int(out[5].item()) == 202
 
 
+def _record_generator_devices(monkeypatch):
+    """Patch torch.Generator to record the device each call asks for, and
+    return the real class and the record. These runners are on the CPU, where
+    a generator made without a device is on the runner's device anyway, so
+    the generator's own device cannot show that the runner passed one."""
+    real_generator = torch.Generator
+    devices = []
+
+    def recording_generator(*args, **kwargs):
+        devices.append(kwargs.get("device", args[0] if args else None))
+        return real_generator(*args, **kwargs)
+
+    monkeypatch.setattr(torch, "Generator", recording_generator)
+    return real_generator, devices
+
+
 def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
     monkeypatch,
 ):
@@ -4682,6 +4698,7 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
             real_device("cpu") if dev == "tpu" else real_device(dev, *args, **kwargs)
         ),
     )
+    real_generator, generator_devices = _record_generator_devices(monkeypatch)
 
     class _StopAfterModelLoad(RuntimeError):
         pass
@@ -4729,29 +4746,32 @@ def test_load_model_eagerly_initializes_sampling_generator_before_transfers(
         "init_warmup_sampling_generator",
         "get_tpu_quantization_config",
     ]
-    assert isinstance(runner._sampling_generator, torch.Generator)
+    assert generator_devices == [runner.device, runner.device]
+    assert isinstance(runner._sampling_generator, real_generator)
     assert runner._sampling_generator.initial_seed() == 42
     assert runner._sampling_generator.device == runner.device
     assert TPUModelRunner._get_sampling_generator(runner) is runner._sampling_generator
     warmup = runner._warmup_sampling_generator
-    assert isinstance(warmup, torch.Generator)
+    assert isinstance(warmup, real_generator)
     assert warmup is not runner._sampling_generator
     assert warmup.initial_seed() == 42
     assert warmup.device == runner.device
     assert TPUModelRunner._get_warmup_sampling_generator(runner) is warmup
 
 
-def test_warmup_sampling_generator_is_made_on_a_runner_built_without_init():
+def test_warmup_sampling_generator_is_made_on_a_runner_built_without_init(monkeypatch):
     """A runner built without __init__, as many runner unit tests build it,
     still gets the warm-up generator lazily: seeded from model_config.seed,
     on the runner's device, and kept on the instance."""
+    real_generator, generator_devices = _record_generator_devices(monkeypatch)
     runner = object.__new__(TPUModelRunner)
     runner.device = torch.device("cpu")
     runner.model_config = SimpleNamespace(seed=7)
 
     warmup = TPUModelRunner._get_warmup_sampling_generator(runner)
 
-    assert isinstance(warmup, torch.Generator)
+    assert generator_devices == [runner.device]
+    assert isinstance(warmup, real_generator)
     assert warmup.initial_seed() == 7
     assert warmup.device == runner.device
     assert runner._warmup_sampling_generator is warmup

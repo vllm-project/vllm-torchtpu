@@ -807,35 +807,42 @@ def test_sampling_params_stay_on_the_host():
             if p.allowed_token_ids:
                 allowed[row] = True
                 allowed[row, p.allowed_token_ids] = False
-        assert (metadata.temperature is None) == input_batch.all_greedy
-        assert (metadata.top_p is None) == input_batch.no_top_p
-        assert (metadata.top_k is None) == input_batch.no_top_k
-        assert (metadata.prompt_token_ids is None) == input_batch.no_penalties
-        assert (metadata.allowed_token_ids_mask is None) == (
-            input_batch.no_allowed_token_ids
-        )
-        for got, expected in [
-            (metadata.temperature, temperature),
-            (metadata.top_p, top_p),
-            (metadata.top_k, top_k),
+        for got, expected, expect_none in [
+            (metadata.temperature, temperature, input_batch.all_greedy),
+            (metadata.top_p, top_p, input_batch.no_top_p),
+            (metadata.top_k, top_k, input_batch.no_top_k),
             (
                 metadata.frequency_penalties,
                 torch.tensor([p.frequency_penalty for p in batch]),
+                False,
             ),
             (
                 metadata.presence_penalties,
                 torch.tensor([p.presence_penalty for p in batch]),
+                False,
             ),
             (
                 metadata.repetition_penalties,
                 torch.tensor([p.repetition_penalty for p in batch]),
+                False,
             ),
-            (metadata.prompt_token_ids, torch.tensor([[10, 11, 12]] * len(batch))),
-            (metadata.allowed_token_ids_mask, allowed),
+            (
+                metadata.prompt_token_ids,
+                torch.tensor([[10, 11, 12]] * len(batch)),
+                input_batch.no_penalties,
+            ),
+            (
+                metadata.allowed_token_ids_mask,
+                allowed,
+                input_batch.no_allowed_token_ids,
+            ),
         ]:
-            assert got is None or (
-                got.device.type == "cpu" and torch.equal(got, expected)
-            )
+            if expect_none:
+                assert got is None
+            else:
+                assert got is not None
+                assert got.device.type == "cpu"
+                assert torch.equal(got, expected)
 
     for req_id, sampling_params in params.items():
         input_batch.add_request(
