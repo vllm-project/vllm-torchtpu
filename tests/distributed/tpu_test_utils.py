@@ -329,7 +329,9 @@ def _wait_killed_processes_exit(killed: dict[int, str], timeout: float) -> None:
 
 def reap_worker_session(process: Any, log_path: Any, *, grace: float = 60) -> str:
     """Stops the session `process` leads, waits until no process holds a TPU
-    chip and returns the workers' log. Raises if the chips stay held."""
+    chip and returns the workers' log. Raises if the chips stay held. If the
+    caller already reaped `process`, sends nothing to its PID or group and only
+    waits for the chips."""
     import contextlib
     import os
     import signal

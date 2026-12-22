@@ -363,7 +363,8 @@ def test_reap_worker_session_kills_separate_session_worker_on_release_timeout(
 
         msg = str(exc_info.value)
         assert "TPU still held by PIDs 99999" in msg
-        assert "bootstrap exit code" in msg
+        # SIGTERM stopped the handler-less bootstrapper before the release wait.
+        assert "bootstrap exit code -15" in msg
         assert "worker last line" in msg
         if sigkill_delay is None:
             # The wait gave up at its limit instead of hanging.
@@ -444,8 +445,10 @@ def test_reap_worker_session_leaves_reused_pid_alone(monkeypatch, tmp_path):
 
 
 def test_reap_worker_session_holds_the_pid_until_the_group_kill(monkeypatch, tmp_path):
-    """`process` stays unreaped through the TPU release wait, so its PID, which
-    is also the group's PGID, cannot be reused before the final group SIGKILL."""
+    """`process` stays unreaped through the TPU release wait and the final group
+    SIGKILL, so its PID, which is also the group's PGID, cannot be reused before
+    that SIGKILL."""
+    import signal
     import subprocess
 
     log_path = tmp_path / "workers.log"
@@ -454,13 +457,24 @@ def test_reap_worker_session_holds_the_pid_until_the_group_kill(monkeypatch, tmp
         [sys.executable, "-c", "import time; time.sleep(60)"],
         start_new_session=True,
     )
-    states = []
 
-    def release():
+    def state():
         stat = tpu_test_utils._proc_stat(proc.pid)
-        states.append((proc.returncode, stat and stat[0]))
+        return proc.returncode, stat and stat[0]
 
-    monkeypatch.setattr("tests.tpu_release.wait_for_tpu_release", release)
+    at_release = []
+    at_group_kill = []
+    real_killpg = os.killpg
+
+    def recording_killpg(pgid, sig):
+        if pgid == proc.pid and sig == signal.SIGKILL:
+            at_group_kill.append(state())
+        real_killpg(pgid, sig)
+
+    monkeypatch.setattr(
+        "tests.tpu_release.wait_for_tpu_release", lambda: at_release.append(state())
+    )
+    monkeypatch.setattr(os, "killpg", recording_killpg)
     try:
         tpu_test_utils.reap_worker_session(proc, log_path, grace=5)
     finally:
@@ -468,6 +482,7 @@ def test_reap_worker_session_holds_the_pid_until_the_group_kill(monkeypatch, tmp
             proc.kill()
             proc.wait()
 
-    # SIGTERM stopped it; it was still an unreaped zombie during the wait.
-    assert states == [(None, "Z")]
+    # SIGTERM stopped it; it was still an unreaped zombie at both points.
+    assert at_release == [(None, "Z")]
+    assert at_group_kill == [(None, "Z")]
     assert proc.returncode == -15
