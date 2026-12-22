@@ -555,6 +555,7 @@ def _apply_base_tuning_defaults(
         "ring_plan",
         "per_op_step_us",
         "step_coverage",
+        "op_overhead_us",
     )
     non_nullable_tuning_fields = (
         "kv_split",
@@ -563,7 +564,6 @@ def _apply_base_tuning_defaults(
         "moe_mode_explicit",
         "vmem_alias",
         "vmem_fit_headroom",
-        "op_overhead_us",
         "dma_buffers",
         "objective",
         "hbm_utilization_cap",
