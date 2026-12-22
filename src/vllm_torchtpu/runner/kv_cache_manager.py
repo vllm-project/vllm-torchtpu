@@ -61,7 +61,7 @@ from vllm.v1.worker.utils import (
     prepare_kernel_block_sizes,
 )
 
-from vllm_torchtpu import envs, utils
+from vllm_torchtpu import envs, model_features, utils
 from vllm_torchtpu.block_major_pool import (
     BlockMajorPoolBindable,
     BlockMajorPoolLayout,
@@ -101,7 +101,6 @@ from vllm_torchtpu.kv_cache_spec_normalizer import (
     normalize_kv_cache_specs_for_tpu,
     resolve_subpage_packing_block_size,
 )
-from vllm_torchtpu.kv_group_size import kv_cache_group_size
 from vllm_torchtpu.layers.adapter.attention import (
     PallasAttentionBackend,
     PallasAttentionBackendImpl,
@@ -117,6 +116,10 @@ from vllm_torchtpu.models.vllm.vllm_model_wrapper_context import (
 )
 from vllm_torchtpu.platforms.tpu_platform import TpuPlatform
 from vllm_torchtpu.runner.kv_cache_dsv4 import DsV4KVCacheAllocator
+from vllm_torchtpu.runner.kv_group_size import (
+    kv_cache_group_size,
+    kv_cache_layer_buckets,
+)
 from vllm_torchtpu.runner.model_adapters import ModelAdapter
 from vllm_torchtpu.utils import synchronize_tensors
 
@@ -335,14 +338,24 @@ class _CompactMambaSizing:
     group_size: int
     mamba_num_blocks: int
     # Exact per-slot bytes summed across all Mamba layers on this worker.
-    # Used for attention-free models so multi-page-size Mamba layers do not
-    # overcount HBM by `max(page_size) * num_mamba_groups`.
+    # Avoids over/under-counting HBM when Mamba layers have distinct page sizes
+    # or when a bucket is padded up to `group_size`.
     mamba_slot_bytes: int | None = None
+    # Real count of attention layers on this worker (defaults to
+    # `group_size * num_attn_groups` for callers that do not pass it).
+    num_attn_layers: int | None = None
 
     @property
     def is_attention_free(self) -> bool:
         """True for Mamba-only models with no attention KV groups."""
         return self.num_attn_groups == 0
+
+    @property
+    def effective_num_attn_layers(self) -> int:
+        """Physical attention layer count used for HBM budgeting."""
+        if self.num_attn_layers is not None:
+            return self.num_attn_layers
+        return self.group_size * self.num_attn_groups
 
     @property
     def mamba_per_tensor_bytes(self) -> int:
@@ -363,11 +376,24 @@ class _CompactMambaSizing:
     def attn_blocks_that_fit(self, avail: int) -> int:
         """Attention blocks per layer that fit in `avail` next to the mamba
         slots; zero or negative when none do (or for attention-free models)."""
-        if self.num_attn_groups == 0 or self.attn_page_size_bytes <= 0:
+        attn_layers = self.effective_num_attn_layers
+        if attn_layers == 0 or self.attn_page_size_bytes <= 0:
             return 0
-        return (avail // self.group_size - self.mamba_per_tensor_bytes) // (
-            self.num_attn_groups * self.attn_page_size_bytes
+        return (avail - self.mamba_total_bytes) // (
+            attn_layers * self.attn_page_size_bytes
         )
+
+
+def _is_kv_cache_attention_layer(mod: Any) -> bool:
+    """True for decoder attention layers that own a KV cache spec."""
+    if not isinstance(mod, (Attention, MLAAttention)):
+        return False
+    if isinstance(getattr(mod, "kv_sharing_target_layer_name", None), str):
+        return False
+    attn_type = getattr(mod, "attn_type", None)
+    if isinstance(attn_type, AttentionType) and attn_type != AttentionType.DECODER:
+        return False
+    return True
 
 
 _COMPACT_MAMBA_FIT_HINT = (
@@ -1248,7 +1274,7 @@ class KVCacheManager:
                 `self.runner.vllm_config.cache_config.block_size`.
         """
         attn_modules = [
-            m for m in layers.values() if isinstance(m, (Attention, MLAAttention))
+            m for m in layers.values() if _is_kv_cache_attention_layer(m)
         ]
         if not attn_modules:
             return
@@ -1256,7 +1282,12 @@ class KVCacheManager:
         if block_size is None:
             block_size = self.runner.vllm_config.cache_config.block_size
         assert block_size is not None
-        attn_pages = self._attention_page_sizes(layers, block_size)
+        active_attn_layers = {
+            name: mod
+            for name, mod in layers.items()
+            if _is_kv_cache_attention_layer(mod)
+        }
+        attn_pages = self._attention_page_sizes(active_attn_layers, block_size)
         attn_page_size_bytes = attn_pages[0]
 
         mamba_modules = [m for m in layers.values() if isinstance(m, MambaBase)]
@@ -1320,19 +1351,14 @@ class KVCacheManager:
         # allocator landed.
         num_attn = len(attn_modules)
         num_mamba = len(mamba_modules)
-        # Share both the group-sizing rule (including model hooks) and layer
-        # bucketing with _patch_vllm_kv_cache_group_size so uniform page
-        # padding and compact-mamba sizing match vLLM's planner groups.
-        from vllm_torchtpu.kv_group_size import (
-            effective_kv_cache_group_size_rule,
-            kv_cache_layer_buckets,
-        )
-
-        rule = effective_kv_cache_group_size_rule(self.runner.vllm_config)
+        # Share both the group-sizing rule and layer bucketing with
+        # TpuKVCacheConfigBuilder so uniform page padding and compact-mamba
+        # sizing match vLLM's planner groups.
+        rule = model_features.current().kv_cache_group_size_rule
         bucket_specs: dict[str, KVCacheSpec] = {}
         all_real_specs = True
         for name, mod in layers.items():
-            if not isinstance(mod, (Attention, MLAAttention, MambaBase)):
+            if not (_is_kv_cache_attention_layer(mod) or isinstance(mod, MambaBase)):
                 continue
             spec = mod.get_kv_cache_spec(self.runner.vllm_config)
             if not isinstance(spec, KVCacheSpec):
@@ -1349,32 +1375,43 @@ class KVCacheManager:
                 for b in buckets
                 if not isinstance(bucket_specs[b[0]], MambaSpec)
             )
+            mamba_buckets = [
+                b for b in buckets if isinstance(bucket_specs[b[0]], MambaSpec)
+            ]
             num_mamba_groups = sum(
-                (len(b) + group_size - 1) // group_size
-                for b in buckets
-                if isinstance(bucket_specs[b[0]], MambaSpec)
+                (len(b) + group_size - 1) // group_size for b in mamba_buckets
+            )
+            mamba_uniform_bytes = sum(
+                ((len(b) + group_size - 1) // group_size)
+                * cast("MambaSpec", bucket_specs[b[0]]).real_page_size_bytes
+                for b in mamba_buckets
+            )
+            mamba_slot_bytes = sum(
+                len(b) * cast("MambaSpec", bucket_specs[b[0]]).real_page_size_bytes
+                for b in mamba_buckets
             )
         else:
             group_size = kv_cache_group_size([num_attn, num_mamba], rule)
             num_attn_groups = (num_attn + group_size - 1) // group_size
             num_mamba_groups = (num_mamba + group_size - 1) // group_size
+            mamba_uniform_bytes = num_mamba_groups * unpadded_mamba_page_size
+            mamba_slot_bytes = num_mamba * unpadded_mamba_page_size
 
         uniform_page_size_bytes = (
-            num_attn_groups * attn_page_size_bytes
-            + num_mamba_groups * unpadded_mamba_page_size
+            num_attn_groups * attn_page_size_bytes + mamba_uniform_bytes
         )
 
         logger.info(
             "Hybrid KV cache: padding every layer spec to %d bytes "
             "(num_attn_groups=%d × attn_page=%d + "
-            "num_mamba_groups=%d × mamba_unpadded=%d). This makes vLLM's "
+            "num_mamba_groups=%d, mamba_uniform_bytes=%d). This makes vLLM's "
             "num_blocks match per-layer TPU allocation when mamba layers "
             "cannot be truly shared.",
             uniform_page_size_bytes,
             num_attn_groups,
             attn_page_size_bytes,
             num_mamba_groups,
-            unpadded_mamba_page_size,
+            mamba_uniform_bytes,
         )
 
         self.runner._hybrid_uniform_page_size_bytes = int(uniform_page_size_bytes)
@@ -1393,6 +1430,8 @@ class KVCacheManager:
             num_attn_groups,
             num_mamba_groups,
             group_size,
+            mamba_slot_bytes=int(mamba_slot_bytes),
+            num_attn_layers=num_attn,
         )
 
         # Fallback (compact layout not selected, e.g. a KV connector or
@@ -1479,6 +1518,7 @@ class KVCacheManager:
         group_size: int,
         *,
         mamba_slot_bytes: int | None = None,
+        num_attn_layers: int | None = None,
     ) -> None:
         """Cap mamba layers at `max_num_reqs + 1` recurrent slots so the freed
         HBM grows the attention pool.
@@ -1581,6 +1621,7 @@ class KVCacheManager:
                 self.runner.max_num_reqs * self.runner._mamba_slot_stride + 1
             ),
             mamba_slot_bytes=mamba_slot_bytes,
+            num_attn_layers=num_attn_layers,
         )
         if pinned_blocks is not None:
             # The worker skips its profile run for a pinned count, and there
@@ -1666,8 +1707,7 @@ class KVCacheManager:
         # Total HBM = group_size regions, each holding num_attn_groups
         # attention blocks + num_mamba_groups mamba slots.
         attn_bytes = (
-            sizing.group_size
-            * sizing.num_attn_groups
+            sizing.effective_num_attn_layers
             * attn_num_blocks
             * sizing.attn_page_size_bytes
         )
@@ -1701,28 +1741,22 @@ class KVCacheManager:
     def _compact_mamba_attn_num_blocks(sizing: _CompactMambaSizing, avail: int) -> int:
         """Attention blocks per layer that fit in `avail` next to the compact
         mamba slots. Raises when none do."""
-        avail_per_tensor = avail // sizing.group_size
-        mamba_per_tensor = sizing.mamba_per_tensor_bytes
+        mamba_total = sizing.mamba_total_bytes
         # Falling back to the uniform layout here would pad every block to the
         # mamba page and silently shrink the pool by ~50x, which surfaces as a
         # throughput collapse rather than a misconfiguration. Fail loudly.
-        if avail_per_tensor <= mamba_per_tensor:
+        if avail <= mamba_total:
             raise ValueError(
                 f"Compact-mamba KV sizing does not fit: mamba slots alone need "
-                f"{mamba_per_tensor} B per layer region (mamba_num_blocks="
-                f"{sizing.mamba_num_blocks} x num_mamba_groups="
-                f"{sizing.num_mamba_groups} x mamba_unpadded="
-                f"{sizing.unpadded_mamba_page_size_bytes}), but the "
-                f"per-tensor KV budget is {avail_per_tensor} B. "
-                f"{_COMPACT_MAMBA_FIT_HINT}"
+                f"{mamba_total} B (mamba_num_blocks={sizing.mamba_num_blocks}), "
+                f"but the KV budget is {avail} B. {_COMPACT_MAMBA_FIT_HINT}"
             )
 
         attn_num_blocks = sizing.attn_blocks_that_fit(avail)
         if attn_num_blocks <= 0:
             raise ValueError(
                 f"Compact-mamba KV sizing does not fit: no attention blocks "
-                f"remain (avail_per_tensor={avail_per_tensor} B, "
-                f"mamba_per_tensor={mamba_per_tensor} B). "
+                f"remain (avail={avail} B, mamba_total={mamba_total} B). "
                 f"{_COMPACT_MAMBA_FIT_HINT}"
             )
         return int(attn_num_blocks)
