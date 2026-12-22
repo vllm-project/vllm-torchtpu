@@ -586,6 +586,8 @@ AUTO_BD2_MIN_ROWS = 32
 # shared-expert weights as HBM operands (no XLA prefetch; only with "empty"). Probes combine with "+".
 # "nobarrier" / "inany" / "outany" (only with "empty"): no barrier; every input / output an HBM ref (no XLA copy to
 # or from VMEM around the call).
+# timing probes allowed with the fused next-layer qkv (qkvn): they gate a phase's work, not the call's shape
+QKVN_PROBES = frozenset({"ar1_local", "ar2_local", "norm_off", "shared_off_t"})
 PROBES = ("ar_local", "loop_off", "shared_off_t", "ar1_local", "ar2_local", "stream_off", "norm_off", "router_off",
           "empty", "wany", "nobarrier", "inany", "outany")
 
@@ -1578,7 +1580,8 @@ def _build(n, mp, h, e, topk, is2, rows, srows, f2, slots, eps, routed_scale, ga
         assert n == rh_ar._N and rh_ar.supported(mp, h), ("rh all-reduce layout", n, mp, h)
         assert rh[0] not in rh_ar.Q_MODES or rh_ar.q_supported(mp, rh[0]), ("rh int8 mode: rows % 64 (rh_normalize)", mp)
     assert not qkvn or (layers == 1 and not debug and not ar_shot & 2 and ar2l is None
-                        and not parse_probe(probe)[0]), "qkvn: one layer, no one-shot second all-reduce, no probe"
+                        and parse_probe(probe)[0] <= QKVN_PROBES), \
+        "qkvn: one layer, no one-shot second all-reduce, only the QKVN_PROBES timing probes"
     k = h
     nch = (rows - k) // fs
     assert nch * f2 == h, (rows, k, fs, h)
