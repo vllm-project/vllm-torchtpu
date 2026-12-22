@@ -94,6 +94,7 @@ nav:
     - 'Hybrid Prefix Caching': developers_guide/hybrid_prefix_caching.md
     - 'Model Directories': developers_guide/model_directories.md
     - 'Model Adapters': developers_guide/model_adapters.md
+    - 'Stage-3 Grouped KV Transfer': developers_guide/stage3_transfer_groups.md
     - 'Megakernel Plugins': developers_guide/megakernel.md
     - 'Internal DCP Prefix Hits': developers_guide/internal_dcp_fine_prefix.md
     - 'Type Checking': developers_guide/type_checking.md
