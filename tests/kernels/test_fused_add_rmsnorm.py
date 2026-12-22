@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 
 from vllm_torchtpu.kernels import fused_add_rmsnorm as kernel
+from vllm_torchtpu.kernels.quantized_matmul.util import quantize_tensor
 
 _EPS = 1e-6
 # bf16 keeps 8 significant bits: one step is 2**-7 of the leading power of two.
@@ -82,3 +83,25 @@ def test_check_rejects_normalizing_the_unrounded_sum():
     y_bad = (sf * (1.0 / jnp.sqrt(var + _EPS)) * w).astype(jnp.bfloat16)
     with pytest.raises(AssertionError):
         _check(y_bad, sf.astype(jnp.bfloat16), x, r, w)
+
+
+def _bits(a):
+    return np.asarray(a.view(jnp.uint8 if a.dtype.itemsize == 1 else jnp.uint32))
+
+
+@pytest.mark.parametrize("t,max_rows", [(16, 64), (64, 64), (128, 64), (24, 64)])
+def test_fp8_variant_quantizes_its_normed_rows(t, max_rows):
+    """The quantized rows and scales are `quantize_tensor` of the returned
+    normed rows bit for bit, on the Pallas and the XLA path alike."""
+    x, r, w = _inputs(t, t, 2048)
+    y, s, q, scale = kernel.fused_add_rms_norm_fp8(
+        x, r, w, _EPS, jnp.float8_e4m3fn, max_rows=max_rows, interpret=True
+    )
+    y2, s2 = kernel.fused_add_rms_norm(x, r, w, _EPS, max_rows=max_rows, interpret=True)
+    np.testing.assert_array_equal(np.asarray(y), np.asarray(y2))
+    np.testing.assert_array_equal(np.asarray(s), np.asarray(s2))
+    q_ref, scale_ref = quantize_tensor(y, jnp.float8_e4m3fn)
+    assert scale.shape == (t, 1)
+    np.testing.assert_array_equal(_bits(q), _bits(q_ref))
+    np.testing.assert_array_equal(_bits(scale), _bits(scale_ref))
+    assert float(scale[1, 0]) == 1.0

@@ -25,6 +25,7 @@ from torch.tpu import pallas
 from vllm.config import VllmConfig
 from vllm.distributed import tensor_model_parallel_all_reduce
 from vllm.forward_context import get_forward_context
+from vllm.model_executor.layers.fusion.quant_activation import QuantizedActivation
 from vllm.model_executor.layers.linear import MergedColumnParallelLinear
 from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
     QwenGatedDeltaNetAttention,
@@ -388,6 +389,10 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
         pcp_enabled = self._pcp_streaming_enabled()
         self._pcp_streaming_configured = pcp_enabled
         self._keep_qkvz_layout(pcp_enabled)
+        if pcp_enabled and hasattr(self, "in_proj_qkvz"):
+            # The pooled PCP op projects its own inputs: hide a pre-quantized
+            # input key from fused-norm producers.
+            self.in_proj_qkvz.requires_unquantized_input = True
         self.gdn_pcp_op = (
             self._build_gdn_op(pcp_streaming=True) if pcp_enabled else None
         )
@@ -1157,9 +1162,18 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
     def forward(
         self,
         hidden_states: torch.Tensor,
+        qkvz_input: QuantizedActivation | None = None,
     ) -> torch.Tensor:
+        """``qkvz_input``, if given, is ``hidden_states`` pre-quantized for
+        in_proj_qkvz (vLLM's QuantizedActivation contract); in_proj_ba still
+        reads ``hidden_states``."""
         kv_cache = self.kv_cache
         if self._has_active_pooled_pcp_state(kv_cache):
+            if qkvz_input is not None:
+                raise NotImplementedError(
+                    "The pooled PCP GDN path projects its own inputs and takes "
+                    "no pre-quantized qkvz_input."
+                )
             assert kv_cache is not None
             attn_metadata = cast(
                 "dict[str, _GdnAttentionMetadata]", get_forward_context().attn_metadata
@@ -1170,14 +1184,21 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
                 attn_metadata,
             )
 
-        mixed_qkv, z, b, a = self._project_inputs(hidden_states)
+        mixed_qkv, z, b, a = self._project_inputs(hidden_states, qkvz_input)
         return self.forward_projected(mixed_qkv, z, b, a)
 
     def _project_inputs(
-        self, hidden_states: torch.Tensor
+        self,
+        hidden_states: torch.Tensor,
+        qkvz_input: QuantizedActivation | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         """Part 1, the input projection: (mixed_qkv, z, b, a)."""
         if hasattr(self, "in_proj_qkv"):
+            if qkvz_input is not None:
+                raise NotImplementedError(
+                    "Split in_proj_qkv / in_proj_z projections take no "
+                    "pre-quantized qkvz_input."
+                )
             mixed_qkv, _ = self.in_proj_qkv(hidden_states)
             ba, _ = self.in_proj_ba(hidden_states)
             z, _ = self.in_proj_z(hidden_states)
@@ -1186,7 +1207,8 @@ class VllmGatedDeltaNetAttention(QwenGatedDeltaNetAttention, BlockMajorPoolBinda
             b = b.contiguous()
             a = a.contiguous()
         else:
-            mixed_qkvz, _ = self.in_proj_qkvz(hidden_states)
+            qkvz_in = hidden_states if qkvz_input is None else qkvz_input
+            mixed_qkvz, _ = self.in_proj_qkvz(qkvz_in)
             ba, _ = self.in_proj_ba(hidden_states)
 
             # Every checkpoint loader produces [q, k, v, z] and [b, a].

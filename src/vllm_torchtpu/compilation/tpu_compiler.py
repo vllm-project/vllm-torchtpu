@@ -321,6 +321,7 @@ _RUNTIME_CACHE_KEY_PATHS = (
     "vllm_torchtpu/distributed/collectives.py",
     "vllm_torchtpu/layers/adapter/dense_sequence_parallel.py",
     "vllm_torchtpu/models/vllm/qwen3_next_patch.py",
+    "vllm_torchtpu/models/vllm/qwen3_5_norm_fp8_patch.py",
     # `prefill_checkpoint_enabled` decides whether the GDN op traces with
     # prefill checkpoint operands or with constant None inputs.
     "vllm_torchtpu/gdn_pool_layout.py",

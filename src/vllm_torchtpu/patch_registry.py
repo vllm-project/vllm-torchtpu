@@ -210,6 +210,11 @@ PATCHES = (
         model_config=True,
     ),
     Patch(
+        "vllm_torchtpu.models.vllm.qwen3_5_norm_fp8_patch:maybe_patch_qwen3_5_norm_fp8",
+        ("platform_activation", "model_load"),
+        model_config=True,
+    ),
+    Patch(
         "vllm_torchtpu.models.vllm.gemma4_patch:maybe_patch_gemma4_dense_sequence_parallel",
         ("platform_activation", "model_load"),
         model_config=True,
