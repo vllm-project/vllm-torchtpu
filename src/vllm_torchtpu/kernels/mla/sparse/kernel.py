@@ -777,14 +777,29 @@ def _attention_kernel(
 
         lax.fori_loop(0, batch_size, zero_token, 0)
 
+    def sparsecore_nope_bands(bkv_nope_ref):
+        """u8[bkv_sz, 128] tiles of NOPE dims [128 j, 128 j + 128), j = 0..3.
+
+        Native SC returns one uint32[128] row per token, word l byte j being
+        dim 128 j + l. Rows 4r + b (four strided loads) through a 4x4 byte
+        transpose give, per j, words whose byte b is token 4r + b: the packed
+        uint8 tile, with no unpack/repack relayout of the whole row.
+        """
+        packing = native_sc_gather.ROPE_PACKING
+        quad = [
+            bkv_nope_ref[pl.ds(b, bkv_sz // packing, stride=packing), :]
+            for b in range(packing)
+        ]
+        return [
+            pltpu.bitcast(band, jnp.uint8)
+            for band in native_sc_gather.transpose_quad(quad)
+        ]
+
     def unpack_bkv(bkv_nope_ref, bkv_rope_ref, get_kv_len, mask_tail=True):
-        bkv_nope = bkv_nope_ref[...]
         if sparsecore_layout:
-            # Native SC returns one uint32[128] row per token. Bitcasting
-            # expands the packed byte lanes before folding them into the
-            # logical 512-byte NOPE vector.
-            bkv_nope = pltpu.bitcast(bkv_nope, jnp.uint8)
-        bkv_nope = bkv_nope.reshape(bkv_sz, nope_dim)
+            bkv_nope = jnp.concatenate(sparsecore_nope_bands(bkv_nope_ref), axis=-1)
+        else:
+            bkv_nope = bkv_nope_ref[...].reshape(bkv_sz, nope_dim)
         bkv_nope = pltpu.bitcast(bkv_nope, jnp.float8_e4m3fn)
 
         bkv_rope = bkv_rope_ref[...]
