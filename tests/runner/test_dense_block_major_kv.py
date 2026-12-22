@@ -712,7 +712,6 @@ def test_kv_cache_manager_dense_block_major_both_pool_modes_and_raiden(
     manager = kcm.KVCacheManager(runner)
 
     monkeypatch.setattr(tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
-    monkeypatch.setattr(bml.tpu_envs, "VLLM_TPU_BLOCK_MAJOR_KV", True)
     monkeypatch.setattr(attn_adapter.PallasAttentionBackendImpl, "_kernel_registry", {})
     monkeypatch.setattr(raiden_store, "_all_ranks_leaf_kv_cache_specs", None)
     raiden_store.record_all_ranks_leaf_kv_cache_specs([kv_cfg])

@@ -701,7 +701,8 @@ def test_raiden_worker_seq_on_lane_reads_cache_config_without_env(
             sol_lower.assert_called_once()
             assert len(facade.register_request_blocks_calls) == 1
 
-            # Non-SOL payload triggers the seq-on-lane GDN guard at line 4406.
+            # Non-SOL payload triggers the seq-on-lane GDN guard in
+            # `_stage3_state_pool_spans`.
             send_worker._raiden_layout_fingerprint_payload["fa_kv_layout"] = "NHD"
             meta_bad = tc.TPUConnectorMetadata()
             meta_bad.reqs_to_send["req-bad-layout"] = tc.SendMeta(
