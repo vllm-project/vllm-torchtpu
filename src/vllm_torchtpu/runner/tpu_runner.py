@@ -5149,10 +5149,8 @@ class TPUModelRunner(GPUModelRunner):
                         assert spec_decode_metadata is not None
                         fused_split = False
                         if envs.TPU_SPEC_FUSED_POST_BACKBONE:
-                            if envs.TPU_SPEC_FUSED_POST_SPLIT_HEAD and (
-                                self._fused_post_split_rows(
-                                    spec_decode_metadata.target_logits_indices.shape[0]
-                                )
+                            if self._fused_post_split_rows(
+                                spec_decode_metadata.target_logits_indices.shape[0]
                             ):
                                 fused_split = self._fused_post_tally(
                                     self._fused_post_eligible(
@@ -6677,7 +6675,9 @@ class TPUModelRunner(GPUModelRunner):
         return fused
 
     def _fused_post_eligible(self, *args: Any, **kwargs: Any) -> bool:
-        """`_fused_post_reject` is None; records the reason for the tally."""
+        """`_fused_post_reject` (same arguments) is None; records the reason
+        for the tally. Called unbound so the tests' stand-in runners, which
+        do not bind `_fused_post_reject`, take the real checks."""
         reason = TPUModelRunner._fused_post_reject(self, *args, **kwargs)
         self._fused_post_last_reason = reason
         return reason is None
@@ -10033,10 +10033,7 @@ class TPUModelRunner(GPUModelRunner):
             if (
                 envs.TPU_SAMPLER_KEYED_ROW_SPLIT
                 and self._verify_rows_split(rows)
-                and not (
-                    envs.TPU_SPEC_FUSED_POST_SPLIT_HEAD
-                    and self._fused_post_split_rows(rows)
-                )
+                and not self._fused_post_split_rows(rows)
             ):
                 continue
             key = (
@@ -10135,8 +10132,7 @@ class TPUModelRunner(GPUModelRunner):
                             bonus_logits_indices=bonus_idx,
                         )
                     )
-                    if envs.TPU_SPEC_FUSED_POST_SPLIT_HEAD
-                    and self._fused_post_split_rows(rows)
+                    if self._fused_post_split_rows(rows)
                     else ()
                 )
                 for use_max, target_rows, num_blocks in geometries:

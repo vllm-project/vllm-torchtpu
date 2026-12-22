@@ -1294,8 +1294,13 @@ def test_fused_post_tally_logs_reasons(caplog):
 
     r = tr.TPUModelRunner.__new__(tr.TPUModelRunner)
     r._FUSED_POST_TALLY_EVERY = 5
-    seq = [("split_head", False), ("greedy", False), (None, True), ("split_head", False),
-           ("split_head", False)]
+    seq = [
+        ("split_head", False),
+        ("greedy", False),
+        (None, True),
+        ("split_head", False),
+        ("split_head", False),
+    ]
     with caplog.at_level(logging.INFO):
         for reason, fused in seq:
             r._fused_post_last_reason = reason
