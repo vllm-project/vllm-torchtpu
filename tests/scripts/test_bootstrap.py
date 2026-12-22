@@ -2756,8 +2756,9 @@ class TestBootstrapUnits(unittest.TestCase):
         self._assert_fails_fast(pre.uploads)
 
         # Merge queue on main: priority 11 (post-merge), ignores PR labels and
-        # CI_PR_PUSH_CPU_ONLY, diffs against BUILDKITE_MERGE_QUEUE_BASE_COMMIT, and
-        # runs the pr suite's lanes in one stage, failing fast, uncapped.
+        # CI_PR_PUSH_CPU_ONLY, diffs against origin/main (even when
+        # BUILDKITE_MERGE_QUEUE_BASE_COMMIT points at an earlier queue entry),
+        # and runs the pr suite's lanes in one stage, failing fast, uncapped.
         mq_main = self._run_bootstrap(
             {
                 "BUILDKITE_BRANCH": "gh-readonly-queue/main/pr-42-deadbeef",
@@ -2774,9 +2775,15 @@ class TestBootstrapUnits(unittest.TestCase):
         self.assertEqual(
             mq_main.git_calls[:3],
             [
-                ("fetch", "origin", "base111", "--depth=20", "--quiet"),
+                (
+                    "fetch",
+                    "origin",
+                    "+refs/heads/main:refs/remotes/origin/main",
+                    "--depth=20",
+                    "--quiet",
+                ),
                 ("fetch", "origin", "deadbeef", "--depth=20", "--quiet"),
-                ("diff", "--name-only", "--no-renames", "base111...deadbeef"),
+                ("diff", "--name-only", "--no-renames", "origin/main...deadbeef"),
             ],
         )
         self.assertIn(("JOB_PRIORITY", "11"), mq_main.meta)
@@ -2862,7 +2869,10 @@ class TestBootstrapUnits(unittest.TestCase):
         # head commit is docs-only, never fall back to diff-tree on the head commit
         # (which could skip a code PR grouped behind a docs PR); run the full gate.
         for fail_prefixes in (
-            (("fetch", "origin", "base111"),),
+            (
+                ("fetch", "origin", "+refs/heads/main:refs/remotes/origin/main"),
+                ("fetch", "origin", "main"),
+            ),
             (("diff",),),
         ):
             with self.subTest(fail_prefixes=fail_prefixes):
@@ -5016,6 +5026,17 @@ class TestBootstrapUnits(unittest.TestCase):
         )
         self.assertEqual(rec_mixed.mq_extras_calls, ["100", "101"])
         self.assertTrue(suite_note(rec_mixed).startswith("CI suite: pr: "))
+        self.assertIn(("merge-base", "origin/main", "deadbeef"), rec_mixed.git_calls)
+        self.assertIn(
+            (
+                "log",
+                "--first-parent",
+                "--reverse",
+                "--format=%s",
+                "origin/main..deadbeef",
+            ),
+            rec_mixed.git_calls,
+        )
 
         # PR #100 requested perf-eval, PR #101 requested none -> batch runs perf-eval.
         rec_perf = self._run_bootstrap(
@@ -5058,9 +5079,42 @@ class TestBootstrapUnits(unittest.TestCase):
             suite_note(rec_merge_commit).startswith("CI suite: pr+perf-eval: ")
         )
 
+        # Single-commit group with an unparseable subject still succeeds using
+        # the head PR number from the merge-queue branch name.
+        rec_single_unparseable = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=("unparseable single subject",),
+            mq_marker={"101": (("precheck-only",), "alice", None)},
+        )
+        self.assertEqual(rec_single_unparseable.mq_extras_calls, ["101"])
+        self.assertTrue(
+            suite_note(rec_single_unparseable).startswith("CI suite: pr+cpu-only: ")
+        )
+
+        # Marker-read failure on an earlier (non-head) PR fails closed and names
+        # both the unreadable PR and the head PR to re-queue.
+        rec_earlier_err = self._run_bootstrap(
+            mq_env,
+            mq_log_subjects=batch_subjects,
+            mq_marker={
+                "100": ((), "", "HTTP 500"),
+                "101": (("precheck-only",), "alice", None),
+            },
+            raises=bp.BootstrapError,
+        )
+        earlier_err_notes = [
+            (style, body)
+            for style, ctx, body in rec_earlier_err.annotations
+            if ctx == "ci-merge-extras"
+        ]
+        self.assertEqual(len(earlier_err_notes), 1, rec_earlier_err.annotations)
+        self.assertEqual(earlier_err_notes[0][0], "error")
+        self.assertIn("PR #100", earlier_err_notes[0][1])
+        self.assertIn("PR #101", earlier_err_notes[0][1])
+
         # Fail closed (annotate ci-merge-extras + BootstrapError) whenever the
         # merge group cannot be completely enumerated: unparseable subject in a
-        # multi-commit group, git log failure, or failed ancestry verification.
+        # multi-commit group, git log failure, or failed merge-base check.
         for name, kwargs in (
             (
                 "unparseable_subject",

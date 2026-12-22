@@ -1070,8 +1070,16 @@ def _pr_changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]
 
 
 def _merge_queue_diff_base(ctx: BuildContext) -> str:
-    """Return the git ref representing the base commit of a merge group."""
-    return ctx.merge_queue_base_commit or f"origin/{ctx.merge_queue_base_branch}"
+    """Return the remote-tracking ref for the merge queue's target branch.
+
+    GitHub sets `merge_group.base_sha` (`BUILDKITE_MERGE_QUEUE_BASE_COMMIT`) to
+    the *previous queue entry's* merge-group commit rather than the target
+    branch tip (`main`). Always diff and enumerate commits against
+    `origin/<base_branch>` so both changed-file selection and `/ci merge` extra
+    aggregation cover every unmerged PR in the merge group (essential under
+    `HEADGREEN`).
+    """
+    return f"origin/{ctx.merge_queue_base_branch}"
 
 
 def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
@@ -1079,27 +1087,17 @@ def _changed_files(ctx: BuildContext, *, env: Mapping[str, str]) -> list[str]:
     if ctx.is_ci_command:
         return []
     if ctx.is_merge_queue:
+        base = ctx.merge_queue_base_branch
         diff_base = _merge_queue_diff_base(ctx)
-        if ctx.merge_queue_base_commit:
-            fetch_ok = (
-                _git(
-                    "fetch", "origin", diff_base, "--depth=20", "--quiet", env=env
-                ).returncode
-                == 0
-            )
-        else:
-            base = ctx.merge_queue_base_branch
-            ref = f"+refs/heads/{base}:refs/remotes/origin/{base}"
-            fetch_ok = (
-                _git(
-                    "fetch", "origin", ref, "--depth=20", "--quiet", env=env
-                ).returncode
-                == 0
-                or _git(
-                    "fetch", "origin", base, "--depth=20", "--quiet", env=env
-                ).returncode
-                == 0
-            )
+        ref = f"+refs/heads/{base}:refs/remotes/origin/{base}"
+        fetch_ok = (
+            _git("fetch", "origin", ref, "--depth=20", "--quiet", env=env).returncode
+            == 0
+            or _git(
+                "fetch", "origin", base, "--depth=20", "--quiet", env=env
+            ).returncode
+            == 0
+        )
         if not fetch_ok:
             print("Base fetch failed; running full merge-queue gate")
             return []
@@ -1236,22 +1234,19 @@ def combine_merge_queue_extras(
 def _merge_queue_group_pr_numbers(
     ctx: BuildContext, head_pr: str, *, env: Mapping[str, str]
 ) -> tuple[tuple[str, ...], str | None]:
-    """Return `(pr_numbers, error)` for all PRs in a merge group.
+    """Return `(pr_numbers, error)` for all unmerged PRs in a merge group.
 
-    Uses the commit range `diff_base..ctx.commit` already fetched by
-    `_changed_files` and verifies `diff_base` is an ancestor of `ctx.commit`
-    so a shallow fetch boundary or missing base cannot silently truncate the
-    group. Returns a non-None `error` if ancestry verification or `git log`
-    fails, or if a multi-commit group contains a commit whose PR number cannot
-    be parsed, so the caller can fail closed rather than drop requested extras.
+    Uses `origin/<base_branch>..ctx.commit` (already fetched by
+    `_changed_files`) and verifies `git merge-base` succeeds so a shallow fetch
+    boundary or missing base ref cannot silently truncate the group. Returns a
+    non-None `error` if merge-base verification or `git log` fails, or if a
+    multi-commit group contains a commit whose PR number cannot be parsed, so
+    the caller can fail closed rather than drop requested extras.
     """
     diff_base = _merge_queue_diff_base(ctx)
-    if (
-        _git("merge-base", "--is-ancestor", diff_base, ctx.commit, env=env).returncode
-        != 0
-    ):
+    if _git("merge-base", diff_base, ctx.commit, env=env).returncode != 0:
         return (head_pr,), (
-            f"could not verify merge-group ancestry ({diff_base}..{ctx.commit})"
+            f"could not verify merge-group base ({diff_base}..{ctx.commit})"
         )
     res = _git(
         "log",
