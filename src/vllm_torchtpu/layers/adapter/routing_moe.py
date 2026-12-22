@@ -444,16 +444,29 @@ def _sp_routing_moe(
 
 
 def _route_in_op(
-    router_logits: jax.Array, padding: jax.Array, router
+    router_logits: jax.Array, padding: jax.Array, router, mesh
 ) -> tuple[jax.Array, jax.Array]:
     """moe_routing.select_experts for `router` (a softmax router that
-    renormalizes its top-k weights), then zero_routing_weights_for_padding:
-    for buckets the dispatch kernel does not route."""
-    scores = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
-    weights, ids = router_topk.select(scores, router.topk)
-    weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-20)
-    weights = weights.astype(router.weights_dtype)
-    return jnp.where(padding[:, None], jnp.zeros_like(weights), weights), ids
+    renormalizes its top-k weights), then zero_routing_weights_for_padding,
+    on every rank's copy of the replicated tokens: for buckets the dispatch
+    kernel does not route."""
+
+    def select(router_logits, padding):
+        scores = jax.nn.softmax(router_logits.astype(jnp.float32), axis=-1)
+        weights, ids = router_topk.select(scores, router.topk)
+        weights = weights / jnp.maximum(weights.sum(-1, keepdims=True), 1e-20)
+        weights = weights.astype(router.weights_dtype)
+        return jnp.where(padding[:, None], jnp.zeros_like(weights), weights), ids
+
+    # The top-k kernel runs per device, on the replicated rows.
+    replicated = PartitionSpec()
+    return jax.shard_map(
+        select,
+        mesh=mesh,
+        in_specs=(replicated, replicated),
+        out_specs=(replicated, replicated),
+        check_vma=False,
+    )(router_logits, padding)
 
 
 def _moe_fn(
@@ -504,7 +517,9 @@ def _moe_fn(
             ):
                 kernel_router = router
             else:
-                topk_weights, topk_ids = _route_in_op(topk_weights, topk_ids, router)
+                topk_weights, topk_ids = _route_in_op(
+                    topk_weights, topk_ids, router, mesh
+                )
         if mesh_expert_order is not None:
             relabel = _relabel_table(mesh_expert_order, w1.shape[0] // (ep * split))
             topk_ids = jnp.asarray(relabel, jnp.int32)[topk_ids]

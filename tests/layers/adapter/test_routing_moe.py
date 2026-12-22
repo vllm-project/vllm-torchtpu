@@ -238,10 +238,11 @@ def test_replicated_tokens_get_an_op_that_routes(float32):
     """A plain softmax router's layer also gets a replicated-token op that
     takes the router logits: top-k of the layer, weights in route's dtype."""
     layer = _layer(moe_config=_moe_config(sequence_parallel=True))
-    routers = _prebuild_routed(layer, topk_weights_float32=float32)
-    assert routers[:2] == [None, None]
-    assert routers[2].topk == 2
-    assert routers[2].weights_dtype == (jnp.float32 if float32 else jnp.bfloat16)
+    # Built in order: the replicated-token op, the one that routes, the main op.
+    replicated, routed, main = _prebuild_routed(layer, topk_weights_float32=float32)
+    assert replicated is None and main is None
+    assert routed.topk == 2
+    assert routed.weights_dtype == (jnp.float32 if float32 else jnp.bfloat16)
     assert getattr(layer, bridge.ROUTING_MOE_ROUTED_OP_ATTR) == "op"
 
 
@@ -580,7 +581,7 @@ def test_split_slices_the_weights_and_builds_split_ops():
     ):
         _prebuild(layer, build_op=lambda *args, **kw: seen.append(kw) or "op")
     assert exchanged == [([1], 2)]
-    assert [kw["split"] for kw in seen] == [2, 2]
+    assert [kw["split"] for kw in seen] == [2, 2, 2]
 
 
 @pytest.mark.parametrize(
@@ -892,8 +893,8 @@ def test_routed_op_matches_the_op_on_the_router_picks(two_devices, padded, split
         weights_args = jax.jit(bridge._split_experts_fn(mesh, split))(
             *weights_args, shard_idx
         )
-    weights, ids = jax.jit(bridge._route_in_op, static_argnums=2)(
-        jnp.asarray(logits), jnp.asarray(padding), router
+    weights, ids = jax.jit(lambda lg, pad: bridge._route_in_op(lg, pad, router, mesh))(
+        put(logits, spec.act_pspec), put(padding, spec.act_pspec)
     )
     routed = bridge._moe_fn(mesh, spec, True, None, split=split, router=router)
     plain = bridge._moe_fn(mesh, spec, True, None, split=split)
